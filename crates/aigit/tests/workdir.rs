@@ -681,3 +681,159 @@ fn nothing_moves_under_an_unfinished_git_operation() {
     assert_eq!(lab.main_line("f.txt", 2), "both");
     assert_eq!(lab.status(&w1), "");
 }
+
+// 主干检出的目录跟随主干，做到一半处理程序死了：下一次接着做完，
+// 目录在主干分支上、是干净的，之后照常跟随。
+#[test]
+fn the_checkout_of_main_recovers_from_an_interrupted_follow() {
+    for point in ["merge_index", "merge_head"] {
+        let lab = Lab::new(&format!("follow-{point}"));
+        let repo = lab.repo();
+        let w = lab.connect("w1");
+        lab.write(&w, "new.txt", "new\n");
+        lab.set_line(&w, "f.txt", 2, "two");
+        lab.quiet(&w, &["land", "--no-wait"]);
+        let died = lab.run(
+            &repo,
+            &["queue", "run"],
+            &[("AIGIT_FAILPOINT", point)],
+            None,
+        );
+        assert_eq!(died.code, 86, "{point}: {} {}", died.out, died.err);
+        assert_eq!(lab.on_main("new.txt"), "new", "it had landed");
+
+        lab.ok(&repo, &["queue", "run"]);
+        assert_eq!(lab.branch(&repo), "refs/heads/main", "{point}");
+        assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+        assert_eq!(lab.status(&repo), "", "{point}");
+        assert_eq!(lab.read(&repo, "new.txt"), "new\n");
+
+        lab.set_line(&w, "f.txt", 3, "three");
+        assert!(landed(&lab.ok(&w, &["land"])));
+        lab.settle();
+        assert_eq!(lab.branch(&repo), "refs/heads/main", "{point}");
+        assert_eq!(lab.status(&repo), "", "{point}");
+        assert_eq!(lab.line(&repo, "f.txt", 3), "three");
+    }
+}
+
+// 放弃之后，目录在主干现在的位置，不是它当初分出来的位置。
+#[test]
+fn abandoning_ends_at_main_as_it_is_now() {
+    let lab = Lab::new("abandon-behind");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w1, "new.txt", "new\n");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.write(&w2, "mine.txt", "mine\n");
+    lab.set_line(&w2, "f.txt", 3, "three");
+
+    let r = lab.ok(&w2, &["abandon"]);
+    assert_eq!(r["main"], lab.main());
+    assert_eq!(lab.read(&w2, "new.txt"), "new\n");
+    assert!(!w2.join("mine.txt").exists());
+    assert_eq!(lab.line(&w2, "f.txt", 3), "3");
+    assert_eq!(lab.git(&w2, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&w2), "");
+    let st = lab.ok(&w2, &["status"]);
+    assert_eq!(st["behind"], false, "{st}");
+    assert_eq!(st["status"], Value::Null);
+
+    // What was dropped can be taken back.
+    let backup = r["backup"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&w2, &["show", &format!("{backup}:mine.txt")]),
+        "mine"
+    );
+}
+
+// 子模块（或者目录里套着的另一个仓库）的指向，aigit 不带：明说，不悄悄记下。
+#[test]
+fn a_change_to_a_submodule_pointer_is_refused() {
+    let lab = Lab::new("gitlink");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let inner = w.join("vendor");
+    fs::create_dir_all(&inner).unwrap();
+    lab.git(&inner, &["init", "-q", "-b", "main"]);
+    lab.write(&inner, "lib.txt", "lib\n");
+    lab.git(&inner, &["add", "-A"]);
+    lab.git(&inner, &["commit", "-q", "-m", "inner"]);
+
+    let r = lab.run(&w, &["sync"], &[], None);
+    assert_eq!(r.code, 1);
+    assert_eq!(r.json["error"], "submodule", "{} {}", r.out, r.err);
+    assert_eq!(strings(&r.json["data"]["paths"]), ["vendor"]);
+    assert!(
+        lab.ok(&lab.repo(), &["ls"])["changes"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "nothing was recorded"
+    );
+
+    // As plain files it is a change like any other.
+    fs::remove_dir_all(inner.join(".git")).unwrap();
+    let r = lab.ok(&w, &["land"]);
+    assert!(landed(&r), "{r}");
+    assert_eq!(lab.on_main("vendor/lib.txt"), "lib");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+}
+
+// 标签、标题和落地说明按写的记，不改写。
+#[test]
+fn labels_titles_and_messages_are_kept_as_written() {
+    let lab = Lab::new("labels");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let r = lab.ok(
+        &w,
+        &[
+            "sync",
+            "--title",
+            "Aigit-next 的第一步",
+            "--label",
+            "Aigit-key=Aigit-value",
+            "--label",
+            "url=a=b",
+        ],
+    );
+    assert_eq!(r["status"]["change"]["title"], "Aigit-next 的第一步");
+    let labels = &r["status"]["version"]["labels"];
+    assert_eq!(labels["Aigit-key"], "Aigit-value", "{r}");
+    assert_eq!(labels["url"], "a=b");
+
+    let bad = lab.run(&w, &["sync", "--label", "a=one\ntwo"], &[], None);
+    assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+    let bad = lab.run(&w, &["sync", "--label", "=x"], &[], None);
+    assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+
+    // A line in the message that looks like the kernel's own is text, and stays.
+    let r = lab.ok(&w, &["land", "-m", "说明\n\nAigit-Version: 不是真的\n"]);
+    assert!(landed(&r), "{r}");
+    let body = lab.git(
+        &lab.repo(),
+        &["log", "-1", "--format=%B", "refs/heads/main"],
+    );
+    assert!(body.contains("Aigit-Version: 不是真的"), "{body}");
+    assert!(
+        body.contains("Aigit-Label: Aigit-key=Aigit-value"),
+        "{body}"
+    );
+    let change = r["entry"]["change"].as_str().unwrap();
+    let shown = lab.ok(&lab.repo(), &["show", change]);
+    assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["landed"][0]["version"], r["entry"]["version"]);
+}
+
+// 路径里带换行的仓库：明说不支持，不做一半。
+#[cfg(unix)]
+#[test]
+fn a_path_with_a_line_break_is_refused() {
+    let lab = Lab::empty("odd-path");
+    let dir = lab.root.join("odd\nname");
+    fs::create_dir_all(&dir).unwrap();
+    lab.git(&dir, &["init", "-q", "-b", "main"]);
+    let r = lab.run(&dir, &["init"], &[], None);
+    assert_eq!(r.json["error"], "path", "{} {}", r.out, r.err);
+    assert!(!dir.join(".git").join("aigit").exists());
+}

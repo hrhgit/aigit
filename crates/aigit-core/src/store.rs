@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, response TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS merges(
   base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,
   conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(base, ours, theirs));
+CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 ";
 
 pub fn now() -> i64 {
@@ -83,6 +84,32 @@ pub fn meta_set(db: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Inside a write transaction that makes the recorded conflicts out of date:
+/// note that they have to be worked out again, for one change or (with an
+/// empty id) for all. The note stays until that has been done, so a process
+/// that dies in between leaves the work to whoever comes next.
+pub fn mark_stale(db: &Connection, change: &str) -> Result<()> {
+    db.execute("INSERT INTO stale(change_id) VALUES(?1)", [change])?;
+    Ok(())
+}
+
+/// A directory as git printed it. Paths travel as text here, so one that text
+/// cannot carry (a line break in it, or bytes that are not UTF-8) is refused
+/// rather than half understood.
+pub fn usable_dir(text: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(text);
+    if text.contains('\n') || (text.contains('\u{FFFD}') && !path.is_dir()) {
+        return err(
+            "path",
+            format!(
+                "aigit 现在不支持这样的路径（带换行，或者不是 UTF-8）：{}",
+                text.escape_debug()
+            ),
+        );
+    }
+    Ok(path)
+}
+
 /// Test hook: exit abruptly at a named point when `AIGIT_FAILPOINT` names it.
 pub fn failpoint(name: &str) {
     if std::env::var("AIGIT_FAILPOINT").is_ok_and(|v| v == name) {
@@ -102,7 +129,7 @@ impl Store {
         if out.code != 0 {
             return err("not_a_repo", format!("{} 不在 git 仓库里", start.display()));
         }
-        Ok(PathBuf::from(out.stdout.trim()))
+        usable_dir(out.stdout.trim_end_matches(['\n', '\r']))
     }
 
     /// Create the data directory. Safe to run again on an existing one.
@@ -236,6 +263,7 @@ impl Store {
             })?;
             let last = self.meta("last_main")?;
             if last.as_deref() == Some(main.as_str()) {
+                crate::conflict::catch_up(self); // a refresh that was cut short
                 return Ok(main);
             }
             let forward = match &last {
@@ -277,7 +305,7 @@ impl Store {
                         // state says: it may have been canceled a moment too late.
                         db.execute(
                             "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
-                             OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'waiting')))",
+                             OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')))",
                             params![now(), change, version, sha],
                         )?;
                         if !known.contains(&(change.clone(), version.clone())) {
@@ -292,9 +320,11 @@ impl Store {
                 }
                 db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
                 meta_set(db, "last_main", &main)?;
+                mark_stale(db, "")?;
                 Ok(true)
             })?;
             if applied {
+                failpoint("after_main");
                 crate::conflict::refresh(self, None)?;
                 return Ok(main);
             }

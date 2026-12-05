@@ -333,17 +333,38 @@ impl Git {
         Ok(answer.as_deref() == Some("yes"))
     }
 
-    /// Paths that differ between two trees.
-    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+    /// What differs between two trees: each path, and whether it is a
+    /// submodule pointer on either side.
+    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
         if a == b {
             return Ok(vec![]);
         }
-        let out = self.run(&["diff-tree", "-r", "--name-only", "-z", "--no-renames", a, b])?;
-        Ok(out
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect())
+        let ask = || {
+            self.run(&["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b])
+                .map(Some)
+        };
+        let raw = if is_id(a) && is_id(b) {
+            self.fact(format!("diff {a} {b}"), ask)?
+        } else {
+            ask()?
+        }
+        .unwrap_or_default();
+        // ":<mode> <mode> <id> <id> <status>", then the path, each ended by a NUL.
+        let mut parts = raw.split('\0');
+        let mut out = vec![];
+        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+            let link = meta
+                .split(' ')
+                .take(2)
+                .any(|mode| mode.trim_start_matches(':') == "160000");
+            out.push((path.to_string(), link));
+        }
+        Ok(out)
+    }
+
+    /// Paths that differ between two trees.
+    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        Ok(self.changed(a, b)?.into_iter().map(|(p, _)| p).collect())
     }
 
     /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,

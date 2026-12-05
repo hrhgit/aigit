@@ -96,7 +96,14 @@ struct Found {
 }
 
 /// Recompute conflicts for one change (`scope`) or for all open changes.
+///
+/// Whoever makes them out of date leaves a note (`mark_stale`) in the same
+/// transaction. The notes that were there when we started are removed when
+/// our result is written: what they asked for is in it.
 pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
+    let owed: i64 = store
+        .db
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM stale", [], |r| r.get(0))?;
     let Some(main) = store.meta("last_main")? else {
         return Ok(());
     };
@@ -143,9 +150,10 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
             };
             let paths = if x.onto_main.clean() && y.onto_main.clean() && overlap(&x.paths, &y.paths)
             {
-                store
-                    .merge3(&y.base_tree, &y.latest.tree, &x.onto_main.tree)?
-                    .conflicts
+                match store.merge3(&y.base_tree, &y.latest.tree, &x.onto_main.tree) {
+                    Ok(merged) => merged.conflicts,
+                    Err(_) => continue, // no advice for this pair; what was known stays
+                }
             } else {
                 vec![]
             };
@@ -165,8 +173,34 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
         for f in &found {
             apply(db, f)?;
         }
+        match scope {
+            None => db.execute("DELETE FROM stale WHERE id<=?1", [owed])?,
+            Some(change) => db.execute(
+                "DELETE FROM stale WHERE id<=?1 AND change_id=?2",
+                params![owed, change],
+            )?,
+        };
         purge(db)
     })
+}
+
+/// Do the refreshes that were asked for and never finished: whoever asked died
+/// before doing them, or is about to. Advice only, so a failure here is not
+/// the caller's failure; the note stays and the next command tries again.
+pub fn catch_up(store: &Store) {
+    let owed = || -> Result<Vec<String>> {
+        let mut stmt = store.db.prepare("SELECT DISTINCT change_id FROM stale")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let Ok(owed) = owed() else { return };
+    if owed.iter().any(String::is_empty) {
+        let _ = refresh(store, None);
+    } else {
+        for change in owed {
+            let _ = refresh(store, Some(&change));
+        }
+    }
 }
 
 fn still_latest(db: &Connection, change: &str, version: &str) -> Result<bool> {

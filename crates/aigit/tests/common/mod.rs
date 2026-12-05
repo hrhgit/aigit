@@ -33,7 +33,8 @@ impl Lab {
             std::env::temp_dir().join(format!("aigit-test-{}-{n}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let config = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n";
+        // No hook in a test may run for long, whatever the code under test does.
+        let config = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n[aigit]\n\thookTimeout = 120\n";
         fs::write(root.join("gitconfig"), config).unwrap();
         Lab { root, env: vec![] }
     }

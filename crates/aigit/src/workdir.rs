@@ -7,7 +7,7 @@
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
 use aigit_core::queue::MainCheckout;
-use aigit_core::store::{Store, failpoint, now};
+use aigit_core::store::{Store, failpoint, now, usable_dir};
 use aigit_core::{platform, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,10 +89,9 @@ fn text(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
-/// One line, and never something the kernel would read as its own trailer.
+/// A title is one line. Nothing else is done to what the author wrote.
 pub fn clean(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    line.strip_prefix("Aigit-").unwrap_or(line).to_string()
+    text.lines().next().unwrap_or("").trim().to_string()
 }
 
 fn has_markers(path: &Path) -> bool {
@@ -168,8 +167,7 @@ impl WorkDir {
             &[],
             None,
         )?;
-        let mut lines = out.stdout.lines();
-        let (0, Some(root), Some(gitdir)) = (out.code, lines.next(), lines.next()) else {
+        if out.code != 0 {
             return err(
                 "not_a_workdir",
                 format!(
@@ -177,8 +175,13 @@ impl WorkDir {
                     start.display()
                 ),
             );
+        }
+        // Two paths, one per line. More lines: a path has a line break in it.
+        let printed = out.stdout.trim_end_matches(['\n', '\r']);
+        let (root, gitdir) = match printed.split_once('\n') {
+            Some((root, gitdir)) => (usable_dir(root)?, usable_dir(gitdir)?),
+            None => (usable_dir(printed)?, PathBuf::new()),
         };
-        let (root, gitdir) = (PathBuf::from(root), PathBuf::from(gitdir));
         let lock = lock_file(&gitdir.join(LOCK), wait)?;
         let mut wd = WorkDir {
             git: store.git.at(&root),
@@ -558,6 +561,11 @@ impl WorkDir {
                 self.forget(); // closed from elsewhere: what is here now is a new change
                 self.save()?;
             }
+            if e.code == "submodule" {
+                // Our index holds that pointer now, and git would keep it there even
+                // after the inner repository is gone. Start the index afresh next time.
+                let _ = fs::remove_file(self.gitdir.join(INDEX));
+            }
             return Err(e);
         }
         self.state.last_version = Some(commit.clone());
@@ -857,7 +865,10 @@ fn wait_for(store: &Store, id: i64) -> Result<Value> {
     let mut kicked = Instant::now();
     loop {
         let entry = ask(store, json!({"op": "entry", "entry": id}))?;
-        if !matches!(entry["state"].as_str(), Some("queued") | Some("asking")) {
+        if !matches!(
+            entry["state"].as_str(),
+            Some("queued") | Some("asking") | Some("landing")
+        ) {
             return Ok(entry);
         }
         if kicked.elapsed() > Duration::from_secs(2) {
@@ -985,14 +996,14 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
     Ok(status)
 }
 
-/// `aigit abandon`: drop what this directory has that main does not. The
-/// content is kept under a ref first, so it can be taken back.
+/// `aigit abandon`: drop what this directory has that main does not, and be
+/// at main as it is now. The content is kept under a ref first, so it can be
+/// taken back.
 pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.check_idle()?;
-    store.reconcile()?;
+    let main = store.reconcile()?;
     let tree = wd.snapshot()?;
-    let base = wd.base(store)?;
-    let base_tree = store.git.tree_of(&base)?;
+    let main_tree = store.git.tree_of(&main)?;
     let head = wd.head()?;
     let branch = wd.branch()?;
     let backup = store.git.commit_tree(
@@ -1005,11 +1016,13 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     store
         .git
         .update_ref(&format!("refs/aigit/abandoned/{backup}"), &backup, None)?;
-    wd.apply(&tree, &base_tree)?;
+    wd.apply(&tree, &main_tree)?;
+    // git's index first, HEAD second, as when main is merged in: stopped in
+    // between, running this again finishes it.
+    wd.git.run(&["read-tree", "--reset", &main_tree])?;
     if branch.as_deref() != Some(store.main_ref().as_str()) {
-        wd.move_head(branch.as_deref(), &base, &head)?;
+        wd.move_head(branch.as_deref(), &main, &head)?;
     }
-    wd.git.run(&["read-tree", "--reset", &base_tree])?;
     let change = wd.state.change.clone();
     if let Some(change) = &change {
         ask(
@@ -1022,7 +1035,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.state.unresolved.clear();
     wd.save()?;
     wd.follow(store, false)?;
-    Ok(json!({"abandoned": change, "backup": backup, "base": base}))
+    Ok(json!({"abandoned": change, "backup": backup, "main": main}))
 }
 
 /// How the queue keeps a checkout of main in step with main.

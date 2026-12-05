@@ -77,14 +77,14 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
             return err("closed", "这个改动已经关闭");
         }
         let mut stmt = db.prepare(
-            "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting') ORDER BY id",
+            "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'landing', 'waiting') ORDER BY id",
         )?;
         let active: Vec<(i64, String, String)> =
             stmt.query_map([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
             return Ok(*id); // already asked for
         }
-        if let Some((id, old, _)) = active.iter().find(|(_, _, s)| s != "asking") {
+        if let Some((id, old, _)) = active.iter().find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting")) {
             // Not started yet: keep the place in line, land the newer version instead.
             db.execute(
                 "UPDATE queue SET version=?2, message=?3, state='queued', reason='', updated=?4 WHERE id=?1",
@@ -104,6 +104,8 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
     entry_json(&store.db, id)?.ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))
 }
 
+/// Take a request back. Possible until its landing begins; after that the
+/// entry is returned as it is, and its state says what became of it.
 pub fn cancel(store: &Store, id: i64) -> Result<Value> {
     store.write(|db| {
         let n = db.execute(
@@ -136,7 +138,7 @@ pub fn list(store: &Store, all: bool) -> Result<Value> {
     let filter = if all {
         ""
     } else {
-        "WHERE state IN ('queued', 'asking', 'waiting')"
+        "WHERE state IN ('queued', 'asking', 'landing', 'waiting')"
     };
     let mut stmt = store
         .db
@@ -202,10 +204,11 @@ pub fn run(store: &Store, view: &mut dyn MainCheckout) -> Result<Value> {
             }
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        // We hold the lock, so an entry still marked "asking" belongs to a runner that died.
+        // We hold the lock, so an entry still marked as being worked on belongs to a
+        // runner that died. If it got as far as landing, reading main below says so.
         store.write(|db| {
             db.execute(
-                "UPDATE queue SET state='queued', updated=?1 WHERE state='asking'",
+                "UPDATE queue SET state='queued', updated=?1 WHERE state IN ('asking', 'landing')",
                 [now()],
             )?;
             Ok(())
@@ -247,7 +250,7 @@ struct Version {
 fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) -> Result<()> {
     store.write(|db| {
         let n = db.execute(
-            "UPDATE queue SET state=?2, reason=?3, detail=?4, updated=?5 WHERE id=?1 AND state IN ('queued', 'asking')",
+            "UPDATE queue SET state=?2, reason=?3, detail=?4, updated=?5 WHERE id=?1 AND state IN ('queued', 'asking', 'landing')",
             params![e.id, state, reason, detail.to_string(), now()],
         )?;
         if n > 0 {
@@ -372,7 +375,17 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
                 Ok(())
             })?,
             Decision::Allow => {
-                if entry_state(db, e.id)? == "asking" {
+                // From here on the request cannot be taken back: a cancel that comes
+                // now is told so, instead of being told "canceled" about something
+                // that is in main a moment later.
+                let begun = store.write(|db| {
+                    let n = db.execute(
+                        "UPDATE queue SET state='landing', updated=?2 WHERE id=?1 AND state='asking'",
+                        params![e.id, now()],
+                    )?;
+                    Ok(n > 0)
+                })?;
+                if begun {
                     failpoint("before_land");
                     // The answer is for this candidate on this main. If main is no
                     // longer that commit, the answer is void and we start over.
@@ -387,7 +400,7 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
                         finish(store, &e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;
                     } else if !landed {
                         store.write(|db| {
-                            db.execute("UPDATE queue SET state='queued', updated=?2 WHERE id=?1 AND state='asking'", params![e.id, now()])?;
+                            db.execute("UPDATE queue SET state='queued', updated=?2 WHERE id=?1 AND state='landing'", params![e.id, now()])?;
                             Ok(())
                         })?;
                     }
@@ -399,20 +412,12 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
     Ok(())
 }
 
-/// Lines a user may not put into a message: they are how the kernel reads history.
-pub fn strip_trailers(text: &str) -> String {
-    text.lines()
-        .filter(|l| !l.starts_with("Aigit-"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-}
-
+/// What the author wrote goes in as written. The kernel's own lines follow
+/// as a paragraph of their own, and only the last paragraph is ever read back.
 fn landing_message(e: &Entry, v: &Version) -> String {
-    let mut text = strip_trailers(&e.message);
+    let mut text = e.message.trim().to_string();
     if text.is_empty() {
-        text = strip_trailers(&v.title);
+        text = v.title.trim().to_string();
     }
     if text.is_empty() {
         text = format!("aigit: {}", &e.change[..8.min(e.change.len())]);
@@ -431,6 +436,9 @@ fn landing_message(e: &Entry, v: &Version) -> String {
     }
     text
 }
+
+/// More output than this from a hook, and it is stopped and counted as a refusal.
+const HOOK_OUTPUT_MAX: u64 = 4 << 20;
 
 enum Decision {
     Allow,
@@ -484,12 +492,24 @@ fn ask_hook(
             let _ = fs::remove_file(p);
         }
     };
-    let mut child = match cmd.spawn() {
+    let spawned = cmd.spawn();
+    drop(cmd); // it holds the three files open
+    let mut child = match spawned {
         Ok(c) => c,
         Err(err) => {
             cleanup();
             return Ok(Decision::Deny(format!("hook 无法启动：{err}")));
         }
+    };
+    let too_much = || {
+        let size = |p: &std::path::PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        size(&out) + size(&errf) > HOOK_OUTPUT_MAX
+    };
+    let flood = || {
+        Decision::Deny(format!(
+            "hook 的输出超过 {} MB，已终止",
+            HOOK_OUTPUT_MAX >> 20
+        ))
     };
     let deadline = Instant::now() + store.config_secs("aigit.hookTimeout", 3600);
     let mut ticks = 0u32;
@@ -502,6 +522,11 @@ fn ask_hook(
             cleanup();
             return Ok(Decision::Deny("hook 超时".to_string()));
         }
+        if too_much() {
+            platform::kill_tree(&mut child);
+            cleanup();
+            return Ok(flood());
+        }
         ticks += 1;
         if ticks.is_multiple_of(10) && entry_state(&store.db, e.id)? != "asking" {
             platform::kill_tree(&mut child);
@@ -510,6 +535,10 @@ fn ask_hook(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    if too_much() {
+        cleanup();
+        return Ok(flood());
+    }
     let stdout = fs::read_to_string(&out).unwrap_or_default();
     let stderr = fs::read_to_string(&errf).unwrap_or_default();
     cleanup();

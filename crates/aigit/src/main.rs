@@ -179,10 +179,14 @@ fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
         wd.state.title = Some(workdir::clean(title));
     }
     for label in &d.labels {
-        let Some((k, v)) = label.split_once('=') else {
-            return err("usage", format!("标签要写成 键=值：{label}"));
+        // Kept as written. It becomes one line of a commit message, so it has to be one line.
+        let pair = label.split_once('=').map(|(k, v)| (k.trim(), v.trim()));
+        let Some((k, v)) = pair.filter(|(k, _)| !k.is_empty() && !label.contains(['\n', '\r']))
+        else {
+            let shown = label.escape_debug();
+            return err("usage", format!("标签要写成一行 键=值，键不能空：{shown}"));
         };
-        wd.state.labels.insert(workdir::clean(k), workdir::clean(v));
+        wd.state.labels.insert(k.to_string(), v.to_string());
     }
     let changed = d.title.is_some() || !d.labels.is_empty();
     if changed {
@@ -202,10 +206,11 @@ fn run(cli: Cli) -> Result<Out> {
         Cmd::Init { main } => {
             let common = match Store::common_dir(&dir) {
                 Ok(common) => common,
-                Err(_) => {
+                Err(e) if e.code == "not_a_repo" => {
                     Git::around(&dir).run(&["init", "-q"])?;
                     Store::common_dir(&dir)?
                 }
+                Err(e) => return Err(e),
             };
             let store = Store::init(&common, main.as_deref())?;
             let data = store.dir.to_string_lossy().into_owned();
@@ -287,7 +292,9 @@ fn run(cli: Cli) -> Result<Out> {
             let backup = r["backup"].as_str().unwrap_or("").to_string();
             out(
                 r,
-                format!("已放弃，文件回到主干的内容。要找回刚才的内容：git checkout {backup} -- ."),
+                format!(
+                    "已放弃，文件回到主干现在的内容。要找回刚才的内容：git checkout {backup} -- ."
+                ),
             )
         }
         Cmd::Publish(d) => {
@@ -377,9 +384,13 @@ fn run(cli: Cli) -> Result<Out> {
                     out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let r = ask(&store, json!({"op": "cancel", "entry": entry}))?;
-                    let text = entry_line(&r);
-                    out(r, text)
+                    let value = ask(&store, json!({"op": "cancel", "entry": entry}))?;
+                    let (text, code) = match s(&value["state"]) {
+                        "canceled" => (entry_line(&value), 0),
+                        "landing" => (format!("第 {entry} 号已经开始落地，取消不了"), 1),
+                        _ => (format!("没有取消。{}", entry_line(&value)), 1),
+                    };
+                    Ok(Out { value, text, code })
                 }
             }
         }
@@ -454,6 +465,7 @@ fn entry_state(state: &str) -> &str {
     match state {
         "queued" => "排队中",
         "asking" => "在问 hook",
+        "landing" => "正在落地",
         "waiting" => "hook 说还要等",
         "landed" => "已落地",
         "rejected" => "被退回",
@@ -570,7 +582,7 @@ fn work_text(r: &Value) -> String {
         lines.push(conflict_line(c));
     }
     let q = &st["queue"];
-    if matches!(s(&q["state"]), "queued" | "asking" | "waiting") {
+    if matches!(s(&q["state"]), "queued" | "asking" | "landing" | "waiting") {
         lines.push(format!("落地请求：{}", entry_line(q)));
     }
     match s(&r["closed"]) {

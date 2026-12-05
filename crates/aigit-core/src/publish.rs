@@ -2,7 +2,7 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::queue;
-use crate::store::{Store, event, now};
+use crate::store::{Store, event, failpoint, mark_stale, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -129,6 +129,20 @@ pub fn publish(
         return err("invalid", "版本的基线不在主干的历史上")
             .map_err(|e| e.with(json!({"base": base, "main": main})));
     }
+    // Submodule pointers are not carried: a version may not add, move or drop one.
+    let links: Vec<String> = store
+        .git
+        .changed(&store.git.tree_of(&base)?, &info.tree)?
+        .into_iter()
+        .filter_map(|(path, link)| link.then_some(path))
+        .collect();
+    if !links.is_empty() {
+        let e = Error::new(
+            "submodule",
+            "这个版本改了子模块（或内嵌仓库）的指向，aigit 现在不带这种改动。如果只是这个目录的子模块没跟上主干，运行 git submodule update 后再试；要改指向，用 git 直接提交到主干",
+        );
+        return Err(e.with(json!({"paths": links})));
+    }
     if info.trailers("Aigit-Change").last().map(String::as_str) != Some(change) {
         return err(
             "invalid",
@@ -186,9 +200,11 @@ pub fn publish(
                 Value::Object(labels.clone()).to_string(), now()],
         )?;
         event(db, "version", Some(change), json!({"version": commit, "seq": seq, "base": base, "tree": info.tree}))?;
+        mark_stale(db, change)?;
         Ok(true)
     })?;
     if added {
+        failpoint("after_version");
         conflict::refresh(store, Some(change))?;
     }
     let mut out = status(store, change)?;

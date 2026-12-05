@@ -875,3 +875,137 @@ fn a_request_that_cannot_be_processed_is_returned() {
     assert_eq!(r["entry"]["state"], "landed", "{r}");
     assert_eq!(lab.main_line("f.txt", 5), "five");
 }
+
+// 18. 落地一旦开始就取消不了：这时来取消的人得到的回答是“已经在落地”，
+//     不是“已取消”而主干里却有了。
+#[test]
+fn a_landing_that_has_begun_cannot_be_canceled() {
+    for point in ["before_land", "after_land"] {
+        let lab = Lab::new(&format!("late-cancel-{point}"));
+        let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+        let id = entry["entry"].as_i64().unwrap().to_string();
+        let died = lab.run(
+            &lab.repo(),
+            &["queue", "run"],
+            &[("AIGIT_FAILPOINT", point)],
+            None,
+        );
+        assert_eq!(died.code, 86, "{point}");
+
+        // The runner is gone, with the request in the middle of landing.
+        let r = lab.run(&lab.repo(), &["queue", "cancel", &id], &[], None);
+        assert_eq!(r.code, 1, "{point}: {}", r.out);
+        assert_eq!(r.json["state"], "landing", "{point}: {}", r.out);
+        assert_eq!(lab.count("canceled", Some(&change)), 0);
+
+        lab.ok(&lab.repo(), &["queue", "run"]);
+        assert_eq!(lab.entries()[0]["state"], "landed", "{point}");
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(lab.commits_on_main(), 2, "{point}: landed exactly once");
+        assert_eq!(lab.count("landed", Some(&change)), 1);
+    }
+
+    // Before that, a cancel is a cancel, and nothing lands.
+    let lab = Lab::new("early-cancel");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap().to_string();
+    let died = lab.run(
+        &lab.repo(),
+        &["queue", "run"],
+        &[("AIGIT_FAILPOINT", "after_candidate")],
+        None,
+    );
+    assert_eq!(died.code, 86);
+    assert_eq!(lab.entries()[0]["state"], "asking");
+    assert_eq!(
+        lab.ok(&lab.repo(), &["queue", "cancel", &id])["state"],
+        "canceled"
+    );
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entries()[0]["state"], "canceled");
+    assert_eq!(lab.commits_on_main(), 1);
+    assert_eq!(lab.count("canceled", Some(&change)), 1);
+}
+
+// 19. 主干变了、或者有了新版本，冲突要重算。重算之前进程死了，下一个命令补上，
+//     通知不丢也不重复。
+#[test]
+fn conflict_refresh_survives_an_interruption() {
+    // Main moves under an open change.
+    let lab = Lab::new("stale-main");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "mine");
+    lab.quiet(&w, &["publish"]);
+    let change = lab.change(&w);
+    lab.set_line(&lab.repo(), "f.txt", 2, "theirs");
+    lab.git(&lab.repo(), &["commit", "-qam", "outside"]);
+    let died = lab.run(
+        &lab.repo(),
+        &["ls"],
+        &[("AIGIT_FAILPOINT", "after_main")],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(
+        strings(&shown["conflicts"][0]["paths"]),
+        ["f.txt"],
+        "{shown}"
+    );
+    assert_eq!(lab.count("conflict_found", Some(&change)), 1);
+    lab.ok(&lab.repo(), &["ls"]);
+    assert_eq!(lab.count("conflict_found", Some(&change)), 1);
+
+    // A new version conflicts with another change.
+    let lab = Lab::new("stale-version");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "one");
+    lab.quiet(&w1, &["publish"]);
+    let first = lab.change(&w1);
+    lab.set_line(&w2, "f.txt", 2, "two");
+    let died = lab.run(
+        &w2,
+        &["publish"],
+        &[
+            ("AIGIT_FAILPOINT", "after_version"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    let shown = lab.ok(&lab.repo(), &["show", &first]);
+    assert_eq!(shown["conflicts"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(lab.count("conflict_found", Some(&first)), 1);
+    // The directory that died picks its version up again, and nothing is said twice.
+    let again = lab.ok(&w2, &["sync"]);
+    assert_eq!(again["status"]["versions"], 1, "{again}");
+    assert_eq!(lab.count("conflict_found", Some(&first)), 1);
+}
+
+// hook 的输出没完没了：到上限就停掉它，按不放行算，不留文件。
+#[test]
+fn a_hook_that_floods_is_stopped() {
+    let lab = Lab::new("flood");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    // The hook stops by itself after 64 MB and then says yes. If nothing stops
+    // it earlier this test fails, but it can never fill a disk.
+    lab.hook("cat > /dev/null; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 67108864; exit 0");
+    let began = Instant::now();
+    let r = lab.run(&w, &["land"], &[], None);
+    assert_eq!(r.json["error"], "rejected", "{}", r.out);
+    assert!(
+        r.json["message"].as_str().unwrap().contains("输出超过"),
+        "{}",
+        r.out
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let left: Vec<String> = std::fs::read_dir(lab.data())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("hook-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(lab.commits_on_main(), 1);
+}
