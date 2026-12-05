@@ -210,10 +210,10 @@ pub fn close(store: &Store, change: &str, reason: &str) -> Result<Value> {
                 params![change, now()],
             )?;
             event(db, "closed", Some(change), json!({"reason": reason}))?;
+            conflict::purge(db)?;
         }
         Ok(())
     })?;
-    conflict::refresh(store, None)?;
     status(store, change)
 }
 

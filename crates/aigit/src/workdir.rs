@@ -7,7 +7,7 @@
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
 use aigit_core::queue::MainCheckout;
-use aigit_core::store::{Store, now};
+use aigit_core::store::{Store, failpoint, now};
 use aigit_core::{platform, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -324,7 +324,7 @@ impl WorkDir {
         if out.code != 0 {
             let e = Error::new(
                 "changed",
-                "并入的时候文件有变动，这次并入整体放弃，文件没有改；再运行一次即可",
+                "没能把新内容并进文件：要改的文件在这期间被动过，或者有 git 不管的文件挡着。这次并入整体放弃，一个文件都没改",
             );
             return Err(e.with(json!({"detail": out.stderr.trim()})));
         }
@@ -400,21 +400,28 @@ impl WorkDir {
         }
         let main = m.main;
         let branch = self.branch()?;
-        let on_main_line = store.git.is_ancestor(&head, &main)?;
         let parked = if branch.is_none() {
             self.parked()
         } else {
             None
         };
-        let mut new_head = main.clone();
-        if branch.as_deref() == Some(store.main_ref().as_str()) {
-            new_head = head.clone(); // main is checked out here: HEAD follows it by itself
-        } else if let (Some(p), true) = (&parked, on_main_line) {
-            if !self.attach(store, p, &main, have_queue_lock)? {
-                self.move_head(None, &main, &head)?; // still parked, but on the newer commit
+        if branch.as_deref() == Some(store.main_ref().as_str())
+            || store.git.is_ancestor(&main, &head)?
+        {
+            // HEAD already contains that commit: main is checked out here (the
+            // branch is never moved from this side), or an earlier run moved
+            // HEAD and died before it could clear the record.
+            if let Some(p) = &parked
+                && head == main
+            {
+                self.attach(store, p, &main, have_queue_lock)?;
             }
-        } else if on_main_line {
-            self.move_head(branch.as_deref(), &main, &head)?;
+            self.state.merging = None;
+            return self.save();
+        }
+        let on_main_line = store.git.is_ancestor(&head, &main)?;
+        let new_head = if on_main_line {
+            main.clone()
         } else {
             // The directory has commits of its own: join them with main. What
             // was committed stays committed, what was not stays uncommitted.
@@ -431,22 +438,33 @@ impl WorkDir {
                 tree.to_string()
             };
             let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
-            new_head = store.git.commit_tree(
-                &joined,
-                &[&head, &main],
-                &message,
-                &self.git.ident(),
-                now(),
-            )?;
-            self.move_head(branch.as_deref(), &new_head, &head)?;
-            if parked.is_some() {
-                let _ = fs::remove_file(self.gitdir.join(PARKED)); // no longer a plain checkout of main
-            }
-        }
-        let (old_tree, new_tree) = (store.git.tree_of(&head)?, store.git.tree_of(&new_head)?);
-        if old_tree != new_tree {
+            store
+                .git
+                .commit_tree(&joined, &[&head, &main], &message, &self.git.ident(), now())?
+        };
+        // git's index first, HEAD second. Stopped in between, the record is
+        // still there and the next run does both again. The other order could
+        // leave an index that describes the old HEAD under the new one.
+        let new_tree = store.git.tree_of(&new_head)?;
+        if store.git.tree_of(&head)? != new_tree {
             self.git.run(&["read-tree", "--reset", &new_tree])?; // keeps the stat cache of unchanged files
         }
+        failpoint("merge_index");
+        match (&parked, on_main_line) {
+            (Some(p), true) => {
+                if !self.attach(store, p, &main, have_queue_lock)? {
+                    self.move_head(None, &main, &head)?; // still parked, but on the newer commit
+                }
+            }
+            _ => {
+                self.move_head(branch.as_deref(), &new_head, &head)?;
+                if parked.is_some() {
+                    // It has commits of its own now: no longer a plain checkout of main.
+                    let _ = fs::remove_file(self.gitdir.join(PARKED));
+                }
+            }
+        }
+        failpoint("merge_head");
         self.state.merging = None;
         self.save()
     }
@@ -830,6 +848,10 @@ pub fn rejection(entry: &Value) -> String {
         "conflict" => "落地请求被退回：和主干冲突。运行 aigit merge 解决后再落地".to_string(),
         "hook" => format!("落地请求被退回：hook 不放行。{}", text(&detail["message"])),
         "main_moved" => "落地请求被退回：主干一直在变，试了多次都没赶上".to_string(),
+        "error" => format!(
+            "落地请求被退回：处理时出错（{}）。可以再试一次",
+            text(&detail["message"])
+        ),
         other => format!("落地请求被退回：{other}"),
     }
 }
@@ -869,10 +891,15 @@ pub fn land(
     wd.resume()?;
     let entry = waited?;
     match entry["state"].as_str().unwrap_or("") {
-        "landed" | "noop" => {
-            let work = sync(store, wd, false, false)?;
-            Ok((json!({"entry": entry, "work": work}), 0))
-        }
+        "landed" | "noop" => match sync(store, wd, false, false) {
+            Ok(work) => Ok((json!({"entry": entry, "work": work}), 0)),
+            // It did land. Only this directory could not catch up: say both.
+            Err(e) => {
+                let report =
+                    json!({"entry": entry, "work": Value::Null, "work_error": e.to_json()});
+                Ok((report, 0))
+            }
+        },
         "waiting" => Ok((json!({"entry": entry}), 2)),
         "canceled" => {
             Err(Error::new("canceled", "这次落地请求被取消了").with(json!({"entry": entry})))

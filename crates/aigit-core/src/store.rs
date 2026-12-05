@@ -6,6 +6,7 @@ use crate::error::{Error, Result, err};
 use crate::git::{Git, Merge, trailers};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -225,6 +226,11 @@ impl Store {
     /// Bring the database in line with main. This is the only recovery path:
     /// a landing commit names the version it came from, so whatever was
     /// interrupted, reading main tells us what has landed. Returns main.
+    ///
+    /// Main normally only grows, and only the new commits are read. If it does
+    /// not continue from what was seen last (someone reset or rewrote it), all
+    /// of its history is read again: a landing that is no longer in main is no
+    /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
         let main_ref = self.main_ref();
         for _ in 0..8 {
@@ -236,18 +242,28 @@ impl Store {
                 return Ok(main);
             }
             let forward = match &last {
-                Some(l) => self.git.is_ancestor(l, &main)?,
+                Some(l) => self.git.rev(l)?.is_some() && self.git.is_ancestor(l, &main)?,
                 None => false,
             };
+            let rewritten = last.is_some() && !forward;
             let commits = match &last {
-                Some(l) if forward => self.git.log_first_parent(l, &main)?,
-                _ => vec![],
+                Some(l) if forward => self.git.log_first_parent(Some(l), &main)?,
+                Some(_) => self.git.log_first_parent(None, &main)?,
+                None => vec![],
             };
             let applied = self.write(|db| {
                 if meta_get(db, "last_main")? != last {
                     return Ok(false); // someone else got here first; look again
                 }
                 let mut external = 0;
+                let mut known = HashSet::new(); // landings already announced
+                if rewritten {
+                    let mut stmt = db.prepare("SELECT change_id, version FROM landings")?;
+                    known = stmt
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<rusqlite::Result<HashSet<_>>>()?;
+                    db.execute("DELETE FROM landings", [])?;
+                }
                 for (sha, message) in &commits {
                     let change = trailers(message, "Aigit-Change").pop();
                     let version = trailers(message, "Aigit-Version").pop();
@@ -260,16 +276,21 @@ impl Store {
                         params![sha, change, version, now()],
                     )?;
                     if added > 0 {
+                        // The entry whose candidate this commit is has landed, whatever its
+                        // state says: it may have been canceled a moment too late.
                         db.execute(
-                            "UPDATE queue SET state='landed', updated=?1 WHERE change_id=?2 AND version=?3
-                             AND state IN ('queued', 'asking', 'waiting')",
-                            params![now(), change, version],
+                            "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
+                             OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'waiting')))",
+                            params![now(), change, version, sha],
                         )?;
-                        event(db, "landed", Some(&change), json!({"version": version, "main": sha}))?;
+                        if !known.contains(&(change.clone(), version.clone())) {
+                            event(db, "landed", Some(&change), json!({"version": version, "main": sha}))?;
+                        }
                     }
                 }
                 if last.is_some() {
-                    let data = json!({"from": last, "to": main, "external": external, "rewritten": !forward});
+                    let external = if rewritten { Value::Null } else { json!(external) };
+                    let data = json!({"from": last, "to": main, "external": external, "rewritten": rewritten});
                     event(db, "main_advanced", None, data)?;
                 }
                 db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;

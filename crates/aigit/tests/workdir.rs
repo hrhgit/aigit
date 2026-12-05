@@ -575,3 +575,66 @@ fn same_second_same_size_edits_are_seen() {
     assert_eq!(lab.main_line("f.txt", 2), "c");
     assert_eq!(lab.status(&w), "");
 }
+
+// 16. 并入主干在半路被打断：再运行一次就接上，不多出提交，暂存状态和 HEAD 对得上。
+#[test]
+fn an_interrupted_merge_is_finished_by_the_next_run() {
+    for point in ["merge_index", "merge_head"] {
+        let lab = Lab::new(point);
+        let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+        // w1 has a commit of its own; w3 has only uncommitted work.
+        lab.set_line(&w1, "f.txt", 2, "committed");
+        lab.git(&w1, &["commit", "-q", "-am", "own commit"]);
+        let own = lab.git(&w1, &["rev-parse", "HEAD"]);
+        lab.write(&w1, "g.txt", "uncommitted\n");
+        lab.write(&w3, "g.txt", "uncommitted\n");
+        lab.set_line(&w2, "f.txt", 9, "theirs");
+        assert!(landed(&lab.ok(&w2, &["land"])));
+        let main = lab.main();
+
+        for w in [&w1, &w3] {
+            let died = lab.run(w, &["sync"], &[("AIGIT_FAILPOINT", point)], None);
+            assert_eq!(died.code, 86, "{point}: {} {}", died.out, died.err);
+            let r = lab.ok(w, &["sync"]);
+            assert_eq!(r["behind"], false, "{point}: {r}");
+            assert_eq!(lab.line(w, "f.txt", 9), "theirs");
+            assert_eq!(lab.status(w), " M g.txt", "{point}");
+        }
+        assert_eq!(
+            lab.git(&w1, &["log", "-1", "--format=%P"]),
+            format!("{own} {main}"),
+            "{point}: joined by one merge commit"
+        );
+        assert_eq!(
+            lab.git(&w1, &["rev-list", "--count", "--merges", "HEAD"]),
+            "1",
+            "{point}"
+        );
+        assert_eq!(lab.git(&w3, &["rev-parse", "HEAD"]), main, "{point}");
+    }
+}
+
+// 落地成功了，但这个目录随后没能跟上主干：两件事都照实说，不把落地报成失败。
+#[test]
+fn a_landing_is_reported_even_if_the_directory_cannot_catch_up() {
+    let lab = Lab::new("catchup");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w2, "f.txt", 9, "theirs");
+    lab.quiet(&w2, &["land", "--no-wait"]);
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    // Both land in one go. w1 then has to take in w2's part, and its file is saved at that moment.
+    let r = lab.run(
+        &w1,
+        &["land"],
+        &[("AIGIT_TEST_EDIT", "f.txt=scribble\n")],
+        None,
+    );
+    lab.settle();
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["entry"]["state"], "landed", "{}", r.out);
+    assert!(r.json["work"].is_null(), "{}", r.out);
+    assert_eq!(r.json["work_error"]["error"], "changed", "{}", r.out);
+    assert_eq!(lab.main_line("f.txt", 2), "mine");
+    assert_eq!(lab.main_line("f.txt", 9), "theirs");
+    assert_eq!(lab.read(&w1, "f.txt"), "scribble\n");
+}

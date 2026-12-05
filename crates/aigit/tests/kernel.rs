@@ -783,3 +783,95 @@ fn merging_through_commits_gives_the_same_result() {
     assert_eq!(lab.main_line("f.txt", 9), "c");
     assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["f.txt"]);
 }
+
+// 14. 主干的历史被人改写：落地记录跟着主干走。还在主干里的落地不重复通知，
+//     不在主干里的不再算落地，后面的版本不会因此丢内容。
+#[test]
+fn rewritten_main_is_read_again() {
+    let lab = Lab::new("rewrite");
+    let start = lab.main();
+    let w = lab.connect("w1");
+    lab.write(&w, "a.txt", "a\n");
+    let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    let change = entry["change"].as_str().unwrap().to_string();
+    // More work in the same change while the first part waits in the queue.
+    lab.write(&w, "b.txt", "b\n");
+    lab.quiet(&w, &["publish"]);
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.on_main("a.txt"), "a");
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+
+    // The landing commit is replaced by another one that says the same.
+    let old = lab.main();
+    lab.git(
+        &lab.repo(),
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "--no-edit",
+            "--date=2001-01-01T00:00:00",
+        ],
+    );
+    assert_ne!(lab.main(), old);
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["landed"][0]["main"], lab.main());
+    assert_eq!(lab.count("landed", Some(&change)), 1, "not announced twice");
+
+    // Then it is taken out of main altogether.
+    lab.git(&lab.repo(), &["reset", "-q", "--hard", &start]);
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert!(shown["landed"].as_array().unwrap().is_empty(), "{shown}");
+
+    // The rest of the change lands with everything in it, not only what came after the first part.
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.on_main("a.txt"), "a");
+    assert_eq!(lab.on_main("b.txt"), "b");
+    assert_eq!(lab.commits_on_main(), 2);
+}
+
+// 15. 处理某个请求时出了错：这个请求带着原因退回，队列接着处理后面的，
+//     别的改动照常发布和落地。
+#[test]
+fn a_request_that_cannot_be_processed_is_returned() {
+    let lab = Lab::new("error");
+    let (_w1, change, first) = queued(&lab, "w1", 2, "two");
+    let (w2, _, second) = queued(&lab, "w2", 4, "four");
+    // The first version's objects disappear from the repository.
+    let version = first["version"].as_str().unwrap();
+    lab.git(
+        &lab.repo(),
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/aigit/v/{change}/{version}"),
+        ],
+    );
+    lab.git(&lab.repo(), &["prune", "--expire=now"]);
+
+    let r = lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(r["processed"], 2, "{r}");
+    let e = lab.entry(first["entry"].as_i64().unwrap());
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["reason"], "error");
+    assert!(!e["detail"]["message"].as_str().unwrap().is_empty());
+    assert_eq!(lab.count("rejected", Some(&change)), 1);
+    assert_eq!(
+        lab.entry(second["entry"].as_i64().unwrap())["state"],
+        "landed"
+    );
+    assert_eq!(lab.main_line("f.txt", 4), "four");
+    assert_eq!(
+        lab.main_line("f.txt", 2),
+        "2",
+        "the broken one did not land"
+    );
+
+    // The broken change is still open; others go on publishing and landing.
+    lab.set_line(&w2, "f.txt", 5, "five");
+    let r = lab.ok(&w2, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.main_line("f.txt", 5), "five");
+}

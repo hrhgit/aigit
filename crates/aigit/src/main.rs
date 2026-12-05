@@ -604,6 +604,10 @@ fn work_text(r: &Value) -> String {
 fn land_text(v: &Value) -> String {
     let e = &v["entry"];
     match s(&e["state"]) {
+        "landed" if v["work"].is_null() => format!(
+            "已落地。但这个目录还没跟上主干：{}\n处理后运行 aigit sync",
+            s(&v["work_error"]["message"])
+        ),
         "landed" => format!(
             "已落地，主干现在是 {}。\n{}",
             short(&v["work"]["main"]),

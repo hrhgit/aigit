@@ -210,10 +210,14 @@ pub fn run(store: &Store, view: &mut dyn MainCheckout) -> Result<Value> {
             )?;
             Ok(())
         })?;
-        store.reconcile()?;
-        view.follow(store); // a runner that died may have left a checkout parked
+        // If this fails, every step fails the same way and tells whoever asked.
+        if store.reconcile().is_ok() {
+            view.follow(store); // a runner that died may have left a checkout parked
+        }
         while let Some(id) = next_queued(&store.db)? {
-            step(store, id, view)?;
+            if let Err(e) = step(store, id, view) {
+                give_up(store, id, &e)?;
+            }
             processed += 1;
         }
         view.follow(store);
@@ -252,6 +256,33 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
         }
         Ok(())
     })
+}
+
+/// An entry that could not be processed goes back to whoever asked, with the
+/// reason. It must not stop the queue, nor leave anyone waiting for ever.
+fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
+    store.git.delete_ref(&format!("refs/aigit/cand/{id}"));
+    let _ = store.reconcile(); // if it landed before things went wrong, this says so
+    let row: Option<(String, String)> = store
+        .db
+        .query_row(
+            "SELECT change_id, version FROM queue WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((change, version)) = row else {
+        return Ok(());
+    };
+    let e = Entry {
+        id,
+        change,
+        version,
+        message: String::new(),
+        attempts: 0,
+    };
+    let detail = json!({"message": error.message, "code": error.code});
+    finish(store, &e, "rejected", "error", detail)
 }
 
 fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {

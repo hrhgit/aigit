@@ -39,11 +39,18 @@ impl CommitInfo {
     }
 }
 
-/// Values of every `Key: value` line in a commit message.
+/// Values of every `Key: value` line in the last paragraph of a commit
+/// message, which is where git keeps trailers. A line that only looks like
+/// one further up (a quoted message, say) is text.
 pub fn trailers(message: &str, key: &str) -> Vec<String> {
     let prefix = format!("{key}: ");
-    message
-        .lines()
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    lines[start..]
+        .iter()
         .filter_map(|l| l.strip_prefix(&prefix))
         .map(|v| v.trim().to_string())
         .collect()
@@ -294,9 +301,13 @@ impl Git {
             .collect())
     }
 
-    /// Commits on the first-parent line after `from` up to `to`, oldest first, as (id, message).
-    pub fn log_first_parent(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
-        let range = format!("{from}..{to}");
+    /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,
+    /// oldest first, as (id, message).
+    pub fn log_first_parent(&self, from: Option<&str>, to: &str) -> Result<Vec<(String, String)>> {
+        let range = match from {
+            Some(from) => format!("{from}..{to}"),
+            None => to.to_string(),
+        };
         let out = self.run(&[
             "log",
             "--first-parent",
@@ -412,4 +423,37 @@ fn merge_takes_trees(git: &Git) -> Result<bool> {
         }
     };
     Ok(v >= (2, 45))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trailers;
+
+    #[test]
+    fn trailers_are_read_from_the_last_paragraph_only() {
+        let message = "title
+
+quoting: 
+Aigit-Version: old
+
+Aigit-Change: c1
+Aigit-Version: v1
+Aigit-Label: a=b
+
+";
+        assert_eq!(trailers(message, "Aigit-Version"), ["v1"]);
+        assert_eq!(trailers(message, "Aigit-Label"), ["a=b"]);
+        assert!(
+            trailers(
+                "title
+
+Aigit-Change: c1
+
+more text
+",
+                "Aigit-Change"
+            )
+            .is_empty()
+        );
+    }
 }

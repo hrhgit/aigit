@@ -101,18 +101,23 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let main_tree = store.git.tree_of(&main)?;
-    let mut shapes = vec![];
-    for latest in latest_open(&store.db)? {
+    let shape = |latest: Latest| -> Result<Shape> {
         let base_tree = effective_base(store, &latest)?;
         let paths = store.git.changed_paths(&base_tree, &latest.tree)?;
         let onto_main = store.merge3(&base_tree, &latest.tree, &main_tree)?;
-        shapes.push(Shape {
+        Ok(Shape {
             latest,
             base_tree,
             paths,
             onto_main,
-        });
-    }
+        })
+    };
+    // A change whose version cannot be read gets no advice, and must not take
+    // everyone else's away. Asking to land it says what is wrong with it.
+    let shapes: Vec<Shape> = latest_open(&store.db)?
+        .into_iter()
+        .filter_map(|latest| shape(latest).ok())
+        .collect();
     let mut found = vec![];
     for (i, a) in shapes.iter().enumerate() {
         if scope.is_some_and(|s| s != a.latest.change) {
@@ -233,7 +238,7 @@ fn announce(db: &Connection, kind: &str, a: &str, b: &str, paths: &[String]) -> 
 }
 
 /// Drop conflicts that involve a change which is no longer open.
-fn purge(db: &Connection) -> Result<()> {
+pub fn purge(db: &Connection) -> Result<()> {
     let open = "(SELECT id FROM changes WHERE state='open')";
     let sql =
         format!("SELECT a, b FROM conflicts WHERE a NOT IN {open} OR (b<>'' AND b NOT IN {open})");
