@@ -469,6 +469,35 @@ impl WorkDir {
         self.save()
     }
 
+    /// What git itself is in the middle of in this directory, if anything.
+    fn git_busy(&self) -> Option<&'static str> {
+        [
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("BISECT_LOG", "bisect"),
+        ]
+        .into_iter()
+        .find(|(file, _)| self.gitdir.join(file).exists())
+        .map(|(_, what)| what)
+    }
+
+    /// Before anything is recorded or moved. While git is half way through an
+    /// operation of its own, the files are not something the author made, and
+    /// HEAD and the index belong to that operation.
+    fn check_idle(&self) -> Result<()> {
+        let Some(what) = self.git_busy() else {
+            return Ok(());
+        };
+        let e = Error::new(
+            "git_busy",
+            format!("这个目录里 git 的 {what} 还没做完。做完或者放弃它之后再运行"),
+        );
+        Err(e.with(json!({"operation": what})))
+    }
+
     /// Conflict markers must be gone before anything new is recorded.
     fn check_resolved(&mut self) -> Result<()> {
         if self.state.unresolved.is_empty() {
@@ -606,8 +635,8 @@ impl WorkDir {
             let _ = fs::remove_file(self.gitdir.join(PARKED)); // someone checked a branch out again
             return Ok(());
         }
-        if !self.state.unresolved.is_empty() {
-            return Ok(()); // being resolved by hand
+        if !self.state.unresolved.is_empty() || self.git_busy().is_some() {
+            return Ok(()); // being worked on by hand; its own next command catches up
         }
         let main = store.reconcile()?;
         let tree = self.snapshot()?;
@@ -647,6 +676,7 @@ enum Adopt {
 /// report. With `markers`, conflicts are written into the files to be resolved
 /// (`aigit merge`); without, a conflict changes nothing.
 pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
+    wd.check_idle()?;
     wd.check_resolved()?;
     let mut out = Outcome::default();
     let mut force = force;
@@ -741,6 +771,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
 
 /// `aigit publish`: record the current version and nothing else. No file is touched.
 pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Value> {
+    wd.check_idle()?;
     wd.check_resolved()?;
     store.reconcile()?;
     let tree = wd.snapshot()?;
@@ -957,6 +988,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
 /// `aigit abandon`: drop what this directory has that main does not. The
 /// content is kept under a ref first, so it can be taken back.
 pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
+    wd.check_idle()?;
     store.reconcile()?;
     let tree = wd.snapshot()?;
     let base = wd.base(store)?;

@@ -638,3 +638,46 @@ fn a_landing_is_reported_even_if_the_directory_cannot_catch_up() {
     assert_eq!(lab.main_line("f.txt", 9), "theirs");
     assert_eq!(lab.read(&w1, "f.txt"), "scribble\n");
 }
+
+// 17. 目录里 git 自己的 merge、rebase 做到一半时，aigit 不记版本，不动 HEAD 和索引。
+#[test]
+fn nothing_moves_under_an_unfinished_git_operation() {
+    let lab = Lab::new("busy");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.git(&w1, &["commit", "-q", "-am", "mine"]);
+    lab.set_line(&w2, "f.txt", 2, "theirs");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    // The author merges main by hand and git stops at the conflict.
+    let (code, _) = lab.git_code(&w1, &["merge", "-q", "refs/heads/main"]);
+    assert_ne!(code, 0);
+    let head = lab.git(&w1, &["rev-parse", "HEAD"]);
+    let merging = lab.git(&w1, &["rev-parse", "MERGE_HEAD"]);
+    let status = lab.status(&w1);
+    assert_eq!(status, "UU f.txt");
+    let versions = lab.count("version", None);
+    for cmd in [
+        &["sync"][..],
+        &["publish"],
+        &["merge"],
+        &["land"],
+        &["abandon"],
+    ] {
+        let r = lab.run(&w1, cmd, &[], None);
+        assert_eq!(r.code, 1, "{cmd:?}: {}", r.out);
+        assert_eq!(r.json["error"], "git_busy", "{cmd:?}: {}", r.out);
+    }
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), head);
+    assert_eq!(lab.git(&w1, &["rev-parse", "MERGE_HEAD"]), merging);
+    assert_eq!(lab.status(&w1), status);
+    assert_eq!(lab.count("version", None), versions);
+    lab.ok(&w1, &["status"]);
+
+    // Once the merge is finished by hand, everything goes on as usual.
+    lab.write(&w1, "f.txt", &common::LINES.replace("2\n", "both\n"));
+    lab.git(&w1, &["commit", "-q", "-am", "merged by hand"]);
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 2), "both");
+    assert_eq!(lab.status(&w1), "");
+}
