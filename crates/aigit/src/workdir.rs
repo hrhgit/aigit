@@ -1,0 +1,1029 @@
+//! The work-directory side: turns files into versions and brings main into
+//! the files. Nothing here is kernel: it calls the kernel's requests and git.
+//!
+//! Two facts are never stored, because git already knows them:
+//! - what the files are based on: the merge base of HEAD and main;
+//! - what the files contain: a snapshot taken through a private index.
+use aigit_core::error::{Error, Result, err};
+use aigit_core::git::Git;
+use aigit_core::queue::MainCheckout;
+use aigit_core::store::{Store, now};
+use aigit_core::{platform, request};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::{self, File, TryLockError};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const STATE: &str = "aigit-work.json";
+const LOCK: &str = "aigit-work.lock";
+const INDEX: &str = "aigit-index";
+const PARKED: &str = "aigit-parked";
+
+/// What a work directory remembers between commands. Lives in its git directory.
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct State {
+    /// The change being worked on here, once it has a first version.
+    pub change: Option<String>,
+    pub title: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub last_version: Option<String>,
+    pub last_tree: Option<String>,
+    pub last_base: Option<String>,
+    /// The files already contain `main`, but HEAD does not say so yet.
+    pub merging: Option<Merging>,
+    /// Files that were left with conflict markers.
+    pub unresolved: Vec<String>,
+    /// Events up to here have been shown.
+    pub cursor: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Merging {
+    pub main: String,
+    pub head: String,
+}
+
+/// Left in the git directory of a checkout of main while main moves under it.
+#[derive(Serialize, Deserialize)]
+struct Parked {
+    branch: String,
+    path: String,
+}
+
+/// What one run did, for the report.
+#[derive(Default)]
+pub struct Outcome {
+    pub merged: bool,
+    pub published: Option<String>,
+    /// Paths that conflict; nothing was changed because of them.
+    pub pending: Vec<String>,
+    pub closed: Option<(String, String)>,
+}
+
+pub struct WorkDir {
+    pub root: PathBuf,
+    pub gitdir: PathBuf,
+    pub git: Git,
+    pub state: State,
+    lock: Option<File>,
+}
+
+pub fn ask(store: &Store, req: Value) -> Result<Value> {
+    request::handle(store, &req)
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// One line, and never something the kernel would read as its own trailer.
+pub fn clean(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    line.strip_prefix("Aigit-").unwrap_or(line).to_string()
+}
+
+fn has_markers(path: &Path) -> bool {
+    let Ok(data) = fs::read(path) else {
+        return false;
+    };
+    let mut open = false;
+    for line in data.split(|b| *b == b'\n') {
+        if line.starts_with(b"<<<<<<< ") {
+            open = true;
+        } else if open && line.starts_with(b">>>>>>> ") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Test hook: imitate an editor saving a file at the worst moment.
+fn test_edit(root: &Path) {
+    if let Ok(spec) = std::env::var("AIGIT_TEST_EDIT")
+        && let Some((path, content)) = spec.split_once('=')
+    {
+        let _ = fs::write(root.join(path), content);
+    }
+}
+
+/// Start our own index as a copy of git's, to inherit what it knows about
+/// unchanged files so they are not all read again. From then on our index is
+/// kept and only git writes it.
+///
+/// The copy must carry the time of the original. Git compares file times by
+/// the second; a file changed within the second its index was written, without
+/// changing size, is told apart only because the index is no newer than the
+/// file. A copy with a fresh time would hide exactly those edits.
+fn seed_index(real: &Path, index: &Path) {
+    let copy = || -> std::io::Result<()> {
+        let modified = fs::metadata(real)?.modified()?;
+        let tmp = index.with_extension("tmp");
+        fs::copy(real, &tmp)?;
+        File::options()
+            .write(true)
+            .open(&tmp)?
+            .set_modified(modified)?;
+        fs::rename(&tmp, index)
+    };
+    if copy().is_err() {
+        let _ = fs::remove_file(index); // without it git reads every file once: slower, never wrong
+    }
+}
+
+fn lock_file(path: &Path, wait: bool) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    if wait {
+        file.lock()?;
+        return Ok(file);
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => err("busy", "这个目录里有另一个 aigit 命令正在运行"),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+impl WorkDir {
+    /// Open the work directory that contains `start`. One command at a time per directory.
+    pub fn open(store: &Store, start: &Path, wait: bool) -> Result<WorkDir> {
+        let out = store.git.at(start).exec(
+            &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+            &[],
+            None,
+        )?;
+        let mut lines = out.stdout.lines();
+        let (0, Some(root), Some(gitdir)) = (out.code, lines.next(), lines.next()) else {
+            return err(
+                "not_a_workdir",
+                format!(
+                    "{} 不是工作目录（要在仓库的某个检出里运行）",
+                    start.display()
+                ),
+            );
+        };
+        let (root, gitdir) = (PathBuf::from(root), PathBuf::from(gitdir));
+        let lock = lock_file(&gitdir.join(LOCK), wait)?;
+        let mut wd = WorkDir {
+            git: store.git.at(&root),
+            root,
+            gitdir,
+            state: State::default(),
+            lock: Some(lock),
+        };
+        wd.load();
+        Ok(wd)
+    }
+
+    fn load(&mut self) {
+        let text = fs::read_to_string(self.gitdir.join(STATE)).ok();
+        self.state = text
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let tmp = self.gitdir.join(format!("{STATE}.tmp"));
+        fs::write(&tmp, serde_json::to_string_pretty(&self.state)?)?;
+        fs::rename(&tmp, self.gitdir.join(STATE))?;
+        Ok(())
+    }
+
+    /// Let other commands use this directory while we wait for something slow.
+    fn pause(&mut self) {
+        self.lock = None;
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        self.lock = Some(lock_file(&self.gitdir.join(LOCK), true)?);
+        self.load();
+        Ok(())
+    }
+
+    fn head(&self) -> Result<String> {
+        self.git
+            .rev("HEAD")?
+            .ok_or_else(|| Error::new("no_head", "这个目录还没有任何提交"))
+    }
+
+    /// The branch HEAD is on, as a full ref name; `None` when detached.
+    fn branch(&self) -> Result<Option<String>> {
+        let out = self
+            .git
+            .exec(&["symbolic-ref", "--quiet", "HEAD"], &[], None)?;
+        Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
+    }
+
+    fn parked(&self) -> Option<Parked> {
+        fs::read_to_string(self.gitdir.join(PARKED))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+    }
+
+    fn title(&self, store: &Store) -> String {
+        if let Some(t) = self
+            .state
+            .title
+            .as_deref()
+            .map(clean)
+            .filter(|t| !t.is_empty())
+        {
+            return t;
+        }
+        if let Ok(Some(branch)) = self.branch() {
+            let short = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+            let short = short.strip_prefix("aigit/").unwrap_or(short);
+            if short != store.main_branch {
+                return clean(short);
+            }
+        }
+        let dir = self
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if dir.is_empty() {
+            "改动".to_string()
+        } else {
+            clean(&dir)
+        }
+    }
+
+    fn forget(&mut self) {
+        self.state.change = None;
+        self.state.title = None;
+        self.state.last_version = None;
+        self.state.last_tree = None;
+        self.state.last_base = None;
+    }
+
+    /// Everything in the directory as a tree: committed or not, staged or not,
+    /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
+    fn snapshot(&self) -> Result<String> {
+        let index = self.gitdir.join(INDEX);
+        // We hold this directory's lock, so a lock left on our index is from a run that died.
+        let _ = fs::remove_file(self.gitdir.join(format!("{INDEX}.lock")));
+        if !index.is_file() {
+            seed_index(&self.gitdir.join("index"), &index);
+        }
+        let index = index.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        self.git.run_env(&["add", "-A"], &env, None)?;
+        self.git.run_env(&["write-tree"], &env, None)
+    }
+
+    /// The commit on main that the files are based on.
+    fn base(&mut self, store: &Store) -> Result<String> {
+        let head = self.head()?;
+        if let Some(m) = &self.state.merging {
+            if store.git.is_ancestor(&m.head, &head)? {
+                return Ok(m.main.clone());
+            }
+            self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
+            self.save()?;
+        }
+        let out = store
+            .git
+            .exec(&["merge-base", &head, &store.main_ref()], &[], None)?;
+        let base = out.stdout.trim();
+        if out.code != 0 || base.is_empty() {
+            return err("unrelated", "这个目录的历史和主干没有共同的提交");
+        }
+        Ok(base.to_string())
+    }
+
+    /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
+    /// If any file to be changed was touched in between, nothing is changed.
+    fn apply(&self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        test_edit(&self.root);
+        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
+        let out = self.git.exec(
+            &["read-tree", "-m", "-u", from, to],
+            &[("GIT_INDEX_FILE", index.as_str())],
+            None,
+        )?;
+        if out.code != 0 {
+            let e = Error::new(
+                "changed",
+                "并入的时候文件有变动，这次并入整体放弃，文件没有改；再运行一次即可",
+            );
+            return Err(e.with(json!({"detail": out.stderr.trim()})));
+        }
+        Ok(())
+    }
+
+    fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<()> {
+        if to == from {
+            return Ok(());
+        }
+        match branch {
+            Some(b) => self
+                .git
+                .run(&["update-ref", "-m", "aigit sync", b, to, from])?,
+            None => self.git.run(&[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "aigit sync",
+                "HEAD",
+                to,
+                from,
+            ])?,
+        };
+        Ok(())
+    }
+
+    /// Put a parked checkout back on its branch. Safe only while nobody can
+    /// move the branch, so it needs the queue lock.
+    fn attach(&self, store: &Store, p: &Parked, main: &str, have_queue_lock: bool) -> Result<bool> {
+        let _guard = if have_queue_lock {
+            None
+        } else {
+            let file = File::options()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(store.dir.join("queue.lock"))?;
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    Err(_) => return Ok(false),
+                }
+            }
+            Some(file)
+        };
+        if store.git.rev(&p.branch)?.as_deref() != Some(main) {
+            return Ok(false);
+        }
+        self.git
+            .run(&["symbolic-ref", "-m", "aigit sync", "HEAD", &p.branch])?;
+        let _ = fs::remove_file(self.gitdir.join(PARKED));
+        Ok(true)
+    }
+
+    /// The files are based on `merging.main` now; make history say the same.
+    /// `tree` is what the files contain.
+    fn finalize(&mut self, store: &Store, tree: &str, have_queue_lock: bool) -> Result<()> {
+        let Some(m) = self.state.merging.clone() else {
+            return Ok(());
+        };
+        if !self.state.unresolved.is_empty() {
+            return Ok(());
+        }
+        let head = self.head()?;
+        if !store.git.is_ancestor(&m.head, &head)? {
+            self.state.merging = None;
+            return self.save();
+        }
+        let main = m.main;
+        let branch = self.branch()?;
+        let on_main_line = store.git.is_ancestor(&head, &main)?;
+        let parked = if branch.is_none() {
+            self.parked()
+        } else {
+            None
+        };
+        let mut new_head = main.clone();
+        if branch.as_deref() == Some(store.main_ref().as_str()) {
+            new_head = head.clone(); // main is checked out here: HEAD follows it by itself
+        } else if let (Some(p), true) = (&parked, on_main_line) {
+            if !self.attach(store, p, &main, have_queue_lock)? {
+                self.move_head(None, &main, &head)?; // still parked, but on the newer commit
+            }
+        } else if on_main_line {
+            self.move_head(branch.as_deref(), &main, &head)?;
+        } else {
+            // The directory has commits of its own: join them with main. What
+            // was committed stays committed, what was not stays uncommitted.
+            let fork = store.git.run(&["merge-base", &head, &main])?;
+            let (fork, ours, theirs) = (
+                store.git.tree_of(&fork)?,
+                store.git.tree_of(&head)?,
+                store.git.tree_of(&main)?,
+            );
+            let committed = store.merge3(&fork, &ours, &theirs)?;
+            let joined = if committed.clean() {
+                committed.tree
+            } else {
+                tree.to_string()
+            };
+            let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
+            new_head = store.git.commit_tree(
+                &joined,
+                &[&head, &main],
+                &message,
+                &self.git.ident(),
+                now(),
+            )?;
+            self.move_head(branch.as_deref(), &new_head, &head)?;
+            if parked.is_some() {
+                let _ = fs::remove_file(self.gitdir.join(PARKED)); // no longer a plain checkout of main
+            }
+        }
+        let (old_tree, new_tree) = (store.git.tree_of(&head)?, store.git.tree_of(&new_head)?);
+        if old_tree != new_tree {
+            self.git.run(&["read-tree", "--reset", &new_tree])?; // keeps the stat cache of unchanged files
+        }
+        self.state.merging = None;
+        self.save()
+    }
+
+    /// Conflict markers must be gone before anything new is recorded.
+    fn check_resolved(&mut self) -> Result<()> {
+        if self.state.unresolved.is_empty() {
+            return Ok(());
+        }
+        let left: Vec<String> = self
+            .state
+            .unresolved
+            .iter()
+            .filter(|p| has_markers(&self.root.join(p)))
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            self.state.unresolved.clear();
+            return self.save();
+        }
+        let e = Error::new(
+            "unresolved",
+            format!("还有 {} 个文件里的冲突标记没解，解完再运行", left.len()),
+        );
+        Err(e.with(json!({"paths": left})))
+    }
+
+    /// Record the files as the next version of this directory's change.
+    fn publish(
+        &mut self,
+        store: &Store,
+        tree: &str,
+        base: &str,
+        force: bool,
+    ) -> Result<Option<String>> {
+        if !force
+            && self.state.last_tree.as_deref() == Some(tree)
+            && self.state.last_base.as_deref() == Some(base)
+        {
+            return Ok(None);
+        }
+        if self.state.change.is_none() {
+            if store.git.tree_of(base)? == tree {
+                return Ok(None); // nothing differs from main: there is no change to speak of
+            }
+            self.state.change = Some(store.new_id()?);
+            self.save()?; // before publishing, so that a retry uses the same id
+        }
+        let change = self.state.change.clone().unwrap_or_default();
+        let title = self.title(store);
+        let mut message = format!("{title}\n\nAigit-Change: {change}\n");
+        for (k, v) in &self.state.labels {
+            message.push_str(&format!("Aigit-Label: {k}={v}\n"));
+        }
+        let commit = store
+            .git
+            .commit_tree(tree, &[base], &message, &self.git.ident(), now())?;
+        let previous = self.state.last_version.clone().unwrap_or_default();
+        let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title});
+        if let Err(e) = ask(store, req) {
+            if e.code == "closed" {
+                self.forget(); // closed from elsewhere: what is here now is a new change
+                self.save()?;
+            }
+            return Err(e);
+        }
+        self.state.last_version = Some(commit.clone());
+        self.state.last_tree = Some(tree.to_string());
+        self.state.last_base = Some(base.to_string());
+        self.save()?;
+        Ok(Some(commit))
+    }
+
+    /// Someone else published a newer version of this directory's change (a
+    /// helper that resolved a conflict for the author). Take it into the files.
+    fn adopt(&mut self, store: &Store, tree: &str, base: &str, markers: bool) -> Result<Adopt> {
+        let Some(change) = self.state.change.clone() else {
+            return Ok(Adopt::No);
+        };
+        let st = ask(store, json!({"op": "status", "change": change}))?;
+        if st["change"]["state"] != "open" {
+            self.forget(); // closed from elsewhere: what is here now is a new change
+            self.save()?;
+            return Ok(Adopt::No);
+        }
+        let latest = &st["version"];
+        let Some(commit) = latest["commit"].as_str() else {
+            return Ok(Adopt::No);
+        };
+        if self.state.last_version.as_deref() == Some(commit) {
+            return Ok(Adopt::No);
+        }
+        let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
+        let Some(mine) = self.state.last_version.clone() else {
+            // Our own publish was recorded, but we did not live to note it.
+            self.state.last_version = Some(commit.to_string());
+            self.state.last_tree = None;
+            self.state.last_base = None;
+            self.save()?;
+            return Ok(Adopt::No);
+        };
+        let my_base = self
+            .state
+            .last_base
+            .clone()
+            .unwrap_or_else(|| base.to_string());
+        if !store.git.is_ancestor(&my_base, &their_base)? {
+            let e = Error::new(
+                "stale",
+                "这个改动有别人发的新版本，但它基于更旧的主干，接不上；可以用 aigit new 从现在的文件另起一个改动",
+            );
+            return Err(e.with(json!({"latest": commit})));
+        }
+        let merged = store.merge3(&store.git.tree_of(&mine)?, tree, &their_tree)?;
+        if !merged.clean() && !markers {
+            return Ok(Adopt::Conflict(merged.conflicts));
+        }
+        self.apply(tree, &merged.tree)?;
+        if !store.git.is_ancestor(&their_base, base)? {
+            self.state.merging = Some(Merging {
+                main: their_base.clone(),
+                head: self.head()?,
+            });
+        }
+        self.state.unresolved = merged.conflicts;
+        self.state.last_version = Some(commit.to_string());
+        self.state.last_tree = Some(their_tree);
+        self.state.last_base = Some(their_base);
+        self.save()?;
+        Ok(Adopt::Done)
+    }
+
+    /// Bring a parked checkout of main to where main is now, and back onto its branch.
+    fn follow(&mut self, store: &Store, have_queue_lock: bool) -> Result<()> {
+        if self.parked().is_none() {
+            return Ok(());
+        }
+        if self.branch()?.is_some() {
+            let _ = fs::remove_file(self.gitdir.join(PARKED)); // someone checked a branch out again
+            return Ok(());
+        }
+        if !self.state.unresolved.is_empty() {
+            return Ok(()); // being resolved by hand
+        }
+        let main = store.reconcile()?;
+        let tree = self.snapshot()?;
+        self.finalize(store, &tree, have_queue_lock)?;
+        if self.parked().is_none() {
+            return Ok(());
+        }
+        let base = self.base(store)?;
+        let mut now_tree = tree.clone();
+        if base != main {
+            let m = ask(
+                store,
+                json!({"op": "merge", "change": self.state.change, "tree": tree, "base": base}),
+            )?;
+            if m["main"] != json!(main) || !strings(&m["conflicts"]).is_empty() {
+                return Ok(()); // stays parked; `aigit sync` there explains
+            }
+            now_tree = text(&m["tree"]);
+            self.apply(&tree, &now_tree)?;
+        }
+        self.state.merging = Some(Merging {
+            main,
+            head: self.head()?,
+        });
+        self.save()?;
+        self.finalize(store, &now_tree, have_queue_lock)
+    }
+}
+
+enum Adopt {
+    No,
+    Done,
+    Conflict(Vec<String>),
+}
+
+/// `aigit sync`: record the current version, bring main into the files,
+/// report. With `markers`, conflicts are written into the files to be resolved
+/// (`aigit merge`); without, a conflict changes nothing.
+pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
+    wd.check_resolved()?;
+    let mut out = Outcome::default();
+    let mut force = force;
+    let mut round = 0;
+    let (main, base, tree) = loop {
+        round += 1;
+        if round > 8 {
+            return err("busy", "主干一直在变，稍后再试");
+        }
+        let main = store.reconcile()?;
+        let tree = wd.snapshot()?;
+        wd.finalize(store, &tree, false)?;
+        let base = wd.base(store)?;
+        match wd.adopt(store, &tree, &base, markers)? {
+            Adopt::No => {}
+            Adopt::Conflict(paths) => {
+                out.pending = paths;
+                break (main, base, tree);
+            }
+            Adopt::Done => {
+                out.merged = true;
+                if !wd.state.unresolved.is_empty() {
+                    break (main, base, tree);
+                }
+                continue;
+            }
+        }
+        // Files that equal their base say nothing new; the change ends below.
+        if store.git.tree_of(&base)? != tree {
+            match wd.publish(store, &tree, &base, force) {
+                Ok(Some(version)) => {
+                    out.published = Some(version);
+                    force = false;
+                }
+                Ok(None) => {}
+                Err(e) if e.code == "stale" || e.code == "closed" => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if base == main {
+            break (main, base, tree);
+        }
+        let m = ask(
+            store,
+            json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
+        )?;
+        if m["main"] != json!(main) {
+            continue;
+        }
+        let conflicts = strings(&m["conflicts"]);
+        if !conflicts.is_empty() && !markers {
+            out.pending = conflicts;
+            break (main, base, tree);
+        }
+        wd.apply(&tree, &text(&m["tree"]))?;
+        wd.state.merging = Some(Merging {
+            main: main.clone(),
+            head: wd.head()?,
+        });
+        wd.state.unresolved = conflicts;
+        wd.save()?;
+        out.merged |= m["tree"] != json!(tree);
+        if !wd.state.unresolved.is_empty() {
+            break (main, base, tree);
+        }
+        // Next round: move HEAD, and publish the version on its new base.
+    };
+    // Everything this directory had is in main: the change is done.
+    let settled = base == main
+        && out.pending.is_empty()
+        && wd.state.unresolved.is_empty()
+        && wd.state.merging.is_none();
+    if let (true, Some(change)) = (settled, wd.state.change.clone())
+        && tree == store.git.tree_of(&main)?
+    {
+        let st = ask(store, json!({"op": "status", "change": change}))?;
+        let reason = if st["landed"].as_array().is_some_and(|a| !a.is_empty()) {
+            "landed"
+        } else {
+            "empty"
+        };
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": reason}),
+        )?;
+        out.closed = Some((change, reason.to_string()));
+        wd.forget();
+        wd.save()?;
+    }
+    report(store, wd, out, true)
+}
+
+/// `aigit publish`: record the current version and nothing else. No file is touched.
+pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Value> {
+    wd.check_resolved()?;
+    store.reconcile()?;
+    let tree = wd.snapshot()?;
+    let base = wd.base(store)?;
+    let published = match wd.publish(store, &tree, &base, force) {
+        Err(e) if e.code == "closed" => wd.publish(store, &tree, &base, force)?,
+        other => other?,
+    };
+    report(
+        store,
+        wd,
+        Outcome {
+            published,
+            ..Outcome::default()
+        },
+        false,
+    )
+}
+
+/// What the directory and its change look like now.
+pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Result<Value> {
+    let main = store.reconcile()?;
+    let base = wd.base(store)?;
+    let change = wd
+        .state
+        .change
+        .clone()
+        .or(out.closed.as_ref().map(|c| c.0.clone()));
+    let mut status = Value::Null;
+    let mut events = vec![];
+    if let Some(change) = &change {
+        status = ask(store, json!({"op": "status", "change": change}))?;
+        let ev = ask(
+            store,
+            json!({"op": "events", "since": wd.state.cursor, "change": change, "limit": 200}),
+        )?;
+        events = ev["events"].as_array().cloned().unwrap_or_default();
+        events.retain(|e| e["kind"] != "main_advanced");
+        if read {
+            wd.state.cursor = ev["next"].as_i64().unwrap_or(wd.state.cursor);
+            wd.save()?;
+        }
+    }
+    Ok(json!({
+        "workdir": wd.root.to_string_lossy(),
+        "branch": wd.branch()?,
+        "parked": wd.parked().is_some(),
+        "main": main,
+        "base": base,
+        "behind": base != main,
+        "merged": out.merged,
+        "published": out.published,
+        "pending": out.pending,
+        "unresolved": wd.state.unresolved,
+        "closed": out.closed.map(|c| c.1),
+        "status": status,
+        "events": events,
+    }))
+}
+
+/// Start the program that works through the queue, unless one is running.
+pub fn spawn_runner(store: &Store) {
+    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
+        return; // tests drive the queue themselves
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let common = store.git.common.to_string_lossy().into_owned();
+    let log = store.dir.join("queue.log");
+    if let Err(e) = platform::spawn_detached(
+        &exe,
+        &["-C", &common, "queue", "run"],
+        &store.git.common,
+        &log,
+    ) {
+        eprintln!("aigit: 没能启动队列处理程序：{e}");
+    }
+}
+
+fn wait_for(store: &Store, id: i64) -> Result<Value> {
+    let start = Instant::now();
+    let mut kicked = Instant::now();
+    loop {
+        let entry = ask(store, json!({"op": "entry", "entry": id}))?;
+        if !matches!(entry["state"].as_str(), Some("queued") | Some("asking")) {
+            return Ok(entry);
+        }
+        if kicked.elapsed() > Duration::from_secs(2) {
+            spawn_runner(store); // does nothing while one is alive; takes over if it died
+            kicked = Instant::now();
+        }
+        let pause = if start.elapsed() < Duration::from_secs(2) {
+            10
+        } else {
+            100
+        };
+        std::thread::sleep(Duration::from_millis(pause));
+    }
+}
+
+pub fn rejection(entry: &Value) -> String {
+    let detail = &entry["detail"];
+    match entry["reason"].as_str().unwrap_or("") {
+        "conflict" => "落地请求被退回：和主干冲突。运行 aigit merge 解决后再落地".to_string(),
+        "hook" => format!("落地请求被退回：hook 不放行。{}", text(&detail["message"])),
+        "main_moved" => "落地请求被退回：主干一直在变，试了多次都没赶上".to_string(),
+        other => format!("落地请求被退回：{other}"),
+    }
+}
+
+/// `aigit land`: sync, then ask for the current version to be landed.
+/// Returns the report and the exit code (2: the hook said to wait).
+pub fn land(
+    store: &Store,
+    wd: &mut WorkDir,
+    message: &str,
+    wait: bool,
+    force: bool,
+) -> Result<(Value, i32)> {
+    let before = sync(store, wd, false, force)?;
+    let pending = strings(&before["pending"]);
+    if !pending.is_empty() {
+        let e = Error::new(
+            "conflict",
+            "和主干有冲突，没法落地。运行 aigit merge 把冲突写进文件，解完再落地",
+        );
+        return Err(e.with(json!({"paths": pending})));
+    }
+    let (Some(change), Some(version)) = (wd.state.change.clone(), wd.state.last_version.clone())
+    else {
+        return err("nothing", "没有要落地的内容：这个目录和主干一样");
+    };
+    let entry = ask(
+        store,
+        json!({"op": "enqueue", "change": change, "version": version, "message": message}),
+    )?;
+    spawn_runner(store);
+    if !wait {
+        return Ok((json!({"entry": entry}), 0));
+    }
+    wd.pause();
+    let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));
+    wd.resume()?;
+    let entry = waited?;
+    match entry["state"].as_str().unwrap_or("") {
+        "landed" | "noop" => {
+            let work = sync(store, wd, false, false)?;
+            Ok((json!({"entry": entry, "work": work}), 0))
+        }
+        "waiting" => Ok((json!({"entry": entry}), 2)),
+        "canceled" => {
+            Err(Error::new("canceled", "这次落地请求被取消了").with(json!({"entry": entry})))
+        }
+        _ => {
+            let paths = entry["detail"]["paths"].clone();
+            Err(Error::new("rejected", rejection(&entry))
+                .with(json!({"entry": entry, "paths": paths})))
+        }
+    }
+}
+
+/// `aigit new`: what is done here from now on is another change.
+pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
+    let old = wd.state.change.clone();
+    if let Some(change) = &old {
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": "replaced"}),
+        )?;
+    }
+    wd.forget();
+    wd.state.title = title.map(clean).filter(|t| !t.is_empty());
+    wd.save()?;
+    Ok(json!({"closed": old, "title": wd.state.title}))
+}
+
+/// `aigit close`: close this directory's change, or any change by id. Files stay as they are.
+pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Result<Value> {
+    let change = match id {
+        Some(id) => text(&ask(store, json!({"op": "show", "id": id}))?["change"]["id"]),
+        None => match wd.as_ref().and_then(|w| w.state.change.clone()) {
+            Some(change) => change,
+            None => {
+                return err(
+                    "nothing",
+                    "这个目录没有进行中的改动；要关别的改动请给出改动号",
+                );
+            }
+        },
+    };
+    let status = ask(
+        store,
+        json!({"op": "close", "change": change, "reason": "closed"}),
+    )?;
+    if let Some(wd) = wd
+        && wd.state.change.as_deref() == Some(change.as_str())
+    {
+        wd.forget();
+        wd.save()?;
+    }
+    Ok(status)
+}
+
+/// `aigit abandon`: drop what this directory has that main does not. The
+/// content is kept under a ref first, so it can be taken back.
+pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
+    store.reconcile()?;
+    let tree = wd.snapshot()?;
+    let base = wd.base(store)?;
+    let base_tree = store.git.tree_of(&base)?;
+    let head = wd.head()?;
+    let branch = wd.branch()?;
+    let backup = store.git.commit_tree(
+        &tree,
+        &[&head],
+        "aigit: 放弃前的备份\n",
+        &wd.git.ident(),
+        now(),
+    )?;
+    store
+        .git
+        .update_ref(&format!("refs/aigit/abandoned/{backup}"), &backup, None)?;
+    wd.apply(&tree, &base_tree)?;
+    if branch.as_deref() != Some(store.main_ref().as_str()) {
+        wd.move_head(branch.as_deref(), &base, &head)?;
+    }
+    wd.git.run(&["read-tree", "--reset", &base_tree])?;
+    let change = wd.state.change.clone();
+    if let Some(change) = &change {
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": "abandoned"}),
+        )?;
+    }
+    wd.forget();
+    wd.state.merging = None;
+    wd.state.unresolved.clear();
+    wd.save()?;
+    wd.follow(store, false)?;
+    Ok(json!({"abandoned": change, "backup": backup, "base": base}))
+}
+
+/// How the queue keeps a checkout of main in step with main.
+pub struct Checkouts;
+
+impl MainCheckout for Checkouts {
+    /// Detach the checkout that has main checked out, at the commit it is on.
+    /// Its files and index then stay consistent with its HEAD whatever
+    /// happens to main, also if we are killed right after.
+    fn park(&mut self, store: &Store) -> Result<()> {
+        let main_ref = store.main_ref();
+        let list = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
+        let mut path = None;
+        for line in list.split('\0') {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                path = Some(p);
+            } else if line.strip_prefix("branch ") == Some(main_ref.as_str()) {
+                let Some(path) = path else { continue };
+                let git = store.git.at(Path::new(path));
+                let Ok(gitdir) = git.run(&["rev-parse", "--absolute-git-dir"]) else {
+                    continue;
+                }; // directory is gone
+                let Some(tip) = store.git.rev(&main_ref)? else {
+                    continue;
+                };
+                let marker = json!({"branch": main_ref, "path": path});
+                fs::write(Path::new(&gitdir).join(PARKED), marker.to_string())?;
+                git.run(&[
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "aigit: 主干要前进",
+                    "HEAD",
+                    &tip,
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn follow(&mut self, store: &Store) {
+        let common = &store.git.common;
+        let mut dirs = vec![common.clone()];
+        if let Ok(entries) = fs::read_dir(common.join("worktrees")) {
+            dirs.extend(entries.flatten().map(|e| e.path()));
+        }
+        for dir in dirs {
+            let Ok(text) = fs::read_to_string(dir.join(PARKED)) else {
+                continue;
+            };
+            let Ok(parked) = serde_json::from_str::<Parked>(&text) else {
+                continue;
+            };
+            // A directory that is busy or gone is skipped: its own next command catches up.
+            let Ok(mut wd) = WorkDir::open(store, Path::new(&parked.path), false) else {
+                continue;
+            };
+            if let Err(e) = wd.follow(store, true) {
+                eprintln!("aigit: {} 没能跟上主干：{}", parked.path, e.message);
+            }
+        }
+    }
+}

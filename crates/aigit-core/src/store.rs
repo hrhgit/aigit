@@ -1,0 +1,330 @@
+//! The data directory: `<git-common-dir>/aigit`. One per repository.
+//!
+//! git objects and refs are the facts; SQLite holds what git cannot (order,
+//! queue, events) and can always be checked against the history of main.
+use crate::error::{Error, Result, err};
+use crate::git::{Git, Merge, trailers};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub struct Store {
+    pub git: Git,
+    pub dir: PathBuf,
+    pub db: Connection,
+    pub main_branch: String,
+}
+
+const FORMAT: &str = "1";
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS changes(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open', created INTEGER NOT NULL,
+  closed INTEGER, close_reason TEXT);
+CREATE TABLE IF NOT EXISTS versions(
+  commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
+  tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
+  title TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL,
+  UNIQUE(change_id, seq));
+CREATE TABLE IF NOT EXISTS landings(
+  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
+  created INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
+CREATE TABLE IF NOT EXISTS events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
+  change_id TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_change ON events(change_id, seq);
+CREATE TABLE IF NOT EXISTS conflicts(
+  a TEXT NOT NULL, b TEXT NOT NULL, a_version TEXT NOT NULL, b_version TEXT NOT NULL,
+  paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
+CREATE TABLE IF NOT EXISTS queue(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
+  message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
+CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS merges(
+  base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,
+  conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(base, ours, theirs));
+";
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Append one event inside a write transaction. Returns its sequence number.
+pub fn event(db: &Connection, kind: &str, change: Option<&str>, data: Value) -> Result<i64> {
+    db.execute(
+        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, ?2, ?3, ?4)",
+        params![now(), kind, change, data.to_string()],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+pub fn meta_get(db: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn meta_set(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+/// Test hook: exit abruptly at a named point when `AIGIT_FAILPOINT` names it.
+pub fn failpoint(name: &str) {
+    if std::env::var("AIGIT_FAILPOINT").is_ok_and(|v| v == name) {
+        std::process::exit(86);
+    }
+}
+
+impl Store {
+    /// The shared git directory of the repository that contains `start`.
+    pub fn common_dir(start: &Path) -> Result<PathBuf> {
+        let git = Git {
+            common: PathBuf::new(),
+            work: Some(start.to_path_buf()),
+        };
+        let out = git.exec(
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &[],
+            None,
+        )?;
+        if out.code != 0 {
+            return err("not_a_repo", format!("{} 不在 git 仓库里", start.display()));
+        }
+        Ok(PathBuf::from(out.stdout.trim()))
+    }
+
+    /// Create the data directory. Safe to run again on an existing one.
+    pub fn init(common: &Path, main: Option<&str>) -> Result<Store> {
+        let git = Git::new(common);
+        let dir = common.join("aigit");
+        std::fs::create_dir_all(dir.join("hooks"))?;
+        let branch = match main.map(str::to_string).or(git.config("aigit.main")?) {
+            Some(b) => b,
+            None => {
+                let head = git.exec(&["symbolic-ref", "--short", "--quiet", "HEAD"], &[], None)?;
+                let name = head.stdout.trim().to_string();
+                if head.code == 0 && !name.is_empty() {
+                    name
+                } else {
+                    "main".to_string()
+                }
+            }
+        };
+        git.run(&["config", "aigit.main", &branch])?;
+        let main_ref = format!("refs/heads/{branch}");
+        if git.rev(&main_ref)?.is_none() {
+            // A repository without commits: main starts from an empty commit.
+            let tree = git.run_env(&["mktree"], &[], Some(""))?;
+            let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
+            git.update_ref(&main_ref, &first, None)?;
+        }
+        let db = connect(&dir)?;
+        db.execute_batch(SCHEMA)?;
+        if meta_get(&db, "format")?.is_none() {
+            meta_set(&db, "format", FORMAT)?;
+        }
+        let store = Store {
+            git,
+            dir,
+            db,
+            main_branch: branch,
+        };
+        store.reconcile()?;
+        Ok(store)
+    }
+
+    pub fn open(common: &Path) -> Result<Store> {
+        let dir = common.join("aigit");
+        if !dir.join("state.db").is_file() {
+            return err(
+                "not_initialized",
+                "这个仓库还没有 aigit 中心，先运行 aigit init",
+            );
+        }
+        let git = Git::new(common);
+        let db = connect(&dir)?;
+        match meta_get(&db, "format")?.as_deref() {
+            Some(FORMAT) => {}
+            other => {
+                return err(
+                    "format",
+                    format!("数据目录的格式是 {other:?}，这个程序只认 {FORMAT}"),
+                );
+            }
+        }
+        let main_branch = git
+            .config("aigit.main")?
+            .unwrap_or_else(|| "main".to_string());
+        Ok(Store {
+            git,
+            dir,
+            db,
+            main_branch,
+        })
+    }
+
+    /// Open the center of the repository that contains `start`.
+    pub fn discover(start: &Path) -> Result<Store> {
+        Store::open(&Store::common_dir(start)?)
+    }
+
+    pub fn main_ref(&self) -> String {
+        format!("refs/heads/{}", self.main_branch)
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        meta_get(&self.db, key)
+    }
+
+    /// Run `f` as one write transaction. Do not nest.
+    pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        match f(&self.db) {
+            Ok(v) => {
+                self.db.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.db.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn new_id(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
+    }
+
+    pub fn config_secs(&self, key: &str, default: u64) -> Duration {
+        let secs = self
+            .git
+            .config(key)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default);
+        Duration::from_secs(secs)
+    }
+
+    /// Bring the database in line with main. This is the only recovery path:
+    /// a landing commit names the version it came from, so whatever was
+    /// interrupted, reading main tells us what has landed. Returns main.
+    pub fn reconcile(&self) -> Result<String> {
+        let main_ref = self.main_ref();
+        for _ in 0..8 {
+            let main = self.git.rev(&main_ref)?.ok_or_else(|| {
+                Error::new("no_main", format!("主干分支 {} 不存在", self.main_branch))
+            })?;
+            let last = self.meta("last_main")?;
+            if last.as_deref() == Some(main.as_str()) {
+                return Ok(main);
+            }
+            let forward = match &last {
+                Some(l) => self.git.is_ancestor(l, &main)?,
+                None => false,
+            };
+            let commits = match &last {
+                Some(l) if forward => self.git.log_first_parent(l, &main)?,
+                _ => vec![],
+            };
+            let applied = self.write(|db| {
+                if meta_get(db, "last_main")? != last {
+                    return Ok(false); // someone else got here first; look again
+                }
+                let mut external = 0;
+                for (sha, message) in &commits {
+                    let change = trailers(message, "Aigit-Change").pop();
+                    let version = trailers(message, "Aigit-Version").pop();
+                    let (Some(change), Some(version)) = (change, version) else {
+                        external += 1;
+                        continue;
+                    };
+                    let added = db.execute(
+                        "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created) VALUES(?1, ?2, ?3, ?4)",
+                        params![sha, change, version, now()],
+                    )?;
+                    if added > 0 {
+                        db.execute(
+                            "UPDATE queue SET state='landed', updated=?1 WHERE change_id=?2 AND version=?3
+                             AND state IN ('queued', 'asking', 'waiting')",
+                            params![now(), change, version],
+                        )?;
+                        event(db, "landed", Some(&change), json!({"version": version, "main": sha}))?;
+                    }
+                }
+                if last.is_some() {
+                    let data = json!({"from": last, "to": main, "external": external, "rewritten": !forward});
+                    event(db, "main_advanced", None, data)?;
+                }
+                db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
+                meta_set(db, "last_main", &main)?;
+                Ok(true)
+            })?;
+            if applied {
+                crate::conflict::refresh(self, None)?;
+                return Ok(main);
+            }
+        }
+        err("busy", "主干一直在变，稍后再试")
+    }
+
+    /// The kernel's single merge, remembered: the same three trees always give the same answer.
+    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        if base == ours || ours == theirs {
+            return Ok(Merge {
+                tree: theirs.to_string(),
+                conflicts: vec![],
+            });
+        }
+        if base == theirs {
+            return Ok(Merge {
+                tree: ours.to_string(),
+                conflicts: vec![],
+            });
+        }
+        let known: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3",
+                [base, ours, theirs],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((tree, conflicts)) = known {
+            return Ok(Merge {
+                tree,
+                conflicts: serde_json::from_str(&conflicts)?,
+            });
+        }
+        let merged = self.git.merge3(base, ours, theirs)?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO merges(base, ours, theirs, tree, conflicts, time) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()],
+        )?;
+        Ok(merged)
+    }
+}
+
+fn connect(dir: &Path) -> Result<Connection> {
+    let db = Connection::open(dir.join("state.db"))?;
+    db.busy_timeout(Duration::from_secs(60))?;
+    let _: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    db.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    Ok(db)
+}

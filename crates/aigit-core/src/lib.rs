@@ -1,0 +1,16 @@
+//! aigit kernel: a library that operates on one data directory (`<git-common-dir>/aigit`).
+//!
+//! It does four things: record versions with their base, detect conflicts,
+//! queue and atomically land candidates, and ask a hook before landing.
+pub mod conflict;
+pub mod error;
+pub mod git;
+pub mod platform;
+pub mod publish;
+pub mod queue;
+pub mod request;
+pub mod store;
+
+pub use error::{Error, Result};
+pub use git::{Git, Ident};
+pub use store::Store;

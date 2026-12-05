@@ -1,0 +1,314 @@
+//! Duty 2: find conflicts and tell the authors.
+//!
+//! Everything here is advice. The check that counts is made again when a
+//! candidate is formed in the queue.
+use crate::error::Result;
+use crate::git::Merge;
+use crate::store::{Store, event, meta_get, now};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+/// What a merge needs to know about one version.
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub change: String,
+    pub version: String,
+    pub seq: i64,
+    pub tree: String,
+    pub base: String,
+}
+
+const LATEST: &str = "SELECT v.change_id, v.commit_sha, v.seq, v.tree, v.base FROM versions v";
+
+fn latest_row(r: &rusqlite::Row) -> rusqlite::Result<Latest> {
+    Ok(Latest {
+        change: r.get(0)?,
+        version: r.get(1)?,
+        seq: r.get(2)?,
+        tree: r.get(3)?,
+        base: r.get(4)?,
+    })
+}
+
+/// The newest version of one change.
+pub fn latest(db: &Connection, change: &str) -> Result<Option<Latest>> {
+    let sql = format!("{LATEST} WHERE v.change_id=?1 ORDER BY v.seq DESC LIMIT 1");
+    Ok(db.query_row(&sql, [change], latest_row).optional()?)
+}
+
+/// The newest version of every open change.
+pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
+    let sql = format!(
+        "{LATEST} JOIN changes c ON c.id=v.change_id WHERE c.state='open'
+         AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=v.change_id) ORDER BY v.change_id"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], latest_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The base tree to merge a version from.
+///
+/// Normally the tree of its base commit. But when an earlier version of the
+/// same change has landed and this version's base does not contain that
+/// landing yet, the landed version's tree is the right base: what is new in
+/// this version is its difference from what already landed.
+pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
+    let landed: Option<(String, String)> = store
+        .db
+        .query_row(
+            "SELECT l.main_commit, lv.tree FROM landings l JOIN versions lv ON lv.commit_sha=l.version
+             WHERE l.change_id=?1 AND lv.seq<=?2 ORDER BY l.rowid DESC LIMIT 1",
+            params![v.change, v.seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((main_commit, landed_tree)) = landed
+        && !store.git.is_ancestor(&main_commit, &v.base)?
+    {
+        return Ok(landed_tree);
+    }
+    store.git.tree_of(&v.base)
+}
+
+/// Merge one version onto a tree (usually the tree of main).
+pub fn merge_onto(store: &Store, v: &Latest, onto_tree: &str) -> Result<Merge> {
+    let base_tree = effective_base(store, v)?;
+    store.merge3(&base_tree, &v.tree, onto_tree)
+}
+
+struct Shape {
+    latest: Latest,
+    base_tree: String,
+    paths: Vec<String>,
+    onto_main: Merge,
+}
+
+struct Found {
+    a: String,
+    b: String, // empty: main
+    a_version: String,
+    b_version: String,
+    paths: Vec<String>,
+}
+
+/// Recompute conflicts for one change (`scope`) or for all open changes.
+pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
+    let Some(main) = store.meta("last_main")? else {
+        return Ok(());
+    };
+    let main_tree = store.git.tree_of(&main)?;
+    let mut shapes = vec![];
+    for latest in latest_open(&store.db)? {
+        let base_tree = effective_base(store, &latest)?;
+        let paths = store.git.changed_paths(&base_tree, &latest.tree)?;
+        let onto_main = store.merge3(&base_tree, &latest.tree, &main_tree)?;
+        shapes.push(Shape {
+            latest,
+            base_tree,
+            paths,
+            onto_main,
+        });
+    }
+    let mut found = vec![];
+    for (i, a) in shapes.iter().enumerate() {
+        if scope.is_some_and(|s| s != a.latest.change) {
+            continue;
+        }
+        found.push(Found {
+            a: a.latest.change.clone(),
+            b: String::new(),
+            a_version: a.latest.version.clone(),
+            b_version: main.clone(),
+            paths: a.onto_main.conflicts.clone(),
+        });
+        for (j, b) in shapes.iter().enumerate() {
+            if i == j || (scope.is_none() && j < i) {
+                continue;
+            }
+            // Always ask the same question for a pair: does the second still
+            // merge once the first has landed?
+            let (x, y) = if a.latest.change < b.latest.change {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let paths = if x.onto_main.clean() && y.onto_main.clean() && overlap(&x.paths, &y.paths)
+            {
+                store
+                    .merge3(&y.base_tree, &y.latest.tree, &x.onto_main.tree)?
+                    .conflicts
+            } else {
+                vec![]
+            };
+            found.push(Found {
+                a: x.latest.change.clone(),
+                b: y.latest.change.clone(),
+                a_version: x.latest.version.clone(),
+                b_version: y.latest.version.clone(),
+                paths,
+            });
+        }
+    }
+    store.write(|db| {
+        if meta_get(db, "last_main")?.as_deref() != Some(main.as_str()) {
+            return Ok(()); // main moved while we computed; the mover refreshes
+        }
+        for f in &found {
+            apply(db, f)?;
+        }
+        purge(db)
+    })
+}
+
+fn still_latest(db: &Connection, change: &str, version: &str) -> Result<bool> {
+    let open: Option<String> = db
+        .query_row("SELECT state FROM changes WHERE id=?1", [change], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(
+        open.as_deref() == Some("open")
+            && latest(db, change)?.is_some_and(|l| l.version == version),
+    )
+}
+
+fn apply(db: &Connection, f: &Found) -> Result<()> {
+    if !still_latest(db, &f.a, &f.a_version)?
+        || (!f.b.is_empty() && !still_latest(db, &f.b, &f.b_version)?)
+    {
+        return Ok(()); // computed from a version that has been replaced since
+    }
+    let old: Option<String> = db
+        .query_row(
+            "SELECT paths FROM conflicts WHERE a=?1 AND b=?2",
+            [&f.a, &f.b],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let paths = serde_json::to_string(&f.paths)?;
+    match (old, f.paths.is_empty()) {
+        (None, true) => {}
+        (None, false) => {
+            db.execute(
+                "INSERT INTO conflicts(a, b, a_version, b_version, paths, since) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![f.a, f.b, f.a_version, f.b_version, paths, now()],
+            )?;
+            announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
+        }
+        (Some(_), true) => {
+            db.execute("DELETE FROM conflicts WHERE a=?1 AND b=?2", [&f.a, &f.b])?;
+            announce(db, "conflict_cleared", &f.a, &f.b, &[])?;
+        }
+        (Some(old), false) => {
+            db.execute(
+                "UPDATE conflicts SET a_version=?3, b_version=?4, paths=?5 WHERE a=?1 AND b=?2",
+                params![f.a, f.b, f.a_version, f.b_version, paths],
+            )?;
+            if old != paths {
+                announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One event per change involved, so each author's event stream is complete.
+fn announce(db: &Connection, kind: &str, a: &str, b: &str, paths: &[String]) -> Result<()> {
+    if b.is_empty() {
+        event(
+            db,
+            kind,
+            Some(a),
+            json!({"with": Value::Null, "paths": paths}),
+        )?;
+    } else {
+        event(db, kind, Some(a), json!({"with": b, "paths": paths}))?;
+        event(db, kind, Some(b), json!({"with": a, "paths": paths}))?;
+    }
+    Ok(())
+}
+
+/// Drop conflicts that involve a change which is no longer open.
+fn purge(db: &Connection) -> Result<()> {
+    let open = "(SELECT id FROM changes WHERE state='open')";
+    let sql =
+        format!("SELECT a, b FROM conflicts WHERE a NOT IN {open} OR (b<>'' AND b NOT IN {open})");
+    let stale: Vec<(String, String)> = db
+        .prepare(&sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (a, b) in stale {
+        db.execute("DELETE FROM conflicts WHERE a=?1 AND b=?2", [&a, &b])?;
+        announce(db, "conflict_cleared", &a, &b, &[])?;
+    }
+    Ok(())
+}
+
+/// Current conflicts of one change, for display.
+pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT CASE WHEN a=?1 THEN b ELSE a END, paths, since FROM conflicts WHERE a=?1 OR b=?1 ORDER BY since",
+    )?;
+    let rows: Vec<(String, String, i64)> = stmt
+        .query_map([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = vec![];
+    for (other, paths, since) in rows {
+        let paths: Value = serde_json::from_str(&paths)?;
+        if other.is_empty() {
+            out.push(json!({"with": Value::Null, "paths": paths, "since": since}));
+        } else {
+            let who: Option<(String, String)> = db
+                .query_row(
+                    "SELECT title, name FROM changes WHERE id=?1",
+                    [&other],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (title, name) = who.unwrap_or_default();
+            out.push(json!({"with": other, "title": title, "name": name, "paths": paths, "since": since}));
+        }
+    }
+    Ok(out)
+}
+
+/// Could two sets of changed paths touch the same thing? A cheap filter
+/// before the real merge: same file, or a file on one side where the other
+/// side has a directory.
+fn overlap(a: &[String], b: &[String]) -> bool {
+    let set_a: HashSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: HashSet<&str> = b.iter().map(String::as_str).collect();
+    let parents = |p: &str| -> Vec<String> {
+        p.match_indices('/')
+            .map(|(i, _)| p[..i].to_string())
+            .collect()
+    };
+    b.iter().any(|p| {
+        set_a.contains(p.as_str()) || parents(p).iter().any(|d| set_a.contains(d.as_str()))
+    }) || a
+        .iter()
+        .any(|p| parents(p).iter().any(|d| set_b.contains(d.as_str())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap;
+
+    fn v(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn overlap_same_file_or_file_against_directory() {
+        assert!(overlap(&v(&["a/b.rs"]), &v(&["x", "a/b.rs"])));
+        assert!(overlap(&v(&["a"]), &v(&["a/b.rs"])));
+        assert!(overlap(&v(&["a/b/c"]), &v(&["a/b"])));
+        assert!(!overlap(&v(&["a/b.rs"]), &v(&["a/c.rs"])));
+        assert!(!overlap(&v(&["ab"]), &v(&["a/b"])));
+        assert!(!overlap(&v(&[]), &v(&["a"])));
+    }
+}

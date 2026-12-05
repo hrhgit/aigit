@@ -1,0 +1,415 @@
+//! Thin wrapper around the `git` program. The kernel never links a git library.
+use crate::error::{Error, Result, err};
+use crate::platform;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+#[derive(Clone, Debug)]
+pub struct Git {
+    /// The shared git directory: objects and refs.
+    pub common: PathBuf,
+    /// A work tree to run in, for the commands that need one.
+    pub work: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub email: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub tree: String,
+    pub parents: Vec<String>,
+    pub author: Ident,
+    pub time: i64,
+    pub message: String,
+}
+
+impl CommitInfo {
+    pub fn subject(&self) -> &str {
+        self.message.lines().next().unwrap_or("")
+    }
+    pub fn trailers(&self, key: &str) -> Vec<String> {
+        trailers(&self.message, key)
+    }
+}
+
+/// Values of every `Key: value` line in a commit message.
+pub fn trailers(message: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}: ");
+    message
+        .lines()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .map(|v| v.trim().to_string())
+        .collect()
+}
+
+pub struct Out {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Result of a three-way merge of trees. With conflicts, `tree` holds conflict markers.
+#[derive(Clone, Debug)]
+pub struct Merge {
+    pub tree: String,
+    pub conflicts: Vec<String>,
+}
+
+impl Merge {
+    pub fn clean(&self) -> bool {
+        self.conflicts.is_empty()
+    }
+}
+
+impl Git {
+    pub fn new(common: impl Into<PathBuf>) -> Git {
+        Git {
+            common: common.into(),
+            work: None,
+        }
+    }
+
+    /// The same repository, with commands run inside the work tree `work`.
+    pub fn at(&self, work: &Path) -> Git {
+        Git {
+            common: self.common.clone(),
+            work: Some(work.to_path_buf()),
+        }
+    }
+
+    pub fn command(&self) -> Command {
+        let mut c = Command::new("git");
+        match &self.work {
+            Some(w) => c.arg("-C").arg(w),
+            None => c.arg("--git-dir").arg(&self.common),
+        };
+        // Do not let a surrounding git process (a hook, an alias) redirect us.
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        ] {
+            c.env_remove(k);
+        }
+        c.env("GIT_TERMINAL_PROMPT", "0");
+        c
+    }
+
+    pub fn exec(&self, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Result<Out> {
+        let mut c = self.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        let mut child = c
+            .spawn()
+            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
+        if let Some(text) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin was piped");
+            pipe.write_all(text.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        Ok(Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    /// Run a git command that must succeed; returns its output without the final newline.
+    pub fn run_env(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Result<String> {
+        let out = self.exec(args, envs, stdin)?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("git {} 失败：{}", args.join(" "), out.stderr.trim()),
+            );
+        }
+        Ok(out.stdout.trim_end_matches(['\n', '\r']).to_string())
+    }
+
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_env(args, &[], None)
+    }
+
+    /// Resolve a name to a commit id, or `None` if it does not exist.
+    pub fn rev(&self, spec: &str) -> Result<Option<String>> {
+        let out = self.exec(
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{spec}^{{commit}}"),
+            ],
+            &[],
+            None,
+        )?;
+        Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
+    }
+
+    pub fn tree_of(&self, commit: &str) -> Result<String> {
+        self.run(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{commit}^{{tree}}"),
+        ])
+    }
+
+    pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
+        let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
+        if out.code != 0 {
+            return err("not_found", format!("找不到提交 {sha}"));
+        }
+        let (head, message) = out
+            .stdout
+            .split_once("\n\n")
+            .unwrap_or((out.stdout.as_str(), ""));
+        let mut info = CommitInfo {
+            sha: sha.to_string(),
+            tree: String::new(),
+            parents: vec![],
+            author: Ident {
+                name: String::new(),
+                email: String::new(),
+            },
+            time: 0,
+            message: message.to_string(),
+        };
+        for line in head.lines() {
+            if let Some(v) = line.strip_prefix("tree ") {
+                info.tree = v.to_string();
+            } else if let Some(v) = line.strip_prefix("parent ") {
+                info.parents.push(v.to_string());
+            } else if let Some(v) = line.strip_prefix("author ")
+                && let (Some(lt), Some(gt)) = (v.find(" <"), v.rfind('>'))
+            {
+                info.author.name = v[..lt].to_string();
+                info.author.email = v[lt + 2..gt].to_string();
+                info.time = v[gt + 1..]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        Ok(info)
+    }
+
+    pub fn commit_tree(
+        &self,
+        tree: &str,
+        parents: &[&str],
+        message: &str,
+        who: &Ident,
+        time: i64,
+    ) -> Result<String> {
+        let mut args = vec!["commit-tree", tree];
+        for p in parents {
+            args.push("-p");
+            args.push(p);
+        }
+        let date = format!("{time} +0000");
+        let envs = [
+            ("GIT_AUTHOR_NAME", who.name.as_str()),
+            ("GIT_AUTHOR_EMAIL", who.email.as_str()),
+            ("GIT_AUTHOR_DATE", date.as_str()),
+            ("GIT_COMMITTER_NAME", who.name.as_str()),
+            ("GIT_COMMITTER_EMAIL", who.email.as_str()),
+            ("GIT_COMMITTER_DATE", date.as_str()),
+        ];
+        self.run_env(&args, &envs, Some(message))
+    }
+
+    /// Point `name` at `new`. With `old`, only if it currently points at `old`;
+    /// returns `false` when it does not.
+    pub fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Result<bool> {
+        let mut args = vec!["update-ref", name, new];
+        if let Some(o) = old {
+            args.push(o);
+        }
+        let out = self.exec(&args, &[], None)?;
+        if out.code == 0 {
+            return Ok(true);
+        }
+        if let Some(o) = old
+            && self.rev(name)?.as_deref() != Some(o)
+        {
+            return Ok(false);
+        }
+        err(
+            "git",
+            format!("更新引用 {name} 失败：{}", out.stderr.trim()),
+        )
+    }
+
+    pub fn delete_ref(&self, name: &str) {
+        let _ = self.exec(&["update-ref", "-d", name], &[], None);
+    }
+
+    pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        if ancestor == of {
+            return Ok(true);
+        }
+        let out = self.exec(&["merge-base", "--is-ancestor", ancestor, of], &[], None)?;
+        match out.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => err(
+                "git",
+                format!("无法比较 {ancestor} 和 {of}：{}", out.stderr.trim()),
+            ),
+        }
+    }
+
+    /// Paths that differ between two trees.
+    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        if a == b {
+            return Ok(vec![]);
+        }
+        let out = self.run(&["diff-tree", "-r", "--name-only", "-z", "--no-renames", a, b])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Commits on the first-parent line after `from` up to `to`, oldest first, as (id, message).
+    pub fn log_first_parent(&self, from: &str, to: &str) -> Result<Vec<(String, String)>> {
+        let range = format!("{from}..{to}");
+        let out = self.run(&[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%H%x1f%B%x1e",
+            &range,
+        ])?;
+        Ok(out
+            .split('\x1e')
+            .filter_map(|rec| rec.trim_start_matches(['\n', '\r']).split_once('\x1f'))
+            .map(|(sha, msg)| (sha.to_string(), msg.to_string()))
+            .collect())
+    }
+
+    pub fn config(&self, key: &str) -> Result<Option<String>> {
+        let out = self.exec(&["config", "--get", key], &[], None)?;
+        Ok((out.code == 0)
+            .then(|| out.stdout.trim().to_string())
+            .filter(|v| !v.is_empty()))
+    }
+
+    /// The name recorded on versions: configured, or the login name. Never verified.
+    pub fn ident(&self) -> Ident {
+        let get = |k: &str| self.config(k).ok().flatten();
+        let name = get("aigit.name")
+            .or_else(|| get("user.name"))
+            .or_else(platform::username)
+            .unwrap_or_else(|| "unknown".to_string());
+        let email = get("aigit.email")
+            .or_else(|| get("user.email"))
+            .unwrap_or_else(|| {
+                let local: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
+                    .collect();
+                format!(
+                    "{}@aigit.local",
+                    if local.is_empty() { "unknown" } else { &local }
+                )
+            });
+        Ident { name, email }
+    }
+
+    /// Three-way merge of trees: the one merge the kernel knows.
+    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        let common = [
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+        ];
+        let out = if merge_takes_trees(self)? {
+            let mb = format!("--merge-base={base}");
+            let mut args = common.to_vec();
+            args.extend([mb.as_str(), ours, theirs]);
+            self.exec(&args, &[], None)?
+        } else {
+            // Older git merges commits only: wrap the three trees in throwaway commits.
+            let b = self.synthetic(base, None)?;
+            let o = self.synthetic(ours, Some(&b))?;
+            let t = self.synthetic(theirs, Some(&b))?;
+            let mut args = common.to_vec();
+            args.extend([o.as_str(), t.as_str()]);
+            self.exec(&args, &[], None)?
+        };
+        if out.code != 0 && out.code != 1 {
+            return err("git", format!("合并失败：{}", out.stderr.trim()));
+        }
+        let mut parts = out.stdout.split('\0').filter(|p| !p.is_empty());
+        let tree = parts
+            .next()
+            .map(|t| t.trim().to_string())
+            .ok_or_else(|| Error::new("git", "合并没有输出"))?;
+        let mut conflicts: Vec<String> = parts.map(str::to_string).collect();
+        conflicts.sort();
+        conflicts.dedup();
+        if out.code == 1 && conflicts.is_empty() {
+            return err("git", "合并报告冲突但没有给出文件");
+        }
+        Ok(Merge { tree, conflicts })
+    }
+
+    fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
+        let who = Ident {
+            name: "aigit".into(),
+            email: "aigit@aigit.local".into(),
+        };
+        let parents: Vec<&str> = parent.into_iter().collect();
+        self.commit_tree(tree, &parents, "aigit merge input\n", &who, 1_000_000_000)
+    }
+}
+
+/// `git merge-tree --merge-base` accepts plain trees from git 2.45 on.
+fn merge_takes_trees(git: &Git) -> Result<bool> {
+    static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
+    if std::env::var_os("AIGIT_MERGE_SYNTHETIC").is_some() {
+        return Ok(false);
+    }
+    let v = match VERSION.get() {
+        Some(v) => *v,
+        None => {
+            let text = git.run(&["version"])?;
+            let mut nums = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse::<u32>().unwrap_or(0));
+            let v = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+            if v < (2, 38) {
+                return err("git", format!("需要 git 2.38 以上，现在是 {text}"));
+            }
+            *VERSION.get_or_init(|| v)
+        }
+    };
+    Ok(v >= (2, 45))
+}

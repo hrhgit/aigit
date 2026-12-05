@@ -1,0 +1,785 @@
+//! The situations the kernel must handle (docs/design.md, "必须处理的情况").
+mod common;
+
+use common::{Lab, strings};
+use serde_json::{Value, json};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+/// One change, published and queued, with no runner started.
+fn queued(lab: &Lab, name: &str, line: usize, text: &str) -> (std::path::PathBuf, String, Value) {
+    let w = lab.connect(name);
+    lab.set_line(&w, "f.txt", line, text);
+    let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    let change = entry["change"].as_str().unwrap().to_string();
+    (w, change, entry)
+}
+
+// 1. 落地过程在任何一步被打断，恢复后主干和库一致，不重复落地。
+// 12. 处理程序死了，下一个接着做。
+#[test]
+fn interrupted_landing_recovers() {
+    for point in ["after_candidate", "before_land", "after_land"] {
+        let lab = Lab::new(point);
+        let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+        let before = lab.main();
+
+        let crashed = lab.run(
+            &lab.repo(),
+            &["queue", "run"],
+            &[("AIGIT_FAILPOINT", point)],
+            None,
+        );
+        assert_eq!(
+            crashed.code, 86,
+            "{point}: the runner should die at the fail point"
+        );
+        if point == "after_land" {
+            assert_ne!(lab.main(), before, "main moved before the runner died");
+            // The checkout of main was parked first, so it is still consistent with its HEAD.
+            assert_eq!(lab.branch(&lab.repo()), "");
+            assert_eq!(lab.status(&lab.repo()), "");
+        } else {
+            assert_eq!(lab.main(), before);
+        }
+
+        let again = lab.ok(&lab.repo(), &["queue", "run"]);
+        assert_eq!(again["running"], false);
+        assert_eq!(lab.commits_on_main(), 2, "{point}: landed exactly once");
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(
+            lab.entry(entry["entry"].as_i64().unwrap())["state"],
+            "landed"
+        );
+        let shown = lab.ok(&lab.repo(), &["show", &change]);
+        assert_eq!(shown["landed"].as_array().unwrap().len(), 1);
+        assert_eq!(shown["landed"][0]["main"], lab.main());
+        assert_eq!(lab.count("landed", Some(&change)), 1);
+
+        // Nothing more happens on another run, and the checkout of main is whole again.
+        assert_eq!(lab.ok(&lab.repo(), &["queue", "run"])["processed"], 0);
+        assert_eq!(lab.commits_on_main(), 2);
+        assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
+        assert_eq!(lab.status(&lab.repo()), "");
+        assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "two");
+    }
+}
+
+// 2. 发布和落地同时发生，落地的是请求时指定的那一版。
+// 8. 一个改动落了一部分后在同一处继续改，不会自己和自己冲突。
+#[test]
+fn landing_pins_the_version_and_work_goes_on() {
+    let lab = Lab::new("pin");
+    let (w, change, entry) = queued(&lab, "w1", 2, "first");
+    let pinned = entry["version"].as_str().unwrap().to_string();
+
+    // Keep editing the same line while the request waits in the queue.
+    lab.set_line(&w, "f.txt", 2, "second");
+    let later = lab.quiet(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(later, pinned);
+
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(
+        lab.main_line("f.txt", 2),
+        "first",
+        "the version named in the request landed"
+    );
+    let landed = lab.ok(&lab.repo(), &["show", &change])["landed"].clone();
+    assert_eq!(landed[0]["version"], pinned);
+
+    // The newer version is based on the old main and touches the same line as
+    // what just landed. It must not conflict with its own earlier part.
+    let st = lab.ok(&w, &["status"]);
+    assert_eq!(st["status"]["change"]["state"], "open");
+    assert!(
+        st["status"]["conflicts"].as_array().unwrap().is_empty(),
+        "{st}"
+    );
+    assert_eq!(lab.count("conflict_found", Some(&change)), 0);
+
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 2), "second");
+    assert_eq!(lab.line(&w, "f.txt", 2), "second");
+    assert_eq!(lab.commits_on_main(), 3);
+    assert_eq!(lab.count("conflict_found", Some(&change)), 0);
+}
+
+// 3. 多个进程同时发布、同时请求落地，主干是一条直线，每个请求恰好处理一次。
+#[test]
+fn concurrent_landings_form_a_line() {
+    let lab = Lab::new("concurrent");
+    let dirs: Vec<_> = (0..6).map(|i| lab.connect(&format!("w{i}"))).collect();
+    for (i, w) in dirs.iter().enumerate() {
+        lab.write(w, &format!("p{i}.txt"), &format!("from {i}\n"));
+    }
+    std::thread::scope(|s| {
+        for w in &dirs {
+            let lab = &lab;
+            s.spawn(move || {
+                let r = lab.run(w, &["land"], &[], None);
+                assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+                assert_eq!(r.json["entry"]["state"], "landed");
+            });
+        }
+    });
+    lab.settle();
+    assert_eq!(lab.commits_on_main(), 7);
+    assert_eq!(
+        lab.git(
+            &lab.repo(),
+            &["rev-list", "--merges", "--count", "refs/heads/main"]
+        ),
+        "0"
+    );
+    for i in 0..6 {
+        assert_eq!(lab.on_main(&format!("p{i}.txt")), format!("from {i}"));
+    }
+    let entries = lab.entries();
+    assert_eq!(entries.len(), 6);
+    assert!(entries.iter().all(|e| e["state"] == "landed"));
+    assert_eq!(lab.count("landed", None), 6);
+    let changes = lab.ok(&lab.repo(), &["ls", "--all"])["changes"].clone();
+    assert!(
+        changes
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["landed"] == 1 && c["state"] == "closed"),
+        "{changes}"
+    );
+    // The checkout of main went along through all of it.
+    assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
+    assert_eq!(lab.status(&lab.repo()), "");
+    assert_eq!(lab.read(&lab.repo(), "p5.txt"), "from 5\n");
+}
+
+// 4. 同一个版本、同一个请求重发，只记一次。
+#[test]
+fn resending_changes_nothing() {
+    let lab = Lab::new("resend");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let version = lab.ok(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = lab.change(&w);
+
+    let again = lab.request(json!({"op": "publish", "change": change, "commit": version}));
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(again.json["added"], false);
+    assert_eq!(again.json["versions"], 1);
+    assert_eq!(lab.count("version", Some(&change)), 1);
+
+    let enqueue =
+        json!({"op": "enqueue", "change": change, "version": version, "request_id": "r-1"});
+    let first = lab.request(enqueue.clone()).json;
+    let second = lab.request(enqueue).json;
+    assert_eq!(first, second);
+    let third = lab
+        .request(json!({"op": "enqueue", "change": change, "version": version}))
+        .json;
+    assert_eq!(third["entry"], first["entry"]);
+    assert_eq!(lab.entries().len(), 1);
+    assert_eq!(lab.count("enqueued", Some(&change)), 1);
+}
+
+// 5. hook 回答之后主干变了，这次回答不能用。
+#[test]
+fn hook_answer_is_void_when_main_moved() {
+    let lab = Lab::new("moved");
+    lab.git(&lab.repo(), &["checkout", "-q", "--detach"]); // nobody has main checked out here
+    // The first time it is asked, the hook moves main itself, then allows.
+    lab.hook(
+        r#"cat > /dev/null
+if [ ! -f "$AIGIT_DIR/moved" ]; then
+  : > "$AIGIT_DIR/moved"
+  main=$(git rev-parse refs/heads/main)
+  export GIT_INDEX_FILE="$AIGIT_DIR/hook-index"
+  git read-tree "$main"
+  blob=$(echo outside | git hash-object -w --stdin)
+  git update-index --add --cacheinfo 100644,"$blob",outside.txt
+  commit=$(echo "outside commit" | git commit-tree "$(git write-tree)" -p "$main")
+  git update-ref refs/heads/main "$commit" "$main"
+fi
+exit 0"#,
+    );
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed");
+    assert_eq!(
+        r["entry"]["attempts"], 2,
+        "the candidate was built again on the new main"
+    );
+
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["w1", "outside commit", "init"]
+    );
+    assert_eq!(lab.on_main("outside.txt"), "outside");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    let change = r["entry"]["change"].as_str().unwrap();
+    assert_eq!(lab.count("candidate", Some(change)), 2);
+    assert_eq!(lab.count("landed", Some(change)), 1);
+    assert_eq!(lab.read(&w, "outside.txt"), "outside\n");
+}
+
+// 6. hook 超时或崩溃按不放行；没有 hook 不拦。
+#[test]
+fn hook_decides() {
+    let lab = Lab::new("hook");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let start = lab.main();
+
+    lab.hook("cat > /dev/null; echo '缺测试' >&2; exit 1");
+    let denied = lab.run(&w, &["land", "--label", "agent=codex"], &[], None);
+    assert_eq!(denied.code, 1);
+    assert_eq!(denied.json["error"], "rejected");
+    assert_eq!(denied.json["data"]["entry"]["reason"], "hook");
+    assert!(
+        denied.json["data"]["entry"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("缺测试")
+    );
+    assert_eq!(lab.main(), start);
+
+    lab.hook("cat > /dev/null; kill -9 $$");
+    assert_eq!(lab.run(&w, &["land"], &[], None).json["error"], "rejected");
+    assert_eq!(lab.main(), start);
+
+    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "1"]);
+    lab.hook("cat > /dev/null; sleep 30");
+    let began = Instant::now();
+    let slow = lab.run(&w, &["land"], &[], None);
+    assert_eq!(slow.json["error"], "rejected");
+    assert!(
+        slow.json["message"].as_str().unwrap().contains("超时"),
+        "{}",
+        slow.out
+    );
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(lab.main(), start);
+
+    // What the hook is told.
+    lab.hook(r#"cat > "$AIGIT_DIR/seen.json"; exit 0"#);
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed");
+    let seen: Value =
+        serde_json::from_str(&std::fs::read_to_string(lab.data().join("seen.json")).unwrap())
+            .unwrap();
+    assert_eq!(seen["stage"], "land");
+    assert_eq!(seen["change"]["id"], r["entry"]["change"]);
+    assert_eq!(seen["change"]["name"], "tester");
+    assert_eq!(seen["change"]["labels"]["agent"], "codex");
+    assert_eq!(seen["version"], r["entry"]["version"]);
+    assert_eq!(seen["main"], start);
+    assert_eq!(seen["candidate"], lab.main());
+    assert_eq!(strings(&seen["paths"]), ["f.txt"]);
+
+    // No hook: nothing in the way.
+    std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
+    lab.set_line(&w, "f.txt", 3, "three");
+    assert_eq!(lab.ok(&w, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 3), "three");
+}
+
+// hook 说“还要等”：这个请求停在一边，不挡后面的；重问后放行。
+#[test]
+fn hook_can_say_wait() {
+    let lab = Lab::new("pending");
+    lab.hook(
+        r#"input=$(cat)
+case "$input" in
+  *f.txt*) [ -f "$AIGIT_DIR/approved" ] || { echo '{"decision":"pending","reason":"等负责人批"}'; exit 0; } ;;
+esac
+exit 0"#,
+    );
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.write(&w2, "g.txt", "g2\n");
+
+    let held = lab.run(&w1, &["land"], &[], None);
+    assert_eq!(held.code, 2, "{} {}", held.out, held.err);
+    assert_eq!(held.json["entry"]["state"], "waiting");
+    assert_eq!(held.json["entry"]["detail"]["message"], "等负责人批");
+    let id = held.json["entry"]["entry"].as_i64().unwrap();
+
+    assert_eq!(
+        lab.ok(&w2, &["land"])["entry"]["state"],
+        "landed",
+        "a waiting request does not block others"
+    );
+    assert_eq!(lab.on_main("g.txt"), "g2");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+
+    std::fs::write(lab.data().join("approved"), "").unwrap();
+    lab.ok(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    lab.wait_until("the retried request to land", || {
+        lab.entry(id)["state"] == "landed"
+    });
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.on_main("g.txt"), "g2");
+    let after = lab.ok(&w1, &["sync"]);
+    assert_eq!(after["closed"], "landed");
+}
+
+// 7. 冲突出现和消失各通知一次，不重复。
+#[test]
+fn conflicts_are_announced_once() {
+    let lab = Lab::new("conflicts");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "from w1");
+    lab.set_line(&w2, "f.txt", 2, "from w2");
+    lab.ok(&w1, &["sync"]);
+    let seen = lab.ok(&w2, &["sync"]);
+    let (c1, c2) = (lab.change(&w1), lab.change(&w2));
+
+    let conflicts = seen["status"]["conflicts"].as_array().unwrap().clone();
+    assert_eq!(conflicts.len(), 1, "{seen}");
+    assert_eq!(conflicts[0]["with"], c1);
+    assert_eq!(strings(&conflicts[0]["paths"]), ["f.txt"]);
+    assert_eq!(lab.count("conflict_found", Some(&c1)), 1);
+    assert_eq!(lab.count("conflict_found", Some(&c2)), 1);
+    // The other side reads about it the next time it looks.
+    let news = lab.ok(&w1, &["sync"])["events"].clone();
+    assert!(
+        news.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "conflict_found" && e["data"]["with"] == c2),
+        "{news}"
+    );
+
+    // More versions with the same conflict: no new announcement.
+    lab.write(&w1, "g.txt", "g1\n");
+    lab.ok(&w1, &["sync"]);
+    lab.ok(&w2, &["sync"]);
+    assert_eq!(lab.count("conflict_found", None), 2);
+    assert_eq!(lab.count("conflict_cleared", None), 0);
+
+    // One side moves away: cleared, once for each.
+    lab.set_line(&w2, "f.txt", 2, "2");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    let calm = lab.ok(&w2, &["sync"]);
+    assert!(calm["status"]["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(lab.count("conflict_cleared", Some(&c1)), 1);
+    assert_eq!(lab.count("conflict_cleared", Some(&c2)), 1);
+    assert_eq!(lab.count("conflict_found", None), 2);
+
+    // A conflict with main: found when main moves, shown, resolved by hand.
+    let w3 = lab.connect("w3");
+    lab.set_line(&w3, "f.txt", 2, "from w3");
+    lab.ok(&w3, &["sync"]);
+    let c3 = lab.change(&w3);
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    let with_main = |c: &str| {
+        lab.events()
+            .iter()
+            .filter(|e| {
+                e["kind"] == "conflict_found" && e["change"] == c && e["data"]["with"].is_null()
+            })
+            .count()
+    };
+    assert_eq!(with_main(&c3), 1);
+
+    let blocked = lab.ok(&w3, &["sync"]);
+    assert_eq!(strings(&blocked["pending"]), ["f.txt"]);
+    assert_eq!(blocked["behind"], true);
+    assert_eq!(
+        lab.line(&w3, "f.txt", 2),
+        "from w3",
+        "a conflict changes no file"
+    );
+    assert_eq!(lab.read(&w3, "g.txt"), "g\n");
+    let refused = lab.run(&w3, &["land"], &[], None);
+    assert_eq!(refused.json["error"], "conflict");
+
+    let marked = lab.ok(&w3, &["merge"]);
+    assert_eq!(strings(&marked["unresolved"]), ["f.txt"]);
+    let text = lab.read(&w3, "f.txt");
+    assert!(
+        text.contains("<<<<<<< ") && text.contains("from w3") && text.contains("from w1"),
+        "{text}"
+    );
+    assert_eq!(lab.read(&w3, "g.txt"), "g1\n", "the rest of main came in");
+    assert_eq!(
+        lab.run(&w3, &["sync"], &[], None).json["error"],
+        "unresolved"
+    );
+    assert_eq!(
+        lab.run(&w3, &["publish"], &[], None).json["error"],
+        "unresolved"
+    );
+
+    lab.write(&w3, "f.txt", &common::LINES.replace("2\n", "from both\n"));
+    let fixed = lab.ok(&w3, &["sync"]);
+    assert_eq!(fixed["behind"], false);
+    assert!(
+        fixed["status"]["conflicts"].as_array().unwrap().is_empty(),
+        "{fixed}"
+    );
+    assert_eq!(with_main(&c3), 1);
+    let cleared = lab
+        .events()
+        .iter()
+        .filter(|e| {
+            e["kind"] == "conflict_cleared"
+                && e["change"] == c3.as_str()
+                && e["data"]["with"].is_null()
+        })
+        .count();
+    assert_eq!(cleared, 1);
+    assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 2), "from both");
+}
+
+// 多个目录同时发布互相冲突的版本：每一对冲突每一方恰好通知一次。
+#[test]
+fn concurrent_conflicts_are_counted_once() {
+    let lab = Lab::new("pairs");
+    let dirs: Vec<_> = (0..5).map(|i| lab.connect(&format!("w{i}"))).collect();
+    for (i, w) in dirs.iter().enumerate() {
+        lab.set_line(w, "f.txt", 2, &format!("from {i}"));
+    }
+    std::thread::scope(|s| {
+        for w in &dirs {
+            let lab = &lab;
+            s.spawn(move || {
+                lab.ok(w, &["sync"]);
+            });
+        }
+    });
+    assert_eq!(
+        lab.count("conflict_found", None),
+        5 * 4,
+        "ten pairs, each told to both sides once"
+    );
+    for w in &dirs {
+        assert_eq!(
+            lab.ok(w, &["status"])["status"]["conflicts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+}
+
+// 9. 并入主干不丢工作目录里的内容；并入中途文件被改，整体放弃。
+#[test]
+fn merging_main_in_keeps_local_work() {
+    let lab = Lab::new("keep");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.write(&w1, "notes.txt", "not added to git\n");
+    lab.set_line(&w2, "f.txt", 9, "theirs");
+    assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+
+    let r = lab.ok(&w1, &["sync"]);
+    assert_eq!(r["merged"], true);
+    assert_eq!(r["behind"], false);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "theirs");
+    assert_eq!(lab.read(&w1, "notes.txt"), "not added to git\n");
+    // What was uncommitted is still uncommitted, on top of the new main.
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&w1), " M f.txt\n?? notes.txt");
+
+    // Main moves again; this time a file is saved in the middle of merging.
+    lab.set_line(&w2, "f.txt", 5, "five");
+    lab.write(&w2, "new.txt", "new\n");
+    assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    let before = lab.read(&w1, "f.txt");
+    let torn = lab.run(
+        &w1,
+        &["sync"],
+        &[("AIGIT_TEST_EDIT", "f.txt=scribble\n")],
+        None,
+    );
+    assert_eq!(torn.code, 1);
+    assert_eq!(torn.json["error"], "changed", "{}", torn.out);
+    assert_eq!(
+        lab.read(&w1, "f.txt"),
+        "scribble\n",
+        "the late edit is what is on disk"
+    );
+    assert!(
+        !w1.join("new.txt").exists(),
+        "nothing of the merge was applied"
+    );
+    assert_eq!(lab.read(&w1, "notes.txt"), "not added to git\n");
+    // The state before merging was recorded as a version first.
+    let shown = lab.ok(&lab.repo(), &["show", &lab.change(&w1)]);
+    let versions = shown["all_versions"].as_array().unwrap();
+    let kept = versions.iter().any(|v| {
+        lab.git(
+            &lab.repo(),
+            &["show", &format!("{}:f.txt", v["commit"].as_str().unwrap())],
+        ) == before.trim_end()
+    });
+    assert!(kept);
+
+    lab.write(&w1, "f.txt", &before);
+    let r = lab.ok(&w1, &["sync"]);
+    assert_eq!(r["behind"], false);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    assert_eq!(lab.line(&w1, "f.txt", 5), "five");
+    assert_eq!(lab.read(&w1, "new.txt"), "new\n");
+}
+
+/// A version made by someone other than the author: `edit` changes the files of `on`.
+fn helper_version(
+    lab: &Lab,
+    change: &str,
+    on: &str,
+    base: &str,
+    file: &str,
+    content: &str,
+) -> String {
+    let repo = lab.repo();
+    let index = lab.root.join("helper-index");
+    let git = |args: &[&str], stdin: Option<&str>| -> String {
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
+        c.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["read-tree", on], None);
+    let blob = git(&["hash-object", "-w", "--stdin"], Some(content));
+    git(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{file}"),
+        ],
+        None,
+    );
+    let tree = git(&["write-tree"], None);
+    git(
+        &["commit-tree", &tree, "-p", base],
+        Some(&format!("helper\n\nAigit-Change: {change}\n")),
+    )
+}
+
+// 10. 发布时带的“接着哪一版”不是最新版，拒绝。
+// 别人替作者发的新版本，作者下次 sync 接进文件。
+#[test]
+fn stale_versions_are_refused_and_helper_versions_adopted() {
+    let lab = Lab::new("stale");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "one");
+    let v1 = lab.ok(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lab.set_line(&w, "f.txt", 2, "two");
+    let v2 = lab.ok(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = lab.change(&w);
+    let base = lab.main();
+
+    // A helper worked from the first version; the author has moved on since.
+    let old = helper_version(&lab, &change, &v1, &base, "g.txt", "helped\n");
+    let refused =
+        lab.request(json!({"op": "publish", "change": change, "commit": old, "previous": v1}));
+    assert_eq!(refused.code, 1);
+    assert_eq!(refused.json["error"], "stale");
+    assert_eq!(refused.json["data"]["latest"], v2);
+    assert_eq!(lab.ok(&lab.repo(), &["show", &change])["versions"], 2);
+
+    // Worked from the newest version: accepted.
+    let good = helper_version(&lab, &change, &v2, &base, "g.txt", "helped\n");
+    let accepted =
+        lab.request(json!({"op": "publish", "change": change, "commit": good, "previous": v2}));
+    assert_eq!(accepted.code, 0, "{}", accepted.out);
+    assert_eq!(accepted.json["version"]["seq"], 3);
+
+    // The author meanwhile edited something else; sync brings the helper's work in.
+    lab.set_line(&w, "f.txt", 9, "nine");
+    let r = lab.ok(&w, &["sync"]);
+    assert_eq!(r["merged"], true);
+    assert_eq!(lab.read(&w, "g.txt"), "helped\n");
+    assert_eq!(lab.line(&w, "f.txt", 2), "two");
+    assert_eq!(lab.line(&w, "f.txt", 9), "nine");
+    assert_eq!(r["status"]["versions"], 4);
+    assert_eq!(lab.ok(&w, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.on_main("g.txt"), "helped");
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+}
+
+// 11. 有人直接用 git 改了主干，照常工作。
+#[test]
+fn plain_git_commits_on_main_are_fine() {
+    let lab = Lab::new("outside");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.set_line(&w2, "f.txt", 9, "w2 nine");
+    lab.ok(&w1, &["sync"]);
+    lab.ok(&w2, &["sync"]);
+    let c2 = lab.change(&w2);
+
+    // Someone commits on main the ordinary way.
+    lab.write(&lab.repo(), "outside.txt", "by hand\n");
+    lab.set_line(&lab.repo(), "f.txt", 9, "outside nine");
+    lab.git(&lab.repo(), &["add", "-A"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "by hand"]);
+
+    let r = lab.ok(&w1, &["sync"]);
+    assert_eq!(r["merged"], true);
+    assert_eq!(lab.read(&w1, "outside.txt"), "by hand\n");
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    let moved: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "main_advanced")
+        .collect();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0]["data"]["external"], 1);
+    // The other change now conflicts with main, and is told so.
+    let told = lab
+        .events()
+        .iter()
+        .filter(|e| {
+            e["kind"] == "conflict_found"
+                && e["change"] == c2.as_str()
+                && e["data"]["with"].is_null()
+        })
+        .count();
+    assert_eq!(told, 1);
+
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["w1", "by hand", "init"]);
+    assert_eq!(lab.status(&lab.repo()), "");
+    assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "mine");
+}
+
+// 12. 处理程序同一时刻只有一个。
+#[test]
+fn only_one_runner_works() {
+    let lab = Lab::new("runner");
+    lab.hook("cat > /dev/null; sleep 2; exit 0");
+    let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+
+    let first = std::process::Command::new(common::AIGIT)
+        .current_dir(lab.repo())
+        .args(["--json", "queue", "run"])
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lab.wait_until("the first runner to ask the hook", || {
+        lab.entry(id)["state"] == "asking"
+    });
+    let second = lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(second["running"], true);
+    assert_eq!(second["processed"], 0);
+
+    let out = first.wait_with_output().unwrap();
+    let done: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    assert_eq!(done["processed"], 1);
+    assert_eq!(lab.entry(id)["state"], "landed");
+    assert_eq!(lab.commits_on_main(), 2);
+}
+
+// 13. 事件序号严格递增，按序号读不丢不重。
+#[test]
+fn events_are_read_in_order() {
+    let lab = Lab::new("events");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "a");
+    lab.set_line(&w2, "f.txt", 2, "b");
+    lab.ok(&w1, &["sync"]);
+    lab.ok(&w2, &["sync"]);
+    lab.ok(&w1, &["land"]);
+    lab.settle();
+
+    let all = lab.events();
+    assert!(all.len() > 8);
+    for (i, e) in all.iter().enumerate() {
+        assert_eq!(e["seq"], i as i64 + 1, "no gaps, no repeats");
+    }
+    let mut paged = vec![];
+    let mut since = 0;
+    loop {
+        let page = lab.ok(
+            &lab.repo(),
+            &["events", "--since", &since.to_string(), "--limit", "3"],
+        );
+        let events = page["events"].as_array().unwrap().clone();
+        if events.is_empty() {
+            break;
+        }
+        since = page["next"].as_i64().unwrap();
+        paged.extend(events);
+    }
+    assert_eq!(paged, all);
+
+    let c2 = lab.change(&w2);
+    let mine = lab.ok(&lab.repo(), &["events", "--change", &c2])["events"].clone();
+    assert!(
+        mine.as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["change"] == c2.as_str() || e["change"].is_null())
+    );
+    assert!(
+        mine.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "conflict_found")
+    );
+    // Asking for news that is not there yet returns after the wait, empty.
+    let none = lab.ok(
+        &lab.repo(),
+        &["events", "--since", &since.to_string(), "--wait", "1"],
+    );
+    assert!(none["events"].as_array().unwrap().is_empty());
+}
+
+// 老版本的 git 不能直接合并三棵树：换一种做法，结果一样。
+#[test]
+fn merging_through_commits_gives_the_same_result() {
+    let mut lab = Lab::new("synthetic");
+    lab.env.push(("AIGIT_MERGE_SYNTHETIC".into(), "1".into()));
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    lab.set_line(&w1, "f.txt", 2, "a");
+    lab.set_line(&w2, "f.txt", 2, "b");
+    lab.set_line(&w3, "f.txt", 9, "c");
+    lab.ok(&w1, &["sync"]);
+    let seen = lab.ok(&w2, &["sync"]);
+    assert_eq!(seen["status"]["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(strings(&seen["status"]["conflicts"][0]["paths"]), ["f.txt"]);
+    assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 2), "a");
+    assert_eq!(lab.main_line("f.txt", 9), "c");
+    assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["f.txt"]);
+}

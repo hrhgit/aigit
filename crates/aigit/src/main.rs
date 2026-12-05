@@ -1,0 +1,654 @@
+//! The `aigit` command. Every subcommand is a thin wrapper around the
+//! kernel's request interface and the work-directory side.
+mod workdir;
+
+use aigit_core::error::{Error, Result, err};
+use aigit_core::{Git, Store, queue, request};
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use workdir::{Outcome, WorkDir, ask};
+
+#[derive(Parser)]
+#[command(
+    name = "aigit",
+    version,
+    about = "面向 agent 的版本管理：改动互相看得见，冲突早发现，排队原子落地"
+)]
+struct Cli {
+    /// 在这个目录里运行
+    #[arg(short = 'C', global = true, value_name = "目录")]
+    dir: Option<PathBuf>,
+    /// 输出 JSON
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args)]
+struct Describe {
+    /// 这个改动的标题
+    #[arg(long)]
+    title: Option<String>,
+    /// 标签，可以写多个；内核只存不解释
+    #[arg(long = "label", value_name = "键=值")]
+    labels: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 在这个仓库里建立 aigit 中心
+    Init {
+        /// 主干分支名，默认是当前分支
+        #[arg(long)]
+        main: Option<String>,
+    },
+    /// 新建一个工作目录
+    Connect {
+        path: PathBuf,
+        /// 分支叫 aigit/<名字>，默认用目录名
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 记下当前版本，并入主干的新内容，报告冲突
+    Sync(Describe),
+    /// 和 sync 一样，但有冲突时把冲突标记写进文件来解
+    Merge(Describe),
+    /// 请求把当前版本落地到主干
+    Land {
+        /// 落地提交的说明，默认用改动的标题
+        #[arg(short, long)]
+        message: Option<String>,
+        /// 排上队就返回，不等结果
+        #[arg(long)]
+        no_wait: bool,
+        #[command(flatten)]
+        describe: Describe,
+    },
+    /// 看这个目录和它的改动现在怎么样
+    Status,
+    /// 从现在起算另一个改动
+    New { title: Option<String> },
+    /// 关闭改动（默认是这个目录的），文件不动
+    Close { id: Option<String> },
+    /// 丢掉这个目录里主干没有的内容（先留备份）
+    Abandon,
+    /// 只记下当前版本，不动任何文件
+    Publish(Describe),
+    /// 按序号读事件
+    Events {
+        /// 只要序号大于它的
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long)]
+        change: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        limit: i64,
+        /// 没有新事件时最多等这么多秒
+        #[arg(long)]
+        wait: Option<u64>,
+    },
+    /// 列出改动
+    Ls {
+        /// 包括已关闭的
+        #[arg(long)]
+        all: bool,
+    },
+    /// 看一个改动和它的所有版本
+    Show { id: String },
+    /// 落地队列
+    Queue {
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
+    /// 从标准输入读一个 JSON 请求，输出 JSON 回答
+    Request,
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// 列出排队的请求
+    Ls {
+        #[arg(long)]
+        all: bool,
+    },
+    /// 把队列处理完（平时由 land 自动拉起）
+    Run,
+    /// 让 hook 说“还要等”的请求重新问一遍
+    Retry { entry: i64 },
+    /// 取消一个请求
+    Cancel { entry: i64 },
+}
+
+struct Out {
+    value: Value,
+    text: String,
+    code: i32,
+}
+
+fn out(value: Value, text: impl Into<String>) -> Result<Out> {
+    Ok(Out {
+        value,
+        text: text.into(),
+        code: 0,
+    })
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let as_json = cli.json || matches!(cli.cmd, Cmd::Request);
+    let code = match run(cli) {
+        Ok(o) => {
+            if as_json {
+                let mut value = o.value;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("ok".to_string(), json!(true));
+                }
+                println!("{value}");
+            } else if !o.text.trim().is_empty() {
+                println!("{}", o.text.trim_end());
+            }
+            o.code
+        }
+        Err(e) => {
+            if as_json {
+                println!("{}", e.to_json());
+            } else {
+                eprintln!("aigit: {}", e.message);
+                for path in e.data["paths"].as_array().into_iter().flatten() {
+                    eprintln!("  {}", path.as_str().unwrap_or(""));
+                }
+                if let Some(detail) = e.data["detail"].as_str() {
+                    eprintln!("{detail}");
+                }
+            }
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
+    if let Some(title) = &d.title {
+        wd.state.title = Some(workdir::clean(title));
+    }
+    for label in &d.labels {
+        let Some((k, v)) = label.split_once('=') else {
+            return err("usage", format!("标签要写成 键=值：{label}"));
+        };
+        wd.state.labels.insert(workdir::clean(k), workdir::clean(v));
+    }
+    let changed = d.title.is_some() || !d.labels.is_empty();
+    if changed {
+        wd.save()?;
+    }
+    Ok(changed)
+}
+
+fn run(cli: Cli) -> Result<Out> {
+    let dir = match &cli.dir {
+        Some(d) => std::path::absolute(d)?,
+        None => std::env::current_dir()?,
+    };
+    let center = || Store::discover(&dir);
+    let markers = matches!(cli.cmd, Cmd::Merge(_));
+    match cli.cmd {
+        Cmd::Init { main } => {
+            let common = match Store::common_dir(&dir) {
+                Ok(common) => common,
+                Err(_) => {
+                    Git {
+                        common: PathBuf::new(),
+                        work: Some(dir.clone()),
+                    }
+                    .run(&["init", "-q"])?;
+                    Store::common_dir(&dir)?
+                }
+            };
+            let store = Store::init(&common, main.as_deref())?;
+            let data = store.dir.to_string_lossy().into_owned();
+            let text = format!(
+                "已建立 aigit 中心：主干是 {}，数据在 {data}",
+                store.main_branch
+            );
+            out(json!({"main": store.main_branch, "dir": data}), text)
+        }
+        Cmd::Connect { path, name } => {
+            let store = center()?;
+            let path = std::path::absolute(dir.join(path))?;
+            let name = name
+                .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let branch = format!("aigit/{name}");
+            let main = store.reconcile()?;
+            let target = path.to_string_lossy().into_owned();
+            store
+                .git
+                .at(&dir)
+                .run(&["worktree", "add", "-q", "-b", &branch, &target, &main])?;
+            let target = store.git.at(&path).run(&["rev-parse", "--show-toplevel"])?;
+            out(
+                json!({"path": target, "branch": branch, "base": main}),
+                format!("已建好工作目录 {target}（分支 {branch}）"),
+            )
+        }
+        Cmd::Sync(d) | Cmd::Merge(d) => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let force = describe(&mut wd, &d)?;
+            let r = workdir::sync(&store, &mut wd, markers, force)?;
+            let text = work_text(&r);
+            out(r, text)
+        }
+        Cmd::Land {
+            message,
+            no_wait,
+            describe: d,
+        } => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let force = describe(&mut wd, &d)?;
+            let (value, code) = workdir::land(
+                &store,
+                &mut wd,
+                message.as_deref().unwrap_or(""),
+                !no_wait,
+                force,
+            )?;
+            let text = land_text(&value);
+            Ok(Out { value, text, code })
+        }
+        Cmd::Status => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
+            let text = work_text(&r);
+            out(r, text)
+        }
+        Cmd::New { title } => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let r = workdir::new_change(&store, &mut wd, title.as_deref())?;
+            out(r, "好，从现在起算另一个改动")
+        }
+        Cmd::Close { id } => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true).ok();
+            let r = workdir::close(&store, wd.as_mut(), id.as_deref())?;
+            let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
+            out(r, text)
+        }
+        Cmd::Abandon => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let r = workdir::abandon(&store, &mut wd)?;
+            let backup = r["backup"].as_str().unwrap_or("").to_string();
+            out(
+                r,
+                format!("已放弃，文件回到主干的内容。要找回刚才的内容：git checkout {backup} -- ."),
+            )
+        }
+        Cmd::Publish(d) => {
+            let store = center()?;
+            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let force = describe(&mut wd, &d)?;
+            let r = workdir::publish_only(&store, &mut wd, force)?;
+            let text = work_text(&r);
+            out(r, text)
+        }
+        Cmd::Events {
+            since,
+            change,
+            limit,
+            wait,
+        } => {
+            let store = center()?;
+            let until = Instant::now() + Duration::from_secs(wait.unwrap_or(0));
+            loop {
+                let r = ask(
+                    &store,
+                    json!({"op": "events", "since": since, "change": change, "limit": limit}),
+                )?;
+                let events = r["events"].as_array().cloned().unwrap_or_default();
+                if !events.is_empty() || Instant::now() >= until {
+                    let text = events.iter().map(event_line).collect::<Vec<_>>().join("\n");
+                    return out(r, text);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Cmd::Ls { all } => {
+            let store = center()?;
+            store.reconcile()?;
+            let r = ask(&store, json!({"op": "changes", "all": all}))?;
+            let lines: Vec<String> = r["changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(change_line)
+                .collect();
+            let text = if lines.is_empty() {
+                "没有进行中的改动".to_string()
+            } else {
+                lines.join("\n")
+            };
+            out(r, text)
+        }
+        Cmd::Show { id } => {
+            let store = center()?;
+            store.reconcile()?;
+            let r = ask(&store, json!({"op": "show", "id": id}))?;
+            let text = show_text(&r);
+            out(r, text)
+        }
+        Cmd::Queue { cmd } => {
+            let store = center()?;
+            match cmd {
+                QueueCmd::Ls { all } => {
+                    let r = ask(&store, json!({"op": "queue", "all": all}))?;
+                    let lines: Vec<String> = r["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(entry_line)
+                        .collect();
+                    let text = if lines.is_empty() {
+                        "队列是空的".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    out(r, text)
+                }
+                QueueCmd::Run => {
+                    let r = queue::run(&store, &mut workdir::Checkouts)?;
+                    let text = if r["running"] == true {
+                        "已经有一个处理程序在跑".to_string()
+                    } else {
+                        format!("处理了 {} 个请求", r["processed"])
+                    };
+                    out(r, text)
+                }
+                QueueCmd::Retry { entry } => {
+                    let r = ask(&store, json!({"op": "retry", "entry": entry}))?;
+                    workdir::spawn_runner(&store);
+                    let text = entry_line(&r);
+                    out(r, text)
+                }
+                QueueCmd::Cancel { entry } => {
+                    let r = ask(&store, json!({"op": "cancel", "entry": entry}))?;
+                    let text = entry_line(&r);
+                    out(r, text)
+                }
+            }
+        }
+        Cmd::Request => {
+            let store = center()?;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            let req: Value = serde_json::from_str(&input)
+                .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
+            let r = request::handle(&store, &req)?;
+            if queue::has_work(&store)? {
+                workdir::spawn_runner(&store);
+            }
+            out(r, "")
+        }
+        Cmd::External(args) => external(&dir, &args),
+    }
+}
+
+/// `aigit <name> …` for a name we do not know runs the program `aigit-<name>`.
+fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
+    let name = args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut cmd = std::process::Command::new(format!("aigit-{name}"));
+    cmd.args(&args[1.min(args.len())..]).current_dir(dir);
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("AIGIT_EXE", exe);
+    }
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(_) => err(
+            "usage",
+            format!("不认识的命令：{name}（也没有找到程序 aigit-{name}）"),
+        ),
+    }
+}
+
+fn short(v: &Value) -> String {
+    v.as_str().unwrap_or("").chars().take(8).collect()
+}
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+fn paths(v: &Value) -> String {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(s)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn conflict_line(c: &Value) -> String {
+    if c["with"].is_null() {
+        format!("和主干冲突：{}", paths(&c["paths"]))
+    } else {
+        format!(
+            "和改动 {} “{}”（{}）冲突：{}",
+            short(&c["with"]),
+            s(&c["title"]),
+            s(&c["name"]),
+            paths(&c["paths"])
+        )
+    }
+}
+
+fn entry_state(state: &str) -> &str {
+    match state {
+        "queued" => "排队中",
+        "asking" => "在问 hook",
+        "waiting" => "hook 说还要等",
+        "landed" => "已落地",
+        "rejected" => "被退回",
+        "canceled" => "已取消",
+        "noop" => "内容已在主干里",
+        other => other,
+    }
+}
+
+fn entry_line(e: &Value) -> String {
+    let mut line = format!(
+        "第 {} 号  改动 {}  版本 {}  {}",
+        e["entry"],
+        short(&e["change"]),
+        short(&e["version"]),
+        entry_state(s(&e["state"]))
+    );
+    let why = s(&e["detail"]["message"]);
+    if !why.is_empty() {
+        line.push_str(&format!("：{why}"));
+    }
+    line
+}
+
+fn change_line(c: &Value) -> String {
+    let mut line = format!(
+        "{}  {} 版  {}  {}",
+        short(&c["id"]),
+        c["versions"],
+        s(&c["name"]),
+        s(&c["title"])
+    );
+    if c["state"] != "open" {
+        line.push_str("  [已关闭]");
+    }
+    if c["conflicts"].as_i64().unwrap_or(0) > 0 {
+        line.push_str(&format!("  [有 {} 处冲突]", c["conflicts"]));
+    }
+    line
+}
+
+fn event_line(e: &Value) -> String {
+    let d = &e["data"];
+    let what = match s(&e["kind"]) {
+        "opened" => format!("新改动 “{}”（{}）", s(&d["title"]), s(&d["name"])),
+        "version" => format!("第 {} 版 {}", d["seq"], short(&d["version"])),
+        "conflict_found" if d["with"].is_null() => format!("和主干冲突：{}", paths(&d["paths"])),
+        "conflict_found" => format!("和改动 {} 冲突：{}", short(&d["with"]), paths(&d["paths"])),
+        "conflict_cleared" if d["with"].is_null() => "和主干的冲突没有了".to_string(),
+        "conflict_cleared" => format!("和改动 {} 的冲突没有了", short(&d["with"])),
+        "enqueued" => format!(
+            "请求落地版本 {}（第 {} 号）",
+            short(&d["version"]),
+            d["entry"]
+        ),
+        "candidate" => format!("第 {} 号生成了候选 {}", d["entry"], short(&d["candidate"])),
+        "landed" => format!(
+            "版本 {} 已落地，主干是 {}",
+            short(&d["version"]),
+            short(&d["main"])
+        ),
+        "rejected" => format!("第 {} 号被退回：{}", d["entry"], workdir::rejection(d)),
+        "waiting" => format!("第 {} 号：hook 说还要等。{}", d["entry"], s(&d["message"])),
+        "noop" => format!("第 {} 号：内容已经在主干里", d["entry"]),
+        "canceled" => format!("第 {} 号已取消", d["entry"]),
+        "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
+        "main_advanced" => format!("主干前进到 {}", short(&d["to"])),
+        other => other.to_string(),
+    };
+    let change = short(&e["change"]);
+    if change.is_empty() {
+        format!("[{}] {what}", e["seq"])
+    } else {
+        format!("[{}] {change} {what}", e["seq"])
+    }
+}
+
+fn work_text(r: &Value) -> String {
+    let mut lines = vec![];
+    let st = &r["status"];
+    if st.is_null() {
+        lines.push("这个目录没有进行中的改动。".to_string());
+    } else {
+        let c = &st["change"];
+        lines.push(format!(
+            "改动 {} “{}”，共 {} 版",
+            short(&c["id"]),
+            s(&c["title"]),
+            st["versions"]
+        ));
+    }
+    if r["published"].is_string() {
+        lines.push(format!("已记下新版本 {}。", short(&r["published"])));
+    }
+    if r["merged"] == true {
+        lines.push("已把新内容并进文件。".to_string());
+    }
+    let pending = paths(&r["pending"]);
+    let unresolved = paths(&r["unresolved"]);
+    if !unresolved.is_empty() {
+        lines.push(format!(
+            "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
+        ));
+    } else if !pending.is_empty() {
+        lines.push(format!("有新内容和这里的修改冲突，没有并入：{pending}"));
+        lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());
+    } else if r["behind"] == true {
+        lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
+    }
+    if r["parked"] == true {
+        lines.push("这个目录原本在主干分支上，主干前进后这里还没跟上，HEAD 暂时停在旧提交；跟上后会自动接回分支。".to_string());
+    }
+    for c in st["conflicts"].as_array().into_iter().flatten() {
+        lines.push(conflict_line(c));
+    }
+    let q = &st["queue"];
+    if matches!(s(&q["state"]), "queued" | "asking" | "waiting") {
+        lines.push(format!("落地请求：{}", entry_line(q)));
+    }
+    match s(&r["closed"]) {
+        "landed" => lines.push("这个改动已全部落地，已关闭。".to_string()),
+        "empty" => lines.push("这个目录已经和主干一样，改动已关闭。".to_string()),
+        _ => {}
+    }
+    let news: Vec<String> = r["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            !matches!(
+                s(&e["kind"]),
+                "opened" | "version" | "enqueued" | "candidate" | "closed" | "canceled"
+            )
+        })
+        .map(event_line)
+        .collect();
+    if !news.is_empty() {
+        lines.push("新消息：".to_string());
+        lines.extend(news.into_iter().map(|l| format!("  {l}")));
+    }
+    lines.join("\n")
+}
+
+fn land_text(v: &Value) -> String {
+    let e = &v["entry"];
+    match s(&e["state"]) {
+        "landed" => format!(
+            "已落地，主干现在是 {}。\n{}",
+            short(&v["work"]["main"]),
+            work_text(&v["work"])
+        ),
+        "noop" => "这些内容已经在主干里，没有新的要落地。".to_string(),
+        "waiting" => format!(
+            "hook 说还要等：{}\n等的事办完后运行 aigit queue retry {}",
+            s(&e["detail"]["message"]),
+            e["entry"]
+        ),
+        _ => format!("已排队，第 {} 号。", e["entry"]),
+    }
+}
+
+fn show_text(r: &Value) -> String {
+    let c = &r["change"];
+    let mut lines = vec![format!(
+        "改动 {}  “{}”  {}  {}",
+        s(&c["id"]),
+        s(&c["title"]),
+        s(&c["name"]),
+        if c["state"] == "open" {
+            "进行中"
+        } else {
+            "已关闭"
+        }
+    )];
+    for v in r["all_versions"].as_array().into_iter().flatten() {
+        let landed = r["landed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|l| l["version"] == v["commit"]);
+        lines.push(format!(
+            "  第 {} 版  {}  基线 {}  {}{}",
+            v["seq"],
+            s(&v["commit"]),
+            short(&v["base"]),
+            s(&v["name"]),
+            if landed { "  [已落地]" } else { "" }
+        ));
+    }
+    for conflict in r["conflicts"].as_array().into_iter().flatten() {
+        lines.push(conflict_line(conflict));
+    }
+    lines.join("\n")
+}

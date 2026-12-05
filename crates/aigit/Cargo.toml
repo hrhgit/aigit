@@ -1,0 +1,14 @@
+[package]
+name = "aigit"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aigit"
+path = "src/main.rs"
+
+[dependencies]
+aigit-core = { path = "../aigit-core" }
+serde = { workspace = true }
+serde_json.workspace = true
+clap.workspace = true

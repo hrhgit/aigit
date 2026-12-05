@@ -1,0 +1,577 @@
+//! The work-directory side and the command line, as a person or an agent uses them.
+mod common;
+
+use common::{Lab, strings};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+
+fn landed(v: &Value) -> bool {
+    v["entry"]["state"] == "landed"
+}
+
+// 两个目录各改各的，先后落地。
+#[test]
+fn two_directories_land_one_after_the_other() {
+    let lab = Lab::new("basic");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    assert_eq!(lab.branch(&w1), "refs/heads/aigit/w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    lab.write(&w2, "sub/new.txt", "new\n");
+
+    let first = lab.ok(&w1, &["sync"]);
+    assert!(first["published"].is_string());
+    assert_eq!(
+        first["status"]["change"]["title"], "w1",
+        "the title defaults to the branch name"
+    );
+    assert_eq!(
+        first["status"]["change"]["name"], "tester",
+        "the name is filled in from git"
+    );
+    assert_eq!(
+        lab.ok(&w1, &["sync"])["published"],
+        Value::Null,
+        "nothing new, nothing recorded"
+    );
+
+    let r = lab.ok(&w1, &["land", "-m", "改第二行"]);
+    assert!(landed(&r));
+    assert_eq!(r["work"]["closed"], "landed");
+    assert!(r["work"]["status"]["change"]["state"] == "closed");
+    let change = r["entry"]["change"].as_str().unwrap();
+    let version = r["entry"]["version"].as_str().unwrap();
+
+    // One commit on main per landing, saying what it was.
+    let body = lab.git(
+        &lab.repo(),
+        &["log", "-1", "--format=%an%n%B", "refs/heads/main"],
+    );
+    assert!(body.starts_with("tester\n改第二行\n"), "{body}");
+    assert!(body.contains(&format!("Aigit-Change: {change}")));
+    assert!(body.contains(&format!("Aigit-Version: {version}")));
+    assert_eq!(
+        lab.git(
+            &lab.repo(),
+            &["rev-list", "--count", "--no-merges", "refs/heads/main"]
+        ),
+        "2"
+    );
+
+    // The directory that landed is now simply at main, with nothing pending.
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&w1), "");
+    assert_eq!(lab.ok(&w1, &["status"])["status"], Value::Null);
+    assert_eq!(lab.run(&w1, &["land"], &[], None).json["error"], "nothing");
+
+    // The other one takes main in when it syncs, and keeps its own edits uncommitted.
+    let r = lab.ok(
+        &w2,
+        &[
+            "land",
+            "--title",
+            "第九行和新文件",
+            "--label",
+            "agent=claude",
+        ],
+    );
+    assert!(landed(&r));
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["第九行和新文件", "改第二行", "init"]
+    );
+    let body = lab.git(
+        &lab.repo(),
+        &["log", "-1", "--format=%B", "refs/heads/main"],
+    );
+    assert!(body.contains("Aigit-Label: agent=claude"), "{body}");
+    assert_eq!(lab.on_main("sub/new.txt"), "new");
+
+    // The checkout of main went along.
+    assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
+    assert_eq!(lab.status(&lab.repo()), "");
+    assert_eq!(lab.read(&lab.repo(), "sub/new.txt"), "new\n");
+    let all = lab.ok(&lab.repo(), &["ls", "--all"]);
+    assert_eq!(all["changes"].as_array().unwrap().len(), 2);
+    assert!(
+        lab.ok(&lab.repo(), &["ls"])["changes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// 只有一个目录、就在主干分支上干活，也一样用。
+#[test]
+fn one_directory_on_main_is_enough() {
+    let lab = Lab::new("single");
+    let repo = lab.repo();
+    for (i, text) in ["first", "second"].iter().enumerate() {
+        lab.set_line(&repo, "f.txt", 2, text);
+        lab.write(&repo, &format!("n{i}.txt"), "n\n");
+        let st = lab.ok(&repo, &["sync"]);
+        assert_eq!(
+            st["status"]["change"]["title"], "repo",
+            "on main the title defaults to the directory name"
+        );
+        let r = lab.ok(&repo, &["land"]);
+        assert!(landed(&r), "{r}");
+        assert_eq!(lab.main_line("f.txt", 2), *text);
+        assert_eq!(
+            lab.branch(&repo),
+            "refs/heads/main",
+            "back on the branch after landing"
+        );
+        assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+        assert_eq!(lab.status(&repo), "");
+        assert_eq!(r["work"]["closed"], "landed");
+        assert_eq!(r["work"]["parked"], false);
+    }
+    assert_eq!(lab.commits_on_main(), 3);
+}
+
+// 一个空目录：init，写文件，落地。
+#[test]
+fn starting_from_an_empty_directory() {
+    let lab = Lab::empty("plain");
+    let dir = lab.root.join("plain");
+    fs::create_dir_all(&dir).unwrap();
+    let r = lab.ok(&dir, &["init"]);
+    assert_eq!(r["main"], "main");
+    assert!(
+        Path::new(r["dir"].as_str().unwrap())
+            .join("state.db")
+            .is_file()
+    );
+    assert_eq!(lab.run(&dir, &["land"], &[], None).json["error"], "nothing");
+
+    lab.write(&dir, "hello.txt", "hello\n");
+    let r = lab.ok(&dir, &["land", "-m", "第一个文件"]);
+    assert!(landed(&r), "{r}");
+    assert_eq!(
+        lab.git(&dir, &["show", "refs/heads/main:hello.txt"]),
+        "hello"
+    );
+    assert_eq!(lab.branch(&dir), "refs/heads/main");
+    assert_eq!(lab.status(&dir), "");
+
+    // Not initialised, and not a repository: said plainly.
+    let other = lab.root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(lab.run(&other, &["status"], &[], None).code, 1);
+    lab.git(&other, &["init", "-q"]);
+    assert_eq!(
+        lab.run(&other, &["status"], &[], None).json["error"],
+        "not_initialized"
+    );
+}
+
+// 主干分支被检出的那个目录：主干前进时自动跟上，本地没提交的修改留着。
+#[test]
+fn the_checkout_of_main_follows() {
+    let lab = Lab::new("follow");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+
+    // A local edit that does not collide: main comes in underneath it.
+    lab.write(&repo, "g.txt", "local\n");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.read(&repo, "g.txt"), "local\n");
+    assert_eq!(lab.status(&repo), " M g.txt");
+
+    // A local edit that collides: the directory is left exactly as it was,
+    // on the commit it was on, and says so.
+    let old = lab.main();
+    lab.set_line(&repo, "f.txt", 5, "local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_ne!(lab.main(), old);
+    assert_eq!(lab.branch(&repo), "", "detached while it cannot follow");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), old);
+    assert_eq!(lab.line(&repo, "f.txt", 5), "local five");
+    assert_eq!(lab.status(&repo), " M f.txt\n M g.txt");
+
+    let st = lab.ok(&repo, &["sync"]);
+    assert_eq!(st["parked"], true);
+    assert_eq!(strings(&st["pending"]), ["f.txt"]);
+    assert_eq!(lab.line(&repo, "f.txt", 5), "local five");
+
+    // Resolve it there; the directory goes back onto the branch.
+    let st = lab.ok(&repo, &["merge"]);
+    assert_eq!(strings(&st["unresolved"]), ["f.txt"]);
+    let text = lab.read(&repo, "f.txt");
+    assert!(
+        text.contains("local five") && text.contains("landed five") && text.contains("<<<<<<< ")
+    );
+    let mut fixed = common::LINES.replace("2\n", "two\n");
+    fixed = fixed.replace("5\n", "both five\n");
+    lab.write(&repo, "f.txt", &fixed);
+    let st = lab.ok(&repo, &["sync"]);
+    assert_eq!(st["parked"], false);
+    assert_eq!(st["behind"], false);
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&repo), " M f.txt\n M g.txt");
+
+    assert!(landed(&lab.ok(&repo, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 5), "both five");
+    assert_eq!(lab.on_main("g.txt"), "local");
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.status(&repo), "");
+    // And the other directory picks all of it up.
+    lab.ok(&w1, &["sync"]);
+    assert_eq!(lab.line(&w1, "f.txt", 5), "both five");
+    assert_eq!(lab.read(&w1, "g.txt"), "local\n");
+}
+
+// 目录里自己用 git 提交过：提交留着，没提交的还是没提交。
+#[test]
+fn own_commits_are_kept() {
+    let lab = Lab::new("commits");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "committed");
+    lab.git(&w1, &["commit", "-q", "-am", "own commit"]);
+    let own = lab.git(&w1, &["rev-parse", "HEAD"]);
+    lab.write(&w1, "g.txt", "uncommitted\n");
+    lab.set_line(&w2, "f.txt", 9, "theirs");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    let main = lab.main();
+
+    let r = lab.ok(&w1, &["sync"]);
+    assert_eq!(r["merged"], true);
+    assert_eq!(r["behind"], false);
+    assert_eq!(
+        lab.git(&w1, &["log", "-1", "--format=%P"]),
+        format!("{own} {main}"),
+        "joined by a merge commit"
+    );
+    assert_eq!(lab.branch(&w1), "refs/heads/aigit/w1");
+    assert_eq!(
+        lab.git(&w1, &["show", "HEAD:f.txt"]).lines().nth(1),
+        Some("committed")
+    );
+    assert_eq!(
+        lab.git(&w1, &["show", "HEAD:f.txt"]).lines().nth(8),
+        Some("theirs")
+    );
+    assert_eq!(lab.git(&w1, &["show", "HEAD:g.txt"]), "g");
+    assert_eq!(
+        lab.status(&w1),
+        " M g.txt",
+        "what was uncommitted is still uncommitted"
+    );
+
+    // The version holds everything, committed or not, and lands as one commit.
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 2), "committed");
+    assert_eq!(lab.on_main("g.txt"), "uncommitted");
+    assert_eq!(
+        lab.git(
+            &lab.repo(),
+            &["rev-list", "--count", "--merges", "refs/heads/main"]
+        ),
+        "0"
+    );
+    assert_eq!(lab.commits_on_main(), 3);
+    assert_eq!(
+        lab.status(&w1),
+        "",
+        "after landing the directory equals main"
+    );
+    assert_eq!(
+        lab.git(&w1, &["rev-parse", "HEAD^{tree}"]),
+        lab.git(&w1, &["rev-parse", "refs/heads/main^{tree}"])
+    );
+    assert_eq!(
+        lab.git(&w1, &["merge-base", "--is-ancestor", &own, "HEAD"]),
+        ""
+    );
+    assert_eq!(lab.ok(&w1, &["status"])["behind"], false);
+}
+
+// 放弃：文件回到主干的内容，原来的内容留了备份。
+#[test]
+fn abandoning_keeps_a_backup() {
+    let lab = Lab::new("abandon");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "committed");
+    lab.git(&w, &["commit", "-q", "-am", "own commit"]);
+    let own = lab.git(&w, &["rev-parse", "HEAD"]);
+    lab.set_line(&w, "f.txt", 9, "loose");
+    lab.write(&w, "new.txt", "new\n");
+    lab.ok(&w, &["sync"]);
+    let change = lab.change(&w);
+
+    let r = lab.ok(&w, &["abandon"]);
+    assert_eq!(r["abandoned"], change.as_str());
+    assert_eq!(lab.read(&w, "f.txt"), common::LINES);
+    assert!(!w.join("new.txt").exists());
+    assert_eq!(lab.status(&w), "");
+    assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.branch(&w), "refs/heads/aigit/w1");
+
+    let backup = r["backup"].as_str().unwrap();
+    assert_eq!(lab.git(&w, &["show", &format!("{backup}:new.txt")]), "new");
+    assert_eq!(
+        lab.git(&w, &["show", &format!("{backup}:f.txt")])
+            .lines()
+            .nth(8),
+        Some("loose")
+    );
+    assert_eq!(lab.git(&w, &["rev-parse", &format!("{backup}^")]), own);
+    assert_eq!(
+        lab.git(
+            &w,
+            &["rev-parse", &format!("refs/aigit/abandoned/{backup}")]
+        ),
+        backup
+    );
+
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(shown["change"]["state"], "closed");
+    assert_eq!(shown["change"]["close_reason"], "abandoned");
+    assert_eq!(lab.ok(&w, &["status"])["status"], Value::Null);
+    // The directory is usable again straight away.
+    lab.write(&w, "g.txt", "again\n");
+    assert!(landed(&lab.ok(&w, &["land"])));
+    assert_eq!(lab.on_main("g.txt"), "again");
+}
+
+// 另起一个改动；按改动号关闭；被别处关掉后这里的内容算新改动。
+#[test]
+fn new_and_close() {
+    let lab = Lab::new("close");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["sync"]);
+    let c1 = lab.change(&w);
+
+    let r = lab.ok(&w, &["new", "第二个改动"]);
+    assert_eq!(r["closed"], c1.as_str());
+    assert_eq!(
+        lab.ok(&lab.repo(), &["show", &c1])["change"]["close_reason"],
+        "replaced"
+    );
+    lab.set_line(&w, "f.txt", 9, "nine");
+    let st = lab.ok(&w, &["sync"]);
+    let c2 = lab.change(&w);
+    assert_ne!(c2, c1);
+    assert_eq!(st["status"]["change"]["title"], "第二个改动");
+    assert_eq!(st["status"]["versions"], 1);
+
+    // Closed from somewhere else, by a prefix of its id.
+    let r = lab.ok(&lab.repo(), &["close", &c2[..8]]);
+    assert_eq!(r["change"]["id"], c2.as_str());
+    assert_eq!(r["change"]["state"], "closed");
+    assert_eq!(lab.line(&w, "f.txt", 9), "nine", "closing touches no file");
+    let refused =
+        lab.request(serde_json::json!({"op": "enqueue", "change": c2, "version": st["published"]}));
+    assert_eq!(refused.json["error"], "closed");
+
+    let st = lab.ok(&w, &["sync"]);
+    let c3 = lab.change(&w);
+    assert!(c3 != c2 && c3 != c1);
+    assert_eq!(st["status"]["change"]["state"], "open");
+    assert!(landed(&lab.ok(&w, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+
+    assert_eq!(lab.run(&w, &["close"], &[], None).json["error"], "nothing");
+    assert_eq!(
+        lab.run(&w, &["close", "ffffffff"], &[], None).json["error"],
+        "not_found"
+    );
+}
+
+// 排了队还没开始处理的请求可以取消；取消后不落地。
+#[test]
+fn a_queued_request_can_be_canceled() {
+    let lab = Lab::new("cancel");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    let id = entry["entry"].as_i64().unwrap().to_string();
+    assert_eq!(entry["state"], "queued");
+    assert_eq!(
+        lab.ok(&w, &["status"])["status"]["queue"]["entry"],
+        entry["entry"]
+    );
+
+    let r = lab.quiet(&lab.repo(), &["queue", "cancel", &id]);
+    assert_eq!(r["state"], "canceled");
+    assert_eq!(lab.ok(&lab.repo(), &["queue", "run"])["processed"], 0);
+    assert_eq!(lab.commits_on_main(), 1);
+    assert!(
+        lab.ok(&lab.repo(), &["queue", "ls"])["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // The change is still there and can be asked for again.
+    assert!(landed(&lab.ok(&w, &["land"])));
+    assert_eq!(lab.entries().len(), 2);
+}
+
+// 忽略的文件不进版本；删除和改名照常。
+#[test]
+fn snapshots_follow_gitignore_and_see_deletions() {
+    let lab = Lab::new("snapshot");
+    let w = lab.connect("w1");
+    lab.write(&w, ".gitignore", "*.log\nbuild/\n");
+    lab.write(&w, "debug.log", "noise\n");
+    lab.write(&w, "build/out.bin", "noise\n");
+    lab.write(&w, "src/a.txt", "a\n");
+    fs::remove_file(w.join("g.txt")).unwrap();
+    lab.git(&w, &["add", "src/a.txt"]); // staged or not makes no difference
+    assert!(landed(&lab.ok(&w, &["land"])));
+
+    let files = lab.git(
+        &lab.repo(),
+        &["ls-tree", "-r", "--name-only", "refs/heads/main"],
+    );
+    assert_eq!(
+        files.lines().collect::<Vec<_>>(),
+        [".gitignore", "f.txt", "src/a.txt"]
+    );
+    assert_eq!(
+        lab.read(&w, "debug.log"),
+        "noise\n",
+        "ignored files are left alone"
+    );
+    assert_eq!(lab.read(&w, "build/out.bin"), "noise\n");
+    assert_eq!(lab.status(&w), "");
+    assert!(
+        !lab.repo().join("g.txt").exists(),
+        "the deletion reached the checkout of main"
+    );
+    assert_eq!(lab.read(&lab.repo(), "src/a.txt"), "a\n");
+}
+
+// 不认识的命令名去找 aigit-<名字> 这个程序：功能可以长在内核外面。
+#[test]
+fn unknown_commands_run_outside_programs() {
+    let mut lab = Lab::new("external");
+    let bin = lab.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = "#!/bin/sh\necho \"hello $1 from $(basename \"$AIGIT_EXE\") in $(basename \"$PWD\")\"\nexit 7\n";
+    fs::write(bin.join("aigit-hello"), script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(bin.join("aigit-hello"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    lab.env
+        .push(("PATH".into(), path.to_string_lossy().into_owned()));
+
+    let r = lab.run(&lab.repo(), &["hello", "world"], &[], None);
+    assert_eq!(r.out.trim(), "hello world from aigit in repo");
+    assert_eq!(r.code, 7, "the outside program's exit code is ours");
+
+    let r = lab.run(&lab.repo(), &["no-such-thing"], &[], None);
+    assert_eq!(r.code, 1);
+    assert_eq!(r.json["error"], "usage");
+}
+
+// 和系统有关的代码只在 platform.rs 一处，换系统只改那里。
+#[test]
+fn platform_code_lives_in_one_file() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut checked = 0;
+    for krate in fs::read_dir(&crates).unwrap().flatten() {
+        let Ok(files) = fs::read_dir(krate.path().join("src")) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.file_name().unwrap() == "platform.rs"
+                || path.extension().is_none_or(|e| e != "rs")
+            {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            for word in [
+                "std::os::",
+                "libc::",
+                "cfg(unix",
+                "cfg(windows",
+                "cfg(target_os",
+                "nix::",
+                "/bin/sh",
+            ] {
+                assert!(!text.contains(word), "{} mentions {word}", path.display());
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 9, "looked at {checked} files");
+}
+
+// 同一秒内改了内容、大小没变的文件也要进版本。git 比较文件时间只到秒，
+// 这种改动要靠索引文件自己的时间才认得出来。
+#[test]
+fn same_second_same_size_edits_are_seen() {
+    let lab = Lab::new("racy");
+    // Start early in a second, so that checkout and edit fall into the same one.
+    let into = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_millis()
+    };
+    while into() > 250 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "a");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let first = lab.ok(&w, &["sync"]);
+    let v1 = first["published"]
+        .as_str()
+        .expect("the edit was seen")
+        .to_string();
+    assert_eq!(
+        lab.git(&w, &["show", &format!("{v1}:f.txt")])
+            .lines()
+            .nth(1),
+        Some("a")
+    );
+
+    // The same again, this time right after a snapshot was taken.
+    while into() > 250 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    lab.set_line(&w, "f.txt", 2, "b");
+    lab.ok(&w, &["sync"]);
+    lab.set_line(&w, "f.txt", 2, "c");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let third = lab.ok(&w, &["sync"]);
+    let v3 = third["published"]
+        .as_str()
+        .expect("the edit was seen")
+        .to_string();
+    assert_eq!(
+        lab.git(&w, &["show", &format!("{v3}:f.txt")])
+            .lines()
+            .nth(1),
+        Some("c")
+    );
+    assert!(landed(&lab.ok(&w, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 2), "c");
+    assert_eq!(lab.status(&w), "");
+}
