@@ -203,11 +203,7 @@ fn run(cli: Cli) -> Result<Out> {
             let common = match Store::common_dir(&dir) {
                 Ok(common) => common,
                 Err(_) => {
-                    Git {
-                        common: PathBuf::new(),
-                        work: Some(dir.clone()),
-                    }
-                    .run(&["init", "-q"])?;
+                    Git::around(&dir).run(&["init", "-q"])?;
                     Store::common_dir(&dir)?
                 }
             };
@@ -519,7 +515,7 @@ fn event_line(e: &Value) -> String {
             short(&d["version"]),
             short(&d["main"])
         ),
-        "rejected" => format!("第 {} 号被退回：{}", d["entry"], workdir::rejection(d)),
+        "rejected" => format!("第 {} 号：{}", d["entry"], workdir::rejection(d)),
         "waiting" => format!("第 {} 号：hook 说还要等。{}", d["entry"], s(&d["message"])),
         "noop" => format!("第 {} 号：内容已经在主干里", d["entry"]),
         "canceled" => format!("第 {} 号已取消", d["entry"]),

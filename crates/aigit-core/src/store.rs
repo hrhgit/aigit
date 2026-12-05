@@ -93,10 +93,7 @@ pub fn failpoint(name: &str) {
 impl Store {
     /// The shared git directory of the repository that contains `start`.
     pub fn common_dir(start: &Path) -> Result<PathBuf> {
-        let git = Git {
-            common: PathBuf::new(),
-            work: Some(start.to_path_buf()),
-        };
+        let git = Git::around(start);
         let out = git.exec(
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             &[],

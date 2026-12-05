@@ -1,10 +1,11 @@
 //! Thin wrapper around the `git` program. The kernel never links a git library.
 use crate::error::{Error, Result, err};
 use crate::platform;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -12,6 +13,15 @@ pub struct Git {
     pub common: PathBuf,
     /// A work tree to run in, for the commands that need one.
     pub work: Option<PathBuf>,
+    /// Answers that can never change, such as the tree of a commit named by
+    /// its full id. Starting git is the expensive part of most commands, so
+    /// these are asked once per process.
+    facts: Arc<Mutex<HashMap<String, String>>>,
+}
+
+/// A full object id, as opposed to a name that may point somewhere else later.
+fn is_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +90,13 @@ impl Git {
         Git {
             common: common.into(),
             work: None,
+            facts: Arc::default(),
         }
+    }
+
+    /// Whatever repository `dir` is in, before we know where its git directory is.
+    pub fn around(dir: &Path) -> Git {
+        Git::new(PathBuf::new()).at(dir)
     }
 
     /// The same repository, with commands run inside the work tree `work`.
@@ -88,11 +104,28 @@ impl Git {
         Git {
             common: self.common.clone(),
             work: Some(work.to_path_buf()),
+            facts: self.facts.clone(),
         }
     }
 
+    /// Ask once what cannot change. `None` (it does not exist) is not remembered.
+    fn fact(
+        &self,
+        key: String,
+        ask: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Option<String>> {
+        if let Some(known) = self.facts.lock().unwrap().get(&key) {
+            return Ok(Some(known.clone()));
+        }
+        let answer = ask()?;
+        if let Some(answer) = &answer {
+            self.facts.lock().unwrap().insert(key, answer.clone());
+        }
+        Ok(answer)
+    }
+
     pub fn command(&self) -> Command {
-        let mut c = Command::new("git");
+        let mut c = Command::new(platform::git_program());
         match &self.work {
             Some(w) => c.arg("-C").arg(w),
             None => c.arg("--git-dir").arg(&self.common),
@@ -160,26 +193,30 @@ impl Git {
 
     /// Resolve a name to a commit id, or `None` if it does not exist.
     pub fn rev(&self, spec: &str) -> Result<Option<String>> {
-        let out = self.exec(
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{spec}^{{commit}}"),
-            ],
-            &[],
-            None,
-        )?;
-        Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
+        let ask = || {
+            let name = format!("{spec}^{{commit}}");
+            let out = self.exec(&["rev-parse", "--verify", "--quiet", &name], &[], None)?;
+            Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
+        };
+        if is_id(spec) {
+            self.fact(format!("commit {spec}"), ask)
+        } else {
+            ask()
+        }
     }
 
     pub fn tree_of(&self, commit: &str) -> Result<String> {
-        self.run(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{commit}^{{tree}}"),
-        ])
+        let ask = || {
+            let name = format!("{commit}^{{tree}}");
+            self.run(&["rev-parse", "--verify", "--quiet", &name])
+                .map(Some)
+        };
+        let tree = if is_id(commit) {
+            self.fact(format!("tree {commit}"), ask)?
+        } else {
+            ask()?
+        };
+        Ok(tree.unwrap_or_default())
     }
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
@@ -277,15 +314,23 @@ impl Git {
         if ancestor == of {
             return Ok(true);
         }
-        let out = self.exec(&["merge-base", "--is-ancestor", ancestor, of], &[], None)?;
-        match out.code {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => err(
-                "git",
-                format!("无法比较 {ancestor} 和 {of}：{}", out.stderr.trim()),
-            ),
-        }
+        let ask = || {
+            let out = self.exec(&["merge-base", "--is-ancestor", ancestor, of], &[], None)?;
+            match out.code {
+                0 => Ok(Some("yes".to_string())),
+                1 => Ok(Some("no".to_string())),
+                _ => err(
+                    "git",
+                    format!("无法比较 {ancestor} 和 {of}：{}", out.stderr.trim()),
+                ),
+            }
+        };
+        let answer = if is_id(ancestor) && is_id(of) {
+            self.fact(format!("ancestor {ancestor} {of}"), ask)?
+        } else {
+            ask()?
+        };
+        Ok(answer.as_deref() == Some("yes"))
     }
 
     /// Paths that differ between two trees.
@@ -331,7 +376,20 @@ impl Git {
 
     /// The name recorded on versions: configured, or the login name. Never verified.
     pub fn ident(&self) -> Ident {
-        let get = |k: &str| self.config(k).ok().flatten();
+        let wanted = r"^(aigit|user)\.(name|email)$";
+        let found = self
+            .exec(&["config", "--get-regexp", wanted], &[], None)
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        let get = |key: &str| {
+            // One "key value" per line; where a key is set more than once the last one counts.
+            found
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .filter(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_string())
+                .next_back()
+        };
         let name = get("aigit.name")
             .or_else(|| get("user.name"))
             .or_else(platform::username)
@@ -431,29 +489,12 @@ mod tests {
 
     #[test]
     fn trailers_are_read_from_the_last_paragraph_only() {
-        let message = "title
-
-quoting: 
-Aigit-Version: old
-
-Aigit-Change: c1
-Aigit-Version: v1
-Aigit-Label: a=b
-
-";
-        assert_eq!(trailers(message, "Aigit-Version"), ["v1"]);
-        assert_eq!(trailers(message, "Aigit-Label"), ["a=b"]);
-        assert!(
-            trailers(
-                "title
-
-Aigit-Change: c1
-
-more text
-",
-                "Aigit-Change"
-            )
-            .is_empty()
-        );
+        let quoted = "title\n\nAs the old commit said:\nAigit-Version: old\n";
+        let message =
+            format!("{quoted}\nAigit-Change: c1\nAigit-Version: v1\nAigit-Label: a=b\n\n");
+        assert_eq!(trailers(&message, "Aigit-Version"), ["v1"]);
+        assert_eq!(trailers(&message, "Aigit-Label"), ["a=b"]);
+        let followed_by_text = "title\n\nAigit-Change: c1\n\nmore text\n";
+        assert!(trailers(followed_by_text, "Aigit-Change").is_empty());
     }
 }

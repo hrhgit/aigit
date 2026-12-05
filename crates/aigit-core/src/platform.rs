@@ -6,6 +6,13 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+
+/// The git program to start.
+pub fn git_program() -> &'static Path {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    GIT.get_or_init(imp::git_program)
+}
 
 /// The login name of the current user, if the environment tells us.
 pub fn username() -> Option<String> {
@@ -78,13 +85,62 @@ mod imp {
     pub fn hook_command(path: &Path) -> Command {
         Command::new(path)
     }
+    pub fn git_program() -> std::path::PathBuf {
+        "git".into()
+    }
 }
 
 #[cfg(windows)]
 mod imp {
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    fn on_path(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    }
+
+    /// Git for Windows puts a small launcher on PATH (`…\cmd\git.exe`) that
+    /// starts the real program. Starting the real one ourselves halves the
+    /// cost of every call.
+    pub fn git_program() -> PathBuf {
+        if let Some(launcher) = on_path("git.exe")
+            && let Some(dir) = launcher.parent()
+            && dir
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
+            && let Some(root) = dir.parent()
+        {
+            for arch in ["mingw64", "clangarm64", "mingw32"] {
+                let real = root.join(arch).join("bin").join("git.exe");
+                if real.is_file() {
+                    return real;
+                }
+            }
+        }
+        "git".into()
+    }
+
+    /// The `sh` that comes with git. It is usually not on PATH outside Git Bash.
+    fn shell() -> PathBuf {
+        if let Some(sh) = on_path("sh.exe") {
+            return sh;
+        }
+        let git = on_path("git.exe");
+        // …\cmd\git.exe, …\bin\git.exe or …\mingw64\bin\git.exe: sh is one or two levels up.
+        let near = git.iter().flat_map(|g| g.ancestors().skip(2).take(2));
+        for root in near {
+            for dir in ["bin", "usr\\bin"] {
+                let sh = root.join(dir).join("sh.exe");
+                if sh.is_file() {
+                    return sh;
+                }
+            }
+        }
+        "sh".into()
+    }
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -111,7 +167,7 @@ mod imp {
     pub fn hook_command(path: &Path) -> Command {
         // A hook without an extension is a script: run it with the sh that ships with git.
         if path.extension().is_none() {
-            let mut cmd = Command::new("sh");
+            let mut cmd = Command::new(shell());
             cmd.arg(path);
             cmd
         } else {
