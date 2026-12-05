@@ -131,7 +131,6 @@ pub fn publish(
     }
     // Submodule pointers are not carried: a version may not add, move or drop one.
     let links: Vec<String> = store
-        .git
         .changed(&store.git.tree_of(&base)?, &info.tree)?
         .into_iter()
         .filter_map(|(path, link)| link.then_some(path))

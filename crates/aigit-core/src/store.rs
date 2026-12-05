@@ -3,7 +3,7 @@
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Merge, trailers};
+use crate::git::{Git, Merge, is_id, trailers};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS merges(
   base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,
   conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(base, ours, theirs));
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS diffs(
+  a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
+  time INTEGER NOT NULL, PRIMARY KEY(a, b));
 ";
 
 pub fn now() -> i64 {
@@ -191,6 +194,8 @@ impl Store {
                 );
             }
         }
+        // A table that only remembers answers may be newer than this center.
+        db.execute_batch(SCHEMA)?;
         let main_branch = git
             .config("aigit.main")?
             .unwrap_or_else(|| "main".to_string());
@@ -319,6 +324,7 @@ impl Store {
                     event(db, "main_advanced", None, data)?;
                 }
                 db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
+                db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
                 meta_set(db, "last_main", &main)?;
                 mark_stale(db, "")?;
                 Ok(true)
@@ -366,6 +372,56 @@ impl Store {
             params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()],
         )?;
         Ok(merged)
+    }
+
+    /// What differs between two trees, remembered like merges are: each
+    /// path, and whether it is a submodule pointer on either side. Every
+    /// conflict check wants this for every open change.
+    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+        if a == b || !(is_id(a) && is_id(b)) {
+            return self.git.changed(a, b);
+        }
+        let known: Option<(String, String)> = self
+            .db
+            .query_row(
+                "SELECT paths, links FROM diffs WHERE a=?1 AND b=?2",
+                [a, b],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((paths, links)) = known {
+            let paths: Vec<String> = serde_json::from_str(&paths)?;
+            let links: HashSet<String> = serde_json::from_str(&links)?;
+            return Ok(paths
+                .into_iter()
+                .map(|p| {
+                    let link = links.contains(&p);
+                    (p, link)
+                })
+                .collect());
+        }
+        let found = self.git.changed(a, b)?;
+        let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+        let links: Vec<&str> = found
+            .iter()
+            .filter_map(|(p, link)| link.then_some(p.as_str()))
+            .collect();
+        self.db.execute(
+            "INSERT OR IGNORE INTO diffs(a, b, paths, links, time) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                a,
+                b,
+                serde_json::to_string(&paths)?,
+                serde_json::to_string(&links)?,
+                now()
+            ],
+        )?;
+        Ok(found)
+    }
+
+    /// Paths that differ between two trees.
+    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        Ok(self.changed(a, b)?.into_iter().map(|(p, _)| p).collect())
     }
 }
 

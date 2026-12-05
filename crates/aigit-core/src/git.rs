@@ -2,9 +2,9 @@
 use crate::error::{Error, Result, err};
 use crate::platform;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug)]
@@ -17,11 +17,98 @@ pub struct Git {
     /// its full id. Starting git is the expensive part of most commands, so
     /// these are asked once per process.
     facts: Arc<Mutex<HashMap<String, String>>>,
+    /// One git that stays running and answers questions about names and
+    /// objects over a pipe. A command asks dozens of them, and starting a
+    /// git for each costs far more than the answers (tens of milliseconds
+    /// apiece on Windows).
+    asker: Arc<Mutex<Asker>>,
 }
 
+/// So many remembered answers, and they are dropped: a queue runner under
+/// steady load would otherwise collect them without end.
+const FACTS_MAX: usize = 50_000;
+
 /// A full object id, as opposed to a name that may point somewhere else later.
-fn is_id(text: &str) -> bool {
+pub fn is_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A name that means the same wherever it is asked: an id, a branch, or a
+/// ref of our own. `HEAD` and the like depend on the work tree and are not.
+/// It travels as one line of text, so it must be one plain word.
+fn shared(name: &str) -> bool {
+    let plain = name.bytes().all(|b| b > b' ' && b != 0x7f);
+    plain && (is_id(name) || name.starts_with("refs/heads/") || name.starts_with("refs/aigit/"))
+}
+
+#[derive(Debug, Default)]
+enum Asker {
+    #[default]
+    NotStarted,
+    Running(Batch),
+    /// It did not start, or stopped making sense. Every question then
+    /// starts a git of its own, as if this had never existed.
+    Unusable,
+}
+
+/// `git cat-file --batch-command`: one line in, one answer out.
+#[derive(Debug)]
+struct Batch {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Batch {
+    /// Id, type and size of what `name` means. `None`: there is no such object.
+    fn ask(&mut self, verb: &str, name: &str) -> std::io::Result<Option<(String, usize)>> {
+        let odd = |line: &str| std::io::Error::other(format!("git cat-file answered {line:?}"));
+        let stdin = self.stdin.as_mut().ok_or_else(|| odd(""))?;
+        writeln!(stdin, "{verb} {name}")?;
+        stdin.flush()?;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        let line = line.trim_end_matches('\n');
+        let absent = line
+            .strip_suffix(" missing")
+            .or_else(|| line.strip_suffix(" ambiguous"));
+        if let Some(asked) = absent {
+            // It repeats the name. Anything else is an answer to another question.
+            return if asked == name {
+                Ok(None)
+            } else {
+                Err(odd(line))
+            };
+        }
+        let mut words = line.split(' ');
+        let (id, _kind, size) = (words.next(), words.next(), words.next());
+        match (id, size.and_then(|s| s.parse().ok()), words.next()) {
+            (Some(id), Some(size), None) if is_id(id) => Ok(Some((id.to_string(), size))),
+            _ => Err(odd(line)),
+        }
+    }
+
+    fn id(&mut self, name: &str) -> std::io::Result<Option<String>> {
+        Ok(self.ask("info", name)?.map(|(id, _)| id))
+    }
+
+    fn contents(&mut self, name: &str) -> std::io::Result<Option<String>> {
+        let Some((_, size)) = self.ask("contents", name)? else {
+            return Ok(None);
+        };
+        let mut body = vec![0; size + 1]; // the object, then a line break
+        self.stdout.read_exact(&mut body)?;
+        body.pop();
+        Ok(Some(String::from_utf8_lossy(&body).into_owned()))
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        self.stdin = None; // end of input; it only ever reads, so stopping it is harmless
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +178,7 @@ impl Git {
             common: common.into(),
             work: None,
             facts: Arc::default(),
+            asker: Arc::default(),
         }
     }
 
@@ -105,6 +193,7 @@ impl Git {
             common: self.common.clone(),
             work: Some(work.to_path_buf()),
             facts: self.facts.clone(),
+            asker: self.asker.clone(),
         }
     }
 
@@ -119,14 +208,86 @@ impl Git {
         }
         let answer = ask()?;
         if let Some(answer) = &answer {
-            self.facts.lock().unwrap().insert(key, answer.clone());
+            self.learn(key, answer.clone());
         }
         Ok(answer)
     }
 
+    fn learn(&self, key: String, answer: String) {
+        let mut facts = self.facts.lock().unwrap();
+        if facts.len() >= FACTS_MAX {
+            facts.clear();
+        }
+        facts.insert(key, answer);
+    }
+
+    /// Put a question about `name` to the git that stays running. `None`:
+    /// it is not there to be asked, or may not be asked about this name; the
+    /// caller starts a git of its own.
+    fn batch<T>(
+        &self,
+        name: &str,
+        ask: impl FnOnce(&mut Batch) -> std::io::Result<T>,
+    ) -> Option<T> {
+        if !shared(name) || self.common.as_os_str().is_empty() {
+            return None;
+        }
+        let mut asker = self.asker.lock().unwrap();
+        if matches!(*asker, Asker::NotStarted) {
+            *asker = self.start_batch().map_or(Asker::Unusable, Asker::Running);
+        }
+        let Asker::Running(batch) = &mut *asker else {
+            return None;
+        };
+        match ask(batch) {
+            Ok(answer) => Some(answer),
+            Err(_) => {
+                *asker = Asker::Unusable;
+                None
+            }
+        }
+    }
+
+    fn start_batch(&self) -> Option<Batch> {
+        if std::env::var_os("AIGIT_NO_BATCH").is_some() {
+            return None; // tests: everything must also work one git per question
+        }
+        let mut c = self.command_in(None);
+        c.args(["cat-file", "--batch-command"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().ok()?;
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take()?);
+        Some(Batch {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    /// Let the git that stays running go; the next question starts another.
+    /// For before a long wait: it would sit there with the repository's
+    /// files open, and on Windows git cannot tidy up files that are open.
+    pub fn rest(&self) {
+        let mut asker = self.asker.lock().unwrap();
+        if matches!(*asker, Asker::Running(_)) {
+            *asker = Asker::NotStarted;
+        }
+    }
+
+    /// Whether a git is running now to answer questions. For tests.
+    pub fn has_running_git(&self) -> bool {
+        matches!(*self.asker.lock().unwrap(), Asker::Running(_))
+    }
+
     pub fn command(&self) -> Command {
+        self.command_in(self.work.as_deref())
+    }
+
+    fn command_in(&self, work: Option<&Path>) -> Command {
         let mut c = Command::new(platform::git_program());
-        match &self.work {
+        match work {
             Some(w) => c.arg("-C").arg(w),
             None => c.arg("--git-dir").arg(&self.common),
         };
@@ -195,6 +356,11 @@ impl Git {
     pub fn rev(&self, spec: &str) -> Result<Option<String>> {
         let ask = || {
             let name = format!("{spec}^{{commit}}");
+            if let Some(Some(id)) = self.batch(spec, |b| b.id(&name)) {
+                return Ok(Some(id));
+            }
+            // Also when the running git says there is no such thing: that
+            // answer is rare, and a git of its own confirms it.
             let out = self.exec(&["rev-parse", "--verify", "--quiet", &name], &[], None)?;
             Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
         };
@@ -208,6 +374,9 @@ impl Git {
     pub fn tree_of(&self, commit: &str) -> Result<String> {
         let ask = || {
             let name = format!("{commit}^{{tree}}");
+            if let Some(Some(id)) = self.batch(commit, |b| b.id(&name)) {
+                return Ok(Some(id));
+            }
             self.run(&["rev-parse", "--verify", "--quiet", &name])
                 .map(Some)
         };
@@ -220,14 +389,18 @@ impl Git {
     }
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
-        let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
-        if out.code != 0 {
-            return err("not_found", format!("找不到提交 {sha}"));
-        }
-        let (head, message) = out
-            .stdout
-            .split_once("\n\n")
-            .unwrap_or((out.stdout.as_str(), ""));
+        let name = format!("{sha}^{{commit}}");
+        let text = match self.batch(sha, |b| b.contents(&name)) {
+            Some(Some(text)) => text,
+            _ => {
+                let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
+                if out.code != 0 {
+                    return err("not_found", format!("找不到提交 {sha}"));
+                }
+                out.stdout
+            }
+        };
+        let (head, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
         let mut info = CommitInfo {
             sha: sha.to_string(),
             tree: String::new(),
@@ -331,6 +504,34 @@ impl Git {
             ask()?
         };
         Ok(answer.as_deref() == Some("yes"))
+    }
+
+    /// The best common ancestor of two commits, or `None` when their
+    /// histories have nothing in common.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        if a == b {
+            return Ok(Some(a.to_string()));
+        }
+        let ask = || {
+            let out = self.exec(&["merge-base", a, b], &[], None)?;
+            let base = out.stdout.trim();
+            match out.code {
+                0 if !base.is_empty() => Ok(Some(base.to_string())),
+                0 | 1 => Ok(None),
+                _ => err("git", format!("无法比较 {a} 和 {b}：{}", out.stderr.trim())),
+            }
+        };
+        if !(is_id(a) && is_id(b)) {
+            return ask();
+        }
+        let base = self.fact(format!("fork {a} {b}"), ask)?;
+        if let Some(base) = &base {
+            // It says this much as well, and both are asked right after.
+            for of in [a, b] {
+                self.learn(format!("ancestor {base} {of}"), "yes".to_string());
+            }
+        }
+        Ok(base)
     }
 
     /// What differs between two trees: each path, and whether it is a

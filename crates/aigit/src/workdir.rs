@@ -5,12 +5,13 @@
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
 use aigit_core::error::{Error, Result, err};
-use aigit_core::git::Git;
+use aigit_core::git::{Git, Ident};
 use aigit_core::queue::MainCheckout;
 use aigit_core::store::{Store, failpoint, now, usable_dir};
 use aigit_core::{platform, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -69,6 +70,10 @@ pub struct WorkDir {
     pub git: Git,
     pub state: State,
     lock: Option<File>,
+    /// HEAD and the branch it is on. Asked once: while a command holds the
+    /// directory's lock, it is the only one of ours that moves them.
+    at: RefCell<Option<(String, Option<String>)>>,
+    ident: OnceCell<Ident>,
 }
 
 pub fn ask(store: &Store, req: Value) -> Result<Value> {
@@ -115,6 +120,28 @@ fn test_edit(root: &Path) {
         && let Some((path, content)) = spec.split_once('=')
     {
         let _ = fs::write(root.join(path), content);
+    }
+}
+
+/// Test hook: stop at a named point until the test says go, so that it can
+/// put something of its own between two steps. `AIGIT_TEST_PAUSE` is
+/// `<point>=<directory>`: the file `reached` appears there, and `go` is waited
+/// for (and taken away, so the same point stops again next time).
+fn test_pause(point: &str) {
+    let Ok(spec) = std::env::var("AIGIT_TEST_PAUSE") else {
+        return;
+    };
+    let Some((name, dir)) = spec.split_once('=') else {
+        return;
+    };
+    if name != point {
+        return;
+    }
+    let dir = Path::new(dir);
+    let _ = fs::write(dir.join("reached"), "");
+    let until = Instant::now() + Duration::from_secs(30);
+    while fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -189,6 +216,8 @@ impl WorkDir {
             gitdir,
             state: State::default(),
             lock: Some(lock),
+            at: RefCell::new(None),
+            ident: OnceCell::new(),
         };
         wd.load();
         Ok(wd)
@@ -216,21 +245,45 @@ impl WorkDir {
     fn resume(&mut self) -> Result<()> {
         self.lock = Some(lock_file(&self.gitdir.join(LOCK), true)?);
         self.load();
+        self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
     }
 
+    /// The commit HEAD is at and the branch it is on, from one git.
+    fn position(&self) -> Result<(String, Option<String>)> {
+        if let Some(known) = self.at.borrow().as_ref() {
+            // One program moves this directory's HEAD from outside while a
+            // command runs here: the queue, which takes a checkout of main
+            // off its branch. It leaves its marker first, so with the marker
+            // there, "on a branch" has to be asked again.
+            if known.1.is_none() || !self.gitdir.join(PARKED).exists() {
+                return Ok(known.clone());
+            }
+        }
+        let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
+        let out = self.git.exec(&ask, &[], None)?;
+        let mut lines = out.stdout.lines();
+        // The commit, then the full name of the branch, or `HEAD` when detached.
+        let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
+            return err("no_head", "这个目录还没有任何提交");
+        };
+        let at = (head.to_string(), (name != "HEAD").then(|| name.to_string()));
+        self.at.replace(Some(at.clone()));
+        Ok(at)
+    }
+
     fn head(&self) -> Result<String> {
-        self.git
-            .rev("HEAD")?
-            .ok_or_else(|| Error::new("no_head", "这个目录还没有任何提交"))
+        Ok(self.position()?.0)
     }
 
     /// The branch HEAD is on, as a full ref name; `None` when detached.
     fn branch(&self) -> Result<Option<String>> {
-        let out = self
-            .git
-            .exec(&["symbolic-ref", "--quiet", "HEAD"], &[], None)?;
-        Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
+        Ok(self.position()?.1)
+    }
+
+    /// The name versions made here are recorded under.
+    fn ident(&self) -> Ident {
+        self.ident.get_or_init(|| self.git.ident()).clone()
     }
 
     fn parked(&self) -> Option<Parked> {
@@ -301,14 +354,14 @@ impl WorkDir {
             self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
             self.save()?;
         }
-        let out = store
+        let main = store
             .git
-            .exec(&["merge-base", &head, &store.main_ref()], &[], None)?;
-        let base = out.stdout.trim();
-        if out.code != 0 || base.is_empty() {
-            return err("unrelated", "这个目录的历史和主干没有共同的提交");
-        }
-        Ok(base.to_string())
+            .rev(&store.main_ref())?
+            .ok_or_else(|| Error::new("no_main", "主干分支不存在"))?;
+        store
+            .git
+            .merge_base(&head, &main)?
+            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))
     }
 
     /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
@@ -352,12 +405,22 @@ impl WorkDir {
                 from,
             ])?,
         };
+        self.at
+            .replace(Some((to.to_string(), branch.map(str::to_string))));
         Ok(())
     }
 
-    /// Put a parked checkout back on its branch. Safe only while nobody can
-    /// move the branch, so it needs the queue lock.
-    fn attach(&self, store: &Store, p: &Parked, main: &str, have_queue_lock: bool) -> Result<bool> {
+    /// Put a parked checkout back on its branch, from the commit `from` it
+    /// is on. Safe only while nobody can move the branch, so it needs the
+    /// queue lock.
+    fn attach(
+        &self,
+        store: &Store,
+        p: &Parked,
+        main: &str,
+        from: &str,
+        have_queue_lock: bool,
+    ) -> Result<bool> {
         let _guard = if have_queue_lock {
             None
         } else {
@@ -381,8 +444,29 @@ impl WorkDir {
         if store.git.rev(&p.branch)?.as_deref() != Some(main) {
             return Ok(false);
         }
+        test_pause("attach");
+        // Only if HEAD is still where this command saw it. Someone may have
+        // committed here meanwhile, and pointing HEAD at the branch would
+        // leave that commit behind.
+        let step = [
+            "update-ref",
+            "--no-deref",
+            "-m",
+            "aigit sync",
+            "HEAD",
+            main,
+            from,
+        ];
+        if self.git.exec(&step, &[], None)?.code != 0 {
+            return err(
+                "changed",
+                "这个目录的 HEAD 在命令进行中被动过，没有把它挂回分支；再运行一次 aigit sync",
+            );
+        }
         self.git
             .run(&["symbolic-ref", "-m", "aigit sync", "HEAD", &p.branch])?;
+        self.at
+            .replace(Some((main.to_string(), Some(p.branch.clone()))));
         let _ = fs::remove_file(self.gitdir.join(PARKED));
         Ok(true)
     }
@@ -408,8 +492,10 @@ impl WorkDir {
         } else {
             None
         };
+        // Where the two histories meet says which of them contains the other.
+        let fork = store.git.merge_base(&head, &main)?;
         if branch.as_deref() == Some(store.main_ref().as_str())
-            || store.git.is_ancestor(&main, &head)?
+            || fork.as_deref() == Some(main.as_str())
         {
             // HEAD already contains that commit: main is checked out here (the
             // branch is never moved from this side), or an earlier run moved
@@ -417,18 +503,19 @@ impl WorkDir {
             if let Some(p) = &parked
                 && head == main
             {
-                self.attach(store, p, &main, have_queue_lock)?;
+                self.attach(store, p, &main, &head, have_queue_lock)?;
             }
             self.state.merging = None;
             return self.save();
         }
-        let on_main_line = store.git.is_ancestor(&head, &main)?;
+        let on_main_line = fork.as_deref() == Some(head.as_str());
         let new_head = if on_main_line {
             main.clone()
         } else {
             // The directory has commits of its own: join them with main. What
             // was committed stays committed, what was not stays uncommitted.
-            let fork = store.git.run(&["merge-base", &head, &main])?;
+            let fork =
+                fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
             let (fork, ours, theirs) = (
                 store.git.tree_of(&fork)?,
                 store.git.tree_of(&head)?,
@@ -443,7 +530,7 @@ impl WorkDir {
             let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
             store
                 .git
-                .commit_tree(&joined, &[&head, &main], &message, &self.git.ident(), now())?
+                .commit_tree(&joined, &[&head, &main], &message, &self.ident(), now())?
         };
         // git's index first, HEAD second. Stopped in between, the record is
         // still there and the next run does both again. The other order could
@@ -455,7 +542,7 @@ impl WorkDir {
         failpoint("merge_index");
         match (&parked, on_main_line) {
             (Some(p), true) => {
-                if !self.attach(store, p, &main, have_queue_lock)? {
+                if !self.attach(store, p, &main, &head, have_queue_lock)? {
                     self.move_head(None, &main, &head)?; // still parked, but on the newer commit
                 }
             }
@@ -538,6 +625,17 @@ impl WorkDir {
         {
             return Ok(None);
         }
+        // A change of ours without a version of ours: a publish that died on
+        // the way. (`sync` has been through `adopt`, which notes it as well.)
+        if !force
+            && self.state.last_version.is_none()
+            && let Some(change) = self.state.change.clone()
+            && let Ok(st) = ask(store, json!({"op": "status", "change": change}))
+            && st["change"]["state"] == "open"
+            && self.recall(&st["version"], tree, base)?
+        {
+            return Ok(None);
+        }
         if self.state.change.is_none() {
             if store.git.tree_of(base)? == tree {
                 return Ok(None); // nothing differs from main: there is no change to speak of
@@ -553,7 +651,7 @@ impl WorkDir {
         }
         let commit = store
             .git
-            .commit_tree(tree, &[base], &message, &self.git.ident(), now())?;
+            .commit_tree(tree, &[base], &message, &self.ident(), now())?;
         let previous = self.state.last_version.clone().unwrap_or_default();
         let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title});
         if let Err(e) = ask(store, req) {
@@ -573,6 +671,22 @@ impl WorkDir {
         self.state.last_base = Some(base.to_string());
         self.save()?;
         Ok(Some(commit))
+    }
+
+    /// Our own publish was recorded, but we did not live to note it: note it
+    /// now. Returns whether the files are still what it recorded, so that
+    /// there is nothing new to record. (Recording them again would make a
+    /// second version of the same content whenever the clock has moved on.)
+    fn recall(&mut self, latest: &Value, tree: &str, base: &str) -> Result<bool> {
+        let Some(commit) = latest["commit"].as_str() else {
+            return Ok(false);
+        };
+        let same = latest["tree"] == tree && latest["base"] == base;
+        self.state.last_version = Some(commit.to_string());
+        self.state.last_tree = same.then(|| tree.to_string());
+        self.state.last_base = same.then(|| base.to_string());
+        self.save()?;
+        Ok(same)
     }
 
     /// Someone else published a newer version of this directory's change (a
@@ -596,11 +710,7 @@ impl WorkDir {
         }
         let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
-            // Our own publish was recorded, but we did not live to note it.
-            self.state.last_version = Some(commit.to_string());
-            self.state.last_tree = None;
-            self.state.last_base = None;
-            self.save()?;
+            self.recall(latest, tree, base)?;
             return Ok(Adopt::No);
         };
         let my_base = self
@@ -631,7 +741,7 @@ impl WorkDir {
         self.state.last_tree = Some(their_tree);
         self.state.last_base = Some(their_base);
         self.save()?;
-        Ok(Adopt::Done)
+        Ok(Adopt::Done(merged.tree))
     }
 
     /// Bring a parked checkout of main to where main is now, and back onto its branch.
@@ -646,7 +756,7 @@ impl WorkDir {
         if !self.state.unresolved.is_empty() || self.git_busy().is_some() {
             return Ok(()); // being worked on by hand; its own next command catches up
         }
-        let main = store.reconcile()?;
+        let mut main = store.reconcile()?;
         let tree = self.snapshot()?;
         self.finalize(store, &tree, have_queue_lock)?;
         if self.parked().is_none() {
@@ -659,9 +769,10 @@ impl WorkDir {
                 store,
                 json!({"op": "merge", "change": self.state.change, "tree": tree, "base": base}),
             )?;
-            if m["main"] != json!(main) || !strings(&m["conflicts"]).is_empty() {
+            if !strings(&m["conflicts"]).is_empty() {
                 return Ok(()); // stays parked; `aigit sync` there explains
             }
+            main = text(&m["main"]); // the main this merge was made with
             now_tree = text(&m["tree"]);
             self.apply(&tree, &now_tree)?;
         }
@@ -676,7 +787,8 @@ impl WorkDir {
 
 enum Adopt {
     No,
-    Done,
+    /// Taken in; the files now contain this tree.
+    Done(String),
     Conflict(Vec<String>),
 }
 
@@ -688,26 +800,29 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
     wd.check_resolved()?;
     let mut out = Outcome::default();
     let mut force = force;
+    let mut main = store.reconcile()?;
+    // The files are read once. After that, what they contain changes only
+    // by what this command itself puts into them, and that it knows.
+    let mut tree = wd.snapshot()?;
     let mut round = 0;
-    let (main, base, tree) = loop {
+    let base = loop {
         round += 1;
         if round > 8 {
-            return err("busy", "主干一直在变，稍后再试");
+            return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
-        let main = store.reconcile()?;
-        let tree = wd.snapshot()?;
         wd.finalize(store, &tree, false)?;
         let base = wd.base(store)?;
         match wd.adopt(store, &tree, &base, markers)? {
             Adopt::No => {}
             Adopt::Conflict(paths) => {
                 out.pending = paths;
-                break (main, base, tree);
+                break base;
             }
-            Adopt::Done => {
+            Adopt::Done(taken) => {
+                tree = taken;
                 out.merged = true;
                 if !wd.state.unresolved.is_empty() {
-                    break (main, base, tree);
+                    break base;
                 }
                 continue;
             }
@@ -725,30 +840,38 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
             }
         }
         if base == main {
-            break (main, base, tree);
+            break base;
         }
+        test_pause("merge");
         let m = ask(
             store,
             json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
         )?;
-        if m["main"] != json!(main) {
-            continue;
+        // Main may have moved since we looked. The main this merge was made
+        // with is the one we take in, and there we stop: a main that keeps
+        // moving could be chased for ever, and the queue forms its candidate
+        // on the newest main whatever this directory is based on.
+        main = text(&m["main"]);
+        if base == main {
+            break base;
         }
         let conflicts = strings(&m["conflicts"]);
         if !conflicts.is_empty() && !markers {
             out.pending = conflicts;
-            break (main, base, tree);
+            break base;
         }
-        wd.apply(&tree, &text(&m["tree"]))?;
+        let merged = text(&m["tree"]);
+        wd.apply(&tree, &merged)?;
+        out.merged |= merged != tree;
+        tree = merged;
         wd.state.merging = Some(Merging {
             main: main.clone(),
             head: wd.head()?,
         });
         wd.state.unresolved = conflicts;
         wd.save()?;
-        out.merged |= m["tree"] != json!(tree);
         if !wd.state.unresolved.is_empty() {
-            break (main, base, tree);
+            break base;
         }
         // Next round: move HEAD, and publish the version on its new base.
     };
@@ -801,6 +924,7 @@ pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Valu
 
 /// What the directory and its change look like now.
 pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Result<Value> {
+    test_pause("report");
     let main = store.reconcile()?;
     let base = wd.base(store)?;
     let change = wd
@@ -929,6 +1053,7 @@ pub fn land(
         return Ok((json!({"entry": entry}), 0));
     }
     wd.pause();
+    store.git.rest(); // the wait may be long, and asks git nothing
     let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));
     wd.resume()?;
     let entry = waited?;
@@ -1006,13 +1131,10 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     let main_tree = store.git.tree_of(&main)?;
     let head = wd.head()?;
     let branch = wd.branch()?;
-    let backup = store.git.commit_tree(
-        &tree,
-        &[&head],
-        "aigit: 放弃前的备份\n",
-        &wd.git.ident(),
-        now(),
-    )?;
+    let backup =
+        store
+            .git
+            .commit_tree(&tree, &[&head], "aigit: 放弃前的备份\n", &wd.ident(), now())?;
     store
         .git
         .update_ref(&format!("refs/aigit/abandoned/{backup}"), &backup, None)?;

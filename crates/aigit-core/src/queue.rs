@@ -173,9 +173,15 @@ pub fn has_work(store: &Store) -> Result<bool> {
 pub trait MainCheckout {
     /// Right before main is moved: make the checkout of main stay where it is.
     fn park(&mut self, store: &Store) -> Result<()>;
-    /// After the attempt, and when a runner starts: bring parked checkouts to main.
+    /// Bring parked checkouts to main. Asked for when a runner starts, when
+    /// the queue is empty, and now and then while it is not.
     fn follow(&mut self, store: &Store);
 }
+
+/// While requests keep coming, checkouts of main are brought along this
+/// often, not after every landing: it takes a pass over all their files, and
+/// everyone in line would wait for it each time.
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
 /// For a center nobody has checked out.
 pub struct NoCheckout;
@@ -217,11 +223,20 @@ pub fn run(store: &Store, view: &mut dyn MainCheckout) -> Result<Value> {
         if store.reconcile().is_ok() {
             view.follow(store); // a runner that died may have left a checkout parked
         }
+        let mut followed = Instant::now();
+        let mut cost = Duration::ZERO;
         while let Some(id) = next_queued(&store.db)? {
             if let Err(e) = step(store, id, view) {
                 give_up(store, id, &e)?;
             }
             processed += 1;
+            // Rarer still when following is slow: at most a tenth of the time goes to it.
+            if followed.elapsed() >= FOLLOW_EVERY.max(cost * 10) {
+                let start = Instant::now();
+                view.follow(store);
+                cost = start.elapsed();
+                followed = Instant::now();
+            }
         }
         view.follow(store);
         drop(lock);
@@ -360,8 +375,7 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
     })?;
     if claimed {
         failpoint("after_candidate");
-        let paths = store.git.changed_paths(&main_tree, &merged.tree)?;
-        match ask_hook(store, &e, &v, &main, &candidate, &merged.tree, &paths)? {
+        match ask_hook(store, &e, &v, &main, &candidate, [&main_tree, &merged.tree])? {
             Decision::Canceled => {}
             Decision::Deny(why) => finish(store, &e, "rejected", "hook", json!({"message": why, "candidate": candidate}))?,
             Decision::Pending(why) => store.write(|db| {
@@ -395,7 +409,6 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
                         failpoint("after_land");
                         store.reconcile()?; // records the landing and marks the entry
                     }
-                    view.follow(store);
                     if !landed && e.attempts + 1 >= MAX_ATTEMPTS {
                         finish(store, &e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;
                     } else if !landed {
@@ -447,20 +460,23 @@ enum Decision {
     Canceled,
 }
 
-/// Ask `hooks/pre-land` about one exact candidate. No hook: allow.
-/// Timeout, crash, or failure to start: deny.
+/// Ask `hooks/pre-land` about one exact candidate, which turns the tree of
+/// main (`trees[0]`) into `trees[1]`. No hook: allow. Timeout, crash, or
+/// failure to start: deny.
 fn ask_hook(
     store: &Store,
     e: &Entry,
     v: &Version,
     main: &str,
     candidate: &str,
-    tree: &str,
-    paths: &[String],
+    trees: [&str; 2],
 ) -> Result<Decision> {
     let Some(hook) = platform::find_hook(&store.dir.join("hooks"), "pre-land") else {
         return Ok(Decision::Allow);
     };
+    let [main_tree, tree] = trees;
+    let paths = store.changed_paths(main_tree, tree)?;
+    store.git.rest(); // a hook may run for a long time
     let title: String = store
         .db
         .query_row("SELECT title FROM changes WHERE id=?1", [&e.change], |r| {

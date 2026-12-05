@@ -8,6 +8,8 @@ use crate::store::{Store, event, meta_get, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::fs::File;
+use std::time::{Duration, Instant};
 
 /// What a merge needs to know about one version.
 #[derive(Clone, Debug)]
@@ -57,19 +59,33 @@ pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
 /// landing yet, the landed version's tree is the right base: what is new in
 /// this version is its difference from what already landed.
 pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
-    let landed: Option<(String, String)> = store
+    let landed: Option<(i64, String, String)> = store
         .db
         .query_row(
-            "SELECT l.main_commit, lv.tree FROM landings l JOIN versions lv ON lv.commit_sha=l.version
+            "SELECT l.rowid, l.main_commit, lv.tree FROM landings l JOIN versions lv ON lv.commit_sha=l.version
              WHERE l.change_id=?1 AND lv.seq<=?2 ORDER BY l.rowid DESC LIMIT 1",
             params![v.change, v.seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    if let Some((main_commit, landed_tree)) = landed
-        && !store.git.is_ancestor(&main_commit, &v.base)?
-    {
-        return Ok(landed_tree);
+    if let Some((row, main_commit, landed_tree)) = landed {
+        // Landings are recorded in the order they have in main. A base that
+        // is a landing itself is placed by that order, without asking git.
+        let base_row: Option<i64> = store
+            .db
+            .query_row(
+                "SELECT rowid FROM landings WHERE main_commit=?1",
+                [&v.base],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let contained = match base_row {
+            Some(base_row) => row <= base_row,
+            None => store.git.is_ancestor(&main_commit, &v.base)?,
+        };
+        if !contained {
+            return Ok(landed_tree);
+        }
     }
     store.git.tree_of(&v.base)
 }
@@ -101,6 +117,26 @@ struct Found {
 /// transaction. The notes that were there when we started are removed when
 /// our result is written: what they asked for is in it.
 pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
+    // One at a time: the next finds the merges of the one before already
+    // worked out, where two at once would each work them all out. It is
+    // advice, so nobody waits long for it: after a while, go ahead regardless.
+    let lock = refresh_lock(store)?;
+    let until = Instant::now() + Duration::from_secs(2);
+    while lock.try_lock().is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    refresh_locked(store, scope)
+}
+
+fn refresh_lock(store: &Store) -> Result<File> {
+    Ok(File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(store.dir.join("refresh.lock"))?)
+}
+
+fn refresh_locked(store: &Store, scope: Option<&str>) -> Result<()> {
     let owed: i64 = store
         .db
         .query_row("SELECT COALESCE(MAX(id), 0) FROM stale", [], |r| r.get(0))?;
@@ -110,7 +146,7 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
     let main_tree = store.git.tree_of(&main)?;
     let shape = |latest: Latest| -> Result<Shape> {
         let base_tree = effective_base(store, &latest)?;
-        let paths = store.git.changed_paths(&base_tree, &latest.tree)?;
+        let paths = store.changed_paths(&base_tree, &latest.tree)?;
         let onto_main = store.merge3(&base_tree, &latest.tree, &main_tree)?;
         Ok(Shape {
             latest,
@@ -194,11 +230,22 @@ pub fn catch_up(store: &Store) {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
     let Ok(owed) = owed() else { return };
+    if owed.is_empty() {
+        return;
+    }
+    // Someone is refreshing right now, so they are alive. What they do not
+    // cover keeps its note, and the next command looks again.
+    let Ok(lock) = refresh_lock(store) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
     if owed.iter().any(String::is_empty) {
-        let _ = refresh(store, None);
+        let _ = refresh_locked(store, None);
     } else {
         for change in owed {
-            let _ = refresh(store, Some(&change));
+            let _ = refresh_locked(store, Some(&change));
         }
     }
 }

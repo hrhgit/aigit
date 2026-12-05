@@ -90,7 +90,8 @@ fn two_directories_land_one_after_the_other() {
     assert!(body.contains("Aigit-Label: agent=claude"), "{body}");
     assert_eq!(lab.on_main("sub/new.txt"), "new");
 
-    // The checkout of main went along.
+    // The checkout of main goes along, a moment after the landing is reported.
+    lab.settle();
     assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
     assert_eq!(lab.status(&lab.repo()), "");
     assert_eq!(lab.read(&lab.repo(), "sub/new.txt"), "new\n");
@@ -449,6 +450,7 @@ fn snapshots_follow_gitignore_and_see_deletions() {
     );
     assert_eq!(lab.read(&w, "build/out.bin"), "noise\n");
     assert_eq!(lab.status(&w), "");
+    lab.settle();
     assert!(
         !lab.repo().join("g.txt").exists(),
         "the deletion reached the checkout of main"
@@ -836,4 +838,327 @@ fn a_path_with_a_line_break_is_refused() {
     let r = lab.run(&dir, &["init"], &[], None);
     assert_eq!(r.json["error"], "path", "{} {}", r.out, r.err);
     assert!(!dir.join(".git").join("aigit").exists());
+}
+
+// 停靠着的主干检出正要挂回分支时，有人在那里提交了：不挂，那个提交不能被甩在后面。
+#[test]
+fn a_commit_made_on_a_parked_checkout_is_not_left_behind() {
+    let lab = Lab::new("parked-commit");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+    // It lands, and the queue dies before it brings the checkout of main along.
+    let died = lab.run(
+        &repo,
+        &["queue", "run"],
+        &[("AIGIT_FAILPOINT", "after_land")],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    assert_eq!(lab.branch(&repo), "", "parked");
+    let old = lab.git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(old, lab.main());
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("attach={}", gate.display());
+    let mut mine = String::new();
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the sync to come to the branch", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        if gate.join("reached").exists() {
+            lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+            mine = lab.git(&repo, &["rev-parse", "HEAD"]);
+            fs::write(gate.join("go"), "").unwrap();
+        }
+        syncing.join().unwrap()
+    });
+    assert!(
+        !mine.is_empty(),
+        "it did stop before the branch: {} {}",
+        r.out,
+        r.err
+    );
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert_eq!(r.json["error"], "changed", "{} {}", r.out, r.err);
+    assert_eq!(
+        lab.git(&repo, &["rev-parse", "HEAD"]),
+        mine,
+        "the commit is where HEAD is"
+    );
+    assert_eq!(lab.branch(&repo), "");
+
+    // The next run joins that commit with main; nothing is lost.
+    let st = lab.ok(&repo, &["sync"]);
+    assert_eq!(st["behind"], false, "{st}");
+    let head = lab.git(&repo, &["rev-parse", "HEAD"]);
+    let contains = |c: &str| {
+        lab.git_code(&repo, &["merge-base", "--is-ancestor", c, &head])
+            .0
+            == 0
+    };
+    assert!(contains(&mine) && contains(&lab.main()));
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+}
+
+// 命令进行中，队列把这个主干检出从分支上取了下来：报告说的是取下来以后的样子。
+#[test]
+fn a_checkout_parked_under_a_command_is_reported_as_it_is() {
+    let lab = Lab::new("parked-report");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("report={}", gate.display());
+    let envs = [
+        ("AIGIT_TEST_PAUSE", pause.as_str()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
+    let mut died = None;
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| lab.run(&repo, &["sync"], &envs, None));
+        lab.wait_until("the sync to come to its report", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        // The other change lands, and the queue dies before it brings this
+        // checkout along.
+        let point = [("AIGIT_FAILPOINT", "after_land")];
+        died = Some(lab.run(&repo, &["queue", "run"], &point, None).code);
+        fs::write(gate.join("go"), "").unwrap();
+        syncing.join().unwrap()
+    });
+    assert_eq!(died, Some(86));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(lab.branch(&repo), "", "parked");
+    assert_eq!(r.json["parked"], true, "{}", r.out);
+    assert_eq!(r.json["branch"], Value::Null, "{}", r.out);
+    assert_eq!(r.json["behind"], true, "{}", r.out);
+}
+
+// 同步进行中主干一直在前进：把当时那个主干并进来一次就结束，不去追最新的。
+#[test]
+fn a_main_that_keeps_moving_is_taken_in_once() {
+    let lab = Lab::new("moving");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.set_line(&w2, "f.txt", 9, "nine 0");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("merge={}", gate.display());
+    let mut stops = 0;
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &w1,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        // Every time it is about to take main in, main moves once more.
+        while !syncing.is_finished() && stops < 12 {
+            if fs::remove_file(gate.join("reached")).is_ok() {
+                stops += 1;
+                lab.set_line(&w2, "f.txt", 9, &format!("nine {stops}"));
+                assert!(landed(&lab.ok(&w2, &["land"])));
+                fs::write(gate.join("go"), "").unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        syncing.join().unwrap()
+    });
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(stops, 1, "main is taken in once");
+    assert_eq!(r.json["merged"], true);
+    assert_eq!(r.json["behind"], false, "{}", r.out);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    assert_eq!(
+        lab.line(&w1, "f.txt", 9),
+        "nine 1",
+        "the main of that moment"
+    );
+    assert_eq!(
+        lab.git(&w1, &["merge-base", "HEAD", "refs/heads/main"]),
+        lab.main()
+    );
+
+    // And it lands like any other.
+    let r = lab.ok(&w1, &["land"]);
+    assert!(landed(&r));
+    assert_eq!(lab.main_line("f.txt", 2), "mine");
+    assert_eq!(lab.main_line("f.txt", 9), "nine 1");
+}
+
+// 一条命令只在开头读一次文件。命令进行中目录里又改了别的文件：改动留着，下一条命令记下它。
+#[test]
+fn an_edit_made_during_a_command_waits_for_the_next() {
+    let lab = Lab::new("midway");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.set_line(&w2, "f.txt", 9, "theirs");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("merge={}", gate.display());
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &w1,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the sync to come to the merge", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        lab.write(&w1, "g.txt", "late\n");
+        fs::write(gate.join("go"), "").unwrap();
+        syncing.join().unwrap()
+    });
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(gate.join("reached").exists(), "it did stop at the merge");
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "theirs", "main came in");
+    assert_eq!(
+        lab.read(&w1, "g.txt"),
+        "late\n",
+        "the late edit is untouched"
+    );
+    let first = r.json["published"].as_str().unwrap().to_string();
+    assert_eq!(
+        lab.git(&w1, &["show", &format!("{first}:g.txt")]),
+        "g",
+        "what was recorded is what the command read at its start"
+    );
+
+    let next = lab.ok(&w1, &["sync"]);
+    let second = next["published"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert_eq!(lab.git(&w1, &["show", &format!("{second}:g.txt")]), "late");
+    assert_eq!(
+        lab.git(&w1, &["show", &format!("{second}:f.txt")]),
+        lab.read(&w1, "f.txt").trim_end()
+    );
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    assert_eq!(lab.on_main("g.txt"), "late");
+}
+
+// 几个目录同时、一轮接一轮地落地：每一次都落成，主干是一条直线，谁的内容都不少。
+#[test]
+fn several_directories_land_again_and_again_at_once() {
+    const DIRS: usize = 6;
+    const ROUNDS: usize = 4;
+    let lab = Lab::new("rounds");
+    let dirs: Vec<_> = (0..DIRS).map(|i| lab.connect(&format!("w{i}"))).collect();
+    std::thread::scope(|s| {
+        for (i, w) in dirs.iter().enumerate() {
+            let lab = &lab;
+            s.spawn(move || {
+                let file = format!("p{i}.txt");
+                for round in 0..ROUNDS {
+                    let text = lab.read(w, &file) + &format!("{i} round {round}\n");
+                    lab.write(w, &file, &text);
+                    let r = lab.run(w, &["land"], &[], None);
+                    assert_eq!(r.code, 0, "{i}/{round}: {} {}", r.out, r.err);
+                    assert_eq!(r.json["entry"]["state"], "landed", "{i}/{round}: {}", r.out);
+                    assert!(r.json["work_error"].is_null(), "{i}/{round}: {}", r.out);
+                }
+            });
+        }
+    });
+    lab.settle();
+    assert_eq!(lab.commits_on_main(), 1 + DIRS * ROUNDS);
+    assert_eq!(
+        lab.git(
+            &lab.repo(),
+            &["rev-list", "--merges", "--count", "refs/heads/main"]
+        ),
+        "0"
+    );
+    let whole = |i: usize| -> String { (0..ROUNDS).map(|r| format!("{i} round {r}\n")).collect() };
+    for i in 0..DIRS {
+        assert_eq!(lab.on_main(&format!("p{i}.txt")), whole(i).trim_end());
+    }
+    let entries = lab.entries();
+    assert_eq!(entries.len(), DIRS * ROUNDS);
+    assert!(
+        entries.iter().all(|e| e["state"] == "landed"),
+        "{entries:?}"
+    );
+    assert_eq!(lab.count("landed", None), DIRS * ROUNDS);
+    // The checkout of main is brought along now and then while this goes
+    // on, and for certain when the queue is empty.
+    let repo = lab.repo();
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&repo), "");
+    for i in 0..DIRS {
+        assert_eq!(lab.read(&repo, &format!("p{i}.txt")), whole(i));
+    }
+    // Every directory catches up with all the others.
+    for w in &dirs {
+        let st = lab.ok(w, &["sync"]);
+        assert_eq!(st["behind"], false, "{st}");
+        assert_eq!(lab.status(w), "");
+        for i in 0..DIRS {
+            assert_eq!(lab.read(w, &format!("p{i}.txt")), whole(i));
+        }
+    }
+}
+
+// 常驻的那个 git 用不了时，每个问题各起一个 git，结果一样。
+#[test]
+fn everything_works_with_one_git_per_question() {
+    let mut lab = Lab::new("nobatch");
+    lab.env.push(("AIGIT_NO_BATCH".into(), "1".into()));
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    lab.write(&w2, "sub/new.txt", "new\n");
+    assert!(landed(&lab.ok(&w1, &["land", "-m", "改第二行"])));
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    assert_eq!(lab.commits_on_main(), 3);
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    assert_eq!(lab.on_main("sub/new.txt"), "new");
+    let st = lab.ok(&w1, &["sync"]);
+    assert_eq!(st["behind"], false);
+    assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
+    assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
+    assert_eq!(lab.status(&lab.repo()), "");
+
+    // A conflict is found and resolved the same way.
+    lab.set_line(&w1, "f.txt", 5, "five by w1");
+    lab.set_line(&w2, "f.txt", 5, "five by w2");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    let r = lab.run(&w2, &["land"], &[], None);
+    assert_ne!(r.code, 0);
+    assert_eq!(r.json["error"], "conflict", "{} {}", r.out, r.err);
+    let st = lab.ok(&w2, &["merge"]);
+    assert_eq!(strings(&st["unresolved"]), ["f.txt"]);
+    lab.write(
+        &w2,
+        "f.txt",
+        &lab.read(&w1, "f.txt").replace("five by w1", "five by both"),
+    );
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 5), "five by both");
 }

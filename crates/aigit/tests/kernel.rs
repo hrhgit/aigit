@@ -676,6 +676,7 @@ fn plain_git_commits_on_main_are_fine() {
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
     let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
     assert_eq!(log.lines().collect::<Vec<_>>(), ["w1", "by hand", "init"]);
+    lab.settle(); // the checkout of main follows a moment after the landing is reported
     assert_eq!(lab.status(&lab.repo()), "");
     assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "mine");
 }
@@ -976,10 +977,57 @@ fn conflict_refresh_survives_an_interruption() {
     let shown = lab.ok(&lab.repo(), &["show", &first]);
     assert_eq!(shown["conflicts"].as_array().unwrap().len(), 1, "{shown}");
     assert_eq!(lab.count("conflict_found", Some(&first)), 1);
-    // The directory that died picks its version up again, and nothing is said twice.
+    // The directory that died picks its version up again, and nothing is said
+    // twice. Not even when the clock has moved on: the same content recorded
+    // in another second would be another commit, and so another version.
+    std::thread::sleep(Duration::from_millis(1100));
+    let again = lab.quiet(&w2, &["publish"]);
+    assert_eq!(again["published"], Value::Null, "{again}");
+    assert_eq!(again["status"]["versions"], 1, "{again}");
     let again = lab.ok(&w2, &["sync"]);
+    assert_eq!(again["published"], Value::Null, "{again}");
     assert_eq!(again["status"]["versions"], 1, "{again}");
     assert_eq!(lab.count("conflict_found", Some(&first)), 1);
+    // What is changed after that is a second version, following the first.
+    lab.write(
+        &w2, "g.txt", "more
+",
+    );
+    let more = lab.ok(&w2, &["sync"]);
+    assert!(more["published"].is_string(), "{more}");
+    assert_eq!(more["status"]["versions"], 2, "{more}");
+
+    // The same, when the first command afterwards is `sync`, and when the
+    // files were changed before it.
+    for edit in [false, true] {
+        let lab = Lab::new("died-publishing");
+        let w = lab.connect("w1");
+        lab.set_line(&w, "f.txt", 2, "two");
+        let env = [
+            ("AIGIT_FAILPOINT", "after_version"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ];
+        let died = lab.run(&w, &["publish"], &env, None);
+        assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+        std::thread::sleep(Duration::from_millis(1100));
+        if edit {
+            lab.write(
+                &w, "g.txt", "more
+",
+            );
+        }
+        let again = lab.ok(&w, &["sync"]);
+        assert_eq!(again["published"].is_string(), edit, "{again}");
+        assert_eq!(
+            again["status"]["versions"],
+            if edit { 2 } else { 1 },
+            "{again}"
+        );
+        let r = lab.ok(&w, &["land"]);
+        assert_eq!(r["entry"]["state"], "landed", "{r}");
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(lab.on_main("g.txt"), if edit { "more" } else { "g" });
+    }
 }
 
 // hook 的输出没完没了：到上限就停掉它，按不放行算，不留文件。
@@ -1008,4 +1056,100 @@ fn a_hook_that_floods_is_stopped() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(lab.commits_on_main(), 1);
+}
+
+// 队列里排着好几个请求：一口气处理完，主干被检出的目录最后停在最新的主干上，
+// 那里没提交的修改留着。
+#[test]
+fn a_burst_leaves_the_checkout_of_main_at_its_end() {
+    let lab = Lab::new("burst");
+    let repo = lab.repo();
+    lab.write(&repo, "g.txt", "local\n");
+    for i in 0..5 {
+        let w = lab.connect(&format!("w{i}"));
+        lab.write(&w, &format!("p{i}.txt"), &format!("from {i}\n"));
+        lab.quiet(&w, &["land", "--no-wait"]);
+    }
+    assert_eq!(lab.commits_on_main(), 1);
+    let r = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(r["processed"], 5, "{r}");
+    assert_eq!(lab.commits_on_main(), 6);
+    assert!(lab.entries().iter().all(|e| e["state"] == "landed"));
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.status(&repo), " M g.txt");
+    assert_eq!(lab.read(&repo, "g.txt"), "local\n");
+    for i in 0..5 {
+        assert_eq!(lab.read(&repo, &format!("p{i}.txt")), format!("from {i}\n"));
+    }
+}
+
+// 旧版本建的中心没有后来才加的表：打开时补上，照常工作。
+#[test]
+fn a_center_made_by_an_older_version_gets_the_newer_table() {
+    let lab = Lab::new("older");
+    let db = lab.data().join("state.db");
+    let tables = || -> i64 {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='diffs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(tables(), 1);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DROP TABLE diffs", [])
+        .unwrap();
+    assert_eq!(tables(), 0);
+
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(tables(), 1);
+}
+
+// 冲突重算一次只让一个进程做。占着的那个迟迟不放：等一小会儿就自己算，不一直等下去。
+#[test]
+fn a_refresh_that_is_held_up_does_not_hold_the_others() {
+    let lab = Lab::new("held");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "from w1");
+    lab.set_line(&w2, "f.txt", 2, "from w2");
+    lab.ok(&w1, &["sync"]);
+    let c1 = lab.change(&w1);
+
+    let held = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lab.data().join("refresh.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let start = Instant::now();
+    let seen = lab.ok(&w2, &["sync"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+    let conflicts = seen["status"]["conflicts"].as_array().unwrap().clone();
+    assert_eq!(conflicts.len(), 1, "{seen}");
+    assert_eq!(conflicts[0]["with"], c1);
+    assert_eq!(lab.count("conflict_found", None), 2);
+
+    drop(held);
+    // Nothing was left owing: the next look finds the same.
+    let st = lab.ok(&w1, &["status"]);
+    assert_eq!(
+        st["status"]["conflicts"].as_array().unwrap().len(),
+        1,
+        "{st}"
+    );
+    assert_eq!(lab.count("conflict_found", None), 2);
 }

@@ -72,6 +72,8 @@ impl Lab {
             "AIGIT_NO_RUNNER",
             "AIGIT_TEST_EDIT",
             "AIGIT_MERGE_SYNTHETIC",
+            "AIGIT_NO_BATCH",
+            "AIGIT_TEST_PAUSE",
             "GIT_DIR",
             "GIT_INDEX_FILE",
         ] {
@@ -294,9 +296,19 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
-        if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
+        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
+            return;
         }
+        // A queue runner started by the last command may still be bringing a
+        // checkout of main along. It holds the queue lock until it is done;
+        // removed under it, the directory would come back half made.
+        if let Ok(lock) = fs::File::open(self.data().join("queue.lock")) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while lock.try_lock().is_err() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
