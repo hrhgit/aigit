@@ -581,7 +581,7 @@ fn same_second_same_size_edits_are_seen() {
 // 16. 并入主干在半路被打断：再运行一次就接上，不多出提交，暂存状态和 HEAD 对得上。
 #[test]
 fn an_interrupted_merge_is_finished_by_the_next_run() {
-    for point in ["merge_index", "merge_head"] {
+    for point in ["merge_files", "merge_index", "merge_head"] {
         let lab = Lab::new(point);
         let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
         // w1 has a commit of its own; w3 has only uncommitted work.
@@ -688,7 +688,7 @@ fn nothing_moves_under_an_unfinished_git_operation() {
 // 目录在主干分支上、是干净的，之后照常跟随。
 #[test]
 fn the_checkout_of_main_recovers_from_an_interrupted_follow() {
-    for point in ["merge_index", "merge_head"] {
+    for point in ["merge_files", "merge_index", "merge_head"] {
         let lab = Lab::new(&format!("follow-{point}"));
         let repo = lab.repo();
         let w = lab.connect("w1");

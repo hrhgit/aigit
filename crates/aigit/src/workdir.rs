@@ -362,6 +362,10 @@ impl WorkDir {
             );
             return Err(e.with(json!({"detail": out.stderr.trim()})));
         }
+        // Stopped here, nothing says yet that the files have taken main in.
+        // The next run reads them as they are, and merging main in again
+        // changes nothing.
+        failpoint("merge_files");
         Ok(())
     }
 
