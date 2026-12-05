@@ -3,12 +3,12 @@
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Merge, is_id, trailers};
+use crate::git::{Git, Logged, Merge, is_id, trailers};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Store {
     pub git: Git,
@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
   time INTEGER NOT NULL, PRIMARY KEY(a, b));
+CREATE INDEX IF NOT EXISTS merges_time ON merges(time);
+CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 ";
 
 pub fn now() -> i64 {
@@ -118,6 +120,39 @@ pub fn failpoint(name: &str) {
     if std::env::var("AIGIT_FAILPOINT").is_ok_and(|v| v == name) {
         std::process::exit(86);
     }
+}
+
+/// Test hook: stop at a named point until the test says go, so that it can
+/// put something of its own between two steps. `AIGIT_TEST_PAUSE` is
+/// `<point>=<directory>`: the file `reached` appears there, and `go` is waited
+/// for (and taken away, so the same point stops again next time).
+pub fn test_pause(point: &str) {
+    let Ok(spec) = std::env::var("AIGIT_TEST_PAUSE") else {
+        return;
+    };
+    let Some((name, dir)) = spec.split_once('=') else {
+        return;
+    };
+    if name != point {
+        return;
+    }
+    let dir = Path::new(dir);
+    let _ = std::fs::write(dir.join("reached"), "");
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Main as it is, next to what was recorded of it.
+struct Seen {
+    main: String,
+    /// The main that was recorded last.
+    last: Option<String>,
+    /// Main does not continue from `last`: it was reset or rewritten.
+    rewritten: bool,
+    /// The commits to read: the new ones, or after a rewrite all of them.
+    commits: Vec<Logged>,
 }
 
 impl Store {
@@ -261,81 +296,136 @@ impl Store {
     /// of its history is read again: a landing that is no longer in main is no
     /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
-        let main_ref = self.main_ref();
-        for _ in 0..8 {
-            let main = self.git.rev(&main_ref)?.ok_or_else(|| {
-                Error::new("no_main", format!("主干分支 {} 不存在", self.main_branch))
-            })?;
-            let last = self.meta("last_main")?;
-            if last.as_deref() == Some(main.as_str()) {
+        // Main is read before the database is taken, so that nobody waits
+        // for git. If someone else records a newer main in between, look
+        // again. If that keeps happening, read with the database held:
+        // slower for the others, but nobody gets in between, so it ends.
+        let tries = if std::env::var_os("AIGIT_TEST_HELD").is_some() {
+            0 // test hook: read with the database held straight away
+        } else {
+            4
+        };
+        for _ in 0..tries {
+            let seen = self.look()?;
+            if seen.last.as_deref() == Some(seen.main.as_str()) {
                 crate::conflict::catch_up(self); // a refresh that was cut short
-                return Ok(main);
+                return Ok(seen.main);
             }
-            let forward = match &last {
-                Some(l) => self.git.rev(l)?.is_some() && self.git.is_ancestor(l, &main)?,
-                None => false,
-            };
-            let rewritten = last.is_some() && !forward;
-            let commits = match &last {
-                Some(l) if forward => self.git.log_first_parent(Some(l), &main)?,
-                Some(_) => self.git.log_first_parent(None, &main)?,
-                None => vec![],
-            };
-            let applied = self.write(|db| {
-                if meta_get(db, "last_main")? != last {
-                    return Ok(false); // someone else got here first; look again
-                }
-                let mut external = 0;
-                let mut known = HashSet::new(); // landings already announced
-                if rewritten {
-                    let mut stmt = db.prepare("SELECT change_id, version FROM landings")?;
-                    known = stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                        .collect::<rusqlite::Result<HashSet<_>>>()?;
-                    db.execute("DELETE FROM landings", [])?;
-                }
-                for (sha, message) in &commits {
-                    let change = trailers(message, "Aigit-Change").pop();
-                    let version = trailers(message, "Aigit-Version").pop();
-                    let (Some(change), Some(version)) = (change, version) else {
-                        external += 1;
-                        continue;
-                    };
-                    let added = db.execute(
-                        "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created) VALUES(?1, ?2, ?3, ?4)",
-                        params![sha, change, version, now()],
-                    )?;
-                    if added > 0 {
-                        // The entry whose candidate this commit is has landed, whatever its
-                        // state says: it may have been canceled a moment too late.
-                        db.execute(
-                            "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
-                             OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')))",
-                            params![now(), change, version, sha],
-                        )?;
-                        if !known.contains(&(change.clone(), version.clone())) {
-                            event(db, "landed", Some(&change), json!({"version": version, "main": sha}))?;
-                        }
-                    }
-                }
-                if last.is_some() {
-                    let external = if rewritten { Value::Null } else { json!(external) };
-                    let data = json!({"from": last, "to": main, "external": external, "rewritten": rewritten});
-                    event(db, "main_advanced", None, data)?;
-                }
-                db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
-                db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
-                meta_set(db, "last_main", &main)?;
-                mark_stale(db, "")?;
-                Ok(true)
-            })?;
-            if applied {
-                failpoint("after_main");
-                crate::conflict::refresh(self, None)?;
-                return Ok(main);
+            if self.write(|db| self.record(db, &seen))? {
+                return self.recorded(seen.main);
             }
         }
-        err("busy", "主干一直在变，稍后再试")
+        let (main, news) = self.write(|db| {
+            let seen = self.look()?;
+            let news = seen.last.as_deref() != Some(seen.main.as_str());
+            if news {
+                self.record(db, &seen)?;
+            }
+            Ok((seen.main, news))
+        })?;
+        if news {
+            return self.recorded(main);
+        }
+        crate::conflict::catch_up(self);
+        Ok(main)
+    }
+
+    fn look(&self) -> Result<Seen> {
+        let main = self.git.rev(&self.main_ref())?.ok_or_else(|| {
+            Error::new("no_main", format!("主干分支 {} 不存在", self.main_branch))
+        })?;
+        let mut seen = Seen {
+            main,
+            last: self.meta("last_main")?,
+            rewritten: false,
+            commits: vec![],
+        };
+        let Some(last) = seen.last.clone().filter(|l| *l != seen.main) else {
+            return Ok(seen);
+        };
+        if self.git.rev(&last)?.is_some() {
+            seen.commits = self.git.log_first_parent(Some(&last), &seen.main)?;
+        }
+        // Main continues from what was seen last when that commit is the
+        // first parent of the oldest new one. Being reachable some other way
+        // (as the second parent of a merge) is not that: landings are the
+        // commits on the first-parent line, in the order they have there.
+        let continues = seen
+            .commits
+            .first()
+            .is_some_and(|c| c.parent.as_deref() == Some(last.as_str()));
+        if !continues {
+            seen.rewritten = true;
+            seen.commits = self.git.log_first_parent(None, &seen.main)?;
+        }
+        Ok(seen)
+    }
+
+    /// Inside a write transaction: record what `look` saw. `false`: someone
+    /// else has recorded something since, and nothing is written.
+    fn record(&self, db: &Connection, seen: &Seen) -> Result<bool> {
+        if meta_get(db, "last_main")? != seen.last {
+            return Ok(false);
+        }
+        let mut external = 0;
+        let mut known = HashSet::new(); // landings already announced
+        if seen.rewritten {
+            let mut stmt = db.prepare("SELECT change_id, version FROM landings")?;
+            known = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            db.execute("DELETE FROM landings", [])?;
+        }
+        for c in &seen.commits {
+            let change = trailers(&c.message, "Aigit-Change").pop();
+            let version = trailers(&c.message, "Aigit-Version").pop();
+            let (Some(change), Some(version)) = (change, version) else {
+                external += 1;
+                continue;
+            };
+            let added = db.execute(
+                "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created) VALUES(?1, ?2, ?3, ?4)",
+                params![c.id, change, version, now()],
+            )?;
+            if added > 0 {
+                // The entry whose candidate this commit is has landed, whatever its
+                // state says: it may have been canceled a moment too late.
+                db.execute(
+                    "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
+                     OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')))",
+                    params![now(), change, version, c.id],
+                )?;
+                if !known.contains(&(change.clone(), version.clone())) {
+                    event(
+                        db,
+                        "landed",
+                        Some(&change),
+                        json!({"version": version, "main": c.id}),
+                    )?;
+                }
+            }
+        }
+        if seen.last.is_some() {
+            let external = if seen.rewritten {
+                Value::Null
+            } else {
+                json!(external)
+            };
+            let data = json!({"from": seen.last, "to": seen.main, "external": external, "rewritten": seen.rewritten});
+            event(db, "main_advanced", None, data)?;
+        }
+        db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
+        db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
+        meta_set(db, "last_main", &seen.main)?;
+        mark_stale(db, "")?;
+        Ok(true)
+    }
+
+    /// A newer main was recorded: the conflicts have to be worked out again.
+    fn recorded(&self, main: String) -> Result<String> {
+        failpoint("after_main");
+        crate::conflict::refresh(self, None)?;
+        Ok(main)
     }
 
     /// The kernel's single merge, remembered: the same three trees always give the same answer.

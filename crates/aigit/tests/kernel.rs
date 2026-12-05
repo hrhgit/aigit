@@ -769,7 +769,8 @@ fn events_are_read_in_order() {
 #[test]
 fn merging_through_commits_gives_the_same_result() {
     let mut lab = Lab::new("synthetic");
-    lab.env.push(("AIGIT_MERGE_SYNTHETIC".into(), "1".into()));
+    lab.env
+        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.38".into()));
     let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
     lab.set_line(&w1, "f.txt", 2, "a");
     lab.set_line(&w2, "f.txt", 2, "b");
@@ -1082,6 +1083,10 @@ fn a_burst_leaves_the_checkout_of_main_at_its_end() {
     for i in 0..5 {
         assert_eq!(lab.read(&repo, &format!("p{i}.txt")), format!("from {i}\n"));
     }
+    // It was brought along at the end of the burst, not after every landing.
+    let moves = lab.git(&repo, &["reflog", "show", "--format=%gs", "HEAD"]);
+    let follows = moves.lines().filter(|l| *l == "aigit sync").count();
+    assert!((1..5).contains(&follows), "{moves}");
 }
 
 // 旧版本建的中心没有后来才加的表：打开时补上，照常工作。
@@ -1138,6 +1143,11 @@ fn a_refresh_that_is_held_up_does_not_hold_the_others() {
         "{:?}",
         start.elapsed()
     );
+    assert!(
+        start.elapsed() > Duration::from_millis(1500),
+        "it did wait for the one that was at it: {:?}",
+        start.elapsed()
+    );
     let conflicts = seen["status"]["conflicts"].as_array().unwrap().clone();
     assert_eq!(conflicts.len(), 1, "{seen}");
     assert_eq!(conflicts[0]["with"], c1);
@@ -1152,4 +1162,234 @@ fn a_refresh_that_is_held_up_does_not_hold_the_others() {
         "{st}"
     );
     assert_eq!(lab.count("conflict_found", None), 2);
+}
+
+// 发布记下了、这个目录没来得及记住就断了，之后别人又接着发了一版：作者再发布时，
+// 不把别人那一版当成自己的，也不拿自己的旧内容盖在它上面。
+#[test]
+fn a_helpers_version_is_not_taken_for_ones_own() {
+    let lab = Lab::new("recall");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "one");
+    let died = lab.run(
+        &w,
+        &["publish"],
+        &[("AIGIT_FAILPOINT", "after_version")],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    let change = lab.change(&w);
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(shown["versions"], 1, "{shown}");
+    let v1 = shown["version"]["commit"].as_str().unwrap().to_string();
+    let base = lab.main();
+    let helped = helper_version(&lab, &change, &v1, &base, "g.txt", "helped\n");
+    let accepted =
+        lab.request(json!({"op": "publish", "change": change, "commit": helped, "previous": v1}));
+    assert_eq!(accepted.code, 0, "{}", accepted.out);
+
+    // The author's files are what the first version says: nothing new to record.
+    let again = lab.ok(&w, &["publish"]);
+    assert_eq!(again["published"], Value::Null, "{again}");
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(shown["versions"], 2, "{shown}");
+    assert_eq!(shown["version"]["commit"], helped.as_str());
+
+    // An edit made without the helper's version is refused, as it always was.
+    lab.set_line(&w, "f.txt", 9, "nine");
+    let refused = lab.run(&w, &["publish"], &[], None);
+    assert_eq!(refused.json["error"], "stale", "{}", refused.out);
+    assert_eq!(lab.ok(&lab.repo(), &["show", &change])["versions"], 2);
+
+    // sync takes the helper's version into the files, then records the edit on top.
+    let r = lab.ok(&w, &["sync"]);
+    assert_eq!(r["merged"], true, "{r}");
+    assert_eq!(lab.read(&w, "g.txt"), "helped\n");
+    assert_eq!(lab.line(&w, "f.txt", 2), "one");
+    assert_eq!(lab.line(&w, "f.txt", 9), "nine");
+    assert_eq!(r["status"]["versions"], 3, "{r}");
+}
+
+// 后来的一版记下了、目录没来得及记住就断了：再发布一次，不报“版本旧了”，也不多出一版。
+#[test]
+fn a_later_publish_that_died_is_noted_by_the_next() {
+    let lab = Lab::new("recall-later");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "one");
+    lab.ok(&w, &["publish"]);
+    lab.set_line(&w, "f.txt", 2, "two");
+    let died = lab.run(
+        &w,
+        &["publish"],
+        &[("AIGIT_FAILPOINT", "after_version")],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    // A commit made in another second is another commit.
+    std::thread::sleep(Duration::from_millis(1100));
+    let again = lab.ok(&w, &["publish"]);
+    assert_eq!(again["published"], Value::Null, "{again}");
+    assert_eq!(again["status"]["versions"], 2, "{again}");
+
+    lab.set_line(&w, "f.txt", 2, "three");
+    let next = lab.ok(&w, &["publish"]);
+    assert!(next["published"].is_string(), "{next}");
+    assert_eq!(next["status"]["versions"], 3, "{next}");
+}
+
+// 有人用 git 把主干的第一父线换成了另一条（原来的主干还在历史里，成了一次合并的第二父）：
+// 按改写处理，落地记录只留第一父线上的那些。
+#[test]
+fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
+    let lab = Lab::new("swapped");
+    let repo = lab.repo();
+    let root = lab.main();
+    let (_wb, change_b, _) = queued(&lab, "wb", 9, "from b");
+    lab.ok(&repo, &["queue", "run"]);
+    let b = lab.main();
+    lab.git(&repo, &["reset", "-q", "--hard", &root]);
+    lab.ok(&repo, &["status"]);
+    let (_wa, change_a, _) = queued(&lab, "wa", 2, "from a");
+    lab.ok(&repo, &["queue", "run"]);
+    let a = lab.main();
+    let landed_of = |change: &str| {
+        lab.ok(&repo, &["show", change])["landed"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(landed_of(&change_a).len(), 1);
+    assert!(landed_of(&change_b).is_empty());
+
+    // b's line becomes the first-parent line; a's comes in as the second parent.
+    lab.git(&repo, &["switch", "-q", "--detach", &b]);
+    lab.git(&repo, &["merge", "-q", "--no-ff", "-m", "swap", &a]);
+    let tip = lab.git(&repo, &["rev-parse", "HEAD"]);
+    lab.git(&repo, &["update-ref", "refs/heads/main", &tip, &a]);
+    lab.git(&repo, &["switch", "-q", "main"]);
+    assert_eq!(lab.main_line("f.txt", 2), "from a");
+    assert_eq!(lab.main_line("f.txt", 9), "from b");
+
+    let of_b = landed_of(&change_b);
+    assert_eq!(of_b.len(), 1, "{of_b:?}");
+    assert_eq!(of_b[0]["main"], b.as_str());
+    assert!(
+        landed_of(&change_a).is_empty(),
+        "not on the first-parent line any more"
+    );
+    let moves: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "main_advanced")
+        .collect();
+    assert_eq!(moves.last().unwrap()["data"]["rewritten"], true);
+
+    // And work goes on from there.
+    let w = lab.connect("w3");
+    lab.set_line(&w, "f.txt", 5, "five");
+    assert_eq!(lab.ok(&w, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 5), "five");
+}
+
+// 候选提交做好了、还没认领，作者又请求落更新的一版：落的是新的那一版，
+// 排队记录、主干上的提交和主干的内容说的是同一版。
+#[test]
+fn a_candidate_made_from_a_replaced_version_is_not_landed() {
+    let lab = Lab::new("claim");
+    let repo = lab.repo();
+    let (w, change, entry) = queued(&lab, "w1", 2, "old");
+    let gate = lab.root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("claim={}", gate.display());
+    let mut stops = 0;
+    let mut newer = Value::Null;
+    let r = std::thread::scope(|s| {
+        let running = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        while !running.is_finished() && stops < 5 {
+            if std::fs::remove_file(gate.join("reached")).is_ok() {
+                stops += 1;
+                if stops == 1 {
+                    lab.set_line(&w, "f.txt", 2, "new");
+                    newer = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+                }
+                std::fs::write(gate.join("go"), "").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        running.join().unwrap()
+    });
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        newer["entry"], entry["entry"],
+        "the same request, now for the newer version"
+    );
+    assert_ne!(newer["version"], entry["version"]);
+    assert_eq!(
+        stops, 2,
+        "the first candidate was dropped, a second one made"
+    );
+    assert_eq!(lab.main_line("f.txt", 2), "new");
+    assert_eq!(lab.commits_on_main(), 2);
+    let done = lab.entry(entry["entry"].as_i64().unwrap());
+    assert_eq!(done["state"], "landed", "{done}");
+    assert_eq!(done["version"], newer["version"]);
+    let said = lab.git(&repo, &["log", "-1", "--format=%B", "refs/heads/main"]);
+    assert!(said.contains(newer["version"].as_str().unwrap()), "{said}");
+    let shown = lab.ok(&repo, &["show", &change]);
+    assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["landed"][0]["version"], newer["version"]);
+}
+
+// 读主干的时候总有别人抢先记下更新的主干：改成拿着库读，照样读得对。
+#[test]
+fn main_read_with_the_database_held_is_read_the_same() {
+    let mut lab = Lab::new("held-main");
+    lab.env.push(("AIGIT_TEST_HELD".into(), "1".into()));
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.commits_on_main(), 3);
+    lab.settle();
+
+    // A commit made with plain git, then one that is rewritten.
+    lab.write(&repo, "plain.txt", "plain\n");
+    lab.git(&repo, &["add", "plain.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "plain"]);
+    lab.ok(&repo, &["status"]);
+    lab.git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            "plain, said again",
+            "--date=2001-01-01T00:00:00",
+        ],
+    );
+    let st = lab.ok(&w1, &["sync"]);
+    assert_eq!(st["behind"], false, "{st}");
+    assert_eq!(st["main"], lab.main());
+    assert_eq!(lab.read(&w1, "plain.txt"), "plain\n");
+    let moves: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "main_advanced")
+        .collect();
+    assert!(moves.iter().any(|e| e["data"]["rewritten"] == true));
+    assert_eq!(lab.count("landed", None), 2, "each landing announced once");
+
+    lab.set_line(&w1, "f.txt", 5, "five");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 5), "five");
 }

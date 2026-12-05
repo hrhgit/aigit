@@ -7,7 +7,7 @@ use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::git::Ident;
 use crate::platform;
-use crate::store::{Store, event, failpoint, now};
+use crate::store::{Store, event, failpoint, now, test_pause};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
@@ -362,10 +362,15 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
     )?;
     let candidate_ref = format!("refs/aigit/cand/{}", e.id);
     store.git.update_ref(&candidate_ref, &candidate, None)?;
+    test_pause("claim");
+    // Only if the entry still asks for the version this candidate was made
+    // from: asking again meanwhile puts a newer version into a waiting entry.
+    // Then it is still queued, and is taken up again with that version.
     let claimed = store.write(|db| {
         let n = db.execute(
-            "UPDATE queue SET state='asking', candidate=?2, main_at=?3, attempts=attempts+1, updated=?4 WHERE id=?1 AND state='queued'",
-            params![e.id, candidate, main, now()],
+            "UPDATE queue SET state='asking', candidate=?2, main_at=?3, attempts=attempts+1, updated=?4
+             WHERE id=?1 AND state='queued' AND version=?5",
+            params![e.id, candidate, main, now(), e.version],
         )?;
         if n > 0 {
             let data = json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});

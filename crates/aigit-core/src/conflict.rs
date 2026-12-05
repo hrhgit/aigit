@@ -59,26 +59,21 @@ pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
 /// landing yet, the landed version's tree is the right base: what is new in
 /// this version is its difference from what already landed.
 pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
-    let landed: Option<(i64, String, String)> = store
+    // Landings are the commits on main's first-parent line, recorded in the
+    // order they have there. A base that is a landing itself is placed by
+    // that order, without asking git. Both rows come from one statement, so
+    // they are of one reading of main.
+    let landed: Option<(String, String, i64, Option<i64>)> = store
         .db
         .query_row(
-            "SELECT l.rowid, l.main_commit, lv.tree FROM landings l JOIN versions lv ON lv.commit_sha=l.version
+            "SELECT l.main_commit, lv.tree, l.rowid, (SELECT rowid FROM landings WHERE main_commit=?3)
+             FROM landings l JOIN versions lv ON lv.commit_sha=l.version
              WHERE l.change_id=?1 AND lv.seq<=?2 ORDER BY l.rowid DESC LIMIT 1",
-            params![v.change, v.seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![v.change, v.seq, v.base],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if let Some((row, main_commit, landed_tree)) = landed {
-        // Landings are recorded in the order they have in main. A base that
-        // is a landing itself is placed by that order, without asking git.
-        let base_row: Option<i64> = store
-            .db
-            .query_row(
-                "SELECT rowid FROM landings WHERE main_commit=?1",
-                [&v.base],
-                |r| r.get(0),
-            )
-            .optional()?;
+    if let Some((main_commit, landed_tree, row, base_row)) = landed {
         let contained = match base_row {
             Some(base_row) => row <= base_row,
             None => store.git.is_ancestor(&main_commit, &v.base)?,

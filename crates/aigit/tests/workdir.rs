@@ -843,7 +843,19 @@ fn a_path_with_a_line_break_is_refused() {
 // 停靠着的主干检出正要挂回分支时，有人在那里提交了：不挂，那个提交不能被甩在后面。
 #[test]
 fn a_commit_made_on_a_parked_checkout_is_not_left_behind() {
-    let lab = Lab::new("parked-commit");
+    parked_commit(Lab::new("parked-commit"));
+}
+
+// 老版本的 git 没有“核对 HEAD 并挂回分支”这一步：分两步做，结果一样。
+#[test]
+fn a_commit_made_on_a_parked_checkout_is_not_left_behind_by_an_older_git() {
+    let mut lab = Lab::new("parked-commit-old");
+    lab.env
+        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.38".into()));
+    parked_commit(lab);
+}
+
+fn parked_commit(lab: Lab) {
     let repo = lab.repo();
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
@@ -1161,4 +1173,229 @@ fn everything_works_with_one_git_per_question() {
     );
     assert!(landed(&lab.ok(&w2, &["land"])));
     assert_eq!(lab.main_line("f.txt", 5), "five by both");
+}
+
+// 命令进行中有人在这个目录里换了分支：动的是换过去的那个分支，原来那个分支不动，
+// git 的暂存状态和 HEAD 对得上。
+#[test]
+fn a_branch_switched_to_during_a_command_is_the_one_that_moves() {
+    let lab = Lab::new("switched");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    let was = lab.branch(&w1);
+    assert!(!was.is_empty());
+    lab.git(&w1, &["branch", "other"]);
+    lab.write(&w1, "mine.txt", "mine\n");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("merge={}", gate.display());
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &w1,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the sync to come to the merge", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        lab.git(&w1, &["switch", "-q", "other"]);
+        fs::write(gate.join("go"), "").unwrap();
+        syncing.join().unwrap()
+    });
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(gate.join("reached").exists(), "it did stop at the merge");
+    assert_eq!(lab.branch(&w1), "refs/heads/other");
+    assert_eq!(r.json["branch"], "refs/heads/other", "{}", r.out);
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(
+        lab.git(&w1, &["rev-parse", &was]),
+        start,
+        "the branch that was left stays where it was"
+    );
+    assert_eq!(lab.status(&w1), "?? mine.txt");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
+}
+
+// 仓库里设了 git replace：aigit 不看替换，记下的、取出来的都是对象本来的内容。
+#[test]
+fn replaced_objects_are_not_looked_at() {
+    let lab = Lab::new("replace");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w1, "new.txt", "real\n");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    let real = lab.git(&repo, &["rev-parse", "refs/heads/main:new.txt"]);
+    lab.write(&lab.root, "fake", "fake\n");
+    let fake = lab.git(
+        &repo,
+        &["hash-object", "-w", lab.root.join("fake").to_str().unwrap()],
+    );
+    lab.git(&repo, &["replace", &real, &fake]);
+    assert_eq!(lab.git(&repo, &["cat-file", "-p", &real]), "fake");
+
+    let r = lab.ok(&w2, &["sync"]);
+    assert_eq!(r["merged"], true, "{r}");
+    assert_eq!(lab.read(&w2, "new.txt"), "real\n");
+}
+
+// 文件名不是 UTF-8：明说不支持，什么都不记；把那个文件拿走就照常。
+#[cfg(unix)]
+#[test]
+fn a_file_name_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new("odd-name");
+    let w = lab.connect("w1");
+    let odd = w.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+    fs::write(&odd, "x\n").unwrap();
+    let r = lab.run(&w, &["sync"], &[], None);
+    assert_eq!(r.json["error"], "path", "{} {}", r.out, r.err);
+    let all = lab.ok(&lab.repo(), &["ls", "--all"]);
+    assert!(all["changes"].as_array().unwrap().is_empty(), "{all}");
+
+    fs::remove_file(&odd).unwrap();
+    lab.set_line(&w, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+}
+
+// 停靠着的主干检出跟上了主干，但那一刻队列正占着、没能挂回分支：
+// 之后在那里运行的命令把它挂回去。
+#[test]
+fn a_parked_checkout_that_caught_up_goes_back_on_its_branch() {
+    let lab = Lab::new("reattach");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+    let died = lab.run(
+        &repo,
+        &["queue", "run"],
+        &[("AIGIT_FAILPOINT", "after_land")],
+        None,
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    assert_eq!(lab.branch(&repo), "", "parked");
+
+    let held = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lab.data().join("queue.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let r = lab.quiet(&repo, &["sync"]);
+    assert_eq!(r["behind"], false, "{r}");
+    assert_eq!(r["parked"], true, "{r}");
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.branch(&repo), "", "caught up, still off its branch");
+    drop(held);
+
+    let r = lab.quiet(&repo, &["sync"]);
+    assert_eq!(r["parked"], false, "{r}");
+    assert_eq!(r["branch"], "refs/heads/main", "{r}");
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+}
+
+// 把主干并进来之后、报告之前，主干又动了：照实说还落后，不去追。
+#[test]
+fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
+    let lab = Lab::new("moved-after");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.set_line(&w2, "f.txt", 9, "nine 0");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("report={}", gate.display());
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &w1,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the sync to come to its report", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        lab.set_line(&w2, "f.txt", 9, "nine 1");
+        assert!(landed(&lab.ok(&w2, &["land"])));
+        fs::write(gate.join("go"), "").unwrap();
+        syncing.join().unwrap()
+    });
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["merged"], true, "{}", r.out);
+    assert_eq!(r.json["behind"], true, "{}", r.out);
+    assert_eq!(r.json["main"], lab.main());
+    assert_eq!(
+        lab.line(&w1, "f.txt", 9),
+        "nine 0",
+        "the main of that moment"
+    );
+    let next = lab.ok(&w1, &["sync"]);
+    assert_eq!(next["behind"], false, "{next}");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "nine 1");
+}
+
+// 常驻的那个 git 半路没了：后面的问题各起一个 git 接着问，命令照常做完。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_git_that_stays_running_may_die_midway() {
+    let lab = Lab::new("batch-dies");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "mine");
+    lab.set_line(&w2, "f.txt", 9, "theirs");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("merge={}", gate.display());
+    let mut killed = 0;
+    let r = std::thread::scope(|s| {
+        let syncing = s.spawn(|| {
+            lab.run(
+                &w1,
+                &["sync"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the sync to come to the merge", || {
+            gate.join("reached").exists() || syncing.is_finished()
+        });
+        // The git that answers this lab's questions, and no other lab's.
+        let mine = lab.root.to_string_lossy().into_owned();
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
+            let line = String::from_utf8_lossy(&line).into_owned();
+            if line.contains("--batch-command") && line.contains(&mine) {
+                let pid = process.file_name().to_string_lossy().into_owned();
+                let done = std::process::Command::new("kill")
+                    .args(["-9", &pid])
+                    .status()
+                    .unwrap();
+                assert!(done.success());
+                killed += 1;
+            }
+        }
+        fs::write(gate.join("go"), "").unwrap();
+        syncing.join().unwrap()
+    });
+    assert_eq!(killed, 1, "one git was staying with that command");
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["merged"], true, "{}", r.out);
+    assert_eq!(r.json["behind"], false, "{}", r.out);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "theirs");
+    assert!(landed(&lab.ok(&w1, &["land"])));
 }

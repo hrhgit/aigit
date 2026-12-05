@@ -157,6 +157,29 @@ pub struct Out {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// Whether what git printed was text (UTF-8). If not, `stdout` has a
+    /// replacement character wherever it was not.
+    pub text: bool,
+}
+
+/// File names travel as text here. One that text cannot carry (bytes that
+/// are not UTF-8) is refused rather than half understood.
+fn names(out: &Out) -> Result<()> {
+    if out.text {
+        return Ok(());
+    }
+    err(
+        "path",
+        "aigit 现在不支持不是 UTF-8 的文件名：有这样名字的文件被改了。把它改个名字再试",
+    )
+}
+
+/// One commit of a history that was read.
+pub struct Logged {
+    pub id: String,
+    /// Its first parent; `None` for the very first commit.
+    pub parent: Option<String>,
+    pub message: String,
 }
 
 /// Result of a three-way merge of trees. With conflicts, `tree` holds conflict markers.
@@ -302,6 +325,9 @@ impl Git {
             c.env_remove(k);
         }
         c.env("GIT_TERMINAL_PROMPT", "0");
+        // What is recorded is what the objects say. A replacement set up in
+        // this repository (git replace) would make one object read as another.
+        c.env("GIT_NO_REPLACE_OBJECTS", "1");
         c
     }
 
@@ -324,10 +350,15 @@ impl Git {
             pipe.write_all(text.as_bytes())?;
         }
         let out = child.wait_with_output()?;
+        let (stdout, text) = match String::from_utf8(out.stdout) {
+            Ok(text) => (text, true),
+            Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
+        };
         Ok(Out {
             code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stdout,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            text,
         })
     }
 
@@ -483,6 +514,35 @@ impl Git {
         let _ = self.exec(&["update-ref", "-d", name], &[], None);
     }
 
+    /// Put a detached HEAD onto `branch`, which is at `to`, if HEAD is at
+    /// `from`. If it is somewhere else (someone moved it), nothing is
+    /// changed and what git said is returned.
+    pub fn attach_head(
+        &self,
+        branch: &str,
+        to: &str,
+        from: &str,
+        message: &str,
+    ) -> Result<Option<String>> {
+        let said = |out: Out| Ok(Some(out.stderr.trim().to_string()));
+        if version(self)? >= (2, 46) {
+            // Checked and pointed at the branch in one step.
+            let step = format!("symref-update HEAD {branch} oid {from}\n");
+            let args = ["update-ref", "--no-deref", "-m", message, "--stdin"];
+            let out = self.exec(&args, &[], Some(&step))?;
+            return if out.code == 0 { Ok(None) } else { said(out) };
+        }
+        // An older git has no such step: check first, then point. A commit
+        // made here between the two is left behind (it stays in the reflog).
+        let check = ["update-ref", "--no-deref", "-m", message, "HEAD", to, from];
+        let out = self.exec(&check, &[], None)?;
+        if out.code != 0 {
+            return said(out);
+        }
+        self.run(&["symbolic-ref", "-m", message, "HEAD", branch])?;
+        Ok(None)
+    }
+
     pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
         if ancestor == of {
             return Ok(true);
@@ -541,8 +601,13 @@ impl Git {
             return Ok(vec![]);
         }
         let ask = || {
-            self.run(&["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b])
-                .map(Some)
+            let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
+            let out = self.exec(&args, &[], None)?;
+            if out.code != 0 {
+                return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
+            }
+            names(&out)?;
+            Ok(Some(out.stdout))
         };
         let raw = if is_id(a) && is_id(b) {
             self.fact(format!("diff {a} {b}"), ask)?
@@ -569,8 +634,8 @@ impl Git {
     }
 
     /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,
-    /// oldest first, as (id, message).
-    pub fn log_first_parent(&self, from: Option<&str>, to: &str) -> Result<Vec<(String, String)>> {
+    /// oldest first.
+    pub fn log_first_parent(&self, from: Option<&str>, to: &str) -> Result<Vec<Logged>> {
         let range = match from {
             Some(from) => format!("{from}..{to}"),
             None => to.to_string(),
@@ -579,14 +644,28 @@ impl Git {
             "log",
             "--first-parent",
             "--reverse",
-            "--format=%H%x1f%B%x1e",
+            "--format=%H%x1f%P%x1f%B%x1e",
             &range,
         ])?;
-        Ok(out
-            .split('\x1e')
-            .filter_map(|rec| rec.trim_start_matches(['\n', '\r']).split_once('\x1f'))
-            .map(|(sha, msg)| (sha.to_string(), msg.to_string()))
-            .collect())
+        let mut commits = vec![];
+        for rec in out.split('\x1e') {
+            let mut fields = rec.trim_start_matches(['\n', '\r']).splitn(3, '\x1f');
+            let (Some(id), Some(parents), Some(message)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            commits.push(Logged {
+                id: id.to_string(),
+                parent: parents
+                    .split(' ')
+                    .next()
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+                message: message.to_string(),
+            });
+        }
+        Ok(commits)
     }
 
     pub fn config(&self, key: &str) -> Result<Option<String>> {
@@ -640,7 +719,7 @@ impl Git {
             "--no-messages",
             "-z",
         ];
-        let out = if merge_takes_trees(self)? {
+        let out = if version(self)? >= (2, 45) {
             let mb = format!("--merge-base={base}");
             let mut args = common.to_vec();
             args.extend([mb.as_str(), ours, theirs]);
@@ -657,6 +736,7 @@ impl Git {
         if out.code != 0 && out.code != 1 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
         }
+        names(&out)?;
         let mut parts = out.stdout.split('\0').filter(|p| !p.is_empty());
         let tree = parts
             .next()
@@ -681,28 +761,31 @@ impl Git {
     }
 }
 
-/// `git merge-tree --merge-base` accepts plain trees from git 2.45 on.
-fn merge_takes_trees(git: &Git) -> Result<bool> {
+/// The version of the git program, as (major, minor). Two things are done
+/// another way for an older git. Both are in this file, and each goes when
+/// the newer git can be asked for everywhere:
+/// - before 2.45, `merge-tree --merge-base` does not take plain trees (`merge3`);
+/// - before 2.46, `update-ref` cannot check HEAD and point it at a branch in
+///   one step (`attach_head`).
+fn version(git: &Git) -> Result<(u32, u32)> {
     static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
-    if std::env::var_os("AIGIT_MERGE_SYNTHETIC").is_some() {
-        return Ok(false);
+    if let Some(v) = VERSION.get() {
+        return Ok(*v);
     }
-    let v = match VERSION.get() {
-        Some(v) => *v,
-        None => {
-            let text = git.run(&["version"])?;
-            let mut nums = text
-                .split(|c: char| !c.is_ascii_digit())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.parse::<u32>().unwrap_or(0));
-            let v = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
-            if v < (2, 38) {
-                return err("git", format!("需要 git 2.38 以上，现在是 {text}"));
-            }
-            *VERSION.get_or_init(|| v)
-        }
+    // Test hook: behave as with that version.
+    let text = match std::env::var("AIGIT_TEST_GIT_VERSION") {
+        Ok(text) => text,
+        Err(_) => git.run(&["version"])?,
     };
-    Ok(v >= (2, 45))
+    let mut nums = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().unwrap_or(0));
+    let v = (nums.next().unwrap_or(0), nums.next().unwrap_or(0));
+    if v < (2, 38) {
+        return err("git", format!("需要 git 2.38 以上，现在是 {text}"));
+    }
+    Ok(*VERSION.get_or_init(|| v))
 }
 
 #[cfg(test)]

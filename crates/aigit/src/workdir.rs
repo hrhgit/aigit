@@ -7,7 +7,7 @@
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::queue::MainCheckout;
-use aigit_core::store::{Store, failpoint, now, usable_dir};
+use aigit_core::store::{Store, failpoint, now, test_pause, usable_dir};
 use aigit_core::{platform, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,28 +120,6 @@ fn test_edit(root: &Path) {
         && let Some((path, content)) = spec.split_once('=')
     {
         let _ = fs::write(root.join(path), content);
-    }
-}
-
-/// Test hook: stop at a named point until the test says go, so that it can
-/// put something of its own between two steps. `AIGIT_TEST_PAUSE` is
-/// `<point>=<directory>`: the file `reached` appears there, and `go` is waited
-/// for (and taken away, so the same point stops again next time).
-fn test_pause(point: &str) {
-    let Ok(spec) = std::env::var("AIGIT_TEST_PAUSE") else {
-        return;
-    };
-    let Some((name, dir)) = spec.split_once('=') else {
-        return;
-    };
-    if name != point {
-        return;
-    }
-    let dir = Path::new(dir);
-    let _ = fs::write(dir.join("reached"), "");
-    let until = Instant::now() + Duration::from_secs(30);
-    while fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -448,38 +426,45 @@ impl WorkDir {
         // Only if HEAD is still where this command saw it. Someone may have
         // committed here meanwhile, and pointing HEAD at the branch would
         // leave that commit behind.
-        let step = [
-            "update-ref",
-            "--no-deref",
-            "-m",
-            "aigit sync",
-            "HEAD",
-            main,
-            from,
-        ];
-        if self.git.exec(&step, &[], None)?.code != 0 {
-            return err(
+        if let Some(said) = self.git.attach_head(&p.branch, main, from, "aigit sync")? {
+            let e = Error::new(
                 "changed",
                 "这个目录的 HEAD 在命令进行中被动过，没有把它挂回分支；再运行一次 aigit sync",
             );
+            return Err(e.with(json!({"detail": said})));
         }
-        self.git
-            .run(&["symbolic-ref", "-m", "aigit sync", "HEAD", &p.branch])?;
         self.at
             .replace(Some((main.to_string(), Some(p.branch.clone()))));
         let _ = fs::remove_file(self.gitdir.join(PARKED));
         Ok(true)
     }
 
+    /// A parked checkout that is where its branch is goes back onto it. (It
+    /// is left parked when the queue was busy at the moment it caught up.)
+    fn reattach(&self, store: &Store, have_queue_lock: bool) -> Result<()> {
+        let Some(p) = self.parked() else {
+            return Ok(());
+        };
+        let (head, branch) = self.position()?;
+        if branch.is_none() && store.git.rev(&p.branch)?.as_deref() == Some(head.as_str()) {
+            self.attach(store, &p, &head, &head, have_queue_lock)?;
+        }
+        Ok(())
+    }
+
     /// The files are based on `merging.main` now; make history say the same.
     /// `tree` is what the files contain.
     fn finalize(&mut self, store: &Store, tree: &str, have_queue_lock: bool) -> Result<()> {
         let Some(m) = self.state.merging.clone() else {
-            return Ok(());
+            return self.reattach(store, have_queue_lock);
         };
         if !self.state.unresolved.is_empty() {
             return Ok(());
         }
+        // HEAD and git's index are about to be moved. Ask where HEAD is now,
+        // not where it was when this command first looked: someone may have
+        // switched branches here since.
+        self.at.replace(None);
         let head = self.head()?;
         if !store.git.is_ancestor(&m.head, &head)? {
             self.state.merging = None;
@@ -619,20 +604,10 @@ impl WorkDir {
         base: &str,
         force: bool,
     ) -> Result<Option<String>> {
+        self.recall(store)?;
         if !force
             && self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
-        {
-            return Ok(None);
-        }
-        // A change of ours without a version of ours: a publish that died on
-        // the way. (`sync` has been through `adopt`, which notes it as well.)
-        if !force
-            && self.state.last_version.is_none()
-            && let Some(change) = self.state.change.clone()
-            && let Ok(st) = ask(store, json!({"op": "status", "change": change}))
-            && st["change"]["state"] == "open"
-            && self.recall(&st["version"], tree, base)?
         {
             return Ok(None);
         }
@@ -655,6 +630,20 @@ impl WorkDir {
         let previous = self.state.last_version.clone().unwrap_or_default();
         let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title});
         if let Err(e) = ask(store, req) {
+            // The newest version says exactly what we were about to record:
+            // a later publish of ours that was recorded and never noted here.
+            if e.code == "stale"
+                && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
+                && let Ok(info) = store.git.commit_info(latest)
+                && info.tree == tree
+                && info.parents.first().map(String::as_str) == Some(base)
+            {
+                self.state.last_version = Some(latest.to_string());
+                self.state.last_tree = Some(tree.to_string());
+                self.state.last_base = Some(base.to_string());
+                self.save()?;
+                return Ok(None);
+            }
             if e.code == "closed" {
                 self.forget(); // closed from elsewhere: what is here now is a new change
                 self.save()?;
@@ -673,25 +662,36 @@ impl WorkDir {
         Ok(Some(commit))
     }
 
-    /// Our own publish was recorded, but we did not live to note it: note it
-    /// now. Returns whether the files are still what it recorded, so that
-    /// there is nothing new to record. (Recording them again would make a
-    /// second version of the same content whenever the clock has moved on.)
-    fn recall(&mut self, latest: &Value, tree: &str, base: &str) -> Result<bool> {
-        let Some(commit) = latest["commit"].as_str() else {
-            return Ok(false);
+    /// A change of ours with no version of ours noted: a publish that was
+    /// recorded, but we did not live to note it. Note it now. Until that
+    /// publish nobody else knew the change's id, so the first version
+    /// recorded for the change is the one. (Not the newest: a helper may have
+    /// published on top of ours since, and that one is taken in by `adopt`,
+    /// not passed off as ours.)
+    fn recall(&mut self, store: &Store) -> Result<()> {
+        let (None, Some(change)) = (&self.state.last_version, self.state.change.clone()) else {
+            return Ok(());
         };
-        let same = latest["tree"] == tree && latest["base"] == base;
-        self.state.last_version = Some(commit.to_string());
-        self.state.last_tree = same.then(|| tree.to_string());
-        self.state.last_base = same.then(|| base.to_string());
-        self.save()?;
-        Ok(same)
+        let shown = match ask(store, json!({"op": "show", "id": change})) {
+            Ok(shown) => shown,
+            Err(e) if e.code == "not_found" => return Ok(()), // it never got as far as the center
+            Err(e) => return Err(e),
+        };
+        let first = &shown["all_versions"][0];
+        if let (Some(commit), true) = (first["commit"].as_str(), shown["change"]["state"] == "open")
+        {
+            self.state.last_version = Some(commit.to_string());
+            self.state.last_tree = Some(text(&first["tree"]));
+            self.state.last_base = Some(text(&first["base"]));
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Someone else published a newer version of this directory's change (a
     /// helper that resolved a conflict for the author). Take it into the files.
     fn adopt(&mut self, store: &Store, tree: &str, base: &str, markers: bool) -> Result<Adopt> {
+        self.recall(store)?;
         let Some(change) = self.state.change.clone() else {
             return Ok(Adopt::No);
         };
@@ -710,8 +710,7 @@ impl WorkDir {
         }
         let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
-            self.recall(latest, tree, base)?;
-            return Ok(Adopt::No);
+            return Ok(Adopt::No); // recorded this very moment; the publish that follows is told
         };
         let my_base = self
             .state
