@@ -142,11 +142,14 @@ mod imp {
         "sh".into()
     }
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+    /// The detached program gets a console of its own that has no window.
+    /// With no console at all (`DETACHED_PROCESS`), Windows would open a new
+    /// console for every git it starts, which costs far more than git itself.
     pub fn detach(cmd: &mut Command) {
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     pub fn own_group(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
