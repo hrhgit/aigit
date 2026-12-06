@@ -858,52 +858,6 @@ fn the_library_moves_a_head_as_git_does() {
     assert_eq!(lib.started(), 0, "moved inside");
 }
 
-// 哪些检出在某个分支上：库答的就是 git 说的那些目录。
-#[test]
-fn the_library_lists_the_checkouts_on_a_branch() {
-    if library_is_off() {
-        return;
-    }
-    let repo = Repo::new("checkouts");
-    let one = repo.commit("one");
-    let (w1, w2) = (repo.root.join("w1"), repo.root.join("w2"));
-    let add = ["worktree", "add", "-q"];
-    repo.git(&[&add[..], &["-b", "aigit/w1", &text(&w1), &one]].concat());
-    repo.git(&[&add[..], &["--detach", &text(&w2), &one]].concat());
-    let common = PathBuf::from(repo.git(&["rev-parse", "--absolute-git-dir"]));
-    let lib = Git::new(&common);
-    // What git says about a checkout: its top, and its git directory.
-    let says_git = |dir: &Path| {
-        let top = repo.git_at(dir, &["rev-parse", "--show-toplevel"]).unwrap();
-        let gitdir = repo.git_at(dir, &["rev-parse", "--absolute-git-dir"]);
-        (top, fs::canonicalize(gitdir.unwrap()).unwrap())
-    };
-    let on = |branch: &str| -> Vec<(String, PathBuf)> {
-        let found = lib.checkouts_on(branch).expect("answered inside");
-        let same_spelling = |(top, gitdir)| (top, fs::canonicalize::<PathBuf>(gitdir).unwrap());
-        found.into_iter().map(same_spelling).collect()
-    };
-    assert_eq!(on(MAIN), vec![says_git(&repo.dir())]);
-    assert_eq!(on("refs/heads/aigit/w1"), vec![says_git(&w1)]);
-    assert_eq!(on("refs/heads/nobody"), vec![]);
-    // On no branch any more.
-    repo.git(&["checkout", "-q", "--detach"]);
-    assert_eq!(on(MAIN), vec![]);
-    // The directory was taken away; git still has the work tree on its list.
-    fs::remove_dir_all(&w1).unwrap();
-    assert!(
-        repo.git(&["worktree", "list", "--porcelain"])
-            .contains("aigit/w1")
-    );
-    assert_eq!(on("refs/heads/aigit/w1"), vec![]);
-    assert_eq!(lib.started(), 0, "answered inside");
-    assert_eq!(repo.open(How::Program).checkouts_on(MAIN), None);
-    // A repository without a work tree of its own has no checkout of what its HEAD names.
-    let bare = repo.root.join("bare.git");
-    repo.git(&["init", "-q", "--bare", "-b", "main", &text(&bare)]);
-    assert_eq!(Git::new(&bare).checkouts_on(MAIN), Some(vec![]));
-}
-
 // 每一项配置，不管设在仓库里还是仓库外面（用户的、整台机器的、git 安装目录里的）：库读到的和 git 读到的一样。
 #[test]
 fn every_configuration_key_reads_the_same() {
@@ -1152,9 +1106,8 @@ fn configuration_that_differs_by_work_tree_reads_as_git_reads_it_there() {
     assert_eq!(lib.started() - before, 1);
     assert_eq!(lib.rev(own).unwrap(), Some(one.clone()));
     lib.delete_ref(own);
-    // Nor is it said from here where the work trees are: that a repository
-    // has none of its own is configuration, too.
-    assert_eq!(lib.checkouts_on(MAIN), None);
+    // Nor is it said from here where the repository is: that it has no work
+    // tree of its own is configuration, too.
     assert_eq!(Git::around(&linked).locate(), None);
     repo.git(&["config", "--remove-section", "includeIf.onbranch:main"]);
     repo.git(&["config", "--remove-section", "includeIf.onbranch:side"]);
@@ -1189,7 +1142,6 @@ fn configuration_that_differs_by_work_tree_reads_as_git_reads_it_there() {
     let before = lib.started();
     assert_eq!(same("nothing set any more")[..3], ["", "", ""]);
     assert!(lib.update_ref(own, &one, None).unwrap());
-    assert_eq!(lib.checkouts_on(MAIN).map(|found| found.len()), Some(1));
     assert!(Git::around(&linked).locate().is_some());
     assert_eq!(lib.started(), before);
 }

@@ -4,7 +4,7 @@
 //! center on another machine is all a remote transport has to do.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
-use crate::store::{Store, now};
+use crate::store::{MAIN, Store, now};
 use crate::{publish, queue};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
     }
 
     let response = match op {
-        "main" => json!({"main": store.reconcile()?, "branch": store.main_branch}),
+        "main" => json!({"main": store.reconcile()?, "ref": MAIN, "branch": store.main_branch}),
         "publish" => publish::publish(
             store,
             need("change")?,

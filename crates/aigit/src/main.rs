@@ -3,6 +3,7 @@
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
+use aigit_core::store::MAIN;
 use aigit_core::{Git, Store, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -43,7 +44,7 @@ struct Describe {
 enum Cmd {
     /// 在这个仓库里建立 aigit 中心
     Init {
-        /// 主干分支名，默认是当前分支
+        /// 主干从哪个分支现在的提交开始，默认是当前分支
         #[arg(long)]
         main: Option<String>,
     },
@@ -214,11 +215,11 @@ fn run(cli: Cli) -> Result<Out> {
             };
             let store = Store::init(&common, main.as_deref())?;
             let data = store.dir.to_string_lossy().into_owned();
+            let branch = &store.main_branch;
             let text = format!(
-                "已建立 aigit 中心：主干是 {}，数据在 {data}",
-                store.main_branch
+                "已建立 aigit 中心：主干是 aigit/main，从分支 {branch} 现在的提交开始；数据在 {data}"
             );
-            out(json!({"main": store.main_branch, "dir": data}), text)
+            out(json!({"main": MAIN, "branch": branch, "dir": data}), text)
         }
         Cmd::Connect { path, name } => {
             let store = center()?;
@@ -226,6 +227,15 @@ fn run(cli: Cli) -> Result<Out> {
             let name = name
                 .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_default();
+            if name.eq_ignore_ascii_case("main") {
+                // Its branch would be `aigit/main` for short, and so is main.
+                // Where file names do not tell the two cases of a letter
+                // apart, git finds a branch `aigit/Main` under that name too.
+                return err(
+                    "name",
+                    "工作目录的名字不能是 main：它的分支 aigit/main 会和主干 aigit/main 重名。用 --name 另起一个名字",
+                );
+            }
             let branch = format!("aigit/{name}");
             let main = store.reconcile()?;
             let target = path.to_string_lossy().into_owned();
@@ -369,7 +379,7 @@ fn run(cli: Cli) -> Result<Out> {
                     out(r, text)
                 }
                 QueueCmd::Run => {
-                    let r = queue::run(&store, &mut workdir::Checkouts)?;
+                    let r = queue::run(&store)?;
                     let text = if r["running"] == true {
                         "已经有一个处理程序在跑".to_string()
                     } else {
@@ -574,9 +584,6 @@ fn work_text(r: &Value) -> String {
         lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());
     } else if r["behind"] == true {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
-    }
-    if r["parked"] == true {
-        lines.push("这个目录原本在主干分支上，主干前进后这里还没跟上，HEAD 暂时停在旧提交；跟上后会自动接回分支。".to_string());
     }
     for c in st["conflicts"].as_array().into_iter().flatten() {
         lines.push(conflict_line(c));

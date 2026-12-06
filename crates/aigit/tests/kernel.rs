@@ -1,7 +1,7 @@
 //! The situations the kernel must handle (docs/design.md, "必须处理的情况").
 mod common;
 
-use common::{Lab, strings};
+use common::{Lab, MAIN, strings};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -36,9 +36,6 @@ fn interrupted_landing_recovers() {
         );
         if point == "after_land" {
             assert_ne!(lab.main(), before, "main moved before the runner died");
-            // The checkout of main was parked first, so it is still consistent with its HEAD.
-            assert_eq!(lab.branch(&lab.repo()), "");
-            assert_eq!(lab.status(&lab.repo()), "");
         } else {
             assert_eq!(lab.main(), before);
         }
@@ -56,12 +53,14 @@ fn interrupted_landing_recovers() {
         assert_eq!(shown["landed"][0]["main"], lab.main());
         assert_eq!(lab.count("landed", Some(&change)), 1);
 
-        // Nothing more happens on another run, and the checkout of main is whole again.
+        // Nothing more happens on another run. Through all of it, nothing
+        // moved in the directory that has the branch main checked out.
         assert_eq!(lab.ok(&lab.repo(), &["queue", "run"])["processed"], 0);
         assert_eq!(lab.commits_on_main(), 2);
         assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
+        assert_eq!(lab.branch_main(), before);
         assert_eq!(lab.status(&lab.repo()), "");
-        assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "two");
+        assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "2");
     }
 }
 
@@ -129,10 +128,7 @@ fn concurrent_landings_form_a_line() {
     lab.settle();
     assert_eq!(lab.commits_on_main(), 7);
     assert_eq!(
-        lab.git(
-            &lab.repo(),
-            &["rev-list", "--merges", "--count", "refs/heads/main"]
-        ),
+        lab.git(&lab.repo(), &["rev-list", "--merges", "--count", MAIN]),
         "0"
     );
     for i in 0..6 {
@@ -151,10 +147,10 @@ fn concurrent_landings_form_a_line() {
             .all(|c| c["landed"] == 1 && c["state"] == "closed"),
         "{changes}"
     );
-    // The checkout of main went along through all of it.
+    // The directory on the branch main is where it was.
     assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
     assert_eq!(lab.status(&lab.repo()), "");
-    assert_eq!(lab.read(&lab.repo(), "p5.txt"), "from 5\n");
+    assert!(!lab.repo().join("p5.txt").exists());
 }
 
 // 4. 同一个版本、同一个请求重发，只记一次。
@@ -192,19 +188,18 @@ fn resending_changes_nothing() {
 #[test]
 fn hook_answer_is_void_when_main_moved() {
     let lab = Lab::new("moved");
-    lab.git(&lab.repo(), &["checkout", "-q", "--detach"]); // nobody has main checked out here
     // The first time it is asked, the hook moves main itself, then allows.
     lab.hook(
         r#"cat > /dev/null
 if [ ! -f "$AIGIT_DIR/moved" ]; then
   : > "$AIGIT_DIR/moved"
-  main=$(git rev-parse refs/heads/main)
+  main=$(git rev-parse refs/aigit/main)
   export GIT_INDEX_FILE="$AIGIT_DIR/hook-index"
   git read-tree "$main"
   blob=$(echo outside | git hash-object -w --stdin)
   git update-index --add --cacheinfo 100644,"$blob",outside.txt
   commit=$(echo "outside commit" | git commit-tree "$(git write-tree)" -p "$main")
-  git update-ref refs/heads/main "$commit" "$main"
+  git update-ref refs/aigit/main "$commit" "$main"
 fi
 exit 0"#,
     );
@@ -217,7 +212,7 @@ exit 0"#,
         "the candidate was built again on the new main"
     );
 
-    let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", MAIN]);
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
         ["w1", "outside commit", "init"]
@@ -644,11 +639,12 @@ fn plain_git_commits_on_main_are_fine() {
     lab.ok(&w2, &["sync"]);
     let c2 = lab.change(&w2);
 
-    // Someone commits on main the ordinary way.
+    // Someone commits the ordinary way, and puts main on that commit.
     lab.write(&lab.repo(), "outside.txt", "by hand\n");
     lab.set_line(&lab.repo(), "f.txt", 9, "outside nine");
     lab.git(&lab.repo(), &["add", "-A"]);
     lab.git(&lab.repo(), &["commit", "-q", "-m", "by hand"]);
+    lab.main_to_head();
 
     let r = lab.ok(&w1, &["sync"]);
     assert_eq!(r["merged"], true);
@@ -674,9 +670,11 @@ fn plain_git_commits_on_main_are_fine() {
     assert_eq!(told, 1);
 
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
-    let log = lab.git(&lab.repo(), &["log", "--format=%s", "refs/heads/main"]);
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", MAIN]);
     assert_eq!(log.lines().collect::<Vec<_>>(), ["w1", "by hand", "init"]);
-    lab.settle(); // the checkout of main follows a moment after the landing is reported
+    // The directory that commit was made in catches up like any other.
+    lab.ok(&lab.repo(), &["sync"]);
+    assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.status(&lab.repo()), "");
     assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "mine");
 }
@@ -803,8 +801,10 @@ fn rewritten_main_is_read_again() {
     assert_eq!(lab.on_main("a.txt"), "a");
     assert_eq!(lab.count("landed", Some(&change)), 1);
 
-    // The landing commit is replaced by another one that says the same.
+    // The landing commit is replaced by another one that says the same,
+    // and main put on that one.
     let old = lab.main();
+    lab.ok(&lab.repo(), &["sync"]);
     lab.git(
         &lab.repo(),
         &[
@@ -815,6 +815,7 @@ fn rewritten_main_is_read_again() {
             "--date=2001-01-01T00:00:00",
         ],
     );
+    lab.main_to_head();
     assert_ne!(lab.main(), old);
     let shown = lab.ok(&lab.repo(), &["show", &change]);
     assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
@@ -822,7 +823,7 @@ fn rewritten_main_is_read_again() {
     assert_eq!(lab.count("landed", Some(&change)), 1, "not announced twice");
 
     // Then it is taken out of main altogether.
-    lab.git(&lab.repo(), &["reset", "-q", "--hard", &start]);
+    lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
     let shown = lab.ok(&lab.repo(), &["show", &change]);
     assert!(shown["landed"].as_array().unwrap().is_empty(), "{shown}");
 
@@ -941,6 +942,7 @@ fn conflict_refresh_survives_an_interruption() {
     let change = lab.change(&w);
     lab.set_line(&lab.repo(), "f.txt", 2, "theirs");
     lab.git(&lab.repo(), &["commit", "-qam", "outside"]);
+    lab.main_to_head();
     let died = lab.run(
         &lab.repo(),
         &["ls"],
@@ -1059,34 +1061,39 @@ fn a_hook_that_floods_is_stopped() {
     assert_eq!(lab.commits_on_main(), 1);
 }
 
-// 队列里排着好几个请求：一口气处理完，主干被检出的目录最后停在最新的主干上，
-// 那里没提交的修改留着。
+// 处理程序只移动主干。队列里排着好几个请求，一口气处理完：检出了 main 分支的目录一点没动
+// （分支、HEAD、HEAD 走过的记录、文件、没提交的修改），别的分支和标签也都没动。
 #[test]
-fn a_burst_leaves_the_checkout_of_main_at_its_end() {
+fn a_burst_moves_main_and_nothing_else() {
     let lab = Lab::new("burst");
     let repo = lab.repo();
+    let start = lab.main();
     lab.write(&repo, "g.txt", "local\n");
+    lab.git(&repo, &["tag", "v1"]);
     for i in 0..5 {
         let w = lab.connect(&format!("w{i}"));
         lab.write(&w, &format!("p{i}.txt"), &format!("from {i}\n"));
         lab.quiet(&w, &["land", "--no-wait"]);
     }
     assert_eq!(lab.commits_on_main(), 1);
+    let seen = || {
+        (
+            lab.git(&repo, &["for-each-ref", "refs/heads", "refs/tags"]),
+            lab.git(&repo, &["reflog", "show", "--format=%H %gs", "HEAD"]),
+            lab.git(&repo, &["status", "--short", "--branch"]),
+        )
+    };
+    let before = seen();
     let r = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(r["processed"], 5, "{r}");
     assert_eq!(lab.commits_on_main(), 6);
     assert!(lab.entries().iter().all(|e| e["state"] == "landed"));
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
-    assert_eq!(lab.status(&repo), " M g.txt");
+    assert_eq!(seen(), before);
+    assert_eq!(lab.branch_main(), start);
     assert_eq!(lab.read(&repo, "g.txt"), "local\n");
     for i in 0..5 {
-        assert_eq!(lab.read(&repo, &format!("p{i}.txt")), format!("from {i}\n"));
+        assert!(!repo.join(format!("p{i}.txt")).exists());
     }
-    // It was brought along at the end of the burst, not after every landing.
-    let moves = lab.git(&repo, &["reflog", "show", "--format=%gs", "HEAD"]);
-    let follows = moves.lines().filter(|l| *l == "aigit sync").count();
-    assert!((1..5).contains(&follows), "{moves}");
 }
 
 // 旧版本建的中心没有后来才加的表：打开时补上，照常工作。
@@ -1247,7 +1254,7 @@ fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
     let (_wb, change_b, _) = queued(&lab, "wb", 9, "from b");
     lab.ok(&repo, &["queue", "run"]);
     let b = lab.main();
-    lab.git(&repo, &["reset", "-q", "--hard", &root]);
+    lab.git(&repo, &["update-ref", MAIN, &root]);
     lab.ok(&repo, &["status"]);
     let (_wa, change_a, _) = queued(&lab, "wa", 2, "from a");
     lab.ok(&repo, &["queue", "run"]);
@@ -1265,7 +1272,7 @@ fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
     lab.git(&repo, &["switch", "-q", "--detach", &b]);
     lab.git(&repo, &["merge", "-q", "--no-ff", "-m", "swap", &a]);
     let tip = lab.git(&repo, &["rev-parse", "HEAD"]);
-    lab.git(&repo, &["update-ref", "refs/heads/main", &tip, &a]);
+    lab.git(&repo, &["update-ref", MAIN, &tip, &a]);
     lab.git(&repo, &["switch", "-q", "main"]);
     assert_eq!(lab.main_line("f.txt", 2), "from a");
     assert_eq!(lab.main_line("f.txt", 9), "from b");
@@ -1340,7 +1347,7 @@ fn a_candidate_made_from_a_replaced_version_is_not_landed() {
     let done = lab.entry(entry["entry"].as_i64().unwrap());
     assert_eq!(done["state"], "landed", "{done}");
     assert_eq!(done["version"], newer["version"]);
-    let said = lab.git(&repo, &["log", "-1", "--format=%B", "refs/heads/main"]);
+    let said = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
     assert!(said.contains(newer["version"].as_str().unwrap()), "{said}");
     let shown = lab.ok(&repo, &["show", &change]);
     assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
@@ -1361,10 +1368,12 @@ fn main_read_with_the_database_held_is_read_the_same() {
     assert_eq!(lab.commits_on_main(), 3);
     lab.settle();
 
-    // A commit made with plain git, then one that is rewritten.
+    // Main put on a commit made with plain git, then on one that rewrites it.
+    lab.ok(&repo, &["sync"]);
     lab.write(&repo, "plain.txt", "plain\n");
     lab.git(&repo, &["add", "plain.txt"]);
     lab.git(&repo, &["commit", "-q", "-m", "plain"]);
+    lab.main_to_head();
     lab.ok(&repo, &["status"]);
     lab.git(
         &repo,
@@ -1377,6 +1386,7 @@ fn main_read_with_the_database_held_is_read_the_same() {
             "--date=2001-01-01T00:00:00",
         ],
     );
+    lab.main_to_head();
     let st = lab.ok(&w1, &["sync"]);
     assert_eq!(st["behind"], false, "{st}");
     assert_eq!(st["main"], lab.main());

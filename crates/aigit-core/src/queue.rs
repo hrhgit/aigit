@@ -7,7 +7,7 @@ use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::git::Ident;
 use crate::platform;
-use crate::store::{Store, event, failpoint, now, test_pause};
+use crate::store::{MAIN, Store, event, failpoint, now, test_pause};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
@@ -167,35 +167,9 @@ pub fn has_work(store: &Store) -> Result<bool> {
     Ok(next_queued(&store.db)?.is_some())
 }
 
-/// The main branch may be checked out in a work tree. Moving a branch under
-/// a checkout needs that checkout's cooperation; how that is done is the
-/// work-directory side's business, so the queue only says when.
-pub trait MainCheckout {
-    /// Right before main is moved: make the checkout of main stay where it is.
-    fn park(&mut self, store: &Store) -> Result<()>;
-    /// Bring parked checkouts to main. Asked for when a runner starts, when
-    /// the queue is empty, and now and then while it is not.
-    fn follow(&mut self, store: &Store);
-}
-
-/// While requests keep coming, checkouts of main are brought along this
-/// often, not after every landing: it takes a pass over all their files, and
-/// everyone in line would wait for it each time.
-const FOLLOW_EVERY: Duration = Duration::from_secs(1);
-
-/// For a center nobody has checked out.
-pub struct NoCheckout;
-
-impl MainCheckout for NoCheckout {
-    fn park(&mut self, _: &Store) -> Result<()> {
-        Ok(())
-    }
-    fn follow(&mut self, _: &Store) {}
-}
-
 /// Process the queue until it is empty. Only one runner works at a time; a
 /// second one returns at once.
-pub fn run(store: &Store, view: &mut dyn MainCheckout) -> Result<Value> {
+pub fn run(store: &Store) -> Result<Value> {
     let mut processed = 0;
     loop {
         let lock = File::options()
@@ -220,25 +194,13 @@ pub fn run(store: &Store, view: &mut dyn MainCheckout) -> Result<Value> {
             Ok(())
         })?;
         // If this fails, every step fails the same way and tells whoever asked.
-        if store.reconcile().is_ok() {
-            view.follow(store); // a runner that died may have left a checkout parked
-        }
-        let mut followed = Instant::now();
-        let mut cost = Duration::ZERO;
+        let _ = store.reconcile();
         while let Some(id) = next_queued(&store.db)? {
-            if let Err(e) = step(store, id, view) {
+            if let Err(e) = step(store, id) {
                 give_up(store, id, &e)?;
             }
             processed += 1;
-            // Rarer still when following is slow: at most a tenth of the time goes to it.
-            if followed.elapsed() >= FOLLOW_EVERY.max(cost * 10) {
-                let start = Instant::now();
-                view.follow(store);
-                cost = start.elapsed();
-                followed = Instant::now();
-            }
         }
-        view.follow(store);
         drop(lock);
         // Someone may have enqueued while we were letting go and found the lock taken.
         if next_queued(&store.db)?.is_none() {
@@ -303,7 +265,7 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
     finish(store, &e, "rejected", "error", detail)
 }
 
-fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
+fn step(store: &Store, id: i64) -> Result<()> {
     let main = store.reconcile()?;
     let db = &store.db;
     let entry = db
@@ -408,8 +370,7 @@ fn step(store: &Store, id: i64, view: &mut dyn MainCheckout) -> Result<()> {
                     failpoint("before_land");
                     // The answer is for this candidate on this main. If main is no
                     // longer that commit, the answer is void and we start over.
-                    view.park(store)?;
-                    let landed = store.git.update_ref(&store.main_ref(), &candidate, Some(&main))?;
+                    let landed = store.git.update_ref(MAIN, &candidate, Some(&main))?;
                     if landed {
                         failpoint("after_land");
                         store.reconcile()?; // records the landing and marks the entry

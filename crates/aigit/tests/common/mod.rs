@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+/// Main: a ref of the center's own, not a branch.
+pub const MAIN: &str = "refs/aigit/main";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Lab {
@@ -39,7 +41,8 @@ impl Lab {
         Lab { root, env: vec![] }
     }
 
-    /// A repository with two files on `main`, and an aigit center.
+    /// A repository with two files on the branch `main`, checked out in its
+    /// own directory, and an aigit center whose main starts there.
     pub fn new(name: &str) -> Lab {
         let lab = Lab::empty(name);
         let repo = lab.repo();
@@ -200,12 +203,25 @@ impl Lab {
     }
 
     pub fn main(&self) -> String {
+        self.git(&self.repo(), &["rev-parse", MAIN])
+    }
+
+    /// Where the repository's own branch `main` is. It is the branch of the
+    /// directory that has it checked out, and only commands run there move it.
+    pub fn branch_main(&self) -> String {
         self.git(&self.repo(), &["rev-parse", "refs/heads/main"])
+    }
+
+    /// Someone moves main with plain git: onto the commit the repository's
+    /// own directory is on.
+    pub fn main_to_head(&self) {
+        let head = self.git(&self.repo(), &["rev-parse", "HEAD"]);
+        self.git(&self.repo(), &["update-ref", MAIN, &head]);
     }
 
     /// A file as it is on main.
     pub fn on_main(&self, file: &str) -> String {
-        self.git(&self.repo(), &["show", &format!("refs/heads/main:{file}")])
+        self.git(&self.repo(), &["show", &format!("{MAIN}:{file}")])
     }
 
     pub fn main_line(&self, file: &str, n: usize) -> String {
@@ -217,7 +233,7 @@ impl Lab {
     }
 
     pub fn commits_on_main(&self) -> usize {
-        self.git(&self.repo(), &["rev-list", "--count", "refs/heads/main"])
+        self.git(&self.repo(), &["rev-list", "--count", MAIN])
             .parse()
             .unwrap()
     }
@@ -299,9 +315,9 @@ impl Drop for Lab {
         if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
             return;
         }
-        // A queue runner started by the last command may still be bringing a
-        // checkout of main along. It holds the queue lock until it is done;
-        // removed under it, the directory would come back half made.
+        // A queue runner started by the last command may still be at work. It
+        // holds the queue lock until it is done; removed under it, the
+        // directory would come back half made.
         if let Ok(lock) = fs::File::open(self.data().join("queue.lock")) {
             let until = Instant::now() + Duration::from_secs(10);
             while lock.try_lock().is_err() && Instant::now() < until {

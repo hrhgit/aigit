@@ -14,8 +14,15 @@ pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
     pub db: Connection,
+    /// The branch main was started from (`aigit.main`). Read when main is
+    /// started, and never moved by the center.
     pub main_branch: String,
 }
+
+/// Main. A ref of the center's own and not a branch: git cannot check it
+/// out as one, so it never moves under anybody's files. In git commands it
+/// can be written `aigit/main`.
+pub const MAIN: &str = "refs/aigit/main";
 
 const FORMAT: &str = "1";
 
@@ -155,6 +162,20 @@ struct Seen {
     commits: Vec<Logged>,
 }
 
+/// Main was found missing: it starts where `branch` is. Git is asked to make
+/// the ref only if there is none: of two programs that both find none, one
+/// starts it and the other finds it started. (Made without that check, the
+/// second could put main back from where a landing had just taken it.)
+fn start_main(git: &Git, branch: &str) -> Result<()> {
+    test_pause("start_main");
+    let Some(tip) = git.rev(&format!("refs/heads/{branch}"))? else {
+        return Ok(());
+    };
+    let none = "0".repeat(tip.len());
+    git.exec(&["update-ref", MAIN, &tip, &none], &[], None)?;
+    Ok(())
+}
+
 impl Store {
     /// The shared git directory of the repository that contains `start`.
     pub fn common_dir(start: &Path) -> Result<PathBuf> {
@@ -191,12 +212,12 @@ impl Store {
             }
         };
         git.run(&["config", "aigit.main", &branch])?;
-        let main_ref = format!("refs/heads/{branch}");
-        if git.rev(&main_ref)?.is_none() {
-            // A repository without commits: main starts from an empty commit.
+        let branch_ref = format!("refs/heads/{branch}");
+        if git.rev(&branch_ref)?.is_none() {
+            // A repository without commits: the branch starts from an empty commit.
             let tree = git.run_env(&["mktree"], &[], Some(""))?;
             let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
-            git.update_ref(&main_ref, &first, None)?;
+            git.update_ref(&branch_ref, &first, None)?;
         }
         let db = connect(&dir)?;
         db.execute_batch(SCHEMA)?;
@@ -209,7 +230,7 @@ impl Store {
             db,
             main_branch: branch,
         };
-        store.reconcile()?;
+        store.reconcile()?; // main starts here, where the branch is
         Ok(store)
     }
 
@@ -248,10 +269,6 @@ impl Store {
     /// Open the center of the repository that contains `start`.
     pub fn discover(start: &Path) -> Result<Store> {
         Store::open(&Store::common_dir(start)?)
-    }
-
-    pub fn main_ref(&self) -> String {
-        format!("refs/heads/{}", self.main_branch)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -334,9 +351,19 @@ impl Store {
     }
 
     fn look(&self) -> Result<Seen> {
-        let main = self.git.rev(&self.main_ref())?.ok_or_else(|| {
-            Error::new("no_main", format!("主干分支 {} 不存在", self.main_branch))
-        })?;
+        let main = match self.git.rev(MAIN)? {
+            Some(main) => main,
+            None => {
+                // A new center, or one made before main had a ref of its own.
+                start_main(&self.git, &self.main_branch)?;
+                self.git.rev(MAIN)?.ok_or_else(|| {
+                    let branch = &self.main_branch;
+                    let text =
+                        format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
+                    Error::new("no_main", text)
+                })?
+            }
+        };
         let mut seen = Seen {
             main,
             last: self.meta("last_main")?,

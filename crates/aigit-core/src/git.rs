@@ -278,52 +278,6 @@ impl Git {
         inside::locate(self.work.as_deref()?)
     }
 
-    /// The work trees that have `branch` checked out: where each is, as git
-    /// prints it, and its own git directory. `None`: not answered here, and
-    /// `git worktree list` is to be asked.
-    pub fn checkouts_on(&self, branch: &str) -> Option<Vec<(String, PathBuf)>> {
-        let bare = self.inside(Inside::bare)?;
-        let mut found = vec![];
-        if !bare && self.head_in(&self.common)?.1.as_deref() == Some(branch) {
-            if self.common.file_name()? != ".git" {
-                return None;
-            }
-            let top = self.common.parent()?.to_str()?;
-            found.push((top.to_string(), self.common.clone()));
-        }
-        let mut linked = vec![];
-        match std::fs::read_dir(self.common.join("worktrees")) {
-            Ok(entries) => {
-                for entry in entries {
-                    linked.push(entry.ok()?.path());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-        linked.sort();
-        for dir in linked {
-            // The file `gitdir` says where the work tree is. Without it,
-            // this is not a work tree to git either.
-            let top = match std::fs::read_to_string(dir.join("gitdir")) {
-                Ok(text) => text.trim_end().strip_suffix("/.git")?.to_string(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
-            };
-            if !Path::new(&top).is_absolute() {
-                return None;
-            }
-            if self.head_in(&dir)?.1.as_deref() != Some(branch) {
-                continue;
-            }
-            // The directory was taken away: nothing there to keep in step.
-            if Path::new(&top).join(".git").is_file() {
-                found.push((top, dir));
-            }
-        }
-        Some(found)
-    }
-
     /// Ask once what cannot change. `None` (it does not exist) is not remembered.
     fn fact(
         &self,
@@ -586,35 +540,6 @@ impl Git {
             return;
         }
         let _ = self.exec(&["update-ref", "-d", name], &[], None);
-    }
-
-    /// Put a detached HEAD onto `branch`, which is at `to`, if HEAD is at
-    /// `from`. If it is somewhere else (someone moved it), nothing is
-    /// changed and what git said is returned.
-    pub fn attach_head(
-        &self,
-        branch: &str,
-        to: &str,
-        from: &str,
-        message: &str,
-    ) -> Result<Option<String>> {
-        let said = |out: Out| Ok(Some(out.stderr.trim().to_string()));
-        if version(self)? >= (2, 46) {
-            // Checked and pointed at the branch in one step.
-            let step = format!("symref-update HEAD {branch} oid {from}\n");
-            let args = ["update-ref", "--no-deref", "-m", message, "--stdin"];
-            let out = self.exec(&args, &[], Some(&step))?;
-            return if out.code == 0 { Ok(None) } else { said(out) };
-        }
-        // An older git has no such step: check first, then point. A commit
-        // made here between the two is left behind (it stays in the reflog).
-        let check = ["update-ref", "--no-deref", "-m", message, "HEAD", to, from];
-        let out = self.exec(&check, &[], None)?;
-        if out.code != 0 {
-            return said(out);
-        }
-        self.run(&["symbolic-ref", "-m", message, "HEAD", branch])?;
-        Ok(None)
     }
 
     pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
@@ -880,12 +805,10 @@ impl Git {
     }
 }
 
-/// The version of the git program, as (major, minor). Two things are done
-/// another way for an older git. Both are in this file, and each goes when
-/// the newer git can be asked for everywhere:
-/// - before 2.45, `merge-tree --merge-base` does not take plain trees (`merge3`);
-/// - before 2.46, `update-ref` cannot check HEAD and point it at a branch in
-///   one step (`attach_head`).
+/// The version of the git program, as (major, minor). One thing is done
+/// another way for an older git, in this file, and goes when the newer git
+/// can be asked for everywhere: before 2.45, `merge-tree --merge-base` does
+/// not take plain trees (`merge3`).
 fn version(git: &Git) -> Result<(u32, u32)> {
     static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
     if let Some(v) = VERSION.get() {
