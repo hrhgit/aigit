@@ -9,6 +9,7 @@ use aigit_core::store::MAIN;
 use aigit_core::{Git, Store, git, hook, platform, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -134,7 +135,7 @@ enum QueueCmd {
         #[arg(long)]
         all: bool,
     },
-    /// 把队列处理完（平时由 land 自动拉起）
+    /// 把队列处理完（平时由 aigit 命令自动拉起）
     Run,
     /// 让 hook 说“还要等”的请求重新问一遍
     Retry { entry: i64 },
@@ -167,6 +168,7 @@ fn out(value: Value, text: impl Into<String>) -> Result<Out> {
 fn main() {
     let cli = Cli::parse();
     let as_json = cli.json || matches!(cli.cmd, Cmd::Request);
+    let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
     // The command that hands events over does not start another of itself.
     let handing = matches!(
         cli.cmd,
@@ -174,7 +176,9 @@ fn main() {
             cmd: PluginCmd::Run
         }
     );
-    let code = match run(cli) {
+    let common = OnceCell::new();
+    let spread = std::cell::Cell::new(false);
+    let code = match run(cli, &common, &spread) {
         Ok(o) => {
             if as_json {
                 let mut value = o.value;
@@ -207,6 +211,9 @@ fn main() {
     if !handing {
         plugin::kick();
     }
+    if !queue_run && let Some(common) = common.get() {
+        workdir::kick_runner(common, spread.get());
+    }
     std::process::exit(code);
 }
 
@@ -231,7 +238,7 @@ fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
     Ok(changed)
 }
 
-fn run(cli: Cli) -> Result<Out> {
+fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> Result<Out> {
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and
     // git is not done until its hook is.
@@ -251,7 +258,8 @@ fn run(cli: Cli) -> Result<Out> {
     // works with main as it is: nothing it does depends on the branch.
     let center = || -> Result<Store> {
         let store = Store::discover(&dir)?;
-        if let Err(e) = mirror::align(&store, false) {
+        let _ = common.set(store.git.common.clone());
+        if let Err(e) = mirror::align(&store, false, spread) {
             let name = &store.main_branch;
             eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
         }
@@ -264,7 +272,7 @@ fn run(cli: Cli) -> Result<Out> {
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
         Cmd::Init { main } => {
-            let common = match Store::common_dir(&dir) {
+            let found = match Store::common_dir(&dir) {
                 Ok(common) => common,
                 Err(e) if e.code == "not_a_repo" => {
                     Git::around(&dir).run(&["init", "-q"])?;
@@ -272,8 +280,9 @@ fn run(cli: Cli) -> Result<Out> {
                 }
                 Err(e) => return Err(e),
             };
-            let store = Store::init(&common, &dir, main.as_deref())?;
-            mirror::align(&store, false)?;
+            let store = Store::init(&found, &dir, main.as_deref())?;
+            let _ = common.set(found);
+            mirror::align(&store, false, spread)?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
             let text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
@@ -458,7 +467,7 @@ fn run(cli: Cli) -> Result<Out> {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
                     let after = |store: &Store| {
-                        if let Err(e) = mirror::align(store, true) {
+                        if let Err(e) = mirror::align(store, true, spread) {
                             let name = &store.main_branch;
                             eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
                         }
@@ -486,7 +495,6 @@ fn run(cli: Cli) -> Result<Out> {
                 }
                 QueueCmd::Retry { entry } => {
                     let r = ask(&store, json!({"op": "retry", "entry": entry}))?;
-                    workdir::spawn_runner(&store);
                     let text = entry_line(&r);
                     out(r, text)
                 }
@@ -539,12 +547,16 @@ fn run(cli: Cli) -> Result<Out> {
             let req: Value = serde_json::from_str(&input)
                 .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
             let r = request::handle(&store, &req)?;
-            if queue::has_work(&store)? {
-                workdir::spawn_runner(&store);
-            }
             out(r, "")
         }
-        Cmd::External(args) => external(&dir, &args),
+        Cmd::External(args) => {
+            if std::env::var_os("AIGIT_NO_RUNNER").is_none()
+                && let Ok(found) = Store::common_dir(&dir)
+            {
+                let _ = common.set(found);
+            }
+            external(&dir, &args)
+        }
     }
 }
 

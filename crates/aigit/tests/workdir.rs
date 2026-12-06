@@ -474,7 +474,7 @@ fn a_queued_request_can_be_canceled() {
     let id = entry["entry"].as_i64().unwrap().to_string();
     assert_eq!(entry["state"], "queued");
     assert_eq!(
-        lab.ok(&w, &["status"])["status"]["queue"]["entry"],
+        lab.quiet(&w, &["status"])["status"]["queue"]["entry"],
         entry["entry"]
     );
 
@@ -1348,7 +1348,7 @@ fn main_is_the_ref_of_exactly_that_name() {
     let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
     lab.git(&repo, &["update-ref", "-d", MAIN]);
     lab.git(&repo, &["symbolic-ref", MAIN, "refs/heads/main"]);
-    let r = lab.run(&repo, &["ls"], &[], None);
+    let r = lab.run(&repo, &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "bad_ref", "{} {}", r.out, r.err);
     assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);

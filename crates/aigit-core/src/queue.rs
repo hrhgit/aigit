@@ -1,16 +1,16 @@
 //! Duties 3 and 4: queue, ask the hook, land atomically.
 //!
 //! Entries are handled one at a time by a single runner (a file lock makes
-//! sure of that). The runner is an ordinary short-lived process: whoever
-//! enqueues starts one, and it exits when the queue is empty.
+//! sure of that). The CLI starts a short-lived runner when it finds work.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::git::Ident;
 use crate::hook;
 use crate::store::{MAIN, Store, event, failpoint, now, test_pause};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
+use std::path::Path;
 
 /// Set for the pre-land hook, and so for whatever it starts. A command of
 /// ours that waited there for the queue would wait for the runner, which
@@ -171,8 +171,19 @@ fn next_queued(db: &Connection) -> Result<Option<i64>> {
 }
 
 /// Is there work for a runner?
-pub fn has_work(store: &Store) -> Result<bool> {
-    Ok(next_queued(&store.db)?.is_some())
+pub fn has_work(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('queued', 'asking', 'landing'))",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Check for queue work from the CLI's command-exit path without opening git.
+pub fn runner_needed(data_dir: &Path) -> Result<bool> {
+    let db =
+        Connection::open_with_flags(data_dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    has_work(&db)
 }
 
 /// Process the queue until it is empty. Only one runner works at a time; a
@@ -216,7 +227,7 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         after(store);
         drop(lock);
         // Someone may have enqueued while we were letting go and found the lock taken.
-        if next_queued(&store.db)?.is_none() {
+        if !has_work(&store.db)? {
             return Ok(json!({"running": false, "processed": processed}));
         }
     }

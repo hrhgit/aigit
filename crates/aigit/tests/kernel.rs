@@ -8,7 +8,14 @@ use std::time::{Duration, Instant};
 
 /// One change, published and queued, with no runner started.
 fn queued(lab: &Lab, name: &str, line: usize, text: &str) -> (std::path::PathBuf, String, Value) {
-    let w = lab.connect(name);
+    let w = lab.root.join(name);
+    let connected = lab.run(
+        &lab.repo(),
+        &["connect", w.to_str().unwrap()],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(connected.code, 0, "{} {}", connected.out, connected.err);
     lab.set_line(&w, "f.txt", line, text);
     let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
     let change = entry["change"].as_str().unwrap().to_string();
@@ -63,6 +70,117 @@ fn interrupted_landing_recovers() {
         assert_eq!(lab.status(&lab.repo()), "");
         assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "two");
     }
+}
+
+#[test]
+fn status_restarts_runners_left_asking_or_landing() {
+    for point in ["after_candidate", "before_land"] {
+        let lab = Lab::new(&format!("status-restart-{point}"));
+        let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
+        let id = entry["entry"].as_i64().unwrap();
+        let died = lab.run(
+            &lab.repo(),
+            &["queue", "run"],
+            &[("AIGIT_FAILPOINT", point)],
+            None,
+        );
+        assert_eq!(died.code, 86, "{point}: {} {}", died.out, died.err);
+        let state = lab.quiet(&lab.repo(), &["queue", "ls"]);
+        let expected = if point == "after_candidate" {
+            "asking"
+        } else {
+            "landing"
+        };
+        assert_eq!(state["entries"][0]["state"], expected);
+
+        let status = lab.run(&lab.repo(), &["status"], &[], None);
+        assert_eq!(status.code, 0, "{} {}", status.out, status.err);
+        assert!(
+            lab.data().join("queue.log").exists(),
+            "{point}: no runner was started"
+        );
+
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.busy_timeout(Duration::from_millis(100)).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state: String = db
+                .query_row("SELECT state FROM queue WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            if state == "landed" {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "{point}: runner did not recover entry {id}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(lab.commits_on_main(), 2);
+    }
+}
+
+#[test]
+fn status_leaves_an_empty_queue_or_a_held_runner_alone() {
+    let lab = Lab::new("queue-kick-guards");
+    let log = lab.data().join("queue.log");
+    lab.ok(&lab.repo(), &["status"]);
+    assert!(!log.exists(), "an empty queue started a runner");
+    queued(&lab, "w1", 2, "two");
+    lab.quiet(&lab.repo(), &["status"]);
+    assert!(!log.exists(), "AIGIT_NO_RUNNER was ignored");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lab.data().join("queue.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    lab.ok(&lab.repo(), &["status"]);
+    assert!(
+        !log.exists(),
+        "a runner was started while the queue lock was held"
+    );
+}
+
+#[test]
+fn queue_run_does_not_restart_itself_at_command_exit() {
+    let lab = Lab::new("queue-no-self-kick");
+    let repo = lab.repo();
+    let (w, _, _) = queued(&lab, "w1", 2, "two");
+    let gate = lab.root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread={}", gate.display());
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", &pause)],
+                None,
+            )
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while !gate.join("reached").exists() {
+            assert!(
+                !runner.is_finished() && Instant::now() < until,
+                "runner did not reach spread"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        lab.write(&w, "new.txt", "new\n");
+        lab.quiet(&w, &["land", "--no-wait"]);
+        std::fs::write(gate.join("go"), "").unwrap();
+        let result = runner.join().unwrap();
+        assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+    });
+    assert!(
+        !lab.data().join("queue.log").exists(),
+        "queue run started itself again"
+    );
 }
 
 // 2. 发布和落地同时发生，落地的是请求时指定的那一版。
@@ -1129,16 +1247,20 @@ fn a_landing_that_has_begun_cannot_be_canceled() {
         assert_eq!(died.code, 86, "{point}");
 
         // The runner is gone, with the request in the middle of landing.
-        let r = lab.run(&lab.repo(), &["queue", "cancel", &id], &[], None);
+        let r = lab.run(
+            &lab.repo(),
+            &["queue", "cancel", &id],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
         assert_eq!(r.code, 1, "{point}: {}", r.out);
         assert_eq!(r.json["state"], "landing", "{point}: {}", r.out);
-        assert_eq!(lab.count("canceled", Some(&change)), 0);
-
         lab.ok(&lab.repo(), &["queue", "run"]);
         assert_eq!(lab.entries()[0]["state"], "landed", "{point}");
         assert_eq!(lab.main_line("f.txt", 2), "two");
         assert_eq!(lab.commits_on_main(), 2, "{point}: landed exactly once");
         assert_eq!(lab.count("landed", Some(&change)), 1);
+        assert_eq!(lab.count("canceled", Some(&change)), 0);
     }
 
     // Before that, a cancel is a cancel, and nothing lands.
@@ -1152,7 +1274,10 @@ fn a_landing_that_has_begun_cannot_be_canceled() {
         None,
     );
     assert_eq!(died.code, 86);
-    assert_eq!(lab.entries()[0]["state"], "asking");
+    assert_eq!(
+        lab.quiet(&lab.repo(), &["queue", "ls"])["entries"][0]["state"],
+        "asking"
+    );
     assert_eq!(
         lab.ok(&lab.repo(), &["queue", "cancel", &id])["state"],
         "canceled"
@@ -1329,10 +1454,10 @@ fn a_burst_moves_main_and_nothing_else() {
     let start = lab.main();
     lab.write(&repo, "g.txt", "local\n");
     lab.git(&repo, &["tag", "v1"]);
-    for i in 0..5 {
-        let w = lab.connect(&format!("w{i}"));
-        lab.write(&w, &format!("p{i}.txt"), &format!("from {i}\n"));
-        lab.quiet(&w, &["land", "--no-wait"]);
+    let dirs: Vec<_> = (0..5).map(|i| lab.connect(&format!("w{i}"))).collect();
+    for (i, w) in dirs.iter().enumerate() {
+        lab.write(w, &format!("p{i}.txt"), &format!("from {i}\n"));
+        lab.quiet(w, &["land", "--no-wait"]);
     }
     assert_eq!(lab.commits_on_main(), 1);
     let seen = || {
@@ -1364,10 +1489,10 @@ fn a_burst_brings_the_branch_forward_once() {
     lab.write(&repo, "g.txt", "local\n");
     lab.git(&repo, &["tag", "v1"]);
     lab.git(&repo, &["branch", "side"]);
-    for i in 0..5 {
-        let w = lab.connect(&format!("w{i}"));
-        lab.write(&w, &format!("p{i}.txt"), &format!("from {i}\n"));
-        lab.quiet(&w, &["land", "--no-wait"]);
+    let dirs: Vec<_> = (0..5).map(|i| lab.connect(&format!("w{i}"))).collect();
+    for (i, w) in dirs.iter().enumerate() {
+        lab.write(w, &format!("p{i}.txt"), &format!("from {i}\n"));
+        lab.quiet(w, &["land", "--no-wait"]);
     }
     let others = || lab.git(&repo, &["for-each-ref", "refs/heads/side", "refs/tags"]);
     let moves = || lab.git(&repo, &["reflog", "show", "--format=%gs", "HEAD"]);

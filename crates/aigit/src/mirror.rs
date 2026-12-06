@@ -26,6 +26,7 @@ use aigit_core::error::Result;
 use aigit_core::queue;
 use aigit_core::store::{MAIN, Store, event, meta_get, meta_set, now, test_pause, usable_dir};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -399,7 +400,7 @@ fn follows(store: &Store) -> bool {
 /// Make the two level, as far as that can be done by a program. Run when a
 /// command starts, and (`after_batch`) by the queue runner each time it has
 /// worked the queue through.
-pub fn align(store: &Store, after_batch: bool) -> Result<()> {
+pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()> {
     let mut moved = false;
     let behind = take_in(store, &mut moved)?;
     if !follows(store) {
@@ -408,7 +409,7 @@ pub fn align(store: &Store, after_batch: bool) -> Result<()> {
     // Main has moved with no landing. It is the runner that takes main to
     // the work directories (`spread`); after a batch that is who we are.
     if moved && !after_batch {
-        workdir::spawn_runner(store);
+        spread.set(true);
     }
     let Some((main, branch)) = behind else {
         return Ok(());
@@ -416,7 +417,7 @@ pub fn align(store: &Store, after_batch: bool) -> Result<()> {
     // A command leaves it to the runner while there is work for one: once
     // for many landings. And what git refused for these very positions is
     // not asked of it again by every command until one of the two moves.
-    if !after_batch && (queue::has_work(store)? || note_for(store, &main, &branch).is_some()) {
+    if !after_batch && (queue::has_work(&store.db)? || note_for(store, &main, &branch).is_some()) {
         return Ok(());
     }
     match follow(store, &main, &branch).unwrap_or_else(|e| Followed::No(e.message)) {
