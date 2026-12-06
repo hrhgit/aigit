@@ -7,7 +7,7 @@
 //! error, a name that is not there, anything unusual) is `None` here, and the
 //! caller starts a git for it as before. Files in the work tree, the index
 //! and merges are never touched from here.
-use crate::git::{Ident, Logged, is_id};
+use crate::git::{Ident, Located, Logged, is_id};
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::Kind;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
@@ -33,6 +33,91 @@ const ODD_ENVIRONMENT: [&str; 9] = [
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG",
 ];
+
+/// More of them, which change where git looks for a repository.
+const ODD_SEARCH: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
+
+/// A path as git prints it.
+fn printed(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !cfg!(windows) {
+        return Some(text.to_string());
+    }
+    // What Windows calls `\\?\C:\a\b` is `C:/a/b` to git, and
+    // `\\?\UNC\host\share` is `//host/share`.
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
+    };
+    Some(text.replace('\\', "/"))
+}
+
+/// Where the repository around the directory `start` is: what
+/// `git rev-parse --show-toplevel --absolute-git-dir --git-common-dir` says
+/// there. `None`: git is asked (also when there is no repository).
+pub(crate) fn locate(start: &Path) -> Option<Located> {
+    use gix::discover::repository::Path as Found;
+    use gix::discover::upwards::{Options, TrustPolicy};
+    let mut odd = ODD_ENVIRONMENT.iter().chain(&ODD_SEARCH);
+    if odd.any(|k| std::env::var_os(k).is_some()) {
+        return None;
+    }
+    let start = std::fs::canonicalize(start).ok()?;
+    if !start.is_dir() {
+        return None;
+    }
+    let options = Options {
+        // Something on the way belongs to someone else: git decides (safe.directory).
+        trust: TrustPolicy::Required(gix::sec::Trust::Full),
+        ..Default::default()
+    };
+    let (found, _) = gix::discover::upwards_opts(&start, options).ok()?;
+    let (top, gitdir, linked) = match found {
+        Found::WorkTree(top) => {
+            let gitdir = top.join(".git");
+            (Some(top), gitdir, false)
+        }
+        Found::LinkedWorkTree { work_dir, git_dir } => (Some(work_dir), git_dir, true),
+        Found::Repository(dir) => (None, dir, false),
+    };
+    let gitdir = std::fs::canonicalize(gitdir).ok()?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(text) => {
+            let text = text.trim_end_matches(['\n', '\r']);
+            std::fs::canonicalize(gitdir.join(text)).ok()?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !linked => gitdir.clone(),
+        Err(_) => return None, // a submodule, or something that cannot be read
+    };
+    let lib = Inside::open(&common)?;
+    let bare = lib.bare()?;
+    let top = match top {
+        // Inside a git directory there is no work tree to speak of.
+        Some(_) if start.starts_with(&gitdir) || start.starts_with(&common) => None,
+        Some(top) => {
+            let top = std::fs::canonicalize(top).ok()?;
+            if !start.starts_with(&top) || (bare && !linked) {
+                return None;
+            }
+            // A `.git` on the way up that is not this repository's: git may
+            // stop at it with an error.
+            let mut dir = start.as_path();
+            while dir != top {
+                if dir.join(".git").symlink_metadata().is_ok() {
+                    return None;
+                }
+                dir = dir.parent()?;
+            }
+            Some(printed(&top)?)
+        }
+        None => None,
+    };
+    Some(Located {
+        top,
+        gitdir: printed(&gitdir)?,
+        common: printed(&common)?,
+    })
+}
 
 impl Inside {
     /// Open the git directory `dir` (the shared one, or a work tree's own).
@@ -231,6 +316,83 @@ impl Inside {
         )
     }
 
+    /// Whether the repository has no work tree of its own (`core.bare`).
+    /// `None`: where its work tree is has been set up in an unusual way.
+    pub(crate) fn bare(&self) -> Option<bool> {
+        if !self.config("core.worktree")?.is_empty() {
+            return None;
+        }
+        self.repo.config_snapshot().boolean("core.bare")
+    }
+
+    /// The list of packed refs as it is on disk now (see `find`).
+    fn fresh(&self) -> Option<()> {
+        if self.repo.refs.packed_refs_path().exists() {
+            self.repo.refs.force_refresh_packed_buffer().ok()?;
+        }
+        Some(())
+    }
+
+    /// Whether the refs that keep a history are the usual ones: branches and
+    /// HEAD, nothing of ours. That is so when nothing is set about it, and
+    /// with what `git init` sets in a repository with a work tree.
+    fn usual_histories(&self) -> bool {
+        let yes =
+            |value: &String| ["true", "yes", "on", "1"].contains(&value.to_lowercase().as_str());
+        self.config("core.logAllRefUpdates")
+            .is_some_and(|set| set.last().is_none_or(yes))
+    }
+
+    /// Whether the history kept of a branch or of HEAD is written from here
+    /// as git writes it: who moves it is known, and the repository is of the
+    /// usual kind (the library and git decide differently in others whether
+    /// there is such a history at all).
+    fn keeps_history_as_git(&self) -> bool {
+        self.repo.committer().is_some_and(|who| who.is_ok()) && self.bare() == Some(false)
+    }
+
+    /// Move the HEAD of this work tree from the commit `from` to `to`: the
+    /// branch it is on when that is `branch`, HEAD itself when it is on
+    /// none. Both keep a line about it with `note`, as with
+    /// `git update-ref -m`. `None`: not done here.
+    pub(crate) fn move_head(
+        &self,
+        branch: Option<&str>,
+        to: &str,
+        from: &str,
+        note: &str,
+    ) -> Option<()> {
+        self.fresh()?;
+        let head = self.repo.head().ok()?;
+        let on = head.referent_name().map(|name| name.as_bstr().to_string());
+        let plain = |c: char| c == ' ' || c.is_ascii_graphic();
+        if on.as_deref() != branch
+            || !self.keeps_history_as_git()
+            || !self.usual_histories()
+            || note.is_empty()
+            || !note.chars().all(plain)
+            || note.starts_with(' ')
+            || note.ends_with(' ')
+        {
+            return None;
+        }
+        let edit = RefEdit {
+            change: Change::Update {
+                log: LogChange {
+                    mode: RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: note.into(),
+                },
+                expected: PreviousValue::MustExistAndMatch(Target::Object(self.commit(from)?)),
+                new: Target::Object(self.commit(to)?),
+            },
+            name: FullName::try_from("HEAD").ok()?,
+            // On a branch, the branch moves and HEAD keeps pointing at it.
+            deref: branch.is_some(),
+        };
+        self.repo.edit_reference(edit).ok().map(|_| ())
+    }
+
     /// The commit HEAD is at and the full name of the branch it is on
     /// (`None` when it is on no branch). For a work tree's own git directory.
     pub(crate) fn head(&self) -> Option<(String, Option<String>)> {
@@ -297,6 +459,7 @@ impl Inside {
     /// Point the ref `name` at the commit `new`; with `old`, only from there.
     /// `None`: not done here (also when it is somewhere else than `old`).
     pub(crate) fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Option<()> {
+        self.fresh()?;
         if !self.movable(name) {
             return None;
         }
@@ -321,6 +484,7 @@ impl Inside {
     }
 
     pub(crate) fn delete_ref(&self, name: &str) -> Option<()> {
+        self.fresh()?;
         if !self.movable(name) {
             return None;
         }
@@ -339,6 +503,9 @@ impl Inside {
     /// that the HEAD next to it is not on. Moving the branch HEAD is on also
     /// adds a line to the history of HEAD, which is left to git.
     fn movable(&self, name: &str) -> bool {
+        if !self.usual_histories() {
+            return false;
+        }
         if name.starts_with("refs/aigit/") {
             return true;
         }
@@ -347,7 +514,6 @@ impl Inside {
         };
         name.starts_with("refs/heads/")
             && head.referent_name().is_none_or(|on| on.as_bstr() != name)
-            // The history of a branch names who moved it.
-            && self.repo.committer().is_some_and(|who| who.is_ok())
+            && self.keeps_history_as_git()
     }
 }

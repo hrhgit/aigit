@@ -167,7 +167,29 @@ fn lock_file(path: &Path, wait: bool) -> Result<File> {
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
     pub fn open(store: &Store, start: &Path, wait: bool) -> Result<WorkDir> {
-        let out = store.git.at(start).exec(
+        let git = store.git.at(start);
+        let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
+        let (root, gitdir) = match found {
+            Some((root, gitdir)) => (usable_dir(&root)?, usable_dir(&gitdir)?),
+            None => WorkDir::ask_git_where(&git, start)?,
+        };
+        let lock = lock_file(&gitdir.join(LOCK), wait)?;
+        let mut wd = WorkDir {
+            git: store.git.at(&root),
+            root,
+            gitdir,
+            state: State::default(),
+            lock: Some(lock),
+            at: RefCell::new(None),
+            ident: OnceCell::new(),
+        };
+        wd.load();
+        Ok(wd)
+    }
+
+    /// The top of the work tree around `start` and its git directory, from git.
+    fn ask_git_where(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
+        let out = git.exec(
             &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
             &[],
             None,
@@ -183,22 +205,10 @@ impl WorkDir {
         }
         // Two paths, one per line. More lines: a path has a line break in it.
         let printed = out.stdout.trim_end_matches(['\n', '\r']);
-        let (root, gitdir) = match printed.split_once('\n') {
+        Ok(match printed.split_once('\n') {
             Some((root, gitdir)) => (usable_dir(root)?, usable_dir(gitdir)?),
             None => (usable_dir(printed)?, PathBuf::new()),
-        };
-        let lock = lock_file(&gitdir.join(LOCK), wait)?;
-        let mut wd = WorkDir {
-            git: store.git.at(&root),
-            root,
-            gitdir,
-            state: State::default(),
-            lock: Some(lock),
-            at: RefCell::new(None),
-            ident: OnceCell::new(),
-        };
-        wd.load();
-        Ok(wd)
+        })
     }
 
     fn load(&mut self) {
@@ -377,20 +387,17 @@ impl WorkDir {
         if to == from {
             return Ok(());
         }
-        match branch {
-            Some(b) => self
-                .git
-                .run(&["update-ref", "-m", "aigit sync", b, to, from])?,
-            None => self.git.run(&[
-                "update-ref",
-                "--no-deref",
-                "-m",
-                "aigit sync",
-                "HEAD",
-                to,
-                from,
-            ])?,
-        };
+        let note = "aigit sync";
+        let inside = self.git.move_head_in(&self.gitdir, branch, to, from, note);
+        if inside.is_none() {
+            match branch {
+                Some(b) => self.git.run(&["update-ref", "-m", note, b, to, from])?,
+                None => {
+                    self.git
+                        .run(&["update-ref", "--no-deref", "-m", note, "HEAD", to, from])?
+                }
+            };
+        }
         self.at
             .replace(Some((to.to_string(), branch.map(str::to_string))));
         Ok(())
@@ -1167,6 +1174,29 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     Ok(json!({"abandoned": change, "backup": backup, "main": main}))
 }
 
+/// The checkouts that have `branch` checked out: where each is, and its
+/// own git directory.
+fn checkouts_on(store: &Store, branch: &str) -> Result<Vec<(String, PathBuf)>> {
+    if let Some(found) = store.git.checkouts_on(branch) {
+        return Ok(found);
+    }
+    let list = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
+    let (mut found, mut path) = (vec![], None);
+    for line in list.split('\0') {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(p);
+        } else if line.strip_prefix("branch ") == Some(branch) {
+            let Some(path) = path else { continue };
+            let git = store.git.at(Path::new(path));
+            let Ok(gitdir) = git.run(&["rev-parse", "--absolute-git-dir"]) else {
+                continue;
+            }; // directory is gone
+            found.push((path.to_string(), PathBuf::from(gitdir)));
+        }
+    }
+    Ok(found)
+}
+
 /// How the queue keeps a checkout of main in step with main.
 pub struct Checkouts;
 
@@ -1176,31 +1206,20 @@ impl MainCheckout for Checkouts {
     /// happens to main, also if we are killed right after.
     fn park(&mut self, store: &Store) -> Result<()> {
         let main_ref = store.main_ref();
-        let list = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
-        let mut path = None;
-        for line in list.split('\0') {
-            if let Some(p) = line.strip_prefix("worktree ") {
-                path = Some(p);
-            } else if line.strip_prefix("branch ") == Some(main_ref.as_str()) {
-                let Some(path) = path else { continue };
-                let git = store.git.at(Path::new(path));
-                let Ok(gitdir) = git.run(&["rev-parse", "--absolute-git-dir"]) else {
-                    continue;
-                }; // directory is gone
-                let Some(tip) = store.git.rev(&main_ref)? else {
-                    continue;
-                };
-                let marker = json!({"branch": main_ref, "path": path});
-                fs::write(Path::new(&gitdir).join(PARKED), marker.to_string())?;
-                git.run(&[
-                    "update-ref",
-                    "--no-deref",
-                    "-m",
-                    "aigit: 主干要前进",
-                    "HEAD",
-                    &tip,
-                ])?;
-            }
+        for (path, gitdir) in checkouts_on(store, &main_ref)? {
+            let Some(tip) = store.git.rev(&main_ref)? else {
+                continue;
+            };
+            let marker = json!({"branch": main_ref, "path": path});
+            fs::write(gitdir.join(PARKED), marker.to_string())?;
+            store.git.at(Path::new(&path)).run(&[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "aigit: 主干要前进",
+                "HEAD",
+                &tip,
+            ])?;
         }
         Ok(())
     }

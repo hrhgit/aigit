@@ -3,7 +3,7 @@
 //! (`inside.rs`); everything else, and whatever is not answered there, is the
 //! git program.
 use crate::error::{Error, Result, err};
-use crate::inside::Inside;
+use crate::inside::{self, Inside};
 use crate::platform;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,8 +40,20 @@ struct Lib {
     off: bool,
     /// The shared git directory. `Some(None)`: the library cannot be used on it.
     shared: Option<Option<Inside>>,
-    /// The git directories of work trees, for where their HEAD is.
+    /// The git directories of work trees, for their HEAD.
     trees: HashMap<PathBuf, Option<Inside>>,
+}
+
+/// Where a repository is: the three places as git prints them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Located {
+    /// The top of the work tree. `None` inside a git directory, and in a
+    /// repository without a work tree.
+    pub top: Option<String>,
+    /// The git directory of this work tree.
+    pub gitdir: String,
+    /// The git directory that all work trees share.
+    pub common: String,
 }
 
 impl Lib {
@@ -295,6 +307,28 @@ impl Git {
     /// the commit, and the full name of the branch it is on (`None` when it
     /// is on no branch). The outer `None`: not answered here, ask git.
     pub fn head_in(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
+        self.tree(gitdir, Inside::head)
+    }
+
+    /// Move the HEAD of the work tree with the git directory `gitdir` from
+    /// the commit `from` to `to`: the branch it is on when that is `branch`,
+    /// HEAD itself when it is on none; `note` goes into the history kept of
+    /// both. `None`: not done here (also when HEAD is somewhere else), and
+    /// `git update-ref -m` is to be asked.
+    pub fn move_head_in(
+        &self,
+        gitdir: &Path,
+        branch: Option<&str>,
+        to: &str,
+        from: &str,
+        note: &str,
+    ) -> Option<()> {
+        self.tree(gitdir, |lib| lib.move_head(branch, to, from, note))
+    }
+
+    /// Put a question to the library about the work tree with the git
+    /// directory `gitdir`.
+    fn tree<T>(&self, gitdir: &Path, ask: impl FnOnce(&Inside) -> Option<T>) -> Option<T> {
         if gitdir.as_os_str().is_empty() {
             return None;
         }
@@ -306,7 +340,63 @@ impl Git {
             .trees
             .entry(gitdir.to_path_buf())
             .or_insert_with(|| Inside::open(gitdir));
-        opened.as_ref()?.head()
+        ask(opened.as_ref()?)
+    }
+
+    /// Where the repository around this handle's directory is, found without
+    /// starting a git. `None`: not found this way; `git rev-parse` says
+    /// where it is, or that there is none.
+    pub fn locate(&self) -> Option<Located> {
+        if self.lib.lock().unwrap().off {
+            return None;
+        }
+        inside::locate(self.work.as_deref()?)
+    }
+
+    /// The work trees that have `branch` checked out: where each is, as git
+    /// prints it, and its own git directory. `None`: not answered here, and
+    /// `git worktree list` is to be asked.
+    pub fn checkouts_on(&self, branch: &str) -> Option<Vec<(String, PathBuf)>> {
+        let bare = self.inside(Inside::bare)?;
+        let mut found = vec![];
+        if !bare && self.head_in(&self.common)?.1.as_deref() == Some(branch) {
+            if self.common.file_name()? != ".git" {
+                return None;
+            }
+            let top = self.common.parent()?.to_str()?;
+            found.push((top.to_string(), self.common.clone()));
+        }
+        let mut linked = vec![];
+        match std::fs::read_dir(self.common.join("worktrees")) {
+            Ok(entries) => {
+                for entry in entries {
+                    linked.push(entry.ok()?.path());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        linked.sort();
+        for dir in linked {
+            // The file `gitdir` says where the work tree is. Without it,
+            // this is not a work tree to git either.
+            let top = match std::fs::read_to_string(dir.join("gitdir")) {
+                Ok(text) => text.trim_end().strip_suffix("/.git")?.to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if !Path::new(&top).is_absolute() {
+                return None;
+            }
+            if self.head_in(&dir)?.1.as_deref() != Some(branch) {
+                continue;
+            }
+            // The directory was taken away: nothing there to keep in step.
+            if Path::new(&top).join(".git").is_file() {
+                found.push((top, dir));
+            }
+        }
+        Some(found)
     }
 
     /// Ask once what cannot change. `None` (it does not exist) is not remembered.

@@ -13,5 +13,5 @@ pub mod request;
 pub mod store;
 
 pub use error::{Error, Result};
-pub use git::{Git, Ident};
+pub use git::{Git, Ident, Located};
 pub use store::Store;

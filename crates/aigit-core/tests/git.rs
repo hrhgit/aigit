@@ -2,7 +2,7 @@
 //! git started for that one question would not say.
 use aigit_core::Git;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -46,6 +46,21 @@ impl Repo {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    /// What a git started in `dir` prints, or `None` when it fails there.
+    fn git_at(&self, dir: &Path, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        out.status.success().then_some(printed)
     }
 
     fn commit(&self, text: &str) -> String {
@@ -527,7 +542,11 @@ fn a_name_that_is_not_text_is_refused_either_way() {
 /// The history kept of a ref: per line the two ids with who moved it, and
 /// the note (without the time, which differs).
 fn history(repo: &Repo, name: &str) -> Vec<(String, Option<String>)> {
-    let text = fs::read_to_string(repo.dir().join(".git/logs").join(name)).unwrap_or_default();
+    history_at(&repo.dir().join(".git/logs").join(name))
+}
+
+fn history_at(file: &Path) -> Vec<(String, Option<String>)> {
+    let text = fs::read_to_string(file).unwrap_or_default();
     let line = |line: &str| {
         let (moved, rest) = line.split_once("> ").unwrap();
         let note = rest.split_once('\t').map(|(_, note)| note.to_string());
@@ -638,4 +657,217 @@ fn what_the_library_writes_is_what_git_writes() {
     assert!(lib.update_ref(MAIN, &two, Some(&three)).unwrap());
     assert_eq!(lib.started() - before.0, 1);
     assert_eq!(history(&repo, "HEAD").len() - before.1, 1);
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().unwrap().to_string()
+}
+
+// 仓库在哪里：库找到的和 git 说的一字不差；git 说不是仓库的地方，库不回答。
+#[test]
+fn the_library_finds_the_repository_where_git_does() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("locate");
+    repo.commit("one");
+    let linked = repo.root.join("linked");
+    repo.git(&["worktree", "add", "-q", "-b", "side", &text(&linked)]);
+    let bare = repo.root.join("bare.git");
+    repo.git(&["clone", "-q", "--bare", ".", &text(&bare)]);
+    let nested = repo.dir().join("a/nested");
+    for dir in [
+        repo.dir().join("a/b"),
+        linked.join("deep/er"),
+        nested.clone(),
+        repo.root.join("plain/dir"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    assert!(repo.git_at(&nested, &["init", "-q"]).is_some());
+    // Per place: whether the library must have the answer there.
+    #[allow(unused_mut)]
+    let mut places = vec![
+        (true, repo.dir()),
+        (true, repo.dir().join("a/b")),
+        (true, linked.clone()),
+        (true, linked.join("deep/er")),
+        (true, repo.dir().join(".git")), // where the program that works through the queue starts
+        (true, nested.clone()),
+        (false, repo.dir().join(".git/objects")),
+        (false, repo.dir().join(".git/worktrees/linked")),
+        (false, bare.clone()),
+        (false, bare.join("refs")),
+        (false, repo.root.join("plain/dir")),
+        (false, repo.root.join("missing")),
+        (false, repo.dir().join("f.txt")),
+    ];
+    #[cfg(unix)]
+    {
+        let link = repo.root.join("link");
+        std::os::unix::fs::symlink(repo.dir().join("a"), &link).unwrap();
+        places.push((true, link.clone()));
+        places.push((true, link.join("b")));
+    }
+    let mut answered = 0;
+    for (must, place) in places {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let common = repo.git_at(&place, &common);
+        let gitdir = repo.git_at(&place, &["rev-parse", "--absolute-git-dir"]);
+        let top = repo.git_at(&place, &["rev-parse", "--show-toplevel"]);
+        match Git::around(&place).locate() {
+            Some(found) => {
+                assert_eq!(Some(found.common), common, "{place:?}");
+                assert_eq!(Some(found.gitdir), gitdir, "{place:?}");
+                assert_eq!(found.top, top, "{place:?}");
+                answered += 1;
+            }
+            None => assert!(!must, "no answer in {place:?}"),
+        }
+    }
+    assert!(answered >= 6);
+
+    // Set up in an unusual way: left to git.
+    repo.git(&["config", "core.worktree", &text(&repo.root.join("plain"))]);
+    assert_eq!(Git::around(&repo.dir()).locate(), None, "core.worktree");
+    repo.git(&["config", "--unset", "core.worktree"]);
+    assert!(Git::around(&repo.dir()).locate().is_some());
+    // A `.git` further down that is no repository: git stops there with an error.
+    let broken = repo.dir().join("a/b");
+    fs::write(broken.join(".git"), "gitdir: nowhere\n").unwrap();
+    assert_eq!(Git::around(&broken).locate(), None);
+    assert_eq!(
+        repo.git_at(&broken, &["rev-parse", "--show-toplevel"]),
+        None
+    );
+    // A handle that is to ask the program does not ask the library.
+    assert_eq!(Git::around(&repo.dir()).only_git().locate(), None);
+}
+
+/// Move a HEAD to the first commit from the second; whether it was done.
+type Move<'a> = dyn Fn(&str, &str) -> bool + 'a;
+
+// 移动工作目录的 HEAD：库做的和 git update-ref 做的结果一样，HEAD 和分支两处留下的记录也一样。
+#[test]
+fn the_library_moves_a_head_as_git_does() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("heads");
+    repo.git(&["config", "user.name", "tester"]);
+    repo.git(&["config", "user.email", "tester@example.invalid"]);
+    let one = repo.commit("one");
+    let two = repo.commit("two");
+    let three = repo.commit("three");
+    repo.git(&["reset", "-q", "--hard", &one]);
+    let (on_branch, on_none) = (repo.root.join("on-branch"), repo.root.join("on-none"));
+    let add = ["worktree", "add", "-q"];
+    repo.git(&[&add[..], &["-b", "aigit/w", &text(&on_branch), &one]].concat());
+    repo.git(&[&add[..], &["--detach", &text(&on_none), &one]].concat());
+    let common = PathBuf::from(repo.git(&["rev-parse", "--absolute-git-dir"]));
+    let lib = Git::new(&common);
+    let note = "aigit sync";
+    let cases = [
+        (repo.dir(), Some(MAIN)),
+        (on_branch, Some("refs/heads/aigit/w")),
+        (on_none, None),
+    ];
+    for (dir, branch) in cases {
+        let at = |dir: &Path, args: &[&str]| repo.git_at(dir, args);
+        let gitdir = PathBuf::from(at(&dir, &["rev-parse", "--absolute-git-dir"]).unwrap());
+        let head_log = gitdir.join("logs/HEAD");
+        let branch_log = branch.map(|b| common.join("logs").join(b));
+        let kept = || {
+            let of_branch = branch_log.as_deref().map(history_at);
+            (history_at(&head_log), of_branch.unwrap_or_default())
+        };
+        let by_library = |to: &str, from: &str| {
+            let moved = lib.move_head_in(&gitdir, branch, to, from, note);
+            moved.is_some()
+        };
+        let by_program = |to: &str, from: &str| {
+            let args = match branch {
+                Some(b) => vec!["update-ref", "-m", note, b, to, from],
+                None => vec!["update-ref", "--no-deref", "-m", note, "HEAD", to, from],
+            };
+            at(&dir, &args).is_some()
+        };
+        let ways: [&Move; 2] = [&by_library, &by_program];
+        let mut written = vec![];
+        for moved in ways {
+            let before = kept();
+            assert!(moved(&two, &one), "{dir:?}");
+            assert!(!moved(&three, &one), "not from where it is not");
+            assert_eq!(at(&dir, &["rev-parse", "HEAD"]), Some(two.clone()));
+            assert!(moved(&three, &two));
+            assert!(moved(&one, &three), "backwards as well");
+            assert_eq!(at(&dir, &["rev-parse", "HEAD"]), Some(one.clone()));
+            // HEAD is on the branch it was on, or still on none.
+            let on = at(&dir, &["symbolic-ref", "-q", "HEAD"]);
+            assert_eq!(on.as_deref(), branch);
+            if let Some(branch) = branch {
+                assert_eq!(repo.git(&["rev-parse", branch]), one);
+            }
+            let after = kept();
+            written.push((
+                after.0[before.0.len()..].to_vec(),
+                after.1[before.1.len()..].to_vec(),
+            ));
+        }
+        assert_eq!(written[0].0.len(), 3, "{dir:?}: {written:?}");
+        assert_eq!(written[0].1.len(), if branch.is_some() { 3 } else { 0 });
+        assert_eq!(written[0], written[1], "{dir:?}");
+        // What the caller believes about the branch must be what is there.
+        let other = if branch.is_some() { None } else { Some(MAIN) };
+        let moved = lib.move_head_in(&gitdir, other, &two, &one, note);
+        assert!(moved.is_none());
+        assert_eq!(at(&dir, &["rev-parse", "HEAD"]), Some(one.clone()));
+    }
+    assert_eq!(lib.started(), 0, "moved inside");
+}
+
+// 哪些检出在某个分支上：库答的就是 git 说的那些目录。
+#[test]
+fn the_library_lists_the_checkouts_on_a_branch() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("checkouts");
+    let one = repo.commit("one");
+    let (w1, w2) = (repo.root.join("w1"), repo.root.join("w2"));
+    let add = ["worktree", "add", "-q"];
+    repo.git(&[&add[..], &["-b", "aigit/w1", &text(&w1), &one]].concat());
+    repo.git(&[&add[..], &["--detach", &text(&w2), &one]].concat());
+    let common = PathBuf::from(repo.git(&["rev-parse", "--absolute-git-dir"]));
+    let lib = Git::new(&common);
+    // What git says about a checkout: its top, and its git directory.
+    let says_git = |dir: &Path| {
+        let top = repo.git_at(dir, &["rev-parse", "--show-toplevel"]).unwrap();
+        let gitdir = repo.git_at(dir, &["rev-parse", "--absolute-git-dir"]);
+        (top, fs::canonicalize(gitdir.unwrap()).unwrap())
+    };
+    let on = |branch: &str| -> Vec<(String, PathBuf)> {
+        let found = lib.checkouts_on(branch).expect("answered inside");
+        let same_spelling = |(top, gitdir)| (top, fs::canonicalize::<PathBuf>(gitdir).unwrap());
+        found.into_iter().map(same_spelling).collect()
+    };
+    assert_eq!(on(MAIN), vec![says_git(&repo.dir())]);
+    assert_eq!(on("refs/heads/aigit/w1"), vec![says_git(&w1)]);
+    assert_eq!(on("refs/heads/nobody"), vec![]);
+    // On no branch any more.
+    repo.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(on(MAIN), vec![]);
+    // The directory was taken away; git still has the work tree on its list.
+    fs::remove_dir_all(&w1).unwrap();
+    assert!(
+        repo.git(&["worktree", "list", "--porcelain"])
+            .contains("aigit/w1")
+    );
+    assert_eq!(on("refs/heads/aigit/w1"), vec![]);
+    assert_eq!(lib.started(), 0, "answered inside");
+    assert_eq!(repo.open(How::Program).checkouts_on(MAIN), None);
+    // A repository without a work tree of its own has no checkout of what its HEAD names.
+    let bare = repo.root.join("bare.git");
+    repo.git(&["init", "-q", "--bare", "-b", "main", &text(&bare)]);
+    assert_eq!(Git::new(&bare).checkouts_on(MAIN), Some(vec![]));
 }

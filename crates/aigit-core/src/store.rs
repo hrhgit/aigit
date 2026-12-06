@@ -159,6 +159,9 @@ impl Store {
     /// The shared git directory of the repository that contains `start`.
     pub fn common_dir(start: &Path) -> Result<PathBuf> {
         let git = Git::around(start);
+        if let Some(found) = git.locate() {
+            return usable_dir(&found.common);
+        }
         let out = git.exec(
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             &[],
