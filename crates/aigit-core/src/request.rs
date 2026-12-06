@@ -58,6 +58,12 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
             need("version")?,
             text("message").unwrap_or(""),
         )?,
+        "revert" => queue::revert(
+            store,
+            text("landing"),
+            text("change"),
+            text("message").unwrap_or(""),
+        )?,
         "cancel" => queue::cancel(
             store,
             int("entry").ok_or_else(|| Error::new("usage", "请求缺少字段 entry"))?,

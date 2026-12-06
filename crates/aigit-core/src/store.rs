@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   created INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
+CREATE TABLE IF NOT EXISTS reverted(
+  landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -104,6 +107,49 @@ pub fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> {
         [key, value],
     )?;
     Ok(added > 0)
+}
+
+/// Inside `record`: `commit` on main takes `landing` back out. `false`: what
+/// it names is not a landing here, and it counts as a commit from outside.
+///
+/// The change was done because that landing was in main; it is not any more,
+/// so the change is open again. One closed for another reason stays closed.
+fn taken_back(
+    db: &Connection,
+    commit: &str,
+    landing: &str,
+    undone: &HashSet<String>,
+) -> Result<bool> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT change_id, version FROM landings WHERE main_commit=?1",
+            [landing],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((change, version)) = row else {
+        return Ok(false);
+    };
+    db.execute(
+        "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
+        params![now(), commit],
+    )?;
+    let added = db.execute(
+        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
+        params![landing, commit, now()],
+    )?;
+    if added == 0 || undone.contains(landing) {
+        return Ok(true);
+    }
+    let reopened = db.execute(
+        "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
+         WHERE id=?1 AND state='closed' AND close_reason='landed'",
+        [&change],
+    )? > 0;
+    let data =
+        json!({"landing": landing, "version": version, "main": commit, "reopened": reopened});
+    event(db, "reverted", Some(&change), data)?;
+    Ok(true)
 }
 
 /// Inside a write transaction that makes the recorded conflicts out of date:
@@ -447,14 +493,26 @@ impl Store {
         }
         let mut external = 0;
         let mut known = HashSet::new(); // landings already announced
+        let mut undone = HashSet::new(); // and landings taken back
         if seen.rewritten {
             let mut stmt = db.prepare("SELECT change_id, version FROM landings")?;
             known = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<HashSet<_>>>()?;
+            let mut stmt = db.prepare("SELECT landing FROM reverted")?;
+            undone = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
             db.execute("DELETE FROM landings", [])?;
+            db.execute("DELETE FROM reverted", [])?;
         }
         for c in &seen.commits {
+            if let Some(landing) = trailers(&c.message, "Aigit-Revert").pop() {
+                if !taken_back(db, &c.id, &landing, &undone)? {
+                    external += 1;
+                }
+                continue;
+            }
             let change = trailers(&c.message, "Aigit-Change").pop();
             let version = trailers(&c.message, "Aigit-Version").pop();
             let (Some(change), Some(version)) = (change, version) else {
@@ -470,7 +528,8 @@ impl Store {
                 // state says: it may have been canceled a moment too late.
                 db.execute(
                     "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
-                     OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')))",
+                     OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')
+                     AND id NOT IN (SELECT entry FROM reverts)))",
                     params![now(), change, version, c.id],
                 )?;
                 if !known.contains(&(change.clone(), version.clone())) {

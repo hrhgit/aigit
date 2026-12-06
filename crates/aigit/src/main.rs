@@ -686,6 +686,13 @@ fn event_line(e: &Value) -> String {
         "conflict_found" => format!("和改动 {} 冲突：{}", short(&d["with"]), paths(&d["paths"])),
         "conflict_cleared" if d["with"].is_null() => "和主干的冲突没有了".to_string(),
         "conflict_cleared" => format!("和改动 {} 的冲突没有了", short(&d["with"])),
+        "enqueued" if !d["reverts"].is_null() => {
+            format!(
+                "请求撤回落地 {}（第 {} 号）",
+                short(&d["reverts"]),
+                d["entry"]
+            )
+        }
         "enqueued" => format!(
             "请求落地版本 {}（第 {} 号）",
             short(&d["version"]),
@@ -696,6 +703,16 @@ fn event_line(e: &Value) -> String {
             "版本 {} 已落地，主干是 {}",
             short(&d["version"]),
             short(&d["main"])
+        ),
+        "reverted" => format!(
+            "落地 {} 已撤回，主干是 {}{}",
+            short(&d["landing"]),
+            short(&d["main"]),
+            if d["reopened"] == true {
+                "；改动重新打开"
+            } else {
+                ""
+            }
         ),
         "rejected" => format!("第 {} 号：{}", d["entry"], workdir::rejection(d)),
         "waiting" => format!("第 {} 号：hook 说还要等。{}", d["entry"], s(&d["message"])),

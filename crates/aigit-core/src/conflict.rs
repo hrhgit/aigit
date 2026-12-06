@@ -57,7 +57,8 @@ pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
 /// Normally the tree of its base commit. But when an earlier version of the
 /// same change has landed and this version's base does not contain that
 /// landing yet, the landed version's tree is the right base: what is new in
-/// this version is its difference from what already landed.
+/// this version is its difference from what already landed. A landing that
+/// was taken back out of main is not in it any more, and does not count.
 pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
     // Landings are the commits on main's first-parent line, recorded in the
     // order they have there. A base that is a landing itself is placed by
@@ -68,7 +69,9 @@ pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
         .query_row(
             "SELECT l.main_commit, lv.tree, l.rowid, (SELECT rowid FROM landings WHERE main_commit=?3)
              FROM landings l JOIN versions lv ON lv.commit_sha=l.version
-             WHERE l.change_id=?1 AND lv.seq<=?2 ORDER BY l.rowid DESC LIMIT 1",
+             WHERE l.change_id=?1 AND lv.seq<=?2
+               AND l.main_commit NOT IN (SELECT landing FROM reverted)
+             ORDER BY l.rowid DESC LIMIT 1",
             params![v.change, v.seq, v.base],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )

@@ -1180,7 +1180,8 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         && tree == store.git.tree_of(&main)?
     {
         let st = ask(store, json!({"op": "status", "change": change}))?;
-        let reason = if st["landed"].as_array().is_some_and(|a| !a.is_empty()) {
+        let in_effect = |a: &Vec<Value>| a.iter().any(|l| l["reverted"].is_null());
+        let reason = if st["landed"].as_array().is_some_and(in_effect) {
             "landed"
         } else {
             "empty"

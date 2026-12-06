@@ -82,11 +82,16 @@ pub fn status(store: &Store, change: &str) -> Result<Value> {
         [change],
         |r| r.get(0),
     )?;
-    let mut stmt =
-        db.prepare("SELECT version, main_commit FROM landings WHERE change_id=?1 ORDER BY rowid")?;
+    let mut stmt = db.prepare(
+        "SELECT l.version, l.main_commit, r.main_commit FROM landings l
+         LEFT JOIN reverted r ON r.landing=l.main_commit WHERE l.change_id=?1 ORDER BY l.rowid",
+    )?;
     let landed: Vec<Value> = stmt
         .query_map([change], |r| {
-            Ok(json!({"version": r.get::<_, String>(0)?, "main": r.get::<_, String>(1)?}))
+            Ok(json!({
+                "version": r.get::<_, String>(0)?, "main": r.get::<_, String>(1)?,
+                "reverted": r.get::<_, Option<String>>(2)?,
+            }))
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(json!({
@@ -237,7 +242,8 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
     let sql = format!(
         "SELECT c.id, c.title, c.name, c.state, c.created,
                 (SELECT COUNT(*) FROM versions v WHERE v.change_id=c.id),
-                (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id),
+                (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id
+                   AND l.main_commit NOT IN (SELECT landing FROM reverted)),
                 (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id OR x.b=c.id)
          FROM changes c {filter} ORDER BY c.created, c.id"
     );

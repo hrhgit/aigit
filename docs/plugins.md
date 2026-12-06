@@ -60,6 +60,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `change` | 改动号、作者的名字、标题、标签 |
 | `entry` | 这次落地请求在队列里的号 |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
+| `reverts` | 平常是 `null`。这次是撤回一次落地时，是被撤回的那次落地在主干上的提交；`change`、`version` 是那次落地的改动和版本，`candidate` 是把它拿走之后的主干 |
 
 回答三种之一：
 
@@ -94,10 +95,11 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `version` | 改动发了新的一版 | `version` 这一版的提交，`base` 基线，`seq` 第几版 |
 | `conflict_found` | 这个改动和另一个改动撞上了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
 | `conflict_cleared` | 撞上的地方没有了 | `with` 同上 |
-| `enqueued` | 请求落地，进了队列 | `entry` 队列里的号，`version` |
+| `enqueued` | 请求落地，进了队列 | `entry` 队列里的号，`version`；请求撤回时还有 `reverts`，被撤回的落地提交 |
 | `candidate` | 候选做好了 | `entry`，`candidate`，`main` |
 | `waiting` | 有程序说还要等 | `entry`，`message`，`by` 是哪个插件 |
 | `landed` | 落地了 | `version`，`main` 新的主干 |
+| `reverted` | 一次落地被撤回了 | `landing` 被撤回的落地提交，`version` 它落的那一版，`main` 撤回它的提交，`reopened` 改动是不是因此重新打开 |
 | `rejected` | 被退回 | `entry`，原因 |
 | `noop`、`canceled` | 内容已经在主干里；请求被取消 | `entry` |
 | `closed` | 改动结束 | `reason` |
