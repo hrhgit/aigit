@@ -88,6 +88,21 @@ pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
     imp::path_bytes(path)
 }
 
+/// A path as git prints it.
+pub(crate) fn printed_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !cfg!(windows) {
+        return Some(text.to_string());
+    }
+    // What Windows calls `\\?\C:\a\b` is `C:/a/b` to git, and
+    // `\\?\UNC\host\share` is `//host/share`.
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
+    };
+    Some(text.replace('\\', "/"))
+}
+
 /// Whether a file is found under a name written with other capitals than
 /// the name it is kept under. Git goes by the name as it is kept. (macOS
 /// is counted in, as its usual file system does this; nothing has been run

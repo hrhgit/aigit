@@ -591,6 +591,7 @@ fn platform_code_lives_in_one_file() {
                 "libc::",
                 "cfg(unix",
                 "cfg(windows",
+                "cfg!(",
                 "cfg(target_os",
                 "nix::",
                 "/bin/sh",
