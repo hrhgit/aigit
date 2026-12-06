@@ -213,13 +213,13 @@ fn run(cli: Cli) -> Result<Out> {
                 }
                 Err(e) => return Err(e),
             };
-            let store = Store::init(&common, main.as_deref())?;
+            let store = Store::init(&common, &dir, main.as_deref())?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
-            let text = format!(
-                "已建立 aigit 中心：主干是 aigit/main，从分支 {branch} 现在的提交开始；数据在 {data}"
-            );
-            out(json!({"main": MAIN, "branch": branch, "dir": data}), text)
+            let text =
+                format!("aigit 中心在 {data}：主干是 aigit/main，建的时候从分支 {branch} 开始");
+            // `main` is the branch, as it always was; `ref` is where main is kept.
+            out(json!({"main": branch, "ref": MAIN, "dir": data}), text)
         }
         Cmd::Connect { path, name } => {
             let store = center()?;
@@ -227,14 +227,17 @@ fn run(cli: Cli) -> Result<Out> {
             let name = name
                 .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_default();
-            if name.eq_ignore_ascii_case("main") {
-                // Its branch would be `aigit/main` for short, and so is main.
-                // Where file names do not tell the two cases of a letter
-                // apart, git finds a branch `aigit/Main` under that name too.
-                return err(
-                    "name",
-                    "工作目录的名字不能是 main：它的分支 aigit/main 会和主干 aigit/main 重名。用 --name 另起一个名字",
+            // Its branch is `aigit/<name>`, and git writes `refs/aigit/<…>`
+            // the same way for short. Where file names do not tell the two
+            // cases of a letter apart, git finds `aigit/Main` under
+            // `aigit/main` as well.
+            let first = name.split('/').next().unwrap_or_default();
+            let ours = ["main", "v", "cand", "abandoned"];
+            if ours.iter().any(|own| first.eq_ignore_ascii_case(own)) {
+                let text = format!(
+                    "工作目录的名字不能是 {first} 或以 {first}/ 开头：它的分支 aigit/{name} 会和 aigit 自己的引用（主干是 aigit/main）重名。用 --name 另起一个名字"
                 );
+                return err("name", text);
             }
             let branch = format!("aigit/{name}");
             let main = store.reconcile()?;
@@ -251,7 +254,7 @@ fn run(cli: Cli) -> Result<Out> {
         }
         Cmd::Sync(d) | Cmd::Merge(d) => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
             let r = workdir::sync(&store, &mut wd, markers, force)?;
             let text = work_text(&r);
@@ -263,7 +266,7 @@ fn run(cli: Cli) -> Result<Out> {
             describe: d,
         } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
             let (value, code) = workdir::land(
                 &store,
@@ -277,27 +280,27 @@ fn run(cli: Cli) -> Result<Out> {
         }
         Cmd::Status => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
             let text = work_text(&r);
             out(r, text)
         }
         Cmd::New { title } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let r = workdir::new_change(&store, &mut wd, title.as_deref())?;
             out(r, "好，从现在起算另一个改动")
         }
         Cmd::Close { id } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true).ok();
+            let mut wd = WorkDir::open(&store, &dir).ok();
             let r = workdir::close(&store, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
             out(r, text)
         }
         Cmd::Abandon => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let r = workdir::abandon(&store, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();
             out(
@@ -309,7 +312,7 @@ fn run(cli: Cli) -> Result<Out> {
         }
         Cmd::Publish(d) => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir, true)?;
+            let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
             let r = workdir::publish_only(&store, &mut wd, force)?;
             let text = work_text(&r);
@@ -542,6 +545,9 @@ fn event_line(e: &Value) -> String {
         "noop" => format!("第 {} 号：内容已经在主干里", d["entry"]),
         "canceled" => format!("第 {} 号已取消", d["entry"]),
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
+        "main_advanced" if d["rewritten"] == true => {
+            format!("主干被改写，现在在 {}", short(&d["to"]))
+        }
         "main_advanced" => format!("主干前进到 {}", short(&d["to"])),
         other => other.to_string(),
     };

@@ -261,7 +261,10 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
         message: String::new(),
         attempts: 0,
     };
-    let detail = json!({"message": error.message, "code": error.code});
+    let mut detail = json!({"message": error.message, "code": error.code});
+    if !error.data.is_null() {
+        detail["data"] = error.data.clone(); // git's own words, when it was git
+    }
     finish(store, &e, "rejected", "error", detail)
 }
 
@@ -370,10 +373,15 @@ fn step(store: &Store, id: i64) -> Result<()> {
                     failpoint("before_land");
                     // The answer is for this candidate on this main. If main is no
                     // longer that commit, the answer is void and we start over.
-                    let landed = store.git.update_ref(MAIN, &candidate, Some(&main))?;
+                    // Main moves and the candidate's ref goes away in one step.
+                    let landed =
+                        store
+                            .git
+                            .update_and_drop(MAIN, &candidate, &main, &candidate_ref)?;
                     if landed {
                         failpoint("after_land");
                         store.reconcile()?; // records the landing and marks the entry
+                        return Ok(());
                     }
                     if !landed && e.attempts + 1 >= MAX_ATTEMPTS {
                         finish(store, &e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;

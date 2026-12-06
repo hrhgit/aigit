@@ -200,6 +200,7 @@ if [ ! -f "$AIGIT_DIR/moved" ]; then
   git update-index --add --cacheinfo 100644,"$blob",outside.txt
   commit=$(echo "outside commit" | git commit-tree "$(git write-tree)" -p "$main")
   git update-ref refs/aigit/main "$commit" "$main"
+  git pack-refs --all --prune
 fi
 exit 0"#,
     );
@@ -211,6 +212,10 @@ exit 0"#,
         r["entry"]["attempts"], 2,
         "the candidate was built again on the new main"
     );
+    // The refs were packed away meanwhile: main is still read where it is,
+    // and no candidate is left behind.
+    let refs = lab.git(&lab.repo(), &["for-each-ref", "refs/aigit/cand"]);
+    assert_eq!(refs, "");
 
     let log = lab.git(&lab.repo(), &["log", "--format=%s", MAIN]);
     assert_eq!(
@@ -1402,4 +1407,46 @@ fn main_read_with_the_database_held_is_read_the_same() {
     lab.set_line(&w1, "f.txt", 5, "five");
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
     assert_eq!(lab.main_line("f.txt", 5), "five");
+}
+
+// git 不肯动主干那个引用（这里是有人占着它的锁）：请求带着 git 的原话退回，队列不卡住，
+// 不留候选。
+#[test]
+fn a_request_git_refuses_is_returned_in_gits_words() {
+    let lab = Lab::new("git-says-no");
+    let repo = lab.repo();
+    let (_w1, _, first) = queued(&lab, "w1", 2, "two");
+    let before = lab.main();
+    let lock = lab.data().parent().unwrap().join("refs/aigit/main.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);
+    std::fs::remove_file(&lock).unwrap();
+    let e = lab.entry(first["entry"].as_i64().unwrap());
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["reason"], "error", "{e}");
+    let why = e["detail"]["message"].as_str().unwrap_or("");
+    assert!(why.contains("main.lock"), "{e}");
+    assert_eq!(lab.main(), before);
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    assert_eq!(lab.git(&repo, &["for-each-ref", "refs/aigit/cand"]), "");
+
+    // Main is gone and cannot be started: what git said comes along.
+    let (_w2, _, second) = queued(&lab, "w2", 4, "four");
+    lab.git(&repo, &["update-ref", "-d", MAIN]);
+    std::fs::write(&lock, "").unwrap();
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);
+    std::fs::remove_file(&lock).unwrap();
+    let e = lab.entry(second["entry"].as_i64().unwrap());
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["detail"]["code"], "no_main", "{e}");
+    let why = e["detail"]["data"]["detail"].as_str().unwrap_or("");
+    assert!(why.contains("main.lock"), "{e}");
+
+    // With the lock gone, the next one lands.
+    let (_w3, _, third) = queued(&lab, "w3", 6, "six");
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);
+    let e = lab.entry(third["entry"].as_i64().unwrap());
+    assert_eq!(e["state"], "landed", "{e}");
+    assert_eq!(lab.main_line("f.txt", 6), "six");
 }

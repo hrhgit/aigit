@@ -235,22 +235,6 @@ impl Git {
         self.tree(gitdir, Inside::head)
     }
 
-    /// Move the HEAD of the work tree with the git directory `gitdir` from
-    /// the commit `from` to `to`: the branch it is on when that is `branch`,
-    /// HEAD itself when it is on none; `note` goes into the history kept of
-    /// both. `None`: not done here (also when HEAD is somewhere else), and
-    /// `git update-ref -m` is to be asked.
-    pub fn move_head_in(
-        &self,
-        gitdir: &Path,
-        branch: Option<&str>,
-        to: &str,
-        from: &str,
-        note: &str,
-    ) -> Option<()> {
-        self.tree(gitdir, |lib| lib.move_head(branch, to, from, note))
-    }
-
     /// Put a question to the library about the work tree with the git
     /// directory `gitdir`.
     fn tree<T>(&self, gitdir: &Path, ask: impl FnOnce(&Inside) -> Option<T>) -> Option<T> {
@@ -414,6 +398,39 @@ impl Git {
         }
     }
 
+    /// The commit that the ref of exactly this name points at; `None` if
+    /// there is no such ref. (`rev` goes on to guess the way git does: with
+    /// the ref missing, it finds a tag called `refs/aigit/main` under that
+    /// name.) A symbolic ref is refused: moving it moves what it points at.
+    pub fn ref_commit(&self, name: &str) -> Result<Option<String>> {
+        if shared(name)
+            && let Some(id) = self.inside(|lib| lib.ref_commit(name))
+        {
+            return Ok(Some(id));
+        }
+        let format = "--format=%(refname) %(objectname) %(objecttype) %(symref)";
+        let listed = self.run(&["for-each-ref", format, name])?;
+        for line in listed.lines() {
+            let mut said = line.split(' ');
+            if said.next() != Some(name) {
+                continue; // a ref further down, in a directory of that name
+            }
+            let (id, kind) = (said.next().unwrap_or(""), said.next().unwrap_or(""));
+            let points_at = said.next().unwrap_or("");
+            if !points_at.is_empty() {
+                let text = format!(
+                    "引用 {name} 是指向 {points_at} 的符号引用，aigit 只认直接指向提交的引用"
+                );
+                return err("bad_ref", text);
+            }
+            if kind != "commit" {
+                return err("bad_ref", format!("引用 {name} 指向的不是提交"));
+            }
+            return Ok(Some(id.to_string()));
+        }
+        Ok(None)
+    }
+
     pub fn tree_of(&self, commit: &str) -> Result<String> {
         let ask = || {
             if shared(commit)
@@ -509,23 +526,43 @@ impl Git {
         self.run_env(&args, &envs, Some(message))
     }
 
-    /// Point `name` at `new`. With `old`, only if it currently points at `old`;
-    /// returns `false` when it does not.
+    /// Point the ref `name` at `new`. With `old`, only if it currently points
+    /// at `old`; returns `false` when it does not. The ref of that name is
+    /// written itself, never what a symbolic ref of that name points at.
+    ///
+    /// The library only makes refs of ours. Moving a ref from a known place
+    /// is git's to do: git reads where the ref is while it holds the lock.
+    /// The library reads the list of packed refs first and takes the lock
+    /// after; a `git pack-refs` in between leaves it comparing with what is
+    /// no longer there.
     pub fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Result<bool> {
-        let moved = |lib: &Inside| lib.update_ref(name, new, old);
-        if self.inside(moved).is_some() {
+        if old.is_none() && self.inside(|lib| lib.create_ref(name, new)).is_some() {
             return Ok(true);
         }
-        let mut args = vec!["update-ref", name, new];
+        let mut args = vec!["update-ref", "--no-deref", name, new];
         if let Some(o) = old {
             args.push(o);
         }
         let out = self.exec(&args, &[], None)?;
+        self.moved(name, old, out)
+    }
+
+    /// Move `name` from `old` to `new` and drop the ref `spent`, in one step
+    /// of git's: both, or neither. `false`: `name` is not at `old`.
+    pub fn update_and_drop(&self, name: &str, new: &str, old: &str, spent: &str) -> Result<bool> {
+        let steps = format!("update {name} {new} {old}\ndelete {spent}\n");
+        let args = ["update-ref", "--no-deref", "--stdin"];
+        let out = self.exec(&args, &[], Some(&steps))?;
+        self.moved(name, Some(old), out)
+    }
+
+    /// What became of a move that git was asked for.
+    fn moved(&self, name: &str, old: Option<&str>, out: Out) -> Result<bool> {
         if out.code == 0 {
             return Ok(true);
         }
         if let Some(o) = old
-            && self.rev(name)?.as_deref() != Some(o)
+            && self.ref_commit(name)?.as_deref() != Some(o)
         {
             return Ok(false);
         }
@@ -535,11 +572,11 @@ impl Git {
         )
     }
 
+    /// Drop the ref `name` itself. Always git's to do: taking a ref out of
+    /// the packed list rewrites the whole list, and the library would write
+    /// it from what it read before it had the lock.
     pub fn delete_ref(&self, name: &str) {
-        if self.inside(|lib| lib.delete_ref(name)).is_some() {
-            return;
-        }
-        let _ = self.exec(&["update-ref", "-d", name], &[], None);
+        let _ = self.exec(&["update-ref", "--no-deref", "-d", name], &[], None);
     }
 
     pub fn is_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {

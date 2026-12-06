@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -139,33 +139,26 @@ fn seed_index(real: &Path, index: &Path) {
     }
 }
 
-fn lock_file(path: &Path, wait: bool) -> Result<File> {
+fn lock_file(path: &Path) -> Result<File> {
     let file = File::options()
         .create(true)
         .write(true)
         .truncate(false)
         .open(path)?;
-    if wait {
-        file.lock()?;
-        return Ok(file);
-    }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => err("busy", "这个目录里有另一个 aigit 命令正在运行"),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
+    file.lock()?;
+    Ok(file)
 }
 
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
-    pub fn open(store: &Store, start: &Path, wait: bool) -> Result<WorkDir> {
+    pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
         let git = store.git.at(start);
         let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
         let (root, gitdir) = match found {
             Some((root, gitdir)) => (usable_dir(&root)?, usable_dir(&gitdir)?),
             None => WorkDir::ask_git_where(&git, start)?,
         };
-        let lock = lock_file(&gitdir.join(LOCK), wait)?;
+        let lock = lock_file(&gitdir.join(LOCK))?;
         let mut wd = WorkDir {
             git: store.git.at(&root),
             root,
@@ -223,7 +216,7 @@ impl WorkDir {
     }
 
     fn resume(&mut self) -> Result<()> {
-        self.lock = Some(lock_file(&self.gitdir.join(LOCK), true)?);
+        self.lock = Some(lock_file(&self.gitdir.join(LOCK))?);
         self.load();
         self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
@@ -234,18 +227,27 @@ impl WorkDir {
         if let Some(known) = self.at.borrow().as_ref() {
             return Ok(known.clone());
         }
-        if let Some(at) = self.git.head_in(&self.gitdir) {
-            self.at.replace(Some(at.clone()));
-            return Ok(at);
-        }
-        let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
-        let out = self.git.exec(&ask, &[], None)?;
-        let mut lines = out.stdout.lines();
-        // The commit, then the full name of the branch, or `HEAD` when detached.
-        let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
-            return err("no_head", "这个目录还没有任何提交");
+        let at = match self.git.head_in(&self.gitdir) {
+            Some(at) => at,
+            None => {
+                let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
+                let out = self.git.exec(&ask, &[], None)?;
+                let mut lines = out.stdout.lines();
+                // The commit, then the full name of the branch, or `HEAD` when detached.
+                let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
+                    return err("no_head", "这个目录还没有任何提交");
+                };
+                (head.to_string(), (name != "HEAD").then(|| name.to_string()))
+            }
         };
-        let at = (head.to_string(), (name != "HEAD").then(|| name.to_string()));
+        // Put there by hand (`git symbolic-ref`): what moves HEAD here would
+        // move main or a version, and a landing would move HEAD under the files.
+        if let Some(on) = at.1.as_deref().filter(|on| on.starts_with("refs/aigit/")) {
+            let text = format!(
+                "这个目录的 HEAD 挂在 aigit 自己的引用 {on} 上，它不是分支。用 git checkout <分支> 换到一个分支上再运行"
+            );
+            return err("odd_head", text);
+        }
         self.at.replace(Some(at.clone()));
         Ok(at)
     }
@@ -328,7 +330,7 @@ impl WorkDir {
         }
         let main = store
             .git
-            .rev(MAIN)?
+            .ref_commit(MAIN)?
             .ok_or_else(|| Error::new("no_main", "主干不存在"))?;
         store
             .git
@@ -363,21 +365,19 @@ impl WorkDir {
         Ok(())
     }
 
+    /// Git moves it: it reads where the branch is while it holds the lock
+    /// (see `Git::update_ref`), and writes the line kept of the move.
     fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<()> {
         if to == from {
             return Ok(());
         }
         let note = "aigit sync";
-        let inside = self.git.move_head_in(&self.gitdir, branch, to, from, note);
-        if inside.is_none() {
-            match branch {
-                Some(b) => self.git.run(&["update-ref", "-m", note, b, to, from])?,
-                None => {
-                    self.git
-                        .run(&["update-ref", "--no-deref", "-m", note, "HEAD", to, from])?
-                }
-            };
-        }
+        match branch {
+            Some(b) => self.git.run(&["update-ref", "-m", note, b, to, from])?,
+            None => self
+                .git
+                .run(&["update-ref", "--no-deref", "-m", note, "HEAD", to, from])?,
+        };
         self.at
             .replace(Some((to.to_string(), branch.map(str::to_string))));
         Ok(())
@@ -823,6 +823,10 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "closed": out.closed.map(|c| c.1),
         "status": status,
         "events": events,
+        // From when the center took a directory off the branch main. It no
+        // longer does; kept for programs that read it. Can go when the
+        // output is next given a new version.
+        "parked": false,
     }))
 }
 

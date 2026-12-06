@@ -112,6 +112,7 @@ fn one_directory_on_main_is_enough() {
         assert_eq!(lab.status(&repo), "");
         assert_eq!(r["work"]["closed"], "landed");
         assert_eq!(r["work"]["behind"], false);
+        assert_eq!(r["work"]["parked"], false, "still said, for who reads it");
     }
     assert_eq!(lab.commits_on_main(), 3);
     assert_eq!(
@@ -128,8 +129,8 @@ fn starting_from_an_empty_directory() {
     let dir = lab.root.join("plain");
     fs::create_dir_all(&dir).unwrap();
     let r = lab.ok(&dir, &["init"]);
-    assert_eq!(r["main"], MAIN);
-    assert_eq!(r["branch"], "main");
+    assert_eq!(r["main"], "main", "the branch main starts from");
+    assert_eq!(r["ref"], MAIN, "where main is kept");
     assert!(
         Path::new(r["dir"].as_str().unwrap())
             .join("state.db")
@@ -327,7 +328,7 @@ fn main_is_started_from_the_branch_once() {
     assert_ne!(later, start);
     lab.ok(&repo, &["ls"]);
     assert_eq!(lab.main(), start);
-    assert_eq!(lab.ok(&repo, &["init"])["main"], MAIN);
+    assert_eq!(lab.ok(&repo, &["init"])["ref"], MAIN);
     assert_eq!(lab.main(), start, "nor by another init");
 
     // No main: started where the branch is now.
@@ -367,36 +368,47 @@ fn main_is_started_from_the_branch_once() {
 // 两个程序同时发现没有主干引用：一个先建了，另一个不能再把它挪回分支那里。
 #[test]
 fn main_started_by_another_meanwhile_is_left_where_it_is() {
-    let lab = Lab::new("seed-race");
-    let repo = lab.repo();
-    let start = lab.main();
-    lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
-    assert_ne!(lab.branch_main(), start);
-    lab.git(&repo, &["update-ref", "-d", MAIN]);
+    // The second time round, the branch is gone as well by then: main is
+    // there all the same, and that is what counts.
+    for branch_goes in [false, true] {
+        let lab = Lab::new(if branch_goes {
+            "seed-gone"
+        } else {
+            "seed-race"
+        });
+        let repo = lab.repo();
+        let start = lab.main();
+        lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        assert_ne!(lab.branch_main(), start);
+        lab.git(&repo, &["update-ref", "-d", MAIN]);
 
-    let gate = lab.root.join("gate");
-    fs::create_dir_all(&gate).unwrap();
-    let pause = format!("start_main={}", gate.display());
-    let r = std::thread::scope(|s| {
-        let looking = s.spawn(|| {
-            lab.run(
-                &repo,
-                &["ls"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
+        let gate = lab.root.join("gate");
+        fs::create_dir_all(&gate).unwrap();
+        let pause = format!("start_main={}", gate.display());
+        let r = std::thread::scope(|s| {
+            let looking = s.spawn(|| {
+                lab.run(
+                    &repo,
+                    &["ls"],
+                    &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                    None,
+                )
+            });
+            lab.wait_until("the command to find main missing", || {
+                gate.join("reached").exists() || looking.is_finished()
+            });
+            // Someone else starts main first, somewhere else than the branch.
+            lab.git(&repo, &["update-ref", MAIN, &start]);
+            if branch_goes {
+                lab.git(&repo, &["update-ref", "-d", "refs/heads/main"]);
+            }
+            fs::write(gate.join("go"), "").unwrap();
+            looking.join().unwrap()
         });
-        lab.wait_until("the command to find main missing", || {
-            gate.join("reached").exists() || looking.is_finished()
-        });
-        // Someone else starts main first, somewhere else than the branch.
-        lab.git(&repo, &["update-ref", MAIN, &start]);
-        fs::write(gate.join("go"), "").unwrap();
-        looking.join().unwrap()
-    });
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    assert!(gate.join("reached").exists(), "it did find main missing");
-    assert_eq!(lab.main(), start);
+        assert_eq!(r.code, 0, "{branch_goes}: {} {}", r.out, r.err);
+        assert!(gate.join("reached").exists(), "it did find main missing");
+        assert_eq!(lab.main(), start, "{branch_goes}");
+    }
 }
 
 // 工作目录不起名叫 main：它的分支 aigit/main 和主干在 git 里的简写是同一个。
@@ -407,6 +419,15 @@ fn a_work_directory_is_not_named_main() {
     for name in ["main", "Main"] {
         let path = lab.root.join(name);
         let r = lab.run(&repo, &["connect", path.to_str().unwrap()], &[], None);
+        assert_eq!(r.code, 1, "{name}: {}", r.out);
+        assert_eq!(r.json["error"], "name", "{name}: {}", r.out);
+        assert!(!path.exists(), "{name}");
+    }
+    // Nor anything else that would sit among aigit's own refs.
+    for name in ["v", "V/x", "cand/1", "abandoned/old", "MAIN/x"] {
+        let path = lab.root.join("other");
+        let at = path.to_str().unwrap();
+        let r = lab.run(&repo, &["connect", at, "--name", name], &[], None);
         assert_eq!(r.code, 1, "{name}: {}", r.out);
         assert_eq!(r.json["error"], "name", "{name}: {}", r.out);
         assert!(!path.exists(), "{name}");
@@ -1331,4 +1352,163 @@ fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
     let next = lab.ok(&w1, &["sync"]);
     assert_eq!(next["behind"], false, "{next}");
     assert_eq!(lab.line(&w1, "f.txt", 9), "nine 1");
+}
+
+// init：主干从运行它的那个目录所在的分支开始。说不清从哪个分支开始，就明说，不猜，也不留下半个中心。
+#[test]
+fn init_says_which_branch_main_starts_from() {
+    let lab = Lab::empty("init-branch");
+    // Two commits on `main`, and a branch `other` left at the first.
+    let fresh = |name: &str| {
+        let repo = lab.root.join(name);
+        fs::create_dir_all(&repo).unwrap();
+        lab.git(&repo, &["init", "-q", "-b", "main"]);
+        lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        lab.git(&repo, &["branch", "other"]);
+        lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        repo
+    };
+    let tip = |repo: &Path, name: &str| lab.git(repo, &["rev-parse", name]);
+    let refused = |dir: &Path, args: &[&str], code: &str| {
+        let r = lab.run(dir, args, &[], None);
+        assert_eq!(r.code, 1, "{args:?}: {} {}", r.out, r.err);
+        assert_eq!(r.json["error"], code, "{args:?}: {}", r.out);
+    };
+    let nothing_made = |repo: &Path| {
+        let (code, _) = lab.git_code(repo, &["rev-parse", "--verify", "-q", MAIN]);
+        assert_ne!(code, 0, "no main");
+        assert!(!repo.join(".git/aigit").exists(), "no data directory");
+    };
+
+    // Run in a linked work tree: the branch that one is on.
+    let a = fresh("a");
+    let linked = lab.root.join("a-other");
+    lab.git(
+        &a,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "other"],
+    );
+    let r = lab.ok(&linked, &["init"]);
+    assert_eq!(r["main"], "other");
+    assert_eq!(r["ref"], MAIN);
+    assert_eq!(tip(&a, MAIN), tip(&a, "other"));
+    assert_eq!(lab.git(&a, &["config", "aigit.main"]), "other");
+
+    // On no branch: it has to be said.
+    let b = fresh("b");
+    lab.git(&b, &["checkout", "-q", "--detach"]);
+    refused(&b, &["init"], "no_branch");
+    nothing_made(&b);
+    assert_eq!(lab.ok(&b, &["init", "--main", "other"])["main"], "other");
+    assert_eq!(tip(&b, MAIN), tip(&b, "other"));
+
+    // A branch that is not there is not made up.
+    let c = fresh("c");
+    refused(&c, &["init", "--main", "nope"], "no_branch");
+    nothing_made(&c);
+    assert_eq!(lab.git(&c, &["for-each-ref", "refs/heads/nope"]), "");
+    let empty = lab.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    lab.git(&empty, &["init", "-q", "-b", "main"]);
+    refused(&empty, &["init", "--main", "other"], "no_branch");
+    nothing_made(&empty);
+
+    // A center that exists is not given another start.
+    let d = fresh("d");
+    assert_eq!(lab.ok(&d, &["init"])["main"], "main");
+    let main = tip(&d, MAIN);
+    assert_eq!(main, tip(&d, "main"));
+    refused(&d, &["init", "--main", "other"], "exists");
+    assert_eq!(lab.ok(&d, &["init", "--main", "main"])["main"], "main");
+    assert_eq!(lab.ok(&d, &["init"])["main"], "main");
+    assert_eq!(tip(&d, MAIN), main);
+    assert_eq!(lab.git(&d, &["config", "aigit.main"]), "main");
+
+    // A branch that git would write the way it writes main.
+    let e = fresh("e");
+    lab.git(&e, &["branch", "aigit/main"]);
+    refused(&e, &["init"], "name");
+    nothing_made(&e);
+}
+
+// 主干就是叫这个名字的那个引用：git 会顺着猜到的同名标签不算，分支名只当名字用，
+// 放在它位置上的符号引用拒绝，它指着的分支不会被处理程序挪动。
+#[test]
+fn main_is_the_ref_of_exactly_that_name() {
+    let lab = Lab::new("exact");
+    let repo = lab.repo();
+    let start = lab.main();
+    lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    let later = lab.branch_main();
+    let no_main = || {
+        lab.git_code(&repo, &["rev-parse", "--verify", "-q", MAIN])
+            .0
+            != 0
+    };
+
+    // A tag that git finds under the name of main is not main: with main
+    // gone, it starts from the branch, not from where the tag is.
+    lab.git(&repo, &["update-ref", "-d", MAIN]);
+    lab.git(&repo, &["tag", MAIN, &start]);
+    let guess = format!("{MAIN}^{{commit}}");
+    assert_eq!(lab.git(&repo, &["rev-parse", &guess]), start, "git's guess");
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(
+        lab.git(&repo, &["for-each-ref", "--format=%(objectname)", MAIN]),
+        later
+    );
+    lab.git(&repo, &["tag", "-d", MAIN]);
+
+    // The branch it starts from is a name, not something to work out.
+    lab.git(&repo, &["update-ref", "-d", MAIN]);
+    lab.git(&repo, &["config", "aigit.main", "main~1"]);
+    let r = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r.json["error"], "no_main", "{} {}", r.out, r.err);
+    assert!(no_main());
+    lab.git(&repo, &["config", "aigit.main", "main"]);
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), later);
+
+    // A symbolic ref put in its place. Nothing is read through it, and the
+    // runner does not move the branch it points at.
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    lab.git(&repo, &["update-ref", "-d", MAIN]);
+    lab.git(&repo, &["symbolic-ref", MAIN, "refs/heads/main"]);
+    let r = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r.code, 1, "{} {}", r.out, r.err);
+    assert_eq!(r.json["error"], "bad_ref", "{} {}", r.out, r.err);
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);
+    assert_eq!(lab.branch_main(), later, "the branch was not moved");
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+    lab.git(&repo, &["symbolic-ref", "--delete", MAIN]);
+    lab.git(&repo, &["update-ref", MAIN, &later]);
+    let e = lab.entry(entry["entry"].as_i64().unwrap());
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["detail"]["code"], "bad_ref", "{e}");
+    assert_eq!(lab.main(), later);
+}
+
+// 有人把目录的 HEAD 挂到了主干那个引用上（它不是分支）：明说，不在上面干活，主干不动。
+#[test]
+fn a_head_put_on_main_itself_is_refused() {
+    let lab = Lab::new("odd-head");
+    let repo = lab.repo();
+    let main = lab.main();
+    lab.git(&repo, &["symbolic-ref", "HEAD", MAIN]);
+    lab.write(&repo, "g.txt", "edited\n");
+    for cmd in [&["status"][..], &["sync"], &["land"], &["abandon"]] {
+        let r = lab.run(&repo, cmd, &[], None);
+        assert_eq!(r.code, 1, "{cmd:?}: {} {}", r.out, r.err);
+        assert_eq!(r.json["error"], "odd_head", "{cmd:?}: {}", r.out);
+    }
+    assert_eq!(lab.main(), main, "main did not move");
+    assert_eq!(lab.read(&repo, "g.txt"), "edited\n");
+
+    // Back on a branch, it works as before.
+    lab.git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    assert!(landed(&lab.ok(&repo, &["land"])));
+    assert_eq!(lab.on_main("g.txt"), "edited");
+    assert_eq!(lab.branch_main(), lab.main());
 }

@@ -37,13 +37,6 @@ const ODD_ENVIRONMENT: [&str; 9] = [
 /// More of them, which change where git looks for a repository.
 const ODD_SEARCH: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
-/// Whether the library and git take this machine's time zone for the same
-/// one. It goes into every line of the history kept of a ref. On Windows
-/// they need not: git asks Windows; the library reads `TZ` in its own way
-/// (a place name there means nothing to git), and without it looks the zone
-/// up in a table that was put into this program when it was built.
-const ZONE_AS_GIT: bool = !cfg!(windows);
-
 /// Whether git reads the section too: it is from one of git's own files, or
 /// from what the environment adds to them (`GIT_CONFIG_COUNT`). The library
 /// keeps more in the same place: settings of its own, made from other
@@ -206,6 +199,19 @@ impl Inside {
     pub(crate) fn commit_text(&self, name: &str) -> Option<String> {
         let found = self.find(name)?.peel_to_kind(Kind::Commit).ok()?;
         Some(String::from_utf8_lossy(&found.data).into_owned())
+    }
+
+    /// The commit that the ref of exactly this name points at, itself.
+    /// `None` also for a symbolic ref and for what is no commit: git says.
+    pub(crate) fn ref_commit(&self, name: &str) -> Option<String> {
+        self.fresh()?;
+        let named = self.repo.try_find_reference(name).ok()??;
+        if named.name().as_bstr() != name {
+            return None; // found under another name by git's guessing rules
+        }
+        let id = named.target().try_id()?.to_owned();
+        let header = self.repo.try_find_header(id).ok()??;
+        (header.kind() == Kind::Commit).then(|| id.to_string())
     }
 
     /// The id, if it is the full id of a commit.
@@ -387,60 +393,6 @@ impl Inside {
             && !there("reference-transaction.exe")
     }
 
-    /// Whether the history kept of a branch or of HEAD is written from here
-    /// as git writes it: who moves it is known, the time zone is the one
-    /// git would write, and the repository is of the usual kind (the
-    /// library and git decide differently in others whether there is such a
-    /// history at all).
-    fn keeps_history_as_git(&self) -> bool {
-        ZONE_AS_GIT
-            && self.repo.committer().is_some_and(|who| who.is_ok())
-            && self.bare() == Some(false)
-    }
-
-    /// Move the HEAD of this work tree from the commit `from` to `to`: the
-    /// branch it is on when that is `branch`, HEAD itself when it is on
-    /// none. Both keep a line about it with `note`, as with
-    /// `git update-ref -m`. `None`: not done here.
-    pub(crate) fn move_head(
-        &self,
-        branch: Option<&str>,
-        to: &str,
-        from: &str,
-        note: &str,
-    ) -> Option<()> {
-        self.fresh()?;
-        let head = self.repo.head().ok()?;
-        let on = head.referent_name().map(|name| name.as_bstr().to_string());
-        let plain = |c: char| c == ' ' || c.is_ascii_graphic();
-        if on.as_deref() != branch
-            || !self.keeps_history_as_git()
-            || !self.usual_histories()
-            || !self.no_hook()
-            || note.is_empty()
-            || !note.chars().all(plain)
-            || note.starts_with(' ')
-            || note.ends_with(' ')
-        {
-            return None;
-        }
-        let edit = RefEdit {
-            change: Change::Update {
-                log: LogChange {
-                    mode: RefLog::AndReference,
-                    force_create_reflog: false,
-                    message: note.into(),
-                },
-                expected: PreviousValue::MustExistAndMatch(Target::Object(self.commit(from)?)),
-                new: Target::Object(self.commit(to)?),
-            },
-            name: FullName::try_from("HEAD").ok()?,
-            // On a branch, the branch moves and HEAD keeps pointing at it.
-            deref: branch.is_some(),
-        };
-        self.repo.edit_reference(edit).ok().map(|_| ())
-    }
-
     /// The commit HEAD is at and the full name of the branch it is on
     /// (`None` when it is on no branch). For a work tree's own git directory.
     pub(crate) fn head(&self) -> Option<(String, Option<String>)> {
@@ -504,17 +456,14 @@ impl Inside {
         Some(self.repo.write_object(&commit).ok()?.to_string())
     }
 
-    /// Point the ref `name` at the commit `new`; with `old`, only from there.
-    /// `None`: not done here (also when it is somewhere else than `old`).
-    pub(crate) fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Option<()> {
-        self.fresh()?;
-        if !self.movable(name) {
+    /// Make the ref `name` of ours, pointing at the commit `new` (or point
+    /// it there, wherever it was). `None`: not done here. No ref is moved
+    /// from a known place here, and none is deleted: see `Git::update_ref`.
+    pub(crate) fn create_ref(&self, name: &str, new: &str) -> Option<()> {
+        if !name.starts_with("refs/aigit/") || !self.usual_histories() || !self.no_hook() {
             return None;
         }
-        let expected = match old {
-            Some(old) => PreviousValue::MustExistAndMatch(Target::Object(self.commit(old)?)),
-            None => PreviousValue::Any,
-        };
+        self.fresh()?;
         let edit = RefEdit {
             change: Change::Update {
                 log: LogChange {
@@ -522,46 +471,12 @@ impl Inside {
                     force_create_reflog: false,
                     message: BString::default(),
                 },
-                expected,
+                expected: PreviousValue::Any,
                 new: Target::Object(self.commit(new)?),
             },
             name: FullName::try_from(name).ok()?,
             deref: false,
         };
         self.repo.edit_reference(edit).ok().map(|_| ())
-    }
-
-    pub(crate) fn delete_ref(&self, name: &str) -> Option<()> {
-        self.fresh()?;
-        if !self.movable(name) {
-            return None;
-        }
-        let edit = RefEdit {
-            change: Change::Delete {
-                expected: PreviousValue::Any,
-                log: RefLog::AndReference,
-            },
-            name: FullName::try_from(name).ok()?,
-            deref: false,
-        };
-        self.repo.edit_reference(edit).ok().map(|_| ())
-    }
-
-    /// Whether `name` can be moved from here: a ref of ours, or a branch
-    /// that the HEAD next to it is not on. Moving the branch HEAD is on also
-    /// adds a line to the history of HEAD, which is left to git.
-    fn movable(&self, name: &str) -> bool {
-        if !self.usual_histories() || !self.no_hook() {
-            return false;
-        }
-        if name.starts_with("refs/aigit/") {
-            return true;
-        }
-        let Ok(head) = self.repo.head() else {
-            return false;
-        };
-        name.starts_with("refs/heads/")
-            && head.referent_name().is_none_or(|on| on.as_bstr() != name)
-            && self.keeps_history_as_git()
     }
 }

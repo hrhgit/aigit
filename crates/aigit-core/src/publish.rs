@@ -138,7 +138,7 @@ pub fn publish(
     if !links.is_empty() {
         let e = Error::new(
             "submodule",
-            "这个版本改了子模块（或内嵌仓库）的指向，aigit 现在不带这种改动。如果只是这个目录的子模块没跟上主干，运行 git submodule update 后再试；要改指向，用 git 直接提交到主干",
+            "这个版本改了子模块（或内嵌仓库）的指向，aigit 现在不带这种改动。如果只是这个目录的子模块没跟上主干，运行 git submodule update 后再试；要改指向，用 git 提交之后把主干移到那个提交上（git update-ref refs/aigit/main <提交>）",
         );
         return Err(e.with(json!({"paths": links})));
     }

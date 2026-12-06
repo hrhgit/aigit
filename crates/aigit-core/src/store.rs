@@ -168,14 +168,18 @@ struct Seen {
 /// second could put main back from where a landing had just taken it.)
 fn start_main(git: &Git, branch: &str) -> Result<String> {
     test_pause("start_main");
-    let Some(tip) = git.rev(&format!("refs/heads/{branch}"))? else {
+    let Some(tip) = git.ref_commit(&format!("refs/heads/{branch}"))? else {
+        // Started by someone else meanwhile, and the branch gone since.
+        if let Some(main) = git.ref_commit(MAIN)? {
+            return Ok(main);
+        }
         let text = format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
         return err("no_main", text);
     };
     let none = "0".repeat(tip.len());
-    let made = git.exec(&["update-ref", MAIN, &tip, &none], &[], None)?;
+    let made = git.exec(&["update-ref", "--no-deref", MAIN, &tip, &none], &[], None)?;
     // Not made: someone else has just started it, or git could not.
-    match git.rev(MAIN)? {
+    match git.ref_commit(MAIN)? {
         Some(main) => Ok(main),
         None => {
             let e = Error::new("no_main", format!("没能建立主干 {MAIN}"));
@@ -202,31 +206,56 @@ impl Store {
         usable_dir(out.stdout.trim_end_matches(['\n', '\r']))
     }
 
-    /// Create the data directory. Safe to run again on an existing one.
-    pub fn init(common: &Path, main: Option<&str>) -> Result<Store> {
+    /// Create the data directory, and say which branch main starts from:
+    /// `main`, or what was set before, or the branch the directory `from`
+    /// is on. Safe to run again: a center that exists is not changed.
+    pub fn init(common: &Path, from: &Path, main: Option<&str>) -> Result<Store> {
         let git = Git::new(common);
         let dir = common.join("aigit");
-        std::fs::create_dir_all(dir.join("hooks"))?;
-        let branch = match main.map(str::to_string).or(git.config("aigit.main")?) {
-            Some(b) => b,
-            None => {
-                let head = git.exec(&["symbolic-ref", "--short", "--quiet", "HEAD"], &[], None)?;
-                let name = head.stdout.trim().to_string();
-                if head.code == 0 && !name.is_empty() {
-                    name
-                } else {
-                    "main".to_string()
-                }
+        let set = git.config("aigit.main")?;
+        let branch = if git.ref_commit(MAIN)?.is_some() {
+            let branch = set.unwrap_or_else(|| "main".to_string());
+            if main.is_some_and(|asked| asked != branch) {
+                let text = format!(
+                    "这个仓库的中心已经建好，主干是从分支 {branch} 开始的；--main 只在建中心时用"
+                );
+                return err("exists", text);
             }
+            branch
+        } else {
+            // The whole name, not the short one: with a tag of the same
+            // name about, git shortens `refs/heads/main` to `heads/main`.
+            let head = git
+                .at(from)
+                .exec(&["symbolic-ref", "--quiet", "HEAD"], &[], None)?;
+            let on = head.stdout.trim().strip_prefix("refs/heads/");
+            let on = on.filter(|_| head.code == 0).map(str::to_string);
+            let Some(branch) = main.map(str::to_string).or(set).or(on.clone()) else {
+                let text = "这个目录的 HEAD 不在分支上：用 --main <分支> 说主干从哪个分支开始";
+                return err("no_branch", text);
+            };
+            if git.ref_commit("refs/heads/aigit/main")?.is_some() {
+                let text = "已经有一个叫 aigit/main 的分支，它和主干 aigit/main 在 git 里重名。先给它改个名字";
+                return err("name", text);
+            }
+            let branch_ref = format!("refs/heads/{branch}");
+            if git.ref_commit(&branch_ref)?.is_none() {
+                if on.as_deref() != Some(branch.as_str()) {
+                    return err("no_branch", format!("没有分支 {branch}"));
+                }
+                // HEAD is on it and it has no commit: a new repository. The
+                // branch starts from an empty commit, made only if there is
+                // still none: a first commit made at this moment stays.
+                let tree = git.run_env(&["mktree"], &[], Some(""))?;
+                let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
+                let none = "0".repeat(first.len());
+                let make = ["update-ref", "--no-deref", &branch_ref, &first, &none];
+                git.exec(&make, &[], None)?;
+            }
+            git.run(&["config", "aigit.main", &branch])?;
+            branch
         };
-        git.run(&["config", "aigit.main", &branch])?;
-        let branch_ref = format!("refs/heads/{branch}");
-        if git.rev(&branch_ref)?.is_none() {
-            // A repository without commits: the branch starts from an empty commit.
-            let tree = git.run_env(&["mktree"], &[], Some(""))?;
-            let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
-            git.update_ref(&branch_ref, &first, None)?;
-        }
+        std::fs::create_dir_all(dir.join("hooks"))?;
         let db = connect(&dir)?;
         db.execute_batch(SCHEMA)?;
         if meta_get(&db, "format")?.is_none() {
@@ -359,7 +388,7 @@ impl Store {
     }
 
     fn look(&self) -> Result<Seen> {
-        let main = match self.git.rev(MAIN)? {
+        let main = match self.git.ref_commit(MAIN)? {
             Some(main) => main,
             // A new center, or one made before main had a ref of its own.
             None => start_main(&self.git, &self.main_branch)?,
