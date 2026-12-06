@@ -341,11 +341,27 @@ fn main_is_started_from_the_branch_once() {
     assert_eq!(lab.branch_main(), later);
 
     // Neither main nor the branch.
+    let landed_at = lab.main();
     lab.git(&repo, &["update-ref", "-d", MAIN]);
     lab.git(&repo, &["update-ref", "-d", "refs/heads/main"]);
     let r = lab.run(&repo, &["ls"], &[], None);
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "no_main", "{} {}", r.out, r.err);
+    assert!(r.json["data"]["detail"].is_null(), "{}", r.out);
+
+    // The branch is there, but git cannot make the ref: said in git's words.
+    lab.git(&repo, &["update-ref", "refs/heads/main", &landed_at]);
+    let lock = lab.data().parent().unwrap().join("refs/aigit/main.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let r = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r.code, 1, "{} {}", r.out, r.err);
+    assert_eq!(r.json["error"], "no_main", "{} {}", r.out, r.err);
+    let why = r.json["data"]["detail"].as_str().unwrap_or("");
+    assert!(why.contains("main.lock"), "{}", r.out);
+    fs::remove_file(&lock).unwrap();
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), landed_at);
 }
 
 // 两个程序同时发现没有主干引用：一个先建了，另一个不能再把它挪回分支那里。

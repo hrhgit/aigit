@@ -166,14 +166,22 @@ struct Seen {
 /// the ref only if there is none: of two programs that both find none, one
 /// starts it and the other finds it started. (Made without that check, the
 /// second could put main back from where a landing had just taken it.)
-fn start_main(git: &Git, branch: &str) -> Result<()> {
+fn start_main(git: &Git, branch: &str) -> Result<String> {
     test_pause("start_main");
     let Some(tip) = git.rev(&format!("refs/heads/{branch}"))? else {
-        return Ok(());
+        let text = format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
+        return err("no_main", text);
     };
     let none = "0".repeat(tip.len());
-    git.exec(&["update-ref", MAIN, &tip, &none], &[], None)?;
-    Ok(())
+    let made = git.exec(&["update-ref", MAIN, &tip, &none], &[], None)?;
+    // Not made: someone else has just started it, or git could not.
+    match git.rev(MAIN)? {
+        Some(main) => Ok(main),
+        None => {
+            let e = Error::new("no_main", format!("没能建立主干 {MAIN}"));
+            Err(e.with(json!({"detail": made.stderr.trim()})))
+        }
+    }
 }
 
 impl Store {
@@ -353,16 +361,8 @@ impl Store {
     fn look(&self) -> Result<Seen> {
         let main = match self.git.rev(MAIN)? {
             Some(main) => main,
-            None => {
-                // A new center, or one made before main had a ref of its own.
-                start_main(&self.git, &self.main_branch)?;
-                self.git.rev(MAIN)?.ok_or_else(|| {
-                    let branch = &self.main_branch;
-                    let text =
-                        format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
-                    Error::new("no_main", text)
-                })?
-            }
+            // A new center, or one made before main had a ref of its own.
+            None => start_main(&self.git, &self.main_branch)?,
         };
         let mut seen = Seen {
             main,
