@@ -38,7 +38,7 @@ const SEEN: &str = "branch_seen";
 /// What was found for one pair of positions, so that it is neither worked
 /// out nor told again until one of the two moves.
 const NOTE: &str = "branch_note";
-/// One program at a time brings the branch forward.
+/// One program at a time looks at the branch and moves it (`align`).
 const LOCK: &str = "branch.lock";
 /// Main as it was when the work directories were last gone through.
 const SPREAD: &str = "spread_seen";
@@ -340,22 +340,15 @@ fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
-/// Our side: bring the branch forward from `branch` to `main`. `held`: the
-/// caller has the branch's lock already.
-fn follow(store: &Store, main: &str, branch: &str, held: bool) -> Result<Followed> {
+/// Our side: bring the branch forward from `branch` to `main`. The caller
+/// holds the branch's lock.
+fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     // Forward only. A main that was put somewhere else by hand has left
     // commits of the branch behind, and those are not ours to drop.
     if !store.git.is_ancestor(branch, main)? {
         let why = "主干被直接挪到了这个分支没有的位置，而分支只会被往前带。要让分支过去，在检出它的目录里运行 git reset --keep aigit/main";
         return Ok(Followed::No(why.to_string()));
     }
-    let _lock = match held {
-        true => None,
-        false => match branch_lock(store, false)? {
-            Some(lock) => Some(lock),
-            None => return Ok(Followed::Later),
-        },
-    };
     test_pause("follow");
     let name = branch_ref(store);
     let Some(dir) = checked_out(store, &name)? else {
@@ -416,13 +409,17 @@ fn follows(store: &Store) -> bool {
 /// command starts, and (`after_batch`) by the queue runner each time it has
 /// worked the queue through.
 pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()> {
-    // After a batch the runner waits its turn at the branch instead of
-    // passing it by: whoever is at it may be taking it to an older main, and
-    // once this runner is gone nobody is left to take it to this one. It
-    // holds the queue no longer, so landings go on meanwhile.
-    let turn = match after_batch {
-        true => branch_lock(store, true)?,
-        false => None,
+    // One program at a time, from looking at what git did to the branch to
+    // noting where the two are level: a branch another has just brought
+    // forward, seen before that is noted, would pass for one git moved, and
+    // main would be moved after it. A command that finds someone at it
+    // leaves it to them; what git does meanwhile is looked at by the next
+    // command. After a batch the runner waits its turn instead: whoever is
+    // at it may be taking the branch to an older main, and once this runner
+    // is gone nobody is left to take it to this one. It holds the queue no
+    // longer, so landings go on meanwhile.
+    let Some(_turn) = branch_lock(store, after_batch)? else {
+        return Ok(());
     };
     let mut moved = false;
     let behind = take_in(store, &mut moved)?;
@@ -443,7 +440,7 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     if !after_batch && (queue::has_work(&store.db)? || note_for(store, &main, &branch).is_some()) {
         return Ok(());
     }
-    let followed = follow(store, &main, &branch, turn.is_some());
+    let followed = follow(store, &main, &branch);
     match followed.unwrap_or_else(|e| Followed::No(e.message)) {
         Followed::Yes => {
             remember(store, Some(&branch), &main)?;
@@ -452,6 +449,31 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
         Followed::Later => Ok(()),
         Followed::No(why) => set_note(store, (&main, &branch), "blocked", &[], &why),
     }
+}
+
+/// Noted by a runner before it lands anything, and let go of once it has
+/// gone through the work directories. Still noted while no runner lives
+/// (`workdir::runner_alive`): the one that was to take main there died
+/// first, and a command that ends starts another (`workdir::kick_runner`).
+const OWED: &str = "spread_owed";
+
+pub fn owe_spread(store: &Store) -> Result<()> {
+    store.write(|db| meta_set(db, OWED, "1"))
+}
+
+pub fn spread_owed(store: &Store) -> bool {
+    store
+        .meta(OWED)
+        .ok()
+        .flatten()
+        .is_some_and(|v| !v.is_empty())
+}
+
+pub fn spread_paid(store: &Store) -> Result<()> {
+    if !spread_owed(store) {
+        return Ok(());
+    }
+    store.write(|db| meta_set(db, OWED, ""))
 }
 
 /// Bring main into one work directory. `None`: a command is running there.

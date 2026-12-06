@@ -109,6 +109,7 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
             params![change, version, message, now()],
         )?;
         let id = db.last_insert_rowid();
+        store.durable_entry(id)?;
         event(db, "enqueued", Some(change), json!({"entry": id, "version": version}))?;
         Ok(id)
     })?;
@@ -202,6 +203,7 @@ pub fn revert(
             params![change, version, message, now()],
         )?;
         let id = db.last_insert_rowid();
+        store.durable_entry(id)?;
         db.execute("INSERT INTO reverts(entry, landing) VALUES(?1, ?2)", params![id, landing])?;
         event(db, "enqueued", Some(&change), json!({"entry": id, "version": version, "reverts": landing}))?;
         Ok(id)
@@ -369,6 +371,11 @@ fn step(store: &Store, id: i64) -> Result<()> {
         })
         .optional()?;
     let Some(e) = entry else { return Ok(()) }; // landed or canceled meanwhile
+    let reverts: Option<String> = db
+        .query_row("SELECT landing FROM reverts WHERE entry=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
     let version = db
         .query_row(
             "SELECT seq, tree, base, name, email, title, labels FROM versions WHERE commit_sha=?1",
@@ -392,15 +399,30 @@ fn step(store: &Store, id: i64) -> Result<()> {
             },
         )
         .optional()?;
-    let Some(v) = version else {
-        return finish(store, &e, "rejected", "missing", Value::Null);
+    let v = match (version, &reverts) {
+        (Some(v), _) => v,
+        (None, None) => return finish(store, &e, "rejected", "missing", Value::Null),
+        // Taking a landing back needs main's history only: the version it
+        // came from may not be known here (a center put back from a copy).
+        (None, Some(landing)) => Version {
+            latest: Latest {
+                change: e.change.clone(),
+                version: e.version.clone(),
+                seq: 0,
+                tree: String::new(),
+                base: store
+                    .git
+                    .commit_info(landing)?
+                    .parents
+                    .first()
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            who: store.git.ident(),
+            title: String::new(),
+            labels: Value::Null,
+        },
     };
-
-    let reverts: Option<String> = db
-        .query_row("SELECT landing FROM reverts WHERE entry=?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?;
     let main_tree = store.git.tree_of(&main)?;
     let (merged, message, who) = match &reverts {
         None => (
@@ -425,14 +447,21 @@ fn step(store: &Store, id: i64) -> Result<()> {
                 Some(false) => {}
             }
             let landed = store.git.commit_info(landing)?;
-            let Some(parent) = landed.parents.first() else {
-                return finish(store, &e, "rejected", "missing", detail);
+            let before = match landed.parents.first() {
+                Some(parent) => store.git.tree_of(parent)?,
+                // The first commit of main: before it there was nothing.
+                None => store.git.run_env(&["mktree"], &[], Some(""))?,
             };
+            let title: String = db
+                .query_row("SELECT title FROM changes WHERE id=?1", [&e.change], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or_default();
             // What the landing did, the other way round, onto main as it is now.
-            let before = store.git.tree_of(parent)?;
             (
                 store.merge3(&landed.tree, &before, &main_tree)?,
-                revert_message(&e, &v, landing),
+                revert_message(&e, &title, landing),
                 store.git.ident(),
             )
         }
@@ -446,7 +475,10 @@ fn step(store: &Store, id: i64) -> Result<()> {
             json!({"paths": merged.conflicts, "main": main}),
         );
     }
-    if merged.tree == main_tree {
+    // A landing whose changes are out of main already (undone by hand) is
+    // still taken back by a commit that says so, if one with no changes:
+    // main's history is what says that the change is open again.
+    if merged.tree == main_tree && reverts.is_none() {
         return finish(store, &e, "noop", "empty", json!({"main": main}));
     }
     let candidate = store
@@ -570,10 +602,12 @@ fn landing_message(e: &Entry, v: &Version) -> String {
 
 /// A commit that takes a landing back says which one, where a landing says
 /// what it lands.
-fn revert_message(e: &Entry, v: &Version, landing: &str) -> String {
+fn revert_message(e: &Entry, title: &str, landing: &str) -> String {
     let mut text = e.message.trim().to_string();
     if text.is_empty() {
-        let what = match v.title.trim() {
+        // Named after the change: the title of its version is only what
+        // its author's commit happened to say.
+        let what = match title.trim() {
             "" => &e.change[..8.min(e.change.len())],
             title => title,
         };

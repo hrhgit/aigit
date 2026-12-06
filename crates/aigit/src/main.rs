@@ -168,7 +168,8 @@ fn out(value: Value, text: impl Into<String>) -> Result<Out> {
 
 fn main() {
     let cli = Cli::parse();
-    let as_json = cli.json || matches!(cli.cmd, Cmd::Request);
+    let requesting = matches!(cli.cmd, Cmd::Request);
+    let as_json = cli.json || requesting;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
     // The command that hands events over does not start another of itself.
     let handing = matches!(
@@ -188,15 +189,21 @@ fn main() {
                 if let Some(map) = value.as_object_mut() {
                     map.insert("ok".to_string(), json!(true));
                 }
-                println!("{value}");
+                say(&value.to_string());
             } else if !o.text.trim().is_empty() {
-                println!("{}", o.text.trim_end());
+                say(o.text.trim_end());
             }
             o.code
         }
         Err(e) => {
             if as_json {
-                println!("{}", e.to_json());
+                let mut said = e.to_json();
+                // A refused request says too which way of writing them
+                // this center reads up to.
+                if requesting {
+                    said["protocol"] = json!(request::PROTOCOL);
+                }
+                say(&said.to_string());
             } else {
                 eprintln!("aigit: {}", e.message);
                 for path in e.data["paths"].as_array().into_iter().flatten() {
@@ -223,6 +230,14 @@ fn main() {
         }
     }
     std::process::exit(code);
+}
+
+/// A command's answer, on its standard output. Nobody reading it (a pipe
+/// closed early) stops nothing: what the command did is done, and what is
+/// left to do when it ends (starting the runner) is still done.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
 fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
@@ -273,13 +288,14 @@ fn run(
         let _ = opened.set(Store::discover(&dir)?);
         let store = opened.get().expect("opened the center");
         let _ = common.set(store.git.common.clone());
+        // Whoever was named since the last command is told of events from
+        // here on: of what this command does first too.
+        if let Err(e) = plugin::notice(store) {
+            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
+        }
         if let Err(e) = mirror::align(store, false, spread) {
             let name = &store.main_branch;
             eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
-        }
-        // Whoever was named since the last command is told of events from here on.
-        if let Err(e) = plugin::notice(store) {
-            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
         // The changes of work directories that are gone are ended.
         if let Err(e) = workdir::close_gone(store) {
@@ -383,7 +399,9 @@ fn run(
             let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
             r["mirror"] = mirror::state(store)?;
             // Only words for people: not being able to read them fails nothing.
-            r["main_note"] = notes::on_main(store).unwrap_or_else(|e| json!({"error": e.message}));
+            let main = r["main"].as_str().map(str::to_string);
+            r["main_note"] = notes::on_main(store, main.as_deref())
+                .unwrap_or_else(|e| json!({"error": e.message}));
             let text = work_text(&r);
             out(r, text)
         }
@@ -485,6 +503,14 @@ fn run(
                     out(r, text)
                 }
                 QueueCmd::Run => {
+                    // A runner says that it lives for as long as it does.
+                    // Before it lands anything it notes that it owes the work
+                    // directories main: dead before it has gone through
+                    // them, it is followed by another (`kick_runner`).
+                    let _alive = workdir::runner_lives(&store.dir)?;
+                    if queue::has_work(&store.db)? {
+                        mirror::owe_spread(store)?;
+                    }
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
                     let after = |store: &Store| {
@@ -500,6 +526,10 @@ fn run(
                         match mirror::spread(store) {
                             Ok(dirs) => r["brought"] = json!(dirs),
                             Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
+                        }
+                        // Tried: what is left out follows the next time.
+                        if let Err(e) = mirror::spread_paid(store) {
+                            eprintln!("aigit: 没能记下主干已经带到各个工作目录：{}", e.message);
                         }
                     }
                     let text = if r["running"] == true {
@@ -562,11 +592,15 @@ fn run(
             }
         }
         Cmd::Request => {
-            let store = center()?;
+            // Read and checked first: a request refused for how it is
+            // written has done nothing, not even what every command does
+            // first (`center`).
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req: Value = serde_json::from_str(&input)
                 .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
+            request::check(&req)?;
+            let store = center()?;
             let mut r = request::handle(store, &req)?;
             // Whoever sends requests from outside learns from any answer which
             // way of writing them this center reads up to.

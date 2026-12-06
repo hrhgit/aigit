@@ -6,7 +6,7 @@ use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, Merge, is_id, trailers};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,9 @@ pub struct Store {
     pub dir: PathBuf,
     pub db: Connection,
     refresh_errors: RefCell<Vec<Error>>,
+    /// The highest queue number handed out by the write under way, to be
+    /// made durable once it has committed (`durable_entry`).
+    entry_pending: Cell<i64>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -134,7 +137,8 @@ pub fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> {
 }
 
 /// Inside `record`: `commit` on main takes `landing` back out. `false`: what
-/// it names is not a landing here, and it counts as a commit from outside.
+/// it names is not a landing here, or one taken back already, and it counts
+/// as a commit from outside.
 ///
 /// The change was done because that landing was in main; it is not any more,
 /// so the change is open again. One closed for another reason stays closed.
@@ -162,7 +166,16 @@ fn taken_back(
         "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
         params![landing, commit, now()],
     )?;
-    if added == 0 || undone.contains(landing) {
+    if added == 0 {
+        return Ok(false);
+    }
+    // Requests to take it back that are still to be carried out are done.
+    db.execute(
+        "UPDATE queue SET state='landed', updated=?1 WHERE state IN ('queued', 'asking', 'waiting')
+         AND id IN (SELECT entry FROM reverts WHERE landing=?2)",
+        params![now(), landing],
+    )?;
+    if undone.contains(landing) {
         return Ok(true);
     }
     let reopened = db.execute(
@@ -346,6 +359,7 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::new(Vec::new()),
+            entry_pending: Cell::new(0),
             main_branch: branch,
         };
         store.reconcile()?; // main starts here, where the branch is
@@ -381,6 +395,7 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::new(Vec::new()),
+            entry_pending: Cell::new(0),
             main_branch,
         })
     }
@@ -409,18 +424,37 @@ impl Store {
     /// the center must not be, or they would be given again to other events
     /// and whoever kept count would pass those by. One wait covers many.
     pub fn durable_to(&self, seq: i64) -> Result<()> {
-        const KEY: &str = "events_durable";
-        let done = meta_get(&self.db, KEY)?.and_then(|v| v.parse::<i64>().ok());
-        if seq <= 0 || done.is_some_and(|done| done >= seq) {
+        self.durable("events_durable", seq)
+    }
+
+    /// The same for a queue number, which leaves the center in the answer
+    /// to whoever asked: an entry lost to a power cut would leave its number
+    /// to the next one, and the one told it would be speaking of another.
+    /// Inside a write it is done once the outermost write has committed.
+    pub fn durable_entry(&self, id: i64) -> Result<()> {
+        if self.db.is_autocommit() {
+            return self.durable("queue_durable", id);
+        }
+        self.entry_pending.set(self.entry_pending.get().max(id));
+        Ok(())
+    }
+
+    /// Everything written up to now is on the disk, and `key` says up to `seq`.
+    fn durable(&self, key: &str, seq: i64) -> Result<()> {
+        if seq <= 0 {
+            return Ok(());
+        }
+        let done = meta_get(&self.db, key)?.and_then(|v| v.parse::<i64>().ok());
+        if done.is_some_and(|done| done >= seq) {
             return Ok(());
         }
         // The level of waiting is the connection's, taken at commit: an
         // outer write would commit without it.
-        debug_assert!(self.db.is_autocommit(), "durable_to inside a write");
+        debug_assert!(self.db.is_autocommit(), "durable inside a write");
         // Written only this way, so what it says is on the disk, and so is
         // everything written before it.
         self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        let written = self.write(|db| meta_set(db, KEY, &seq.to_string()));
+        let written = self.write(|db| meta_set(db, key, &seq.to_string()));
         self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
         written
     }
@@ -429,8 +463,14 @@ impl Store {
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         if self.db.is_autocommit() {
             let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-            let value = f(&tx)?;
-            tx.commit()?;
+            let value = f(&tx).and_then(|value| {
+                tx.commit()?;
+                Ok(value)
+            });
+            // Numbers of a write that did not commit were never handed out.
+            let pending = self.entry_pending.replace(0);
+            let value = value?;
+            self.durable("queue_durable", pending)?;
             return Ok(value);
         }
         // SQLite resolves a repeated savepoint name to the innermost one.
@@ -508,6 +548,12 @@ impl Store {
     }
 
     fn look(&self) -> Result<Seen> {
+        // What was recorded is read first and main last. The other way
+        // round, a main recorded by someone else in between would be newer
+        // than the main read: main would seem to have been put back, and what
+        // has landed since would be read again as landing anew.
+        let last = self.meta("last_main")?;
+        test_pause("main_read");
         let main = match self.git.ref_commit(MAIN)? {
             Some(main) => main,
             // A new center, or one made before main had a ref of its own.
@@ -515,7 +561,7 @@ impl Store {
         };
         let mut seen = Seen {
             main,
-            last: self.meta("last_main")?,
+            last,
             rewritten: false,
             commits: vec![],
         };
@@ -561,6 +607,14 @@ impl Store {
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
         }
+        // Landings taken back by a commit read here. One of them read again
+        // (main read anew after a rewrite) is not what was asked for since by
+        // a request for the same version: that is not in main.
+        let taken: HashSet<String> = seen
+            .commits
+            .iter()
+            .filter_map(|c| trailers(&c.message, "Aigit-Revert").pop())
+            .collect();
         for c in &seen.commits {
             if let Some(landing) = trailers(&c.message, "Aigit-Revert").pop() {
                 if !taken_back(db, &c.id, &landing, &undone)? {
@@ -582,11 +636,18 @@ impl Store {
                 // The entry whose candidate this commit is has landed, whatever its
                 // state says: it may have been canceled a moment too late.
                 db.execute(
-                    "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND (candidate=?4
-                     OR (change_id=?2 AND version=?3 AND state IN ('queued', 'asking', 'landing', 'waiting')
-                     AND id NOT IN (SELECT entry FROM reverts)))",
-                    params![now(), change, version, c.id],
+                    "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND candidate=?2",
+                    params![now(), c.id],
                 )?;
+                // So has one asking for the same version, landed some other way.
+                if !taken.contains(&c.id) {
+                    db.execute(
+                        "UPDATE queue SET state='landed', updated=?1 WHERE change_id=?2 AND version=?3
+                         AND state IN ('queued', 'asking', 'landing', 'waiting')
+                         AND id NOT IN (SELECT entry FROM reverts)",
+                        params![now(), change, version],
+                    )?;
+                }
                 if !known.contains(&(change.clone(), version.clone())) {
                     event(
                         db,

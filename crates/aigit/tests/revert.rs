@@ -137,6 +137,13 @@ fn a_landing_is_taken_back_once() {
     lab.git(&repo, &["update-ref", MAIN, "HEAD"]);
     run(&lab);
     assert_eq!(lab.count("reverted", Some(&c1)), 1);
+    let moved: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "main_advanced")
+        .collect();
+    let last = moved.last().unwrap();
+    assert_eq!(last["data"]["external"], 1, "a commit from outside: {last}");
 }
 
 #[test]
@@ -230,9 +237,211 @@ fn an_interrupted_revert_is_recorded_once() {
 fn the_directory_on_main_follows_the_revert() {
     let lab = Lab::new("revert-follow");
     let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
     revert(&lab, json!({"change": c1}));
     run(&lab);
-    lab.settle();
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.line(&lab.repo(), "f.txt", 2), "2");
+}
+
+/// The commit a change landed as, the first time.
+fn landing_of(lab: &Lab, change: &str) -> String {
+    show(lab, change)["landed"][0]["main"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+// 撤回之后又要求重落同一版，还没处理时主干被改写（撤回之后的一个提交换了）：重读主干不把这次
+// 请求当成已经落了（它对上的那次落地已被撤回），照常处理。
+#[test]
+fn a_landing_asked_for_again_is_not_taken_as_landed_when_main_is_read_again() {
+    let lab = Lab::new("revert-again-rescan");
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    let version = show(&lab, &c1)["landed"][0]["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    revert(&lab, json!({"change": c1}));
+    run(&lab);
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    let repo = lab.repo();
+    let reverted = lab.main();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{reverted}^{{tree}}")]);
+    let plain = lab.git(
+        &repo,
+        &["commit-tree", &tree, "-p", &reverted, "-m", "plain"],
+    );
+    lab.git(&repo, &["update-ref", MAIN, &plain]);
+    lab.quiet(&repo, &["ls"]);
+
+    let r = lab.request(json!({"op": "enqueue", "change": c1, "version": version}));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let entry = r.json["entry"].as_i64().unwrap();
+    // The commit after the revert is replaced: main is read again from the start.
+    let other = lab.git(
+        &repo,
+        &["commit-tree", &tree, "-p", &reverted, "-m", "plain, again"],
+    );
+    lab.git(&repo, &["update-ref", MAIN, &other]);
+    run(&lab);
+    let done = lab.entry(entry);
+    assert_eq!(done["state"], "landed", "{done}");
+    assert!(
+        !done["candidate"].is_null(),
+        "landed by a commit of its own: {done}"
+    );
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+}
+
+// 撤回说明里可以有任何字符（这里是 0x1e），不用 git 库读主干时也一样记下来。
+#[test]
+fn a_revert_message_may_hold_any_character() {
+    let mut lab = Lab::new("revert-message");
+    lab.env.push(("AIGIT_NO_LIB".to_string(), "1".to_string()));
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    let landing = landing_of(&lab, &c1);
+    revert(
+        &lab,
+        json!({"landing": landing, "message": "left\u{1e}right"}),
+    );
+    run(&lab);
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    assert_eq!(lab.count("reverted", Some(&c1)), 1);
+    assert_eq!(show(&lab, &c1)["landed"][0]["reverted"], lab.main());
+}
+
+// 落地之后、目录自己把改动关掉之前就要求撤回：目录因为“已落地”关改动时，不取消这条撤回。
+#[test]
+fn a_revert_asked_for_before_the_directory_ends_the_change_is_kept() {
+    let lab = Lab::new("revert-before-sync");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+    run(&lab);
+    let c1 = lab.change(&w);
+    let r = revert(&lab, json!({"change": c1}));
+    let synced = lab.quiet(&w, &["sync"]);
+    assert_eq!(synced["closed"], "landed", "{synced}");
+    let id = r["entry"].as_i64().unwrap();
+    assert_eq!(lab.entry(id)["state"], "queued");
+    // Looking at the queue started a runner for it: wait for whichever works it.
+    lab.settle();
+    assert_eq!(lab.entry(id)["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+}
+
+// 主干上已经有人用普通 git 提交把这次落地的内容改回去了，再要求撤回：照样记成撤回，改动重新打开。
+#[test]
+fn a_landing_undone_by_hand_is_taken_back_all_the_same() {
+    let lab = Lab::new("revert-by-hand");
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    let landing = landing_of(&lab, &c1);
+    let repo = lab.repo();
+    lab.set_line(&repo, "f.txt", 2, "2");
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    let r = revert(&lab, json!({"landing": landing}));
+    run(&lab);
+    let done = lab.entry(r["entry"].as_i64().unwrap());
+    assert_eq!(done["state"], "landed", "{done}");
+    let shown = show(&lab, &c1);
+    assert_eq!(shown["landed"][0]["reverted"], lab.main(), "{shown}");
+    assert_eq!(shown["change"]["state"], "open");
+    assert_eq!(lab.count("reverted", Some(&c1)), 1);
+}
+
+// 撤回在等 hook 批的时候，有人用 git 提交了带正确撤回标记的反向改动：这条撤回算落了，不一直等着。
+#[test]
+fn a_waiting_revert_done_by_hand_is_settled() {
+    let lab = Lab::new("revert-waiting-by-hand");
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    let landing = landing_of(&lab, &c1);
+    lab.hook("cat > /dev/null\necho '{\"decision\":\"pending\",\"reason\":\"later\"}'");
+    let r = revert(&lab, json!({"landing": landing}));
+    run(&lab);
+    let id = r["entry"].as_i64().unwrap();
+    assert_eq!(lab.entry(id)["state"], "waiting");
+    let repo = lab.repo();
+    lab.set_line(&repo, "f.txt", 2, "2");
+    let message = format!("undo\n\nAigit-Revert: {landing}");
+    lab.git(&repo, &["commit", "-q", "-am", &message]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.entry(id)["state"], "landed");
+    assert_eq!(lab.count("reverted", Some(&c1)), 1);
+}
+
+// 落地是主干上的根提交（没有父提交）：撤回它就是把它带来的都拿掉。
+#[test]
+fn a_landing_with_no_parent_can_be_taken_back() {
+    let lab = Lab::new("revert-root");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["publish"]);
+    let c1 = lab.change(&w);
+    let v = lab.request(json!({"op": "status", "change": c1}));
+    let version = v.json["version"]["commit"].as_str().unwrap().to_string();
+    let repo = lab.repo();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{version}^{{tree}}")]);
+    let message = format!("root\n\nAigit-Change: {c1}\nAigit-Version: {version}\n");
+    let root = lab.git(&repo, &["commit-tree", &tree, "-m", &message]);
+    lab.git(&repo, &["update-ref", MAIN, &root]);
+    lab.quiet(&repo, &["ls"]);
+    let r = revert(&lab, json!({"landing": root}));
+    run(&lab);
+    let done = lab.entry(r["entry"].as_i64().unwrap());
+    assert_eq!(done["state"], "landed", "{done}");
+    assert_eq!(
+        lab.git(&repo, &["ls-tree", MAIN]),
+        "",
+        "what it brought is gone"
+    );
+}
+
+// 库回到了发布之前（版本和改动的记录都没了），落地还在主干上：照样能撤回，git 里有落地和它的父提交就够。
+#[test]
+fn a_landing_whose_version_record_is_lost_can_be_taken_back() {
+    let lab = Lab::new("revert-no-record");
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    let landing = landing_of(&lab, &c1);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM versions", []).unwrap();
+    db.execute("DELETE FROM changes", []).unwrap();
+    drop(db);
+    let r = revert(&lab, json!({"landing": landing}));
+    run(&lab);
+    let done = lab.entry(r["entry"].as_i64().unwrap());
+    assert_eq!(done["state"], "landed", "{done}");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+}
+
+// 没给撤回说明时，默认说明用改动的标题，不用版本提交的标题。
+#[test]
+fn a_revert_is_named_after_the_change() {
+    let lab = Lab::new("revert-title");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.git(&w, &["add", "-A"]);
+    let tree = lab.git(&w, &["write-tree"]);
+    let base = lab.main();
+    let change = "0123456789abcdef0123456789abcdef";
+    let message = format!("genuine commit title\n\nAigit-Change: {change}\n");
+    let repo = lab.repo();
+    let version = lab.git(&repo, &["commit-tree", &tree, "-p", &base, "-m", &message]);
+    let published = json!({"op": "publish", "change": change, "commit": version, "title": "explicit change title"});
+    let r = lab.request(published);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let r = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    run(&lab);
+    revert(&lab, json!({"change": change}));
+    run(&lab);
+    let subject = lab.git(&repo, &["log", "-1", "--format=%s", MAIN]);
+    assert_eq!(subject, "撤回：explicit change title");
 }

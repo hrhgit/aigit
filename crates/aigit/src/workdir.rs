@@ -5,7 +5,7 @@
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
 use aigit_core::error::{Error, Result, err};
-use aigit_core::git::{Git, Ident};
+use aigit_core::git::{Git, Ident, trailers};
 use aigit_core::store::{MAIN, Store, failpoint, now, test_pause, usable_dir};
 use aigit_core::{platform, queue, request};
 use serde::{Deserialize, Serialize};
@@ -17,9 +17,12 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STATE: &str = "aigit-work.json";
-/// Before a change id, in the center's notes: the git directory of the work
-/// directory of this machine that published the change (`close_gone`).
+/// Before a change id, in the center's notes: which work directory of this
+/// machine published the change (`own`).
 const OWNED: &str = "dir:";
+/// In a work directory's git directory: an id of its own, made when it first
+/// publishes. A directory made later under the same name has another one.
+const DIR_ID: &str = "aigit-dir-id";
 const LOCK: &str = "aigit-work.lock";
 /// Held, shared, by a command that waits in the directory for its landing.
 const WAIT: &str = "aigit-wait.lock";
@@ -101,6 +104,35 @@ fn strings(v: &Value) -> Vec<String> {
 
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
+}
+
+/// The id of the work directory whose git directory is `gitdir`, if it has one.
+fn dir_id(gitdir: &Path) -> Option<String> {
+    let text = fs::read_to_string(gitdir.join(DIR_ID)).ok()?;
+    Some(text.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+/// What a note of `OWNED` says: the git directory (relative to the
+/// repository's, so that it holds when the repository is moved) and the id
+/// of the directory there.
+fn owner(note: &str) -> (String, Option<String>) {
+    match serde_json::from_str::<Value>(note) {
+        Ok(v) if v["dir"].is_string() => (text(&v["dir"]), v["id"].as_str().map(str::to_string)),
+        // An absolute path alone, written by aigit-next up to a7409bf.
+        // Goes once no center of those is left.
+        _ => (note.to_string(), None),
+    }
+}
+
+/// The newest event, as a cursor kept outside the center: on the disk
+/// first, as for any number told. 0 if that cannot be done.
+fn cursor_now(store: &Store) -> i64 {
+    let cursor = aigit_core::publish::last_event(store).unwrap_or(0);
+    if store.durable_to(cursor).is_ok() {
+        cursor
+    } else {
+        0
+    }
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -383,57 +415,75 @@ impl WorkDir {
         let read = fs::read_to_string(self.gitdir.join(STATE));
         match read.map(|text| serde_json::from_str::<State>(&text)) {
             Ok(Ok(state)) => self.state = state,
-            // None yet: a directory new to us.
+            // None yet: a directory new to us, or one that lost it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.state = State::default(),
             Err(e) => self.mend(store, &e.to_string()),
             Ok(Err(e)) => self.mend(store, &e.to_string()),
         }
+        if self.state.change.is_none() {
+            self.worked_here(store);
+        }
     }
 
     /// What this directory remembers cannot be read (cut short by a power
-    /// cut, say). It is not taken for a new directory: the change worked on
-    /// here is found again from the center's note of where each change is
-    /// worked on, the one of them still open. What else was remembered is
-    /// worked out again as for a directory that never noted its last version
-    /// (`recall`, then `adopt`). The file that could not be read is kept.
+    /// cut, say). The file is kept aside and the directory starts from
+    /// nothing remembered: the change worked on here is found again by
+    /// `worked_here`, and the rest is worked out again as for a directory that
+    /// never noted its last version (`recall`, then `adopt`).
     fn mend(&mut self, store: &Store, why: &str) {
         let path = self.gitdir.join(STATE);
         let kept = self.gitdir.join(format!("{STATE}.bad"));
         let _ = fs::rename(&path, &kept);
-        let here = self.gitdir.to_string_lossy().into_owned();
-        let mut open = vec![];
-        for (key, dir) in store.metas(OWNED).unwrap_or_default() {
-            let change = &key[OWNED.len()..];
-            if dir != here {
-                continue;
-            }
-            let status = ask(store, json!({"op": "status", "change": change}));
-            if status.is_ok_and(|s| s["change"]["state"] == "open") {
-                open.push(change.to_string());
-            }
-        }
-        let change = if open.len() == 1 { open.pop() } else { None };
-        // Kept outside the center: on the disk first, as for any number told.
-        let cursor = aigit_core::publish::last_event(store).unwrap_or(0);
-        let cursor = if store.durable_to(cursor).is_ok() {
-            cursor
-        } else {
-            0
-        };
         self.state = State {
-            change: change.clone(),
-            cursor,
+            cursor: cursor_now(store),
             ..State::default()
         };
-        let goes_on = match &change {
-            Some(change) => format!("接着做改动 {change}"),
-            None => "找不到在这里做的改动，当成新目录".to_string(),
-        };
         eprintln!(
-            "aigit: 读不了 {}（{why}），原文件改名留在 {}；{goes_on}",
+            "aigit: 读不了 {}（{why}），原文件改名留在 {}",
             path.display(),
             kept.display()
         );
+        let _ = self.save();
+    }
+
+    /// No change is noted here (what this directory remembers was lost, or
+    /// put back to an older copy), while the center notes this very
+    /// directory (its id) as where a change still open is published from:
+    /// that is the change worked on here. Its notes of changes ended since
+    /// have done their work, and go.
+    fn worked_here(&mut self, store: &Store) {
+        let Some(me) = dir_id(&self.gitdir) else {
+            return; // nothing was ever published from here
+        };
+        let mut open = vec![];
+        for (key, note) in store.metas(OWNED).unwrap_or_default() {
+            if owner(&note).1.as_deref() != Some(me.as_str()) {
+                continue;
+            }
+            let change = key[OWNED.len()..].to_string();
+            let state = match ask(store, json!({"op": "status", "change": change})) {
+                Ok(st) => text(&st["change"]["state"]),
+                Err(e) if e.code == "not_found" => String::new(),
+                Err(_) => continue,
+            };
+            if state == "open" {
+                open.push(change);
+                continue;
+            }
+            let _ = store.write(|db| {
+                db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+                Ok(())
+            });
+        }
+        // Two of them cannot both be this directory's: left for a person.
+        let [change] = open.as_slice() else {
+            return;
+        };
+        eprintln!("aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {change}：接着做");
+        self.state.change = Some(change.clone());
+        if self.state.cursor == 0 {
+            self.state.cursor = cursor_now(store);
+        }
         let _ = self.save();
     }
 
@@ -540,7 +590,20 @@ impl WorkDir {
         }
     }
 
-    fn forget(&mut self) {
+    /// The change is done with here. The center's note that it is published
+    /// from here goes with it, when the note is of this directory.
+    fn forget(&mut self, store: &Store) {
+        if let Some(change) = &self.state.change {
+            let key = format!("{OWNED}{change}");
+            let mine = dir_id(&self.gitdir);
+            let noted = store.meta(&key).ok().flatten();
+            if mine.is_some() && noted.is_some_and(|note| owner(&note).1 == mine) {
+                let _ = store.write(|db| {
+                    db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+                    Ok(())
+                });
+            }
+        }
         self.state.change = None;
         self.state.title = None;
         self.state.last_version = None;
@@ -971,15 +1034,33 @@ impl WorkDir {
         Err(e.with(json!({"paths": left})))
     }
 
-    /// Note that this directory is where `change` is published from, so
-    /// that the change is closed once the directory is gone (`close_gone`).
+    /// Note that this directory is where `change` is published from: its git
+    /// directory, and its id, which tells it from a later directory of the
+    /// same name. The change is closed once the directory is gone
+    /// (`close_gone`), and found again here if what the directory remembers
+    /// is lost (`worked_here`).
     fn own(&self, store: &Store, change: &str) -> Result<()> {
         let key = format!("{OWNED}{change}");
-        let at = self.gitdir.to_string_lossy();
-        if store.meta(&key)?.as_deref() == Some(&*at) {
+        let id = match dir_id(&self.gitdir) {
+            Some(id) => id,
+            None => {
+                let id = store.new_id()?;
+                let tmp = self.gitdir.join(format!("{DIR_ID}.tmp"));
+                fs::write(&tmp, &id)?;
+                fs::rename(&tmp, self.gitdir.join(DIR_ID))?;
+                id
+            }
+        };
+        let dir = match self.gitdir.strip_prefix(&store.git.common) {
+            Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+            Ok(rel) => rel.to_string_lossy().into_owned(),
+            Err(_) => self.gitdir.to_string_lossy().into_owned(),
+        };
+        let note = json!({"dir": dir, "id": id}).to_string();
+        if store.meta(&key)?.as_deref() == Some(note.as_str()) {
             return Ok(());
         }
-        store.write(|db| aigit_core::store::meta_set(db, &key, &at))
+        store.write(|db| aigit_core::store::meta_set(db, &key, &note))
     }
 
     /// Record the files as the next version of this directory's change.
@@ -994,6 +1075,7 @@ impl WorkDir {
         if !force
             && self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
+            && !self.lost_newest(store)?
         {
             return Ok(None);
         }
@@ -1008,6 +1090,11 @@ impl WorkDir {
         self.own(store, &change)?;
         let title = self.title(store);
         let mut message = format!("{title}\n\nAigit-Change: {change}\n");
+        // The version this one follows here: if the center loses some, the
+        // newest of them it still has is found by going back (`newest_kept`).
+        if let Some(previous) = &self.state.last_version {
+            message.push_str(&format!("Aigit-Previous: {previous}\n"));
+        }
         for (k, v) in &self.state.labels {
             message.push_str(&format!("Aigit-Label: {k}={v}\n"));
         }
@@ -1031,13 +1118,20 @@ impl WorkDir {
                 self.save()?;
                 return Ok(None);
             }
-            if e.code == "stale" && self.center_lost_ours(store, &change)? {
+            if e.code == "stale"
+                && let Some(all) = self.center_lost(store, &change)?
+            {
+                // Only when the newest the center has is ours (or it has
+                // none): someone else's on top of it is taken in by `adopt`.
                 let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
-                self.go_on_from(latest)?;
-                return self.publish(store, tree, base, force);
+                let kept = self.newest_kept(store, &all);
+                if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
+                    self.go_on_from(latest)?;
+                    return self.publish(store, tree, base, force);
+                }
             }
             if e.code == "closed" {
-                self.forget(); // closed from elsewhere: what is here now is a new change
+                self.forget(store); // closed from elsewhere: what is here now is a new change
                 self.save()?;
             }
             if e.code == "submodule" {
@@ -1080,23 +1174,60 @@ impl WorkDir {
         Ok(())
     }
 
-    /// Whether the center has lost the version noted here last, or the whole
-    /// change: a power cut can take the center's newest writes with it while
-    /// this directory's note stays.
-    fn center_lost_ours(&self, store: &Store, change: &str) -> Result<bool> {
+    /// When the center has lost the version noted here last, or the whole
+    /// change, the versions of it that it has (`None`: it has not lost it). A
+    /// power cut can take the center's newest writes with it while this
+    /// directory's note stays.
+    fn center_lost(&self, store: &Store, change: &str) -> Result<Option<Vec<Value>>> {
         let Some(mine) = self.state.last_version.as_deref() else {
+            return Ok(None);
+        };
+        let all = match ask(store, json!({"op": "show", "id": change})) {
+            Ok(shown) => shown["all_versions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            Err(e) if e.code == "not_found" => vec![],
+            Err(e) => return Err(e),
+        };
+        if all.iter().any(|v| v["commit"] == mine) {
+            return Ok(None);
+        }
+        Ok(Some(all))
+    }
+
+    /// Of the versions published from here, the newest one that is among
+    /// `all`, found by going back from the last one along the versions each
+    /// followed (`Aigit-Previous`). `None`: none of them, or how they
+    /// follow is not known.
+    fn newest_kept(&self, store: &Store, all: &[Value]) -> Option<Value> {
+        let mut at = self.state.last_version.clone();
+        for _ in 0..64 {
+            let commit = at?;
+            if let Some(kept) = all.iter().find(|v| v["commit"] == commit.as_str()) {
+                return Some(kept.clone());
+            }
+            let info = store.git.commit_info(&commit).ok()?;
+            at = trailers(&info.message, "Aigit-Previous").pop();
+        }
+        None
+    }
+
+    /// Whether the center no longer has the newest version noted here: then
+    /// the files are recorded again, though they are as they were then.
+    fn lost_newest(&self, store: &Store) -> Result<bool> {
+        let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
             return Ok(false);
         };
-        let shown = match ask(store, json!({"op": "show", "id": change})) {
-            Ok(shown) => shown,
+        let st = match ask(store, json!({"op": "status", "change": change})) {
+            Ok(st) => st,
             Err(e) if e.code == "not_found" => return Ok(true),
             Err(e) => return Err(e),
         };
-        let all = shown["all_versions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        Ok(!all.iter().any(|v| v["commit"] == mine))
+        if st["version"]["commit"].as_str() == Some(mine.as_str()) {
+            return Ok(false);
+        }
+        Ok(self.center_lost(store, change)?.is_some())
     }
 
     /// The change goes on from what the center has (`latest`; `None`: it has
@@ -1128,7 +1259,7 @@ impl WorkDir {
             Err(e) => return Err(e),
         };
         if st["change"]["state"] != "open" {
-            self.forget(); // closed from elsewhere: what is here now is a new change
+            self.forget(store); // closed from elsewhere: what is here now is a new change
             self.save()?;
             return Ok(Adopt::No);
         }
@@ -1139,11 +1270,31 @@ impl WorkDir {
         if self.state.last_version.as_deref() == Some(commit) {
             return Ok(Adopt::No);
         }
-        // Not newer than ours: the center lost ours. Taken for someone
-        // else's, it would take the files back to what the center has.
-        if self.center_lost_ours(store, &change)? {
-            self.go_on_from(Some(commit))?;
-            return Ok(Adopt::No);
+        // The center lost ours. Its newest, taken for someone else's newer
+        // one, would take the files back to what it has.
+        if let Some(all) = self.center_lost(store, &change)? {
+            match self.newest_kept(store, &all) {
+                // The newest it has is ours: the files go on from there.
+                Some(kept) if kept["commit"] == commit => {
+                    self.go_on_from(Some(commit))?;
+                    return Ok(Adopt::No);
+                }
+                // Someone else's is on top of what it kept of ours: taken
+                // in like any other, from what it kept.
+                Some(kept) => {
+                    self.state.last_version = Some(text(&kept["commit"]));
+                    self.state.last_tree = Some(text(&kept["tree"]));
+                    self.state.last_base = Some(text(&kept["base"]));
+                    self.save()?;
+                }
+                None => {
+                    let e = Error::new(
+                        "stale",
+                        "中心丢了这个目录记下的版本，它现在最新的一版又接不上这里还在中心的版本；可以用 aigit new 从现在的文件另起一个改动",
+                    );
+                    return Err(e.with(json!({"latest": commit})));
+                }
+            }
         }
         let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
@@ -1292,7 +1443,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
             json!({"op": "close", "change": change, "reason": reason}),
         )?;
         out.closed = Some((change, reason.to_string()));
-        wd.forget();
+        wd.forget(store);
         wd.save()?;
     }
     report(store, wd, out, true)
@@ -1454,43 +1605,47 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
 
 /// Close the changes of this machine's work directories that are gone: git no
 /// longer has the directory (`git worktree remove`, or `git worktree prune`
-/// after it was deleted), or a new one under the same name has nothing of
-/// the change. The side that published a change ends it; a change that came
-/// from another machine (`aigit request`) is not noted here and is ended
-/// there. A change whose landing is under way is left to what comes of it.
-/// Nothing is asked of git: one look in the database and, for each noted
+/// after it was deleted), or the one there now is a later one of the same
+/// name (it has another id, or none). What a directory remembers is not
+/// asked: that may be lost, or put back to an older copy, while the
+/// directory is the same one (`worked_here`). The side that published a
+/// change ends it; a change that came from another machine (`aigit
+/// request`) is not noted here and is ended there. A change with a landing
+/// asked for is left to what comes of it, in the same write that would end
+/// it. Nothing is asked of git: one look in the database and, for each noted
 /// change, one at a file.
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
-    for (key, gitdir) in store.metas(OWNED)? {
+    for (key, note) in store.metas(OWNED)? {
         let change = &key[OWNED.len()..];
-        let gone = match fs::read_to_string(Path::new(&gitdir).join(STATE)) {
-            Ok(text) => match serde_json::from_str::<State>(&text) {
-                Ok(state) => state.change.as_deref() != Some(change),
-                Err(_) => false, // cannot tell: leave it
+        let (dir, id) = owner(&note);
+        let gitdir = store.git.common.join(&dir);
+        let there = match fs::metadata(&gitdir) {
+            Ok(found) => found.is_dir(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound, // cannot tell: leave it
+        };
+        let gone = match (there, id) {
+            (false, _) => true,
+            (true, None) => false,
+            (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
+                Ok(found) => found.trim() != id,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             },
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
         if !gone {
             continue;
         }
-        let status = match ask(store, json!({"op": "status", "change": change})) {
-            Ok(status) => status,
+        let close =
+            json!({"op": "close", "change": change, "reason": "gone", "unless_queued": true});
+        let ended = match ask(store, close) {
+            Ok(ended) => ended,
             Err(e) if e.code == "not_found" => Value::Null,
             Err(e) => return Err(e),
         };
-        if status["change"]["state"] == "open" {
-            let under_way = matches!(
-                status["queue"]["state"].as_str(),
-                Some("queued" | "asking" | "landing" | "waiting")
-            );
-            if under_way {
-                continue;
-            }
-            ask(
-                store,
-                json!({"op": "close", "change": change, "reason": "gone"}),
-            )?;
+        if ended["change"]["state"] == "open" {
+            continue; // a landing of it is asked for
+        }
+        if ended["change"]["close_reason"] == "gone" {
             closed.push(change.to_string());
         }
         store.write(|db| {
@@ -1499,6 +1654,32 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
         })?;
     }
     Ok(closed)
+}
+
+/// Held, shared, by every runner while it lives: one that dies lets go of
+/// it with everything else it held.
+const RUNNER_LOCK: &str = "runner.lock";
+
+/// Said by a runner when it starts, for as long as it keeps the file.
+pub fn runner_lives(data_dir: &Path) -> Result<File> {
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data_dir.join(RUNNER_LOCK))?;
+    lock.lock_shared()?;
+    Ok(lock)
+}
+
+/// Whether some runner lives. Cannot tell: taken for yes, and nothing is
+/// started on that account.
+fn runner_alive(data_dir: &Path) -> bool {
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data_dir.join(RUNNER_LOCK));
+    lock.map_or(true, |lock| lock.try_lock().is_err())
 }
 
 /// Start the program that works through the queue, unless one is running.
@@ -1538,8 +1719,9 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
     }
 }
 
-/// At command exit, resume work left queued or interrupted by a dead runner.
-/// Reuse the command's connection when it opened the center.
+/// At command exit, resume work left queued or interrupted by a dead runner,
+/// or main not yet taken to the work directories. Reuse the command's
+/// connection when it opened the center.
 pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
@@ -1549,7 +1731,9 @@ pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
         Some(store) => queue::has_work(&store.db),
         None => queue::runner_needed(&data_dir),
     };
-    if !spread && !has_work().unwrap_or(false) {
+    // A runner that died after it moved main owes the work directories main.
+    let owed = || store.is_some_and(crate::mirror::spread_owed) && !runner_alive(&data_dir);
+    if !spread && !has_work().unwrap_or(false) && !owed() {
         return;
     }
     spawn_runner(common, &data_dir);
@@ -1660,7 +1844,7 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
             json!({"op": "close", "change": change, "reason": "replaced"}),
         )?;
     }
-    wd.forget();
+    wd.forget(store);
     wd.state.title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
     Ok(json!({"closed": old, "title": wd.state.title}))
@@ -1687,7 +1871,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
     if let Some(wd) = wd
         && wd.state.change.as_deref() == Some(change.as_str())
     {
-        wd.forget();
+        wd.forget(store);
         wd.save()?;
     }
     Ok(status)
@@ -1722,7 +1906,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
             json!({"op": "close", "change": change, "reason": "abandoned"}),
         )?;
     }
-    wd.forget();
+    wd.forget(store);
     wd.state.merging = None;
     wd.state.unresolved.clear();
     wd.save()?;

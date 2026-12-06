@@ -340,6 +340,9 @@ fn path_publish_falls_back_when_saved_change_is_missing() {
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     state["change"] = serde_json::Value::Null;
     fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    // Nor does the center know the directory for one: without its id it is
+    // another directory of the same name.
+    fs::remove_file(gitdir.join("aigit-dir-id")).unwrap();
     lab.write(&work, "f.txt", "second\n");
     let result = lab.run(
         &work,

@@ -68,8 +68,12 @@ pub fn notice(store: &Store) -> Result<()> {
     let _ = TELLING.set(store.git.common.clone());
     for name in names {
         if seen(store, &name)?.is_none() {
-            let last = publish::last_event(store)?.to_string();
-            store.write(|db| meta_new(db, &format!("{SEEN}:{name}"), &last))?;
+            // The newest event as it is in the write that notes it: one
+            // written in between is not left out of what is sent.
+            store.write(|db| {
+                let last = publish::last_event(store)?.to_string();
+                meta_new(db, &format!("{SEEN}:{name}"), &last)
+            })?;
         }
     }
     Ok(())

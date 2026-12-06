@@ -128,6 +128,41 @@ fn a_new_directory_under_the_old_name_does_not_keep_the_change() {
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }
 
+// 同名的新目录已经有了自己的 id（比如上一次关改动没做成，它先发布了）：它是另一个目录，原来的改动关掉。
+#[test]
+fn a_new_directory_under_the_old_name_with_an_id_of_its_own_does_not_keep_the_change() {
+    let lab = Lab::new("gone-other-id");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 2, "two");
+    lab.quiet(&w2, &["publish"]);
+    let c2 = lab.change(&w2);
+
+    let repo = lab.repo();
+    lab.git(
+        &repo,
+        &["worktree", "remove", "--force", w2.to_str().unwrap()],
+    );
+    lab.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "again",
+            w2.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let gitdir = lab.git(&w2, &["rev-parse", "--absolute-git-dir"]);
+    fs::write(
+        std::path::Path::new(&gitdir).join("aigit-dir-id"),
+        "another\n",
+    )
+    .unwrap();
+    assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
+}
+
 #[test]
 fn a_change_from_another_machine_is_not_ended_here() {
     let lab = Lab::new("gone-other");
@@ -251,4 +286,80 @@ fn a_bare_repository_can_be_the_center() {
         "{}",
         s.out
     );
+}
+
+// 工作目录自己记事的文件不见了，或者回到了第一次发布之前的样子：目录还在，改动不关，接着做。
+#[test]
+fn a_directory_that_lost_its_record_keeps_its_change() {
+    for how in ["missing", "older"] {
+        let lab = Lab::new(&format!("gone-{how}"));
+        let w = lab.connect("w1");
+        let gitdir = lab.git(&w, &["rev-parse", "--absolute-git-dir"]);
+        let file = std::path::Path::new(&gitdir).join("aigit-work.json");
+        let older = fs::read_to_string(&file).unwrap_or_else(|_| "{}".to_string());
+        lab.set_line(&w, "f.txt", 2, "two");
+        lab.ok(&w, &["publish"]);
+        let c = lab.change(&w);
+        match how {
+            "missing" => fs::remove_file(&file).unwrap(),
+            _ => fs::write(&file, &older).unwrap(),
+        }
+        let r = lab.ok(&w, &["status"]);
+        assert_eq!(r["status"]["change"]["id"], c.as_str(), "{how}: {r}");
+        assert_eq!(state(&lab, &c).0, "open", "{how}");
+        lab.set_line(&w, "f.txt", 3, "three");
+        lab.ok(&w, &["publish"]);
+        assert_eq!(lab.change(&w), c, "{how}");
+        let r = lab.ok(&w, &["status"]);
+        assert_eq!(r["status"]["versions"], 2, "{how}: {r}");
+    }
+}
+
+// 仓库整个搬了地方、用 git worktree repair 接好之后：原来的工作目录还是原来的，改动不关。
+#[test]
+fn a_repository_moved_elsewhere_keeps_the_changes_of_its_directories() {
+    let lab = Lab::new("gone-moved");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let c = lab.change(&w);
+    let moved = lab.root.join("moved");
+    fs::rename(lab.repo(), &moved).unwrap();
+    lab.git(&moved, &["worktree", "repair", w.to_str().unwrap()]);
+    let r = lab.run(&w, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["status"]["change"]["id"], c.as_str(), "{}", r.out);
+    let ask = json!({"op": "status", "change": c}).to_string();
+    let r = lab.run(&w, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&ask));
+    assert_eq!(r.json["change"]["state"], "open", "{}", r.out);
+}
+
+// 同一个改动先排了一次落地，之后又排了一条撤回并取消了：目录被删时，先排的那次落地还在等，
+// 不跟着取消，改动也不关。
+#[test]
+fn a_landing_asked_for_earlier_is_left_to_land_when_the_directory_goes() {
+    let lab = Lab::new("gone-earlier");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+    lab.set_line(&w, "f.txt", 8, "eight");
+    lab.quiet(&w, &["publish"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    let c = lab.change(&w);
+    assert_eq!(state(&lab, &c).0, "open");
+    let queued = lab.quiet(&w, &["land", "--no-wait"]);
+    let entry = queued["entry"]["entry"].as_i64().unwrap();
+    let r = lab.request(json!({"op": "revert", "change": c}));
+    let revert = r.json["entry"].as_i64().unwrap();
+    assert!(revert > entry, "{}", r.out);
+    let r = lab.request(json!({"op": "cancel", "entry": revert}));
+    assert_eq!(r.code, 0, "{}", r.out);
+    lab.git(
+        &repo,
+        &["worktree", "remove", "--force", w.to_str().unwrap()],
+    );
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.entry(entry)["state"], "queued");
+    assert_eq!(state(&lab, &c).0, "open");
 }

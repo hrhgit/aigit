@@ -217,8 +217,23 @@ pub fn publish(
 }
 
 /// Close a change: nothing more will be published or landed for it.
-pub fn close(store: &Store, change: &str, reason: &str) -> Result<Value> {
+/// Requests to take back what it landed stay: that is in main, whatever
+/// becomes of the change. `unless_queued`: left open while a landing of it
+/// is asked for, which is then left to what comes of it.
+pub fn close(store: &Store, change: &str, reason: &str, unless_queued: bool) -> Result<Value> {
     store.write(|db| {
+        if unless_queued {
+            let asked: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue WHERE change_id=?1
+                 AND state IN ('queued', 'asking', 'landing', 'waiting')
+                 AND id NOT IN (SELECT entry FROM reverts))",
+                [change],
+                |r| r.get(0),
+            )?;
+            if asked {
+                return Ok(());
+            }
+        }
         let n = db.execute(
             "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",
             params![change, now(), reason],
@@ -226,7 +241,8 @@ pub fn close(store: &Store, change: &str, reason: &str) -> Result<Value> {
         if n > 0 {
             db.execute(
                 "UPDATE queue SET state='canceled', reason='closed', updated=?2
-                 WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')",
+                 WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
+                 AND id NOT IN (SELECT entry FROM reverts)",
                 params![change, now()],
             )?;
             event(db, "closed", Some(change), json!({"reason": reason}))?;

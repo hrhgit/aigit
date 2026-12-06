@@ -20,24 +20,39 @@ pub const PROTOCOL: i64 = 1;
 fn protocol(req: &Value) -> Result<i64> {
     let written = match req.get("protocol") {
         None => 1,
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| Error::new("usage", "请求的 protocol 要是整数"))?,
+        // A whole number too big to hold is a newer way all the same.
+        Some(v) if v.is_i64() || v.is_u64() => v.as_i64().unwrap_or(i64::MAX),
+        Some(_) => return err("usage", "请求的 protocol 要是整数"),
     };
     if !(1..=PROTOCOL).contains(&written) {
+        let said = &req["protocol"];
         return Err(Error::new(
             "protocol",
             format!(
-                "这个请求是按第 {written} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
+                "这个请求是按第 {said} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
             ),
         )
-        .with(json!({"protocol": written, "oldest": 1, "newest": PROTOCOL})));
+        .with(json!({"protocol": said, "oldest": 1, "newest": PROTOCOL})));
     }
     Ok(written)
 }
 
-pub fn handle(store: &Store, req: &Value) -> Result<Value> {
+/// What can be told of a request before anything is done for it: whether
+/// this center reads the way it is written, and that its id is a string.
+/// Refused here, it has done nothing, not even what a command does first.
+pub fn check(req: &Value) -> Result<()> {
     protocol(req)?;
+    if req
+        .get("request_id")
+        .is_some_and(|id| !id.is_string() && !id.is_null())
+    {
+        return err("usage", "请求的 request_id 要是字符串");
+    }
+    Ok(())
+}
+
+pub fn handle(store: &Store, req: &Value) -> Result<Value> {
+    check(req)?;
     let request_id = req.get("request_id").and_then(Value::as_str);
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     if let Some(id) = request_id.filter(|_| needs_answer_record(op)) {
@@ -132,7 +147,12 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             text("previous"),
             text("title"),
         ),
-        "close" => publish::close(store, need("change")?, text("reason").unwrap_or("closed")),
+        "close" => publish::close(
+            store,
+            need("change")?,
+            text("reason").unwrap_or("closed"),
+            flag("unless_queued"),
+        ),
         "status" => {
             store.reconcile()?;
             publish::status(store, need("change")?)

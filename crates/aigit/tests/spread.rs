@@ -599,3 +599,27 @@ fn a_directory_with_commits_of_its_own_gets_a_merge_commit() {
     assert_eq!(lab.read(&w2, "own.txt"), "own\n");
     assert_eq!(lab.status(&w2), " M g.txt");
 }
+
+// 处理程序记下主干之后就死了，没来得及把主干带进各个目录：下一条命令发现还有没带过去的主干，
+// 启动处理程序补上。
+#[test]
+fn a_landing_whose_runner_died_still_reaches_the_directories() {
+    let lab = Lab::new("s-died");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.quiet(&w2, &["sync"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let r = lab.run(
+        &repo,
+        &["queue", "run"],
+        &[("AIGIT_FAILPOINT", "after_main")],
+        None,
+    );
+    assert_eq!(r.code, 86, "{} {}", r.out, r.err);
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    lab.ok(&repo, &["status"]);
+    lab.wait_until("the idle directory to follow", || {
+        lab.line(&w2, "f.txt", 2) == "two"
+    });
+}

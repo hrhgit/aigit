@@ -621,3 +621,18 @@ fn with_nobody_named_nothing_is_started() {
         serde_json::json!([])
     );
 }
+
+// 程序登记之后的第一条命令自己做的事（这里是把 git 的提交并进主干），也交给这个程序。
+#[test]
+fn what_the_first_command_does_is_handed_to_a_program_named_before_it() {
+    let lab = quiet_lab("told-first");
+    let repo = lab.repo();
+    keeper(&lab, "watch");
+    lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "by git"]);
+    let handed = hand_over(&lab);
+    let got = kept(&lab, "watch");
+    assert!(
+        got.iter().any(|event| event["kind"] == "main_advanced"),
+        "{handed} {got:?}"
+    );
+}

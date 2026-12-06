@@ -756,28 +756,27 @@ impl Git {
             Some(from) => format!("{from}..{to}"),
             None => to.to_string(),
         };
+        // A message may hold any character but NUL: one commit per NUL, its
+        // ids on the first line.
         let out = self.run(&[
             "log",
+            "-z",
             "--first-parent",
             "--reverse",
-            "--format=%H%x1f%P%x1f%B%x1e",
+            "--format=%H %P%n%B",
             &range,
         ])?;
         let mut commits = vec![];
-        for rec in out.split('\x1e') {
-            let mut fields = rec.trim_start_matches(['\n', '\r']).splitn(3, '\x1f');
-            let (Some(id), Some(parents), Some(message)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
+        for rec in out.split('\0') {
+            let rec = rec.trim_start_matches(['\n', '\r']);
+            let (ids, message) = rec.split_once('\n').unwrap_or((rec, ""));
+            let mut ids = ids.split(' ');
+            let Some(id) = ids.next().filter(|id| !id.is_empty()) else {
                 continue;
             };
             commits.push(Logged {
                 id: id.to_string(),
-                parent: parents
-                    .split(' ')
-                    .next()
-                    .filter(|p| !p.is_empty())
-                    .map(str::to_string),
+                parent: ids.next().filter(|p| !p.is_empty()).map(str::to_string),
                 message: message.to_string(),
             });
         }
@@ -864,19 +863,33 @@ impl Git {
             "--no-messages",
             "-z",
         ];
-        let out = if version(self)? >= (2, 45) {
-            let mb = format!("--merge-base={base}");
-            let mut args = common.to_vec();
+        // How a file is merged (merge=union, say) is what the .gitattributes
+        // of the side merged in says, and not what those of the directory the
+        // command runs in say: the same three trees give the same result
+        // wherever they are merged, and that result is remembered.
+        let attrs = format!("--attr-source={theirs}");
+        let told = version(self)? >= (2, 40);
+        let mut args: Vec<&str> = if told { vec![attrs.as_str()] } else { vec![] };
+        args.extend(common);
+        let mb;
+        let (o, t);
+        if version(self)? >= (2, 45) {
+            mb = format!("--merge-base={base}");
             args.extend([mb.as_str(), ours, theirs]);
-            self.exec(&args, &[], None)?
         } else {
             // Older git merges commits only: wrap the three trees in throwaway commits.
             let b = self.synthetic(base, None)?;
-            let o = self.synthetic(ours, Some(&b))?;
-            let t = self.synthetic(theirs, Some(&b))?;
-            let mut args = common.to_vec();
+            o = self.synthetic(ours, Some(&b))?;
+            t = self.synthetic(theirs, Some(&b))?;
             args.extend([o.as_str(), t.as_str()]);
+        }
+        let out = if told {
             self.exec(&args, &[], None)?
+        } else {
+            // Git before 2.40 cannot be told where to read them. Run inside
+            // the git directory it has no work tree, so it reads none but
+            // info/attributes, which is the same from wherever it is run.
+            self.at(&self.common).exec(&args, &[], None)?
         };
         if out.code != 0 && out.code != 1 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
@@ -906,10 +919,11 @@ impl Git {
     }
 }
 
-/// The version of the git program, as (major, minor). One thing is done
-/// another way for an older git, in this file, and goes when the newer git
-/// can be asked for everywhere: before 2.45, `merge-tree --merge-base` does
-/// not take plain trees (`merge3`).
+/// The version of the git program, as (major, minor). Two things are done
+/// another way for an older git, in this file, and go when the newer git
+/// can be asked for everywhere (`merge3`): before 2.45, `merge-tree
+/// --merge-base` does not take plain trees; before 2.40, there is no
+/// `--attr-source`.
 fn version(git: &Git) -> Result<(u32, u32)> {
     static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
     if let Some(v) = VERSION.get() {

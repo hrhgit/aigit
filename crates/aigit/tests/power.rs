@@ -159,3 +159,120 @@ fn event_numbers_are_on_the_disk_before_they_are_handed_out() {
     assert_eq!(r.json["next"], newest, "{}", r.out);
     assert_eq!(durable(&lab), Some(newest.to_string()));
 }
+
+/// A version made by someone other than the author: `file` with `content`,
+/// on the files of `on`, on top of `base`.
+fn helper_version(
+    lab: &Lab,
+    change: &str,
+    on: &str,
+    base: &str,
+    file: &str,
+    content: &str,
+) -> String {
+    use std::process::Stdio;
+    let repo = lab.repo();
+    let index = lab.root.join("helper-index");
+    let git = |args: &[&str], stdin: Option<&str>| -> String {
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
+        c.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["read-tree", on], None);
+    let blob = git(&["hash-object", "-w", "--stdin"], Some(content));
+    let entry = format!("100644,{blob},{file}");
+    git(&["update-index", "--add", "--cacheinfo", &entry], None);
+    let tree = git(&["write-tree"], None);
+    let message = format!("helper\n\nAigit-Change: {change}\n");
+    git(&["commit-tree", &tree, "-p", base], Some(&message))
+}
+
+// 中心丢了这个目录最近记的一版，之后帮手在中心还有的那一版上又发了一版：作者 sync 时把帮手改的
+// 接进文件，自己的也留着，不拿自己的文件盖掉帮手的。
+#[test]
+fn a_helpers_version_on_what_the_center_kept_is_taken_in() {
+    let lab = Lab::new("lost-then-helper");
+    let (w, change, had) = two_versions(&lab);
+    db(&lab)
+        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
+        .unwrap();
+    let v1 = &had[0];
+    let repo = lab.repo();
+    let base = lab.git(&repo, &["rev-parse", &format!("{v1}^")]);
+    let text = lab.git(&repo, &["show", &format!("{v1}:f.txt")]);
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines[4] = "helper";
+    let content = lines.join("\n") + "\n";
+    let helper = helper_version(&lab, &change, v1, &base, "f.txt", &content);
+    let r =
+        lab.request(json!({"op": "publish", "change": change, "commit": helper, "previous": v1}));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+
+    let r = lab.ok(&w, &["sync"]);
+    assert_eq!(r["pending"], json!([]), "{r}");
+    assert_eq!(lab.line(&w, "f.txt", 5), "helper", "{r}");
+    assert_eq!(lab.line(&w, "f.txt", 3), "three");
+    let now = versions(&lab, &change);
+    let newest = now.last().unwrap();
+    assert!(
+        shows(&lab, newest, "helper") && shows(&lab, newest, "three"),
+        "{now:?}"
+    );
+}
+
+// 中心丢了最近一版，文件也没再改：publish 照样把现在的文件补记上，不因为“和上次记的一样”就不记。
+#[test]
+fn a_lost_version_is_recorded_again_with_nothing_changed() {
+    let lab = Lab::new("lost-version-same");
+    let (w, change, had) = two_versions(&lab);
+    db(&lab)
+        .execute("DELETE FROM versions WHERE commit_sha=?1", [&had[1]])
+        .unwrap();
+    let r = lab.ok(&w, &["publish"]);
+    let now = versions(&lab, &change);
+    assert_eq!(now.len(), 2, "{now:?} {r}");
+    assert!(shows(&lab, &now[1], "three"));
+}
+
+// 排队号交出去之前先落盘：断电不会把交出去的号收回来，再给别的请求。
+#[test]
+fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
+    let lab = Lab::new("queue-durable");
+    let durable = |lab: &Lab| -> i64 {
+        db(lab)
+            .query_row(
+                "SELECT value FROM meta WHERE key='queue_durable'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let r = lab.quiet(&w, &["land", "--no-wait"]);
+    let first = r["entry"]["entry"].as_i64().unwrap();
+    assert!(durable(&lab) >= first, "{r}");
+    let c = lab.change(&w);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    // The same for a request with an id of its own, whose answer is kept with it.
+    let r = lab.request(json!({"op": "revert", "change": c, "request_id": "r"}));
+    let second = r.json["entry"].as_i64().unwrap();
+    assert!(second > first, "{}", r.out);
+    assert!(durable(&lab) >= second, "{}", r.out);
+}

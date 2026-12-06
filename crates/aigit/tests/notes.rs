@@ -77,3 +77,38 @@ fn notes_kept_elsewhere_are_not_shown() {
     assert_eq!(r["main_note"]["text"], "ours", "{r}");
     assert_eq!(r["main_note"]["behind"], 1);
 }
+
+// note 里可以有任何字符（这里是 0x1e）：原样给出。
+#[test]
+fn a_note_is_shown_whole() {
+    let lab = Lab::new("notes-whole");
+    let first = land(&lab, "w1", 2, "two");
+    note(&lab, &first, "left\u{1e}right");
+    let w = lab.connect("w2");
+    let r = lab.ok(&w, &["status"]);
+    assert_eq!(r["main_note"]["text"], "left\u{1e}right", "{r}");
+}
+
+// 只看主干最近 50 个提交：49 个之前的说明看得到，50 个之前的看不到。
+#[test]
+fn notes_are_looked_for_fifty_commits_back() {
+    let lab = Lab::new("notes-far");
+    let first = land(&lab, "w1", 2, "two");
+    lab.settle();
+    note(&lab, &first, "far");
+    let repo = lab.repo();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{first}^{{tree}}")]);
+    let mut tip = first.clone();
+    for n in 0..49 {
+        let message = format!("c{n}");
+        tip = lab.git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", &message]);
+    }
+    lab.git(&repo, &["update-ref", common::MAIN, &tip]);
+    let w = lab.connect("w2");
+    let r = lab.ok(&w, &["status"]);
+    assert_eq!(r["main_note"]["behind"], 49, "{r}");
+    let past = lab.git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", "c49"]);
+    lab.git(&repo, &["update-ref", common::MAIN, &past]);
+    let r = lab.ok(&w, &["status"]);
+    assert!(r["main_note"].is_null(), "{r}");
+}

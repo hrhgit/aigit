@@ -1044,9 +1044,16 @@ fn only_one_runner_works() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    lab.wait_until("the first runner to ask the hook", || {
-        lab.entry(id)["state"] == "asking"
-    });
+    // Looked at without starting a runner of its own: that one could take
+    // the queue before the first.
+    let state = || {
+        let all = lab.quiet(&lab.repo(), &["queue", "ls", "--all"]);
+        let found = all["entries"]
+            .as_array()
+            .and_then(|all| all.iter().find(|e| e["entry"] == id).cloned());
+        found.unwrap_or(Value::Null)["state"].clone()
+    };
+    lab.wait_until("the first runner to ask the hook", || state() == "asking");
     let second = lab.ok(&lab.repo(), &["queue", "run"]);
     assert_eq!(second["running"], true);
     assert_eq!(second["processed"], 0);
@@ -1983,4 +1990,132 @@ fn saying_the_first_way_is_the_same_request_as_not_saying() {
     }));
     assert_eq!(again.code, 0, "{}", again.out);
     assert_eq!(again.json, first.json);
+}
+
+// 请求先核对格式再做事：版本不认、JSON 坏了、protocol 大到装不下、request_id 不是字符串，都什么也
+// 不做；回答（包括出错的）顶层都说这个中心认到第几版。
+#[test]
+fn a_refused_request_does_nothing_first() {
+    let lab = Lab::new("protocol-first");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let change = lab.change(&w);
+    lab.git(
+        &lab.repo(),
+        &["worktree", "remove", "--force", w.to_str().unwrap()],
+    );
+
+    let newer = lab.request(json!({"op": "main", "protocol": 2}));
+    assert_eq!(newer.json["error"], "protocol", "{}", newer.out);
+    assert_eq!(newer.json["protocol"], 1, "{}", newer.out);
+    let broken = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        Some("{not json"),
+    );
+    assert_ne!(broken.code, 0);
+    assert_eq!(broken.json["protocol"], 1, "{}", broken.out);
+    let huge = lab.request(json!({"op": "main", "protocol": u64::MAX}));
+    assert_eq!(huge.json["error"], "protocol", "{}", huge.out);
+    let id = lab.request(json!({"op": "main", "request_id": 7}));
+    assert_eq!(id.json["error"], "usage", "{}", id.out);
+
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let state: String = db
+        .query_row("SELECT state FROM changes WHERE id=?1", [&change], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        state, "open",
+        "none of them got as far as ending the change"
+    );
+}
+
+// 合并看被合进去那一边提交的 .gitattributes，不看命令是在哪个目录里跑的：同样的三棵树，结果一样。
+#[test]
+fn a_merge_does_not_depend_on_where_the_command_runs() {
+    let lab = Lab::new("attr-cwd");
+    let repo = lab.repo();
+    let exclude = repo.join(".git").join("info").join("exclude");
+    std::fs::write(exclude, ".gitattributes\n").unwrap();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "one");
+    lab.ok(&w1, &["publish"]);
+    lab.write(&w2, ".gitattributes", "f.txt merge=union\n");
+    lab.set_line(&w2, "f.txt", 2, "two");
+    lab.ok(&w2, &["publish"]);
+    let c1 = lab.change(&w1);
+    let r = lab.request(json!({"op": "status", "change": c1}));
+    let found = r.json["conflicts"].as_array().map_or(0, Vec::len);
+    assert_eq!(found, 1, "{}", r.out);
+}
+
+// 读主干读到一半时别人记下了更新的主干：先读到的旧位置不能盖掉已经记好的，不制造一次并未发生的改写。
+#[test]
+fn an_old_look_at_main_does_not_undo_what_was_recorded_since() {
+    let lab = Lab::new("old-look");
+    lab.no_follow();
+    let repo = lab.repo();
+    let (_w, change, _entry) = queued(&lab, "w1", 2, "two");
+    let gate = lab.root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("main_read={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["request"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                Some(r#"{"op":"main"}"#),
+            )
+        });
+        lab.wait_until("the request to have begun to look", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        lab.quiet(&repo, &["queue", "run"]);
+        while !looking.is_finished() {
+            let _ = std::fs::write(gate.join("go"), "");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = looking.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+    let rewrites = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "main_advanced" && e["data"]["rewritten"] == true)
+        .count();
+    assert_eq!(rewrites, 0);
+}
+
+// land --no-wait 已经排上了，回答没人读（输出管道已经关了）：照样启动处理程序把它落下去。
+#[test]
+fn landing_without_waiting_goes_on_when_nobody_reads_the_answer() {
+    let lab = Lab::new("closed-stdout");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let mut child = std::process::Command::new(common::AIGIT)
+        .current_dir(&w)
+        .env("HOME", &lab.root)
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["--json", "land", "--no-wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(101), "{said}");
+    lab.wait_until("the landing", || lab.main_line("f.txt", 2) == "two");
 }
