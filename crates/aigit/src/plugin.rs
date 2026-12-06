@@ -279,6 +279,7 @@ pub fn kick() {
 /// Everyone named, for both points, and how each stands.
 pub fn list(store: &Store) -> Result<Value> {
     let last = publish::last_event(store)?;
+    store.durable_to(last)?; // told: one may start counting from it
     let mut rows = vec![];
     for (point, key) in [(queue::POINT, queue::KEY), (POINT, KEY)] {
         for program in hook::programs(store, point, key)? {

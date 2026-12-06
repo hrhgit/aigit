@@ -347,8 +347,10 @@ fn path_publish_falls_back_when_saved_change_is_missing() {
         &[("AIGIT_FAILPOINT", "publish_paths_index")],
         None,
     );
-    assert_eq!(result.code, 1, "{}", result.out);
-    assert_eq!(result.json["error"], "stale");
+    // The version noted is of no change the center knows of under the new
+    // id: the files are recorded as that new change, read in full.
+    assert_eq!(result.code, 0, "{} {}", result.out, result.err);
+    assert_eq!(result.json["snapshot"], "full");
 }
 
 #[test]

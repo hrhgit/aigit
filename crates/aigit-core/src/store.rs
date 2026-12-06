@@ -377,6 +377,25 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Make sure the events up to `seq` survive a power cut. Commits are not
+    /// each waited onto the disk (`synchronous=NORMAL`: as with git, the last
+    /// moments before a power cut may be lost). Sequence numbers that leave
+    /// the center must not be, or they would be given again to other events
+    /// and whoever kept count would pass those by. One wait covers many.
+    pub fn durable_to(&self, seq: i64) -> Result<()> {
+        const KEY: &str = "events_durable";
+        let done = meta_get(&self.db, KEY)?.and_then(|v| v.parse::<i64>().ok());
+        if seq <= 0 || done.is_some_and(|done| done >= seq) {
+            return Ok(());
+        }
+        // Written only this way, so what it says is on the disk, and so is
+        // everything written before it.
+        self.db.execute_batch("PRAGMA synchronous=FULL")?;
+        let written = self.write(|db| meta_set(db, KEY, &seq.to_string()));
+        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        written
+    }
+
     /// Run `f` as one write transaction. Do not nest.
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.db.execute_batch("BEGIN IMMEDIATE")?;

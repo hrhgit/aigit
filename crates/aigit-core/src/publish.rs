@@ -278,14 +278,16 @@ pub fn show(store: &Store, id: &str) -> Result<Value> {
     Ok(out)
 }
 
-/// Events after `since`, in order. With `change`: that change's events plus
-/// the ones that concern everybody (main advancing).
-/// The sequence number of the newest event; 0 when there is none.
+/// The sequence number of the newest event; 0 when there is none. Before it
+/// is told to anyone outside, see that it is on the disk (`Store::durable_to`).
 pub fn last_event(store: &Store) -> Result<i64> {
     let newest = "SELECT COALESCE(MAX(seq), 0) FROM events";
     Ok(store.db.query_row(newest, [], |r| r.get(0))?)
 }
 
+/// Events after `since`, in order. With `change`: that change's events plus
+/// the ones that concern everybody (main advancing). On the disk before they
+/// are handed out (`Store::durable_to`).
 pub fn events(store: &Store, since: i64, change: Option<&str>, limit: i64) -> Result<Value> {
     let mut stmt = store.db.prepare(
         "SELECT seq, time, kind, change_id, data FROM events
@@ -300,5 +302,8 @@ pub fn events(store: &Store, since: i64, change: Option<&str>, limit: i64) -> Re
         })?
         .collect::<rusqlite::Result<_>>()?;
     let next = rows.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
+    if !rows.is_empty() {
+        store.durable_to(next)?;
+    }
     Ok(json!({"events": rows, "next": next}))
 }
