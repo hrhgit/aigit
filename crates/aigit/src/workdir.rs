@@ -208,7 +208,12 @@ fn seed_index(real: &Path, index: &Path) {
 /// Every file below a directory, as paths from `root`. A directory that is
 /// a repository of its own (it has a `.git`) is not gone into: git does not
 /// go into it either.
-fn files_below(root: &Path, dir: &str, found: &mut BTreeSet<String>) {
+///
+/// `odd`: what has a name that text cannot carry (bytes that are not
+/// UTF-8). Git cannot be asked about those by name here, and a name made
+/// to fit would be the name of something else: they are told apart, with
+/// all that is below them.
+fn files_below(root: &Path, dir: &str, found: &mut BTreeSet<String>, odd: &mut Vec<String>) {
     let here = root.join(dir);
     if fs::symlink_metadata(here.join(".git")).is_ok() {
         return;
@@ -217,9 +222,14 @@ fn files_below(root: &Path, dir: &str, found: &mut BTreeSet<String>) {
         return;
     };
     for entry in entries.flatten() {
-        let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            odd.push(format!("{dir}/{}", name.to_string_lossy()));
+            continue;
+        };
+        let path = format!("{dir}/{name}");
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => files_below(root, &path, found),
+            Ok(kind) if kind.is_dir() => files_below(root, &path, found, odd),
             Ok(_) => {
                 found.insert(path);
             }
@@ -662,7 +672,7 @@ impl WorkDir {
                 more => format!("，还有 {more} 个"),
             };
             let text = format!(
-                "没有动文件：这些位置上有被 git 忽略的文件，而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}{more}。把它们挪走或者删掉之后再运行",
+                "没有动文件：这些位置上有被 git 忽略的文件（或者名字不是 UTF-8、没法向 git 问清的文件），而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}{more}。把它们挪走或者删掉之后再运行",
                 named.join("、")
             );
             let data = json!({"ignored": named, "ignored_count": lost.len()});
@@ -694,6 +704,9 @@ impl WorkDir {
     /// there at all, which is seldom.
     fn ignored_in_the_way(&self, from: &str, to: &str, index: &str) -> Result<Vec<String>> {
         let mut there = BTreeSet::new();
+        // What cannot be asked about by name counts as in the way: it is
+        // not known to be safe to write over, and it is somebody's file.
+        let mut odd = vec![];
         for path in self.git.added(from, to)? {
             // The first thing on the way to the path that is not a
             // directory; or, where the path itself is a directory here, all
@@ -709,14 +722,16 @@ impl WorkDir {
                         there.insert(at);
                         break;
                     }
-                    Ok(_) if at.len() == path.len() => files_below(&self.root, &at, &mut there),
+                    Ok(_) if at.len() == path.len() => {
+                        files_below(&self.root, &at, &mut there, &mut odd)
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
         }
         if there.is_empty() {
-            return Ok(vec![]);
+            return Ok(odd);
         }
         // Of those, the ones git does not track and ignores: it tells.
         let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
@@ -726,8 +741,8 @@ impl WorkDir {
             .exec(&ask, &[("GIT_INDEX_FILE", index)], Some(&asked))?;
         let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
         match out.code {
-            0 => Ok(named().map(str::to_string).collect()),
-            1 => Ok(vec![]),
+            0 => Ok(named().map(str::to_string).chain(odd).collect()),
+            1 => Ok(odd),
             _ => err(
                 "git",
                 format!("git check-ignore 失败：{}", out.stderr.trim()),

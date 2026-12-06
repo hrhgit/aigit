@@ -882,6 +882,70 @@ fn naming_another_branch_does_not_take_main_back() {
     assert_eq!(m["state"], "level", "{m}");
 }
 
+// 83. 把 aigit.main 改成另一个分支：给原来那个分支记下的“被挡住了”不算在新分支头上，
+//     哪怕两个分支在同一个提交上。新分支没人检出，下一条命令就把它带上来。
+#[test]
+fn what_held_one_branch_back_does_not_hold_another() {
+    let lab = Lab::new("m-other");
+    let repo = lab.repo();
+    lab.write(&repo, ".gitignore", "local.txt\n");
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.write(&repo, "local.txt", "kept here only\n");
+    lab.write(&w1, "local.txt", "landed\n");
+    lab.git(&w1, &["add", "-f", "local.txt"]);
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), start, "held back by the file in the way");
+
+    lab.git(&repo, &["branch", "other", &start]);
+    lab.git(&repo, &["config", "aigit.main", "other"]);
+    // The command itself: nothing has been through the queue since.
+    lab.ok(&w1, &["status"]);
+    assert_eq!(
+        lab.git(&repo, &["rev-parse", "refs/heads/other"]),
+        lab.main(),
+        "nothing holds this one"
+    );
+    assert_eq!(lab.read(&repo, "local.txt"), "kept here only\n");
+    lab.settle();
+}
+
+// 83 续. 同样，给原来那个分支说过的“合不上”，对新分支要再说一次（事件里写的是新分支的名字）。
+#[test]
+fn what_was_told_of_one_branch_is_told_of_another() {
+    let lab = Lab::new("m-other-apart");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.set_line(&repo, "f.txt", 5, "local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    let own = lab.branch_main();
+    assert_eq!(mirror(&lab, &w1)["state"], "conflict");
+    assert_eq!(lab.count("branch_apart", None), 1);
+
+    lab.git(&repo, &["branch", "other", &own]);
+    lab.git(&repo, &["config", "aigit.main", "other"]);
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["branch"], "other", "{m}");
+    assert_eq!(m["state"], "conflict", "{m}");
+    assert_eq!(
+        lab.count("branch_apart", None),
+        2,
+        "told of the branch named now"
+    );
+    let last = lab
+        .events()
+        .into_iter()
+        .rfind(|e| e["kind"] == "branch_apart");
+    assert_eq!(last.unwrap()["data"]["name"], "other");
+    lab.settle();
+}
+
 // 检出 main 的目录被直接删掉了（没有 git worktree prune）：git 还列着它，但它已经不在了。
 // 分支当作没人检出，照样带上来。
 #[test]

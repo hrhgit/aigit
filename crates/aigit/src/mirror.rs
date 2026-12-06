@@ -69,9 +69,13 @@ fn note(store: &Store) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// The note, if it is about exactly these two positions.
+/// The note, if it is about this branch and exactly these two positions.
+/// (`aigit.main` may have been made to name another branch since it was
+/// written: what held that one back says nothing of this one, even at the
+/// same commit.)
 fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
-    note(store).filter(|n| n["main"] == main && n["branch"] == branch)
+    let name = store.main_branch.as_str();
+    note(store).filter(|n| n["name"] == name && n["main"] == main && n["branch"] == branch)
 }
 
 /// `kind`: `conflict` and `unrelated` (the two cannot be joined by a
@@ -85,11 +89,14 @@ fn set_note(
 ) -> Result<()> {
     // That they cannot be joined is told once for one position of the
     // branch, however often main moves meanwhile.
-    let told = note(store).is_some_and(|n| n["kind"] == kind && n["branch"] == branch);
-    let value = json!({"main": main, "branch": branch, "kind": kind, "paths": paths, "why": why});
+    let name = store.main_branch.as_str();
+    let told = note(store)
+        .is_some_and(|n| n["name"] == name && n["kind"] == kind && n["branch"] == branch);
+    let value = json!({
+        "name": name, "main": main, "branch": branch, "kind": kind, "paths": paths, "why": why
+    });
     store.write(|db| {
         if !told && kind != "blocked" {
-            let name = &store.main_branch;
             let data =
                 json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
             event(db, "branch_apart", None, data)?;

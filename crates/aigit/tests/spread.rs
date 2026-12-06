@@ -463,6 +463,118 @@ fn an_ignored_file_in_the_way_keeps_the_directory_back() {
     assert_eq!(lab.read(&w2, "more.txt"), "more\n");
 }
 
+// 82. 挡在路上的文件名字不是 UTF-8（没法按名字向 git 问它是不是被忽略的）：算挡路，
+//     不盖它，整个目录不动。旁边有没有别的文件、别的文件是不是被忽略的，都一样。
+#[cfg(unix)]
+fn odd_name_in_the_way(name: &str, ignore: &[u8], beside: Option<(&str, bool)>, told: usize) {
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new(name);
+    let repo = lab.repo();
+    fs::write(repo.join(".gitignore"), ignore).unwrap();
+    fs::create_dir_all(repo.join("foo")).unwrap();
+    // Beside it: a file that everyone has (git tracks it), or one only here.
+    if let Some((beside, true)) = beside {
+        lab.write(&repo, beside, "beside\n");
+    }
+    lab.git(&repo, &["add", "-A"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    fs::create_dir_all(w2.join("foo")).unwrap();
+    let odd = w2.join("foo").join(std::ffi::OsStr::from_bytes(b"\xff"));
+    fs::write(&odd, "kept here only\n").unwrap();
+    if let Some((beside, false)) = beside {
+        lab.write(&w2, beside, "beside\n");
+    }
+    // Main gets a file where this directory has that directory.
+    let _ = fs::remove_dir_all(w1.join("foo"));
+    lab.write(&w1, "foo", "a file now\n");
+    land(&lab, &w1);
+    assert_eq!(lab.on_main("foo"), "a file now");
+    assert_eq!(head(&lab, &w2), start);
+    assert_eq!(fs::read_to_string(&odd).unwrap(), "kept here only\n");
+    let r = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
+    let said = strings(&r.json["data"]["ignored"]);
+    assert_eq!(said.len(), told, "{}", r.out);
+    assert!(
+        said.iter().any(|path| path.starts_with("foo/\u{fffd}")),
+        "{}",
+        r.out
+    );
+    assert_eq!(fs::read_to_string(&odd).unwrap(), "kept here only\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_in_the_way_whose_name_is_not_text_is_not_written_over() {
+    // Git ignores exactly that name; a name made to fit text would be another one.
+    odd_name_in_the_way("s-odd", b"foo/\xff\n", None, 1);
+    // (An empty directory is not kept by git: `foo` is made in each place.)
+}
+
+#[cfg(unix)]
+#[test]
+fn nor_is_it_beside_a_file_git_ignores() {
+    let ignore = b"foo/\xff\n*.log\n";
+    odd_name_in_the_way("s-odd-ignored", ignore, Some(("foo/kept.log", false)), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn nor_is_it_beside_a_file_everyone_has() {
+    odd_name_in_the_way(
+        "s-odd-tracked",
+        b"foo/\xff\n",
+        Some(("foo/plain.txt", true)),
+        1,
+    );
+}
+
+// 84. 落地请求被 hook 放在一边等着（“还要等”）的目录：没有命令在里面等结果，
+//     和别的没人在用的目录一样跟上主干；它自己的修改留着，等着的请求不受影响。
+#[test]
+fn a_directory_whose_landing_was_put_aside_is_brought_along() {
+    let lab = Lab::new("s-aside");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    // The hook puts the first request aside and lets the later ones through.
+    let asked = lab.root.join("asked");
+    lab.hook(&format!(
+        "cat > /dev/null\nif [ ! -e '{0}' ]; then : > '{0}'; echo '{{\"decision\":\"pending\",\"reason\":\"later\"}}'; fi",
+        asked.display()
+    ));
+    lab.write(&w2, "g.txt", "aside\n");
+    let put_aside = lab.run(&w2, &["land"], &[], None);
+    assert_eq!(put_aside.code, 2, "{} {}", put_aside.out, put_aside.err);
+    assert_eq!(
+        put_aside.json["entry"]["state"], "waiting",
+        "{}",
+        put_aside.out
+    );
+    let id = put_aside.json["entry"]["entry"].as_i64().unwrap();
+
+    lab.set_line(&w1, "f.txt", 2, "two");
+    land(&lab, &w1);
+    assert_eq!(
+        head(&lab, &w2),
+        lab.main(),
+        "brought along while its request waits"
+    );
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(lab.read(&w2, "g.txt"), "aside\n");
+    assert_eq!(lab.entry(id)["state"], "waiting");
+
+    // Asked again, what lands is what was asked for.
+    lab.ok(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    lab.wait_until("the request asked again to land", || {
+        lab.entry(id)["state"] == "landed"
+    });
+    lab.settle();
+    assert_eq!(lab.on_main("g.txt"), "aside");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.ok(&w2, &["sync"])["closed"], "landed");
+}
+
 // 目录里自己用 git 提交过：并进来时多一个合并提交，自己的提交和没提交的修改都留着。
 #[test]
 fn a_directory_with_commits_of_its_own_gets_a_merge_commit() {
