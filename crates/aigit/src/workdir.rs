@@ -114,6 +114,44 @@ fn normalized(path: &Path) -> PathBuf {
     clean
 }
 
+/// Where a path really is: links in the directories on the way to it are
+/// followed. The last name is kept as it is written (a link is recorded as
+/// a link), and so is what is not there (a file that was removed).
+fn real(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    };
+    let mut rest = vec![name.to_os_string()];
+    let mut at = path.parent();
+    while let Some(dir) = at {
+        if let Ok(found) = fs::canonicalize(dir) {
+            return rest.iter().rev().fold(found, |path, part| path.join(part));
+        }
+        match dir.file_name() {
+            Some(part) => rest.push(part.to_os_string()),
+            None => break,
+        }
+        at = dir.parent();
+    }
+    path.to_path_buf()
+}
+
+/// A path the caller named, counted from the top of the work directory.
+/// The top is spelled the way git spells it; the caller may name the same
+/// place another way (through a link, with other capitals where those do
+/// not matter): then it is found by where it really is.
+fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(found) = path.strip_prefix(root) {
+        return Some(found.to_path_buf());
+    }
+    let top = fs::canonicalize(root).ok()?;
+    if fs::canonicalize(path).is_ok_and(|whole| whole == top) {
+        return Some(PathBuf::new());
+    }
+    let found = real(path);
+    found.strip_prefix(&top).ok().map(Path::to_path_buf)
+}
+
 /// A title is one line. Nothing else is done to what the author wrote.
 pub fn clean(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
@@ -464,9 +502,8 @@ impl WorkDir {
             } else {
                 normalized(&current_dir.join(path))
             };
-            let relative = absolute
-                .strip_prefix(&root)
-                .map_err(|_| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
+            let relative = inside(&root, &absolute)
+                .ok_or_else(|| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
             let mut relative_path = PathBuf::new();
             let mut bytes = Vec::new();
             for part in relative.components() {

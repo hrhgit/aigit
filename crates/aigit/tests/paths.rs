@@ -2,9 +2,12 @@
 //! complete work-directory scan.
 mod common;
 
-use common::{AIGIT, Lab};
+#[cfg(unix)]
+use common::AIGIT;
+use common::Lab;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 
 fn publish_tree(lab: &Lab, dir: &Path, paths: &[String], title: &str) -> (String, String) {
@@ -27,6 +30,7 @@ fn full_publish_tree(lab: &Lab, dir: &Path, title: &str) -> String {
     publish_tree(lab, dir, &[], title).0
 }
 
+#[cfg(unix)]
 fn seed_pair(lab: &Lab, fast: &Path, full: &Path) {
     for dir in [fast, full] {
         lab.write(dir, ".gitignore", "ignored-dir/\nnested/\nignored-*.txt\n");
@@ -73,6 +77,7 @@ fn replace_symlink(path: &Path, target: &str) {
     std::os::unix::fs::symlink(target, path).unwrap();
 }
 
+#[cfg(unix)]
 fn seed_next(state: &mut u64) -> usize {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -607,6 +612,55 @@ fn path_publish_resolves_relative_paths_from_the_invocation_directory() {
     let complete = full_publish_tree(&lab, &full, "absolute full");
     assert_eq!(result["snapshot"], "paths");
     assert_eq!(partial, complete);
+}
+
+// A path named through a link to the work directory (as a hook of an agent
+// may name it) is inside it: by where it really is, not by how it is spelled.
+#[cfg(unix)]
+#[test]
+fn path_publish_takes_a_path_named_through_a_link() {
+    let lab = Lab::new("paths-link");
+    let dir = lab.connect("a");
+    lab.write(&dir, "sub/f.txt", "one\n");
+    publish_tree(&lab, &dir, &[], "first");
+    let link = lab.root.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+
+    lab.write(&dir, "sub/f.txt", "two\n");
+    let named = link.join("sub/f.txt").display().to_string();
+    let (tree, how) = publish_tree(&lab, &dir, &[named], "by its full name");
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:sub/f.txt")]),
+        "two"
+    );
+
+    // Run from a directory reached through the link, with a relative name.
+    lab.write(&dir, "sub/f.txt", "three\n");
+    let there = link.join("sub").display().to_string();
+    let args = ["-C", &there, "publish", "--path", "f.txt"];
+    let from_there = lab.run(&lab.root, &args, &[], None);
+    assert_eq!(from_there.json["snapshot"], "paths", "{}", from_there.out);
+    let commit = from_there.json["published"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{commit}:sub/f.txt")]),
+        "three"
+    );
+
+    // The link itself names the whole directory.
+    lab.write(&dir, "g.txt", "new\n");
+    let whole = link.display().to_string();
+    let (tree, how) = publish_tree(&lab, &dir, &[whole], "all of it");
+    assert_eq!(how, "paths");
+    assert_eq!(lab.git(&dir, &["show", &format!("{tree}:g.txt")]), "new");
+
+    // What is elsewhere stays refused, however it is named.
+    let away = lab.root.join("away");
+    fs::create_dir_all(&away).unwrap();
+    std::os::unix::fs::symlink(&away, lab.root.join("elsewhere")).unwrap();
+    let named = lab.root.join("elsewhere/x.txt").display().to_string();
+    let refused = lab.run(&dir, &["publish", "--path", &named], &[], None);
+    assert_eq!(refused.json["error"], "path", "{}", refused.out);
 }
 
 #[test]
