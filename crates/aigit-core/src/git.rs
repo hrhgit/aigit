@@ -328,6 +328,15 @@ impl Git {
     }
 
     pub fn exec(&self, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Result<Out> {
+        self.exec_input(args, envs, stdin.map(str::as_bytes))
+    }
+
+    pub fn exec_input(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&[u8]>,
+    ) -> Result<Out> {
         if args.first() == Some(&"config") && !args.iter().any(|a| a.starts_with("--get")) {
             // The configuration changes. The library read it when it opened.
             self.lib.lock().unwrap().close();
@@ -346,9 +355,13 @@ impl Git {
         let mut child = c
             .spawn()
             .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
-        if let Some(text) = stdin {
+        if let Some(bytes) = stdin {
             let mut pipe = child.stdin.take().expect("stdin was piped");
-            pipe.write_all(text.as_bytes())?;
+            if let Err(e) = pipe.write_all(bytes)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
         }
         let out = child.wait_with_output()?;
         let (stdout, text) = match String::from_utf8(out.stdout) {

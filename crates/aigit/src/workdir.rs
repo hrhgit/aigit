@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, TryLockError};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STATE: &str = "aigit-work.json";
@@ -33,6 +33,11 @@ pub struct State {
     pub last_version: Option<String>,
     pub last_tree: Option<String>,
     pub last_base: Option<String>,
+    /// The private index is usable for a path-only publish only while it
+    /// still contains this last recorded version on the same base and HEAD.
+    pub index_tree: Option<String>,
+    pub index_head: Option<String>,
+    pub index_base: Option<String>,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
     /// Files that were left with conflict markers.
@@ -93,6 +98,20 @@ fn strings(v: &Value) -> Vec<String> {
 
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
 }
 
 /// A title is one line. Nothing else is done to what the author wrote.
@@ -405,20 +424,167 @@ impl WorkDir {
         self.state.last_version = None;
         self.state.last_tree = None;
         self.state.last_base = None;
+        self.state.index_tree = None;
+        self.state.index_head = None;
+        self.state.index_base = None;
     }
 
-    /// Everything in the directory as a tree: committed or not, staged or not,
-    /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
-    fn snapshot(&self) -> Result<String> {
+    fn clear_index_snapshot(&mut self) -> Result<()> {
+        if self.state.index_tree.is_none()
+            && self.state.index_head.is_none()
+            && self.state.index_base.is_none()
+        {
+            return Ok(());
+        }
+        self.state.index_tree = None;
+        self.state.index_head = None;
+        self.state.index_base = None;
+        if self.gitdir.join(STATE).is_file() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn private_index(&self) -> Result<String> {
         let index = self.gitdir.join(INDEX);
-        // We hold this directory's lock, so a lock left on our index is from a run that died.
         let _ = fs::remove_file(self.gitdir.join(format!("{INDEX}.lock")));
         if !index.is_file() {
             seed_index(&self.gitdir.join("index"), &index);
         }
-        let index = index.to_string_lossy().into_owned();
+        Ok(index.to_string_lossy().into_owned())
+    }
+
+    fn pathspecs(&self, paths: &[PathBuf], current_dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let root = normalized(&self.root);
+        let current_dir = normalized(current_dir);
+        let mut found = BTreeMap::new();
+        for path in paths {
+            let absolute = if path.is_absolute() {
+                normalized(path)
+            } else {
+                normalized(&current_dir.join(path))
+            };
+            let relative = absolute
+                .strip_prefix(&root)
+                .map_err(|_| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
+            let mut relative_path = PathBuf::new();
+            let mut bytes = Vec::new();
+            for part in relative.components() {
+                let Component::Normal(name) = part else {
+                    continue;
+                };
+                if !bytes.is_empty() {
+                    bytes.push(b'/');
+                }
+                let encoded = aigit_core::platform::path_bytes(name).map_err(|_| {
+                    Error::new("path", format!("路径不能转换成 git 路径：{path:?}"))
+                })?;
+                if encoded.contains(&0) {
+                    return err("path", format!("路径里不能有 NUL：{path:?}"));
+                }
+                bytes.extend(encoded);
+                relative_path.push(name);
+            }
+            if bytes.is_empty() {
+                bytes.push(b'.');
+                relative_path.push(".");
+            }
+            found.entry(bytes).or_insert(relative_path);
+        }
+        Ok(found
+            .into_iter()
+            .map(|(bytes, path)| (path, bytes))
+            .collect())
+    }
+
+    fn write_pathspecs(paths: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
+        let mut input = Vec::new();
+        for path in paths {
+            input.extend(path);
+            input.push(0);
+        }
+        input
+    }
+
+    /// Use named paths only when the private index still describes the last
+    /// version this directory recorded on the same base and HEAD.
+    fn snapshot_paths(
+        &mut self,
+        paths: &[PathBuf],
+        current_dir: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
+        let paths = self.pathspecs(paths, current_dir)?;
+        if paths.iter().any(|(path, _)| {
+            path.components().any(|part| {
+                part.as_os_str().eq_ignore_ascii_case(".gitignore")
+                    || part.as_os_str().eq_ignore_ascii_case(".gitattributes")
+            })
+        }) {
+            return Ok(None);
+        }
+        let Some(tree) = self.state.index_tree.as_deref() else {
+            return Ok(None);
+        };
+        if self.state.change.is_none()
+            || self.state.last_version.is_none()
+            || self.state.last_tree.as_deref() != Some(tree)
+            || self.state.last_base.as_deref() != Some(base)
+            || self.state.index_head.as_deref() != Some(head)
+            || self.state.index_base.as_deref() != Some(base)
+        {
+            return Ok(None);
+        }
+
+        if !self.gitdir.join(INDEX).is_file() {
+            return Ok(None);
+        }
+        let index = self.private_index()?;
+        self.clear_index_snapshot()?;
+        let input = Self::write_pathspecs(paths.into_iter().map(|(_, encoded)| encoded));
+        let out = self.git.exec_input(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &[("GIT_INDEX_FILE", &index)],
+            Some(&input),
+        )?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        failpoint("publish_paths_index");
+        let tree = self
+            .git
+            .run_env(&["write-tree"], &[("GIT_INDEX_FILE", &index)], None)?;
+        Ok(Some(tree))
+    }
+
+    fn remember_index_snapshot(&mut self, tree: &str, head: &str, base: &str) -> Result<()> {
+        if self.state.change.is_some()
+            && self.state.last_version.is_some()
+            && self.state.last_tree.as_deref() == Some(tree)
+        {
+            self.state.index_tree = Some(tree.to_string());
+            self.state.index_head = Some(head.to_string());
+            self.state.index_base = Some(base.to_string());
+            return self.save();
+        }
+        Ok(())
+    }
+
+    /// Everything in the directory as a tree: committed or not, staged or not,
+    /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
+    fn snapshot(&mut self) -> Result<String> {
+        self.clear_index_snapshot()?;
+        let index = self.private_index()?;
         let env = [("GIT_INDEX_FILE", index.as_str())];
         self.git.run_env(&["add", "-A"], &env, None)?;
+        failpoint("publish_full_index");
         self.git.run_env(&["write-tree"], &env, None)
     }
 
@@ -944,17 +1110,31 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
 }
 
 /// `aigit publish`: record the current version and nothing else. No file is touched.
-pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Value> {
+pub fn publish_only(
+    store: &Store,
+    wd: &mut WorkDir,
+    force: bool,
+    paths: &[PathBuf],
+    current_dir: &Path,
+) -> Result<Value> {
     wd.check_idle()?;
     wd.check_resolved()?;
     store.reconcile()?;
-    let tree = wd.snapshot()?;
     let base = wd.base(store)?;
+    let head = wd.head()?;
+    let (tree, scan) = if paths.is_empty() {
+        (wd.snapshot()?, "full")
+    } else if let Some(tree) = wd.snapshot_paths(paths, current_dir, &base, &head)? {
+        (tree, "paths")
+    } else {
+        (wd.snapshot()?, "full")
+    };
     let published = match wd.publish(store, &tree, &base, force) {
         Err(e) if e.code == "closed" => wd.publish(store, &tree, &base, force)?,
         other => other?,
     };
-    report(
+    wd.remember_index_snapshot(&tree, &head, &base)?;
+    let mut result = report(
         store,
         wd,
         Outcome {
@@ -962,7 +1142,9 @@ pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Valu
             ..Outcome::default()
         },
         false,
-    )
+    )?;
+    result["snapshot"] = json!(scan);
+    Ok(result)
 }
 
 /// Main has moved and no command is running here: bring it into the files,
