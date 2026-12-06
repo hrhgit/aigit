@@ -99,6 +99,11 @@ enum How {
 
 const BOTH: [How; 2] = [How::Program, How::Library];
 
+/// Whether the library itself writes the history kept of a branch or of
+/// HEAD. Not on Windows, where it may take the machine's time zone for
+/// another one than git does: there a git is started for every such move.
+const HISTORY_INSIDE: bool = cfg!(not(windows));
+
 /// The whole suite is also run with the library switched off for every
 /// aigit (`AIGIT_NO_LIB`). There is no library to test then.
 fn library_is_off() -> bool {
@@ -537,18 +542,26 @@ fn a_name_that_is_not_text_is_refused_either_way() {
     assert_eq!(lib.started(), 0);
 }
 
-/// The history kept of a ref: per line the two ids with who moved it, and
-/// the note (without the time, which differs).
-fn history(repo: &Repo, name: &str) -> Vec<(String, Option<String>)> {
+/// One line of the history kept of a ref: the two ids with who moved it,
+/// the time zone, and the note. Not the second it was written in, which
+/// differs from one writing to the next.
+type Kept = (String, String, Option<String>);
+
+fn history(repo: &Repo, name: &str) -> Vec<Kept> {
     history_at(&repo.dir().join(".git/logs").join(name))
 }
 
-fn history_at(file: &Path) -> Vec<(String, Option<String>)> {
+fn history_at(file: &Path) -> Vec<Kept> {
     let text = fs::read_to_string(file).unwrap_or_default();
     let line = |line: &str| {
         let (moved, rest) = line.split_once("> ").unwrap();
-        let note = rest.split_once('\t').map(|(_, note)| note.to_string());
-        (moved.to_string(), note)
+        let (when, note) = match rest.split_once('\t') {
+            Some((when, note)) => (when, Some(note.to_string())),
+            None => (rest, None),
+        };
+        let (second, zone) = when.split_once(' ').unwrap();
+        assert!(second.parse::<u64>().is_ok(), "{line}");
+        (moved.to_string(), zone.to_string(), note)
     };
     text.lines().map(line).collect()
 }
@@ -637,8 +650,10 @@ fn what_the_library_writes_is_what_git_writes() {
         git.delete_ref(own); // not there: nothing happens
     }
     // A git confirmed what was not done or not there: the move from where
-    // the branch was not, and twice that the ref is gone.
-    assert_eq!(lib.started() - before, 3);
+    // the branch was not, and twice that the ref is gone. Where the history
+    // of a branch is git's to write, the three moves that were done as well.
+    let by_git = if HISTORY_INSIDE { 3 } else { 6 };
+    assert_eq!(lib.started() - before, by_git);
     let (ours, theirs) = (
         history(&repo, "refs/heads/by-library"),
         history(&repo, "refs/heads/by-program"),
@@ -804,6 +819,11 @@ fn the_library_moves_a_head_as_git_does() {
             };
             at(&dir, &args).is_some()
         };
+        if !HISTORY_INSIDE {
+            assert!(!by_library(&two, &one), "left to git");
+            assert_eq!(at(&dir, &["rev-parse", "HEAD"]), Some(one.clone()));
+            continue;
+        }
         let ways: [&Move; 2] = [&by_library, &by_program];
         let mut written = vec![];
         for moved in ways {
@@ -895,6 +915,12 @@ fn every_configuration_key_reads_the_same() {
     repo.git(&["config", "aigit.main", "main"]);
     repo.git(&["config", "--add", "aigit.twice", "first"]);
     repo.git(&["config", "--add", "aigit.twice", "second"]);
+    // A file taken in from the middle of another: what it sets counts from there on.
+    let own = repo.dir().join(".git/config");
+    let taken = "[include]\n\tpath = extra.cfg\n[aigit]\n\tlater = after the file\n";
+    fs::write(&own, fs::read_to_string(&own).unwrap() + taken).unwrap();
+    let extra = "[aigit]\n\ttwice = from the file\n\tlater = from the file\n\tfile = yes\n";
+    fs::write(repo.dir().join(".git/extra.cfg"), extra).unwrap();
     let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
     // Every key that a git started here sees, wherever it is set. Nothing
     // tells this process to leave any of those places out.
@@ -913,11 +939,24 @@ fn every_configuration_key_reads_the_same() {
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
-    assert_eq!(
-        lib.config("aigit.twice").unwrap().as_deref(),
-        Some("second")
-    );
+    let read = |key: &str| lib.config(key).unwrap().unwrap_or_default();
+    assert_eq!(read("aigit.twice"), "from the file");
+    assert_eq!(read("aigit.later"), "after the file");
+    assert_eq!(read("aigit.file"), "yes");
     assert_eq!(lib.config("aigit.unset").unwrap(), None);
+    // What the library is told when it is opened (not to follow replacements)
+    // is no configuration: git does not list it, and has nothing set for it.
+    let replace = "core.useReplaceRefs";
+    assert!(!keys.iter().any(|key| key.eq_ignore_ascii_case(replace)));
+    assert_eq!(program.config(replace).unwrap(), None);
+    assert_eq!(lib.config(replace).unwrap(), None);
+    assert_eq!(lib.config("core.usereplacerefs").unwrap(), None);
+    assert_eq!(lib.started(), 0, "answered inside");
+    // Set by the user it is configuration like any other.
+    repo.git(&["config", replace, "true"]);
+    lib.rest();
+    assert_eq!(lib.config(replace).unwrap().as_deref(), Some("true"));
+    assert_eq!(program.config(replace).unwrap().as_deref(), Some("true"));
     assert_eq!(lib.started(), 0, "answered inside");
 }
 
@@ -951,7 +990,14 @@ fn a_repository_with_a_hook_on_refs_has_them_moved_by_git() {
         repo.git(&["update-ref", "refs/heads/work", &two]);
         (lib.started() - before, inside.is_some())
     };
-    assert_eq!(moves(&two, &one), (0, true), "nothing in the way");
+    // Where the history of a branch is git's to write, the branch is moved
+    // by a git and HEAD not from here, hook or no hook.
+    let plain = if HISTORY_INSIDE {
+        (0, true)
+    } else {
+        (1, false)
+    };
+    assert_eq!(moves(&two, &one), plain, "nothing in the way");
 
     let hook = gitdir.join("hooks/reference-transaction");
     let seen = repo.root.join("seen");
@@ -973,7 +1019,7 @@ fn a_repository_with_a_hook_on_refs_has_them_moved_by_git() {
 
     // Hooks kept somewhere else: the library does not look there.
     fs::remove_file(&hook).unwrap();
-    assert_eq!(moves(&two, &one), (0, true));
+    assert_eq!(moves(&two, &one), plain);
     let elsewhere = repo.root.join("hooks-elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     repo.git(&["config", "core.hooksPath", &text(&elsewhere)]);
@@ -1047,4 +1093,167 @@ fn histories_that_cross_meet_at_the_same_commit_either_way() {
     }
     assert!(several > 0, "the histories made here do cross");
     assert_eq!(lib.started(), 0, "answered inside");
+}
+
+// 配置随工作目录不同的仓库（按分支、按 git 目录带进来的文件，各工作目录自己的配置）：在哪个工作目录问，读到的就是 git 在那里读到的。
+#[test]
+fn configuration_that_differs_by_work_tree_reads_as_git_reads_it_there() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("config-per-tree");
+    let one = repo.commit("one");
+    let linked = repo.root.join("linked");
+    repo.git(&["worktree", "add", "-q", "-b", "side", &text(&linked)]);
+    for branch in ["main", "side"] {
+        let file = repo.root.join(format!("{branch}.cfg"));
+        fs::write(file, format!("[aigit]\n\tname = on {branch}\n")).unwrap();
+    }
+    let file = |branch: &str| text(&repo.root.join(format!("{branch}.cfg"))).replace('\\', "/");
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    // The name read in the main work tree, in the linked one and in
+    // neither, and who records a version in each of the two.
+    let names = |git: &Git| {
+        let (main, side) = (git.at(&repo.dir()), git.at(&linked));
+        let read = |git: &Git| git.config("aigit.name").unwrap().unwrap_or_default();
+        [
+            read(&main),
+            read(&side),
+            read(git),
+            main.ident().name,
+            side.ident().name,
+        ]
+    };
+    let same = |why: &str| {
+        lib.rest();
+        let (inside, asked) = (names(&lib), names(&program));
+        assert_eq!(inside, asked, "{why}");
+        inside
+    };
+    let before = lib.started();
+    assert_eq!(same("nothing set")[..3], ["", "", ""]);
+    assert_eq!(lib.started(), before, "answered inside");
+
+    // A file taken in by the branch that is checked out.
+    repo.git(&["config", "includeIf.onbranch:main.path", &file("main")]);
+    repo.git(&["config", "includeIf.onbranch:side.path", &file("side")]);
+    let said = same("by branch");
+    assert_eq!(said[..3], ["on main", "on side", "on main"]);
+    assert_eq!(said[3..], ["on main", "on side"]);
+    // Objects and refs are read inside all the same. A ref is not moved
+    // inside: whether a history is kept of it, and under whose name, is
+    // configuration.
+    let own = "refs/aigit/t/own";
+    let before = lib.started();
+    assert!(lib.has_library());
+    assert_eq!(lib.rev(MAIN).unwrap(), Some(one.clone()));
+    assert_eq!(lib.started(), before);
+    assert!(lib.update_ref(own, &one, None).unwrap());
+    assert_eq!(lib.started() - before, 1);
+    assert_eq!(lib.rev(own).unwrap(), Some(one.clone()));
+    lib.delete_ref(own);
+    // Nor is it said from here where the work trees are: that a repository
+    // has none of its own is configuration, too.
+    assert_eq!(lib.checkouts_on(MAIN), None);
+    assert_eq!(Git::around(&linked).locate(), None);
+    repo.git(&["config", "--remove-section", "includeIf.onbranch:main"]);
+    repo.git(&["config", "--remove-section", "includeIf.onbranch:side"]);
+
+    // By where the git directory is: the linked work tree has one of its own.
+    let at = repo.git_at(&linked, &["rev-parse", "--absolute-git-dir"]);
+    let section = format!("includeIf.gitdir:{}", at.unwrap());
+    repo.git(&["config", &format!("{section}.path"), &file("side")]);
+    let said = same("by git directory");
+    if cfg!(unix) {
+        assert_eq!(said[..3], ["", "on side", ""]);
+    }
+    repo.git(&["config", "--remove-section", &section]);
+
+    // Written by hand, in letters of the other case.
+    let config = repo.dir().join(".git/config");
+    let before = fs::read_to_string(&config).unwrap();
+    let by_hand = format!("[INCLUDEIF \"onbranch:side\"]\n\tPATH = {}\n", file("side"));
+    fs::write(&config, format!("{before}{by_hand}")).unwrap();
+    assert_eq!(same("by hand")[..3], ["", "on side", ""]);
+    fs::write(&config, before).unwrap();
+
+    // Configuration of each work tree's own.
+    repo.git(&["config", "extensions.worktreeConfig", "true"]);
+    let set = ["config", "--worktree", "aigit.name", "its own"];
+    assert!(repo.git_at(&linked, &set).is_some());
+    assert_eq!(same("each its own")[..3], ["", "its own", ""]);
+    repo.git(&["config", "--unset", "extensions.worktreeConfig"]);
+
+    // Ordinary again: answered inside again, refs moved inside again.
+    lib.rest();
+    let before = lib.started();
+    assert_eq!(same("nothing set any more")[..3], ["", "", ""]);
+    assert!(lib.update_ref(own, &one, None).unwrap());
+    assert_eq!(lib.checkouts_on(MAIN).map(|found| found.len()), Some(1));
+    assert!(Git::around(&linked).locate().is_some());
+    assert_eq!(lib.started(), before);
+}
+
+// git 库不打开的仓库（工作目录设在别处、有嫁接文件、引用存成 reftable、对象用 SHA-256）：每个问题都起 git，答的照样对。
+#[test]
+fn repositories_out_of_the_ordinary_are_left_to_git() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("unusual");
+    let one = repo.commit("one");
+    let lib = repo.open(How::Library);
+    let gitdir = repo.dir().join(".git");
+    let ordinary = || {
+        lib.rest();
+        let before = lib.started();
+        assert!(lib.has_library());
+        assert_eq!(lib.rev(MAIN).unwrap(), Some(one.clone()));
+        assert!(lib.head_in(&gitdir).is_some());
+        assert_eq!(lib.started(), before);
+    };
+    let left_to_git = |why: &str| {
+        lib.rest();
+        let before = lib.started();
+        assert!(!lib.has_library(), "{why}");
+        assert_eq!(lib.rev(MAIN).unwrap(), Some(one.clone()), "{why}");
+        assert_eq!(lib.head_in(&gitdir), None, "{why}");
+        assert_eq!(lib.started() - before, 1, "{why}");
+    };
+    ordinary();
+    let elsewhere = repo.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let there = text(&elsewhere).replace('\\', "/");
+    repo.git(&["config", "core.worktree", &there]);
+    left_to_git("core.worktree");
+    repo.git(&["config", "--unset", "core.worktree"]);
+    ordinary();
+    let grafts = gitdir.join("info/grafts");
+    fs::create_dir_all(grafts.parent().unwrap()).unwrap();
+    fs::write(&grafts, "").unwrap();
+    left_to_git("info/grafts");
+    fs::remove_file(&grafts).unwrap();
+    ordinary();
+
+    // Kinds a repository is made as. A git too old to make one has none to open either.
+    let mut made = 0;
+    for kind in ["--ref-format=reftable", "--object-format=sha256"] {
+        let dir = repo.root.join(kind.trim_start_matches('-'));
+        fs::create_dir_all(&dir).unwrap();
+        if repo
+            .git_at(&dir, &["init", "-q", "-b", "main", kind])
+            .is_none()
+        {
+            continue;
+        }
+        made += 1;
+        let commit = ["commit", "-q", "--allow-empty", "-m", "one"];
+        assert!(repo.git_at(&dir, &commit).is_some(), "{kind}");
+        let head = repo.git_at(&dir, &["rev-parse", "HEAD"]);
+        let other = Git::new(dir.join(".git"));
+        assert!(!other.has_library(), "{kind}");
+        assert_eq!(other.rev(MAIN).unwrap(), head, "{kind}");
+        assert_eq!(other.started(), 1, "{kind}");
+    }
+    assert!(made > 0, "this git makes neither kind");
 }

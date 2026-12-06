@@ -37,6 +37,25 @@ const ODD_ENVIRONMENT: [&str; 9] = [
 /// More of them, which change where git looks for a repository.
 const ODD_SEARCH: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
+/// Whether the library and git take this machine's time zone for the same
+/// one. It goes into every line of the history kept of a ref. On Windows
+/// they need not: git asks Windows; the library reads `TZ` in its own way
+/// (a place name there means nothing to git), and without it looks the zone
+/// up in a table that was put into this program when it was built.
+const ZONE_AS_GIT: bool = !cfg!(windows);
+
+/// Whether git reads the section too: it is from one of git's own files, or
+/// from what the environment adds to them (`GIT_CONFIG_COUNT`). The library
+/// keeps more in the same place: settings of its own, made from other
+/// variables, and the one it is given here when a repository is opened.
+fn of_git(section: &gix::config::file::Metadata) -> bool {
+    use gix::config::Source::*;
+    matches!(
+        section.source,
+        GitInstallation | System | Git | User | Local | Worktree | Env
+    )
+}
+
 /// A path as git prints it.
 fn printed(path: &Path) -> Option<String> {
     let text = path.to_str()?;
@@ -138,11 +157,11 @@ impl Inside {
             // What is recorded is what the objects say (see `Git::command_in`).
             .config_overrides(["core.useReplaceRefs=false"]);
         let mut repo = gix::open_opts(dir, options).ok()?;
+        let set = |key: &str| repo.config_snapshot().string(key);
         let plain = repo.object_hash() == gix::hash::Kind::Sha1
-            && repo
-                .config_snapshot()
-                .string("extensions.refStorage")
-                .is_none_or(|kind| kind.eq_ignore_ascii_case(b"files"))
+            && set("extensions.refStorage").is_none_or(|kind| kind.eq_ignore_ascii_case(b"files"))
+            // The work tree is not where the git directory says it is.
+            && set("core.worktree").is_none()
             && !repo.common_dir().join("info").join("grafts").exists();
         if !plain {
             return None;
@@ -300,16 +319,29 @@ impl Inside {
         Some(commits)
     }
 
-    /// Every value set for `key`, in the order git reads them (the last one
-    /// counts). `None`: work trees here have configuration of their own.
-    pub(crate) fn config(&self, key: &str) -> Option<Vec<String>> {
+    /// Whether configuration reads the same in every work tree. It does not
+    /// where work trees have settings of their own, nor where a file is
+    /// taken in on a condition (`includeIf`): git looks at the work tree it
+    /// runs in and at the branch that is on there, each time it is asked.
+    /// What was read here, once, is then not what git reads.
+    fn one_configuration(&self) -> bool {
         let config = self.repo.config_snapshot();
-        if config.boolean("extensions.worktreeConfig") == Some(true) {
+        let on_condition = config.plumbing().sections_by_name("includeIf");
+        config.boolean("extensions.worktreeConfig") != Some(true)
+            && on_condition.is_none_or(|mut sections| sections.next().is_none())
+    }
+
+    /// Every value set for `key`, in the order git reads them (the last one
+    /// counts). `None`: what is set depends on where it is asked.
+    pub(crate) fn config(&self, key: &str) -> Option<Vec<String>> {
+        if !self.one_configuration() {
             return None;
         }
-        let found = config.plumbing().strings(key).unwrap_or_default();
+        let config = self.repo.config_snapshot();
+        let found = config.plumbing().strings_filter(key, of_git);
         Some(
             found
+                .unwrap_or_default()
                 .into_iter()
                 .map(|value| value.to_str_lossy().into_owned())
                 .collect(),
@@ -317,9 +349,9 @@ impl Inside {
     }
 
     /// Whether the repository has no work tree of its own (`core.bare`).
-    /// `None`: where its work tree is has been set up in an unusual way.
+    /// `None`: not known from here.
     pub(crate) fn bare(&self) -> Option<bool> {
-        if !self.config("core.worktree")?.is_empty() {
+        if !self.one_configuration() {
             return None;
         }
         self.repo.config_snapshot().boolean("core.bare")
@@ -356,11 +388,14 @@ impl Inside {
     }
 
     /// Whether the history kept of a branch or of HEAD is written from here
-    /// as git writes it: who moves it is known, and the repository is of the
-    /// usual kind (the library and git decide differently in others whether
-    /// there is such a history at all).
+    /// as git writes it: who moves it is known, the time zone is the one
+    /// git would write, and the repository is of the usual kind (the
+    /// library and git decide differently in others whether there is such a
+    /// history at all).
     fn keeps_history_as_git(&self) -> bool {
-        self.repo.committer().is_some_and(|who| who.is_ok()) && self.bare() == Some(false)
+        ZONE_AS_GIT
+            && self.repo.committer().is_some_and(|who| who.is_ok())
+            && self.bare() == Some(false)
     }
 
     /// Move the HEAD of this work tree from the commit `from` to `to`: the
