@@ -4,7 +4,7 @@
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, Merge, is_id, trailers};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS queue(
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
-CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
   base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,
   conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(base, ours, theirs));
@@ -65,7 +65,29 @@ CREATE TABLE IF NOT EXISTS diffs(
   time INTEGER NOT NULL, PRIMARY KEY(a, b));
 CREATE INDEX IF NOT EXISTS merges_time ON merges(time);
 CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
+CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
+
+pub(crate) fn ensure_request_digest(db: &Connection) -> Result<()> {
+    let has_digest = |db: &Connection| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='digest')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    if !has_digest(db)? {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        if !has_digest(&tx)? {
+            tx.execute(
+                "ALTER TABLE requests ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -322,19 +344,26 @@ impl Store {
         meta_get(&self.db, key)
     }
 
-    /// Run `f` as one write transaction. Do not nest.
+    /// Run `f` as one write transaction. Nested writes use savepoints.
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.db.execute_batch("BEGIN IMMEDIATE")?;
-        match f(&self.db) {
-            Ok(v) => {
-                self.db.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.db.execute_batch("ROLLBACK");
-                Err(e)
-            }
+        if self.db.is_autocommit() {
+            let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            return Ok(value);
         }
+        // SQLite resolves a repeated savepoint name to the innermost one.
+        self.db.execute_batch("SAVEPOINT aigit_write")?;
+        let result = f(&self.db).and_then(|value| {
+            self.db.execute_batch("RELEASE aigit_write")?;
+            Ok(value)
+        });
+        if result.is_err() {
+            let _ = self
+                .db
+                .execute_batch("ROLLBACK TO aigit_write; RELEASE aigit_write");
+        }
+        result
     }
 
     pub fn new_id(&self) -> Result<String> {
