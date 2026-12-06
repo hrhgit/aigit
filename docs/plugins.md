@@ -147,6 +147,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | 命令 | 给什么 |
 |---|---|
 | `aigit dirs --json` | 每个工作目录和它正在做的改动 |
+| `aigit -C <目录> publish --json` | 记下这个目录现在的版本，不动任何文件。知道改了哪些文件时加 `--path <文件>`（可以写多个）：aigit 只看这些，不读整个目录。agent 的“改完文件”hook、监视文件的程序用这个；没说到的改动留到下一次不带 `--path` 的 `publish` 或者 `sync`、`land` |
 | `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况 |
 | `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节 |
 | `aigit events --since <序号> --wait <秒> --json` | 自己按序号读事件，没有新事件时最多等这么久 |
