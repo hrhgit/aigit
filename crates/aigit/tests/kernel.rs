@@ -937,6 +937,31 @@ fn a_landing_that_has_begun_cannot_be_canceled() {
     assert_eq!(lab.count("canceled", Some(&change)), 1);
 }
 
+// 87. hook 还在跑的时候请求被取消了：没人要它的回答了，把它停下，不等它跑完。
+#[test]
+fn a_hook_whose_answer_is_no_longer_wanted_is_stopped() {
+    let lab = Lab::new("cancel-asking");
+    lab.hook("cat > /dev/null; sleep 30");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        let running = s.spawn(|| lab.run(&lab.repo(), &["queue", "run"], &[], None));
+        lab.wait_until("the hook to be asked", || {
+            lab.entry(id)["state"] == "asking" || running.is_finished()
+        });
+        let canceled = lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
+        assert_eq!(canceled["state"], "canceled", "{canceled}");
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert_eq!(lab.entry(id)["state"], "canceled");
+    assert_eq!(lab.commits_on_main(), 1);
+    assert_eq!(lab.count("canceled", Some(&change)), 1);
+}
+
 // 19. 主干变了、或者有了新版本，冲突要重算。重算之前进程死了，下一个命令补上，
 //     通知不丢也不重复。
 #[test]

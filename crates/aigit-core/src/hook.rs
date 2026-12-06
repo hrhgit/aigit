@@ -12,6 +12,14 @@ use std::time::{Duration, Instant};
 
 /// More output than this from a program, and it is stopped.
 pub const OUTPUT_MAX: u64 = 4 << 20;
+/// While a program runs it is looked at this often, once it has run for a
+/// while. The first looks come sooner (`FIRST_LOOK`, then twice as long each
+/// time): the queue asks one program after another for every landing, and
+/// one that answers in a millisecond must not cost a whole step.
+const STEP: Duration = Duration::from_millis(20);
+const FIRST_LOOK: Duration = Duration::from_millis(1);
+/// How often it is asked whether the answer is still wanted.
+const STOP_EVERY: Duration = Duration::from_millis(200);
 
 /// One program to run at a point.
 pub struct Program {
@@ -147,19 +155,24 @@ pub fn run(
         size(&out) + size(&errf) > OUTPUT_MAX
     };
     let deadline = Instant::now() + limit;
-    let mut ticks = 0u32;
+    let mut nap = FIRST_LOOK;
+    let mut asked = Instant::now();
     let status = loop {
         let early = match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => Ok(Ran::Timeout),
             Ok(None) if too_much() => Ok(Ran::Flood),
             Ok(None) => {
-                ticks += 1;
-                match ticks.is_multiple_of(10).then(stop) {
+                let due = asked.elapsed() >= STOP_EVERY;
+                if due {
+                    asked = Instant::now();
+                }
+                match due.then(stop) {
                     Some(Ok(true)) => Ok(Ran::Stopped),
                     Some(Err(e)) => Err(e),
                     _ => {
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(nap);
+                        nap = (nap * 2).min(STEP);
                         continue;
                     }
                 }
