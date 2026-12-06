@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""aigit-tell: an example plugin for aigit.
+
+When the change of a work directory collides with another change (or with
+main), it leaves a note in that directory, AIGIT-CONFLICT.txt, and takes
+the note away when the collision is gone. An agent working in the directory
+sees the note without asking aigit anything.
+
+    aigit tell install      name this plugin for events, keep the note out of changes
+    aigit tell uninstall    take both back
+    aigit tell              write the notes now
+
+aigit runs it by itself when there are events (`aigit-tell on-event`, one
+event a line on standard input). See docs/plugins.md.
+"""
+import json
+import os
+import subprocess
+import sys
+
+NOTE = "AIGIT-CONFLICT.txt"
+NAME = "tell"
+# The aigit that started us; plain `aigit` when someone runs the file by hand.
+AIGIT = os.environ.get("AIGIT_EXE", "aigit")
+
+
+def aigit(*args):
+    """Run a command of aigit and give what it answers."""
+    done = subprocess.run([AIGIT, "--json", *args], capture_output=True, encoding="utf-8")
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return {"ok": False, "message": done.stderr.strip()}
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, encoding="utf-8")
+
+
+def refresh():
+    """Make the note of every work directory say what is true now.
+
+    Events say when to look; what is written comes from `status`. So the
+    same events handed over twice, or late, do no harm.
+    """
+    dirs = aigit("dirs").get("dirs", [])
+    where = {d["change"]: d for d in dirs if d["change"]}
+    for d in dirs:
+        note = os.path.join(d["dir"], NOTE)
+        status = aigit("-C", d["dir"], "status") if d["change"] else {}
+        lines = []
+        for c in (status.get("status") or {}).get("conflicts") or []:
+            paths = "、".join(c.get("paths") or [])
+            if c.get("with") is None:
+                lines.append(f"- 和主干：{paths}")
+                continue
+            line = f"- 和改动 {c['with'][:8]}「{c.get('title') or ''}」"
+            if c["with"] in where:  # it is worked on in a directory of this repository
+                line += f"（目录 {where[c['with']]['dir']}）"
+            lines.append(f"{line}：{paths}")
+        if lines:
+            head = "这个目录里的改动和别的改动撞上了。这个文件是 aigit-tell 写的，撞上的地方没有了它会被删掉。\n\n"
+            with open(note, "w", encoding="utf-8", newline="\n") as f:
+                f.write(head + "\n".join(lines) + "\n")
+        elif os.path.exists(note):
+            os.remove(note)
+
+
+def on_event():
+    lines = sys.stdin.buffer.read().decode("utf-8").splitlines()
+    kinds = {json.loads(line)["kind"] for line in lines if line.strip()}
+    if kinds & {"conflict_found", "conflict_cleared", "landed", "closed"}:
+        refresh()
+    return 0  # taken: aigit moves on to the events after these
+
+
+def exclude_file():
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    return os.path.join(common, "info", "exclude")
+
+
+def install():
+    named = git("config", "--get-all", "aigit.onEvent").stdout.split()
+    if NAME not in named:
+        git("config", "--add", "aigit.onEvent", NAME)
+    # The note is not part of anyone's change: git, and so aigit, leaves it out.
+    path = exclude_file()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    have = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    if NOTE not in have:
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(NOTE + "\n")
+    print("aigit-tell：已登记。目录里的改动撞上别的改动时，会在那个目录里留下 " + NOTE)
+    return 0
+
+
+def uninstall():
+    git("config", "--unset-all", "aigit.onEvent", f"^{NAME}$")
+    for d in aigit("dirs").get("dirs", []):
+        note = os.path.join(d["dir"], NOTE)
+        if os.path.exists(note):
+            os.remove(note)
+    path = exclude_file()
+    if os.path.exists(path):
+        keep = [l for l in open(path, encoding="utf-8").read().splitlines() if l != NOTE]
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("".join(l + "\n" for l in keep))
+    print("aigit-tell：已拿掉。")
+    return 0
+
+
+def main(args):
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    what = args[0] if args else ""
+    if what == "on-event":
+        return on_event()
+    if what == "install":
+        return install()
+    if what == "uninstall":
+        return uninstall()
+    if what == "":
+        refresh()
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -274,6 +274,12 @@ pub fn show(store: &Store, id: &str) -> Result<Value> {
 
 /// Events after `since`, in order. With `change`: that change's events plus
 /// the ones that concern everybody (main advancing).
+/// The sequence number of the newest event; 0 when there is none.
+pub fn last_event(store: &Store) -> Result<i64> {
+    let newest = "SELECT COALESCE(MAX(seq), 0) FROM events";
+    Ok(store.db.query_row(newest, [], |r| r.get(0))?)
+}
+
 pub fn events(store: &Store, since: i64, change: Option<&str>, limit: i64) -> Result<Value> {
     let mut stmt = store.db.prepare(
         "SELECT seq, time, kind, change_id, data FROM events

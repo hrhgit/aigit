@@ -5,6 +5,7 @@
 pub mod conflict;
 pub mod error;
 pub mod git;
+pub mod hook;
 mod inside;
 pub mod platform;
 pub mod publish;

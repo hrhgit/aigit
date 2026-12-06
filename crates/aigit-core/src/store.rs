@@ -97,6 +97,15 @@ pub fn meta_set(db: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Set a value where there is none yet. Says whether it did.
+pub fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> {
+    let added = db.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, ?2)",
+        [key, value],
+    )?;
+    Ok(added > 0)
+}
+
 /// Inside a write transaction that makes the recorded conflicts out of date:
 /// note that they have to be worked out again, for one change or (with an
 /// empty id) for all. The note stays until that has been done, so a process

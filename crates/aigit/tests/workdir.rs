@@ -551,6 +551,19 @@ fn unknown_commands_run_outside_programs() {
     let r = lab.run(&lab.repo(), &["no-such-thing"], &[], None);
     assert_eq!(r.code, 1);
     assert_eq!(r.json["error"], "usage");
+
+    // Only a plain word is looked for as a program: not a way to somewhere else.
+    // (`<bin>/aigit-x/../hello` is a program that is there.)
+    let bin = lab.root.join("bin");
+    fs::create_dir_all(bin.join("aigit-x")).unwrap();
+    fs::copy(bin.join("aigit-hello"), bin.join("hello")).unwrap();
+    let r = lab.run(&lab.repo(), &["x/../hello", "world"], &[], None);
+    assert_eq!(
+        (r.code, &r.json["error"]),
+        (1, &serde_json::json!("usage")),
+        "{}",
+        r.out
+    );
 }
 
 // 和系统有关的代码只在 platform.rs 一处，换系统只改那里。

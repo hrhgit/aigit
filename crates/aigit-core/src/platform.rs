@@ -22,9 +22,18 @@ pub fn username() -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
+/// The log of a program in the background starts afresh once it is this long.
+const LOG_MAX: u64 = 1 << 20;
+
 /// Start `exe args…` so that it keeps running after the caller exits or is killed.
-/// Its output is appended to `log`.
+/// Its output is appended to `log`, which is emptied first when it has
+/// grown long: a few lines are added by every start, for as long as the
+/// repository is used.
 pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::Result<()> {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
+        // Whoever still writes to it goes on at its end: it is opened to append.
+        let _ = File::create(log);
+    }
     let out = File::options().create(true).append(true).open(log)?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
@@ -57,7 +66,18 @@ pub fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The command that runs a hook program found by `find_hook`.
+/// Find the program `name` on PATH, under any of the names a program of
+/// that name can have on this system. Only in directories given in full: an
+/// empty or relative entry of PATH means wherever the caller happens to be.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let names = imp::hook_candidates(name);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(|name| dir.join(name)).collect::<Vec<_>>())
+        .find(|p| p.is_file())
+}
+
+/// The command that runs a program found by `find_hook` or `find_program`.
 pub fn hook_command(path: &Path) -> Command {
     imp::hook_command(path)
 }

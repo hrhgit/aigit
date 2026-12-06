@@ -535,3 +535,24 @@ pub fn state(store: &Store) -> Result<Value> {
     }
     Ok(said)
 }
+
+/// The work directories of ours, each with the change being worked on in
+/// it: for whoever has to find the directory that belongs to a change.
+/// Read without holding any of them.
+pub fn dirs(store: &Store) -> Result<Value> {
+    let mut found = vec![];
+    for (dir, branch) in worktrees(store)? {
+        let Ok(path) = usable_dir(&dir) else {
+            continue;
+        };
+        let Some(state) = WorkDir::glance(store, &path) else {
+            continue;
+        };
+        let branch = branch.map(|name| name.trim_start_matches("refs/heads/").to_string());
+        found.push(json!({
+            "dir": dir, "branch": branch, "change": state.change,
+            "title": state.title, "labels": state.labels,
+        }));
+    }
+    Ok(json!({"dirs": found}))
+}

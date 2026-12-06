@@ -769,6 +769,19 @@ impl Git {
             .filter(|v| !v.is_empty()))
     }
 
+    /// Every value of a key that may be set several times, in the order git reads them.
+    pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
+        let tidy = |values: Vec<String>| {
+            let values = values.into_iter().map(|value| value.trim().to_string());
+            values.filter(|value| !value.is_empty()).collect()
+        };
+        if let Some(values) = self.inside(|lib| lib.config(key)) {
+            return Ok(tidy(values));
+        }
+        let out = self.exec(&["config", "--get-all", key], &[], None)?;
+        Ok(tidy(out.stdout.lines().map(str::to_string).collect()))
+    }
+
     /// The name recorded on versions: configured, or the login name. Never verified.
     pub fn ident(&self) -> Ident {
         const KEYS: [&str; 4] = ["aigit.name", "aigit.email", "user.name", "user.email"];

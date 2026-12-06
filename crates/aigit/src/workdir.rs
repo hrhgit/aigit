@@ -224,6 +224,14 @@ impl WorkDir {
         WorkDir::find(store, start).is_ok_and(|(_, gitdir)| gitdir.join(STATE).is_file())
     }
 
+    /// What a work directory of ours remembers, read without holding it: a
+    /// command at work there may be about to change it. `None`: not ours.
+    pub fn glance(store: &Store, start: &Path) -> Option<State> {
+        let (_, gitdir) = WorkDir::find(store, start).ok()?;
+        let text = fs::read_to_string(gitdir.join(STATE)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     /// From now on this is a work directory of ours (`is_ours`).
     pub fn enlist(&self) -> Result<()> {
         if self.gitdir.join(STATE).is_file() {

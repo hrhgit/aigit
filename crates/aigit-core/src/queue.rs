@@ -6,17 +6,20 @@
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::git::Ident;
-use crate::platform;
+use crate::hook;
 use crate::store::{MAIN, Store, event, failpoint, now, test_pause};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::fs::{self, File, TryLockError};
-use std::time::{Duration, Instant};
+use std::fs::{File, TryLockError};
 
 /// Set for the pre-land hook, and so for whatever it starts. A command of
 /// ours that waited there for the queue would wait for the runner, which
 /// is waiting for the hook.
 pub const IN_HOOK: &str = "AIGIT_HOOK";
+
+/// The point before a landing, and where the plugins to ask at it are named.
+pub const POINT: &str = "pre-land";
+pub const KEY: &str = "aigit.preLand";
 
 /// How often a candidate may be rebuilt because main moved under it.
 const MAX_ATTEMPTS: i64 = 20;
@@ -355,16 +358,33 @@ fn step(store: &Store, id: i64) -> Result<()> {
     })?;
     if claimed {
         failpoint("after_candidate");
-        match ask_hook(store, &e, &v, &main, &candidate, [&main_tree, &merged.tree])? {
+        let (decision, by) =
+            ask_hook(store, &e, &v, &main, &candidate, [&main_tree, &merged.tree])?;
+        // Which plugin said so, when it was one and not the file in `hooks/`.
+        let said = |why: &str| {
+            let mut said = json!({"message": why});
+            if !by.is_empty() {
+                said["by"] = json!(by);
+            }
+            said
+        };
+        match decision {
             Decision::Canceled => {}
-            Decision::Deny(why) => finish(store, &e, "rejected", "hook", json!({"message": why, "candidate": candidate}))?,
+            Decision::Deny(why) => {
+                let mut detail = said(&why);
+                detail["candidate"] = json!(candidate);
+                finish(store, &e, "rejected", "hook", detail)?
+            }
             Decision::Pending(why) => store.write(|db| {
                 let n = db.execute(
                     "UPDATE queue SET state='waiting', reason='hook', detail=?2, updated=?3 WHERE id=?1 AND state='asking'",
-                    params![e.id, json!({"message": why}).to_string(), now()],
+                    params![e.id, said(&why).to_string(), now()],
                 )?;
                 if n > 0 {
-                    event(db, "waiting", Some(&e.change), json!({"entry": e.id, "version": e.version, "message": why}))?;
+                    let mut data = said(&why);
+                    data["entry"] = json!(e.id);
+                    data["version"] = json!(e.version);
+                    event(db, "waiting", Some(&e.change), data)?;
                 }
                 Ok(())
             })?,
@@ -434,9 +454,6 @@ fn landing_message(e: &Entry, v: &Version) -> String {
     text
 }
 
-/// More output than this from a hook, and it is stopped and counted as a refusal.
-const HOOK_OUTPUT_MAX: u64 = 4 << 20;
-
 enum Decision {
     Allow,
     Deny(String),
@@ -444,9 +461,14 @@ enum Decision {
     Canceled,
 }
 
-/// Ask `hooks/pre-land` about one exact candidate, which turns the tree of
-/// main (`trees[0]`) into `trees[1]`. No hook: allow. Timeout, crash, or
-/// failure to start: deny.
+/// Ask about one exact candidate, which turns the tree of main (`trees[0]`)
+/// into `trees[1]`: the file `hooks/pre-land`, then every plugin named in
+/// `aigit.preLand`, one after the other until one does not allow. Returns
+/// what was decided, and the name of the plugin that decided it ("" for the
+/// file in `hooks/`, and when all allowed).
+///
+/// Nobody to ask: allow. A program that is named and not there, cannot be
+/// started, crashes or takes too long: deny.
 fn ask_hook(
     store: &Store,
     e: &Entry,
@@ -454,10 +476,11 @@ fn ask_hook(
     main: &str,
     candidate: &str,
     trees: [&str; 2],
-) -> Result<Decision> {
-    let Some(hook) = platform::find_hook(&store.dir.join("hooks"), "pre-land") else {
-        return Ok(Decision::Allow);
-    };
+) -> Result<(Decision, String)> {
+    let asked = hook::programs(store, POINT, KEY)?;
+    if asked.is_empty() {
+        return Ok((Decision::Allow, String::new()));
+    }
     let [main_tree, tree] = trees;
     let paths = store.changed_paths(main_tree, tree)?;
     store.git.rest(); // a hook may run for a long time
@@ -473,76 +496,57 @@ fn ask_hook(
         "change": {"id": e.change, "title": title, "name": v.who.name, "labels": v.labels},
         "version": e.version, "base": v.latest.base, "main": main,
         "candidate": candidate, "tree": tree, "paths": paths,
-    });
-    let file = |ext: &str| store.dir.join(format!("hook-{}.{ext}", e.id));
-    let (inp, out, errf) = (file("in"), file("out"), file("err"));
-    fs::write(&inp, input.to_string())?;
-    let mut cmd = platform::hook_command(&hook);
+    })
+    .to_string();
+    for program in &asked {
+        // What a plugin says is passed on under its name; the file in
+        // `hooks/` speaks for itself, as it did when it was the only one.
+        let named = |why: String| match (program.name.is_empty(), why.is_empty()) {
+            (true, _) => why,
+            (false, true) => program.shown(POINT),
+            (false, false) => format!("{}：{why}", program.shown(POINT)),
+        };
+        let decision = match ask_one(store, e, program, &input)? {
+            Decision::Allow => continue,
+            Decision::Deny(why) => Decision::Deny(named(why)),
+            Decision::Pending(why) => Decision::Pending(named(why)),
+            Decision::Canceled => Decision::Canceled,
+        };
+        return Ok((decision, program.name.clone()));
+    }
+    Ok((Decision::Allow, String::new()))
+}
+
+/// Ask one program. `input` is what it reads.
+fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Result<Decision> {
+    let mut cmd = match program.command(POINT) {
+        Ok(cmd) => cmd,
+        Err(why) => return Ok(Decision::Deny(why)),
+    };
     cmd.current_dir(&store.dir)
         .env("GIT_DIR", &store.git.common)
         .env("AIGIT_DIR", &store.dir)
-        .env(IN_HOOK, "pre-land")
+        .env(IN_HOOK, POINT)
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(File::open(&inp)?)
-        .stdout(File::create(&out)?)
-        .stderr(File::create(&errf)?);
-    platform::own_group(&mut cmd);
-    let cleanup = || {
-        for p in [&inp, &out, &errf] {
-            let _ = fs::remove_file(p);
+        .env_remove("GIT_INDEX_FILE");
+    let limit = store.config_secs("aigit.hookTimeout", 3600);
+    let scratch = store.dir.join(format!("hook-{}", e.id));
+    // Canceled meanwhile: nobody wants the answer any more.
+    let stop = || Ok(entry_state(&store.db, e.id)? != "asking");
+    let (status, stdout, stderr) = match hook::run(cmd, &scratch, input, limit, &stop)? {
+        hook::Ran::Exited {
+            status,
+            stdout,
+            stderr,
+        } => (status, stdout, stderr),
+        hook::Ran::NoStart(err) => return Ok(Decision::Deny(format!("hook 无法启动：{err}"))),
+        hook::Ran::Timeout => return Ok(Decision::Deny("hook 超时".to_string())),
+        hook::Ran::Flood => {
+            let max = hook::OUTPUT_MAX >> 20;
+            return Ok(Decision::Deny(format!("hook 的输出超过 {max} MB，已终止")));
         }
+        hook::Ran::Stopped => return Ok(Decision::Canceled),
     };
-    let spawned = cmd.spawn();
-    drop(cmd); // it holds the three files open
-    let mut child = match spawned {
-        Ok(c) => c,
-        Err(err) => {
-            cleanup();
-            return Ok(Decision::Deny(format!("hook 无法启动：{err}")));
-        }
-    };
-    let too_much = || {
-        let size = |p: &std::path::PathBuf| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        size(&out) + size(&errf) > HOOK_OUTPUT_MAX
-    };
-    let flood = || {
-        Decision::Deny(format!(
-            "hook 的输出超过 {} MB，已终止",
-            HOOK_OUTPUT_MAX >> 20
-        ))
-    };
-    let deadline = Instant::now() + store.config_secs("aigit.hookTimeout", 3600);
-    let mut ticks = 0u32;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            platform::kill_tree(&mut child);
-            cleanup();
-            return Ok(Decision::Deny("hook 超时".to_string()));
-        }
-        if too_much() {
-            platform::kill_tree(&mut child);
-            cleanup();
-            return Ok(flood());
-        }
-        ticks += 1;
-        if ticks.is_multiple_of(10) && entry_state(&store.db, e.id)? != "asking" {
-            platform::kill_tree(&mut child);
-            cleanup();
-            return Ok(Decision::Canceled);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    if too_much() {
-        cleanup();
-        return Ok(flood());
-    }
-    let stdout = fs::read_to_string(&out).unwrap_or_default();
-    let stderr = fs::read_to_string(&errf).unwrap_or_default();
-    cleanup();
     if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(stdout.trim()) {
         let why = reply
             .get("reason")
@@ -565,13 +569,5 @@ fn ask_hook(
     if why.is_empty() {
         why = format!("hook 不放行（{status}）");
     }
-    let tail: String = why
-        .chars()
-        .rev()
-        .take(4000)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    Ok(Decision::Deny(tail))
+    Ok(Decision::Deny(hook::tail(&why, 4000)))
 }

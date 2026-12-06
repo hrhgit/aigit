@@ -70,6 +70,12 @@ impl Lab {
             .env("HOME", &self.root)
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        // The plugins of this lab (`plugin`) are found, and nobody else's.
+        let mut path = vec![self.root.join("bin")];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        c.env("PATH", std::env::join_paths(path).unwrap());
         for k in [
             "AIGIT_FAILPOINT",
             "AIGIT_HOOK",
@@ -257,12 +263,33 @@ impl Lab {
 
     /// Install the pre-land hook: a shell script.
     pub fn hook(&self, script: &str) {
-        let path = self.data().join("hooks").join("pre-land");
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        self.hook_at("pre-land", script);
+    }
+
+    /// Install the file in `hooks/` for a point: a shell script.
+    pub fn hook_at(&self, point: &str, script: &str) {
+        self.script(&self.data().join("hooks").join(point), script);
+    }
+
+    /// Put a plugin where this lab's commands find it: the program
+    /// `aigit-<name>`, a shell script.
+    pub fn plugin(&self, name: &str, script: &str) {
+        let path = self.root.join("bin").join(format!("aigit-{name}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        self.script(&path, script);
+    }
+
+    /// Name a plugin for a point: `key` is `aigit.preLand` or `aigit.onEvent`.
+    pub fn name_plugin(&self, key: &str, name: &str) {
+        self.git(&self.repo(), &["config", "--add", key, name]);
+    }
+
+    fn script(&self, path: &Path, script: &str) {
+        fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
 
@@ -336,7 +363,7 @@ impl Drop for Lab {
         let until = Instant::now() + Duration::from_secs(10);
         let mut quiet = 0;
         while quiet < 2 && Instant::now() < until {
-            let both = free("queue.lock") && free("spread.lock");
+            let both = free("queue.lock") && free("spread.lock") && free("event.lock");
             quiet = if both { quiet + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(5));
         }

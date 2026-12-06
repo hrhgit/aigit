@@ -1,11 +1,12 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
 mod mirror;
+mod plugin;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::MAIN;
-use aigit_core::{Git, Store, git, queue, request};
+use aigit_core::{Git, Store, git, hook, platform, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -107,6 +108,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: QueueCmd,
     },
+    /// 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动
+    Dirs,
+    /// 插件：落地前要问的程序、有事件时要告诉的程序
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
     /// 从标准输入读一个 JSON 请求，输出 JSON 回答
     Request,
     #[command(external_subcommand)]
@@ -128,6 +136,14 @@ enum QueueCmd {
     Cancel { entry: i64 },
 }
 
+#[derive(Subcommand)]
+enum PluginCmd {
+    /// 列出登记的程序和各自的情况
+    Ls,
+    /// 把还没送出的事件交给登记的程序（平时由留下事件的命令自动拉起）
+    Run,
+}
+
 struct Out {
     value: Value,
     text: String,
@@ -145,6 +161,13 @@ fn out(value: Value, text: impl Into<String>) -> Result<Out> {
 fn main() {
     let cli = Cli::parse();
     let as_json = cli.json || matches!(cli.cmd, Cmd::Request);
+    // The command that hands events over does not start another of itself.
+    let handing = matches!(
+        cli.cmd,
+        Cmd::Plugin {
+            cmd: PluginCmd::Run
+        }
+    );
     let code = match run(cli) {
         Ok(o) => {
             if as_json {
@@ -173,6 +196,11 @@ fn main() {
             1
         }
     };
+    // Whatever this command left behind for the plugins that are told of
+    // events is handed to them by a program of its own. Nobody waits for it.
+    if !handing {
+        plugin::kick();
+    }
     std::process::exit(code);
 }
 
@@ -220,6 +248,10 @@ fn run(cli: Cli) -> Result<Out> {
         if let Err(e) = mirror::align(&store, false) {
             let name = &store.main_branch;
             eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        }
+        // Whoever was named since the last command is told of events from here on.
+        if let Err(e) = plugin::notice(&store) {
+            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
         Ok(store)
     };
@@ -463,6 +495,37 @@ fn run(cli: Cli) -> Result<Out> {
                 }
             }
         }
+        Cmd::Dirs => {
+            let store = center()?;
+            let r = mirror::dirs(&store)?;
+            let text = dirs_text(&r);
+            out(r, text)
+        }
+        Cmd::Plugin { cmd } => {
+            let store = center()?;
+            match cmd {
+                PluginCmd::Ls => {
+                    let r = plugin::list(&store)?;
+                    let text = plugin::list_text(&r);
+                    out(r, text)
+                }
+                PluginCmd::Run => {
+                    let r = plugin::run(&store)?;
+                    let text = if r["running"] == true {
+                        "已经有一个程序在送事件".to_string()
+                    } else {
+                        let told = r["told"].as_object();
+                        let sum: u64 = told
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(_, n)| n.as_u64())
+                            .sum();
+                        format!("交出了 {sum} 个事件")
+                    };
+                    out(r, text)
+                }
+            }
+        }
         Cmd::Request => {
             let store = center()?;
             let mut input = String::new();
@@ -479,24 +542,52 @@ fn run(cli: Cli) -> Result<Out> {
     }
 }
 
-/// `aigit <name> …` for a name we do not know runs the program `aigit-<name>`.
+/// `aigit <name> …` for a name we do not know runs the plugin of that name:
+/// the program `aigit-<name>`, found the way the plugins named for a point
+/// are (`hook.rs`), so that one plugin is the same program wherever it is
+/// called from.
 fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
     let name = args
         .first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut cmd = std::process::Command::new(format!("aigit-{name}"));
+    let program = format!("aigit-{name}");
+    let found = hook::plain(&name).then(|| platform::find_program(&program));
+    let Some(path) = found.flatten() else {
+        let text = format!("不认识的命令：{name}（也没有找到程序 {program}）");
+        return err("usage", text);
+    };
+    let mut cmd = platform::hook_command(&path);
     cmd.args(&args[1.min(args.len())..]).current_dir(dir);
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AIGIT_EXE", exe);
     }
     match cmd.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(_) => err(
-            "usage",
-            format!("不认识的命令：{name}（也没有找到程序 aigit-{name}）"),
-        ),
+        Err(e) => err("usage", format!("没能运行 {}：{e}", path.display())),
     }
+}
+
+fn dirs_text(listed: &Value) -> String {
+    let rows = listed["dirs"].as_array().into_iter().flatten();
+    let lines: Vec<String> = rows
+        .map(|row| {
+            let doing = match row["change"].as_str() {
+                Some(_) => format!("改动 {} {}", short(&row["change"]), s(&row["title"])),
+                None => "没有进行中的改动".to_string(),
+            };
+            format!(
+                "{}  {}  {}",
+                s(&row["dir"]),
+                s(&row["branch"]),
+                doing.trim_end()
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        return "没有用着 aigit 的工作目录".to_string();
+    }
+    lines.join("\n")
 }
 
 fn short(v: &Value) -> String {
