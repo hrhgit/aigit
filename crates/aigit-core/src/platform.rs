@@ -88,6 +88,12 @@ pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
     imp::path_bytes(path)
 }
 
+/// Whether a file is found under a name written with other capitals than
+/// the name it is kept under. Git goes by the name as it is kept. (macOS
+/// is counted in, as its usual file system does this; nothing has been run
+/// there.)
+pub const NAMES_FOLD: bool = cfg!(any(windows, target_os = "macos"));
+
 #[cfg(unix)]
 mod imp {
     use std::os::unix::ffi::OsStrExt;

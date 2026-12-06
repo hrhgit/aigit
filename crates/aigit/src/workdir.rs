@@ -121,7 +121,7 @@ fn real(path: &Path) -> PathBuf {
     let Some(name) = path.file_name() else {
         return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     };
-    let mut rest = vec![name.to_os_string()];
+    let mut rest = vec![kept(path).unwrap_or_else(|| name.to_os_string())];
     let mut at = path.parent();
     while let Some(dir) = at {
         if let Ok(found) = fs::canonicalize(dir) {
@@ -136,12 +136,32 @@ fn real(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// The last name of a path as the file system keeps it, where that may
+/// not be the way it is written (`platform::NAMES_FOLD`). A link is left
+/// as it is written: to ask would be to follow it. So is what is not
+/// there.
+fn kept(path: &Path) -> Option<std::ffi::OsString> {
+    if !platform::NAMES_FOLD {
+        return None;
+    }
+    let found = fs::symlink_metadata(path).ok()?;
+    if found.file_type().is_symlink() {
+        return None;
+    }
+    Some(fs::canonicalize(path).ok()?.file_name()?.to_os_string())
+}
+
 /// A path the caller named, counted from the top of the work directory.
 /// The top is spelled the way git spells it; the caller may name the same
 /// place another way (through a link, with other capitals where those do
 /// not matter): then it is found by where it really is.
 fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
-    if let Ok(found) = path.strip_prefix(root) {
+    // Where capitals do not matter, the path is always found by where it
+    // really is: git goes by names as they are kept, and for a name written
+    // another way it does nothing and says nothing.
+    if !platform::NAMES_FOLD
+        && let Ok(found) = path.strip_prefix(root)
+    {
         return Some(found.to_path_buf());
     }
     let top = fs::canonicalize(root).ok()?;
