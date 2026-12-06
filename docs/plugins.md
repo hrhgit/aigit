@@ -167,7 +167,7 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 | `aigit events --since <序号> --wait <秒> --json` | 自己按序号读事件，没有新事件时最多等这么久 |
 | `aigit queue ls --json` | 队列 |
 | `aigit plugin ls --json` | 登记了哪些插件，各自的情况 |
-| `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作 |
+| `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |
 
 运行 aigit 时用环境变量 `AIGIT_EXE` 里的那个程序：它就是叫起你的那个 aigit，不依赖 PATH 上有没有、是不是同一个版本。
 

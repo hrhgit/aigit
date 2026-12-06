@@ -1939,3 +1939,48 @@ fn land_run_by_the_pre_land_hook_does_not_wait_for_the_queue() {
     assert!(said.contains("\"error\":\"nested\""), "{said}");
     assert_eq!(lab.read(&lab.repo(), "other.txt"), "other\n", "{said}");
 }
+
+#[test]
+fn a_request_written_for_a_newer_way_is_refused() {
+    let lab = Lab::new("protocol");
+    let (_w, change, _entry) = queued(&lab, "w1", 2, "two");
+
+    // Any answer says which way this center reads up to.
+    let main = lab.request(json!({"op": "main"}));
+    assert_eq!(main.code, 0, "{}", main.out);
+    assert_eq!(main.json["protocol"], 1);
+    let said = lab.request(json!({"op": "main", "protocol": 1}));
+    assert_eq!(said.code, 0, "{}", said.out);
+
+    // Written for a way this center does not know: refused, nothing done.
+    let newer = lab.request(json!({"op": "close", "change": change, "protocol": 2}));
+    assert_eq!(newer.code, 1, "{}", newer.out);
+    assert_eq!(newer.json["error"], "protocol");
+    assert_eq!(newer.json["data"]["protocol"], 2);
+    assert_eq!(newer.json["data"]["newest"], 1);
+    let status = lab.request(json!({"op": "status", "change": change}));
+    assert_eq!(status.json["change"]["state"], "open", "{}", status.out);
+
+    let zero = lab.request(json!({"op": "main", "protocol": 0}));
+    assert_eq!(zero.json["error"], "protocol", "{}", zero.out);
+    let text = lab.request(json!({"op": "main", "protocol": "1"}));
+    assert_eq!(text.json["error"], "usage", "{}", text.out);
+}
+
+#[test]
+fn saying_the_first_way_is_the_same_request_as_not_saying() {
+    let lab = Lab::new("protocol-id");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let version = entry["version"].as_str().unwrap();
+    let first = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "m", "request_id": "same"
+    }));
+    assert_eq!(first.code, 0, "{}", first.out);
+    let again = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "m", "request_id": "same", "protocol": 1
+    }));
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(again.json, first.json);
+}

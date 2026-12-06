@@ -567,7 +567,12 @@ fn run(
             std::io::stdin().read_to_string(&mut input)?;
             let req: Value = serde_json::from_str(&input)
                 .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
-            let r = request::handle(store, &req)?;
+            let mut r = request::handle(store, &req)?;
+            // Whoever sends requests from outside learns from any answer which
+            // way of writing them this center reads up to.
+            if let Some(answer) = r.as_object_mut() {
+                answer.insert("protocol".into(), json!(request::PROTOCOL));
+            }
             out(r, "")
         }
         Cmd::External(args) => {

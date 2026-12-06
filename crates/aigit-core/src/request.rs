@@ -9,7 +9,35 @@ use crate::{publish, queue};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+/// Which way of writing requests this center reads: every one from 1 up to
+/// this. A request says which it is written for in `protocol`; a request
+/// that does not say is written for 1, the first. One that is written for a
+/// newer way than this is refused, never guessed at: the center and whoever
+/// sends to it (a plugin, another machine) need not be the same aigit.
+pub const PROTOCOL: i64 = 1;
+
+/// The way `req` is written, if this center reads it.
+fn protocol(req: &Value) -> Result<i64> {
+    let written = match req.get("protocol") {
+        None => 1,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| Error::new("usage", "请求的 protocol 要是整数"))?,
+    };
+    if !(1..=PROTOCOL).contains(&written) {
+        return Err(Error::new(
+            "protocol",
+            format!(
+                "这个请求是按第 {written} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
+            ),
+        )
+        .with(json!({"protocol": written, "oldest": 1, "newest": PROTOCOL})));
+    }
+    Ok(written)
+}
+
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
+    protocol(req)?;
     let request_id = req.get("request_id").and_then(Value::as_str);
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     if let Some(id) = request_id.filter(|_| needs_answer_record(op)) {
@@ -58,11 +86,16 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
 }
 
 /// A stable hash of the JSON value, with object keys normalized by serde_json
-/// and the transport's request id removed.
+/// and the transport's request id removed, and `protocol` when it is the
+/// first way, which is what a request that does not say is written for.
 fn digest(req: &Value) -> Result<String> {
     let mut normalized = req.clone();
     if let Some(object) = normalized.as_object_mut() {
         object.remove("request_id");
+        // Saying the first way and not saying are one request.
+        if object.get("protocol").and_then(Value::as_i64) == Some(1) {
+            object.remove("protocol");
+        }
     }
     normalized.sort_all_objects();
     let text = normalized.to_string();
