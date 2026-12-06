@@ -84,6 +84,7 @@ impl Lab {
             "AIGIT_TEST_EDIT",
             "AIGIT_TEST_GIT_VERSION",
             "AIGIT_TEST_HELD",
+            "AIGIT_TEST_ERRORPOINT",
             "AIGIT_TEST_PAUSE",
             "GIT_DIR",
             "GIT_INDEX_FILE",

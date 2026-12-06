@@ -384,7 +384,10 @@ fn a_directory_whose_command_waits_for_its_landing_is_left_to_it() {
             lab.run(&w2, &["land"], &envs, None)
         });
         lab.wait_until("its request to be in the queue", || {
-            !lab.entries().is_empty() || landing.is_finished()
+            !lab.quiet(&repo, &["queue", "ls", "--all"])["entries"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+                || landing.is_finished()
         });
         lab.set_line(&w1, "f.txt", 2, "two");
         lab.quiet(&w1, &["land", "--no-wait"]);

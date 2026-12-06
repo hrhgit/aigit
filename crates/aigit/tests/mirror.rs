@@ -2,7 +2,7 @@
 mod common;
 
 use common::{AIGIT, Lab, MAIN, strings};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
@@ -165,8 +165,11 @@ fn a_commit_made_with_git_is_on_main_at_the_next_command() {
     assert!(!asked.exists(), "the hook is asked about landings only");
     let moved = moves_of_main(&lab);
     assert_eq!(moved.len(), 1, "{moved:?}");
-    assert_eq!(moved[0]["data"]["external"], 1);
-    assert_eq!(moved[0]["data"]["rewritten"], false);
+    let previous = parents(&lab, &own);
+    assert_eq!(
+        moved[0]["data"],
+        json!({"from": previous[0], "to": own, "external": 1, "rewritten": false})
+    );
 
     // A landing after it is asked about, and goes on top.
     lab.set_line(&w1, "f.txt", 2, "two");
@@ -199,6 +202,7 @@ fn rewriting_the_branch_with_git_rewrites_main() {
     assert_eq!(log.lines().collect::<Vec<_>>(), ["said again", "init"]);
     let last = moves_of_main(&lab).pop().unwrap();
     assert_eq!(last["data"]["rewritten"], true, "{last}");
+    assert_eq!(last["data"].get("external"), Some(&Value::Null), "{last}");
 
     lab.git(&repo, &["reset", "-q", "--hard", &start]);
     lab.ok(&repo, &["ls"]);
@@ -281,6 +285,16 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     assert_eq!(lab.main(), landing, "nothing was moved");
     assert_eq!(lab.branch_main(), own);
     assert_eq!(lab.count("branch_apart", None), 1);
+    let apart = lab
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "branch_apart")
+        .unwrap();
+    assert_eq!(apart["change"], Value::Null);
+    assert_eq!(
+        apart["data"],
+        json!({"name": "main", "at": own, "main": landing, "kind": "conflict", "paths": ["f.txt"]})
+    );
     let said = lab.text(&w1, &["status"]);
     assert!(said.contains("git merge aigit/main"), "{said}");
     let told = lab.text(&repo, &["events"]);
@@ -490,6 +504,16 @@ fn histories_with_nothing_in_common_are_left_apart() {
     assert_eq!(lab.branch_main(), alone);
     lab.ok(&w1, &["status"]);
     assert_eq!(lab.count("branch_apart", None), 1);
+    let apart = lab
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "branch_apart")
+        .unwrap();
+    assert_eq!(apart["change"], Value::Null);
+    assert_eq!(
+        apart["data"],
+        json!({"name": "main", "at": alone, "main": main, "kind": "unrelated", "paths": []})
+    );
 }
 
 // 那个目录里正有 aigit 命令在运行：不在它脚下挪，下一个命令再带。

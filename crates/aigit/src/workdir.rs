@@ -7,7 +7,7 @@
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::store::{MAIN, Store, failpoint, now, test_pause, usable_dir};
-use aigit_core::{platform, request};
+use aigit_core::{platform, queue, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
@@ -1452,7 +1452,6 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
     }))
 }
 
-/// Start the program that works through the queue, unless one is running.
 /// Close the changes of this machine's work directories that are gone: git no
 /// longer has the directory (`git worktree remove`, or `git worktree prune`
 /// after it was deleted), or a new one under the same name has nothing of
@@ -1502,23 +1501,58 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     Ok(closed)
 }
 
-pub fn spawn_runner(store: &Store) {
+/// Start the program that works through the queue, unless one is running.
+pub fn spawn_runner(common: &Path, data_dir: &Path) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return; // tests drive the queue themselves
+    }
+    let ready = || -> Result<bool> {
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(data_dir.join("queue.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    };
+    match ready() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
+            return;
+        }
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let common = store.git.common.to_string_lossy().into_owned();
-    let log = store.dir.join("queue.log");
-    if let Err(e) = platform::spawn_detached(
-        &exe,
-        &["-C", &common, "queue", "run"],
-        &store.git.common,
-        &log,
-    ) {
+    let common_text = common.to_string_lossy().into_owned();
+    let log = data_dir.join("queue.log");
+    if let Err(e) =
+        platform::spawn_detached(&exe, &["-C", &common_text, "queue", "run"], common, &log)
+    {
         eprintln!("aigit: 没能启动队列处理程序：{e}");
     }
+}
+
+/// At command exit, resume work left queued or interrupted by a dead runner.
+/// Reuse the command's connection when it opened the center.
+pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
+    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
+        return;
+    }
+    let data_dir = common.join("aigit");
+    let has_work = || match store {
+        Some(store) => queue::has_work(&store.db),
+        None => queue::runner_needed(&data_dir),
+    };
+    if !spread && !has_work().unwrap_or(false) {
+        return;
+    }
+    spawn_runner(common, &data_dir);
 }
 
 fn wait_for(store: &Store, id: i64) -> Result<Value> {
@@ -1533,7 +1567,7 @@ fn wait_for(store: &Store, id: i64) -> Result<Value> {
             return Ok(entry);
         }
         if kicked.elapsed() > Duration::from_secs(2) {
-            spawn_runner(store); // does nothing while one is alive; takes over if it died
+            spawn_runner(&store.git.common, &store.dir);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < Duration::from_secs(2) {
@@ -1585,10 +1619,10 @@ pub fn land(
         store,
         json!({"op": "enqueue", "change": change, "version": version, "message": message}),
     )?;
-    spawn_runner(store);
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }
+    spawn_runner(&store.git.common, &store.dir);
     wd.pause()?;
     store.git.rest(); // the wait may be long, and asks git nothing
     let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));

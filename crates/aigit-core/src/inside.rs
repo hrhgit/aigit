@@ -8,6 +8,7 @@
 //! caller starts a git for it as before. Files in the work tree, the index
 //! and merges are never touched from here.
 use crate::git::{Ident, Located, Logged, is_id};
+use crate::platform::printed_path;
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::Kind;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
@@ -47,21 +48,6 @@ fn of_git(section: &gix::config::file::Metadata) -> bool {
         section.source,
         GitInstallation | System | Git | User | Local | Worktree | Env
     )
-}
-
-/// A path as git prints it.
-fn printed(path: &Path) -> Option<String> {
-    let text = path.to_str()?;
-    if !cfg!(windows) {
-        return Some(text.to_string());
-    }
-    // What Windows calls `\\?\C:\a\b` is `C:/a/b` to git, and
-    // `\\?\UNC\host\share` is `//host/share`.
-    let text = match text.strip_prefix(r"\\?\UNC\") {
-        Some(rest) => format!(r"\\{rest}"),
-        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
-    };
-    Some(text.replace('\\', "/"))
 }
 
 /// Where the repository around the directory `start` is: what
@@ -120,14 +106,14 @@ pub(crate) fn locate(start: &Path) -> Option<Located> {
                 }
                 dir = dir.parent()?;
             }
-            Some(printed(&top)?)
+            Some(printed_path(&top)?)
         }
         None => None,
     };
     Some(Located {
         top,
-        gitdir: printed(&gitdir)?,
-        common: printed(&common)?,
+        gitdir: printed_path(&gitdir)?,
+        common: printed_path(&common)?,
     })
 }
 
