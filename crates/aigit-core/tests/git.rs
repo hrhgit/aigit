@@ -707,6 +707,20 @@ fn the_library_finds_the_repository_where_git_does() {
         places.push((true, link.clone()));
         places.push((true, link.join("b")));
     }
+    #[cfg(windows)]
+    {
+        // A junction into the repository leads where a link does elsewhere.
+        let link = repo.root.join("junction");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(repo.dir().join("a"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        places.push((true, link.clone()));
+        places.push((true, link.join("b")));
+    }
     let mut answered = 0;
     for (must, place) in places {
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -967,4 +981,70 @@ fn a_repository_with_a_hook_on_refs_has_them_moved_by_git() {
     // which is once per command, and again after a rest.
     lib.rest();
     assert_eq!(moves(&one, &two), (3, false));
+}
+
+// 历史交叉合并、共同祖先不止一个时：git 库选的和 git 选的是同一个；谁是谁的祖先也一样。
+#[test]
+fn histories_that_cross_meet_at_the_same_commit_either_way() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("crossing");
+    repo.commit("one");
+    let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    let who = aigit_core::Ident {
+        name: "tester".into(),
+        email: "tester@example.invalid".into(),
+    };
+    // More of them when looking for a difference by hand.
+    let graphs = std::env::var("AIGIT_TEST_GRAPHS").ok();
+    let graphs: u64 = graphs.and_then(|n| n.parse().ok()).unwrap_or(3);
+    let mut seed: u64 = 20_261_205;
+    let mut below = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut several = 0;
+    for graph in 0..graphs {
+        // Nine commits, each on up to three of the earlier ones, with times
+        // that do not follow the order they were made in.
+        let mut commits: Vec<String> = vec![];
+        for n in 0..9u64 {
+            let mut parents: Vec<String> = vec![];
+            for _ in 0..below(4).min(n) {
+                let parent = commits[below(n) as usize].clone();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+            let parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+            let time = 1_700_000_000 + below(1000) as i64;
+            let message = format!(
+                "graph {graph} commit {n}
+"
+            );
+            let made = program.commit_tree(&tree, &parents, &message, &who, time);
+            commits.push(made.unwrap());
+        }
+        for a in &commits {
+            for b in &commits {
+                let (ours, theirs) = (lib.merge_base(a, b), program.merge_base(a, b));
+                assert_eq!(said(ours), said(theirs), "graph {graph}: {a} {b}");
+                let (ours, theirs) = (lib.is_ancestor(a, b), program.is_ancestor(a, b));
+                assert_eq!(said(ours), said(theirs), "graph {graph}: {a} {b}");
+            }
+        }
+        // How many pairs of the last four have more than one place to meet.
+        for (i, a) in commits.iter().enumerate().skip(5) {
+            for b in &commits[i + 1..] {
+                let all = repo.git_at(&repo.dir(), &["merge-base", "--all", a, b]);
+                several += usize::from(all.unwrap_or_default().lines().count() > 1);
+            }
+        }
+    }
+    assert!(several > 0, "the histories made here do cross");
+    assert_eq!(lib.started(), 0, "answered inside");
 }
