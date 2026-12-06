@@ -91,17 +91,19 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `kind` | 什么时候 | `data` 里有什么 |
 |---|---|---|
 | `opened` | 开始了一个新改动 | `name` 作者，`title` 标题 |
-| `version` | 改动发了新的一版 | `version` 这一版的提交，`base` 基线，`seq` 第几版 |
-| `conflict_found` | 这个改动和另一个改动撞上了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
-| `conflict_cleared` | 撞上的地方没有了 | `with` 同上 |
-| `enqueued` | 请求落地，进了队列 | `entry` 队列里的号，`version` |
-| `candidate` | 候选做好了 | `entry`，`candidate`，`main` |
-| `waiting` | 有程序说还要等 | `entry`，`message`，`by` 是哪个插件 |
+| `version` | 改动发了新的一版 | `version` 这一版的提交，`base` 基线，`tree` 版本的树，`seq` 第几版 |
+| `conflict_found` | 改动和主干或另一个改动撞上了，或撞上的文件变了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
+| `conflict_cleared` | 撞上的地方没有了 | `with` 同上，`paths` 是空数组 |
+| `branch_apart` | 对齐时发现分支和主干有冲突或没有共同祖先。同一分支在同一提交上遇到同一种问题时只通知一次 | `name` 分支名，`at` 分支的提交，`main` 主干的提交，`kind` 是 `conflict` 或 `unrelated`，`paths` 是冲突文件（`unrelated` 时为空数组） |
+| `enqueued` | 请求新入队、替换旧版本，或重试停在一边的请求 | `entry` 队列里的号。新入队和替换时有 `version`，替换时另有 `replaces`（旧版本的提交）。重试时有 `retry: true` |
+| `candidate` | 候选做好了 | `entry`，`version`，`candidate`，`main` |
+| `waiting` | 有程序说还要等 | `entry`，`version`，`message`。由登记的插件回答时有 `by`（插件名） |
 | `landed` | 落地了 | `version`，`main` 新的主干 |
-| `rejected` | 被退回 | `entry`，原因 |
-| `noop`、`canceled` | 内容已经在主干里；请求被取消 | `entry` |
+| `rejected` | 被退回 | `entry`，`version`，`reason`，`detail` 处理结果的详细信息 |
+| `noop` | 内容已经在主干里 | `entry`，`version`，`reason`，`detail` |
+| `canceled` | 请求被取消 | `entry` |
 | `closed` | 改动结束 | `reason` |
-| `main_advanced` | 主干动了 | `from`，`to`，`rewritten` 是不是被改写 |
+| `main_advanced` | 主干动了 | `from`，`to`，`rewritten` 表示第一父提交线是否被改写。`external` 是第一父提交线上新增的非落地提交数（缺少 `Aigit-Change` 或 `Aigit-Version`），改写时为 `null` |
 
 以后会有新的种类。不认识的种类跳过，不要当成出错。
 
