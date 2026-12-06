@@ -11,13 +11,15 @@ use aigit_core::{platform, request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STATE: &str = "aigit-work.json";
 const LOCK: &str = "aigit-work.lock";
+/// Held, shared, by a command that waits in the directory for its landing.
+const WAIT: &str = "aigit-wait.lock";
 const INDEX: &str = "aigit-index";
 
 /// What a work directory remembers between commands. Lives in its git directory.
@@ -37,6 +39,10 @@ pub struct State {
     pub unresolved: Vec<String>,
     /// Events up to here have been shown.
     pub cursor: i64,
+    /// Main was brought in here while no command was running here
+    /// (`catch_up`), and no command run here has said so yet: what the
+    /// files were based on before.
+    pub caught_up_from: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -61,10 +67,12 @@ pub struct WorkDir {
     pub git: Git,
     pub state: State,
     lock: Option<File>,
+    waiting: Option<File>,
     /// HEAD and the branch it is on. Asked once: while a command holds the
     /// directory's lock, it is the only program of ours that moves them.
-    /// (From outside the directory only what brings the branch `main`
-    /// forward moves them, and it holds this lock as well: `mirror.rs`.)
+    /// (From outside the directory only the queue runner moves them, when
+    /// it carries main to the directories, and it holds this lock as well:
+    /// `mirror.rs`.)
     at: RefCell<Option<(String, Option<String>)>>,
     ident: OnceCell<Ident>,
 }
@@ -140,6 +148,29 @@ fn seed_index(real: &Path, index: &Path) {
     }
 }
 
+/// Every file below a directory, as paths from `root`. A directory that is
+/// a repository of its own (it has a `.git`) is not gone into: git does not
+/// go into it either.
+fn files_below(root: &Path, dir: &str, found: &mut BTreeSet<String>) {
+    let here = root.join(dir);
+    if fs::symlink_metadata(here.join(".git")).is_ok() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(here) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_below(root, &path, found),
+            Ok(_) => {
+                found.insert(path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 fn lock_file(path: &Path) -> Result<File> {
     let file = File::options()
         .create(true)
@@ -158,19 +189,47 @@ impl WorkDir {
         Ok(WorkDir::held(store, root, gitdir, lock))
     }
 
-    /// The same, unless a command is running in that directory: then `None`.
+    /// The same, unless a command is at work in that directory: one is
+    /// running there, or one waits there for its landing (`pause`). Then `None`.
     pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
         let (root, gitdir) = WorkDir::find(store, start)?;
+        let taken = |lock: &File| match lock.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(Error::from(e)),
+        };
         let lock = File::options()
             .create(true)
             .write(true)
             .truncate(false)
             .open(gitdir.join(LOCK))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Some(WorkDir::held(store, root, gitdir, lock))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e.into()),
+        if taken(&lock)? {
+            return Ok(None);
         }
+        // With the directory held nobody can begin to wait in it: whoever
+        // does holds it until it waits. No such file: nobody ever waited here.
+        if let Ok(waiting) = File::open(gitdir.join(WAIT))
+            && taken(&waiting)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(WorkDir::held(store, root, gitdir, lock)))
+    }
+
+    /// Whether aigit has been put to work in the work directory around
+    /// `start`: `connect` made it, `sync` or `land` was run there, or a
+    /// version was recorded from there. Main is brought into such a directory as it moves
+    /// (`catch_up`); any other work tree of the repository is git's alone.
+    pub fn is_ours(store: &Store, start: &Path) -> bool {
+        WorkDir::find(store, start).is_ok_and(|(_, gitdir)| gitdir.join(STATE).is_file())
+    }
+
+    /// From now on this is a work directory of ours (`is_ours`).
+    pub fn enlist(&self) -> Result<()> {
+        if self.gitdir.join(STATE).is_file() {
+            return Ok(());
+        }
+        self.save()
     }
 
     /// The top of the work tree around `start`, and its git directory.
@@ -190,6 +249,7 @@ impl WorkDir {
             gitdir,
             state: State::default(),
             lock: Some(lock),
+            waiting: None,
             at: RefCell::new(None),
             ident: OnceCell::new(),
         };
@@ -235,13 +295,24 @@ impl WorkDir {
         Ok(())
     }
 
-    /// Let other commands use this directory while we wait for something slow.
-    fn pause(&mut self) {
+    /// Let other commands use this directory while we wait for something
+    /// slow. Whoever comes from outside to move the files finds it taken all
+    /// the same (`open_if_free`): a command is at work here.
+    fn pause(&mut self) -> Result<()> {
+        let waiting = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.gitdir.join(WAIT))?;
+        waiting.lock_shared()?; // shared: a second command may come to wait here too
+        self.waiting = Some(waiting);
         self.lock = None;
+        Ok(())
     }
 
     fn resume(&mut self) -> Result<()> {
         self.lock = Some(lock_file(&self.gitdir.join(LOCK))?);
+        self.waiting = None;
         self.load();
         self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
@@ -371,6 +442,21 @@ impl WorkDir {
         }
         test_edit(&self.root);
         let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
+        let lost = self.ignored_in_the_way(from, to, &index)?;
+        if !lost.is_empty() {
+            // A directory that is in the way may hold very many.
+            let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
+            let more = match lost.len() - named.len() {
+                0 => String::new(),
+                more => format!("，还有 {more} 个"),
+            };
+            let text = format!(
+                "没有动文件：这些位置上有被 git 忽略的文件，而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}{more}。把它们挪走或者删掉之后再运行",
+                named.join("、")
+            );
+            let data = json!({"ignored": named, "ignored_count": lost.len()});
+            return Err(Error::new("changed", text).with(data));
+        }
         let out = self.git.exec(
             &["read-tree", "-m", "-u", from, to],
             &[("GIT_INDEX_FILE", index.as_str())],
@@ -388,6 +474,54 @@ impl WorkDir {
         // changes nothing.
         failpoint("merge_files");
         Ok(())
+    }
+
+    /// What git ignores here and does not track, lying where `to` puts a
+    /// file that `from` has not. Git writes over such files without a word
+    /// (what is ignored may be thrown away, to git), and no snapshot has
+    /// them: they would be gone for good. Git is asked only if something is
+    /// there at all, which is seldom.
+    fn ignored_in_the_way(&self, from: &str, to: &str, index: &str) -> Result<Vec<String>> {
+        let mut there = BTreeSet::new();
+        for path in self.git.added(from, to)? {
+            // The first thing on the way to the path that is not a
+            // directory; or, where the path itself is a directory here, all
+            // that is in it.
+            let mut at = String::new();
+            for part in path.split('/') {
+                if !at.is_empty() {
+                    at.push('/');
+                }
+                at.push_str(part);
+                match fs::symlink_metadata(self.root.join(&at)) {
+                    Ok(found) if !found.is_dir() => {
+                        there.insert(at);
+                        break;
+                    }
+                    Ok(_) if at.len() == path.len() => files_below(&self.root, &at, &mut there),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if there.is_empty() {
+            return Ok(vec![]);
+        }
+        // Of those, the ones git does not track and ignores: it tells.
+        let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
+        let ask = ["check-ignore", "--stdin", "-z"];
+        let out = self
+            .git
+            .exec(&ask, &[("GIT_INDEX_FILE", index)], Some(&asked))?;
+        let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
+        match out.code {
+            0 => Ok(named().map(str::to_string).collect()),
+            1 => Ok(vec![]),
+            _ => err(
+                "git",
+                format!("git check-ignore 失败：{}", out.stderr.trim()),
+            ),
+        }
     }
 
     /// Git moves it: it reads where the branch is while it holds the lock
@@ -698,6 +832,7 @@ enum Adopt {
 pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
     wd.check_idle()?;
     wd.check_resolved()?;
+    wd.enlist()?;
     let mut out = Outcome::default();
     let mut force = force;
     let mut main = store.reconcile()?;
@@ -822,6 +957,67 @@ pub fn publish_only(store: &Store, wd: &mut WorkDir, force: bool) -> Result<Valu
     )
 }
 
+/// Main has moved and no command is running here: bring it into the files,
+/// as `sync` run here would, but only into files this directory has not
+/// changed itself. If a file changed here would have to be written, or main
+/// and this directory conflict, nothing here is changed at all: that is left
+/// to whoever works here. Returns whether main was brought in.
+///
+/// Nothing is recorded for the directory's change and it is not closed: what
+/// a directory tells the center is told by commands run in it.
+pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
+    // Half way through something: for a command run here to finish.
+    if wd.midway().is_some() {
+        return Ok(false);
+    }
+    // No telling what the files are based on (no commit yet, a history of
+    // its own, HEAD on a ref of ours): nothing to bring main into.
+    let Ok(base) = wd.base(store) else {
+        return Ok(false);
+    };
+    if store.git.ref_commit(MAIN)?.as_deref() == Some(base.as_str()) {
+        return Ok(false);
+    }
+    // Its landing is waiting in the queue. The command that asked for it
+    // takes main in when that is done, or the next one run here does.
+    if let Some(change) = &wd.state.change {
+        let st = ask(store, json!({"op": "status", "change": change}))?;
+        let waiting = ["queued", "asking", "landing"];
+        if waiting.iter().any(|state| st["queue"]["state"] == *state) {
+            return Ok(false);
+        }
+    }
+    let tree = wd.snapshot()?;
+    let m = ask(
+        store,
+        json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
+    )?;
+    let (main, merged) = (text(&m["main"]), text(&m["tree"]));
+    if main == base || !strings(&m["conflicts"]).is_empty() {
+        return Ok(false);
+    }
+    // The files that would be written, and the files changed here.
+    let written = store.git.changed_paths(&tree, &merged)?;
+    let own = store.git.changed_paths(&text(&m["base_tree"]), &tree)?;
+    let own: HashSet<String> = own.into_iter().collect();
+    if written.iter().any(|path| own.contains(path)) {
+        return Ok(false);
+    }
+    match wd.apply(&tree, &merged) {
+        // A file was touched just now, or one git does not track is in the way.
+        Err(e) if e.code == "changed" => return Ok(false),
+        other => other?,
+    }
+    wd.state.merging = Some(Merging {
+        main,
+        head: wd.head()?,
+    });
+    wd.state.caught_up_from.get_or_insert(base);
+    wd.save()?;
+    wd.finalize(store, &merged)?;
+    Ok(true)
+}
+
 /// What the directory and its change look like now.
 pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Result<Value> {
     test_pause("report");
@@ -834,6 +1030,12 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         .or(out.closed.as_ref().map(|c| c.0.clone()));
     let mut status = Value::Null;
     let mut events = vec![];
+    // Said by every report until one that reads (`sync`, `land`) has said it.
+    let caught_up_from = wd.state.caught_up_from.clone();
+    let mut noted = read && caught_up_from.is_some();
+    if noted {
+        wd.state.caught_up_from = None;
+    }
     if let Some(change) = &change {
         status = ask(store, json!({"op": "status", "change": change}))?;
         let ev = ask(
@@ -844,8 +1046,11 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         events.retain(|e| e["kind"] != "main_advanced");
         if read {
             wd.state.cursor = ev["next"].as_i64().unwrap_or(wd.state.cursor);
-            wd.save()?;
+            noted = true;
         }
+    }
+    if noted {
+        wd.save()?;
     }
     Ok(json!({
         "workdir": wd.root.to_string_lossy(),
@@ -854,6 +1059,7 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "base": base,
         "behind": base != main,
         "merged": out.merged,
+        "caught_up_from": caught_up_from,
         "published": out.published,
         "pending": out.pending,
         "unresolved": wd.state.unresolved,
@@ -955,9 +1161,10 @@ pub fn land(
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }
-    wd.pause();
+    wd.pause()?;
     store.git.rest(); // the wait may be long, and asks git nothing
     let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));
+    test_pause("landed");
     wd.resume()?;
     let entry = waited?;
     match entry["state"].as_str().unwrap_or("") {

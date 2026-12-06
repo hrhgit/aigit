@@ -237,8 +237,9 @@ impl Inside {
     }
 
     /// The files that differ between two trees, in path order, each with
-    /// whether it is a submodule pointer on either side.
-    pub(crate) fn changed(&self, a: &str, b: &str) -> Option<Vec<(Vec<u8>, bool)>> {
+    /// whether it is a submodule pointer on either side, and whether `a` has
+    /// no file there (only `b` has).
+    pub(crate) fn changed(&self, a: &str, b: &str) -> Option<Vec<(Vec<u8>, bool, bool)>> {
         use gix::diff::tree::recorder::Change::*;
         let hash = self.repo.object_hash();
         let old = self.find(a)?.peel_to_kind(Kind::Tree).ok()?;
@@ -252,21 +253,25 @@ impl Inside {
             &mut seen,
         )
         .ok()?;
-        let mut files: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
+        let mut files: BTreeMap<Vec<u8>, (bool, bool)> = BTreeMap::new();
         for change in seen.records {
-            let (path, modes) = match change {
+            // `came`: there was no file at this path in `a`.
+            let (path, modes, came) = match change {
                 Addition {
                     entry_mode, path, ..
-                }
-                | Deletion {
+                } => (path, [Some(entry_mode), None], true),
+                Deletion {
                     entry_mode, path, ..
-                } => (path, [Some(entry_mode), None]),
+                } => (path, [Some(entry_mode), None], false),
                 Modification {
                     previous_entry_mode,
                     entry_mode,
                     path,
                     ..
-                } => (path, [Some(previous_entry_mode), Some(entry_mode)]),
+                } => {
+                    let came = previous_entry_mode.is_tree();
+                    (path, [Some(previous_entry_mode), Some(entry_mode)], came)
+                }
             };
             // Directories are not listed, only what is in them.
             let mut sides = modes.into_iter().flatten().filter(|mode| !mode.is_tree());
@@ -274,9 +279,16 @@ impl Inside {
                 continue;
             };
             let link = first.is_commit() || sides.any(|mode| mode.is_commit());
-            *files.entry(path.into()).or_default() |= link;
+            let file = files.entry(path.into()).or_insert((false, true));
+            file.0 |= link;
+            file.1 &= came;
         }
-        Some(files.into_iter().collect())
+        Some(
+            files
+                .into_iter()
+                .map(|(path, (link, came))| (path, link, came))
+                .collect(),
+        )
     }
 
     /// The commits on the first-parent line after `from` (or from the very

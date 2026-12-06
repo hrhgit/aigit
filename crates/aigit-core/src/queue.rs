@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 use std::fs::{self, File, TryLockError};
 use std::time::{Duration, Instant};
 
+/// Set for the pre-land hook, and so for whatever it starts. A command of
+/// ours that waited there for the queue would wait for the runner, which
+/// is waiting for the hook.
+pub const IN_HOOK: &str = "AIGIT_HOOK";
+
 /// How often a candidate may be rebuilt because main moved under it.
 const MAX_ATTEMPTS: i64 = 20;
 
@@ -476,6 +481,7 @@ fn ask_hook(
     cmd.current_dir(&store.dir)
         .env("GIT_DIR", &store.git.common)
         .env("AIGIT_DIR", &store.dir)
+        .env(IN_HOOK, "pre-land")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .stdin(File::open(&inp)?)

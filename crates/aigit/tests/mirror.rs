@@ -681,7 +681,7 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     let repo = lab.repo();
     let seen = || {
         let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        let ask = "SELECT value FROM meta WHERE key='branch_seen'";
+        let ask = "SELECT value FROM meta WHERE key='branch_seen:main'";
         db.query_row(ask, [], |r| r.get::<_, String>(0)).unwrap()
     };
     assert_eq!(seen(), lab.main(), "noted when the center was made");
@@ -785,4 +785,143 @@ fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
     assert!(said.contains("AIGIT_NESTED"), "says how: {said}");
     // The same command outside any hook is not affected.
     assert_eq!(mirror(&lab, &repo)["state"], "level");
+}
+
+// 一条命令刚读了“上次对齐的位置”，处理程序就把分支带到了新主干：这条命令接着读到的是带过之后的分支，
+// 两边已经对齐。要是先读分支、后读记下的位置，带之前的旧分支会被当成“有人用 git 把分支退回去了”，主干跟着退。
+#[test]
+fn a_branch_brought_forward_meanwhile_is_not_taken_for_one_put_back() {
+    let lab = Lab::new("m-look");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("look={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["ls"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the command to have begun to look", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        lab.ok(&repo, &["queue", "run"]);
+        assert_eq!(lab.branch_main(), lab.main(), "brought forward meanwhile");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = looking.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(lab.main_line("f.txt", 2), "two", "the landing is on main");
+    assert_eq!(lab.commits_on_main(), 2);
+    assert_eq!(lab.branch_main(), lab.main());
+    let moves = moves_of_main(&lab);
+    assert!(
+        moves.iter().all(|e| e["data"]["rewritten"] == false),
+        "{moves:?}"
+    );
+}
+
+// 检出 main 的目录里有个被 git 忽略的文件，落地的内容在同一个位置有了文件：git 平时会直接盖掉被忽略的
+// 文件，带动分支时不让它盖。分支留在原地，说明原因；把文件挪走之后跟上。
+#[test]
+fn an_ignored_file_in_the_way_is_not_written_over() {
+    let lab = Lab::new("m-ignored");
+    let repo = lab.repo();
+    lab.write(&repo, ".gitignore", "local.txt\n");
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.write(&repo, "local.txt", "kept here only\n");
+    lab.write(&w1, "local.txt", "landed\n");
+    lab.git(&w1, &["add", "-f", "local.txt"]);
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.on_main("local.txt"), "landed");
+    assert_eq!(lab.read(&repo, "local.txt"), "kept here only\n");
+    assert_eq!(lab.branch_main(), start);
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["state"], "behind", "{m}");
+    assert!(m["why"].as_str().unwrap_or("").contains("local.txt"), "{m}");
+
+    fs::rename(repo.join("local.txt"), lab.root.join("aside.txt")).unwrap();
+    lab.settle();
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.read(&repo, "local.txt"), "landed\n");
+}
+
+// 把 aigit.main 改成另一个分支：给原来那个分支记下的位置不算数。新分支落后主干就被带上来，主干不往回退。
+#[test]
+fn naming_another_branch_does_not_take_main_back() {
+    let lab = Lab::new("m-rename");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.git(&repo, &["branch", "feature"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    let main = lab.main();
+    lab.git(&repo, &["config", "aigit.main", "feature"]);
+    lab.ok(&w1, &["status"]);
+    lab.settle();
+    assert_eq!(lab.main(), main, "main stays where it is");
+    assert_eq!(lab.count("landed", None), 1);
+    assert_eq!(
+        lab.git(&repo, &["rev-parse", "feature"]),
+        main,
+        "the branch named now is brought to main"
+    );
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["branch"], "feature", "{m}");
+    assert_eq!(m["state"], "level", "{m}");
+}
+
+// 检出 main 的目录被直接删掉了（没有 git worktree prune）：git 还列着它，但它已经不在了。
+// 分支当作没人检出，照样带上来。
+#[test]
+fn a_work_tree_that_is_gone_does_not_hold_the_branch_back() {
+    let lab = Lab::new("m-gone");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.git(&repo, &["checkout", "-q", "--detach"]);
+    let gone = lab.root.join("gone");
+    let path = gone.to_str().unwrap();
+    lab.git(&repo, &["worktree", "add", "-q", path, "main"]);
+    fs::remove_dir_all(&gone).unwrap();
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(mirror(&lab, &w1)["state"], "level");
+}
+
+// 配置的分支是个指向别处的符号引用：不当成“没有这个分支”悄悄过去。每条命令在标准错误里说，
+// status 里也说；命令自己的事照常做完，两个名字都不动。
+#[test]
+fn a_branch_that_points_elsewhere_is_said_to_be_one() {
+    let lab = Lab::new("m-symbolic");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.git(&repo, &["checkout", "-q", "-b", "other"]);
+    lab.git(
+        &repo,
+        &["symbolic-ref", "refs/heads/main", "refs/heads/other"],
+    );
+    let other = lab.git(&repo, &["rev-parse", "other"]);
+    let r = lab.run(&w1, &["status"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(r.err.contains("符号引用"), "{}", r.err);
+    assert_eq!(r.json["mirror"]["state"], "bad_ref", "{}", r.out);
+    assert!(lab.text(&w1, &["status"]).contains("没有和主干对齐"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.git(&repo, &["rev-parse", "other"]), other);
 }

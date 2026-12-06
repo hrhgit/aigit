@@ -649,6 +649,7 @@ fn same_second_same_size_edits_are_seen() {
 fn an_interrupted_merge_is_finished_by_the_next_run() {
     for point in ["merge_files", "merge_index", "merge_head"] {
         let lab = Lab::new(point);
+        lab.no_follow();
         let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
         // w1 has a commit of its own; w3 has only uncommitted work.
         lab.set_line(&w1, "f.txt", 2, "committed");
@@ -1084,6 +1085,7 @@ fn everything_works_with_one_git_per_question() {
 #[test]
 fn a_branch_switched_to_during_a_command_is_the_one_that_moves() {
     let lab = Lab::new("switched");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();
     let was = lab.branch(&w1);
@@ -1130,6 +1132,7 @@ fn a_branch_switched_to_during_a_command_is_the_one_that_moves() {
 #[test]
 fn replaced_objects_are_not_looked_at() {
     let lab = Lab::new("replace");
+    lab.no_follow();
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.write(&w1, "new.txt", "real\n");
@@ -1368,4 +1371,43 @@ fn a_head_put_on_main_itself_is_refused() {
     assert!(landed(&lab.ok(&repo, &["land"])));
     assert_eq!(lab.on_main("g.txt"), "edited");
     assert_eq!(lab.branch_main(), lab.main());
+}
+
+// 被 git 忽略的文件挡在主干新增文件的位置上：git 自己会直接盖掉，aigit 不让。说明是哪些，一个文件都不改；
+// 挪走之后照常并入。
+#[test]
+fn an_ignored_file_in_the_way_is_not_written_over() {
+    let lab = Lab::new("ignored-way");
+    lab.no_follow();
+    let repo = lab.repo();
+    lab.write(&repo, ".gitignore", "local.txt\ncache/\n");
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w2, "local.txt", "kept here only\n");
+    lab.write(&w2, "cache/x", "kept too\n");
+    lab.write(&w1, "local.txt", "landed\n");
+    lab.write(&w1, "cache", "a file on main\n");
+    lab.write(&w1, "new.txt", "new\n");
+    lab.git(&w1, &["add", "-f", "local.txt"]);
+    assert!(landed(&lab.ok(&w1, &["land"])));
+
+    let r = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
+    assert_eq!(
+        strings(&r.json["data"]["ignored"]),
+        ["cache/x", "local.txt"],
+        "{}",
+        r.out
+    );
+    assert_eq!(r.json["data"]["ignored_count"], 2, "{}", r.out);
+    assert_eq!(lab.read(&w2, "local.txt"), "kept here only\n");
+    assert_eq!(lab.read(&w2, "cache/x"), "kept too\n");
+    assert!(!w2.join("new.txt").exists(), "not one file was changed");
+
+    fs::rename(w2.join("local.txt"), lab.root.join("aside.txt")).unwrap();
+    fs::remove_dir_all(w2.join("cache")).unwrap();
+    assert_eq!(lab.ok(&w2, &["sync"])["merged"], true);
+    assert_eq!(lab.read(&w2, "local.txt"), "landed\n");
+    assert_eq!(lab.read(&w2, "cache"), "a file on main\n");
 }

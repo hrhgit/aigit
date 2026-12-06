@@ -646,22 +646,37 @@ impl Git {
     /// What differs between two trees: each path, and whether it is a
     /// submodule pointer on either side.
     pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+        let files = self.differing(a, b)?;
+        Ok(files.into_iter().map(|file| (file.0, file.1)).collect())
+    }
+
+    /// The files that tree `b` has where tree `a` has none.
+    pub fn added(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        let files = self.differing(a, b)?.into_iter();
+        Ok(files.filter(|file| file.2).map(|file| file.0).collect())
+    }
+
+    /// Per file that differs: the path, whether it is a submodule pointer on
+    /// either side, and whether `a` has no file there.
+    fn differing(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {
         if a == b {
             return Ok(vec![]);
         }
         let ask = || {
             let files = match self.inside(|lib| lib.changed(a, b)) {
                 Some(files) => {
-                    let text = |(path, link)| String::from_utf8(path).map(|path| (path, link));
+                    let text =
+                        |(path, link, came)| String::from_utf8(path).map(|path| (path, link, came));
                     let files: std::result::Result<Vec<_>, _> =
                         files.into_iter().map(text).collect();
                     files.or_else(|_| unreadable_name())?
                 }
                 None => self.changed_says_git(a, b)?,
             };
-            // Remembered as one text: per file a mark, the path, and a NUL.
-            let mark = |(path, link): &(String, bool)| {
-                format!("{}{path}\0", if *link { 'L' } else { '-' })
+            // Remembered as one text: per file two marks, the path, and a NUL.
+            let mark = |(path, link, came): &(String, bool, bool)| {
+                let (link, came) = (if *link { 'L' } else { '-' }, if *came { '+' } else { '-' });
+                format!("{link}{came}{path}\0")
             };
             Ok(Some(files.iter().map(mark).collect::<String>()))
         };
@@ -673,11 +688,14 @@ impl Git {
         .unwrap_or_default();
         Ok(text
             .split_terminator('\0')
-            .map(|file| (file[1..].to_string(), file.starts_with('L')))
+            .map(|file| {
+                let marks = file.as_bytes();
+                (file[2..].to_string(), marks[0] == b'L', marks[1] == b'+')
+            })
             .collect())
     }
 
-    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {
         let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
         let out = self.exec(&args, &[], None)?;
         if out.code != 0 {
@@ -692,7 +710,7 @@ impl Git {
                 .split(' ')
                 .take(2)
                 .any(|mode| mode.trim_start_matches(':') == "160000");
-            files.push((path.to_string(), link));
+            files.push((path.to_string(), link, meta.ends_with(" A")));
         }
         Ok(files)
     }

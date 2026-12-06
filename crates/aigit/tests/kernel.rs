@@ -1105,19 +1105,20 @@ fn a_burst_moves_main_and_nothing_else() {
 }
 
 // 开着的时候（默认）：一批落地做完，main 分支被往前带一次，不是每落一个带一次。
-// 那个目录里没提交的修改留着，别的分支和标签不动。
+// 那个目录里没提交的修改留着，别的分支和标签不动（各个工作目录自己的分支跟上主干，见 tests/spread.rs）。
 #[test]
 fn a_burst_brings_the_branch_forward_once() {
     let lab = Lab::new("burst-follow");
     let repo = lab.repo();
     lab.write(&repo, "g.txt", "local\n");
     lab.git(&repo, &["tag", "v1"]);
+    lab.git(&repo, &["branch", "side"]);
     for i in 0..5 {
         let w = lab.connect(&format!("w{i}"));
         lab.write(&w, &format!("p{i}.txt"), &format!("from {i}\n"));
         lab.quiet(&w, &["land", "--no-wait"]);
     }
-    let others = || lab.git(&repo, &["for-each-ref", "refs/heads/aigit", "refs/tags"]);
+    let others = || lab.git(&repo, &["for-each-ref", "refs/heads/side", "refs/tags"]);
     let moves = || lab.git(&repo, &["reflog", "show", "--format=%gs", "HEAD"]);
     let (before, moved) = (others(), moves().lines().count());
     let r = lab.ok(&repo, &["queue", "run"]);
@@ -1485,4 +1486,30 @@ fn a_request_git_refuses_is_returned_in_gits_words() {
     let e = lab.entry(third["entry"].as_i64().unwrap());
     assert_eq!(e["state"], "landed", "{e}");
     assert_eq!(lab.main_line("f.txt", 6), "six");
+}
+
+// pre-land hook 里运行等落地的 aigit land：它等的是正在等这个 hook 的队列，等不到。直接拒绝，不等到 hook 超时。
+// 加 --no-wait 的可以：请求排在后面，这一个落完再处理。
+#[test]
+fn land_run_by_the_pre_land_hook_does_not_wait_for_the_queue() {
+    let lab = Lab::new("hook-land");
+    // Were it to wait after all, the hook is stopped after this long.
+    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "20"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w2, "other.txt", "other\n");
+    let said = lab.root.join("said.txt");
+    let aigit = common::AIGIT;
+    let (dir, said_in) = (w2.display(), said.display());
+    lab.hook(&format!(
+        "cat > /dev/null\n'{aigit}' -C '{dir}' --json land > '{said_in}' 2>&1\n'{aigit}' -C '{dir}' --json land --no-wait >> '{said_in}' 2>&1\nexit 0"
+    ));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let started = Instant::now();
+    let r = lab.ok(&w1, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert!(started.elapsed() < Duration::from_secs(15), "nobody waited");
+    lab.settle();
+    let said = std::fs::read_to_string(&said).unwrap();
+    assert!(said.contains("\"error\":\"nested\""), "{said}");
+    assert_eq!(lab.read(&lab.repo(), "other.txt"), "other\n", "{said}");
 }

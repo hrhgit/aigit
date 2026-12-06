@@ -72,6 +72,7 @@ impl Lab {
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for k in [
             "AIGIT_FAILPOINT",
+            "AIGIT_HOOK",
             "AIGIT_NESTED",
             "AIGIT_NO_RUNNER",
             "AIGIT_TEST_EDIT",
@@ -177,6 +178,12 @@ impl Lab {
             &[("AIGIT_NO_RUNNER", "1")],
             Some(&req.to_string()),
         )
+    }
+
+    /// No directory moves by itself (tests/mirror.rs, tests/spread.rs): for
+    /// tests of what `sync` does when it is the one to bring main in.
+    pub fn no_follow(&self) {
+        self.git(&self.repo(), &["config", "aigit.follow", "false"]);
     }
 
     pub fn connect(&self, name: &str) -> PathBuf {
@@ -318,13 +325,20 @@ impl Drop for Lab {
             return;
         }
         // A queue runner started by the last command may still be at work. It
-        // holds the queue lock until it is done; removed under it, the
-        // directory would come back half made.
-        if let Ok(lock) = fs::File::open(self.data().join("queue.lock")) {
-            let until = Instant::now() + Duration::from_secs(10);
-            while lock.try_lock().is_err() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
-            }
+        // holds the queue lock while it works the queue, and then the other
+        // while it goes through the work directories; removed under it, the
+        // directory would come back half made. Free twice running: it holds
+        // neither for a moment in between.
+        let free = |name: &str| {
+            let lock = fs::File::open(self.data().join(name));
+            lock.map_or(true, |lock| lock.try_lock().is_ok())
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut quiet = 0;
+        while quiet < 2 && Instant::now() < until {
+            let both = free("queue.lock") && free("spread.lock");
+            quiet = if both { quiet + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::remove_dir_all(&self.root);
     }

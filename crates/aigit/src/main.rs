@@ -268,6 +268,9 @@ fn run(cli: Cli) -> Result<Out> {
                 .at(&dir)
                 .run(&["worktree", "add", "-q", "-b", &branch, &target, &main])?;
             let target = store.git.at(&path).run(&["rev-parse", "--show-toplevel"])?;
+            // A work directory of ours from the start: main is brought into it
+            // as it moves.
+            WorkDir::open(&store, &path)?.enlist()?;
             out(
                 json!({"path": target, "branch": branch, "base": main}),
                 format!("已建好工作目录 {target}（分支 {branch}）"),
@@ -287,6 +290,13 @@ fn run(cli: Cli) -> Result<Out> {
             no_wait,
             describe: d,
         } => {
+            if !no_wait && std::env::var_os(queue::IN_HOOK).is_some() {
+                let text = format!(
+                    "这条 aigit land 是从 pre-land hook 里运行的。它要等队列处理它的请求，而处理队列的程序正在等这个 hook 跑完，等不到。在 hook 里用 aigit land --no-wait：请求排在后面，hook 结束之后处理。放到后台、hook 结束后才运行的程序，去掉环境变量 {}",
+                    queue::IN_HOOK
+                );
+                return err("nested", text);
+            }
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
@@ -415,11 +425,24 @@ fn run(cli: Cli) -> Result<Out> {
                             eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
                         }
                     };
-                    let r = queue::run(&store, &after)?;
+                    let mut r = queue::run(&store, &after)?;
+                    // With the queue worked through and let go of, main goes
+                    // to the work directories nobody is at work in.
+                    if r["running"] == false {
+                        match mirror::spread(&store) {
+                            Ok(dirs) => r["brought"] = json!(dirs),
+                            Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
+                        }
+                    }
                     let text = if r["running"] == true {
                         "已经有一个处理程序在跑".to_string()
                     } else {
-                        format!("处理了 {} 个请求", r["processed"])
+                        let dirs = r["brought"].as_array().map_or(0, Vec::len);
+                        let more = match dirs {
+                            0 => String::new(),
+                            n => format!("，把主干并进了 {n} 个工作目录"),
+                        };
+                        format!("处理了 {} 个请求{more}", r["processed"])
                     };
                     out(r, text)
                 }
@@ -608,6 +631,7 @@ fn mirror_line(m: &Value) -> Option<String> {
             "分支 {name} 上的新提交和主干有冲突，没有并入主干：{}。在检出 {name} 的目录里运行 git merge aigit/main，解决后提交，两边就对齐了。",
             paths(&m["paths"])
         )),
+        "bad_ref" => Some(format!("分支 {name} 没有和主干对齐：{}", s(&m["why"]))),
         "unrelated" => Some(format!(
             "分支 {name} 和主干没有共同的历史，aigit 不会让它们对齐。"
         )),
@@ -640,6 +664,12 @@ fn work_text(r: &Value) -> String {
     }
     if r["merged"] == true {
         lines.push("已把新内容并进文件。".to_string());
+    }
+    if r["caught_up_from"].is_string() {
+        lines.push(format!(
+            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {}）。",
+            short(&r["caught_up_from"])
+        ));
     }
     let pending = paths(&r["pending"]);
     let unresolved = paths(&r["unresolved"]);

@@ -475,6 +475,8 @@ fn the_library_and_the_program_say_the_same() {
             assert_eq!(said(ours), said(theirs), "{pair}");
             let (ours, theirs) = (lib.changed(a, b), program.changed(a, b));
             assert_eq!(said(ours), said(theirs), "{pair}");
+            let (ours, theirs) = (lib.added(a, b), program.added(a, b));
+            assert_eq!(said(ours), said(theirs), "{pair}");
         }
     }
     let mut lines = 0;
@@ -1107,4 +1109,48 @@ fn repositories_out_of_the_ordinary_are_left_to_git() {
         assert_eq!(other.started(), 1, "{kind}");
     }
     assert!(made > 0, "this git makes neither kind");
+}
+
+/// What only the second tree has: a file that came, not one that changed or
+/// went. Where a file became a directory it is what is in the directory;
+/// where a directory became a file, the file.
+#[test]
+fn added_is_what_the_second_tree_has_and_the_first_has_not() {
+    let repo = Repo::new("added");
+    let put = |path: &str, text: &str| {
+        let file = repo.dir().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    };
+    put("f.txt", "one\n");
+    put("gone.txt", "x\n");
+    put("swap", "a file\n");
+    put("dir/inner.txt", "in a directory\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "one"]);
+    let one = repo.git(&["rev-parse", "HEAD"]);
+    put("f.txt", "changed\n");
+    put("new/z.txt", "z\n");
+    fs::remove_file(repo.dir().join("gone.txt")).unwrap();
+    fs::remove_file(repo.dir().join("swap")).unwrap();
+    put("swap/inner.txt", "now a directory\n");
+    fs::remove_dir_all(repo.dir().join("dir")).unwrap();
+    put("dir", "now a file\n");
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "two"]);
+    let two = repo.git(&["rev-parse", "HEAD"]);
+    for how in BOTH {
+        let git = repo.open(how);
+        assert_eq!(
+            git.added(&one, &two).unwrap(),
+            ["dir", "new/z.txt", "swap/inner.txt"],
+            "{how:?}"
+        );
+        assert_eq!(
+            git.added(&two, &one).unwrap(),
+            ["dir/inner.txt", "gone.txt", "swap"],
+            "{how:?}"
+        );
+        assert_eq!(git.added(&one, &one).unwrap(), [""; 0], "{how:?}");
+    }
 }

@@ -14,34 +14,54 @@
 //!   nothing is changed and it is said; whoever works on the branch settles
 //!   it there with git.
 //!
-//! None of this is kernel: the kernel moves main and knows of no branch.
-use crate::workdir::WorkDir;
+//! The work directories follow main as well (`spread`): when the queue has
+//! been worked through, main is brought into every directory aigit has
+//! been put to work in and nobody is at work in just then, as far as that
+//! writes no file changed there.
+//!
+//! None of this is kernel: the kernel moves main and knows of no branch
+//! and of no work directory.
+use crate::workdir::{self, WorkDir};
 use aigit_core::error::Result;
 use aigit_core::queue;
 use aigit_core::store::{MAIN, Store, event, meta_get, meta_set, now, test_pause, usable_dir};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// Where the branch was when it and main were last level.
+/// Where the branch was when it and main were last level. Kept per branch:
+/// what is remembered of one says nothing of another that `aigit.main` is
+/// made to name later.
 const SEEN: &str = "branch_seen";
 /// What was found for one pair of positions, so that it is neither worked
 /// out nor told again until one of the two moves.
 const NOTE: &str = "branch_note";
 /// One program at a time brings the branch forward.
 const LOCK: &str = "branch.lock";
+/// Main as it was when the work directories were last gone through.
+const SPREAD: &str = "spread_seen";
+/// One program at a time goes through them.
+const SPREAD_LOCK: &str = "spread.lock";
+/// A command found running in a work directory is waited for this long,
+/// once the other directories are done. Commands are short, and the one
+/// likeliest to be found running is the `land` that has just been told
+/// its landing is in.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 fn branch_ref(store: &Store) -> String {
     format!("refs/heads/{}", store.main_branch)
 }
 
-/// Where the branch is. `None`: there is none, or it is not a plain branch
-/// (a symbolic ref); then there is nothing to keep level.
+fn seen_key(store: &Store) -> String {
+    format!("{SEEN}:{}", store.main_branch)
+}
+
+/// Where the branch is. `None`: there is none; then there is nothing to
+/// keep level. A branch that is a symbolic ref is an error (`bad_ref`), as
+/// it is for main: to move it would be to move what it points at.
 fn branch_at(store: &Store) -> Result<Option<String>> {
-    match store.git.ref_commit(&branch_ref(store)) {
-        Err(e) if e.code == "bad_ref" => Ok(None),
-        other => other,
-    }
+    store.git.ref_commit(&branch_ref(store))
 }
 
 fn note(store: &Store) -> Option<Value> {
@@ -93,9 +113,10 @@ fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
         return Ok(());
     }
     test_pause("seen");
+    let key = seen_key(store);
     store.write(|db| {
-        if meta_get(db, SEEN)?.as_deref() == was {
-            meta_set(db, SEEN, at)?;
+        if meta_get(db, &key)?.as_deref() == was {
+            meta_set(db, &key, at)?;
         }
         Ok(())
     })
@@ -134,20 +155,29 @@ fn merge(store: &Store, main: &str, branch: &str) -> Result<Option<String>> {
 
 /// Git's side: bring into main what the branch has got since the two were
 /// last level. Returns `(main, branch)` when it is the branch that is behind.
-fn take_in(store: &Store) -> Result<Option<(String, String)>> {
+/// `moved` is set when main was moved.
+fn take_in(store: &Store, moved: &mut bool) -> Result<Option<(String, String)>> {
     let git = &store.git;
     // Main is moved only from where it was read. If someone else has moved
     // it meanwhile, look again.
     for _ in 0..4 {
-        let Some(branch) = branch_at(store)? else {
-            return Ok(None);
-        };
+        // What is remembered is read first and the branch last. It is
+        // written when the branch has been brought to main, and nothing of
+        // ours ever takes the branch back; so a branch found, by a later
+        // read, off the main that is remembered was put there by git. Read
+        // the other way round, the branch as it was before another command
+        // brought it forward would pass for one that git had put back, and
+        // main would be taken back to it.
+        let seen = store.meta(&seen_key(store))?;
+        let seen = seen.as_deref();
+        test_pause("look");
         // No main yet: whoever needs it starts it where the branch is.
         let Some(main) = git.ref_commit(MAIN)? else {
             return Ok(None);
         };
-        let seen = store.meta(SEEN)?;
-        let seen = seen.as_deref();
+        let Some(branch) = branch_at(store)? else {
+            return Ok(None);
+        };
         if main == branch {
             remember(store, seen, &branch)?;
             forget_note(store)?;
@@ -189,6 +219,7 @@ fn take_in(store: &Store) -> Result<Option<(String, String)>> {
         if git.update_ref(MAIN, &to, Some(&main))? {
             remember(store, seen, &branch)?;
             store.reconcile()?;
+            *moved = true;
         }
     }
     Ok(None)
@@ -202,18 +233,38 @@ enum Followed {
     No(String),
 }
 
-/// The work tree that has the branch checked out, if any, as git lists them.
-fn checked_out(store: &Store, name: &str) -> Result<Option<PathBuf>> {
+/// The repository's work trees and the branch each is on, as git lists
+/// them. Left out: the repository itself when it is bare, and a work tree
+/// whose directory is gone (git says it can be pruned), unless it is locked:
+/// that is how one on a disk that is not always there is marked.
+fn worktrees(store: &Store) -> Result<Vec<(String, Option<String>)>> {
     let listed = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
-    let mut dir = None;
-    for line in listed.split('\0') {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            dir = Some(path);
-        } else if line.strip_prefix("branch ") == Some(name) {
-            return dir.map(usable_dir).transpose();
+    let mut found = vec![];
+    // A group of lines for each work tree, and an empty line after it.
+    for group in listed.split("\0\0") {
+        let lines: Vec<&str> = group.split('\0').collect();
+        let has = |word: &str| {
+            lines
+                .iter()
+                .any(|line| line.split(' ').next() == Some(word))
+        };
+        let Some(path) = lines.iter().find_map(|line| line.strip_prefix("worktree ")) else {
+            continue;
+        };
+        if has("bare") || (has("prunable") && !has("locked")) {
+            continue;
         }
+        let branch = lines.iter().find_map(|line| line.strip_prefix("branch "));
+        found.push((path.to_string(), branch.map(str::to_string)));
     }
-    Ok(None)
+    Ok(found)
+}
+
+/// The work tree that has the branch checked out, if any.
+fn checked_out(store: &Store, name: &str) -> Result<Option<PathBuf>> {
+    let on = |(_, branch): &(String, Option<String>)| branch.as_deref() == Some(name);
+    let found = worktrees(store)?.into_iter().find(on);
+    found.map(|(dir, _)| usable_dir(&dir)).transpose()
 }
 
 /// Whether git is half way through something that writes the branch when
@@ -299,7 +350,8 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     // Git moves the files, its index and the branch together or not at all,
     // and from where the branch is by then: a commit made there meanwhile
     // makes it refuse. What is uncommitted there stays; if it is in the way,
-    // git refuses too.
+    // git refuses too. So it does for a file it ignores, which left to
+    // itself it would write over without a word.
     //
     // Without the upkeep git starts after a merge (`gc --auto`): where it
     // cannot be left running on its own (Windows) the merge waits for it,
@@ -310,6 +362,7 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
         "maintenance.auto=false",
         "merge",
         "--ff-only",
+        "--no-overwrite-ignore",
         "--no-autostash",
         "--no-edit",
         "--no-verify-signatures",
@@ -340,12 +393,19 @@ fn follows(store: &Store) -> bool {
 /// command starts, and (`after_batch`) by the queue runner each time it has
 /// worked the queue through.
 pub fn align(store: &Store, after_batch: bool) -> Result<()> {
-    let Some((main, branch)) = take_in(store)? else {
-        return Ok(());
-    };
+    let mut moved = false;
+    let behind = take_in(store, &mut moved)?;
     if !follows(store) {
         return Ok(());
     }
+    // Main has moved with no landing. It is the runner that takes main to
+    // the work directories (`spread`); after a batch that is who we are.
+    if moved && !after_batch {
+        workdir::spawn_runner(store);
+    }
+    let Some((main, branch)) = behind else {
+        return Ok(());
+    };
     // A command leaves it to the runner while there is work for one: once
     // for many landings. And what git refused for these very positions is
     // not asked of it again by every command until one of the two moves.
@@ -362,18 +422,101 @@ pub fn align(store: &Store, after_batch: bool) -> Result<()> {
     }
 }
 
+/// Bring main into one work directory. `None`: a command is running there.
+fn carry(store: &Store, dir: &Path) -> Option<bool> {
+    let brought = match WorkDir::open_if_free(store, dir) {
+        Ok(None) => return None,
+        Ok(Some(mut wd)) => workdir::catch_up(store, &mut wd),
+        Err(e) => Err(e),
+    };
+    let said = |e: aigit_core::error::Error| {
+        eprintln!("aigit: 没能把主干并进 {}：{}", dir.display(), e.message);
+        false
+    };
+    Some(brought.unwrap_or_else(said))
+}
+
+/// Our side, the work directories: bring main into those nobody is at work
+/// in (`workdir::catch_up`). Returns the directories it was brought into.
+///
+/// Done by the queue runner when it has worked the queue through and let go
+/// of it: nobody who waits for a landing waits for this. Whoever comes finds
+/// nothing to do if the directories have been gone through for this main.
+/// One at a time, and whoever waited looks again: the last to come sees the
+/// last main. A directory left out (a command was running in it for too
+/// long, or a file changed there is in the way) follows the next time main
+/// moves, or when `sync` is run in it.
+pub fn spread(store: &Store) -> Result<Vec<String>> {
+    let due = || -> Result<Option<String>> {
+        let main = store.git.ref_commit(MAIN)?;
+        let seen = store.meta(SPREAD)?;
+        Ok(main.filter(|main| seen.as_deref() != Some(main.as_str())))
+    };
+    if !follows(store) || due()?.is_none() {
+        return Ok(vec![]);
+    }
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(store.dir.join(SPREAD_LOCK))?;
+    lock.lock()?;
+    let Some(main) = due()? else {
+        return Ok(vec![]);
+    };
+    test_pause("spread");
+    let mut brought = vec![];
+    let mut busy = vec![];
+    for (dir, _) in worktrees(store)? {
+        let Ok(dir) = usable_dir(&dir) else {
+            continue;
+        };
+        if !WorkDir::is_ours(store, &dir) {
+            continue;
+        }
+        match carry(store, &dir) {
+            Some(true) => brought.push(dir.to_string_lossy().into_owned()),
+            Some(false) => {}
+            None => busy.push(dir),
+        }
+    }
+    let until = Instant::now() + PATIENCE;
+    while !busy.is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        busy.retain(|dir| match carry(store, dir) {
+            Some(true) => {
+                brought.push(dir.to_string_lossy().into_owned());
+                false
+            }
+            Some(false) => false,
+            None => true,
+        });
+    }
+    store.write(|db| meta_set(db, SPREAD, &main))?;
+    Ok(brought)
+}
+
 /// How the two stand, for reports. Changes nothing.
 ///
 /// `state`: `level`; `behind` (main has more, and the branch has yet to be
 /// brought forward); `apart` (the branch has commits main lacks: nobody has
 /// looked yet, or main was put elsewhere by hand); `conflict` (each has
 /// commits the other lacks, and they conflict in `paths`); `unrelated` (no
-/// common history); `none` (there is no such branch). `why`: what git said
-/// when it would not bring the branch forward.
+/// common history); `none` (there is no such branch); `bad_ref` (it is a
+/// symbolic ref, and is left alone). `why`: what git said when it would not
+/// bring the branch forward, or what is wrong with the branch.
 pub fn state(store: &Store) -> Result<Value> {
     let mut said = json!({"branch": store.main_branch, "follow": follows(store), "state": "none"});
-    let Some(branch) = branch_at(store)? else {
-        return Ok(said);
+    let branch = match branch_at(store) {
+        Ok(Some(branch)) => branch,
+        Ok(None) => return Ok(said),
+        // Said, not failed: the command that asks has done its own work.
+        Err(e) if e.code == "bad_ref" => {
+            said["state"] = json!("bad_ref");
+            said["why"] = json!(e.message);
+            return Ok(said);
+        }
+        Err(e) => return Err(e),
     };
     let main = store.git.ref_commit(MAIN)?.unwrap_or_default();
     said["at"] = json!(branch);
