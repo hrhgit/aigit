@@ -245,9 +245,10 @@ pub fn has_work(store: &Store) -> Result<bool> {
 /// Process the queue until it is empty. Only one runner works at a time; a
 /// second one returns at once.
 ///
-/// `after` is called each time the queue has been worked through, while this
-/// runner still holds its place: for what the caller wants done once for
-/// many landings rather than after each.
+/// `after` is called each time the queue has been worked through, once this
+/// runner has let go of its place: for what the caller wants done once for
+/// many landings rather than after each, and that may be slow (git and its
+/// hooks) without holding up the next landing.
 pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
     let mut processed = 0;
     loop {
@@ -280,9 +281,9 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             }
             processed += 1;
         }
-        after(store);
         drop(lock);
-        // Someone may have enqueued while we were letting go and found the lock taken.
+        after(store);
+        // Someone may have enqueued meanwhile and found the lock taken.
         if next_queued(&store.db)?.is_none() {
             return Ok(json!({"running": false, "processed": processed}));
         }

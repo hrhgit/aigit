@@ -175,6 +175,45 @@ fn a_program_that_says_wait_is_asked_again_and_so_are_the_others() {
     assert_eq!(log(&lab, "asked"), "one\ntwo\none\ntwo\n");
 }
 
+// 等着的请求，它的版本被别人用别的办法放进了主干（提交说明里写着是哪个改动的哪个版本）：
+// 请求记成已落地，不再等，也不再落一次。
+#[test]
+fn a_waiting_request_brought_into_main_by_someone_else_is_landed() {
+    let lab = quiet_lab("wait-elsewhere");
+    lab.plugin(
+        "slow",
+        r#"echo '{"decision":"pending","reason":"not yet"}'"#,
+    );
+    lab.name_plugin(ASK, "slow");
+    let dir = work(&lab, "a", 2);
+    let entry = lab.ok(&dir, &["land", "--no-wait"])["entry"].clone();
+    let id = entry["entry"].as_i64().unwrap();
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id)["state"], "waiting");
+
+    let (change, version) = (
+        entry["change"].as_str().unwrap(),
+        entry["version"].as_str().unwrap(),
+    );
+    let (repo, main) = (lab.repo(), lab.main());
+    let tree = lab.git(&repo, &["rev-parse", &format!("{version}^{{tree}}")]);
+    let message = format!("by hand\n\nAigit-Change: {change}\nAigit-Version: {version}\n");
+    let made = lab.git(&repo, &["commit-tree", &tree, "-p", &main, "-m", &message]);
+    lab.git(&repo, &["update-ref", MAIN, &made, &main]);
+
+    lab.ok(&repo, &["queue", "run"]);
+    let after = lab.entry(id);
+    assert_eq!(after["state"], "landed", "{after}");
+    assert_eq!(lab.main(), made, "not landed a second time");
+    let landed: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "landed")
+        .collect();
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert_eq!(landed[0]["data"]["main"], made.as_str());
+}
+
 // 66. 登记了名字却找不到程序、名字不是一个普通的词：不放行，说明原因。不会当成没人要问。
 #[test]
 fn a_program_that_is_named_and_cannot_be_run_refuses() {

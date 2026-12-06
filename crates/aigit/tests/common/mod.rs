@@ -352,10 +352,11 @@ impl Drop for Lab {
             return;
         }
         // A queue runner started by the last command may still be at work. It
-        // holds the queue lock while it works the queue, and then the other
-        // while it goes through the work directories; removed under it, the
-        // directory would come back half made. Free twice running: it holds
-        // neither for a moment in between.
+        // holds the queue lock while it works the queue, then the branch's
+        // while it brings the branch along, then another while it goes through
+        // the work directories; removed under it, the directory would come
+        // back half made. Free twice running: it holds none for a moment in
+        // between.
         let free = |name: &str| {
             let lock = fs::File::open(self.data().join(name));
             lock.map_or(true, |lock| lock.try_lock().is_ok())
@@ -363,8 +364,9 @@ impl Drop for Lab {
         let until = Instant::now() + Duration::from_secs(10);
         let mut quiet = 0;
         while quiet < 2 && Instant::now() < until {
-            let both = free("queue.lock") && free("spread.lock") && free("event.lock");
-            quiet = if both { quiet + 1 } else { 0 };
+            let locks = ["queue.lock", "branch.lock", "spread.lock", "event.lock"];
+            let all = locks.iter().all(|name| free(name));
+            quiet = if all { quiet + 1 } else { 0 };
             std::thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::remove_dir_all(&self.root);

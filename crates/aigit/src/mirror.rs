@@ -324,22 +324,37 @@ fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Fo
     Ok(Followed::No(why))
 }
 
-/// Our side: bring the branch forward from `branch` to `main`.
-fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
+/// The branch's lock: waited for, or (`wait` false) only if it is free.
+fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(store.dir.join(LOCK))?;
+    if wait {
+        lock.lock()?;
+    } else if lock.try_lock().is_err() {
+        return Ok(None);
+    }
+    Ok(Some(lock))
+}
+
+/// Our side: bring the branch forward from `branch` to `main`. `held`: the
+/// caller has the branch's lock already.
+fn follow(store: &Store, main: &str, branch: &str, held: bool) -> Result<Followed> {
     // Forward only. A main that was put somewhere else by hand has left
     // commits of the branch behind, and those are not ours to drop.
     if !store.git.is_ancestor(branch, main)? {
         let why = "主干被直接挪到了这个分支没有的位置，而分支只会被往前带。要让分支过去，在检出它的目录里运行 git reset --keep aigit/main";
         return Ok(Followed::No(why.to_string()));
     }
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(store.dir.join(LOCK))?;
-    if lock.try_lock().is_err() {
-        return Ok(Followed::Later);
-    }
+    let _lock = match held {
+        true => None,
+        false => match branch_lock(store, false)? {
+            Some(lock) => Some(lock),
+            None => return Ok(Followed::Later),
+        },
+    };
     test_pause("follow");
     let name = branch_ref(store);
     let Some(dir) = checked_out(store, &name)? else {
@@ -400,6 +415,14 @@ fn follows(store: &Store) -> bool {
 /// command starts, and (`after_batch`) by the queue runner each time it has
 /// worked the queue through.
 pub fn align(store: &Store, after_batch: bool) -> Result<()> {
+    // After a batch the runner waits its turn at the branch instead of
+    // passing it by: whoever is at it may be taking it to an older main, and
+    // once this runner is gone nobody is left to take it to this one. It
+    // holds the queue no longer, so landings go on meanwhile.
+    let turn = match after_batch {
+        true => branch_lock(store, true)?,
+        false => None,
+    };
     let mut moved = false;
     let behind = take_in(store, &mut moved)?;
     if !follows(store) {
@@ -419,7 +442,8 @@ pub fn align(store: &Store, after_batch: bool) -> Result<()> {
     if !after_batch && (queue::has_work(store)? || note_for(store, &main, &branch).is_some()) {
         return Ok(());
     }
-    match follow(store, &main, &branch).unwrap_or_else(|e| Followed::No(e.message)) {
+    let followed = follow(store, &main, &branch, turn.is_some());
+    match followed.unwrap_or_else(|e| Followed::No(e.message)) {
         Followed::Yes => {
             remember(store, Some(&branch), &main)?;
             forget_note(store)

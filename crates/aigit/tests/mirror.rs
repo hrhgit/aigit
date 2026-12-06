@@ -747,7 +747,7 @@ fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
 }
 
 // 带动分支用的是 git 自己的快进，git 会叫那个目录里的 hook（post-merge）。hook 里再运行 aigit：
-// 外面那条命令拿着那个目录和队列的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
+// 外面那条命令拿着那个目录和分支的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
 #[test]
 fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
     let lab = Lab::new("m-nested");
@@ -988,4 +988,47 @@ fn a_branch_that_points_elsewhere_is_said_to_be_one() {
     lab.settle();
     assert_eq!(lab.main_line("f.txt", 2), "two");
     assert_eq!(lab.git(&repo, &["rev-parse", "other"]), other);
+}
+
+// 检出 main 分支的目录里，git 并入之后跑的钩子很慢：别的落地照样进主干，不等它。
+// 钩子跑完，分支被带到最新的主干，而不是停在钩子开始时的那个。
+#[test]
+fn a_slow_hook_on_the_branch_does_not_hold_up_landings() {
+    let lab = Lab::new("m-slow-hook");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let (inside, go) = (lab.root.join("hook-in"), lab.root.join("hook-go"));
+    // Bounded: were landings held up, the test fails instead of hanging.
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n",
+        inside.display(),
+        go.display()
+    );
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    let first = lab.main();
+    lab.wait_until("the hook to start", || inside.exists());
+
+    let started = std::time::Instant::now();
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    let r = lab.ok(&w2, &["land"]);
+    assert!(landed(&r), "{r}");
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    assert!(!go.exists());
+    assert_eq!(lab.branch_main(), first, "the hook is still running");
+
+    fs::write(&go, "").unwrap();
+    let last = lab.main();
+    assert_ne!(last, first);
+    lab.wait_until("the branch to reach the last landing", || {
+        lab.branch_main() == last
+    });
 }
