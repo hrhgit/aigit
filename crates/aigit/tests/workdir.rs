@@ -160,153 +160,8 @@ fn starting_from_an_empty_directory() {
     );
 }
 
-// 检出了 main 分支的那个目录是一个普通的工作目录：别处落地不碰它（分支、HEAD、文件、
-// git status 都不变），在那里 sync 才跟上，本地没提交的修改留着。
-#[test]
-fn the_directory_on_the_branch_main_follows_when_it_syncs() {
-    let lab = Lab::new("follow");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    let start = lab.main();
-    let moves = || lab.git(&repo, &["reflog", "show", "--format=%H %gs", "HEAD"]);
-    let before = moves();
-
-    // A landing moves main, and nothing here.
-    lab.write(&repo, "g.txt", "local\n");
-    lab.set_line(&w1, "f.txt", 2, "two");
-    lab.write(&w1, "new.txt", "new\n");
-    assert!(landed(&lab.ok(&w1, &["land"])));
-    lab.settle();
-    assert_ne!(lab.main(), start);
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.branch_main(), start);
-    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), start);
-    assert_eq!(
-        moves(),
-        before,
-        "HEAD was not moved, not even away and back"
-    );
-    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
-    assert!(!repo.join("new.txt").exists());
-    assert_eq!(
-        lab.status(&repo),
-        " M g.txt",
-        "git sees the local edit only"
-    );
-    assert_eq!(lab.ok(&repo, &["status"])["behind"], true);
-
-    // Asked to, it takes main in underneath the local edit.
-    let st = lab.ok(&repo, &["sync"]);
-    assert_eq!(st["merged"], true, "{st}");
-    assert_eq!(st["behind"], false, "{st}");
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.branch_main(), lab.main());
-    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
-    assert_eq!(lab.read(&repo, "new.txt"), "new\n");
-    assert_eq!(lab.read(&repo, "g.txt"), "local\n");
-    assert_eq!(lab.status(&repo), " M g.txt");
-
-    // A local edit that collides: the directory is left exactly as it was,
-    // on its branch, and says so.
-    let old = lab.main();
-    lab.set_line(&repo, "f.txt", 5, "local five");
-    lab.set_line(&w1, "f.txt", 5, "landed five");
-    assert!(landed(&lab.ok(&w1, &["land"])));
-    assert_ne!(lab.main(), old);
-    let st = lab.ok(&repo, &["sync"]);
-    assert_eq!(strings(&st["pending"]), ["f.txt"]);
-    assert_eq!(st["behind"], true, "{st}");
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.branch_main(), old);
-    assert_eq!(lab.line(&repo, "f.txt", 5), "local five");
-    assert_eq!(lab.status(&repo), " M f.txt\n M g.txt");
-
-    // Resolved there, the branch is at main again.
-    let st = lab.ok(&repo, &["merge"]);
-    assert_eq!(strings(&st["unresolved"]), ["f.txt"]);
-    let text = lab.read(&repo, "f.txt");
-    assert!(
-        text.contains("local five") && text.contains("landed five") && text.contains("<<<<<<< ")
-    );
-    let mut fixed = common::LINES.replace("2\n", "two\n");
-    fixed = fixed.replace("5\n", "both five\n");
-    lab.write(&repo, "f.txt", &fixed);
-    let st = lab.ok(&repo, &["sync"]);
-    assert_eq!(st["behind"], false);
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.branch_main(), lab.main());
-    assert_eq!(lab.status(&repo), " M f.txt\n M g.txt");
-
-    assert!(landed(&lab.ok(&repo, &["land"])));
-    assert_eq!(lab.main_line("f.txt", 5), "both five");
-    assert_eq!(lab.on_main("g.txt"), "local");
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.branch_main(), lab.main());
-    assert_eq!(lab.status(&repo), "");
-    // And the other directory picks all of it up.
-    lab.ok(&w1, &["sync"]);
-    assert_eq!(lab.line(&w1, "f.txt", 5), "both five");
-    assert_eq!(lab.read(&w1, "g.txt"), "local\n");
-}
-
-// 在 main 分支上用 git 提交、reset：动的只是这个目录自己的分支，主干不动，别的目录看不到。
-// 提交过的内容和别的改动一样，走 land 进主干。
-#[test]
-fn git_on_the_branch_main_does_not_move_main() {
-    let lab = Lab::new("own-branch");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    let start = lab.main();
-    lab.set_line(&w1, "f.txt", 2, "two");
-    assert!(landed(&lab.ok(&w1, &["land"])));
-    let main = lab.main();
-    lab.ok(&repo, &["sync"]);
-    assert_eq!(lab.branch_main(), main);
-    let seen_to_move = lab.count("main_advanced", None);
-
-    // The branch thrown back with git: main stays, and a sync brings the
-    // branch to it again.
-    lab.git(&repo, &["reset", "-q", "--hard", &start]);
-    assert_eq!(lab.ok(&w1, &["sync"])["behind"], false);
-    assert_eq!(lab.main(), main);
-    assert_eq!(lab.main_line("f.txt", 2), "two");
-    lab.ok(&repo, &["sync"]);
-    assert_eq!(lab.branch_main(), main);
-    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
-
-    // A commit made there with git is this directory's own.
-    lab.set_line(&repo, "f.txt", 9, "nine");
-    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
-    let own = lab.branch_main();
-    let st = lab.ok(&w1, &["sync"]);
-    assert_eq!(st["merged"], false, "{st}");
-    assert_eq!(lab.main(), main);
-    assert_eq!(lab.line(&w1, "f.txt", 9), "9");
-    assert_eq!(lab.count("main_advanced", None), seen_to_move);
-
-    // It gets into main by landing, as one commit of main's own.
-    let r = lab.ok(&repo, &["land", "-m", "第九行"]);
-    assert!(landed(&r), "{r}");
-    assert_eq!(lab.main_line("f.txt", 9), "nine");
-    let log = lab.git(&repo, &["log", "--format=%s", MAIN]);
-    assert_eq!(log.lines().collect::<Vec<_>>(), ["第九行", "w1", "init"]);
-    // The branch keeps its own commit, joined with main.
-    assert_eq!(
-        lab.git(&repo, &["log", "-1", "--format=%P"]),
-        format!("{own} {}", lab.main())
-    );
-    assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.status(&repo), "");
-    assert_eq!(
-        lab.git(&repo, &["rev-parse", "HEAD^{tree}"]),
-        lab.git(&repo, &["rev-parse", "aigit/main^{tree}"])
-    );
-    lab.ok(&w1, &["sync"]);
-    assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
-}
-
 // 中心里没有主干引用（旧版本建的中心，或者被人删了）：打开时让主干从 main 分支现在的提交开始。
-// 有了以后不再看那个分支。两个都没有：明说。
+// 有了以后不会再从分支重新开始。两个都没有：明说。
 #[test]
 fn main_is_started_from_the_branch_once() {
     let lab = Lab::new("seed");
@@ -322,24 +177,29 @@ fn main_is_started_from_the_branch_once() {
         "git keeps no history of it"
     );
 
-    // The branch moves on; main is not started a second time.
-    lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
-    let later = lab.branch_main();
-    assert_ne!(later, start);
+    // Main gets ahead of the branch (which is kept from following here). It
+    // is not started a second time: not by a command, not by another init.
+    lab.git(&repo, &["config", "aigit.follow", "false"]);
+    let w0 = lab.connect("w0");
+    lab.set_line(&w0, "f.txt", 9, "nine");
+    assert!(landed(&lab.ok(&w0, &["land"])));
+    lab.settle();
+    let ahead = lab.main();
+    assert_eq!(lab.branch_main(), start);
     lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), start);
+    assert_eq!(lab.main(), ahead);
     assert_eq!(lab.ok(&repo, &["init"])["ref"], MAIN);
-    assert_eq!(lab.main(), start, "nor by another init");
+    assert_eq!(lab.main(), ahead, "nor by another init");
 
     // No main: started where the branch is now.
     lab.git(&repo, &["update-ref", "-d", MAIN]);
     lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), later);
+    assert_eq!(lab.main(), start);
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w, &["land"])));
-    assert_eq!(lab.commits_on_main(), 3);
-    assert_eq!(lab.branch_main(), later);
+    assert_eq!(lab.commits_on_main(), 2);
+    assert_eq!(lab.branch_main(), start);
 
     // Neither main nor the branch.
     let landed_at = lab.main();
@@ -1157,13 +1017,10 @@ fn several_directories_land_again_and_again_at_once() {
         "{entries:?}"
     );
     assert_eq!(lab.count("landed", None), DIRS * ROUNDS);
-    // The directory on the branch main was left alone through all of it,
-    // and has everything once it syncs.
+    // The directory on the branch main has been brought forward, and has
+    // everything.
     let repo = lab.repo();
     assert_eq!(lab.branch(&repo), "refs/heads/main");
-    assert_eq!(lab.status(&repo), "");
-    assert!(!repo.join("p0.txt").exists());
-    lab.ok(&repo, &["sync"]);
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.status(&repo), "");
     for i in 0..DIRS {
@@ -1199,7 +1056,7 @@ fn everything_works_with_one_git_per_question() {
     let st = lab.ok(&w1, &["sync"]);
     assert_eq!(st["behind"], false);
     assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
-    lab.ok(&lab.repo(), &["sync"]);
+    // The directory on the branch main has been brought forward, too.
     assert_eq!(lab.branch(&lab.repo()), "refs/heads/main");
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.status(&lab.repo()), "");

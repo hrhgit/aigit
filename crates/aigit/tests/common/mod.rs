@@ -147,6 +147,14 @@ impl Lab {
         }
     }
 
+    /// Run `aigit <args>` in `dir` the way a person does: everything it says.
+    pub fn text(&self, dir: &Path, args: &[&str]) -> String {
+        let mut c = self.command(AIGIT, dir);
+        let out = c.args(args).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        said + &String::from_utf8_lossy(&out.stderr)
+    }
+
     /// Run a command that must succeed; returns its JSON.
     pub fn ok(&self, dir: &Path, args: &[&str]) -> Value {
         let r = self.run(dir, args, &[], None);
@@ -206,17 +214,10 @@ impl Lab {
         self.git(&self.repo(), &["rev-parse", MAIN])
     }
 
-    /// Where the repository's own branch `main` is. It is the branch of the
-    /// directory that has it checked out, and only commands run there move it.
+    /// Where the repository's own branch `main` is. It and main are kept
+    /// level (tests/mirror.rs).
     pub fn branch_main(&self) -> String {
         self.git(&self.repo(), &["rev-parse", "refs/heads/main"])
-    }
-
-    /// Someone moves main with plain git: onto the commit the repository's
-    /// own directory is on.
-    pub fn main_to_head(&self) {
-        let head = self.git(&self.repo(), &["rev-parse", "HEAD"]);
-        self.git(&self.repo(), &["update-ref", MAIN, &head]);
     }
 
     /// A file as it is on main.

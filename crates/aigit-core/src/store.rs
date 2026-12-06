@@ -14,8 +14,9 @@ pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
     pub db: Connection,
-    /// The branch main was started from (`aigit.main`). Read when main is
-    /// started, and never moved by the center.
+    /// The branch main was started from (`aigit.main`). The kernel reads it
+    /// when main is started and never moves it. The command keeps the two
+    /// level (`mirror.rs` there).
     pub main_branch: String,
 }
 

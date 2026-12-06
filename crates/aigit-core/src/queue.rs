@@ -169,7 +169,11 @@ pub fn has_work(store: &Store) -> Result<bool> {
 
 /// Process the queue until it is empty. Only one runner works at a time; a
 /// second one returns at once.
-pub fn run(store: &Store) -> Result<Value> {
+///
+/// `after` is called each time the queue has been worked through, while this
+/// runner still holds its place: for what the caller wants done once for
+/// many landings rather than after each.
+pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
     let mut processed = 0;
     loop {
         let lock = File::options()
@@ -201,6 +205,7 @@ pub fn run(store: &Store) -> Result<Value> {
             }
             processed += 1;
         }
+        after(store);
         drop(lock);
         // Someone may have enqueued while we were letting go and found the lock taken.
         if next_queued(&store.db)?.is_none() {

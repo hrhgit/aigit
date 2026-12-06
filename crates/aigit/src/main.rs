@@ -1,5 +1,6 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
+mod mirror;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
@@ -201,7 +202,17 @@ fn run(cli: Cli) -> Result<Out> {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,
     };
-    let center = || Store::discover(&dir);
+    // Every command first looks at what git has done to the branch `main`
+    // since the last one (`mirror.rs`). If that cannot be done, the command
+    // works with main as it is: nothing it does depends on the branch.
+    let center = || -> Result<Store> {
+        let store = Store::discover(&dir)?;
+        if let Err(e) = mirror::align(&store, false) {
+            let name = &store.main_branch;
+            eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        }
+        Ok(store)
+    };
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
         Cmd::Init { main } => {
@@ -214,10 +225,10 @@ fn run(cli: Cli) -> Result<Out> {
                 Err(e) => return Err(e),
             };
             let store = Store::init(&common, &dir, main.as_deref())?;
+            mirror::align(&store, false)?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
-            let text =
-                format!("aigit 中心在 {data}：主干是 aigit/main，建的时候从分支 {branch} 开始");
+            let text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
             // `main` is the branch, as it always was; `ref` is where main is kept.
             out(json!({"main": branch, "ref": MAIN, "dir": data}), text)
         }
@@ -256,7 +267,8 @@ fn run(cli: Cli) -> Result<Out> {
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let r = workdir::sync(&store, &mut wd, markers, force)?;
+            let mut r = workdir::sync(&store, &mut wd, markers, force)?;
+            r["mirror"] = mirror::state(&store)?;
             let text = work_text(&r);
             out(r, text)
         }
@@ -268,20 +280,22 @@ fn run(cli: Cli) -> Result<Out> {
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let (value, code) = workdir::land(
+            let (mut value, code) = workdir::land(
                 &store,
                 &mut wd,
                 message.as_deref().unwrap_or(""),
                 !no_wait,
                 force,
             )?;
+            value["mirror"] = mirror::state(&store)?;
             let text = land_text(&value);
             Ok(Out { value, text, code })
         }
         Cmd::Status => {
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
-            let r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
+            let mut r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
+            r["mirror"] = mirror::state(&store)?;
             let text = work_text(&r);
             out(r, text)
         }
@@ -314,7 +328,8 @@ fn run(cli: Cli) -> Result<Out> {
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let r = workdir::publish_only(&store, &mut wd, force)?;
+            let mut r = workdir::publish_only(&store, &mut wd, force)?;
+            r["mirror"] = mirror::state(&store)?;
             let text = work_text(&r);
             out(r, text)
         }
@@ -382,7 +397,15 @@ fn run(cli: Cli) -> Result<Out> {
                     out(r, text)
                 }
                 QueueCmd::Run => {
-                    let r = queue::run(&store)?;
+                    // Landings are carried to the branch `main` when the
+                    // queue has been worked through: once for all of them.
+                    let after = |store: &Store| {
+                        if let Err(e) = mirror::align(store, true) {
+                            let name = &store.main_branch;
+                            eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
+                        }
+                    };
+                    let r = queue::run(&store, &after)?;
                     let text = if r["running"] == true {
                         "已经有一个处理程序在跑".to_string()
                     } else {
@@ -549,6 +572,14 @@ fn event_line(e: &Value) -> String {
             format!("主干被改写，现在在 {}", short(&d["to"]))
         }
         "main_advanced" => format!("主干前进到 {}", short(&d["to"])),
+        "branch_apart" if d["kind"] == "unrelated" => {
+            format!("分支 {} 和主干没有共同的历史，没有并入主干", s(&d["name"]))
+        }
+        "branch_apart" => format!(
+            "分支 {} 上的新提交和主干冲突，没有并入主干：{}",
+            s(&d["name"]),
+            paths(&d["paths"])
+        ),
         other => other.to_string(),
     };
     let change = short(&e["change"]);
@@ -556,6 +587,27 @@ fn event_line(e: &Value) -> String {
         format!("[{}] {what}", e["seq"])
     } else {
         format!("[{}] {change} {what}", e["seq"])
+    }
+}
+
+/// What stands between the branch `main` and main, when something does.
+fn mirror_line(m: &Value) -> Option<String> {
+    let name = s(&m["branch"]);
+    match s(&m["state"]) {
+        "conflict" => Some(format!(
+            "分支 {name} 上的新提交和主干有冲突，没有并入主干：{}。在检出 {name} 的目录里运行 git merge aigit/main，解决后提交，两边就对齐了。",
+            paths(&m["paths"])
+        )),
+        "unrelated" => Some(format!(
+            "分支 {name} 和主干没有共同的历史，aigit 不会让它们对齐。"
+        )),
+        "behind" if !s(&m["why"]).is_empty() => {
+            Some(format!("分支 {name} 还没跟上主干：{}", s(&m["why"])))
+        }
+        "apart" if !s(&m["why"]).is_empty() => {
+            Some(format!("分支 {name} 和主干不在一条线上：{}", s(&m["why"])))
+        }
+        _ => None,
     }
 }
 
@@ -591,6 +643,7 @@ fn work_text(r: &Value) -> String {
     } else if r["behind"] == true {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
     }
+    lines.extend(mirror_line(&r["mirror"]));
     for c in st["conflicts"].as_array().into_iter().flatten() {
         lines.push(conflict_line(c));
     }
@@ -610,7 +663,13 @@ fn work_text(r: &Value) -> String {
         .filter(|e| {
             !matches!(
                 s(&e["kind"]),
-                "opened" | "version" | "enqueued" | "candidate" | "closed" | "canceled"
+                "opened"
+                    | "version"
+                    | "enqueued"
+                    | "candidate"
+                    | "closed"
+                    | "canceled"
+                    | "branch_apart" // said above for as long as it stands
             )
         })
         .map(event_line)
@@ -629,11 +688,18 @@ fn land_text(v: &Value) -> String {
             "已落地。但这个目录还没跟上主干：{}\n处理后运行 aigit sync",
             s(&v["work_error"]["message"])
         ),
-        "landed" => format!(
-            "已落地，主干现在是 {}。\n{}",
-            short(&v["work"]["main"]),
-            work_text(&v["work"])
-        ),
+        "landed" => {
+            let mut text = format!(
+                "已落地，主干现在是 {}。\n{}",
+                short(&v["work"]["main"]),
+                work_text(&v["work"])
+            );
+            if let Some(line) = mirror_line(&v["mirror"]) {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            text
+        }
         "noop" => "这些内容已经在主干里，没有新的要落地。".to_string(),
         "waiting" => format!(
             "hook 说还要等：{}\n等的事办完后运行 aigit queue retry {}",

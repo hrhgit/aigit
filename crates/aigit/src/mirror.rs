@@ -1,0 +1,387 @@
+//! The branch `main` and main are two copies of one thing, kept level.
+//!
+//! Main is the center's own ref (`refs/aigit/main`); the branch named by
+//! `aigit.main` is the one plain git works on. Git is not watched. What it
+//! did is looked at when a command of ours starts, and what landings did is
+//! carried to the branch when the queue has been worked through.
+//!
+//! Where the branch was when the two were last level is remembered. That
+//! says who has moved since:
+//!
+//! - only main (landings): the branch is brought forward, where git lets it;
+//! - only the branch (commit, pull, reset, amend): main goes where it is;
+//! - both: main gets a merge commit that joins them. If they conflict,
+//!   nothing is changed and it is said; whoever works on the branch settles
+//!   it there with git.
+//!
+//! None of this is kernel: the kernel moves main and knows of no branch.
+use crate::workdir::WorkDir;
+use aigit_core::error::Result;
+use aigit_core::queue;
+use aigit_core::store::{MAIN, Store, event, meta_get, meta_set, now, test_pause, usable_dir};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+/// Where the branch was when it and main were last level.
+const SEEN: &str = "branch_seen";
+/// What was found for one pair of positions, so that it is neither worked
+/// out nor told again until one of the two moves.
+const NOTE: &str = "branch_note";
+/// One program at a time brings the branch forward.
+const LOCK: &str = "branch.lock";
+
+fn branch_ref(store: &Store) -> String {
+    format!("refs/heads/{}", store.main_branch)
+}
+
+/// Where the branch is. `None`: there is none, or it is not a plain branch
+/// (a symbolic ref); then there is nothing to keep level.
+fn branch_at(store: &Store) -> Result<Option<String>> {
+    match store.git.ref_commit(&branch_ref(store)) {
+        Err(e) if e.code == "bad_ref" => Ok(None),
+        other => other,
+    }
+}
+
+fn note(store: &Store) -> Option<Value> {
+    let text = store.meta(NOTE).ok().flatten()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The note, if it is about exactly these two positions.
+fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
+    note(store).filter(|n| n["main"] == main && n["branch"] == branch)
+}
+
+/// `kind`: `conflict` and `unrelated` (the two cannot be joined by a
+/// program), or `blocked` (git would not bring the branch forward).
+fn set_note(
+    store: &Store,
+    (main, branch): (&str, &str),
+    kind: &str,
+    paths: &[String],
+    why: &str,
+) -> Result<()> {
+    // That they cannot be joined is told once for one position of the
+    // branch, however often main moves meanwhile.
+    let told = note(store).is_some_and(|n| n["kind"] == kind && n["branch"] == branch);
+    let value = json!({"main": main, "branch": branch, "kind": kind, "paths": paths, "why": why});
+    store.write(|db| {
+        if !told && kind != "blocked" {
+            let name = &store.main_branch;
+            let data =
+                json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
+            event(db, "branch_apart", None, data)?;
+        }
+        meta_set(db, NOTE, &value.to_string())
+    })
+}
+
+fn forget_note(store: &Store) -> Result<()> {
+    if store.meta(NOTE)?.is_some_and(|n| !n.is_empty()) {
+        store.write(|db| meta_set(db, NOTE, ""))?;
+    }
+    Ok(())
+}
+
+/// The two are level with the branch at `at`. Written only if nobody has
+/// written since `was` was read: of two commands, the one that looked
+/// earlier must not put back what it saw.
+fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
+    if was == Some(at) {
+        return Ok(());
+    }
+    test_pause("seen");
+    store.write(|db| {
+        if meta_get(db, SEEN)?.as_deref() == was {
+            meta_set(db, SEEN, at)?;
+        }
+        Ok(())
+    })
+}
+
+/// A commit on main that has both in it: main first, so that main's own
+/// line (the first parents, where the landings are) goes on unbroken.
+fn join(store: &Store, tree: &str, main: &str, branch: &str) -> Result<String> {
+    let message = format!("aigit: 并入分支 {} 上的提交\n", store.main_branch);
+    let who = store.git.ident();
+    store
+        .git
+        .commit_tree(tree, &[main, branch], &message, &who, now())
+}
+
+/// Both have moved. The tree with both sides in it, or `None` when a
+/// program cannot join them; that is noted, and told once.
+fn merge(store: &Store, main: &str, branch: &str) -> Result<Option<String>> {
+    let git = &store.git;
+    let Some(base) = git.merge_base(main, branch)? else {
+        set_note(store, (main, branch), "unrelated", &[], "")?;
+        return Ok(None);
+    };
+    let (base, ours, theirs) = (
+        git.tree_of(&base)?,
+        git.tree_of(main)?,
+        git.tree_of(branch)?,
+    );
+    let merged = store.merge3(&base, &ours, &theirs)?;
+    if merged.clean() {
+        return Ok(Some(merged.tree));
+    }
+    set_note(store, (main, branch), "conflict", &merged.conflicts, "")?;
+    Ok(None)
+}
+
+/// Git's side: bring into main what the branch has got since the two were
+/// last level. Returns `(main, branch)` when it is the branch that is behind.
+fn take_in(store: &Store) -> Result<Option<(String, String)>> {
+    let git = &store.git;
+    // Main is moved only from where it was read. If someone else has moved
+    // it meanwhile, look again.
+    for _ in 0..4 {
+        let Some(branch) = branch_at(store)? else {
+            return Ok(None);
+        };
+        // No main yet: whoever needs it starts it where the branch is.
+        let Some(main) = git.ref_commit(MAIN)? else {
+            return Ok(None);
+        };
+        let seen = store.meta(SEEN)?;
+        let seen = seen.as_deref();
+        if main == branch {
+            remember(store, seen, &branch)?;
+            forget_note(store)?;
+            return Ok(None);
+        }
+        if seen == Some(branch.as_str()) {
+            return Ok(Some((main, branch))); // git has done nothing since
+        }
+        let to = if git.is_ancestor(&main, &branch)? {
+            // The branch has all of main in it. Main goes there if that
+            // continues its own line. If main is in there only through a
+            // merge the other way round (the branch's own commits first),
+            // going there would make those the line of main and take the
+            // landings off it: a commit that has main first is put on top.
+            let news = git.log_first_parent(Some(&main), &branch)?;
+            let oldest = news.first().and_then(|c| c.parent.as_deref());
+            if oldest == Some(main.as_str()) {
+                branch.clone()
+            } else {
+                join(store, &git.tree_of(&branch)?, &main, &branch)?
+            }
+        } else if seen == Some(main.as_str()) {
+            // Only git has moved, and not forward: a reset, an amend, a
+            // rebase. Main is what the branch is now.
+            branch.clone()
+        } else if git.is_ancestor(&branch, &main)? {
+            // Git has put the branch on something main already has.
+            remember(store, seen, &branch)?;
+            return Ok(Some((main, branch)));
+        } else {
+            if note_for(store, &main, &branch).is_some() {
+                return Ok(None); // looked at before, and nothing has moved
+            }
+            match merge(store, &main, &branch)? {
+                Some(tree) => join(store, &tree, &main, &branch)?,
+                None => return Ok(None),
+            }
+        };
+        if git.update_ref(MAIN, &to, Some(&main))? {
+            remember(store, seen, &branch)?;
+            store.reconcile()?;
+        }
+    }
+    Ok(None)
+}
+
+enum Followed {
+    Yes,
+    /// Someone else is at it, or something has moved meanwhile: next time.
+    Later,
+    /// Git would not, and why.
+    No(String),
+}
+
+/// The work tree that has the branch checked out, if any, as git lists them.
+fn checked_out(store: &Store, name: &str) -> Result<Option<PathBuf>> {
+    let listed = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
+    let mut dir = None;
+    for line in listed.split('\0') {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            dir = Some(path);
+        } else if line.strip_prefix("branch ") == Some(name) {
+            return dir.map(usable_dir).transpose();
+        }
+    }
+    Ok(None)
+}
+
+/// Whether git is half way through something that writes the branch when
+/// it is done, in a work tree that is off the branch meanwhile: a rebase or
+/// a bisect begun on it. (`git branch -f` refuses for the same reason. It
+/// is not what moves the branch here because it moves it from wherever it
+/// is, not from where we read it.)
+fn in_use(common: &Path, name: &str, short: &str) -> Option<&'static str> {
+    let mut dirs = vec![common.to_path_buf()];
+    if let Ok(more) = fs::read_dir(common.join("worktrees")) {
+        dirs.extend(more.flatten().map(|entry| entry.path()));
+    }
+    let says = |file: PathBuf, what: &str| {
+        fs::read_to_string(file).is_ok_and(|text| text.lines().any(|line| line.trim() == what))
+    };
+    for dir in dirs {
+        let rebase = ["rebase-merge/head-name", "rebase-apply/head-name"];
+        if rebase.iter().any(|file| says(dir.join(file), name)) {
+            return Some("rebase");
+        }
+        // Other branches a rebase moves along with the one it is on.
+        let along = fs::read_to_string(dir.join("rebase-merge/update-refs")).unwrap_or_default();
+        if along.lines().any(|line| line.trim() == name) {
+            return Some("rebase");
+        }
+        if says(dir.join("BISECT_START"), short) {
+            return Some("bisect");
+        }
+    }
+    None
+}
+
+/// The branch is checked out nowhere: only the ref has to move.
+fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Followed> {
+    if let Some(what) = in_use(&store.git.common, name, &store.main_branch) {
+        let why = format!("有目录正在这个分支上做 git {what}，做完之前不动它");
+        return Ok(Followed::No(why));
+    }
+    // From where it was read: a push that arrived meanwhile is not lost.
+    let note = "aigit: follow main";
+    let ask = ["update-ref", "--no-deref", "-m", note, name, main, branch];
+    let out = store.git.exec(&ask, &[], None)?;
+    if out.code == 0 {
+        return Ok(Followed::Yes);
+    }
+    if branch_at(store)?.as_deref() != Some(branch) {
+        return Ok(Followed::Later);
+    }
+    let why = format!("git 没有让它前进：{}", out.stderr.trim());
+    Ok(Followed::No(why))
+}
+
+/// Our side: bring the branch forward from `branch` to `main`.
+fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
+    // Forward only. A main that was put somewhere else by hand has left
+    // commits of the branch behind, and those are not ours to drop.
+    if !store.git.is_ancestor(branch, main)? {
+        let why = "主干被直接挪到了这个分支没有的位置，而分支只会被往前带。要让分支过去，在检出它的目录里运行 git reset --keep aigit/main";
+        return Ok(Followed::No(why.to_string()));
+    }
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(store.dir.join(LOCK))?;
+    if lock.try_lock().is_err() {
+        return Ok(Followed::Later);
+    }
+    test_pause("follow");
+    let name = branch_ref(store);
+    let Some(dir) = checked_out(store, &name)? else {
+        return forward_ref(store, &name, main, branch);
+    };
+    // The files there are moved the way a command of ours run there moves
+    // them: holding the directory, and not while one is running in it.
+    let Some(wd) = WorkDir::open_if_free(store, &dir)? else {
+        return Ok(Followed::Later);
+    };
+    let shown = dir.display();
+    if let Some(what) = wd.midway() {
+        return Ok(Followed::No(format!("检出它的目录 {shown} 里{what}")));
+    }
+    // Git moves the files, its index and the branch together or not at all,
+    // and from where the branch is by then: a commit made there meanwhile
+    // makes it refuse. What is uncommitted there stays; if it is in the way,
+    // git refuses too.
+    let ask = [
+        "merge",
+        "--ff-only",
+        "--no-autostash",
+        "--no-edit",
+        "--no-verify-signatures",
+        "-q",
+        main,
+    ];
+    let out = wd.git.exec(&ask, &[("GIT_REFLOG_ACTION", "aigit")], None)?;
+    if out.code == 0 {
+        return Ok(Followed::Yes);
+    }
+    let said: String = out.stderr.trim().chars().take(600).collect();
+    let why = format!(
+        "git 没有让检出它的目录 {shown} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{said}"
+    );
+    Ok(Followed::No(why))
+}
+
+/// `aigit.follow`: whether landings are carried to the branch. On unless
+/// set to something that says no. What git did to the branch is taken into
+/// main either way.
+fn follows(store: &Store) -> bool {
+    let set = store.git.config("aigit.follow").ok().flatten();
+    let set = set.unwrap_or_default().to_ascii_lowercase();
+    !matches!(set.as_str(), "false" | "no" | "off" | "0")
+}
+
+/// Make the two level, as far as that can be done by a program. Run when a
+/// command starts, and (`after_batch`) by the queue runner each time it has
+/// worked the queue through.
+pub fn align(store: &Store, after_batch: bool) -> Result<()> {
+    let Some((main, branch)) = take_in(store)? else {
+        return Ok(());
+    };
+    if !follows(store) {
+        return Ok(());
+    }
+    // A command leaves it to the runner while there is work for one: once
+    // for many landings. And what git refused for these very positions is
+    // not asked of it again by every command until one of the two moves.
+    if !after_batch && (queue::has_work(store)? || note_for(store, &main, &branch).is_some()) {
+        return Ok(());
+    }
+    match follow(store, &main, &branch).unwrap_or_else(|e| Followed::No(e.message)) {
+        Followed::Yes => {
+            remember(store, Some(&branch), &main)?;
+            forget_note(store)
+        }
+        Followed::Later => Ok(()),
+        Followed::No(why) => set_note(store, (&main, &branch), "blocked", &[], &why),
+    }
+}
+
+/// How the two stand, for reports. Changes nothing.
+///
+/// `state`: `level`; `behind` (main has more, and the branch has yet to be
+/// brought forward); `apart` (the branch has commits main lacks: nobody has
+/// looked yet, or main was put elsewhere by hand); `conflict` (each has
+/// commits the other lacks, and they conflict in `paths`); `unrelated` (no
+/// common history); `none` (there is no such branch). `why`: what git said
+/// when it would not bring the branch forward.
+pub fn state(store: &Store) -> Result<Value> {
+    let mut said = json!({"branch": store.main_branch, "follow": follows(store), "state": "none"});
+    let Some(branch) = branch_at(store)? else {
+        return Ok(said);
+    };
+    let main = store.git.ref_commit(MAIN)?.unwrap_or_default();
+    said["at"] = json!(branch);
+    said["state"] = json!("level");
+    if main == branch {
+        return Ok(said);
+    }
+    let behind = store.git.is_ancestor(&branch, &main)?;
+    said["state"] = json!(if behind { "behind" } else { "apart" });
+    if let Some(note) = note_for(store, &main, &branch) {
+        if let Some(kind) = note["kind"].as_str().filter(|kind| *kind != "blocked") {
+            said["state"] = json!(kind);
+        }
+        said["paths"] = note["paths"].clone();
+        said["why"] = note["why"].clone();
+    }
+    Ok(said)
+}

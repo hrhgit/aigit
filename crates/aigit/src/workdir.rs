@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -63,7 +63,8 @@ pub struct WorkDir {
     lock: Option<File>,
     /// HEAD and the branch it is on. Asked once: while a command holds the
     /// directory's lock, it is the only program of ours that moves them.
-    /// (Nothing of ours moves them from outside the directory.)
+    /// (From outside the directory only what brings the branch `main`
+    /// forward moves them, and it holds this lock as well: `mirror.rs`.)
     at: RefCell<Option<(String, Option<String>)>>,
     ident: OnceCell<Ident>,
 }
@@ -152,13 +153,37 @@ fn lock_file(path: &Path) -> Result<File> {
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
     pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
+        let (root, gitdir) = WorkDir::find(store, start)?;
+        let lock = lock_file(&gitdir.join(LOCK))?;
+        Ok(WorkDir::held(store, root, gitdir, lock))
+    }
+
+    /// The same, unless a command is running in that directory: then `None`.
+    pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
+        let (root, gitdir) = WorkDir::find(store, start)?;
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(gitdir.join(LOCK))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(WorkDir::held(store, root, gitdir, lock))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// The top of the work tree around `start`, and its git directory.
+    fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
         let git = store.git.at(start);
         let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
-        let (root, gitdir) = match found {
-            Some((root, gitdir)) => (usable_dir(&root)?, usable_dir(&gitdir)?),
-            None => WorkDir::ask_git_where(&git, start)?,
-        };
-        let lock = lock_file(&gitdir.join(LOCK))?;
+        match found {
+            Some((root, gitdir)) => Ok((usable_dir(&root)?, usable_dir(&gitdir)?)),
+            None => WorkDir::ask_git_where(&git, start),
+        }
+    }
+
+    fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File) -> WorkDir {
         let mut wd = WorkDir {
             git: store.git.at(&root),
             root,
@@ -169,7 +194,7 @@ impl WorkDir {
             ident: OnceCell::new(),
         };
         wd.load();
-        Ok(wd)
+        wd
     }
 
     /// The top of the work tree around `start` and its git directory, from git.
@@ -475,6 +500,18 @@ impl WorkDir {
             format!("这个目录里 git 的 {what} 还没做完。做完或者放弃它之后再运行"),
         );
         Err(e.with(json!({"operation": what})))
+    }
+
+    /// What this directory is half way through, if anything: then its files
+    /// and its HEAD are for a command run here to move, and for no one else.
+    pub fn midway(&self) -> Option<String> {
+        if let Some(what) = self.git_busy() {
+            return Some(format!(" git 的 {what} 还没做完"));
+        }
+        if self.state.merging.is_some() || !self.state.unresolved.is_empty() {
+            return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+        }
+        None
     }
 
     /// Conflict markers must be gone before anything new is recorded.
