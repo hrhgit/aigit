@@ -1,7 +1,7 @@
 //! The branch `main` and main are kept level (docs/design.md, "main 分支和主干").
 mod common;
 
-use common::{Lab, MAIN, strings};
+use common::{AIGIT, Lab, MAIN, strings};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -720,4 +720,69 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     lab.ok(&repo, &["ls"]);
     assert_eq!(lab.main(), one, "the rewind is taken");
     assert_eq!(lab.branch_main(), one);
+}
+
+// 带动分支用的是 git 自己的合并，但不让它顺带启动 git 的自动维护（gc --auto）：在放不到后台的
+// 系统上（Windows），合并要等它跑完，处理程序拿着队列的锁跟着等。
+#[test]
+fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
+    let lab = Lab::new("m-upkeep");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let trace = lab.root.join("trace");
+    fs::create_dir_all(&trace).unwrap();
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let r = lab.run(&repo, &["queue", "run"], &traced, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    let mut started = String::new();
+    for file in fs::read_dir(&trace).unwrap() {
+        started += &fs::read_to_string(file.unwrap().path()).unwrap();
+    }
+    assert!(started.contains("\"--ff-only\""), "the merge: {started}");
+    assert!(!started.contains("\"maintenance\""), "{started}");
+}
+
+// 带动分支用的是 git 自己的快进，git 会叫那个目录里的 hook（post-merge）。hook 里再运行 aigit：
+// 外面那条命令拿着那个目录和队列的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
+#[test]
+fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
+    let lab = Lab::new("m-nested");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let said = lab.root.join("said.txt");
+    // The hook does not wait for it. Were it not refused, it would go ahead
+    // once the command outside is done: the test would fail, not hang.
+    let script = format!(
+        "#!/bin/sh\n'{AIGIT}' --json status > '{}' 2>&1 &\n",
+        said.display()
+    );
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let r = lab.run(&repo, &["queue", "run"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        lab.branch_main(),
+        lab.main(),
+        "the branch was brought forward"
+    );
+    lab.wait_until("the command in the hook to answer", || {
+        !lab.read(&lab.root, "said.txt").trim().is_empty()
+    });
+    let said = lab.read(&lab.root, "said.txt");
+    assert!(said.contains("\"error\":\"nested\""), "{said}");
+    assert!(said.contains("AIGIT_NESTED"), "says how: {said}");
+    // The same command outside any hook is not affected.
+    assert_eq!(mirror(&lab, &repo)["state"], "level");
 }

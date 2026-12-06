@@ -5,7 +5,7 @@ mod workdir;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::MAIN;
-use aigit_core::{Git, Store, queue, request};
+use aigit_core::{Git, Store, git, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -198,6 +198,16 @@ fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
 }
 
 fn run(cli: Cli) -> Result<Out> {
+    // Run by a hook of a git that a command of ours started: that command
+    // holds its locks (a work directory, the queue) until git is done, and
+    // git is not done until its hook is.
+    if std::env::var_os(git::NESTED).is_some() {
+        let text = format!(
+            "这条 aigit 命令是从 git 的 hook 里运行的，而那个 git 是另一条 aigit 命令启动的。外面那条命令拿着锁在等 git 做完，这里再等它，两边都走不了，所以不运行。要在这样的 hook 里用 aigit：放到后台运行、不等它结束，并去掉环境变量 {}",
+            git::NESTED
+        );
+        return err("nested", text);
+    }
     let dir = match &cli.dir {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,

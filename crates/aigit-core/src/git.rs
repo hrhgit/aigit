@@ -12,6 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Set for every git we start, and so for whatever that git starts in turn:
+/// the repository's hooks. A command of ours run from there would wait for
+/// what the command outside holds while it waits for git, and neither would
+/// move. It refuses instead (`main.rs`).
+pub const NESTED: &str = "AIGIT_NESTED";
+
 #[derive(Clone, Debug)]
 pub struct Git {
     /// The shared git directory: objects and refs.
@@ -317,6 +323,7 @@ impl Git {
         // What is recorded is what the objects say. A replacement set up in
         // this repository (git replace) would make one object read as another.
         c.env("GIT_NO_REPLACE_OBJECTS", "1");
+        c.env(NESTED, "1");
         c
     }
 

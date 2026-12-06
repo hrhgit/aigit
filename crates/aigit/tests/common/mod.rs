@@ -72,6 +72,7 @@ impl Lab {
             .env("GIT_CONFIG_NOSYSTEM", "1");
         for k in [
             "AIGIT_FAILPOINT",
+            "AIGIT_NESTED",
             "AIGIT_NO_RUNNER",
             "AIGIT_TEST_EDIT",
             "AIGIT_TEST_GIT_VERSION",

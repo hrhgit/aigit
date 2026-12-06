@@ -300,7 +300,14 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     // and from where the branch is by then: a commit made there meanwhile
     // makes it refuse. What is uncommitted there stays; if it is in the way,
     // git refuses too.
+    //
+    // Without the upkeep git starts after a merge (`gc --auto`): where it
+    // cannot be left running on its own (Windows) the merge waits for it,
+    // and whoever waits for the queue waits too. As before, nothing of ours
+    // starts upkeep of the repository.
     let ask = [
+        "-c",
+        "maintenance.auto=false",
         "merge",
         "--ff-only",
         "--no-autostash",
