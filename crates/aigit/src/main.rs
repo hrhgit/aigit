@@ -80,7 +80,13 @@ enum Cmd {
     /// 丢掉这个目录里主干没有的内容（先留备份）
     Abandon,
     /// 只记下当前版本，不动任何文件
-    Publish(Describe),
+    Publish {
+        /// 只更新这些相对或绝对路径，可以写多个
+        #[arg(long = "path", value_name = "路径")]
+        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        describe: Describe,
+    },
     /// 按序号读事件
     Events {
         /// 只要序号大于它的
@@ -344,11 +350,11 @@ fn run(cli: Cli) -> Result<Out> {
                 ),
             )
         }
-        Cmd::Publish(d) => {
+        Cmd::Publish { paths, describe: d } => {
             let store = center()?;
             let mut wd = WorkDir::open(&store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let mut r = workdir::publish_only(&store, &mut wd, force)?;
+            let mut r = workdir::publish_only(&store, &mut wd, force, &paths, &dir)?;
             r["mirror"] = mirror::state(&store)?;
             let text = work_text(&r);
             out(r, text)

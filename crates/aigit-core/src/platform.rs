@@ -2,6 +2,7 @@
 //!
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,8 +63,14 @@ pub fn hook_command(path: &Path) -> Command {
     imp::hook_command(path)
 }
 
+/// Encode one path component the way git expects paths from its work tree.
+pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
+    imp::path_bytes(path)
+}
+
 #[cfg(unix)]
 mod imp {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
@@ -88,10 +95,14 @@ mod imp {
     pub fn git_program() -> std::path::PathBuf {
         "git".into()
     }
+    pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
+        Ok(path.as_bytes().to_vec())
+    }
 }
 
 #[cfg(windows)]
 mod imp {
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -176,5 +187,12 @@ mod imp {
         } else {
             Command::new(path)
         }
+    }
+    pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
+        String::from_utf16(&path.encode_wide().collect::<Vec<_>>())
+            .map(String::into_bytes)
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径不能转换成 UTF-8")
+            })
     }
 }
