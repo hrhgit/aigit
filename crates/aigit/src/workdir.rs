@@ -238,6 +238,10 @@ impl WorkDir {
                 return Ok(known.clone());
             }
         }
+        if let Some(at) = self.git.head_in(&self.gitdir) {
+            self.at.replace(Some(at.clone()));
+            return Ok(at);
+        }
         let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
         let out = self.git.exec(&ask, &[], None)?;
         let mut lines = out.stdout.lines();

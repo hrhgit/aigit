@@ -1135,10 +1135,11 @@ fn several_directories_land_again_and_again_at_once() {
     }
 }
 
-// 常驻的那个 git 用不了时，每个问题各起一个 git，结果一样。
+// 库和常驻的那个 git 都用不了时，每个问题各起一个 git，结果一样。
 #[test]
 fn everything_works_with_one_git_per_question() {
     let mut lab = Lab::new("nobatch");
+    lab.env.push(("AIGIT_NO_LIB".into(), "1".into()));
     lab.env.push(("AIGIT_NO_BATCH".into(), "1".into()));
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "two");
@@ -1347,11 +1348,12 @@ fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
     assert_eq!(lab.line(&w1, "f.txt", 9), "nine 1");
 }
 
-// 常驻的那个 git 半路没了：后面的问题各起一个 git 接着问，命令照常做完。
+// 库用不了、由常驻的那个 git 回答时，它半路没了：后面的问题各起一个 git 接着问，命令照常做完。
 #[cfg(target_os = "linux")]
 #[test]
 fn the_git_that_stays_running_may_die_midway() {
-    let lab = Lab::new("batch-dies");
+    let mut lab = Lab::new("batch-dies");
+    lab.env.push(("AIGIT_NO_LIB".into(), "1".into()));
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "mine");
     lab.set_line(&w2, "f.txt", 9, "theirs");

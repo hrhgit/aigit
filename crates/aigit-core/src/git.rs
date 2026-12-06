@@ -1,10 +1,15 @@
-//! Thin wrapper around the `git` program. The kernel never links a git library.
+//! Thin wrapper around the `git` program. The small questions that only read
+//! objects and refs are answered inside this process where that is possible
+//! (`inside.rs`); everything else, and whatever is not answered there, is the
+//! git program.
 use crate::error::{Error, Result, err};
+use crate::inside::Inside;
 use crate::platform;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug)]
@@ -22,6 +27,29 @@ pub struct Git {
     /// git for each costs far more than the answers (tens of milliseconds
     /// apiece on Windows).
     asker: Arc<Mutex<Asker>>,
+    /// The git library's view of the same repository.
+    lib: Arc<Mutex<Lib>>,
+    /// How many gits have been started.
+    started: Arc<AtomicUsize>,
+}
+
+/// What the library has open (see `inside.rs`), each opened when first asked.
+#[derive(Debug, Default)]
+struct Lib {
+    /// Ask the git program everything. For tests that compare the two.
+    off: bool,
+    /// The shared git directory. `Some(None)`: the library cannot be used on it.
+    shared: Option<Option<Inside>>,
+    /// The git directories of work trees, for where their HEAD is.
+    trees: HashMap<PathBuf, Option<Inside>>,
+}
+
+impl Lib {
+    /// Let go of what is open; the next question opens it again.
+    fn close(&mut self) {
+        self.shared = None;
+        self.trees.clear();
+    }
 }
 
 /// So many remembered answers, and they are dropped: a queue runner under
@@ -168,6 +196,10 @@ fn names(out: &Out) -> Result<()> {
     if out.text {
         return Ok(());
     }
+    unreadable_name()
+}
+
+fn unreadable_name<T>() -> Result<T> {
     err(
         "path",
         "aigit 现在不支持不是 UTF-8 的文件名：有这样名字的文件被改了。把它改个名字再试",
@@ -202,7 +234,25 @@ impl Git {
             work: None,
             facts: Arc::default(),
             asker: Arc::default(),
+            lib: Arc::default(),
+            started: Arc::default(),
         }
+    }
+
+    /// How many gits this handle (and the ones made from it) has started.
+    /// For tests.
+    pub fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    /// The same repository, with every question put to the git program.
+    /// For tests that compare its answers with the library's.
+    pub fn only_git(self) -> Git {
+        *self.lib.lock().unwrap() = Lib {
+            off: true,
+            ..Lib::default()
+        };
+        self
     }
 
     /// Whatever repository `dir` is in, before we know where its git directory is.
@@ -217,7 +267,46 @@ impl Git {
             work: Some(work.to_path_buf()),
             facts: self.facts.clone(),
             asker: self.asker.clone(),
+            lib: self.lib.clone(),
+            started: self.started.clone(),
         }
+    }
+
+    /// Put a question to the git library inside this process. `None`: it has
+    /// no answer, and the caller asks the git program.
+    fn inside<T>(&self, ask: impl FnOnce(&Inside) -> Option<T>) -> Option<T> {
+        if self.common.as_os_str().is_empty() {
+            return None;
+        }
+        let mut lib = self.lib.lock().unwrap();
+        if lib.off {
+            return None;
+        }
+        let opened = lib.shared.get_or_insert_with(|| Inside::open(&self.common));
+        ask(opened.as_ref()?)
+    }
+
+    /// Whether the library answers in this repository.
+    pub fn has_library(&self) -> bool {
+        self.inside(|_| Some(())).is_some()
+    }
+
+    /// Where the HEAD of the work tree with the git directory `gitdir` is:
+    /// the commit, and the full name of the branch it is on (`None` when it
+    /// is on no branch). The outer `None`: not answered here, ask git.
+    pub fn head_in(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
+        if gitdir.as_os_str().is_empty() {
+            return None;
+        }
+        let mut lib = self.lib.lock().unwrap();
+        if lib.off {
+            return None;
+        }
+        let opened = lib
+            .trees
+            .entry(gitdir.to_path_buf())
+            .or_insert_with(|| Inside::open(gitdir));
+        opened.as_ref()?.head()
     }
 
     /// Ask once what cannot change. `None` (it does not exist) is not remembered.
@@ -255,6 +344,11 @@ impl Git {
         if !shared(name) || self.common.as_os_str().is_empty() {
             return None;
         }
+        if self.has_library() {
+            // It had no answer to this one. No git is kept running next to
+            // it for the few questions that come this far.
+            return None;
+        }
         let mut asker = self.asker.lock().unwrap();
         if matches!(*asker, Asker::NotStarted) {
             *asker = self.start_batch().map_or(Asker::Unusable, Asker::Running);
@@ -275,6 +369,7 @@ impl Git {
         if std::env::var_os("AIGIT_NO_BATCH").is_some() {
             return None; // tests: everything must also work one git per question
         }
+        self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command_in(None);
         c.args(["cat-file", "--batch-command"])
             .stdin(Stdio::piped())
@@ -297,6 +392,8 @@ impl Git {
         if matches!(*asker, Asker::Running(_)) {
             *asker = Asker::NotStarted;
         }
+        // The library keeps packs open as well.
+        self.lib.lock().unwrap().close();
     }
 
     /// Whether a git is running now to answer questions. For tests.
@@ -332,6 +429,11 @@ impl Git {
     }
 
     pub fn exec(&self, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Result<Out> {
+        if args.first() == Some(&"config") && !args.iter().any(|a| a.starts_with("--get")) {
+            // The configuration changes. The library read it when it opened.
+            self.lib.lock().unwrap().close();
+        }
+        self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command();
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in envs {
@@ -386,6 +488,11 @@ impl Git {
     /// Resolve a name to a commit id, or `None` if it does not exist.
     pub fn rev(&self, spec: &str) -> Result<Option<String>> {
         let ask = || {
+            if shared(spec)
+                && let Some(id) = self.inside(|lib| lib.commit_id(spec))
+            {
+                return Ok(Some(id));
+            }
             let name = format!("{spec}^{{commit}}");
             if let Some(Some(id)) = self.batch(spec, |b| b.id(&name)) {
                 return Ok(Some(id));
@@ -404,6 +511,11 @@ impl Git {
 
     pub fn tree_of(&self, commit: &str) -> Result<String> {
         let ask = || {
+            if shared(commit)
+                && let Some(id) = self.inside(|lib| lib.tree_id(commit))
+            {
+                return Ok(Some(id));
+            }
             let name = format!("{commit}^{{tree}}");
             if let Some(Some(id)) = self.batch(commit, |b| b.id(&name)) {
                 return Ok(Some(id));
@@ -421,7 +533,9 @@ impl Git {
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
         let name = format!("{sha}^{{commit}}");
-        let text = match self.batch(sha, |b| b.contents(&name)) {
+        let inside = || self.inside(|lib| lib.commit_text(sha)).map(Some);
+        let known = if shared(sha) { inside() } else { None };
+        let text = match known.or_else(|| self.batch(sha, |b| b.contents(&name))) {
             Some(Some(text)) => text,
             _ => {
                 let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
@@ -476,6 +590,9 @@ impl Git {
             args.push("-p");
             args.push(p);
         }
+        if let Some(id) = self.inside(|lib| lib.commit_tree(tree, parents, message, who, time)) {
+            return Ok(id);
+        }
         let date = format!("{time} +0000");
         let envs = [
             ("GIT_AUTHOR_NAME", who.name.as_str()),
@@ -491,6 +608,10 @@ impl Git {
     /// Point `name` at `new`. With `old`, only if it currently points at `old`;
     /// returns `false` when it does not.
     pub fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Result<bool> {
+        let moved = |lib: &Inside| lib.update_ref(name, new, old);
+        if self.inside(moved).is_some() {
+            return Ok(true);
+        }
         let mut args = vec!["update-ref", name, new];
         if let Some(o) = old {
             args.push(o);
@@ -511,6 +632,9 @@ impl Git {
     }
 
     pub fn delete_ref(&self, name: &str) {
+        if self.inside(|lib| lib.delete_ref(name)).is_some() {
+            return;
+        }
         let _ = self.exec(&["update-ref", "-d", name], &[], None);
     }
 
@@ -548,6 +672,9 @@ impl Git {
             return Ok(true);
         }
         let ask = || {
+            if let Some(is) = self.inside(|lib| lib.is_ancestor(ancestor, of)) {
+                return Ok(Some(if is { "yes" } else { "no" }.to_string()));
+            }
             let out = self.exec(&["merge-base", "--is-ancestor", ancestor, of], &[], None)?;
             match out.code {
                 0 => Ok(Some("yes".to_string())),
@@ -573,6 +700,9 @@ impl Git {
             return Ok(Some(a.to_string()));
         }
         let ask = || {
+            if let Some(base) = self.inside(|lib| lib.merge_base(a, b)) {
+                return Ok(base);
+            }
             let out = self.exec(&["merge-base", a, b], &[], None)?;
             let base = out.stdout.trim();
             match out.code {
@@ -601,31 +731,51 @@ impl Git {
             return Ok(vec![]);
         }
         let ask = || {
-            let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
-            let out = self.exec(&args, &[], None)?;
-            if out.code != 0 {
-                return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
-            }
-            names(&out)?;
-            Ok(Some(out.stdout))
+            let files = match self.inside(|lib| lib.changed(a, b)) {
+                Some(files) => {
+                    let text = |(path, link)| String::from_utf8(path).map(|path| (path, link));
+                    let files: std::result::Result<Vec<_>, _> =
+                        files.into_iter().map(text).collect();
+                    files.or_else(|_| unreadable_name())?
+                }
+                None => self.changed_says_git(a, b)?,
+            };
+            // Remembered as one text: per file a mark, the path, and a NUL.
+            let mark = |(path, link): &(String, bool)| {
+                format!("{}{path}\0", if *link { 'L' } else { '-' })
+            };
+            Ok(Some(files.iter().map(mark).collect::<String>()))
         };
-        let raw = if is_id(a) && is_id(b) {
+        let text = if is_id(a) && is_id(b) {
             self.fact(format!("diff {a} {b}"), ask)?
         } else {
             ask()?
         }
         .unwrap_or_default();
+        Ok(text
+            .split_terminator('\0')
+            .map(|file| (file[1..].to_string(), file.starts_with('L')))
+            .collect())
+    }
+
+    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+        let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
+        let out = self.exec(&args, &[], None)?;
+        if out.code != 0 {
+            return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
+        }
+        names(&out)?;
         // ":<mode> <mode> <id> <id> <status>", then the path, each ended by a NUL.
-        let mut parts = raw.split('\0');
-        let mut out = vec![];
+        let mut parts = out.stdout.split('\0');
+        let mut files = vec![];
         while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
             let link = meta
                 .split(' ')
                 .take(2)
                 .any(|mode| mode.trim_start_matches(':') == "160000");
-            out.push((path.to_string(), link));
+            files.push((path.to_string(), link));
         }
-        Ok(out)
+        Ok(files)
     }
 
     /// Paths that differ between two trees.
@@ -636,6 +786,9 @@ impl Git {
     /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,
     /// oldest first.
     pub fn log_first_parent(&self, from: Option<&str>, to: &str) -> Result<Vec<Logged>> {
+        if let Some(commits) = self.inside(|lib| lib.log_first_parent(from, to)) {
+            return Ok(commits);
+        }
         let range = match from {
             Some(from) => format!("{from}..{to}"),
             None => to.to_string(),
@@ -669,6 +822,10 @@ impl Git {
     }
 
     pub fn config(&self, key: &str) -> Result<Option<String>> {
+        if let Some(values) = self.inside(|lib| lib.config(key)) {
+            let last = values.last().map(|value| value.trim().to_string());
+            return Ok(last.filter(|value| !value.is_empty()));
+        }
         let out = self.exec(&["config", "--get", key], &[], None)?;
         Ok((out.code == 0)
             .then(|| out.stdout.trim().to_string())
@@ -677,16 +834,28 @@ impl Git {
 
     /// The name recorded on versions: configured, or the login name. Never verified.
     pub fn ident(&self) -> Ident {
-        let wanted = r"^(aigit|user)\.(name|email)$";
-        let found = self
-            .exec(&["config", "--get-regexp", wanted], &[], None)
-            .map(|out| out.stdout)
-            .unwrap_or_default();
+        const KEYS: [&str; 4] = ["aigit.name", "aigit.email", "user.name", "user.email"];
+        let inside = |lib: &Inside| {
+            let mut found = vec![];
+            for key in KEYS {
+                let values = lib.config(key)?;
+                found.extend(values.into_iter().map(|value| (key.to_string(), value)));
+            }
+            Some(found)
+        };
+        // Every value of the four, with its key, in the order git reads them.
+        let found = self.inside(inside).unwrap_or_else(|| {
+            let wanted = r"^(aigit|user)\.(name|email)$";
+            let out = self.exec(&["config", "--get-regexp", wanted], &[], None);
+            let printed = out.map(|out| out.stdout).unwrap_or_default();
+            // One "key value" per line.
+            let lines = printed.lines().filter_map(|line| line.split_once(' '));
+            lines.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        });
         let get = |key: &str| {
-            // One "key value" per line; where a key is set more than once the last one counts.
+            // Where a key is set more than once the last one counts.
             found
-                .lines()
-                .filter_map(|line| line.split_once(' '))
+                .iter()
                 .filter(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
                 .map(|(_, v)| v.trim().to_string())
                 .next_back()
