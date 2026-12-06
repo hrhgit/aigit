@@ -1415,6 +1415,56 @@ fn conflict_refresh_survives_an_interruption() {
     }
 }
 
+#[test]
+fn main_record_survives_a_conflict_refresh_error() {
+    let lab = Lab::new("refresh-error");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "mine");
+    let published = lab.ok(&w, &["publish"]);
+    let change = published["status"]["change"]["id"].as_str().unwrap();
+    lab.set_line(&lab.repo(), "f.txt", 2, "theirs");
+    lab.git(&lab.repo(), &["commit", "-qam", "outside"]);
+    let next = lab.branch_main();
+    lab.git(&lab.repo(), &["update-ref", MAIN, &next]);
+
+    let first = lab.run(
+        &lab.repo(),
+        &["status"],
+        &[("AIGIT_TEST_ERRORPOINT", "conflict_refresh")],
+        None,
+    );
+    assert_eq!(first.code, 0, "{} {}", first.out, first.err);
+    assert!(
+        first.err.contains("没能重算冲突：测试用冲突重算错误"),
+        "{}",
+        first.err
+    );
+    assert_eq!(first.json["main"], next);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let recorded: String = db
+        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recorded, next);
+    let owed = || {
+        db.query_row("SELECT COUNT(*) FROM stale WHERE change_id=''", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(owed(), 1);
+    let conflicts: i64 = db
+        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(conflicts, 0);
+
+    let recovered = lab.ok(&lab.repo(), &["show", change]);
+    assert_eq!(strings(&recovered["conflicts"][0]["paths"]), ["f.txt"]);
+    assert_eq!(owed(), 0);
+}
+
 // hook 的输出没完没了：到上限就停掉它，按不放行算，不留文件。
 #[test]
 fn a_hook_that_floods_is_stopped() {

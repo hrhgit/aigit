@@ -6,6 +6,7 @@ use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, Merge, is_id, trailers};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -14,6 +15,7 @@ pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
     pub db: Connection,
+    refresh_errors: RefCell<Vec<Error>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -297,6 +299,7 @@ impl Store {
             git,
             dir,
             db,
+            refresh_errors: RefCell::new(Vec::new()),
             main_branch: branch,
         };
         store.reconcile()?; // main starts here, where the branch is
@@ -331,6 +334,7 @@ impl Store {
             git,
             dir,
             db,
+            refresh_errors: RefCell::new(Vec::new()),
             main_branch,
         })
     }
@@ -522,8 +526,17 @@ impl Store {
     /// A newer main was recorded: the conflicts have to be worked out again.
     fn recorded(&self, main: String) -> Result<String> {
         failpoint("after_main");
-        crate::conflict::refresh(self, None)?;
+        if let Err(error) = crate::conflict::refresh(self, None) {
+            // The transaction that recorded main already left an all-changes
+            // stale note. The refresh only clears it when its results commit.
+            self.refresh_errors.borrow_mut().push(error);
+        }
         Ok(main)
+    }
+
+    /// Advisory failures after main was recorded, for the caller to report.
+    pub fn take_refresh_errors(&self) -> Vec<Error> {
+        self.refresh_errors.take()
     }
 
     /// The kernel's single merge, remembered: the same three trees always give the same answer.

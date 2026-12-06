@@ -9,7 +9,7 @@ use aigit_core::store::MAIN;
 use aigit_core::{Git, Store, git, hook, platform, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -177,8 +177,10 @@ fn main() {
         }
     );
     let common = OnceCell::new();
-    let spread = std::cell::Cell::new(false);
-    let code = match run(cli, &common, &spread) {
+    let spread = Cell::new(false);
+    let opened = OnceCell::new();
+    let result = run(cli, &common, &spread, &opened);
+    let code = match result {
         Ok(o) => {
             if as_json {
                 let mut value = o.value;
@@ -212,7 +214,12 @@ fn main() {
         plugin::kick();
     }
     if !queue_run && let Some(common) = common.get() {
-        workdir::kick_runner(common, spread.get());
+        workdir::kick_runner(common, opened.get(), spread.get());
+    }
+    if let Some(store) = opened.into_inner() {
+        for error in store.take_refresh_errors() {
+            eprintln!("aigit: 没能重算冲突：{}", error.message);
+        }
     }
     std::process::exit(code);
 }
@@ -238,7 +245,12 @@ fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
     Ok(changed)
 }
 
-fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> Result<Out> {
+fn run(
+    cli: Cli,
+    common: &OnceCell<PathBuf>,
+    spread: &Cell<bool>,
+    opened: &OnceCell<Store>,
+) -> Result<Out> {
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and
     // git is not done until its hook is.
@@ -256,15 +268,16 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
     // Every command first looks at what git has done to the branch `main`
     // since the last one (`mirror.rs`). If that cannot be done, the command
     // works with main as it is: nothing it does depends on the branch.
-    let center = || -> Result<Store> {
-        let store = Store::discover(&dir)?;
+    let center = || -> Result<&Store> {
+        let _ = opened.set(Store::discover(&dir)?);
+        let store = opened.get().expect("opened the center");
         let _ = common.set(store.git.common.clone());
-        if let Err(e) = mirror::align(&store, false, spread) {
+        if let Err(e) = mirror::align(store, false, spread) {
             let name = &store.main_branch;
             eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
         }
         // Whoever was named since the last command is told of events from here on.
-        if let Err(e) = plugin::notice(&store) {
+        if let Err(e) = plugin::notice(store) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
         Ok(store)
@@ -280,9 +293,10 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
                 }
                 Err(e) => return Err(e),
             };
-            let store = Store::init(&found, &dir, main.as_deref())?;
+            let _ = opened.set(Store::init(&found, &dir, main.as_deref())?);
+            let store = opened.get().expect("initialized the center");
             let _ = common.set(found);
-            mirror::align(&store, false, spread)?;
+            mirror::align(store, false, spread)?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
             let text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
@@ -317,7 +331,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
             let target = store.git.at(&path).run(&["rev-parse", "--show-toplevel"])?;
             // A work directory of ours from the start: main is brought into it
             // as it moves.
-            WorkDir::open(&store, &path)?.enlist()?;
+            WorkDir::open(store, &path)?.enlist()?;
             out(
                 json!({"path": target, "branch": branch, "base": main}),
                 format!("已建好工作目录 {target}（分支 {branch}）"),
@@ -325,10 +339,10 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
         }
         Cmd::Sync(d) | Cmd::Merge(d) => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
+            let mut wd = WorkDir::open(store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let mut r = workdir::sync(&store, &mut wd, markers, force)?;
-            r["mirror"] = mirror::state(&store)?;
+            let mut r = workdir::sync(store, &mut wd, markers, force)?;
+            r["mirror"] = mirror::state(store)?;
             let text = work_text(&r);
             out(r, text)
         }
@@ -345,44 +359,44 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
                 return err("nested", text);
             }
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
+            let mut wd = WorkDir::open(store, &dir)?;
             let force = describe(&mut wd, &d)?;
             let (mut value, code) = workdir::land(
-                &store,
+                store,
                 &mut wd,
                 message.as_deref().unwrap_or(""),
                 !no_wait,
                 force,
             )?;
-            value["mirror"] = mirror::state(&store)?;
+            value["mirror"] = mirror::state(store)?;
             let text = land_text(&value);
             Ok(Out { value, text, code })
         }
         Cmd::Status => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
-            let mut r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
-            r["mirror"] = mirror::state(&store)?;
+            let mut wd = WorkDir::open(store, &dir)?;
+            let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
+            r["mirror"] = mirror::state(store)?;
             let text = work_text(&r);
             out(r, text)
         }
         Cmd::New { title } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
-            let r = workdir::new_change(&store, &mut wd, title.as_deref())?;
+            let mut wd = WorkDir::open(store, &dir)?;
+            let r = workdir::new_change(store, &mut wd, title.as_deref())?;
             out(r, "好，从现在起算另一个改动")
         }
         Cmd::Close { id } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir).ok();
-            let r = workdir::close(&store, wd.as_mut(), id.as_deref())?;
+            let mut wd = WorkDir::open(store, &dir).ok();
+            let r = workdir::close(store, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
             out(r, text)
         }
         Cmd::Abandon => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
-            let r = workdir::abandon(&store, &mut wd)?;
+            let mut wd = WorkDir::open(store, &dir)?;
+            let r = workdir::abandon(store, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();
             out(
                 r,
@@ -393,10 +407,10 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
         }
         Cmd::Publish { paths, describe: d } => {
             let store = center()?;
-            let mut wd = WorkDir::open(&store, &dir)?;
+            let mut wd = WorkDir::open(store, &dir)?;
             let force = describe(&mut wd, &d)?;
-            let mut r = workdir::publish_only(&store, &mut wd, force, &paths, &dir)?;
-            r["mirror"] = mirror::state(&store)?;
+            let mut r = workdir::publish_only(store, &mut wd, force, &paths, &dir)?;
+            r["mirror"] = mirror::state(store)?;
             let text = work_text(&r);
             out(r, text)
         }
@@ -410,7 +424,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
             let until = Instant::now() + Duration::from_secs(wait.unwrap_or(0));
             loop {
                 let r = ask(
-                    &store,
+                    store,
                     json!({"op": "events", "since": since, "change": change, "limit": limit}),
                 )?;
                 let events = r["events"].as_array().cloned().unwrap_or_default();
@@ -424,7 +438,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
         Cmd::Ls { all } => {
             let store = center()?;
             store.reconcile()?;
-            let r = ask(&store, json!({"op": "changes", "all": all}))?;
+            let r = ask(store, json!({"op": "changes", "all": all}))?;
             let lines: Vec<String> = r["changes"]
                 .as_array()
                 .into_iter()
@@ -441,7 +455,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
         Cmd::Show { id } => {
             let store = center()?;
             store.reconcile()?;
-            let r = ask(&store, json!({"op": "show", "id": id}))?;
+            let r = ask(store, json!({"op": "show", "id": id}))?;
             let text = show_text(&r);
             out(r, text)
         }
@@ -449,7 +463,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
             let store = center()?;
             match cmd {
                 QueueCmd::Ls { all } => {
-                    let r = ask(&store, json!({"op": "queue", "all": all}))?;
+                    let r = ask(store, json!({"op": "queue", "all": all}))?;
                     let lines: Vec<String> = r["entries"]
                         .as_array()
                         .into_iter()
@@ -472,11 +486,11 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
                             eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
                         }
                     };
-                    let mut r = queue::run(&store, &after)?;
+                    let mut r = queue::run(store, &after)?;
                     // With the queue worked through and let go of, main goes
                     // to the work directories nobody is at work in.
                     if r["running"] == false {
-                        match mirror::spread(&store) {
+                        match mirror::spread(store) {
                             Ok(dirs) => r["brought"] = json!(dirs),
                             Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
                         }
@@ -494,12 +508,12 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {
-                    let r = ask(&store, json!({"op": "retry", "entry": entry}))?;
+                    let r = ask(store, json!({"op": "retry", "entry": entry}))?;
                     let text = entry_line(&r);
                     out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let value = ask(&store, json!({"op": "cancel", "entry": entry}))?;
+                    let value = ask(store, json!({"op": "cancel", "entry": entry}))?;
                     let (text, code) = match s(&value["state"]) {
                         "canceled" => (entry_line(&value), 0),
                         "landing" => (format!("第 {entry} 号已经开始落地，取消不了"), 1),
@@ -511,7 +525,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
         }
         Cmd::Dirs => {
             let store = center()?;
-            let r = mirror::dirs(&store)?;
+            let r = mirror::dirs(store)?;
             let text = dirs_text(&r);
             out(r, text)
         }
@@ -519,12 +533,12 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
             let store = center()?;
             match cmd {
                 PluginCmd::Ls => {
-                    let r = plugin::list(&store)?;
+                    let r = plugin::list(store)?;
                     let text = plugin::list_text(&r);
                     out(r, text)
                 }
                 PluginCmd::Run => {
-                    let r = plugin::run(&store)?;
+                    let r = plugin::run(store)?;
                     let text = if r["running"] == true {
                         "已经有一个程序在送事件".to_string()
                     } else {
@@ -546,7 +560,7 @@ fn run(cli: Cli, common: &OnceCell<PathBuf>, spread: &std::cell::Cell<bool>) -> 
             std::io::stdin().read_to_string(&mut input)?;
             let req: Value = serde_json::from_str(&input)
                 .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
-            let r = request::handle(&store, &req)?;
+            let r = request::handle(store, &req)?;
             out(r, "")
         }
         Cmd::External(args) => {

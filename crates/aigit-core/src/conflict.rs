@@ -2,7 +2,7 @@
 //!
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::git::Merge;
 use crate::store::{Store, event, meta_get, now};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -132,6 +132,9 @@ fn refresh_lock(store: &Store) -> Result<File> {
 }
 
 fn refresh_locked(store: &Store, scope: Option<&str>) -> Result<()> {
+    if std::env::var("AIGIT_TEST_ERRORPOINT").is_ok_and(|point| point == "conflict_refresh") {
+        return Err(Error::new("test_refresh", "测试用冲突重算错误"));
+    }
     let owed: i64 = store
         .db
         .query_row("SELECT COALESCE(MAX(id), 0) FROM stale", [], |r| r.get(0))?;
