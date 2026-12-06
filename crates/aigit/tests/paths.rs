@@ -510,6 +510,7 @@ fn path_publish_falls_back_when_gitattributes_changes() {
         lab.write(dir, "text.txt", "one\r\ntwo\r\n");
         full_publish_tree(&lab, dir, "seed");
         lab.write(dir, ".gitattributes", "text.txt text\n");
+        lab.write(dir, "text.txt", "a longer line\r\nand another\r\n");
     }
     let partial = publish_tree(
         &lab,
