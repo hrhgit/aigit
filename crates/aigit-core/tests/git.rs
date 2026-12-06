@@ -906,3 +906,65 @@ fn every_configuration_key_reads_the_same() {
     assert_eq!(lib.config("aigit.unset").unwrap(), None);
     assert_eq!(lib.started(), 0, "answered inside");
 }
+
+// 仓库装了 git 在引用移动时会叫的 hook：移动引用交给 git，hook 照样被叫到。
+#[test]
+fn a_repository_with_a_hook_on_refs_has_them_moved_by_git() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("ref-hook");
+    repo.git(&["config", "user.name", "tester"]);
+    repo.git(&["config", "user.email", "tester@example.invalid"]);
+    let one = repo.commit("one");
+    let two = repo.commit("two");
+    repo.git(&["checkout", "-q", "-b", "work"]);
+    let gitdir = repo.dir().join(".git");
+    let lib = repo.open(How::Library);
+    let own = "refs/aigit/t/hooked";
+    let moves = |from: &str, to: &str| {
+        let before = lib.started();
+        assert!(lib.update_ref(own, to, None).unwrap());
+        assert!(lib.update_ref(MAIN, to, Some(from)).unwrap());
+        lib.delete_ref(own);
+        // The branch HEAD is on goes from the second commit to the first.
+        let inside = lib.move_head_in(&gitdir, Some("refs/heads/work"), &one, &two, "aigit sync");
+        assert_eq!(
+            inside.is_some(),
+            repo.git(&["rev-parse", "refs/heads/work"]) == one
+        );
+        // Back, for the next round.
+        repo.git(&["update-ref", "refs/heads/work", &two]);
+        (lib.started() - before, inside.is_some())
+    };
+    assert_eq!(moves(&two, &one), (0, true), "nothing in the way");
+
+    let hook = gitdir.join("hooks/reference-transaction");
+    let seen = repo.root.join("seen");
+    let script = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}'\n",
+        text(&seen).replace('\\', "/")
+    );
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(moves(&one, &two), (3, false), "each one by a git");
+    let told = fs::read_to_string(&seen).unwrap_or_default();
+    // The three by aigit, and the one that puts the branch back.
+    assert_eq!(told.matches("committed").count(), 4, "{told}");
+
+    // Hooks kept somewhere else: the library does not look there.
+    fs::remove_file(&hook).unwrap();
+    assert_eq!(moves(&two, &one), (0, true));
+    let elsewhere = repo.root.join("hooks-elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    repo.git(&["config", "core.hooksPath", &text(&elsewhere)]);
+    // The library reads the configuration when it opens the repository,
+    // which is once per command, and again after a rest.
+    lib.rest();
+    assert_eq!(moves(&one, &two), (3, false));
+}

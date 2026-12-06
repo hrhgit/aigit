@@ -343,6 +343,18 @@ impl Inside {
             .is_some_and(|set| set.last().is_none_or(yes))
     }
 
+    /// Whether git would run nothing of the repository's own when a ref
+    /// moves. It runs the `reference-transaction` hook; the library does not.
+    fn no_hook(&self) -> bool {
+        let hooks = self.repo.common_dir().join("hooks");
+        let there = |name: &str| hooks.join(name).symlink_metadata().is_ok();
+        // Hooks kept somewhere else are not looked for: git moves the refs.
+        self.config("core.hooksPath")
+            .is_some_and(|set| set.is_empty())
+            && !there("reference-transaction")
+            && !there("reference-transaction.exe")
+    }
+
     /// Whether the history kept of a branch or of HEAD is written from here
     /// as git writes it: who moves it is known, and the repository is of the
     /// usual kind (the library and git decide differently in others whether
@@ -369,6 +381,7 @@ impl Inside {
         if on.as_deref() != branch
             || !self.keeps_history_as_git()
             || !self.usual_histories()
+            || !self.no_hook()
             || note.is_empty()
             || !note.chars().all(plain)
             || note.starts_with(' ')
@@ -503,7 +516,7 @@ impl Inside {
     /// that the HEAD next to it is not on. Moving the branch HEAD is on also
     /// adds a line to the history of HEAD, which is left to git.
     fn movable(&self, name: &str) -> bool {
-        if !self.usual_histories() {
+        if !self.usual_histories() || !self.no_hook() {
             return false;
         }
         if name.starts_with("refs/aigit/") {
