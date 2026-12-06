@@ -76,12 +76,13 @@ pub fn is_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A name that means the same wherever it is asked: an id, a branch, or a
-/// ref of our own. `HEAD` and the like depend on the work tree and are not.
-/// One plain word: with blanks in it, it is no name, and git says so.
+/// A name that means the same wherever it is asked: an id, a branch, notes,
+/// or a ref of our own. `HEAD` and the like depend on the work tree and are
+/// not. One plain word: with blanks in it, it is no name, and git says so.
 fn shared(name: &str) -> bool {
     let plain = name.bytes().all(|b| b > b' ' && b != 0x7f);
-    plain && (is_id(name) || name.starts_with("refs/heads/") || name.starts_with("refs/aigit/"))
+    let refs = ["refs/heads/", "refs/aigit/", "refs/notes/"];
+    plain && (is_id(name) || refs.iter().any(|r| name.starts_with(r)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -449,6 +450,18 @@ impl Git {
             return Ok(Some(id.to_string()));
         }
         Ok(None)
+    }
+
+    /// Whether a ref of exactly this name exists. With the library this
+    /// starts no git, also when there is none.
+    pub fn has_ref(&self, name: &str) -> Result<bool> {
+        if shared(name)
+            && let Some(known) = self.inside(|lib| lib.has_ref(name))
+        {
+            return Ok(known);
+        }
+        let listed = self.run(&["for-each-ref", "--format=%(refname)", name])?;
+        Ok(listed.lines().any(|line| line == name))
     }
 
     pub fn tree_of(&self, commit: &str) -> Result<String> {

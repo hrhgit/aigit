@@ -1,6 +1,7 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
 mod mirror;
+mod notes;
 mod plugin;
 mod workdir;
 
@@ -358,6 +359,8 @@ fn run(cli: Cli) -> Result<Out> {
             let mut wd = WorkDir::open(&store, &dir)?;
             let mut r = workdir::report(&store, &mut wd, Outcome::default(), false)?;
             r["mirror"] = mirror::state(&store)?;
+            // Only words for people: not being able to read them fails nothing.
+            r["main_note"] = notes::on_main(&store).unwrap_or_else(|e| json!({"error": e.message}));
             let text = work_text(&r);
             out(r, text)
         }
@@ -802,6 +805,20 @@ fn work_text(r: &Value) -> String {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
     }
     lines.extend(mirror_line(&r["mirror"]));
+    let note = &r["main_note"];
+    if let Some(text) = note["text"].as_str() {
+        let at = match note["behind"].as_u64() {
+            Some(0) => format!("主干 {} 上", short(&note["commit"])),
+            _ => format!(
+                "主干往回第 {} 个提交 {} 上",
+                note["behind"],
+                short(&note["commit"])
+            ),
+        };
+        lines.push(format!("{at}有说明：{}", text.lines().next().unwrap_or("")));
+    } else if let Some(e) = note["error"].as_str() {
+        lines.push(format!("没能读主干上的说明：{e}"));
+    }
     for c in st["conflicts"].as_array().into_iter().flatten() {
         lines.push(conflict_line(c));
     }

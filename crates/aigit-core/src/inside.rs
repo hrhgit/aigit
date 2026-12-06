@@ -214,6 +214,16 @@ impl Inside {
         (header.kind() == Kind::Commit).then(|| id.to_string())
     }
 
+    /// Whether there is a ref of exactly this name. `None`: not known from
+    /// here (and so when what is there goes by another name).
+    pub(crate) fn has_ref(&self, name: &str) -> Option<bool> {
+        self.fresh()?;
+        match self.repo.try_find_reference(name).ok()? {
+            None => Some(false),
+            Some(named) => (named.name().as_bstr() == name).then_some(true),
+        }
+    }
+
     /// The id, if it is the full id of a commit.
     fn commit(&self, id: &str) -> Option<gix::ObjectId> {
         if !is_id(id) {
