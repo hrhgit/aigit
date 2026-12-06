@@ -1,5 +1,5 @@
-//! The git that stays running to answer questions must never say anything a
-//! git started for that one question would not say.
+//! The library inside this process must never say anything a git started
+//! for that one question would not say.
 use aigit_core::Git;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,9 +89,8 @@ impl Drop for Repo {
 
 const MAIN: &str = "refs/heads/main";
 
-/// Who answers: the git program (one that stays running, and one started
-/// per question where that one cannot be asked), or the library inside
-/// this process.
+/// Who answers: the git program, one started per question, or the library
+/// inside this process.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum How {
     Program,
@@ -109,8 +108,8 @@ fn library_is_off() -> bool {
 /// The questions so far went where the test means them to go.
 fn answering(git: &Git, how: How) -> bool {
     match how {
-        How::Program => git.has_running_git(),
-        How::Library => git.has_library() && !git.has_running_git(),
+        How::Program => !git.has_library() && git.started() > 0,
+        How::Library => git.has_library(),
     }
 }
 
@@ -132,7 +131,7 @@ fn a_branch_moved_by_someone_else_is_seen_where_it_is_now_as(how: How) {
     assert_eq!(git.rev(MAIN).unwrap(), Some(one.clone()));
     assert!(
         answering(&git, how),
-        "the questions go to the git that stays"
+        "the questions go where the test means them to"
     );
 
     let two = repo.commit("two");
@@ -167,7 +166,7 @@ fn a_branch_moved_by_someone_else_is_seen_where_it_is_now_as(how: How) {
     );
 }
 
-// 常驻的 git 启动之后才产生的对象（松散的、打进包里的）都找得到。
+// 第一次问过之后才产生的对象（松散的、打进包里的）都找得到。
 #[test]
 fn objects_made_later_are_found() {
     for how in BOTH {
@@ -290,7 +289,7 @@ fn what_is_not_there_is_not_there_as(how: How) {
         "a plain no is no reason to give it up"
     );
 
-    // These would be two questions on the pipe, or none: they never go there.
+    // No names of anything: the answer is no, and nothing is harmed.
     for odd in [
         "refs/heads/a b",
         "refs/heads/x\ninfo refs/heads/main",
@@ -330,7 +329,6 @@ fn after_a_rest_it_starts_again_as(how: How) {
     assert_eq!(git.rev(MAIN).unwrap(), Some(one.clone()));
     assert!(answering(&git, how));
     git.rest();
-    assert!(!git.has_running_git());
     let two = repo.commit("two");
     assert_eq!(git.rev(MAIN).unwrap(), Some(two.clone()));
     assert!(answering(&git, how));
@@ -870,4 +868,41 @@ fn the_library_lists_the_checkouts_on_a_branch() {
     let bare = repo.root.join("bare.git");
     repo.git(&["init", "-q", "--bare", "-b", "main", &text(&bare)]);
     assert_eq!(Git::new(&bare).checkouts_on(MAIN), Some(vec![]));
+}
+
+// 每一项配置，不管设在仓库里还是仓库外面（用户的、整台机器的、git 安装目录里的）：库读到的和 git 读到的一样。
+#[test]
+fn every_configuration_key_reads_the_same() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("config-everywhere");
+    repo.commit("one");
+    repo.git(&["config", "aigit.main", "main"]);
+    repo.git(&["config", "--add", "aigit.twice", "first"]);
+    repo.git(&["config", "--add", "aigit.twice", "second"]);
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    // Every key that a git started here sees, wherever it is set. Nothing
+    // tells this process to leave any of those places out.
+    let listed = program.run(&["config", "--list", "--name-only", "-z"]);
+    let listed = listed.unwrap();
+    let mut keys: Vec<&str> = listed.split('\0').map(str::trim).collect();
+    keys.retain(|key| !key.is_empty());
+    keys.sort();
+    keys.dedup();
+    assert!(keys.contains(&"aigit.twice"), "{keys:?}");
+    let mut differ = vec![];
+    for key in &keys {
+        let (inside, asked) = (lib.config(key).unwrap(), program.config(key).unwrap());
+        if inside != asked {
+            differ.push(format!("{key}: the library {inside:?}, git {asked:?}"));
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+    assert_eq!(
+        lib.config("aigit.twice").unwrap().as_deref(),
+        Some("second")
+    );
+    assert_eq!(lib.config("aigit.unset").unwrap(), None);
+    assert_eq!(lib.started(), 0, "answered inside");
 }

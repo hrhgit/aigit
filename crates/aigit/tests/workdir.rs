@@ -1135,12 +1135,11 @@ fn several_directories_land_again_and_again_at_once() {
     }
 }
 
-// 库和常驻的那个 git 都用不了时，每个问题各起一个 git，结果一样。
+// 库用不了时，每个问题各起一个 git，结果一样。
 #[test]
 fn everything_works_with_one_git_per_question() {
-    let mut lab = Lab::new("nobatch");
+    let mut lab = Lab::new("nolib");
     lab.env.push(("AIGIT_NO_LIB".into(), "1".into()));
-    lab.env.push(("AIGIT_NO_BATCH".into(), "1".into()));
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.set_line(&w2, "f.txt", 9, "nine");
@@ -1346,58 +1345,4 @@ fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
     let next = lab.ok(&w1, &["sync"]);
     assert_eq!(next["behind"], false, "{next}");
     assert_eq!(lab.line(&w1, "f.txt", 9), "nine 1");
-}
-
-// 库用不了、由常驻的那个 git 回答时，它半路没了：后面的问题各起一个 git 接着问，命令照常做完。
-#[cfg(target_os = "linux")]
-#[test]
-fn the_git_that_stays_running_may_die_midway() {
-    let mut lab = Lab::new("batch-dies");
-    lab.env.push(("AIGIT_NO_LIB".into(), "1".into()));
-    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
-    lab.set_line(&w1, "f.txt", 2, "mine");
-    lab.set_line(&w2, "f.txt", 9, "theirs");
-    assert!(landed(&lab.ok(&w2, &["land"])));
-
-    let gate = lab.root.join("gate");
-    fs::create_dir_all(&gate).unwrap();
-    let pause = format!("merge={}", gate.display());
-    let mut killed = 0;
-    let r = std::thread::scope(|s| {
-        let syncing = s.spawn(|| {
-            lab.run(
-                &w1,
-                &["sync"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
-        });
-        lab.wait_until("the sync to come to the merge", || {
-            gate.join("reached").exists() || syncing.is_finished()
-        });
-        // The git that answers this lab's questions, and no other lab's.
-        let mine = lab.root.to_string_lossy().into_owned();
-        for process in fs::read_dir("/proc").unwrap().flatten() {
-            let line = fs::read(process.path().join("cmdline")).unwrap_or_default();
-            let line = String::from_utf8_lossy(&line).into_owned();
-            if line.contains("--batch-command") && line.contains(&mine) {
-                let pid = process.file_name().to_string_lossy().into_owned();
-                let done = std::process::Command::new("kill")
-                    .args(["-9", &pid])
-                    .status()
-                    .unwrap();
-                assert!(done.success());
-                killed += 1;
-            }
-        }
-        fs::write(gate.join("go"), "").unwrap();
-        syncing.join().unwrap()
-    });
-    assert_eq!(killed, 1, "one git was staying with that command");
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    assert_eq!(r.json["merged"], true, "{}", r.out);
-    assert_eq!(r.json["behind"], false, "{}", r.out);
-    assert_eq!(lab.line(&w1, "f.txt", 2), "mine");
-    assert_eq!(lab.line(&w1, "f.txt", 9), "theirs");
-    assert!(landed(&lab.ok(&w1, &["land"])));
 }

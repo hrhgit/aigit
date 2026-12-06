@@ -73,7 +73,6 @@ impl Lab {
             "AIGIT_TEST_EDIT",
             "AIGIT_TEST_GIT_VERSION",
             "AIGIT_TEST_HELD",
-            "AIGIT_NO_BATCH",
             "AIGIT_TEST_PAUSE",
             "GIT_DIR",
             "GIT_INDEX_FILE",
