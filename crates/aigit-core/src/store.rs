@@ -322,6 +322,15 @@ impl Store {
         meta_get(&self.db, key)
     }
 
+    /// Every value whose key starts with `prefix`, with its key.
+    pub fn metas(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+        )?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Run `f` as one write transaction. Do not nest.
     pub fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.db.execute_batch("BEGIN IMMEDIATE")?;

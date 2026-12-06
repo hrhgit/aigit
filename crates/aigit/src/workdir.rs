@@ -17,6 +17,9 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STATE: &str = "aigit-work.json";
+/// Before a change id, in the center's notes: the git directory of the work
+/// directory of this machine that published the change (`close_gone`).
+const OWNED: &str = "dir:";
 const LOCK: &str = "aigit-work.lock";
 /// Held, shared, by a command that waits in the directory for its landing.
 const WAIT: &str = "aigit-wait.lock";
@@ -917,6 +920,17 @@ impl WorkDir {
         Err(e.with(json!({"paths": left})))
     }
 
+    /// Note that this directory is where `change` is published from, so
+    /// that the change is closed once the directory is gone (`close_gone`).
+    fn own(&self, store: &Store, change: &str) -> Result<()> {
+        let key = format!("{OWNED}{change}");
+        let at = self.gitdir.to_string_lossy();
+        if store.meta(&key)?.as_deref() == Some(&*at) {
+            return Ok(());
+        }
+        store.write(|db| aigit_core::store::meta_set(db, &key, &at))
+    }
+
     /// Record the files as the next version of this directory's change.
     fn publish(
         &mut self,
@@ -940,6 +954,7 @@ impl WorkDir {
             self.save()?; // before publishing, so that a retry uses the same id
         }
         let change = self.state.change.clone().unwrap_or_default();
+        self.own(store, &change)?;
         let title = self.title(store);
         let mut message = format!("{title}\n\nAigit-Change: {change}\n");
         for (k, v) in &self.state.labels {
@@ -1336,6 +1351,55 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
 }
 
 /// Start the program that works through the queue, unless one is running.
+/// Close the changes of this machine's work directories that are gone: git no
+/// longer has the directory (`git worktree remove`, or `git worktree prune`
+/// after it was deleted), or a new one under the same name has nothing of
+/// the change. The side that published a change ends it; a change that came
+/// from another machine (`aigit request`) is not noted here and is ended
+/// there. A change whose landing is under way is left to what comes of it.
+/// Nothing is asked of git: one look in the database and, for each noted
+/// change, one at a file.
+pub fn close_gone(store: &Store) -> Result<Vec<String>> {
+    let mut closed = vec![];
+    for (key, gitdir) in store.metas(OWNED)? {
+        let change = &key[OWNED.len()..];
+        let gone = match fs::read_to_string(Path::new(&gitdir).join(STATE)) {
+            Ok(text) => match serde_json::from_str::<State>(&text) {
+                Ok(state) => state.change.as_deref() != Some(change),
+                Err(_) => false, // cannot tell: leave it
+            },
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !gone {
+            continue;
+        }
+        let status = match ask(store, json!({"op": "status", "change": change})) {
+            Ok(status) => status,
+            Err(e) if e.code == "not_found" => Value::Null,
+            Err(e) => return Err(e),
+        };
+        if status["change"]["state"] == "open" {
+            let under_way = matches!(
+                status["queue"]["state"].as_str(),
+                Some("queued" | "asking" | "landing" | "waiting")
+            );
+            if under_way {
+                continue;
+            }
+            ask(
+                store,
+                json!({"op": "close", "change": change, "reason": "gone"}),
+            )?;
+            closed.push(change.to_string());
+        }
+        store.write(|db| {
+            db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+            Ok(())
+        })?;
+    }
+    Ok(closed)
+}
+
 pub fn spawn_runner(store: &Store) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return; // tests drive the queue themselves

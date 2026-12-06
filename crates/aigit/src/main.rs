@@ -259,6 +259,10 @@ fn run(cli: Cli) -> Result<Out> {
         if let Err(e) = plugin::notice(&store) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
+        // The changes of work directories that are gone are ended.
+        if let Err(e) = workdir::close_gone(&store) {
+            eprintln!("aigit: 没能结束工作目录已经不在的改动：{}", e.message);
+        }
         Ok(store)
     };
     let markers = matches!(cli.cmd, Cmd::Merge(_));
