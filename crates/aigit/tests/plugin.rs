@@ -356,9 +356,13 @@ fn while_one_hands_over_no_other_is_started() {
     let log = lab.data().join("plugin.log");
     fs::write(&log, "x".repeat(2 << 20)).unwrap();
 
+    // Nobody waits for the one in the background, not even a caller that
+    // reads the command's output through a pipe, as this test does.
+    let begun = Instant::now();
     lab.ok(&a, &["publish"]);
     lab.wait_until("the plugin to be started", || started.exists());
     lab.ok(&b, &["publish"]);
+    assert!(begun.elapsed() < Duration::from_secs(20), "waited for it");
     // Time for another one, had it been started, to say that it found one at work.
     std::thread::sleep(Duration::from_millis(500));
     fs::write(&go, "").unwrap();

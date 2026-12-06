@@ -112,6 +112,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -165,11 +166,40 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+
     /// The detached program gets a console of its own that has no window.
     /// With no console at all (`DETACHED_PROCESS`), Windows would open a new
     /// console for every git it starts, which costs far more than git itself.
+    ///
+    /// It must not hold what our caller reads our output from. Windows hands
+    /// a program every handle of the one that starts it that may be handed
+    /// on, whatever it is given to read from and write to; and ours may be,
+    /// that is how we got them. A caller that reads our output through a
+    /// pipe waits until everyone who holds the pipe is gone: it would wait
+    /// for the program in the background. So from here on ours are not
+    /// handed on. Programs started later that are to write where we write
+    /// still do: the standard library makes them a copy of their own.
     pub fn detach(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        let ours = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        for handle in ours {
+            // SAFETY: the call takes plain values and keeps none of them. A
+            // handle that is not there or not valid makes it fail; then
+            // there was nothing to hand on.
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
     pub fn own_group(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
