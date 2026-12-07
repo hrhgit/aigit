@@ -430,10 +430,7 @@ fn unknown_commands_run_outside_programs() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(bin.join("aigit-hello"), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    let path = common::test_path([bin]);
     lab.env
         .push(("PATH".into(), path.to_string_lossy().into_owned()));
 

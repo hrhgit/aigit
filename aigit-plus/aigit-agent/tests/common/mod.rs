@@ -3,6 +3,9 @@
 //! Code shaped hook payloads.
 #![allow(dead_code)]
 
+mod path;
+pub use path::test_path;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -97,11 +100,9 @@ impl Scene {
         self.repo.join(".git").join("aigit")
     }
 
-    fn env(&self, cmd: &mut Command) {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut paths = vec![bin_dir()];
-        paths.extend(std::env::split_paths(&path));
-        cmd.env("PATH", std::env::join_paths(paths).unwrap())
+    /// The scene's environment for any program a test starts in it.
+    pub fn env(&self, cmd: &mut Command) {
+        cmd.env("PATH", test_path([bin_dir()]))
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")

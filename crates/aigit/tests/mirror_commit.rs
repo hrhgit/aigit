@@ -17,11 +17,7 @@ fn git_full(lab: &Lab, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
-    let mut path = vec![lab.root.join("bin")];
-    path.extend(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    ));
-    c.env("PATH", std::env::join_paths(path).unwrap());
+    c.env("PATH", common::test_path([lab.root.join("bin")]));
     for k in [
         "AIGIT_NESTED",
         "AIGIT_TEST_PAUSE",

@@ -792,6 +792,7 @@ fn path_publish_accepts_an_untouched_non_utf8_tracked_path() {
     let mut command = Command::new(AIGIT);
     command
         .current_dir(&fast)
+        .env("PATH", common::test_path([lab.root.join("bin")]))
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -832,6 +833,7 @@ fn path_publish_transmits_non_utf8_path_bytes_and_matches_full_scan_error() {
     let mut command = Command::new(AIGIT);
     command
         .current_dir(&fast)
+        .env("PATH", common::test_path([lab.root.join("bin")]))
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")

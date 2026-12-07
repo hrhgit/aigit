@@ -381,6 +381,7 @@ fn landing_without_waiting_goes_on_when_nobody_reads_the_answer() {
     lab.set_line(&w, "f.txt", 2, "two");
     let mut child = std::process::Command::new(common::AIGIT)
         .current_dir(&w)
+        .env("PATH", common::test_path([lab.root.join("bin")]))
         .env("HOME", &lab.root)
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")

@@ -1,5 +1,8 @@
 //! A throw-away repository and helpers to drive the real `aigit` program on it.
 #![allow(dead_code)]
+mod path;
+pub use path::test_path;
+
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -71,11 +74,7 @@ impl Lab {
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         // The plugins of this lab (`plugin`) are found, and nobody else's.
-        let mut path = vec![self.root.join("bin")];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        c.env("PATH", std::env::join_paths(path).unwrap());
+        c.env("PATH", test_path([self.root.join("bin")]));
         for k in [
             "AIGIT_FAILPOINT",
             "AIGIT_HOOK",

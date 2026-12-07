@@ -68,6 +68,7 @@ fn only_one_runner_works() {
     let first = std::process::Command::new(common::AIGIT)
         .current_dir(lab.repo())
         .args(["--json", "queue", "run"])
+        .env("PATH", common::test_path([lab.root.join("bin")]))
         .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
         .stdout(Stdio::piped())
         .spawn()

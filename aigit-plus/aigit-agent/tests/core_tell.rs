@@ -186,11 +186,10 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
         .collect();
     assert_eq!(kinds, ["waiting"], "{status}");
     // For people.
-    let text = std::process::Command::new(common::bin_dir().join("aigit-agent"))
-        .arg("status")
-        .current_dir(&scene.repo)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(common::bin_dir().join("aigit-agent"));
+    cmd.arg("status").current_dir(&scene.repo);
+    scene.env(&mut cmd);
+    let text = cmd.output().unwrap();
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("1 条话没送"), "{text}");
 }
