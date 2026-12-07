@@ -158,7 +158,7 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 - `aigit-plus/aigit-agent/hosts/codex/.codex-plugin/plugin.json`：Codex 插件清单。
 - `aigit-plus/aigit-agent/hosts/codex/hooks/hooks.json`：第一轮登记 5 条 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`；第二轮再加入 `Interrupt` 和 `SessionEnd`，当前共 7 条。
 - `aigit-plus/aigit-agent/hosts/codex/README.md`：安装、信任、确认、卸载和各前端生效说明。
-- `aigit-plus/aigit-agent/tests/codex.rs`：单元测试、端到端二进制测试、以及基于临时 `HOME` 的 `codex-cli 0.173.0` 离线插件安装/校验/卸载测试。
+- `aigit-plus/aigit-agent/tests/codex_{events,tools,reply,e2e}.rs`：单元测试、端到端二进制测试、以及基于临时 `HOME` 的 `codex-cli 0.173.0` 离线插件安装/校验/卸载测试。
 - `docs/plus/agent/hosts/codex.md`：本记录。
 
 ### 验证命令与结果

@@ -146,7 +146,7 @@
 - 新增 `aigit-plus/aigit-agent/hosts/agy/hooks.json`：登记 `SessionStart`、`PreInvocation`、`PreToolUse`（`matcher: "*"`）、`PostToolUse`（`matcher: "*"`）、`Stop`（`timeout: 60`）五个事件到 `aigit-agent hook agy <hook 名>`。
 - 新增 `aigit-plus/aigit-agent/hosts/agy/assets/logo.svg`：1:1 插件图标，使 `agy plugin validate --strict` 零告警、零提示通过。
 - 新增 `aigit-plus/aigit-agent/hosts/agy/README.md`：校验、安装、确认、停用/启用、卸载命令与各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/agy.rs`：各事件 `parse` 样例测试、全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试（`AIGIT_AGENT_LOG` + `AIGIT_AGENT_REPLY`），以及临时 `HOME` 下调 `agy plugin validate --strict --json` 与 `install`/`list`/`uninstall` 的校验测试。
+- 新增 `aigit-plus/aigit-agent/tests/agy_{events,tools,reply,e2e}.rs`：各事件 `parse` 样例测试、全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试（`AIGIT_AGENT_LOG` + `AIGIT_AGENT_REPLY`），以及临时 `HOME` 下调 `agy plugin validate --strict --json` 与 `install`/`list`/`uninstall` 的校验测试。
 - 新增 `docs/plus/agent/hosts/agy.md`：本记录文档。
 
 ### 验证命令与结果

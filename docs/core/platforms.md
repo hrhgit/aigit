@@ -1,6 +1,6 @@
 # 能在各种系统上用
 
-- 一个程序 `aigit`，用 Rust 写，SQLite 和一个 git 库（gitoxide）编在里面。运行时仍然要装 git（2.38 以上）：读写文件、索引、合并、移动引用都是启动 git 做的，git 库只在进程里回答零碎的询问，见下面“少启动 git”。有一处用了更新的 git 才有的写法（2.45 的合并），留了一条给旧 git 走的路，在 `git.rs` 里按版本号选；最低要求提到 2.45 就可以删。
+- 一个程序 `aigit`，用 Rust 写，SQLite 和一个 git 库（gitoxide）编在里面。运行时仍然要装 git（2.38 以上）：读写文件、索引、合并、移动引用都是启动 git 做的，git 库只在进程里回答零碎的询问，见下面“少启动 git”。有一处用了更新的 git 才有的写法（2.45 的合并），留了一条给旧 git 走的路，在 `git/merge.rs` 里按版本号选；最低要求提到 2.45 就可以删。
 - 内核不直接用只有某个系统才有的接口。这类调用（后台拉起进程、结束 hook 的进程）集中在 `platform.rs` 一个文件里，有测试检查别处没有。
 - 文件锁用 Rust 标准库的，Linux、macOS、Windows 都有。
 - hook 的文件名：Linux、macOS 上是 `pre-land`；Windows 上依次找 `pre-land.exe`、`pre-land.cmd`、`pre-land.bat`、`pre-land`，不带扩展名的当脚本，用 git 自带的 sh 运行。

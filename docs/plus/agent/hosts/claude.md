@@ -181,7 +181,7 @@
   - `.claude-plugin/marketplace.json`：本地市场清单（`aigit-local`，`source: "./"`），使插件目录可直接通过 `claude plugin install aigit-agent --marketplace <路径>` 安装。
 - `hooks/hooks.json`：第一轮登记 6 个 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`；第二轮再加入 `StopFailure` 和 `SessionEnd`。
   - `README.md`：安装、确认、卸载命令及各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/claude.rs`：当前覆盖 hook 解析、工具写路径、只读工具、shell 前后台、失败与打断、旧版兼容、无关事件与错误输入，覆盖全部 `(Moment, Reply)` 的 `can_reply` 与 `render`，并通过真实二进制和临时 `HOME` 完成端到端及插件包安装校验。
+- 新增 `aigit-plus/aigit-agent/tests/claude_{events,tools,reply,e2e}.rs`：当前覆盖 hook 解析、工具写路径、只读工具、shell 前后台、失败与打断、旧版兼容、无关事件与错误输入，覆盖全部 `(Moment, Reply)` 的 `can_reply` 与 `render`，并通过真实二进制和临时 `HOME` 完成端到端及插件包安装校验。
 - 新增 `docs/plus/agent/hosts/claude.md`：本记录。
 
 ### 验证命令与结果

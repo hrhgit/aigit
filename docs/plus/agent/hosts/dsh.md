@@ -140,7 +140,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
   - `package.json`、`cordis.patch.yml`：`dsh` 原生 bundle 清单与 Cordis 插件挂载补丁。
   - `src/index.ts`、`tsconfig.json`、`lib/index.js`、`lib/index.d.ts`：Cordis 事件桥接实现与预编译 ESM 产物（避免 Node 24 拒绝在 `node_modules` 内直接剥离 TS 类型及 pnpm 11 拦截 `prepare` 脚本）。
   - `README.md`：安装、离线确认、卸载命令及各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/dsh.rs`：覆盖全部 hook 样例的 `parse` 单元测试、`Moment × Reply` 全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试、真实 Node 运行 `hosts/dsh` 驱动 `aigit-agent` 的端到端测试，以及在临时 `HOME`/`DSH_HOME` 下调用 `dsh plugin add`、`--dump-config`、`--dump-config-schema`、`dsh plugin remove` 的离线插件包校验测试。
+- 新增 `aigit-plus/aigit-agent/tests/dsh_{events,tools,reply,e2e}.rs`：覆盖全部 hook 样例的 `parse` 单元测试、`Moment × Reply` 全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试、真实 Node 运行 `hosts/dsh` 驱动 `aigit-agent` 的端到端测试，以及在临时 `HOME`/`DSH_HOME` 下调用 `dsh plugin add`、`--dump-config`、`--dump-config-schema`、`dsh plugin remove` 的离线插件包校验测试。
 - 新增 `docs/plus/agent/hosts/dsh.md`：本记录文档。
 
 ### 验证命令与结果
