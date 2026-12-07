@@ -145,6 +145,14 @@ fn moving_to_a_new_place_lands_the_version_before() {
 }
 
 #[test]
+fn moving_into_a_directory_below_does_not_land() {
+    let scene = Scene::new("below", &["a"]);
+    scene.edit("a", "s1", "pkg/a.py", "def a(): pass\n");
+    scene.edit("a", "s1", "pkg/sub/b.py", "def b(): pass\n");
+    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+}
+
+#[test]
 fn ten_steps_without_touching_the_files_land_the_current_version() {
     let scene = Scene::new("idle", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 9; }\n");

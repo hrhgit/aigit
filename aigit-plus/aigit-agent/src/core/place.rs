@@ -155,10 +155,24 @@ pub fn parent(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
+/// One directory is the other, or above it, by path parts (`src/a` is not
+/// above `src/ab`). The top (`""`) is above every directory.
+fn related(a: &str, b: &str) -> bool {
+    let within = |inner: &str, outer: &str| {
+        outer.is_empty()
+            || inner == outer
+            || inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    within(a, b) || within(b, a)
+}
+
 /// Writing `rel` starts a new place, compared with the files written since
-/// the last landing: a directory none of them is in, or a kind (code, doc)
-/// none of them is. Tests are left out on both sides: writing code and then
-/// its tests (or the other way round) is one piece of work.
+/// the last landing: a directory unrelated to all of theirs (not the same,
+/// not above, not below), or a kind (code, doc) none of them is. Tests are
+/// left out on both sides: writing code and then its tests (or the other way
+/// round) is one piece of work.
 pub fn is_new_place(batch: &[String], rel: &str) -> bool {
     if kind(rel) == Kind::Test || batch.iter().any(|f| f == rel) {
         return false;
@@ -168,7 +182,7 @@ pub fn is_new_place(batch: &[String], rel: &str) -> bool {
         return false;
     }
     let dir = parent(rel);
-    let new_dir = !others.iter().any(|f| parent(f) == dir);
+    let new_dir = !others.iter().any(|f| related(parent(f), dir));
     let new_kind = !others.iter().any(|f| kind(f) == kind(rel));
     new_dir || new_kind
 }
@@ -193,8 +207,27 @@ mod tests {
         let batch = vec!["src/a.rs".to_string()];
         assert!(!is_new_place(&[], "src/a.rs"));
         assert!(!is_new_place(&batch, "src/b.rs"));
-        assert!(is_new_place(&batch, "src/core/b.rs"));
+        assert!(!is_new_place(&batch, "src/core/b.rs"));
         assert!(is_new_place(&batch, "README.md"));
+    }
+
+    #[test]
+    fn directories_above_or_below_are_one_place() {
+        let one = |f: &str| vec![f.to_string()];
+        assert!(!is_new_place(
+            &one("textkit/cli.py"),
+            "textkit/ops/strings.py"
+        ));
+        assert!(!is_new_place(
+            &one("textkit/ops/strings.py"),
+            "textkit/cli.py"
+        ));
+        // By path parts, not by text: `src/a` is not above `src/ab`.
+        assert!(is_new_place(&one("src/a/x.rs"), "src/ab/y.rs"));
+        assert!(is_new_place(&one("src/a/x.rs"), "lib/y.rs"));
+        // The top is above every directory.
+        assert!(!is_new_place(&one("setup.py"), "pkg/a.py"));
+        assert!(!is_new_place(&one("pkg/a.py"), "setup.py"));
     }
 
     #[test]
