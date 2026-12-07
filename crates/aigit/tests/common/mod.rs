@@ -187,7 +187,7 @@ impl Lab {
         )
     }
 
-    /// No directory moves by itself (tests/mirror.rs, tests/spread.rs): for
+    /// No directory moves by itself (tests/mirror_*.rs, tests/spread.rs): for
     /// tests of what `sync` does when it is the one to bring main in.
     pub fn no_follow(&self) {
         self.git(&self.repo(), &["config", "aigit.follow", "false"]);
@@ -230,7 +230,7 @@ impl Lab {
     }
 
     /// Where the repository's own branch `main` is. It and main are kept
-    /// level (tests/mirror.rs).
+    /// level (tests/mirror_*.rs).
     pub fn branch_main(&self) -> String {
         self.git(&self.repo(), &["rev-parse", "refs/heads/main"])
     }
@@ -389,4 +389,86 @@ pub fn strings(v: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+pub fn landed(v: &Value) -> bool {
+    v["entry"]["state"] == "landed"
+}
+
+pub fn parents(lab: &Lab, commit: &str) -> Vec<String> {
+    let said = lab.git(&lab.repo(), &["log", "-1", "--format=%P", commit]);
+    said.split(' ').map(str::to_string).collect()
+}
+
+/// How the two stand, as any command run in `dir` reports it.
+pub fn mirror(lab: &Lab, dir: &Path) -> Value {
+    lab.ok(dir, &["status"])["mirror"].clone()
+}
+
+pub fn moves_of_main(lab: &Lab) -> Vec<Value> {
+    let moved = |e: &Value| e["kind"] == "main_advanced";
+    lab.events().into_iter().filter(moved).collect()
+}
+
+/// One change, published and queued, with no runner started.
+pub fn queued(lab: &Lab, name: &str, line: usize, text: &str) -> (PathBuf, String, Value) {
+    let w = lab.root.join(name);
+    let connected = lab.run(
+        &lab.repo(),
+        &["connect", w.to_str().unwrap()],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(connected.code, 0, "{} {}", connected.out, connected.err);
+    lab.set_line(&w, "f.txt", line, text);
+    let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    let change = entry["change"].as_str().unwrap().to_string();
+    (w, change, entry)
+}
+
+/// A version made by someone other than the author: `edit` changes the files of `on`.
+pub fn helper_version(
+    lab: &Lab,
+    change: &str,
+    on: &str,
+    base: &str,
+    file: &str,
+    content: &str,
+) -> String {
+    let repo = lab.repo();
+    let index = lab.root.join("helper-index");
+    let git = |args: &[&str], stdin: Option<&str>| -> String {
+        let mut c = Command::new("git");
+        c.current_dir(&repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
+        c.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.unwrap_or("").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["read-tree", on], None);
+    let blob = git(&["hash-object", "-w", "--stdin"], Some(content));
+    git(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},{file}"),
+        ],
+        None,
+    );
+    let tree = git(&["write-tree"], None);
+    git(
+        &["commit-tree", &tree, "-p", base],
+        Some(&format!("helper\n\nAigit-Change: {change}\n")),
+    )
 }

@@ -1,0 +1,415 @@
+//! Keeping the branch `main` and main level: following landings, taking git
+//! commits and rewrites into main, joining or settling divergence, toggling
+//! `aigit.follow`, and centers without remembered state
+//! (docs/core/main-branch.md; docs/core/acceptance.md #29, #30, #40, #41, #48, #49, #113).
+mod common;
+
+use common::{Lab, MAIN, landed, mirror, moves_of_main, parents, strings};
+use serde_json::{Value, json};
+
+// 别处落地之后，检出了 main 分支的目录自己跟上：分支、HEAD、文件一起往前，没提交的修改留着。
+// 之后在那里落地的只是它自己的修改。
+#[test]
+fn a_landing_reaches_the_directory_on_the_branch() {
+    let lab = Lab::new("m-follow");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.write(&repo, "g.txt", "local\n");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.write(&w1, "new.txt", "new\n");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch(&repo), "refs/heads/main");
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.git(&repo, &["rev-parse", "HEAD"]), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.read(&repo, "new.txt"), "new\n");
+    assert_eq!(lab.read(&repo, "g.txt"), "local\n");
+    assert_eq!(
+        lab.status(&repo),
+        " M g.txt",
+        "git sees the local edit only"
+    );
+    let moved = lab.git(&repo, &["reflog", "show", "-1", "--format=%gs", "HEAD"]);
+    assert!(
+        moved.starts_with("aigit"),
+        "git's record says who moved it: {moved}"
+    );
+    let st = lab.ok(&repo, &["status"]);
+    assert_eq!(st["behind"], false, "{st}");
+    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    assert_eq!(st["mirror"]["branch"], "main", "{st}");
+    assert_eq!(st["mirror"]["at"], lab.main().as_str(), "{st}");
+
+    // What lands from here is its own edit, and nothing of what git brought.
+    let r = lab.ok(&repo, &["land", "-m", "本地的"]);
+    assert!(landed(&r), "{r}");
+    let files = lab.git(&repo, &["show", "--format=", "--name-only", MAIN]);
+    assert_eq!(files, "g.txt");
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(
+        lab.git(&repo, &["rev-list", "--merges", "--count", MAIN]),
+        "0"
+    );
+}
+
+// 那个目录里有没提交的修改正好挡着：git 不肯前进，aigit 不硬来，分支留在原地，说明原因。
+// 在那里像任何目录一样 sync、merge 之后就对齐了。
+#[test]
+fn an_edit_in_the_way_keeps_the_branch_back() {
+    let lab = Lab::new("m-held");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.set_line(&repo, "f.txt", 5, "local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), start);
+    assert_eq!(lab.line(&repo, "f.txt", 5), "local five");
+    assert_eq!(lab.status(&repo), " M f.txt");
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["state"], "behind", "{m}");
+    let why = m["why"].as_str().unwrap_or("");
+    assert!(why.contains("f.txt"), "git's own words are passed on: {m}");
+    let said = lab.text(&w1, &["status"]);
+    assert!(said.contains("分支 main 还没跟上主干"), "{said}");
+
+    // Settled there the way any directory takes main in.
+    let st = lab.ok(&repo, &["sync"]);
+    assert_eq!(strings(&st["pending"]), ["f.txt"]);
+    assert_eq!(lab.branch_main(), start);
+    let st = lab.ok(&repo, &["merge"]);
+    assert_eq!(strings(&st["unresolved"]), ["f.txt"]);
+    lab.write(&repo, "f.txt", &common::LINES.replace("5\n", "both five\n"));
+    let st = lab.ok(&repo, &["sync"]);
+    assert_eq!(st["behind"], false, "{st}");
+    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.status(&repo), " M f.txt");
+    assert!(landed(&lab.ok(&repo, &["land"])));
+    assert_eq!(lab.main_line("f.txt", 5), "both five");
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.status(&repo), "");
+    lab.ok(&w1, &["sync"]);
+    assert_eq!(lab.line(&w1, "f.txt", 5), "both five");
+}
+
+// 挡着的修改丢掉之后：不是每个命令都去问 git 一遍，下一次处理队列的时候再带。
+#[test]
+fn the_branch_is_brought_forward_once_the_way_is_clear() {
+    let lab = Lab::new("m-clear");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.set_line(&repo, "f.txt", 5, "local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), start);
+
+    lab.git(&repo, &["checkout", "-q", "--", "f.txt"]);
+    lab.ok(&w1, &["status"]);
+    assert_eq!(
+        lab.branch_main(),
+        start,
+        "what git refused for these two positions is not asked again by every command"
+    );
+    lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 5), "landed five");
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(mirror(&lab, &w1)["state"], "level");
+}
+
+// 在 main 分支上用 git 提交：下一个 aigit 命令把它收进主干，就是那个提交本身，不问 hook。
+#[test]
+fn a_commit_made_with_git_is_on_main_at_the_next_command() {
+    let lab = Lab::new("m-commit");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let asked = lab.root.join("asked");
+    lab.hook(&format!(
+        "cat > /dev/null; echo asked >> '{}'; exit 0",
+        asked.display()
+    ));
+    lab.set_line(&repo, "f.txt", 9, "nine");
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    let own = lab.branch_main();
+    assert_ne!(lab.main(), own, "git alone moves nothing of ours");
+
+    let st = lab.ok(&w1, &["sync"]);
+    assert_eq!(lab.main(), own, "main is that very commit");
+    assert_eq!(st["merged"], true, "{st}");
+    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
+    assert!(!asked.exists(), "the hook is asked about landings only");
+    let moved = moves_of_main(&lab);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let previous = parents(&lab, &own);
+    assert_eq!(
+        moved[0]["data"],
+        json!({"from": previous[0], "to": own, "external": 1, "rewritten": false})
+    );
+
+    // A landing after it is asked about, and goes on top.
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert!(asked.exists());
+    let log = lab.git(&repo, &["log", "--format=%s", MAIN]);
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["w1", "by hand", "init"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.status(&repo), "");
+}
+
+// 只有 git 动了，而且不是往前（amend、reset）：主干就是分支现在的位置。
+#[test]
+fn rewriting_the_branch_with_git_rewrites_main() {
+    let lab = Lab::new("m-rewrite");
+    let repo = lab.repo();
+    let start = lab.main();
+    lab.set_line(&repo, "f.txt", 9, "nine");
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), lab.branch_main());
+
+    lab.git(&repo, &["commit", "-q", "--amend", "-m", "said again"]);
+    let amended = lab.branch_main();
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), amended);
+    let log = lab.git(&repo, &["log", "--format=%s", MAIN]);
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["said again", "init"]);
+    let last = moves_of_main(&lab).pop().unwrap();
+    assert_eq!(last["data"]["rewritten"], true, "{last}");
+    assert_eq!(last["data"].get("external"), Some(&Value::Null), "{last}");
+
+    lab.git(&repo, &["reset", "-q", "--hard", &start]);
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), start);
+    assert_eq!(lab.main_line("f.txt", 9), "9");
+    assert_eq!(mirror(&lab, &repo)["state"], "level");
+}
+
+// 两边都有新提交、合得上：主干上多一个合并提交（主干在前），落地记录不动，分支跟到这个提交上。
+#[test]
+fn what_both_have_new_is_joined_on_main() {
+    let lab = Lab::new("m-join");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    // An edit here keeps the branch back while a landing goes by...
+    lab.set_line(&repo, "f.txt", 9, "nine");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let r = lab.ok(&w1, &["land"]);
+    assert!(landed(&r), "{r}");
+    let change = r["entry"]["change"].as_str().unwrap().to_string();
+    lab.settle();
+    let landing = lab.main();
+    assert_ne!(lab.branch_main(), landing);
+    // ...and is then committed with git: each has something the other lacks.
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    let own = lab.branch_main();
+
+    lab.ok(&w1, &["sync"]);
+    let joined = lab.main();
+    assert_eq!(
+        parents(&lab, &joined),
+        [landing.clone(), own.clone()],
+        "main first"
+    );
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    let line = lab.git(&repo, &["rev-list", "--first-parent", MAIN]);
+    assert_eq!(
+        line.lines().nth(1),
+        Some(landing.as_str()),
+        "main's own line goes on from the landing"
+    );
+    let shown = lab.ok(&repo, &["show", &change]);
+    assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["landed"][0]["main"], landing.as_str(), "{shown}");
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+    let moves = moves_of_main(&lab);
+    assert!(
+        moves.iter().all(|e| e["data"]["rewritten"] == false),
+        "{moves:?}"
+    );
+    // The branch and its directory are on the joining commit.
+    assert_eq!(lab.branch_main(), joined);
+    assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.line(&w1, "f.txt", 9), "nine");
+    assert_eq!(mirror(&lab, &w1)["state"], "level");
+}
+
+// 两边都有新提交、合不上：什么都不动，说一次。在 main 分支的目录里用 git 合并、解决、提交，
+// 主干收下这个结果，落地记录还在。
+#[test]
+fn what_cannot_be_joined_is_settled_on_the_branch() {
+    let lab = Lab::new("m-conflict");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&repo, "f.txt", 5, "local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    let r = lab.ok(&w1, &["land"]);
+    assert!(landed(&r), "{r}");
+    let change = r["entry"]["change"].as_str().unwrap().to_string();
+    lab.settle();
+    let landing = lab.main();
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    let own = lab.branch_main();
+
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["state"], "conflict", "{m}");
+    assert_eq!(strings(&m["paths"]), ["f.txt"]);
+    assert_eq!(lab.main(), landing, "nothing was moved");
+    assert_eq!(lab.branch_main(), own);
+    assert_eq!(lab.count("branch_apart", None), 1);
+    let apart = lab
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "branch_apart")
+        .unwrap();
+    assert_eq!(apart["change"], Value::Null);
+    assert_eq!(
+        apart["data"],
+        json!({"name": "main", "at": own, "main": landing, "kind": "conflict", "paths": ["f.txt"]})
+    );
+    let said = lab.text(&w1, &["status"]);
+    assert!(said.contains("git merge aigit/main"), "{said}");
+    let told = lab.text(&repo, &["events"]);
+    assert!(told.contains("冲突，没有并入主干：f.txt"), "{told}");
+    // Said once, however far main moves on meanwhile.
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    assert_eq!(mirror(&lab, &w1)["state"], "conflict");
+    assert_eq!(lab.count("branch_apart", None), 1);
+    assert_eq!(lab.branch_main(), own);
+    let before = lab.main();
+
+    // Settled with git, where the branch is checked out.
+    let (code, _) = lab.git_code(&repo, &["merge", "-q", "aigit/main"]);
+    assert_ne!(code, 0, "git finds the same conflict");
+    let fixed = common::LINES
+        .replace("5\n", "both five\n")
+        .replace("9\n", "nine\n");
+    lab.write(&repo, "f.txt", &fixed);
+    lab.git(&repo, &["commit", "-q", "-am", "settled"]);
+    let settled = lab.branch_main();
+
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["state"], "level", "{m}");
+    let main = lab.main();
+    assert_eq!(parents(&lab, &main), [before.clone(), settled.clone()]);
+    assert_eq!(lab.main_line("f.txt", 5), "both five");
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    assert_eq!(
+        lab.git(&repo, &["rev-parse", &format!("{main}^{{tree}}")]),
+        lab.git(&repo, &["rev-parse", &format!("{settled}^{{tree}}")]),
+        "main says what was settled, and nothing else"
+    );
+    let shown = lab.ok(&repo, &["show", &change]);
+    assert_eq!(shown["landed"][0]["main"], landing.as_str(), "{shown}");
+    let moves = moves_of_main(&lab);
+    assert!(
+        moves.iter().all(|e| e["data"]["rewritten"] == false),
+        "{moves:?}"
+    );
+    assert_eq!(lab.branch_main(), main);
+    assert_eq!(lab.status(&repo), "");
+}
+
+// aigit.follow=false：落地不往分支带，git 那边的提交照样收进主干。打开之后，下一个命令就带上。
+#[test]
+fn following_can_be_switched_off() {
+    let lab = Lab::new("m-off");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.git(&repo, &["config", "aigit.follow", "false"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), start);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+    let m = mirror(&lab, &w1);
+    assert_eq!(m["state"], "behind", "{m}");
+    assert_eq!(m["follow"], false, "{m}");
+    assert!(m["why"].is_null(), "nothing was tried: {m}");
+
+    // What git does there still comes into main.
+    lab.set_line(&repo, "f.txt", 9, "nine");
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    let own = lab.branch_main();
+    lab.ok(&w1, &["sync"]);
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    assert_eq!(parents(&lab, &lab.main())[1], own);
+    assert_eq!(lab.branch_main(), own, "still not moved by us");
+
+    // Switched on, the next command brings it forward.
+    lab.git(&repo, &["config", "--unset", "aigit.follow"]);
+    lab.ok(&w1, &["status"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.status(&repo), "");
+}
+
+// 不知道上次对齐在哪（旧版本建的中心第一次用上这个版本）：按两边谁包含谁来定。
+#[test]
+fn with_nothing_remembered_the_two_are_told_apart_by_what_they_hold() {
+    let forget = |lab: &Lab| {
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.execute("DELETE FROM meta WHERE key LIKE 'branch_%'", [])
+            .unwrap();
+    };
+    let lab = Lab::new("m-new");
+    let (repo, w1) = (lab.repo(), lab.connect("w1"));
+    let off = |off: bool| {
+        if off {
+            lab.git(&repo, &["config", "aigit.follow", "false"]);
+        } else {
+            lab.git(&repo, &["config", "--unset", "aigit.follow"]);
+        }
+    };
+
+    // Main has more: the branch is brought forward.
+    off(true);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    off(false);
+    forget(&lab);
+    lab.ok(&w1, &["status"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    let merges = lab.git(&repo, &["rev-list", "--merges", "--count", MAIN]);
+    assert_eq!(merges, "0", "nothing had to be joined");
+
+    // The branch has more: main goes there.
+    lab.set_line(&repo, "f.txt", 9, "nine");
+    lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
+    forget(&lab);
+    lab.ok(&w1, &["status"]);
+    assert_eq!(lab.main(), lab.branch_main());
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+
+    // Each has something: joined.
+    off(true);
+    lab.set_line(&w1, "f.txt", 4, "four");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    lab.write(&repo, "own.txt", "own\n");
+    lab.git(&repo, &["add", "own.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "own"]);
+    off(false);
+    forget(&lab);
+    lab.ok(&w1, &["status"]);
+    assert_eq!(parents(&lab, &lab.main()).len(), 2);
+    assert_eq!(lab.on_main("own.txt"), "own");
+    assert_eq!(lab.main_line("f.txt", 4), "four");
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.status(&repo), "");
+}

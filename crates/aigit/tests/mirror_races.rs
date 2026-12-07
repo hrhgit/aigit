@@ -1,0 +1,378 @@
+//! Concurrency, hooks, and race conditions when aligning the branch `main`
+//! with main (docs/core/main-branch.md; docs/core/acceptance.md #44, #45, #46,
+//! #47, #51, #52, #58, #102, #125).
+mod common;
+
+use common::{AIGIT, Lab, MAIN, landed, mirror, moves_of_main, parents};
+use std::fs;
+
+// 那个目录里正有 aigit 命令在运行：不在它脚下挪，下一个命令再带。
+#[test]
+fn the_directory_is_not_moved_under_a_command_running_in_it() {
+    let lab = Lab::new("m-busy");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("report={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["status"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the command to be in the directory", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        lab.set_line(&w1, "f.txt", 2, "two");
+        assert!(landed(&lab.ok(&w1, &["land"])));
+        lab.settle();
+        assert_eq!(lab.branch_main(), start);
+        assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = looking.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    lab.ok(&w1, &["status"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.status(&repo), "");
+}
+
+// 分支正要被往前带的那一刻，git 那边又动了它（有人推送进来，或者在那个目录里提交了）：
+// 不盖掉。下一个命令把两边合起来。
+#[test]
+fn what_git_did_at_that_moment_is_not_overwritten() {
+    for checked_out in [true, false] {
+        let lab = Lab::new(if checked_out {
+            "m-race-dir"
+        } else {
+            "m-race-ref"
+        });
+        let (repo, w1) = (lab.repo(), lab.connect("w1"));
+        if !checked_out {
+            lab.git(&repo, &["switch", "-q", "-c", "elsewhere"]);
+        }
+        let start = lab.main();
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let gate = lab.root.join("gate");
+        fs::create_dir_all(&gate).unwrap();
+        let pause = format!("follow={}", gate.display());
+        let own = std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                lab.run(
+                    &repo,
+                    &["queue", "run"],
+                    &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                    None,
+                )
+            });
+            lab.wait_until("the runner to be about to move the branch", || {
+                gate.join("reached").exists() || running.is_finished()
+            });
+            // Git moves the branch first.
+            let own = if checked_out {
+                lab.write(&repo, "own.txt", "own\n");
+                lab.git(&repo, &["add", "own.txt"]);
+                lab.git(&repo, &["commit", "-q", "-m", "own"]);
+                lab.branch_main()
+            } else {
+                let tree = lab.git(&repo, &["rev-parse", &format!("{start}^{{tree}}")]);
+                let made = ["commit-tree", &tree, "-p", &start, "-m", "pushed"];
+                let pushed = lab.git(&repo, &made);
+                lab.git(&repo, &["update-ref", "refs/heads/main", &pushed, &start]);
+                pushed
+            };
+            fs::write(gate.join("go"), "").unwrap();
+            let r = running.join().unwrap();
+            assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+            own
+        });
+        assert_eq!(
+            lab.branch_main(),
+            own,
+            "{checked_out}: what git did is still there"
+        );
+        let landing = lab.main();
+        assert_ne!(landing, start);
+
+        lab.ok(&w1, &["status"]);
+        assert_eq!(parents(&lab, &lab.main()), [landing, own], "{checked_out}");
+        assert_eq!(lab.branch_main(), lab.main(), "{checked_out}");
+    }
+}
+
+// 队列里还有请求在等：命令不去带分支，留给处理程序在这一批做完时带一次。
+#[test]
+fn a_command_leaves_it_to_the_runner_while_requests_wait() {
+    let lab = Lab::new("m-leave");
+    let (repo, w1, w2) = (lab.repo(), lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    lab.git(&repo, &["config", "aigit.follow", "false"]);
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    lab.quiet(&w2, &["land", "--no-wait"]);
+    lab.git(&repo, &["config", "--unset", "aigit.follow"]);
+
+    lab.quiet(&w1, &["status"]);
+    assert_eq!(lab.branch_main(), start, "left to the runner");
+    lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 9), "nine");
+}
+
+// 两个命令几乎同时看：一次只有一个去看分支、记“上次对齐的位置”，另一个这次不看，留给下一条命令。
+// 先看的那个不会把位置记回它当时看到的旧位置。记回去的后果：之后用 git 把分支退回那个旧位置，
+// 会被当成“git 没动过”，分支又被带回去。
+#[test]
+fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
+    let lab = Lab::new("m-seen");
+    let repo = lab.repo();
+    let seen = || {
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        let ask = "SELECT value FROM meta WHERE key='branch_seen:main'";
+        db.query_row(ask, [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    assert_eq!(seen(), lab.main(), "noted when the center was made");
+    // Level at a place that is not noted yet (both put there by hand), so
+    // that noting it is the last thing the first command does.
+    lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let one = lab.branch_main();
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &one]);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("seen={}", gate.display());
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["ls"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the first command to be about to note the branch", || {
+            gate.join("reached").exists() || first.is_finished()
+        });
+        assert_ne!(seen(), one, "stopped before noting it");
+        lab.git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        lab.quiet(&repo, &["ls"]);
+        assert_ne!(seen(), lab.branch_main(), "left to the one looking");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = first.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(seen(), one, "what the first saw");
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(seen(), lab.branch_main(), "the newer note stands");
+    assert_eq!(lab.main(), lab.branch_main());
+    // So a rewind to the older place is seen as one.
+    lab.git(&repo, &["reset", "-q", "--hard", &one]);
+    lab.ok(&repo, &["ls"]);
+    assert_eq!(lab.main(), one, "the rewind is taken");
+    assert_eq!(lab.branch_main(), one);
+}
+
+// 带动分支用的是 git 自己的合并，但不让它顺带启动 git 的自动维护（gc --auto）：在放不到后台的
+// 系统上（Windows），合并要等它跑完，处理程序拿着队列的锁跟着等。
+#[test]
+fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
+    let lab = Lab::new("m-upkeep");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let trace = lab.root.join("trace");
+    fs::create_dir_all(&trace).unwrap();
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let r = lab.run(&repo, &["queue", "run"], &traced, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(lab.branch_main(), lab.main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    let mut started = String::new();
+    for file in fs::read_dir(&trace).unwrap() {
+        started += &fs::read_to_string(file.unwrap().path()).unwrap();
+    }
+    assert!(started.contains("\"--ff-only\""), "the merge: {started}");
+    assert!(!started.contains("\"maintenance\""), "{started}");
+}
+
+// 带动分支用的是 git 自己的快进，git 会叫那个目录里的 hook（post-merge）。hook 里再运行 aigit：
+// 外面那条命令拿着那个目录和分支的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
+#[test]
+fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
+    let lab = Lab::new("m-nested");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let said = lab.root.join("said.txt");
+    // The hook does not wait for it. Were it not refused, it would go ahead
+    // once the command outside is done: the test would fail, not hang.
+    let script = format!(
+        "#!/bin/sh\n'{AIGIT}' --json status > '{}' 2>&1 &\n",
+        said.display()
+    );
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let r = lab.run(&repo, &["queue", "run"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        lab.branch_main(),
+        lab.main(),
+        "the branch was brought forward"
+    );
+    lab.wait_until("the command in the hook to answer", || {
+        !lab.read(&lab.root, "said.txt").trim().is_empty()
+    });
+    let said = lab.read(&lab.root, "said.txt");
+    assert!(said.contains("\"error\":\"nested\""), "{said}");
+    assert!(said.contains("AIGIT_NESTED"), "says how: {said}");
+    // The same command outside any hook is not affected.
+    assert_eq!(mirror(&lab, &repo)["state"], "level");
+}
+
+// 一条命令刚读了“上次对齐的位置”，处理程序落了地、要把分支带到新主干：它等这条命令看完再带。
+// 这条命令看到的是还没带的分支，不会把它当成“有人用 git 把分支退回去了”，主干不跟着退。
+#[test]
+fn a_branch_brought_forward_meanwhile_is_not_taken_for_one_put_back() {
+    let lab = Lab::new("m-look");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("look={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["ls"],
+                &[
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                    ("AIGIT_NO_RUNNER", "1"),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("the command to have begun to look", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        let running = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
+        lab.wait_until("the landing", || {
+            lab.main() != start || running.is_finished()
+        });
+        fs::write(gate.join("go"), "").unwrap();
+        let r = looking.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(lab.main_line("f.txt", 2), "two", "the landing is on main");
+    assert_eq!(lab.commits_on_main(), 2);
+    assert_eq!(lab.branch_main(), lab.main());
+    let moves = moves_of_main(&lab);
+    assert!(
+        moves.iter().all(|e| e["data"]["rewritten"] == false),
+        "{moves:?}"
+    );
+}
+
+// 检出 main 分支的目录里，git 并入之后跑的钩子很慢：别的落地照样进主干，不等它。
+// 钩子跑完，分支被带到最新的主干，而不是停在钩子开始时的那个。
+#[test]
+fn a_slow_hook_on_the_branch_does_not_hold_up_landings() {
+    let lab = Lab::new("m-slow-hook");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let (inside, go) = (lab.root.join("hook-in"), lab.root.join("hook-go"));
+    // Bounded: were landings held up, the test fails instead of hanging.
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n",
+        inside.display(),
+        go.display()
+    );
+    let hook = repo.join(".git/hooks/post-merge");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    let first = lab.main();
+    lab.wait_until("the hook to start", || inside.exists());
+
+    let started = std::time::Instant::now();
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    let r = lab.ok(&w2, &["land"]);
+    assert!(landed(&r), "{r}");
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    assert!(!go.exists());
+    assert_eq!(lab.branch_main(), first, "the hook is still running");
+
+    fs::write(&go, "").unwrap();
+    let last = lab.main();
+    assert_ne!(last, first);
+    lab.wait_until("the branch to reach the last landing", || {
+        lab.branch_main() == last
+    });
+}
+
+// 处理程序落地后正在把分支带到主干、还没记下带到了哪里：这时候下一条命令不跟着对齐。
+// 否则用户刚用 git 把主干退回去，会被当成“分支上有人提交了新东西”又拉回来。
+#[test]
+fn a_command_leaves_the_branch_alone_while_the_runner_brings_it_along() {
+    let lab = Lab::new("m-turn");
+    let repo = lab.repo();
+    let first = lab.main();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["land", "--no-wait"]);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("seen={}", gate.display());
+    std::thread::scope(|s| {
+        let running = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the runner to be about to note the branch", || {
+            gate.join("reached").exists() || running.is_finished()
+        });
+        let landed = lab.main();
+        assert_ne!(landed, first);
+        lab.git(&repo, &["update-ref", MAIN, &first, &landed]);
+        let r = lab.run(&repo, &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        assert_eq!(lab.main(), first, "main is where it was put back to");
+        while !running.is_finished() {
+            let _ = fs::write(gate.join("go"), "");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(lab.main(), first);
+}
