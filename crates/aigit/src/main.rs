@@ -712,7 +712,8 @@ fn run(
             }
             // `aigit --json <name> …` is `aigit <name> --json …`: the plugin
             // is told, not this command (it says nothing of its own).
-            if cli.json && !args.iter().skip(1).any(|a| a == "--json") {
+            let mut given = args.iter().skip(1).take_while(|a| *a != "--");
+            if cli.json && !given.any(|a| a == "--json") {
                 args.insert(1.min(args.len()), "--json".into());
             }
             external(&dir, &args)

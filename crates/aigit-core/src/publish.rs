@@ -308,7 +308,11 @@ pub fn show(store: &Store, id: &str) -> Result<Value> {
     }
     let dir: Option<String> = store
         .db
-        .query_row("SELECT dir FROM origins WHERE change_id=?1", [&change], |r| r.get(0))
+        .query_row(
+            "SELECT dir FROM origins WHERE change_id=?1",
+            [&change],
+            |r| r.get(0),
+        )
         .optional()?;
     let mut out = status(store, &change)?;
     out["all_versions"] = json!(versions);

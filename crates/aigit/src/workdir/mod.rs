@@ -15,8 +15,8 @@ mod sync;
 pub use publish::publish_only;
 pub use report::{catch_up, report};
 pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
-pub use state::tell_gone;
 pub use state::State;
+pub use state::tell_gone;
 pub use sync::{abandon, close, land, new_change, rejection, sync, wait_for};
 
 use aigit_core::error::{Error, Result, err};

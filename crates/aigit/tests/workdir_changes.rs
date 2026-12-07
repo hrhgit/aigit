@@ -434,8 +434,11 @@ fn unknown_commands_run_outside_programs() {
     lab.env
         .push(("PATH".into(), path.to_string_lossy().into_owned()));
 
+    // Without `--json`: that, written before the name, goes to the program too.
+    let out = lab.text(&lab.repo(), &["hello", "world"]);
+    assert_eq!(out.trim(), "hello world from aigit in repo");
     let r = lab.run(&lab.repo(), &["hello", "world"], &[], None);
-    assert_eq!(r.out.trim(), "hello world from aigit in repo");
+    assert_eq!(r.out.trim(), "hello --json from aigit in repo");
     assert_eq!(r.code, 7, "the outside program's exit code is ours");
 
     let r = lab.run(&lab.repo(), &["no-such-thing"], &[], None);
