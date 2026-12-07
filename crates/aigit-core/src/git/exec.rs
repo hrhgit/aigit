@@ -1,0 +1,133 @@
+//! Starting the `git` program with a clean environment and reading its output.
+use super::{Git, NESTED};
+use crate::error::{Error, Result, err};
+use crate::platform;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+
+pub struct Out {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    /// Whether what git printed was text (UTF-8). If not, `stdout` has a
+    /// replacement character wherever it was not.
+    pub text: bool,
+}
+
+/// File names travel as text here. One that text cannot carry (bytes that
+/// are not UTF-8) is refused rather than half understood.
+pub(super) fn names(out: &Out) -> Result<()> {
+    if out.text {
+        return Ok(());
+    }
+    unreadable_name()
+}
+
+pub(super) fn unreadable_name<T>() -> Result<T> {
+    err(
+        "path",
+        "aigit 现在不支持不是 UTF-8 的文件名：有这样名字的文件被改了。把它改个名字再试",
+    )
+}
+
+impl Git {
+    pub fn command(&self) -> Command {
+        self.command_in(self.work.as_deref())
+    }
+
+    fn command_in(&self, work: Option<&Path>) -> Command {
+        let mut c = Command::new(platform::git_program());
+        match work {
+            Some(w) => c.arg("-C").arg(w),
+            None => c.arg("--git-dir").arg(&self.common),
+        };
+        // Do not let a surrounding git process (a hook, an alias) redirect us.
+        for k in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        ] {
+            c.env_remove(k);
+        }
+        c.env("GIT_TERMINAL_PROMPT", "0");
+        // What is recorded is what the objects say. A replacement set up in
+        // this repository (git replace) would make one object read as another.
+        c.env("GIT_NO_REPLACE_OBJECTS", "1");
+        c.env(NESTED, "1");
+        c
+    }
+
+    pub fn exec(&self, args: &[&str], envs: &[(&str, &str)], stdin: Option<&str>) -> Result<Out> {
+        self.exec_input(args, envs, stdin.map(str::as_bytes))
+    }
+
+    pub fn exec_input(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&[u8]>,
+    ) -> Result<Out> {
+        if args.first() == Some(&"config") && !args.iter().any(|a| a.starts_with("--get")) {
+            // The configuration changes. The library read it when it opened.
+            self.lib.lock().unwrap().close();
+        }
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut c = self.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        let mut child = c
+            .spawn()
+            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
+        if let Some(bytes) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin was piped");
+            if let Err(e) = pipe.write_all(bytes)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
+            }
+        }
+        let out = child.wait_with_output()?;
+        let (stdout, text) = match String::from_utf8(out.stdout) {
+            Ok(text) => (text, true),
+            Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
+        };
+        Ok(Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            text,
+        })
+    }
+
+    /// Run a git command that must succeed; returns its output without the final newline.
+    pub fn run_env(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Result<String> {
+        let out = self.exec(args, envs, stdin)?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("git {} 失败：{}", args.join(" "), out.stderr.trim()),
+            );
+        }
+        Ok(out.stdout.trim_end_matches(['\n', '\r']).to_string())
+    }
+
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_env(args, &[], None)
+    }
+}
