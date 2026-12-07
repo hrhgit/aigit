@@ -1,0 +1,295 @@
+//! Tool hook parse tests (`PreToolUse`, `PostToolUse`)
+//! for the Antigravity (`agy`) host adapter.
+
+use aigit_agent::{
+    contract::{Host, Moment, Tool},
+    hosts::agy::Agy,
+};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[test]
+fn parse_pre_tool_use_edit_readonly_shell_and_background() {
+    let host = Agy;
+
+    // 1. 当前编辑工具 edit_file / write_file（按 docs/hooks.md "Supported tools"）
+    let edit_payload = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": "/workspace/project",
+        "conversationId": "conv-edit",
+        "stepIdx": 4,
+        "toolCall": {
+            "id": "toolu_edit_1",
+            "name": "edit_file",
+            "args": {
+                "Path": "src/lib.rs",
+                "Target": "old",
+                "Replacement": "new"
+            }
+        }
+    });
+    let edit_ev = host.parse(None, &edit_payload).unwrap().unwrap();
+    assert_eq!(edit_ev.moment, Moment::BeforeTool);
+    assert_eq!(
+        edit_ev.tool,
+        Some(Tool {
+            name: "edit_file".into(),
+            id: Some("toolu_edit_1".into()),
+            writes: Some(vec![PathBuf::from("src/lib.rs")]),
+            command: None,
+            ok: None,
+            background: false,
+        })
+    );
+
+    // 2. 旧版/历史编辑工具名与参数键 TargetFile / file_path / path / multi_edit_file
+    // （按旧版 ref/crates/aigit-client/src/adapters/hosts/agy.rs `is_edit_tool` 与 `edit_tool_paths`）
+    for (tool_name, args, expected_paths) in [
+        (
+            "write_file",
+            json!({"Path": "/workspace/project/new.rs", "Content": "fn a() {}\n"}),
+            vec!["/workspace/project/new.rs"],
+        ),
+        (
+            "write_to_file",
+            json!({"TargetFile": "a.txt", "CodeContent": "hi"}),
+            vec!["a.txt"],
+        ),
+        (
+            "replace_file_content",
+            json!({"TargetFile": "b.txt"}),
+            vec!["b.txt"],
+        ),
+        (
+            "multi_replace_file_content",
+            json!({"file_path": "c.txt"}),
+            vec!["c.txt"],
+        ),
+        (
+            "delete_file",
+            json!({"path": "obsolete.rs"}),
+            vec!["obsolete.rs"],
+        ),
+        (
+            "multi_edit_file",
+            json!({"Edits": [{"Path": "src/a.rs"}, {"Path": "src/b.rs"}, {"Path": "src/a.rs"}]}),
+            vec!["src/a.rs", "src/b.rs"],
+        ),
+    ] {
+        let p = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-edit",
+            "toolCall": { "id": "t-w", "name": tool_name, "args": args }
+        });
+        let ev = host.parse(None, &p).unwrap().unwrap();
+        let expected: Vec<PathBuf> = expected_paths.into_iter().map(PathBuf::from).collect();
+        assert_eq!(
+            ev.tool.unwrap().writes,
+            Some(expected),
+            "unexpected writes for {tool_name}"
+        );
+    }
+
+    // 3. 只读与搜索工具（按 docs/hooks.md "Supported tools" 与旧版 tests/unified_pipeline.rs）
+    for (tool_name, args) in [
+        ("read_file", json!({"Path": "src.rs"})),
+        ("search_web", json!({"query": "antigravity hooks"})),
+        ("manage_task", json!({"Action": "status", "TaskId": "bg-1"})),
+    ] {
+        let p = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-1",
+            "toolCall": { "id": "t1", "name": tool_name, "args": args }
+        });
+        let ev = host.parse(None, &p).unwrap().unwrap();
+        let tool = ev.tool.unwrap();
+        assert_eq!(tool.writes, Some(vec![]), "{tool_name} should not write");
+        assert_eq!(tool.command, None);
+        assert_eq!(tool.ok, None);
+    }
+
+    // 4. Shell 工具 run_command（按 docs/hooks.md "PreToolUse" 输入样例）
+    let shell_payload = json!({
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "npm test",
+                "WaitMsBeforeAsync": 5000
+            }
+        },
+        "stepIdx": 19,
+        "hookEventName": "PreToolUse",
+        "cwd": "/workspace/project",
+        "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+        "workspacePaths": ["/workspace/project"],
+        "modelName": "gemini-3.6-flash-medium"
+    });
+    let shell_ev = host.parse(None, &shell_payload).unwrap().unwrap();
+    assert_eq!(
+        shell_ev.tool,
+        Some(Tool {
+            name: "run_command".into(),
+            id: Some("toolu_01".into()),
+            writes: None,
+            command: Some("npm test".into()),
+            ok: None,
+            background: false,
+        })
+    );
+
+    // 5. 后台工具：run_command(IsDaemon=true) 与 invoke_subagent（按 docs/hooks.md "Supported tools"）
+    let daemon_payload = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-bg",
+        "toolCall": {
+            "id": "toolu_bg",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "npm run dev",
+                "WaitMsBeforeAsync": 500,
+                "IsDaemon": true
+            }
+        }
+    });
+    let daemon_tool = host
+        .parse(None, &daemon_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(daemon_tool.background);
+    assert_eq!(daemon_tool.command.as_deref(), Some("npm run dev"));
+    assert_eq!(daemon_tool.writes, None);
+
+    let subagent_payload = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-bg",
+        "toolCall": {
+            "id": "toolu_sub",
+            "name": "invoke_subagent",
+            "args": { "TypeName": "research", "Role": "Reader", "Prompt": "inspect" }
+        }
+    });
+    let subagent_tool = host
+        .parse(None, &subagent_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(subagent_tool.background);
+    assert_eq!(subagent_tool.writes, None);
+
+    // 6. 认不出的外部 MCP 工具（按 docs/hooks.md "call_mcp_tool"）
+    let mcp_payload = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-mcp",
+        "toolCall": {
+            "id": "toolu_mcp",
+            "name": "call_mcp_tool",
+            "args": { "ServerName": "db", "ToolName": "query", "Arguments": {} }
+        }
+    });
+    let mcp_tool = host
+        .parse(None, &mcp_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(mcp_tool.writes, None);
+    assert!(!mcp_tool.background);
+}
+
+#[test]
+fn parse_post_tool_use_success_failure_and_background_result() {
+    let host = Agy;
+
+    // 1. 成功执行的 run_command（按旧版 ref/crates/aigit-client/src/adapters/tests/unified_pipeline.rs）
+    let ok_payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-2",
+        "cwd": "/workspace/project",
+        "toolCall": {
+            "id": "p1",
+            "name": "run_command",
+            "args": { "CommandLine": "cargo test" }
+        },
+        "error": "",
+        "result": "Command exited with code 0"
+    });
+    let ok_ev = host.parse(None, &ok_payload).unwrap().unwrap();
+    assert_eq!(ok_ev.moment, Moment::AfterTool);
+    assert_eq!(
+        ok_ev.tool,
+        Some(Tool {
+            name: "run_command".into(),
+            id: Some("p1".into()),
+            writes: None,
+            command: Some("cargo test".into()),
+            ok: Some(true),
+            background: false,
+        })
+    );
+
+    // 2. 失败的 run_command（按 docs/hooks.md "PostToolUse" 样例）
+    let err_payload = json!({
+        "toolCall": {
+            "id": "toolu_01",
+            "name": "run_command",
+            "args": {
+                "CommandLine": "npm test",
+                "WaitMsBeforeAsync": 5000
+            }
+        },
+        "stepIdx": 5,
+        "error": "exit status 1",
+        "hookEventName": "PostToolUse",
+        "cwd": "/workspace/project",
+        "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+        "workspacePaths": ["/workspace/project"],
+        "modelName": "gemini-3.6-flash-medium"
+    });
+    let err_tool = host
+        .parse(None, &err_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(err_tool.ok, Some(false));
+    assert_eq!(err_tool.command.as_deref(), Some("npm test"));
+
+    // 3. 非字符串 error（对象或布尔真）也按失败处理（按旧版 tests/unified_pipeline.rs）
+    for bad_err in [json!({"message": "exit 1"}), json!(true)] {
+        let p = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-2",
+            "toolCall": { "id": "p3", "name": "run_command", "args": { "CommandLine": "cargo test" } },
+            "error": bad_err
+        });
+        assert_eq!(
+            host.parse(None, &p).unwrap().unwrap().tool.unwrap().ok,
+            Some(false)
+        );
+    }
+
+    // 4. agy 1.5.23+ PostToolUse 带 result 字段（按 agy changelog 1.5.23：补上 PostToolUse result 字段）
+    let bg_result_payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-3",
+        "toolCall": {
+            "id": "p4",
+            "name": "run_command",
+            "args": { "CommandLine": "cargo test", "WaitMsBeforeAsync": 500 }
+        },
+        "error": "",
+        "result": "Command is still running in the background as task bg-42."
+    });
+    let bg_tool = host
+        .parse(None, &bg_result_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(bg_tool.background);
+    assert_eq!(bg_tool.ok, None);
+}
