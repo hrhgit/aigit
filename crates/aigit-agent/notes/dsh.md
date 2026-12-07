@@ -1,0 +1,154 @@
+# `dsh`（DeepSeek Harness）适配记录
+
+本文档面向后续编写 `crates/aigit-agent/src/decide.rs` 与维护 `dsh` 适配的开发者，记录 `dsh 0.2.2-rc.1`（本机 `/usr/local/bin/dsh` → `/usr/local/node/lib/node_modules/@deepseek-ai/dsh`）的生命周期机制、桥接协议、约定映射与遗留问题。
+
+---
+
+## 这家的 hook
+
+`dsh` 没有像 Claude Code 那样直接在配置文件里挂外部 shell 命令的 hook 表；它的扩展机制是基于 `@deepseek-ai/cordis`（`~4.1.0`）的**进程内插件（Profile Plugin Bundle）**。因此 `packages/dsh/` 用 TypeScript 写了一个零第三方运行时依赖的 Cordis 插件包 `aigit-dsh`，在 `dsh` 进程内接住各生命周期事件，再以 JSON 通过 `stdin`/`stdout` 调用 `aigit-agent hook dsh <hook 名>`。
+
+### 1. `dsh` 自身的事件与能力
+
+| `dsh` 事件 | 挂接位置 / 调度模型 | 触发时机 | 事件输入 | 插件可做的动作（返回值 / 副作用） | 来源确认方式 |
+|---|---|---|---|---|---|
+| `agent/created` | `ctx.on('agent/created', fn)`（`serial`，逐个 `await`） | 新建或恢复会话的 `Agent` 实例刚就绪时 | `{ agent, source: 'startup' \| 'resume' \| 'clear' \| 'compact', signal }` | 无返回值；可调 `agent.inject(msg)` 把消息放进 `inbox.nextStep`（不唤醒闲置循环，随下一步一起被模型读到） | 查 `@deepseek-ai/dsh-agent` 的 `README.zh.md` 与 `runtime-types.d.ts` 确认（文档注明 `'clear'` 和 `'compact'` 目前尚无发射方） |
+| `agent/pre-step` | `ctx.on('agent/pre-step', (payload, next) => ...)`（洋葱瀑布流） | 每一轮中每次调用模型前（含 `step === 1` 首步与工具返回后的 `step >= 2` 续步） | `{ agent, messages, turn, step, signal, modelSelection }` | `decision = await next()` 返回 `{ kind: 'enter', messages, modelSelection? }` 或 `{ kind: 'close' }`；可追加/改写 `decision.messages` 送进本步上下文，或直接返回 `{ kind: 'close' }` 结束本轮 | 查 `dsh-agent` 类型定义与 `dsh-agent-loop/lib/index.js` 源码确认；旧版 `ref/adapters/dsh/src/index.ts` 也挂此事件 |
+| `tools/pre-execute` | `ctx.on('tools/pre-execute', (exec, next) => ...)`（洋葱瀑布流） | 模型发出工具调用、实际执行工具前 | `exec = { name, callId, arguments, agent, signal, sessionState }` | 返回 `{ kind: 'deny', reason }` 可拦截本次工具调用并把 `reason` 作为错误回给模型；放行时可调 `exec.agent.inject(msg)` 附带下一步上下文，再返回 `next()`（或改写 `updatedInput`） | 查 `@deepseek-ai/dsh-tools` 的 `README.zh.md` 与 `events.d.ts` 确认 |
+| `tools/post-execute` | `ctx.on('tools/post-execute', (exec, result, next) => ...)`（洋葱瀑布流） | 工具执行完毕后（无论成功还是 `result.isError === true` 都会触发） | `exec` 同上；`result = { isError, value, meta, llmContent, display }` | `downstream = await next()` 默认返回 `{ kind: 'accept', additionalContexts }`（或 `{ kind: 'block', reason }`）；往 `additionalContexts` 追加 `UserMessage` 会紧挨在 `tool_result` 后交给模型 | 查 `dsh-tools` `events.d.ts`、`contracts.d.ts` 及各 `dsh-tool-*` 源码确认（修掉了旧版插件在 `result.isError` 时直接跳过不报的问题） |
+| `agent/turn-stopping` | `ctx.on('agent/turn-stopping', fn)`（`serial`，逐个 `await`） | 模型不再调工具、一轮即将正常收尾（含 `completed` 与 `max-tokens`）前 | `{ agent, turn, signal }` | 无返回值；若在回调内调用 `agent.steer(msg)`，消息进入 `inbox.steer`，`ReactLoopAgent` 会留在当前 `turn` 内继续跑下一 `step` | 查 `dsh-agent-loop/lib/index.js` 确认 |
+| `session/event` | `ctx.on('session/event', (session, event) => ...)`（并行通知） | 会话日志追加任意事件时：`working-directory/change`、`compaction/end`、`turn/start`、`turn/end` 等 | `session` 对象与 `{ seq, timestamp, type, data }` | 纯观察接口，无返回值。其中 `compaction/end`（`data.error === undefined`）弥补了 `agent/created` 尚未发射 `'compact'` 的缺口；`turn/end`（`data = { turn, reason }`）在出错、用户 `Ctrl-C` 取消或 `blocked` 等跳过 `agent/turn-stopping` 的异常收尾时仍会触发 | 查 `@deepseek-ai/dsh-session`、`dsh-compaction-basic`、`dsh-working-directory`、`dsh-agent-loop` 源码确认 |
+| `subagent/start` / `subagent/end` | `agent.ctx.on(...)`（会话作用域事件） | 父会话派生子 agent 开始/结束时 | `{ runId, id, agentType, description, parentTurn, local }` | 供插件统计当前会话尚未结束的后台子 agent 数量 | 查 `@deepseek-ai/dsh-subagent` 源码与类型定义确认 |
+
+此外，`dsh` 还有 `agent/status`、`agent/disposed`、`tools/change`、`session/created`、`session/opened`、`session/disposed`、`compaction/compact` 等事件，与 `aigit-agent` 的六个 `Moment` 无关，插件不转发；若外部直接把这些名字传给 `Dsh::parse`，返回 `Ok(None)`。
+
+**与旧版代码的差异核对**：
+- 旧版测试（`ref/adapters/dsh/plugin.test.ts`）假定 `bash` 的 `{ kind: 'foreground', exitCode }` 在 `result.meta` 里；实查 `dsh 0.2.2-rc.1` 的 `@deepseek-ai/dsh-tool-bash` 与 `dsh-tool-pwsh` 源码，该结构实际在 `result.value` 中，`result.meta` 只有 `{ cwd }`，且命令退出码非 0 时 `result.isError` 仍为 `false`。新版同时读取 `result.value` 和兼容旧测试的 `result.meta`。
+- `dsh` 另有一套持久 shell 工具（`@deepseek-ai/dsh-tool-bash-persistent` / `pwsh-persistent`，工具名同样叫 `bash` / `pwsh`），其 `result.value` 是纯文本并在末尾附 `[Command finished with exit code N]` 等标记。新版在 TS 侧截取末尾 256 字符放入 `tool_result.status_tail`，在 Rust 侧解析成 `tool.ok`。
+
+### 2. `packages/dsh/` 与 `aigit-agent hook dsh <hook>` 的 JSON 协议
+
+TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地默认超时 30s），在 `stdin` 写入单行 JSON：
+
+- 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）。
+- `session-start`：附带 `source`（`"startup"` | `"resume"` | `"compact"` | `"clear"`）。
+- `turn-start` / `before-model`：附带 `turn`（正整数）、`step`（`turn-start` 为 `1`，`before-model` 为 `>= 2`）。
+- `before-tool`：附带 `tool_name`、`call_id`、`tool_input`（原始参数对象）。
+- `after-tool`：同 `before-tool`，另附精简后的 `tool_result`（含 `is_error`、结构化摘要 `value` / `meta` 或持久终端尾部 `status_tail`，不搬运大段文件内容或标准输出）。
+- `turn-end`：附带 `turn`、`stop_reason`（`"completed"`、`"max-tokens"`、`"aborted"` 或 `turn/end` 的 `{ kind, ... }` 对象）、`active_jobs`（当前会话处于 `running`/`stopping` 的后台任务数）、`active_subagents`（运行中的子 agent 数）、`continued`（本轮是否已因 `Reply::Continue` 调过 `agent.steer`）。
+
+`aigit-agent` 退出码为 `0`，在 `stdout` 输出：
+- `Reply::Nothing` 或当前时刻带不回的回答：空输出（`Output::quiet()`）。
+- `Reply::Deny { reason }`：`{"action":"deny","reason":"..."}`。
+- `Reply::Context { text }`：`{"action":"context","text":"..."}`。
+- `Reply::Continue { reason }`：`{"action":"continue","reason":"..."}`。
+
+消息注入统一构造 `{ id: UUID, role: 'user', content: [{ type: 'text', text }], source: { kind: 'aigit' } }`。
+
+---
+
+## 对上约定
+
+### 1. `Moment` 与 `Reply` 对应表
+
+| `Moment` | CLI `<hook>` 名 | 挂接的 `dsh` 事件 | 可带回的 `Reply`（`can_reply`） | 插件在 `dsh` 内如何落地该 `Reply` |
+|---|---|---|---|---|
+| `SessionStart` | `session-start` | `agent/created`、无错的 `session/event` (`compaction/end`) | `Nothing`、`Context` | 调 `agent.inject(msg)` 放入 `inbox.nextStep`，随首步请求一并送入模型 |
+| `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
+| `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
+| `BeforeTool` | `before-tool` | `tools/pre-execute` | `Nothing`、`Deny`、`Context` | `Deny` 返回 `{ kind: 'deny', reason }` 拦截执行；`Context` 调 `exec.agent.inject(msg)` 后放行 |
+| `AfterTool` | `after-tool` | `tools/post-execute` | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
+| `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`、`Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step` |
+
+**带不回的组合说明**：
+- `Deny` 只在 `BeforeTool` 为 `true`，其余时刻工具未运行或已运行完，均为 `false`。
+- `Continue` 只在 `TurnEnd` 为 `true`。
+- `Context` 在 `TurnEnd` 设为 `false`：回合结束时若不需要叫醒 agent 接着干活（那该用 `Continue`），往已收尾的空闲会话 `inbox.nextStep` 塞静态文本会放到用户很久以后的下一轮才被读到，届时冲突与主干状态可能早已变化；返回 `false` 让核心把待说的话留到下一次 `TurnStart` 再按最新状态生成，语义更准。
+
+### 2. `settled`、`continued` 与工具字段的判断规则
+
+- **`turn_end.settled`**：同时满足以下条件才为 `true`：
+  1. `stop_reason` 为 `"completed"`（或 `{ "kind": "completed" }`）；凡是 `"aborted"`（含用户打断）、`"error"`、`"blocked"`、`"max-tokens"`、`"interrupted"`、`"forked"` 一律为 `false`。
+  2. `active_jobs == 0`：通过 `ctx.get('jobs').list(sessionId)` 检查归属当前会话且状态为 `running` 或 `stopping` 的后台进程任务数为 0。
+  3. `active_subagents == 0`：通过 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 核对当前会话没有仍在运行的本地或远端子 agent。
+- **`turn_end.continued`**：TS 插件按会话维护 `continuedTurn`。当某轮 `turn` 在 `agent/turn-stopping` 收到 `Reply::Continue` 并调用 `agent.steer` 后，记下 `continuedTurn = turn`；同一轮稍后再次走到 `agent/turn-stopping` 时上报 `continued: true`，直到该轮真正发出 `turn/end` 时清零。
+- **`tool.writes`**（保留宿主给出的原始相对或绝对路径）：
+  - `write`、`edit`：取 `file_path`（兼容 `path`）→ `Some(vec![path])`。
+  - `str_replace_editor`：`command == "view"` → `Some(vec![])`；`command` 为 `"create"` | `"str_replace"` | `"insert"` → `Some(vec![path])`。
+  - `apply_patch`：按 `@deepseek-ai/dsh-fs-patch` 语法解析 `input`（兼容 `patch`）中顶格的 `*** Add File: `、`*** Update File: `、`*** Delete File: ` 与 `*** Move to: `（移动前后的两个路径都收录并去重；以 `+`、`-`、空格开头的补丁内容行不会误匹配；空补丁返回 `Some(vec![])`）。
+  - 已知只读 / 元数据工具（`read`、`read_image`、`glob`、`grep`、`working_directory`、`todo_write`、`ask_user_question`、`present`、`skill`、`web_search`、`web_fetch`、`job_*`、`terminal_read`、`terminal_list`、`*_goal`、`schedule_*`、`session_*`、`cordis_inspect_*`、`load_workspace_dependencies`、`list_agents`、`list_subagent_models`、`team_task_*`）：`Some(vec![])`。
+  - Shell 工具（`bash`、`pwsh`、`terminal_send`）、PTC 代码执行（`run_code`）、子任务委派（`subagent*`、`workflow`、`ralph`）、`create_worktree`、`plugin_manager` 以及未知 / MCP 工具：`None`。
+- **`tool.command`**：`bash` 与 `pwsh` 取 `command`；`terminal_send` 在 `submit != false` 时取 `text`；其余为 `None`。
+- **`tool.background` 与 `tool.ok`**：
+  - `BeforeTool`：`ok` 恒为 `None`；`run_in_background == true` 或 `subagent*` 工具时 `background = true`。
+  - `AfterTool`：
+    - `is_error == true`（或下游 `post-execute` 返回 `block`）→ `ok = Some(false), background = false`。
+    - 一次性 `bash` / `pwsh`：`value.kind == "background"` → `(Some(true), true)`；`value.kind == "promoted"`（前台超时转后台）→ `(None, true)`；`value.kind == "foreground"` → 检查 `exitCode == 0` 且未 `timedOut` / `aborted` / `stopped` / 沙箱拒绝，`background = false`。
+    - 持久 `bash` / `pwsh`：根据 `status_tail` 识别 `[Command finished with exit code 0]` / `[shell exited: code 0]` 为 `Some(true)`，非零退出码 / 信号杀死 / 超时 OOM 为 `Some(false)`，交互等待输入无结束标记为 `None`。
+    - `terminal_send`：若 `sessionStatus.kind == "exited"` 则按 `exitCode == 0 && signal == null` 判 `Some(bool)`，否则交互未结束填 `None`。
+    - `apply_patch`：进入 `phase == "commit"` 后额外核对 `!cancelled` 且全部 `operations[*].status == "completed"`，避免把半途失败的补丁误判成 `Some(true)`。
+    - `subagent*`：`value.kind == "activation"` → `(Some(true), true)`。
+
+---
+
+## 闲着时怎么叫醒
+
+仅调研记录，未实现：
+
+1. **进程内入口（同进程 Cordis 插件）**：
+   `@deepseek-ai/dsh-agent` 在 `ctx.agents` 服务上直接提供 `ctx.agents.get(sessionId)?.followup(message)`（空闲时立刻开启新一轮 `turn`，运行中则排入下一轮队列）和 `ctx.agents.resume(sessionId, ...)`。如果未来允许 `packages/dsh/` 在进程内监听本地文件或通知管道，在任何前端里都能直接叫醒当前进程里的空闲会话。
+2. **进程外入口（按前端区分）**：
+   - **命令行 `headless`（`dsh --profile headless`）**：单次命令跑完一轮即退出进程，不存在常驻空闲态；但只要会话已落盘且当前没有活跃写锁、也未绑定 Web 专属 `agentPreset`，外部可直接运行 `dsh --profile headless --session-id <session_id> "<提示词>"` 续跑一轮。
+   - **Web 端（`dsh web`）与桌面端（Electron Desktop）**：`dsh` CLI **没有**向运行中实例发消息的子命令。宿主内部通过 `@deepseek-ai/dsh-api-session-controller` 暴露了基于 HTTP / WebSocket 的 Typert Remote RPC 方法 `session/prompt`（定时任务 `@deepseek-ai/dsh-schedule` 在进程内调的也是类似入口），但连接受每次启动随机生成的访问令牌 / 签名 Cookie 保护（子进程环境变量 `DSH_WEB_URL` 已刻意剥离 token），外部独立进程在拿不到凭据时无法直接投递。
+   - **SDK（`dsh --profile sdk` / `sdk-minimal`）与 ACP（`dsh --profile acp`）**：由父进程（调用方程序或 IDE）独占子进程的 `stdin`/`stdout` JSON-RPC 管道（分别调 `session/query` 与 `session/prompt`）；旁路进程无法往父子进程私有的匿名管道里插话。
+
+---
+
+## 前端
+
+`dsh` 把各前端做成共用同一套 `profile-boot` + Cordis + `dsh-agent-loop` + `dsh-tools` 内核的不同 **profile**。`aigit-dsh` 作为根作用域（`scopeOf(ctx) === undefined`）bundle 装入某个 profile 后，会接收该 profile 下所有会话与所有 preset（`standard`、`ptc`、`minimal`、`cordis`）的事件：
+
+- **命令行（`dsh` / `dsh --profile headless`）**：**生效**。执行 `dsh plugin --profile headless add ./crates/aigit-agent/packages/dsh` 即可装上生效。
+- **Web 界面（`dsh web` / `dsh --profile web`）**：**生效**。执行 `dsh plugin --profile web add ./crates/aigit-agent/packages/dsh` 生效，且支持 `dsh-hmr` 热更新。
+- **TUI**：**`dsh 0.2.2-rc.1` 未内置该前端**。随包分发的官方 profile 模板只有 `web`、`headless`、`acp`、`sdk`、`sdk-minimal`；`dsh --help` 里的 `dsh tui` 只是自定义 profile 名字举例，`@deepseek-ai/dsh-api-remotes` 文档中也把 TUI 称为“未来的 TUI”。若用户自建名为 `tui` 的自定义 profile，同样可用 `dsh plugin --profile tui add ...` 装上。
+- **桌面端（Electron Desktop，`desktop` profile）**：**内核机制一致、装上即生效，但安装入口受限**。`dsh` CLI 将 `desktop` 设为保留 profile 名（外部执行 `dsh plugin --profile desktop ...` 会报错拒绝：`managed exclusively by the Electron application`）。需通过桌面端界面内的插件管理、桌面端自带的运行时环境安装，或在全局 `$DSH_HOME/cordis.patch.yml` 中统一引入。
+- **IDE**：**通过 ACP / SDK 接入时生效；独立官方插件包没查到**。编辑器若通过 `dsh --profile acp`（Agent Client Protocol v1）或 `dsh --profile sdk` 接入，装入对应 profile 后完整生效（`aigit-dsh` 不向宿主 `process.stdout` 打印任何内容，不会破坏 stdio JSON-RPC）。至于是否有单独打包分发的官方 VS Code / JetBrains 扩展、以及它是否使用私有 `DSH_HOME`：**没查到**。
+
+---
+
+## 没解决的
+
+1. **插件按 profile 隔离安装，外部 CLI 不能直接改 `desktop` profile**：`dsh plugin --profile <name> add` 每次只装进一个 profile，且外部 CLI 禁止操作 `desktop`；目前在 `packages/dsh/README.md` 写明了按需为 `headless` / `web` / `acp` / `sdk` 分别安装的方式，以及桌面端的启用途径。
+2. **持久 shell 与交互式 PTY 并非每次调用都有退出码**：`@deepseek-ai/dsh-tool-bash-persistent` 在命令等待标准输入提前返回时，以及 `terminal_send` 向长驻终端发按键而终端未退出时，宿主拿不到单条命令的退出码；目前按约定将 `tool.ok` 填为 `None`。
+3. **PTC 模式（`run_code`）下的直接文件操作不可静态预知**：在 `ptc` preset 中，若脚本通过 `tools.*` 调工具，仍会正常走 `tools/pre-execute` 与 `tools/post-execute`；但若模型在 `run_code` 的脚本里直接调 Node `fs` 改文件，事前看不出路径；目前将 `run_code` 的 `tool.writes` 填为 `None`，交由事后整目录 `publish` 兜底。
+4. **`apply_patch` 中途失败时的部分写入粒度**：`apply_patch` 进入 `commit` 阶段后若第 $k$ 个文件失败，前几个文件可能已落盘；目前 `tool.writes` 仍上报补丁声明的全部目标路径、`tool.ok` 填 `Some(false)`，后续核心调 `aigit publish` 时按工作区真实变动核对即可，不会丢改动。
+5. **闲置会话没有免凭据的通用外部 CLI 唤醒命令**：Web / Desktop 的 Remote RPC 需要进程内启动 token，SDK / ACP 走父进程独占 stdio；目前按任务要求仅调研记录，未加常驻监听或桥接通道。
+6. **桌面端 GUI 与独立 IDE 扩展缺少本机实物验证**：本机仅安装了 CLI / Node 包（无 Electron 桌面端安装包，也未查到独立 IDE 扩展包）；目前依据 `@deepseek-ai/dsh` 源码中的 `desktop` 与 `acp` 实现确认机制并记录。
+7. **觉得 `contract.rs` 可以改进的一点**：`Host::can_reply(&self, moment: Moment, reply: &Reply)` 只看 `Moment` 而不看 `&HookEvent`。在 `dsh` 里，正常收尾前的 `agent/turn-stopping` 和异常中断后的 `session/event` (`turn/end`) 都映射为 `Moment::TurnEnd`，但前者能 `Continue`（`agent.steer`），后者回合已关闭不能 `Continue`。若未来 `can_reply` 改为接收 `&HookEvent`（或结合 `turn_end.settled`），核心在异常中断的 `TurnEnd` 就知道 `Continue` 带不回、可把话留到下一轮。目前 `can_reply(TurnEnd, Continue)` 返回 `true`，由 TS 插件在事后 `turn/end` 补报分支里忽略 `continue` 输出兜底。
+
+---
+
+## 改了什么、怎么验证的
+
+### 改动与新增文件
+
+- 修改 `crates/aigit-agent/src/hosts/dsh.rs`：实现 `Dsh` 的 `Host` trait（`name`、`parse`、`can_reply`、`render`），覆盖六个 `Moment`、工具路径提取（`write`、`edit`、`str_replace_editor`、`apply_patch`、只读工具与 shell / 未知工具区分）、一次性与持久 `bash`/`pwsh` 结果判定及 `settled` / `continued` 计算，未新增任何 crate 依赖。
+- 新增 `crates/aigit-agent/packages/dsh/`：
+  - `package.json`、`cordis.patch.yml`：`dsh` 原生 bundle 清单与 Cordis 插件挂载补丁。
+  - `src/index.ts`、`tsconfig.json`、`lib/index.js`、`lib/index.d.ts`：Cordis 事件桥接实现与预编译 ESM 产物（避免 Node 24 拒绝在 `node_modules` 内直接剥离 TS 类型及 pnpm 11 拦截 `prepare` 脚本）。
+  - `README.md`：安装、离线确认、卸载命令及各前端生效情况说明。
+- 新增 `crates/aigit-agent/tests/dsh.rs`：覆盖全部 hook 样例的 `parse` 单元测试、`Moment × Reply` 全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试、真实 Node 运行 `packages/dsh` 驱动 `aigit-agent` 的端到端测试，以及在临时 `HOME`/`DSH_HOME` 下调用 `dsh plugin add`、`--dump-config`、`--dump-config-schema`、`dsh plugin remove` 的离线插件包校验测试。
+- 新增 `crates/aigit-agent/notes/dsh.md`：本记录文档。
+
+### 验证命令与结果
+
+均使用临时目录 `/dev/shm/aigit-agent-ws/tmp-dsh` 隔离 `HOME` / `DSH_HOME` / `TMPDIR`，未触碰真实用户配置，未发起任何模型调用：
+
+1. TypeScript 严格类型检查与编译：
+   `/dev/shm/aigit-agent-ws/tmp-dsh/tscheck/node_modules/.bin/tsc --noEmit -p crates/aigit-agent/packages/dsh/tsconfig.json --typeRoots /usr/local/node/lib/node_modules/@deepseek-ai/dsh/node_modules/@types --types node` → 退出码 0，0 错误。
+2. Rust 单元、端到端与离线插件包校验测试：
+   `cargo test -p aigit-agent --test dsh` → 10 个测试全部通过（含 `e2e_aigit_agent_binary_logs_event_and_renders_reply`、`e2e_dsh_js_plugin_drives_aigit_agent_binary`、`verify_dsh_plugin_package_offline_with_temp_home`）。
+3. Clippy 静态检查：
+   `cargo clippy -p aigit-agent --all-targets -- -D warnings` → 退出码 0，0 警告。
+4. 格式检查：
+   `cargo fmt -p aigit-agent -- --check` → 退出码 0，无格式差异。
