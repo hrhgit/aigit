@@ -1,0 +1,337 @@
+//! The work-directory side: turns files into versions and brings main into
+//! the files. Nothing here is kernel: it calls the kernel's requests and git.
+//!
+//! Two facts are never stored, because git already knows them:
+//! - what the files are based on: the merge base of HEAD and main;
+//! - what the files contain: a snapshot taken through a private index.
+mod index;
+mod paths;
+mod publish;
+mod report;
+mod runner;
+mod state;
+mod sync;
+
+pub use publish::publish_only;
+pub use report::{catch_up, report};
+pub use runner::{close_gone, kick_runner, runner_lives};
+pub use state::State;
+pub use sync::{abandon, close, land, new_change, rejection, sync};
+
+use aigit_core::error::{Error, Result, err};
+use aigit_core::git::{Git, Ident};
+use aigit_core::request;
+use aigit_core::store::{Store, usable_dir};
+use paths::has_markers;
+use serde_json::{Value, json};
+use std::cell::{OnceCell, RefCell};
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
+
+const LOCK: &str = "aigit-work.lock";
+/// Held, shared, by a command that waits in the directory for its landing.
+const WAIT: &str = "aigit-wait.lock";
+
+/// What one run did, for the report.
+#[derive(Default)]
+pub struct Outcome {
+    pub merged: bool,
+    pub published: Option<String>,
+    /// Paths that conflict; nothing was changed because of them.
+    pub pending: Vec<String>,
+    pub closed: Option<(String, String)>,
+}
+
+pub struct WorkDir {
+    pub root: PathBuf,
+    pub gitdir: PathBuf,
+    pub git: Git,
+    pub state: State,
+    lock: Option<File>,
+    waiting: Option<File>,
+    /// HEAD and the branch it is on. Asked once: while a command holds the
+    /// directory's lock, it is the only program of ours that moves them.
+    /// (From outside the directory only the queue runner moves them, when
+    /// it carries main to the directories, and it holds this lock as well:
+    /// `mirror.rs`.)
+    pub(super) at: RefCell<Option<(String, Option<String>)>>,
+    ident: OnceCell<Ident>,
+}
+
+pub fn ask(store: &Store, req: Value) -> Result<Value> {
+    request::handle(store, &req)
+}
+
+pub(super) fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn text(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// A title is one line. Nothing else is done to what the author wrote.
+pub fn clean(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+impl WorkDir {
+    /// Open the work directory that contains `start`. One command at a time per directory.
+    pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
+        let (root, gitdir) = WorkDir::find(store, start)?;
+        let lock = lock_file(&gitdir.join(LOCK))?;
+        Ok(WorkDir::held(store, root, gitdir, lock))
+    }
+
+    /// The same, unless a command is at work in that directory: one is
+    /// running there, or one waits there for its landing (`pause`). Then `None`.
+    pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
+        let (root, gitdir) = WorkDir::find(store, start)?;
+        let taken = |lock: &File| match lock.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(Error::from(e)),
+        };
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(gitdir.join(LOCK))?;
+        if taken(&lock)? {
+            return Ok(None);
+        }
+        // With the directory held nobody can begin to wait in it: whoever
+        // does holds it until it waits. No such file: nobody ever waited here.
+        if let Ok(waiting) = File::open(gitdir.join(WAIT))
+            && taken(&waiting)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(WorkDir::held(store, root, gitdir, lock)))
+    }
+
+    /// The top of the work tree around `start`, and its git directory.
+    pub(super) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
+        let git = store.git.at(start);
+        let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
+        match found {
+            Some((root, gitdir)) => Ok((usable_dir(&root)?, usable_dir(&gitdir)?)),
+            None => WorkDir::ask_git_where(&git, start),
+        }
+    }
+
+    fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File) -> WorkDir {
+        let mut wd = WorkDir {
+            git: store.git.at(&root),
+            root,
+            gitdir,
+            state: State::default(),
+            lock: Some(lock),
+            waiting: None,
+            at: RefCell::new(None),
+            ident: OnceCell::new(),
+        };
+        wd.load(store);
+        wd
+    }
+
+    /// The top of the work tree around `start` and its git directory, from git.
+    fn ask_git_where(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
+        let out = git.exec(
+            &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+            &[],
+            None,
+        )?;
+        if out.code != 0 {
+            return err(
+                "not_a_workdir",
+                format!(
+                    "{} 不是工作目录（要在仓库的某个检出里运行）",
+                    start.display()
+                ),
+            );
+        }
+        // Two paths, one per line. More lines: a path has a line break in it.
+        let printed = out.stdout.trim_end_matches(['\n', '\r']);
+        Ok(match printed.split_once('\n') {
+            Some((root, gitdir)) => (usable_dir(root)?, usable_dir(gitdir)?),
+            None => (usable_dir(printed)?, PathBuf::new()),
+        })
+    }
+
+    /// Let other commands use this directory while we wait for something
+    /// slow. Whoever comes from outside to move the files finds it taken all
+    /// the same (`open_if_free`): a command is at work here.
+    pub(super) fn pause(&mut self) -> Result<()> {
+        let waiting = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.gitdir.join(WAIT))?;
+        waiting.lock_shared()?; // shared: a second command may come to wait here too
+        self.waiting = Some(waiting);
+        self.lock = None;
+        Ok(())
+    }
+
+    pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
+        self.lock = Some(lock_file(&self.gitdir.join(LOCK))?);
+        self.waiting = None;
+        self.load(store);
+        self.at.replace(None); // anything may have happened here meanwhile
+        Ok(())
+    }
+
+    /// The commit HEAD is at and the branch it is on, from one git.
+    fn position(&self) -> Result<(String, Option<String>)> {
+        if let Some(known) = self.at.borrow().as_ref() {
+            return Ok(known.clone());
+        }
+        let at = match self.git.head_in(&self.gitdir) {
+            Some(at) => at,
+            None => {
+                let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
+                let out = self.git.exec(&ask, &[], None)?;
+                let mut lines = out.stdout.lines();
+                // The commit, then the full name of the branch, or `HEAD` when detached.
+                let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
+                    return err("no_head", "这个目录还没有任何提交");
+                };
+                (head.to_string(), (name != "HEAD").then(|| name.to_string()))
+            }
+        };
+        // Put there by hand (`git symbolic-ref`): what moves HEAD here would
+        // move main or a version, and a landing would move HEAD under the files.
+        if let Some(on) = at.1.as_deref().filter(|on| on.starts_with("refs/aigit/")) {
+            let text = format!(
+                "这个目录的 HEAD 挂在 aigit 自己的引用 {on} 上，它不是分支。用 git checkout <分支> 换到一个分支上再运行"
+            );
+            return err("odd_head", text);
+        }
+        self.at.replace(Some(at.clone()));
+        Ok(at)
+    }
+
+    pub(super) fn head(&self) -> Result<String> {
+        Ok(self.position()?.0)
+    }
+
+    /// The branch HEAD is on, as a full ref name; `None` when detached.
+    pub(super) fn branch(&self) -> Result<Option<String>> {
+        Ok(self.position()?.1)
+    }
+
+    /// The name versions made here are recorded under.
+    pub(super) fn ident(&self) -> Ident {
+        self.ident.get_or_init(|| self.git.ident()).clone()
+    }
+
+    pub(super) fn title(&self, store: &Store) -> String {
+        if let Some(t) = self
+            .state
+            .title
+            .as_deref()
+            .map(clean)
+            .filter(|t| !t.is_empty())
+        {
+            return t;
+        }
+        if let Ok(Some(branch)) = self.branch() {
+            let short = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+            let short = short.strip_prefix("aigit/").unwrap_or(short);
+            if short != store.main_branch {
+                return clean(short);
+            }
+        }
+        let dir = self
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if dir.is_empty() {
+            "改动".to_string()
+        } else {
+            clean(&dir)
+        }
+    }
+
+    /// What git itself is in the middle of in this directory, if anything.
+    fn git_busy(&self) -> Option<&'static str> {
+        [
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+            ("MERGE_HEAD", "merge"),
+            ("CHERRY_PICK_HEAD", "cherry-pick"),
+            ("REVERT_HEAD", "revert"),
+            ("BISECT_LOG", "bisect"),
+        ]
+        .into_iter()
+        .find(|(file, _)| self.gitdir.join(file).exists())
+        .map(|(_, what)| what)
+    }
+
+    /// Before anything is recorded or moved. While git is half way through an
+    /// operation of its own, the files are not something the author made, and
+    /// HEAD and the index belong to that operation.
+    pub(super) fn check_idle(&self) -> Result<()> {
+        let Some(what) = self.git_busy() else {
+            return Ok(());
+        };
+        let e = Error::new(
+            "git_busy",
+            format!("这个目录里 git 的 {what} 还没做完。做完或者放弃它之后再运行"),
+        );
+        Err(e.with(json!({"operation": what})))
+    }
+
+    /// What this directory is half way through, if anything: then its files
+    /// and its HEAD are for a command run here to move, and for no one else.
+    pub fn midway(&self) -> Option<String> {
+        if let Some(what) = self.git_busy() {
+            return Some(format!(" git 的 {what} 还没做完"));
+        }
+        if self.state.merging.is_some() || !self.state.unresolved.is_empty() {
+            return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+        }
+        None
+    }
+
+    /// Conflict markers must be gone before anything new is recorded.
+    pub(super) fn check_resolved(&mut self) -> Result<()> {
+        if self.state.unresolved.is_empty() {
+            return Ok(());
+        }
+        let left: Vec<String> = self
+            .state
+            .unresolved
+            .iter()
+            .filter(|p| has_markers(&self.root.join(p)))
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            self.state.unresolved.clear();
+            return self.save();
+        }
+        let e = Error::new(
+            "unresolved",
+            format!("还有 {} 个文件里的冲突标记没解，解完再运行", left.len()),
+        );
+        Err(e.with(json!({"paths": left})))
+    }
+}

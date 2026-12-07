@@ -1,0 +1,294 @@
+//! Work-directory commands: `sync`, `land`, `new`, `close`, and `abandon`.
+use super::publish::Adopt;
+use super::report::report;
+use super::runner::spawn_runner;
+use super::state::Merging;
+use super::{Outcome, WorkDir, ask, clean, strings, text};
+use aigit_core::error::{Error, Result, err};
+use aigit_core::store::{Store, now, test_pause};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+/// `aigit sync`: record the current version, bring main into the files,
+/// report. With `markers`, conflicts are written into the files to be resolved
+/// (`aigit merge`); without, a conflict changes nothing.
+pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
+    wd.check_idle()?;
+    wd.check_resolved()?;
+    wd.enlist()?;
+    let mut out = Outcome::default();
+    let mut force = force;
+    let mut main = store.reconcile()?;
+    // The files are read once. After that, what they contain changes only
+    // by what this command itself puts into them, and that it knows.
+    let mut tree = wd.snapshot()?;
+    let mut round = 0;
+    let base = loop {
+        round += 1;
+        if round > 8 {
+            return err("busy", "这个改动一直有别人在发新版本，稍后再试");
+        }
+        wd.finalize(store, &tree)?;
+        let base = wd.base(store)?;
+        match wd.adopt(store, &tree, &base, markers)? {
+            Adopt::No => {}
+            Adopt::Conflict(paths) => {
+                out.pending = paths;
+                break base;
+            }
+            Adopt::Done(taken) => {
+                tree = taken;
+                out.merged = true;
+                if !wd.state.unresolved.is_empty() {
+                    break base;
+                }
+                continue;
+            }
+        }
+        // Files that equal their base say nothing new; the change ends below.
+        if store.git.tree_of(&base)? != tree {
+            match wd.publish(store, &tree, &base, force) {
+                Ok(Some(version)) => {
+                    out.published = Some(version);
+                    force = false;
+                }
+                Ok(None) => {}
+                Err(e) if e.code == "stale" || e.code == "closed" => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if base == main {
+            break base;
+        }
+        test_pause("merge");
+        let m = ask(
+            store,
+            json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
+        )?;
+        // Main may have moved since we looked. The main this merge was made
+        // with is the one we take in, and there we stop: a main that keeps
+        // moving could be chased for ever, and the queue forms its candidate
+        // on the newest main whatever this directory is based on.
+        main = text(&m["main"]);
+        if base == main {
+            break base;
+        }
+        let conflicts = strings(&m["conflicts"]);
+        if !conflicts.is_empty() && !markers {
+            out.pending = conflicts;
+            break base;
+        }
+        let merged = text(&m["tree"]);
+        wd.apply(&tree, &merged)?;
+        out.merged |= merged != tree;
+        tree = merged;
+        wd.state.merging = Some(Merging {
+            main: main.clone(),
+            head: wd.head()?,
+        });
+        wd.state.unresolved = conflicts;
+        wd.save()?;
+        if !wd.state.unresolved.is_empty() {
+            break base;
+        }
+        // Next round: move HEAD, and publish the version on its new base.
+    };
+    // Everything this directory had is in main: the change is done.
+    let settled = base == main
+        && out.pending.is_empty()
+        && wd.state.unresolved.is_empty()
+        && wd.state.merging.is_none();
+    if let (true, Some(change)) = (settled, wd.state.change.clone())
+        && tree == store.git.tree_of(&main)?
+    {
+        let st = ask(store, json!({"op": "status", "change": change}))?;
+        let in_effect = |a: &Vec<Value>| a.iter().any(|l| l["reverted"].is_null());
+        let reason = if st["landed"].as_array().is_some_and(in_effect) {
+            "landed"
+        } else {
+            "empty"
+        };
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": reason}),
+        )?;
+        out.closed = Some((change, reason.to_string()));
+        wd.forget(store);
+        wd.save()?;
+    }
+    report(store, wd, out, true)
+}
+
+fn wait_for(store: &Store, id: i64) -> Result<Value> {
+    let start = Instant::now();
+    let mut kicked = Instant::now();
+    loop {
+        let entry = ask(store, json!({"op": "entry", "entry": id}))?;
+        if !matches!(
+            entry["state"].as_str(),
+            Some("queued") | Some("asking") | Some("landing")
+        ) {
+            return Ok(entry);
+        }
+        if kicked.elapsed() > Duration::from_secs(2) {
+            spawn_runner(&store.git.common, &store.dir);
+            kicked = Instant::now();
+        }
+        let pause = if start.elapsed() < Duration::from_secs(2) {
+            10
+        } else {
+            100
+        };
+        std::thread::sleep(Duration::from_millis(pause));
+    }
+}
+
+pub fn rejection(entry: &Value) -> String {
+    let detail = &entry["detail"];
+    match entry["reason"].as_str().unwrap_or("") {
+        "conflict" => "落地请求被退回：和主干冲突。运行 aigit merge 解决后再落地".to_string(),
+        "hook" => format!("落地请求被退回：hook 不放行。{}", text(&detail["message"])),
+        "main_moved" => "落地请求被退回：主干一直在变，试了多次都没赶上".to_string(),
+        "error" => format!(
+            "落地请求被退回：处理时出错（{}）。可以再试一次",
+            text(&detail["message"])
+        ),
+        other => format!("落地请求被退回：{other}"),
+    }
+}
+
+/// `aigit land`: sync, then ask for the current version to be landed.
+/// Returns the report and the exit code (2: the hook said to wait).
+pub fn land(
+    store: &Store,
+    wd: &mut WorkDir,
+    message: &str,
+    wait: bool,
+    force: bool,
+) -> Result<(Value, i32)> {
+    let before = sync(store, wd, false, force)?;
+    let pending = strings(&before["pending"]);
+    if !pending.is_empty() {
+        let e = Error::new(
+            "conflict",
+            "和主干有冲突，没法落地。运行 aigit merge 把冲突写进文件，解完再落地",
+        );
+        return Err(e.with(json!({"paths": pending})));
+    }
+    let (Some(change), Some(version)) = (wd.state.change.clone(), wd.state.last_version.clone())
+    else {
+        return err("nothing", "没有要落地的内容：这个目录和主干一样");
+    };
+    let entry = ask(
+        store,
+        json!({"op": "enqueue", "change": change, "version": version, "message": message}),
+    )?;
+    if !wait {
+        return Ok((json!({"entry": entry}), 0));
+    }
+    spawn_runner(&store.git.common, &store.dir);
+    wd.pause()?;
+    store.git.rest(); // the wait may be long, and asks git nothing
+    let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));
+    test_pause("landed");
+    wd.resume(store)?;
+    let entry = waited?;
+    match entry["state"].as_str().unwrap_or("") {
+        "landed" | "noop" => match sync(store, wd, false, false) {
+            Ok(work) => Ok((json!({"entry": entry, "work": work}), 0)),
+            // It did land. Only this directory could not catch up: say both.
+            Err(e) => {
+                let report =
+                    json!({"entry": entry, "work": Value::Null, "work_error": e.to_json()});
+                Ok((report, 0))
+            }
+        },
+        "waiting" => Ok((json!({"entry": entry}), 2)),
+        "canceled" => {
+            Err(Error::new("canceled", "这次落地请求被取消了").with(json!({"entry": entry})))
+        }
+        _ => {
+            let paths = entry["detail"]["paths"].clone();
+            Err(Error::new("rejected", rejection(&entry))
+                .with(json!({"entry": entry, "paths": paths})))
+        }
+    }
+}
+
+/// `aigit new`: what is done here from now on is another change.
+pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
+    let old = wd.state.change.clone();
+    if let Some(change) = &old {
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": "replaced"}),
+        )?;
+    }
+    wd.forget(store);
+    wd.state.title = title.map(clean).filter(|t| !t.is_empty());
+    wd.save()?;
+    Ok(json!({"closed": old, "title": wd.state.title}))
+}
+
+/// `aigit close`: close this directory's change, or any change by id. Files stay as they are.
+pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Result<Value> {
+    let change = match id {
+        Some(id) => text(&ask(store, json!({"op": "show", "id": id}))?["change"]["id"]),
+        None => match wd.as_ref().and_then(|w| w.state.change.clone()) {
+            Some(change) => change,
+            None => {
+                return err(
+                    "nothing",
+                    "这个目录没有进行中的改动；要关别的改动请给出改动号",
+                );
+            }
+        },
+    };
+    let status = ask(
+        store,
+        json!({"op": "close", "change": change, "reason": "closed"}),
+    )?;
+    if let Some(wd) = wd
+        && wd.state.change.as_deref() == Some(change.as_str())
+    {
+        wd.forget(store);
+        wd.save()?;
+    }
+    Ok(status)
+}
+
+/// `aigit abandon`: drop what this directory has that main does not, and be
+/// at main as it is now. The content is kept under a ref first, so it can be
+/// taken back.
+pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
+    wd.check_idle()?;
+    let main = store.reconcile()?;
+    let tree = wd.snapshot()?;
+    let main_tree = store.git.tree_of(&main)?;
+    let head = wd.head()?;
+    let branch = wd.branch()?;
+    let backup =
+        store
+            .git
+            .commit_tree(&tree, &[&head], "aigit: 放弃前的备份\n", &wd.ident(), now())?;
+    store
+        .git
+        .update_ref(&format!("refs/aigit/abandoned/{backup}"), &backup, None)?;
+    wd.apply(&tree, &main_tree)?;
+    // git's index first, HEAD second, as when main is merged in: stopped in
+    // between, running this again finishes it.
+    wd.git.run(&["read-tree", "--reset", &main_tree])?;
+    wd.move_head(branch.as_deref(), &main, &head)?;
+    let change = wd.state.change.clone();
+    if let Some(change) = &change {
+        ask(
+            store,
+            json!({"op": "close", "change": change, "reason": "abandoned"}),
+        )?;
+    }
+    wd.forget(store);
+    wd.state.merging = None;
+    wd.state.unresolved.clear();
+    wd.save()?;
+    Ok(json!({"abandoned": change, "backup": backup, "main": main}))
+}

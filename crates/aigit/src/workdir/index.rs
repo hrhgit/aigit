@@ -1,0 +1,348 @@
+//! The private index, snapshots, applying merged trees to files, and moving HEAD.
+use super::WorkDir;
+use super::paths::{files_below, test_edit};
+use super::state::STATE;
+use aigit_core::error::{Error, Result, err};
+use aigit_core::store::{MAIN, Store, failpoint, now};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+pub(super) const INDEX: &str = "aigit-index";
+
+/// Start our own index as a copy of git's, to inherit what it knows about
+/// unchanged files so they are not all read again. From then on our index is
+/// kept and only git writes it.
+///
+/// The copy must carry the time of the original. Git compares file times by
+/// the second; a file changed within the second its index was written, without
+/// changing size, is told apart only because the index is no newer than the
+/// file. A copy with a fresh time would hide exactly those edits.
+fn seed_index(real: &Path, index: &Path) {
+    let copy = || -> std::io::Result<()> {
+        let modified = fs::metadata(real)?.modified()?;
+        let tmp = index.with_extension("tmp");
+        fs::copy(real, &tmp)?;
+        File::options()
+            .write(true)
+            .open(&tmp)?
+            .set_modified(modified)?;
+        fs::rename(&tmp, index)
+    };
+    if copy().is_err() {
+        let _ = fs::remove_file(index); // without it git reads every file once: slower, never wrong
+    }
+}
+
+impl WorkDir {
+    fn clear_index_snapshot(&mut self) -> Result<()> {
+        if self.state.index_tree.is_none()
+            && self.state.index_head.is_none()
+            && self.state.index_base.is_none()
+        {
+            return Ok(());
+        }
+        self.state.index_tree = None;
+        self.state.index_head = None;
+        self.state.index_base = None;
+        if self.gitdir.join(STATE).is_file() {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn private_index(&self) -> Result<String> {
+        let index = self.gitdir.join(INDEX);
+        let _ = fs::remove_file(self.gitdir.join(format!("{INDEX}.lock")));
+        if !index.is_file() {
+            seed_index(&self.gitdir.join("index"), &index);
+        }
+        Ok(index.to_string_lossy().into_owned())
+    }
+
+    /// Use named paths only when the private index still describes the last
+    /// version this directory recorded on the same base and HEAD.
+    pub(super) fn snapshot_paths(
+        &mut self,
+        paths: &[PathBuf],
+        current_dir: &Path,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
+        let paths = self.pathspecs(paths, current_dir)?;
+        if paths.iter().any(|(path, _)| {
+            path.components().any(|part| {
+                part.as_os_str().eq_ignore_ascii_case(".gitignore")
+                    || part.as_os_str().eq_ignore_ascii_case(".gitattributes")
+            })
+        }) {
+            return Ok(None);
+        }
+        let Some(tree) = self.state.index_tree.as_deref() else {
+            return Ok(None);
+        };
+        if self.state.change.is_none()
+            || self.state.last_version.is_none()
+            || self.state.last_tree.as_deref() != Some(tree)
+            || self.state.last_base.as_deref() != Some(base)
+            || self.state.index_head.as_deref() != Some(head)
+            || self.state.index_base.as_deref() != Some(base)
+        {
+            return Ok(None);
+        }
+
+        if !self.gitdir.join(INDEX).is_file() {
+            return Ok(None);
+        }
+        let index = self.private_index()?;
+        self.clear_index_snapshot()?;
+        let input = Self::write_pathspecs(paths.into_iter().map(|(_, encoded)| encoded));
+        let out = self.git.exec_input(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            &[("GIT_INDEX_FILE", &index)],
+            Some(&input),
+        )?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        failpoint("publish_paths_index");
+        let tree = self
+            .git
+            .run_env(&["write-tree"], &[("GIT_INDEX_FILE", &index)], None)?;
+        Ok(Some(tree))
+    }
+
+    pub(super) fn remember_index_snapshot(
+        &mut self,
+        tree: &str,
+        head: &str,
+        base: &str,
+    ) -> Result<()> {
+        if self.state.change.is_some()
+            && self.state.last_version.is_some()
+            && self.state.last_tree.as_deref() == Some(tree)
+        {
+            self.state.index_tree = Some(tree.to_string());
+            self.state.index_head = Some(head.to_string());
+            self.state.index_base = Some(base.to_string());
+            return self.save();
+        }
+        Ok(())
+    }
+
+    /// Everything in the directory as a tree: committed or not, staged or not,
+    /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
+    pub(super) fn snapshot(&mut self) -> Result<String> {
+        self.clear_index_snapshot()?;
+        let index = self.private_index()?;
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        self.git.run_env(&["add", "-A"], &env, None)?;
+        failpoint("publish_full_index");
+        self.git.run_env(&["write-tree"], &env, None)
+    }
+
+    /// The commit on main that the files are based on.
+    pub(super) fn base(&mut self, store: &Store) -> Result<String> {
+        let head = self.head()?;
+        if let Some(m) = &self.state.merging {
+            if store.git.is_ancestor(&m.head, &head)? {
+                return Ok(m.main.clone());
+            }
+            self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
+            self.save()?;
+        }
+        let main = store
+            .git
+            .ref_commit(MAIN)?
+            .ok_or_else(|| Error::new("no_main", "主干不存在"))?;
+        store
+            .git
+            .merge_base(&head, &main)?
+            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))
+    }
+
+    /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
+    /// If any file to be changed was touched in between, nothing is changed.
+    pub(super) fn apply(&self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        test_edit(&self.root);
+        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
+        let lost = self.ignored_in_the_way(from, to, &index)?;
+        if !lost.is_empty() {
+            // A directory that is in the way may hold very many.
+            let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
+            let more = match lost.len() - named.len() {
+                0 => String::new(),
+                more => format!("，还有 {more} 个"),
+            };
+            let text = format!(
+                "没有动文件：这些位置上有被 git 忽略的文件（或者名字不是 UTF-8、没法向 git 问清的文件），而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}{more}。把它们挪走或者删掉之后再运行",
+                named.join("、")
+            );
+            let data = json!({"ignored": named, "ignored_count": lost.len()});
+            return Err(Error::new("changed", text).with(data));
+        }
+        let out = self.git.exec(
+            &["read-tree", "-m", "-u", from, to],
+            &[("GIT_INDEX_FILE", index.as_str())],
+            None,
+        )?;
+        if out.code != 0 {
+            let e = Error::new(
+                "changed",
+                "没能把新内容并进文件：要改的文件在这期间被动过，或者有 git 不管的文件挡着。这次并入整体放弃，一个文件都没改",
+            );
+            return Err(e.with(json!({"detail": out.stderr.trim()})));
+        }
+        // Stopped here, nothing says yet that the files have taken main in.
+        // The next run reads them as they are, and merging main in again
+        // changes nothing.
+        failpoint("merge_files");
+        Ok(())
+    }
+
+    /// What git ignores here and does not track, lying where `to` puts a
+    /// file that `from` has not. Git writes over such files without a word
+    /// (what is ignored may be thrown away, to git), and no snapshot has
+    /// them: they would be gone for good. Git is asked only if something is
+    /// there at all, which is seldom.
+    fn ignored_in_the_way(&self, from: &str, to: &str, index: &str) -> Result<Vec<String>> {
+        let mut there = BTreeSet::new();
+        // What cannot be asked about by name counts as in the way: it is
+        // not known to be safe to write over, and it is somebody's file.
+        let mut odd = vec![];
+        for path in self.git.added(from, to)? {
+            // The first thing on the way to the path that is not a
+            // directory; or, where the path itself is a directory here, all
+            // that is in it.
+            let mut at = String::new();
+            for part in path.split('/') {
+                if !at.is_empty() {
+                    at.push('/');
+                }
+                at.push_str(part);
+                match fs::symlink_metadata(self.root.join(&at)) {
+                    Ok(found) if !found.is_dir() => {
+                        there.insert(at);
+                        break;
+                    }
+                    Ok(_) if at.len() == path.len() => {
+                        files_below(&self.root, &at, &mut there, &mut odd)
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if there.is_empty() {
+            return Ok(odd);
+        }
+        // Of those, the ones git does not track and ignores: it tells.
+        let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
+        let ask = ["check-ignore", "--stdin", "-z"];
+        let out = self
+            .git
+            .exec(&ask, &[("GIT_INDEX_FILE", index)], Some(&asked))?;
+        let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
+        match out.code {
+            0 => Ok(named().map(str::to_string).chain(odd).collect()),
+            1 => Ok(odd),
+            _ => err(
+                "git",
+                format!("git check-ignore 失败：{}", out.stderr.trim()),
+            ),
+        }
+    }
+
+    /// Git moves it: it reads where the branch is while it holds the lock
+    /// (see `Git::update_ref`), and writes the line kept of the move.
+    pub(super) fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<()> {
+        if to == from {
+            return Ok(());
+        }
+        let note = "aigit sync";
+        match branch {
+            Some(b) => self.git.run(&["update-ref", "-m", note, b, to, from])?,
+            None => self
+                .git
+                .run(&["update-ref", "--no-deref", "-m", note, "HEAD", to, from])?,
+        };
+        self.at
+            .replace(Some((to.to_string(), branch.map(str::to_string))));
+        Ok(())
+    }
+
+    /// The files are based on `merging.main` now; make history say the same.
+    /// `tree` is what the files contain.
+    pub(super) fn finalize(&mut self, store: &Store, tree: &str) -> Result<()> {
+        let Some(m) = self.state.merging.clone() else {
+            return Ok(());
+        };
+        if !self.state.unresolved.is_empty() {
+            return Ok(());
+        }
+        // HEAD and git's index are about to be moved. Ask where HEAD is now,
+        // not where it was when this command first looked: someone may have
+        // switched branches here since.
+        self.at.replace(None);
+        let head = self.head()?;
+        if !store.git.is_ancestor(&m.head, &head)? {
+            self.state.merging = None;
+            return self.save();
+        }
+        let main = m.main;
+        let branch = self.branch()?;
+        // Where the two histories meet says which of them contains the other.
+        let fork = store.git.merge_base(&head, &main)?;
+        if fork.as_deref() == Some(main.as_str()) {
+            // HEAD already contains that commit: an earlier run moved HEAD
+            // and died before it could clear the record.
+            self.state.merging = None;
+            return self.save();
+        }
+        let new_head = if fork.as_deref() == Some(head.as_str()) {
+            main.clone()
+        } else {
+            // The directory has commits of its own: join them with main. What
+            // was committed stays committed, what was not stays uncommitted.
+            let fork =
+                fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
+            let (fork, ours, theirs) = (
+                store.git.tree_of(&fork)?,
+                store.git.tree_of(&head)?,
+                store.git.tree_of(&main)?,
+            );
+            let committed = store.merge3(&fork, &ours, &theirs)?;
+            let joined = if committed.clean() {
+                committed.tree
+            } else {
+                tree.to_string()
+            };
+            let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
+            store
+                .git
+                .commit_tree(&joined, &[&head, &main], &message, &self.ident(), now())?
+        };
+        // git's index first, HEAD second. Stopped in between, the record is
+        // still there and the next run does both again. The other order could
+        // leave an index that describes the old HEAD under the new one.
+        let new_tree = store.git.tree_of(&new_head)?;
+        if store.git.tree_of(&head)? != new_tree {
+            self.git.run(&["read-tree", "--reset", &new_tree])?; // keeps the stat cache of unchanged files
+        }
+        failpoint("merge_index");
+        self.move_head(branch.as_deref(), &new_head, &head)?;
+        failpoint("merge_head");
+        self.state.merging = None;
+        self.save()
+    }
+}
