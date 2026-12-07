@@ -1,0 +1,253 @@
+//! 热点榜：同时在改的改动数、撞上几次、撞在哪一类、现在适不适合拆，和 `aigit-bigfile.days`。
+
+mod common;
+use common::Lab;
+use serde_json::{Value, json};
+
+fn row<'a>(st: &'a Value, path: &str) -> &'a Value {
+    st["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == path)
+        .unwrap_or_else(|| panic!("{path} 不在榜上：{st}"))
+}
+
+fn base(lab: &Lab, file: &str, content: &str) {
+    let r = lab.repo();
+    lab.write(&r, file, content);
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "base"]);
+    lab.aigit(&r, &["--json", "status"]);
+}
+
+const CODE: &str = "fn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\nfn c() {\n    3\n}\n";
+
+#[test]
+fn appends_at_the_end_count_once_per_pair_and_again_with_main() {
+    let lab = Lab::new("tail");
+    base(&lab, "CHANGES.txt", "one\ntwo\n");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(&a, "CHANGES.txt", "one\ntwo\nfrom a\n");
+    lab.publish(&b, "CHANGES.txt", "one\ntwo\nfrom b\n");
+    let st = lab.status();
+    let r = row(&st, "CHANGES.txt");
+    assert_eq!(r["conflicts"], 1, "两边各发一次，算一次：{st}");
+    assert_eq!(r["with_main"], 0);
+    assert_eq!(r["inserts"], 1);
+    assert_eq!(r["kind"], "tail");
+    assert!(r["advice"].as_str().unwrap().contains("merge=union"));
+    assert_eq!(r["busy"], 2);
+    assert_eq!(r["ready"], false);
+    assert_eq!(r["touching"].as_array().unwrap().len(), 2);
+    assert_eq!(r["lines"], 2);
+    assert_eq!(r["over"], Value::Null);
+    assert_eq!(st["conflicts"], 1);
+    assert_eq!(st["inserts"], 1);
+
+    lab.land(&a);
+    let st = lab.status();
+    let r = row(&st, "CHANGES.txt");
+    assert_eq!(r["conflicts"], 2, "a 落地后 b 和主干撞：{st}");
+    assert_eq!(r["with_main"], 1);
+    assert_eq!(r["touching"].as_array().unwrap().len(), 1);
+    let text = lab.bigfile(&["status"]).out;
+    assert!(text.contains("CHANGES.txt"), "{text}");
+    assert!(text.contains("撞上 2 次，多半撞在文件末尾"), "{text}");
+    assert!(text.contains("正在改它的改动"), "{text}");
+
+    // b 的改动关掉了：没有在途的改动碰它，现在适合拆。
+    lab.aigit(&b, &["--json", "close"]);
+    lab.deliver();
+    let st = lab.status();
+    let r = row(&st, "CHANGES.txt");
+    assert_eq!(r["ready"], true, "{st}");
+    assert!(lab.bigfile(&["status"]).out.contains("现在适合拆"));
+}
+
+#[test]
+fn same_section_again_and_again() {
+    let lab = Lab::new("same");
+    base(&lab, "src/lib.rs", CODE);
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| lab.connect(n)).collect();
+    for (i, d) in dirs.iter().enumerate() {
+        lab.publish(
+            d,
+            "src/lib.rs",
+            &CODE.replace("    2\n", &format!("    2{i}\n")),
+        );
+    }
+    let st = lab.status();
+    let r = row(&st, "src/lib.rs");
+    assert_eq!(r["conflicts"], 3, "三对：{st}");
+    assert_eq!(r["busy"], 3);
+    assert_eq!(r["inserts"], 0);
+    assert_eq!(r["kind"], "same");
+    assert!(r["advice"].as_str().unwrap().contains("拆文件没用"));
+    assert_eq!(
+        r["regions"],
+        json!([{"region": "fn b() {", "conflicts": 3}])
+    );
+}
+
+#[test]
+fn scattered_hunks_and_the_split_task() {
+    let lab = Lab::new("scattered");
+    lab.config("aigit-bigfile.warnLines", "5");
+    base(&lab, "src/lib.rs", CODE);
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(
+        &a,
+        "src/lib.rs",
+        &CODE
+            .replace("    1\n", "    1a\n")
+            .replace("    3\n", "    3a\n"),
+    );
+    lab.publish(
+        &b,
+        "src/lib.rs",
+        &CODE
+            .replace("    1\n", "    1b\n")
+            .replace("    3\n", "    3b\n"),
+    );
+    let st = lab.status();
+    let r = row(&st, "src/lib.rs");
+    assert_eq!(r["kind"], "scattered", "{st}");
+    assert_eq!(r["advice"], "按主题拆文件");
+    assert_eq!(r["over"], "warn");
+
+    let t = lab.bigfile(&["task", "src/lib.rs", "--json"]).json;
+    assert_eq!(t["ok"], true, "{t}");
+    assert_eq!(t["lines"], 11);
+    assert_eq!(t["conflicts"], 1);
+    assert_eq!(t["kind"], "scattered");
+    assert_eq!(t["ready"], false);
+    let outline: Vec<&str> = t["outline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(outline, ["fn a() {", "fn b() {", "fn c() {"]);
+    assert_eq!(t["outline"][1]["line"], 5);
+    let text = lab.bigfile(&["task", "./src/lib.rs"]).out;
+    assert!(text.starts_with("# 拆分任务：`src/lib.rs`"), "{text}");
+    assert!(text.contains("现在 11 行，上限 1000 行"), "{text}");
+    assert!(text.contains("撞上 1 次，多半散在各处"), "{text}");
+    assert!(text.contains("- 5：fn b() {"), "{text}");
+    assert!(text.contains("只挪代码不改行为"), "{text}");
+    assert!(text.contains("还有 2 个改动在改它"), "{text}");
+}
+
+#[test]
+fn docs_task_outline_and_hot_sections() {
+    let lab = Lab::new("doc-task");
+    let doc = "# 标题\n\n## 一\n\n甲\n\n## 二\n\n乙\n";
+    base(&lab, "docs/x.md", doc);
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| lab.connect(n)).collect();
+    for (i, d) in dirs.iter().enumerate() {
+        lab.publish(d, "docs/x.md", &doc.replace("乙", &format!("乙{i}")));
+    }
+    let t = lab.bigfile(&["task", "docs/x.md", "--json"]).json;
+    assert_eq!(t["doc"], true);
+    assert_eq!(t["max"], 300);
+    let outline: Vec<i64> = t["outline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["line"].as_i64().unwrap())
+        .collect();
+    assert_eq!(outline, [1, 3, 7]);
+    assert_eq!(t["regions"], json!([{"region": "## 二", "conflicts": 3}]));
+    let text = lab.bigfile(&["task", "docs/x.md"]).out;
+    assert!(text.contains("撞得多的段落：\n- ## 二：3 次"), "{text}");
+}
+
+#[test]
+fn days_window_and_repeated_events() {
+    let lab = Lab::new("days");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let old = now - 30 * 86_400;
+    let ev = |seq: i64, time: i64, change: &str, with: Value| {
+        json!({"seq": seq, "time": time, "kind": "conflict_found", "change": change,
+               "data": {"with": with, "paths": ["old.txt"]}})
+    };
+    let batch = [
+        ev(1_000_001, old, "c1", Value::Null),
+        ev(1_000_002, old, "c2", json!("c3")),
+        ev(1_000_003, old, "c3", json!("c2")),
+        json!({"seq": 1_000_004, "time": old, "kind": "something_new", "change": null, "data": {}}),
+    ];
+    lab.on_event(&batch);
+    // 同一批再给一次：按序号认出来，不多数。
+    lab.on_event(&batch);
+    let st = lab.status();
+    assert!(
+        st["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["path"] != "old.txt"),
+        "14 天以前的不算：{st}"
+    );
+    lab.config("aigit-bigfile.days", "60");
+    let st = lab.status();
+    assert_eq!(st["days"], 60);
+    let r = row(&st, "old.txt");
+    assert_eq!(r["conflicts"], 2, "{st}");
+    assert_eq!(r["with_main"], 1);
+    assert_eq!(r["lines"], Value::Null);
+    assert_eq!(r["kind"], Value::Null);
+    assert!(r["advice"].as_str().unwrap().contains("归不了类"));
+}
+
+#[test]
+fn unreadable_state_starts_over() {
+    let lab = Lab::new("recover");
+    let dir = lab.repo().join(".git/aigit/bigfile");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), "{trunc").unwrap();
+    let st = lab.status();
+    assert!(st["recovered"].is_i64(), "{st}");
+    assert!(dir.join("state.json.bad").exists());
+}
+
+#[test]
+fn past_the_warn_line_is_only_listed() {
+    let lab = Lab::new("warn");
+    lab.mock_agent();
+    lab.config("aigit-bigfile.docWarnLines", "3");
+    lab.config("aigit-bigfile.warnLines", "4");
+    let a = lab.connect("a");
+    lab.publish(&a, "guide.md", "1\n2\n3\n4\n");
+    lab.publish(&a, "src/x.rs", "1\n2\n3\n4\n5\n");
+    lab.publish(&a, "src/y.rs", "1\n2\n3\n4\n5\n6\n7\n");
+    assert!(lab.agent_calls().is_empty(), "只过提醒线不跟 agent 说");
+    lab.land(&a);
+    let st = lab.status();
+    let paths: Vec<&str> = st["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["src/y.rs", "src/x.rs", "guide.md"],
+        "没撞过的按行数排：{st}"
+    );
+    assert_eq!(row(&st, "guide.md")["over"], "warn");
+    assert_eq!(row(&st, "guide.md")["warn"], 3);
+    assert_eq!(row(&st, "src/x.rs")["advice"], "还没撞过，行数只当早期信号");
+    assert_eq!(st["limits"]["docWarnLines"], 3);
+    // 两条线都写 0：什么都不列。
+    for key in ["warnLines", "maxLines", "docWarnLines", "docMaxLines"] {
+        lab.config(&format!("aigit-bigfile.{key}"), "0");
+    }
+    assert!(lab.status()["files"].as_array().unwrap().is_empty());
+}

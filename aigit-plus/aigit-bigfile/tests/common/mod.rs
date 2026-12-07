@@ -226,6 +226,31 @@ impl Lab {
         }
     }
 
+    /// 直接叫 `aigit-bigfile on-event`，标准输入是这些事件，和 aigit 叫它时一样。
+    pub fn on_event(&self, events: &[Value]) {
+        let input: String = events.iter().map(|e| format!("{e}\n")).collect();
+        let mut c = self.command(Path::new(BIGFILE), &self.repo().join(".git"));
+        c.arg("on-event")
+            .env("AIGIT_EXE", aigit_bin())
+            .env("AIGIT_DIR", self.repo().join(".git").join("aigit"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "on-event: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// 装上假的 `aigit-agent`。
     pub fn mock_agent(&self) {
         let path = self.root.join("bin").join("aigit-agent");
