@@ -1,0 +1,14 @@
+{
+  "name": "aigit-agent",
+  "version": "0.1.0",
+  "description": "Connect Codex sessions to aigit for multi-agent version tracking, conflict warnings, and queued landing.",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "aigit-agent",
+    "shortDescription": "Connect Codex sessions to aigit",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Hooks"
+    ]
+  }
+}
