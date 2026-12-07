@@ -1,6 +1,8 @@
 # 命令
 
-给人和 agent 用的：`init`、`connect`、`sync`、`merge`、`land`、`status`、`new`、`close`、`abandon`。
+给人和 agent 用的：`init`、`connect`、`sync`、`merge`、`land`、`status`、`new`、`close`、`abandon`、`revert`。
+
+`aigit revert <落地提交 | 改动号>` 撤回一次落地；`aigit revert --to <提交>` 把主干退回到那个提交的内容（见 `merge.md` 的“撤回一次落地”和“退回到某个提交”）。两种都和 `land` 一样等结果（退回时退出码 1，还要等时 2），加 `--no-wait` 排上队就返回；`-m` 给撤回提交写说明。它包的是请求 `{"op":"revert",...}`：退回到某个提交是这个请求多了一个可选字段 `to`，所以不加协议版本号；旧的中心不认识 `to`，只给了 `to` 的请求在那里报 `usage`，不会退错。
 
 给程序用的，输出固定的 JSON：`publish`、`events`、`ls`、`show`、`dirs`、`queue ls|run|retry|cancel`、`plugin ls|run`、`request`。所有命令都可以加 `--json`。
 
