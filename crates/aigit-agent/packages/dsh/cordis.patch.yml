@@ -1,0 +1,3 @@
+- insert:
+    - id: aigit-agent
+      name: aigit-dsh
