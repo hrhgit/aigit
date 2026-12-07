@@ -17,7 +17,6 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
 
-    let mut saw_opened = false;
     let mut saw_main_move = false;
     for line in input.lines() {
         let trimmed = line.trim();
@@ -28,17 +27,9 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
             continue;
         };
         match val.get("kind").and_then(Value::as_str) {
-            Some("opened") => saw_opened = true,
             Some("landed" | "main_advanced" | "reverted") => saw_main_move = true,
             _ => {}
         }
-    }
-
-    if saw_opened
-        && !saw_main_move
-        && let Ok(db) = StateDb::open(&repo.state_dir)
-    {
-        notify::snapshot_change_dirs(repo, &db);
     }
 
     if !saw_main_move {
@@ -125,7 +116,6 @@ fn worker_locked_loop(repo: &Repo) -> Result<()> {
         if db.get_meta("last_tested")?.as_deref() == Some(main.as_str()) {
             return Ok(());
         }
-        notify::snapshot_change_dirs(repo, &db);
         let _ = engine::test_commit(repo, &db, &config, &main, false)?;
     }
 }
@@ -163,7 +153,6 @@ pub fn run_foreground(repo: &Repo, force_all: bool) -> Result<RunReport> {
         );
     };
     let db = StateDb::open(&repo.state_dir)?;
-    notify::snapshot_change_dirs(repo, &db);
     let res = engine::test_commit(repo, &db, &config, &main, force_all);
     let _ = db.clear_running();
     res

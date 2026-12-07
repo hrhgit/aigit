@@ -42,7 +42,7 @@ impl WorkDir {
             self.save()?; // before publishing, so that a retry uses the same id
         }
         let change = self.state.change.clone().unwrap_or_default();
-        self.own(store, &change)?;
+        let from = self.own(store, &change)?;
         let title = self.title(store);
         let mut message = format!("{title}\n\nAigit-Change: {change}\n");
         // The version this one follows here: if the center loses some, the
@@ -57,7 +57,7 @@ impl WorkDir {
             .git
             .commit_tree(tree, &[base], &message, &self.ident(), now())?;
         let previous = self.state.last_version.clone().unwrap_or_default();
-        let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title});
+        let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from});
         if let Err(e) = ask(store, req) {
             // The newest version says exactly what we were about to record:
             // a later publish of ours that was recorded and never noted here.

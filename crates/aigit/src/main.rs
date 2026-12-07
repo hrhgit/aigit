@@ -570,7 +570,8 @@ fn run(
         Cmd::Show { id } => {
             let store = center()?;
             store.reconcile()?;
-            let r = ask(store, json!({"op": "show", "id": id}))?;
+            let mut r = ask(store, json!({"op": "show", "id": id}))?;
+            workdir::tell_gone(store, &mut r);
             let text = show_text(&r);
             out(r, text)
         }
@@ -692,6 +693,9 @@ fn run(
             request::check(&req)?;
             let store = center()?;
             let mut r = request::handle(store, &req)?;
+            if req["op"] == "show" {
+                workdir::tell_gone(store, &mut r);
+            }
             // Whoever sends requests from outside learns from any answer which
             // way of writing them this center reads up to.
             if let Some(answer) = r.as_object_mut() {
@@ -700,11 +704,16 @@ fn run(
             out(r, "")
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
-        Cmd::External(args) => {
+        Cmd::External(mut args) => {
             if std::env::var_os("AIGIT_NO_RUNNER").is_none()
                 && let Ok(found) = Store::common_dir(&dir)
             {
                 let _ = common.set(found);
+            }
+            // `aigit --json <name> …` is `aigit <name> --json …`: the plugin
+            // is told, not this command (it says nothing of its own).
+            if cli.json && !args.iter().skip(1).any(|a| a == "--json") {
+                args.insert(1.min(args.len()), "--json".into());
             }
             external(&dir, &args)
         }

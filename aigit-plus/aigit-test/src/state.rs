@@ -56,11 +56,9 @@ CREATE TABLE IF NOT EXISTS cache (
     tested_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS cache_time ON cache(tested_at);
-CREATE TABLE IF NOT EXISTS change_dirs (
-    change_id TEXT PRIMARY KEY,
-    dir_path TEXT NOT NULL,
-    seen_at INTEGER NOT NULL
-);
+-- Where changes were worked on, kept here by aigit-test up to 2026-12:
+-- `aigit show --json` says it now. Goes once no state.db of those is left.
+DROP TABLE IF EXISTS change_dirs;
 ";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
@@ -396,26 +394,6 @@ impl StateDb {
         self.conn
             .execute("DELETE FROM cache WHERE cache_key=?1", [cache_key])?;
         Ok(())
-    }
-
-    pub fn remember_change_dir(&self, change_id: &str, dir_path: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO change_dirs(change_id, dir_path, seen_at) VALUES(?1, ?2, ?3)
-             ON CONFLICT(change_id) DO UPDATE SET dir_path=excluded.dir_path, seen_at=excluded.seen_at",
-            params![change_id, dir_path, platform::now_secs()],
-        )?;
-        Ok(())
-    }
-
-    pub fn lookup_change_dir(&self, change_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT dir_path FROM change_dirs WHERE change_id=?1",
-                [change_id],
-                |r| r.get(0),
-            )
-            .optional()?)
     }
 }
 

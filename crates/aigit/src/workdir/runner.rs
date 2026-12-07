@@ -24,20 +24,7 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     for (key, note) in store.metas(OWNED)? {
         let change = &key[OWNED.len()..];
         let (dir, id) = owner(&note);
-        let gitdir = store.git.common.join(&dir);
-        let there = match fs::metadata(&gitdir) {
-            Ok(found) => found.is_dir(),
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound, // cannot tell: leave it
-        };
-        let gone = match (there, id) {
-            (false, _) => true,
-            (true, None) => false,
-            (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
-                Ok(found) => found.trim() != id,
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            },
-        };
-        if !gone {
+        if dir_there(store, &dir, id.as_deref()) {
             continue;
         }
         let close =
@@ -59,6 +46,25 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
         })?;
     }
     Ok(closed)
+}
+
+/// Whether git still has the work directory whose git directory is
+/// `git_dir` (relative to the repository's), and it is the one with `id`.
+/// Cannot tell: taken for yes.
+pub(super) fn dir_there(store: &Store, git_dir: &str, id: Option<&str>) -> bool {
+    let gitdir = store.git.common.join(git_dir);
+    let there = match fs::metadata(&gitdir) {
+        Ok(found) => found.is_dir(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    match (there, id) {
+        (false, _) => false,
+        (true, None) => true,
+        (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
+            Ok(found) => found.trim() == id,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        },
+    }
 }
 
 /// Held, shared, by every runner while it lives: one that dies lets go of

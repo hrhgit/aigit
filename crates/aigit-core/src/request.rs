@@ -146,6 +146,7 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             need("commit")?,
             text("previous"),
             text("title"),
+            origin(req)?,
         ),
         "close" => publish::close(
             store,
@@ -199,6 +200,16 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
         }
         "merge" => merge(store, text("change"), need("tree")?, need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
+    }
+}
+
+/// Where a version is sent from (`publish`'s `dir`): an object, kept as
+/// written, or nothing.
+fn origin(req: &Value) -> Result<Option<&Value>> {
+    match req.get("dir") {
+        None | Some(Value::Null) => Ok(None),
+        Some(dir) if dir.is_object() => Ok(Some(dir)),
+        Some(_) => err("usage", "请求的 dir 要是一个 JSON 对象"),
     }
 }
 

@@ -56,6 +56,48 @@ fn dir_id(gitdir: &Path) -> Option<String> {
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
+/// In the center's notes: the id of this machine, made the first time a
+/// directory here publishes. Says which machine a change's directory is on
+/// (`publish`'s `dir`), so that only that machine tells whether it is gone.
+const MACHINE: &str = "machine";
+
+/// This machine's id (`MACHINE`), made if there is none yet.
+pub(super) fn machine(store: &Store) -> Result<String> {
+    if let Some(id) = store.meta(MACHINE)? {
+        return Ok(id);
+    }
+    let id = store.new_id()?;
+    store.write(|db| aigit_core::store::meta_new(db, MACHINE, &id).map(|_| ()))?;
+    Ok(store.meta(MACHINE)?.unwrap_or(id))
+}
+
+/// Whether the work directory a change was published from (`dir` of `show`,
+/// as `own` said it) is gone: git no longer has it, the one there now is a
+/// later one of the same name, or its files are not there. `None`: it is
+/// on another machine, or nothing says where it was.
+fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
+    let ours = store.meta(MACHINE).ok().flatten()?;
+    if dir["machine"].as_str() != Some(ours.as_str()) {
+        return None;
+    }
+    let git_dir = dir["git_dir"].as_str()?;
+    if !super::runner::dir_there(store, git_dir, dir["id"].as_str()) {
+        return Some(true);
+    }
+    let path = dir["path"].as_str()?;
+    Some(matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+}
+
+/// `show`'s answer, with whether the directory of the change is gone
+/// (`dir.gone`; `null` when this machine cannot tell). Only the machine the
+/// directory is on can tell, so the command says it, not the kernel.
+pub fn tell_gone(store: &Store, shown: &mut Value) {
+    if shown["dir"].is_object() {
+        let gone = origin_gone(store, &shown["dir"]);
+        shown["dir"]["gone"] = json!(gone);
+    }
+}
+
 /// What a note of `OWNED` says: the git directory (relative to the
 /// repository's, so that it holds when the repository is moved) and the id
 /// of the directory there.
@@ -216,7 +258,10 @@ impl WorkDir {
     /// same name. The change is closed once the directory is gone
     /// (`close_gone`), and found again here if what the directory remembers
     /// is lost (`worked_here`).
-    pub(super) fn own(&self, store: &Store, change: &str) -> Result<()> {
+    ///
+    /// Returns what the center is told along with the version (`publish`'s
+    /// `dir`): which machine, the directory, its git directory and its id.
+    pub(super) fn own(&self, store: &Store, change: &str) -> Result<Value> {
         let key = format!("{OWNED}{change}");
         let id = match dir_id(&self.gitdir) {
             Some(id) => id,
@@ -233,10 +278,14 @@ impl WorkDir {
             Ok(rel) => rel.to_string_lossy().into_owned(),
             Err(_) => self.gitdir.to_string_lossy().into_owned(),
         };
+        let from = json!({
+            "machine": machine(store)?, "path": self.root.to_string_lossy(),
+            "git_dir": dir, "id": id,
+        });
         let note = json!({"dir": dir, "id": id}).to_string();
-        if store.meta(&key)?.as_deref() == Some(note.as_str()) {
-            return Ok(());
+        if store.meta(&key)?.as_deref() != Some(note.as_str()) {
+            store.write(|db| aigit_core::store::meta_set(db, &key, &note))?;
         }
-        store.write(|db| aigit_core::store::meta_set(db, &key, &note))
+        Ok(from)
     }
 }

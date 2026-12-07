@@ -118,6 +118,7 @@ pub fn publish(
     commit: &str,
     previous: Option<&str>,
     title: Option<&str>,
+    dir: Option<&Value>,
 ) -> Result<Value> {
     check_id(change)?;
     let main = store.reconcile()?;
@@ -171,6 +172,7 @@ pub fn publish(
             if owner != change {
                 return err("invalid", "这个提交已经是另一个改动的版本");
             }
+            note_origin(db, change, dir)?;
             return Ok(false);
         }
         let state: Option<String> = db.query_row("SELECT state FROM changes WHERE id=?1", [change], |r| r.get(0)).optional()?;
@@ -203,6 +205,7 @@ pub fn publish(
             params![commit, change, seq, info.tree, base, info.author.name, info.author.email, subject,
                 Value::Object(labels.clone()).to_string(), now()],
         )?;
+        note_origin(db, change, dir)?;
         event(db, "version", Some(change), json!({"version": commit, "seq": seq, "base": base, "tree": info.tree}))?;
         mark_stale(db, change)?;
         Ok(true)
@@ -214,6 +217,20 @@ pub fn publish(
     let mut out = status(store, change)?;
     out["added"] = json!(added);
     Ok(out)
+}
+
+/// Where `change` was last published from, as the publisher said (`dir`
+/// of `publish`). Kept after the change is closed: whoever finds a
+/// landing of it later still finds where it was worked on.
+fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()> {
+    if let Some(dir) = dir {
+        db.execute(
+            "INSERT INTO origins(change_id, dir, time) VALUES(?1, ?2, ?3)
+             ON CONFLICT(change_id) DO UPDATE SET dir=excluded.dir, time=excluded.time",
+            params![change, dir.to_string(), now()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Close a change: nothing more will be published or landed for it.
@@ -289,8 +306,13 @@ pub fn show(store: &Store, id: &str) -> Result<Value> {
     for sha in shas {
         versions.extend(version_json(&store.db, &sha)?);
     }
+    let dir: Option<String> = store
+        .db
+        .query_row("SELECT dir FROM origins WHERE change_id=?1", [&change], |r| r.get(0))
+        .optional()?;
     let mut out = status(store, &change)?;
     out["all_versions"] = json!(versions);
+    out["dir"] = dir.map(parse).unwrap_or(Value::Null);
     Ok(out)
 }
 

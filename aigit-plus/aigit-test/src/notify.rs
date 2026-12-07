@@ -1,19 +1,11 @@
-//! Interactions with `aigit` CLI (`aigit dirs --json`, `aigit agent tell`).
+//! Interactions with `aigit` CLI (`aigit show --json`, `aigit agent tell`).
 
 use crate::git::{Repo, short_id};
-use crate::state::StateDb;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
 pub const TELL_KEY: &str = "aigit-test";
-
-#[derive(Debug, Clone)]
-pub struct WorkDirInfo {
-    pub dir: String,
-    pub branch: Option<String>,
-    pub change: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 pub enum TellOutcome {
@@ -35,71 +27,50 @@ pub fn aigit_exe() -> OsString {
     }
 }
 
-/// Call `aigit dirs --json` for this repository.
-pub fn list_dirs(repo: &Repo) -> Option<Vec<WorkDirInfo>> {
+/// Where the agent of a change is, from `aigit show <change> --json`: the
+/// center keeps the directory a change was published from after the change
+/// is closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeDir {
+    /// The directory to tell. Kept if `gone` cannot be told (another machine).
+    Here(String),
+    /// The directory is gone.
+    Gone(Option<String>),
+    /// Nothing says where (the change was sent without a directory, or
+    /// `aigit show` failed).
+    Unknown,
+}
+
+/// Find the work directory of `change_id` with `aigit show <change> --json`.
+pub fn find_dir_for_change(repo: &Repo, change_id: &str) -> ChangeDir {
     let out = Command::new(aigit_exe())
-        .args(["--json", "dirs"])
+        .args(["show", change_id, "--json"])
         .current_dir(&repo.common_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let arr = val.get("dirs")?.as_array()?;
-    let mut dirs = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(dir) = item.get("dir").and_then(Value::as_str) else {
-            continue;
-        };
-        dirs.push(WorkDirInfo {
-            dir: dir.to_string(),
-            branch: item
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            change: item
-                .get("change")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        });
-    }
-    Some(dirs)
-}
-
-/// Snapshot current `change -> dir` mappings into `state.db` so we can still
-/// locate a work directory even if `aigit land` closes the change shortly after.
-pub fn snapshot_change_dirs(repo: &Repo, db: &StateDb) {
-    let Some(dirs) = list_dirs(repo) else {
-        return;
+        .output();
+    let Ok(out) = out else {
+        return ChangeDir::Unknown;
     };
-    for d in dirs {
-        if let Some(change) = d.change {
-            let _ = db.remember_change_dir(&change, &d.dir);
-        }
+    if !out.status.success() {
+        return ChangeDir::Unknown;
     }
+    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return ChangeDir::Unknown;
+    };
+    dir_of_shown(&val)
 }
 
-/// Resolve the active work directory for `change_id` using live `aigit dirs --json`,
-/// falling back to a previously observed mapping only if that directory is still alive.
-pub fn find_dir_for_change(repo: &Repo, db: &StateDb, change_id: &str) -> Option<String> {
-    let dirs = list_dirs(repo)?;
-    for d in &dirs {
-        if let Some(ch) = &d.change {
-            let _ = db.remember_change_dir(ch, &d.dir);
-        }
+/// The directory in `aigit show --json`'s answer.
+pub fn dir_of_shown(shown: &Value) -> ChangeDir {
+    let dir = &shown["dir"];
+    let path = dir["path"].as_str().map(str::to_string);
+    match (path, dir["gone"].as_bool()) {
+        (path, Some(true)) => ChangeDir::Gone(path),
+        (Some(path), _) => ChangeDir::Here(path),
+        (None, _) => ChangeDir::Unknown,
     }
-    if let Some(found) = dirs.iter().find(|d| d.change.as_deref() == Some(change_id)) {
-        return Some(found.dir.clone());
-    }
-    let remembered = db.lookup_change_dir(change_id).ok().flatten()?;
-    if dirs.iter().any(|d| d.dir == remembered) {
-        return Some(remembered);
-    }
-    None
 }
 
 /// Format the failure message for one broken block.

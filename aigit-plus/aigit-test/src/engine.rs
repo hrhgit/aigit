@@ -6,7 +6,7 @@ use crate::Result;
 use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, TestUnit, block_key};
 use crate::git::{Repo, short_id, trailers};
-use crate::notify::{self, TellOutcome};
+use crate::notify::{self, ChangeDir, TellOutcome};
 use crate::platform;
 use crate::runner::RunOutcome;
 use crate::state::{BlockRecord, StateDb};
@@ -360,12 +360,19 @@ fn blame_and_notify(
 
     rec.culprit_change = Some(change_id.clone());
     rec.culprit_external = false;
-    let Some(dir) = notify::find_dir_for_change(repo, db, &change_id) else {
-        rec.culprit_dir = None;
-        rec.told_dir = None;
-        rec.pending_message = Some(text);
-        rec.pending_reason = Some("dir_gone".to_string());
-        return Ok(());
+    let dir = match notify::find_dir_for_change(repo, &change_id) {
+        ChangeDir::Here(dir) => dir,
+        found => {
+            let reason = match found {
+                ChangeDir::Gone(_) => "dir_gone",
+                _ => "dir_unknown",
+            };
+            rec.culprit_dir = None;
+            rec.told_dir = None;
+            rec.pending_message = Some(text);
+            rec.pending_reason = Some(reason.to_string());
+            return Ok(());
+        }
     };
 
     rec.culprit_dir = Some(dir.clone());
