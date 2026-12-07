@@ -103,6 +103,19 @@ pub(crate) fn printed_path(path: &Path) -> Option<String> {
     Some(text.replace('\\', "/"))
 }
 
+/// A path written for git's `sh` (forward slashes on Windows, no line breaks).
+pub fn shell_path(path: &Path) -> Option<String> {
+    let text = printed_path(path)?;
+    (!text.contains(['\n', '\r', '\0'])).then_some(text)
+}
+
+/// Write a POSIX shell script (`#!/bin/sh`) and mark it executable where the
+/// system distinguishes executable files.
+pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
+    std::fs::write(path, format!("#!/bin/sh\n{body}"))?;
+    imp::make_executable(path)
+}
+
 /// Whether a file is found under a name written with other capitals than
 /// the name it is kept under. Git goes by the name as it is kept. (macOS
 /// is counted in, as its usual file system does this; nothing has been run
@@ -138,6 +151,10 @@ mod imp {
     }
     pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
         Ok(path.as_bytes().to_vec())
+    }
+    pub fn make_executable(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
     }
 }
 
@@ -265,5 +282,8 @@ mod imp {
             .map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径不能转换成 UTF-8")
             })
+    }
+    pub fn make_executable(_path: &Path) -> std::io::Result<()> {
+        Ok(())
     }
 }

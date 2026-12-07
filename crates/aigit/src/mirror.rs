@@ -54,7 +54,7 @@ fn branch_ref(store: &Store) -> String {
     format!("refs/heads/{}", store.main_branch)
 }
 
-fn seen_key(store: &Store) -> String {
+pub(crate) fn seen_key(store: &Store) -> String {
     format!("{SEEN}:{}", store.main_branch)
 }
 
@@ -326,7 +326,7 @@ fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Fo
 }
 
 /// The branch's lock: waited for, or (`wait` false) only if it is free.
-fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
+pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
     let lock = File::options()
         .create(true)
         .write(true)

@@ -215,7 +215,12 @@ impl WorkDir {
     /// (what is ignored may be thrown away, to git), and no snapshot has
     /// them: they would be gone for good. Git is asked only if something is
     /// there at all, which is seldom.
-    fn ignored_in_the_way(&self, from: &str, to: &str, index: &str) -> Result<Vec<String>> {
+    pub(crate) fn ignored_in_the_way(
+        &self,
+        from: &str,
+        to: &str,
+        index: &str,
+    ) -> Result<Vec<String>> {
         let mut there = BTreeSet::new();
         // What cannot be asked about by name counts as in the way: it is
         // not known to be safe to write over, and it is somebody's file.

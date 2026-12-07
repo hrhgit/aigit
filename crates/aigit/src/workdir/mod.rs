@@ -127,7 +127,7 @@ impl WorkDir {
     }
 
     /// The top of the work tree around `start`, and its git directory.
-    pub(super) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
+    pub(crate) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
         let git = store.git.at(start);
         let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
         match found {
@@ -228,12 +228,12 @@ impl WorkDir {
         Ok(at)
     }
 
-    pub(super) fn head(&self) -> Result<String> {
+    pub(crate) fn head(&self) -> Result<String> {
         Ok(self.position()?.0)
     }
 
     /// The branch HEAD is on, as a full ref name; `None` when detached.
-    pub(super) fn branch(&self) -> Result<Option<String>> {
+    pub(crate) fn branch(&self) -> Result<Option<String>> {
         Ok(self.position()?.1)
     }
 

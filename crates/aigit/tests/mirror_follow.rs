@@ -198,6 +198,8 @@ fn rewriting_the_branch_with_git_rewrites_main() {
 fn what_both_have_new_is_joined_on_main() {
     let lab = Lab::new("m-join");
     let repo = lab.repo();
+    // Test mirror::align joining diverged histories (e.g. from pull or with mainHook off).
+    lab.git(&repo, &["config", "aigit.mainHook", "false"]);
     let w1 = lab.connect("w1");
     // An edit here keeps the branch back while a landing goes by...
     lab.set_line(&repo, "f.txt", 9, "nine");
@@ -330,6 +332,8 @@ fn following_can_be_switched_off() {
     let w1 = lab.connect("w1");
     let start = lab.main();
     lab.git(&repo, &["config", "aigit.follow", "false"]);
+    // Keep the commit below un-rebased so mirror::align joins it with a merge commit.
+    lab.git(&repo, &["config", "aigit.mainHook", "false"]);
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
@@ -398,6 +402,7 @@ fn with_nothing_remembered_the_two_are_told_apart_by_what_they_hold() {
 
     // Each has something: joined.
     off(true);
+    lab.git(&repo, &["config", "aigit.mainHook", "false"]);
     lab.set_line(&w1, "f.txt", 4, "four");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();

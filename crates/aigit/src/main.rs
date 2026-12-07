@@ -1,5 +1,6 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
+mod mainhook;
 mod mirror;
 mod notes;
 mod plugin;
@@ -129,6 +130,9 @@ enum Cmd {
     },
     /// 从标准输入读一个 JSON 请求，输出 JSON 回答
     Request,
+    /// git post-commit 钩子内部入口
+    #[command(hide = true)]
+    MainHook,
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -175,6 +179,7 @@ fn main() {
     let requesting = matches!(cli.cmd, Cmd::Request);
     let as_json = cli.json || requesting;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
+    let is_hook = matches!(cli.cmd, Cmd::MainHook);
     // The command that hands events over does not start another of itself.
     let handing = matches!(
         cli.cmd,
@@ -222,10 +227,13 @@ fn main() {
     };
     // Whatever this command left behind for the plugins that are told of
     // events is handed to them by a program of its own. Nobody waits for it.
-    if !handing {
+    if !handing && !is_hook {
         plugin::kick();
     }
-    if !queue_run && let Some(common) = common.get() {
+    if !queue_run
+        && !is_hook
+        && let Some(common) = common.get()
+    {
         workdir::kick_runner(common, opened.get(), spread.get());
     }
     if let Some(store) = opened.into_inner() {
@@ -271,6 +279,26 @@ fn run(
     spread: &Cell<bool>,
     opened: &OnceCell<Store>,
 ) -> Result<Out> {
+    // The git post-commit hook exits quietly when invoked inside a git that
+    // aigit itself started, and never fails the already-finished commit.
+    if matches!(cli.cmd, Cmd::MainHook) {
+        if std::env::var_os(git::NESTED).is_some() {
+            return out(json!({"action": "skip", "reason": "nested"}), "");
+        }
+        let value = match cli
+            .dir
+            .as_deref()
+            .map(std::path::absolute)
+            .unwrap_or_else(std::env::current_dir)
+        {
+            Ok(dir) => mainhook::run(&dir),
+            Err(e) => {
+                eprintln!("aigit: 提交后钩子没能确定当前目录：{e}");
+                json!({"action": "error", "error": e.to_string()})
+            }
+        };
+        return out(value, "");
+    }
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and
     // git is not done until its hook is.
@@ -322,11 +350,20 @@ fn run(
             let store = opened.get().expect("initialized the center");
             let _ = common.set(found);
             mirror::align(store, false, spread)?;
+            let hook = mainhook::install(store, &dir)?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
-            let text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
+            let mut text =
+                format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
+            if let Some(note) = &hook.note {
+                text.push('\n');
+                text.push_str(note);
+            }
             // `main` is the branch, as it always was; `ref` is where main is kept.
-            out(json!({"main": branch, "ref": MAIN, "dir": data}), text)
+            out(
+                json!({"main": branch, "ref": MAIN, "dir": data, "main_hook": hook.to_json()}),
+                text,
+            )
         }
         Cmd::Connect { path, name } => {
             let store = center()?;
@@ -402,6 +439,9 @@ fn run(
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
             r["mirror"] = mirror::state(store)?;
+            if let Some(hook) = mainhook::status(store, &wd.root)? {
+                r["main_hook"] = hook;
+            }
             // Only words for people: not being able to read them fails nothing.
             let main = r["main"].as_str().map(str::to_string);
             r["main_note"] = notes::on_main(store, main.as_deref())
@@ -613,6 +653,7 @@ fn run(
             }
             out(r, "")
         }
+        Cmd::MainHook => unreachable!("handled before nested check"),
         Cmd::External(args) => {
             if std::env::var_os("AIGIT_NO_RUNNER").is_none()
                 && let Ok(found) = Store::common_dir(&dir)

@@ -226,6 +226,9 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
     }
     lines.extend(mirror_line(&r["mirror"]));
+    if let Some(why) = r["main_hook"]["why"].as_str() {
+        lines.push(format!("未安装 post-commit 钩子：{why}。"));
+    }
     let note = &r["main_note"];
     if let Some(text) = note["text"].as_str() {
         let at = match note["behind"].as_u64() {
