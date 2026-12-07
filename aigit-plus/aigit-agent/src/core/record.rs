@@ -141,6 +141,9 @@ pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
     switch(state, look);
     state.version = look.version.clone();
     state.version_seq = look.version_seq;
+    if look.version.is_some() {
+        state.recorded = look.version.clone();
+    }
     state.base = look.base.clone();
     if head.is_some() {
         state.head = head;

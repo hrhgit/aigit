@@ -7,7 +7,7 @@ use super::conflict;
 use super::look::Look;
 use super::place::Place;
 use super::record::diff;
-use super::run::{Aigit, now};
+use super::run::{Aigit, git, now};
 use super::state::DirState;
 use super::timing;
 use super::words::{self, Message};
@@ -24,6 +24,11 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) 
 }
 
 /// Main was brought into the directory: which files changed, said once.
+/// Only files whose content in the directory changed: main's new files
+/// compared with what the directory held before (the newest version
+/// recorded there). Main catching up with what the directory already held
+/// (its own landing brought back) changes nothing and is not said. With no
+/// version recorded, the directory held main as it was.
 fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
         state.caught_told = None;
@@ -38,14 +43,29 @@ fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     }
     // Not handed over yet: say the whole stretch at once.
     let pending = state.said.iter().any(|s| s.key == CAUGHT_UP);
-    let range_start = match (&state.caught_start, pending) {
-        (Some(earlier), true) => earlier.clone(),
-        _ => start,
+    let (range_start, before) = match (&state.caught_start, pending) {
+        (Some(earlier), true) => (earlier.clone(), state.caught_before.clone()),
+        _ => (start, state.recorded.clone()),
     };
-    let files = diff(place, &range_start, &base);
+    // A version git no longer has: compared with main as it was.
+    let before = before.filter(|v| {
+        git(
+            &place.root,
+            &["rev-parse", "--verify", "-q", &format!("{v}^{{commit}}")],
+        )
+        .is_ok()
+    });
+    let mut files = diff(place, &range_start, &base);
+    if let Some(before) = &before {
+        let differ = diff(place, before, &base);
+        files.retain(|f| differ.contains(f));
+    }
     state.caught_start = Some(range_start);
+    state.caught_before = before;
     state.caught_told = Some((from, base));
-    if !files.is_empty() {
+    if files.is_empty() {
+        state.unsay(CAUGHT_UP);
+    } else {
         state.say(CAUGHT_UP, false, words::caught_up(&files));
     }
 }

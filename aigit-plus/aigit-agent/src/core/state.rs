@@ -67,8 +67,14 @@ pub struct DirState {
     /// Main brought into this directory: up to which main commit the agent
     /// has been told (`caught_up_from`, base).
     pub caught_told: Option<(String, String)>,
-    /// Where the stretch of main not yet handed over starts.
+    /// Where the stretch of main not yet handed over starts, and what the
+    /// directory held before it (a version; `None`: main as it was).
     pub caught_start: Option<String>,
+    pub caught_before: Option<String>,
+    /// The newest version recorded here, of whatever change: what the
+    /// files held then. Kept when the change closes; what main brought in
+    /// is compared with it.
+    pub recorded: Option<String>,
     /// Messages from other plugins (`aigit agent tell`), by key.
     pub notes: BTreeMap<String, Note>,
     /// What the core has to say and has not said yet.
