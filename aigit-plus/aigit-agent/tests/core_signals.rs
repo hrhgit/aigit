@@ -1,0 +1,177 @@
+//! The five landing signals (docs/plus/agent/README.md, "什么时候落地"):
+//! each lands the version of its own moment, not the directory as it is
+//! later.
+
+mod common;
+
+use common::Scene;
+use std::fs;
+
+/// The newest landing request: its version and state.
+fn newest(scene: &Scene) -> Option<(String, String)> {
+    scene.queue().first().map(|e| {
+        (
+            e["version"].as_str().unwrap_or("").to_string(),
+            e["state"].as_str().unwrap_or("").to_string(),
+        )
+    })
+}
+
+#[test]
+fn edit_records_a_version_and_read_does_not() {
+    let scene = Scene::new("record", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    let first = scene.version("a");
+    scene.read("a", "s1");
+    assert_eq!(scene.version("a"), first, "a read records nothing");
+    // A shell command: the whole directory is recorded.
+    scene.write("a", "made-by-shell.txt", "x\n");
+    scene.bash("a", "s1", "echo x > made-by-shell.txt");
+    let after = scene.version("a");
+    assert_ne!(after, first);
+    let tree = scene.git(&scene.dir("a"), &["ls-tree", "-r", "--name-only", &after]);
+    assert!(tree.contains("made-by-shell.txt"));
+    assert!(scene.queue().is_empty(), "no landing moment yet");
+}
+
+#[test]
+fn turn_end_lands_when_settled() {
+    let scene = Scene::new("turn-end", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
+    let answer = scene.stop("a", "s1", Some(0), false);
+    assert!(answer.is_null(), "landed: nothing to say, got {answer}");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+}
+
+#[test]
+fn turn_end_with_unknown_or_unsettled_state_does_not_land() {
+    let scene = Scene::new("unsettled", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
+    // `background_tasks` missing: the host cannot tell. Not an end.
+    assert!(scene.stop("a", "s1", None, false).is_null());
+    // Background work still running: not an end either.
+    assert!(scene.stop("a", "s1", Some(1), false).is_null());
+    assert!(scene.queue().is_empty());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+}
+
+#[test]
+fn commit_with_clean_directory_lands_that_commit() {
+    let scene = Scene::new("commit", &["a"]);
+    let a = scene.dir("a");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 4; }\n");
+    scene.git(&a, &["commit", "-qam", "make x four"]);
+    scene.bash("a", "s1", "git commit -am 'make x four'");
+    let version = scene.version("a");
+    let (asked, _) = newest(&scene).expect("asked to land");
+    assert_eq!(asked, version);
+    scene.settle();
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
+    let subject = scene.git(
+        &scene.repo,
+        &["log", "-1", "--format=%s", "refs/aigit/main"],
+    );
+    assert_eq!(subject, "make x four");
+    // The next hook says it got there, as a note.
+    let said = Scene::said(&scene.read("a", "s1"));
+    assert!(said.contains("刚才的提交已经进了主干"), "{said}");
+    assert!(!said.contains("改动") && !said.contains("版本") && !said.contains("队列"));
+}
+
+#[test]
+fn commit_leaving_uncommitted_work_does_not_land() {
+    let scene = Scene::new("commit-dirty", &["a"]);
+    let a = scene.dir("a");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 5; }\n");
+    scene.git(&a, &["commit", "-qam", "half"]);
+    scene.write("a", "g.txt", "half written\n");
+    scene.bash("a", "s1", "git commit -am half");
+    assert!(scene.queue().is_empty());
+}
+
+#[test]
+fn passing_check_lands_the_unchanged_version() {
+    let scene = Scene::new("check", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 6; }\n");
+    let version = scene.version("a");
+    // A check that failed is not a signal.
+    let mut failed = common::post_tool(
+        &scene.dir("a"),
+        "s1",
+        "Bash",
+        serde_json::json!({"command": "cargo test"}),
+    );
+    failed["hook_event_name"] = "PostToolUseFailure".into();
+    failed["error"] = "exit 101".into();
+    scene.hook(&failed);
+    assert!(scene.queue().is_empty());
+    let said = Scene::said(&scene.bash("a", "s1", "cd . && cargo test --workspace"));
+    assert_eq!(newest(&scene).expect("asked").0, version);
+    assert!(said.contains("刚才通过检查的修改"), "{said}");
+}
+
+#[test]
+fn check_that_changed_files_or_unknown_command_does_not_land() {
+    let scene = Scene::new("check-changed", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 7; }\n");
+    // The files changed while it ran: the version is not the one checked.
+    scene.write("a", "g.txt", "generated\n");
+    scene.bash("a", "s1", "cargo test");
+    // The status of a pipe is the last command's.
+    scene.bash("a", "s1", "cargo test 2>&1 | tail -3");
+    scene.bash("a", "s1", "./run-checks");
+    assert!(scene.queue().is_empty());
+    // Configured as a check: it is one.
+    scene.config("aigit-agent.check", "./run-checks");
+    scene.bash("a", "s1", "./run-checks --fast");
+    assert_eq!(newest(&scene).expect("asked").0, scene.version("a"));
+}
+
+#[test]
+fn moving_to_a_new_place_lands_the_version_before() {
+    let scene = Scene::new("new-place", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 8; }\n");
+    scene.edit("a", "s1", "src/more.rs", "pub fn more() {}\n");
+    let before = scene.version("a");
+    assert!(scene.queue().is_empty(), "same place: no landing");
+    scene.edit("a", "s1", "docs/x.md", "# x\n");
+    assert_eq!(newest(&scene).expect("asked").0, before);
+    scene.settle();
+    assert_eq!(scene.on_main("src/more.rs").unwrap(), "pub fn more() {}\n");
+    assert!(
+        scene.on_main("docs/x.md").is_none(),
+        "the new place stays out"
+    );
+}
+
+#[test]
+fn ten_steps_without_touching_the_files_land_the_current_version() {
+    let scene = Scene::new("idle", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 9; }\n");
+    let version = scene.version("a");
+    for _ in 0..9 {
+        scene.read("a", "s1");
+    }
+    assert!(scene.queue().is_empty(), "nine steps are not enough");
+    scene.read("a", "s1");
+    assert_eq!(newest(&scene).expect("asked").0, version);
+    // Waiting without working is not a step: nothing more is asked.
+    let state = scene.state("a");
+    assert_eq!(state["idle_steps"], 0);
+    assert!(state["batch"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_landing_moment_lands_the_version_of_that_moment_not_later_writes() {
+    let scene = Scene::new("exact", &["a"]);
+    scene.config("aigit-agent.idleSteps", "2");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 10; }\n");
+    let version = scene.version("a");
+    // Written but not yet recorded when the landing moment comes.
+    fs::write(scene.dir("a").join("g.txt"), "half\n").unwrap();
+    scene.read("a", "s1");
+    scene.read("a", "s1");
+    assert_eq!(newest(&scene).expect("asked").0, version);
+    scene.settle();
+    assert_eq!(scene.on_main("g.txt").unwrap(), "g\n");
+}

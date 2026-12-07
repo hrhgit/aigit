@@ -1,0 +1,402 @@
+//! Scenes for the core: a temporary repository with an aigit center and
+//! work directories, the real `aigit` and `aigit-agent` programs, and Claude
+//! Code shaped hook payloads.
+#![allow(dead_code)]
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// The directory holding both programs.
+pub fn bin_dir() -> PathBuf {
+    let agent = PathBuf::from(env!("CARGO_BIN_EXE_aigit-agent"));
+    agent.parent().expect("bin dir").to_path_buf()
+}
+
+/// `aigit` is another package's program: build it once if it is not there.
+fn ensure_aigit() {
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        let exe = bin_dir().join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
+        let fresh = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+        let agent = PathBuf::from(env!("CARGO_BIN_EXE_aigit-agent"));
+        if exe.is_file() && fresh(&exe) >= fresh(&agent).map(|t| t - Duration::from_secs(3600)) {
+            return;
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["build", "-q", "-p", "aigit"])
+            .status()
+            .expect("build aigit");
+        assert!(status.success(), "cargo build -p aigit failed");
+    });
+}
+
+pub struct Scene {
+    pub root: PathBuf,
+    pub home: PathBuf,
+    pub repo: PathBuf,
+}
+
+impl Drop for Scene {
+    /// Landings run in the background: let them finish first, so that
+    /// nothing writes into the scene after it is removed.
+    fn drop(&mut self) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && self.data().is_dir() && self.busy() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Scene {
+    /// A repository with `f.txt`, `g.txt`, `src/lib.rs`, an aigit center,
+    /// and work directories for `dirs`.
+    pub fn new(label: &str, dirs: &[&str]) -> Scene {
+        ensure_aigit();
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "aigit-agent-core-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let scene = Scene { root, home, repo };
+        scene.git(&scene.repo, &["init", "-q", "-b", "main"]);
+        scene.git(&scene.repo, &["config", "user.name", "tester"]);
+        scene.git(&scene.repo, &["config", "user.email", "t@example.com"]);
+        fs::write(scene.repo.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(scene.repo.join("g.txt"), "g\n").unwrap();
+        fs::write(scene.repo.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        scene.git(&scene.repo, &["add", "."]);
+        scene.git(&scene.repo, &["commit", "-qm", "init"]);
+        scene.aigit(&scene.repo, &["init"]);
+        for dir in dirs {
+            scene.aigit(&scene.repo, &["connect", &format!("../{dir}")]);
+        }
+        scene.config("aigit-agent.turnEndWait", "10");
+        scene
+    }
+
+    pub fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    pub fn data(&self) -> PathBuf {
+        self.repo.join(".git").join("aigit")
+    }
+
+    fn env(&self, cmd: &mut Command) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir()];
+        paths.extend(std::env::split_paths(&path));
+        cmd.env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("AIGIT_EXE")
+            .env_remove("AIGIT_DIR")
+            .env_remove("AIGIT_AGENT_REPLY")
+            .env_remove("AIGIT_AGENT_LOG")
+            .env_remove("GIT_DIR");
+    }
+
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(dir).args(args);
+        self.env(&mut cmd);
+        let out = cmd.output().expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    pub fn config(&self, key: &str, value: &str) {
+        self.git(&self.repo, &["config", key, value]);
+    }
+
+    /// `aigit -C dir args… --json`, parsed.
+    pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        cmd.arg("-C").arg(dir).args(args).arg("--json");
+        self.env(&mut cmd);
+        let out = cmd.output().expect("run aigit");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "aigit {args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    /// `aigit agent args…` run in `dir`: through aigit, as other plugins do.
+    pub fn agent(&self, dir: &Path, args: &[&str]) -> Value {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        cmd.arg("agent").args(args).current_dir(dir);
+        self.env(&mut cmd);
+        let out = cmd.output().expect("run aigit agent");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "aigit agent {args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    }
+
+    /// Run the Claude hook with `payload`; the raw output.
+    pub fn hook_raw(&self, payload: &Value) -> Output {
+        let name = payload["hook_event_name"].as_str().unwrap_or("");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        cmd.args(["hook", "claude", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.env(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn aigit-agent");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().expect("wait aigit-agent")
+    }
+
+    /// Run the Claude hook; its JSON answer (`Null` when it said nothing).
+    pub fn hook(&self, payload: &Value) -> Value {
+        let out = self.hook_raw(payload);
+        assert!(out.status.success(), "hook failed: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(text.trim()).expect("hook output is JSON")
+        }
+    }
+
+    /// The text of the additionalContext / deny reason / block reason.
+    pub fn said(answer: &Value) -> String {
+        let specific = &answer["hookSpecificOutput"];
+        specific["additionalContext"]
+            .as_str()
+            .or(specific["permissionDecisionReason"].as_str())
+            .or(answer["reason"].as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+
+    pub fn write(&self, dir: &str, file: &str, text: &str) -> PathBuf {
+        let path = self.dir(dir).join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// The directory's agent wrote `file` with the Edit tool: the file is
+    /// written, then PostToolUse runs. The hook's answer.
+    pub fn edit(&self, dir: &str, session: &str, file: &str, text: &str) -> Value {
+        let path = self.write(dir, file, text);
+        self.hook(&post_tool(
+            &self.dir(dir),
+            session,
+            "Edit",
+            json!({"file_path": path}),
+        ))
+    }
+
+    /// A tool that only reads.
+    pub fn read(&self, dir: &str, session: &str) -> Value {
+        let input = json!({"file_path": self.dir(dir).join("f.txt")});
+        self.hook(&post_tool(&self.dir(dir), session, "Read", input))
+    }
+
+    /// The Bash tool ran `command` (the test has done what it does).
+    pub fn bash(&self, dir: &str, session: &str, command: &str) -> Value {
+        let mut payload = post_tool(&self.dir(dir), session, "Bash", json!({"command": command}));
+        payload["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
+        self.hook(&payload)
+    }
+
+    /// Stop. `background`: `None` leaves `background_tasks` out (unknown).
+    pub fn stop(&self, dir: &str, session: &str, background: Option<usize>, active: bool) -> Value {
+        let mut payload = base(&self.dir(dir), session, "Stop");
+        payload["stop_hook_active"] = json!(active);
+        if let Some(n) = background {
+            let tasks: Vec<Value> = (0..n).map(|i| json!({"id": format!("t{i}")})).collect();
+            payload["background_tasks"] = json!(tasks);
+        }
+        self.hook(&payload)
+    }
+
+    pub fn pre_edit(&self, dir: &str, session: &str, file: &str) -> Value {
+        let input = json!({"file_path": self.dir(dir).join(file)});
+        let mut payload = base(&self.dir(dir), session, "PreToolUse");
+        payload["tool_name"] = json!("Edit");
+        payload["tool_input"] = input;
+        self.hook(&payload)
+    }
+
+    pub fn pre_read(&self, dir: &str, session: &str) -> Value {
+        let mut payload = base(&self.dir(dir), session, "PreToolUse");
+        payload["tool_name"] = json!("Read");
+        payload["tool_input"] = json!({"file_path": self.dir(dir).join("f.txt")});
+        self.hook(&payload)
+    }
+
+    pub fn session_start(&self, dir: &str, session: &str) -> Value {
+        let mut payload = base(&self.dir(dir), session, "SessionStart");
+        payload["source"] = json!("startup");
+        self.hook(&payload)
+    }
+
+    pub fn prompt(&self, dir: &str, session: &str) -> Value {
+        let mut payload = base(&self.dir(dir), session, "UserPromptSubmit");
+        payload["prompt"] = json!("go on");
+        self.hook(&payload)
+    }
+
+    pub fn session_end(&self, dir: &str, session: &str) -> Value {
+        let mut payload = base(&self.dir(dir), session, "SessionEnd");
+        payload["reason"] = json!("exit");
+        self.hook(&payload)
+    }
+
+    /// The directory's `aigit status --json`.
+    pub fn status(&self, dir: &str) -> Value {
+        self.aigit(&self.dir(dir), &["status"])
+    }
+
+    /// The content of `file` on main.
+    pub fn on_main(&self, file: &str) -> Option<String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&self.repo)
+            .args(["show", &format!("refs/aigit/main:{file}")]);
+        self.env(&mut cmd);
+        let out = cmd.output().unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Landing requests, newest first.
+    pub fn queue(&self) -> Vec<Value> {
+        let mut entries = self.aigit(&self.repo, &["queue", "ls", "--all"])["entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        entries.sort_by_key(|e| -e["entry"].as_i64().unwrap_or(0));
+        entries
+    }
+
+    /// A landing request is still being worked on.
+    fn busy(&self) -> bool {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        cmd.arg("-C")
+            .arg(&self.repo)
+            .args(["queue", "ls", "--all", "--json"]);
+        self.env(&mut cmd);
+        let Ok(out) = cmd.output() else {
+            return false;
+        };
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        value["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| matches!(e["state"].as_str(), Some("queued" | "asking" | "landing")))
+    }
+
+    /// Wait (at most 30 s) until no landing request is still open.
+    pub fn settle(&self) {
+        wait_for("queue to settle", || !self.busy());
+    }
+
+    /// The newest version of the directory's change.
+    pub fn version(&self, dir: &str) -> String {
+        self.status(dir)["status"]["version"]["commit"]
+            .as_str()
+            .expect("a version")
+            .to_string()
+    }
+
+    /// The agent state file of a directory, as JSON.
+    pub fn state_file(&self, dir: &str) -> PathBuf {
+        let root = self.git(&self.dir(dir), &["rev-parse", "--show-toplevel"]);
+        let key = aigit_agent::core::state::key(&root);
+        self.data()
+            .join("agent")
+            .join("dirs")
+            .join(format!("{key}.json"))
+    }
+
+    pub fn state(&self, dir: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.state_file(dir)).unwrap()).unwrap()
+    }
+
+    /// `aigit agent status --json`, the entry for `dir`.
+    pub fn agent_status(&self, dir: &str) -> Value {
+        let all = self.agent(&self.repo, &["status", "--json"]);
+        let root = self.git(&self.dir(dir), &["rev-parse", "--show-toplevel"]);
+        all["dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["dir"] == root.as_str())
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// A pre-land hook in the data directory: a shell script body.
+    pub fn pre_land(&self, body: &str) {
+        let hooks = self.data().join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let path = hooks.join("pre-land");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut cmd = Command::new("chmod");
+        cmd.arg("+x").arg(&path);
+        assert!(cmd.status().unwrap().success());
+    }
+}
+
+pub fn base(cwd: &Path, session: &str, event: &str) -> Value {
+    json!({
+        "session_id": session,
+        "transcript_path": "/dev/null",
+        "cwd": cwd,
+        "hook_event_name": event,
+    })
+}
+
+pub fn post_tool(cwd: &Path, session: &str, tool: &str, input: Value) -> Value {
+    let mut payload = base(cwd, session, "PostToolUse");
+    payload["tool_name"] = json!(tool);
+    payload["tool_input"] = input;
+    payload["tool_response"] = json!({"success": true});
+    payload
+}
+
+/// Poll until `ok`, at most 30 seconds.
+pub fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !ok() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
