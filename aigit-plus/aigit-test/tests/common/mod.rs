@@ -225,8 +225,14 @@ impl Lab {
             &["run", "--json"]
         };
         let r = self.test_cmd(args);
-        assert_eq!(r.code, 0, "test run failed: {} {}", r.out, r.err);
-        assert_eq!(r.json["ok"], true, "{}", r.out);
+        assert_eq!(r.json["ok"], true, "{} {}", r.out, r.err);
+        assert_eq!(
+            r.code,
+            expected_run_code(&r.json),
+            "test run exit code: {} {}",
+            r.out,
+            r.err
+        );
         r.json
     }
 
@@ -369,5 +375,23 @@ impl Drop for Lab {
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Exit code `aigit test run` should return for its JSON report:
+/// 0 passed, 1 failed, 2 not tested (skipped or every failing unit timed out).
+pub fn expected_run_code(r: &Value) -> i32 {
+    if r["skipped"] == true {
+        return 2;
+    }
+    if r["passed"] == true {
+        return 0;
+    }
+    let units = r["units"].as_array().cloned().unwrap_or_default();
+    let failed: Vec<&Value> = units.iter().filter(|u| u["state"] != "pass").collect();
+    if !failed.is_empty() && failed.iter().all(|u| u["timed_out"] == true) {
+        2
+    } else {
+        1
     }
 }

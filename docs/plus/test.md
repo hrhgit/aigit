@@ -42,7 +42,7 @@
 | `aigit test install` | 把 `test` 登记到 `aigit.onEvent`（幂等） |
 | `aigit test uninstall` | 从 `aigit.onEvent` 撤掉 `test` |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地、已知失败（含时好时坏）、留存未送达的话、警报；未配命令时提示“没有配测试命令” |
-| `aigit test run [--all] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑）；测试完成本身退出 0，通过与否看输出或 JSON 的 `passed` |
+| `aigit test run [--all] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
 
 ## 配置

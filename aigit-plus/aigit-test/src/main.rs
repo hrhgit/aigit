@@ -53,6 +53,7 @@ fn main() {
     let cli = Cli::parse();
     let as_json = cli.json;
     let is_bg = matches!(cli.cmd, Cmd::OnEvent | Cmd::Worker);
+    let is_run = matches!(cli.cmd, Cmd::Run { .. });
 
     let res = dispatch(cli);
     match res {
@@ -63,7 +64,8 @@ fn main() {
             } else {
                 eprintln!("aigit-test: {}", e.message);
             }
-            std::process::exit(1);
+            // `run` 出错就是没测成，和测试失败分开。
+            std::process::exit(if is_run { EXIT_NOT_TESTED } else { 1 });
         }
     }
 }
@@ -118,7 +120,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
             } else {
                 println!("{}", render_run_text(&report));
             }
-            Ok(0)
+            Ok(run_exit_code(&report))
         }
         Cmd::OnEvent => {
             worker::handle_on_event(&repo)?;
@@ -128,6 +130,27 @@ fn dispatch(cli: Cli) -> Result<i32> {
             worker::run_worker(&repo)?;
             Ok(0)
         }
+    }
+}
+
+/// `aigit test run`：测试失败时的退出码。
+const EXIT_FAILED: i32 = 1;
+/// `aigit test run`：没测成（没配命令、`mode=off`、超时、命令起不来）时的退出码。
+const EXIT_NOT_TESTED: i32 = 2;
+
+/// 通过 0；有块真失败 1；没测成（跳过，或失败的块全是超时）2。
+fn run_exit_code(r: &RunReport) -> i32 {
+    if r.skipped {
+        return EXIT_NOT_TESTED;
+    }
+    if r.passed {
+        return 0;
+    }
+    let failed: Vec<_> = r.units.iter().filter(|u| u.state != "pass").collect();
+    if !failed.is_empty() && failed.iter().all(|u| u.timed_out) {
+        EXIT_NOT_TESTED
+    } else {
+        EXIT_FAILED
     }
 }
 
