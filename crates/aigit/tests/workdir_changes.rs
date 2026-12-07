@@ -466,13 +466,21 @@ fn platform_code_lives_in_one_file() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let mut checked = 0;
+    let mut dirs = vec![];
     for krate in fs::read_dir(&crates).unwrap().flatten() {
-        let Ok(files) = fs::read_dir(krate.path().join("src")) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let path = file.path();
+        let src = krate.path().join("src");
+        if src.is_dir() {
+            dirs.push(src);
+        }
+    }
+    let mut checked = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                dirs.push(path);
+                continue;
+            }
             if path.file_name().unwrap() == "platform.rs"
                 || path.extension().is_none_or(|e| e != "rs")
             {
@@ -494,7 +502,7 @@ fn platform_code_lives_in_one_file() {
             checked += 1;
         }
     }
-    assert!(checked >= 9, "looked at {checked} files");
+    assert!(checked >= 21, "looked at {checked} files");
 }
 
 // 仓库里设了 git replace：aigit 不看替换，记下的、取出来的都是对象本来的内容。
