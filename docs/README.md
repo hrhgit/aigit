@@ -35,5 +35,5 @@
 | `agent/README.md` | `aigit-agent`：接各家 agent |
 | `agent/hosts/` | 四家的调研；`README.md` 是四家能力对照表和还剩下的事 |
 | `test.md` | `aigit-test`：落地之后测试 |
-| `bigfile.md` | `aigit-bigfile`：文件太大时提醒拆 |
+| `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `early-conflict.md` | 提前发现不碰同一个文件的冲突 |
