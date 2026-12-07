@@ -169,7 +169,12 @@ impl DirState {
     }
 
     /// Something to say that replaces what was waiting under the same key.
+    /// Once the session has ended, notes are not kept (see `drop_notes`).
     pub fn say(&mut self, key: &str, interrupt: bool, text: String) {
+        if self.session_ended.is_some() && !interrupt {
+            self.unsay(key);
+            return;
+        }
         let since = self
             .said
             .iter()
@@ -186,6 +191,21 @@ impl DirState {
 
     pub fn unsay(&mut self, key: &str) {
         self.said.retain(|s| s.key != key);
+    }
+
+    /// The session ended: notes waiting to be said are dropped, nobody will
+    /// read them. The core's own are taken out, as when handed over; those
+    /// from other plugins are marked handed over, so `tell` answers
+    /// `waiting: false` and the same words are not said again until
+    /// `--clear`. Interrupts wait for the next session.
+    pub fn drop_notes(&mut self) {
+        self.said.retain(|s| s.interrupt);
+        let at = now();
+        for note in self.notes.values_mut() {
+            if note.delivered.is_none() && !note.interrupt {
+                note.delivered = Some(at);
+            }
+        }
     }
 
     /// Messages from other plugins that have not been handed over.

@@ -61,7 +61,7 @@ fn alarms(s: &DirState, pending: &[Value], config: &Config) -> Vec<Value> {
         .iter()
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
         .collect();
-    let unfinished = !pending.is_empty()
+    let unfinished = pending.iter().any(|p| p["interrupt"] == true)
         || !s.batch.is_empty()
         || !s.requests.is_empty()
         || s.main_conflict.is_some();

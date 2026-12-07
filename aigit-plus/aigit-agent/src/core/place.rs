@@ -156,15 +156,20 @@ pub fn parent(rel: &str) -> &str {
 }
 
 /// Writing `rel` starts a new place, compared with the files written since
-/// the last landing: a directory none of them is in, or a kind (code, test,
-/// doc) none of them is.
+/// the last landing: a directory none of them is in, or a kind (code, doc)
+/// none of them is. Tests are left out on both sides: writing code and then
+/// its tests (or the other way round) is one piece of work.
 pub fn is_new_place(batch: &[String], rel: &str) -> bool {
-    if batch.is_empty() || batch.iter().any(|f| f == rel) {
+    if kind(rel) == Kind::Test || batch.iter().any(|f| f == rel) {
+        return false;
+    }
+    let others: Vec<&String> = batch.iter().filter(|f| kind(f) != Kind::Test).collect();
+    if others.is_empty() {
         return false;
     }
     let dir = parent(rel);
-    let new_dir = !batch.iter().any(|f| parent(f) == dir);
-    let new_kind = !batch.iter().any(|f| kind(f) == kind(rel));
+    let new_dir = !others.iter().any(|f| parent(f) == dir);
+    let new_kind = !others.iter().any(|f| kind(f) == kind(rel));
     new_dir || new_kind
 }
 
@@ -189,7 +194,24 @@ mod tests {
         assert!(!is_new_place(&[], "src/a.rs"));
         assert!(!is_new_place(&batch, "src/b.rs"));
         assert!(is_new_place(&batch, "src/core/b.rs"));
-        assert!(is_new_place(&batch, "src/a_test.rs"));
         assert!(is_new_place(&batch, "README.md"));
+    }
+
+    #[test]
+    fn tests_are_not_a_new_place() {
+        let code = vec!["src/a.rs".to_string()];
+        // Code, then its tests: not a new place, in any directory.
+        assert!(!is_new_place(&code, "src/a_test.rs"));
+        assert!(!is_new_place(&code, "tests/test_a.py"));
+        // Tests first, then the code: nothing but tests to compare with.
+        let tests = vec!["tests/test_a.py".to_string()];
+        assert!(!is_new_place(&tests, "pkg/a.py"));
+        assert!(!is_new_place(&tests, "docs/a.md"));
+        // Code and tests, then code elsewhere: compared with the code only.
+        let both = vec!["pkg/a.py".to_string(), "tests/test_a.py".to_string()];
+        assert!(!is_new_place(&both, "pkg/b.py"));
+        assert!(!is_new_place(&both, "tests/b.py"));
+        assert!(is_new_place(&both, "lib/b.py"));
+        assert!(is_new_place(&both, "pkg/README.md"));
     }
 }

@@ -66,6 +66,9 @@ fn seen(state: &mut DirState, event: &HookEvent) {
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session {
             state.session_ended = Some(now());
+            // Nobody reads notes once the session is over; interrupts wait
+            // for the next one.
+            state.drop_notes();
         }
         return;
     }
@@ -163,6 +166,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         && let (Some(before), Some(look)) = (step.before.clone(), look.as_ref())
         && !state.batch.is_empty()
     {
+        let message = land_message(&call.place, &state.batch);
         let landing = timing::land(
             state,
             &call.place,
@@ -170,7 +174,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
             look,
             &before,
             "new_place",
-            "",
+            &message,
         );
         blocked = landing == Landing::Blocked;
         if landing != Landing::Nothing {
@@ -237,7 +241,7 @@ fn land_now(call: &Call, state: &mut DirState, look: &Look, signal: &str) -> Lan
     let message = if signal == "commit" {
         git(&call.place.root, &["log", "-1", "--format=%s"]).unwrap_or_default()
     } else {
-        String::new()
+        land_message(&call.place, &state.batch)
     };
     let landing = timing::land(
         state,
@@ -253,6 +257,17 @@ fn land_now(call: &Call, state: &mut DirState, look: &Look, signal: &str) -> Lan
         state.idle_steps = 0;
     }
     landing
+}
+
+/// What a landing not asked for by a commit says: the work directory's
+/// name and the files it lands.
+fn land_message(place: &Place, files: &[String]) -> String {
+    let name = place
+        .root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    words::land_message(&name, files)
 }
 
 /// End of a turn: record everything; if the host says the turn really

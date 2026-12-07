@@ -175,3 +175,69 @@ fn a_landing_moment_lands_the_version_of_that_moment_not_later_writes() {
     scene.settle();
     assert_eq!(scene.on_main("g.txt").unwrap(), "g\n");
 }
+
+#[test]
+fn code_then_its_test_does_not_land() {
+    let scene = Scene::new("code-test", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 11; }\n");
+    scene.edit("a", "s1", "tests/x.rs", "#[test]\nfn x() {}\n");
+    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+}
+
+#[test]
+fn test_then_code_does_not_land() {
+    let scene = Scene::new("test-code", &["a"]);
+    scene.edit("a", "s1", "tests/test_x.py", "def test_x(): pass\n");
+    scene.edit("a", "s1", "pkg/x.py", "def x(): pass\n");
+    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+}
+
+#[test]
+fn code_and_test_then_code_elsewhere_lands_both() {
+    let scene = Scene::new("code-test-code", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 12; }\n");
+    scene.edit("a", "s1", "tests/x.rs", "#[test]\nfn x() {}\n");
+    let before = scene.version("a");
+    assert!(scene.queue().is_empty());
+    scene.edit("a", "s1", "tools/y.rs", "fn y() {}\n");
+    assert_eq!(newest(&scene).expect("asked").0, before);
+    scene.settle();
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 12; }\n");
+    assert_eq!(scene.on_main("tests/x.rs").unwrap(), "#[test]\nfn x() {}\n");
+    assert!(
+        scene.on_main("tools/y.rs").is_none(),
+        "the new place stays out"
+    );
+    assert_eq!(main_subject(&scene), "a：src/lib.rs、tests/x.rs");
+}
+
+/// The subject of main's newest commit.
+fn main_subject(scene: &Scene) -> String {
+    scene.git(
+        &scene.repo,
+        &["log", "-1", "--format=%s", "refs/aigit/main"],
+    )
+}
+
+#[test]
+fn landings_not_from_a_commit_say_the_directory_and_its_files() {
+    let scene = Scene::new("message", &["a"]);
+    // One file.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 13; }\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(main_subject(&scene), "a：src/lib.rs");
+    // More than three: the first three by path, and how many in all.
+    for name in ["src/d.rs", "src/b.rs", "src/c.rs", "src/a.rs"] {
+        scene.edit("a", "s1", name, "fn f() {}\n");
+    }
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(
+        main_subject(&scene),
+        "a：src/a.rs、src/b.rs、src/c.rs 等 4 个文件"
+    );
+    // Written where no hook saw it: no files to name, just the directory.
+    scene.write("a", "g.txt", "unseen\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(scene.on_main("g.txt").unwrap(), "unseen\n");
+    assert_eq!(main_subject(&scene), "a");
+}

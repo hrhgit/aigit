@@ -64,6 +64,8 @@ pub fn tell(args: &[String]) -> Value {
         Err(e) => return failure("state", e),
     };
     let interrupt = flag(args, "--interrupt");
+    // Once the session has ended, a note is not kept for anyone to read.
+    let dropped = (locked.state.session_ended.is_some() && !interrupt).then(now);
     let notes = &mut locked.state.notes;
     let (waiting, cleared) = match text {
         None => (false, notes.remove(&key).is_some()),
@@ -78,7 +80,7 @@ pub fn tell(args: &[String]) -> Value {
                         text,
                         interrupt,
                         since: now(),
-                        delivered: None,
+                        delivered: dropped,
                     },
                 );
             }

@@ -83,6 +83,25 @@ pub fn not_landed(signal: &str) -> String {
     )
 }
 
+/// The most files named in a landing message.
+const MESSAGE_FILES: usize = 3;
+
+/// What a landing not asked for by a commit says on main: the work
+/// directory's name and the files landed (`a、b、c 等 N 个文件` past three).
+pub fn land_message(dir: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return dir.to_string();
+    }
+    let mut sorted: Vec<&str> = files.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let shown = sorted[..sorted.len().min(MESSAGE_FILES)].join("、");
+    if sorted.len() > MESSAGE_FILES {
+        format!("{dir}：{shown} 等 {} 个文件", sorted.len())
+    } else {
+        format!("{dir}：{shown}")
+    }
+}
+
 /// Words from elsewhere (a reason given by another program), as material.
 pub fn quoted(text: &str) -> String {
     let text: String = text.chars().take(2000).collect();
@@ -97,7 +116,7 @@ pub fn alarm_conflict(paths: &[String], count: u32) -> String {
 }
 
 pub fn alarm_session_ended() -> String {
-    "会话已经结束，还有没进主干的修改或没交给它的话".into()
+    "会话已经结束，还有没进主干的修改或没交给它的打断".into()
 }
 
 pub fn alarm_waiting(secs: u64) -> String {
@@ -148,5 +167,31 @@ impl Message {
             .collect();
         // Hosts cut what they are given at about ten thousand characters.
         lines.join("\n").chars().take(9000).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn land_messages() {
+        assert_eq!(land_message("r1-a", &[]), "r1-a");
+        assert_eq!(
+            land_message("r1-a", &paths(&["textkit/ops/strings.py"])),
+            "r1-a：textkit/ops/strings.py"
+        );
+        assert_eq!(
+            land_message("r1-a", &paths(&["d.py", "b.py", "a.py", "c.py"])),
+            "r1-a：a.py、b.py、c.py 等 4 个文件"
+        );
+        assert_eq!(
+            land_message("r1-a", &paths(&["b.py", "a.py", "c.py"])),
+            "r1-a：a.py、b.py、c.py"
+        );
     }
 }
