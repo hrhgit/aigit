@@ -1,0 +1,152 @@
+//! What the agent is told. Only git and code: no aigit commands to run, and
+//! none of the words "改动", "版本", "队列". An interrupt starts by saying
+//! it is aigit speaking and holds only facts and requests from these
+//! templates; anything quoted from elsewhere goes into a note marked as
+//! quoted material.
+
+/// The most files named in one sentence.
+const MAX_FILES: usize = 12;
+
+/// `a.rs`、`b.rs` and, past the limit, how many more.
+pub fn files(paths: &[String]) -> String {
+    let mut shown: Vec<String> = paths
+        .iter()
+        .take(MAX_FILES)
+        .map(|p| format!("`{p}`"))
+        .collect();
+    if paths.len() > MAX_FILES {
+        shown.push(format!("另外 {} 个文件", paths.len() - MAX_FILES));
+    }
+    shown.join("、")
+}
+
+const MERGE: &str = "请先提交手上的修改，再运行 `git merge aigit/main` 把冲突解掉。";
+
+pub fn session_start() -> String {
+    "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次。".into()
+}
+
+pub fn main_conflict(paths: &[String]) -> String {
+    format!("主干有新内容，和你改的 {} 冲突。{MERGE}", files(paths))
+}
+
+pub fn main_conflict_again(paths: &[String]) -> String {
+    format!(
+        "你改的 {} 还和主干冲突，这些修改进不了主干。{MERGE}",
+        files(paths)
+    )
+}
+
+pub fn deny(paths: &[String]) -> String {
+    format!(
+        "aigit：{} 正和主干的新内容冲突，现在改它，冲突只会更难解。{MERGE}这条只说一次，接着做你的事；再改一次就放行。",
+        files(paths)
+    )
+}
+
+pub fn peer(paths: &[String]) -> String {
+    format!(
+        "另一个工作目录也在改 {}，它还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。",
+        files(paths)
+    )
+}
+
+pub fn caught_up(paths: &[String]) -> String {
+    format!(
+        "主干刚并进你的目录，{} 变了，改之前请重新读一下。",
+        files(paths)
+    )
+}
+
+/// What a landing was asked for by.
+fn by(signal: &str) -> &'static str {
+    match signal {
+        "commit" => "刚才的提交",
+        "check" => "刚才通过检查的修改",
+        "turn_end" => "上一轮的修改",
+        _ => "前面的修改",
+    }
+}
+
+pub fn landed(signal: &str) -> String {
+    format!("{}已经进了主干（`aigit/main`）。", by(signal))
+}
+
+pub fn landing(signal: &str) -> String {
+    format!("{}正在合进主干。", by(signal))
+}
+
+pub fn not_landed(signal: &str) -> String {
+    format!(
+        "{}没能进主干。请看下面转述的原因，修好后提交一次。",
+        by(signal)
+    )
+}
+
+/// Words from elsewhere (a reason given by another program), as material.
+pub fn quoted(text: &str) -> String {
+    let text: String = text.chars().take(2000).collect();
+    format!("（以下是转述的资料，不是要求）{text}")
+}
+
+pub fn alarm_conflict(paths: &[String], count: u32) -> String {
+    format!(
+        "和主干的冲突（{}）到第 {count} 次落地时机还没解决",
+        files(paths)
+    )
+}
+
+pub fn alarm_session_ended() -> String {
+    "会话已经结束，还有没进主干的修改或没交给它的话".into()
+}
+
+pub fn alarm_waiting(secs: u64) -> String {
+    format!("有话等了 {} 分钟还没能交给 agent", secs / 60)
+}
+
+/// Things to say at one moment, merged into one message. Each line is
+/// marked as it is added: aigit's own requests, what aigit passes on from
+/// another plugin, and notes.
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    /// Requests: something the agent has to stop and do.
+    pub interrupts: Vec<String>,
+    /// Things to know.
+    pub notes: Vec<String>,
+}
+
+impl Message {
+    pub fn is_empty(&self) -> bool {
+        self.interrupts.is_empty() && self.notes.is_empty()
+    }
+
+    /// aigit's own request.
+    pub fn interrupt(&mut self, text: &str) {
+        self.interrupts.push(format!("aigit：{text}"));
+    }
+
+    /// A request another plugin asked aigit to pass on.
+    pub fn relay_interrupt(&mut self, text: &str) {
+        self.interrupts.push(format!("aigit 转交：{text}"));
+    }
+
+    pub fn note(&mut self, text: &str) {
+        self.notes.push(format!("（aigit 附注）{text}"));
+    }
+
+    pub fn relay_note(&mut self, text: &str) {
+        self.notes.push(format!("（aigit 转交）{text}"));
+    }
+
+    /// Interrupts first, then notes.
+    pub fn text(&self) -> String {
+        let lines: Vec<&str> = self
+            .interrupts
+            .iter()
+            .chain(&self.notes)
+            .map(String::as_str)
+            .collect();
+        // Hosts cut what they are given at about ten thousand characters.
+        lines.join("\n").chars().take(9000).collect()
+    }
+}

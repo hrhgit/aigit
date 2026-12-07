@@ -1,0 +1,71 @@
+//! What `aigit publish --json` and `aigit status --json` say about a work
+//! directory, in the few fields the core uses.
+
+use super::run::text;
+use serde_json::Value;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// The directory's open change.
+    pub change: Option<String>,
+    /// Its newest version: commit, number within the change, tree.
+    pub version: Option<String>,
+    pub version_seq: i64,
+    pub version_tree: Option<String>,
+    /// The version this command recorded; `None` when nothing changed.
+    pub published: Option<String>,
+    pub base: Option<String>,
+    pub main: Option<String>,
+    /// Main was brought into the directory; the main commit it was on before.
+    pub caught_up_from: Option<String>,
+    /// Files in conflict with main.
+    pub main_conflict: Vec<String>,
+    /// Conflicts with other open changes: the other change and the files.
+    pub peers: Vec<(String, Vec<String>)>,
+    /// The change's newest landing request: entry, state, version.
+    pub queue: Option<(i64, String, String)>,
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+impl Look {
+    pub fn from(value: &Value) -> Look {
+        let status = &value["status"];
+        let open = status["change"]["state"] == "open";
+        let mut look = Look {
+            change: open.then(|| text(&status["change"]["id"])).flatten(),
+            published: text(&value["published"]),
+            base: text(&value["base"]),
+            main: text(&value["main"]),
+            caught_up_from: text(&value["caught_up_from"]),
+            ..Look::default()
+        };
+        if look.change.is_some() && status["version"].is_object() {
+            look.version = text(&status["version"]["commit"]);
+            look.version_seq = status["version"]["seq"].as_i64().unwrap_or(0);
+            look.version_tree = text(&status["version"]["tree"]);
+        }
+        for conflict in status["conflicts"].as_array().into_iter().flatten() {
+            let paths = strings(&conflict["paths"]);
+            match conflict["with"].as_str() {
+                None => look.main_conflict.extend(paths),
+                Some(with) => look.peers.push((with.to_string(), paths)),
+            }
+        }
+        look.main_conflict.sort();
+        look.main_conflict.dedup();
+        let queue = &status["queue"];
+        if let (Some(entry), Some(state)) = (queue["entry"].as_i64(), queue["state"].as_str()) {
+            let version = queue["version"].as_str().unwrap_or("").to_string();
+            look.queue = Some((entry, state.to_string(), version));
+        }
+        look
+    }
+}

@@ -1,0 +1,195 @@
+//! Where a hook runs: the work directory, the repository's data directory,
+//! and what kind of place (directory, code / test / doc) a file is in.
+
+use super::run::git;
+use std::path::{Component, Path, PathBuf};
+
+/// A work directory of a repository that has an aigit center.
+#[derive(Clone, Debug)]
+pub struct Place {
+    /// The work directory's top level, as git gives it.
+    pub root: PathBuf,
+    /// The directory the hook said the session is in.
+    pub cwd: PathBuf,
+    /// The repository's git common directory.
+    pub common: PathBuf,
+}
+
+impl Place {
+    /// The work directory around `cwd`, when it belongs to a repository with
+    /// an aigit center. Anything else is not ours to look after.
+    pub fn locate(cwd: &Path) -> Option<Place> {
+        if !cwd.is_dir() {
+            return None;
+        }
+        let out = git(
+            cwd,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+        )
+        .ok()?;
+        let mut lines = out.lines();
+        let root = PathBuf::from(lines.next()?);
+        let common = PathBuf::from(lines.next()?);
+        if !common.join("aigit").join("state.db").is_file() {
+            return None;
+        }
+        Some(Place {
+            root,
+            cwd: cwd.to_path_buf(),
+            common,
+        })
+    }
+
+    /// The center's data directory (`.git/aigit`).
+    pub fn data(&self) -> PathBuf {
+        self.common.join("aigit")
+    }
+
+    /// An absolute form of a path the host gave (absolute, or relative to
+    /// the session's directory).
+    pub fn absolute(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    /// The path relative to the work directory, with `/` between parts.
+    /// `None` for paths outside it (or inside `.git`).
+    pub fn relative(&self, path: &Path) -> Option<String> {
+        let abs = lexical(&self.absolute(path));
+        let rel = abs
+            .strip_prefix(&self.root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let root = self.root.canonicalize().ok()?;
+                let real = real_path(&abs)?;
+                real.strip_prefix(&root).ok().map(Path::to_path_buf)
+            })?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.is_empty() || parts[0] == ".git" {
+            return None;
+        }
+        Some(parts.join("/"))
+    }
+}
+
+/// `.` and `..` taken out without touching the disk.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The real path of a file that may not exist yet: its nearest existing
+/// ancestor resolved, the rest appended.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        rest.push(at.file_name()?.to_os_string());
+        at = at.parent()?;
+    }
+}
+
+/// What a file is, for telling when the agent moves on to a new place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Code,
+    Test,
+    Doc,
+}
+
+/// The kind of a work-directory-relative path.
+pub fn kind(rel: &str) -> Kind {
+    let lower = rel.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    let (dirs, name) = parts.split_at(parts.len().saturating_sub(1));
+    let name = name.first().copied().unwrap_or("");
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let test_dir = |d: &&str| matches!(*d, "test" | "tests" | "__tests__" | "spec" | "specs");
+    let stem = name.split('.').next().unwrap_or("");
+    let test_name = stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_spec")
+        || name.contains(".test.")
+        || name.contains(".spec.");
+    if dirs.iter().any(test_dir) || test_name {
+        return Kind::Test;
+    }
+    let doc_dir = |d: &&str| matches!(*d, "doc" | "docs");
+    let doc_ext = matches!(ext, "md" | "markdown" | "rst" | "adoc" | "txt");
+    if dirs.iter().any(doc_dir) || doc_ext {
+        return Kind::Doc;
+    }
+    Kind::Code
+}
+
+/// The directory part of a work-directory-relative path (`""` at the top).
+pub fn parent(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Writing `rel` starts a new place, compared with the files written since
+/// the last landing: a directory none of them is in, or a kind (code, test,
+/// doc) none of them is.
+pub fn is_new_place(batch: &[String], rel: &str) -> bool {
+    if batch.is_empty() || batch.iter().any(|f| f == rel) {
+        return false;
+    }
+    let dir = parent(rel);
+    let new_dir = !batch.iter().any(|f| parent(f) == dir);
+    let new_kind = !batch.iter().any(|f| kind(f) == kind(rel));
+    new_dir || new_kind
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds() {
+        assert_eq!(kind("src/a.rs"), Kind::Code);
+        assert_eq!(kind("tests/a.rs"), Kind::Test);
+        assert_eq!(kind("pkg/a_test.go"), Kind::Test);
+        assert_eq!(kind("web/a.test.ts"), Kind::Test);
+        assert_eq!(kind("py/test_a.py"), Kind::Test);
+        assert_eq!(kind("docs/a.rs"), Kind::Doc);
+        assert_eq!(kind("README.md"), Kind::Doc);
+    }
+
+    #[test]
+    fn new_places() {
+        let batch = vec!["src/a.rs".to_string()];
+        assert!(!is_new_place(&[], "src/a.rs"));
+        assert!(!is_new_place(&batch, "src/b.rs"));
+        assert!(is_new_place(&batch, "src/core/b.rs"));
+        assert!(is_new_place(&batch, "src/a_test.rs"));
+        assert!(is_new_place(&batch, "README.md"));
+    }
+}

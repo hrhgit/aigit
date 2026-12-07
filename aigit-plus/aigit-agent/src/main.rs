@@ -1,4 +1,4 @@
-use aigit_agent::{decide, hosts};
+use aigit_agent::{core, decide, hosts};
 use std::io::Write;
 
 fn main() {
@@ -10,10 +10,15 @@ fn main() {
                 println!("{}", host.name());
             }
         }
-        _ => {
-            eprintln!("usage: aigit-agent hook <host> [<hook>] | aigit-agent hosts");
-            std::process::exit(2);
-        }
+        _ => match core::command(&args) {
+            Some(code) => std::process::exit(code),
+            None => {
+                eprintln!(
+                    "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | install | uninstall | on-event"
+                );
+                std::process::exit(2);
+            }
+        },
     }
 }
 
