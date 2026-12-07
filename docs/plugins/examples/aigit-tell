@@ -112,6 +112,9 @@ def uninstall():
 def main(args):
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
+    # `aigit --json tell …` hands `--json` over too. This plugin says
+    # nothing in JSON, so it is let be wherever it is written.
+    args = [a for a in args if a != "--json"]
     what = args[0] if args else ""
     if what == "on-event":
         return on_event()
