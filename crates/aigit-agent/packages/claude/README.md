@@ -1,0 +1,101 @@
+# aigit-agent 插件（Claude Code）
+
+把 Claude Code 的生命周期 hook 接到 `aigit-agent`，让多个工作目录里的 agent 共享版本、早发现冲突、按时机落地。
+
+本插件只登记 6 个 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`），不附带 skill、agent 或 MCP server，对模型上下文零固定开销。
+
+## 前提
+
+- 已安装 Claude Code CLI（建议 v2.1.292+；支持 `--marketplace` 一步安装）。
+- `aigit-agent` 可执行文件位于 `PATH` 上（桌面端与 IDE 扩展可能不读取交互式 shell 的启动脚本，建议把 `aigit-agent` 装到系统默认 `PATH` 目录，或写入 `~/.claude/settings.json` 的 `env.PATH`）。
+
+## 安装
+
+下面假设 `<plugin-dir>` 指向本目录（例如 `./crates/aigit-agent/packages/claude`；注意相对路径须以 `./` 或 `../` 开头，否则 Claude Code 会当成 GitHub `owner/repo`）。
+
+### 方式一：通过本地市场安装（推荐，跨会话生效）
+
+一步添加本地市场并安装（Claude Code v2.1.292+）：
+
+```bash
+claude plugin install aigit-agent --marketplace ./crates/aigit-agent/packages/claude
+```
+
+或分两步（兼容更早版本）：
+
+```bash
+claude plugin marketplace add ./crates/aigit-agent/packages/claude
+claude plugin install aigit-agent@aigit-local
+```
+
+默认安装到 `user` 作用域（写入 `~/.claude/settings.json` 的 `enabledPlugins`，本机所有仓库生效）。可加 `--scope project`（写入 `.claude/settings.json`）或 `--scope local`（写入 `.claude/settings.local.json`）。
+
+在已经打开的交互式会话里，也可以用斜杠命令：
+
+```text
+/plugin marketplace add ./crates/aigit-agent/packages/claude
+/plugin install aigit-agent@aigit-local
+```
+
+装好后在已有会话中运行 `/reload-plugins`，或新开会话即可生效。
+
+### 方式二：仅在单次会话试用（不写入配置）
+
+```bash
+claude --plugin-dir ./crates/aigit-agent/packages/claude
+```
+
+## 确认已安装
+
+在终端检查：
+
+```bash
+claude plugin list
+claude plugin details aigit-agent@aigit-local
+```
+
+预期在 `claude plugin list` 中看到 `aigit-agent@aigit-local`（`enabled: true`），在 `claude plugin details` 中看到 6 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`。
+
+在交互式会话里也可以检查：
+
+- 运行 `/plugin` 打开 **Installed** 标签页查看 `aigit-agent` 是否已启用，以及 **Errors** 标签页确认无加载错误；
+- 运行 `/hooks` 查看已注册的 6 个 hook 事件。
+
+离线校验插件包本身（不需要登录或调用模型）：
+
+```bash
+claude plugin validate --strict ./crates/aigit-agent/packages/claude
+```
+
+## 卸载与禁用
+
+只暂时关掉（保留安装记录）：
+
+```bash
+claude plugin disable aigit-agent@aigit-local
+```
+
+彻底卸载插件（如果装在 `project` 或 `local` 作用域，对应加上 `--scope`）：
+
+```bash
+claude plugin uninstall aigit-agent@aigit-local
+```
+
+如果不再需要本地市场登记，可一并移除（注意：移除市场会自动卸载该市场下所有插件）：
+
+```bash
+claude plugin marketplace remove aigit-local
+```
+
+## 各前端是否生效
+
+根据 Claude Code 官方文档（`hooks`、`plugins/install`、`plugins/loading`、`desktop`、`desktop-wsl`、`vs-code`、`jetbrains`），本机终端、桌面端本地会话与 VS Code 扩展共用 `~/.claude/settings.json`、`.claude/settings.json` 与 `.claude/settings.local.json`，同一套引擎触发相同的 hook 事件：
+
+| 前端 | 装上后是否生效 | 说明与例外 |
+|---|---|---|
+| 命令行 / TUI（交互式 `claude`） | 生效 | 完整支持插件加载与全部 hook。 |
+| 命令行非交互（`claude -p`） | 生效（常规模式） | 已安装的插件和 hook 正常加载；但 `--bare` 模式下会跳过用户/项目/插件 hook。 |
+| 桌面端（Claude Desktop · Code 标签页） | 本地与 SSH 会话生效；WSL 与云会话不生效 | **本地会话**共用本机配置与插件，可直接在 `+` → **Plugins** 管理；**SSH 会话**需在远端主机安装。**WSL 会话**官方明确不支持插件；**云会话（Cloud）**与 **Cowork** 不读取本机 `user`/`local` 作用域插件。另注意桌面应用拉起子进程时的 `PATH` 需包含 `aigit-agent`。 |
+| VS Code 扩展 | 生效 | 共用本机 `~/.claude/settings.json` 与仓库配置，也可用面板内 `/plugins` 管理；hook 正常触发。需注意 VS Code 启动环境下的 `PATH` 包含 `aigit-agent`。 |
+| JetBrains IDE 插件（IntelliJ、PyCharm 等） | 生效 | 插件本身在 IDE 内置终端里直接运行 `claude` CLI，行为与终端 CLI 完全一致。 |
+| Web（`claude.ai/code`）与移动端 | 不生效（云会话） / 远程控制随宿主机 | 纯云端会话不加载本机用户作用域插件且无本机 `aigit-agent`；通过 Remote Control 连接本机会话时，hook 仍在本机宿主机上执行。 |

@@ -1,0 +1,9 @@
+{
+  "name": "aigit-agent",
+  "version": "0.1.0",
+  "description": "Connect Claude Code to aigit for multi-agent version tracking, early conflict detection, and landing coordination.",
+  "author": {
+    "name": "aigit"
+  },
+  "keywords": ["aigit", "git", "multi-agent", "hooks"]
+}

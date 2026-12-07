@@ -1,0 +1,13 @@
+{
+  "name": "aigit-local",
+  "owner": {
+    "name": "aigit"
+  },
+  "description": "Local marketplace for the aigit-agent Claude Code plugin.",
+  "plugins": [
+    {
+      "name": "aigit-agent",
+      "source": "./"
+    }
+  ]
+}
