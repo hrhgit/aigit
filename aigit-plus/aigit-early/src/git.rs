@@ -159,11 +159,25 @@ impl Repo {
 
     /// 提交里符合路径通配的文件。
     pub fn ls_files(&self, commit: &str, specs: &[String]) -> Result<Vec<String>> {
-        let mut args = vec!["ls-tree", "-r", "-z", "--name-only", commit, "--"];
+        // `ls-tree` 不认 `:(glob)`，用“空树到这个提交的 diff”列文件。
+        let empty = self.raw(&["hash-object", "-t", "tree", "--stdin"], Some(b""))?;
+        let empty = String::from_utf8_lossy(&empty.stdout).trim().to_string();
+        let mut args = vec![
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            empty.as_str(),
+            commit,
+            "--",
+        ];
         args.extend(specs.iter().map(String::as_str));
         let out = self.raw(&args, None)?;
         if out.code != 0 {
-            return err("git", format!("读 {commit} 的树失败：{}", out.stderr.trim()));
+            return err(
+                "git",
+                format!("读 {commit} 的树失败：{}", out.stderr.trim()),
+            );
         }
         Ok(out
             .stdout
@@ -216,7 +230,9 @@ impl Repo {
         std::fs::write(&file, names.join("\n") + "\n")?;
         let file_arg = file.to_string_lossy().into_owned();
         let out = self.raw(
-            &["grep", "-o", "-h", "-w", "-I", "-F", "-f", &file_arg, commit],
+            &[
+                "grep", "-o", "-h", "-w", "-I", "-F", "-f", &file_arg, commit,
+            ],
             None,
         );
         let _ = std::fs::remove_file(&file);

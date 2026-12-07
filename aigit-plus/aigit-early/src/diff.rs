@@ -34,14 +34,12 @@ pub fn parse(text: &str) -> Vec<FileDiff> {
                 f.added_file = true;
             } else if line.starts_with("deleted file mode") {
                 f.deleted_file = true;
-            } else if let Some(p) = line.strip_prefix("+++ ") {
-                if p != "/dev/null" {
-                    f.path = strip_side(&unquote(p)).to_string();
-                }
-            } else if let Some(p) = line.strip_prefix("--- ") {
-                if p != "/dev/null" {
-                    f.path = strip_side(&unquote(p)).to_string();
-                }
+            } else if let Some(p) = line
+                .strip_prefix("+++ ")
+                .or_else(|| line.strip_prefix("--- "))
+                && p != "/dev/null"
+            {
+                f.path = strip_side(&unquote(p)).to_string();
             }
         }
         if let Some(h) = line.strip_prefix("@@ ") {

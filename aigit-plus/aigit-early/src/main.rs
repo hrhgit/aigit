@@ -75,7 +75,9 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     json!({"ok": true, "installed": true, "already": already})
                 );
             } else {
-                println!("aigit-early：已登记。有新版本、主干动了就检查一遍，命中记在 aigit early status 里");
+                println!(
+                    "aigit-early：已登记。有新版本、主干动了就检查一遍，命中记在 aigit early status 里"
+                );
             }
         }
         Cmd::Uninstall => {

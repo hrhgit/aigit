@@ -27,6 +27,9 @@ pub struct Rule {
 /// 编号 → 出现的地方。
 pub type Keys = HashMap<String, Vec<Place>>;
 
+/// 配置里一条规则的原样：paths、pattern、in。
+type RawRule = (Vec<String>, Option<String>, Option<String>);
+
 /// 一个改动里加了、删了哪些编号。
 #[derive(Debug, Default)]
 pub struct ChangeKeys {
@@ -44,8 +47,7 @@ impl ChangeKeys {
 
 /// 读配置里的规则。写错的规则不用，原因放进第二个返回值，`status` 里看得到。
 pub fn load_rules(repo: &Repo) -> Result<(Vec<Rule>, Vec<String>)> {
-    let mut raw: BTreeMap<String, (Vec<String>, Option<String>, Option<String>)> =
-        BTreeMap::new();
+    let mut raw: BTreeMap<String, RawRule> = BTreeMap::new();
     for (k, v) in repo.config_regexp(r"^aigit-early\.unique\.")? {
         let Some(rest) = k.strip_prefix("aigit-early.unique.") else {
             continue;
@@ -83,7 +85,9 @@ pub fn load_rules(repo: &Repo) -> Result<(Vec<Rule>, Vec<String>)> {
             None | Some("line") => false,
             Some("path") => true,
             Some(o) => {
-                problems.push(format!("规则 {name} 的 in 只能是 line 或 path，不是 {o}，不用"));
+                problems.push(format!(
+                    "规则 {name} 的 in 只能是 line 或 path，不是 {o}，不用"
+                ));
                 continue;
             }
         };
@@ -185,7 +189,8 @@ pub fn keys_in_change(
 /// 一个还开着的改动在这条规则下的情况。
 pub struct Side<'a> {
     pub change: &'a str,
-    pub base: &'a str,
+    /// 改动开始时的基线：从这里往后在主干上找是哪次落地先加的。
+    pub origin: &'a str,
     /// 最新一版什么时候记下的：比先后用。
     pub created: i64,
     pub keys: ChangeKeys,
@@ -212,11 +217,19 @@ pub fn check(
                 && mk.len() as isize + net >= 2
             {
                 let who = if rule.by_path {
-                    repo.who_on_main(s.base, main, None, Some(&m.file))?
+                    repo.who_on_main(s.origin, main, None, Some(&m.file))?
                 } else {
-                    repo.who_on_main(s.base, main, Some(k), None)?
+                    repo.who_on_main(s.origin, main, Some(k), None)?
                 };
-                hits.push(hit(rule, k, s.change, who.and_then(|w| w.1), true, places, m));
+                hits.push(hit(
+                    rule,
+                    k,
+                    s.change,
+                    who.and_then(|w| w.1),
+                    true,
+                    places,
+                    m,
+                ));
             }
             for o in sides {
                 if o.change == s.change || o.keys.net(k) <= 0 {
@@ -226,7 +239,15 @@ pub fn check(
                     continue;
                 }
                 let op = &o.keys.added[k][0];
-                hits.push(hit(rule, k, s.change, Some(o.change.into()), false, places, op));
+                hits.push(hit(
+                    rule,
+                    k,
+                    s.change,
+                    Some(o.change.into()),
+                    false,
+                    places,
+                    op,
+                ));
             }
         }
     }

@@ -73,7 +73,7 @@ pub fn gone(repo: &Repo, files: &[FileDiff], tip: &str) -> Result<HashMap<String
 pub struct Deleter<'a> {
     /// 改动号；主干是 `None`，到命中时再从主干的历史里找是哪次落地。
     pub change: Option<&'a str>,
-    /// 主干这一方时，从哪个提交（用的一方的基线）看到哪个提交（主干）。
+    /// 主干这一方时，从哪个提交（用的一方开始时的基线）看到哪个提交（主干）。
     pub main_range: Option<(&'a str, &'a str)>,
     pub gone: &'a HashMap<String, String>,
 }
@@ -81,12 +81,14 @@ pub struct Deleter<'a> {
 /// 用的一方。
 pub struct User<'a> {
     pub change: &'a str,
-    pub base: &'a str,
+    /// 改动开始时的基线。
+    pub origin: &'a str,
     pub uses: &'a HashMap<String, Place>,
 }
 
 /// 对一个用的一方，查所有删的一方，给出命中。
-/// 只算用的一方的基线里原本就有的名字：这个改动自己新起的名字不算“还在用”。
+/// 只算改动开始时的基线里原本就有的名字：这个改动自己新起的名字不算“还在用”。
+/// 用开始时的基线，不用最新一版的：工作目录跟上主干以后，基线里已经没有被删的名字了。
 pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>> {
     let mut pairs: Vec<(&Deleter, &str)> = Vec::new();
     for d in deleters {
@@ -100,7 +102,7 @@ pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>>
         return Ok(vec![]);
     }
     let names: Vec<&str> = pairs.iter().map(|(_, n)| *n).collect();
-    let in_base = repo.names_present(user.base, &names)?;
+    let in_base = repo.names_present(user.origin, &names)?;
     let mut hits = Vec::new();
     for (d, n) in pairs {
         if !in_base.contains(n) {

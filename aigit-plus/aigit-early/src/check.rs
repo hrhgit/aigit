@@ -71,7 +71,7 @@ fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Ve
             .map(|(c, d)| {
                 Ok(unique::Side {
                     change: &c.id,
-                    base: &c.base,
+                    origin: &c.origin,
                     created: c.created,
                     keys: unique::keys_in_change(repo, d, &c.base, &c.commit, rule)?,
                 })
@@ -98,12 +98,12 @@ fn name_hits(
         .zip(diffs)
         .map(|(c, d)| names::gone(repo, d, &c.commit))
         .collect::<Result<_>>()?;
-    // 主干从每个基线到现在整个删掉的名字，同一个基线只算一次。
+    // 主干从每个改动开始时的基线到现在整个删掉的名字，同一个基线只算一次。
     let mut main_gone: HashMap<&str, HashMap<String, String>> = HashMap::new();
     for c in changes {
-        if c.base != main && !main_gone.contains_key(c.base.as_str()) {
-            let d = diff::parse(&repo.diff(&c.base, main)?);
-            main_gone.insert(&c.base, names::gone(repo, &d, main)?);
+        if c.origin != main && !main_gone.contains_key(c.origin.as_str()) {
+            let d = diff::parse(&repo.diff(&c.origin, main)?);
+            main_gone.insert(&c.origin, names::gone(repo, &d, main)?);
         }
     }
     let empty = HashMap::new();
@@ -114,8 +114,8 @@ fn name_hits(
         }
         let mut deleters = vec![names::Deleter {
             change: None,
-            main_range: Some((&u.base, main)),
-            gone: main_gone.get(u.base.as_str()).unwrap_or(&empty),
+            main_range: Some((&u.origin, main)),
+            gone: main_gone.get(u.origin.as_str()).unwrap_or(&empty),
         }];
         for (j, d) in changes.iter().enumerate() {
             if j != i {
@@ -128,7 +128,7 @@ fn name_hits(
         }
         let user = names::User {
             change: &u.id,
-            base: &u.base,
+            origin: &u.origin,
             uses: &uses[i],
         };
         hits.extend(names::check(repo, &user, &deleters)?);

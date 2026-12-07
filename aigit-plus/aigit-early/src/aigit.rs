@@ -15,6 +15,8 @@ pub struct OpenChange {
     pub commit: String,
     /// 它的基线。
     pub base: String,
+    /// 改动第一版的基线：工作目录后来跟上了主干，基线会往前走，这个不变。
+    pub origin: String,
     /// 最新一版是什么时候记下的。
     pub created: i64,
     /// 最近一次从哪个工作目录交上来（`show` 的 `dir`）；目录没了或看不出是 `None`。
@@ -68,11 +70,19 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
         let (Some(commit), Some(base)) = (v["commit"].as_str(), v["base"].as_str()) else {
             continue;
         };
+        let origin = show["all_versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .min_by_key(|v| v["seq"].as_i64().unwrap_or(i64::MAX))
+            .and_then(|v| v["base"].as_str())
+            .unwrap_or(base);
         res.push(OpenChange {
             id: id.to_string(),
             title: c["title"].as_str().unwrap_or("").to_string(),
             commit: commit.to_string(),
             base: base.to_string(),
+            origin: origin.to_string(),
             created: v["created"].as_i64().unwrap_or(0),
             dir: match &show["dir"] {
                 d if d["gone"] == false => d["path"].as_str().map(str::to_string),

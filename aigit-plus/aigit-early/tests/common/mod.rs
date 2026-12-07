@@ -39,10 +39,8 @@ impl Lab {
     /// 新仓库：`src/lib.rs` 里有 `old_helper` 和 `keep_me`，一个迁移、一张错误码表。
     pub fn new(name: &str) -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "aigit-early-it-{}-{n}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("aigit-early-it-{}-{n}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(

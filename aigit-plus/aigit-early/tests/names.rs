@@ -37,9 +37,9 @@ fn hit_while_deleter_not_landed() {
 #[test]
 fn same_hit_after_deleter_lands() {
     let lab = Lab::new("name-landed");
-    let (ca, cb, a, _) = setup(&lab);
+    let (ca, cb, a, b) = setup(&lab);
     lab.check();
-    lab.land(&a);
+    let main = lab.land(&a);
     lab.check();
     let st = lab.status();
     let hits = st["hits"].as_array().unwrap();
@@ -50,6 +50,23 @@ fn same_hit_after_deleter_lands() {
     assert_eq!(h["other"], ca.as_str());
     assert_eq!(h["other_landed"], true);
     assert_eq!(h["at"]["file"], "src/extra.rs");
+
+    // b 跟上主干、又记了一版：基线里已经没有 old_helper 了，还是同一条。
+    lab.aigit(&b, &["sync"]);
+    lab.write(
+        &b,
+        "src/extra.rs",
+        "fn extra() {\n    old_helper();\n    keep_me();\n}\n",
+    );
+    lab.publish(&b);
+    let v = &lab.aigit(&b, &["status"])["status"]["version"];
+    assert_eq!(v["base"], main.as_str(), "{v}");
+    lab.check();
+    let st = lab.status();
+    let hits = st["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{st}");
+    assert_eq!(hits[0]["active"], true);
+    assert_eq!(hits[0]["other_landed"], true);
 }
 
 #[test]
