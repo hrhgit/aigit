@@ -24,7 +24,7 @@
 | agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且没有非空 `error`。 | 非空且非 `NO_TOOL_CALL` 的结束原因、`fullyIdle == false` 或非空 `error`。 | 结束原因或 `fullyIdle` 缺失 / 空 / `null`，且没有其它明确未完成证据。 |
 | dsh | `stop_reason` / `reason` 为 `completed`，`active_jobs == 0`、`active_subagents == 0`，且没有非空 `error` 或其它未完成证据。 | 已知非完成原因、`aborted == true`、`has_background_work == true`、任一活动计数大于零或非空 `error`。 | 原因或任一活动计数缺失、原因不认识，且没有明确未完成证据。 |
 
-未知状态由未来核心结合本回合的工具事件（例如后台工具启动与完成）和工作区变化判断。适配器只报告宿主当前事件能证明的事实。
+核心不把未知状态当作回合结束，靠别的落地信号（见“还剩下的事”第 1 条）。适配器只报告宿主当前事件能证明的事实。
 
 ## 时刻与回话能力
 
@@ -73,7 +73,7 @@
 
 ## 还剩下的事
 
-1. **核心尚未消费未知的回合结束状态**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心需要结合本回合工具事件与工作区变化判断，尤其要把 Codex 的后台工具启动事件与后续完成事件配对。
+1. **未知的回合结束状态不当作结束**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心只把 `settled: true` 当作回合真的结束；`null` 和 `false` 都不触发这个落地信号，靠提交、验证通过、转去写新地方、连着 10 步没碰这四个信号落地（见 `../README.md`）。没有把 Codex 的后台工具启动事件与后续完成事件配对来推断结束；真跑 Codex 时看这四个信号够不够，不够再做。
 2. **旧版 agy 的后台任务和子会话识别**：agy 1.5.23 之前的 PostToolUse 缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
 3. **真实会话与图形前端验证**：按任务约束本轮没有启动模型会话。Codex PreToolUse 上下文回复、各 GUI 的 `PATH`、桌面端 hook 信任和子 agent 实际载荷仍需目标环境验证。
 4. **闲置会话的外部唤醒**：Claude 跨会话消息体协议未公开，agy 没有本机入口，dsh Web / Desktop 需要进程内令牌。Codex `queue --resume` 尚未接入核心，且可能与活动 TUI 的线程锁冲突。
