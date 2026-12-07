@@ -1,0 +1,223 @@
+//! 提醒 agent：撑过上限、本来就超又变长、只过提醒线、请求落地时插话、没装 aigit-agent。
+
+mod common;
+use common::{Lab, lines, text_of};
+
+const KEY: &str = "aigit-bigfile";
+const SPLIT: &str = "aigit-bigfile:split:src/big.rs";
+
+fn small_limits(lab: &Lab) {
+    lab.config("aigit-bigfile.warnLines", "5");
+    lab.config("aigit-bigfile.maxLines", "10");
+    lab.config("aigit-bigfile.docWarnLines", "3");
+    lab.config("aigit-bigfile.docMaxLines", "6");
+}
+
+#[test]
+fn crossing_the_max_is_told_updated_and_taken_back() {
+    let lab = Lab::new("cross");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    let calls = lab.tells(KEY);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let call = &calls[0];
+    assert_eq!(&call[..2], ["tell", "--dir"]);
+    assert!(
+        !call.contains(&"--interrupt".to_string()),
+        "夹带，不插话：{call:?}"
+    );
+    let text = text_of(call).unwrap();
+    assert!(text.starts_with("aigit-bigfile："), "{text}");
+    assert!(
+        text.contains("`src/big.rs`：现在 12 行，上限 10 行"),
+        "{text}"
+    );
+    assert!(text.contains("按事情拆成几个文件"), "{text}");
+
+    // 别的文件变了，要说的话没变：不再交。
+    lab.publish(&a, "src/other.rs", "fn other() {}\n");
+    assert_eq!(lab.tells(KEY).len(), 1);
+
+    // 又一个文件撑过：原地更新，两个都说。
+    lab.publish(&a, "src/more.rs", &lines("m", 11));
+    let calls = lab.tells(KEY);
+    assert_eq!(calls.len(), 2);
+    let text = text_of(&calls[1]).unwrap();
+    assert!(
+        text.contains("src/big.rs") && text.contains("`src/more.rs`：现在 11 行"),
+        "{text}"
+    );
+
+    // 都降回上限以内：撤掉。
+    lab.write(&a, "src/more.rs", "short\n");
+    lab.publish(&a, "src/big.rs", &lines("x", 8));
+    let calls = lab.tells(KEY);
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].contains(&"--clear".to_string()), "{calls:?}");
+    // 只过提醒线（8 > 5）不跟 agent 说，只进 status。
+    let st = lab.status();
+    let row = st["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/big.rs");
+    assert!(row.is_none(), "主干上还没有它：{st}");
+}
+
+#[test]
+fn already_over_and_growing_asks_not_to_add() {
+    let lab = Lab::new("grown");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    lab.land(&a);
+    let b = lab.connect("b");
+    lab.publish(&b, "src/big.rs", &format!("{}y\ny\n", lines("x", 12)));
+    let calls = lab.tells(KEY);
+    let last = calls.last().unwrap();
+    let text = text_of(last).unwrap();
+    assert!(text.contains("本来就超过上限，这次又变长了"), "{text}");
+    assert!(
+        text.contains("`src/big.rs`：现在 14 行，原来 12 行，上限 10 行"),
+        "{text}"
+    );
+    assert!(text.contains("请别再往里加"), "{text}");
+    assert!(!last.contains(&"--interrupt".to_string()));
+    // 不催它拆：请求落地时也不插话。
+    let before = lab.tells("aigit-bigfile:split:src/big.rs").len();
+    // 变短了（还超，但不比基线长）：撤掉。
+    lab.publish(&b, "src/big.rs", &lines("x", 11));
+    let calls = lab.tells(KEY);
+    assert!(
+        calls.last().unwrap().contains(&"--clear".to_string()),
+        "{calls:?}"
+    );
+    lab.publish(&b, "src/big.rs", &format!("{}z\n", lines("x", 12)));
+    lab.land(&b);
+    assert_eq!(lab.tells("aigit-bigfile:split:src/big.rs").len(), before);
+    // 主干上的大文件进了 status：过了上限，没撞过。
+    let st = lab.status();
+    let row = &st["files"][0];
+    assert_eq!(row["path"], "src/big.rs");
+    assert_eq!(row["lines"], 13);
+    assert_eq!(row["over"], "max");
+    assert_eq!(row["conflicts"], 0);
+}
+
+#[test]
+fn landing_interrupts_once_per_file() {
+    let lab = Lab::new("split");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    assert!(lab.tells(SPLIT).is_empty(), "记版本时只夹带");
+    lab.land(&a);
+    let splits = lab.tells(SPLIT);
+    assert_eq!(splits.len(), 1, "{splits:?}");
+    assert!(splits[0].contains(&"--interrupt".to_string()));
+    let text = text_of(&splits[0]).unwrap();
+    assert!(
+        text.contains("`src/big.rs` 现在 12 行，过了上限 10 行"),
+        "{text}"
+    );
+    // 改动全部落地关掉了：夹带那一条撤掉，插话留着。
+    let main_key = lab.tells(KEY);
+    assert!(
+        main_key.last().unwrap().contains(&"--clear".to_string()),
+        "{main_key:?}"
+    );
+    assert!(
+        !lab.tells(SPLIT)
+            .iter()
+            .any(|c| c.contains(&"--clear".to_string()))
+    );
+    // 接着在同一个文件上加：本来就超了，只请它别再加，不再插话。
+    lab.publish(&a, "src/big.rs", &lines("x", 13));
+    lab.land(&a);
+    assert_eq!(lab.tells(SPLIT).len(), 1);
+}
+
+#[test]
+fn split_interrupt_is_taken_back_when_file_is_split() {
+    let lab = Lab::new("split-back");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    lab.publish(&a, "keep.txt", "keep\n");
+    lab.land(&a);
+    let n = lab.tells(SPLIT).len();
+    assert_eq!(n, 1);
+    // 改动全部落地关掉了；之后把文件拆开、降到上限以内：插的话撤掉。
+    lab.write(&a, "src/big2.rs", &lines("y", 6));
+    lab.publish(&a, "src/big.rs", &lines("x", 6));
+    let calls = lab.tells(SPLIT);
+    assert!(
+        calls.last().unwrap().contains(&"--clear".to_string()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn docs_exclude_lock_and_binary() {
+    let lab = Lab::new("kinds");
+    lab.mock_agent();
+    small_limits(&lab);
+    lab.config("aigit-bigfile.exclude", "gen/");
+    lab.config("aigit-bigfile.exclude", "*.csv");
+    let a = lab.connect("a");
+    lab.write(&a, "gen/out.rs", &lines("g", 50));
+    lab.write(&a, "data.csv", &lines("d", 50));
+    lab.write(&a, "Cargo.lock", &lines("l", 50));
+    lab.write(&a, "blob.bin", &format!("\0{}", lines("b", 50)));
+    lab.publish(&a, "notes.md", &lines("n", 7));
+    let calls = lab.tells(KEY);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let text = text_of(&calls[0]).unwrap();
+    assert!(text.contains("`notes.md`：现在 7 行，上限 6 行"), "{text}");
+    for skipped in ["gen/out.rs", "data.csv", "Cargo.lock", "blob.bin"] {
+        assert!(!text.contains(skipped), "{skipped} 该跳过：{text}");
+    }
+    // 换了文档的通配：.md 不再算文档，按源码的上限 10 行，7 行不说了。
+    lab.config("aigit-bigfile.docs", "*.txt");
+    lab.publish(&a, "story.txt", &lines("s", 7));
+    let calls = lab.tells(KEY);
+    let text = text_of(calls.last().unwrap()).unwrap();
+    assert!(text.contains("`story.txt`：现在 7 行，上限 6 行"), "{text}");
+    assert!(!text.contains("notes.md"), "{text}");
+    // 上限写 0 关掉那一项。
+    lab.config("aigit-bigfile.docMaxLines", "0");
+    lab.publish(&a, "story.txt", &lines("s", 8));
+    assert!(
+        lab.tells(KEY)
+            .last()
+            .unwrap()
+            .contains(&"--clear".to_string())
+    );
+}
+
+#[test]
+fn without_aigit_agent_words_stay_in_status() {
+    let lab = Lab::new("no-agent");
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    let st = lab.status();
+    let notices = st["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{st}");
+    assert_eq!(notices[0]["key"], KEY);
+    assert_eq!(notices[0]["reason"], "no_agent");
+    assert_eq!(notices[0]["interrupt"], false);
+    assert!(notices[0]["text"].as_str().unwrap().contains("src/big.rs"));
+    lab.land(&a);
+    let st = lab.status();
+    let notices = st["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{st}");
+    assert_eq!(notices[0]["key"], SPLIT);
+    assert_eq!(notices[0]["interrupt"], true);
+    assert!(lab.bigfile(&["status"]).out.contains("没交出去的话"));
+}

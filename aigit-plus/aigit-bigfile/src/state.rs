@@ -15,13 +15,14 @@ use std::io::Write;
 const FORMAT: u32 = 1;
 const FILE: &str = "state.json";
 const LOCK: &str = "state.lock";
+pub const KEEP_CLOSED: usize = 50;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
     pub format: u32,
     /// 处理到的事件序号；同一个事件再给一次时认出来跳过。
     pub seq: i64,
-    /// 在途的改动。改动关掉（`closed`）就拿掉。
+    /// 在途的改动。改动关掉（`closed`）就拿掉，除非还有没交出去的插话（最多留 `KEEP_CLOSED` 个）。
     pub changes: BTreeMap<String, ChangeRec>,
     /// 正撞着的两边（`pair_key`）和撞上的文件，用来把两边各发的一次算成一次。
     pub pairs: BTreeMap<String, BTreeSet<String>>,
@@ -46,6 +47,25 @@ pub struct ChangeRec {
     pub crossed: BTreeMap<String, (u64, u64)>,
     /// 为撑过上限插过话的文件（每个文件只插一次），和插的话。
     pub splits: BTreeMap<String, Notice>,
+    /// 改动关掉的时间。关掉的只为还挂着的插话才还记着：文件降到上限以内时撤掉它，没交出去的给 `status` 看。
+    #[serde(default)]
+    pub closed: Option<i64>,
+}
+
+impl ChangeRec {
+    /// 还挂着（交了或没交出去、没撤掉）的插话。
+    pub fn live_splits(&self) -> impl Iterator<Item = (&String, &Notice)> {
+        self.splits
+            .iter()
+            .filter(|(_, n)| n.reason.as_deref() != Some("cleared"))
+    }
+
+    /// 还有没交出去、也没撤掉的插话。
+    pub fn kept_splits(&self) -> impl Iterator<Item = (&String, &Notice)> {
+        self.splits.iter().filter(|(p, n)| {
+            !n.sent && n.reason.as_deref() != Some("cleared") && self.crossed.contains_key(*p)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -162,9 +162,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     let mut notices = Vec::new();
     for (id, c) in &state.changes {
         let splits = c
-            .splits
-            .iter()
-            .filter(|(p, n)| c.crossed.contains_key(*p) && !n.sent)
+            .kept_splits()
             .map(|(p, n)| (crate::aigit::split_key(p), n));
         let main_note = c
             .notice

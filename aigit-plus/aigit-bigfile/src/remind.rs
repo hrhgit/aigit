@@ -124,13 +124,15 @@ fn notice(repo: &Repo, dir: Option<&str>, key: &str, interrupt: bool, text: Stri
     }
 }
 
-/// 按最新的一版更新夹带的那一条：换了话就交，没话了就撤。撑过上限的文件不再超了，为它插的话也撤掉。
-pub fn update(repo: &Repo, change: &str, rec: &mut ChangeRec, look: &Look) {
+/// 按最新的一版更新夹带的那一条：换了话就交，没话了就撤。
+/// 为撑过上限插过话的文件，这一版里降到上限以内（或者没了），插的话也撤掉。
+pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look: &Look) {
     let text = notice_text(look);
     let gone_splits: Vec<String> = rec
         .splits
         .iter()
-        .filter(|(p, n)| !look.crossed.contains_key(*p) && n.sent)
+        .filter(|(p, n)| n.sent && !look.crossed.contains_key(*p) && !look.grown.contains_key(*p))
+        .filter(|(p, _)| !still_over(repo, cfg, &rec.version, p))
         .map(|(p, _)| p.clone())
         .collect();
     let same = rec.notice.as_ref().map(|n| n.text.as_str()) == Some(text.as_str())
@@ -164,6 +166,42 @@ pub fn update(repo: &Repo, change: &str, rec: &mut ChangeRec, look: &Look) {
     }
 }
 
+/// 别的改动（包括已经关掉的）为撑过上限插的话：这一版把那个文件降到上限以内了，就撤掉。
+pub fn split_done_elsewhere(
+    repo: &Repo,
+    cfg: &Config,
+    recs: &mut BTreeMap<String, ChangeRec>,
+    change: &str,
+    version: &str,
+    paths: &BTreeSet<String>,
+) {
+    for (_, rec) in recs.iter_mut().filter(|(id, _)| id.as_str() != change) {
+        let done: Vec<String> = rec
+            .live_splits()
+            .filter(|(p, _)| paths.contains(*p))
+            .filter(|(p, _)| !still_over(repo, cfg, version, p))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in done {
+            if let (Some(dir), true) = (rec.dir.as_deref(), rec.splits[&path].sent) {
+                aigit::clear(repo, dir, &aigit::split_key(&path));
+            }
+            let n = rec.splits.get_mut(&path).expect("有");
+            n.sent = false;
+            n.reason = Some("cleared".to_string());
+        }
+    }
+}
+
+/// 这一版里这个文件还过着必须拆的上限吗。读不出来当成还过着，不乱撤。
+fn still_over(repo: &Repo, cfg: &Config, version: &str, path: &str) -> bool {
+    match crate::status::lines_on(repo, cfg, version, path) {
+        Ok(Some(n)) => cfg.limits(path).max > 0 && n > cfg.limits(path).max,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// 请求落地（回合结束、提交、验证通过这些收尾的时机）时，这一版里撑过上限的文件还超：
 /// 每个文件插一次话，请它收尾前拆开。
 pub fn split_on_land(
@@ -193,17 +231,12 @@ pub fn split_on_land(
     }
 }
 
-/// 改动结束：撤掉还挂着的话。
+/// 改动结束：撤掉夹带的那一条，它说的是这个改动改了什么。
+/// 为撑过上限插的话留着：文件进了主干还超，正该由刚写它的这个 agent 收尾前拆开。
 pub fn closed(repo: &Repo, rec: &ChangeRec) {
-    let Some(dir) = rec.dir.as_deref() else {
-        return;
-    };
-    if rec.notice.as_ref().is_some_and(|n| n.sent) {
+    if let (Some(dir), Some(n)) = (rec.dir.as_deref(), &rec.notice)
+        && n.sent
+    {
         aigit::clear(repo, dir, aigit::KEY);
-    }
-    for (path, n) in &rec.splits {
-        if n.sent {
-            aigit::clear(repo, dir, &aigit::split_key(path));
-        }
     }
 }

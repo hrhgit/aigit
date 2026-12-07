@@ -42,11 +42,13 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 // 读不出来的版本（对象没了）不挡后面的事件，只是这一版不提醒。
                 let look = remind::look(repo, &cfg, base, version).unwrap_or_default();
                 let rec = st.changes.entry(change.clone()).or_default();
+                rec.closed = None;
                 rec.version = version.to_string();
                 rec.base = base.to_string();
                 rec.paths = look.paths.clone();
                 rec.crossed = look.crossed.clone();
                 let paths = look.paths.clone();
+                remind::split_done_elsewhere(repo, &cfg, &mut st.changes, &change, version, &paths);
                 latest.insert(change, look);
                 hot::count_busy(st, &paths, day);
             }
@@ -73,7 +75,13 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                     continue;
                 };
                 // 先按这一批里更早的版本把夹带那一条更新好，再插话。
-                flush_one(repo, st.changes.get_mut(&change), &change, &mut latest);
+                flush_one(
+                    repo,
+                    &cfg,
+                    st.changes.get_mut(&change),
+                    &change,
+                    &mut latest,
+                );
                 let crossed =
                     crossed_at(repo, &cfg, st.changes.get(&change), version).unwrap_or_default();
                 if let Some(rec) = st.changes.get_mut(&change) {
@@ -81,10 +89,23 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 }
             }
             "closed" => {
-                latest.remove(&change);
-                if let Some(rec) = st.changes.remove(&change) {
-                    remind::closed(repo, &rec);
+                flush_one(
+                    repo,
+                    &cfg,
+                    st.changes.get_mut(&change),
+                    &change,
+                    &mut latest,
+                );
+                if let Some(rec) = st.changes.get_mut(&change) {
+                    remind::closed(repo, rec);
+                    rec.notice = None;
+                    rec.paths.clear();
+                    rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
+                    if rec.live_splits().next().is_none() {
+                        st.changes.remove(&change);
+                    }
                 }
+                forget_closed(st);
                 st.pairs
                     .retain(|k, _| !k.split('|').any(|side| side == change));
             }
@@ -93,7 +114,13 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
     }
     let changes: Vec<String> = latest.keys().cloned().collect();
     for change in changes {
-        flush_one(repo, st.changes.get_mut(&change), &change, &mut latest);
+        flush_one(
+            repo,
+            &cfg,
+            st.changes.get_mut(&change),
+            &change,
+            &mut latest,
+        );
     }
     if today > 0 {
         st.prune(today, KEEP_DAYS.max(cfg.days as i64));
@@ -104,12 +131,13 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
 /// 按这个改动在这一批里最新的一版更新夹带的那一条。
 fn flush_one(
     repo: &Repo,
+    cfg: &Config,
     rec: Option<&mut ChangeRec>,
     change: &str,
     latest: &mut BTreeMap<String, crate::remind::Look>,
 ) {
     if let (Some(rec), Some(look)) = (rec, latest.remove(change)) {
-        remind::update(repo, change, rec, &look);
+        remind::update(repo, cfg, change, rec, &look);
     }
 }
 
@@ -127,4 +155,21 @@ fn crossed_at(
         return Ok(BTreeMap::new());
     };
     Ok(remind::look(repo, cfg, &base, version)?.crossed)
+}
+
+/// 关掉的改动最多留这么多个，最早关掉的先丢。
+fn forget_closed(st: &mut crate::state::State) {
+    let mut closed: Vec<(i64, String)> = st
+        .changes
+        .iter()
+        .filter_map(|(id, c)| c.closed.map(|t| (t, id.clone())))
+        .collect();
+    if closed.len() <= state::KEEP_CLOSED {
+        return;
+    }
+    closed.sort();
+    let extra = closed.len() - state::KEEP_CLOSED;
+    for (_, id) in closed.into_iter().take(extra) {
+        st.changes.remove(&id);
+    }
 }
