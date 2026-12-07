@@ -1,0 +1,177 @@
+//! 插件自己记的东西：数据目录下 `bigfile/state.json` 一个文件。
+//!
+//! 照 git 写 index 的办法：拿着旁边的锁（操作系统的文件锁，进程死了自动放开）
+//! 写一个新文件再改名换上，读的人只会看到整份旧的或整份新的。
+//! 回答 `on-event` 之前先落盘，因为回答出去就是说“接住了”。
+//! 读不出来的（截断、格式号不对）挪成 `state.json.bad`，从头记，`recovered` 记下时间。
+
+use crate::Result;
+use crate::git::Repo;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
+
+const FORMAT: u32 = 1;
+const FILE: &str = "state.json";
+const LOCK: &str = "state.lock";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct State {
+    pub format: u32,
+    /// 处理到的事件序号；同一个事件再给一次时认出来跳过。
+    pub seq: i64,
+    /// 在途的改动。改动关掉（`closed`）就拿掉。
+    pub changes: BTreeMap<String, ChangeRec>,
+    /// 正撞着的两边（`pair_key`）和撞上的文件，用来把两边各发的一次算成一次。
+    pub pairs: BTreeMap<String, BTreeSet<String>>,
+    /// 每个文件的热度。
+    pub files: BTreeMap<String, FileRec>,
+    /// 状态文件读不出来、从头记的时间。
+    pub recovered: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ChangeRec {
+    /// 最新的一版和它的基线。
+    pub version: String,
+    pub base: String,
+    /// 这一版相对基线改过的文件。
+    pub paths: BTreeSet<String>,
+    /// 上次找到的工作目录。
+    pub dir: Option<String>,
+    /// 夹在工具返回里的那一条（键 `aigit-bigfile`）。
+    pub notice: Option<Notice>,
+    /// 撑过上限的文件：路径 → 行数和上限。
+    pub crossed: BTreeMap<String, (u64, u64)>,
+    /// 为撑过上限插过话的文件（每个文件只插一次），和插的话。
+    pub splits: BTreeMap<String, Notice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    pub text: String,
+    pub interrupt: bool,
+    /// 交给了 `aigit agent tell`。
+    pub sent: bool,
+    /// 没交出去的原因：`no_dir`（找不到工作目录）、`no_agent`（没装 aigit-agent 或它出错）。
+    pub reason: Option<String>,
+    pub since: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FileRec {
+    /// 按天（Unix 时间除以 86400）记：同时在改它的改动最多几个。
+    pub busy: BTreeMap<i64, u32>,
+    /// 每次撞上记一条。
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hit {
+    pub day: i64,
+    /// `tail`、`spot`、`scattered`，再试合没合出冲突标记时是 `unknown`。
+    pub kind: String,
+    /// 撞在哪一段：冲突标记上面最近的一行提纲（`spot` 才有）。
+    pub region: Option<String>,
+    /// 两边都只是在同一处插了几行，没删也没改别的。
+    pub inserts: bool,
+    /// 和主干撞的。
+    pub main: bool,
+}
+
+/// 两个改动撞上，两边各发一次事件，按无序的一对记；和主干撞记成 `<改动>|main`。
+pub fn pair_key(change: &str, with: Option<&str>) -> String {
+    match with {
+        None => format!("{change}|main"),
+        Some(other) if other < change => format!("{other}|{change}"),
+        Some(other) => format!("{change}|{other}"),
+    }
+}
+
+/// 拿着锁的状态。
+pub struct Locked {
+    pub state: State,
+    repo: Repo,
+    _lock: File,
+}
+
+impl Locked {
+    /// 写回去：新文件落盘后改名换上。
+    pub fn save(&self) -> Result<()> {
+        let dir = &self.repo.state_dir;
+        let tmp = dir.join(format!("{FILE}.tmp"));
+        let mut f = File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec(&self.state)?)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, dir.join(FILE))?;
+        Ok(())
+    }
+}
+
+/// 拿锁、读出来。
+pub fn lock(repo: &Repo) -> Result<Locked> {
+    fs::create_dir_all(&repo.state_dir)?;
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(repo.state_dir.join(LOCK))?;
+    lock.lock()?;
+    Ok(Locked {
+        state: read(repo)?,
+        repo: repo.clone(),
+        _lock: lock,
+    })
+}
+
+/// 只读：不拿锁（换上是整份的），读不出来时当成空的。
+pub fn read(repo: &Repo) -> Result<State> {
+    let path = repo.state_dir.join(FILE);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(State {
+                format: FORMAT,
+                ..State::default()
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match serde_json::from_slice::<State>(&bytes) {
+        Ok(s) if s.format == FORMAT => Ok(s),
+        _ => {
+            let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
+            Ok(State {
+                format: FORMAT,
+                recovered: Some(crate::now()),
+                ..State::default()
+            })
+        }
+    }
+}
+
+impl State {
+    /// 丢掉 `keep_days` 天以前的热度，文件不随时间一直变大。
+    pub fn prune(&mut self, today: i64, keep_days: i64) {
+        let oldest = today - keep_days;
+        for rec in self.files.values_mut() {
+            rec.busy.retain(|&d, _| d >= oldest);
+            rec.hits.retain(|h| h.day >= oldest);
+        }
+        self.files
+            .retain(|_, r| !r.busy.is_empty() || !r.hits.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pair_key;
+
+    #[test]
+    fn pairs_are_unordered() {
+        assert_eq!(pair_key("b", Some("a")), pair_key("a", Some("b")));
+        assert_eq!(pair_key("a", None), "a|main");
+    }
+}
