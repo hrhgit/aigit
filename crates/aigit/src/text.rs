@@ -70,6 +70,14 @@ fn entry_state(state: &str) -> &str {
 }
 
 pub(crate) fn entry_line(e: &Value) -> String {
+    if e["to"].is_string() {
+        return format!(
+            "第 {} 号  把主干退回到 {}  {}",
+            e["entry"],
+            short(&e["to"]),
+            entry_state(s(&e["state"]))
+        );
+    }
     let mut line = format!(
         "第 {} 号  改动 {}  版本 {}  {}",
         e["entry"],
@@ -110,6 +118,11 @@ pub(crate) fn event_line(e: &Value) -> String {
         "conflict_found" => format!("和改动 {} 冲突：{}", short(&d["with"]), paths(&d["paths"])),
         "conflict_cleared" if d["with"].is_null() => "和主干的冲突没有了".to_string(),
         "conflict_cleared" => format!("和改动 {} 的冲突没有了", short(&d["with"])),
+        "enqueued" if !d["to"].is_null() => format!(
+            "请求把主干退回到 {}（第 {} 号）",
+            short(&d["to"]),
+            d["entry"]
+        ),
         "enqueued" if !d["reverts"].is_null() => {
             format!(
                 "请求撤回落地 {}（第 {} 号）",
@@ -143,6 +156,13 @@ pub(crate) fn event_line(e: &Value) -> String {
         "noop" => format!("第 {} 号：内容已经在主干里", d["entry"]),
         "canceled" => format!("第 {} 号已取消", d["entry"]),
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
+        "landings_dropped" => {
+            let n = d["landings"].as_array().map_or(0, Vec::len);
+            let k = d["carriers"].as_array().map_or(0, Vec::len);
+            format!(
+                "主干被 git 退回，丢下了 {n} 次落地；{k} 个进行中的改动并过这些内容，下次落地会带回主干"
+            )
+        }
         "main_advanced" if d["rewritten"] == true => {
             format!("主干被改写，现在在 {}", short(&d["to"]))
         }
@@ -187,6 +207,25 @@ fn mirror_line(m: &Value) -> Option<String> {
     }
 }
 
+/// Landings main was put back from that this directory still has.
+fn carried_line(carried: &Value) -> Option<String> {
+    let list = carried.as_array().filter(|l| !l.is_empty())?;
+    let mut files: Vec<&str> = list
+        .iter()
+        .flat_map(|c| c["paths"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    let commits: Vec<String> = list.iter().map(|c| short(&c["landing"])).collect();
+    Some(format!(
+        "这个目录带着主干上已经被退掉的 {} 次落地的内容（{}），下次落地会把它们带回主干。不要的话，在这里 git revert --no-edit {} 把它们去掉再落地；要留着就不用管。",
+        list.len(),
+        files.join("、"),
+        commits.join(" ")
+    ))
+}
+
 pub(crate) fn work_text(r: &Value) -> String {
     let mut lines = vec![];
     let st = &r["status"];
@@ -226,6 +265,7 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
     }
     lines.extend(mirror_line(&r["mirror"]));
+    lines.extend(carried_line(&r["carried"]));
     if let Some(why) = r["main_hook"]["why"].as_str() {
         lines.push(format!("未安装 post-commit 钩子：{why}。"));
     }

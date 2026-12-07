@@ -101,6 +101,12 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
     if noted {
         wd.save()?;
     }
+    // Landings main was put back from with git that this directory took in
+    // (HEAD, or a main it is part way through taking in): its next landing
+    // brings them back.
+    let mut heads = vec![wd.head()?];
+    heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
+    let carried = aigit_core::dropped::carried(store, &heads, &main)?;
     Ok(json!({
         "workdir": wd.root.to_string_lossy(),
         "branch": wd.branch()?,
@@ -115,6 +121,7 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "closed": out.closed.map(|c| c.1),
         "status": status,
         "events": events,
+        "carried": carried,
         // From when the center took a directory off the branch main. It no
         // longer does; kept for programs that read it. Can go when the
         // output is next given a new version.

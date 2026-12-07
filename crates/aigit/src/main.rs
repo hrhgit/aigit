@@ -1,9 +1,11 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
+mod backhook;
 mod mainhook;
 mod mirror;
 mod notes;
 mod plugin;
+mod revert;
 mod text;
 mod workdir;
 
@@ -79,6 +81,21 @@ enum Cmd {
         #[command(flatten)]
         describe: Describe,
     },
+    /// 撤回一次落地，或者把主干退回到某个提交（主干的历史不改，加一个撤回提交）
+    Revert {
+        /// 要撤回的落地：主干上的落地提交，或者改动号（撤它最近一次还算数的落地）
+        #[arg(conflicts_with = "to", required_unless_present = "to")]
+        what: Option<String>,
+        /// 把主干退回到这个提交的内容；它要在主干的第一父提交这条线上
+        #[arg(long, value_name = "提交")]
+        to: Option<String>,
+        /// 撤回提交的说明
+        #[arg(short, long)]
+        message: Option<String>,
+        /// 排上队就返回，不等结果
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// 看这个目录和它的改动现在怎么样
     Status,
     /// 从现在起算另一个改动
@@ -132,7 +149,11 @@ enum Cmd {
     Request,
     /// git post-commit 钩子内部入口
     #[command(hide = true)]
-    MainHook,
+    MainHook {
+        /// git reference-transaction 钩子：分支移动之后
+        #[arg(long)]
+        moved: bool,
+    },
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -179,7 +200,7 @@ fn main() {
     let requesting = matches!(cli.cmd, Cmd::Request);
     let as_json = cli.json || requesting;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
-    let is_hook = matches!(cli.cmd, Cmd::MainHook);
+    let is_hook = matches!(cli.cmd, Cmd::MainHook { .. });
     // The command that hands events over does not start another of itself.
     let handing = matches!(
         cli.cmd,
@@ -240,6 +261,12 @@ fn main() {
         for error in store.take_refresh_errors() {
             eprintln!("aigit: 没能重算冲突：{}", error.message);
         }
+        // Main was found put back from landings, and nobody was told.
+        for said in store.take_dropped() {
+            if let Some(text) = backhook::dropped_text(&store, &said) {
+                eprintln!("{text}");
+            }
+        }
     }
     std::process::exit(code);
 }
@@ -281,7 +308,7 @@ fn run(
 ) -> Result<Out> {
     // The git post-commit hook exits quietly when invoked inside a git that
     // aigit itself started, and never fails the already-finished commit.
-    if matches!(cli.cmd, Cmd::MainHook) {
+    if let Cmd::MainHook { moved } = cli.cmd {
         if std::env::var_os(git::NESTED).is_some() {
             return out(json!({"action": "skip", "reason": "nested"}), "");
         }
@@ -291,6 +318,7 @@ fn run(
             .map(std::path::absolute)
             .unwrap_or_else(std::env::current_dir)
         {
+            Ok(dir) if moved => backhook::run(&dir),
             Ok(dir) => mainhook::run(&dir),
             Err(e) => {
                 eprintln!("aigit: 提交后钩子没能确定当前目录：{e}");
@@ -432,6 +460,24 @@ fn run(
             )?;
             value["mirror"] = mirror::state(store)?;
             let text = land_text(&value);
+            Ok(Out { value, text, code })
+        }
+        Cmd::Revert {
+            what,
+            to,
+            message,
+            no_wait,
+        } => {
+            let store = center()?;
+            let (value, code) = revert::run(
+                store,
+                &dir,
+                what.as_deref(),
+                to.as_deref(),
+                message.as_deref().unwrap_or(""),
+                !no_wait,
+            )?;
+            let text = revert::text(&value);
             Ok(Out { value, text, code })
         }
         Cmd::Status => {
@@ -653,7 +699,7 @@ fn run(
             }
             out(r, "")
         }
-        Cmd::MainHook => unreachable!("handled before nested check"),
+        Cmd::MainHook { .. } => unreachable!("handled before nested check"),
         Cmd::External(args) => {
             if std::env::var_os("AIGIT_NO_RUNNER").is_none()
                 && let Ok(found) = Store::common_dir(&dir)

@@ -4,8 +4,9 @@
 //! sure of that). The CLI starts a short-lived runner when it finds work.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
-use crate::git::Ident;
+use crate::git::{Ident, Merge};
 use crate::hook;
+use crate::rollback;
 use crate::store::{MAIN, Store, event, failpoint, now, test_pause};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -32,7 +33,9 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
     Ok(db
         .query_row(
             "SELECT id, change_id, version, message, state, reason, detail, candidate, main_at, attempts, enqueued, updated,
-                    (SELECT landing FROM reverts WHERE entry=queue.id)
+                    (SELECT landing FROM reverts WHERE entry=queue.id),
+                    (SELECT target FROM rollbacks WHERE entry=queue.id),
+                    (SELECT upto FROM rollbacks WHERE entry=queue.id)
              FROM queue WHERE id=?1",
             [id],
             |r| {
@@ -43,6 +46,7 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
                     "main_at": r.get::<_, Option<String>>(8)?, "attempts": r.get::<_, i64>(9)?,
                     "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
                     "reverts": r.get::<_, Option<String>>(12)?,
+                    "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
                 }))
             },
         )
@@ -311,6 +315,12 @@ struct Entry {
     attempts: i64,
 }
 
+/// The change an entry's events are about: none for one that puts main
+/// back, which is about no one change.
+fn said_of(e: &Entry) -> Option<&str> {
+    Some(e.change.as_str()).filter(|c| !c.is_empty())
+}
+
 struct Version {
     latest: Latest,
     who: Ident,
@@ -326,7 +336,7 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
         )?;
         if n > 0 {
             let data = json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
-            event(db, state, Some(&e.change), data)?;
+            event(db, state, said_of(e), data)?;
         }
         Ok(())
     })
@@ -371,6 +381,9 @@ fn step(store: &Store, id: i64) -> Result<()> {
         })
         .optional()?;
     let Some(e) = entry else { return Ok(()) }; // landed or canceled meanwhile
+    if let Some(back) = rollback::of(db, id)? {
+        return step_rollback(store, &e, back, &main);
+    }
     let reverts: Option<String> = db
         .query_row("SELECT landing FROM reverts WHERE entry=?1", [id], |r| {
             r.get(0)
@@ -424,12 +437,14 @@ fn step(store: &Store, id: i64) -> Result<()> {
         },
     };
     let main_tree = store.git.tree_of(&main)?;
-    let (merged, message, who) = match &reverts {
-        None => (
-            conflict::merge_onto(store, &v.latest, &main_tree)?,
-            landing_message(&e, &v),
-            v.who.clone(),
-        ),
+    let made = match &reverts {
+        None => Made {
+            merged: conflict::merge_onto(store, &v.latest, &main_tree)?,
+            message: landing_message(&e, &v),
+            who: v.who.clone(),
+            extra: json!({"reverts": null}),
+            always: false,
+        },
         Some(landing) => {
             // Main's history says what is in effect. A landing that is no
             // longer on it, or that was taken back already, leaves nothing to undo.
@@ -459,27 +474,85 @@ fn step(store: &Store, id: i64) -> Result<()> {
                 .optional()?
                 .unwrap_or_default();
             // What the landing did, the other way round, onto main as it is now.
-            (
-                store.merge3(&landed.tree, &before, &main_tree)?,
-                revert_message(&e, &title, landing),
-                store.git.ident(),
-            )
+            Made {
+                merged: store.merge3(&landed.tree, &before, &main_tree)?,
+                message: revert_message(&e, &title, landing),
+                who: store.git.ident(),
+                extra: json!({"reverts": landing}),
+                // A landing whose changes are out of main already (undone by
+                // hand) is still taken back by a commit that says so, if one
+                // with no changes: main's history is what says that the
+                // change is open again.
+                always: true,
+            }
         }
     };
+    try_land(store, &e, &v, &main, &main_tree, made)
+}
+
+/// A request to put main back to a commit (`rollback.rs`): its candidate is
+/// made there; the rest goes as for any other.
+fn step_rollback(store: &Store, e: &Entry, back: rollback::Back, main: &str) -> Result<()> {
+    let main_tree = store.git.tree_of(main)?;
+    let made = match rollback::make(store, &e.message, &back, main, &main_tree)? {
+        Ok(made) => made,
+        Err((state, reason, detail)) => return finish(store, e, state, reason, detail),
+    };
+    // It is about no one change and no version: the hook is told what it puts back.
+    let v = Version {
+        latest: Latest {
+            change: String::new(),
+            version: String::new(),
+            seq: 0,
+            tree: String::new(),
+            base: back.upto,
+        },
+        who: store.git.ident(),
+        title: String::new(),
+        labels: Value::Null,
+    };
+    try_land(store, e, &v, main, &main_tree, made)
+}
+
+/// What a request comes to on main as it is now: the content and message
+/// of its candidate, by whom, what the hook is told besides, and whether
+/// it is made even when it changes nothing.
+pub(crate) struct Made {
+    pub merged: Merge,
+    pub message: String,
+    pub who: Ident,
+    pub extra: Value,
+    pub always: bool,
+}
+
+/// Make the candidate, ask the hook, land it.
+fn try_land(
+    store: &Store,
+    e: &Entry,
+    v: &Version,
+    main: &str,
+    main_tree: &str,
+    made: Made,
+) -> Result<()> {
+    let Made {
+        merged,
+        message,
+        who,
+        extra,
+        always,
+    } = made;
+    let main = main.to_string();
     if !merged.clean() {
         return finish(
             store,
-            &e,
+            e,
             "rejected",
             "conflict",
             json!({"paths": merged.conflicts, "main": main}),
         );
     }
-    // A landing whose changes are out of main already (undone by hand) is
-    // still taken back by a commit that says so, if one with no changes:
-    // main's history is what says that the change is open again.
-    if merged.tree == main_tree && reverts.is_none() {
-        return finish(store, &e, "noop", "empty", json!({"main": main}));
+    if merged.tree == main_tree && !always {
+        return finish(store, e, "noop", "empty", json!({"main": main}));
     }
     let candidate = store
         .git
@@ -498,14 +571,14 @@ fn step(store: &Store, id: i64) -> Result<()> {
         )?;
         if n > 0 {
             let data = json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});
-            event(db, "candidate", Some(&e.change), data)?;
+            event(db, "candidate", said_of(e), data)?;
         }
         Ok(n > 0)
     })?;
     if claimed {
         failpoint("after_candidate");
-        let trees = [main_tree.as_str(), merged.tree.as_str()];
-        let (decision, by) = ask_hook(store, &e, &v, &main, &candidate, trees, reverts.as_deref())?;
+        let trees = [main_tree, merged.tree.as_str()];
+        let (decision, by) = ask_hook(store, e, v, &main, &candidate, trees, &extra)?;
         // Which plugin said so, when it was one and not the file in `hooks/`.
         let said = |why: &str| {
             let mut said = json!({"message": why});
@@ -519,7 +592,7 @@ fn step(store: &Store, id: i64) -> Result<()> {
             Decision::Deny(why) => {
                 let mut detail = said(&why);
                 detail["candidate"] = json!(candidate);
-                finish(store, &e, "rejected", "hook", detail)?
+                finish(store, e, "rejected", "hook", detail)?
             }
             Decision::Pending(why) => store.write(|db| {
                 let n = db.execute(
@@ -530,7 +603,7 @@ fn step(store: &Store, id: i64) -> Result<()> {
                     let mut data = said(&why);
                     data["entry"] = json!(e.id);
                     data["version"] = json!(e.version);
-                    event(db, "waiting", Some(&e.change), data)?;
+                    event(db, "waiting", said_of(e), data)?;
                 }
                 Ok(())
             })?,
@@ -560,7 +633,7 @@ fn step(store: &Store, id: i64) -> Result<()> {
                         return Ok(());
                     }
                     if !landed && e.attempts + 1 >= MAX_ATTEMPTS {
-                        finish(store, &e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;
+                        finish(store, e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;
                     } else if !landed {
                         store.write(|db| {
                             db.execute("UPDATE queue SET state='queued', updated=?2 WHERE id=?1 AND state='landing'", params![e.id, now()])?;
@@ -639,7 +712,7 @@ fn ask_hook(
     main: &str,
     candidate: &str,
     trees: [&str; 2],
-    reverts: Option<&str>,
+    extra: &Value,
 ) -> Result<(Decision, String)> {
     let asked = hook::programs(store, POINT, KEY)?;
     if asked.is_empty() {
@@ -655,13 +728,17 @@ fn ask_hook(
         })
         .optional()?
         .unwrap_or_default();
-    let input = json!({
+    let mut input = json!({
         "stage": "land", "entry": e.id, "attempt": e.attempts + 1,
         "change": {"id": e.change, "title": title, "name": v.who.name, "labels": v.labels},
         "version": e.version, "base": v.latest.base, "main": main,
-        "candidate": candidate, "tree": tree, "paths": paths, "reverts": reverts,
-    })
-    .to_string();
+        "candidate": candidate, "tree": tree, "paths": paths,
+    });
+    // What it takes back, for a request that does.
+    for (k, val) in extra.as_object().into_iter().flatten() {
+        input[k] = val.clone();
+    }
+    let input = input.to_string();
     for program in &asked {
         // What a plugin says is passed on under its name; the file in
         // `hooks/` speaks for itself, as it did when it was the only one.

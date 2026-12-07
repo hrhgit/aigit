@@ -58,6 +58,17 @@ pub fn caught_up(paths: &[String]) -> String {
     )
 }
 
+/// Main was put back with git, and this directory still has what was
+/// taken out: its next landing brings it back.
+pub fn dropped(paths: &[String], commits: &[String]) -> String {
+    let commits: Vec<&str> = commits.iter().map(|c| &c[..12.min(c.len())]).collect();
+    format!(
+        "主干被人用 git 退回去了，你的目录里还带着被退掉的内容（{}），下次进主干时会把它们带回去。不要这些内容的话，提交手上的修改，再运行 `git revert --no-edit {}` 把它们去掉；要留着就不用管。",
+        files(paths),
+        commits.join(" ")
+    )
+}
+
 /// What a landing was asked for by.
 fn by(signal: &str) -> &'static str {
     match signal {

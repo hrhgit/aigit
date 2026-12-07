@@ -4,7 +4,10 @@
 //! is written to the disk before the batch is acknowledged.
 
 use super::run::{Aigit, now};
-use super::state;
+use super::{state, words};
+
+/// The key of the note on landings main was put back from.
+const DROPPED: &str = "dropped";
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -23,6 +26,7 @@ fn wanted(kind: &str) -> bool {
             | "reverted"
             | "closed"
             | "main_advanced"
+            | "landings_dropped"
     )
 }
 
@@ -60,7 +64,41 @@ pub fn on_event() -> i32 {
             return 1;
         }
     }
+    let dropped = events.iter().filter(|e| e["kind"] == "landings_dropped");
+    for carrier in dropped.flat_map(|e| {
+        e["data"]["carriers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }) {
+        if tell_dropped(&data, &cwd, &carrier).is_err() {
+            return 1;
+        }
+    }
     0
+}
+
+/// Main was put back with git and the directory of a change took in what
+/// was dropped: a note, not an interruption, on what it carries and what
+/// to do if it does not want it.
+fn tell_dropped(data: &Path, cwd: &Path, carrier: &Value) -> Result<(), String> {
+    let Some(change) = carrier["change"].as_str() else {
+        return Ok(());
+    };
+    let strings = |v: &Value| -> Vec<String> {
+        let all = v.as_array().into_iter().flatten();
+        all.filter_map(|s| s.as_str().map(str::to_string)).collect()
+    };
+    let (paths, commits) = (strings(&carrier["paths"]), strings(&carrier["landings"]));
+    let one = BTreeSet::from([change.to_string()]);
+    for dir in concerned(data, cwd, false, &one) {
+        let mut locked = state::lock(data, &dir)?;
+        locked
+            .state
+            .say(DROPPED, false, words::dropped(&paths, &commits));
+        locked.save(true)?;
+    }
+    Ok(())
 }
 
 /// Directories with an agent's state that the events concern.

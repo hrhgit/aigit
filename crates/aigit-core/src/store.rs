@@ -16,6 +16,9 @@ pub struct Store {
     pub dir: PathBuf,
     pub db: Connection,
     refresh_errors: RefCell<Vec<Error>>,
+    /// What this process found main was put back from (`dropped.rs`), for
+    /// the command to tell whoever runs it.
+    dropped: RefCell<Vec<Value>>,
     /// The highest queue number handed out by the write under way, to be
     /// made durable once it has committed (`durable_entry`).
     entry_pending: Cell<i64>,
@@ -50,6 +53,10 @@ CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dropped(
+  landing TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
+  paths TEXT NOT NULL, main TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -253,6 +260,10 @@ struct Seen {
     rewritten: bool,
     /// The commits to read: the new ones, or after a rewrite all of them.
     commits: Vec<Logged>,
+    /// After a rewrite: the landings main no longer has, and the open
+    /// changes that have taken them in.
+    lost: Vec<crate::dropped::Lost>,
+    carriers: Vec<Value>,
 }
 
 /// Main was found missing: it starts where `branch` is. Git is asked to make
@@ -359,6 +370,7 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::new(Vec::new()),
+            dropped: RefCell::new(Vec::new()),
             entry_pending: Cell::new(0),
             main_branch: branch,
         };
@@ -395,6 +407,7 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::new(Vec::new()),
+            dropped: RefCell::new(Vec::new()),
             entry_pending: Cell::new(0),
             main_branch,
         })
@@ -564,6 +577,8 @@ impl Store {
             last,
             rewritten: false,
             commits: vec![],
+            lost: vec![],
+            carriers: vec![],
         };
         let Some(last) = seen.last.clone().filter(|l| *l != seen.main) else {
             return Ok(seen);
@@ -582,6 +597,8 @@ impl Store {
         if !continues {
             seen.rewritten = true;
             seen.commits = self.git.log_first_parent(None, &seen.main)?;
+            seen.lost = crate::dropped::find(self, &seen.commits, &seen.main)?;
+            seen.carriers = crate::dropped::carriers(self, &seen.lost, &seen.main)?;
         }
         Ok(seen)
     }
@@ -613,11 +630,25 @@ impl Store {
         let taken: HashSet<String> = seen
             .commits
             .iter()
-            .filter_map(|c| trailers(&c.message, "Aigit-Revert").pop())
+            .flat_map(|c| trailers(&c.message, "Aigit-Revert"))
             .collect();
         for c in &seen.commits {
-            if let Some(landing) = trailers(&c.message, "Aigit-Revert").pop() {
-                if !taken_back(db, &c.id, &landing, &undone)? {
+            // Main put back to an earlier commit (`rollback.rs`): one commit
+            // takes back every landing it names.
+            let rollback = !trailers(&c.message, crate::rollback::TRAILER).is_empty();
+            if rollback {
+                db.execute(
+                    "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
+                    params![now(), c.id],
+                )?;
+            }
+            let reverts = trailers(&c.message, "Aigit-Revert");
+            if rollback || !reverts.is_empty() {
+                let mut any = false;
+                for landing in &reverts {
+                    any |= taken_back(db, &c.id, landing, &undone)?;
+                }
+                if !any && !rollback {
                     external += 1;
                 }
                 continue;
@@ -633,6 +664,8 @@ impl Store {
                 params![c.id, change, version, now()],
             )?;
             if added > 0 {
+                // Back in main: no longer one it was put back from.
+                db.execute("DELETE FROM dropped WHERE landing=?1", [&c.id])?;
                 // The entry whose candidate this commit is has landed, whatever its
                 // state says: it may have been canceled a moment too late.
                 db.execute(
@@ -667,6 +700,15 @@ impl Store {
             let data = json!({"from": seen.last, "to": seen.main, "external": external, "rewritten": seen.rewritten});
             event(db, "main_advanced", None, data)?;
         }
+        if let Some(said) = crate::dropped::record(
+            db,
+            &seen.lost,
+            &seen.carriers,
+            seen.last.as_deref(),
+            &seen.main,
+        )? {
+            self.dropped.borrow_mut().push(said);
+        }
         db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
         db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
         meta_set(db, "last_main", &seen.main)?;
@@ -688,6 +730,12 @@ impl Store {
     /// Advisory failures after main was recorded, for the caller to report.
     pub fn take_refresh_errors(&self) -> Vec<Error> {
         self.refresh_errors.take()
+    }
+
+    /// The `landings_dropped` events this process recorded: main was found
+    /// put back with git from landings that others may bring back.
+    pub fn take_dropped(&self) -> Vec<Value> {
+        self.dropped.take()
     }
 
     /// The kernel's single merge, remembered: the same three trees always give the same answer.

@@ -245,7 +245,7 @@ enum Followed {
 /// them. Left out: the repository itself when it is bare, and a work tree
 /// whose directory is gone (git says it can be pruned), unless it is locked:
 /// that is how one on a disk that is not always there is marked.
-fn worktrees(store: &Store) -> Result<Vec<(String, Option<String>)>> {
+pub(crate) fn worktrees(store: &Store) -> Result<Vec<(String, Option<String>)>> {
     let listed = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
     let mut found = vec![];
     // A group of lines for each work tree, and an empty line after it.

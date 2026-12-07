@@ -1,0 +1,202 @@
+//! `aigit revert --to`: main put back to a commit by one commit of its own
+//! (docs/core/merge.md, "退回到某个提交").
+use crate::common::Lab;
+use serde_json::{Value, json};
+
+/// Land line `n` from a new directory and wait for it; returns the change.
+fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {
+    let w = lab.connect(name);
+    lab.set_line(&w, "f.txt", n, text);
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    r["entry"]["change"].as_str().unwrap().to_string()
+}
+
+/// Ask without waiting and with no runner started: the test runs the queue.
+fn ask_to(lab: &Lab, to: &str) -> i64 {
+    let r = lab.quiet(&lab.repo(), &["revert", "--no-wait", "--to", to]);
+    r["entry"]["entry"].as_i64().unwrap()
+}
+
+fn run(lab: &Lab) {
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+}
+
+fn state(lab: &Lab, change: &str) -> Value {
+    lab.quiet(&lab.repo(), &["show", change])["change"]["state"].clone()
+}
+
+fn tree(lab: &Lab, commit: &str) -> String {
+    lab.git(&lab.repo(), &["rev-parse", &format!("{commit}^{{tree}}")])
+}
+
+/// The hook keeps a request that puts main back waiting until `go` is
+/// there; everything else it lets through.
+fn hold_rollbacks(lab: &Lab) -> std::path::PathBuf {
+    let go = lab.root.join("go");
+    lab.hook(&format!(
+        "if grep -q '\"landings\"' && [ ! -e '{}' ]; then echo '{{\"decision\":\"pending\",\"reason\":\"later\"}}'; fi",
+        go.display()
+    ));
+    go
+}
+
+#[test]
+fn main_is_put_back_by_one_commit_and_every_landing_is_taken_back() {
+    let lab = Lab::new("to-back");
+    let start = lab.main();
+    let c1 = land(&lab, "w1", 2, "two");
+    lab.settle();
+    // A commit made with git on the branch main is in that stretch too.
+    let repo = lab.repo();
+    lab.set_line(&repo, "f.txt", 5, "five");
+    lab.git(&repo, &["commit", "-q", "-am", "by git"]);
+    let c2 = land(&lab, "w2", 8, "eight");
+    lab.settle();
+    let commits = lab.commits_on_main();
+    let r = lab.ok(&repo, &["revert", "--to", &start]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(r["entry"]["to"], start.as_str());
+    assert_eq!(r["main"], lab.main().as_str());
+    assert_eq!(
+        lab.commits_on_main(),
+        commits + 1,
+        "one commit, history kept"
+    );
+    assert_eq!(
+        tree(&lab, &lab.main()),
+        tree(&lab, &start),
+        "{}",
+        lab.on_main("f.txt")
+    );
+    for c in [&c1, &c2] {
+        assert_eq!(lab.count("reverted", Some(c)), 1, "{c}");
+        assert_eq!(state(&lab, c), "open", "reopened");
+    }
+    let said = lab.text(&repo, &["revert", "--to", &start]);
+    assert!(said.contains("没有要退的"), "{said}");
+}
+
+#[test]
+fn a_commit_off_the_first_parent_line_is_refused() {
+    let lab = Lab::new("to-off");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    lab.settle();
+    let repo = lab.repo();
+    let main = lab.main();
+    let t = tree(&lab, &main);
+    let aside = lab.git(&repo, &["commit-tree", &t, "-p", &start, "-m", "aside"]);
+    let r = lab.run(&repo, &["revert", "--to", &aside], &[], None);
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert_eq!(r.json["error"], "not_on_main", "{}", r.out);
+    // On a merge's second-parent side is not on the line either.
+    let merged = lab.git(
+        &repo,
+        &["commit-tree", &t, "-p", &main, "-p", &aside, "-m", "m"],
+    );
+    lab.git(&repo, &["merge", "-q", "--ff-only", &merged]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.main(), merged);
+    let r = lab.run(&repo, &["revert", "--to", &aside], &[], None);
+    assert_eq!(r.json["error"], "not_on_main", "{}", r.out);
+    let r = lab.run(&repo, &["revert", "--to", &merged], &[], None);
+    assert_eq!(r.json["error"], "empty", "{}", r.out);
+    assert!(
+        lab.entries().iter().all(|e| e["to"].is_null()),
+        "nothing queued"
+    );
+}
+
+#[test]
+fn what_lands_after_the_request_stays() {
+    let lab = Lab::new("to-later");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    lab.settle();
+    let go = hold_rollbacks(&lab);
+    let id = ask_to(&lab, &start);
+    run(&lab);
+    assert_eq!(lab.entry(id)["state"], "waiting");
+    // Another lands after the request, before it is done.
+    land(&lab, "w2", 8, "eight");
+    lab.settle();
+    std::fs::write(&go, "").unwrap();
+    lab.quiet(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    run(&lab);
+    assert_eq!(lab.entry(id)["state"], "landed", "{}", lab.entry(id));
+    assert_eq!(lab.main_line("f.txt", 2), "2", "put back");
+    assert_eq!(lab.main_line("f.txt", 8), "eight", "the later one stays");
+}
+
+#[test]
+fn a_later_landing_on_the_same_lines_turns_the_whole_request_back() {
+    let lab = Lab::new("to-conflict");
+    let start = lab.main();
+    let c1 = land(&lab, "w1", 2, "two");
+    let c2 = land(&lab, "w2", 8, "eight");
+    lab.settle();
+    hold_rollbacks(&lab);
+    let id = ask_to(&lab, &start);
+    run(&lab);
+    let w3 = lab.connect("w3");
+    lab.set_line(&w3, "f.txt", 2, "two, and more");
+    assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    let before = lab.main();
+    lab.quiet(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    run(&lab);
+    let done = lab.entry(id);
+    assert_eq!(done["state"], "rejected", "{done}");
+    assert_eq!(done["reason"], "conflict");
+    assert_eq!(done["detail"]["paths"], json!(["f.txt"]));
+    assert_eq!(lab.main(), before, "main is left as it was");
+    assert_eq!(lab.main_line("f.txt", 8), "eight", "not even a part of it");
+    for c in [&c1, &c2] {
+        assert_eq!(lab.count("reverted", Some(c)), 0);
+    }
+}
+
+#[test]
+fn an_interrupted_rollback_is_done_once() {
+    for point in ["after_candidate", "before_land", "after_land"] {
+        let lab = Lab::new(&format!("to-{point}"));
+        let start = lab.main();
+        let c1 = land(&lab, "w1", 2, "two");
+        let c2 = land(&lab, "w2", 8, "eight");
+        lab.settle();
+        let commits = lab.commits_on_main();
+        let id = ask_to(&lab, &start);
+        let crashed = lab.run(
+            &lab.repo(),
+            &["queue", "run"],
+            &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        assert_eq!(crashed.code, 86, "{point}");
+        run(&lab);
+        assert_eq!(lab.entry(id)["state"], "landed", "{point}");
+        assert_eq!(lab.commits_on_main(), commits + 1, "{point}: once");
+        assert_eq!(tree(&lab, &lab.main()), tree(&lab, &start), "{point}");
+        for c in [&c1, &c2] {
+            assert_eq!(lab.count("reverted", Some(c)), 1, "{point}: told once");
+        }
+    }
+}
+
+#[test]
+fn one_landing_is_taken_back_by_its_commit_or_its_change() {
+    let lab = Lab::new("to-one");
+    let c1 = land(&lab, "w1", 2, "two");
+    let c2 = land(&lab, "w2", 8, "eight");
+    lab.settle();
+    let repo = lab.repo();
+    let r = lab.ok(&repo, &["revert", &c1[..8]]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    let shown = lab.quiet(&repo, &["show", &c2]);
+    let landing = shown["landed"][0]["main"].as_str().unwrap().to_string();
+    let said = lab.text(&repo, &["revert", &landing]);
+    assert!(said.contains("已撤回落地"), "{said}");
+    assert_eq!(lab.main_line("f.txt", 8), "8");
+}

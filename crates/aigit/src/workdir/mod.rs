@@ -14,9 +14,9 @@ mod sync;
 
 pub use publish::publish_only;
 pub use report::{catch_up, report};
-pub use runner::{close_gone, kick_runner, runner_lives};
+pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
 pub use state::State;
-pub use sync::{abandon, close, land, new_change, rejection, sync};
+pub use sync::{abandon, close, land, new_change, rejection, sync, wait_for};
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};

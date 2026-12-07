@@ -268,7 +268,9 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let r = lab.quiet(&w, &["land", "--no-wait"]);
     let first = r["entry"]["entry"].as_i64().unwrap();
     assert!(durable(&lab) >= first, "{r}");
-    let c = lab.change(&w);
+    // Read from the answer: asking `status` would start a runner, and the
+    // run below could find it at work and return before the landing.
+    let c = r["entry"]["change"].as_str().unwrap().to_string();
     lab.quiet(&lab.repo(), &["queue", "run"]);
     // The same for a request with an id of its own, whose answer is kept with it.
     let r = lab.request(json!({"op": "revert", "change": c, "request_id": "r"}));

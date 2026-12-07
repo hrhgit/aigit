@@ -5,8 +5,8 @@
 //! merge, preserving author, committer, timestamps and message), updates the index
 //! and working tree while keeping uncommitted edits intact, and atomically moves
 //! the branch from the original commit to the new one.
-use crate::mirror;
 use crate::workdir::WorkDir;
+use crate::{backhook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{MAIN, Store, test_pause};
 use aigit_core::{Git, git, platform};
@@ -25,6 +25,8 @@ pub struct Install {
     pub hooks_path: Option<String>,
     pub orig: Option<String>,
     pub note: Option<String>,
+    /// The `reference-transaction` hook beside it (`backhook.rs`).
+    pub moved: Option<&'static str>,
 }
 
 impl Install {
@@ -38,6 +40,9 @@ impl Install {
         }
         if let Some(note) = &self.note {
             val["why"] = json!(note);
+        }
+        if let Some(moved) = self.moved {
+            val["moved"] = json!(moved);
         }
         val
     }
@@ -63,18 +68,18 @@ pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
     })))
 }
 
-fn has_marker(bytes: &[u8]) -> bool {
+fn has_marker(bytes: &[u8], marker: &str) -> bool {
     bytes
-        .windows(MARKER.len())
-        .any(|window| window == MARKER.as_bytes())
+        .windows(marker.len())
+        .any(|window| window == marker.as_bytes())
 }
 
-fn pick_backup_name(hooks_dir: &Path) -> String {
-    if fs::symlink_metadata(hooks_dir.join(ORIG_NAME)).is_err() {
-        return ORIG_NAME.to_string();
+fn pick_backup_name(hooks_dir: &Path, orig_name: &str) -> String {
+    if fs::symlink_metadata(hooks_dir.join(orig_name)).is_err() {
+        return orig_name.to_string();
     }
     for n in 1u64.. {
-        let candidate = format!("{ORIG_NAME}.{n}");
+        let candidate = format!("{orig_name}.{n}");
         if fs::symlink_metadata(hooks_dir.join(&candidate)).is_err() {
             return candidate;
         }
@@ -82,29 +87,17 @@ fn pick_backup_name(hooks_dir: &Path) -> String {
     unreachable!("infinite counter")
 }
 
-fn sh_quote(text: &str) -> String {
+pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
-    let mut lines = vec![MARKER.to_string(), "rc=0".to_string()];
-    if let Some(orig_name) = orig {
-        lines.extend([
-            "case \"$0\" in".to_string(),
-            "  */*) hook_dir=\"${0%/*}\" ;;".to_string(),
-            "  *) hook_dir=\".\" ;;".to_string(),
-            "esac".to_string(),
-            format!("orig=\"$hook_dir/\"{}", sh_quote(orig_name)),
-            "if [ -x \"$orig\" ]; then".to_string(),
-            "  \"$orig\" \"$@\"".to_string(),
-            "  rc=$?".to_string(),
-            "fi".to_string(),
-        ]);
-    }
-    lines.push(format!("[ -n \"${{{}:-}}\" ] && exit \"$rc\"", git::NESTED));
-    lines.push("aigit=\"\"".to_string());
-    lines.push("if [ -n \"${AIGIT_EXE:-}\" ] && [ -x \"$AIGIT_EXE\" ]; then".to_string());
-    lines.push("  aigit=\"$AIGIT_EXE\"".to_string());
+/// Lines that set `$aigit` to the aigit program to run, or to nothing.
+pub(crate) fn find_aigit(exe: Option<&str>) -> Vec<String> {
+    let mut lines = vec![
+        "aigit=\"\"".to_string(),
+        "if [ -n \"${AIGIT_EXE:-}\" ] && [ -x \"$AIGIT_EXE\" ]; then".to_string(),
+        "  aigit=\"$AIGIT_EXE\"".to_string(),
+    ];
     if let Some(exe) = exe {
         let quoted = sh_quote(exe);
         lines.push(format!("elif [ -x {quoted} ]; then"));
@@ -114,6 +107,35 @@ fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
         "elif command -v aigit >/dev/null 2>&1; then".to_string(),
         "  aigit=\"aigit\"".to_string(),
         "fi".to_string(),
+    ]);
+    lines
+}
+
+/// Lines that set `$orig` to the hook that was there before ours.
+pub(crate) fn find_orig(orig_name: &str) -> Vec<String> {
+    vec![
+        "case \"$0\" in".to_string(),
+        "  */*) hook_dir=\"${0%/*}\" ;;".to_string(),
+        "  *) hook_dir=\".\" ;;".to_string(),
+        "esac".to_string(),
+        format!("orig=\"$hook_dir/\"{}", sh_quote(orig_name)),
+    ]
+}
+
+fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
+    let mut lines = vec![MARKER.to_string(), "rc=0".to_string()];
+    if let Some(orig_name) = orig {
+        lines.extend(find_orig(orig_name));
+        lines.extend([
+            "if [ -x \"$orig\" ]; then".to_string(),
+            "  \"$orig\" \"$@\"".to_string(),
+            "  rc=$?".to_string(),
+            "fi".to_string(),
+        ]);
+    }
+    lines.push(format!("[ -n \"${{{}:-}}\" ] && exit \"$rc\"", git::NESTED));
+    lines.extend(find_aigit(exe));
+    lines.extend([
         "if [ -n \"$aigit\" ]; then".to_string(),
         "  \"$aigit\" main-hook || true".to_string(),
         "fi".to_string(),
@@ -122,11 +144,12 @@ fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Install the shared `post-commit` hook in `<git-common-dir>/hooks`.
+/// Install the shared `post-commit` hook in `<git-common-dir>/hooks`, and
+/// the `reference-transaction` hook beside it (`backhook.rs`).
 ///
 /// Skips repositories with `core.hooksPath` configured. Preserves an existing
-/// non-aigit `post-commit` by renaming it alongside the hook and calling it
-/// first. Safe to call repeatedly: an already-installed hook is left alone.
+/// non-aigit hook by renaming it alongside ours and calling it first. Safe
+/// to call repeatedly: an already-installed hook is left alone.
 pub fn install(store: &Store, dir: &Path) -> Result<Install> {
     if let Some(path) = hooks_path(store, dir)? {
         let branch = &store.main_branch;
@@ -138,11 +161,39 @@ pub fn install(store: &Store, dir: &Path) -> Result<Install> {
             hooks_path: Some(path),
             orig: None,
             note: Some(note),
+            moved: None,
         });
     }
     let _turn = mirror::branch_lock(store, true)?;
+    let (state, orig) = install_one(store, HOOK_NAME, ORIG_NAME, MARKER, build_script)?;
+    let (moved, _) = install_one(
+        store,
+        backhook::HOOK_NAME,
+        backhook::ORIG_NAME,
+        backhook::MARKER,
+        backhook::build_script,
+    )?;
+    Ok(Install {
+        state,
+        hooks_path: None,
+        orig,
+        note: None,
+        moved: Some(moved),
+    })
+}
+
+type Build = fn(Option<&str>, Option<&str>) -> String;
+
+/// Install one hook: returns the state and where one that was there went.
+fn install_one(
+    store: &Store,
+    name: &str,
+    orig_name: &str,
+    marker: &str,
+    build: Build,
+) -> Result<(&'static str, Option<String>)> {
     let hooks_dir = store.git.common.join("hooks");
-    let hook_path = hooks_dir.join(HOOK_NAME);
+    let hook_path = hooks_dir.join(name);
     let orig = match fs::symlink_metadata(&hook_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -150,31 +201,23 @@ pub fn install(store: &Store, dir: &Path) -> Result<Install> {
             if meta.is_dir() {
                 return err(
                     "hook",
-                    format!(
-                        "{} 是一个目录，没法安装 post-commit 钩子",
-                        hook_path.display()
-                    ),
+                    format!("{} 是一个目录，没法安装 {name} 钩子", hook_path.display()),
                 );
             }
             if let Ok(bytes) = fs::read(&hook_path)
-                && has_marker(&bytes)
+                && has_marker(&bytes, marker)
             {
-                return Ok(Install {
-                    state: "existing",
-                    hooks_path: None,
-                    orig: None,
-                    note: None,
-                });
+                return Ok(("existing", None));
             }
-            Some(pick_backup_name(&hooks_dir))
+            Some(pick_backup_name(&hooks_dir, orig_name))
         }
     };
     fs::create_dir_all(&hooks_dir)?;
     let exe = std::env::current_exe()
         .ok()
         .and_then(|path| platform::shell_path(&path));
-    let body = build_script(exe.as_deref(), orig.as_deref());
-    let tmp = hooks_dir.join(format!("{HOOK_NAME}.aigit-tmp.{}", std::process::id()));
+    let body = build(exe.as_deref(), orig.as_deref());
+    let tmp = hooks_dir.join(format!("{name}.aigit-tmp.{}", std::process::id()));
     platform::write_shell_script(&tmp, &body)?;
     if let Some(orig_name) = &orig {
         let orig_path = hooks_dir.join(orig_name);
@@ -191,15 +234,10 @@ pub fn install(store: &Store, dir: &Path) -> Result<Install> {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    Ok(Install {
-        state: "installed",
-        hooks_path: None,
-        orig,
-        note: None,
-    })
+    Ok(("installed", orig))
 }
 
-fn enabled(git: &Git) -> bool {
+pub(crate) fn enabled(git: &Git) -> bool {
     let set = git.config("aigit.mainHook").ok().flatten();
     let set = set.unwrap_or_default().to_ascii_lowercase();
     !matches!(set.as_str(), "false" | "no" | "off" | "0")

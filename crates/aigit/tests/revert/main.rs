@@ -1,5 +1,8 @@
 //! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地").
+#[path = "../common/mod.rs"]
 mod common;
+mod dropped;
+mod to;
 
 use common::{Lab, MAIN};
 use serde_json::{Value, json};

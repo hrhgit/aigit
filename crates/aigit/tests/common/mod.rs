@@ -115,6 +115,14 @@ impl Lab {
         )
     }
 
+    /// Run git in `dir` the way a person does: everything it says, on
+    /// either output. It must succeed.
+    pub fn git_said(&self, dir: &Path, args: &[&str]) -> String {
+        let out = self.command("git", dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    }
+
     /// Run `aigit --json <args>` in `dir`.
     pub fn run(
         &self,

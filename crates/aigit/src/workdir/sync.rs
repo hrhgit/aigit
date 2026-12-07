@@ -119,7 +119,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
     report(store, wd, out, true)
 }
 
-fn wait_for(store: &Store, id: i64) -> Result<Value> {
+pub fn wait_for(store: &Store, id: i64) -> Result<Value> {
     let start = Instant::now();
     let mut kicked = Instant::now();
     loop {

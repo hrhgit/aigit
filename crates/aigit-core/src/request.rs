@@ -5,7 +5,7 @@
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::store::{MAIN, Store, ensure_request_digest, failpoint, now, test_pause};
-use crate::{publish, queue};
+use crate::{publish, queue, rollback};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -169,6 +169,12 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             store,
             need("change")?,
             need("version")?,
+            text("message").unwrap_or(""),
+        ),
+        // Main put back to a commit: one request for everything after it.
+        "revert" if req.get("to").is_some_and(|to| !to.is_null()) => rollback::enqueue(
+            store,
+            text("to").ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?,
             text("message").unwrap_or(""),
         ),
         "revert" => queue::revert(
