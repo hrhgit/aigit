@@ -1,0 +1,45 @@
+{
+  "aigit": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "aigit-agent hook agy SessionStart"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "aigit-agent hook agy PreInvocation"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook agy PreToolUse"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook agy PostToolUse"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "aigit-agent hook agy Stop",
+        "timeout": 60
+      }
+    ]
+  }
+}

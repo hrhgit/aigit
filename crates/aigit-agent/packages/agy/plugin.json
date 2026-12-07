@@ -1,0 +1,16 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "aigit-agent",
+  "displayName": "aigit",
+  "version": "0.1.0",
+  "description": "Connects Antigravity coding sessions to aigit for live version snapshots, early conflict notices, and queued atomic landings.",
+  "logo": "assets/logo.svg",
+  "author": "aigit",
+  "license": "MIT",
+  "keywords": [
+    "aigit",
+    "git",
+    "version-control",
+    "multi-agent"
+  ]
+}
