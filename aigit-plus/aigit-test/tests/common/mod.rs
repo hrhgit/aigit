@@ -1,0 +1,373 @@
+//! Integration test harness driving the real `aigit` and `aigit-test` binaries
+//! in isolated temporary git repositories.
+#![allow(dead_code)]
+
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub const AIGIT_TEST: &str = env!("CARGO_BIN_EXE_aigit-test");
+pub const MAIN: &str = "refs/aigit/main";
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Locate the real `aigit` binary in the same target directory as `aigit-test`,
+/// building it once on demand if someone runs `cargo test -p aigit-test` alone.
+pub fn aigit_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let test_bin = Path::new(AIGIT_TEST);
+        let dir = test_bin.parent().expect("bin dir");
+        let exe = dir.join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["build", "--bin", "aigit"])
+                .status()
+                .expect("spawn cargo build --bin aigit");
+            assert!(status.success(), "cargo build --bin aigit failed");
+        }
+        assert!(exe.is_file(), "aigit binary not found at {}", exe.display());
+        exe
+    })
+}
+
+pub struct RunOut {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+    pub json: Value,
+}
+
+pub struct Lab {
+    pub root: PathBuf,
+    pub env: Vec<(String, String)>,
+}
+
+impl Lab {
+    /// Create a fresh repository initialized with `aigit init` and `aigit-test` on PATH.
+    pub fn new(name: &str) -> Self {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("aigit-test-it-{}-{n}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let config = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n[aigit]\n\thookTimeout = 120\n";
+        fs::write(root.join("gitconfig"), config).unwrap();
+
+        // Put ONLY `aigit-test` into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
+        let dst = root
+            .join("bin")
+            .join(format!("aigit-test{}", std::env::consts::EXE_SUFFIX));
+        if fs::hard_link(AIGIT_TEST, &dst).is_err() {
+            fs::copy(AIGIT_TEST, &dst).unwrap();
+        }
+
+        let lab = Self { root, env: vec![] };
+        let repo = lab.repo();
+        fs::create_dir_all(&repo).unwrap();
+        lab.git(&repo, &["init", "-q", "-b", "main"]);
+        lab.write(&repo, "a/file.txt", "ok\n");
+        lab.write(&repo, "b/file.txt", "ok\n");
+        lab.write(&repo, "global.cfg", "v1\n");
+        lab.write(&repo, "other.txt", "v1\n");
+        lab.git(&repo, &["add", "-A"]);
+        lab.git(&repo, &["commit", "-q", "-m", "init"]);
+        lab.aigit_ok(&repo, &["init"]);
+        lab
+    }
+
+    pub fn repo(&self) -> PathBuf {
+        self.root.join("repo")
+    }
+
+    pub fn data(&self) -> PathBuf {
+        self.repo().join(".git").join("aigit")
+    }
+
+    pub fn test_state_dir(&self) -> PathBuf {
+        self.data().join("test")
+    }
+
+    fn base_cmd(&self, program: &Path, dir: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.current_dir(dir)
+            .env("HOME", &self.root)
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let mut path = vec![self.root.join("bin")];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        c.env("PATH", std::env::join_paths(path).unwrap());
+        for k in [
+            "AIGIT_DIR",
+            "AIGIT_EXE",
+            "AIGIT_HOOK",
+            "AIGIT_NESTED",
+            "AIGIT_NO_RUNNER",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
+            c.env_remove(k);
+        }
+        for (k, v) in &self.env {
+            c.env(k, v);
+        }
+        c
+    }
+
+    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = self
+            .base_cmd(Path::new("git"), dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    }
+
+    pub fn git_code(&self, dir: &Path, args: &[&str]) -> (i32, String) {
+        let out = self
+            .base_cmd(Path::new("git"), dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = if out.status.success() {
+            &out.stdout
+        } else {
+            &out.stderr
+        };
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(text).trim_end().to_string(),
+        )
+    }
+
+    /// Run `aigit --json <args>` in `dir` and assert exit 0.
+    pub fn aigit_ok(&self, dir: &Path, args: &[&str]) -> Value {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let r = self.aigit_raw(dir, &full, &[], None);
+        assert_eq!(r.code, 0, "aigit {args:?} failed: {} {}", r.out, r.err);
+        r.json
+    }
+
+    /// Run `aigit <args>` verbatim (for external plugin commands like `aigit test status --json`).
+    pub fn aigit_raw(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> RunOut {
+        let mut c = self.base_cmd(aigit_bin(), dir);
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let mut child = c.spawn().unwrap();
+        if let Some(text) = stdin {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        RunOut {
+            code: out.status.code().unwrap_or(-1),
+            json: serde_json::from_str(stdout.trim()).unwrap_or(Value::Null),
+            out: stdout,
+            err: stderr,
+        }
+    }
+
+    /// Run `aigit test <args>` via `aigit` external subcommand dispatch.
+    pub fn test_cmd(&self, args: &[&str]) -> RunOut {
+        let mut full = vec!["test"];
+        full.extend_from_slice(args);
+        self.aigit_raw(&self.repo(), &full, &[], None)
+    }
+
+    /// Run `aigit test status --json` and return parsed JSON.
+    pub fn test_status(&self) -> Value {
+        let r = self.test_cmd(&["status", "--json"]);
+        assert_eq!(r.code, 0, "test status failed: {} {}", r.out, r.err);
+        assert_eq!(r.json["ok"], true, "{}", r.out);
+        r.json
+    }
+
+    /// Run `aigit test run [--all] --json` and return parsed JSON.
+    pub fn test_run(&self, all: bool) -> Value {
+        let args: &[&str] = if all {
+            &["run", "--all", "--json"]
+        } else {
+            &["run", "--json"]
+        };
+        let r = self.test_cmd(args);
+        assert_eq!(r.code, 0, "test run failed: {} {}", r.out, r.err);
+        assert_eq!(r.json["ok"], true, "{}", r.out);
+        r.json
+    }
+
+    /// Invoke `aigit-test on-event` directly with JSONL `stdin` and measure return time.
+    pub fn call_on_event(&self, stdin: &str) -> (RunOut, Duration) {
+        let start = Instant::now();
+        let mut c = self.base_cmd(Path::new(AIGIT_TEST), &self.repo().join(".git"));
+        c.arg("on-event")
+            .env("AIGIT_EXE", aigit_bin())
+            .env("AIGIT_DIR", self.data())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let elapsed = start.elapsed();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (
+            RunOut {
+                code: out.status.code().unwrap_or(-1),
+                json: serde_json::from_str(stdout.trim()).unwrap_or(Value::Null),
+                out: stdout,
+                err: stderr,
+            },
+            elapsed,
+        )
+    }
+
+    pub fn connect(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        self.aigit_ok(&self.repo(), &["connect", path.to_str().unwrap()]);
+        path
+    }
+
+    pub fn write(&self, dir: &Path, file: &str, content: &str) {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    pub fn read(&self, dir: &Path, file: &str) -> String {
+        fs::read_to_string(dir.join(file)).unwrap_or_default()
+    }
+
+    pub fn main(&self) -> String {
+        self.git(&self.repo(), &["rev-parse", MAIN])
+    }
+
+    /// Edit `file` in `dir`, land synchronously, and return the resulting main commit.
+    pub fn land_file(&self, dir: &Path, file: &str, content: &str) -> String {
+        self.write(dir, file, content);
+        let r = self.aigit_ok(dir, &["land"]);
+        assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.main()
+    }
+
+    /// Edit `file` in `dir`, request `--no-wait` landing, and wait until landed
+    /// (keeping `state.change` visible in `aigit dirs --json`, like `aigit-agent`).
+    pub fn land_keep_change(&self, dir: &Path, file: &str, content: &str) -> String {
+        self.write(dir, file, content);
+        let enq = self.aigit_ok(dir, &["land", "--no-wait"]);
+        let id = enq["entry"]["entry"].as_i64().unwrap();
+        self.wait_until("entry to land", || {
+            let entries = self.aigit_ok(&self.repo(), &["queue", "ls", "--all"])["entries"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            entries
+                .iter()
+                .find(|e| e["entry"] == id)
+                .is_some_and(|e| e["state"] == "landed")
+        });
+        self.main()
+    }
+
+    /// Install a mock `aigit-agent` script into `<root>/bin/aigit-agent` that logs
+    /// every invocation's arguments as one line in `<root>/agent.log`.
+    pub fn install_mock_agent(&self) {
+        let log = self.root.join("agent.log");
+        let path = self.root.join("bin").join("aigit-agent");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log.display()
+        );
+        fs::write(&path, script).unwrap();
+        make_executable(&path);
+    }
+
+    pub fn agent_log(&self) -> String {
+        fs::read_to_string(self.root.join("agent.log")).unwrap_or_default()
+    }
+
+    pub fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < until, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Wait until background worker has tested `target` commit and finished running.
+    pub fn wait_tested(&self, target: &str) {
+        self.wait_until(&format!("worker to finish testing {target}"), || {
+            let st = self.test_status();
+            st["last_tested"].as_str() == Some(target) && st["running"].is_null()
+        });
+    }
+}
+
+fn make_executable(path: &Path) {
+    let _ = Command::new("chmod").args(["+x"]).arg(path).status();
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
+            return;
+        }
+        let free = |path: PathBuf| fs::File::open(path).map_or(true, |f| f.try_lock().is_ok());
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut quiet = 0;
+        while quiet < 2 && Instant::now() < until {
+            let locks = [
+                self.data().join("runner.lock"),
+                self.data().join("queue.lock"),
+                self.data().join("branch.lock"),
+                self.data().join("spread.lock"),
+                self.data().join("event.lock"),
+                self.test_state_dir().join("worker.lock"),
+            ];
+            let all_free = locks.into_iter().all(free);
+            quiet = if all_free { quiet + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}

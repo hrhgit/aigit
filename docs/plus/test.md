@@ -28,12 +28,46 @@
 
 ## 坏了怎么办
 
-- **只抓新坏的。** 按测试名字和上次比，只有新多出来的失败才算；认不出测试名字的，按块的成败比。等修复的这段时间，已知的失败不会被算到后面的落地头上。
-- **找出是哪次落地。** 在上次通过之后的落地里二分，两边各确认两遍，防止时好时坏的测试造成误认。
-- **往前修，不撤回。** 告诉那次落地所在的工作目录（经 `aigit agent tell` 插话）：“这次落地让 X 失败了，请修。”修好的版本照常落地，把问题盖过去。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
-- **修不好就报警。** 修复迟迟不落地，或者修了几次还不行，报警，别的不做。
+- **只抓新坏的。** 这一版按块的成败比（上次通过、这次失败才算新坏；按测试名字细分留待后续）。等修复的这段时间，已知的失败不会被算到后面的落地头上。
+- **找出是哪次落地。** 在上次通过之后、这次失败之间的主干第一父提交线上二分（包括 `main_advanced` 里的非落地提交），只跑坏掉的那一块。分界两边各 fresh 确认两遍（绕过缓存），结果不一致就记为“时好时坏”，不怪任何一次落地，在 `aigit test status` 里说明。
+- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit dirs --json` 找到工作目录，通过 `aigit agent tell --dir <目录> --key aigit-test --interrupt --text "aigit-test：…"` 插话，附上失败命令输出的最后几十行。没装 `aigit-agent`、目录已经不在、或怪到非落地提交时，把话留在 `aigit test status` 里。块重新通过时用 `--clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
+- **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alertAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 里；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
-- **结果写在主干上。** 每次测完，把结果写成那个主干提交上的 git notes（`refs/notes/aigit`）。
+- **结果写在主干上。** 每次测完，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到测的那个主干提交上，`aigit status` 的 `main_note` 会显示。
+
+## 命令
+
+| 命令 | 做什么 |
+|---|---|
+| `aigit test install` | 把 `test` 登记到 `aigit.onEvent`（幂等） |
+| `aigit test uninstall` | 从 `aigit.onEvent` 撤掉 `test` |
+| `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地、已知失败（含时好时坏）、留存未送达的话、警报；未配命令时提示“没有配测试命令” |
+| `aigit test run [--all] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑）；测试完成本身退出 0，通过与否看输出或 JSON 的 `passed` |
+| `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
+
+## 配置
+
+全部读自 git 配置，不读落地内容；不写任何配置也能运行（未配测试命令时不跑测试，`status` 给出提示）。
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `aigit-test.mode` | `part` | `off`（不测）/ `part`（只测受影响的块）/ `all`（每次整套跑） |
+| `aigit-test.cmd` | 无 | 整套测试命令（`sh -c`，Windows 用 git 自带 `sh.exe`） |
+| `aigit-test.block.<名字>.cmd` | 无 | 分块测试命令；只配块、不配 `aigit-test.cmd` 时，“整套跑”会依次跑全部块 |
+| `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
+| `aigit-test.global` | 无 | 全局文件路径通配（可多值）；改动命中时触发整套跑，且纳入各块内容缓存键 |
+| `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，并终止整个子进程树 |
+| `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
+| `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用 |
+| `aigit-test.alertAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
+
+执行测试命令时同时设置环境变量 `AIGIT_TEST_JOBS`、`AIGIT_TEST_COMMIT`、`AIGIT_TEST_BLOCK`，一次只跑一个测试命令。
+
+## 状态与后台进程
+
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、按内容哈希（整套用树 OID，分块用匹配文件及全局文件的模式+对象号+路径）的结果缓存；若数据库损坏会移作 `state.db.bad` 并重建重算。
+- 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程或 `status` 能立刻认出并接手。
+- 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 
 ## 测部分会漏什么
 
