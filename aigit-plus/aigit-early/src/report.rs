@@ -1,0 +1,225 @@
+//! `aigit early status`：记下的命中，和落地之后测试真坏的情况对照。
+//!
+//! 对照每次现算，不存：读主干第一父提交线上 `refs/notes/aigit` 的说明（`aigit-test` 写的
+//! `tests: pass` / `tests: fail`，失败块后面有“源自 <落地提交>”）。
+
+use crate::git::{MainCommit, Repo};
+use crate::state::{self, Hit};
+use crate::{Result, check, short_id};
+use serde::Serialize;
+use std::collections::HashSet;
+
+/// 往回看主干的多少个提交。
+const LOG_LIMIT: usize = 1000;
+
+/// 一条命中加上对照的结果。
+#[derive(Debug, Serialize)]
+pub struct HitView {
+    #[serde(flatten)]
+    pub hit: Hit,
+    /// 给人看的一句话。
+    pub text: String,
+    /// `change` 在命中之后第一次落地的主干提交；还没落地是 `null`。
+    pub landing: Option<String>,
+    pub landed_at: Option<i64>,
+    /// 比落地早多少秒发现（落地时间减第一次看到的时间）。
+    pub lead_secs: Option<i64>,
+    /// 落地之后第一条测试结果：`pass`、`fail`，还没测是 `null`。
+    pub tests: Option<String>,
+    /// 测试失败并且怪到了这次落地（“源自”它）：命中的确坏了。
+    pub blamed: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Summary {
+    pub hits: usize,
+    pub active: usize,
+    /// 会被坏到的一方已经落地的。
+    pub landed: usize,
+    /// 落地之后有测试结果的。
+    pub tested: usize,
+    /// 落地之后测试失败的。
+    pub failed: usize,
+    /// 测试失败并怪到这次落地的。
+    pub blamed: usize,
+    /// 测试怪到的落地一共几次。
+    pub blamed_landings: usize,
+    /// 测试怪到了、但事先没有命中的落地。
+    pub missed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub ok: bool,
+    pub installed: bool,
+    /// 提示开关（`aigit-early.tell`，默认关）。
+    pub tell: bool,
+    pub checked_main: Option<String>,
+    pub checked_at: Option<i64>,
+    pub recovered: bool,
+    pub rules: Vec<String>,
+    pub problems: Vec<String>,
+    pub summary: Summary,
+    pub hits: Vec<HitView>,
+}
+
+pub fn is_installed(repo: &Repo) -> Result<bool> {
+    Ok(repo
+        .config_get_all("aigit.onEvent")?
+        .iter()
+        .any(|v| v == "early"))
+}
+
+pub fn collect(repo: &Repo) -> Result<Status> {
+    let st = state::load(repo);
+    let log = repo.main_log(LOG_LIMIT)?;
+    let blamed_set = blamed_landings(&log);
+    let mut hits = Vec::new();
+    let mut s = Summary::default();
+    let mut hit_landings = HashSet::new();
+    for h in st.hits {
+        let v = view(h, &log, &blamed_set);
+        s.hits += 1;
+        s.active += v.hit.active as usize;
+        if let Some(l) = &v.landing {
+            s.landed += 1;
+            hit_landings.insert(l.clone());
+        }
+        s.tested += v.tests.is_some() as usize;
+        s.failed += (v.tests.as_deref() == Some("fail")) as usize;
+        s.blamed += v.blamed as usize;
+        hits.push(v);
+    }
+    s.blamed_landings = blamed_set.len();
+    s.missed = log
+        .iter()
+        .filter(|c| blamed_set.contains(&c.commit) && !hit_landings.contains(&c.commit))
+        .map(|c| c.commit.clone())
+        .collect();
+    let (rules, _) = crate::unique::load_rules(repo)?;
+    Ok(Status {
+        ok: true,
+        installed: is_installed(repo)?,
+        tell: repo.config_bool("aigit-early.tell", false)?,
+        checked_main: st.checked_main,
+        checked_at: st.checked_at,
+        recovered: st.recovered,
+        rules: rules.into_iter().map(|r| r.name).collect(),
+        problems: st.problems,
+        summary: s,
+        hits,
+    })
+}
+
+fn view(hit: Hit, log: &[MainCommit], blamed: &HashSet<String>) -> HitView {
+    // log 最新的在前；找命中之后最早的一次落地。
+    let idx = log
+        .iter()
+        .rposition(|c| c.change.as_deref() == Some(&hit.change) && c.time >= hit.first_seen);
+    let landing = idx.map(|i| &log[i]);
+    let tests = idx.and_then(|i| {
+        log[..=i].iter().rev().find_map(|c| {
+            c.note.lines().find_map(|l| {
+                let l = l.trim();
+                l.strip_prefix("tests:").map(|r| {
+                    if r.trim_start().starts_with("fail") {
+                        "fail".to_string()
+                    } else {
+                        "pass".to_string()
+                    }
+                })
+            })
+        })
+    });
+    HitView {
+        text: check::describe(&hit),
+        landing: landing.map(|c| c.commit.clone()),
+        landed_at: landing.map(|c| c.time),
+        lead_secs: landing.map(|c| c.time - hit.first_seen),
+        tests,
+        blamed: landing.is_some_and(|c| blamed.contains(&c.commit)),
+        hit,
+    }
+}
+
+/// 测试说明里“源自 <提交>”指到的主干提交。
+fn blamed_landings(log: &[MainCommit]) -> HashSet<String> {
+    let mut res = HashSet::new();
+    for c in log {
+        if !c.note.lines().any(|l| l.trim().starts_with("tests: fail")) {
+            continue;
+        }
+        for part in c.note.split("源自").skip(1) {
+            let id: String = part
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .collect();
+            if id.len() < 7 {
+                continue;
+            }
+            if let Some(found) = log.iter().find(|x| x.commit.starts_with(&id)) {
+                res.insert(found.commit.clone());
+            }
+        }
+    }
+    res
+}
+
+/// 给人看的 `status`。
+pub fn render_text(s: &Status) -> String {
+    let mut out = vec![format!(
+        "aigit-early：{}，提示开关{}",
+        if s.installed {
+            "已登记"
+        } else {
+            "没有登记（aigit early install）"
+        },
+        if s.tell { "开" } else { "关" }
+    )];
+    match (&s.checked_main, s.checked_at) {
+        (Some(m), Some(_)) => out.push(format!("上次检查时主干在 {}", short_id(m))),
+        _ => out.push("还没检查过".to_string()),
+    }
+    if s.recovered {
+        out.push("记录读不出来，从头记了".to_string());
+    }
+    if !s.rules.is_empty() {
+        out.push(format!("唯一编号规则：{}", s.rules.join("、")));
+    }
+    for p in &s.problems {
+        out.push(format!("问题：{p}"));
+    }
+    let m = &s.summary;
+    out.push(format!(
+        "命中 {} 条（还在 {}），落地了 {}，测了 {}，测试失败 {}，怪到这次落地 {}；测试怪到的落地 {} 次，事先没命中 {} 次",
+        m.hits,
+        m.active,
+        m.landed,
+        m.tested,
+        m.failed,
+        m.blamed,
+        m.blamed_landings,
+        m.missed.len()
+    ));
+    for v in &s.hits {
+        let mut line = format!(
+            "- [{}] 改动 {}：{}",
+            if v.hit.active { "在" } else { "过" },
+            short_id(&v.hit.change),
+            v.text
+        );
+        if let Some(l) = &v.landing {
+            line.push_str(&format!("；落地 {}", short_id(l)));
+            match v.tests.as_deref() {
+                Some(t) => line.push_str(&format!("，测试 {t}")),
+                None => line.push_str("，还没测"),
+            }
+            if v.blamed {
+                line.push_str("，坏了怪到它");
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
