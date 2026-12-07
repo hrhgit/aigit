@@ -476,7 +476,7 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_bg.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: Some(false),
             can_continue: true,
             continued: false,
         })
@@ -499,7 +499,7 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_idle.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         })
@@ -519,7 +519,7 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_cont.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: true,
         })
@@ -543,7 +543,7 @@ fn parse_stop_settled_and_continued() {
             "terminationReason": reason
         });
         let te = host.parse(None, &p).unwrap().unwrap().turn_end.unwrap();
-        assert!(!te.settled, "{reason} should not be settled");
+        assert_eq!(te.settled, Some(false), "{reason} should not be settled");
     }
 
     let with_err = json!({
@@ -552,15 +552,38 @@ fn parse_stop_settled_and_continued() {
         "terminationReason": "NO_TOOL_CALL",
         "error": "upstream error"
     });
-    assert!(
-        !host
-            .parse(None, &with_err)
+    assert_eq!(
+        host.parse(None, &with_err)
             .unwrap()
             .unwrap()
             .turn_end
             .unwrap()
-            .settled
+            .settled,
+        Some(false)
     );
+
+    // 缺少正常结束原因时，即使其余字段看起来空闲也只能报告未知。
+    let missing_reason = host
+        .parse(
+            None,
+            &json!({"hookEventName": "Stop", "fullyIdle": true, "error": ""}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing_reason.turn_end.unwrap().settled, None);
+
+    let missing_idle = host
+        .parse(
+            None,
+            &json!({
+                "hookEventName": "Stop",
+                "terminationReason": "NO_TOOL_CALL",
+                "error": ""
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(missing_idle.turn_end.unwrap().settled, None);
 }
 
 #[test]
@@ -668,7 +691,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             cwd: None,
             tool: None,
             turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-                settled: false,
+                settled: Some(false),
                 can_continue: true,
                 continued: false,
             }),
@@ -701,7 +724,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         cwd: Some(PathBuf::from("/workspace/project")),
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         }),

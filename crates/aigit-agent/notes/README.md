@@ -2,7 +2,7 @@
 
 本表描述当前四个插件包与 `HookEvent` / `Reply` 约定。适配器可解析的事件和插件实际登记的事件不完全相同，表中标出了没有原生事件或只对某种结束事件生效的情况。
 
-## 第二轮统一约定
+## 统一约定
 
 | 改动 | 理由 |
 |---|---|
@@ -10,10 +10,21 @@
 | `Host::can_reply` 接收完整 `&HookEvent`，`TurnEnd` 增加 `can_continue` | Claude `StopFailure`、Codex `Interrupt` 和 dsh 事后的 `turn/end` 与正常 `Stop` 同属回合结束，但不能续行。回复能力必须按具体 hook 判断。 |
 | `HookEvent` 保存规范化的 `hook_name` 与可选 `subagent` | 有的宿主只在命令行参数里给 hook 名，有的把子 agent 工具调用混在父会话事件中。核心使用统一字段，无需依赖宿主原始 JSON。 |
 | 增加 `Host::noop`，主程序在解析错误或未使用事件时调用 | agy 要求 hook 输出合法 JSON 对象，`PreToolUse` 还需要 `decision`。其他宿主默认可静默退出。 |
-| 后台活动状态未知时 `settled` 为 `false` | 不能把缺失字段或查询失败解释为无后台工作，避免在状态不明时误报回合已落稳。 |
+| `TurnEnd.settled` 改为 `Option<bool>` | `true` 表示确认无后台工作且没有错误或打断，`false` 表示有明确未完成证据，`null` 表示宿主信息不足。未知留给核心结合工具事件和工作区变化判断。 |
 | Codex 与 dsh 共用 `apply_patch` 路径提取 | 两家使用相同补丁头格式，共用解析可保持路径、移动两端与空补丁语义一致。 |
 
-`HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd.can_continue` 有 serde 默认值，以便读取旧版事件日志。
+`HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd.can_continue` 有 serde 默认值，以便读取旧版事件日志。`settled` 序列化为 JSON `true`、`false` 或 `null`，旧事件日志中缺少该字段时按 `null` 读取。
+
+## `TurnEnd.settled` 三档来源
+
+| 宿主 | 确认结束 `true` | 确认未结束 `false` | 未知 `null` |
+|---|---|---|---|
+| Claude Code | `Stop.background_tasks` 是空数组。 | `Stop.background_tasks` 非空，或 hook 是 `StopFailure`。 | `background_tasks` 缺失或为 `null`。 |
+| Codex | 载荷明确给出完整空闲证据，例如空 `background_tasks`、`fully_idle: true` / `fullyIdle: true`，或 `has_background_tasks: false` / `has_background_work: false`。 | `Interrupt`、明确错误或打断字段、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空后台任务清单或正数活动计数。 | 标准 Codex `Stop` schema 没有后台活动清单，普通 `Stop` 返回 `null`。此前 `PostToolUse` 的 `tool.background` 事件可由核心与后续事件合并判断。 |
+| agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且没有非空 `error`。 | 非空且非 `NO_TOOL_CALL` 的结束原因、`fullyIdle == false` 或非空 `error`。 | 结束原因或 `fullyIdle` 缺失 / 空 / `null`，且没有其它明确未完成证据。 |
+| dsh | `stop_reason` / `reason` 为 `completed`，`active_jobs == 0`、`active_subagents == 0`，且没有非空 `error` 或其它未完成证据。 | 已知非完成原因、`aborted == true`、`has_background_work == true`、任一活动计数大于零或非空 `error`。 | 原因或任一活动计数缺失、原因不认识，且没有明确未完成证据。 |
+
+未知状态由未来核心结合本回合的工具事件（例如后台工具启动与完成）和工作区变化判断。适配器只报告宿主当前事件能证明的事实。
 
 ## 时刻与回话能力
 
@@ -62,7 +73,7 @@
 
 ## 还剩下的事
 
-1. **回合结束状态的完整来源**：Codex 的 Stop schema 没有后台任务状态，因此当前 `settled` 恒为 `false`。旧版 Claude Code 缺少 `background_tasks` 时也按未知处理。核心需要结合会话中的工具事件或后续可用状态接口补充判断。
+1. **核心尚未消费未知的回合结束状态**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心需要结合本回合工具事件与工作区变化判断，尤其要把 Codex 的后台工具启动事件与后续完成事件配对。
 2. **旧版 agy 的后台任务和子会话识别**：agy 1.5.23 之前的 PostToolUse 缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
 3. **真实会话与图形前端验证**：按任务约束本轮没有启动模型会话。Codex PreToolUse 上下文回复、各 GUI 的 `PATH`、桌面端 hook 信任和子 agent 实际载荷仍需目标环境验证。
 4. **闲置会话的外部唤醒**：Claude 跨会话消息体协议未公开，agy 没有本机入口，dsh Web / Desktop 需要进程内令牌。Codex `queue --resume` 尚未接入核心，且可能与活动 TUI 的线程锁冲突。

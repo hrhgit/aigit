@@ -122,7 +122,9 @@ fn parse_subagent_identity_and_previous_event_logs() {
     let restored: HookEvent = serde_json::from_value(old_log).unwrap();
     assert_eq!(restored.hook_name, "");
     assert_eq!(restored.subagent, None);
-    assert!(!restored.turn_end.unwrap().can_continue);
+    let restored_turn_end = restored.turn_end.unwrap();
+    assert_eq!(restored_turn_end.settled, Some(true));
+    assert!(!restored_turn_end.can_continue);
 }
 
 #[test]
@@ -449,7 +451,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: None,
             can_continue: true,
             continued: false,
         })
@@ -467,13 +469,13 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: None,
             can_continue: true,
             continued: true,
         })
     );
 
-    // 防御性检查：若未来 Codex Stop 携带 error / interrupted / has_background_tasks，settled = false
+    // Codex 报告被打断时有明确的未完成证据。
     let stop_unsettled = json!({
         "hook_event_name": "Stop",
         "stop_hook_active": false,
@@ -483,10 +485,57 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: Some(false),
             can_continue: true,
             continued: false,
         })
+    );
+
+    let stop_with_error = host
+        .parse(
+            Some("Stop"),
+            &json!({"hook_event_name": "Stop", "error": "request failed"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop_with_error.turn_end.unwrap().settled, Some(false));
+
+    let stop_with_background = host
+        .parse(
+            Some("Stop"),
+            &json!({
+                "hook_event_name": "Stop",
+                "has_background_tasks": true
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop_with_background.turn_end.unwrap().settled, Some(false));
+
+    let stop_not_idle = host
+        .parse(
+            Some("Stop"),
+            &json!({"hook_event_name": "Stop", "fully_idle": false}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop_not_idle.turn_end.unwrap().settled, Some(false));
+
+    // A complete empty activity inventory is affirmative evidence. The current
+    // Codex Stop schema does not provide one, so ordinary Stop remains unknown.
+    let stop_with_idle_inventory = host
+        .parse(
+            Some("Stop"),
+            &json!({
+                "hook_event_name": "Stop",
+                "background_tasks": []
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stop_with_idle_inventory.turn_end.unwrap().settled,
+        Some(true)
     );
 
     // payload 不带 hook_event_name 时，回退到命令行 <hook> 参数
@@ -537,6 +586,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         .unwrap()
         .unwrap();
     assert_eq!(interrupted.moment, Moment::TurnEnd);
+    assert_eq!(interrupted.turn_end.as_ref().unwrap().settled, Some(false));
     let continue_reply = Reply::Continue {
         reason: "retry".into(),
     };
@@ -587,7 +637,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         cwd: Some(PathBuf::from("/work/repo")),
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         }),
@@ -946,7 +996,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert_eq!(
         events[1].turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: None,
             can_continue: true,
             continued: false,
         })

@@ -450,18 +450,26 @@ fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
     };
 
     let normal_reason = match obj.get("terminationReason") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(r)) => r == "NO_TOOL_CALL",
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) if reason.is_empty() => None,
+        Some(Value::String(reason)) => Some(reason == "NO_TOOL_CALL"),
         Some(_) => return Err("terminationReason must be a string".into()),
     };
 
     let fully_idle = match obj.get("fullyIdle") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err("fullyIdle must be a boolean".into()),
     };
 
-    let settled = normal_reason && !has_non_empty_error(obj) && fully_idle;
+    let settled =
+        if normal_reason == Some(false) || fully_idle == Some(false) || has_non_empty_error(obj) {
+            Some(false)
+        } else if normal_reason == Some(true) && fully_idle == Some(true) {
+            Some(true)
+        } else {
+            None
+        };
 
     Ok(TurnEnd {
         settled,

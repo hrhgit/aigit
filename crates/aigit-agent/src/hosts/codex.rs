@@ -434,11 +434,72 @@ fn parse_turn_end(obj: &Map<String, Value>, event_name: &str) -> Result<TurnEnd,
         Some(_) => return Err("stop_hook_active must be a boolean".to_string()),
     };
 
-    // Codex's Stop payload has no inventory of running terminals or children.
-    // Interrupt is neither a successful end nor a continuation point.
+    let explicit_failure = event_name == "Interrupt"
+        || obj.get("interrupted").and_then(Value::as_bool) == Some(true)
+        || obj.get("aborted").and_then(Value::as_bool) == Some(true)
+        || codex_error_present(obj);
+    let active_background = codex_background_active(obj);
+    let explicitly_idle = codex_background_idle(obj);
+
+    // Codex's standard Stop payload has no activity inventory. A prior tool
+    // event can still provide background evidence to the core via Tool.
+    let settled = if explicit_failure || active_background {
+        Some(false)
+    } else if event_name == "Stop" && explicitly_idle {
+        Some(true)
+    } else {
+        None
+    };
+
     Ok(TurnEnd {
-        settled: false,
+        settled,
         can_continue: event_name == "Stop",
         continued,
     })
+}
+
+fn codex_error_present(obj: &Map<String, Value>) -> bool {
+    let error = match obj.get("error") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    error
+        || obj.get("is_error").and_then(Value::as_bool) == Some(true)
+        || obj.get("success").and_then(Value::as_bool) == Some(false)
+}
+
+fn codex_background_active(obj: &Map<String, Value>) -> bool {
+    obj.get("fully_idle").and_then(Value::as_bool) == Some(false)
+        || obj.get("fullyIdle").and_then(Value::as_bool) == Some(false)
+        || [
+            "has_background_tasks",
+            "has_background_work",
+            "background",
+            "running",
+        ]
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+        || obj
+            .get("background_tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|tasks| !tasks.is_empty())
+        || ["active_jobs", "active_subagents"].iter().any(|key| {
+            obj.get(*key)
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count > 0)
+        })
+}
+
+fn codex_background_idle(obj: &Map<String, Value>) -> bool {
+    ["fully_idle", "fullyIdle"]
+        .iter()
+        .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(true))
+        || ["has_background_tasks", "has_background_work"]
+            .iter()
+            .any(|key| obj.get(*key).and_then(Value::as_bool) == Some(false))
+        || obj
+            .get("background_tasks")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
 }

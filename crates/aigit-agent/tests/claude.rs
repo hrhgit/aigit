@@ -656,7 +656,7 @@ fn parse_stop_variants() {
     assert_eq!(
         active_bg.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: Some(false),
             can_continue: true,
             continued: true,
         })
@@ -688,13 +688,13 @@ fn parse_stop_variants() {
     assert_eq!(
         settled.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         })
     );
 
-    // 3. 旧版 payload 不含 background_tasks 字段（按旧版 ref/tests/unified_pipeline.rs）
+    // 3. 旧版 payload 不含 background_tasks 字段，无法判断后台是否已清空。
     let legacy = Claude
         .parse(
             None,
@@ -709,7 +709,7 @@ fn parse_stop_variants() {
     assert_eq!(
         legacy.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: None,
             can_continue: true,
             continued: false,
         })
@@ -758,7 +758,7 @@ fn parse_unrelated_hooks_return_none() {
     assert_eq!(
         stop_failure.turn_end,
         Some(TurnEnd {
-            settled: false,
+            settled: Some(false),
             can_continue: false,
             continued: false,
         })
@@ -869,7 +869,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         cwd: Some(PathBuf::from("/work/demo")),
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-            settled: false,
+            settled: Some(false),
             can_continue: true,
             continued: false,
         }),
@@ -1200,7 +1200,7 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     assert_eq!(
         logged[2].turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         })

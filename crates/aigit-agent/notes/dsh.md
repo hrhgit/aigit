@@ -68,11 +68,10 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 
 ### 2. `settled`、`continued` 与工具字段的判断规则
 
-- **`turn_end.settled`**：同时满足以下条件才为 `true`：
-  1. `stop_reason` 为 `"completed"`（或 `{ "kind": "completed" }`）；凡是 `"aborted"`（含用户打断）、`"error"`、`"blocked"`、`"max-tokens"`、`"interrupted"`、`"forked"` 一律为 `false`。
-  2. `active_jobs == 0`：通过 `ctx.get('jobs').list(sessionId)` 检查归属当前会话且状态为 `running` 或 `stopping` 的后台进程任务数为 0；查询不可用时传 `null`。
-  3. `active_subagents == 0`：通过 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 核对当前会话没有仍在运行的本地或远端子 agent；查询不可用时传 `null`。
-  缺少结束原因或任一活动状态时视为未知，`settled` 为 `false`。
+- **`turn_end.settled`**：
+  - `stop_reason` / `{ "kind": ... }` 为 `"completed"`，`active_jobs == 0`、`active_subagents == 0` 且无非空 `error` 时为 `Some(true)`。
+  - `stop_reason` 为 `"aborted"`、`"error"`、`"blocked"`、`"max-tokens"`、`"interrupted"`、`"forked"`，`aborted == true`、`has_background_work == true`、任一活动计数大于零或出现非空 `error` 时为 `Some(false)`。
+  - 原因不认识或缺少结束原因 / 任一活动状态计数，且没有明确未完成证据时为 `None`。`active_jobs` 通过 `ctx.get('jobs').list(sessionId)` 统计归属当前会话且状态为 `running` / `stopping` 的任务，`active_subagents` 由 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 统计。查询失败时传 `null`。
 - **`turn_end.continued`**：TS 插件按会话维护 `continuedTurn`。当某轮 `turn` 在 `agent/turn-stopping` 收到 `Reply::Continue` 并调用 `agent.steer` 后，记下 `continuedTurn = turn`；同一轮稍后再次走到 `agent/turn-stopping` 时上报 `continued: true`，直到该轮真正发出 `turn/end` 时清零。
 - **`tool.writes`**（保留宿主给出的原始相对或绝对路径）：
   - `write`、`edit`：取 `file_path`（兼容 `path`）→ `Some(vec![path])`。
@@ -160,5 +159,5 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 ## 第二轮改动
 
 - bridge 转发 `session/disposed`，adapter 记为 `SessionEnd`。端到端测试覆盖该生命周期事件，也验证子 agent session header 转换为 `HookEvent.subagent`。
-- `agent/turn-stopping` 可以带回 `Continue`，事后的 `turn/end` 不可续行。后台任务或子 agent 查询失败、缺失时传 `null`，`settled` 只在活动计数明确为零时才为 `true`。
+- `agent/turn-stopping` 可以带回 `Continue`，事后的 `turn/end` 不可续行。后台任务或子 agent 查询失败、缺失时传 `null`，`settled` 只在原因完成且活动计数明确为零时才为 `Some(true)`；已知未完成时为 `Some(false)`，其余为 `None`。
 - Codex 与 dsh 共用补丁路径解析。持久 shell、PTY、PTC 直接文件操作与补丁部分提交的剩余限制见本目录的 [适配对照](README.md)。

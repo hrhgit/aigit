@@ -85,10 +85,9 @@
   - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm`（`action == "add"`）在工具前后均标 `true`；`PostToolUse` 若带 `1.5.23+` 的 `result` 且表明命令转入后台运行（尚未退出）也标 `true`。
   - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时若 `1.5.23+` `result` 中带 `"Command exited with code <N>"` 或 `exitCode` 则按退出码是否为 `0` 判定；若 `run_command` 已转入后台（还没跑完）则填 `None`；其余为空 `error` 的完成调用填 `Some(true)`。
 - **`settled`（回合真的结束）**：
-  - 同时满足三条才为 `true`：
-    1. `terminationReason` 明确为 `"NO_TOOL_CALL"`；缺失、`null`、空串以及其他值都按未知或异常处理并置为 `false`；
-    2. `error` 为空（空串、`null` 或缺省）；
-    3. `fullyIdle` 为 `true`；缺省或 `null` 视为未知并按 `false` 处理。文档将其定义为 Stop 输入必填字段。当后台命令、定时器或子 agent 还在跑而主循环暂停等待时，`agy` 会发一次 `terminationReason: "NO_TOOL_CALL", fullyIdle: false` 的中间 `Stop`，等后台完成后的最终 Stop 才能为 settled。
+  - `terminationReason == "NO_TOOL_CALL"`、`error` 为空且 `fullyIdle == true` 时为 `Some(true)`。
+  - 非空且不是 `"NO_TOOL_CALL"` 的 `terminationReason`、`fullyIdle == false` 或非空 `error` 都是明确未完成证据，映射为 `Some(false)`。
+  - 缺失、`null` 或空的结束原因 / `fullyIdle` 在没有其它明确未完成证据时映射为 `None`。当后台命令、定时器或子 agent 还在跑而主循环暂停等待时，`agy` 会发一次 `terminationReason: "NO_TOOL_CALL", fullyIdle: false` 的中间 `Stop`，映射为 `Some(false)`。
 - **`continued`（这一轮本身是被要求接着做的）**：
   - 直接取布尔字段 `continuationActive`（缺省为 `false`）。按官方文档，当本轮是由上一次 `Stop` hook 返回 `{"decision":"continue"}` 触发续行时，`continuationActive` 为 `true`，直到用户发下一条新消息时重置回 `false`。
 
@@ -163,5 +162,5 @@
 
 - 新增宿主专属 `noop`。无效 JSON、事件解析失败、当前插件未登记的 hook 都返回宿主可接受的 JSON 对象，`PreToolUse` 返回 `{"decision":"allow"}`。
 - 从 `conversationId` 与 `rootConversationId` 判断子 agent 调用。二者不同且均存在时把子会话 id 写入 `HookEvent.subagent`。
-- `Stop` 的 `terminationReason` 或 `fullyIdle` 缺失时按未知处理，`settled` 为 `false`。agy 没有原生 `SessionEnd` 和独立 `TurnStart`。
+- `Stop` 的 `terminationReason` 或 `fullyIdle` 缺失时，在没有非空 error、后台工作或其它明确未完成证据时令 `settled` 为 `None`；已知错误或非空结束原因仍为 `Some(false)`。agy 没有原生 `SessionEnd` 和独立 `TurnStart`。
 - 共用契约的变更理由、各时刻回复能力和宿主边界见本目录的 [适配对照](README.md)。

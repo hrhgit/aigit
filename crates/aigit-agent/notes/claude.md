@@ -101,7 +101,7 @@
     3. 若 `tool_response` 为对象：先看 `interrupted == true` / `is_error == true` / `isError == true` -> `Some(false)`；再看显式数值 `exit_code` 或 `metadata.exit_code` -> `Some(code == 0)`；对 `Bash` / `PowerShell` 无 `exit_code` 时，延续旧版 `missing_exit_means_success` 逻辑：仅当 `stdout` 是字符串且 `interrupted == false` 时判 `Some(true)`，否则 `None`；其余工具的常规对象响应按 `PostToolUse` 成功语义判 `Some(true)`。
     4. 若 `tool_response` 为字符串：内置工具成功时都是对象，字符串表示托管 hook 收到的失败文本 -> `Some(false)`；非内置（MCP）工具返回纯文本 -> `Some(true)`。
 - **`turn_end.continued`**：`Stop` 输入的 `stop_hook_active`（缺失按 `false`）。
-- **`turn_end.settled`**：`Stop` 本身已排除用户打断与 API 报错（后者走 `StopFailure`）；若存在 `background_tasks` 数组，非空则 `false`、空则 `true`。缺失或为 `null` 时视为未知并置 `false`。`StopFailure` 恒为 `false`。`session_crons`（定时任务）不阻塞 `settled`。
+- **`turn_end.settled`**：`Stop` 的 `background_tasks` 数组非空时为 `Some(false)`、空数组时为 `Some(true)`；缺失或为 `null` 时为 `None`。`StopFailure` 为 `Some(false)`，因为该 hook 表示 API 错误结束。`session_crons`（定时任务）不阻塞 settled 判断。
 
 ---
 
@@ -158,7 +158,7 @@
 
 ## 5. 没解决的
 
-1. **旧版 Claude Code 的 `Stop` 缺少 `background_tasks` 字段（还留着）**：无法从 payload 得知是否还有后台命令或后台子 agent 在跑。当前将缺失或 `null` 视为未知，`settled: false`，避免误报已空闲；旧版正常会话因此不会提供 settled 信号。
+1. **旧版 Claude Code 的 `Stop` 缺少 `background_tasks` 字段（还留着）**：无法从 payload 得知是否还有后台命令或后台子 agent 在跑。当前缺失或 `null` 映射为 `settled: null`，留给核心结合本回合工具事件和工作区变化判断。
 2. **`session_crons` 的 settled 语义（已查清并采用）**：官方将 `background_tasks` 描述为 Stop 时仍运行的任务清单，`session_crons` 是已登记的计划任务。当前 settled 只依赖 `background_tasks`，忽略周期任务，避免定时任务长期阻止正常落地。
 3. **同一 `TurnEnd` 的可续行差异（已解决）**：`Host::can_reply` 现接收 `&HookEvent`；`Stop` 设置 `can_continue: true`，`StopFailure` 设置 `false` 并作为观测事件登记。
 4. **缺少 `SessionEnd` 时刻（已解决）**：新增 `Moment::SessionEnd`，Claude `SessionEnd` 已登记并只供观察。
@@ -197,5 +197,5 @@
 
 - 新增 `SessionEnd` 观测与 `StopFailure` 不可续行的 `TurnEnd`。`Host::can_reply(&HookEvent, ...)` 现在只允许正常 `Stop` 带回 `Continue`。
 - `HookEvent` 显式记录 `hook_name` 和子 agent 身份。Claude 从 `agent_id` 与 `agent_type` 提取子 agent，`AfterTool` 输出事件名改用规范化的 `hook_name`。
-- `background_tasks` 缺失时 `settled` 置为 `false`，避免旧版载荷把未知后台状态当空闲。插件新增两个 hook，`PreToolUse` 设置 `onFailure: "continue"`，完整配置建议 Claude Code 2.1.295 或更高版本。
+- 第二轮当时将缺失的 `background_tasks` 映射为 `false`；本轮改为 `None`，供核心结合工具事件和工作区变化判断。插件新增两个 hook，`PreToolUse` 设置 `onFailure: "continue"`，完整配置建议 Claude Code 2.1.295 或更高版本。
 - 本轮共享字段和回复规则变更的理由见本目录的 [适配对照](README.md)。本轮验证统一记录在该工作区最终变更中。

@@ -647,7 +647,7 @@ fn parse_turn_end_settled_and_continued_variants() {
     assert_eq!(
         settled.turn_end.unwrap(),
         aigit_agent::contract::TurnEnd {
-            settled: true,
+            settled: Some(true),
             can_continue: true,
             continued: false,
         }
@@ -670,7 +670,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         .unwrap()
         .turn_end
         .unwrap();
-    assert!(!bg_running.settled);
+    assert_eq!(bg_running.settled, Some(false));
     assert!(bg_running.continued);
     assert!(bg_running.can_continue);
 
@@ -693,16 +693,32 @@ fn parse_turn_end_settled_and_continued_variants() {
             .unwrap()
             .turn_end
             .unwrap();
-        assert!(!cut_short.settled, "reason {reason} must not be settled");
+        assert_eq!(
+            cut_short.settled,
+            Some(false),
+            "reason {reason} must not be settled"
+        );
         assert!(!cut_short.can_continue);
     }
 
-    // 缺少后台状态的事件只能表示未知，不能误报已经 settled。
+    // 缺少任一活动状态计数时报告未知。
     let unknown = Dsh
         .parse(Some("turn-end"), &json!({"stop_reason": "completed"}))
         .unwrap()
         .unwrap();
-    assert!(!unknown.turn_end.unwrap().settled);
+    assert_eq!(unknown.turn_end.unwrap().settled, None);
+
+    let incomplete_activity = Dsh
+        .parse(
+            Some("turn-end"),
+            &json!({
+                "stop_reason": "completed",
+                "active_jobs": 0
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(incomplete_activity.turn_end.unwrap().settled, None);
 }
 
 #[test]
@@ -791,7 +807,7 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             cwd: Some(PathBuf::from("/work")),
             tool: None,
             turn_end: (moment == Moment::TurnEnd).then_some(aigit_agent::contract::TurnEnd {
-                settled: false,
+                settled: Some(false),
                 can_continue: true,
                 continued: false,
             }),

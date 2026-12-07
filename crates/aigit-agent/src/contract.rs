@@ -97,9 +97,12 @@ pub struct Tool {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnEnd {
-    /// The turn really ended: nothing still running in the background, not
-    /// cut short by an error or by the user. Unknown background state is false.
-    pub settled: bool,
+    /// Whether the turn is fully settled. `Some(true)` means the host confirms
+    /// no work remains and the turn was not interrupted or failed.
+    /// `Some(false)` means the host has evidence of an error, interruption, or
+    /// active background work. `None` means the host lacks enough information.
+    /// Serde represents these states as JSON `true`, `false`, and `null`.
+    pub settled: Option<bool>,
     /// The specific hook can keep this turn active by returning Continue.
     /// Some hosts report failed or post-hoc endings at the same moment.
     #[serde(default)]
@@ -165,4 +168,34 @@ pub trait Host {
 
     /// What to print, and the exit code, for `reply` to `event`.
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TurnEnd;
+    use serde_json::json;
+
+    #[test]
+    fn settled_serializes_as_true_false_or_null() {
+        for (settled, expected) in [
+            (Some(true), json!(true)),
+            (Some(false), json!(false)),
+            (None, json!(null)),
+        ] {
+            let turn_end = TurnEnd {
+                settled,
+                can_continue: false,
+                continued: false,
+            };
+            let encoded = serde_json::to_value(turn_end).unwrap();
+            assert_eq!(encoded["settled"], expected);
+        }
+
+        let missing_field: TurnEnd = serde_json::from_value(json!({
+            "can_continue": false,
+            "continued": false
+        }))
+        .unwrap();
+        assert_eq!(missing_field.settled, None);
+    }
 }

@@ -534,30 +534,40 @@ fn classify_persistent_shell_output(text: &str) -> Option<bool> {
 
 fn parse_turn_end(obj: &Map<String, Value>, hook_name: &str) -> Result<TurnEnd, String> {
     let continued = optional_bool(obj, "continued")?.unwrap_or(false);
-    let aborted = optional_bool(obj, "aborted")?.unwrap_or(false);
-    let has_bg = optional_bool(obj, "has_background_work")?.unwrap_or(false);
+    let aborted = optional_bool(obj, "aborted")?;
+    let has_bg = optional_bool(obj, "has_background_work")?;
     let active_jobs = optional_u64(obj, "active_jobs")?;
     let active_subagents = optional_u64(obj, "active_subagents")?;
 
     let reason_settled = match obj.get("stop_reason").or_else(|| obj.get("reason")) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => s == "completed",
+        None | Some(Value::Null) => None,
+        Some(Value::String(reason)) => known_stop_reason_settled(reason),
         Some(Value::Object(map)) => {
             let kind = map
                 .get("kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "stop_reason.kind must be a string".to_string())?;
-            kind == "completed"
+            known_stop_reason_settled(kind)
         }
         Some(_) => return Err("stop_reason must be a string or JSON object".into()),
     };
 
-    let settled = reason_settled
-        && !aborted
-        && !has_bg
-        && active_jobs == Some(0)
-        && active_subagents == Some(0)
-        && obj.get("error").is_none_or(Value::is_null);
+    let has_error = obj.get("error").is_some_and(value_is_non_empty);
+    let has_active_work = active_jobs.is_some_and(|count| count > 0)
+        || active_subagents.is_some_and(|count| count > 0);
+    let known_not_settled = reason_settled == Some(false)
+        || aborted == Some(true)
+        || has_bg == Some(true)
+        || has_active_work
+        || has_error;
+    let settled = if known_not_settled {
+        Some(false)
+    } else if reason_settled == Some(true) && active_jobs == Some(0) && active_subagents == Some(0)
+    {
+        Some(true)
+    } else {
+        None
+    };
 
     let can_continue = match obj.get("dsh_event").and_then(Value::as_str) {
         Some("agent/turn-stopping") => true,
@@ -573,4 +583,23 @@ fn parse_turn_end(obj: &Map<String, Value>, hook_name: &str) -> Result<TurnEnd, 
         can_continue,
         continued,
     })
+}
+
+fn known_stop_reason_settled(reason: &str) -> Option<bool> {
+    match reason {
+        "completed" => Some(true),
+        "aborted" | "error" | "blocked" | "max-tokens" | "interrupted" | "forked" => Some(false),
+        _ => None,
+    }
+}
+
+fn value_is_non_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::String(value) => !value.trim().is_empty(),
+        Value::Array(values) => !values.is_empty(),
+        Value::Object(values) => !values.is_empty(),
+        Value::Number(_) => true,
+    }
 }

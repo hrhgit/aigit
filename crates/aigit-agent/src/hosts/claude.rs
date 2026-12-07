@@ -246,12 +246,16 @@ fn parse_tool(obj: &Map<String, Value>, phase: ToolPhase) -> Result<Tool, String
 
 fn parse_turn_end(obj: &Map<String, Value>, event_name: &str) -> Result<TurnEnd, String> {
     let continued = optional_bool(obj, "stop_hook_active")?.unwrap_or(false);
-    let no_active_tasks = match obj.get("background_tasks") {
-        Some(Value::Array(tasks)) => tasks.is_empty(),
-        None | Some(Value::Null) => false,
+    let background_tasks = match obj.get("background_tasks") {
+        Some(Value::Array(tasks)) => Some(tasks.is_empty()),
+        None | Some(Value::Null) => None,
         Some(_) => return Err("background_tasks must be an array".into()),
     };
-    let settled = event_name == "Stop" && no_active_tasks;
+    let settled = if event_name == "StopFailure" {
+        Some(false)
+    } else {
+        background_tasks
+    };
     Ok(TurnEnd {
         settled,
         can_continue: event_name == "Stop",

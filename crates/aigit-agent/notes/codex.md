@@ -82,7 +82,7 @@
   - 当 `tool_response` 只是纯字符串或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
 - **`tool.background`**：若 `tool_input.run_in_background == true` 或 `tool_input.background == true`，或在 `PostToolUse` 的对象型 `tool_response` 中出现 `background == true`、`running == true`、非空 `backgroundTaskId` / `background_task_id`，或有 `process_id` 且无 `exit_code`（`exec_command` 保持存活的后台 PTY），则为 `true`，否则 `false`。
 - **`turn_end.continued`**：读取 `Stop` 载荷的 `stop_hook_active`（布尔，缺失默认为 `false`，类型不对报错）。
-- **`turn_end.settled`**：`Interrupt` 恒为 `false`。Codex `Stop` schema 没有后台终端或子 agent 状态，因此当前 `Stop` 也恒为 `false`，不把未知状态当作空闲。
+- **`turn_end.settled`**：`Interrupt`、载荷明确报告错误 / 打断、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空 `background_tasks` 或正数 `active_jobs` / `active_subagents` 时为 `Some(false)`。若载荷提供空 `background_tasks`、`fully_idle: true` / `fullyIdle: true` 或 `has_background_tasks: false` / `has_background_work: false`，且没有相反证据，则为 `Some(true)`。标准 Codex `Stop` schema 不含这些空闲字段，普通 `Stop` 为 `None`。同一回合 `PostToolUse` 的 `tool.background` 可供核心与后续完成事件配对。
 
 ---
 
@@ -141,7 +141,7 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 
 1. **插件 hook 安装后默认 `untrusted`（还留着）**：实测 `codex-cli 0.173.0` 给本地插件的 hook 标记 `isManaged: false`、`trustStatus: "untrusted"`。README 明确要求用 `/hooks` 人工审阅信任，或在自动化命令使用 `--dangerously-bypass-hook-trust`；本适配不写真实用户信任配置。
 2. **`PostToolUse` 载荷缺少结构化 `exit_code` 时 `tool.ok` 只能返回 `None`**：公开 issue（`openai/codex` #24907、#63283）显示部分版本的 Codex `PostToolUse` 只把 `tool_response` 当原始输出字符串传入，没有独立 `exit_code` 或 `PostToolUseFailure` 钩子。当前实现只在存在明确结构化字段（`success`、`is_error`、`tool_response.exit_code`、`metadata.exit_code`、`status`、`interrupted` 等）时填 `Some(bool)`，纯字符串一律填 `None`，避免把失败的验证命令误判成成功落地；代价是纯字符串场景下“验证通过立刻落地”信号会退回到提交/换目录/10 步/回合结束。
-3. **`Stop` 看不出后台终端或子 agent 状态（暂按未知处理）**：当前 schema 没有后台任务清单，适配器把 `settled` 设为 `false`。这避免过早落地，但意味着仅靠 Codex Stop 不能产生 settled 信号；可由核心结合此前 `tool.background` 事件或以后可用的状态接口补足，仍需真实会话验证。
+3. **`Stop` 看不出后台终端或子 agent 状态（还留着）**：标准 schema 没有后台任务清单，普通 `Stop` 的 `settled` 为 `None`。`Interrupt`、显式错误 / 打断字段和载荷中明确仍运行的任务为 `Some(false)`。当前 Codex schema 无法直接给出确认空闲的 `Some(true)`，需由核心结合此前 `tool.background` 事件、后续任务完成事件和工作区变化判断；仍需真实会话验证。
 4. **`PreToolUse` 返回 `additionalContext` 尚未经真模型会话实测**：`codex-cli 0.173.0` 的文档与 `hooks/list`（带有 `additionalContextLimit`）均表明支持 `PreToolUse` 附带 `additionalContext`，但旧版 Codex 曾有 #19385 拒绝该字段。目前 `can_reply(BeforeTool, Context)` 返回 `true` 并按 `hookSpecificOutput` 渲染；如在真实 `0.173.0` 会话里发现被拒，只要把 `can_reply(BeforeTool, Context)` 改为 `false`，核心就会自动退回在 `PostToolUse` 送达。
 5. **桌面端、VS Code 扩展的插件/hook 与 `codex queue` 唤醒均未做真机实测**：本环境无法启动 GUI 前端和真实模型会话，关于桌面端 `trusted_hash` 写入、VS Code 内嵌版本、以及开着 TUI 时 `codex queue --resume` 是否撞 `thread-writer-locks` 均来自文档与源码线索，需在真机验证。
 6. **插件安装、列表和状态检查未统一接入（还留着）**：README 和离线测试覆盖了 Codex 的安装、列表、卸载与 `hooks/list` 校验命令，但适配器没有提供统一的 `aigit-agent` 子命令来执行这些检查。需要外部插件安装流程或后续独立管理命令承接。
@@ -173,6 +173,6 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 
 ## 第二轮改动
 
-- 插件现在登记 `SessionEnd` 和 `Interrupt`。`Interrupt` 映射为不可续行的 `TurnEnd`，`Stop` 可续行。Codex 没有后台任务清单，Stop 的 `settled` 固定为 `false`。
+- 插件现在登记 `SessionEnd` 和 `Interrupt`。`Interrupt` 映射为不可续行的 `TurnEnd`，`Stop` 可续行。第二轮当时将 `settled` 映射为布尔值，普通 Stop 固定为 `false`，本轮已改为三档。
 - 解析可选的 `agent_id` / `agent_type`，并共用 Codex 与 dsh 的 `apply_patch` 路径解析。
 - 新增旧版事件日志反序列化覆盖，检查新增字段的默认值。当前插件能力、手工信任要求和未解决的后台状态限制见本目录的 [适配对照](README.md)。
