@@ -1,5 +1,5 @@
 use aigit_agent::{
-    contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd},
+    contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd},
     hosts::agy::Agy,
 };
 use serde_json::{Value, json};
@@ -73,9 +73,19 @@ fn parse_session_start_and_workspace_fallback() {
         Some("ec33ebf9-0cba-4100-8142-c61503f6c587")
     );
     assert_eq!(ev.cwd.as_deref(), Some(Path::new("/workspace/project")));
+    assert_eq!(ev.session_source(), None);
     assert_eq!(ev.tool, None);
     assert_eq!(ev.turn_end, None);
     assert_eq!(ev.raw, payload);
+
+    let sourced = host
+        .parse(
+            Some("SessionStart"),
+            &json!({"hookEventName": "SessionStart", "source": "startup"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(sourced.session_source(), Some("startup"));
 
     // 按内置技能文档 agy-customizations/docs/hooks.md "SessionStart Contract"
     // 及旧版 ref/crates/aigit-client/src/adapters/hosts/agy.rs `event_dir`：无 cwd 时回退到 workspacePaths[0]
@@ -90,6 +100,40 @@ fn parse_session_start_and_workspace_fallback() {
         ev_fallback.cwd.as_deref(),
         Some(Path::new("/workspace/from-list"))
     );
+}
+
+#[test]
+fn parse_subagent_identity_from_root_conversation() {
+    let child = Agy
+        .parse(
+            Some("SessionStart"),
+            &json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "child-conversation",
+                "rootConversationId": "root-conversation"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(child.session.as_deref(), Some("child-conversation"));
+    assert_eq!(
+        child.subagent.as_ref().unwrap().id.as_deref(),
+        Some("child-conversation")
+    );
+
+    let root = Agy
+        .parse(
+            Some("SessionStart"),
+            &json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "root-conversation",
+                "rootConversationId": "root-conversation"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.subagent, None);
 }
 
 #[test]
@@ -332,7 +376,8 @@ fn parse_post_tool_use_success_failure_and_background_result() {
             "name": "run_command",
             "args": { "CommandLine": "cargo test" }
         },
-        "error": ""
+        "error": "",
+        "result": "Command exited with code 0"
     });
     let ok_ev = host.parse(None, &ok_payload).unwrap().unwrap();
     assert_eq!(ok_ev.moment, Moment::AfterTool);
@@ -432,6 +477,7 @@ fn parse_stop_settled_and_continued() {
         ev_bg.turn_end,
         Some(TurnEnd {
             settled: false,
+            can_continue: true,
             continued: false,
         })
     );
@@ -454,6 +500,7 @@ fn parse_stop_settled_and_continued() {
         ev_idle.turn_end,
         Some(TurnEnd {
             settled: true,
+            can_continue: true,
             continued: false,
         })
     );
@@ -473,6 +520,7 @@ fn parse_stop_settled_and_continued() {
         ev_cont.turn_end,
         Some(TurnEnd {
             settled: true,
+            can_continue: true,
             continued: true,
         })
     );
@@ -604,25 +652,41 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     // 核对每个时刻的 can_reply 矩阵
     for moment in [
         Moment::SessionStart,
+        Moment::SessionEnd,
         Moment::TurnStart,
         Moment::BeforeModel,
         Moment::BeforeTool,
         Moment::AfterTool,
         Moment::TurnEnd,
     ] {
-        assert!(host.can_reply(moment, &Reply::Nothing));
+        let event = HookEvent {
+            host: "agy".into(),
+            moment,
+            hook_name: String::new(),
+            session: None,
+            subagent: None,
+            cwd: None,
+            tool: None,
+            turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+                settled: false,
+                can_continue: true,
+                continued: false,
+            }),
+            raw: json!({}),
+        };
+        assert!(host.can_reply(&event, &Reply::Nothing));
         assert_eq!(
-            host.can_reply(moment, &deny),
+            host.can_reply(&event, &deny),
             moment == Moment::BeforeTool,
             "Deny at {moment:?}"
         );
         assert_eq!(
-            host.can_reply(moment, &context),
+            host.can_reply(&event, &context),
             matches!(moment, Moment::SessionStart | Moment::BeforeModel),
             "Context at {moment:?}"
         );
         assert_eq!(
-            host.can_reply(moment, &cont),
+            host.can_reply(&event, &cont),
             moment == Moment::TurnEnd,
             "Continue at {moment:?}"
         );
@@ -631,10 +695,16 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let make_event = |moment: Moment| HookEvent {
         host: "agy".into(),
         moment,
+        hook_name: String::new(),
         session: Some("conv-1".into()),
+        subagent: None,
         cwd: Some(PathBuf::from("/workspace/project")),
         tool: None,
-        turn_end: None,
+        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+            settled: true,
+            can_continue: true,
+            continued: false,
+        }),
         raw: json!({}),
     };
 
@@ -723,10 +793,15 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
     }
 
-    // TurnStart 在原生 agy 中无对应事件，回 Output::quiet()
+    // 无对应事件时也始终输出合法 JSON。
     assert_eq!(
-        host.render(&make_event(Moment::TurnStart), &Reply::Nothing),
-        Output::quiet()
+        serde_json::from_str::<Value>(
+            &host
+                .render(&make_event(Moment::TurnStart), &Reply::Nothing)
+                .stdout
+        )
+        .unwrap(),
+        json!({})
     );
 }
 
@@ -860,6 +935,40 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert_eq!(lines2.len(), 2);
     let recorded2: HookEvent = serde_json::from_str(lines2[1]).unwrap();
     assert_eq!(recorded2.moment, Moment::BeforeModel);
+}
+
+#[test]
+fn noop_output_keeps_agy_hooks_valid_on_bad_or_unused_input() {
+    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+
+    for (hook, input, expected) in [
+        ("PreToolUse", "not json", json!({"decision": "allow"})),
+        (
+            "PostInvocation",
+            r#"{"hookEventName":"PostInvocation"}"#,
+            json!({}),
+        ),
+    ] {
+        let mut child = Command::new(bin)
+            .args(["hook", "agy", hook])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn aigit-agent");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .expect("write hook payload");
+        let output = child.wait_with_output().expect("wait aigit-agent");
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
 }
 
 #[test]

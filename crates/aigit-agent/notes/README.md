@@ -1,0 +1,71 @@
+# aigit-agent 四家适配对照
+
+本表描述当前四个插件包与 `HookEvent` / `Reply` 约定。适配器可解析的事件和插件实际登记的事件不完全相同，表中标出了没有原生事件或只对某种结束事件生效的情况。
+
+## 第二轮统一约定
+
+| 改动 | 理由 |
+|---|---|
+| 新增 `Moment::SessionEnd` | Claude Code、Codex 和 dsh 能报告会话结束或释放。核心需要区分会话生命周期结束与单轮结束。agy 没有对应的原生 hook。 |
+| `Host::can_reply` 接收完整 `&HookEvent`，`TurnEnd` 增加 `can_continue` | Claude `StopFailure`、Codex `Interrupt` 和 dsh 事后的 `turn/end` 与正常 `Stop` 同属回合结束，但不能续行。回复能力必须按具体 hook 判断。 |
+| `HookEvent` 保存规范化的 `hook_name` 与可选 `subagent` | 有的宿主只在命令行参数里给 hook 名，有的把子 agent 工具调用混在父会话事件中。核心使用统一字段，无需依赖宿主原始 JSON。 |
+| 增加 `Host::noop`，主程序在解析错误或未使用事件时调用 | agy 要求 hook 输出合法 JSON 对象，`PreToolUse` 还需要 `decision`。其他宿主默认可静默退出。 |
+| 后台活动状态未知时 `settled` 为 `false` | 不能把缺失字段或查询失败解释为无后台工作，避免在状态不明时误报回合已落稳。 |
+| Codex 与 dsh 共用 `apply_patch` 路径提取 | 两家使用相同补丁头格式，共用解析可保持路径、移动两端与空补丁语义一致。 |
+
+`HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd.can_continue` 有 serde 默认值，以便读取旧版事件日志。
+
+## 时刻与回话能力
+
+`N` 表示 `Reply::Nothing`，`D` 表示 `Reply::Deny`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。
+
+| 时刻 | Claude Code | Codex | agy | dsh |
+|---|---|---|---|---|
+| `SessionStart` | N、C | N、C | N、C | N、C |
+| `SessionEnd` | N | N | 无原生 hook，若被调用则 N | N |
+| `TurnStart` | N、C | N、C | 无原生 hook，若被调用则 N | N、C |
+| `BeforeModel` | N | N，未登记 `PreModelRequest` | N、C | N、C |
+| `BeforeTool` | N、D、C | N、D、C | N、D | N、D、C |
+| `AfterTool` | N、C | N、C | N | N、C |
+| `TurnEnd` | Stop 为 N、K；StopFailure 为 N | Stop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 为 N |
+
+`SessionEnd` 的回复都不可带回。Claude 的 `SessionEnd`、Codex 的 `SessionEnd` 和 dsh 的 `session/disposed` 只用于观察。agy 没有原生会话结束 hook。
+
+## 空闲时的唤醒
+
+| 宿主 | 可用入口 | 本插件当前行为 |
+|---|---|---|
+| Claude Code | 文档公开的跨会话 socket 与 token 可将消息投递给空闲会话。第二行消息体没有稳定公开的格式。 | 未实现外部唤醒，通知等下一次 hook。 |
+| Codex | `codex queue --thread <id> --message <text> --resume` 可请求本机 app-server 恢复线程并开始新一轮。独占线程锁可能妨碍已有 TUI 会话。 | 未调用 queue，通知等下一次 hook。 |
+| agy | 没有向已打开空闲会话发送消息的本机命令。`agy -p --conversation` 会另起进程续跑，不能唤醒原前端窗口。 | 通知等下一次 `PreInvocation` 或 `SessionStart`。 |
+| dsh | 同进程可使用 agent 的 `followup`。headless 可另起进程续跑已保存会话。Web / Desktop 的远程 RPC 需要进程内令牌，ACP / SDK 使用父进程独占 stdio。 | 未接入外部唤醒；插件只监听会话中的 hook。 |
+
+## 安装是否需要人工确认
+
+| 宿主 | 安装与启用 |
+|---|---|
+| Claude Code | 由用户运行插件安装命令或在插件界面安装。本包没有 marketplace 声明的安装命令，未发现 Codex 式逐条 hook 信任状态。桌面端与 IDE 仍需能在进程 `PATH` 中找到 `aigit-agent`。 |
+| Codex | 安装后 7 条插件 hook 初始为 `untrusted`，交互使用时必须在 `/hooks` 或桌面端 Settings -> Hooks 审阅并信任。非交互 `codex exec` 可显式传 `--dangerously-bypass-hook-trust`。 |
+| agy | 通过 `agy plugin install` 安装并启用，未发现单独的 hook 信任步骤。工具放行仍交给宿主默认权限策略。 |
+| dsh | 每个 profile 通过 `dsh plugin --profile <name> add` 安装。桌面端是受管理的 profile，需通过桌面端插件管理或桌面运行时启用。 |
+
+## 前端支持
+
+| 宿主 | 命令行与 TUI | 桌面端 | IDE、ACP 与其他前端 |
+|---|---|---|---|
+| Claude Code | CLI / TUI 生效。`claude -p` 常规模式生效，`--bare` 跳过 hook。 | 本地与 SSH 会话生效。Desktop WSL、云会话与 Cowork 不加载本机插件。 | VS Code 与 JetBrains CLI 接入生效。Web 云会话不生效，Remote Control 使用本机宿主时 hook 在本机运行。 |
+| Codex | `codex exec` 与 TUI 生效，前提是 hook 已信任或显式绕过信任检查。 | 文档支持本地插件与 hook。未在本机 GUI 实测，且须完成 hook 信任。 | VS Code 扩展依赖内嵌 Codex 版本、信任状态与 `PATH`，未实测。其他 IDE 未确认。 |
+| agy | CLI 与 TUI 生效。 | Antigravity App 生效。 | Antigravity IDE、官方编辑器扩展和本机 ACP 接入生效。`--remote-agent` 云端会话不携带本机插件。 |
+| dsh | `headless` profile 生效。当前版本没有内置 TUI。 | Desktop profile 生效，安装由桌面端管理。 | Web、ACP、SDK profile 可用，插件须分别装入目标 profile。未查到独立官方 IDE 插件包。 |
+
+前端判断来自四份适配记录中的官方文档、CLI 帮助、本机离线插件校验和源码核对。Claude Desktop、Codex Desktop 与 Codex IDE 尚未在本机实物验证。
+
+## 还剩下的事
+
+1. **回合结束状态的完整来源**：Codex 的 Stop schema 没有后台任务状态，因此当前 `settled` 恒为 `false`。旧版 Claude Code 缺少 `background_tasks` 时也按未知处理。核心需要结合会话中的工具事件或后续可用状态接口补充判断。
+2. **旧版 agy 的后台任务和子会话识别**：agy 1.5.23 之前的 PostToolUse 缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
+3. **真实会话与图形前端验证**：按任务约束本轮没有启动模型会话。Codex PreToolUse 上下文回复、各 GUI 的 `PATH`、桌面端 hook 信任和子 agent 实际载荷仍需目标环境验证。
+4. **闲置会话的外部唤醒**：Claude 跨会话消息体协议未公开，agy 没有本机入口，dsh Web / Desktop 需要进程内令牌。Codex `queue --resume` 尚未接入核心，且可能与活动 TUI 的线程锁冲突。
+5. **部分工具结果只能保留未知值**：Codex 纯文本 PostToolUse、agy 旧版退出状态、dsh 持久 shell 与交互式 PTY 无法总是给出 `tool.ok`。这些情况继续返回 `None`，由核心依据工作区快照和后续事件判断。
+6. **dsh 会话释放事件语义**：`session/disposed` 可能伴随回滚或移除。当前映射到 `SessionEnd` 用于观察，核心不应仅凭它认定用户主动结束会话。
+7. **dsh PTC 直接文件操作与补丁部分提交**：`run_code` 内直接调用 Node `fs` 的路径不可静态预知，`apply_patch` 中途失败也可能部分写盘。当前由后续工作区快照校准。

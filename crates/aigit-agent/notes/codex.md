@@ -23,7 +23,7 @@
 | `PreCompact` / `PostCompact` | 上下文压缩前后 | 公共字段 | 用于快照/恢复上下文状态（是否支持统一 `additionalContext` 未在 `0.173.0` 真机验证） | `0.173.0` schema + 公开文档 |
 | `SubagentStart` / `SubagentStop` | 子 agent 启动/结束 | 子 agent 上下文 | 观测/控制子 agent 生命周期 | `0.173.0` schema + 公开文档 |
 | `Interrupt` | 用户手动打断当前回合（如 Esc）；不触发于子 agent | 公共字段 | 清理/日志（超时上限约 1–3 秒，不能续行） | `0.173.0` schema + 公开文档 |
-| `SessionEnd` | 主会话关闭/归档/超时退出；不触发于子 agent | 公共字段 | 清理/日志 | `0.173.0` schema + 公开文档 |
+| `SessionEnd` | 主会话关闭/归档/超时退出；不触发于子 agent | 公共字段 | 本轮只观测并记事件 | `0.173.0` schema + 公开文档 |
 
 ### 配置位置、默认开关与信任机制
 
@@ -32,7 +32,7 @@
   - `plugins`：`stable`，默认 **`true`**。
 - **配置来源**（本机 `0.173.0` `HooksListResponse.json` `HookSource` 枚举确认）：系统级（`/etc/codex/hooks.json`）、用户级（`$CODEX_HOME/hooks.json`，默认 `~/.codex/hooks.json`）、受信任项目级（`.codex/hooks.json`）、MDM / 托管配置、以及**插件包（`source: "plugin"`，路径在插件内 `hooks/hooks.json`）**。
 - **插件 hook 也要信任**（本机 `codex-cli 0.173.0` 离线实测确认）：
-  - 用 `codex plugin marketplace add` + `codex plugin add` 安装后，经 `codex app-server` 的 `hooks/list` 查询，5 条插件 hook 的元信息均为 `source: "plugin"`、`isManaged: false`、**`trustStatus: "untrusted"`**。
+  - 用 `codex plugin marketplace add` + `codex plugin add` 安装后，经 `codex app-server` 的 `hooks/list` 查询，插件 hook 的元信息为 `source: "plugin"`、`isManaged: false`、**`trustStatus: "untrusted"`**。
   - Codex 对非托管 hook 采用基于内容哈希的信任机制：未信任的 hook 会被静默跳过。
   - **怎么信任**：
     1. 交互式 TUI 运行 `/hooks`（或桌面端 Settings -> Hooks）逐项审阅信任。
@@ -56,13 +56,14 @@
 | `Moment` | Codex hook | `Nothing` | `Deny` | `Context` | `Continue` | 登记进插件包 |
 |---|---|---|---|---|---|---|
 | `SessionStart` | `SessionStart` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
+| `SessionEnd` | `SessionEnd` | 支持（静默） | 不支持 | 不支持 | 不支持 | 是 |
 | `TurnStart` | `UserPromptSubmit` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
 | `BeforeModel` | `PreModelRequest` | 支持（静默） | 不支持 | 不支持（Codex 仅观测） | 不支持 | **否**（避免每次模型请求白起子进程） |
 | `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`permissionDecision: "deny"` + `permissionDecisionReason`） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
 | `AfterTool` | `PostToolUse` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `TurnEnd` | `Stop` | 支持（静默） | 不支持 | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | 支持（平铺 `{"decision":"block","reason":...}`） | 是 |
+| `TurnEnd` | `Stop` / `Interrupt` | 支持（静默） | 不支持 | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | 仅 `Stop` 支持（平铺 `{"decision":"block","reason":...}`） | 是 |
 
-- 不相干的 hook（`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact`、`SessionEnd`、`SubagentStart`、`SubagentStop`、`Interrupt` 及未来未知事件）一律返回 `Ok(None)`。
+- 未使用的 hook（`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact`、`SubagentStart`、`SubagentStop` 及未来未知事件）返回 `Ok(None)`。`Interrupt` 作为 `TurnEnd` 记录，但不允许续行。
 - 无法带回的 `(Moment, Reply)` 组合、`Reply::Nothing`，以及空文本/空原因，一律返回 `Output::quiet()`（stdout/stderr 为空，退出码 0）。
 
 ### 关键字段判断规则
@@ -81,7 +82,7 @@
   - 当 `tool_response` 只是纯字符串或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
 - **`tool.background`**：若 `tool_input.run_in_background == true` 或 `tool_input.background == true`，或在 `PostToolUse` 的对象型 `tool_response` 中出现 `background == true`、`running == true`、非空 `backgroundTaskId` / `background_task_id`，或有 `process_id` 且无 `exit_code`（`exec_command` 保持存活的后台 PTY），则为 `true`，否则 `false`。
 - **`turn_end.continued`**：读取 `Stop` 载荷的 `stop_hook_active`（布尔，缺失默认为 `false`，类型不对报错）。
-- **`turn_end.settled`**：Codex 正常结束回合发 `Stop`、手动打断发 `Interrupt`；但 `Stop` 载荷目前不报告是否还有后台终端或子 agent 在跑。适配器防御性检查 `interrupted == true`、`fully_idle == false`、`fullyIdle == false`、`has_background_tasks == true` 或非空 `error` 时置 `false`，其余正常 `Stop` 置 `true`。
+- **`turn_end.settled`**：`Interrupt` 恒为 `false`。Codex `Stop` schema 没有后台终端或子 agent 状态，因此当前 `Stop` 也恒为 `false`，不把未知状态当作空闲。
 
 ---
 
@@ -138,26 +139,24 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 
 ## 没解决的
 
-1. **插件 hook 安装后默认 `untrusted`，无法零交互自动生效**：实测 `codex-cli 0.173.0` 给本地插件的 hook 打 `isManaged: false`、`trustStatus: "untrusted"`。目前在插件 `README.md` 里明确写出必须在 `/hooks` 审阅信任（或 `codex exec --dangerously-bypass-hook-trust`）；代码不私自改写用户的 `~/.codex/config.toml`（因为 `[hooks.state."..."]` 属于 Codex 内部实现格式）。
+1. **插件 hook 安装后默认 `untrusted`（还留着）**：实测 `codex-cli 0.173.0` 给本地插件的 hook 标记 `isManaged: false`、`trustStatus: "untrusted"`。README 明确要求用 `/hooks` 人工审阅信任，或在自动化命令使用 `--dangerously-bypass-hook-trust`；本适配不写真实用户信任配置。
 2. **`PostToolUse` 载荷缺少结构化 `exit_code` 时 `tool.ok` 只能返回 `None`**：公开 issue（`openai/codex` #24907、#63283）显示部分版本的 Codex `PostToolUse` 只把 `tool_response` 当原始输出字符串传入，没有独立 `exit_code` 或 `PostToolUseFailure` 钩子。当前实现只在存在明确结构化字段（`success`、`is_error`、`tool_response.exit_code`、`metadata.exit_code`、`status`、`interrupted` 等）时填 `Some(bool)`，纯字符串一律填 `None`，避免把失败的验证命令误判成成功落地；代价是纯字符串场景下“验证通过立刻落地”信号会退回到提交/换目录/10 步/回合结束。
-3. **`Stop` 载荷看不出有没有仍在跑的后台终端或子 agent**：`StopCommandInput` 没有类似 `agy` 的 `fullyIdle` 字段，因此 `turn_end.settled` 对常规 `Stop` 只能默认 `true`（仅在防御性检查命中 `interrupted` / `error` / `fully_idle` / `has_background_tasks` 时置 `false`）。若后续真机实测确认 Codex 在后台 PTY 仍存活时也会触发 `Stop`，可能需要借助 app-server 的 `thread/backgroundTerminals/list` 或由核心侧追踪 `tool.background` 补判断。
+3. **`Stop` 看不出后台终端或子 agent 状态（暂按未知处理）**：当前 schema 没有后台任务清单，适配器把 `settled` 设为 `false`。这避免过早落地，但意味着仅靠 Codex Stop 不能产生 settled 信号；可由核心结合此前 `tool.background` 事件或以后可用的状态接口补足，仍需真实会话验证。
 4. **`PreToolUse` 返回 `additionalContext` 尚未经真模型会话实测**：`codex-cli 0.173.0` 的文档与 `hooks/list`（带有 `additionalContextLimit`）均表明支持 `PreToolUse` 附带 `additionalContext`，但旧版 Codex 曾有 #19385 拒绝该字段。目前 `can_reply(BeforeTool, Context)` 返回 `true` 并按 `hookSpecificOutput` 渲染；如在真实 `0.173.0` 会话里发现被拒，只要把 `can_reply(BeforeTool, Context)` 改为 `false`，核心就会自动退回在 `PostToolUse` 送达。
 5. **桌面端、VS Code 扩展的插件/hook 与 `codex queue` 唤醒均未做真机实测**：本环境无法启动 GUI 前端和真实模型会话，关于桌面端 `trusted_hash` 写入、VS Code 内嵌版本、以及开着 TUI 时 `codex queue --resume` 是否撞 `thread-writer-locks` 均来自文档与源码线索，需在真机验证。
-6. **对 `contract.rs` 约定的补充建议（未改动 `contract.rs`）**：
-   - Codex 把用户手动打断单独做成了 `Interrupt` hook（不同于正常结束的 `Stop`），且 `Interrupt` 不能返回 `Continue`。目前 `Host::can_reply` 只接收 `Moment` 而不接收 `HookEvent`，为了不让核心误以为 `Interrupt` 可以 `Continue`，当前适配器把 `Interrupt` 当无关 hook 返回 `Ok(None)`；若未来核心需要区分“正常结束”和“被打断”（例如清理状态但不续行），可考虑让 `can_reply` 接收 `&HookEvent` 或增加独立的打断语义。
-   - `SessionStart` 的 `source`（`startup` / `resume` / `compact` / `clear`）目前只能通过 `raw` 读取；若核心希望区分首次启动与压缩后重续（比如压缩后只需重发关键提醒），可在 `HookEvent` 上加可选字段。
-   - Codex 的插件 hook 需要单独信任，未来做 `aigit agent install` / `status` 时，可以考虑在 `Host` trait 上增加可选的健康检查方法（例如离线调 `hooks/list` 检查 `trustStatus` 是否为 `trusted`）。
+6. **插件安装、列表和状态检查未统一接入（还留着）**：README 和离线测试覆盖了 Codex 的安装、列表、卸载与 `hooks/list` 校验命令，但适配器没有提供统一的 `aigit-agent` 子命令来执行这些检查。需要外部插件安装流程或后续独立管理命令承接。
+7. **共用约定建议（已解决）**：`Host::can_reply` 现接收 `&HookEvent`，Codex `Interrupt` 映射为不可续行的 `TurnEnd`；`HookEvent::session_source()` 提供启动原因读取方法；`HookEvent.subagent` 保存宿主能提供的子 agent 身份。Codex 插件的人工信任仍是第 1 项。
 
 ---
 
-## 改了什么、怎么验证的
+## 第一轮改动与验证（合并前）
 
 ### 改动文件
 
 - `crates/aigit-agent/src/hosts/codex.rs`：实现 `Host` trait（`parse`、`can_reply`、`render`）。
 - `crates/aigit-agent/packages/codex/.agents/plugins/marketplace.json`：Codex 本地插件市场索引。
 - `crates/aigit-agent/packages/codex/.codex-plugin/plugin.json`：Codex 插件清单。
-- `crates/aigit-agent/packages/codex/hooks/hooks.json`：登记 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop` 5 条 hook。
+- `crates/aigit-agent/packages/codex/hooks/hooks.json`：第一轮登记 5 条 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`；第二轮再加入 `Interrupt` 和 `SessionEnd`，当前共 7 条。
 - `crates/aigit-agent/packages/codex/README.md`：安装、信任、确认、卸载和各前端生效说明。
 - `crates/aigit-agent/tests/codex.rs`：单元测试、端到端二进制测试、以及基于临时 `HOME` 的 `codex-cli 0.173.0` 离线插件安装/校验/卸载测试。
 - `crates/aigit-agent/notes/codex.md`：本记录。
@@ -171,3 +170,9 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 3. `cargo fmt -p aigit-agent -- --check`：通过，无格式差异。
 4. 在临时 `HOME` / `CODEX_HOME` 下逐条验证 `packages/codex/README.md` 中的安装、查看与卸载命令（`codex plugin marketplace add ./crates/aigit-agent/packages/codex`、`codex plugin add aigit-agent@aigit`、`codex plugin marketplace list`、`codex plugin list --json`、`codex plugin remove aigit-agent@aigit`、`codex plugin marketplace remove aigit`）：全部退出码 0（注：本地相对路径必须以 `./` 开头，否则 Codex 会按 `owner/repo` 语法报错）。
 5. 额外离线实测：在临时 `CODEX_HOME/config.toml` 写入 `[hooks.state."<key>"]` 与 `currentHash` 第一段后，`hooks/list` 的 `trustStatus` 由 `untrusted` 变为 `trusted`，验证了插件 hook 的哈希信任机制。
+
+## 第二轮改动
+
+- 插件现在登记 `SessionEnd` 和 `Interrupt`。`Interrupt` 映射为不可续行的 `TurnEnd`，`Stop` 可续行。Codex 没有后台任务清单，Stop 的 `settled` 固定为 `false`。
+- 解析可选的 `agent_id` / `agent_type`，并共用 Codex 与 dsh 的 `apply_patch` 路径解析。
+- 新增旧版事件日志反序列化覆盖，检查新增字段的默认值。当前插件能力、手工信任要求和未解决的后台状态限制见本目录的 [适配对照](README.md)。

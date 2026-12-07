@@ -51,6 +51,7 @@ fn parse_session_start_and_turn_start_and_before_model() {
     assert_eq!(ev.cwd, Some(PathBuf::from("/work/repo")));
     assert_eq!(ev.tool, None);
     assert_eq!(ev.turn_end, None);
+    assert_eq!(ev.session_source(), Some("startup"));
     assert_eq!(ev.raw, session_payload);
 
     // 按 Codex Hooks 文档（UserPromptSubmitCommandInput）与旧版 adapters/spec.rs
@@ -81,6 +82,47 @@ fn parse_session_start_and_turn_start_and_before_model() {
     assert_eq!(ev.moment, Moment::BeforeModel);
     assert_eq!(ev.tool, None);
     assert_eq!(ev.turn_end, None);
+}
+
+#[test]
+fn parse_subagent_identity_and_previous_event_logs() {
+    let child = Codex
+        .parse(
+            Some("PreToolUse"),
+            &json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "thr-parent",
+                "agent_id": "agent-child",
+                "agent_type": "reviewer",
+                "tool_name": "read_file",
+                "tool_input": {"path": "src/lib.rs"}
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        child.subagent.as_ref().unwrap().id.as_deref(),
+        Some("agent-child")
+    );
+    assert_eq!(
+        child.subagent.as_ref().unwrap().kind.as_deref(),
+        Some("reviewer")
+    );
+
+    // Older event logs do not contain hook_name, subagent, or can_continue.
+    let old_log = json!({
+        "host": "codex",
+        "moment": "turn_end",
+        "session": "thr-parent",
+        "cwd": "/work/repo",
+        "tool": null,
+        "turn_end": {"settled": true, "continued": false},
+        "raw": {}
+    });
+    let restored: HookEvent = serde_json::from_value(old_log).unwrap();
+    assert_eq!(restored.hook_name, "");
+    assert_eq!(restored.subagent, None);
+    assert!(!restored.turn_end.unwrap().can_continue);
 }
 
 #[test]
@@ -407,7 +449,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: false,
+            can_continue: true,
             continued: false,
         })
     );
@@ -424,7 +467,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: false,
+            can_continue: true,
             continued: true,
         })
     );
@@ -440,6 +484,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         ev.turn_end,
         Some(TurnEnd {
             settled: false,
+            can_continue: true,
             continued: false,
         })
     );
@@ -459,10 +504,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         "PermissionRequest",
         "PreCompact",
         "PostCompact",
-        "SessionEnd",
         "SubagentStart",
         "SubagentStop",
-        "Interrupt",
         "FutureUnknownEvent",
     ] {
         let payload = json!({
@@ -476,6 +519,29 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
             "expected {unrelated} to be ignored"
         );
     }
+
+    let session_end = host
+        .parse(
+            Some("SessionEnd"),
+            &json!({"hook_event_name": "SessionEnd", "session_id": "thr-ended"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(session_end.moment, Moment::SessionEnd);
+
+    let interrupted = host
+        .parse(
+            Some("Interrupt"),
+            &json!({"hook_event_name": "Interrupt", "session_id": "thr-cut"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(interrupted.moment, Moment::TurnEnd);
+    let continue_reply = Reply::Continue {
+        reason: "retry".into(),
+    };
+    assert!(!host.can_reply(&interrupted, &continue_reply));
+    assert_eq!(host.render(&interrupted, &continue_reply), Output::quiet());
 
     // 非法输入返回 Err
     assert!(host.parse(None, &json!(["not", "object"])).is_err());
@@ -515,10 +581,16 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let event_for = |moment: Moment| HookEvent {
         host: "codex".into(),
         moment,
+        hook_name: String::new(),
         session: Some("thr_render".into()),
+        subagent: None,
         cwd: Some(PathBuf::from("/work/repo")),
         tool: None,
-        turn_end: None,
+        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+            settled: true,
+            can_continue: true,
+            continued: false,
+        }),
         raw: json!({}),
     };
 
@@ -527,7 +599,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let reply = Reply::Context {
         text: "请按步骤提交".into(),
     };
-    assert!(host.can_reply(Moment::SessionStart, &reply));
+    assert!(host.can_reply(&ev, &reply));
     let out = host.render(&ev, &reply);
     assert_eq!(out.code, 0);
     assert!(out.stderr.is_empty());
@@ -546,7 +618,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let reply = Reply::Context {
         text: "主干已更新".into(),
     };
-    assert!(host.can_reply(Moment::TurnStart, &reply));
+    assert!(host.can_reply(&ev, &reply));
     let out = host.render(&ev, &reply);
     assert_eq!(out.code, 0);
     assert_eq!(
@@ -564,7 +636,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let deny = Reply::Deny {
         reason: "src/lib.rs 与主干冲突，请先合并主干".into(),
     };
-    assert!(host.can_reply(Moment::BeforeTool, &deny));
+    assert!(host.can_reply(&ev, &deny));
     let out = host.render(&ev, &deny);
     assert_eq!(out.code, 0);
     assert!(out.stderr.is_empty());
@@ -582,7 +654,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let pre_ctx = Reply::Context {
         text: "另一个改动也在改 src/lib.rs".into(),
     };
-    assert!(host.can_reply(Moment::BeforeTool, &pre_ctx));
+    assert!(host.can_reply(&ev, &pre_ctx));
     let out = host.render(&ev, &pre_ctx);
     assert_eq!(out.code, 0);
     assert_eq!(
@@ -600,7 +672,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let post_ctx = Reply::Context {
         text: "主干刚并进目录，src/a.rs 已更新".into(),
     };
-    assert!(host.can_reply(Moment::AfterTool, &post_ctx));
+    assert!(host.can_reply(&ev, &post_ctx));
     let out = host.render(&ev, &post_ctx);
     assert_eq!(out.code, 0);
     assert_eq!(
@@ -618,7 +690,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     let cont = Reply::Continue {
         reason: "落地失败，请先解决冲突".into(),
     };
-    assert!(host.can_reply(Moment::TurnEnd, &cont));
+    assert!(host.can_reply(&ev, &cont));
     let out = host.render(&ev, &cont);
     assert_eq!(out.code, 0);
     assert!(out.stderr.is_empty());
@@ -633,6 +705,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     // 6. 所有不支持的组合、Reply::Nothing、空文本一律静默（Output::quiet()）
     let all_moments = [
         Moment::SessionStart,
+        Moment::SessionEnd,
         Moment::TurnStart,
         Moment::BeforeModel,
         Moment::BeforeTool,
@@ -653,11 +726,11 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     ];
     for moment in all_moments {
         let ev = event_for(moment);
-        assert!(host.can_reply(moment, &Reply::Nothing));
+        assert!(host.can_reply(&ev, &Reply::Nothing));
         assert_eq!(host.render(&ev, &Reply::Nothing), Output::quiet());
 
         for reply in &all_replies {
-            if !host.can_reply(moment, reply) {
+            if !host.can_reply(&ev, reply) {
                 assert_eq!(
                     host.render(&ev, reply),
                     Output::quiet(),
@@ -668,13 +741,13 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     }
 
     assert!(!host.can_reply(
-        Moment::BeforeModel,
+        &event_for(Moment::BeforeModel),
         &Reply::Context {
             text: "ignored".into()
         }
     ));
     assert!(!host.can_reply(
-        Moment::TurnEnd,
+        &event_for(Moment::TurnEnd),
         &Reply::Context {
             text: "not allowed on Stop".into()
         }
@@ -826,7 +899,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         })
     );
 
-    // 4. 不相干的 hook（SessionEnd）静默退出且不写日志
+    // 4. SessionEnd is observed without carrying a reply.
     let unrelated_payload = json!({
         "session_id": "thr_e2e",
         "cwd": "/work/demo",
@@ -852,13 +925,13 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert!(out.stdout.is_empty());
     assert!(out.stderr.is_empty());
 
-    // 5. 验证 AIGIT_AGENT_LOG 记下的三条标准 HookEvent
+    // 5. 验证 AIGIT_AGENT_LOG 记下三条操作事件和 SessionEnd
     let log_text = fs::read_to_string(&log_path).unwrap();
     let events: Vec<HookEvent> = log_text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
 
     assert_eq!(events[0].host, "codex");
     assert_eq!(events[0].moment, Moment::BeforeTool);
@@ -873,7 +946,8 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert_eq!(
         events[1].turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: false,
+            can_continue: true,
             continued: false,
         })
     );
@@ -884,6 +958,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert_eq!(post_tool.name, "Bash");
     assert_eq!(post_tool.command.as_deref(), Some("cargo test"));
     assert_eq!(post_tool.ok, Some(true));
+    assert_eq!(events[3].moment, Moment::SessionEnd);
 }
 
 fn find_codex_bin() -> Option<PathBuf> {
@@ -1025,7 +1100,7 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         p["pluginId"] == "aigit-agent@aigit" && p["installed"] == true && p["enabled"] == true
     }));
 
-    // 4. 通过离线 app-server hooks/list 校验 5 条 hook 加载无错误无警告
+    // 4. 通过离线 app-server hooks/list 校验 7 条 hook 加载无错误无警告
     let hooks_resp = query_app_server_hooks(&codex_bin, &home, &codex_home, &work_cwd);
     let entry = &hooks_resp["result"]["data"][0];
     assert_eq!(
@@ -1039,7 +1114,7 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         "unexpected hook warnings: {entry}"
     );
     let hooks = entry["hooks"].as_array().unwrap();
-    assert_eq!(hooks.len(), 5, "expected 5 plugin hooks, got: {hooks:?}");
+    assert_eq!(hooks.len(), 7, "expected 7 plugin hooks, got: {hooks:?}");
     for (event_name, expected_cmd) in [
         ("sessionStart", "aigit-agent hook codex SessionStart"),
         (
@@ -1049,6 +1124,8 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         ("preToolUse", "aigit-agent hook codex PreToolUse"),
         ("postToolUse", "aigit-agent hook codex PostToolUse"),
         ("stop", "aigit-agent hook codex Stop"),
+        ("interrupt", "aigit-agent hook codex Interrupt"),
+        ("sessionEnd", "aigit-agent hook codex SessionEnd"),
     ] {
         let found = hooks
             .iter()

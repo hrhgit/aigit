@@ -6,9 +6,8 @@
 //! a `Reply`, and the adapter turns the reply into what the host expects on
 //! stdout, plus the exit code.
 //!
-//! This file is the same on every adapter's branch. Adapters do not change
-//! it: a change an adapter needs is written down in its notes
-//! (`crates/aigit-agent/notes/<host>.md`).
+//! This is the shared interface for every adapter. Host-specific behavior
+//! belongs in the corresponding file under `hosts/`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +19,8 @@ use std::path::PathBuf;
 pub enum Moment {
     /// A session starts, resumes, or starts again after compaction.
     SessionStart,
+    /// A host session has been disposed or is shutting down.
+    SessionEnd,
     /// Someone starts a turn (the user's prompt).
     TurnStart,
     /// Inside a turn, right before the model is asked again
@@ -39,9 +40,15 @@ pub struct HookEvent {
     /// "claude", "codex", "agy" or "dsh".
     pub host: String,
     pub moment: Moment,
+    /// Resolved hook name, including when the host only supplies it via argv.
+    #[serde(default)]
+    pub hook_name: String,
     /// The host's id for the session (session id, thread id,
     /// conversation id).
     pub session: Option<String>,
+    /// Present when a child agent, rather than the top-level agent, caused
+    /// this hook. Hosts that do not identify the caller leave this unknown.
+    pub subagent: Option<Subagent>,
     /// The directory the session works in.
     pub cwd: Option<PathBuf>,
     /// For `BeforeTool` and `AfterTool`.
@@ -50,6 +57,23 @@ pub struct HookEvent {
     pub turn_end: Option<TurnEnd>,
     /// The payload as the host sent it.
     pub raw: Value,
+}
+
+impl HookEvent {
+    /// Host-provided start reason (such as startup, resume or compact).
+    pub fn session_source(&self) -> Option<&str> {
+        (self.moment == Moment::SessionStart)
+            .then(|| self.raw.get("source")?.as_str())
+            .flatten()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subagent {
+    /// The host's id for this child agent, when available.
+    pub id: Option<String>,
+    /// The host's role or agent type, when available.
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,8 +98,12 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnEnd {
     /// The turn really ended: nothing still running in the background, not
-    /// cut short by an error or by the user.
+    /// cut short by an error or by the user. Unknown background state is false.
     pub settled: bool,
+    /// The specific hook can keep this turn active by returning Continue.
+    /// Some hosts report failed or post-hoc endings at the same moment.
+    #[serde(default)]
+    pub can_continue: bool,
     /// This turn was itself kept going by a `Reply::Continue` (Claude's
     /// `stop_hook_active`, agy's `continuationActive`).
     pub continued: bool,
@@ -125,9 +153,15 @@ pub trait Host {
     /// `Ok(None)`: a hook this adapter does not use.
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String>;
 
-    /// Can the host carry this kind of reply at this moment? When it cannot,
-    /// the core keeps the message for a later moment.
-    fn can_reply(&self, moment: Moment, reply: &Reply) -> bool;
+    /// Can this particular hook call carry this reply? When it cannot, the
+    /// core keeps the message for a later moment.
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool;
+
+    /// Host-specific no-op output for malformed or unused hook calls.
+    /// Hosts that accept empty output can use the default implementation.
+    fn noop(&self, _hook: Option<&str>, _payload: Option<&Value>) -> Output {
+        Output::quiet()
+    }
 
     /// What to print, and the exit code, for `reply` to `event`.
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output;

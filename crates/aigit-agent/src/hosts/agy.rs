@@ -5,7 +5,7 @@
 //! values, and renders core [`Reply`] decisions back into Antigravity's
 //! protojson stdout contract.
 
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Output, Reply, Subagent, Tool, TurnEnd};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -37,6 +37,14 @@ impl Host for Agy {
         }
 
         let session = parse_optional_string(obj, "conversationId")?;
+        let root_session = parse_optional_string(obj, "rootConversationId")?;
+        let subagent = match (session.as_deref(), root_session) {
+            (Some(session_id), Some(root_id)) if session_id != root_id => Some(Subagent {
+                id: session.clone(),
+                kind: None,
+            }),
+            _ => None,
+        };
         let cwd = parse_cwd(obj)?;
 
         let tool = match moment {
@@ -53,7 +61,9 @@ impl Host for Agy {
         Ok(Some(HookEvent {
             host: self.name().into(),
             moment,
+            hook_name: event_name.into(),
             session,
+            subagent,
             cwd,
             tool,
             turn_end,
@@ -61,24 +71,26 @@ impl Host for Agy {
         }))
     }
 
-    fn can_reply(&self, moment: Moment, reply: &Reply) -> bool {
-        match reply {
-            Reply::Nothing => true,
-            Reply::Deny { .. } => moment == Moment::BeforeTool,
-            Reply::Context { .. } => {
-                matches!(moment, Moment::SessionStart | Moment::BeforeModel)
-            }
-            Reply::Continue { .. } => moment == Moment::TurnEnd,
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match (event.moment, reply) {
+            (_, Reply::Nothing) => true,
+            (Moment::BeforeTool, Reply::Deny { .. }) => true,
+            (Moment::SessionStart | Moment::BeforeModel, Reply::Context { .. }) => true,
+            (Moment::TurnEnd, Reply::Continue { .. }) => event
+                .turn_end
+                .as_ref()
+                .is_some_and(|turn_end| turn_end.can_continue),
+            _ => false,
         }
     }
 
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
-        if !self.can_reply(event.moment, reply) {
-            return noop_output(event.moment);
+        if !self.can_reply(event, reply) {
+            return noop_output(event.moment == Moment::BeforeTool);
         }
 
         match (event.moment, reply) {
-            (_, Reply::Nothing) => noop_output(event.moment),
+            (_, Reply::Nothing) => noop_output(event.moment == Moment::BeforeTool),
             (Moment::BeforeTool, Reply::Deny { reason }) => {
                 json_output(&json!({ "decision": "deny", "reason": reason }))
             }
@@ -96,8 +108,17 @@ impl Host for Agy {
             (Moment::TurnEnd, Reply::Continue { reason }) => {
                 json_output(&json!({ "decision": "continue", "reason": reason }))
             }
-            _ => noop_output(event.moment),
+            _ => noop_output(event.moment == Moment::BeforeTool),
         }
+    }
+
+    fn noop(&self, hook: Option<&str>, payload: Option<&Value>) -> Output {
+        // The installed command identifies the hook even when stdin is malformed.
+        let name = hook
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| payload?.get("hookEventName")?.as_str().map(str::trim));
+        noop_output(name == Some("PreToolUse"))
     }
 }
 
@@ -115,13 +136,11 @@ fn json_output(value: &Value) -> Output {
 /// `PreToolUse` requires `"decision": "allow"` to let the call proceed under
 /// the next hook or default permission policy without forcing an interactive
 /// confirmation prompt (`"ask"`). Other lifecycle hooks take `{}` as no-op.
-fn noop_output(moment: Moment) -> Output {
-    match moment {
-        Moment::BeforeTool => json_output(&json!({ "decision": "allow" })),
-        Moment::SessionStart | Moment::BeforeModel | Moment::AfterTool | Moment::TurnEnd => {
-            json_output(&json!({}))
-        }
-        Moment::TurnStart => Output::quiet(),
+fn noop_output(before_tool: bool) -> Output {
+    if before_tool {
+        json_output(&json!({ "decision": "allow" }))
+    } else {
+        json_output(&json!({}))
     }
 }
 
@@ -431,18 +450,22 @@ fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
     };
 
     let normal_reason = match obj.get("terminationReason") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(r)) => r.is_empty() || r == "NO_TOOL_CALL",
+        None | Some(Value::Null) => false,
+        Some(Value::String(r)) => r == "NO_TOOL_CALL",
         Some(_) => return Err("terminationReason must be a string".into()),
     };
 
     let fully_idle = match obj.get("fullyIdle") {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("fullyIdle must be a boolean".into()),
     };
 
     let settled = normal_reason && !has_non_empty_error(obj) && fully_idle;
 
-    Ok(TurnEnd { settled, continued })
+    Ok(TurnEnd {
+        settled,
+        can_continue: true,
+        continued,
+    })
 }

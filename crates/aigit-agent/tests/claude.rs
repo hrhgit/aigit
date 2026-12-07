@@ -657,6 +657,7 @@ fn parse_stop_variants() {
         active_bg.turn_end,
         Some(TurnEnd {
             settled: false,
+            can_continue: true,
             continued: true,
         })
     );
@@ -688,6 +689,7 @@ fn parse_stop_variants() {
         settled.turn_end,
         Some(TurnEnd {
             settled: true,
+            can_continue: true,
             continued: false,
         })
     );
@@ -707,7 +709,8 @@ fn parse_stop_variants() {
     assert_eq!(
         legacy.turn_end,
         Some(TurnEnd {
-            settled: true,
+            settled: false,
+            can_continue: true,
             continued: false,
         })
     );
@@ -719,11 +722,9 @@ fn parse_unrelated_hooks_return_none() {
     for name in [
         "SubagentStart",
         "SubagentStop",
-        "StopFailure",
         "PreCompact",
         "PostCompact",
         "PostToolBatch",
-        "SessionEnd",
         "Notification",
         "PermissionRequest",
         "PermissionDenied",
@@ -745,6 +746,37 @@ fn parse_unrelated_hooks_return_none() {
             "unrelated event {name} should return Ok(None)"
         );
     }
+
+    let stop_failure = Claude
+        .parse(
+            Some("StopFailure"),
+            &json!({"hook_event_name": "StopFailure", "session_id": "s-api-error"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop_failure.moment, Moment::TurnEnd);
+    assert_eq!(
+        stop_failure.turn_end,
+        Some(TurnEnd {
+            settled: false,
+            can_continue: false,
+            continued: false,
+        })
+    );
+    let reply = Reply::Continue {
+        reason: "retry".into(),
+    };
+    assert!(!Claude.can_reply(&stop_failure, &reply));
+    assert_eq!(Claude.render(&stop_failure, &reply), Output::quiet());
+
+    let session_end = Claude
+        .parse(
+            Some("SessionEnd"),
+            &json!({"hook_event_name": "SessionEnd", "session_id": "s-ended"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(session_end.moment, Moment::SessionEnd);
 }
 
 #[test]
@@ -816,6 +848,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
 
     let all_moments = [
         Moment::SessionStart,
+        Moment::SessionEnd,
         Moment::TurnStart,
         Moment::BeforeModel,
         Moment::BeforeTool,
@@ -823,15 +856,36 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         Moment::TurnEnd,
     ];
 
+    let make_event = |moment: Moment, raw: Value| HookEvent {
+        host: "claude".into(),
+        moment,
+        hook_name: raw
+            .get("hook_event_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .into(),
+        session: Some("s-1".into()),
+        subagent: None,
+        cwd: Some(PathBuf::from("/work/demo")),
+        tool: None,
+        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+            settled: false,
+            can_continue: true,
+            continued: false,
+        }),
+        raw,
+    };
+
     for moment in all_moments {
-        assert!(Claude.can_reply(moment, &nothing));
+        let event = make_event(moment, json!({}));
+        assert!(Claude.can_reply(&event, &nothing));
         assert_eq!(
-            Claude.can_reply(moment, &deny),
+            Claude.can_reply(&event, &deny),
             moment == Moment::BeforeTool,
             "Deny capability mismatch for {moment:?}"
         );
         assert_eq!(
-            Claude.can_reply(moment, &context),
+            Claude.can_reply(&event, &context),
             matches!(
                 moment,
                 Moment::SessionStart | Moment::TurnStart | Moment::BeforeTool | Moment::AfterTool
@@ -839,21 +893,11 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             "Context capability mismatch for {moment:?}"
         );
         assert_eq!(
-            Claude.can_reply(moment, &cont),
+            Claude.can_reply(&event, &cont),
             moment == Moment::TurnEnd,
             "Continue capability mismatch for {moment:?}"
         );
     }
-
-    let make_event = |moment: Moment, raw: Value| HookEvent {
-        host: "claude".into(),
-        moment,
-        session: Some("s-1".into()),
-        cwd: Some(PathBuf::from("/work/demo")),
-        tool: None,
-        turn_end: None,
-        raw,
-    };
 
     // 1. SessionStart + Context（按官方文档 hooks.md#sessionstart-decision-control）
     let out = Claude.render(
@@ -980,7 +1024,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         let ev = make_event(moment, json!({}));
         assert_eq!(Claude.render(&ev, &nothing), Output::quiet());
         for reply in [&deny, &context, &cont] {
-            if !Claude.can_reply(moment, reply) {
+            if !Claude.can_reply(&ev, reply) {
                 assert_eq!(
                     Claude.render(&ev, reply),
                     Output::quiet(),
@@ -1060,7 +1104,8 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     let fail_payload = json!({
         "session_id": "sess-e2e",
         "cwd": "/work/repo",
-        "hook_event_name": "PostToolUseFailure",
+        "agent_id": "child",
+        "agent_type": "reviewer",
         "tool_name": "Bash",
         "tool_use_id": "toolu_e2e_2",
         "tool_input": {"command": "cargo test"},
@@ -1137,6 +1182,14 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     );
 
     assert_eq!(logged[1].moment, Moment::AfterTool);
+    assert_eq!(
+        logged[1].subagent.as_ref().unwrap().id.as_deref(),
+        Some("child")
+    );
+    assert_eq!(
+        logged[1].subagent.as_ref().unwrap().kind.as_deref(),
+        Some("reviewer")
+    );
     assert_eq!(logged[1].tool.as_ref().unwrap().ok, Some(false));
     assert_eq!(
         logged[1].tool.as_ref().unwrap().command.as_deref(),
@@ -1148,6 +1201,7 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         logged[2].turn_end,
         Some(TurnEnd {
             settled: true,
+            can_continue: true,
             continued: false,
         })
     );
@@ -1174,6 +1228,8 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
         "PostToolUse",
         "PostToolUseFailure",
         "Stop",
+        "StopFailure",
+        "SessionEnd",
     ] {
         let groups = hooks_map
             .get(event_name)

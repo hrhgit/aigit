@@ -141,6 +141,46 @@ fn parse_session_start_from_agent_created_and_compaction() {
     );
 }
 
+#[test]
+fn parse_session_end_and_subagent_identity() {
+    let ended = Dsh
+        .parse(
+            Some("session-end"),
+            &json!({
+                "hook": "session-end",
+                "dsh_event": "session/disposed",
+                "session_id": "session-ended"
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.moment, Moment::SessionEnd);
+    assert!(!Dsh.can_reply(
+        &ended,
+        &Reply::Context {
+            text: "too late".into(),
+        }
+    ));
+
+    let child_tool = Dsh
+        .parse(
+            Some("before-tool"),
+            &json!({
+                "tool_name": "read",
+                "subagent": {"id": "child-session", "kind": "reviewer"}
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        child_tool.subagent,
+        Some(aigit_agent::contract::Subagent {
+            id: Some("child-session".into()),
+            kind: Some("reviewer".into()),
+        })
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 2. parse: turn-start & before-model (`agent/pre-step`)
 // ---------------------------------------------------------------------------
@@ -489,7 +529,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap()
         .tool
         .unwrap();
-    assert_eq!(bash_bg.ok, Some(true));
+    assert_eq!(bash_bg.ok, None);
     assert!(bash_bg.background);
 
     // 3) 持久 bash（@deepseek-ai/dsh-tool-bash-persistent README）：
@@ -608,6 +648,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         settled.turn_end.unwrap(),
         aigit_agent::contract::TurnEnd {
             settled: true,
+            can_continue: true,
             continued: false,
         }
     );
@@ -631,6 +672,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         .unwrap();
     assert!(!bg_running.settled);
     assert!(bg_running.continued);
+    assert!(bg_running.can_continue);
 
     // 3) 被用户打断或模型报错结束：按 @deepseek-ai/dsh-session types.d.ts（TurnEndReasonMap:
     //    `{ kind: "aborted", reason: { kind: "user" } }` / `{ kind: "error", error: ... }`）。
@@ -652,7 +694,15 @@ fn parse_turn_end_settled_and_continued_variants() {
             .turn_end
             .unwrap();
         assert!(!cut_short.settled, "reason {reason} must not be settled");
+        assert!(!cut_short.can_continue);
     }
+
+    // 缺少后台状态的事件只能表示未知，不能误报已经 settled。
+    let unknown = Dsh
+        .parse(Some("turn-end"), &json!({"stop_reason": "completed"}))
+        .unwrap()
+        .unwrap();
+    assert!(!unknown.turn_end.unwrap().settled);
 }
 
 #[test]
@@ -711,6 +761,7 @@ fn parse_ignores_unrelated_hooks_and_rejects_bad_inputs() {
 fn can_reply_and_render_cover_every_moment_and_reply() {
     let moments = [
         Moment::SessionStart,
+        Moment::SessionEnd,
         Moment::TurnStart,
         Moment::BeforeModel,
         Moment::BeforeTool,
@@ -734,10 +785,16 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
         let event = HookEvent {
             host: "dsh".into(),
             moment,
+            hook_name: String::new(),
             session: Some("s-render".into()),
+            subagent: None,
             cwd: Some(PathBuf::from("/work")),
             tool: None,
-            turn_end: None,
+            turn_end: (moment == Moment::TurnEnd).then_some(aigit_agent::contract::TurnEnd {
+                settled: false,
+                can_continue: true,
+                continued: false,
+            }),
             raw: json!({}),
         };
 
@@ -745,11 +802,11 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             let out = Dsh.render(&event, reply);
             match (moment, reply) {
                 (_, Reply::Nothing) => {
-                    assert!(Dsh.can_reply(moment, reply));
+                    assert!(Dsh.can_reply(&event, reply));
                     assert_eq!(out, Output::quiet());
                 }
                 (Moment::BeforeTool, Reply::Deny { reason }) => {
-                    assert!(Dsh.can_reply(moment, reply));
+                    assert!(Dsh.can_reply(&event, reply));
                     assert_eq!(out.code, 0);
                     assert_eq!(out.stderr, "");
                     let body: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -763,14 +820,14 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
                     | Moment::AfterTool,
                     Reply::Context { text },
                 ) => {
-                    assert!(Dsh.can_reply(moment, reply));
+                    assert!(Dsh.can_reply(&event, reply));
                     assert_eq!(out.code, 0);
                     assert_eq!(out.stderr, "");
                     let body: Value = serde_json::from_str(&out.stdout).unwrap();
                     assert_eq!(body, json!({"action": "context", "text": text}));
                 }
                 (Moment::TurnEnd, Reply::Continue { reason }) => {
-                    assert!(Dsh.can_reply(moment, reply));
+                    assert!(Dsh.can_reply(&event, reply));
                     assert_eq!(out.code, 0);
                     assert_eq!(out.stderr, "");
                     let body: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -778,7 +835,7 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
                 }
                 _ => {
                     assert!(
-                        !Dsh.can_reply(moment, reply),
+                        !Dsh.can_reply(&event, reply),
                         "unexpected can_reply=true for ({moment:?}, {reply:?})"
                     );
                     assert_eq!(
@@ -901,6 +958,11 @@ const agent = {
   inject(msg) { injected.push(msg.content[0].text) },
   steer(msg) { steered.push(msg.content[0].text) },
 }
+const childSession = {
+  id: 'session-child-1',
+  header: { cwd: workDir, origin: 'subagent', agentPreset: 'reviewer' },
+}
+const childAgent = { id: childSession.id, session: childSession }
 
 // 1. SessionStart -> Context via agent.inject
 process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'context', text: '开工提醒' })
@@ -921,7 +983,7 @@ assert.equal(d2.messages.length, 1)
 process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'deny', reason: '冲突拦截一次' })
 const preTool = handlers.get('tools/pre-execute')
 const denied = await preTool(
-  { name: 'write', callId: 'c1', arguments: { file_path: 'a.txt', content: 'x' }, agent },
+  { name: 'write', callId: 'c1', arguments: { file_path: 'a.txt', content: 'x' }, agent: childAgent },
   async () => ({ kind: 'allow' }),
 )
 assert.deepEqual(denied, { kind: 'deny', reason: '冲突拦截一次' })
@@ -944,6 +1006,9 @@ assert.deepEqual(steered, ['落地未过，接着修'])
 
 process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'nothing' })
 await handlers.get('agent/turn-stopping')({ agent, turn: 1 })
+
+// 6. SessionEnd -> event is observed from dsh's session/disposed lifecycle.
+await handlers.get('session/disposed')(session)
 "#;
     fs::write(&script_path, script).unwrap();
 
@@ -981,11 +1046,22 @@ await handlers.get('agent/turn-stopping')({ agent, turn: 1 })
             Moment::AfterTool,
             Moment::TurnEnd,
             Moment::TurnEnd,
+            Moment::SessionEnd,
         ]
     );
     assert_eq!(events[4].tool.as_ref().unwrap().ok, Some(true));
+    assert_eq!(
+        events[3].subagent.as_ref().unwrap().id.as_deref(),
+        Some("session-child-1")
+    );
+    assert_eq!(
+        events[3].subagent.as_ref().unwrap().kind.as_deref(),
+        Some("reviewer")
+    );
     assert!(!events[5].turn_end.as_ref().unwrap().continued);
     assert!(events[6].turn_end.as_ref().unwrap().continued);
+    assert_eq!(events[7].hook_name, "session-end");
+    assert_eq!(events[7].raw["dsh_event"], "session/disposed");
 }
 
 // ---------------------------------------------------------------------------

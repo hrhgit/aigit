@@ -1,6 +1,6 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Output, Reply, Subagent, Tool, TurnEnd};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -34,13 +34,6 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "WebSearch",
 ];
 
-const PATCH_PATH_PREFIXES: &[&str] = &[
-    "*** Add File: ",
-    "*** Update File: ",
-    "*** Delete File: ",
-    "*** Move to: ",
-];
-
 impl Host for Codex {
     fn name(&self) -> &'static str {
         "codex"
@@ -58,20 +51,30 @@ impl Host for Codex {
 
         let session = optional_non_empty_str(obj, "session_id")?;
         let cwd = optional_non_empty_str(obj, "cwd")?.map(PathBuf::from);
+        let subagent_id = optional_non_empty_str(obj, "agent_id")?;
+        let subagent = match subagent_id {
+            Some(id) => Some(Subagent {
+                id: Some(id),
+                kind: optional_non_empty_str(obj, "agent_type")?,
+            }),
+            None => None,
+        };
 
         let tool = match moment {
             Moment::BeforeTool | Moment::AfterTool => Some(parse_tool(moment, obj)?),
             _ => None,
         };
         let turn_end = match moment {
-            Moment::TurnEnd => Some(parse_turn_end(obj)?),
+            Moment::TurnEnd => Some(parse_turn_end(obj, &event_name)?),
             _ => None,
         };
 
         Ok(Some(HookEvent {
             host: self.name().to_string(),
             moment,
+            hook_name: event_name,
             session,
+            subagent,
             cwd,
             tool,
             turn_end,
@@ -79,23 +82,26 @@ impl Host for Codex {
         }))
     }
 
-    fn can_reply(&self, moment: Moment, reply: &Reply) -> bool {
-        matches!(
-            (moment, reply),
-            (_, Reply::Nothing)
-                | (
-                    Moment::SessionStart | Moment::TurnStart | Moment::AfterTool,
-                    Reply::Context { .. }
-                )
-                | (
-                    Moment::BeforeTool,
-                    Reply::Deny { .. } | Reply::Context { .. }
-                )
-                | (Moment::TurnEnd, Reply::Continue { .. })
-        )
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match (event.moment, reply) {
+            (_, Reply::Nothing) => true,
+            (
+                Moment::SessionStart | Moment::TurnStart | Moment::AfterTool,
+                Reply::Context { .. },
+            ) => true,
+            (Moment::BeforeTool, Reply::Deny { .. } | Reply::Context { .. }) => true,
+            (Moment::TurnEnd, Reply::Continue { .. }) => event
+                .turn_end
+                .as_ref()
+                .is_some_and(|turn_end| turn_end.can_continue),
+            _ => false,
+        }
     }
 
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
+        if !self.can_reply(event, reply) {
+            return Output::quiet();
+        }
         let body = match (event.moment, reply) {
             (Moment::SessionStart, Reply::Context { text }) if !text.is_empty() => json!({
                 "hookSpecificOutput": {
@@ -167,11 +173,12 @@ fn extract_event_name(obj: &Map<String, Value>, hook: Option<&str>) -> Result<St
 fn map_moment(event_name: &str) -> Option<Moment> {
     match event_name {
         "SessionStart" => Some(Moment::SessionStart),
+        "SessionEnd" => Some(Moment::SessionEnd),
         "UserPromptSubmit" => Some(Moment::TurnStart),
         "PreModelRequest" => Some(Moment::BeforeModel),
         "PreToolUse" => Some(Moment::BeforeTool),
         "PostToolUse" => Some(Moment::AfterTool),
-        "Stop" => Some(Moment::TurnEnd),
+        "Stop" | "Interrupt" => Some(Moment::TurnEnd),
         _ => None,
     }
 }
@@ -227,7 +234,7 @@ fn classify_tool(name: &str, tool_input: Option<&Value>) -> (Option<Vec<PathBuf>
 
     if name == "apply_patch" {
         let paths = extract_apply_patch_paths(tool_input);
-        return ((!paths.is_empty()).then_some(paths), None);
+        return (paths, None);
     }
 
     if CLAUDE_COMPAT_EDIT_TOOLS.contains(&name) {
@@ -284,10 +291,8 @@ fn extract_shell_command(tool_input: Option<&Value>) -> Option<String> {
     None
 }
 
-fn extract_apply_patch_paths(tool_input: Option<&Value>) -> Vec<PathBuf> {
-    let Some(input) = tool_input else {
-        return Vec::new();
-    };
+fn extract_apply_patch_paths(tool_input: Option<&Value>) -> Option<Vec<PathBuf>> {
+    let input = tool_input?;
     let patch_text = input.as_str().or_else(|| {
         let obj = input.as_object()?;
         obj.get("input")
@@ -295,20 +300,7 @@ fn extract_apply_patch_paths(tool_input: Option<&Value>) -> Vec<PathBuf> {
             .or_else(|| obj.get("patch").and_then(Value::as_str))
             .or_else(|| obj.get("command").and_then(Value::as_str))
     });
-    let Some(text) = patch_text else {
-        return Vec::new();
-    };
-
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        if let Some(raw_path) = PATCH_PATH_PREFIXES
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-        {
-            push_unique_path(&mut paths, raw_path);
-        }
-    }
-    paths
+    super::parse_apply_patch_paths(patch_text?)
 }
 
 fn extract_edit_tool_paths(name: &str, tool_input: Option<&Value>) -> Vec<PathBuf> {
@@ -435,24 +427,18 @@ fn is_background_tool(
     !has_exit_code && resp.get("process_id").is_some_and(|v| !v.is_null())
 }
 
-fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
+fn parse_turn_end(obj: &Map<String, Value>, event_name: &str) -> Result<TurnEnd, String> {
     let continued = match obj.get("stop_hook_active") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err("stop_hook_active must be a boolean".to_string()),
     };
 
-    let has_error = match obj.get("error") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(_) => true,
-    };
-    let interrupted = obj.get("interrupted").and_then(Value::as_bool) == Some(true);
-    let not_idle = obj.get("fully_idle").and_then(Value::as_bool) == Some(false)
-        || obj.get("fullyIdle").and_then(Value::as_bool) == Some(false);
-    let has_background = obj.get("has_background_tasks").and_then(Value::as_bool) == Some(true);
-
-    let settled = !(has_error || interrupted || not_idle || has_background);
-
-    Ok(TurnEnd { settled, continued })
+    // Codex's Stop payload has no inventory of running terminals or children.
+    // Interrupt is neither a successful end nor a continuation point.
+    Ok(TurnEnd {
+        settled: false,
+        can_continue: event_name == "Stop",
+        continued,
+    })
 }

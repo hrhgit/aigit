@@ -42,6 +42,7 @@ export interface DshSession {
   header?: {
     cwd?: string
     origin?: string
+    agentPreset?: string
   }
   seq?: number
   eventAt?: (seq: number) => { type?: string; data?: unknown } | undefined
@@ -126,72 +127,41 @@ function resolveCwd(ctx: DshContext, session: DshSession | undefined, state: Ses
   return known
 }
 
-function countActiveJobs(ctx: DshContext, sessionId: string | undefined): number {
-  if (!sessionId) return 0
-  const jobs = ctx.get?.('jobs')
-  if (!jobs || typeof jobs.list !== 'function') return 0
+function countActiveJobs(ctx: DshContext, sessionId: string | undefined): number | null {
+  if (!sessionId) return null
   try {
-    const list = jobs.list(sessionId)
-    if (!Array.isArray(list)) return 0
+    const list = ctx.get?.('jobs')?.list(sessionId)
+    if (!Array.isArray(list)) return null
     return list.filter(
       (job: unknown) =>
-        isRecord(job) &&
-        job.owner === sessionId &&
-        (job.status === 'running' || job.status === 'stopping'),
+        isRecord(job) && job.owner === sessionId && (job.status === 'running' || job.status === 'stopping'),
     ).length
   } catch {
-    return 0
+    return null
   }
 }
 
-function countActiveSubagents(ctx: DshContext, agent: DshAgent | undefined, state: SessionState): number {
-  const agents = ctx.get?.('agents')
-  const countedIds = new Set<string>()
-  let count = 0
-
-  for (const entry of state.subagents.values()) {
-    if (!entry.local) {
-      count += 1
-      countedIds.add(entry.id)
-      continue
+function countActiveSubagents(ctx: DshContext, agent: DshAgent | undefined, state: SessionState): number | null {
+  if (!agent || !state.subagentListenersAttached) return null
+  try {
+    const agents = ctx.get?.('agents')
+    if (!agents) return null
+    const active = new Set<string>()
+    for (const entry of state.subagents.values()) {
+      if (!entry.local || agents.get(entry.id)?.status === 'running') active.add(entry.id)
     }
-    if (!agents || typeof agents.get !== 'function') {
-      count += 1
-      countedIds.add(entry.id)
-      continue
+    for (const child of agents.list()) {
+      if (child.status === 'running' && agents.isOwnedBy(child.id, agent)) active.add(child.id)
     }
-    const child = agents.get(entry.id)
-    if (isRecord(child) && child.status === 'running') {
-      count += 1
-      countedIds.add(entry.id)
-    }
+    return active.size
+  } catch {
+    return null
   }
-
-  if (agent && agents && typeof agents.list === 'function' && typeof agents.isOwnedBy === 'function') {
-    try {
-      for (const child of agents.list()) {
-        if (
-          isRecord(child) &&
-          typeof child.id === 'string' &&
-          !countedIds.has(child.id) &&
-          child.status === 'running' &&
-          agents.isOwnedBy(child.id, agent)
-        ) {
-          count += 1
-          countedIds.add(child.id)
-        }
-      }
-    } catch {
-      // Ignore registry inspection failures during teardown.
-    }
-  }
-
-  return count
 }
 
 function inferOpenTurnStopReason(session: DshSession | undefined, turn: number | undefined): string {
   if (!session || typeof session.seq !== 'number' || typeof session.eventAt !== 'function') {
-    return 'completed'
+    return 'unknown'
   }
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
     const event = session.eventAt(seq)
@@ -287,12 +257,16 @@ function basePayload(
   session: DshSession | undefined,
   cwd: string | undefined,
 ): Record<string, unknown> {
+  const isSubagent = session?.header?.origin === 'subagent'
   return {
     hook,
     dsh_event: dshEvent,
     ...(typeof session?.id === 'string' && session.id.length > 0 ? { session_id: session.id } : {}),
     ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
     ...(typeof session?.header?.origin === 'string' ? { origin: session.header.origin } : {}),
+    ...(isSubagent
+      ? { subagent: { id: session?.id, kind: session?.header?.agentPreset } }
+      : {}),
   }
 }
 
@@ -375,6 +349,7 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     if (type === 'turn/end') {
       const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined
       const reason = isRecord(data) ? data.reason : undefined
+      const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn
       if (turn === undefined || state.continuedTurn === turn) {
         state.continuedTurn = undefined
       }
@@ -398,11 +373,23 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
           ...(reason !== undefined ? { stop_reason: reason } : {}),
           active_jobs: countActiveJobs(ctx, session.id),
           active_subagents: countActiveSubagents(ctx, agent, state),
-          continued: false,
+          continued,
         },
         cwd,
       )
     }
+  })
+
+  ctx.on('session/disposed', async (rawSession: unknown) => {
+    if (!isRecord(rawSession)) return
+    const session = rawSession as unknown as DshSession
+    const state = stateOf(session)
+    const cwd = resolveCwd(ctx, session, state)
+    await callHook(
+      'session-end',
+      basePayload('session-end', 'session/disposed', session, cwd),
+      cwd,
+    )
   })
 
   ctx.on('agent/pre-step', async (payload: unknown, next: () => Promise<any>) => {

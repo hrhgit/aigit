@@ -4,7 +4,7 @@
 //! `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) to and from the
 //! unified `aigit-agent` contract (`crate::contract`).
 
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Output, Reply, Subagent, Tool, TurnEnd};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -34,12 +34,21 @@ impl Host for Claude {
             "PreToolUse" => (Moment::BeforeTool, Some(ToolPhase::Before)),
             "PostToolUse" => (Moment::AfterTool, Some(ToolPhase::After { failed: false })),
             "PostToolUseFailure" => (Moment::AfterTool, Some(ToolPhase::After { failed: true })),
-            "Stop" => (Moment::TurnEnd, None),
+            "Stop" | "StopFailure" => (Moment::TurnEnd, None),
+            "SessionEnd" => (Moment::SessionEnd, None),
             _ => return Ok(None),
         };
 
         let session = optional_non_empty_string(obj, "session_id")?;
         let cwd = optional_non_empty_string(obj, "cwd")?.map(PathBuf::from);
+        let subagent_id = optional_non_empty_string(obj, "agent_id")?;
+        let subagent = match subagent_id {
+            Some(id) => Some(Subagent {
+                id: Some(id),
+                kind: optional_non_empty_string(obj, "agent_type")?,
+            }),
+            None => None,
+        };
 
         let tool = match tool_phase {
             Some(phase) => Some(parse_tool(obj, phase)?),
@@ -47,14 +56,16 @@ impl Host for Claude {
         };
 
         let turn_end = match moment {
-            Moment::TurnEnd => Some(parse_turn_end(obj)?),
+            Moment::TurnEnd => Some(parse_turn_end(obj, event_name)?),
             _ => None,
         };
 
         Ok(Some(HookEvent {
             host: self.name().into(),
             moment,
+            hook_name: event_name.into(),
             session,
+            subagent,
             cwd,
             tool,
             turn_end,
@@ -62,20 +73,24 @@ impl Host for Claude {
         }))
     }
 
-    fn can_reply(&self, moment: Moment, reply: &Reply) -> bool {
-        match reply {
-            Reply::Nothing => true,
-            Reply::Deny { .. } => matches!(moment, Moment::BeforeTool),
-            Reply::Context { .. } => matches!(
-                moment,
-                Moment::SessionStart | Moment::TurnStart | Moment::BeforeTool | Moment::AfterTool
-            ),
-            Reply::Continue { .. } => matches!(moment, Moment::TurnEnd),
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match (event.moment, reply) {
+            (_, Reply::Nothing) => true,
+            (Moment::BeforeTool, Reply::Deny { .. }) => true,
+            (
+                Moment::SessionStart | Moment::TurnStart | Moment::BeforeTool | Moment::AfterTool,
+                Reply::Context { .. },
+            ) => true,
+            (Moment::TurnEnd, Reply::Continue { .. }) => event
+                .turn_end
+                .as_ref()
+                .is_some_and(|turn_end| turn_end.can_continue),
+            _ => false,
         }
     }
 
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
-        if !self.can_reply(event.moment, reply) {
+        if !self.can_reply(event, reply) {
             return Output::quiet();
         }
         let body = match (event.moment, reply) {
@@ -95,8 +110,8 @@ impl Host for Claude {
             }
             (Moment::BeforeTool, Reply::Context { text }) => additional_context("PreToolUse", text),
             (Moment::AfterTool, Reply::Context { text }) => {
-                let event_name = match event.raw.get("hook_event_name").and_then(Value::as_str) {
-                    Some("PostToolUseFailure") => "PostToolUseFailure",
+                let event_name = match event.hook_name.as_str() {
+                    "PostToolUseFailure" => "PostToolUseFailure",
                     _ => "PostToolUse",
                 };
                 additional_context(event_name, text)
@@ -229,14 +244,19 @@ fn parse_tool(obj: &Map<String, Value>, phase: ToolPhase) -> Result<Tool, String
     })
 }
 
-fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
+fn parse_turn_end(obj: &Map<String, Value>, event_name: &str) -> Result<TurnEnd, String> {
     let continued = optional_bool(obj, "stop_hook_active")?.unwrap_or(false);
-    let settled = match obj.get("background_tasks") {
-        None | Some(Value::Null) => true,
+    let no_active_tasks = match obj.get("background_tasks") {
         Some(Value::Array(tasks)) => tasks.is_empty(),
+        None | Some(Value::Null) => false,
         Some(_) => return Err("background_tasks must be an array".into()),
     };
-    Ok(TurnEnd { settled, continued })
+    let settled = event_name == "Stop" && no_active_tasks;
+    Ok(TurnEnd {
+        settled,
+        can_continue: event_name == "Stop",
+        continued,
+    })
 }
 
 fn is_shell_tool(name: &str) -> bool {

@@ -43,6 +43,7 @@
 | `Moment` | `agy` 事件 | 说明 |
 |---|---|---|
 | `Moment::SessionStart` | `SessionStart` | 会话启动时触发一次 |
+| `Moment::SessionEnd` | _（无）_ | agy 当前插件包没有会话结束 hook |
 | `Moment::TurnStart` | _（无）_ | 原生 `agy` `hooks.json` 没有独立的 `UserPromptSubmit` 事件 |
 | `Moment::BeforeModel` | `PreInvocation` | 每次调用模型前触发（含 `invocationNum == 0` 和工具调用后的后续模型调用） |
 | `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 设为 `"*"`） |
@@ -56,7 +57,8 @@
 | 时刻 | `Reply::Nothing` | `Reply::Deny` | `Reply::Context` | `Reply::Continue` |
 |---|---|---|---|---|
 | `SessionStart` | `true` → `{}` | `false` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
-| `TurnStart`（原生不产生） | `true` → `Output::quiet()` | `false` → `Output::quiet()` | `false` → `Output::quiet()` | `false` → `Output::quiet()` |
+| `SessionEnd`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` | `false` → `{}` |
+| `TurnStart`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` | `false` → `{}` |
 | `BeforeModel`（`PreInvocation`） | `true` → `{}` | `false` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
 | `BeforeTool`（`PreToolUse`） | `true` → `{"decision":"allow"}` | `true` → `{"decision":"deny","reason":reason}` | `false` → `{"decision":"allow"}` | `false` → `{"decision":"allow"}` |
 | `AfterTool`（`PostToolUse`） | `true` → `{}` | `false` → `{}` | **`false`** → `{}`（由核心留到下次 `PreInvocation` 送） | `false` → `{}` |
@@ -84,9 +86,9 @@
   - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时若 `1.5.23+` `result` 中带 `"Command exited with code <N>"` 或 `exitCode` 则按退出码是否为 `0` 判定；若 `run_command` 已转入后台（还没跑完）则填 `None`；其余为空 `error` 的完成调用填 `Some(true)`。
 - **`settled`（回合真的结束）**：
   - 同时满足三条才为 `true`：
-    1. `terminationReason` 为 `"NO_TOOL_CALL"`（或空串/缺省）；凡是 `"ERROR"`、`"USER_CANCELED"`、`"MAX_INVOCATIONS"`、`"MAX_FORCED_INVOCATIONS"`、`"MAX_TOKEN_BUDGET_EXCEEDED"`、`"TERMINAL_STEP_TYPE"`、`"TERMINAL_CUSTOM_HOOK"`、`"INJECTED_RESPONSE"` 等异常或中断原因一律为 `false`；
+    1. `terminationReason` 明确为 `"NO_TOOL_CALL"`；缺失、`null`、空串以及其他值都按未知或异常处理并置为 `false`；
     2. `error` 为空（空串、`null` 或缺省）；
-    3. `fullyIdle` 为 `true`（缺省/`null` 时兼容旧载荷视为 `true`；当后台命令、定时器或子 agent 还在跑而主循环暂停等待时，`agy` 会发一次 `terminationReason: "NO_TOOL_CALL", fullyIdle: false` 的中间 `Stop`，此时 `settled` 必须为 `false`，等后台跑完后的最终 `Stop` 才会变成 `fullyIdle: true`）。
+    3. `fullyIdle` 为 `true`；缺省或 `null` 视为未知并按 `false` 处理。文档将其定义为 Stop 输入必填字段。当后台命令、定时器或子 agent 还在跑而主循环暂停等待时，`agy` 会发一次 `terminationReason: "NO_TOOL_CALL", fullyIdle: false` 的中间 `Stop`，等后台完成后的最终 Stop 才能为 settled。
 - **`continued`（这一轮本身是被要求接着做的）**：
   - 直接取布尔字段 `continuationActive`（缺省为 `false`）。按官方文档，当本轮是由上一次 `Stop` hook 返回 `{"decision":"continue"}` 触发续行时，`continuationActive` 为 `true`，直到用户发下一条新消息时重置回 `false`。
 
@@ -127,22 +129,16 @@
 
 ## 5. 没解决的
 
-1. **`Output::quiet()` 的“空标准输出”假设不适合 `agy`（建议改 `contract.rs` / `main.rs`）**：
-   `agy` 要求所有 command hook 的标准输出必须是 JSON 对象（`PreToolUse` 还必填 `"decision"`；空输出在 `agy < 1.5.25` 如 `1.5.22` 会导致 `PreToolUse` 报错拦住所有工具，在 `1.5.25` 也会记一条非法 JSON 错误日志后 fail-open）。**现在处理**：`Agy::render` 对 `Reply::Nothing` 和当前时刻带不回的 `Reply` 不返回空的 `Output::quiet()`，而是返回 `agy` 规范的无操作 JSON（`BeforeTool` 回 `{"decision":"allow"}`，其余 `agy` 时刻回 `{}`）；但 `main.rs` 在输入非 JSON、`parse` 返回 `Ok(None)` 或 `Err` 时不调 `render` 直接空输出退出 `0`——因为 `packages/agy/hooks.json` 只登记了 `parse` 认识的 5 个事件，正常路径不会走到 `Ok(None)`，后续建议在 `Host` trait 上增加宿主专属的无操作兜底输出（如 `Host::noop(hook)`）供 `main.rs` 错误分支调用。
-2. **`PostToolUse` 带不回 `Reply::Context`，且旧版拿不到细分退出码（宿主限制）**：
-   原生 `hooks.json` 的 `PostToolUse` 只能回 `{}` 或整段覆盖工具结果的 `overwriteResult`（输入里没有原始工具结果的保证，没法用来追加旁注）。**现在处理**：`can_reply(Moment::AfterTool, Reply::Context)` 返回 `false`，由核心把话留到紧接着的下一次 `PreInvocation`（`Moment::BeforeModel`）通过 `injectSteps` 送达；`tool.ok` 以 `error` 是否为空判定，并在 `agy 1.5.23+` 附带 `result` 时补充解析 `"Command exited with code <N>"` 或 `exitCode`。
-3. **`run_command` 因超时自动转入后台时，在 `agy < 1.5.23` 的 `PostToolUse` 中缺少显式标记（版本差异）**：
-   `run_command` 除了显式传 `IsDaemon: true`，也可能在超过 `WaitMsBeforeAsync` 后自动转后台，而 `1.5.23` 之前的 `PostToolUse` 载荷没有 `result` 字段，单凭 `toolCall.args` 和空 `error` 无法区分“前台快速跑完”和“超时转入后台”。**现在处理**：对 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm(add)` 直接标 `background = true`，并在 `1.5.23+` 有 `result` 时识别后台提示词把 `background` 设为 `true`、`ok` 设为 `None`；对旧版，即使单步未标出后台，回合结束的 `Stop` 仍有 `fullyIdle: false` 兜底，不会误判为 `settled`。
-4. **原生 `agy` 没有独立的 `TurnStart`（`UserPromptSubmit`）hook，且 `injectSteps` 会持久留在对话历史里（宿主特性）**：
-   原生 `hooks.json` 每次调模型前都触发 `PreInvocation`（`invocationNum: 0` 在新用户轮次、后台任务唤醒、`Stop` 续行时都会出现），没有只对应“用户发 prompt”的原生事件；此外官方文档提醒 `injectSteps` 注入的 `systemMessage` 会持久留在后续轮次上下文中。**现在处理**：`PreInvocation` 统一映射为 `Moment::BeforeModel`，不生成 `Moment::TurnStart`；写 `decide.rs` 时应确保每条通知消费后不再在后续 `PreInvocation` 重复注入。
-5. **会话空闲时没有无侵入的本机外部唤醒命令（宿主限制）**：
-   如第 3 节所列，`--input-format stream-json` 和 `agy acp` 仅限父进程独占 `stdio`，Remote Control 走云端隧道无本机发信命令，本机 `ConversationService` 公开方法没有向已有会话追加消息的接口。**现在处理**：按任务要求只记录不实现，闲置会话的通知留待下次开工的第一个 hook 送达。
-6. **ACP 编辑器扩展的插件管理 UI 与 `--remote-agent` 云端会话限制**：
-   JetBrains / Android Studio / Zed / Xcode 等通过 `agy acp` 接入的编辑器中是否有独立的图形化插件开关界面在公开文档中**没查到**；`agy --remote-agent` 云端会话不携带本机插件与本机 `PATH` 程序。**现在处理**：在 `packages/agy/README.md` 和本文档中写明用 `agy plugin install` 安装及 `--remote-agent` 不适用的边界。
+1. **旧版 `agy` 自动转后台信号缺失（还留着）**：`agy < 1.5.23` 的 `PostToolUse` 没有 `result`，无法区分自动转后台与快速完成。当前仍以已知工具参数标出后台，较新版本读取 `result`；`Stop.fullyIdle` 对回合空闲状态兜底，但不补全单次工具的 `background` / `ok`。
+2. **`PostToolUse` 的上下文回复和细分退出状态（已查清，宿主能力有限）**：`PostToolUse` 没有可追加上下文的可靠输出，`Reply::Context` 留待下一次 `PreInvocation`。退出状态优先读 `result` 中退出码，旧版本只有 `error` 时无法区分全部结果。
+3. **没有独立 `TurnStart`，且注入内容会留在对话历史（还留着）**：`PreInvocation` 统一映射为 `BeforeModel`；核心实现时必须控制通知消费，避免跨多个模型调用重复生成同一通知。
+4. **无通用本机外部唤醒命令（还留着）**：`--input-format stream-json` 与 `agy acp` 使用父进程独占 stdio，Remote Control 走云端隧道。空闲通知留到下一次 hook 送达。
+5. **ACP 插件管理界面与远程会话（已查清）**：公开资料未确认所有 ACP 编辑器都有独立插件管理界面；通过本机 `agy acp` 的配置可复用。`--remote-agent` 不携带本机插件或 `PATH` 程序，README 已标明此限制。
+6. **共用约定建议（已解决）**：新增宿主专属 `Host::noop`，agy 的错误或未使用 hook 也输出 JSON 对象；新增 `SessionEnd`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。
 
 ---
 
-## 6. 改了什么、怎么验证的
+## 第一轮改动与验证（合并前）
 
 ### 改动与新增文件（未添加任何新的 crate 依赖）
 
@@ -162,3 +158,10 @@
 2. `cargo test -p aigit-agent --test agy`：9 项测试全部通过。
 3. `cargo clippy -p aigit-agent --all-targets -- -D warnings`：零警告通过。
 4. `cargo fmt -p aigit-agent -- --check`：格式检查通过。
+
+## 第二轮改动
+
+- 新增宿主专属 `noop`。无效 JSON、事件解析失败、当前插件未登记的 hook 都返回宿主可接受的 JSON 对象，`PreToolUse` 返回 `{"decision":"allow"}`。
+- 从 `conversationId` 与 `rootConversationId` 判断子 agent 调用。二者不同且均存在时把子会话 id 写入 `HookEvent.subagent`。
+- `Stop` 的 `terminationReason` 或 `fullyIdle` 缺失时按未知处理，`settled` 为 `false`。agy 没有原生 `SessionEnd` 和独立 `TurnStart`。
+- 共用契约的变更理由、各时刻回复能力和宿主边界见本目录的 [适配对照](README.md)。

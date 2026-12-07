@@ -3,11 +3,12 @@
 本包按 `dsh` 原生 **Profile 组合包（bundle，`dsh.bundle.patch`）** 格式封装，把 `dsh` 进程内的生命周期事件转交给 `PATH` 上的 `aigit-agent`：
 
 - `agent/created` / `compaction/end` → `aigit-agent hook dsh session-start`
+- `session/disposed` → `aigit-agent hook dsh session-end`
 - `agent/pre-step`（`step == 1`）→ `aigit-agent hook dsh turn-start`
 - `agent/pre-step`（`step > 1`）→ `aigit-agent hook dsh before-model`
 - `tools/pre-execute` → `aigit-agent hook dsh before-tool`
 - `tools/post-execute` → `aigit-agent hook dsh after-tool`
-- `agent/turn-stopping` / 异常结束的 `turn/end` → `aigit-agent hook dsh turn-end`
+- `agent/turn-stopping` / 异常结束的 `turn/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
 
 ## 前置要求
 

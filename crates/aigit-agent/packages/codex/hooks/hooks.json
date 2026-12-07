@@ -49,6 +49,26 @@
           }
         ]
       }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook codex Interrupt"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook codex SessionEnd"
+          }
+        ]
+      }
     ]
   }
 }

@@ -20,7 +20,7 @@
 | `session/event` | `ctx.on('session/event', (session, event) => ...)`（并行通知） | 会话日志追加任意事件时：`working-directory/change`、`compaction/end`、`turn/start`、`turn/end` 等 | `session` 对象与 `{ seq, timestamp, type, data }` | 纯观察接口，无返回值。其中 `compaction/end`（`data.error === undefined`）弥补了 `agent/created` 尚未发射 `'compact'` 的缺口；`turn/end`（`data = { turn, reason }`）在出错、用户 `Ctrl-C` 取消或 `blocked` 等跳过 `agent/turn-stopping` 的异常收尾时仍会触发 | 查 `@deepseek-ai/dsh-session`、`dsh-compaction-basic`、`dsh-working-directory`、`dsh-agent-loop` 源码确认 |
 | `subagent/start` / `subagent/end` | `agent.ctx.on(...)`（会话作用域事件） | 父会话派生子 agent 开始/结束时 | `{ runId, id, agentType, description, parentTurn, local }` | 供插件统计当前会话尚未结束的后台子 agent 数量 | 查 `@deepseek-ai/dsh-subagent` 源码与类型定义确认 |
 
-此外，`dsh` 还有 `agent/status`、`agent/disposed`、`tools/change`、`session/created`、`session/opened`、`session/disposed`、`compaction/compact` 等事件，与 `aigit-agent` 的六个 `Moment` 无关，插件不转发；若外部直接把这些名字传给 `Dsh::parse`，返回 `Ok(None)`。
+此外，`dsh` 还有 `agent/status`、`agent/disposed`、`tools/change`、`session/created`、`session/opened`、`compaction/compact` 等事件，与 `aigit-agent` 的 moments 无关，插件不转发；`session/disposed` 本轮单独映射为 `SessionEnd`。源码中该事件也可能伴随回滚或移除会话，因此它表示宿主 session 对象已 dispose，不保证一定是用户正常退出。
 
 **与旧版代码的差异核对**：
 - 旧版测试（`ref/adapters/dsh/plugin.test.ts`）假定 `bash` 的 `{ kind: 'foreground', exitCode }` 在 `result.meta` 里；实查 `dsh 0.2.2-rc.1` 的 `@deepseek-ai/dsh-tool-bash` 与 `dsh-tool-pwsh` 源码，该结构实际在 `result.value` 中，`result.meta` 只有 `{ cwd }`，且命令退出码非 0 时 `result.isError` 仍为 `false`。新版同时读取 `result.value` 和兼容旧测试的 `result.meta`。
@@ -54,23 +54,25 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 | `Moment` | CLI `<hook>` 名 | 挂接的 `dsh` 事件 | 可带回的 `Reply`（`can_reply`） | 插件在 `dsh` 内如何落地该 `Reply` |
 |---|---|---|---|---|
 | `SessionStart` | `session-start` | `agent/created`、无错的 `session/event` (`compaction/end`) | `Nothing`、`Context` | 调 `agent.inject(msg)` 放入 `inbox.nextStep`，随首步请求一并送入模型 |
+| `SessionEnd` | `session-end` | `session/disposed` | `Nothing` | 只记录结束/释放事件，不支持回话 |
 | `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeTool` | `before-tool` | `tools/pre-execute` | `Nothing`、`Deny`、`Context` | `Deny` 返回 `{ kind: 'deny', reason }` 拦截执行；`Context` 调 `exec.agent.inject(msg)` 后放行 |
 | `AfterTool` | `after-tool` | `tools/post-execute` | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
-| `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`、`Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step` |
+| `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 只能观察 |
 
 **带不回的组合说明**：
 - `Deny` 只在 `BeforeTool` 为 `true`，其余时刻工具未运行或已运行完，均为 `false`。
-- `Continue` 只在 `TurnEnd` 为 `true`。
+- `Continue` 只在带 `turn_end.can_continue` 的正常 `agent/turn-stopping` 为 `true`。异常结束的 `turn/end` 同样映射 `TurnEnd`，但 `can_continue` 为 `false`。
 - `Context` 在 `TurnEnd` 设为 `false`：回合结束时若不需要叫醒 agent 接着干活（那该用 `Continue`），往已收尾的空闲会话 `inbox.nextStep` 塞静态文本会放到用户很久以后的下一轮才被读到，届时冲突与主干状态可能早已变化；返回 `false` 让核心把待说的话留到下一次 `TurnStart` 再按最新状态生成，语义更准。
 
 ### 2. `settled`、`continued` 与工具字段的判断规则
 
 - **`turn_end.settled`**：同时满足以下条件才为 `true`：
   1. `stop_reason` 为 `"completed"`（或 `{ "kind": "completed" }`）；凡是 `"aborted"`（含用户打断）、`"error"`、`"blocked"`、`"max-tokens"`、`"interrupted"`、`"forked"` 一律为 `false`。
-  2. `active_jobs == 0`：通过 `ctx.get('jobs').list(sessionId)` 检查归属当前会话且状态为 `running` 或 `stopping` 的后台进程任务数为 0。
-  3. `active_subagents == 0`：通过 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 核对当前会话没有仍在运行的本地或远端子 agent。
+  2. `active_jobs == 0`：通过 `ctx.get('jobs').list(sessionId)` 检查归属当前会话且状态为 `running` 或 `stopping` 的后台进程任务数为 0；查询不可用时传 `null`。
+  3. `active_subagents == 0`：通过 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 核对当前会话没有仍在运行的本地或远端子 agent；查询不可用时传 `null`。
+  缺少结束原因或任一活动状态时视为未知，`settled` 为 `false`。
 - **`turn_end.continued`**：TS 插件按会话维护 `continuedTurn`。当某轮 `turn` 在 `agent/turn-stopping` 收到 `Reply::Continue` 并调用 `agent.steer` 后，记下 `continuedTurn = turn`；同一轮稍后再次走到 `agent/turn-stopping` 时上报 `continued: true`，直到该轮真正发出 `turn/end` 时清零。
 - **`tool.writes`**（保留宿主给出的原始相对或绝对路径）：
   - `write`、`edit`：取 `file_path`（兼容 `path`）→ `Some(vec![path])`。
@@ -118,21 +120,23 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 
 ## 没解决的
 
-1. **插件按 profile 隔离安装，外部 CLI 不能直接改 `desktop` profile**：`dsh plugin --profile <name> add` 每次只装进一个 profile，且外部 CLI 禁止操作 `desktop`；目前在 `packages/dsh/README.md` 写明了按需为 `headless` / `web` / `acp` / `sdk` 分别安装的方式，以及桌面端的启用途径。
-2. **持久 shell 与交互式 PTY 并非每次调用都有退出码**：`@deepseek-ai/dsh-tool-bash-persistent` 在命令等待标准输入提前返回时，以及 `terminal_send` 向长驻终端发按键而终端未退出时，宿主拿不到单条命令的退出码；目前按约定将 `tool.ok` 填为 `None`。
-3. **PTC 模式（`run_code`）下的直接文件操作不可静态预知**：在 `ptc` preset 中，若脚本通过 `tools.*` 调工具，仍会正常走 `tools/pre-execute` 与 `tools/post-execute`；但若模型在 `run_code` 的脚本里直接调 Node `fs` 改文件，事前看不出路径；目前将 `run_code` 的 `tool.writes` 填为 `None`，交由事后整目录 `publish` 兜底。
-4. **`apply_patch` 中途失败时的部分写入粒度**：`apply_patch` 进入 `commit` 阶段后若第 $k$ 个文件失败，前几个文件可能已落盘；目前 `tool.writes` 仍上报补丁声明的全部目标路径、`tool.ok` 填 `Some(false)`，后续核心调 `aigit publish` 时按工作区真实变动核对即可，不会丢改动。
-5. **闲置会话没有免凭据的通用外部 CLI 唤醒命令**：Web / Desktop 的 Remote RPC 需要进程内启动 token，SDK / ACP 走父进程独占 stdio；目前按任务要求仅调研记录，未加常驻监听或桥接通道。
-6. **桌面端 GUI 与独立 IDE 扩展缺少本机实物验证**：本机仅安装了 CLI / Node 包（无 Electron 桌面端安装包，也未查到独立 IDE 扩展包）；目前依据 `@deepseek-ai/dsh` 源码中的 `desktop` 与 `acp` 实现确认机制并记录。
-7. **觉得 `contract.rs` 可以改进的一点**：`Host::can_reply(&self, moment: Moment, reply: &Reply)` 只看 `Moment` 而不看 `&HookEvent`。在 `dsh` 里，正常收尾前的 `agent/turn-stopping` 和异常中断后的 `session/event` (`turn/end`) 都映射为 `Moment::TurnEnd`，但前者能 `Continue`（`agent.steer`），后者回合已关闭不能 `Continue`。若未来 `can_reply` 改为接收 `&HookEvent`（或结合 `turn_end.settled`），核心在异常中断的 `TurnEnd` 就知道 `Continue` 带不回、可把话留到下一轮。目前 `can_reply(TurnEnd, Continue)` 返回 `true`，由 TS 插件在事后 `turn/end` 补报分支里忽略 `continue` 输出兜底。
+1. **桌面 profile 的安装入口受限（已查清）**：插件按 profile 隔离安装，外部 CLI 不能操作保留的 `desktop` profile。README 说明了 `headless`、`web`、`acp`、`sdk` 的安装方法，以及桌面端内的启用途径。
+2. **持久 shell 与交互式 PTY 不总有单条命令退出码（保留）**：宿主无法区分仍在运行、等待输入或已经退出的每种情况时，`tool.ok` 置 `None`。
+3. **PTC `run_code` 直接文件操作不可静态预知（保留）**：通过 `tools.*` 的操作仍有工具 hook；脚本直接调用 Node `fs` 时 `tool.writes` 为 `None`，由后续工作区扫描兜底。
+4. **`apply_patch` 提交中途失败可能部分写盘（保留）**：当前仍报告补丁声明的目标路径并将 `tool.ok` 设为 `Some(false)`；实际落地时需按工作区快照确认真实变化。
+5. **闲置会话没有免凭据的通用外部 CLI 唤醒命令（保留）**：Web / Desktop Remote RPC 需要进程内令牌，SDK / ACP 走父进程独占 stdio；本轮只调研，未加常驻监听桥接。
+6. **桌面端 GUI 与独立 IDE 扩展缺少本机实物验证（保留）**：当前依据 dsh 源码与 ACP 接口记录前端差异，未安装 Electron 客户端或运行真实 agent 会话。
+7. **同一 `TurnEnd` 的回复能力差异（已解决）**：`Host::can_reply` 接收 `&HookEvent`；`agent/turn-stopping` 可续行，事后 `turn/end` 不可续行。
+8. **子 agent 工具调用身份（已解决）**：新增 `HookEvent.subagent`；dsh bridge 从 session header 的 `origin`、`agentPreset` 和 session id 提供子 agent 信息。
+9. **SessionEnd 事件（已接入，语义有边界）**：bridge 转发 `session/disposed`，adapter 记录 `SessionEnd`。该事件会用于 session 释放，也可能伴随回滚或移除，不能单独等同于用户正常关闭会话。
 
 ---
 
-## 改了什么、怎么验证的
+## 第一轮改动与验证（合并前）
 
 ### 改动与新增文件
 
-- 修改 `crates/aigit-agent/src/hosts/dsh.rs`：实现 `Dsh` 的 `Host` trait（`name`、`parse`、`can_reply`、`render`），覆盖六个 `Moment`、工具路径提取（`write`、`edit`、`str_replace_editor`、`apply_patch`、只读工具与 shell / 未知工具区分）、一次性与持久 `bash`/`pwsh` 结果判定及 `settled` / `continued` 计算，未新增任何 crate 依赖。
+- 修改 `crates/aigit-agent/src/hosts/dsh.rs`：实现 `Dsh` 的 `Host` trait（`name`、`parse`、`can_reply`、`render`），覆盖初版六个 `Moment`、工具路径提取（`write`、`edit`、`str_replace_editor`、`apply_patch`、只读工具与 shell / 未知工具区分）、一次性与持久 `bash`/`pwsh` 结果判定及 `settled` / `continued` 计算，未新增任何 crate 依赖。
 - 新增 `crates/aigit-agent/packages/dsh/`：
   - `package.json`、`cordis.patch.yml`：`dsh` 原生 bundle 清单与 Cordis 插件挂载补丁。
   - `src/index.ts`、`tsconfig.json`、`lib/index.js`、`lib/index.d.ts`：Cordis 事件桥接实现与预编译 ESM 产物（避免 Node 24 拒绝在 `node_modules` 内直接剥离 TS 类型及 pnpm 11 拦截 `prepare` 脚本）。
@@ -152,3 +156,9 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
    `cargo clippy -p aigit-agent --all-targets -- -D warnings` → 退出码 0，0 警告。
 4. 格式检查：
    `cargo fmt -p aigit-agent -- --check` → 退出码 0，无格式差异。
+
+## 第二轮改动
+
+- bridge 转发 `session/disposed`，adapter 记为 `SessionEnd`。端到端测试覆盖该生命周期事件，也验证子 agent session header 转换为 `HookEvent.subagent`。
+- `agent/turn-stopping` 可以带回 `Continue`，事后的 `turn/end` 不可续行。后台任务或子 agent 查询失败、缺失时传 `null`，`settled` 只在活动计数明确为零时才为 `true`。
+- Codex 与 dsh 共用补丁路径解析。持久 shell、PTY、PTC 直接文件操作与补丁部分提交的剩余限制见本目录的 [适配对照](README.md)。

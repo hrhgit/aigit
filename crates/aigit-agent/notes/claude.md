@@ -24,14 +24,14 @@
 | `PostToolUse` | 工具执行**成功**后（仅托管配置可能在部分失败后也触发，此时 `tool_response` 为错误字符串） | `tool_name`、`tool_input`、`tool_response`、`tool_use_id`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext }`；也支持顶层 `decision: "block"` + `reason` 与 `updatedToolOutput` | 官方文档 `hooks#posttooluse`；前台 Bash 无 `exit_code` 的成功判定延续自旧版 `ref/hosts/claude.rs` 并由 `agent-sdk/typescript#bash` 确认 |
 | `PostToolUseFailure` | 已开始执行的工具**失败**后（含非零退出码 Bash/PowerShell、报错、MCP 错误结果；不含权限拒绝和参数校验拒绝） | `tool_name`、`tool_input`、`tool_use_id`、`error`、`is_interrupt`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUseFailure", additionalContext }` | 官方文档 `hooks#posttoolusefailure`（旧版未接此事件） |
 | `Stop` | 主 agent 正常结束一轮回复时；**用户手动打断不触发**，**API 报错改触发 `StopFailure`** | `stop_hook_active`、`last_assistant_message`、`background_tasks`、`session_crons` | 顶层 `{"decision": "block", "reason": "..."}` 阻止结束并继续；新版也支持 `hookSpecificOutput: { hookEventName: "Stop", additionalContext }`（非报错语气，但同样强制续行）。连续拦截 8 次有内置上限（`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`） | 官方文档 `hooks#stop`（`background_tasks` 与 `additionalContext` 为新版文档确认；旧版未检查 `background_tasks`） |
+| `StopFailure` | 回合因 API 错误结束时替代 `Stop` | `stop_hook_active` 等 Stop 字段 | hook 输出不能控制会话；本轮仅记录为不可续行的 `TurnEnd` | 官方文档 `hooks#stopfailure` |
+| `SessionEnd` | 会话退出时 | `session_id`、`reason` 等 | 不能拦截或向模型回话；本轮只观察 | 官方文档 `hooks#sessionend` |
 
-### 其他未接入的事件（文档确认）
+### 其他未接入或不做决策控制的事件（文档确认）
 
-- `StopFailure`：回合因 API 错（限流、服务端错等）结束时替代 `Stop` 触发；**不能做任何决策控制**（忽略输出与退出码，仅支持 `terminalSequence`）。
 - `PostToolBatch`：一批并行工具全部解析完、下一次调模型之前触发一次，支持 `additionalContext` 和 `decision: "block"`；但首轮调模型前不触发。
 - `SubagentStart` / `SubagentStop`：子 agent 启动与结束（不是主回合结束）。
 - `PreCompact` / `PostCompact`：上下文压缩前后；由于压缩完成后会触发 `SessionStart`（`source: "compact"`），无需额外接这两个事件。
-- `SessionEnd`：会话退出（默认总预算仅 1.5s，不能拦截、不能向模型回话）。
 - `Notification`、`PermissionRequest`、`PermissionDenied`、`Setup`、`InstructionsLoaded`、`UserPromptExpansion`、`PreSkillShellCommand`、`MessageDisplay`、`TaskCreated`、`TaskCompleted`、`TeammateIdle`、`ConfigChange`、`CwdChanged`、`DirectoryAdded`、`FileChanged`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`PostModelSwitch`、`Elicitation`、`ElicitationResult`：均与当前 `contract.rs` 约定无关。
 
 ### 工具与输入/输出结构核对
@@ -54,11 +54,12 @@
 | `Moment` | Claude Code hook | 说明 |
 |---|---|---|
 | `SessionStart` | `SessionStart` | 覆盖 `startup`、`resume`、`clear`、`compact`、`fork` |
+| `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
 | `BeforeModel` | 未映射 | 不接 `PostToolBatch`（见下方“未接说明”），`can_reply` 除 `Nothing` 外全 `false` |
 | `BeforeTool` | `PreToolUse` | 改文件前拦一次，或附上下文 |
-| `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.raw["hook_event_name"]` 回填对应的 `hookEventName` |
-| `TurnEnd` | `Stop` | 主回合正常结束（不接 `StopFailure` 和 `SubagentStop`） |
+| `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
+| `TurnEnd` | `Stop` 与 `StopFailure` | `Stop` 可续行；`StopFailure` 只观测，不可续行 |
 
 未接 `PostToolBatch` 到 `BeforeModel` 的原因：Claude Code 在 `PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`SessionStart`、`UserPromptSubmit` 上都已经能带回 `additionalContext`，不缺送话时机；多挂 `PostToolBatch` 会在每批工具后额外起一次进程，且对旧版 Claude Code 兼容性未知。
 
@@ -67,6 +68,7 @@
 | `Moment` | `Reply::Nothing` | `Reply::Deny` | `Reply::Context` | `Reply::Continue` |
 |---|---|---|---|---|
 | `SessionStart` | 可（静默） | 不可 | 可（`SessionStart` `additionalContext`） | 不可 |
+| `SessionEnd` | 可（静默） | 不可 | 不可 | 不可 |
 | `TurnStart` | 可（静默） | 不可 | 可（`UserPromptSubmit` `additionalContext`） | 不可 |
 | `BeforeModel` | 可（静默） | 不可 | 不可 | 不可 |
 | `BeforeTool` | 可（静默） | 可（`PreToolUse` `permissionDecision: "deny"`） | 可（`PreToolUse` `additionalContext`） | 不可 |
@@ -99,7 +101,7 @@
     3. 若 `tool_response` 为对象：先看 `interrupted == true` / `is_error == true` / `isError == true` -> `Some(false)`；再看显式数值 `exit_code` 或 `metadata.exit_code` -> `Some(code == 0)`；对 `Bash` / `PowerShell` 无 `exit_code` 时，延续旧版 `missing_exit_means_success` 逻辑：仅当 `stdout` 是字符串且 `interrupted == false` 时判 `Some(true)`，否则 `None`；其余工具的常规对象响应按 `PostToolUse` 成功语义判 `Some(true)`。
     4. 若 `tool_response` 为字符串：内置工具成功时都是对象，字符串表示托管 hook 收到的失败文本 -> `Some(false)`；非内置（MCP）工具返回纯文本 -> `Some(true)`。
 - **`turn_end.continued`**：`Stop` 输入的 `stop_hook_active`（缺失按 `false`）。
-- **`turn_end.settled`**：`Stop` 本身已排除用户打断与 API 报错（后者走 `StopFailure`）；若存在 `background_tasks` 数组，非空则 `false`、空则 `true`；旧版未带 `background_tasks` 字段时默认为 `true`。`session_crons`（定时任务）不阻塞 `settled`。
+- **`turn_end.settled`**：`Stop` 本身已排除用户打断与 API 报错（后者走 `StopFailure`）；若存在 `background_tasks` 数组，非空则 `false`、空则 `true`。缺失或为 `null` 时视为未知并置 `false`。`StopFailure` 恒为 `false`。`session_crons`（定时任务）不阻塞 `settled`。
 
 ---
 
@@ -156,20 +158,20 @@
 
 ## 5. 没解决的
 
-1. **旧版 Claude Code 的 `Stop` 缺少 `background_tasks` 字段**：无法从 payload 得知是否还有后台命令或后台子 agent 在跑。**当前处理**：`background_tasks` 缺失时按 `settled: true` 处理；核心在需要兼容旧版时只能结合此前 `AfterTool` 看到的 `tool.background == true` 做辅助判断。
-2. **`Stop` 中 `session_crons` 的语义拿不准**：`Stop` 同时给出 `background_tasks` 和 `session_crons`（`/loop`、`CronCreate`、`ScheduleWakeup`）。如果有常驻周期任务（`recurring: true`），把它算未 settled 会导致回合永远无法落地；而单次 `ScheduleWakeup`（`recurring: false`）则可能是模型自己在等下一拍。**当前处理**：只看 `background_tasks`，忽略 `session_crons`。
-3. **`StopFailure` 无法干净映射到 `Moment::TurnEnd`（约定建议）**：`Host::can_reply(&self, moment: Moment, reply: &Reply)` 不接收 `&HookEvent`。Claude Code 的 `Stop` 能带回 `Reply::Continue`，但 `StopFailure` 忽略一切 hook 输出。如果把 `StopFailure` 映到 `TurnEnd { settled: false, .. }`，核心仍会以为 `can_reply(TurnEnd, Continue) == true` 而尝试送话导致静默丢失。**当前处理**：`StopFailure` 返回 `Ok(None)`，且不在 `hooks/hooks.json` 中登记。建议评估是否给 `can_reply` 传入 `&HookEvent` 或为异常结束增设时刻。
-4. **`contract.rs` 缺少 `SessionEnd` 时刻（约定建议）**：`docs/plus.md` 提到“会话已经关了（改动没落地，或者有话要交给它）时报警”，Claude Code 提供 `SessionEnd` hook（总超时默认 1.5s，不可拦截）。**当前处理**：因 `Moment` 中没有对应项，`SessionEnd` 返回 `Ok(None)` 且未在插件包登记；若后续 `contract.rs` 新增 `SessionEnd`，只需在 `claude.rs` 与 `hooks/hooks.json` 补上。
-5. **子 agent 调工具也触发主插件 hook，但 `HookEvent` 无子 agent 标识（约定建议）**：子 agent 调 `Edit`/`Bash`/`Read` 时都会触发 `PreToolUse`/`PostToolUse`/`PostToolUseFailure`，带 `agent_id`、`agent_type`，且共用父会话 `session_id`。核心若要对只读子 agent 不插话，或避免子 agent 步骤污染主会话“连续 10 步没碰文件”计数，目前只能读 `event.raw["agent_id"]`。**当前处理**：照常解析并保留完整 `raw`；建议后续考虑在 `HookEvent` 增加可选 `subagent` 字段。
-6. **`CLAUDE_CODE_MESSAGING_SOCKET` 线协议未在官方文档公开**：官方文档只写明环境变量、`{"type":"auth","token":"..."}` 认证行和 30 秒超时，没有公开消息体的 JSON schema；同时桌面端与 VS Code 扩展在默认 `hold` 时无法弹窗。**当前处理**：本阶段按要求只记录、不实现，后续实现唤醒功能前需针对真实会话验证线协议与 `crossSessionInbound` 默认行为。
-7. **桌面端与 IDE 扩展的 GUI `PATH` 继承未实测，且 Desktop WSL 会话不支持插件**：插件的 `hooks/hooks.json` 假定 `aigit-agent` 在 `PATH` 上，但 macOS/Linux/Windows 图形应用未必继承登录 shell 的 `PATH`。**当前处理**：在 `packages/claude/README.md` 写明前提与 `settings.json` `env.PATH` 提示，并标注 WSL 会话不支持插件。
-8. **Windows 无 Git Bash 时 shell 形态 `PreToolUse` hook 失败会阻塞工具调用**：官方文档指出该场景下未设 `onFailure: "continue"` 时，若找不到 `aigit-agent` 或退出码非 0/2 会拦下工具调用；而 `onFailure` 需要 v2.1.295+，`args`（exec 形态）也是较新特性。**当前处理**：为兼容各版本，`hooks/hooks.json` 采用标准 shell 形态 `"aigit-agent hook claude <Event>"` 且不写 `onFailure`；确认最低支持版本后可改用 exec 形态（`"command": "aigit-agent", "args": [...]`）并加 `"onFailure": "continue"`。
-9. **`Stop` 的非报错续行方式（`hookSpecificOutput.additionalContext`）**：新版 Claude Code 的 `Stop` 既支持 `{"decision":"block","reason":...}` 也支持 `{"hookSpecificOutput":{"hookEventName":"Stop","additionalContext":...}}`（均续行，但后者语气不是报错）。**当前处理**：为最大版本兼容性，`Reply::Continue` 统一输出 `{"decision":"block","reason":...}`。
-10. **未运行真实调模型的 Claude Code 会话**：按约束不启动真实会话，hook payload 与响应格式均以官方文档和旧版测试为据，未在真机会话中抓包验证所有新字段（如 `background_tasks`、`PostToolUseFailure`）的实际表现。
+1. **旧版 Claude Code 的 `Stop` 缺少 `background_tasks` 字段（还留着）**：无法从 payload 得知是否还有后台命令或后台子 agent 在跑。当前将缺失或 `null` 视为未知，`settled: false`，避免误报已空闲；旧版正常会话因此不会提供 settled 信号。
+2. **`session_crons` 的 settled 语义（已查清并采用）**：官方将 `background_tasks` 描述为 Stop 时仍运行的任务清单，`session_crons` 是已登记的计划任务。当前 settled 只依赖 `background_tasks`，忽略周期任务，避免定时任务长期阻止正常落地。
+3. **同一 `TurnEnd` 的可续行差异（已解决）**：`Host::can_reply` 现接收 `&HookEvent`；`Stop` 设置 `can_continue: true`，`StopFailure` 设置 `false` 并作为观测事件登记。
+4. **缺少 `SessionEnd` 时刻（已解决）**：新增 `Moment::SessionEnd`，Claude `SessionEnd` 已登记并只供观察。
+5. **子 agent 工具调用身份（已解决）**：新增 `HookEvent.subagent`，Claude 从 `agent_id`、`agent_type` 解析。
+6. **`CLAUDE_CODE_MESSAGING_SOCKET` 消息体格式（还留着）**：文档公开了 socket 与认证行，没有稳定公开第二行消息体协议。唤醒功能暂不实现，需要正式协议或针对目标版本的真会话验证。
+7. **GUI 的 `PATH`（还留着）**：桌面端与 IDE 实际启动环境未在本机验证。README 给出系统 `PATH` 或 `settings.json` `env.PATH` 配置说明；Desktop WSL 会话不支持插件是已确认的平台限制。
+8. **Windows 无 Git Bash 的 hook 失败处理（已处理，旧版兼容性待验证）**：`PreToolUse` 增加 `onFailure: "continue"`。该字段从 Claude Code 2.1.295 起支持，README 将完整 hook 配置建议版本更新到 2.1.295+。
+9. **Stop 的非报错续行格式（已查清并采用）**：继续使用兼容性更广的 `decision: "block"` 与 `reason`。
+10. **未运行真实模型会话（按约束保留）**：目标版本的实际 hook 载荷与 GUI 行为仍需有 Claude Code 会话时确认，本轮只做插件包离线校验和测试。
 
 ---
 
-## 6. 改了什么、怎么验证的
+## 第一轮改动与验证（合并前）
 
 ### 改动与新增文件
 
@@ -177,9 +179,9 @@
 - 新增 `crates/aigit-agent/packages/claude/`：
   - `.claude-plugin/plugin.json`：插件清单（插件名 `aigit-agent`，避开 `claude-*` 保留前缀）。
   - `.claude-plugin/marketplace.json`：本地市场清单（`aigit-local`，`source: "./"`），使插件目录可直接通过 `claude plugin install aigit-agent --marketplace <路径>` 安装。
-  - `hooks/hooks.json`：登记 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop` 6 个 hook，命令为 `aigit-agent hook claude <HookName>`。
+- `hooks/hooks.json`：第一轮登记 6 个 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`；第二轮再加入 `StopFailure` 和 `SessionEnd`。
   - `README.md`：安装、确认、卸载命令及各前端生效情况说明。
-- 新增 `crates/aigit-agent/tests/claude.rs`：11 个测试，覆盖全部 6 种 hook 的解析（含工具写路径、只读工具、shell 前后台、失败与打断、旧版兼容、无关事件与错误输入）、全部 `(Moment, Reply)` 的 `can_reply` 与 `render`、通过真实二进制 `aigit-agent` 的端到端测试（`AIGIT_AGENT_LOG` + `AIGIT_AGENT_REPLY`），以及在临时 `HOME` 下用 `claude plugin validate --strict` 校验并试装/试卸插件包。
+- 新增 `crates/aigit-agent/tests/claude.rs`：当前覆盖 hook 解析、工具写路径、只读工具、shell 前后台、失败与打断、旧版兼容、无关事件与错误输入，覆盖全部 `(Moment, Reply)` 的 `can_reply` 与 `render`，并通过真实二进制和临时 `HOME` 完成端到端及插件包安装校验。
 - 新增 `crates/aigit-agent/notes/claude.md`：本记录。
 
 ### 验证命令与结果
@@ -189,4 +191,11 @@
 - `cargo test -p aigit-agent --test claude`：11 passed, 0 failed（含 `validate_and_smoke_install_plugin_package_in_temp_home`，内部在临时 `HOME` 执行 `claude plugin validate --strict`、`claude plugin install`、`claude plugin list --json`、`claude plugin uninstall`、`claude plugin marketplace remove`）。
 - `cargo clippy -p aigit-agent --all-targets -- -D warnings`：通过，0 warning。
 - `cargo fmt -p aigit-agent -- --check`：通过。
-- 在临时 `HOME` 手动复核 `claude plugin validate --strict crates/aigit-agent/packages/claude` 与 `claude plugin details aigit-agent@aigit-local`：校验通过，识别 6 个 hook、常驻上下文开销 `~0 tok`。
+- 在临时 `HOME` 手动复核 `claude plugin validate --strict crates/aigit-agent/packages/claude` 与 `claude plugin details aigit-agent@aigit-local`：校验通过，识别 8 个 hook、常驻上下文开销 `~0 tok`。
+
+## 第二轮改动
+
+- 新增 `SessionEnd` 观测与 `StopFailure` 不可续行的 `TurnEnd`。`Host::can_reply(&HookEvent, ...)` 现在只允许正常 `Stop` 带回 `Continue`。
+- `HookEvent` 显式记录 `hook_name` 和子 agent 身份。Claude 从 `agent_id` 与 `agent_type` 提取子 agent，`AfterTool` 输出事件名改用规范化的 `hook_name`。
+- `background_tasks` 缺失时 `settled` 置为 `false`，避免旧版载荷把未知后台状态当空闲。插件新增两个 hook，`PreToolUse` 设置 `onFailure: "continue"`，完整配置建议 Claude Code 2.1.295 或更高版本。
+- 本轮共享字段和回复规则变更的理由见本目录的 [适配对照](README.md)。本轮验证统一记录在该工作区最终变更中。

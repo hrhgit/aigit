@@ -2,11 +2,11 @@
 //!
 //! `dsh` exposes in-process Cordis events (`agent/created`, `agent/pre-step`,
 //! `tools/pre-execute`, `tools/post-execute`, `agent/turn-stopping`, and
-//! `session/event`). The companion bundle in `packages/dsh/` forwards each
-//! moment as JSON on stdin to `aigit-agent hook dsh <hook>` and applies the
-//! JSON action printed on stdout.
+//! `session/event`, `session/disposed`). The companion bundle in `packages/dsh/`
+//! forwards each moment as JSON on stdin to `aigit-agent hook dsh <hook>` and
+//! applies the JSON action printed on stdout.
 
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Output, Reply, Subagent, Tool, TurnEnd};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -29,6 +29,15 @@ impl Host for Dsh {
 
         let session = optional_non_empty_string(obj, "session_id")?
             .or(optional_non_empty_string(obj, "session")?);
+        let subagent = match obj.get("subagent") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(actor)) => {
+                let id = optional_non_empty_string(actor, "id")?;
+                let kind = optional_non_empty_string(actor, "kind")?;
+                Some(Subagent { id, kind })
+            }
+            Some(_) => return Err("subagent must be an object".into()),
+        };
         let cwd = optional_non_empty_string(obj, "cwd")?.map(PathBuf::from);
 
         let tool = match moment {
@@ -38,14 +47,16 @@ impl Host for Dsh {
         };
 
         let turn_end = match moment {
-            Moment::TurnEnd => Some(parse_turn_end(obj)?),
+            Moment::TurnEnd => Some(parse_turn_end(obj, hook_name)?),
             _ => None,
         };
 
         Ok(Some(HookEvent {
             host: self.name().to_string(),
             moment,
+            hook_name: hook_name.into(),
             session,
+            subagent,
             cwd,
             tool,
             turn_end,
@@ -53,24 +64,28 @@ impl Host for Dsh {
         }))
     }
 
-    fn can_reply(&self, moment: Moment, reply: &Reply) -> bool {
-        match reply {
-            Reply::Nothing => true,
-            Reply::Deny { .. } => matches!(moment, Moment::BeforeTool),
-            Reply::Context { .. } => matches!(
-                moment,
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match (event.moment, reply) {
+            (_, Reply::Nothing) => true,
+            (Moment::BeforeTool, Reply::Deny { .. }) => true,
+            (
                 Moment::SessionStart
-                    | Moment::TurnStart
-                    | Moment::BeforeModel
-                    | Moment::BeforeTool
-                    | Moment::AfterTool
-            ),
-            Reply::Continue { .. } => matches!(moment, Moment::TurnEnd),
+                | Moment::TurnStart
+                | Moment::BeforeModel
+                | Moment::BeforeTool
+                | Moment::AfterTool,
+                Reply::Context { .. },
+            ) => true,
+            (Moment::TurnEnd, Reply::Continue { .. }) => event
+                .turn_end
+                .as_ref()
+                .is_some_and(|turn_end| turn_end.can_continue),
+            _ => false,
         }
     }
 
     fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
-        if !self.can_reply(event.moment, reply) {
+        if !self.can_reply(event, reply) {
             return Output::quiet();
         }
         let body = match reply {
@@ -141,6 +156,7 @@ fn resolve_hook_name<'a>(
 fn canonical_hook_family(name: &str) -> &str {
     match name {
         "session-start" | "agent/created" | "compaction/end" => "session-start",
+        "session-end" | "session/disposed" => "session-end",
         "turn-start" => "turn-start",
         "before-model" => "before-model",
         "agent/pre-step" => "pre-step",
@@ -154,6 +170,7 @@ fn canonical_hook_family(name: &str) -> &str {
 fn resolve_moment(hook_name: &str, obj: &Map<String, Value>) -> Result<Option<Moment>, String> {
     match hook_name {
         "session-start" | "agent/created" => Ok(Some(Moment::SessionStart)),
+        "session-end" | "session/disposed" => Ok(Some(Moment::SessionEnd)),
         "compaction/end" => {
             if obj.get("error").is_some_and(|v| !v.is_null()) {
                 return Ok(None);
@@ -309,7 +326,7 @@ fn classify_writes(
             };
             let patch = optional_non_empty_string(args, "input")?
                 .or(optional_non_empty_string(args, "patch")?);
-            Ok(patch.as_deref().and_then(parse_apply_patch_paths))
+            Ok(patch.as_deref().and_then(super::parse_apply_patch_paths))
         }
         name if is_known_non_writing_tool(name) => Ok(Some(vec![])),
         _ => Ok(None),
@@ -358,42 +375,6 @@ fn is_known_non_writing_tool(name: &str) -> bool {
             | "team_task_get"
             | "team_task_update"
     )
-}
-
-/// Extract target paths from a Codex/dsh `apply_patch` body (`@deepseek-ai/dsh-fs-patch`).
-///
-/// Content lines inside file blocks start with `+`, `-`, or ` `, so matching
-/// lines that begin directly with `*** ` (after trimming only trailing CR/space)
-/// avoids false positives on patched text that happens to contain header-like lines.
-fn parse_apply_patch_paths(patch: &str) -> Option<Vec<PathBuf>> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut saw_patch_marker = false;
-
-    for raw_line in patch.lines() {
-        let line = raw_line.trim_end_matches(['\r', ' ', '\t']);
-        let trimmed = line.trim_start();
-        if trimmed == "*** Begin Patch" || trimmed == "*** End Patch" {
-            saw_patch_marker = true;
-            continue;
-        }
-        let target = line
-            .strip_prefix("*** Add File: ")
-            .or_else(|| line.strip_prefix("*** Update File: "))
-            .or_else(|| line.strip_prefix("*** Delete File: "))
-            .or_else(|| line.strip_prefix("*** Move to: "));
-        if let Some(raw_path) = target {
-            let clean = raw_path.trim();
-            if !clean.is_empty() {
-                saw_patch_marker = true;
-                let candidate = PathBuf::from(clean);
-                if !paths.contains(&candidate) {
-                    paths.push(candidate);
-                }
-            }
-        }
-    }
-
-    saw_patch_marker.then_some(paths)
 }
 
 fn extract_command(
@@ -462,8 +443,8 @@ fn classify_after_tool(
 
     if let Some(Value::Object(val)) = detail {
         match val.get("kind").and_then(Value::as_str) {
-            Some("background") | Some("activation") => return Ok((Some(true), true)),
-            Some("promoted") => return Ok((None, true)),
+            Some("activation") => return Ok((Some(true), true)),
+            Some("background" | "promoted") => return Ok((None, true)),
             Some("foreground") => {
                 if val.contains_key("exitCode") {
                     let exit_ok = val.get("exitCode").and_then(Value::as_i64) == Some(0);
@@ -497,7 +478,7 @@ fn classify_after_tool(
                     }
                     return Ok((None, false));
                 }
-                return Ok((Some(true), false));
+                return Ok((None, false));
             }
             _ => {}
         }
@@ -541,30 +522,25 @@ fn classify_after_tool(
 /// `@deepseek-ai/dsh-tool-pwsh-persistent`) returns a string with a trailing
 /// exit status marker instead of a structured `{ kind, exitCode }` object.
 fn classify_persistent_shell_output(text: &str) -> Option<bool> {
-    if text.contains("[Command finished with exit code 0]")
-        || text.contains("[shell exited: code 0]")
-    {
-        return Some(true);
-    }
-    if text.contains("[Command finished with exit code ")
-        || text.contains("[shell exited: code ")
-        || text.contains("[shell killed by signal:")
-        || text.contains("[Command timed out or OOM]")
-    {
+    let marker = text.trim_end().lines().last()?;
+    if marker == "[Command timed out or OOM]" || marker.starts_with("[shell killed by signal:") {
         return Some(false);
     }
-    None
+    let code = marker
+        .strip_prefix("[Command finished with exit code ")
+        .or_else(|| marker.strip_prefix("[shell exited: code "))?;
+    Some(code.strip_suffix(']')?.parse::<i32>().ok()? == 0)
 }
 
-fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
+fn parse_turn_end(obj: &Map<String, Value>, hook_name: &str) -> Result<TurnEnd, String> {
     let continued = optional_bool(obj, "continued")?.unwrap_or(false);
     let aborted = optional_bool(obj, "aborted")?.unwrap_or(false);
     let has_bg = optional_bool(obj, "has_background_work")?.unwrap_or(false);
-    let active_jobs = optional_u64(obj, "active_jobs")?.unwrap_or(0);
-    let active_subagents = optional_u64(obj, "active_subagents")?.unwrap_or(0);
+    let active_jobs = optional_u64(obj, "active_jobs")?;
+    let active_subagents = optional_u64(obj, "active_subagents")?;
 
     let reason_settled = match obj.get("stop_reason").or_else(|| obj.get("reason")) {
-        None | Some(Value::Null) => !aborted && obj.get("error").is_none_or(Value::is_null),
+        None | Some(Value::Null) => false,
         Some(Value::String(s)) => s == "completed",
         Some(Value::Object(map)) => {
             let kind = map
@@ -576,8 +552,25 @@ fn parse_turn_end(obj: &Map<String, Value>) -> Result<TurnEnd, String> {
         Some(_) => return Err("stop_reason must be a string or JSON object".into()),
     };
 
-    let settled =
-        reason_settled && !aborted && !has_bg && active_jobs == 0 && active_subagents == 0;
+    let settled = reason_settled
+        && !aborted
+        && !has_bg
+        && active_jobs == Some(0)
+        && active_subagents == Some(0)
+        && obj.get("error").is_none_or(Value::is_null);
 
-    Ok(TurnEnd { settled, continued })
+    let can_continue = match obj.get("dsh_event").and_then(Value::as_str) {
+        Some("agent/turn-stopping") => true,
+        Some("turn/end") => false,
+        _ => {
+            hook_name == "agent/turn-stopping"
+                || obj.get("hook").and_then(Value::as_str) == Some("agent/turn-stopping")
+        }
+    };
+
+    Ok(TurnEnd {
+        settled,
+        can_continue,
+        continued,
+    })
 }

@@ -58,65 +58,42 @@ function resolveCwd(ctx, session, state) {
 }
 function countActiveJobs(ctx, sessionId) {
     if (!sessionId)
-        return 0;
-    const jobs = ctx.get?.('jobs');
-    if (!jobs || typeof jobs.list !== 'function')
-        return 0;
+        return null;
     try {
-        const list = jobs.list(sessionId);
+        const list = ctx.get?.('jobs')?.list(sessionId);
         if (!Array.isArray(list))
-            return 0;
-        return list.filter((job) => isRecord(job) &&
-            job.owner === sessionId &&
-            (job.status === 'running' || job.status === 'stopping')).length;
+            return null;
+        return list.filter((job) => isRecord(job) && job.owner === sessionId && (job.status === 'running' || job.status === 'stopping')).length;
     }
     catch {
-        return 0;
+        return null;
     }
 }
 function countActiveSubagents(ctx, agent, state) {
-    const agents = ctx.get?.('agents');
-    const countedIds = new Set();
-    let count = 0;
-    for (const entry of state.subagents.values()) {
-        if (!entry.local) {
-            count += 1;
-            countedIds.add(entry.id);
-            continue;
+    if (!agent || !state.subagentListenersAttached)
+        return null;
+    try {
+        const agents = ctx.get?.('agents');
+        if (!agents)
+            return null;
+        const active = new Set();
+        for (const entry of state.subagents.values()) {
+            if (!entry.local || agents.get(entry.id)?.status === 'running')
+                active.add(entry.id);
         }
-        if (!agents || typeof agents.get !== 'function') {
-            count += 1;
-            countedIds.add(entry.id);
-            continue;
+        for (const child of agents.list()) {
+            if (child.status === 'running' && agents.isOwnedBy(child.id, agent))
+                active.add(child.id);
         }
-        const child = agents.get(entry.id);
-        if (isRecord(child) && child.status === 'running') {
-            count += 1;
-            countedIds.add(entry.id);
-        }
+        return active.size;
     }
-    if (agent && agents && typeof agents.list === 'function' && typeof agents.isOwnedBy === 'function') {
-        try {
-            for (const child of agents.list()) {
-                if (isRecord(child) &&
-                    typeof child.id === 'string' &&
-                    !countedIds.has(child.id) &&
-                    child.status === 'running' &&
-                    agents.isOwnedBy(child.id, agent)) {
-                    count += 1;
-                    countedIds.add(child.id);
-                }
-            }
-        }
-        catch {
-            // Ignore registry inspection failures during teardown.
-        }
+    catch {
+        return null;
     }
-    return count;
 }
 function inferOpenTurnStopReason(session, turn) {
     if (!session || typeof session.seq !== 'number' || typeof session.eventAt !== 'function') {
-        return 'completed';
+        return 'unknown';
     }
     for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
         const event = session.eventAt(seq);
@@ -204,12 +181,16 @@ export function summarizeToolResult(toolName, result, downstream) {
     return summary;
 }
 function basePayload(hook, dshEvent, session, cwd) {
+    const isSubagent = session?.header?.origin === 'subagent';
     return {
         hook,
         dsh_event: dshEvent,
         ...(typeof session?.id === 'string' && session.id.length > 0 ? { session_id: session.id } : {}),
         ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
         ...(typeof session?.header?.origin === 'string' ? { origin: session.header.origin } : {}),
+        ...(isSubagent
+            ? { subagent: { id: session?.id, kind: session?.header?.agentPreset } }
+            : {}),
     };
 }
 export function wire(ctx, callHook) {
@@ -279,6 +260,7 @@ export function wire(ctx, callHook) {
         if (type === 'turn/end') {
             const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined;
             const reason = isRecord(data) ? data.reason : undefined;
+            const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn;
             if (turn === undefined || state.continuedTurn === turn) {
                 state.continuedTurn = undefined;
             }
@@ -298,9 +280,17 @@ export function wire(ctx, callHook) {
                 ...(reason !== undefined ? { stop_reason: reason } : {}),
                 active_jobs: countActiveJobs(ctx, session.id),
                 active_subagents: countActiveSubagents(ctx, agent, state),
-                continued: false,
+                continued,
             }, cwd);
         }
+    });
+    ctx.on('session/disposed', async (rawSession) => {
+        if (!isRecord(rawSession))
+            return;
+        const session = rawSession;
+        const state = stateOf(session);
+        const cwd = resolveCwd(ctx, session, state);
+        await callHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd);
     });
     ctx.on('agent/pre-step', async (payload, next) => {
         const decision = await next();

@@ -37,6 +37,7 @@ export interface DshSession {
     header?: {
         cwd?: string;
         origin?: string;
+        agentPreset?: string;
     };
     seq?: number;
     eventAt?: (seq: number) => {
