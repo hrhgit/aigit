@@ -18,6 +18,12 @@ fn conflicts(lab: &Lab, change: &str) -> usize {
     r.json["conflicts"].as_array().map_or(0, Vec::len)
 }
 
+fn entry_state(lab: &Lab, id: i64) -> String {
+    let r = lab.request(json!({"op": "entry", "entry": id}));
+    assert_eq!(r.code, 0, "{}", r.out);
+    r.json["state"].as_str().unwrap_or("").to_string()
+}
+
 #[test]
 fn a_change_whose_directory_was_removed_is_ended() {
     let lab = Lab::new("gone");
@@ -76,7 +82,7 @@ fn a_change_whose_landing_is_under_way_is_left_to_land() {
         None,
     );
     assert_eq!(r.code, 0, "{}", r.err);
-    let c1 = lab.change(&w1);
+    let c1 = r.json["entry"]["change"].as_str().unwrap().to_string();
 
     lab.git(
         &lab.repo(),
@@ -346,7 +352,10 @@ fn a_landing_asked_for_earlier_is_left_to_land_when_the_directory_goes() {
     lab.set_line(&w, "f.txt", 8, "eight");
     lab.quiet(&w, &["publish"]);
     lab.quiet(&repo, &["queue", "run"]);
-    let c = lab.change(&w);
+    let c = lab.quiet(&w, &["status"])["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(state(&lab, &c).0, "open");
     let queued = lab.quiet(&w, &["land", "--no-wait"]);
     let entry = queued["entry"]["entry"].as_i64().unwrap();
@@ -360,6 +369,6 @@ fn a_landing_asked_for_earlier_is_left_to_land_when_the_directory_goes() {
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
     lab.quiet(&repo, &["ls"]);
-    assert_eq!(lab.entry(entry)["state"], "queued");
+    assert_eq!(entry_state(&lab, entry), "queued");
     assert_eq!(state(&lab, &c).0, "open");
 }
