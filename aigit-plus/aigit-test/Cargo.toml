@@ -1,0 +1,17 @@
+[package]
+name = "aigit-test"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aigit-test"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
