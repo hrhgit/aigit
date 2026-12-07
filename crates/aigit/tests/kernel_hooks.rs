@@ -1,0 +1,237 @@
+//! Pre-land hooks: voided answers when main moves, allow/deny/crash/timeout,
+//! pending/retry, output flood, cancellation while asking, and nested `land`
+//! (docs/core/acceptance.md #5, #6, #20, #62, #65, #87; docs/core/merge.md,
+//! docs/core/plugins.md).
+mod common;
+
+use common::{Lab, MAIN, queued, strings};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+// 5. hook 回答之后主干变了，这次回答不能用。
+#[test]
+fn hook_answer_is_void_when_main_moved() {
+    let lab = Lab::new("moved");
+    // The first time it is asked, the hook moves main itself, then allows.
+    lab.hook(
+        r#"cat > /dev/null
+if [ ! -f "$AIGIT_DIR/moved" ]; then
+  : > "$AIGIT_DIR/moved"
+  main=$(git rev-parse refs/aigit/main)
+  export GIT_INDEX_FILE="$AIGIT_DIR/hook-index"
+  git read-tree "$main"
+  blob=$(echo outside | git hash-object -w --stdin)
+  git update-index --add --cacheinfo 100644,"$blob",outside.txt
+  commit=$(echo "outside commit" | git commit-tree "$(git write-tree)" -p "$main")
+  git update-ref refs/aigit/main "$commit" "$main"
+  git pack-refs --all --prune
+fi
+exit 0"#,
+    );
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed");
+    assert_eq!(
+        r["entry"]["attempts"], 2,
+        "the candidate was built again on the new main"
+    );
+    // The refs were packed away meanwhile: main is still read where it is,
+    // and no candidate is left behind.
+    let refs = lab.git(&lab.repo(), &["for-each-ref", "refs/aigit/cand"]);
+    assert_eq!(refs, "");
+
+    let log = lab.git(&lab.repo(), &["log", "--format=%s", MAIN]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["w1", "outside commit", "init"]
+    );
+    assert_eq!(lab.on_main("outside.txt"), "outside");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    let change = r["entry"]["change"].as_str().unwrap();
+    assert_eq!(lab.count("candidate", Some(change)), 2);
+    assert_eq!(lab.count("landed", Some(change)), 1);
+    assert_eq!(lab.read(&w, "outside.txt"), "outside\n");
+}
+
+// 6. hook 超时或崩溃按不放行；没有 hook 不拦。
+#[test]
+fn hook_decides() {
+    let lab = Lab::new("hook");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let start = lab.main();
+
+    lab.hook("cat > /dev/null; echo '缺测试' >&2; exit 1");
+    let denied = lab.run(&w, &["land", "--label", "agent=codex"], &[], None);
+    assert_eq!(denied.code, 1);
+    assert_eq!(denied.json["error"], "rejected");
+    assert_eq!(denied.json["data"]["entry"]["reason"], "hook");
+    assert!(
+        denied.json["data"]["entry"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("缺测试")
+    );
+    assert_eq!(lab.main(), start);
+
+    lab.hook("cat > /dev/null; kill -9 $$");
+    assert_eq!(lab.run(&w, &["land"], &[], None).json["error"], "rejected");
+    assert_eq!(lab.main(), start);
+
+    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "1"]);
+    lab.hook("cat > /dev/null; sleep 30");
+    let began = Instant::now();
+    let slow = lab.run(&w, &["land"], &[], None);
+    assert_eq!(slow.json["error"], "rejected");
+    assert!(
+        slow.json["message"].as_str().unwrap().contains("超时"),
+        "{}",
+        slow.out
+    );
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert_eq!(lab.main(), start);
+
+    // What the hook is told.
+    lab.hook(r#"cat > "$AIGIT_DIR/seen.json"; exit 0"#);
+    let r = lab.ok(&w, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed");
+    let seen: Value =
+        serde_json::from_str(&std::fs::read_to_string(lab.data().join("seen.json")).unwrap())
+            .unwrap();
+    assert_eq!(seen["stage"], "land");
+    assert_eq!(seen["change"]["id"], r["entry"]["change"]);
+    assert_eq!(seen["change"]["name"], "tester");
+    assert_eq!(seen["change"]["labels"]["agent"], "codex");
+    assert_eq!(seen["version"], r["entry"]["version"]);
+    assert_eq!(seen["main"], start);
+    assert_eq!(seen["candidate"], lab.main());
+    assert_eq!(strings(&seen["paths"]), ["f.txt"]);
+
+    // No hook: nothing in the way.
+    std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
+    lab.set_line(&w, "f.txt", 3, "three");
+    assert_eq!(lab.ok(&w, &["land"])["entry"]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 3), "three");
+}
+
+// hook 说“还要等”：这个请求停在一边，不挡后面的；重问后放行。
+#[test]
+fn hook_can_say_wait() {
+    let lab = Lab::new("pending");
+    lab.hook(
+        r#"input=$(cat)
+case "$input" in
+  *f.txt*) [ -f "$AIGIT_DIR/approved" ] || { echo '{"decision":"pending","reason":"等负责人批"}'; exit 0; } ;;
+esac
+exit 0"#,
+    );
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.write(&w2, "g.txt", "g2\n");
+
+    let held = lab.run(&w1, &["land"], &[], None);
+    assert_eq!(held.code, 2, "{} {}", held.out, held.err);
+    assert_eq!(held.json["entry"]["state"], "waiting");
+    assert_eq!(held.json["entry"]["detail"]["message"], "等负责人批");
+    let id = held.json["entry"]["entry"].as_i64().unwrap();
+
+    assert_eq!(
+        lab.ok(&w2, &["land"])["entry"]["state"],
+        "landed",
+        "a waiting request does not block others"
+    );
+    assert_eq!(lab.on_main("g.txt"), "g2");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+
+    std::fs::write(lab.data().join("approved"), "").unwrap();
+    lab.ok(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    lab.wait_until("the retried request to land", || {
+        lab.entry(id)["state"] == "landed"
+    });
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.on_main("g.txt"), "g2");
+    let after = lab.ok(&w1, &["sync"]);
+    assert_eq!(after["closed"], "landed");
+}
+
+// 87. hook 还在跑的时候请求被取消了：没人要它的回答了，把它停下，不等它跑完。
+#[test]
+fn a_hook_whose_answer_is_no_longer_wanted_is_stopped() {
+    let lab = Lab::new("cancel-asking");
+    lab.hook("cat > /dev/null; sleep 30");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+    let began = Instant::now();
+    std::thread::scope(|s| {
+        let running = s.spawn(|| lab.run(&lab.repo(), &["queue", "run"], &[], None));
+        lab.wait_until("the hook to be asked", || {
+            lab.entry(id)["state"] == "asking" || running.is_finished()
+        });
+        let canceled = lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
+        assert_eq!(canceled["state"], "canceled", "{canceled}");
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    assert_eq!(lab.entry(id)["state"], "canceled");
+    assert_eq!(lab.commits_on_main(), 1);
+    assert_eq!(lab.count("canceled", Some(&change)), 1);
+}
+
+// hook 的输出没完没了：到上限就停掉它，按不放行算，不留文件。
+#[test]
+fn a_hook_that_floods_is_stopped() {
+    let lab = Lab::new("flood");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    // The hook stops by itself after 64 MB and then says yes. If nothing stops
+    // it earlier this test fails, but it can never fill a disk.
+    lab.hook("cat > /dev/null; yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -c 67108864; exit 0");
+    let began = Instant::now();
+    let r = lab.run(&w, &["land"], &[], None);
+    assert_eq!(r.json["error"], "rejected", "{}", r.out);
+    assert!(
+        r.json["message"].as_str().unwrap().contains("输出超过"),
+        "{}",
+        r.out
+    );
+    assert!(began.elapsed() < Duration::from_secs(30));
+    let left: Vec<String> = std::fs::read_dir(lab.data())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("hook-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(lab.commits_on_main(), 1);
+}
+
+// pre-land hook 里运行等落地的 aigit land：它等的是正在等这个 hook 的队列，等不到。直接拒绝，不等到 hook 超时。
+// 加 --no-wait 的可以：请求排在后面，这一个落完再处理。
+#[test]
+fn land_run_by_the_pre_land_hook_does_not_wait_for_the_queue() {
+    let lab = Lab::new("hook-land");
+    // Were it to wait after all, the hook is stopped after this long.
+    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "20"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.write(&w2, "other.txt", "other\n");
+    let said = lab.root.join("said.txt");
+    let aigit = common::AIGIT;
+    let (dir, said_in) = (w2.display(), said.display());
+    lab.hook(&format!(
+        "cat > /dev/null\n'{aigit}' -C '{dir}' --json land > '{said_in}' 2>&1\n'{aigit}' -C '{dir}' --json land --no-wait >> '{said_in}' 2>&1\nexit 0"
+    ));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let started = Instant::now();
+    let r = lab.ok(&w1, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert!(started.elapsed() < Duration::from_secs(15), "nobody waited");
+    lab.settle();
+    let said = std::fs::read_to_string(&said).unwrap();
+    assert!(said.contains("\"error\":\"nested\""), "{said}");
+    assert_eq!(lab.read(&lab.repo(), "other.txt"), "other\n", "{said}");
+}

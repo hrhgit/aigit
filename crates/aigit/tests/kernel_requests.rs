@@ -1,0 +1,353 @@
+//! Kernel request idempotency, request_id reuse and concurrency, crash
+//! rollback, expiry, and protocol/format validation
+//! (docs/core/acceptance.md #4, #108, #109, #114, #115, #127;
+//! docs/core/commands.md).
+mod common;
+
+use common::{Lab, helper_version, queued};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+// 4. 同一个版本、同一个请求重发，只记一次。
+#[test]
+fn resending_changes_nothing() {
+    let lab = Lab::new("resend");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let version = lab.ok(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = lab.change(&w);
+
+    let again = lab.request(json!({"op": "publish", "change": change, "commit": version}));
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(again.json["added"], false);
+    assert_eq!(again.json["versions"], 1);
+    assert_eq!(lab.count("version", Some(&change)), 1);
+
+    let enqueue =
+        json!({"op": "enqueue", "change": change, "version": version, "request_id": "r-1"});
+    let first = lab.request(enqueue.clone()).json;
+    let second = lab.request(enqueue).json;
+    assert_eq!(first, second);
+    let third = lab
+        .request(json!({"op": "enqueue", "change": change, "version": version}))
+        .json;
+    assert_eq!(third["entry"], first["entry"]);
+    assert_eq!(lab.entries().len(), 1);
+    assert_eq!(lab.count("enqueued", Some(&change)), 1);
+}
+
+#[test]
+fn request_id_reuse_with_different_content_is_rejected() {
+    let lab = Lab::new("request-reuse");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let version = entry["version"].as_str().unwrap();
+    let first = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "first", "request_id": "reuse-me"
+    }));
+    assert_eq!(first.code, 0, "{}", first.out);
+
+    // JSON key order and the transport id do not affect the request digest.
+    let same = lab.run(&lab.repo(), &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&format!(
+        r#"{{ "request_id":"reuse-me", "message":"first", "version":"{version}", "change":"{change}", "op":"enqueue" }}"#
+    )));
+    assert_eq!(same.json, first.json);
+
+    let different = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "different", "request_id": "reuse-me"
+    }));
+    assert_eq!(different.code, 1, "{}", different.out);
+    assert_eq!(different.json["error"], "request_reused");
+    assert!(
+        different.json["message"]
+            .as_str()
+            .unwrap()
+            .contains("reuse-me")
+    );
+
+    // A read does not save an answer under its request id.
+    let read = lab.request(json!({
+        "op": "queue", "all": true, "request_id": "read-only"
+    }));
+    assert_eq!(read.code, 0, "{}", read.out);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let saved: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM requests WHERE id='read-only'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, 0);
+}
+
+#[test]
+fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
+    let lab = Lab::new("old-request");
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE requests;
+        CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO requests VALUES('old', '{}', ?1)",
+        [aigit_core::store::now()],
+    )
+    .unwrap();
+    drop(db);
+    let refused = lab.request(json!({"op": "cancel", "entry": 1, "request_id": "old"}));
+    assert_eq!(refused.json["error"], "request_unknown", "{}", refused.out);
+}
+
+#[test]
+fn requests_with_same_id_serialize_before_the_operation() {
+    let lab = Lab::new("request-lock");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let published = lab.quiet(&w, &["publish"]);
+    let first = json!({
+        "op": "enqueue", "change": published["status"]["change"]["id"],
+        "version": published["published"], "request_id": "concurrent"
+    });
+    let gate = lab.root.join("request-gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("request_checked={}", gate.display());
+
+    std::thread::scope(|scope| {
+        let first_run = scope.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                Some(&first.to_string()),
+            )
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while !gate.join("reached").exists() {
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for the first request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        let competing_write = db.execute_batch("BEGIN IMMEDIATE");
+        if competing_write.is_ok() {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        let second_run = scope.spawn(|| lab.request(first.clone()));
+        std::fs::write(gate.join("go"), "").unwrap();
+        let first_result = first_run.join().unwrap();
+        let second_result = second_run.join().unwrap();
+        assert!(
+            matches!(
+                competing_write,
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::DatabaseBusy
+            ),
+            "the first request must hold a write transaction while checking the id"
+        );
+        assert_eq!(first_result.code, 0, "{}", first_result.out);
+        assert_eq!(second_result.code, 0, "{}", second_result.out);
+        assert_eq!(first_result.json, second_result.json);
+    });
+    assert_eq!(lab.entries().len(), 1);
+    assert_eq!(lab.count("enqueued", None), 1);
+}
+
+#[test]
+fn request_publish_retries_when_its_answer_was_not_recorded() {
+    let lab = Lab::new("request-publish-crash");
+    let change = "0123456789abcdef0123456789abcdef";
+    let version = helper_version(
+        &lab,
+        change,
+        &lab.main(),
+        &lab.main(),
+        "request.txt",
+        "published\n",
+    );
+    let request = json!({
+        "op": "publish", "change": change, "commit": version,
+        "request_id": "publish-crash"
+    });
+    let died = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[("AIGIT_FAILPOINT", "request_before_record")],
+        Some(&request.to_string()),
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    let reference = format!("refs/aigit/v/{change}/{version}");
+    assert_eq!(lab.git(&lab.repo(), &["rev-parse", &reference]), version);
+
+    // publish writes the git ref before its database row. Replaying safely
+    // installs the missing row against that same ref.
+    let replay = lab.request(request);
+    assert_eq!(replay.code, 0, "{}", replay.out);
+    assert_eq!(replay.json["added"], true);
+    let shown = lab.ok(&lab.repo(), &["show", change]);
+    assert_eq!(shown["versions"], 1);
+    assert_eq!(shown["version"]["commit"], version);
+    assert_eq!(lab.git(&lab.repo(), &["rev-parse", &reference]), version);
+}
+
+#[test]
+fn a_request_without_an_answer_leaves_no_queue_entry() {
+    let lab = Lab::new("request-rollback");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let published = lab.quiet(&w, &["publish"]);
+    let request = json!({
+        "op": "enqueue", "change": published["status"]["change"]["id"],
+        "version": published["published"], "request_id": "enqueue-crash"
+    });
+    let died = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[("AIGIT_FAILPOINT", "request_before_record")],
+        Some(&request.to_string()),
+    );
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    assert!(
+        lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let first = lab.request(request.clone());
+    assert_eq!(first.code, 0, "{} {}", first.out, first.err);
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.request(request).json, first.json);
+    assert_eq!(lab.entries().len(), 1);
+    assert_eq!(lab.count("enqueued", None), 1);
+}
+
+#[test]
+fn request_answers_older_than_seven_days_are_replaced() {
+    let lab = Lab::new("request-expiry");
+    let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
+    let version = entry["version"].as_str().unwrap();
+    let first = lab.request(json!({
+        "op": "enqueue", "change": entry["change"], "version": version,
+        "message": "old", "request_id": "expires"
+    }));
+    assert_eq!(first.code, 0, "{}", first.out);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute(
+        "UPDATE requests SET time=?1 WHERE id='expires'",
+        [aigit_core::store::now() - 7 * 86400 - 1],
+    )
+    .unwrap();
+    drop(db);
+
+    let replay = lab.request(json!({
+        "op": "enqueue", "change": entry["change"], "version": version,
+        "message": "new", "request_id": "expires"
+    }));
+    assert_eq!(replay.code, 0, "{}", replay.out);
+    assert_ne!(replay.json["error"], "request_reused");
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let (time, digest): (i64, String) = db
+        .query_row(
+            "SELECT time, digest FROM requests WHERE id='expires'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(time >= aigit_core::store::now() - 1);
+    assert_eq!(digest.len(), 40);
+}
+
+#[test]
+fn a_request_written_for_a_newer_way_is_refused() {
+    let lab = Lab::new("protocol");
+    let (_w, change, _entry) = queued(&lab, "w1", 2, "two");
+
+    // Any answer says which way this center reads up to.
+    let main = lab.request(json!({"op": "main"}));
+    assert_eq!(main.code, 0, "{}", main.out);
+    assert_eq!(main.json["protocol"], 1);
+    let said = lab.request(json!({"op": "main", "protocol": 1}));
+    assert_eq!(said.code, 0, "{}", said.out);
+
+    // Written for a way this center does not know: refused, nothing done.
+    let newer = lab.request(json!({"op": "close", "change": change, "protocol": 2}));
+    assert_eq!(newer.code, 1, "{}", newer.out);
+    assert_eq!(newer.json["error"], "protocol");
+    assert_eq!(newer.json["data"]["protocol"], 2);
+    assert_eq!(newer.json["data"]["newest"], 1);
+    let status = lab.request(json!({"op": "status", "change": change}));
+    assert_eq!(status.json["change"]["state"], "open", "{}", status.out);
+
+    let zero = lab.request(json!({"op": "main", "protocol": 0}));
+    assert_eq!(zero.json["error"], "protocol", "{}", zero.out);
+    let text = lab.request(json!({"op": "main", "protocol": "1"}));
+    assert_eq!(text.json["error"], "usage", "{}", text.out);
+}
+
+#[test]
+fn saying_the_first_way_is_the_same_request_as_not_saying() {
+    let lab = Lab::new("protocol-id");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let version = entry["version"].as_str().unwrap();
+    let first = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "m", "request_id": "same"
+    }));
+    assert_eq!(first.code, 0, "{}", first.out);
+    let again = lab.request(json!({
+        "op": "enqueue", "change": change, "version": version,
+        "message": "m", "request_id": "same", "protocol": 1
+    }));
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(again.json, first.json);
+}
+
+// 请求先核对格式再做事：版本不认、JSON 坏了、protocol 大到装不下、request_id 不是字符串，都什么也
+// 不做；回答（包括出错的）顶层都说这个中心认到第几版。
+#[test]
+fn a_refused_request_does_nothing_first() {
+    let lab = Lab::new("protocol-first");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let change = lab.change(&w);
+    lab.git(
+        &lab.repo(),
+        &["worktree", "remove", "--force", w.to_str().unwrap()],
+    );
+
+    let newer = lab.request(json!({"op": "main", "protocol": 2}));
+    assert_eq!(newer.json["error"], "protocol", "{}", newer.out);
+    assert_eq!(newer.json["protocol"], 1, "{}", newer.out);
+    let broken = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        Some("{not json"),
+    );
+    assert_ne!(broken.code, 0);
+    assert_eq!(broken.json["protocol"], 1, "{}", broken.out);
+    let huge = lab.request(json!({"op": "main", "protocol": u64::MAX}));
+    assert_eq!(huge.json["error"], "protocol", "{}", huge.out);
+    let id = lab.request(json!({"op": "main", "request_id": 7}));
+    assert_eq!(id.json["error"], "usage", "{}", id.out);
+
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let state: String = db
+        .query_row("SELECT state FROM changes WHERE id=?1", [&change], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        state, "open",
+        "none of them got as far as ending the change"
+    );
+}
