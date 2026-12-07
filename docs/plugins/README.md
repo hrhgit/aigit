@@ -130,7 +130,13 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
  "ok":true}
 ```
 
-`change` 是 `null` 表示这个目录现在没有进行中的改动。
+`change` 是 `null` 表示这个目录现在没有进行中的改动。改动落地后很快就关了，`dirs` 里就对不上了；要找某个改动（包括关掉的）是从哪个目录交上来的，用 `aigit show <改动> --json` 的 `dir`：
+
+```json
+"dir":{"machine":"9f1c…","path":"/work/demo/b","git_dir":"worktrees/b","id":"52ad…","gone":false}
+```
+
+`gone` 是 `true` 时目录已经没了；是 `null` 时目录在别的机器上，这里看不出。
 
 ## 写给 `status` 看的话
 
@@ -150,6 +156,8 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 注意第一个参数：`pre-land` 和 `on-event` 是 aigit 叫你时用的，自己的子命令不要取这两个名字。
 
+`aigit --json <名字> 参数…` 也交给你 `--json`，放在最前面：你收到的是 `--json 参数…`，和别人写 `aigit <名字> --json 参数…` 一样。
+
 ## 自己去查、去做
 
 插件要知道什么、要做什么，都是运行 aigit 的命令。所有命令加 `--json` 之后输出一个 JSON：
@@ -164,7 +172,7 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 | `aigit dirs --json` | 每个工作目录和它正在做的改动 |
 | `aigit -C <目录> publish --json` | 记下这个目录现在的版本，不动任何文件。知道改了哪些文件时加 `--path <文件>`（可以写多个）：aigit 只看这些，不读整个目录。agent 的“改完文件”hook、监视文件的程序用这个；没说到的改动留到下一次不带 `--path` 的 `publish` 或者 `sync`、`land` |
 | `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况 |
-| `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节 |
+| `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节，包括它是从哪个目录交上来的（`dir`） |
 | `aigit events --since <序号> --wait <秒> --json` | 自己按序号读事件，没有新事件时最多等这么久 |
 | `aigit queue ls --json` | 队列 |
 | `aigit plugin ls --json` | 登记了哪些插件，各自的情况 |

@@ -26,9 +26,10 @@ pub fn handle_on_event(repo: &Repo) -> Result<()> {
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        match val.get("kind").and_then(Value::as_str) {
-            Some("landed" | "main_advanced" | "reverted") => saw_main_move = true,
-            _ => {}
+        if let Some("landed" | "main_advanced" | "reverted") =
+            val.get("kind").and_then(Value::as_str)
+        {
+            saw_main_move = true;
         }
     }
 

@@ -30,7 +30,7 @@
 
 - **只抓新坏的。** 这一版按块的成败比（上次通过、这次失败才算新坏；按测试名字细分留待后续）。等修复的这段时间，已知的失败不会被算到后面的落地头上。
 - **找出是哪次落地。** 在上次通过之后、这次失败之间的主干第一父提交线上二分（包括 `main_advanced` 里的非落地提交），只跑坏掉的那一块。分界两边各 fresh 确认两遍（绕过缓存），结果不一致就记为“时好时坏”，不怪任何一次落地，在 `aigit test status` 里说明。
-- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit dirs --json` 找到工作目录，通过 `aigit agent tell --dir <目录> --key aigit-test --interrupt --text "aigit-test：…"` 插话，附上失败命令输出的最后几十行。没装 `aigit-agent`、目录已经不在、或怪到非落地提交时，把话留在 `aigit test status` 里。块重新通过时用 `--clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
+- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit show <改动> --json` 的 `dir` 找到工作目录（改动关了也有，插件自己不记），通过 `aigit agent tell --dir <目录> --key aigit-test --interrupt --text "aigit-test：…"` 插话，附上失败命令输出的最后几十行。没装 `aigit-agent`（`no_agent`）、目录已经没了（`dir_gone`，`dir.gone` 是 `true`）、中心没记着目录（`dir_unknown`，比如别处用 `aigit request` 交的版本）、或怪到非落地提交时（`external_commit`），把话留在 `aigit test status` 里。块重新通过时用 `--clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
 - **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alertAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 里；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
 - **结果写在主干上。** 每次测完，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到测的那个主干提交上，`aigit status` 的 `main_note` 会显示。

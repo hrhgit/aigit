@@ -4,7 +4,7 @@ mod common;
 
 use common::Lab;
 
-// 140. `aigit --json <插件> …` 和 `aigit <插件> --json …`：插件收到的参数一样；
+// 146. `aigit --json <插件> …` 和 `aigit <插件> --json …`：插件收到的参数一样；
 // 两处都写了只给一个。
 #[test]
 fn json_before_the_plugin_name_is_handed_to_it() {

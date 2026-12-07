@@ -22,7 +22,7 @@ fn landed_change(lab: &Lab) -> String {
     line.expect("a landing names its change").trim().to_string()
 }
 
-// 139. 一步 `land`（之前没 publish 过）之后改动关了，`show` 照样给出它是从哪个工作目录交上来的、
+// 145. 一步 `land`（之前没 publish 过）之后改动关了，`show` 照样给出它是从哪个工作目录交上来的、
 // 目录还在；目录删掉后说目录没了。
 #[test]
 fn show_gives_the_directory_of_a_closed_change() {
@@ -66,7 +66,7 @@ fn show_gives_the_directory_of_a_closed_change() {
     assert_eq!(shown["dir"]["gone"], true, "{shown}");
 }
 
-// 139. 目录被直接删掉（git 还没 prune）也算没了。
+// 145. 目录被直接删掉（git 还没 prune）也算没了。
 #[test]
 fn a_directory_deleted_by_hand_is_gone() {
     let lab = Lab::new("origin-rm");
@@ -79,7 +79,7 @@ fn a_directory_deleted_by_hand_is_gone() {
     assert_eq!(shown["dir"]["gone"], true, "{shown}");
 }
 
-// 139. 别处来的版本没说目录：`dir` 是 null；说了别的机器的目录：照记，在不在这里说不了（null）。
+// 145. 别处来的版本没说目录：`dir` 是 null；说了别的机器的目录：照记，在不在这里说不了（null）。
 // `dir` 不是对象时拒绝。
 #[test]
 fn a_version_sent_without_a_directory_has_none() {
