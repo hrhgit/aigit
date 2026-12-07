@@ -1,4 +1,4 @@
-//! Taking one landing back out of main (docs/design.md, "撤回一次落地").
+//! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地").
 mod common;
 
 use common::{Lab, MAIN};

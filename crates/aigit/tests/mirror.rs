@@ -1,4 +1,4 @@
-//! The branch `main` and main are kept level (docs/design.md, "main 分支和主干").
+//! The branch `main` and main are kept level (docs/core/main-branch.md).
 mod common;
 
 use common::{AIGIT, Lab, MAIN, strings};

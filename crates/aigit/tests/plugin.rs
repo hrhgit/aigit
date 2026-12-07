@@ -415,7 +415,7 @@ fn while_one_hands_over_no_other_is_started() {
     assert!(!said.contains("已经有一个"), "{said}");
 }
 
-// 78. docs/examples 里的示例插件 aigit-tell：改动撞上别的改动时在它的目录里留一张便条，
+// 78. docs/plugins/examples 里的示例插件 aigit-tell：改动撞上别的改动时在它的目录里留一张便条，
 //     撞上的地方没有了就拿走；便条不算进改动。
 #[test]
 fn the_example_plugin_leaves_a_note_where_changes_collide() {
@@ -427,7 +427,8 @@ fn the_example_plugin_leaves_a_note_where_changes_collide() {
         return;
     }
     let lab = quiet_lab("example");
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/aigit-tell");
+    let example =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins/examples/aigit-tell");
     let bin = lab.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::copy(example, bin.join("aigit-tell")).unwrap();

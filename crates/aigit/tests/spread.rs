@@ -1,5 +1,5 @@
 //! Main is brought into the work directories nobody is at work in
-//! (docs/design.md, "工作目录跟着主干").
+//! (docs/core/workdir.md).
 mod common;
 
 use common::{Lab, strings};

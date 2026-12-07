@@ -1,12 +1,13 @@
 # aigit
 
-面向 agent 的版本管理：多个工作目录接到一个中心，改动的版本随时互相看得见，冲突早发现，排队原子落地。设计见 `docs/design.md`，动手前先读。
+面向 agent 的版本管理：多个工作目录接到一个中心，改动的版本随时互相看得见，冲突早发现，排队原子落地。文档地图在 `docs/README.md`，动手前先读内核的 `docs/core/README.md`。
 
 ## 结构
 
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件。
-- `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干）。
-- 测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
+- `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
+- `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（现在有 `aigit-agent`）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`）；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在插件自己的 `hosts/<家>/` 下。
+- `docs/`：设计文档，分层和代码对应：`core/` 是内核，`plugins/` 是插件接口，`plus/` 是 aigit-plus。一篇讲一个主题，太长、讲了几件事就拆成一个目录，目录下的 `README.md` 讲总的。拆分、挪动文档时内容不改，验收测试的编号不变，代码和测试里引用的文档路径跟着改。
 
 ## 命令
 

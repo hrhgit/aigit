@@ -1,0 +1,39 @@
+# aigit 的文档
+
+先读 `core/README.md`：目标、内核只做四件事、名词、一个模型。再按要做的事读下面对应的篇。
+
+设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`。怎么装、怎么卸的说明跟着插件包放，不在这里。
+
+## 内核：`core/`
+
+| 篇 | 讲什么 |
+|---|---|
+| `README.md` | 目标、内核只做四件事、名词、一个模型 |
+| `storage.md` | 数据怎么存 |
+| `merge.md` | 合并只有一条规则；收版本、发现冲突、排队和落地、落地前问 hook |
+| `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟着主干 |
+| `main-branch.md` | `main` 分支和主干自动对齐 |
+| `plugins.md` | 内核给插件开的接口，为什么这样开 |
+| `commands.md` | 命令 |
+| `platforms.md` | 能在各种系统上用 |
+| `performance.md` | 速度 |
+| `acceptance.md` | 必须处理的情况（验收测试，测试里按编号引用） |
+| `not-doing.md` | 现在不做的 |
+
+## 插件接口：`plugins/`
+
+| 篇 | 讲什么 |
+|---|---|
+| `README.md` | 写一个插件：落地前被问、有事件时被告诉、写给 `status` 看的话、当命令用、环境、Windows |
+| `examples/aigit-tell` | 一个能用的小插件 |
+
+## aigit-plus：`plus/`
+
+| 篇 | 讲什么 |
+|---|---|
+| `README.md` | 一圈怎么转、警报、不做的、先后 |
+| `agent/README.md` | `aigit-agent`：接各家 agent |
+| `agent/hosts/` | 四家的调研；`README.md` 是四家能力对照表和还剩下的事 |
+| `test.md` | `aigit-test`：落地之后测试 |
+| `bigfile.md` | `aigit-bigfile`：文件太大时提醒拆 |
+| `early-conflict.md` | 提前发现不碰同一个文件的冲突 |

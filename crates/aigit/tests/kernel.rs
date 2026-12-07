@@ -1,4 +1,4 @@
-//! The situations the kernel must handle (docs/design.md, "必须处理的情况").
+//! The situations the kernel must handle (docs/core/acceptance.md).
 mod common;
 
 use common::{Lab, MAIN, strings};

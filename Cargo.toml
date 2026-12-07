@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/aigit-core", "crates/aigit", "crates/aigit-agent"]
+members = ["crates/aigit-core", "crates/aigit", "aigit-plus/aigit-agent"]
 resolver = "3"
 
 [workspace.package]
