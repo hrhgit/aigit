@@ -143,3 +143,51 @@ fn help_prints_usage_and_does_nothing() {
     }
     assert_eq!(config(&lab, "merge.default"), None, "没有装上");
 }
+
+#[test]
+fn uninstall_ignores_global_config_without_failing() {
+    let lab = Lab::new("uninstall-global", "f.txt", BASE);
+    // 把 merge.default 和驱动段写进全局配置，本仓库 .git/config 里没有。
+    let global = lab.root.join("gitconfig");
+    let mut text = std::fs::read_to_string(&global).unwrap();
+    text.push_str(
+        "\n[merge]\n\tdefault = aigit-mergedriver\n[merge \"aigit-mergedriver\"]\n\tdriver = aigit-mergedriver driver %O %A %B %L %P\n",
+    );
+    std::fs::write(&global, text).unwrap();
+
+    let r = lab.driver(&["uninstall", "--json"]);
+    assert_eq!(
+        r.code, 0,
+        "全局配置不应让 uninstall 崩溃：{} {}",
+        r.out, r.err
+    );
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["changed"], false, "{}", r.out);
+}
+
+#[test]
+fn cli_minus_c_ignores_exported_git_dir() {
+    let lab_a = Lab::new("env-a", "f.txt", BASE);
+    let lab_b = Lab::new("env-b", "f.txt", BASE);
+    lab_a.install();
+
+    let out = std::process::Command::new(common::DRIVER)
+        .current_dir(lab_a.repo())
+        .env("HOME", &lab_b.root)
+        .env("GIT_CONFIG_GLOBAL", lab_b.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DIR", lab_a.repo().join(".git"))
+        .args(["-C", lab_b.repo().to_str().unwrap(), "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        json["installed"], false,
+        "-C 必须指向 repo B，而非环境变量 GIT_DIR 里的 repo A：{json}"
+    );
+}

@@ -74,6 +74,18 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Whether `name` exists on `PATH` (in an absolute directory, matching `aigit`'s
+/// external-plugin lookup).
+pub fn has_program(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let names = imp::program_candidates(name);
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+}
+
 /// Run `program args…` with nothing in or out; whether it succeeded.
 fn quietly(program: &str, args: &[&str]) -> bool {
     Command::new(program)
@@ -125,6 +137,10 @@ mod imp {
             return state != "Z" && state != "X";
         }
         quietly("kill", &["-0", &pid.to_string()])
+    }
+
+    pub fn program_candidates(name: &str) -> Vec<String> {
+        vec![name.to_string()]
     }
 
     pub fn alternates_path(path: &Path) -> String {
@@ -216,6 +232,15 @@ mod imp {
             CloseHandle(handle);
             ok && code == STILL_ACTIVE
         }
+    }
+
+    pub fn program_candidates(name: &str) -> Vec<String> {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            name.to_string(),
+        ]
     }
 
     pub fn alternates_path(path: &Path) -> String {

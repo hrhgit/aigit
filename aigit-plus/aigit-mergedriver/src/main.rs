@@ -49,8 +49,11 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> Result<()> {
+    if let Cmd::Driver { args } = &cli.cmd {
+        std::process::exit(driver::main(args));
+    }
     let g = &cli.global;
-    let repo = Repo::discover(&g.start()?, true)?;
+    let repo = Repo::discover(&g.start()?, false)?;
     match &cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
@@ -73,7 +76,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let report = status::collect(&repo)?;
             g.say(&report, status::render(&report));
         }
-        Cmd::Driver { args } => std::process::exit(driver::main(args)),
+        Cmd::Driver { .. } => unreachable!(),
     }
     Ok(())
 }

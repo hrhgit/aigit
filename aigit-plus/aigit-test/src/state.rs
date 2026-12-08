@@ -4,7 +4,7 @@
 use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS running (
     commit_sha TEXT NOT NULL,
     phase TEXT NOT NULL,
     block_name TEXT NOT NULL,
-    started_at INTEGER NOT NULL
+    started_at INTEGER NOT NULL,
+    target_commit TEXT
 );
 CREATE TABLE IF NOT EXISTS block_state (
     block_key TEXT PRIMARY KEY,
@@ -53,7 +54,9 @@ CREATE TABLE IF NOT EXISTS block_state (
     failed_tests TEXT NOT NULL DEFAULT '[]',
     report_error TEXT,
     report_error_since INTEGER,
-    told_change TEXT
+    told_change TEXT,
+    failed_files TEXT NOT NULL DEFAULT '[]',
+    cases_commit TEXT
 );
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
@@ -84,7 +87,12 @@ CREATE TABLE IF NOT EXISTS gone_alarms (
     gone_tests TEXT NOT NULL DEFAULT '[]',
     skipped_tests TEXT NOT NULL DEFAULT '[]',
     added_tests TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    held_text TEXT,
+    held_reason TEXT,
+    held_paths TEXT NOT NULL DEFAULT '[]',
+    held_dir TEXT,
+    held_change TEXT
 );
 CREATE INDEX IF NOT EXISTS gone_alarms_time ON gone_alarms(created_at);
 -- Where changes were worked on, kept here by aigit-test up to 2026-12:
@@ -97,7 +105,7 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
-    failed_tests, report_error, report_error_since, told_change";
+    failed_tests, report_error, report_error_since, told_change, failed_files, cases_commit";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -149,6 +157,8 @@ pub struct RunningInfo {
     pub phase: String,
     pub block: String,
     pub started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_commit: Option<String>,
 }
 
 /// What is known of one block, as `block_state` keeps it.
@@ -185,6 +195,10 @@ pub struct BlockRecord {
     /// The change whose directory, on another machine, was told through
     /// the multi-machine mailbox (`None`: told here).
     pub told_change: Option<String>,
+    /// JUnit `file` paths from the failing test cases, preserved for resends.
+    pub failed_files: Vec<String>,
+    /// Main commit whose JUnit report last synced `test_cases` for this block.
+    pub cases_commit: Option<String>,
 }
 
 impl BlockRecord {
@@ -217,6 +231,7 @@ impl BlockRecord {
         fresh.last_tested_commit = self.last_tested_commit.clone();
         fresh.report_error = self.report_error.clone();
         fresh.report_error_since = self.report_error_since;
+        fresh.cases_commit = self.cases_commit.clone();
         fresh
     }
 
@@ -258,12 +273,31 @@ impl StateDb {
         &self.conn
     }
 
-    /// Open `state.db` if it already exists, returning `None` when no state exists yet.
+    /// Open `state.db` read-only if it exists, without running WAL/DDL
+    /// migrations or competing for SQLite write locks during `status`.
+    /// Quarantines a corrupt DB (`state.db.bad`) and returns `Ok(None)`;
+    /// falls back to `Self::open` once if an older schema needs migration.
     pub fn open_if_exists(state_dir: &Path) -> Result<Option<Self>> {
-        if !state_dir.join(DB_FILE).is_file() {
+        let db_path = state_dir.join(DB_FILE);
+        if !db_path.is_file() {
             return Ok(None);
         }
-        Ok(Some(Self::open(state_dir)?))
+        match open_readonly(&db_path) {
+            Ok(Some(conn)) => Ok(Some(Self { conn })),
+            Ok(None) => {
+                // Schema predates current columns/tables: migrate unless a worker is initializing.
+                if is_worker_locked(state_dir) {
+                    Ok(None)
+                } else {
+                    Ok(Some(Self::open(state_dir)?))
+                }
+            }
+            Err(e) if is_corruption(&e) => {
+                quarantine_corrupt_db(&db_path, &e.to_string());
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -278,7 +312,8 @@ impl StateDb {
     }
 
     pub fn get_running(&self) -> Result<Option<RunningInfo>> {
-        let sql = "SELECT pid, commit_sha, phase, block_name, started_at FROM running WHERE id=1";
+        let sql = "SELECT pid, commit_sha, phase, block_name, started_at, target_commit \
+                   FROM running WHERE id=1";
         let read = |r: &rusqlite::Row<'_>| {
             Ok(RunningInfo {
                 pid: r.get::<_, i64>(0)? as u32,
@@ -286,6 +321,7 @@ impl StateDb {
                 phase: r.get(2)?,
                 block: r.get(3)?,
                 started_at: r.get(4)?,
+                target_commit: r.get(5)?,
             })
         };
         Ok(self.conn.query_row(sql, [], read).optional()?)
@@ -293,9 +329,16 @@ impl StateDb {
 
     pub fn set_running(&self, i: &RunningInfo) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO running(id, pid, commit_sha, phase, block_name, started_at)
-             VALUES(1, ?1, ?2, ?3, ?4, ?5)",
-            params![i.pid as i64, i.commit, i.phase, i.block, i.started_at],
+            "INSERT OR REPLACE INTO running(id, pid, commit_sha, phase, block_name, started_at, target_commit)
+             VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                i.pid as i64,
+                i.commit,
+                i.phase,
+                i.block,
+                i.started_at,
+                i.target_commit
+            ],
         )?;
         Ok(())
     }
@@ -322,7 +365,7 @@ impl StateDb {
     }
 
     pub fn upsert_block(&self, b: &BlockRecord) -> Result<()> {
-        let marks = (1..=26)
+        let marks = (1..=28)
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -356,6 +399,8 @@ impl StateDb {
                 b.report_error,
                 b.report_error_since,
                 b.told_change,
+                serde_json::to_string(&b.failed_files)?,
+                b.cases_commit,
             ],
         )?;
         Ok(())
@@ -430,6 +475,7 @@ impl StateDb {
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
     let raw_paths: String = r.get(19)?;
     let raw_failed: String = r.get(22)?;
+    let raw_files: String = r.get(26)?;
     Ok(BlockRecord {
         block_key: r.get(0)?,
         display_name: r.get(1)?,
@@ -457,7 +503,34 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         report_error: r.get(23)?,
         report_error_since: r.get(24)?,
         told_change: r.get(25)?,
+        failed_files: serde_json::from_str(&raw_files).unwrap_or_default(),
+        cases_commit: r.get(27)?,
     })
+}
+
+fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
+    let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn =
+        Connection::open_with_flags(path, rw).or_else(|_| Connection::open_with_flags(path, ro))?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 500;")?;
+    let required = [
+        ("meta", "key"),
+        ("running", "target_commit"),
+        ("block_state", "cases_commit"),
+        ("block_state", "failed_files"),
+        ("gone_alarms", "held_text"),
+        ("read_sets", "block_key"),
+        ("uncovered", "block_key"),
+    ];
+    for (table, col) in required {
+        if !crate::case_store::has_column(&conn, table, col)? {
+            return Ok(None);
+        }
+    }
+    let sql = "SELECT value FROM meta WHERE key='last_tested'";
+    let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
+    Ok(Some(conn))
 }
 
 fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
@@ -470,41 +543,11 @@ fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(crate::readset::SCHEMA)?;
     conn.execute_batch(crate::coverage::SCHEMA)?;
-    migrate_columns(&conn)?;
+    crate::case_store::migrate_columns(&conn)?;
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";
     let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
     Ok(conn)
-}
-
-/// Add columns introduced after the initial `state.db` schema.
-/// Goes once no pre-JUnit `state.db` remains.
-fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
-    let migrations: &[(&str, &str, &str)] = &[
-        ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
-        ("block_state", "report_error", "TEXT"),
-        ("block_state", "report_error_since", "INTEGER"),
-        ("block_state", "told_change", "TEXT"),
-        ("cache", "report_error", "TEXT"),
-        ("cache", "report_cases", "TEXT"),
-    ];
-    for &(table, col, def) in migrations {
-        if !has_column(conn, table, col)? {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
-        }
-    }
-    Ok(())
-}
-
-fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == col {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn is_corruption(e: &rusqlite::Error) -> bool {
@@ -526,63 +569,4 @@ fn quarantine_corrupt_db(db_path: &Path, why: &str) {
         "aigit-test: 状态库损坏（{why}），已移至 {} 并重建",
         backup.display()
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-    #[test]
-    fn migrates_legacy_state_db_without_losing_rows() {
-        let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("aigit-test-migrate-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join(DB_FILE);
-
-        // Create a pre-JUnit schema without `failed_tests`, `report_error`, `report_cases`, etc.
-        let legacy = Connection::open(&db_path).unwrap();
-        legacy
-            .execute_batch(
-                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE block_state (
-                     block_key TEXT PRIMARY KEY, display_name TEXT NOT NULL,
-                     last_passed_commit TEXT, last_tested_commit TEXT, state TEXT NOT NULL,
-                     first_failed_commit TEXT, last_good_commit TEXT, culprit_commit TEXT,
-                     culprit_change TEXT, culprit_dir TEXT, culprit_external INTEGER NOT NULL DEFAULT 0,
-                     told_dir TEXT, subsequent_failures INTEGER NOT NULL DEFAULT 0,
-                     timed_out INTEGER NOT NULL DEFAULT 0, output_tail TEXT NOT NULL DEFAULT '',
-                     alarm_text TEXT, alarm_since INTEGER, held_text TEXT, held_reason TEXT,
-                     held_paths TEXT NOT NULL DEFAULT '[]', held_since INTEGER, updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE cache (
-                     cache_key TEXT PRIMARY KEY, block_key TEXT NOT NULL, passed INTEGER NOT NULL,
-                     timed_out INTEGER NOT NULL, timeout_secs INTEGER NOT NULL,
-                     output_tail TEXT NOT NULL, tested_at INTEGER NOT NULL
-                 );
-                 INSERT INTO meta(key, value) VALUES('last_tested', 'abc123');
-                 INSERT INTO block_state(block_key, display_name, state, updated_at)
-                     VALUES('block:a', 'a', 'ok', 100);",
-            )
-            .unwrap();
-        drop(legacy);
-
-        let db = StateDb::open(&dir).unwrap();
-        assert_eq!(
-            db.get_meta("last_tested").unwrap().as_deref(),
-            Some("abc123")
-        );
-        let blk = db.get_block("block:a").unwrap().unwrap();
-        assert_eq!(blk.display_name, "a");
-        assert!(blk.failed_tests.is_empty());
-        assert!(blk.report_error.is_none());
-        assert!(db.list_test_cases("block:a").unwrap().is_empty());
-        assert!(db.list_gone_alarms(0).unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

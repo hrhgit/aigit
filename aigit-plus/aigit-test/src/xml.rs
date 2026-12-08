@@ -385,6 +385,9 @@ fn unescape_entities(raw: &str) -> std::result::Result<String, String> {
                         num[1..].parse::<u32>()
                     }
                     .map_err(|_| format!("无效的数字实体：&{entity};"))?;
+                if !is_xml10_char(code) {
+                    return Err(format!("非法的 XML 1.0 字符码位：&{entity};"));
+                }
                 let ch =
                     char::from_u32(code).ok_or_else(|| format!("无效的字符码位：&{entity};"))?;
                 out.push(ch);
@@ -395,6 +398,15 @@ fn unescape_entities(raw: &str) -> std::result::Result<String, String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// XML 1.0 §2.2 `Char` production: rejects NUL (`&#0;`), other illegal C0
+/// controls, surrogates, and noncharacters `0xFFFE`/`0xFFFF`.
+fn is_xml10_char(code: u32) -> bool {
+    matches!(
+        code,
+        0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
 }
 
 #[cfg(test)]
@@ -461,10 +473,24 @@ mod tests {
         let xml = "\u{feff}<testsuite name=\"empty\"></testsuite>";
         assert!(parse_junit_xml(xml, None).unwrap().is_empty());
 
-        let xml2 =
-            r#"<testsuite><testcase classname="a&amp;b" name="x&lt;1&gt;&#x21;"/></testsuite>"#;
+        let xml2 = r#"<testsuite><testcase classname="a&amp;b" name="x&lt;1&gt;&#x21;&#9;y&#10;z"/></testsuite>"#;
         let cases = parse_junit_xml(xml2, None).unwrap();
-        assert_eq!(cases[0].name, "a&b::x<1>!");
+        assert_eq!(cases[0].name, "a&b::x<1>!\ty\nz");
+    }
+
+    #[test]
+    fn rejects_illegal_xml10_char_refs() {
+        for bad in [
+            r#"<testsuite><testcase name="nul&#0;char"/></testsuite>"#,
+            r#"<testsuite><testcase name="nul&#x0;char"/></testsuite>"#,
+            r#"<testsuite><testcase name="ctrl&#x0b;char"/></testsuite>"#,
+            r#"<testsuite><testcase name="nonchar&#xFFFF;"/></testsuite>"#,
+        ] {
+            assert!(
+                parse_junit_xml(bad, None).is_err(),
+                "expected XML 1.0 rejection for: {bad}"
+            );
+        }
     }
 
     #[test]

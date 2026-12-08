@@ -12,13 +12,22 @@ pub enum Part {
     },
 }
 
+/// 冲突标记风格（`merge.conflictStyle`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictStyle {
+    #[default]
+    Merge,
+    Diff3,
+    Zdiff3,
+}
+
 /// 冲突块怎么写回文件。
 #[derive(Debug, Clone)]
 pub struct Style {
     /// 标记的长度（git 给的 `%L`）。
     pub marker: usize,
-    /// 写不写基础那一段（`merge.conflictStyle` 是 `diff3` 或 `zdiff3`）。
-    pub diff3: bool,
+    /// 冲突标记风格：`merge`、`diff3` 或 `zdiff3`。
+    pub conflict_style: ConflictStyle,
     /// 三边的名字：我方、基础、对方。
     pub labels: [String; 3],
 }
@@ -79,6 +88,45 @@ pub fn parse(merged: &[u8], marker: usize) -> Option<Vec<Part>> {
         parts.push(Part::Text(text));
     }
     Some(parts)
+}
+
+/// 为 `git merge-file` 选一个保证不会和三份输入缓冲里任何一行撞上的标记长度。
+///
+/// `marker_of(line, wide)` 只可能命中以恰好 `wide` 个 `<`/`|`/`=`/`>` 开头
+/// （且后接空白或行尾）的行；收集三边里所有不小于基准宽度的此类行长后取第一个空闲值，
+/// 既避免 39 字符 `=` 分隔线撞车，也不会被超长分隔线撑爆标记长度。
+pub fn safe_marker_size(min_marker: usize, inputs: &[&[u8]]) -> usize {
+    let base = min_marker.max(7).saturating_add(32);
+    let mut used = std::collections::HashSet::new();
+    for buf in inputs {
+        for raw in buf.split_inclusive(|b| *b == b'\n') {
+            let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let Some(&c) = line.first() else {
+                continue;
+            };
+            if !matches!(c, b'<' | b'|' | b'=' | b'>') || line.len() < base {
+                continue;
+            }
+            let run = line.iter().take_while(|&&b| b == c).count();
+            if run < base {
+                continue;
+            }
+            let rest = &line[run..];
+            let collides = match c {
+                b'=' => rest.is_empty(),
+                _ => rest.is_empty() || rest[0] == b' ',
+            };
+            if collides {
+                used.insert(run);
+            }
+        }
+    }
+    let mut wide = base;
+    while used.contains(&wide) {
+        wide += 1;
+    }
+    wide
 }
 
 /// 这一行是不是 `marker` 长的标记，是哪一种（`<`、`|`、`=`、`>`）。
@@ -154,6 +202,11 @@ fn write_hunk(
     style: &Style,
     eol: &[u8],
 ) {
+    let (prefix, ours, theirs, suffix) = if style.conflict_style == ConflictStyle::Zdiff3 {
+        trim_zdiff3(ours, theirs)
+    } else {
+        (&b""[..], ours, theirs, &b""[..])
+    };
     let mark = |c: u8, label: &str, out: &mut Vec<u8>| {
         out.extend(std::iter::repeat_n(c, style.marker));
         if !label.is_empty() {
@@ -162,15 +215,52 @@ fn write_hunk(
         }
         out.extend_from_slice(eol);
     };
+    content.extend_from_slice(prefix);
     mark(b'<', &style.labels[0], content);
     content.extend_from_slice(ours);
-    if style.diff3 {
+    if matches!(
+        style.conflict_style,
+        ConflictStyle::Diff3 | ConflictStyle::Zdiff3
+    ) {
         mark(b'|', &style.labels[1], content);
         content.extend_from_slice(base);
     }
     mark(b'=', "", content);
     content.extend_from_slice(theirs);
     mark(b'>', &style.labels[2], content);
+    content.extend_from_slice(suffix);
+}
+
+/// `zdiff3`：把 `ours` 和 `theirs` 开头、结尾相同的整行移出冲突块（`base` 留在块里），
+/// 和 `git merge-file --zdiff3` 一致。
+fn trim_zdiff3<'a>(ours: &'a [u8], theirs: &'a [u8]) -> (&'a [u8], &'a [u8], &'a [u8], &'a [u8]) {
+    let o_lines: Vec<&[u8]> = ours.split_inclusive(|b| *b == b'\n').collect();
+    let t_lines: Vec<&[u8]> = theirs.split_inclusive(|b| *b == b'\n').collect();
+    let mut pre = 0;
+    while pre < o_lines.len()
+        && pre < t_lines.len()
+        && o_lines[pre] == t_lines[pre]
+        && o_lines[pre].ends_with(b"\n")
+    {
+        pre += 1;
+    }
+    let pre_bytes: usize = o_lines[..pre].iter().map(|l| l.len()).sum();
+    let o_rest = &o_lines[pre..];
+    let t_rest = &t_lines[pre..];
+    let mut suf = 0;
+    while suf < o_rest.len()
+        && suf < t_rest.len()
+        && o_rest[o_rest.len() - 1 - suf] == t_rest[t_rest.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let suf_bytes: usize = o_rest[o_rest.len() - suf..].iter().map(|l| l.len()).sum();
+    (
+        &ours[..pre_bytes],
+        &ours[pre_bytes..ours.len() - suf_bytes],
+        &theirs[pre_bytes..theirs.len() - suf_bytes],
+        &ours[ours.len() - suf_bytes..],
+    )
 }
 
 /// `short` 是 `long` 开头或结尾的整几行：两边插了同样的几行，一边又多插了几行。
@@ -195,10 +285,10 @@ fn has_crlf(part: &Part) -> bool {
 mod tests {
     use super::*;
 
-    fn style(diff3: bool) -> Style {
+    fn style(conflict_style: ConflictStyle) -> Style {
         Style {
             marker: 7,
-            diff3,
+            conflict_style,
             labels: ["A".into(), "O".into(), "B".into()],
         }
     }
@@ -220,7 +310,7 @@ mod tests {
     fn both_inserted_keeps_theirs_then_ours() {
         let merged = format!("a\n{}b\n", hunk("X\n", "", "Y\n"));
         let parts = parse(merged.as_bytes(), M).unwrap();
-        let s = solve(&parts, &style(false));
+        let s = solve(&parts, &style(ConflictStyle::Merge));
         assert_eq!(String::from_utf8(s.content).unwrap(), "a\nY\nX\nb\n");
         assert_eq!((s.solved, s.left), (1, 0));
     }
@@ -228,7 +318,10 @@ mod tests {
     #[test]
     fn same_insert_kept_once() {
         let merged = hunk("X\n", "", "X\n");
-        let s = solve(&parse(merged.as_bytes(), M).unwrap(), &style(false));
+        let s = solve(
+            &parse(merged.as_bytes(), M).unwrap(),
+            &style(ConflictStyle::Merge),
+        );
         assert_eq!(String::from_utf8(s.content).unwrap(), "X\n");
     }
 
@@ -241,7 +334,10 @@ mod tests {
             ("X\n", "XX\n", "XX\nX\n"),
         ] {
             let merged = hunk(ours, "", theirs);
-            let s = solve(&parse(merged.as_bytes(), M).unwrap(), &style(false));
+            let s = solve(
+                &parse(merged.as_bytes(), M).unwrap(),
+                &style(ConflictStyle::Merge),
+            );
             assert_eq!(
                 String::from_utf8(s.content).unwrap(),
                 want,
@@ -254,13 +350,49 @@ mod tests {
     fn changed_lines_stay_in_conflict() {
         let merged = format!("{}{}", hunk("X\n", "", "Y\n"), hunk("1\n", "0\n", "2\n"));
         let parts = parse(merged.as_bytes(), M).unwrap();
-        let s = solve(&parts, &style(false));
+        let s = solve(&parts, &style(ConflictStyle::Merge));
         let text = String::from_utf8(s.content).unwrap();
         assert_eq!(text, "Y\nX\n<<<<<<< A\n1\n=======\n2\n>>>>>>> B\n");
         assert_eq!((s.solved, s.left), (1, 1));
-        let s = solve(&parts, &style(true));
+        let s = solve(&parts, &style(ConflictStyle::Diff3));
         let text = String::from_utf8(s.content).unwrap();
         assert!(text.contains("||||||| O\n0\n"), "{text}");
+    }
+
+    #[test]
+    fn zdiff3_pulls_common_prefix_and_suffix_outside_markers() {
+        let merged = format!(
+            "top\n{}end\n",
+            hunk("pre\nours\nsuf\n", "old1\nold2\n", "pre\ntheirs\nsuf\n")
+        );
+        let parts = parse(merged.as_bytes(), M).unwrap();
+        let s = solve(&parts, &style(ConflictStyle::Zdiff3));
+        assert_eq!(
+            String::from_utf8(s.content).unwrap(),
+            "top\npre\n<<<<<<< A\nours\n||||||| O\nold1\nold2\n=======\ntheirs\n>>>>>>> B\nsuf\nend\n"
+        );
+    }
+
+    #[test]
+    fn safe_marker_size_skips_colliding_input_banners() {
+        let eq39 = format!("{}\n", "=".repeat(39));
+        let eq40 = format!("{}\n", "=".repeat(40));
+        let lt41 = format!("{} label\n", "<".repeat(41));
+        let huge = format!("{}\n", "=".repeat(5000));
+        assert_eq!(safe_marker_size(7, &[b"plain\n"]), 39);
+        assert_eq!(safe_marker_size(7, &[eq39.as_bytes()]), 40);
+        assert_eq!(
+            safe_marker_size(
+                7,
+                &[
+                    eq39.as_bytes(),
+                    eq40.as_bytes(),
+                    lt41.as_bytes(),
+                    huge.as_bytes()
+                ]
+            ),
+            42
+        );
     }
 
     #[test]
@@ -274,7 +406,10 @@ mod tests {
     #[test]
     fn crlf_markers() {
         let merged = hunk("1\r\n", "0\r\n", "2\r\n");
-        let s = solve(&parse(merged.as_bytes(), M).unwrap(), &style(false));
+        let s = solve(
+            &parse(merged.as_bytes(), M).unwrap(),
+            &style(ConflictStyle::Merge),
+        );
         assert!(s.content.starts_with(b"<<<<<<< A\r\n"));
     }
 
@@ -282,13 +417,13 @@ mod tests {
     fn keep_conflicts_leaves_empty_base_hunk_marked() {
         let merged = hunk("{\n  \"a\": 1\n}\n", "", "{\n  \"b\": 2\n}\n");
         let parts = parse(merged.as_bytes(), M).unwrap();
-        let s = keep_conflicts(&parts, &style(false));
+        let s = keep_conflicts(&parts, &style(ConflictStyle::Merge));
         assert_eq!((s.solved, s.left), (0, 1));
         assert_eq!(
             String::from_utf8(s.content).unwrap(),
             "<<<<<<< A\n{\n  \"a\": 1\n}\n=======\n{\n  \"b\": 2\n}\n>>>>>>> B\n"
         );
-        let s3 = keep_conflicts(&parts, &style(true));
+        let s3 = keep_conflicts(&parts, &style(ConflictStyle::Diff3));
         assert_eq!((s3.solved, s3.left), (0, 1));
         assert!(
             String::from_utf8(s3.content)

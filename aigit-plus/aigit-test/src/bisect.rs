@@ -22,6 +22,9 @@ pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
     pub db: &'a StateDb,
     pub config: &'a Config,
+    /// The main commit this test cycle is evaluating (preserved across bisect
+    /// and confirmation probes so `status` computes `untested` accurately).
+    pub target_commit: String,
     /// `run --fresh`: no outcome is taken from the cache this time (what
     /// runs is still remembered).
     pub fresh: bool,
@@ -44,12 +47,13 @@ pub enum BisectResult {
 }
 
 impl<'a> EvalCtx<'a> {
-    pub fn new(repo: &'a Repo, db: &'a StateDb, config: &'a Config) -> Self {
+    pub fn new(repo: &'a Repo, db: &'a StateDb, config: &'a Config, target_commit: &str) -> Self {
         let (root_trees, ls_trees) = (HashMap::new(), HashMap::new());
         Self {
             repo,
             db,
             config,
+            target_commit: target_commit.to_string(),
             fresh: false,
             root_trees,
             ls_trees,
@@ -168,7 +172,11 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Remember `outcome` under `key`, with the timeout it ran under.
+    /// Transient JUnit report errors are never cached so they do not stick for 30 days.
     fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
+        if outcome.report_error.is_some() {
+            return Ok(());
+        }
         self.db
             .put_cache(key, &unit.key, outcome, self.config.timeout_secs)
     }
@@ -181,10 +189,12 @@ impl<'a> EvalCtx<'a> {
         use_cache: bool,
     ) -> Result<EvalResult> {
         let cache_key = self.cache_key(unit, commit)?;
-        // A time-out under a shorter limit than now says nothing.
+        // A time-out under a shorter limit than now, or a stale cached
+        // report_error from an earlier version, is never reused.
         if use_cache
             && !self.fresh
             && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
+            && outcome.report_error.is_none()
             && !(outcome.timed_out && timeout < self.config.timeout_secs)
         {
             return Ok(EvalResult {
@@ -199,6 +209,7 @@ impl<'a> EvalCtx<'a> {
             phase: phase.to_string(),
             block: unit.name.clone(),
             started_at: crate::now(),
+            target_commit: Some(self.target_commit.clone()),
         })?;
         junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;

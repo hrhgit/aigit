@@ -6,18 +6,18 @@
 //! 冲突块就返回 1，交回作者。结果都写进 `%A`。
 
 use crate::git::{self, Repo};
-use crate::hunks::{self, Style};
+use crate::hunks::{self, ConflictStyle, Style};
 use crate::record::{self, Record};
 use crate::tool::{self, Args};
 use crate::{NAME, Result};
 use std::fs;
 use std::path::Path;
 
-/// 配置：外部工具的命令；冲突块写不写基础那一段。
+/// 配置：外部工具的命令；冲突块风格。
 #[derive(Debug, Default)]
 struct Config {
     tool: Option<String>,
-    diff3: bool,
+    conflict_style: ConflictStyle,
 }
 
 fn config(repo: Option<&Repo>) -> Config {
@@ -28,7 +28,11 @@ fn config(repo: Option<&Repo>) -> Config {
     let mut c = Config::default();
     for (k, v) in repo.config_regexp(&pattern).unwrap_or_default() {
         if k == "merge.conflictstyle" {
-            c.diff3 = matches!(v.trim(), "diff3" | "zdiff3");
+            c.conflict_style = match v.trim().to_ascii_lowercase().as_str() {
+                "zdiff3" => ConflictStyle::Zdiff3,
+                "diff3" => ConflictStyle::Diff3,
+                _ => ConflictStyle::Merge,
+            };
         } else {
             let v = v.trim();
             c.tool = (!v.is_empty()).then(|| v.to_string());
@@ -109,16 +113,18 @@ fn merge(a: &Args) -> Result<bool> {
         }
         return Ok(false);
     }
-    // 解析用的标记比 git 给的长得多，文件里本来有的标记不会被认成冲突块。
-    let wide = a.marker + 32;
-    let (code, merged) = git::merge_file(&cwd, ours, base, theirs, wide)?;
+    // 动态挑一个不在三份输入缓冲里出现的标记长度，避免 39 字符分隔线等撞上标记。
+    let wide = hunks::safe_marker_size(a.marker, &[&base_text, &ours_text, &theirs_text]);
+    let (code, merged) = git::merge_file(&cwd, ours, base, theirs, wide, ConflictStyle::Diff3)?;
     if code == 0 {
         fs::write(ours, &merged)?;
         return Ok(true);
     }
+    let repo = Repo::discover(&cwd, true).ok();
+    let cfg = config(repo.as_ref());
     let Some(parts) = hunks::parse(&merged, wide) else {
         // 标记对不上时不解，照 git 平常的样子留下冲突标记。
-        let (_, plain) = git::merge_file(&cwd, ours, base, theirs, a.marker)?;
+        let (_, plain) = git::merge_file(&cwd, ours, base, theirs, a.marker, cfg.conflict_style)?;
         fs::write(ours, plain)?;
         return Ok(false);
     };
@@ -126,8 +132,6 @@ fn merge(a: &Args) -> Result<bool> {
         fs::write(ours, &merged)?;
         return Ok(true);
     }
-    let repo = Repo::discover(&cwd, true).ok();
-    let cfg = config(repo.as_ref());
     let mut rec = new_record();
     if let Some(template) = &cfg.tool {
         let (result, said) = tool::run(template, a, &cwd);
@@ -143,7 +147,7 @@ fn merge(a: &Args) -> Result<bool> {
     let [base_label, ours_label, theirs_label] = a.labels.clone();
     let style = Style {
         marker: a.marker,
-        diff3: cfg.diff3,
+        conflict_style: cfg.conflict_style,
         labels: [ours_label, base_label, theirs_label],
     };
     // 基础文件为空（如 add/add 冲突）或整个结果没有上下文正文时，不走内置插入规则，

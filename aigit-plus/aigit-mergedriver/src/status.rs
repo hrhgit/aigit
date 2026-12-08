@@ -1,7 +1,7 @@
 //! `status`：装没装上、配了什么工具、解掉了几份冲突、在哪些文件。
 
 use crate::git::{self, Repo};
-use crate::{NAME, Result, install, record};
+use crate::{NAME, Result, install, record, tool};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -79,8 +79,12 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         })
         .collect();
     let tool = git::config(repo, &format!("{NAME}.tool"))?.filter(|t| !t.trim().is_empty());
+    let base_dir = repo.common_dir.parent().unwrap_or(&repo.common_dir);
     let mut alarms = vec![];
-    if let Some(since) = tool.as_ref().and_then(|_| missing_since(&records)) {
+    if let Some(t) = tool.as_deref()
+        && !tool::is_available(t, base_dir)
+        && let Some(since) = missing_since(&records)
+    {
         alarms.push(json!({
             "kind": "tool_missing",
             "text": format!("配置的外部工具（{NAME}.tool）找不到，冲突只用内置规则解"),

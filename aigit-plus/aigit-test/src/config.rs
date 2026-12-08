@@ -198,6 +198,18 @@ impl Config {
         self.mode != Mode::Off && self.is_configured()
     }
 
+    /// Whether `block_key` (`"@all"` or `"block:<name>"`) is still present in
+    /// the current git configuration.
+    pub fn has_unit_key(&self, key: &str) -> bool {
+        if key == "@all" {
+            self.cmd.is_some()
+        } else if let Some(name) = key.strip_prefix("block:") {
+            self.blocks.contains_key(name)
+        } else {
+            false
+        }
+    }
+
     /// The full suite: `aigit-test.cmd` if set, otherwise all blocks.
     fn full(&self, whole_tree: bool) -> Vec<TestUnit> {
         let Some(cmd) = &self.cmd else {

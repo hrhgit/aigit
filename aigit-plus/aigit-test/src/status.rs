@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::coverage;
 use crate::engine::describe_problem;
 use crate::git::{Repo, short_id};
-use crate::notify::TELL_KEY;
+use crate::notify::{GONE_TELL_PREFIX, TELL_KEY};
 use crate::state::{RunningInfo, StateDb, is_worker_locked};
 use serde::Serialize;
 
@@ -118,20 +118,28 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
                 phase: "starting".to_string(),
                 block: String::new(),
                 started_at: crate::now(),
+                target_commit: None,
             })
         })
     } else {
         None
     };
 
-    // Not yet tested: what came after the commit under test, or else the
-    // one tested last; all of main's newest when that is not on its line.
+    // Not yet tested: what came after the main commit currently under test
+    // (NOT a historical bisect/confirm probe commit), or else the commit
+    // tested last (including while the worker is still starting up).
     let mut untested = UntestedInfo::default();
     if configured && let Some(main) = &main {
-        let anchor = running
-            .as_ref()
-            .map(|r| r.commit.as_str())
-            .or(last_tested.as_deref());
+        let anchor = match running.as_ref() {
+            Some(r) if r.phase == "starting" => last_tested.as_deref(),
+            Some(r) => r
+                .target_commit
+                .as_deref()
+                .filter(|c| !c.is_empty())
+                .or_else(|| (r.phase == "testing").then_some(r.commit.as_str()))
+                .or(last_tested.as_deref()),
+            None => last_tested.as_deref(),
+        };
         untested.commits = match anchor {
             Some(from) => repo.first_parent_chain(from, main)?,
             None => None,
@@ -177,6 +185,9 @@ fn collect_state_items(
         .transpose()?
         .unwrap_or_default()
     {
+        if !config.has_unit_key(&b.block_key) {
+            continue;
+        }
         if b.state == "failing" || b.state == "flaky" {
             let culprit = b.culprit_commit.as_ref().map(|c| CulpritInfo {
                 commit: c.clone(),
@@ -252,6 +263,23 @@ fn collect_state_items(
         .transpose()?
         .unwrap_or_default()
     {
+        if !config.has_unit_key(&g.block_key) {
+            continue;
+        }
+        if let Some(text) = g.held_text {
+            held.push(HeldInfo {
+                dir: g.held_dir,
+                key: format!("{GONE_TELL_PREFIX}:{}", g.display_name),
+                todo: false,
+                paths: g.held_paths,
+                text,
+                reason: g.held_reason.unwrap_or_else(|| "unknown".to_string()),
+                since: g.created_at,
+                block: g.display_name.clone(),
+                commit: Some(g.commit_sha.clone()),
+                change: g.held_change,
+            });
+        }
         alarms.push(AlarmInfo {
             kind: "tests_gone".to_string(),
             text: g.text,

@@ -7,6 +7,7 @@ use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, TestUnit, block_key};
 use crate::coverage;
 use crate::git::{Repo, short_id, trailers};
+pub use crate::notify::describe_problem;
 use crate::notify::{self, Target};
 use crate::regression;
 use crate::runner::RunOutcome;
@@ -70,6 +71,15 @@ pub fn test_commit(
     };
     let units = config.select(force_all, changed.as_deref());
 
+    // Prune blocks removed from git config so stale rows never poison verdicts or notes.
+    let mut pruned_dirs = BTreeSet::new();
+    for b in db.list_blocks()? {
+        if !config.has_unit_key(&b.block_key) {
+            pruned_dirs.extend(told_to(b.clone()));
+            db.delete_block(&b.block_key)?;
+        }
+    }
+
     // A new main is about to be tested: every directory told about failures
     // waits for the result (`tell --checking`), since the words were about
     // the main tested before.
@@ -82,10 +92,24 @@ pub fn test_commit(
         }
     }
 
-    let mut ctx = EvalCtx::new(repo, db, config);
+    let mut ctx = EvalCtx::new(repo, db, config, main_commit);
     ctx.fresh = opts.fresh;
-    let (summaries, changed_dirs, full_cmd_passed) =
-        run_units(&mut ctx, &units, main_commit, is_new_commit)?;
+    let (summaries, mut changed_dirs, full_cmd_passed) =
+        match run_units(&mut ctx, &units, main_commit, is_new_commit) {
+            Ok(res) => res,
+            Err(e) => {
+                release_checking_on_error(
+                    repo,
+                    db,
+                    config,
+                    &told,
+                    last_tested.as_deref(),
+                    main_commit,
+                );
+                return Err(e);
+            }
+        };
+    changed_dirs.extend(pruned_dirs);
     let ran: Vec<&str> = summaries
         .iter()
         .filter(|s| !s.cached)
@@ -129,14 +153,15 @@ pub fn test_commit(
     }
     // The last paragraph of the note is the newest result: written for a
     // new main, and again whenever the result on the same main changed.
-    let text = build_note(&summaries, &problems);
+    let text = notify::build_note(&summaries, &problems);
     let last = repo.note(main_commit)?;
-    let note = if is_new_commit || !same_result(last_paragraph(last.as_deref()), &text) {
-        repo.append_note(main_commit, &text)?;
-        Some(text)
-    } else {
-        None
-    };
+    let note =
+        if is_new_commit || !notify::same_result(notify::last_paragraph(last.as_deref()), &text) {
+            repo.append_note(main_commit, &text)?;
+            Some(text)
+        } else {
+            None
+        };
     Ok(RunReport {
         ok: true,
         skipped: false,
@@ -167,7 +192,10 @@ fn run_units(
         let main_report_error = eval.outcome.report_error.clone();
         let rec = if eval.outcome.passed {
             full_cmd_passed |= unit.key == "@all";
-            let prev_passed = prev.last_passed_commit.clone();
+            let prev_cases = prev
+                .cases_commit
+                .clone()
+                .or_else(|| prev.last_passed_commit.clone());
             changed_dirs.extend(mark_passed(
                 db,
                 prev,
@@ -178,10 +206,11 @@ fn run_units(
                 regression::handle_passing_report(
                     ctx,
                     unit,
-                    prev_passed.as_deref(),
+                    prev_cases.as_deref(),
                     main_commit,
                     cases,
                 )?;
+                db.set_block_cases_commit(&unit.key, main_commit)?;
             }
             None
         } else {
@@ -202,22 +231,37 @@ fn run_units(
             report_error: main_report_error,
         });
     }
-    // If `@all` passed, all known and configured named blocks are also good at `main_commit`.
+    // If `@all` passed, all configured named blocks are also good at `main_commit`
+    // (preserving each block's `cases_commit` so its JUnit baseline stays accurate).
     if full_cmd_passed {
-        let mut names: BTreeSet<String> = ctx.config.blocks.keys().cloned().collect();
-        let known = db.list_blocks()?;
-        names.extend(
-            known
-                .iter()
-                .filter_map(|b| b.block_key.strip_prefix("block:"))
-                .map(str::to_string),
-        );
-        for name in names {
-            let prev = stored(db, block_key(&name), name)?;
+        for name in ctx.config.blocks.keys() {
+            let prev = stored(db, block_key(name), name.clone())?;
             changed_dirs.extend(mark_passed(db, prev, main_commit, None)?);
         }
     }
     Ok((summaries, changed_dirs, full_cmd_passed))
+}
+
+/// Clear any `--checking` markers sent before `run_units` failed so agent todos
+/// do not stay frozen for up to `checkWait` (30 minutes).
+fn release_checking_on_error(
+    repo: &Repo,
+    db: &StateDb,
+    config: &Config,
+    told: &BTreeSet<Target>,
+    prev_main: Option<&str>,
+    main_commit: &str,
+) {
+    for target in told {
+        let rem = dir_failures(repo, db, config, &target.dir, None).ok();
+        if rem.as_ref().is_some_and(|(t, _)| t.is_empty()) {
+            notify::clear_or_update_tell(repo, target, &[], &[], main_commit);
+        } else if !prev_main.is_some_and(|prev| notify::confirm_tell(repo, target, prev))
+            && let Some((texts, paths)) = rem
+        {
+            notify::release_checking(repo, target, &texts, &paths);
+        }
+    }
 }
 
 /// Check the configured blocks that ran (`ran`, by name) against their
@@ -309,12 +353,17 @@ fn unit_failed(
             rec.subsequent_failures += 1;
         }
         if !outcome.timed_out {
-            rec.failed_tests = failed_from(&outcome)?.0;
+            let (tests, files) = failed_from(&outcome)?;
+            rec.failed_tests = tests;
+            if outcome.test_cases.is_some() {
+                rec.failed_files = files;
+            }
         }
         rec.timed_out = outcome.timed_out;
         rec.output_tail = outcome.output_tail;
         if rec.state == "failing" {
             maybe_set_alarm(&mut rec, ctx.config.alarm_after);
+            retry_held_failure(ctx, &mut rec, main_commit)?;
         }
         return Ok(rec);
     }
@@ -323,7 +372,7 @@ fn unit_failed(
     // below do not set stays as it was stored.
     let Some(last_good) = rec.last_passed_commit.clone() else {
         // Never passed: nothing to search back to.
-        let (failed_tests, _) = failed_from(&outcome)?;
+        let (failed_tests, failed_files) = failed_from(&outcome)?;
         start_failing(
             &mut rec,
             "failing",
@@ -331,6 +380,7 @@ fn unit_failed(
             None,
             outcome,
             failed_tests,
+            failed_files,
         );
         return Ok(rec);
     };
@@ -343,15 +393,15 @@ fn unit_failed(
                 Some(last_good),
                 outcome,
                 Vec::new(),
+                Vec::new(),
             );
-            // Nothing is kept of an earlier failure but who was told.
             (rec.culprit_commit, rec.culprit_change, rec.culprit_dir) = (None, None, None);
             rec.culprit_external = false;
             (rec.alarm_text, rec.alarm_since) = (None, None);
             rec.clear_held();
         }
         BisectResult::HistoryRewritten => {
-            let (failed_tests, _) = failed_from(&outcome)?;
+            let (failed_tests, failed_files) = failed_from(&outcome)?;
             start_failing(
                 &mut rec,
                 "failing",
@@ -359,6 +409,7 @@ fn unit_failed(
                 Some(last_good),
                 outcome,
                 failed_tests,
+                failed_files,
             );
             rec.culprit_commit = None;
         }
@@ -382,12 +433,27 @@ fn unit_failed(
                 Some(last_good),
                 outcome,
                 failed_tests,
+                failed_files.clone(),
             );
             rec.culprit_commit = Some(commit.clone());
             blame_and_notify(ctx, &mut rec, &commit, main_commit, &failed_files)?;
         }
     }
     Ok(rec)
+}
+
+fn retry_held_failure(ctx: &EvalCtx<'_>, rec: &mut BlockRecord, main_commit: &str) -> Result<()> {
+    if !matches!(
+        rec.held_reason.as_deref(),
+        Some("no_agent" | "tell_failed" | "dir_remote")
+    ) {
+        return Ok(());
+    }
+    if let Some(culprit) = rec.culprit_commit.clone() {
+        let extra = rec.failed_files.clone();
+        blame_and_notify(ctx, rec, &culprit, main_commit, &extra)?;
+    }
+    Ok(())
 }
 
 /// `rec` starts failing (`state`) from `first`: the count of failures
@@ -399,6 +465,7 @@ fn start_failing(
     last_good: Option<String>,
     outcome: RunOutcome,
     failed_tests: Vec<String>,
+    failed_files: Vec<String>,
 ) {
     rec.state = state.to_string();
     rec.first_failed_commit = Some(first.to_string());
@@ -407,6 +474,7 @@ fn start_failing(
     rec.timed_out = outcome.timed_out;
     rec.output_tail = outcome.output_tail;
     rec.failed_tests = failed_tests;
+    rec.failed_files = failed_files;
 }
 
 /// Tell the author of `culprit` (seen breaking the block on `main`) to fix
@@ -472,7 +540,7 @@ fn blame_and_notify(
             rec.held_text = Some(text);
             rec.held_reason = Some(reason.to_string());
             rec.held_paths = paths;
-            rec.held_since = Some(crate::now());
+            rec.held_since.get_or_insert_with(crate::now);
         }
     }
     Ok(())
@@ -510,6 +578,7 @@ fn dir_failures(
         {
             paths.extend(changed);
         }
+        paths.extend(b.failed_files.iter().cloned());
     }
     Ok((texts, paths.into_iter().collect()))
 }
@@ -518,80 +587,13 @@ fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
     if rec.subsequent_failures < alarm_after {
         return;
     }
-    let culprit_part = match &rec.culprit_commit {
-        Some(c) => format!("（源自 {}）", short_id(c)),
-        None => String::new(),
-    };
+    let culprit = rec
+        .culprit_commit
+        .as_deref()
+        .map_or(String::new(), |c| format!("（源自 {}）", short_id(c)));
     rec.alarm_since.get_or_insert_with(crate::now);
     rec.alarm_text = Some(format!(
-        "块 {} 失败后又连续 {} 次主干测试仍未修好{}",
-        rec.display_name, rec.subsequent_failures, culprit_part
+        "块 {} 失败后又连续 {} 次主干测试仍未修好{culprit}",
+        rec.display_name, rec.subsequent_failures
     ));
-}
-
-/// How a failing or flaky block reads in a note or `status`:
-/// `<block>：失败（超时），源自 <commit>`.
-pub fn describe_problem(
-    block: &str,
-    state: &str,
-    timed_out: bool,
-    culprit: Option<&str>,
-) -> String {
-    if state == "flaky" {
-        return format!("{block}：时好时坏（不怪任何落地）");
-    }
-    let mut s = format!("{block}：失败");
-    if timed_out {
-        s.push_str("（超时）");
-    }
-    if let Some(c) = culprit {
-        s.push_str(&format!("，源自 {}", short_id(c)));
-    }
-    s
-}
-
-/// The last paragraph of a note (`git notes append` puts a blank line
-/// between paragraphs; ours have none inside).
-fn last_paragraph(note: Option<&str>) -> Option<&str> {
-    let note = note?.trim_end();
-    Some(note.rsplit("\n\n").next().unwrap_or(note))
-}
-
-/// Whether the note `old` says the same as `new`: the same failures, or
-/// both passing (which blocks ran this time does not matter).
-fn same_result(old: Option<&str>, new: &str) -> bool {
-    let verdict = |s: &str| {
-        if s.starts_with("tests: pass") {
-            "tests: pass".to_string()
-        } else {
-            s.trim().to_string()
-        }
-    };
-    old.is_some_and(|old| verdict(old) == verdict(new))
-}
-
-fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> String {
-    if problems.is_empty() {
-        let ran: Vec<&str> = summaries
-            .iter()
-            .filter(|s| s.block != "all")
-            .map(|s| s.block.as_str())
-            .collect();
-        if ran.is_empty() {
-            return "tests: pass".to_string();
-        }
-        return format!("tests: pass ({})", ran.join(", "));
-    }
-    let mut lines = vec!["tests: fail".to_string()];
-    for b in problems {
-        let culprit = b.culprit_commit.as_deref();
-        let line = describe_problem(&b.display_name, &b.state, b.timed_out, culprit);
-        let alarm = if b.alarm_text.is_some() {
-            " [警报]"
-        } else {
-            ""
-        };
-        lines.push(format!("- {line}{alarm}"));
-    }
-    lines.join("\n")
 }

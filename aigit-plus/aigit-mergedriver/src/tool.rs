@@ -1,7 +1,8 @@
 //! 懂语法的外部合并工具（比如 Mergiraf）：配置了就先交给它。
 //!
-//! 配置 `aigit-mergedriver.tool` 是一行命令，按空白分成参数，不经过 shell；参数里的
-//! `%O %A %B %L %P %S %X %Y` 和 git 的合并驱动一样换成文件和名字，`%%` 是一个 `%`。
+//! 配置 `aigit-mergedriver.tool` 是一行命令，按空白分成参数（带空格的路径或参数可用
+//! 单引号、双引号或 `\ ` 括起/转义），不经过 shell；参数里的 `%O %A %B %L %P %S %X %Y`
+//! 和 git 的合并驱动一样换成文件和名字，`%%` 是一个 `%`。
 //! 工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 表示合好了。
 
 use std::path::Path;
@@ -19,10 +20,65 @@ pub struct Args {
     pub labels: [String; 3],
 }
 
+/// 按空白拆成参数，支持单引号、双引号与转义空白/引号；保留 Windows 路径里的普通反斜杠。
+pub fn split_words(template: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' if matches!(chars.peek(), Some('"' | '\\')) => {
+                    cur.push(chars.next().unwrap());
+                }
+                _ => cur.push(c),
+            },
+            Some(_) => unreachable!(),
+            None => match c {
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' if chars
+                    .peek()
+                    .is_some_and(|n| n.is_whitespace() || matches!(n, '\'' | '"' | '\\')) =>
+                {
+                    cur.push(chars.next().unwrap());
+                    in_word = true;
+                }
+                _ => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
 /// 把配置的命令拆成参数，换掉占位符。
 pub fn argv(template: &str, a: &Args) -> Vec<String> {
-    template
-        .split_whitespace()
+    split_words(template)
+        .into_iter()
         .map(|word| {
             let mut out = String::new();
             let mut chars = word.chars();
@@ -87,11 +143,43 @@ pub fn run(template: &str, a: &Args, cwd: &Path) -> (&'static str, String) {
 
 /// 工具的名字：命令的第一个词。
 pub fn name(template: &str) -> String {
-    template
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_string()
+    split_words(template).into_iter().next().unwrap_or_default()
+}
+
+/// 当前配置的工具程序是否找得到（在 `PATH` 上，或指定路径已存在）。
+pub fn is_available(template: &str, cwd: &Path) -> bool {
+    let prog = name(template);
+    if prog.is_empty() {
+        return false;
+    }
+    let candidates = |base: &str| -> Vec<String> {
+        let mut out = vec![base.to_string()];
+        if !std::env::consts::EXE_SUFFIX.is_empty() && Path::new(base).extension().is_none() {
+            if let Ok(exts) = std::env::var("PATHEXT") {
+                for ext in exts.split(';').filter(|e| !e.is_empty()) {
+                    out.push(format!("{base}{ext}"));
+                }
+            } else {
+                out.push(format!("{base}{}", std::env::consts::EXE_SUFFIX));
+            }
+        }
+        out
+    };
+    let p = Path::new(&prog);
+    if prog.contains(['/', '\\']) || p.is_absolute() {
+        let base = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        let base_s = base.to_string_lossy();
+        return candidates(&base_s)
+            .into_iter()
+            .any(|c| Path::new(&c).is_file());
+    }
+    candidates(&prog)
+        .into_iter()
+        .any(|c| aigit_plugin_kit::platform::on_path(&c).is_some())
 }
 
 #[cfg(test)]
@@ -135,5 +223,49 @@ mod tests {
                 "%Q"
             ]
         );
+    }
+
+    #[test]
+    fn quoted_paths_and_args_preserve_spaces_and_windows_backslashes() {
+        let a = Args {
+            base: "o".into(),
+            ours: "a".into(),
+            theirs: "b".into(),
+            marker: 7,
+            path: "my dir/file.rs".into(),
+            labels: ["base".into(), "HEAD".into(), "main".into()],
+        };
+        let win = r#""C:\Program Files\Mergiraf\mergiraf.exe" merge --flag "hello \"world\"" %O %A %B -p "%P""#;
+        assert_eq!(
+            argv(win, &a),
+            [
+                r"C:\Program Files\Mergiraf\mergiraf.exe",
+                "merge",
+                "--flag",
+                r#"hello "world""#,
+                "o",
+                "a",
+                "b",
+                "-p",
+                "my dir/file.rs",
+            ]
+        );
+        assert_eq!(name(win), r"C:\Program Files\Mergiraf\mergiraf.exe");
+
+        let unix = r"'/opt/my tools/merge.sh' --arg 'a b' /tmp/with\ space/bin %O";
+        assert_eq!(
+            argv(unix, &a),
+            [
+                "/opt/my tools/merge.sh",
+                "--arg",
+                "a b",
+                "/tmp/with space/bin",
+                "o",
+            ]
+        );
+        assert_eq!(name(unix), "/opt/my tools/merge.sh");
+
+        let unquoted_win = r"C:\tools\mergiraf.exe %O";
+        assert_eq!(argv(unquoted_win, &a), [r"C:\tools\mergiraf.exe", "o"]);
     }
 }

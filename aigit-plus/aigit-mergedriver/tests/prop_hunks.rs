@@ -4,7 +4,7 @@
 
 mod common;
 
-use aigit_mergedriver::hunks::{Part, Style, parse, solve};
+use aigit_mergedriver::hunks::{ConflictStyle, Part, Style, parse, solve};
 use proptest::prelude::*;
 
 fn contains_at_edge(long: &[u8], short: &[u8]) -> bool {
@@ -136,9 +136,14 @@ proptest! {
     fn b24_hunks_parse_and_solve_invariants(
         segs in prop::collection::vec(arb_segment(), 1..=6),
         crlf in any::<bool>(),
-        diff3 in any::<bool>(),
+        style_idx in 0u8..3,
         out_marker in 7usize..=12,
     ) {
+        let conflict_style = match style_idx {
+            0 => ConflictStyle::Merge,
+            1 => ConflictStyle::Diff3,
+            _ => ConflictStyle::Zdiff3,
+        };
         let (merged, empty_hunks, non_empty_hunks) = render_diff3(&segs, crlf);
         let parts = parse(&merged, MARKER).expect("valid diff3 must parse");
 
@@ -156,7 +161,7 @@ proptest! {
 
         let style = Style {
             marker: out_marker,
-            diff3,
+            conflict_style,
             labels: ["OURS".into(), "BASE".into(), "THEIRS".into()],
         };
         let solved = solve(&parts, &style);
@@ -170,9 +175,10 @@ proptest! {
 
         prop_assert_eq!(text.matches(&out_open).count(), non_empty_hunks);
         prop_assert_eq!(text.matches(&out_close).count(), non_empty_hunks);
+        let expect_base = matches!(conflict_style, ConflictStyle::Diff3 | ConflictStyle::Zdiff3);
         prop_assert_eq!(
             text.matches(&out_base).count(),
-            if diff3 { non_empty_hunks } else { 0 }
+            if expect_base { non_empty_hunks } else { 0 }
         );
 
         if non_empty_hunks > 0 && crlf {

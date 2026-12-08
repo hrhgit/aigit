@@ -63,17 +63,18 @@ pub fn install(repo: &Repo) -> Result<bool> {
     Ok(changed)
 }
 
-/// 拿掉：撤掉 `merge.default`（只在它指着这个驱动时）和驱动的整节配置。记下的不删。
+/// 拿掉：只撤掉本仓库（`--local`）里的 `merge.default`（只在它指着这个驱动时）
+/// 和驱动的整节配置，不因全局配置而失败。记下的不删。
 pub fn uninstall(repo: &Repo) -> Result<bool> {
     let mut changed = false;
-    if git::config(repo, "merge.default")?.as_deref() == Some(NAME) {
-        repo.ok(&["config", "--unset-all", "merge.default"])?;
+    if git::local_config(repo, "merge.default")?.as_deref() == Some(NAME) {
+        repo.ok(&["config", "--local", "--unset-all", "merge.default"])?;
         changed = true;
     }
     let section = format!("merge.{NAME}");
     let pattern = format!("^merge\\.{NAME}\\.");
-    if !repo.config_regexp(&pattern)?.is_empty() {
-        repo.ok(&["config", "--remove-section", &section])?;
+    if git::has_local_regexp(repo, &pattern)? {
+        repo.ok(&["config", "--local", "--remove-section", &section])?;
         changed = true;
     }
     Ok(changed)

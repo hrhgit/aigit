@@ -28,6 +28,16 @@ pub struct SyncStats {
     pub deleted: usize,
 }
 
+/// Undelivered `tests_gone` author note held for `aigit test status`.
+#[derive(Debug, Clone)]
+pub struct GoneHeld {
+    pub dir: Option<String>,
+    pub change: Option<String>,
+    pub paths: Vec<String>,
+    pub text: String,
+    pub reason: String,
+}
+
 /// One persisted `tests_gone` alarm in `gone_alarms`.
 #[derive(Debug, Clone)]
 pub struct GoneAlarm {
@@ -40,6 +50,11 @@ pub struct GoneAlarm {
     pub skipped_tests: Vec<String>,
     pub added_tests: Vec<String>,
     pub created_at: i64,
+    pub held_text: Option<String>,
+    pub held_reason: Option<String>,
+    pub held_paths: Vec<String>,
+    pub held_dir: Option<String>,
+    pub held_change: Option<String>,
 }
 
 impl StateDb {
@@ -131,7 +146,37 @@ impl StateDb {
         Ok(stats)
     }
 
-    /// Record a new `tests_gone` alarm and prune expired alarms older than `cutoff`.
+    /// Record the main commit whose JUnit report last synced `test_cases`.
+    pub fn set_block_cases_commit(&self, block_key: &str, commit: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE block_state SET cases_commit=?1 WHERE block_key=?2",
+            params![commit, block_key],
+        )?;
+        Ok(())
+    }
+
+    /// Remove all persisted rows for a deleted config block (`block_state`,
+    /// `test_cases`, `gone_alarms`, `read_sets`, `uncovered`).
+    pub fn delete_block(&self, block_key: &str) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        for table in [
+            "block_state",
+            "test_cases",
+            "gone_alarms",
+            "read_sets",
+            "uncovered",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE block_key=?1"),
+                [block_key],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a new `tests_gone` alarm (and optional undelivered note for `held`)
+    /// and prune expired alarms older than `cutoff`.
     #[allow(clippy::too_many_arguments)]
     pub fn add_gone_alarm(
         &self,
@@ -142,13 +187,19 @@ impl StateDb {
         gone_tests: &[String],
         skipped_tests: &[String],
         added_tests: &[String],
+        held: Option<&GoneHeld>,
         cutoff: i64,
     ) -> Result<()> {
+        let held_paths = held
+            .map(|h| serde_json::to_string(&h.paths))
+            .transpose()?
+            .unwrap_or_else(|| "[]".to_string());
         self.conn().execute(
             "INSERT INTO gone_alarms(
                 block_key, display_name, commit_sha, text,
-                gone_tests, skipped_tests, added_tests, created_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                gone_tests, skipped_tests, added_tests, created_at,
+                held_text, held_reason, held_paths, held_dir, held_change
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 block_key,
                 display_name,
@@ -158,6 +209,11 @@ impl StateDb {
                 serde_json::to_string(skipped_tests)?,
                 serde_json::to_string(added_tests)?,
                 crate::now(),
+                held.map(|h| h.text.as_str()),
+                held.map(|h| h.reason.as_str()),
+                held_paths,
+                held.and_then(|h| h.dir.as_deref()),
+                held.and_then(|h| h.change.as_deref()),
             ],
         )?;
         let _ = self
@@ -170,7 +226,8 @@ impl StateDb {
     pub fn list_gone_alarms(&self, cutoff: i64) -> Result<Vec<GoneAlarm>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, block_key, display_name, commit_sha, text,
-                    gone_tests, skipped_tests, added_tests, created_at
+                    gone_tests, skipped_tests, added_tests, created_at,
+                    held_text, held_reason, held_paths, held_dir, held_change
              FROM gone_alarms
              WHERE created_at >= ?1
              ORDER BY created_at ASC, id ASC",
@@ -179,6 +236,7 @@ impl StateDb {
             let gone_raw: String = r.get(5)?;
             let skip_raw: String = r.get(6)?;
             let add_raw: String = r.get(7)?;
+            let held_paths_raw: String = r.get(11)?;
             Ok(GoneAlarm {
                 id: r.get(0)?,
                 block_key: r.get(1)?,
@@ -189,6 +247,11 @@ impl StateDb {
                 skipped_tests: serde_json::from_str(&skip_raw).unwrap_or_default(),
                 added_tests: serde_json::from_str(&add_raw).unwrap_or_default(),
                 created_at: r.get(8)?,
+                held_text: r.get(9)?,
+                held_reason: r.get(10)?,
+                held_paths: serde_json::from_str(&held_paths_raw).unwrap_or_default(),
+                held_dir: r.get(12)?,
+                held_change: r.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -230,6 +293,48 @@ impl StateDb {
         }
         Ok(())
     }
+}
+
+/// Add columns introduced after the initial `state.db` schema.
+/// Goes once no pre-JUnit `state.db` remains.
+pub(crate) fn migrate_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let migrations: &[(&str, &str, &str)] = &[
+        ("running", "target_commit", "TEXT"),
+        ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
+        ("block_state", "report_error", "TEXT"),
+        ("block_state", "report_error_since", "INTEGER"),
+        ("block_state", "told_change", "TEXT"),
+        ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
+        ("block_state", "cases_commit", "TEXT"),
+        ("cache", "report_error", "TEXT"),
+        ("cache", "report_cases", "TEXT"),
+        ("gone_alarms", "held_text", "TEXT"),
+        ("gone_alarms", "held_reason", "TEXT"),
+        ("gone_alarms", "held_paths", "TEXT NOT NULL DEFAULT '[]'"),
+        ("gone_alarms", "held_dir", "TEXT"),
+        ("gone_alarms", "held_change", "TEXT"),
+    ];
+    for &(table, col, def) in migrations {
+        if !has_column(conn, table, col)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    col: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -320,6 +425,7 @@ mod tests {
             &["s::t1".to_string()],
             &[],
             &[],
+            None,
             now - 14 * 86400,
         )
         .unwrap();
@@ -338,6 +444,86 @@ mod tests {
         .unwrap();
         assert!(db.list_gone_alarms(0).unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_state_db_without_losing_rows() {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("aigit-test-migrate-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("state.db");
+
+        // Pre-JUnit schema without `failed_tests`, `failed_files`, `cases_commit`, etc.
+        let legacy = rusqlite::Connection::open(&db_path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE block_state (
+                     block_key TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                     last_passed_commit TEXT, last_tested_commit TEXT, state TEXT NOT NULL,
+                     first_failed_commit TEXT, last_good_commit TEXT, culprit_commit TEXT,
+                     culprit_change TEXT, culprit_dir TEXT, culprit_external INTEGER NOT NULL DEFAULT 0,
+                     told_dir TEXT, subsequent_failures INTEGER NOT NULL DEFAULT 0,
+                     timed_out INTEGER NOT NULL DEFAULT 0, output_tail TEXT NOT NULL DEFAULT '',
+                     alarm_text TEXT, alarm_since INTEGER, held_text TEXT, held_reason TEXT,
+                     held_paths TEXT NOT NULL DEFAULT '[]', held_since INTEGER, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE cache (
+                     cache_key TEXT PRIMARY KEY, block_key TEXT NOT NULL, passed INTEGER NOT NULL,
+                     timed_out INTEGER NOT NULL, timeout_secs INTEGER NOT NULL,
+                     output_tail TEXT NOT NULL, tested_at INTEGER NOT NULL
+                 );
+                 INSERT INTO meta(key, value) VALUES('last_tested', 'abc123');
+                 INSERT INTO block_state(block_key, display_name, state, updated_at)
+                     VALUES('block:a', 'a', 'ok', 100);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let db = StateDb::open(&dir).unwrap();
+        assert_eq!(
+            db.get_meta("last_tested").unwrap().as_deref(),
+            Some("abc123")
+        );
+        let blk = db.get_block("block:a").unwrap().unwrap();
+        assert_eq!(blk.display_name, "a");
+        assert!(blk.failed_tests.is_empty());
+        assert!(blk.failed_files.is_empty());
+        assert!(blk.cases_commit.is_none());
+        assert!(blk.report_error.is_none());
+        assert!(db.list_test_cases("block:a").unwrap().is_empty());
+        assert!(db.list_gone_alarms(0).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_open_succeeds_while_writer_holds_write_lock() {
+        let (dir, writer) = temp_db("ro-lock");
+        writer.set_meta("last_tested", "deadbeef").unwrap();
+        writer.conn().execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let ro = StateDb::open_if_exists(&dir).unwrap().unwrap();
+        assert_eq!(
+            ro.get_meta("last_tested").unwrap().as_deref(),
+            Some("deadbeef")
+        );
+        // Query-only connection rejects writes instead of taking a write lock.
+        assert!(ro.set_meta("x", "y").is_err());
+        drop(ro);
+        writer.conn().execute_batch("COMMIT;").unwrap();
+        drop(writer);
+
+        // Also succeeds after all writers close and WAL/SHM are cleaned up.
+        let ro2 = StateDb::open_if_exists(&dir).unwrap().unwrap();
+        assert_eq!(
+            ro2.get_meta("last_tested").unwrap().as_deref(),
+            Some("deadbeef")
+        );
+        drop(ro2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

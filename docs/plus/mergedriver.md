@@ -61,7 +61,7 @@ git 对两边都改了的文件都叫驱动，不管合不合得上。驱动先�
 git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y'
 ```
 
-一行命令，按空白分成参数，不经过 shell（各个系统一样）；`%O %A %B %L %P %S %X %Y` 照 git 的合并驱动换掉，`%%` 是一个 `%`。工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 是合好了。它的标准输出和标准错误驱动收下不往外传：内核的合并把 `git merge-tree` 的标准输出当结果读，驱动多说一行就读错了（工具失败时说的话记进记录）。工具没有时间限制，和 git 叫驱动一样；Mergiraf 自己有超时（`-t`，到时间退回按行合并）。
+一行命令，按空白分成参数（带空格的路径或参数可用单引号、双引号或 `\ ` 括起/转义），不经过 shell（各个系统一样）；`%O %A %B %L %P %S %X %Y` 照 git 的合并驱动换掉，`%%` 是一个 `%`。工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 是合好了。它的标准输出和标准错误驱动收下不往外传：内核的合并把 `git merge-tree` 的标准输出当结果读，驱动多说一行就读错了（工具失败时说的话记进记录）。工具没有时间限制，和 git 叫驱动一样；Mergiraf 自己有超时（`-t`，到时间退回按行合并）。
 
 只有按行合有冲突的文件才交给工具，按行合得上的文件不交，结果和没装一样。
 
@@ -84,7 +84,7 @@ git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s 
 
 ## 记录和 `status`
 
-驱动在有冲突块时记一行，放在数据目录下的 `mergedriver/log.jsonl`：`time`、`path`、`key`、`by`（`tool`、`inserts`，没解掉是 `null`）、`solved`、`left`（内置规则解掉、留着的块数）、`binary`、`tool`（`name`，`result` 是 `merged`、`failed` 或 `missing`，`said` 它说的话）。只往后追加，一次写一整行，几个驱动同时写不互相盖掉。没 `aigit init` 过的仓库不记。
+驱动在有冲突块时记一行，放在数据目录下的 `mergedriver/log.jsonl`：`time`、`path`、`key`、`by`（`tool`、`inserts`，没解掉是 `null`）、`solved`、`left`（内置规则解掉、留着的块数）、`binary`、`tool`（`name`，`result` 是 `merged`、`failed` 或 `missing`，`said` 它说的话）。只往后追加，一次写一整行，几个驱动同时写不互相盖掉；单文件超过 1 MiB 时轮转到 `log.jsonl.1`（只保留最近两份）。没 `aigit init` 过的仓库不记。
 
 同一份冲突会被合好几次：内核算两个改动之间的冲突、算和主干的冲突、落地时做候选，各合一次，两个改动之间算时谁当我方还不一定。所以 `key` 按文件名和三边的内容算，两边对调也是同一个；数的时候同一个 `key` 只算一次，按最后一次的结果。
 
@@ -100,7 +100,7 @@ git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s 
 | `left` | 交回作者的 |
 | `binary` | 二进制文件，没合 |
 | `files` | 每个文件：`path`、`merges`、`solved`、`by_tool`、`by_inserts`、`left`、`last`（最近一次的时间），解掉多的排前面 |
-| `alarms` | 配了工具、最近几次都找不到它：`kind` 是 `tool_missing`，`since` 从第一次找不到算 |
+| `alarms` | 配了工具、最近几次都找不到它且当前仍找不到：`kind` 是 `tool_missing`，`since` 从第一次找不到算；工具装好、改配为可找到的程序或合并跑通后立刻撤掉 |
 | `held` | 总是空的：这个插件不给 agent 交话 |
 
 ## 配置
@@ -108,12 +108,12 @@ git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s 
 | 配置 | 默认 | 管什么 |
 |---|---|---|
 | `aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上 |
-| `merge.conflictStyle` | git 的默认 | 交回作者的冲突块写不写基础那一段（`diff3`、`zdiff3` 写） |
+| `merge.conflictStyle` | git 的默认 | 交回作者的冲突块风格：`diff3` 写基础段，`zdiff3` 还将两边共同的前缀/后缀行移出冲突标记 |
 | `merge.default`、`merge.aigit-mergedriver.*` | `install` 写 | 见“怎么接上” |
 
 ## 性能
 
-驱动只在两边都改了同一个文件时被 git 叫起，一个文件起一个 `git merge-file`；有冲突块时再起两个 git（找仓库、读配置），配了工具再起工具。`install`、`uninstall` 只读写几项配置，不扫仓库。`status` 读整个记录文件；一行一份冲突，三圈下来是几十行。
+驱动只在两边都改了同一个文件时被 git 叫起，一个文件起一个 `git merge-file`；有冲突块时再起两个 git（找仓库、读配置），配了工具再起工具。`install`、`uninstall` 只读写本仓库的几项配置，不扫仓库。`status` 读最近两份记录文件（每份上限 1 MiB），耗时有上界。
 
 ## 要内核知道的
 

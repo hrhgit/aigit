@@ -122,3 +122,91 @@ fn telemetry_log_write_failure_warns_and_keeps_clean_exit_code() {
     assert!(merged.contains("<<<<<<<"), "{merged}");
     assert!(!stderr.trim().is_empty(), "日志失败应往 stderr 发警告");
 }
+
+#[test]
+fn conflict_with_39_equals_banner_runs_tool_and_builtin_rule() {
+    let sep = "=".repeat(39);
+    let base = format!("Header\n{sep}\nstart\nend\n");
+    let ours = format!("Header\n{sep}\nstart\nfrom ours\nend\n");
+    let theirs = format!("Header\n{sep}\nstart\nfrom theirs\nend\n");
+
+    // 1. 含 39 个 '=' 的分隔线且发生纯插入冲突：动态加宽标记后内置规则照样解掉并记日志。
+    let lab = Lab::new("39-equals-conflict", "doc.rst", &base);
+    lab.install();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(&a, "doc.rst", &theirs);
+    lab.publish(&b, "doc.rst", &ours);
+    lab.land(&a);
+    lab.land(&b);
+    assert_eq!(
+        lab.on_main("doc.rst"),
+        format!("Header\n{sep}\nstart\nfrom theirs\nfrom ours\nend")
+    );
+    let st = lab.status();
+    assert_eq!(st["by_inserts"], 1, "{st}");
+    assert_eq!(st["left"], 0, "{st}");
+
+    // 2. 含 39 个 '=' 的分隔线且配了外部工具：必须把冲突交给外部工具，不能在工具前中止！
+    let lab2 = Lab::new("39-equals-tool", "doc.rst", &base);
+    lab2.install();
+    let tool_path = lab2.bin().join("banner-tool");
+    fs::write(
+        &tool_path,
+        format!("#!/bin/sh\nprintf 'Header\\n{sep}\\nmerged-by-tool\\n' > \"$2\"\n"),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&tool_path)
+        .status()
+        .unwrap();
+    lab2.config("aigit-mergedriver.tool", "banner-tool %O %A %B");
+
+    let a2 = lab2.connect("a");
+    let b2 = lab2.connect("b");
+    lab2.publish(&a2, "doc.rst", &format!("Header\n{sep}\nedit-a\nend\n"));
+    lab2.publish(&b2, "doc.rst", &format!("Header\n{sep}\nedit-b\nend\n"));
+    lab2.land(&a2);
+    lab2.land(&b2);
+    assert_eq!(
+        lab2.on_main("doc.rst"),
+        format!("Header\n{sep}\nmerged-by-tool")
+    );
+    assert_eq!(lab2.status()["by_tool"], 1);
+}
+
+#[test]
+fn preserves_zdiff3_conflict_style_on_unresolved_hunks() {
+    let base = "top\nold1\nold2\nend\n";
+    let ours = "top\npre\nours\nsuf\nend\n";
+    let theirs = "top\npre\ntheirs\nsuf\nend\n";
+
+    let lab = Lab::new("zdiff3", "f.txt", base);
+    lab.install();
+    lab.config("merge.conflictStyle", "zdiff3");
+    let repo = lab.repo();
+
+    let dir = lab.root.join("direct");
+    fs::create_dir_all(&dir).unwrap();
+    let (o, a, b) = (dir.join("o"), dir.join("a"), dir.join("b"));
+    fs::write(&o, base).unwrap();
+    fs::write(&a, ours).unwrap();
+    fs::write(&b, theirs).unwrap();
+    let out = Command::new(DRIVER)
+        .current_dir(&repo)
+        .args(["driver"])
+        .arg(&o)
+        .arg(&a)
+        .arg(&b)
+        .args(["7", "f.txt", "BASE", "OURS", "THEIRS"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let merged = fs::read_to_string(&a).unwrap();
+    assert_eq!(
+        merged,
+        "top\npre\n<<<<<<< OURS\nours\n||||||| BASE\nold1\nold2\n=======\ntheirs\n>>>>>>> THEIRS\nsuf\nend\n"
+    );
+}

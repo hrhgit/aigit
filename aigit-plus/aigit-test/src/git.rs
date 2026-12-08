@@ -42,13 +42,35 @@ pub struct TreeEntry {
 
 impl Repo {
     /// Discover repository paths starting from `start` (or current directory).
+    ///
+    /// `repo_root` is anchored deterministically from `common_dir` (the main
+    /// working tree for standard repos, or `common_dir` itself for bare repos),
+    /// so relative `aigit-test.dir` resolves identically from linked worktrees,
+    /// foreground `run`, and background `_worker`.
     pub fn discover(start: &Path) -> Result<Self> {
         let mut git = Git::discover(start, false)?;
         git.config_error = Some("git");
-        let top = output(command(start).args(["rev-parse", "--show-toplevel"]), None);
-        let repo_root = match top {
-            Ok(top) if top.code == 0 => PathBuf::from(top.text()),
-            _ => git.common_dir.parent().unwrap_or(&git.common_dir).into(),
+        let is_bare = git
+            .config("core.bare")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let repo_root = if is_bare {
+            git.common_dir.clone()
+        } else if let Some(wt) = git
+            .config("core.worktree")
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+        {
+            git.common_dir.join(wt)
+        } else if git.common_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            git.common_dir
+                .parent()
+                .unwrap_or(&git.common_dir)
+                .to_path_buf()
+        } else {
+            git.common_dir.clone()
         };
         let state_dir = git.data_dir.join("test");
         Ok(Self {

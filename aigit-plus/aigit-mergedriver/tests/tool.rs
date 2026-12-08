@@ -92,6 +92,50 @@ fn builtin_and_an_alarm_when_the_tool_is_missing() {
     assert_eq!(alarms[0]["kind"], "tool_missing");
     assert!(alarms[0]["since"].as_i64().unwrap() > 0);
     assert!(lab.driver(&["status"]).out.contains("警报"));
+
+    // 安装好缺失的工具（无需再经历一次冲突）：粘滞警报应立刻消除。
+    script(&lab, "no-such-merge-tool", "exit 0");
+    let st_fixed = lab.status();
+    assert!(
+        st_fixed["alarms"].as_array().unwrap().is_empty(),
+        "工具装好后 tool_missing 警报应立刻清掉：{st_fixed}"
+    );
+}
+
+#[test]
+fn tool_with_spaces_in_path_and_args_runs_cleanly() {
+    let lab = Lab::new("tool-spaces", "f.txt", BASE);
+    lab.install();
+    let spaced_dir = lab.root.join("my tools");
+    fs::create_dir_all(&spaced_dir).unwrap();
+    let tool_path = spaced_dir.join("merge tool.sh");
+    let args_log = lab.root.join("spaced-args.log");
+    fs::write(
+        &tool_path,
+        format!(
+            "#!/bin/sh\nprintf '[%s]\\n' \"$1\" > '{}'\nprintf 'merged with spaces\\n' > \"$3\"\n",
+            args_log.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&tool_path)
+        .status()
+        .unwrap();
+
+    lab.config(
+        "aigit-mergedriver.tool",
+        &format!("'{}' 'hello world' %O %A %B", tool_path.display()),
+    );
+    assert_eq!(race(&lab), "merged with spaces");
+    assert_eq!(
+        fs::read_to_string(&args_log).unwrap().trim(),
+        "[hello world]"
+    );
+    let st = lab.status();
+    assert_eq!(st["by_tool"], 1, "{st}");
+    assert!(st["alarms"].as_array().unwrap().is_empty(), "{st}");
 }
 
 /// 真的 Mergiraf：PATH 上没有就跳过。

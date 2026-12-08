@@ -7,7 +7,7 @@
 
 use crate::Result;
 use crate::bisect::EvalCtx;
-use crate::case_store::StoredTestCase;
+use crate::case_store::{GoneHeld, StoredTestCase};
 use crate::config::TestUnit;
 use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
@@ -165,6 +165,7 @@ pub fn handle_passing_report(
             &diff.skipped,
             &diff.added,
         );
+        let held = tell_gone_author(ctx, unit, &culprit, &note_text, &diff.gone_files);
         let cutoff = crate::now() - i64::from(ctx.config.gone_days) * 86400;
         ctx.db.add_gone_alarm(
             &unit.key,
@@ -174,9 +175,9 @@ pub fn handle_passing_report(
             &diff.gone,
             &diff.skipped,
             &diff.added,
+            held.as_ref(),
             cutoff,
         )?;
-        tell_gone_author(ctx, unit, &culprit, &note_text, &diff.gone_files);
     }
 
     ctx.db.sync_test_cases(&unit.key, &prev, curr)?;
@@ -189,14 +190,7 @@ fn tell_gone_author(
     culprit: &str,
     text: &str,
     junit_files: &[String],
-) {
-    let msg = ctx.repo.commit_message(culprit).unwrap_or_default();
-    let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
-        return;
-    };
-    let Ok(target) = notify::target_of(ctx.repo, &change) else {
-        return;
-    };
+) -> Option<GoneHeld> {
     let mut paths: BTreeSet<String> = ctx
         .repo
         .commit_paths(culprit)
@@ -204,8 +198,81 @@ fn tell_gone_author(
         .into_iter()
         .collect();
     paths.extend(junit_files.iter().cloned());
+    if paths.is_empty() {
+        paths.extend(fallback_unit_paths(&unit.paths));
+    }
     let paths: Vec<String> = paths.into_iter().collect();
-    let _ = notify::send_gone_note(ctx.repo, &target, &unit.name, text, &paths);
+
+    let msg = ctx.repo.commit_message(culprit).unwrap_or_default();
+    let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
+        return Some(GoneHeld {
+            dir: None,
+            change: None,
+            paths,
+            text: text.to_string(),
+            reason: "external_commit".to_string(),
+        });
+    };
+    let target = match notify::target_of(ctx.repo, &change) {
+        Ok(t) => t,
+        Err(reason) => {
+            return Some(GoneHeld {
+                dir: None,
+                change: Some(change),
+                paths,
+                text: text.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+    };
+    let display_dir = match &target.via {
+        Some(_) => target.dir.split_once(':').map_or("", |(_, p)| p),
+        None => &target.dir,
+    };
+    match notify::send_gone_note(ctx.repo, &target, &unit.name, text, &paths) {
+        Ok(()) => None,
+        Err(reason) => Some(GoneHeld {
+            dir: Some(display_dir.to_string()),
+            change: Some(change),
+            paths,
+            text: text.to_string(),
+            reason: reason.to_string(),
+        }),
+    }
+}
+
+/// Concrete fallback paths / directory prefixes from a block's `paths` globs
+/// when neither the culprit commit nor JUnit `file` attributes gave any path.
+fn fallback_unit_paths(patterns: &[String]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for raw in patterns {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .to_string();
+        if norm.is_empty() || norm == "." || norm == ".." {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for seg in norm.split('/') {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg == "**"
+                || seg.contains(['*', '?', '['])
+            {
+                break;
+            }
+            parts.push(seg);
+        }
+        if !parts.is_empty() {
+            out.insert(parts.join("/"));
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Find the first commit after `prev_passed` where any of `gone` became absent

@@ -1,6 +1,8 @@
 //! Interactions with `aigit` CLI (`aigit agent tell`).
 
+use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
+use crate::state::BlockRecord;
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
 
@@ -165,7 +167,6 @@ pub fn target_of(repo: &Repo, change: &str) -> Result<Target, &'static str> {
 struct Told {
     ok: bool,
     said: Value,
-    text: String,
 }
 
 /// Run `aigit agent tell --key <key> <args…>` for `target`, with `paths`
@@ -189,8 +190,6 @@ fn tell(repo: &Repo, target: &Target, key: &str, args: &[&str], paths: &[String]
         return Some(Told {
             ok: out.status.success(),
             said: serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
-            text: String::from_utf8_lossy(&[&out.stderr[..], b"\n", &out.stdout[..]].concat())
-                .into_owned(),
         });
     };
     let mut full = vec!["upstream", "at", change.as_str(), "--json", "--"];
@@ -209,14 +208,12 @@ fn tell(repo: &Repo, target: &Target, key: &str, args: &[&str], paths: &[String]
         }
         _ => answer.clone(),
     };
-    let text =
-        String::from_utf8_lossy(&[&out.stderr[..], b"\n", &out.stdout[..]].concat()).into_owned();
-    Some(Told { ok, said, text })
+    Some(Told { ok, said })
 }
 
-/// Why words could not be delivered, from what was said when they failed.
-/// Through the mailbox any failure means it cannot be reached
-/// (`aigit-upstream` not installed, no upstream): `dir_remote`.
+/// Why words could not be delivered, determined from structured JSON output
+/// and `PATH` availability (never fragile error-message substring matching).
+/// Through the mailbox any failure means it cannot be reached (`dir_remote`).
 fn why_not(target: &Target, told: Option<Told>) -> Result<(), &'static str> {
     let far = target.via.is_some();
     let Some(told) = told else {
@@ -228,12 +225,13 @@ fn why_not(target: &Target, told: Option<Told>) -> Result<(), &'static str> {
     if far {
         return Err("dir_remote");
     }
-    let mut said = told.text;
-    said.push_str(&told.said.to_string());
-    if ["aigit-agent", "不认识的命令", "usage"]
-        .iter()
-        .any(|w| said.contains(w))
-    {
+    if told.said["error"].as_str() == Some("no_paths") {
+        return Err("no_paths");
+    }
+    if told.said.is_object() {
+        return Err("tell_failed");
+    }
+    if !crate::platform::has_program("aigit-agent") {
         Err("no_agent")
     } else {
         Err("tell_failed")
@@ -255,8 +253,11 @@ pub fn send_tell(
     why_not(target, tell(repo, target, TELL_KEY, &args, paths))
 }
 
-/// Send a non-todo note (`aigit agent tell` without `--todo`) to `dir` when
+/// Send a non-todo note (`aigit agent tell` without `--todo`) to `target` when
 /// previously passing tests disappeared or were skipped.
+///
+/// `aigit-agent tell` rejects non-todo notes without at least one path
+/// (`no_paths`); refuse upfront rather than sending an invalid empty-path call.
 pub fn send_gone_note(
     repo: &Repo,
     target: &Target,
@@ -264,6 +265,9 @@ pub fn send_gone_note(
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
+    if paths.is_empty() {
+        return Err("no_paths");
+    }
     let key = format!("{GONE_TELL_PREFIX}:{block_name}");
     why_not(target, tell(repo, target, &key, &["--text", text], paths))
 }
@@ -291,6 +295,24 @@ pub fn mark_checking(repo: &Repo, target: &Target) {
     tell(repo, target, TELL_KEY, &["--checking"], &[]);
 }
 
+/// Clear a pending `--checking` state without asserting that an untested main
+/// commit still fails (fallback when `confirm_tell` on the prior main fails,
+/// e.g. after history rewrite).
+pub fn release_checking(repo: &Repo, target: &Target, texts: &[String], paths: &[String]) {
+    if texts.is_empty() {
+        tell(repo, target, TELL_KEY, &["--clear"], &[]);
+    } else {
+        let joined = texts.join("\n\n---\n\n");
+        let _ = tell(
+            repo,
+            target,
+            TELL_KEY,
+            &["--todo", "--text", &joined],
+            paths,
+        );
+    }
+}
+
 /// The failures told to `target` still hold on `main` (`tell --main` with no
 /// text: the words stay as they were). Whether the agent had them to
 /// confirm; when not (lost, or no `aigit-agent`), the caller tells again.
@@ -300,4 +322,71 @@ pub fn confirm_tell(repo: &Repo, target: &Target, main: &str) -> bool {
     tell(repo, target, TELL_KEY, &["--main", main], &[]).is_some_and(|t| {
         t.ok && (t.said["confirmed"] == true || (target.via.is_some() && t.said["mail"].is_i64()))
     })
+}
+
+/// How a failing or flaky block reads in a note or `status`:
+/// `<block>：失败（超时），源自 <commit>`.
+pub fn describe_problem(
+    block: &str,
+    state: &str,
+    timed_out: bool,
+    culprit: Option<&str>,
+) -> String {
+    if state == "flaky" {
+        return format!("{block}：时好时坏（不怪任何落地）");
+    }
+    let mut s = format!("{block}：失败");
+    if timed_out {
+        s.push_str("（超时）");
+    }
+    if let Some(c) = culprit {
+        s.push_str(&format!("，源自 {}", short_id(c)));
+    }
+    s
+}
+
+/// The last paragraph of a note (`git notes append` puts a blank line
+/// between paragraphs; ours have none inside).
+pub fn last_paragraph(note: Option<&str>) -> Option<&str> {
+    let note = note?.trim_end();
+    Some(note.rsplit("\n\n").next().unwrap_or(note))
+}
+
+/// Whether the note `old` says the same as `new`: the same failures, or
+/// both passing (which blocks ran this time does not matter).
+pub fn same_result(old: Option<&str>, new: &str) -> bool {
+    let verdict = |s: &str| {
+        if s.starts_with("tests: pass") {
+            "tests: pass".to_string()
+        } else {
+            s.trim().to_string()
+        }
+    };
+    old.is_some_and(|old| verdict(old) == verdict(new))
+}
+
+pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> String {
+    if problems.is_empty() {
+        let ran: Vec<&str> = summaries
+            .iter()
+            .filter(|s| s.block != "all")
+            .map(|s| s.block.as_str())
+            .collect();
+        if ran.is_empty() {
+            return "tests: pass".to_string();
+        }
+        return format!("tests: pass ({})", ran.join(", "));
+    }
+    let mut lines = vec!["tests: fail".to_string()];
+    for b in problems {
+        let culprit = b.culprit_commit.as_deref();
+        let line = describe_problem(&b.display_name, &b.state, b.timed_out, culprit);
+        let alarm = if b.alarm_text.is_some() {
+            " [警报]"
+        } else {
+            ""
+        };
+        lines.push(format!("- {line}{alarm}"));
+    }
+    lines.join("\n")
 }

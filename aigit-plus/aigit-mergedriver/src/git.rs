@@ -1,5 +1,6 @@
 //! 跑 git：找仓库、读写配置（共用的 `aigit_plugin_kit::git`），三方合并一个文件。
 
+use crate::hunks::ConflictStyle;
 use crate::{Result, err};
 use aigit_plugin_kit::git::{command, output};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,32 @@ pub fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
     }
 }
 
+/// 仅读本仓库（`--local`）的单个配置项，不读全局/系统配置。
+pub fn local_config(repo: &Repo, key: &str) -> Result<Option<String>> {
+    let out = repo.run(&["config", "--local", "--get-all", key])?;
+    match out.code {
+        0 => Ok(out.text().lines().last().map(str::to_string)),
+        1 => Ok(None),
+        _ => err(
+            "config",
+            format!("读本地配置 {key} 失败：{}", out.stderr.trim()),
+        ),
+    }
+}
+
+/// 本仓库（`--local`）里有没有匹配 `pattern` 的配置项。
+pub fn has_local_regexp(repo: &Repo, pattern: &str) -> Result<bool> {
+    let out = repo.run(&["config", "--local", "--get-regexp", pattern])?;
+    match out.code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => err(
+            "config",
+            format!("读本地配置 {pattern} 失败：{}", out.stderr.trim()),
+        ),
+    }
+}
+
 /// git 的版本，(主, 次)。
 pub fn version(repo: &Repo) -> Result<(u32, u32)> {
     let text = repo.ok(&["version"])?;
@@ -36,7 +63,7 @@ pub fn version(repo: &Repo) -> Result<(u32, u32)> {
     Ok((nums.next().unwrap_or(0), nums.next().unwrap_or(0)))
 }
 
-/// 三方合并一个文件，冲突块照 diff3 的样子留着（基础那一段也在），标记长 `marker`。
+/// 三方合并一个文件，冲突块照 `style` 留着，标记长 `marker`。
 /// 不改任何文件，返回 `(退出码, 标准输出)`：退出码 0 表示无冲突，正数是冲突块的个数（最多 127）。
 pub fn merge_file(
     cwd: &Path,
@@ -44,10 +71,21 @@ pub fn merge_file(
     base: &Path,
     theirs: &Path,
     marker: usize,
+    style: ConflictStyle,
 ) -> Result<(i32, Vec<u8>)> {
     let size = format!("--marker-size={marker}");
     let mut cmd = command(cwd);
-    cmd.args(["merge-file", "-p", "--diff3", &size])
+    cmd.args(["merge-file", "-p"]);
+    match style {
+        ConflictStyle::Merge => {}
+        ConflictStyle::Diff3 => {
+            cmd.arg("--diff3");
+        }
+        ConflictStyle::Zdiff3 => {
+            cmd.arg("--zdiff3");
+        }
+    }
+    cmd.arg(&size)
         .args(["-L", "ours", "-L", "base", "-L", "theirs"])
         .arg(ours)
         .arg(base)
