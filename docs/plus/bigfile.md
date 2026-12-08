@@ -22,7 +22,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | `aigit-bigfile.docWarnLines` | 200 | 文档，同 `warnLines` |
 | `aigit-bigfile.docMaxLines` | 300 | 文档，同 `maxLines` |
 
-哪些算文档看 `aigit-bigfile.docs`（路径通配，可以写几条，默认 `*.md`、`*.rst`、`*.adoc`）。哪一项写 0，就关掉那一项。`aigit-bigfile.days`（默认 14）是热点榜看最近几天。
+哪些算文档看 `aigit-bigfile.docs`（路径通配，可以写几条，默认 `*.md`、`*.rst`、`*.adoc`）。上下限写 0 就关掉那一项；`aigit-bigfile.days`（默认 14）是热点榜看最近几天，必须大于 0。数字配置写错或 `days = 0` 会显式报 `config` 错误，不静默回退默认值。
 
 路径通配照 `.gitignore` 的写法：不含 `/` 的比文件名，哪一层都算；含 `/` 的从仓库顶层比，`*`、`?` 不跨 `/`，`**` 跨任意层；以 `/` 结尾或正好是目录的，管目录下的全部文件。行数是换行的个数，最后一行没有换行也算一行。
 
@@ -36,11 +36,11 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 - **本来就超、这次又变长了**：不催它拆。几个 agent 同时干活时，顺手拆一个大文件，等于在别人也在改的文件上做一次大重构。只请它别再往里加，新东西放进别的文件或新文件。
 - **只过了提醒线**：不跟 agent 说，只列进 `aigit bigfile status`。
 
-都经 `aigit -C <目录> agent tell` 送，用 `--path` 挂在说到的文件上，什么时候说照 `agent/README.md` 的“送话”。一个改动只留一条（键 `aigit-bigfile`），是知道就行的附注：多半是它刚改的那一下撑大的，下一次工具调用时就说，晚了就等它再改到这些文件；要说的文件变多时原地更新，说的事都不成立了（降到上限以内、不再比基线长、或者这个改动不再改它们）就撤掉，改动关掉时也撤掉。撑过上限的文件，收尾时还超，再请它收尾前拆开，这是要它办的事（`--todo`），每个文件只说这一次（键 `aigit-bigfile:split:<路径>`，`--path` 挂在那个文件上）；“别再往里加”只是附注。没装 `aigit-agent` 时，这些话留在 `aigit bigfile status` 里。这些话不带 `--version`、`--main`，也不说 `--checking`（见 `agent/premise.md` 的“谁带前提”）：每收到一版都马上重算，不成立就撤、变了就换，没有要等很久的重查；带上前提反而要它每一版都重说一遍。
+都经 `aigit -C <目录> agent tell` 送，用 `--path` 挂在说到的文件上，什么时候说照 `agent/README.md` 的“送话”。附注按文件各自独立一个键（`aigit-bigfile:notice:<路径>`，升级自旧单键 `aigit-bigfile` 时对旧键发一次 `--clear`），按 `(文件, 类别)` 判重：同一个文件在 `crossed`（撑过上限）或 `grown`（本来就超又变长）里已送达时，行数小幅波动（例如编辑或拆文件中途从 1020 行变到 1010 行）不重复刷屏，也不重置别的文件的已读态；只有新增文件、从 `grown` 升级到 `crossed` 或先前未送达重试时才重发；说的事不再成立（降回上限以内、不再比基线长、或不再改这个文件）就按文件撤掉，改动关掉时全部撤掉。撑过上限的文件，收尾时还超，再请它收尾前拆开，这是要它办的事（`--todo`），每个文件只说这一次（键 `aigit-bigfile:split:<路径>`，`--path` 挂在那个文件上；先前未送达且未撤回的在后续入队时允许重试）；“别再往里加”只是附注。没装 `aigit-agent`（`no_agent`）或送话失败（`tell_failed`）时，这些话留在 `aigit bigfile status` 的 `held` 里。这些话不带 `--version`、`--main`，也不说 `--checking`（见 `agent/premise.md` 的“谁带前提”）：每收到一版都马上重算，不成立就撤、变了就换，没有要等很久的重查；带上前提反而要它每一版都重说一遍。
 
-**“收尾时”认请求落地。** 插件看不到回合结束，事件里没有。`aigit-agent` 在回合结束、提交、验证通过这些收尾的时机请求落地，所以插件收到 `enqueued`（带 `version`，不是重试）时，看那一版里撑过上限的文件还超没超，超的就请它拆。它这时多半在干别的，这句话挂在那个文件上：它再改到这个文件时说，一直没改到就在这一轮做完时交。这句话在改动全部落地关掉之后也留着：文件进了主干还超，正该由刚写它的 agent 拆；之后主干上这个文件降到上限以内（`landed` 或 `main_advanced` 时查主干），或者有新版本相对它自己的基线把文件从超限降到上限以内，就撤掉。
+**“收尾时”认请求落地。** 插件看不到回合结束，事件里没有。`aigit-agent` 在回合结束、提交、验证通过这些收尾的时机请求落地，所以插件收到正常改动的 `enqueued`（带非空 `change` 与 `version`，排除 `retry`、`reverts` 和 `revert --to` 的 `to`）时，看那一版里撑过上限的文件还超没超，超的就请它拆。它这时多半在干别的，这句话挂在那个文件上：它再改到这个文件时说，一直没改到就在这一轮做完时交。这句话在改动全部落地关掉之后也留着：文件进了主干还超，正该由刚写它的 agent 拆；之后主干上这个文件降到上限以内（`landed` 或 `main_advanced` 时查主干），或者有新版本相对它自己的基线把文件从超限降到上限以内，就撤掉。核对行数时若 git 读取失败或对象缺失，报错并按仍超限保守保留，不误撤有效待办。
 
-**找工作目录**用 `aigit show <改动> --json` 的 `dir`；目录没了（`gone`）、在别的机器上或不知道，话留在 `status` 里。
+**找工作目录**用 `aigit show <改动> --json` 的 `dir`：目录在别的机器上（`dir_remote`）时本机只计热度、不往本机 agent 送话也不污染本机 `held`；本机目录已删（`dir_gone`）或缺失（`dir_unknown`）时话留在 `status` 的 `held` 里。
 
 ## 热点榜
 
@@ -63,7 +63,9 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 
 另外单独数一类：两边都只是在同一处插了几行，没删也没改别的。git 的合并把这种当冲突。它要是占了大头，再商量改合并规则、让两段都留下。那要动内核唯一的合并规则，顺序要紧的地方（比如一串按先后判断的条件）还会悄悄合错，所以先数清楚。
 
-`aigit bigfile status` 列最近几天撞过的文件和主干上过了提醒线的文件（只读大小够得上最低一条线的文件，一行至少一个字节），按撞上的次数排，每个文件列出：行数，最近 14 天（`aigit-bigfile.days`）同时在改它的改动最多几个，撞上几次，多半撞在哪一类，建议的改法。过了提醒线但没撞过的排在后面：行数只当早期信号。
+`aigit bigfile status` 列最近几天撞过的文件和主干上过了提醒线的文件，按撞上的次数排，每个文件列出：行数，最近 14 天（`aigit-bigfile.days`）同时在改它的改动最多几个，撞上几次，多半撞在哪一类，建议的改法。过了提醒线但没撞过的排在后面：行数只当早期信号。扫描主干时按文件类型各自最低线过滤字节大小（源码默认 > 600B、文档 > 200B），复用同一份 `ls-tree` 与单次 `cat-file --batch` 同批数大文件和热点文件，并把结果按 `(main_commit, 配置指纹)` 缓存在 `bigfile/scan-cache.json`（只读场景写失败静默降级）。
+
+量过一次（2026-12-08，500 / 2000 / 5000 个约 400B 源码文件 + 20 个热点文件，debug 版，WSL）：优化前 `aigit-bigfile status --json` 每次跑 52 个 git 子进程（21 次 `ls-tree`、21 次 `cat-file`），冷/热中位耗时 **291.3 / 200.1 ms**（500 文件）、**344.0 / 330.5 ms**（2000 文件）、**616.5 / 703.2 ms**（5000 文件）；优化后冷扫仅 12 个 git 子进程（1 次 `ls-tree`、1 次 `cat-file`），热扫 10 个 git 子进程（0 次 `ls-tree`、0 次 `cat-file`），冷/热中位耗时降到 **51.2 / 30.9 ms**、**99.8 / 23.4 ms**、**191.3 / 41.5 ms**。脚本在临时目录里，没有进仓库。
 
 ## 拆：插件挑时机、出任务，不自己动手
 
@@ -83,11 +85,11 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
 | `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |
 
-都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 是 `no_dir` 或 `no_agent`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
+都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 为 `dir_gone`/`dir_unknown`/`no_agent`/`tell_failed`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
 
 **提纲**：文档是 Markdown 的 `#` 标题、AsciiDoc 的 `=` 标题、下面画线的 reStructuredText 标题；代码是顶格写的行，去掉收尾的括号、注释、`#` 开头的、引用（`use`、`import`、`from`、`package`）。
 
-**插件自己记的**放在数据目录下的 `bigfile/state.json`：处理到的事件序号（同一个事件再给一次时跳过）、在途改动的最新一版和改过的文件、正撞着的两边、交过的话、每个文件按天的热度（留 90 天，`days` 更长时按它）。照 `aigit-agent` 的做法拿旁边的锁、写新文件再改名换上，回答 `on-event` 之前落盘。读不出来的挪成 `state.json.bad`、从头记，`status` 里 `recovered` 是那个时间。登记之前的事件不补，热点榜从登记以后数起。
+**插件自己记的**放在数据目录下的 `bigfile/state.json`：处理到的事件序号（同一个事件再给一次时跳过）、在途改动的最新一版和改过的文件、正撞着的两边、交过的话、每个文件按天的热度（留 90 天，`days` 更长时按它）。拿带 30 秒超时的旁边的锁（超时报 `busy`），写新文件落盘再改名换上并同步父目录，批内定期落盘并在回答 `on-event` 之前落盘。读不出来的在持锁写路径挪成 `state.json.bad`、记 `recovered` 时间，并从 `aigit events --since 0` 静默重放历史事件重建拆分任务（不重发历史 `--text`）且对已缩回文件补发 `--clear`。登记之前的事件不补，热点榜从登记以后数起。
 
 ## 先后
 
