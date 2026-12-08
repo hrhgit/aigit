@@ -108,8 +108,8 @@ cd formal && ./check.sh
 
 多机同步，模型新找出的：
 
-14. **接受了退回之后 `seen` 不跟上。** 插件只在服务器主干包含 `seen` 时、或者本机主干有要送的提交时才移 `seen`（`mainline.rs` 的 `note_server_main`、`carries_dropped`）。本机主干没带着退掉的提交、又不用送时（比如同步停在拉回之后、跟上之前，或者人照警报 `reset` 之后），`seen` 一直停在退回前；之后服务器再退回一次，本机带着第二次退掉的提交也认不出，送回去撤销了退回（`rewind_undone_by_code_seen`）。`gaps.md` 第 9 条写的是“本机主干没带着退掉的提交时直接接受退回后的主干”，照这句每次拉回都移 `seen`，模型证了这样不会（`no_push_dropped`、`rewind_kept`）。另外推上去、回答丢了、没拉回来就被退掉的提交本机没见过，照样会送回去（`rewind_undone_if_unseen`），要服务器记着退掉的提交才防得住。
-15. **`state.db` 丢了 `sending`。** `gaps.md` 第 5 条说丢了最后写入、请求回到 `new` 时按第 2 条认下；但 `new` 只认还在排的请求，服务器上那条已经被退回时会再排一次（`queued_twice_after_db_loss`）。服务器 `show` 里最后一条请求的请求号就是 `up/<机器号>/<本机队列的号>/<版本>` 时不论状态都认下，就能补上。
+14. **接受了退回之后 `seen` 不跟上。** 插件只在服务器主干包含 `seen` 时、或者本机主干有要送的提交时才移 `seen`（`mainline.rs` 的 `note_server_main`、`carries_dropped`）。本机主干没带着退掉的提交、又不用送时（比如同步停在拉回之后、跟上之前，或者人照警报 `reset` 之后），`seen` 一直停在退回前；之后服务器再退回一次，本机带着第二次退掉的提交也认不出，送回去撤销了退回（`rewind_undone_by_code_seen`）。`gaps.md` 第 9 条写的是“本机主干没带着退掉的提交时直接接受退回后的主干”，照这句每次拉回都移 `seen`，模型证了这样不会（`no_push_dropped`、`rewind_kept`）。另外推上去、回答丢了、没拉回来就被退掉的提交本机没见过，照样会送回去（`rewind_undone_if_unseen`），要服务器记着退掉的提交才防得住。**（插件已按此两处修改：本机 `mainline::note_server_main` 在未带着退掉提交时移 `seen`，服务器在 `upstream/server.db` 记住被退回的旧主干 tip 并在 `main_in` 拒收；测试在 `tests/sim/gaps.rs`。）**
+15. **`state.db` 丢了 `sending`。** `gaps.md` 第 5 条说丢了最后写入、请求回到 `new` 时按第 2 条认下；但 `new` 只认还在排的请求，服务器上那条已经被退回时会再排一次（`queued_twice_after_db_loss`）。服务器 `show` 里最后一条请求的请求号就是 `up/<机器号>/<本机队列的号>/<版本>` 时不论状态都认下，就能补上。**（插件已按此修改：服务器在 `upstream/server.db` 记下转发入队的 `request_id` 并附在 `show`/`queue` 回答里，`up/requests.rs` 按请求号匹配不论状态均认下；测试在 `tests/sim/gaps.rs`。）**
 
 ## 下一步
 
