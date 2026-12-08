@@ -64,11 +64,6 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
     entry_json(&store.db, id)?.ok_or_else(missing)
 }
 
-/// An entry just written.
-pub(crate) fn written(store: &Store, id: i64) -> Result<Value> {
-    entry_json(&store.db, id)?.ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))
-}
-
 /// The most recent queue entry of a change, in whatever state.
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
     let sql = "SELECT MAX(id) FROM queue WHERE change_id=?1";
@@ -79,9 +74,8 @@ pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
 }
 
 /// Inside a write: a new entry at the end of the line. Its number is made
-/// durable before anyone is told it (`Store::durable_entry`).
+/// durable before anyone is told it (`Store::hand_out`, by whoever answers).
 pub(crate) fn add(
-    store: &Store,
     db: &Connection,
     change: &str,
     version: &str,
@@ -92,9 +86,7 @@ pub(crate) fn add(
         "INSERT INTO queue(change_id, version, message, files, state, enqueued, updated) VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
         params![change, version, message, files, now()],
     )?;
-    let id = db.last_insert_rowid();
-    store.durable_entry(id)?;
-    Ok(id)
+    Ok(db.last_insert_rowid())
 }
 
 /// The title of a change; empty for one not known.
@@ -113,7 +105,6 @@ pub(crate) fn delete_cand_ref(store: &Store, id: i64) {
 
 /// Pure-SQLite write transaction for `enqueue`.
 pub(crate) fn commit_enqueue(
-    store: &Store,
     db: &Connection,
     change: &str,
     version: &str,
@@ -162,7 +153,7 @@ pub(crate) fn commit_enqueue(
         )?;
         return Ok(*id);
     }
-    let id = add(store, db, change, version, message, files)?;
+    let id = add(db, change, version, message, files)?;
     event(
         db,
         "enqueued",
@@ -170,22 +161,6 @@ pub(crate) fn commit_enqueue(
         json!({"entry": id, "version": version}),
     )?;
     Ok(id)
-}
-
-/// Ask for one exact version to be landed. Publishing newer versions later
-/// does not change which version this entry lands.
-/// `files`: the landing's first line names up to this many of the files it
-/// changes on main (0: none).
-pub fn enqueue(
-    store: &Store,
-    change: &str,
-    version: &str,
-    message: &str,
-    files: i64,
-) -> Result<Value> {
-    store.reconcile()?;
-    let id = store.write(|db| commit_enqueue(store, db, change, version, message, files))?;
-    written(store, id)
 }
 
 /// Inside a write transaction: move entry `id` from `from` to `to`; when it
@@ -219,25 +194,10 @@ pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
     Ok((out, moved))
 }
 
-/// Take a request back. Possible until its landing begins; after that the
-/// entry is returned as it is, and its state says what became of it.
-pub fn cancel(store: &Store, id: i64) -> Result<Value> {
-    let (out, moved) = store.write(|db| commit_cancel(db, id))?;
-    if moved {
-        delete_cand_ref(store, id);
-    }
-    Ok(out)
-}
-
 pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
     let data = json!({"entry": id, "retry": true});
     shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
     entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
-}
-
-/// Ask the hook again for an entry it told to wait.
-pub fn retry(store: &Store, id: i64) -> Result<Value> {
-    store.write(|db| commit_retry(db, id))
 }
 
 /// Prepared facts for a single-landing `revert`, resolved outside SQLite's write lock.
@@ -268,7 +228,7 @@ pub(crate) fn prepare_revert(
     })
 }
 
-pub(crate) fn commit_revert(store: &Store, db: &Connection, p: &PreparedRevert) -> Result<i64> {
+pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> {
     let found: Option<(String, String, String)> = match (p.landing.as_deref(), p.change.as_deref())
     {
         (Some(landing), _) => row(
@@ -302,7 +262,7 @@ pub(crate) fn commit_revert(store: &Store, db: &Connection, p: &PreparedRevert) 
     if let Some(id) = asked {
         return Ok(id); // already asked for
     }
-    let id = add(store, db, &change, &version, &p.message, 0)?;
+    let id = add(db, &change, &version, &p.message, 0)?;
     db.execute(
         "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
         params![id, landing, p.who_text],
@@ -314,25 +274,6 @@ pub(crate) fn commit_revert(store: &Store, db: &Connection, p: &PreparedRevert) 
         json!({"entry": id, "version": version, "reverts": landing}),
     )?;
     Ok(id)
-}
-
-/// Ask for a landing to be taken back out of main: a new commit on main that
-/// undoes what it brought, made, asked about and landed by the queue like any
-/// other. `landing` is that commit on main; without it, the most recent
-/// landing of `change` that is still in effect.
-///
-/// Main keeps its history. When the commit is in main, the change is open
-/// again (see `store::taken_back`); what follows is up to whoever takes it up.
-pub fn revert(
-    store: &Store,
-    landing: Option<&str>,
-    change: Option<&str>,
-    message: &str,
-    who: Option<Who>,
-) -> Result<Value> {
-    let prep = prepare_revert(store, landing, change, message, who)?;
-    let id = store.write(|db| commit_revert(store, db, &prep))?;
-    written(store, id)
 }
 
 pub fn list(store: &Store, all: bool) -> Result<Value> {
@@ -597,6 +538,9 @@ fn step(store: &Store, id: i64) -> Result<()> {
         let Some(v) = version else {
             return finish(store, &e, "rejected", "missing", Value::Null);
         };
+        if let Some(newer) = newer_than(db, &e, v.latest.seq)? {
+            return finish(store, &e, "canceled", "replaced", newer);
+        }
         let merged = conflict::merge_onto(store, &v.latest, &main_tree)?;
         // Named as the candidate is made: what this landing changes on main
         // as it is now, not what the version holds since its first base.
@@ -669,6 +613,28 @@ fn step(store: &Store, id: i64) -> Result<()> {
         always: true,
     };
     try_land(store, &e, &v, &main, &main_tree, made)
+}
+
+/// A newer version of the same change that is in line to land, or has
+/// landed (and was not taken back): what a request for an older one is
+/// replaced by. Versions of a change land in the order they were published;
+/// the newer one holds what the older one had.
+fn newer_than(db: &Connection, e: &Entry, seq: i64) -> Result<Option<Value>> {
+    let sql = format!(
+        "SELECT q.id, q.version FROM queue q JOIN versions v ON v.commit_sha=q.version
+         WHERE q.change_id=?1 AND q.id<>?2 AND v.seq>?3 AND q.state IN {}
+         AND q.id NOT IN (SELECT entry FROM reverts) ORDER BY q.id LIMIT 1",
+        listed(IN_LINE)
+    );
+    if let Some((by, version)) = row::<(i64, String)>(db, &sql, params![e.change, e.id, seq])? {
+        return Ok(Some(json!({"by": by, "version": version})));
+    }
+    let sql =
+        "SELECT l.main_commit, l.version FROM landings l JOIN versions v ON v.commit_sha=l.version
+               WHERE l.change_id=?1 AND v.seq>?2
+               AND l.main_commit NOT IN (SELECT landing FROM reverted) ORDER BY v.seq DESC LIMIT 1";
+    let landed = row::<(String, String)>(db, sql, params![e.change, seq])?;
+    Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
 }
 
 /// What a request comes to on main as it is now: the content and message

@@ -65,6 +65,7 @@ cd formal && ./check.sh
 
 - `E.target`：只用于证明里选定观察目标；内核对所有请求一视同仁。
 - `Cfg.MAX ≠ 20`：内核 `MAX_ATTEMPTS` 固定为 20，对照轨迹统一取 `MAX = 20`。
+- 被同一个改动更新的一版顶替（`canceled`，原因 `replaced`）：模型里一个请求不带改动和版本，问到它时离开队列统归为 `Ans.deny`，顶替也是这样一种离开，所以证明照样成立，规则不用改；“同一个改动的几版按先后落”这条顺序模型不管，由 `kernel_queue.rs` 的 `an_older_version_is_not_landed_after_a_newer_one` 测。对照轨迹每个请求各是一个改动，碰不到顶替。
 - 合并冲突、空改动（`noop`）、hook 超时 / 崩溃 / 输出超限、处理程序崩溃恢复：模型把这些离开队列的情况统归为 `Ans.deny` 或放进前提，对照轨迹用假 hook 不放行覆盖 `Ans.deny`，其余由 `kernel_hooks.rs`、`kernel_queue.rs`、`kernel_runner.rs` 和 `sim` 分别测。
 - 真实墙钟等待与单次 `queue run` 连续批处理：重放把 SQLite 的 `enqueued`/`updated` 往回拨 1000 秒算走一格（阈值配为 `N * 1000 - 500` 秒避开秒级抖动），并用测试开关 `AIGIT_TEST_ONE_STEP` 让一次 `queue run` 只问队首一项，以对齐模型每步只问一次的粒度；命令结束（`kick_runner`）触发报警和拉起处理程序的路径由同文件的 `command_exit_matches_queue_v2_reask_and_alarm` 另行核对。
 - 同格同时触发重问和报警时 `queue_alarm` 事件里的 `state` 字段：`queue run` 先重问再报警（记 `queued`），命令出口 `kick_runner` 先报警再拉起处理程序（记 `waiting`）；模型只关心该请求是否报过警（`al`），不区分事件里的这个字段。

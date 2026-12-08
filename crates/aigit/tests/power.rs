@@ -207,14 +207,15 @@ fn a_lost_version_is_recorded_again_with_nothing_changed() {
     assert!(shows(&lab, &now[1], "three"));
 }
 
-// 排队号交出去之前先落盘：断电不会把交出去的号收回来，再给别的请求。
+// 排队号交出去之前先落盘：断电不会把交出去的号收回来，再给别的请求。原位换版本、
+// 已经排着时返回原来的号，也一样等落盘；水位和事件的是同一个（`events_durable`）。
 #[test]
 fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let lab = Lab::new("queue-durable");
     let durable = |lab: &Lab| -> i64 {
         db(lab)
             .query_row(
-                "SELECT value FROM meta WHERE key='queue_durable'",
+                "SELECT value FROM meta WHERE key='events_durable'",
                 [],
                 |r| r.get::<_, String>(0),
             )
@@ -222,11 +223,27 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
+    // The newest event about entry `id`, as the database has it.
+    let said = |lab: &Lab, id: i64| -> i64 {
+        db(lab)
+            .query_row(
+                "SELECT MAX(seq) FROM events WHERE json_extract(data, '$.entry')=?1",
+                [id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+            .unwrap_or(i64::MAX)
+    };
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     let r = lab.quiet(&w, &["land", "--no-wait"]);
     let first = r["entry"]["entry"].as_i64().unwrap();
-    assert!(durable(&lab) >= first, "{r}");
+    assert!(durable(&lab) >= said(&lab, first), "{r}");
+    // Another version put in its place: the same number, the newer version.
+    lab.set_line(&w, "f.txt", 2, "three");
+    let r = lab.quiet(&w, &["land", "--no-wait"]);
+    assert_eq!(r["entry"]["entry"], first, "{r}");
+    assert!(durable(&lab) >= said(&lab, first), "{r}");
     // Read from the answer: asking `status` would start a runner, and the
     // run below could find it at work and return before the landing.
     let c = r["entry"]["change"].as_str().unwrap().to_string();
@@ -235,5 +252,5 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let r = lab.request(json!({"op": "revert", "change": c, "request_id": "r"}));
     let second = r.json["entry"].as_i64().unwrap();
     assert!(second > first, "{}", r.out);
-    assert!(durable(&lab) >= second, "{}", r.out);
+    assert!(durable(&lab) >= said(&lab, second), "{}", r.out);
 }

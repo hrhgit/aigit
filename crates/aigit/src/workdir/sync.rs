@@ -249,7 +249,11 @@ pub fn not_landed(entry: Value, what: &str, why: String) -> Result<(Value, i32)>
     match entry["state"].as_str().unwrap_or("") {
         "waiting" => Ok((json!({"entry": entry}), 2)),
         "canceled" => {
-            let e = Error::new("canceled", format!("这次{what}被取消了"));
+            let text = match entry["reason"] == "replaced" {
+                true => format!("这次{what}被同一个改动更新的一版顶替了，落的是新的那一版"),
+                false => format!("这次{what}被取消了"),
+            };
+            let e = Error::new("canceled", text);
             Err(e.with(json!({"entry": entry})))
         }
         _ => {

@@ -24,9 +24,10 @@ pub struct Store {
     /// What this process found main was put back from (`dropped.rs`), for
     /// the command to tell whoever runs it.
     dropped: RefCell<Vec<Value>>,
-    /// The highest queue number handed out by the write under way, to be
-    /// made durable once it has committed (`durable_entry`).
-    entry_pending: Cell<i64>,
+    /// The events up to this sequence number are to be made durable once
+    /// the write under way has committed: its answer leaves the center
+    /// (`hand_out`).
+    hand_out_pending: Cell<i64>,
     /// Whether this process has checked that the merges remembered were
     /// made under the merge rules there are now (`merges.rs`).
     pub(crate) rules_checked: Cell<bool>,
@@ -462,7 +463,7 @@ impl Store {
             db,
             refresh_errors: RefCell::default(),
             dropped: RefCell::default(),
-            entry_pending: Cell::default(),
+            hand_out_pending: Cell::default(),
             rules_checked: Cell::default(),
             main_branch,
         }
@@ -538,15 +539,22 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// The same for a queue number, which leaves the center in the answer
-    /// to whoever asked: an entry lost to a power cut would leave its number
-    /// to the next one, and the one told it would be speaking of another.
-    /// Inside a write it is done once the outermost write has committed.
-    pub fn durable_entry(&self, id: i64) -> Result<()> {
+    /// The answer of the write under way leaves the center, and must not be
+    /// lost to a power cut: a queue number handed out would be given again
+    /// to the next request, a request said to be canceled could land, a
+    /// version said to be put in place of another could come back as the
+    /// old one. Every such write says it with an event, so this is the same
+    /// line as for events (`events_durable`): everything up to the newest
+    /// event, made durable once the outermost write has committed. One wait
+    /// covers many, and the events read next need no wait of their own.
+    pub fn hand_out(&self, db: &Connection) -> Result<()> {
+        let newest: i64 =
+            db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
         if self.db.is_autocommit() {
-            return self.durable("queue_durable", id);
+            return self.durable_to(newest);
         }
-        self.entry_pending.set(self.entry_pending.get().max(id));
+        self.hand_out_pending
+            .set(self.hand_out_pending.get().max(newest));
         Ok(())
     }
 
@@ -575,9 +583,9 @@ impl Store {
                 Ok(value)
             });
             // Numbers of a write that did not commit were never handed out.
-            let pending = self.entry_pending.replace(0);
+            let pending = self.hand_out_pending.replace(0);
             let value = value?;
-            self.durable("queue_durable", pending)?;
+            self.durable_to(pending)?;
             return Ok(value);
         }
         // SQLite resolves a repeated savepoint name to the innermost one.

@@ -373,18 +373,6 @@ pub(crate) fn commit_close(
     Ok(canceled)
 }
 
-/// Close a change: nothing more will be published or landed for it.
-/// Requests to take back what it landed stay: that is in main, whatever
-/// becomes of the change. `unless_queued`: left open while a landing of it
-/// is asked for, which is then left to what comes of it.
-pub fn close(store: &Store, change: &str, reason: &str, unless_queued: bool) -> Result<Value> {
-    let canceled = store.write(|db| commit_close(db, change, reason, unless_queued))?;
-    for id in canceled {
-        queue::delete_cand_ref(store, id);
-    }
-    status(store, change)
-}
-
 pub fn changes(store: &Store, all: bool) -> Result<Value> {
     let filter = if all { "" } else { "WHERE c.state='open'" };
     let sql = format!(

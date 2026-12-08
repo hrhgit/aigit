@@ -66,7 +66,10 @@ fn entry_state(state: &str) -> &str {
 }
 
 pub(crate) fn entry_line(e: &Value) -> String {
-    let (n, state) = (&e["entry"], entry_state(s(&e["state"])));
+    let (n, mut state) = (&e["entry"], entry_state(s(&e["state"])));
+    if e["state"] == "canceled" && e["reason"] == "replaced" {
+        state = "被同一个改动更新的一版顶替了";
+    }
     if e["to"].is_string() {
         return format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"]));
     }
@@ -142,6 +145,9 @@ pub(crate) fn event_line(e: &Value) -> String {
         "rejected" => format!("第 {n} 号：{}", workdir::rejection(d)),
         "waiting" => format!("第 {n} 号：hook 说还要等。{}", s(&d["message"])),
         "noop" => format!("第 {n} 号：内容已经在主干里"),
+        "canceled" if d["reason"] == "replaced" => {
+            format!("第 {n} 号被同一个改动更新的一版顶替了，不再落")
+        }
         "canceled" => format!("第 {n} 号已取消"),
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
         "landings_dropped" => {

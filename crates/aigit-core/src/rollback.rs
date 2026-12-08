@@ -11,7 +11,7 @@
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
 use crate::names::{self, Who};
-use crate::queue::{Made, add, written};
+use crate::queue::{Made, add};
 use crate::store::{Store, event, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -67,22 +67,13 @@ pub(crate) fn prepare_enqueue(
 }
 
 /// Phase 2 of `rollback::enqueue`: pure-SQLite write transaction.
-pub(crate) fn commit_enqueue(store: &Store, db: &Connection, p: &PreparedRollback) -> Result<i64> {
-    let id = add(store, db, "", "", &p.message, 0)?;
+pub(crate) fn commit_enqueue(db: &Connection, p: &PreparedRollback) -> Result<i64> {
+    let id = add(db, "", "", &p.message, 0)?;
     let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
     db.execute(sql, params![id, p.target, p.main, p.who_text])?;
     let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main});
     event(db, "enqueued", None, data)?;
     Ok(id)
-}
-
-/// Ask for main to be put back to `to`, which has to be on main's
-/// first-parent line. Main as it is now is noted: what lands after that is
-/// left alone.
-pub fn enqueue(store: &Store, to: &str, message: &str, who: Option<Who>) -> Result<Value> {
-    let prep = prepare_enqueue(store, to, message, who)?;
-    let id = store.write(|db| commit_enqueue(store, db, &prep))?;
-    written(store, id)
 }
 
 /// A request to put main back: to which commit, and main when it was asked.

@@ -104,6 +104,22 @@ enum PreparedWrite {
 
 impl PreparedWrite {
     fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post)> {
+        let answer = self.commit_in(db)?;
+        // What the queue answers is on the disk before it is told.
+        if matches!(
+            self,
+            PreparedWrite::Enqueue { .. }
+                | PreparedWrite::Rollback(_)
+                | PreparedWrite::Revert(_)
+                | PreparedWrite::Cancel { .. }
+                | PreparedWrite::Retry { .. }
+        ) {
+            store.hand_out(db)?;
+        }
+        Ok(answer)
+    }
+
+    fn commit_in(&self, db: &Connection) -> Result<(Value, Post)> {
         match self {
             PreparedWrite::Publish(prep) => {
                 let added = publish::commit_publish(db, prep)?;
@@ -141,19 +157,19 @@ impl PreparedWrite {
                 message,
                 files,
             } => {
-                let id = queue::commit_enqueue(store, db, change, version, message, *files)?;
+                let id = queue::commit_enqueue(db, change, version, message, *files)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
                 Ok((out, Post::None))
             }
             PreparedWrite::Rollback(prep) => {
-                let id = rollback::commit_enqueue(store, db, prep)?;
+                let id = rollback::commit_enqueue(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
                 Ok((out, Post::None))
             }
             PreparedWrite::Revert(prep) => {
-                let id = queue::commit_revert(store, db, prep)?;
+                let id = queue::commit_revert(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
                 Ok((out, Post::None))
