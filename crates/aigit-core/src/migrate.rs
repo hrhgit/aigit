@@ -133,4 +133,68 @@ mod tests {
             assert!(has, "SCHEMA is missing migrated column {table}.{col}");
         }
     }
+
+    #[test]
+    fn schema_indexes_are_used_by_hot_query_plans() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let expected = [
+            "changes_state",
+            "queue_change",
+            "queue_candidate",
+            "reverts_landing",
+            "conflicts_b",
+        ];
+        for idx in expected {
+            let has: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has, "missing index {idx}");
+        }
+        let plan = |sql: &str| -> String {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            details.join(" | ")
+        };
+        assert!(
+            plan("SELECT id FROM changes WHERE state='open'").contains("changes_state"),
+            "{}",
+            plan("SELECT id FROM changes WHERE state='open'")
+        );
+        assert!(
+            plan("SELECT id FROM queue WHERE change_id='c1' ORDER BY id DESC LIMIT 1")
+                .contains("queue_change"),
+            "{}",
+            plan("SELECT id FROM queue WHERE change_id='c1' ORDER BY id DESC LIMIT 1")
+        );
+        assert!(
+            plan("UPDATE queue SET state='landed' WHERE candidate='abc' AND state<>'landed'")
+                .contains("queue_candidate"),
+            "{}",
+            plan("UPDATE queue SET state='landed' WHERE candidate='abc' AND state<>'landed'")
+        );
+        assert!(
+            plan("SELECT entry FROM reverts WHERE landing='abc'").contains("reverts_landing"),
+            "{}",
+            plan("SELECT entry FROM reverts WHERE landing='abc'")
+        );
+        let conf_plan = plan("SELECT a, b FROM conflicts WHERE a='c1' OR b='c1'");
+        assert!(
+            conf_plan.contains("conflicts_b") && !conf_plan.contains("SCAN conflicts"),
+            "{conf_plan}"
+        );
+        let res_plan = plan("SELECT id FROM changes WHERE id>='0000' AND id<'0001' LIMIT 2");
+        assert!(
+            res_plan.contains("SEARCH changes") && !res_plan.contains("SCAN changes"),
+            "{res_plan}"
+        );
+    }
 }

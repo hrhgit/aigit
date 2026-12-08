@@ -31,30 +31,34 @@ pub const KEY: &str = "aigit.preLand";
 /// How often a candidate may be rebuilt because main moved under it.
 const MAX_ATTEMPTS: i64 = 20;
 
+const ENTRY_SELECT: &str =
+    "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
+            q.main_at, q.attempts, q.enqueued, q.updated,
+            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0)
+     FROM queue q
+     LEFT JOIN reverts rv ON rv.entry=q.id
+     LEFT JOIN rollbacks rb ON rb.entry=q.id";
+
+fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let change: String = r.get(1)?;
+    let change = (!change.is_empty()).then_some(change);
+    Ok(json!({
+        "entry": r.get::<_, i64>(0)?, "change": change, "version": r.get::<_, String>(2)?,
+        "message": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?,
+        "detail": parsed(r.get(6)?), "candidate": r.get::<_, Option<String>>(7)?,
+        "main_at": r.get::<_, Option<String>>(8)?, "attempts": r.get::<_, i64>(9)?,
+        "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
+        "reverts": r.get::<_, Option<String>>(12)?,
+        "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
+        "files": r.get::<_, i64>(15)?,
+    }))
+}
+
 pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
+    let sql = format!("{ENTRY_SELECT} WHERE q.id=?1");
     Ok(db
-        .query_row(
-            "SELECT id, change_id, version, message, state, reason, detail, candidate, main_at, attempts, enqueued, updated,
-                    (SELECT landing FROM reverts WHERE entry=queue.id),
-                    (SELECT target FROM rollbacks WHERE entry=queue.id),
-                    (SELECT upto FROM rollbacks WHERE entry=queue.id), COALESCE(files, 0)
-             FROM queue WHERE id=?1",
-            [id],
-            |r| {
-                let change: String = r.get(1)?;
-                let change = (!change.is_empty()).then_some(change);
-                Ok(json!({
-                    "entry": r.get::<_, i64>(0)?, "change": change, "version": r.get::<_, String>(2)?,
-                    "message": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?,
-                    "detail": parsed(r.get(6)?), "candidate": r.get::<_, Option<String>>(7)?,
-                    "main_at": r.get::<_, Option<String>>(8)?, "attempts": r.get::<_, i64>(9)?,
-                    "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
-                    "reverts": r.get::<_, Option<String>>(12)?,
-                    "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
-                    "files": r.get::<_, i64>(15)?,
-                }))
-            },
-        )
+        .prepare_cached(&sql)?
+        .query_row([id], entry_from_row)
         .optional()?)
 }
 
@@ -66,11 +70,11 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
 
 /// The most recent queue entry of a change, in whatever state.
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
-    let sql = "SELECT MAX(id) FROM queue WHERE change_id=?1";
-    match one::<Option<i64>>(db, sql, [change])?.flatten() {
-        Some(id) => entry_json(db, id),
-        None => Ok(None),
-    }
+    let sql = format!("{ENTRY_SELECT} WHERE q.change_id=?1 ORDER BY q.id DESC LIMIT 1");
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row([change], entry_from_row)
+        .optional()?)
 }
 
 /// Inside a write: a new entry at the end of the line. Its number is made
@@ -279,13 +283,13 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
 pub fn list(store: &Store, all: bool) -> Result<Value> {
     let filter = match all {
         true => String::new(),
-        false => format!("WHERE state IN {}", listed(IN_LINE)),
+        false => format!("WHERE q.state IN {}", listed(IN_LINE)),
     };
-    let sql = format!("SELECT id FROM queue {filter} ORDER BY id");
-    let mut entries = vec![];
-    for id in crate::store::column(&store.db, &sql, [])? {
-        entries.extend(entry_json(&store.db, id)?);
-    }
+    let sql = format!("{ENTRY_SELECT} {filter} ORDER BY q.id");
+    let mut stmt = store.db.prepare_cached(&sql)?;
+    let entries: Vec<Value> = stmt
+        .query_map([], entry_from_row)?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(json!({"entries": entries}))
 }
 

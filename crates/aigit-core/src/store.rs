@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS changes(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'open', created INTEGER NOT NULL,
   closed INTEGER, close_reason TEXT);
+CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
 CREATE TABLE IF NOT EXISTS versions(
   commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
   tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
@@ -65,6 +66,7 @@ CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
+CREATE INDEX IF NOT EXISTS reverts_landing ON reverts(landing);
 CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL, who TEXT);
 CREATE TABLE IF NOT EXISTS dropped(
   landing TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
@@ -76,6 +78,7 @@ CREATE INDEX IF NOT EXISTS events_change ON events(change_id, seq);
 CREATE TABLE IF NOT EXISTS conflicts(
   a TEXT NOT NULL, b TEXT NOT NULL, a_version TEXT NOT NULL, b_version TEXT NOT NULL,
   paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
+CREATE INDEX IF NOT EXISTS conflicts_b ON conflicts(b);
 CREATE TABLE IF NOT EXISTS queue(
   id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
@@ -83,6 +86,8 @@ CREATE TABLE IF NOT EXISTS queue(
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
   files INTEGER, alarmed INTEGER);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
+CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
+CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
   base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,

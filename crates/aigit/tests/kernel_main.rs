@@ -250,6 +250,54 @@ fn a_center_made_by_an_older_version_gets_the_newer_table() {
     assert_eq!(tables(), 1);
 }
 
+// 旧版本建的中心缺少新增索引：打开时 `schema_mark` 不同，自动补建全部 5 条索引。
+#[test]
+fn an_older_center_gains_the_new_indexes_on_open() {
+    let lab = Lab::new("older-indexes");
+    let db_path = lab.data().join("state.db");
+    let expected = [
+        "changes_state",
+        "queue_change",
+        "queue_candidate",
+        "reverts_landing",
+        "conflicts_b",
+    ];
+    let present = || -> usize {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        expected
+            .iter()
+            .filter(|name| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                    [*name],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap()
+            })
+            .count()
+    };
+    assert_eq!(present(), expected.len());
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX changes_state;
+             DROP INDEX queue_change;
+             DROP INDEX queue_candidate;
+             DROP INDEX reverts_landing;
+             DROP INDEX conflicts_b;
+             PRAGMA user_version=1100204805;",
+        )
+        .unwrap();
+    assert_eq!(present(), 0);
+
+    lab.ok(&lab.repo(), &["ls"]);
+    assert_eq!(
+        present(),
+        expected.len(),
+        "opening an older center must recreate all 5 indexes"
+    );
+}
+
 // 发布记下了、这个目录没来得及记住就断了，之后别人又接着发了一版：作者再发布时，
 // 不把别人那一版当成自己的，也不拿自己的旧内容盖在它上面。
 #[test]

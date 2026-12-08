@@ -425,6 +425,35 @@ pub fn change_who(db: &Connection, change: &str) -> Result<Option<Who>> {
     }))
 }
 
+pub(crate) type OptWhoRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Build `Who` from joined optional columns (e.g. `LEFT JOIN versions`),
+/// returning `None` when no name is present.
+pub(crate) fn opt_who((name, email, machine, machine_id, agent): OptWhoRow) -> Option<Who> {
+    Some(Who {
+        name: name?,
+        email: email.unwrap_or_default(),
+        machine,
+        machine_id,
+        agent,
+    })
+}
+
+/// Build a change's `Who` from an optional joined latest-version `Who`,
+/// falling back to `changes.name` when no version row is present.
+pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
+    opt_who(row).unwrap_or_else(|| Who {
+        name: fallback_name.to_string(),
+        ..Who::default()
+    })
+}
+
 /// The `Who` of a recorded landing (preferring what was read from the landing
 /// commit on main, falling back to the version table for pre-migration rows).
 ///
@@ -438,24 +467,7 @@ pub fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
                       COALESCE(l.agent, v.agent)
                FROM landings l LEFT JOIN versions v ON v.commit_sha=l.version
                WHERE l.main_commit=?1";
-    type OptWho = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let Some((Some(name), email, machine, machine_id, agent)) = row::<OptWho>(db, sql, [landing])?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(Who {
-        name,
-        email: email.unwrap_or_default(),
-        machine,
-        machine_id,
-        agent,
-    }))
+    Ok(row::<OptWhoRow>(db, sql, [landing])?.and_then(opt_who))
 }
 
 #[cfg(test)]

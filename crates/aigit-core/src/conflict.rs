@@ -325,21 +325,43 @@ pub fn purge(db: &Connection) -> Result<()> {
 
 /// Current conflicts of one change, for display.
 pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
-    let sql = "SELECT CASE WHEN a=?1 THEN b ELSE a END, paths, since FROM conflicts WHERE a=?1 OR b=?1 ORDER BY since";
+    let sql = "SELECT CASE WHEN x.a=?1 THEN x.b ELSE x.a END, x.paths, x.since,
+                      c.title, c.name, v.name, v.email, v.machine, v.machine_id, v.agent
+               FROM conflicts x
+               LEFT JOIN changes c ON c.id = CASE WHEN x.a=?1 THEN x.b ELSE x.a END
+               LEFT JOIN versions v ON v.change_id = c.id
+                 AND v.seq = (SELECT MAX(seq) FROM versions WHERE change_id = c.id)
+               WHERE x.a=?1 OR x.b=?1
+               ORDER BY x.since";
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let mut out = vec![];
-    for (other, paths, since) in rows::<(String, String, i64)>(db, sql, [change])? {
+    for (other, paths, since, title, name, v_name, v_email, v_mach, v_mid, v_agent) in
+        rows::<Row>(db, sql, [change])?
+    {
         let paths: Value = serde_json::from_str(&paths)?;
         if other.is_empty() {
             out.push(json!({"with": null, "with_who": null, "paths": paths, "since": since}));
         } else {
-            let info = "SELECT title, name FROM changes WHERE id=?1";
-            let (title, name): (String, String) = row(db, info, [&other])?.unwrap_or_default();
-            let who = crate::names::change_who(db, &other)?.map(|w| w.to_json());
+            let who = name.as_ref().map(|fallback| {
+                crate::names::who_or_name((v_name, v_email, v_mach, v_mid, v_agent), fallback)
+                    .to_json()
+            });
             // `who` is the other change's author, as it has always been
             // here; `with_who` is the same, under the name events give it.
             out.push(json!({
-                "with": other, "title": title, "name": name, "who": who.clone(),
-                "with_who": who, "paths": paths, "since": since,
+                "with": other, "title": title.unwrap_or_default(), "name": name.unwrap_or_default(),
+                "who": who.clone(), "with_who": who, "paths": paths, "since": since,
             }));
         }
     }

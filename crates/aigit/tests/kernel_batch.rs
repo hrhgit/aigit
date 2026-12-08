@@ -93,3 +93,93 @@ fn a_landing_names_what_it_changes_on_main() {
     );
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
 }
+
+// 合并查询后 queue/list、changes、show、latest、status 在含冲突、撤回、回退与大写前缀时字段一致。
+#[test]
+fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
+    let lab = Lab::new("joined-queries");
+    let before = lab.main();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    let c = lab.connect("c");
+
+    // Land a's change, then revert it and roll back another landing so queue/list has all 3 entry shapes.
+    lab.set_line(&a, "f.txt", 2, "from-a");
+    assert_eq!(
+        lab.ok(&a, &["land", "-m", "land a"])["entry"]["state"],
+        "landed"
+    );
+    let landed_a = lab.main();
+    lab.settle();
+    assert_eq!(
+        lab.ok(&lab.repo(), &["revert", &landed_a])["entry"]["state"],
+        "landed"
+    );
+    lab.settle();
+
+    lab.set_line(&a, "f.txt", 4, "from-a-2");
+    assert_eq!(
+        lab.ok(&a, &["land", "-m", "land a 2"])["entry"]["state"],
+        "landed"
+    );
+    lab.settle();
+    assert_eq!(
+        lab.ok(&lab.repo(), &["revert", "--to", &before])["entry"]["state"],
+        "landed"
+    );
+    lab.settle();
+
+    // Two conflicting open changes b and c.
+    lab.set_line(&b, "f.txt", 6, "from-b");
+    lab.set_line(&c, "f.txt", 6, "from-c");
+    lab.ok(&b, &["publish"]);
+    lab.ok(&c, &["publish"]);
+    let (cb, cc) = (lab.change(&b), lab.change(&c));
+
+    // queue --all must preserve reverts / to / upto / change fields.
+    let q = lab.ok(&lab.repo(), &["queue", "ls", "--all"]);
+    let entries = q["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{q}");
+    assert!(entries[0]["reverts"].is_null() && entries[0]["to"].is_null());
+    assert_eq!(entries[1]["reverts"], landed_a.as_str());
+    assert_eq!(entries[3]["to"], before.as_str());
+    assert!(entries[3]["upto"].is_string());
+    assert!(entries[3]["change"].is_null());
+
+    // changes (open + all) must carry conflict counts and who.
+    let open = lab.ok(&lab.repo(), &["ls"]);
+    let open_list = open["changes"].as_array().unwrap();
+    for cid in [&cb, &cc] {
+        let item = open_list.iter().find(|x| x["id"] == cid.as_str()).unwrap();
+        assert_eq!(item["conflicts"], 1, "{item}");
+        assert!(item["who"]["name"].is_string(), "{item}");
+    }
+
+    // show / status / latest (including uppercase prefix) must agree.
+    let upper_prefix = cb[..10].to_ascii_uppercase();
+    let lat = lab
+        .request(json!({"op": "latest", "ids": [upper_prefix, cc, "zzzz"]}))
+        .json;
+    let items = lat["changes"].as_array().unwrap();
+    assert_eq!(items[0]["ok"], true, "{lat}");
+    assert_eq!(items[0]["change"]["id"], cb.as_str());
+    assert_eq!(items[1]["ok"], true, "{lat}");
+    assert_eq!(items[1]["change"]["id"], cc.as_str());
+    assert_eq!(items[2]["ok"], false);
+    assert_eq!(items[2]["error"], "invalid");
+
+    let shown_b = lab.ok(&b, &["show", &cb]);
+    assert_eq!(
+        shown_b["conflicts"].as_array().unwrap().len(),
+        1,
+        "{shown_b}"
+    );
+    assert_eq!(shown_b["conflicts"][0]["with"], cc.as_str());
+    assert_eq!(
+        shown_b["conflicts"][0]["who"],
+        shown_b["conflicts"][0]["with_who"]
+    );
+    assert_eq!(items[0]["change"], shown_b["change"]);
+    assert_eq!(items[0]["version"], shown_b["version"]);
+    assert_eq!(items[0]["versions"], shown_b["versions"]);
+}

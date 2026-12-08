@@ -1,11 +1,15 @@
 //! Duty 1: record the versions of a change and what each is based on.
+mod query;
+pub(crate) use query::status_in;
+pub use query::{LATEST_MAX, change_json, changes, latest, resolve, show, status, version_json};
+
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::queue;
 use crate::store::{
-    Store, column, event, failpoint, mark_stale, meta_get, now, one, parsed, rows, test_pause,
+    Store, column, event, failpoint, mark_stale, now, one, parsed, rows, test_pause,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 /// Change ids are lowercase hex, so they are safe inside ref names.
@@ -15,110 +19,6 @@ pub fn check_id(id: &str) -> Result<()> {
         return err("invalid", format!("改动号不合法：{id}"));
     }
     Ok(())
-}
-
-pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
-    Ok(db
-        .query_row(
-            "SELECT commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent FROM versions WHERE commit_sha=?1",
-            [sha],
-            |r| {
-                let name: String = r.get(5)?;
-                let email: String = r.get(6)?;
-                let who = crate::names::Who {
-                    name: name.clone(),
-                    email,
-                    machine: r.get(10)?,
-                    machine_id: r.get(11)?,
-                    agent: r.get(12)?,
-                };
-                Ok(json!({
-                    "commit": r.get::<_, String>(0)?, "change": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?,
-                    "tree": r.get::<_, String>(3)?, "base": r.get::<_, String>(4)?, "name": name,
-                    "who": who.to_json(),
-                    "title": r.get::<_, String>(7)?, "labels": parsed(r.get(8)?), "created": r.get::<_, i64>(9)?,
-                }))
-            },
-        )
-        .optional()?)
-}
-
-pub fn change_json(db: &Connection, id: &str) -> Result<Option<Value>> {
-    let found = db
-        .query_row("SELECT id, title, name, state, created, closed, close_reason FROM changes WHERE id=?1", [id], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
-                "state": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?,
-                "closed": r.get::<_, Option<i64>>(5)?, "close_reason": r.get::<_, Option<String>>(6)?,
-            }))
-        })
-        .optional()?;
-    let Some(mut value) = found else {
-        return Ok(None);
-    };
-    value["who"] = crate::names::change_who(db, id)?
-        .map(|w| w.to_json())
-        .unwrap_or(Value::Null);
-    Ok(Some(value))
-}
-
-/// Find a change by its id or a unique prefix of it.
-pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
-    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return err("invalid", format!("改动号不合法：{prefix}"));
-    }
-    let pattern = format!("{}%", prefix.to_ascii_lowercase());
-    let sql = "SELECT id FROM changes WHERE id LIKE ?1 LIMIT 2";
-    let mut ids = column::<String>(db, sql, [pattern])?;
-    match ids.len() {
-        1 => Ok(ids.remove(0)),
-        0 => err("not_found", format!("没有改动 {prefix}")),
-        _ => err("ambiguous", format!("{prefix} 对应不止一个改动，多写几位")),
-    }
-}
-
-/// Everything a work directory wants to know about its change.
-pub fn status(store: &Store, change: &str) -> Result<Value> {
-    let machine = store.machine_id()?;
-    let merge_rules = store.merge_rules_fingerprint()?;
-    status_in(&store.db, change, &machine, &merge_rules)
-}
-
-/// Pure-SQLite view of `status` for use inside write transactions (no git or
-/// nested `machine_id` writes).
-pub(crate) fn status_in(
-    db: &Connection,
-    change: &str,
-    machine: &str,
-    merge_rules: &str,
-) -> Result<Value> {
-    let main = meta_get(db, "last_main")?;
-    let latest = conflict::latest(db, change)?;
-    let version = match &latest {
-        Some(l) => version_json(db, &l.version)?,
-        None => None,
-    };
-    let sql = "SELECT COUNT(*) FROM versions WHERE change_id=?1";
-    let count: Option<i64> = one(db, sql, [change])?;
-    let sql = "SELECT l.version, l.main_commit, r.main_commit FROM landings l
-         LEFT JOIN reverted r ON r.landing=l.main_commit WHERE l.change_id=?1 ORDER BY l.rowid";
-    let mut landed = vec![];
-    for (version, at, reverted) in rows::<(String, String, Option<String>)>(db, sql, [change])? {
-        let who = crate::names::landing_who(db, &at)?.map(|w| w.to_json());
-        landed.push(json!({"version": version, "main": at, "reverted": reverted, "who": who}));
-    }
-    Ok(json!({
-        "change": change_json(db, change)?,
-        "version": version,
-        "versions": count,
-        "main": main,
-        "machine": machine,
-        "merge_rules": merge_rules,
-        "behind": latest.as_ref().is_some_and(|l| Some(&l.base) != main.as_ref()),
-        "conflicts": conflict::of_change(db, change)?,
-        "queue": queue::last_entry(db, change)?,
-        "landed": landed,
-    }))
 }
 
 /// Validated git-side facts for `publish`, prepared outside any SQLite write lock.
@@ -371,102 +271,6 @@ pub(crate) fn commit_close(
     event(db, "closed", Some(change), json!({"reason": reason}))?;
     conflict::purge(db)?;
     Ok(canceled)
-}
-
-pub fn changes(store: &Store, all: bool) -> Result<Value> {
-    let filter = if all { "" } else { "WHERE c.state='open'" };
-    let sql = format!(
-        "SELECT c.id, c.title, c.name, c.state, c.created,
-                (SELECT COUNT(*) FROM versions v WHERE v.change_id=c.id),
-                (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id
-                   AND l.main_commit NOT IN (SELECT landing FROM reverted)),
-                (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id OR x.b=c.id)
-         FROM changes c {filter} ORDER BY c.created, c.id"
-    );
-    type Change = (String, String, String, String, i64, i64, i64, i64);
-    let mut found = vec![];
-    let all = rows::<Change>(&store.db, &sql, [])?;
-    for (id, title, name, state, created, versions, landed, conflicts) in all {
-        let who = crate::names::change_who(&store.db, &id)?.map(|w| w.to_json());
-        found.push(json!({
-            "id": id, "title": title, "name": name, "who": who, "state": state, "created": created,
-            "versions": versions, "landed": landed, "conflicts": conflicts,
-        }));
-    }
-    Ok(json!({"changes": found}))
-}
-
-/// The most ids one `latest` request takes.
-pub const LATEST_MAX: usize = 1000;
-
-/// The newest version of each of a batch of changes, in the order asked,
-/// like `git cat-file --batch`: one item per id, and an id that names no
-/// change is said so in its own item (`ok` false, `error`, `message`)
-/// without failing the others. An item that is found has what `show` has
-/// of it but the history: `change`, `version` (the newest), `versions` (how
-/// many) and `dir`. The whole request fails only when it is not a list of
-/// ids, or is longer than `LATEST_MAX`.
-pub fn latest(store: &Store, ids: Option<&Value>) -> Result<Value> {
-    let Some(ids) = ids.and_then(Value::as_array) else {
-        return err("usage", "请求要写 ids：改动号的列表");
-    };
-    if ids.len() > LATEST_MAX {
-        let text = format!("一次最多问 {LATEST_MAX} 个改动，这次是 {} 个", ids.len());
-        return err("usage", text);
-    }
-    let db = &store.db;
-    let mut items = Vec::with_capacity(ids.len());
-    for id in ids {
-        let found = match id.as_str() {
-            Some(text) => resolve(db, text),
-            None => err("usage", "ids 里要写字符串"),
-        };
-        let change = match found {
-            Ok(change) => change,
-            Err(e) => {
-                let item = json!({"id": id, "ok": false, "error": e.code, "message": e.message});
-                items.push(item);
-                continue;
-            }
-        };
-        let version = match conflict::latest(db, &change)? {
-            Some(l) => version_json(db, &l.version)?,
-            None => None,
-        };
-        let count: Option<i64> = one(
-            db,
-            "SELECT COUNT(*) FROM versions WHERE change_id=?1",
-            [&change],
-        )?;
-        let dir = one(db, "SELECT dir FROM origins WHERE change_id=?1", [&change])?;
-        items.push(json!({
-            "id": id, "ok": true,
-            "change": change_json(db, &change)?,
-            "version": version,
-            "versions": count,
-            "dir": dir.map(parsed).unwrap_or(Value::Null),
-        }));
-    }
-    Ok(json!({"changes": items}))
-}
-
-/// One change with all its versions.
-pub fn show(store: &Store, id: &str) -> Result<Value> {
-    let change = resolve(&store.db, id)?;
-    let sql = "SELECT commit_sha FROM versions WHERE change_id=?1 ORDER BY seq";
-    let mut versions = vec![];
-    for sha in column::<String>(&store.db, sql, [&change])? {
-        versions.extend(version_json(&store.db, &sha)?);
-    }
-    let dir = one(
-        &store.db,
-        "SELECT dir FROM origins WHERE change_id=?1",
-        [&change],
-    )?;
-    let mut out = status(store, &change)?;
-    out["all_versions"] = json!(versions);
-    out["dir"] = dir.map(parsed).unwrap_or(Value::Null);
-    Ok(out)
 }
 
 /// The sequence number of the newest event; 0 when there is none. Before it
