@@ -91,12 +91,37 @@ fn fresh_reruns_without_the_cache_and_the_note_follows_the_result() {
         "other plugin note must not trigger duplicate tests: pass"
     );
 
-    // Land a breaking change: failure note includes structured `culprit: <full-commit>`.
-    let w = lab.connect("break-note");
+    // External verdict flip makes the failure flaky: note has no `culprit:` line.
+    let w = lab.connect("flaky-note");
     fs::write(lab.root.join("verdict"), "fail\n").unwrap();
+    let flaky_main = lab.land_file(&w, "a/touch.txt", "x\n");
+    let r = lab.test_run(false);
+    assert_eq!(r["passed"], false, "{r}");
+    let flaky_note = note(&lab, &flaky_main);
+    assert!(
+        !flaky_note.contains("culprit:"),
+        "flaky note must not carry culprit: {flaky_note}"
+    );
+    let parsed = aigit_plugin_kit::notes::parse_tests_note(&flaky_note).unwrap();
+    assert_eq!(parsed.outcome, aigit_plugin_kit::notes::TestsOutcome::Fail);
+    assert!(parsed.culprits.is_empty(), "{parsed:?}");
+}
+
+#[test]
+fn failing_note_writes_structured_culprit_commit() {
+    let lab = Lab::new("structured-culprit");
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-test.block.a.cmd", "test ! -f a/broken.txt"],
+    );
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.paths", "a/"]);
+
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let w = lab.connect("break-note");
     let culprit = lab.land_file(&w, "a/broken.txt", "boom\n");
     let r = lab.test_run(false);
     assert_eq!(r["passed"], false, "{r}");
+
     let fail_note = note(&lab, &culprit);
     assert!(
         fail_note.contains(&format!("culprit: {culprit}")),
