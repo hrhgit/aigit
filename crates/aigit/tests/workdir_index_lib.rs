@@ -1,7 +1,7 @@
 //! The same commands, with the git library and with one git per question
 //! (`AIGIT_NO_LIB`), leave the same files, indexes and history: what the
 //! library does in the process instead of a git (the tree of the
-//! directory's own index, docs/core/performance.md) changes nothing.
+//! directory's own index, docs/core/performance/write-tree.md) changes nothing.
 //! docs/core/acceptance.md #25.
 mod common;
 

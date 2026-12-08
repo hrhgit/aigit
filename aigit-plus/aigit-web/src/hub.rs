@@ -307,7 +307,7 @@ impl Hub {
         stream.write_all(head.as_bytes())?;
         stream.write_all(b"retry: 2000\n\n")?;
         // 浏览器记住的序号：没给就从现在起。比服务知道的还大（中心丢了还没交出去的最后
-        // 几个事件，见 docs/plugins/README.md）就从服务知道的起。
+        // 几个事件，见 docs/plugins/on-event.md）就从服务知道的起。
         let mut sent = since.map_or(seq, |s| s.min(seq));
         let (missed, error) = read_events(&self.source, sent, Some(seq));
         for e in &missed {
