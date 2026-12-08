@@ -49,6 +49,7 @@ pub fn build(raw: &Raw, now: i64) -> Value {
         raw,
         now,
         changes: changes.as_ref(),
+        landings: landings.as_ref(),
     };
     let (machines, conflicts) = dirs::build(&ctx, dirs.as_ref());
     let main = main_line::build(&ctx, queue.as_ref(), landings.as_ref());
@@ -73,6 +74,7 @@ pub(crate) struct Ctx<'a> {
     pub raw: &'a Raw,
     pub now: i64,
     pub changes: Option<&'a Value>,
+    pub landings: Option<&'a Value>,
 }
 
 impl Ctx<'_> {
@@ -128,6 +130,50 @@ impl Ctx<'_> {
             "change": change, "title": self.title(change), "who": who, "who_text": text,
             "dir": self.dir_of(change),
         })
+    }
+
+    /// 按提交号或改动号从主干落地表（含补查表）找一条落地记录。
+    pub fn landing_by(&self, commit: Option<&str>, change: Option<&str>) -> Option<&Value> {
+        let list = self.landings.and_then(Value::as_array);
+        if let Some(c) = commit {
+            if let Some(hit) = list.into_iter().flatten().find(|l| l["commit"] == c) {
+                return Some(hit);
+            }
+            if let Some(hit) = self.raw.culprit_landings.get(c) {
+                return Some(hit);
+            }
+        }
+        let ch = change?;
+        list.into_iter()
+            .flatten()
+            .find(|l| l["change"] == ch)
+            .or_else(|| {
+                self.raw
+                    .culprit_landings
+                    .values()
+                    .find(|l| l["change"] == ch)
+            })
+    }
+
+    /// 改动的简短样子；改动已关闭不在开放表里时，用主干落地记录补全标题与三段名字。
+    pub fn brief_with_landing(&self, change: &str, landing: Option<&Value>) -> Value {
+        let mut brief = self.brief(change);
+        if let Some(l) = landing {
+            if brief["who"].is_null() && !l["who"].is_null() {
+                let text = who_text(&l["who"], l["author"].as_str().unwrap_or(""));
+                brief["who"] = l["who"].clone();
+                brief["who_text"] = json!(text);
+            } else if brief["who_text"].as_str().unwrap_or("").is_empty()
+                && let Some(author) = l["author"].as_str()
+                && !author.is_empty()
+            {
+                brief["who_text"] = json!(author);
+            }
+            if brief["title"].is_null() && !l["subject"].is_null() {
+                brief["title"] = l["subject"].clone();
+            }
+        }
+        brief
     }
 }
 

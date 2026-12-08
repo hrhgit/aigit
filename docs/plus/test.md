@@ -59,9 +59,21 @@
 |---|---|
 | `aigit test install` | 经 `aigit plugin add test --on-event` 把 `test` 登记到 `aigit.onEvent`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event` 从 `aigit.onEvent` 撤掉 `test`（加 `--json` 输出 `ok`、`installed`、`changed`） |
-| `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令” |
+| `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，每块都重跑，跑出来的照样存进缓存）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
+
+### `aigit test status --json` 契约
+
+字段只加不改：
+
+- 顶层：`ok`、`configured`、`installed`、`mode`、`main`、`last_tested`、`last_passed`、`running`、`untested`、`failures`、`held`、`alarms`、`notice`。
+- `running`：后台在跑时为对象 `{"pid", "commit", "phase", "block", "started_at", "target_commit"?}`（`phase` 为 `starting`、`testing`、`bisecting` 等；`target_commit` 仅在二分/确认时给出），否则为 `null`。
+- `untested`：`{"count", "commits": [...]}`。
+- `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`，按单个测试失败时附 `failed_tests`。
+  - `culprit`：找不到或时好时坏时为 `null`；找到时为**对象** `{"commit", "change", "dir", "external"}`（`commit` 是完整提交号，`change` 与 `dir` 找不到时为 `null`，`external` 为 `true` 表示非落地提交）。
+- `held[]`：`{"dir", "key", "todo", "paths", "text", "reason", "since", "block", "commit", "change"}`。
+- `alarms[]`：`{"kind", "text", "since", "block", "subsequent_failures", "culprit_commit"}`，按种类附 `gone_tests`/`skipped_tests`/`added_tests`（`tests_gone`）或 `files: [{"path", "source", "since"}]`（`uncovered`）。`kind` 取值：`failing`、`report_error`、`tests_gone`、`uncovered`。
 
 ## 配置
 

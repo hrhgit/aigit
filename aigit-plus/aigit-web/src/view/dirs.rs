@@ -210,9 +210,16 @@ pub fn crosscheck(ctx: &Ctx) -> Value {
     let hits = cc["hits"].as_array().into_iter().flatten();
     let active = hits.filter(|h| h["active"] == true).map(|h| {
         let change = h["change"].as_str().unwrap_or("");
-        let other = h["other"].as_str().unwrap_or("");
+        let a = ctx.brief_with_landing(change, ctx.landing_by(h["landing"].as_str(), Some(change)));
+        let b = h["other"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |other| {
+                let landing = ctx.landing_by(h["other_landing"].as_str(), Some(other));
+                ctx.brief_with_landing(other, landing)
+            });
         json!({
-            "a": ctx.brief(change), "b": ctx.brief(other), "kind": h["kind"], "key": h["key"],
+            "a": a, "b": b, "kind": h["kind"], "key": h["key"],
             "file": h["at"]["file"], "text": h["text"], "since": h["first_seen"],
         })
     });

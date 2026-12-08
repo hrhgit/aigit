@@ -120,15 +120,19 @@ function renderMain() {
   let html = "";
   const t = m.tests;
   if (t) {
-    const word = { pass: "测试通过", fail: "测试坏了", unknown: "测试结果不明" }[t.state] || esc(t.state);
+    const word = { pass: "测试通过", fail: "测试坏了", flaky: "测试时好时坏", unknown: "测试结果不明" }[t.state] || esc(t.state);
     const running = t.running ? `<span class="chip">在测 ${esc(short(t.running.commit))}</span>` : "";
     const untested = t.untested ? `<span class="chip">${t.untested} 个没测</span>` : "";
     html += `<div class="tests ${esc(t.state)}"><span class="big">${word}</span>
       <span class="muted mono">${esc(short(t.tested))}</span>${running}${untested}
       <span class="muted">${t.source === "note" ? "（来自主干上的说明）" : ""}</span></div>`;
     for (const f of t.failures || []) {
+      if (f.state === "flaky") {
+        html += `<div class="item"><span class="chip warn">${esc(f.block)}</span> 时好时坏（不怪某次落地）</div>`;
+        continue;
+      }
       const c = f.culprit_landing;
-      const where = c && c.change ? `坏在 ${who(c.change)}` : c ? `坏在 <code>${esc(short(c.commit))}</code>` : "还没找到是哪次落地";
+      const where = c && c.change ? `坏在 ${who(c.change)}` : c && c.external ? `坏在非落地提交 <code>${esc(short(c.commit))}</code>` : c ? `坏在 <code>${esc(short(c.commit))}</code>` : "还没找到是哪次落地";
       const fixer = c && c.fixer ? `，<b>${esc(c.fixer.who_text || c.fixer.dir || "")}</b> 在修` : "，没人在修";
       html += `<div class="item"><span class="chip bad">${esc(f.block)}</span> ${where}${fixer}
         <span class="muted">连续 ${esc(f.subsequent_failures)} 次</span></div>`;

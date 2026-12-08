@@ -480,7 +480,11 @@ fn closed_landing_who_old_culprit_and_upstream_plugin_are_shown() {
             "last_tested": lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]),
             "last_passed": null, "running": null, "untested": {"count": 0},
             "alarms": [], "held": [],
-            "failures": [{"block": "unit", "state": "failing", "culprit": old_landing, "subsequent_failures": 3, "updated_at": 20}]
+            "failures": [{
+                "block": "unit", "state": "failing",
+                "culprit": {"commit": old_landing, "change": a_change, "dir": a.to_string_lossy(), "external": false},
+                "subsequent_failures": 3, "updated_at": 20
+            }]
         })
         .to_string(),
     );

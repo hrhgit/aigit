@@ -173,6 +173,19 @@ impl Lab {
             .to_string()
     }
 
+    /// 装一个真的工作区插件（按源码变化编译一次后放进本测试的 bin）。
+    pub fn real_plugin(&self, package: &str, bin: &str) {
+        let built = aigit_plugin_kit::testing::build_bin(Path::new(WEB), package, bin);
+        let dst = self
+            .root
+            .join("bin")
+            .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        let _ = fs::remove_file(&dst);
+        if fs::hard_link(&built, &dst).is_err() {
+            fs::copy(&built, &dst).unwrap();
+        }
+    }
+
     /// 装一个假插件 `aigit-<name>`：`status` 输出 `status.json` 文件里的内容，别的什么也不做。
     /// 改那个文件就是改它的状态。
     pub fn fake_plugin(&self, name: &str, status: &str) -> PathBuf {

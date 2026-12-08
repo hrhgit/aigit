@@ -85,12 +85,16 @@ fn tests(ctx: &Ctx, landings: Option<&Value>) -> Value {
                 if let Some(obj) = f.as_object_mut() {
                     obj.remove("output_tail");
                 }
-                f["culprit_landing"] = culprit(ctx, &landings, f["culprit"].as_str());
+                f["culprit_landing"] = culprit(ctx, &landings, &f["culprit"]);
                 f
             })
             .collect();
-        let state = if !failures.is_empty() {
+        let has_failing = failures.iter().any(|f| f["state"] != "flaky");
+        let has_flaky = failures.iter().any(|f| f["state"] == "flaky");
+        let state = if has_failing {
             "fail"
+        } else if has_flaky {
+            "flaky"
         } else if !t["last_tested"].is_null() && t["last_tested"] == t["last_passed"] {
             "pass"
         } else {
@@ -115,32 +119,34 @@ fn tests(ctx: &Ctx, landings: Option<&Value>) -> Value {
     })
 }
 
-/// 把测坏的落地提交对上改动，再看谁在修：改动还开着，就是交上它的那个目录。
-fn culprit(ctx: &Ctx, landings: &[&Value], commit: Option<&str>) -> Value {
-    let Some(commit) = commit else {
+/// 把测坏的落地提交（`aigit-test` 的 `culprit` 对象）对上改动，再看谁在修：改动还开着，就是交上它的那个目录。
+fn culprit(ctx: &Ctx, landings: &[&Value], culprit: &Value) -> Value {
+    let Some(commit) = culprit["commit"].as_str() else {
         return Value::Null;
     };
+    let external = culprit["external"].as_bool().unwrap_or(false);
     let landing = landings
         .iter()
         .copied()
         .find(|c| c["commit"] == commit)
         .or_else(|| ctx.raw.culprit_landings.get(commit));
-    let change = landing.and_then(|c| c["change"].as_str());
+    let change = culprit["change"]
+        .as_str()
+        .or_else(|| landing.and_then(|c| c["change"].as_str()));
     let Some(change) = change else {
-        return json!({"commit": commit, "change": null, "fixer": null});
+        return json!({"commit": commit, "change": null, "external": external, "fixer": null});
     };
-    let mut brief = ctx.brief(change);
-    if let Some(l) = landing {
-        if brief["who"].is_null() && !l["who"].is_null() {
-            let text = super::who_text(&l["who"], l["author"].as_str().unwrap_or(""));
-            brief["who"] = l["who"].clone();
-            brief["who_text"] = json!(text);
-        }
-        if brief["title"].is_null() && !l["subject"].is_null() {
-            brief["title"] = l["subject"].clone();
-        }
+    let mut brief = ctx.brief_with_landing(change, landing);
+    if brief["dir"].is_null() && !culprit["dir"].is_null() {
+        brief["dir"] = culprit["dir"].clone();
     }
     let open = ctx.change(change).is_some_and(|c| c["state"] == "open");
     let fixer = if open { ctx.brief(change) } else { Value::Null };
-    json!({"commit": commit, "change": brief, "subject": landing.map(|c| c["subject"].clone()), "fixer": fixer})
+    json!({
+        "commit": commit,
+        "change": brief,
+        "subject": landing.map(|c| c["subject"].clone()),
+        "external": external,
+        "fixer": fixer,
+    })
 }

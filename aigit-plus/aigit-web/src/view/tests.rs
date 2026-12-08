@@ -237,7 +237,11 @@ fn closed_landing_keeps_three_part_who_and_old_culprit_finds_open_fixer() {
             "ok": true, "installed": true, "configured": true,
             "last_tested": "m2", "last_passed": null, "running": null, "untested": {"count": 0},
             "alarms": [], "held": [],
-            "failures": [{"block": "unit", "state": "failing", "culprit": "old-culprit", "subsequent_failures": 5, "updated_at": 10}]
+            "failures": [{
+                "block": "unit", "state": "failing",
+                "culprit": {"commit": "old-culprit", "change": A, "dir": "/w/a", "external": false},
+                "subsequent_failures": 5, "updated_at": 10
+            }]
         })),
     );
 
@@ -249,6 +253,7 @@ fn closed_landing_keeps_three_part_who_and_old_culprit_finds_open_fixer() {
     let cl = &v["main"]["tests"]["failures"][0]["culprit_landing"];
     assert_eq!(cl["commit"], "old-culprit");
     assert_eq!(cl["change"]["change"], A);
+    assert_eq!(cl["external"], false);
     assert_eq!(
         cl["fixer"]["change"], A,
         "旧回归对应的开放改动应被认出为 fixer：{v}"
@@ -260,6 +265,115 @@ fn closed_landing_keeps_three_part_who_and_old_culprit_finds_open_fixer() {
             .iter()
             .all(|d| d["kind"] != "tests_failing"),
         "有人在修时不该误报 tests_failing 决策：{v}"
+    );
+}
+
+#[test]
+fn flaky_test_is_not_failing_and_external_culprit_is_recognized() {
+    let mut raw = raw();
+    raw.plugins.insert(
+        "test".into(),
+        PluginState::Ok(json!({
+            "ok": true, "installed": true, "configured": true,
+            "last_tested": "m2", "last_passed": "m1", "running": null, "untested": {"count": 0},
+            "alarms": [], "held": [],
+            "failures": [{
+                "block": "unit", "state": "flaky", "culprit": null,
+                "subsequent_failures": 0, "updated_at": 10
+            }]
+        })),
+    );
+    let v = build(&raw, 1000);
+    assert_eq!(v["main"]["tests"]["state"], "flaky", "{v}");
+    assert!(
+        v["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["kind"] != "tests_failing"),
+        "时好时坏不应生成 tests_failing 决策卡：{v}"
+    );
+
+    raw.plugins.insert(
+        "test".into(),
+        PluginState::Ok(json!({
+            "ok": true, "installed": true, "configured": true,
+            "last_tested": "m2", "last_passed": "m1", "running": null, "untested": {"count": 0},
+            "alarms": [], "held": [],
+            "failures": [{
+                "block": "unit", "state": "failing",
+                "culprit": {"commit": "deadbeef1234", "change": null, "dir": null, "external": true},
+                "subsequent_failures": 2, "updated_at": 20
+            }]
+        })),
+    );
+    let v2 = build(&raw, 1000);
+    assert_eq!(v2["main"]["tests"]["state"], "fail");
+    let cl = &v2["main"]["tests"]["failures"][0]["culprit_landing"];
+    assert_eq!(cl["commit"], "deadbeef1234");
+    assert_eq!(cl["change"], Value::Null);
+    assert_eq!(cl["external"], true);
+    let dec = v2["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["kind"] == "tests_failing")
+        .expect("非落地提交损坏应生成 tests_failing 决策卡");
+    assert!(dec["title"].as_str().unwrap().contains("deadbeef"), "{dec}");
+}
+
+#[test]
+fn crosscheck_null_other_maps_to_null_and_closed_other_uses_landing_brief() {
+    let mut raw = raw();
+    let closed_id = "cccccccccccccccccccccccccccccccc";
+    let closed_who = json!({
+        "name": "alice", "email": "a@example.com",
+        "machine": "laptop", "machine_id": "m1", "agent": "claude/5f3a9b"
+    });
+    raw.landings = Some(Ok(json!([
+        {
+            "commit": "m2", "time": 9, "author": "alice", "subject": "closed landing",
+            "change": closed_id, "version": "vc", "who": closed_who, "note": null
+        },
+    ])));
+    raw.plugins.insert(
+        "crosscheck".into(),
+        PluginState::Ok(json!({
+            "ok": true, "installed": true, "alarms": [], "held": [],
+            "hits": [
+                {
+                    "kind": "unique", "rule": "err", "key": "E100",
+                    "change": A, "other": null, "other_landed": true,
+                    "at": {"file": "f.txt", "line": 1, "text": "E100"},
+                    "other_at": {"file": "f.txt", "line": 1, "text": "E100"},
+                    "first_seen": 10, "last_seen": 10, "active": true,
+                    "text": "和主干重号"
+                },
+                {
+                    "kind": "name", "rule": null, "key": "foo",
+                    "change": B, "other": closed_id, "other_landed": true,
+                    "other_landing": "m2",
+                    "at": {"file": "f.txt", "line": 2, "text": "foo()"},
+                    "other_at": {"file": "lib.rs", "line": 1, "text": "fn foo()"},
+                    "first_seen": 20, "last_seen": 20, "active": true,
+                    "text": "foo 被删了"
+                },
+            ]
+        })),
+    );
+    let v = build(&raw, 1000);
+    let cc = v["crosscheck"].as_array().unwrap();
+    assert_eq!(cc.len(), 2, "{cc:?}");
+    assert_eq!(cc[0]["a"]["change"], A);
+    assert_eq!(cc[0]["b"], Value::Null, "other: null 应映射为 null：{cc:?}");
+    assert_eq!(cc[1]["b"]["change"], closed_id);
+    assert_eq!(
+        cc[1]["b"]["title"], "closed landing",
+        "已关闭改动应从主干落地补全标题：{cc:?}"
+    );
+    assert_eq!(
+        cc[1]["b"]["who_text"], "alice@laptop/claude#5f3a",
+        "已关闭改动应从主干落地补全三段名字：{cc:?}"
     );
 }
 

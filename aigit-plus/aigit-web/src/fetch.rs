@@ -245,11 +245,9 @@ impl Source {
         raw
     }
 
-    /// 补查不在最近 N 次落地里的 `aigit-test` 故障 culprit 提交，避免旧回归误报“没人在修”。
+    /// 补查不在最近 N 次落地里的提交：`aigit-test` 的故障 culprit，以及 `aigit-crosscheck`
+    /// 指向已关闭改动的 `other_landing`，避免旧回归误报“没人在修”或交叉检查丢标题/名字。
     fn fetch_culprits(&self, raw: &mut Raw, cache: &mut Cache) {
-        let Some(PluginState::Ok(test)) = raw.plugins.get("test") else {
-            return;
-        };
         let recent: BTreeSet<String> = raw
             .landings
             .as_ref()
@@ -259,24 +257,43 @@ impl Source {
             .flatten()
             .filter_map(|c| c["commit"].as_str().map(str::to_string))
             .collect();
-        for f in test["failures"].as_array().into_iter().flatten() {
-            let Some(commit) = f["culprit"].as_str() else {
-                continue;
-            };
-            if recent.contains(commit)
+        let mut needed: Vec<String> = vec![];
+        if let Some(PluginState::Ok(test)) = raw.plugins.get("test") {
+            for f in test["failures"].as_array().into_iter().flatten() {
+                if let Some(commit) = f["culprit"]["commit"].as_str() {
+                    needed.push(commit.to_string());
+                }
+            }
+        }
+        if let Some(PluginState::Ok(cc)) = raw.plugins.get("crosscheck") {
+            for h in cc["hits"].as_array().into_iter().flatten() {
+                if h["active"] != true {
+                    continue;
+                }
+                let closed = h["other"]
+                    .as_str()
+                    .is_some_and(|id| !raw.shows.contains_key(id));
+                if closed && let Some(commit) = h["other_landing"].as_str() {
+                    needed.push(commit.to_string());
+                }
+            }
+        }
+        for commit in needed {
+            if recent.contains(&commit)
+                || raw.culprit_landings.contains_key(&commit)
                 || !(4..=64).contains(&commit.len())
                 || !commit.bytes().all(|b| b.is_ascii_hexdigit())
             {
                 continue;
             }
-            let entry = match cache.culprits.get(commit) {
+            let entry = match cache.culprits.get(&commit) {
                 Some(v) => Some(v.clone()),
-                None => self.landing_of(commit).ok().flatten().inspect(|v| {
-                    cache.culprits.insert(commit.to_string(), v.clone());
+                None => self.landing_of(&commit).ok().flatten().inspect(|v| {
+                    cache.culprits.insert(commit.clone(), v.clone());
                 }),
             };
             if let Some(v) = entry {
-                raw.culprit_landings.insert(commit.to_string(), v);
+                raw.culprit_landings.insert(commit, v);
             }
         }
     }

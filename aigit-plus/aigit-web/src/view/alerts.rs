@@ -102,15 +102,17 @@ fn decisions(ctx: &Ctx, alarms: &[Value], main: &Value) -> Vec<Value> {
             ],
         ));
     }
-    // 主干测坏了，又找不到是哪次落地、或者那个改动已经没人在做了。
+    // 主干测坏了，又找不到是哪次落地、或者那个改动已经没人在做了。时好时坏（flaky）不怪某次落地，不报此决策卡。
     let tests = &main["tests"];
     for f in tests["failures"].as_array().into_iter().flatten() {
-        if !f["culprit_landing"]["fixer"].is_null() {
+        if f["state"] == "flaky" || !f["culprit_landing"]["fixer"].is_null() {
             continue;
         }
         let block = f["block"].as_str().unwrap_or("?");
         let culprit = &f["culprit_landing"]["commit"];
+        let external = f["culprit_landing"]["external"] == true;
         let what = match culprit.as_str() {
+            Some(c) if external => format!("坏在非落地提交 {}", crate::short_id(c)),
             Some(c) => format!("坏在 {}，那个改动已经没人在做", crate::short_id(c)),
             None => "还没找到是哪次落地".to_string(),
         };
