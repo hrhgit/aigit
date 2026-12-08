@@ -222,20 +222,6 @@ fn in_place_replacement_cancels_superseded_server_entry() {
         .unwrap();
     assert_eq!(e1["state"], "canceled", "服务器上的旧排队项必须取消：{q2}");
 
-    // 场景 A2：v1 送上服务器后被 v2 原位替换，随后本机取消 v2（v2 不再入队）-> v1 仍必须被取消且不落地。
-    let w = World::new("replace-canceled");
-    let a = w.machine("alpha");
-    w.edit(&a, "f0.txt", 1, "v1");
-    land(&w, &a);
-    w.sync(&a);
-    w.edit(&a, "f0.txt", 1, "v2");
-    land(&w, &a);
-    let entry = w.local_entries(&a)[0]["entry"].to_string();
-    w.ok(&a.repo, &["queue", "cancel", &entry]);
-    w.sync(&a);
-    w.server_queue_run();
-    assert!(w.server_landings().is_empty(), "v1 取消后绝不能落地");
-
     // 场景 B：v1 送上服务器后被 v2 原位替换并正常同步 -> v1 取消，只有 v2 落地。
     let w = World::new("replace-land");
     let a = w.machine("alpha");
@@ -257,8 +243,24 @@ fn in_place_replacement_cancels_superseded_server_entry() {
     assert!(!landings.contains(&v1), "v1 不应落地：{landings:?}");
     assert_eq!(landings, vec![v2], "应只落 v2");
     assert_eq!(local_states(&w, &a), ["landed"]);
+}
 
-    // 场景 C：本机原位换版但还没来得及跑 local_queue_run/pre-land，同步就跑了 -> 同样取消服务器上的 v1。
+// 本机原位换版后立刻取消、或在 pre-land 前就同步：服务器上的旧排队项 v1 同样必须取消且不落地。
+#[test]
+fn in_place_replacement_canceled_or_before_preland_still_cancels_old_entry() {
+    let w = World::new("replace-canceled");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "v1");
+    land(&w, &a);
+    w.sync(&a);
+    w.edit(&a, "f0.txt", 1, "v2");
+    land(&w, &a);
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.sync(&a);
+    w.server_queue_run();
+    assert!(w.server_landings().is_empty(), "v1 取消后绝不能落地");
+
     let w = World::new("replace-before-preland");
     let a = w.machine("alpha");
     w.edit(&a, "f0.txt", 1, "v1");
