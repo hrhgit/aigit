@@ -34,6 +34,7 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     };
     if m.run.is_ancestor(&local, &server)? {
         m.state.clear_alarm("rewound")?;
+        m.state.clear_alarm("main_conflict")?;
         return Ok(());
     }
     // 服务器主干被 git 退回了，本机主干还带着退掉的提交：不送回去，等人处理。

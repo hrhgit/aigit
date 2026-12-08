@@ -192,3 +192,60 @@ fn server_rewind_is_not_undone_by_a_machine() {
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.main_of(&repo), sim.w.main_of(&server), "接着同步");
 }
+
+// 回归 #36：enqueue 送上去但回答丢了（本机记为 sending，还没有 server_entry），
+// 随后本机取消请求：下次同步必须到服务器上找到号并取消，绝不能让已取消的版本落地。
+#[test]
+fn cancel_after_lost_enqueue_answer_cancels_on_server() {
+    let mut sim = Sim::new("gap-cancel-sending", 1, 26);
+    sim.pass(0, Faults::none(), None).unwrap();
+    let _v = request(&sim, 0, "a");
+    let mut m = sim.machine(0);
+    let mut link = crate::net::FakeLink::new(&sim.net, &sim.server, m.run.clone());
+    link.lose_answer_of = Some("enqueue".into());
+    assert!(m.pass(&mut link).is_err(), "enqueue 回答应丢失");
+    assert_eq!(server_entries(&sim).len(), 1, "服务器已经排进队列");
+    let st = state(&sim, 0);
+    let sending = st.requests(&["sending"]).unwrap();
+    assert_eq!(sending.len(), 1, "本机应记为 sending");
+    assert_eq!(sending[0].server_entry, None);
+
+    let entry = sending[0].entry.to_string();
+    sim.w.ok(&sim.ms[0].repo, &["queue", "cancel", &entry]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(
+        server_entries(&sim)[0]["state"],
+        "canceled",
+        "服务器上的请求应被取消"
+    );
+    sim.w.server_queue_run();
+    assert!(sim.w.server_landings().is_empty(), "已取消的版本不能落地");
+}
+
+// 回归 #53：本机 main 分支因冲突或 landing_outside 记下 main_conflict 后，
+// 人按提示把本机 main 退回 refs/aigit/upstream/main 并再同步：main_conflict 必须清除。
+#[test]
+fn main_conflict_clears_after_reset_to_upstream_main() {
+    let mut sim = Sim::new("gap-main-conflict-reset", 1, 27);
+    let repo = sim.ms[0].repo.clone();
+    std::fs::write(repo.join("f2.txt"), "forged\n").unwrap();
+    sim.w.git(&repo, &["add", "f2.txt"]);
+    let msg = "looks landed\n\nAigit-Change: 0123456789abcdef0123456789abcdef\nAigit-Version: 0123456789abcdef0123456789abcdef01234567";
+    sim.w.git(&repo, &["commit", "-q", "-m", msg]);
+    sim.w.ok(&repo, &["status"]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(
+        alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
+        "应记 main_conflict 警报"
+    );
+
+    let upstream = aigit_upstream::up::UPSTREAM_MAIN;
+    sim.w.git(&repo, &["reset", "-q", "--keep", upstream]);
+    sim.w.ok(&repo, &["status"]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(
+        !alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
+        "本机主干退回服务器主干后 main_conflict 应清除：{:?}",
+        alarm_kinds(&sim, 0)
+    );
+}

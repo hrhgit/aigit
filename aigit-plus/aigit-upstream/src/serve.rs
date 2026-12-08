@@ -88,6 +88,20 @@ pub fn serve(path: &Path) -> Result<()> {
     res
 }
 
+fn spawn_while_active<T>(
+    stop: &AtomicBool,
+    running: &Mutex<Option<u32>>,
+    spawn: impl FnOnce() -> std::io::Result<(u32, T)>,
+) -> Option<T> {
+    let mut guard = running.lock().unwrap_or_else(|e| e.into_inner());
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    let (pid, handle) = spawn().ok()?;
+    *guard = Some(pid);
+    Some(handle)
+}
+
 fn wait_events_once(
     server: &Server,
     since: i64,
@@ -102,17 +116,10 @@ fn wait_events_once(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    {
-        let mut guard = running.lock().unwrap_or_else(|e| e.into_inner());
-        if stop.load(Ordering::SeqCst) {
-            drop(guard);
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        *guard = Some(child.id());
-    }
+    let mut child = spawn_while_active(stop, running, || {
+        let child = cmd.spawn()?;
+        Ok((child.id(), child))
+    })?;
     let mut buf = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
         let _ = stdout.read_to_end(&mut buf);
@@ -203,5 +210,67 @@ fn watch_mail(
             }
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归 #37：关停路径持 `running` 锁并置 `stop = true` 时，绝不能在锁外启动子进程。
+    #[test]
+    fn spawn_while_active_waits_for_lock_and_skips_when_stopped() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(Mutex::new(None));
+        let spawned = Arc::new(AtomicBool::new(false));
+
+        let guard = running.lock().unwrap();
+        let worker = {
+            let (stop, running, spawned) = (stop.clone(), running.clone(), spawned.clone());
+            std::thread::spawn(move || {
+                spawn_while_active(&stop, &running, || {
+                    spawned.store(true, Ordering::SeqCst);
+                    Ok((42, ()))
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !spawned.load(Ordering::SeqCst),
+            "持 running 锁期间不得提前启动子进程"
+        );
+        stop.store(true, Ordering::SeqCst);
+        drop(guard);
+
+        assert_eq!(worker.join().unwrap(), None);
+        assert!(!spawned.load(Ordering::SeqCst), "stop 后不得再启动子进程");
+    }
+
+    /// 回归 #37：子进程已经开始启动时，关停路径必须等到 PID 记进 `running` 才取走并终止，
+    /// 避免 `serve()` 提前退出留下孤儿进程。
+    #[test]
+    fn shutdown_observes_pid_spawned_before_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(Mutex::new(None));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        let worker = {
+            let (stop, running) = (stop.clone(), running.clone());
+            std::thread::spawn(move || {
+                spawn_while_active(&stop, &running, || {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok((99, ()))
+                })
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let killed = {
+            let mut guard = running.lock().unwrap();
+            stop.store(true, Ordering::SeqCst);
+            guard.take()
+        };
+        assert_eq!(killed, Some(99), "关停路径必须拿到正在启动的子进程 PID");
+        assert_eq!(worker.join().unwrap(), Some(()));
     }
 }
