@@ -21,9 +21,12 @@ $ aigit plugin ls
 落地前问 aigit-log
 有事件时告诉 aigit-log
 有事件时告诉 aigit-tell
+问情况 aigit-test
 ```
 
-加 `--json` 能看到每个程序找到的位置（`path`），找不到的原因（`problem`），被告诉事件的程序还有多少个事件没送到（`behind`），上次为什么没接住（`failed`：从哪个序号起、什么时候、连着几次、它说了什么）。
+加 `--json` 能看到每个程序在哪个点（`point`：`pre-land`、`on-event`、`status`），找到的位置（`path`，登记时记下的那个），找不到的原因（`problem`），被告诉事件的程序还有多少个事件没送到（`behind`），上次为什么没接住（`failed`：从哪个序号起、什么时候、连着几次、它说了什么）。
+
+要列出“装了哪些能问情况的插件”，读 `point` 是 `status` 的那几行，不用自己记一份插件名单。
 
 `aigit plugin run` 现在就把欠着的事件送一遍。后台送事件的程序说的话在数据目录的 `plugin.log` 里。
 

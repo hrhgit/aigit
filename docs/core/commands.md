@@ -4,7 +4,7 @@
 
 `aigit revert <落地提交 | 改动号>` 撤回一次落地；`aigit revert --to <提交>` 把主干退回到那个提交的内容（见 `merge.md` 的“撤回一次落地”和“退回到某个提交”）。两种都和 `land` 一样等结果（退回时退出码 1，还要等时 2），加 `--no-wait` 排上队就返回；`-m` 给撤回提交写说明。它包的是请求 `{"op":"revert",...}`：退回到某个提交是这个请求多了一个可选字段 `to`，所以不加协议版本号；旧的中心不认识 `to`，只给了 `to` 的请求在那里报 `usage`，不会退错。请求还可以带可选字段 `who`（三段名字对象 `{"name","email","machine","machine_id","agent"}`，见 `names.md`），写发起撤回的那一方；不写或写 `null` 时用中心所在仓库的本机身份，让远端撤回和本机走同一条路。
 
-偏向给程序用的命令：`publish`、`events`、`ls`、`show`、`dirs`、`queue ls|run|retry|cancel`、`plugin ls|run|add|remove`、`request`。除 `request` 默认输出 JSON 外，其余所有命令默认都输出给人看的中文文字，加 `--json` 才输出固定字段的 JSON（字段只加不改）。所有命令都接受全局选项 `-C <目录>`（在指定目录运行）和 `--json`。插件当命令用时（`aigit <插件> …`），`--json` 写在插件名前面也交给插件，`aigit --json <插件> …` 和 `aigit <插件> --json …` 一样；两处都写了只交一个。
+偏向给程序用的命令：`publish`、`events`、`ls`、`show`、`dirs`、`queue ls|run|retry|cancel|wait`、`plugin ls|run|add|remove`、`request`。除 `request` 默认输出 JSON 外，其余所有命令默认都输出给人看的中文文字，加 `--json` 才输出固定字段的 JSON（字段只加不改）。所有命令都接受全局选项 `-C <目录>`（在指定目录运行）和 `--json`。插件当命令用时（`aigit <插件> …`），`--json` 写在插件名前面也交给插件，`aigit --json <插件> …` 和 `aigit <插件> --json …` 一样；两处都写了只交一个。
 
 常用子命令参数与退出码：
 
@@ -14,13 +14,15 @@
 | `sync` / `merge` / `publish` | `[--title <标题>] [--label <键=值>…]`；`publish` 另有 `[--path <路径>…]` | 0 成功，1 失败 |
 | `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地或排上队，1 被退回/失败，2 hook 说还要等 |
 | `status` | `[--no-plugins]` | 0 成功，1 失败 |
-| `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |
+| `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |
 | `queue cancel` / `retry` | `cancel <号>`；`retry <号>` | `cancel` 未取消成返回 1；`retry` 不在等仍返回 0 |
-| `plugin add` / `remove` | `<名字> [--on-event] [--pre-land]` | 0 成功，1 失败 |
+| `queue wait` | `<号> [--timeout 秒] [--settled]` | 0 落了或已在主干里，1 被退回、取消或出错，2 hook 说还要等，3 到时限还在排 |
+| `plugin add` / `remove` | `<名字> [--on-event] [--pre-land] [--status]` | 0 成功，1 失败 |
+| `request` | `[--stream]` | 0（`--stream` 时每行各自说成没成） |
 
-`aigit plugin add <名字> [--on-event] [--pre-land]` 把插件登记到本机仓库配置 `aigit.onEvent`、`aigit.preLand`（至少选一个点，重复登记不重复写）；`aigit plugin remove <名字> [--on-event] [--pre-land]` 撤掉登记（不带点选项时两边都撤，没登记不报错）。两者的 `--json` 固定给出 `ok`、`name`、`installed`、`changed`、`points`。
+`aigit plugin add <名字> [--on-event] [--pre-land] [--status]` 把插件登记到本机仓库配置 `aigit.onEvent`、`aigit.preLand`、`aigit.status`（至少选一个点，重复登记不重复写），并把在 PATH 上找到的程序记在 `aigit.<名字>.program`（见 `plugins.md`，`--json` 里是 `program`，没找到也没记过时是 `null`）；`aigit plugin remove <名字> [--on-event] [--pre-land] [--status]` 撤掉登记（不带点选项时每个点都撤，每个点都撤了时程序位置也撤；没登记不报错）。两者的 `--json` 固定给出 `ok`、`name`、`installed`、`changed`、`points`。
 
-`aigit status [--no-plugins]` 除了工作目录本身的状态，还先将待交事件落盘再返回（所以刚落地就能马上看到 `landed` 事件；高频的 `publish` 照旧只看已落盘事件不刷盘），文本输出会在当前版本已落地未撤回时直说“当前版本已落地”，并在 `catch_up` 自动关闭改动后的下一次 `status` 一次性带上“上一个改动 … 已落地”（JSON 里的 `last_landed`）。它读取主干上的 git notes（`refs/notes/aigit`）时在最近 50 个第一父提交里按来源各自往回找最新一段，不同插件的说明互不覆盖，较早提交上的说明标明“非当前主干”。同时并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `aigit-<名字> status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；加 `--no-plugins` 跳过）。`--json` 的 `plugins` 数组给每个插件列 `name`、`ok`、`error`、`alarm_count`、`alarms`、`held_count`、`held`；找不到程序、超时、退出非 0 或输出不是合法 JSON 时 `ok` 为 false 并写明 `error`。`--json` 另有 `queue_alarms`：排上队超过 `aigit.queueAlarm` 还没离开队列的请求，按号排，每项有 `entry`、`change`、`version`、`state`、`enqueued`、`waited`（排了几秒）、`ahead`（前面还有几个）、`by` 和 `message`（停在一边等时，等谁、它说的原因；别的状态是 `null`），见 `merge.md` 第 4 节。给人看的输出末尾一段“警报：”，把排得久的请求、`main` 分支对齐异常（被挡住、冲突、无共同历史或符号引用）和插件的警报放在一起，一条一行：请求说号、改动、排了多久、卡在哪；主干分支说原因的第一行；插件每个最多列 3 条警报，各取 `text` 的第一行，多的说还有几条。没有警报不多说。
+`aigit status [--no-plugins]` 除了工作目录本身的状态，还先将待交事件落盘再返回（所以刚落地就能马上看到 `landed` 事件；高频的 `publish` 照旧只看已落盘事件不刷盘），文本输出会在当前版本已落地未撤回时直说“当前版本已落地”，并在 `catch_up` 自动关闭改动后的下一次 `status` 一次性带上“上一个改动 … 已落地”（JSON 里的 `last_landed`）。它读取主干上的 git notes（`refs/notes/aigit`）时在最近 50 个第一父提交里按来源各自往回找最新一段，不同插件的说明互不覆盖，较早提交上的说明标明“非当前主干”。同时并行问 `status` 点上的程序：`hooks/status` 和登记在 `aigit.status` 里的每个插件的 `aigit-<名字> status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；加 `--no-plugins` 跳过；这个点上一个都没有时照旧问 `aigit.preLand`、`aigit.onEvent` 里的插件，过渡用，见 `plugins.md`）。`--json` 的 `plugins` 数组给每个程序列 `name`（`hooks/status` 是空字符串）、`ok`、`error`、`alarm_count`、`alarms`、`held_count`、`held`；`held` 是可选的，插件没给时是空数组。找不到程序、超时、退出非 0 或输出不是合法 JSON 对象时 `ok` 为 false 并写明 `error`。`--json` 另有 `queue_alarms`：排上队超过 `aigit.queueAlarm` 还没离开队列的请求，按号排，每项有 `entry`、`change`、`version`、`state`、`enqueued`、`waited`（排了几秒）、`ahead`（前面还有几个）、`by` 和 `message`（停在一边等时，等谁、它说的原因；别的状态是 `null`），见 `merge.md` 第 4 节。给人看的输出末尾一段“警报：”，把排得久的请求、`main` 分支对齐异常（被挡住、冲突、无共同历史或符号引用）和插件的警报放在一起，一条一行：请求说号、改动、排了多久、卡在哪；主干分支说原因的第一行；插件每个最多列 3 条警报，各取 `text` 的第一行，多的说还有几条。没有警报不多说。
 
 `aigit queue cancel <号>` 没取消成（已经在落、已经落了、被退回了、没有要落的、号不存在）时退出码 1，`--json` 是 `ok: false`，`error` 是 `cannot_cancel`（号不存在是 `not_found`），`message` 说清原因，`data` 是请求现在的样子；顶层也照旧给请求现在的各个字段（`entry`、`state`、`detail` 等，和这个回答还不是错误时一样，字段只加不改），只有 `message` 是原因，请求自己的说明在 `data.message` 里。已经取消了的再取消照样成功。`aigit queue retry <号>` 遇到不在等的请求不算错：退出码 0，回答是请求现在的样子，另有 `retried`（现在是不是排着或正在问）和 `message`（没重问时说为什么）。
 
@@ -45,3 +47,15 @@
 **中心机器号与合并规则指纹。** `{"op":"main"}`、`{"op":"status",...}` 和 `aigit status --json` 的回答都带上 `machine`（本机中心的持久随机机器号，建中心或首次查询时自动生成，不用等到第一次发版本）和 `merge_rules`（当前生效的 `merge.*` 配置和 `info/attributes` 经统一规范化后的 16 位十六进制 FNV-1a 指纹，内置 git 库和 `git` 进程结果一致，供 `aigit-upstream`、`aigit-mergedriver` 等插件核对合并规则）。只加字段，不加协议版本。
 
 **按类型过滤事件：`events` 的 `exclude`。** `{"op":"events",...}` 可以带可选字段 `exclude`（字符串列表，如 `["main_advanced"]`），在查询数据库时先跳过这些类型的事件再截断 `limit`，避免大量全局事件把小窗口占满；当返回条数少于 `limit` 时，`next` 仍前进到窗口内最新事件序号，并在非 `on_disk` 时先落盘。可选字段，不加协议版本。
+
+**按类型过滤事件：`kinds`。** `{"op":"events",...}` 还可以带 `kinds`（字符串列表，只要这几种；空列表和不写一样，都要），和 `exclude` 可以一起写，同样在截断 `limit` 之前查。没有合适的事件时 `next` 一样越过看过的，读的人下次接着往后读。`aigit events` 的 `--kind`、`--exclude` 就是这两个字段，`--wait` 时只等合适的事件。只想要某几种事件的插件（`aigit-test` 只看 `landed`、`main_advanced`、`reverted`）不用再一批批读完全部。可选字段，不加协议版本。
+
+**最新的事件序号：`main` 的 `last_event`。** `{"op":"main"}` 的回答带 `last_event`：现在最新的事件序号，交出来之前已落盘，从它往后读不会漏，也不会被以后的事件占用。要“从现在起看”的插件问它，不再借 `aigit plugin ls` 或从 `since: 0` 翻到头。只加字段。
+
+**一次看所有开着的改动：`latest` 的 `open` 和 `conflicts`。** `{"op":"latest","open":true}` 不写 `ids`，给出所有开着的改动，先开始的在前（同一秒按号）；`ids` 和 `open` 只能写一个，都不写报 `usage`。每项另有 `latest_landed`（最新的一版已经落地、没被撤回）、`first_base`（第一版的基线：目录后来跟上了主干，基线往前走，这个不变）；带 `"conflicts": true` 时每项另有 `conflicts`，和 `status` 的一样。回答顶层有 `main`：读这一批的那一刻的主干，和各项在同一次读里。看所有改动的插件（`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`）用一次 `latest`，不再 `ls` 之后一个一个 `show`。
+
+**改动是什么时候开始的：`opened_seq`。** `status`、`show`、`latest` 里的 `change` 和 `status` 的每个冲突都带 `opened_seq`：那个改动的 `opened` 事件的序号（和主干的冲突是 `null`；事件没了也是 `null`）。两个改动谁先开始，比这两个数就知道，不用读事件。只加字段。
+
+**等一个请求：`aigit queue wait`。** `aigit queue wait <号>` 在一个进程里等这个请求离开队列，和 `land` 排上队之后等的一样：落了或内容已在主干里退出码 0，hook 说还要等 2，被退回、取消报 `rejected`、`canceled`（请求在 `data.entry`），退出码 1。加 `--settled` 时 hook 说还要等也接着等，直到落了、被退回或取消。`--timeout <秒>` 到了还在排，退出码 3，回答是 `{"entry":…,"timed_out":true}`。等的时候每两秒看一次有没有人在处理队列、有没有该重问的请求，没有就拉起处理程序。只读库、不读 git，不用插件自己隔几十毫秒起一个 `aigit request` 去问。
+
+**一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；不是请求的那一行回答它的错误（带 `protocol`），接着读；空行跳过；读到头就退出，所以内核仍然不常驻。打开中心、对齐分支这些每条命令开头的事只在第一句之前做一次。排进队列的请求答完就拉起处理程序，留下的事件答完就交给插件，不等流结束。转发很多请求的程序（`aigit-upstream` 的服务器那一端）、要连着问很多句的插件用它，整批只起一个 aigit。

@@ -108,7 +108,7 @@
 - 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人照警报处理（`gaps.md` 第 8、9 条）。
 - 本机取消一个已经送上去的请求，内核先在本机说“已取消”，之后才转给服务器；服务器已经在落时取消不了，只能报警（`gaps.md` 第 4 条）。要本机等服务器答复再说，内核得在取消时也问插件。
 - 本机不落地靠的是 `aigit.preLand` 的最后一个是 `aigit-upstream`；没配好时本机中心照样落地，只报警、服务器不收这样的落地（`gaps.md` 第 7 条）。更硬的保证要内核有一个“这个中心不推进主干”的开关。
-- 服务器 `main_in` 并入本机 `main` 分支的提交和本机 `follow_main` 仍直接调 `git merge-tree`/`git update-ref` 再补 `{"op":"main"}`，等内核补齐通用主干推进接口后改走内核；`serve` 转发请求仍每句起一次 `aigit request`，等内核补齐 `aigit request --stream` 后改为复用单个内核进程。
+- 服务器 `main_in` 并入本机 `main` 分支的提交和本机 `follow_main` 仍直接调 `git merge-tree`/`git update-ref` 再补 `{"op":"main"}`，等内核补齐通用主干推进接口后改走内核；`serve` 转发请求仍每句起一次 `aigit request`；内核已有 `aigit request --stream`（`aigit-plugin-kit` 的 `center::Stream`），`serve` 还没改用。
 - 警报 `cancel_late:…` 和信箱的 `mail:…` 不会自己清掉，还没有命令清。
 
 ## 现在不做的

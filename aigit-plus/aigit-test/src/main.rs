@@ -68,7 +68,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let (said, text, code) = match &cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let install = matches!(cli.cmd, Cmd::Install);
-            let said = repo.set_on_event(aigit_test::NAME, install)?;
+            let said = repo.set_points(aigit_test::NAME, &["--on-event", "--status"], install)?;
             let text = match (install, said["changed"] == true) {
                 (true, false) => "aigit-test：已经登记在 aigit.onEvent",
                 (true, true) => "aigit-test：已登记到 aigit.onEvent，落地后会在后台自动测试主干",

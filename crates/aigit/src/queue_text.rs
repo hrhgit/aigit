@@ -1,5 +1,6 @@
 //! Words about the queue for the commands that act on one request
-//! (`queue cancel`, `queue retry`) and for the alarms `aigit status` lists.
+//! (`queue cancel`, `queue retry`, `queue wait`) and for the alarms `aigit
+//! status` lists.
 use crate::text::{entry_line, s, short};
 use aigit_core::error::Error;
 use serde_json::{Value, json};
@@ -25,6 +26,16 @@ fn not_canceled(e: &Value) -> Option<String> {
         "noop" => format!("第 {n} 号没有要落的内容，已经结束了（noop）"),
         other => format!("第 {n} 号现在是 {other}，没有取消"),
     })
+}
+
+/// What `queue wait` found when it stopped waiting (it did not end in an
+/// error: landed, already on main, told to wait, or still in line).
+pub(crate) fn waited(r: &Value) -> String {
+    let line = entry_line(&r["entry"]);
+    if r["timed_out"] == true {
+        return format!("等到时限还没离开队列：{line}");
+    }
+    line
 }
 
 /// The answer to `queue cancel`, and the exit code: the request when it is

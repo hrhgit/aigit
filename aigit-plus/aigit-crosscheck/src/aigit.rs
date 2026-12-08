@@ -1,7 +1,7 @@
 //! 运行 aigit：列出还开着的改动、它们的最新版本和工作目录，经 `aigit agent tell` 说话。
 
+use crate::Result;
 use crate::git::Repo;
-use crate::{Result, err};
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
 
@@ -22,66 +22,31 @@ pub struct OpenChange {
     pub dir: std::result::Result<String, &'static str>,
 }
 
-/// 跑一条 `aigit --json`，没成就报 `aigit` 错。
-fn run_json(repo: &Repo, args: &[&str]) -> Result<Value> {
-    let all = [&["--json"], args].concat();
-    let Some(out) = aigit::run(&repo.common_dir, &all, None) else {
-        return err("aigit", "运行 aigit 失败");
-    };
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if !out.status.success() || v["ok"] != true {
-        return err(
-            "aigit",
-            format!(
-                "aigit {} 失败：{}{}",
-                args.join(" "),
-                v["message"].as_str().unwrap_or(""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        );
-    }
-    Ok(v)
-}
-
-/// 所有还开着、发过版本的改动。
+/// 所有还开着、发过版本的改动：一次 `latest` 问完，不逐个 `show`。
 pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
-    let ls = run_json(repo, &["ls"])?;
+    let latest = aigit_plugin_kit::center::latest_open(&repo.common_dir, false).map_err(|e| {
+        crate::Error::new("aigit", format!("aigit request latest 失败：{}", e.message))
+    })?;
     let mut res = Vec::new();
-    for c in ls["changes"].as_array().into_iter().flatten() {
-        if c["state"] != "open" || c["versions"].as_u64() == Some(0) {
+    for item in latest["changes"].as_array().into_iter().flatten() {
+        // 最新一版已经落地且未撤回的改动，内容已在主干上（只是工作目录还没来得及关），
+        // 不再当成未落地的在途改动去和主干比。
+        if item["ok"] != true || item["latest_landed"] == true {
             continue;
         }
+        let (c, v) = (&item["change"], &item["version"]);
         let Some(id) = c["id"].as_str() else { continue };
-        let show = run_json(repo, &["show", id])?;
-        let v = &show["version"];
         let (Some(commit), Some(base)) = (v["commit"].as_str(), v["base"].as_str()) else {
             continue;
         };
-        // 最新一版已经落地且未撤回的改动，内容已在主干上（只是工作目录还没来得及关），
-        // 不再当成未落地的在途改动去和主干比。
-        let already_landed = show["landed"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l["version"].as_str() == Some(commit) && l["reverted"].is_null());
-        if already_landed {
-            continue;
-        }
-        let origin = show["all_versions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .min_by_key(|v| v["seq"].as_i64().unwrap_or(i64::MAX))
-            .and_then(|v| v["base"].as_str())
-            .unwrap_or(base);
         res.push(OpenChange {
             id: id.to_string(),
             title: c["title"].as_str().unwrap_or("").to_string(),
             commit: commit.to_string(),
             base: base.to_string(),
-            origin: origin.to_string(),
+            origin: item["first_base"].as_str().unwrap_or(base).to_string(),
             created: v["created"].as_i64().unwrap_or(0),
-            dir: aigit::parse_change_dir(&show["dir"]),
+            dir: aigit::parse_change_dir(&item["dir"]),
         });
     }
     Ok(res)

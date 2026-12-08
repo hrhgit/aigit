@@ -5,6 +5,7 @@
 //! 跑 aigit、命令行的 `-C` 和 `--json`。不依赖内核的代码。
 
 pub mod aigit;
+pub mod center;
 pub mod git;
 pub mod notes;
 pub mod out;

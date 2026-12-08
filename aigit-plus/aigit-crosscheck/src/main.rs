@@ -60,7 +60,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 "aigit-crosscheck：已撤掉登记"
             };
-            g.say(repo.set_on_event(NAME, on)?, text);
+            g.say(
+                repo.set_points(NAME, &["--on-event", "--status"], on)?,
+                text,
+            );
         }
         Cmd::Status => {
             let s = report::collect(&repo)?;

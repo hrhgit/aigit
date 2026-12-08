@@ -4,18 +4,18 @@ use crate::error::{Result, err};
 use crate::names::{Who, opt_who, who_or_name};
 use crate::queue;
 use crate::store::{Store, column, meta_get, one, parsed, rows};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
 
 const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent";
 
-struct VersionRow {
-    json: Value,
+pub(super) struct VersionRow {
+    pub(super) json: Value,
     base: String,
-    who: Value,
+    pub(super) who: Value,
 }
 
-fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<VersionRow> {
+pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<VersionRow> {
     let base: String = r.get(off + 4)?;
     let name: String = r.get(off + 5)?;
     let who = Who {
@@ -41,13 +41,49 @@ fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<VersionRow> {
     Ok(VersionRow { json, base, who })
 }
 
-fn change_from_row(r: &Row<'_>, who: Value) -> rusqlite::Result<Value> {
+pub(super) fn change_from_row(r: &Row<'_>, who: Value) -> rusqlite::Result<Value> {
+    // `opened_seq` is filled in by `with_opened`.
     Ok(json!({
         "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
         "state": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?,
         "closed": r.get::<_, Option<i64>>(5)?, "close_reason": r.get::<_, Option<String>>(6)?,
         "who": who,
     }))
+}
+
+/// The sequence number of the event that opened `change` (`opened`), if it
+/// is still kept. A reader that remembers one change's place in the events
+/// learns from it which of two changes began first, with no events read.
+pub(super) fn opened_seq(db: &Connection, change: &str) -> Result<Option<i64>> {
+    // Walks the change's events in order and stops at the first `opened`,
+    // which comes first: one index step, however long its history.
+    let sql = "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row([change], |r| r.get(0))
+        .optional()?)
+}
+
+/// `change` (a change's JSON) with its `opened_seq`.
+pub(super) fn with_opened(db: &Connection, mut change: Value) -> Result<Value> {
+    if let Some(id) = change["id"].as_str().map(str::to_string) {
+        change["opened_seq"] = json!(opened_seq(db, &id)?);
+    }
+    Ok(change)
+}
+
+/// What `change` is in conflict with (`conflict::of_change`), each other
+/// change with its `opened_seq` (`null` for main).
+pub fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
+    let mut found = conflict::of_change(db, change)?;
+    for item in &mut found {
+        let other = item["with"].as_str().map(str::to_string);
+        item["opened_seq"] = match other {
+            Some(other) => json!(opened_seq(db, &other)?),
+            None => Value::Null,
+        };
+    }
+    Ok(found)
 }
 
 pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
@@ -95,7 +131,7 @@ pub fn change_json(db: &Connection, id: &str) -> Result<Option<Value>> {
     value["who"] = crate::names::change_who(db, id)?
         .map(|w| w.to_json())
         .unwrap_or(Value::Null);
-    Ok(Some(value))
+    Ok(Some(with_opened(db, value)?))
 }
 
 /// Find a change by its id or a unique prefix of it.
@@ -170,7 +206,9 @@ pub(crate) fn status_in(
         let who = opt_who((name, email, mach, mid, agent)).map(|w| w.to_json());
         landed.push(json!({"version": version, "main": at, "reverted": reverted, "who": who}));
     }
-    let change_val = change_json_with_who(db, change, latest.as_ref().map(|v| &v.who))?;
+    let change_val = change_json_with_who(db, change, latest.as_ref().map(|v| &v.who))?
+        .map(|c| with_opened(db, c))
+        .transpose()?;
     let behind = latest
         .as_ref()
         .is_some_and(|l| Some(&l.base) != main.as_ref());
@@ -182,7 +220,7 @@ pub(crate) fn status_in(
         "machine": machine,
         "merge_rules": merge_rules,
         "behind": behind,
-        "conflicts": conflict::of_change(db, change)?,
+        "conflicts": conflicts_of(db, change)?,
         "queue": queue::last_entry(db, change)?,
         "landed": landed,
     }))
@@ -229,97 +267,6 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
         }));
     }
     Ok(json!({"changes": found}))
-}
-
-/// The most ids one `latest` request takes.
-pub const LATEST_MAX: usize = 1000;
-
-/// The newest version of each of a batch of changes, in the order asked,
-/// like `git cat-file --batch`: one item per id, and an id that names no
-/// change is said so in its own item (`ok` false, `error`, `message`)
-/// without failing the others. An item that is found has what `show` has
-/// of it but the history: `change`, `version` (the newest), `versions` (how
-/// many) and `dir`. The whole request fails only when it is not a list of
-/// ids, or is longer than `LATEST_MAX`.
-pub fn latest(store: &Store, ids: Option<&Value>) -> Result<Value> {
-    let Some(ids) = ids.and_then(Value::as_array) else {
-        return err("usage", "请求要写 ids：改动号的列表");
-    };
-    if ids.len() > LATEST_MAX {
-        let text = format!("一次最多问 {LATEST_MAX} 个改动，这次是 {} 个", ids.len());
-        return err("usage", text);
-    }
-    let tx = store
-        .db
-        .is_autocommit()
-        .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
-        .transpose()?;
-    let db: &Connection = tx.as_deref().unwrap_or(&store.db);
-    let item_sql = "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
-                           o.dir, (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
-                           v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
-                           v.title, v.labels, v.created, v.machine, v.machine_id, v.agent
-                    FROM changes c
-                    LEFT JOIN origins o ON o.change_id=c.id
-                    LEFT JOIN versions v ON v.change_id=c.id
-                      AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-                    WHERE c.id=?1";
-    let mut stmt = db.prepare_cached(item_sql)?;
-    let mut items = Vec::with_capacity(ids.len());
-    for id in ids {
-        let found = match id.as_str() {
-            Some(text) => resolve(db, text),
-            None => err("usage", "ids 里要写字符串"),
-        };
-        let change = match found {
-            Ok(change) => change,
-            Err(e) => {
-                let item = json!({"id": id, "ok": false, "error": e.code, "message": e.message});
-                items.push(item);
-                continue;
-            }
-        };
-        let item = stmt
-            .query_row([&change], |r| {
-                let dir: Option<String> = r.get(7)?;
-                let count: i64 = r.get(8)?;
-                let has_version = r.get::<_, Option<String>>(9)?.is_some();
-                let ver = if has_version {
-                    Some(version_from_row(r, 9)?)
-                } else {
-                    None
-                };
-                let name: String = r.get(2)?;
-                let who = match &ver {
-                    Some(v) => v.who.clone(),
-                    None => Who {
-                        name,
-                        ..Who::default()
-                    }
-                    .to_json(),
-                };
-                let change_val = change_from_row(r, who)?;
-                Ok(json!({
-                    "id": id, "ok": true,
-                    "change": change_val,
-                    "version": ver.map(|v| v.json),
-                    "versions": count,
-                    "dir": dir.map(parsed).unwrap_or(Value::Null),
-                }))
-            })
-            .optional()?;
-        items.push(item.unwrap_or_else(|| {
-            json!({
-                "id": id, "ok": true, "change": Value::Null,
-                "version": Value::Null, "versions": 0, "dir": Value::Null,
-            })
-        }));
-    }
-    drop(stmt);
-    if let Some(tx) = tx {
-        tx.commit()?;
-    }
-    Ok(json!({"changes": items}))
 }
 
 /// One change with all its versions.

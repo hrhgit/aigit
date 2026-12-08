@@ -21,13 +21,16 @@ pub fn install(git: &Git) -> Result<Value> {
         plugin(git, &["remove", NAME, "--pre-land"])?;
         changed = true;
     }
-    let v = plugin(git, &["add", NAME, "--pre-land", "--on-event"])?;
+    let v = plugin(git, &["add", NAME, "--pre-land", "--on-event", "--status"])?;
     changed |= v["changed"] == true;
     Ok(json!({"ok": true, "installed": true, "changed": changed}))
 }
 
 pub fn uninstall(git: &Git) -> Result<Value> {
-    let v = plugin(git, &["remove", NAME, "--pre-land", "--on-event"])?;
+    let v = plugin(
+        git,
+        &["remove", NAME, "--pre-land", "--on-event", "--status"],
+    )?;
     let _ = crate::daemon::stop(git);
     Ok(json!({"ok": true, "installed": false, "changed": v["changed"] == true}))
 }

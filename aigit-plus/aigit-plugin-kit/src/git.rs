@@ -304,6 +304,12 @@ impl Git {
     pub fn set_on_event(&self, name: &str, on: bool) -> Result<serde_json::Value> {
         crate::aigit::set_on_event(&self.common_dir, name, on)
     }
+
+    /// 经 `aigit plugin add|remove` 把插件 `name` 登记到这几个点（`--on-event`、
+    /// `--pre-land`、`--status`）或撤掉，给出 `{"ok", "installed", "changed"}`。
+    pub fn set_points(&self, name: &str, points: &[&str], on: bool) -> Result<serde_json::Value> {
+        crate::aigit::set_points(&self.common_dir, name, points, on)
+    }
 }
 
 #[cfg(test)]

@@ -1,16 +1,20 @@
-//! Query registered plugins' `status --json` in parallel for `aigit status`.
+//! Ask the plugins registered at the point `status` (`aigit.status`) how
+//! they stand, in parallel, for `aigit status`.
 //!
-//! Each plugin in `aigit.preLand` and `aigit.onEvent` is queried at most once,
-//! with a per-plugin timeout (`aigit.pluginStatusTimeout`, default 2s). Any
-//! missing program, launch failure, timeout, non-zero exit, or non-JSON output
-//! is reported as `ok: false` with a reason rather than silently skipped.
+//! The point is found and run like the other two (`hook.rs`): the file
+//! `hooks/status`, then each name in `aigit.status`, as `aigit-<name> status
+//! --json`, at most `aigit.pluginStatusTimeout` each (default 2s). A
+//! program not found, that cannot start, runs too long, fails, or says no
+//! JSON object, is said with `ok: false` and why, never skipped.
 use crate::plugin;
 use aigit_core::error::Result;
-use aigit_core::{Store, git, hook, platform, queue};
+use aigit_core::{Store, git, hook, queue};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub const POINT: &str = "status";
+pub const KEY: &str = "aigit.status";
 /// Set in child plugin environments so a plugin calling `aigit status` from
 /// inside its own `status --json` never recurses.
 pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
@@ -21,11 +25,23 @@ pub fn in_plugin_status() -> bool {
     std::env::var_os(IN_PLUGIN_STATUS).is_some()
 }
 
-/// Unique plugin names registered under `aigit.preLand` or `aigit.onEvent`,
-/// preserving configuration order. Files in `hooks/` are excluded because they
-/// are not `aigit-<name>` plugins and do not take subcommands.
-fn registered_names(store: &Store) -> Result<Vec<String>> {
-    let mut names = Vec::new();
+/// The programs to ask: those at the point `status`.
+fn programs(store: &Store) -> Result<Vec<hook::Program>> {
+    let found = hook::programs(store, POINT, KEY)?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    legacy(store)
+}
+
+/// Transitional: before the point `status`, every plugin registered at
+/// `aigit.preLand` or `aigit.onEvent` was asked. Where nothing at all is
+/// registered at `status` (no plugin has been installed again since), they
+/// still are. Remove once every aigit-plus plugin's `install` registers at
+/// `status` (it does from 2026-12-08) and the repositories in use have run
+/// `install` again: after 2027-03-01.
+fn legacy(store: &Store) -> Result<Vec<hook::Program>> {
+    let mut names: Vec<String> = Vec::new();
     for key in [queue::KEY, plugin::KEY] {
         for name in store.git.config_all(key)? {
             if !names.contains(&name) {
@@ -33,42 +49,51 @@ fn registered_names(store: &Store) -> Result<Vec<String>> {
             }
         }
     }
-    Ok(names)
+    let locate = |name: String| {
+        let path = if hook::plain(&name) {
+            hook::locate(&store.git, &name)
+        } else {
+            let shown = name.escape_debug();
+            Err(format!(
+                "插件名 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
+            ))
+        };
+        hook::Program { name, path }
+    };
+    Ok(names.into_iter().map(locate).collect())
 }
 
-/// Run `aigit-<name> status --json` concurrently for every registered plugin.
+/// Ask every program at the point `status` how it stands, all at once.
 pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
-    let names = registered_names(store)?;
-    if names.is_empty() {
+    let programs = programs(store)?;
+    if programs.is_empty() {
         return Ok(json!([]));
     }
     let limit = store.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
-    let exe = std::env::current_exe().ok();
     let data_dir = &store.dir;
     let pid = std::process::id();
     store.git.rest();
 
-    if names.len() == 1 {
-        let one = query_one(&names[0], 0, cwd, data_dir, exe.as_deref(), limit, pid);
+    if programs.len() == 1 {
+        let one = query_one(&programs[0], 0, cwd, data_dir, limit, pid);
         return Ok(Value::Array(vec![one]));
     }
 
     let results = std::thread::scope(|scope| {
-        let handles: Vec<_> = names
+        let handles: Vec<_> = programs
             .iter()
             .enumerate()
-            .map(|(idx, name)| {
-                let exe = exe.as_deref();
-                scope.spawn(move || query_one(name, idx, cwd, data_dir, exe, limit, pid))
+            .map(|(idx, program)| {
+                scope.spawn(move || query_one(program, idx, cwd, data_dir, limit, pid))
             })
             .collect();
         handles
             .into_iter()
-            .zip(names.iter())
-            .map(|(handle, name)| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| fail_entry(name, "查询插件状态时内部线程异常退出".into()))
+            .zip(programs.iter())
+            .map(|(handle, program)| {
+                handle.join().unwrap_or_else(|_| {
+                    fail_entry(&program.name, "查询插件状态时内部线程异常退出".into())
+                })
             })
             .collect()
     });
@@ -76,39 +101,31 @@ pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
 }
 
 fn query_one(
-    name: &str,
+    program: &hook::Program,
     idx: usize,
     cwd: &Path,
     data_dir: &Path,
-    exe: Option<&Path>,
     limit: Duration,
     pid: u32,
 ) -> Value {
-    if !hook::plain(name) {
-        let shown = name.escape_debug();
-        return fail_entry(
-            name,
-            format!("插件名 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"),
-        );
-    }
-    let program = format!("aigit-{name}");
-    let Some(path) = platform::find_program(&program) else {
-        return fail_entry(name, format!("没有找到程序 {program}"));
+    let name = program.name.as_str();
+    let mut cmd = match program.command(POINT) {
+        Ok(cmd) => cmd,
+        Err(why) => return fail_entry(name, why),
     };
-    let mut cmd = platform::hook_command(&path);
-    cmd.args(["status", "--json"])
-        .current_dir(cwd)
+    if !name.is_empty() {
+        cmd.arg("--json");
+    }
+    cmd.current_dir(cwd)
         .env("AIGIT_DIR", data_dir)
         .env(IN_PLUGIN_STATUS, "1")
         .env_remove(queue::IN_HOOK)
         .env_remove(git::NESTED);
-    if let Some(exe) = exe {
-        cmd.env("AIGIT_EXE", exe);
-    }
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         cmd.env_remove(key);
     }
-    let scratch = data_dir.join(format!("status-{pid}-{idx}-{name}"));
+    let part = if name.is_empty() { "hook" } else { name };
+    let scratch: PathBuf = data_dir.join(format!("status-{pid}-{idx}-{part}"));
     match hook::run(cmd, &scratch, "", limit, &|| Ok(false)) {
         Err(e) => fail_entry(name, e.message),
         Ok(hook::Ran::NoStart(e)) => fail_entry(name, format!("无法启动：{e}")),

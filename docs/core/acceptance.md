@@ -162,3 +162,10 @@
 160. `queue cancel` 没取消成（已经被退回、号不存在、已经在落）：退出码非 0，`ok` 为 false，有 `error` 和说清原因的 `message`。`queue retry` 遇到不在等的请求：退出码 0，`retried` 为 false，`message` 说为什么。
 161. 空队列，或者只有没到时长的请求时，命令结束不写库、不拉起处理程序；有请求到了报警时长时写一次，再来的命令不再写。
 162. Lean `QueueV2` 模型生成的对照轨迹（`formal/queue-v2-golden.jsonl`）拿真 `aigit` 程序逐步重放，每步的活动队列、请求状态、`attempts`、报警（`queue_alarm` 事件与 `status` 的 `queue_alarms`）、兜底重问（`reask`）、换版本不清零、主干变动重做与 20 次上限退回都和模型一致。
+163. `latest` 带 `open: true` 一次给出所有开着的改动最新的一版；每项另有 `latest_landed`（最新一版已落地、没被撤回）、`first_base`（第一版的基线）和 `change.opened_seq`，带 `conflicts: true` 时有和 `status` 一样的冲突；顶层 `main` 是读的那一刻的主干。`ids` 和 `open` 只能写一个，都不写报 `usage`。
+164. `events` 带 `kinds` 只给这几种、带 `exclude` 不给这几种，两个能一起写；没有合适的事件时 `next` 也越过看过的。`aigit events` 的 `--kind`、`--exclude` 是同一回事。`main` 的回答带 `last_event`，就是最新事件的序号。
+165. `status`、`show` 的 `change` 和 `status` 的每个冲突都带 `opened_seq`：那个改动 `opened` 事件的序号。
+166. `aigit queue wait <号>`：落了退出码 0；hook 说还要等 2；被退回报 `rejected`；加 `--settled` 时还要等也接着等，`--timeout` 到了还在排退出码 3、`timed_out` 为真；号不存在报 `not_found`。
+167. `aigit request --stream`：一行一个请求、一行一个回答，按次序；不是请求的那一行回答它的错误（带 `protocol`）后接着读；空行跳过；读到头退出；排进队列的请求照样被处理。
+168. `aigit plugin add <名字> --status` 登记到 `aigit.status`：`aigit status` 只问这个点上的插件和 `hooks/status`，只接事件、落地前被问的插件不被问状态；`plugin ls` 列出这个点；撤掉之后这个点上一个都没有时照旧问另外两个点上的插件（过渡）。
+169. `aigit plugin add` 记下插件程序在哪（`aigit.<名字>.program`）：调用者的 PATH 上没有它时，落地前问、问状态、`aigit <名字>`、`plugin ls` 都找到登记的那一个；记下的程序不在了明说（带配置名），不去 PATH 上另找；每个点都撤掉时这条配置也撤掉。

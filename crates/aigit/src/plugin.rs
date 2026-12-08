@@ -8,6 +8,7 @@
 //!
 //! (The programs asked before a landing are the kernel's: `queue/pre_land.rs`. Both
 //! kinds are found and run the same way: `hook.rs`.)
+use crate::plugin_status;
 use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
 use aigit_core::error::{Result, err};
@@ -122,7 +123,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     }
     let mut told = 0;
     loop {
-        let batch = publish::events(store, at, None, BATCH, false, &[])?;
+        let batch = publish::events(store, at, None, BATCH, false, Default::default())?;
         let events = batch["events"].as_array().cloned().unwrap_or_default();
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
             return Ok(Told::All(told));
@@ -270,12 +271,12 @@ pub fn kick(opened: Option<&Store>) {
     }
 }
 
-/// Everyone named, for both points, and how each stands.
+/// Everyone named, at every point, and how each stands.
 pub fn list(store: &Store) -> Result<Value> {
     let last = publish::last_event(store)?;
     store.durable_to(last)?; // told: one may start counting from it
     let mut rows = vec![];
-    for (point, key) in [(queue::POINT, queue::KEY), (POINT, KEY)] {
+    for (point, key) in all_points() {
         for program in hook::programs(store, point, key)? {
             let mut row = json!({
                 "point": point, "name": program.name, "program": program.shown(point),
@@ -295,10 +296,10 @@ pub fn list(store: &Store) -> Result<Value> {
 
 pub fn list_text(listed: &Value) -> String {
     let line = |row: &Value| {
-        let what = if row["point"] == POINT {
-            "有事件时告诉"
-        } else {
-            "落地前问"
+        let what = match row["point"].as_str() {
+            Some(POINT) => "有事件时告诉",
+            Some(plugin_status::POINT) => "问情况",
+            _ => "落地前问",
         };
         let mut line = format!("{what} {}", s(&row["program"]));
         if let Some(problem) = row["problem"].as_str() {
@@ -347,36 +348,59 @@ fn check_name(name: &str) -> Result<()> {
     )
 }
 
-fn targets(
-    on_event: bool,
-    pre_land: bool,
-    default_all: bool,
-) -> Result<Vec<(&'static str, &'static str)>> {
-    let (on_event, pre_land) = if default_all && !on_event && !pre_land {
-        (true, true)
-    } else {
-        (on_event, pre_land)
-    };
-    let mut list = vec![];
-    if pre_land {
-        list.push((queue::POINT, queue::KEY));
-    }
-    if on_event {
-        list.push((POINT, KEY));
-    }
-    if list.is_empty() {
-        return err(
-            "usage",
-            "请说明登记在哪个点：--on-event 或 --pre-land（可以都写）",
-        );
-    }
-    Ok(list)
+/// The points a plugin can be registered at, and their keys: asked before a
+/// landing, told of events, asked how it stands for `aigit status`.
+fn all_points() -> [(&'static str, &'static str); 3] {
+    [
+        (queue::POINT, queue::KEY),
+        (POINT, KEY),
+        (plugin_status::POINT, plugin_status::KEY),
+    ]
 }
 
-/// Register plugin `name` on the chosen points in local git config (idempotent).
-pub fn add(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Result<Value> {
+/// Which points `aigit plugin add|remove` is about.
+#[derive(Clone, Copy, Default, clap::Args)]
+pub struct Points {
+    /// 落地前问它（aigit.preLand）
+    #[arg(long)]
+    pub pre_land: bool,
+    /// 有事件时告诉它（aigit.onEvent）
+    #[arg(long)]
+    pub on_event: bool,
+    /// aigit status 问它的情况（aigit.status）
+    #[arg(long)]
+    pub status: bool,
+}
+
+impl Points {
+    /// The points chosen, with their keys; with none chosen and `default_all`, every one.
+    fn chosen(self, default_all: bool) -> Result<Vec<(&'static str, &'static str)>> {
+        let none = !self.pre_land && !self.on_event && !self.status;
+        let wanted = [self.pre_land, self.on_event, self.status];
+        let list: Vec<_> = all_points()
+            .into_iter()
+            .zip(wanted)
+            .filter(|(_, on)| *on || (none && default_all))
+            .map(|(point, _)| point)
+            .collect();
+        if list.is_empty() {
+            return err(
+                "usage",
+                "请说明登记在哪个点：--on-event、--pre-land 或 --status（可以写几个）",
+            );
+        }
+        Ok(list)
+    }
+}
+
+/// Register plugin `name` on the chosen points in local git config
+/// (idempotent), and write down where its program is now
+/// (`hook::program_key`): every command finds that one, whatever its PATH.
+/// Not found now, the one written down before stays; with none, it is
+/// looked for on PATH each time.
+pub fn add(common: &Path, name: &str, points: Points) -> Result<Value> {
     check_name(name)?;
-    let list = targets(on_event, pre_land, false)?;
+    let list = points.chosen(false)?;
     let git = Git::new(common);
     let mut changed = false;
     for (_, key) in &list {
@@ -385,19 +409,31 @@ pub fn add(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Result<
             changed = true;
         }
     }
+    let key = hook::program_key(name);
+    let before = local_values(&git, &key)?.pop();
+    let found = platform::find_program(&format!("aigit-{name}"));
+    let found = found.map(|path| path.to_string_lossy().into_owned());
+    if let Some(path) = &found
+        && before.as_ref() != Some(path)
+    {
+        git.run(&["config", "--local", &key, path])?;
+        changed = true;
+    }
     let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     Ok(json!({
         "name": name,
         "installed": true,
         "changed": changed,
         "points": points,
+        "program": found.or(before),
     }))
 }
 
-/// Remove plugin `name` from the chosen points (both if neither flag is given).
-pub fn remove(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Result<Value> {
+/// Remove plugin `name` from the chosen points (every one if none is
+/// given). Off every point, where its program is is forgotten too.
+pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     check_name(name)?;
-    let list = targets(on_event, pre_land, true)?;
+    let list = points.chosen(true)?;
     let git = Git::new(common);
     let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));
     let mut changed = false;
@@ -406,6 +442,14 @@ pub fn remove(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Resu
             git.run(&["config", "--local", "--unset-all", key, &pattern])?;
             changed = true;
         }
+    }
+    let mut left = false;
+    for (_, key) in all_points() {
+        left |= local_values(&git, key)?.iter().any(|v| v == name);
+    }
+    let key = hook::program_key(name);
+    if !left && !local_values(&git, &key)?.is_empty() {
+        git.run(&["config", "--local", "--unset-all", &key])?;
     }
     let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     Ok(json!({
@@ -417,12 +461,16 @@ pub fn remove(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Resu
 }
 
 fn point_keys(points: &Value) -> String {
-    let keys: Vec<&str> = points
+    let said: Vec<&str> = points
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .map(|p| if p == POINT { KEY } else { queue::KEY })
+        .collect();
+    let keys: Vec<&str> = all_points()
+        .into_iter()
+        .filter(|(point, _)| said.contains(point))
+        .map(|(_, key)| key)
         .collect();
     keys.join("、")
 }

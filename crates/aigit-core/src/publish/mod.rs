@@ -1,7 +1,9 @@
 //! Duty 1: record the versions of a change and what each is based on.
+mod latest;
 mod query;
+pub use latest::{LATEST_MAX, LatestAsk, latest};
 pub(crate) use query::status_in;
-pub use query::{LATEST_MAX, change_json, changes, latest, resolve, show, status, version_json};
+pub use query::{change_json, changes, conflicts_of, resolve, show, status, version_json};
 
 use crate::conflict;
 use crate::error::{Error, Result, err};
@@ -280,19 +282,34 @@ pub fn last_event(store: &Store) -> Result<i64> {
     Ok(store.db.query_row(newest, [], |r| r.get(0))?)
 }
 
+/// Which kinds of events a read wants: `only` these (all when empty), and
+/// not the ones in `skip`. Both are applied in SQL before `limit`.
+#[derive(Clone, Copy, Default)]
+pub struct Kinds<'a> {
+    pub only: &'a [&'a str],
+    pub skip: &'a [&'a str],
+}
+
+impl Kinds<'_> {
+    fn any(&self) -> bool {
+        !self.only.is_empty() || !self.skip.is_empty()
+    }
+}
+
 /// Events after `since`, in order. With `change`: that change's events plus
-/// the ones that concern everybody (main advancing). `exclude`: event kinds to
-/// omit in SQL before `limit` (advancing `next` past trailing excluded rows
-/// when fewer than `limit` rows match). On the disk before they are handed out
-/// (`Store::durable_to`). `on_disk`: only those already on the disk, and
-/// nothing is waited for; the rest come with a later read.
+/// the ones that concern everybody (main advancing). `kinds`: event kinds to
+/// keep or omit in SQL before `limit` (advancing `next` past trailing
+/// filtered-out rows when fewer than `limit` rows match, so a reader that
+/// wants few kinds is not handed the same window again). On the disk before
+/// they are handed out (`Store::durable_to`). `on_disk`: only those already
+/// on the disk, and nothing is waited for; the rest come with a later read.
 pub fn events(
     store: &Store,
     since: i64,
     change: Option<&str>,
     limit: i64,
     on_disk: bool,
-    exclude: &[&str],
+    kinds: Kinds<'_>,
 ) -> Result<Value> {
     let capped = limit.clamp(1, 100_000);
     type Event = (i64, i64, String, Option<String>, String);
@@ -309,27 +326,33 @@ pub fn events(
             true => store.durable_events()?,
             false => i64::MAX,
         };
-        let found: Vec<Event> = if exclude.is_empty() {
+        let found: Vec<Event> = if !kinds.any() {
             let sql = "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
                  ORDER BY seq LIMIT ?3";
             rows::<Event>(db, sql, params![since, change, capped, upto])?
         } else {
-            let marks: Vec<&str> = (0..exclude.len()).map(|_| "?").collect();
+            let marks = |n: usize| vec!["?"; n].join(", ");
+            let mut filter = String::new();
+            if !kinds.only.is_empty() {
+                filter.push_str(&format!(" AND kind IN ({})", marks(kinds.only.len())));
+            }
+            if !kinds.skip.is_empty() {
+                filter.push_str(&format!(" AND kind NOT IN ({})", marks(kinds.skip.len())));
+            }
             let sql = format!(
                 "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>? AND seq<=? AND (? IS NULL OR change_id=? OR change_id IS NULL)
-                   AND kind NOT IN ({})
-                 ORDER BY seq LIMIT ?",
-                marks.join(", ")
+                   {filter}
+                 ORDER BY seq LIMIT ?"
             );
-            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + exclude.len());
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + kinds.only.len());
             vals.push(since.into());
             vals.push(upto.into());
             let ch_val: rusqlite::types::Value = change.map(str::to_string).into();
             vals.push(ch_val.clone());
             vals.push(ch_val);
-            for &kind in exclude {
+            for &kind in kinds.only.iter().chain(kinds.skip) {
                 vals.push(kind.to_string().into());
             }
             vals.push(capped.into());
@@ -337,7 +360,7 @@ pub fn events(
             let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| Event::try_from(r))?;
             iter.collect::<rusqlite::Result<_>>()?
         };
-        let max_seq = if !exclude.is_empty() && (found.len() as i64) < capped {
+        let max_seq = if kinds.any() && (found.len() as i64) < capped {
             test_pause("events_exclude_after_select");
             Some(db.query_row(
                 "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",

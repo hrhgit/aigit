@@ -7,20 +7,21 @@ mod notes;
 mod plugin;
 mod plugin_status;
 mod queue_text;
+mod request_cmd;
 mod revert;
 mod text;
+mod wait;
 mod workdir;
 
-use aigit_core::error::{Error, Result, err};
+use aigit_core::error::{Result, err};
 use aigit_core::store::MAIN;
-use aigit_core::{Git, Store, git, hook, overdue, platform, queue, request};
+use aigit_core::{Git, Store, git, hook, overdue, platform, queue};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use text::{
     change_line, dirs_text, entry_line, event_line, land_text, lines_or, short, show_text,
     work_text,
@@ -131,6 +132,12 @@ enum Cmd {
         /// 没有新事件时最多等这么多秒
         #[arg(long)]
         wait: Option<u64>,
+        /// 只要这几种事件，可以写多个
+        #[arg(long = "kind", value_name = "种类")]
+        kinds: Vec<String>,
+        /// 不要这几种事件，可以写多个
+        #[arg(long, value_name = "种类")]
+        exclude: Vec<String>,
     },
     /// 列出改动
     Ls {
@@ -153,7 +160,11 @@ enum Cmd {
         cmd: PluginCmd,
     },
     /// 从标准输入读一个 JSON 请求，输出 JSON 回答
-    Request,
+    Request {
+        /// 一行一个请求，一行一个回答，读到标准输入结束
+        #[arg(long)]
+        stream: bool,
+    },
     /// git post-commit 钩子内部入口
     #[command(hide = true)]
     MainHook {
@@ -178,6 +189,16 @@ enum QueueCmd {
     Retry { entry: i64 },
     /// 取消一个请求
     Cancel { entry: i64 },
+    /// 等一个请求离开队列（和 land 等的一样）
+    Wait {
+        entry: i64,
+        /// 最多等这么多秒；到时还在排，退出码 3
+        #[arg(long, value_name = "秒")]
+        timeout: Option<u64>,
+        /// hook 说还要等时也接着等，直到落了、被退回或取消
+        #[arg(long)]
+        settled: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -186,25 +207,17 @@ enum PluginCmd {
     Ls,
     /// 把还没送出的事件交给登记的程序（平时由留下事件的命令自动拉起）
     Run,
-    /// 把插件登记到 aigit.onEvent 和/或 aigit.preLand
+    /// 把插件登记到 aigit.preLand、aigit.onEvent、aigit.status 里的一个或几个，并记下程序在哪
     Add {
         name: String,
-        /// 有事件时告诉它（登记到 aigit.onEvent）
-        #[arg(long)]
-        on_event: bool,
-        /// 落地前问它（登记到 aigit.preLand）
-        #[arg(long)]
-        pre_land: bool,
+        #[command(flatten)]
+        points: plugin::Points,
     },
-    /// 从 aigit.onEvent 和/或 aigit.preLand 撤掉插件登记
+    /// 撤掉插件的登记（不说点时每个点都撤）
     Remove {
         name: String,
-        /// 只从 aigit.onEvent 撤掉
-        #[arg(long)]
-        on_event: bool,
-        /// 只从 aigit.preLand 撤掉
-        #[arg(long)]
-        pre_land: bool,
+        #[command(flatten)]
+        points: plugin::Points,
     },
 }
 
@@ -230,8 +243,9 @@ fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
 
 fn main() {
     let cli = Cli::parse();
-    let requesting = matches!(cli.cmd, Cmd::Request);
-    let is_external = matches!(cli.cmd, Cmd::External(_));
+    let requesting = matches!(cli.cmd, Cmd::Request { .. });
+    // A stream says its answers itself, a line each.
+    let is_external = matches!(cli.cmd, Cmd::External(_) | Cmd::Request { stream: true });
     let as_json = cli.json || requesting;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
     let is_hook = matches!(cli.cmd, Cmd::MainHook { .. });
@@ -265,12 +279,12 @@ fn main() {
         }
         Err(e) => {
             if as_json {
-                let mut said = e.to_json();
                 // A refused request says too which way of writing them
                 // this center reads up to.
-                if requesting {
-                    said["protocol"] = json!(request::PROTOCOL);
-                }
+                let said = match requesting {
+                    true => request_cmd::refused(&e),
+                    false => e.to_json(),
+                };
                 say(&said.to_string());
             } else {
                 eprintln!("aigit: {}", e.message);
@@ -581,25 +595,22 @@ fn run(
             change,
             limit,
             wait,
+            kinds,
+            exclude,
         } => {
             let store = center()?;
-            if wait.unwrap_or(0) > 0 {
-                // Waiting asks SQLite only; release open git pack handles while sleeping.
-                store.git.rest();
-            }
-            let until = Instant::now() + Duration::from_secs(wait.unwrap_or(0));
-            loop {
-                let r = ask(
-                    store,
-                    json!({"op": "events", "since": since, "change": change, "limit": limit}),
-                )?;
-                let events = r["events"].as_array().cloned().unwrap_or_default();
-                if !events.is_empty() || Instant::now() >= until {
-                    let text = events.iter().map(event_line).collect::<Vec<_>>().join("\n");
-                    return out(r, text);
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            let ask_for = wait::EventsAsk {
+                since,
+                change,
+                limit,
+                wait,
+                kinds,
+                exclude,
+            };
+            let r = wait::events(store, &ask_for)?;
+            let events = r["events"].as_array().cloned().unwrap_or_default();
+            let text = events.iter().map(event_line).collect::<Vec<_>>().join("\n");
+            out(r, text)
         }
         Cmd::Ls { all } => {
             let store = center()?;
@@ -695,6 +706,15 @@ fn run(
                     let (value, text, code) = queue_text::canceled(r);
                     Ok(Out { value, text, code })
                 }
+                QueueCmd::Wait {
+                    entry,
+                    timeout,
+                    settled,
+                } => {
+                    let (value, code) = wait::queue_wait(store, entry, timeout, settled)?;
+                    let text = queue_text::waited(&value);
+                    Ok(Out { value, text, code })
+                }
             }
         }
         Cmd::Dirs => {
@@ -720,52 +740,27 @@ fn run(
                 };
                 out(r, text)
             }
-            PluginCmd::Add {
-                name,
-                on_event,
-                pre_land,
-            } => {
+            PluginCmd::Add { name, points } => {
                 let common = Store::common_dir(&dir)?;
-                let r = plugin::add(&common, &name, on_event, pre_land)?;
+                let r = plugin::add(&common, &name, points)?;
                 told(r, plugin::add_text)
             }
-            PluginCmd::Remove {
-                name,
-                on_event,
-                pre_land,
-            } => {
+            PluginCmd::Remove { name, points } => {
                 let common = Store::common_dir(&dir)?;
-                let r = plugin::remove(&common, &name, on_event, pre_land)?;
+                let r = plugin::remove(&common, &name, points)?;
                 told(r, plugin::remove_text)
             }
         },
-        Cmd::Request => {
-            // Read and checked first: a request refused for how it is
-            // written has done nothing, not even what every command does
-            // first (`center`).
+        Cmd::Request { stream } => {
+            if stream {
+                request_cmd::stream(&center)?;
+                return out(Value::Null, "");
+            }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
-            let req: Value = serde_json::from_str(&input)
-                .map_err(|e| Error::new("usage", format!("请求不是合法的 JSON：{e}")))?;
-            request::check(&req)?;
+            let req = request_cmd::parse(&input)?;
             let store = center()?;
-            let mut r = request::handle(store, &req)?;
-            if req["op"] == "show" {
-                workdir::tell_gone(store, &mut r);
-            }
-            if req["op"] == "latest"
-                && let Some(items) = r["changes"].as_array_mut()
-            {
-                items
-                    .iter_mut()
-                    .for_each(|item| workdir::tell_gone(store, item));
-            }
-            // Whoever sends requests from outside learns from any answer which
-            // way of writing them this center reads up to.
-            if let Some(answer) = r.as_object_mut() {
-                answer.insert("protocol".into(), json!(request::PROTOCOL));
-            }
-            out(r, "")
+            out(request_cmd::answer(store, &req)?, "")
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {
@@ -787,18 +782,25 @@ fn run(
 
 /// `aigit <name> …` for a name we do not know runs the plugin of that name:
 /// the program `aigit-<name>`, found the way the plugins named for a point
-/// are (`hook.rs`), so that one plugin is the same program wherever it is
-/// called from.
+/// are (`hook::locate`), so that one plugin is the same program wherever it
+/// is called from.
 fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
     let name = args
         .first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default();
     let program = format!("aigit-{name}");
-    let found = hook::plain(&name).then(|| platform::find_program(&program));
-    let Some(path) = found.flatten() else {
-        let text = format!("不认识的命令：{name}（也没有找到程序 {program}）");
-        return err("usage", text);
+    if !hook::plain(&name) {
+        return err("usage", format!("不认识的命令：{name}"));
+    }
+    // Inside a repository, where its registration says (`hook::locate`).
+    let found = match Store::common_dir(dir) {
+        Ok(common) => hook::locate(&Git::new(&common), &name),
+        Err(_) => platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}")),
+    };
+    let path = match found {
+        Ok(path) => path,
+        Err(why) => return err("usage", format!("不认识的命令：{name}（{why}）")),
     };
     let mut cmd = platform::hook_command(&path);
     cmd.args(&args[1.min(args.len())..]).current_dir(dir);

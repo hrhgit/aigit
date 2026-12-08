@@ -6,18 +6,19 @@
 
 一个叫 `aigit-<名字>` 的程序，放在 PATH 里的某个目录下。用什么语言写都行。名字是一个普通的词：字母、数字和 `-`、`_`、`.`，以字母或数字开头。
 
-它和 aigit 之间有四种来往，哪一种都不用改 aigit：
+它和 aigit 之间有这几种来往，哪一种都不用改 aigit：
 
 | 来往 | 怎么接上 | aigit 怎么叫它 |
 |---|---|---|
 | 落地前被问放不放行 | `aigit plugin add <名字> --pre-land` | `aigit-<名字> pre-land`，标准输入是候选的 JSON |
 | 有事件时被告诉 | `aigit plugin add <名字> --on-event` | `aigit-<名字> on-event`，标准输入一行一个事件 |
+| `aigit status` 问情况 | `aigit plugin add <名字> --status` | `aigit-<名字> status --json`，输出一个 JSON 对象 |
 | 当命令用 | 不用登记 | 有人运行 `aigit <名字> 参数…`，参数原样转给它 |
 | 自己去查、去做 | 不用登记 | 它自己运行 aigit 的命令，加 `--json` |
 
 一个插件可以只用其中一种，也可以几种都用：aigit 叫它的时候第一个参数说明是哪一种，程序按第一个参数分开处理就行。
 
-最小的例子，三种都接上了（`aigit-log`）：
+最小的例子，接上了前三种（`aigit-log`）：
 
 ```sh
 #!/bin/sh
@@ -29,10 +30,11 @@ esac
 ```
 
 ```sh
-git config --add aigit.preLand log
-git config --add aigit.onEvent log
+aigit plugin add log --pre-land --on-event   # 写 aigit.preLand、aigit.onEvent，记下程序在哪
 aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hello
 ```
+
+登记时 aigit 记下程序的完整路径（`aigit.log.program`），以后谁来叫都用这一个，不看各自的 PATH；换了位置就再 `aigit plugin add` 一次。它没写 `status`，所以不登记 `--status`，`aigit status` 也就不问它。
 
 ## 各篇
 

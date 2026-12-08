@@ -21,6 +21,7 @@
 |---|---|
 | 拦住或放行一次落地 | 登记在 `aigit.preLand`，落地前被问 |
 | 看到发生了什么再行动 | 登记在 `aigit.onEvent`，有事件时被告诉；也可以自己按序号读事件 |
+| 让 `aigit status` 汇总自己的警报 | 登记在 `aigit.status`，`aigit status` 时被问情况 |
 | 加新命令 | `aigit <名字>` 自动转给 `aigit-<名字>` |
 | 查和做 | 所有命令加 `--json`，或者 `aigit request` |
 

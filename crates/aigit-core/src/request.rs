@@ -276,7 +276,7 @@ fn finish_post(
                 {
                     return Ok(false);
                 }
-                resp["conflicts"] = json!(conflict::of_change(db, &change)?);
+                resp["conflicts"] = json!(publish::conflicts_of(db, &change)?);
                 Ok(true)
             };
             if let Some(id) = request_id {
@@ -329,7 +329,12 @@ fn digest(req: &Value) -> Result<String> {
 /// Read-only commands do not save answers. Their results may naturally change
 /// between calls, and callers do not need them to be replayed.
 fn needs_answer_record(op: &str) -> bool {
-    !matches!(
+    !reads(op)
+}
+
+/// Whether `op` only reads: it changes nothing and leaves no events.
+pub fn reads(op: &str) -> bool {
+    matches!(
         op,
         "status" | "show" | "latest" | "events" | "queue" | "entry" | "main" | "changes"
     )
@@ -345,13 +350,21 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
     let op = need("op")?;
 
     match op {
-        "main" => Ok(json!({
-            "main": store.reconcile()?,
-            "ref": MAIN,
-            "branch": store.main_branch,
-            "machine": store.machine_id()?,
-            "merge_rules": store.merge_rules_fingerprint()?,
-        })),
+        "main" => {
+            let main = store.reconcile()?;
+            // The newest event, on the disk before it is told: a reader
+            // starts counting from it (`events` with `since`).
+            let last_event = publish::last_event(store)?;
+            store.durable_to(last_event)?;
+            Ok(json!({
+                "main": main,
+                "ref": MAIN,
+                "branch": store.main_branch,
+                "machine": store.machine_id()?,
+                "merge_rules": store.merge_rules_fingerprint()?,
+                "last_event": last_event,
+            }))
+        }
         "status" => {
             store.reconcile()?;
             publish::status(store, need("change")?)
@@ -366,18 +379,23 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
         }
         "latest" => {
             store.reconcile()?;
-            publish::latest(store, req.get("ids"))
+            publish::latest(store, &publish::LatestAsk::of(req)?)
         }
         "events" => {
-            let excluded = exclude_kinds(req)?;
-            let refs: Vec<&str> = excluded.iter().map(String::as_str).collect();
+            let only = kinds(req, "kinds")?;
+            let skip = kinds(req, "exclude")?;
+            let only: Vec<&str> = only.iter().map(String::as_str).collect();
+            let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
             publish::events(
                 store,
                 int("since").unwrap_or(0),
                 text("change"),
                 int("limit").unwrap_or(1000),
                 flag("on_disk"),
-                &refs,
+                publish::Kinds {
+                    only: &only,
+                    skip: &skip,
+                },
             )
         }
         "queue" => queue::list(store, flag("all")),
@@ -464,20 +482,23 @@ fn opt_who(req: &Value) -> Result<Option<Who>> {
     }
 }
 
-fn exclude_kinds(req: &Value) -> Result<Vec<String>> {
-    match req.get("exclude") {
+/// A list of event kinds under `key` (`kinds`, `exclude`): strings, or
+/// nothing.
+fn kinds(req: &Value, key: &str) -> Result<Vec<String>> {
+    let bad = || err("usage", format!("请求的 {key} 要是字符串列表"));
+    match req.get(key) {
         None | Some(Value::Null) => Ok(vec![]),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for v in arr {
                 let Some(s) = v.as_str() else {
-                    return err("usage", "请求的 exclude 要是字符串列表");
+                    return bad();
                 };
                 out.push(s.to_string());
             }
             Ok(out)
         }
-        Some(_) => err("usage", "请求的 exclude 要是字符串列表"),
+        Some(_) => bad(),
     }
 }
 

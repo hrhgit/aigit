@@ -130,7 +130,7 @@ impl Server {
         let merge_rules = info["merge_rules"].clone();
         // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
         // 从头来过了（重建、从备份恢复），本机从头读。
-        let last = self.run.aigit(&["plugin", "ls", "--json"])["last_event"].clone();
+        let last = info["last_event"].clone();
         Ok(json!({
             "ok": true,
             "protocol": PROTOCOL,

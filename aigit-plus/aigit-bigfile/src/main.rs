@@ -63,7 +63,10 @@ fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 "aigit-bigfile：已从 aigit.onEvent 撤掉登记"
             };
-            (repo.set_on_event(NAME, on)?, text.to_string())
+            (
+                repo.set_points(NAME, &["--on-event", "--status"], on)?,
+                text.to_string(),
+            )
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;

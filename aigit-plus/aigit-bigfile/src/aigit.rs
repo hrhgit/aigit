@@ -40,30 +40,22 @@ pub fn change_version(repo: &Repo, change: &str) -> Option<(String, String)> {
     Some((v["commit"].as_str()?.into(), v["base"].as_str()?.into()))
 }
 
-/// 从中心列出所有还开着且最新版本尚未落地的改动；调用失败时给 `None`（调用方退回状态缓存）。
+/// 从中心列出所有还开着且最新版本尚未落地的改动（一次 `latest`，不逐个 `show`）；
+/// 调用失败时给 `None`（调用方退回状态缓存）。
 pub fn open_changes(repo: &Repo) -> Option<Vec<OpenChange>> {
-    let ls = run_json(repo, &["ls"])?;
+    let latest = aigit_plugin_kit::center::latest_open(&repo.common_dir, false).ok()?;
     let mut res = Vec::new();
-    for c in ls["changes"].as_array()? {
-        if c["state"] != "open" {
+    for item in latest["changes"].as_array()? {
+        // 最新一版已经落地且没撤回的，内容已在主干上。
+        if item["ok"] != true || item["latest_landed"] == true {
             continue;
         }
-        let Some(id) = c["id"].as_str() else { continue };
-        let Some(show) = run_json(repo, &["show", id]) else {
+        let (Some(id), v) = (item["change"]["id"].as_str(), &item["version"]) else {
             continue;
         };
-        let v = &show["version"];
         let (Some(version), Some(base)) = (v["commit"].as_str(), v["base"].as_str()) else {
             continue;
         };
-        let already_landed = show["landed"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l["version"].as_str() == Some(version) && l["reverted"].is_null());
-        if already_landed {
-            continue;
-        }
         res.push(OpenChange {
             id: id.into(),
             version: version.into(),

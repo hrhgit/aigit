@@ -211,7 +211,7 @@ fn watch_local(git: &Git) -> Receiver<()> {
             .ok()
             .and_then(|s| crate::machine::resolve_machine_id(&s, &run).ok().flatten());
         // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
-        let last = run.aigit(&["plugin", "ls", "--json"]);
+        let last = run.request(&serde_json::json!({"op": "main"}));
         let mut at = last["last_event"].as_i64().unwrap_or_else(|| {
             crate::local::State::open(&data_dir)
                 .ok()

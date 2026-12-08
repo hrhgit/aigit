@@ -352,7 +352,8 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
 /// The plugin's name in `aigit.onEvent`.
 const NAME: &str = "agent";
 
-/// `install`: be told of events in this repository (`aigit.onEvent`).
+/// `install`: be told of events in this repository (`aigit.onEvent`), and
+/// be asked how it stands by `aigit status` (`aigit.status`).
 /// `uninstall`: stop. Hooks in the hosts are installed with each host's
 /// own plugin commands, not here.
 pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
@@ -360,7 +361,7 @@ pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
         let cmd = if on { "install" } else { "uninstall" };
         return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
     }
-    match aigit_plugin_kit::aigit::set_on_event(dir, NAME, on) {
+    match aigit_plugin_kit::aigit::set_points(dir, NAME, &["--on-event", "--status"], on) {
         Ok(v) => v,
         Err(e) => e.to_json(),
     }

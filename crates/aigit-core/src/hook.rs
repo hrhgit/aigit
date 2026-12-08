@@ -3,6 +3,7 @@
 //! configuration. One way to find them and one way to run them, whatever
 //! the point is.
 use crate::error::Result;
+use crate::git::Git;
 use crate::platform;
 use crate::store::Store;
 use std::fs::{self, File};
@@ -52,6 +53,41 @@ pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
     Ok(found)
 }
 
+/// The configuration key under which plugin `name`'s program is written
+/// down when it is registered (`aigit plugin add`): `aigit.<name>.program`.
+pub fn program_key(name: &str) -> String {
+    format!("aigit.{name}.program")
+}
+
+/// Where plugin `name`'s program `aigit-<name>` is: the one written down
+/// for it when it was registered (`program_key`), else the first one on
+/// PATH. So every command finds the same program for a registered plugin,
+/// whatever PATH the one that runs it has: the queue runner, the program
+/// that hands events over and `aigit status` alike (like git's
+/// `core.hooksPath`, the repository says where, not the caller). One
+/// written down that is gone is said so, not looked for elsewhere.
+pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, String> {
+    let program = format!("aigit-{name}");
+    let key = program_key(name);
+    match git.config(&key) {
+        Ok(Some(path)) => {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(format!(
+                    "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
+                    path.display()
+                ))
+            }
+        }
+        Ok(None) => {
+            platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}"))
+        }
+        Err(e) => Err(format!("读不出配置 {key}：{}", e.message)),
+    }
+}
+
 /// The programs for `point` (see `names`), each with where it is.
 pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
     let locate = |name: String| {
@@ -64,8 +100,7 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
                 "配置 {key} 里的名字 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
             ))
         } else {
-            platform::find_program(&format!("aigit-{name}"))
-                .ok_or_else(|| format!("没有找到程序 aigit-{name}（配置 {key} 里登记了 {name}）"))
+            locate(&store.git, &name).map_err(|why| format!("{why}（配置 {key} 里登记了 {name}）"))
         };
         Program { name, path }
     };

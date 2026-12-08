@@ -172,12 +172,18 @@ pub fn tell_result(
 /// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
 /// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
 pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {
-    let args: &[&str] = if on {
-        &["plugin", "add", name, "--on-event", "--json"]
-    } else {
-        &["plugin", "remove", name, "--on-event", "--json"]
-    };
-    let Some(out) = run(cwd, args, None) else {
+    set_points(cwd, name, &["--on-event"], on)
+}
+
+/// 经 `aigit plugin add|remove <name> <点…> --json` 把插件登记到这几个点或撤掉；点写成
+/// 命令行的样子：`--on-event`、`--pre-land`、`--status`（`aigit status` 问它的情况，
+/// 插件有 `status --json` 才登记）。登记时 aigit 记下程序在哪，以后谁来叫都找同一个。
+/// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
+pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::Result<Value> {
+    let mut args = vec!["plugin", if on { "add" } else { "remove" }, name];
+    args.extend_from_slice(points);
+    args.push("--json");
+    let Some(out) = run(cwd, &args, None) else {
         return crate::err("aigit", "没能运行 aigit");
     };
     let value: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
