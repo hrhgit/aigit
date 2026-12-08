@@ -89,7 +89,7 @@ impl Aigit {
     }
 
     pub fn status(&self) -> Result<Value, String> {
-        self.json(&["status"])
+        self.json(&["status", "--no-plugins"])
     }
 }
 
