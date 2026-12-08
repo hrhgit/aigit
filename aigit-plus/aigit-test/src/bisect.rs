@@ -5,7 +5,7 @@ use crate::config::{Config, TestUnit};
 use crate::git::{Repo, TreeEntry};
 use crate::hash::{push_field, sha256_hex};
 use crate::junit::{self, CaseStatus};
-use crate::readset::{self, ReadFs, Recorded};
+use crate::readset::{self, ReadFs, Recorded, Touched};
 use crate::runner::{self, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob, platform};
@@ -33,11 +33,26 @@ pub struct EvalCtx<'a> {
     /// `aigit-readfs`, once looked for: `Some(None)` when it is off, not
     /// installed or cannot mount here.
     readfs: Option<Option<ReadFs>>,
+    /// True if `aigit-readfs` was present and probed OK, then transiently failed
+    /// to mount during this cycle (so `--fresh` must not wipe existing `read_sets`).
+    readfs_transient_err: bool,
+}
+
+/// What happened to runtime read-set recording during an evaluation.
+#[derive(Debug, Clone)]
+pub enum ReadsOutcome {
+    /// Recorded cleanly under `aigit-readfs`, filtered to files in the commit tree.
+    Touched(Touched),
+    /// Read-set recording is off, not applicable (`paths` empty), or `aigit-readfs` is absent.
+    Disabled,
+    /// Cached result, or `aigit-readfs` transiently failed (`mount`/`lost`): keep existing `read_sets`.
+    Unavailable,
 }
 
 pub struct EvalResult {
     pub outcome: RunOutcome,
     pub cached: bool,
+    pub reads: ReadsOutcome,
 }
 
 pub enum BisectResult {
@@ -58,6 +73,7 @@ impl<'a> EvalCtx<'a> {
             root_trees,
             ls_trees,
             readfs: None,
+            readfs_transient_err: false,
         }
     }
 
@@ -120,10 +136,14 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Run `unit`'s command on `commit` (checked out in the test directory),
-    /// under `aigit-readfs` when it can mount here, adding what it read to
-    /// the block's read set. Could it not mount after all, the command runs
-    /// again as it is, and `aigit-readfs` is not tried again this time.
-    fn run_recording(&mut self, unit: &TestUnit, commit: &str) -> Result<RunOutcome> {
+    /// under `aigit-readfs` only for named blocks with `paths` when it can mount
+    /// here. `@all` and pathless blocks cover the whole tree and are never checked
+    /// by `coverage`, so they run directly without paying FUSE overhead.
+    fn run_recording(
+        &mut self,
+        unit: &TestUnit,
+        commit: &str,
+    ) -> Result<(RunOutcome, ReadsOutcome)> {
         let (dir, state) = (&self.config.dir, &self.repo.state_dir);
         let run = |cmd| {
             runner::execute_command(
@@ -137,8 +157,16 @@ impl<'a> EvalCtx<'a> {
             )
         };
         let plain = || platform::shell_command(&unit.cmd);
+        if unit.paths.is_empty() {
+            return Ok((run(plain())?, ReadsOutcome::Disabled));
+        }
         let Some(readfs) = self.readfs() else {
-            return run(plain());
+            let status = if self.readfs_transient_err {
+                ReadsOutcome::Unavailable
+            } else {
+                ReadsOutcome::Disabled
+            };
+            return Ok((run(plain())?, status));
         };
         let out = state.join(format!("readfs-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&out);
@@ -148,25 +176,28 @@ impl<'a> EvalCtx<'a> {
         match recorded {
             Recorded::Touched(touched) => {
                 let tree = self.tree_paths(commit)?;
-                self.db
-                    .add_reads(&unit.key, &readset::in_tree(&touched, &tree))?;
-                Ok(outcome)
+                Ok((
+                    outcome,
+                    ReadsOutcome::Touched(readset::in_tree(&touched, &tree)),
+                ))
             }
             Recorded::NotRun(why) => {
                 eprintln!("aigit-test：aigit-readfs 挂不上（{why}），这次不记读集");
                 self.readfs = Some(None);
-                run(plain())
+                self.readfs_transient_err = true;
+                Ok((run(plain())?, ReadsOutcome::Unavailable))
             }
             // Ran but said nothing (killed at the time-out, or it could not
             // unmount): a pass or a time-out stands; a failure may be its
             // own, so the command runs again as it is.
             Recorded::Lost(why) => {
                 eprintln!("aigit-test：aigit-readfs 没给出记录（{why}）");
-                if outcome.passed || outcome.timed_out {
-                    Ok(outcome)
+                let out = if outcome.passed || outcome.timed_out {
+                    outcome
                 } else {
-                    run(plain())
-                }
+                    run(plain())?
+                };
+                Ok((out, ReadsOutcome::Unavailable))
             }
         }
     }
@@ -200,6 +231,7 @@ impl<'a> EvalCtx<'a> {
             return Ok(EvalResult {
                 outcome,
                 cached: true,
+                reads: ReadsOutcome::Unavailable,
             });
         }
 
@@ -213,7 +245,7 @@ impl<'a> EvalCtx<'a> {
         })?;
         junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;
-        let mut outcome = self.run_recording(unit, commit)?;
+        let (mut outcome, reads) = self.run_recording(unit, commit)?;
         if !unit.report.is_empty() && !outcome.timed_out {
             match junit::read_reports(&self.config.dir, &unit.report) {
                 Ok(cases) => {
@@ -232,16 +264,24 @@ impl<'a> EvalCtx<'a> {
         if use_cache {
             self.remember(&cache_key, unit, &outcome)?;
         }
+        // Bisect/confirm probes merge reads immediately (never replacing the main read set).
+        if phase != "testing"
+            && let ReadsOutcome::Touched(ref touched) = reads
+        {
+            self.db.add_reads(&unit.key, touched)?;
+        }
         Ok(EvalResult {
             outcome,
             cached: false,
+            reads,
         })
     }
 }
 
 /// Binary search between `last_good` and `bad_commit` along `bad_commit`'s
-/// first-parent line, running only `unit`. Confirms both sides of the boundary
-/// twice without cache to detect flaky tests.
+/// first-parent line, running only `unit`. Confirms `bad_commit` once before
+/// bisecting a multi-commit batch (catching transient flakes in 1 run instead
+/// of `log2(N)+2`), then confirms both sides of the boundary twice without cache.
 pub fn bisect_unit(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
@@ -255,6 +295,17 @@ pub fn bisect_unit(
     let chain: Vec<String> = std::iter::once(last_good.to_string())
         .chain(after)
         .collect();
+    let tip_key = ctx.cache_key(unit, bad_commit)?;
+    let mut pre_confirmed_tip = None;
+    if chain.len() > 2 {
+        let outcome = ctx.eval(unit, bad_commit, "confirming", false)?.outcome;
+        if outcome.passed {
+            let _ = ctx.db.delete_cache(&tip_key);
+            return Ok(BisectResult::Flaky);
+        }
+        pre_confirmed_tip = Some(outcome);
+    }
+
     let (mut lo, mut hi) = (0, chain.len() - 1);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -268,32 +319,60 @@ pub fn bisect_unit(
             hi = mid;
         }
     }
+    confirm_boundary(
+        ctx,
+        unit,
+        &chain[lo],
+        &chain[hi],
+        &tip_key,
+        pre_confirmed_tip,
+    )
+}
 
-    // Each side twice more, fresh: one run that disagrees makes it flaky,
-    // and neither side's cached outcome is to be trusted any more.
-    let sides = [(&chain[lo], true), (&chain[hi], false)];
-    let keys = [
-        ctx.cache_key(unit, sides[0].0)?,
-        ctx.cache_key(unit, sides[1].0)?,
-    ];
-    let mut seen = Vec::new();
-    for (commit, passes) in sides {
-        for _ in 0..2 {
-            let outcome = ctx.eval(unit, commit, "confirming", false)?.outcome;
-            if outcome.passed != passes {
-                for key in &keys {
-                    let _ = ctx.db.delete_cache(key);
-                }
-                return Ok(BisectResult::Flaky);
-            }
-            seen.push(outcome);
+/// Confirm the bad side (`bad`) first, then the good side (`good`), twice each
+/// without cache. Reuses `pre_confirmed_tip` when `bad` shares `tip_key`.
+fn confirm_boundary(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    good: &str,
+    bad: &str,
+    tip_key: &str,
+    pre_confirmed_tip: Option<RunOutcome>,
+) -> Result<BisectResult> {
+    let good_key = ctx.cache_key(unit, good)?;
+    let bad_key = ctx.cache_key(unit, bad)?;
+    let purge = |db: &StateDb| {
+        for key in [&good_key, &bad_key, tip_key] {
+            let _ = db.delete_cache(key);
         }
+    };
+    let mut bad_runs = Vec::with_capacity(2);
+    if bad_key == tip_key
+        && let Some(prev) = pre_confirmed_tip
+    {
+        bad_runs.push(prev);
     }
-    let _ = ctx.remember(&keys[0], unit, &seen[1]);
-    let _ = ctx.remember(&keys[1], unit, &seen[3]);
-    let outcome = seen.swap_remove(3);
+    while bad_runs.len() < 2 {
+        let outcome = ctx.eval(unit, bad, "confirming", false)?.outcome;
+        if outcome.passed {
+            purge(ctx.db);
+            return Ok(BisectResult::Flaky);
+        }
+        bad_runs.push(outcome);
+    }
+    let mut good_runs = Vec::with_capacity(2);
+    while good_runs.len() < 2 {
+        let outcome = ctx.eval(unit, good, "confirming", false)?.outcome;
+        if !outcome.passed {
+            purge(ctx.db);
+            return Ok(BisectResult::Flaky);
+        }
+        good_runs.push(outcome);
+    }
+    let _ = ctx.remember(&good_key, unit, &good_runs[1]);
+    let _ = ctx.remember(&bad_key, unit, &bad_runs[1]);
     Ok(BisectResult::Culprit {
-        commit: chain[hi].clone(),
-        outcome,
+        commit: bad.to_string(),
+        outcome: bad_runs.swap_remove(1),
     })
 }

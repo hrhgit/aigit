@@ -3,8 +3,8 @@
 //! agent notifications, alerts, and git notes.
 
 use crate::Result;
-use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
-use crate::config::{Config, TestUnit, block_key};
+use crate::bisect::{BisectResult, EvalCtx, ReadsOutcome, bisect_unit};
+use crate::config::{Config, SelectScope, TestUnit, block_key};
 use crate::coverage;
 use crate::git::{Repo, short_id, trailers};
 pub use crate::notify::describe_problem;
@@ -60,16 +60,19 @@ pub fn test_commit(
     let force_all = opts.force_all;
     let last_tested = db.get_meta("last_tested")?;
     let is_new_commit = last_tested.as_deref() != Some(main_commit);
-    let changed = match last_tested.as_deref() {
-        // Fresh: as if nothing had been tested, every block runs.
-        _ if opts.fresh => None,
-        Some(prev) if prev == main_commit => Some(vec![]),
+    let changed_buf: Vec<String>;
+    let scope = match last_tested.as_deref() {
+        // Fresh or first run: every block runs under its own cache key.
+        None => SelectScope::Initial,
+        _ if opts.fresh => SelectScope::Initial,
+        Some(prev) if prev == main_commit => SelectScope::Changed(&[]),
         Some(prev) if repo.first_parent_chain(prev, main_commit)?.is_some() => {
-            Some(repo.changed_paths(prev, main_commit)?)
+            changed_buf = repo.changed_paths(prev, main_commit)?;
+            SelectScope::Changed(&changed_buf)
         }
-        _ => None,
+        Some(_) => SelectScope::Rewritten,
     };
-    let units = config.select(force_all, changed.as_deref());
+    let units = config.select(force_all, scope);
 
     // Prune blocks removed from git config so stale rows never poison verdicts or notes.
     let mut pruned_dirs = BTreeSet::new();
@@ -187,6 +190,7 @@ fn run_units(
     let mut full_cmd_passed = false;
     for unit in units {
         let eval = ctx.eval(unit, main_commit, "testing", true)?;
+        apply_read_set(db, unit, eval.outcome.passed, ctx.fresh, &eval.reads)?;
         let prev = stored(db, unit.key.clone(), unit.name.clone())?;
         let main_report_error = eval.outcome.report_error.clone();
         let rec = if eval.outcome.passed {
@@ -321,8 +325,8 @@ fn unit_failed(
             None => Ok((Vec::new(), Vec::new())),
         }
     };
-    if rec.state == "failing" || rec.state == "flaky" {
-        if rec.state == "failing" && is_new_commit {
+    if rec.state == "failing" {
+        if is_new_commit {
             rec.subsequent_failures += 1;
         }
         if !outcome.timed_out {
@@ -334,15 +338,16 @@ fn unit_failed(
         }
         rec.timed_out = outcome.timed_out;
         rec.output_tail = outcome.output_tail;
-        if rec.state == "failing" {
-            maybe_set_alarm(&mut rec, ctx.config.alarm_after);
-            retry_held_failure(ctx, &mut rec, main_commit)?;
-        }
+        maybe_set_alarm(&mut rec, ctx.config.alarm_after);
+        retry_held_failure(ctx, &mut rec, main_commit)?;
         return Ok(rec);
     }
 
-    // Newly failing. The record is changed where it stands: what the steps
-    // below do not set stays as it was stored.
+    // Newly failing, or previously `flaky` (re-check so a later deterministic
+    // failure promotes to `failing` instead of staying hidden behind `flaky`).
+    let prev_flaky_since = (rec.state == "flaky")
+        .then(|| rec.first_failed_commit.clone())
+        .flatten();
     let Some(last_good) = rec.last_passed_commit.clone() else {
         // Never passed: nothing to search back to.
         let (failed_tests, failed_files) = failed_from(&outcome)?;
@@ -359,10 +364,11 @@ fn unit_failed(
     };
     match bisect_unit(ctx, unit, &last_good, main_commit)? {
         BisectResult::Flaky => {
+            let since = prev_flaky_since.as_deref().unwrap_or(main_commit);
             start_failing(
                 &mut rec,
                 "flaky",
-                main_commit,
+                since,
                 Some(last_good),
                 outcome,
                 Vec::new(),
@@ -554,6 +560,26 @@ fn dir_failures(
         paths.extend(b.failed_files.iter().cloned());
     }
     Ok((texts, paths.into_iter().collect()))
+}
+
+/// Persist read-set updates from a main-commit unit run: `--fresh` passing
+/// runs replace (or clear when disabled) the block's stored read set so removed
+/// dependencies stop firing stale `uncovered` alarms; normal runs only add.
+fn apply_read_set(
+    db: &StateDb,
+    unit: &TestUnit,
+    passed: bool,
+    fresh: bool,
+    reads: &ReadsOutcome,
+) -> Result<()> {
+    match reads {
+        ReadsOutcome::Touched(touched) if fresh && passed => db.replace_reads(&unit.key, touched),
+        ReadsOutcome::Touched(touched) => db.add_reads(&unit.key, touched),
+        ReadsOutcome::Disabled if fresh && passed && !unit.paths.is_empty() => {
+            db.clear_reads(&unit.key)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {

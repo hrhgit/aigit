@@ -145,19 +145,26 @@ impl StateDb {
     /// Add what `block_key` touched to its read set (nothing is taken out).
     pub fn add_reads(&self, block_key: &str, touched: &Touched) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        {
-            let mut put = tx.prepare(
-                "INSERT INTO read_sets(block_key, path, missing, first_seen) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(block_key, path) DO UPDATE SET missing = min(missing, excluded.missing)",
-            )?;
-            let now = crate::now();
-            for p in &touched.seen {
-                put.execute(params![block_key, p, 0, now])?;
-            }
-            for p in &touched.missing {
-                put.execute(params![block_key, p, 1, now])?;
-            }
-        }
+        add_reads_tx(&tx, block_key, touched)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Replace `block_key`'s stored read set with `touched` (used by `--fresh`
+    /// passing runs so dependencies removed during refactors stop triggering
+    /// stale `uncovered` alarms).
+    pub fn replace_reads(&self, block_key: &str, touched: &Touched) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        replace_reads_tx(&tx, block_key, touched)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear `block_key`'s stored read set (used by `--fresh` passing runs when
+    /// `readSet` is disabled or `aigit-readfs` is not installed).
+    pub fn clear_reads(&self, block_key: &str) -> Result<()> {
+        let tx = self.conn().unchecked_transaction()?;
+        clear_reads_tx(&tx, block_key)?;
         tx.commit()?;
         Ok(())
     }
@@ -181,6 +188,39 @@ impl StateDb {
         }
         Ok(out)
     }
+}
+
+pub(crate) fn add_reads_tx(
+    tx: &rusqlite::Transaction<'_>,
+    block_key: &str,
+    touched: &Touched,
+) -> Result<()> {
+    let mut put = tx.prepare(
+        "INSERT INTO read_sets(block_key, path, missing, first_seen) VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(block_key, path) DO UPDATE SET missing = min(missing, excluded.missing)",
+    )?;
+    let now = crate::now();
+    for p in &touched.seen {
+        put.execute(params![block_key, p, 0, now])?;
+    }
+    for p in &touched.missing {
+        put.execute(params![block_key, p, 1, now])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_reads_tx(
+    tx: &rusqlite::Transaction<'_>,
+    block_key: &str,
+    touched: &Touched,
+) -> Result<()> {
+    clear_reads_tx(tx, block_key)?;
+    add_reads_tx(tx, block_key, touched)
+}
+
+pub(crate) fn clear_reads_tx(tx: &rusqlite::Transaction<'_>, block_key: &str) -> Result<()> {
+    tx.execute("DELETE FROM read_sets WHERE block_key=?1", [block_key])?;
+    Ok(())
 }
 
 #[cfg(test)]

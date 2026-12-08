@@ -169,3 +169,108 @@ fn without_readfs_only_the_graph_is_checked() {
     assert_eq!(lab.test_run(false)["passed"], true);
     assert!(uncovered(&lab, "a").is_empty());
 }
+
+/// Install a mock `aigit-readfs` that records each invocation in `log` and
+/// writes the read list from `reads_file` (comma-separated) into `--out`.
+fn install_mock_readfs(lab: &Lab, log: &std::path::Path, reads_file: &std::path::Path) {
+    let bin = lab.root.join("bin").join("aigit-readfs");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = check ]; then echo '{{\"ok\":true}}'; exit 0; fi\n\
+         echo \"$AIGIT_TEST_BLOCK\" >> '{log}'\n\
+         out=''\n\
+         while [ $# -gt 0 ]; do\n\
+           case \"$1\" in\n\
+             --out) out=\"$2\"; shift 2 ;;\n\
+             --) shift; break ;;\n\
+             *) shift ;;\n\
+           esac\n\
+         done\n\
+         \"$@\"\n\
+         code=$?\n\
+         reads=$(cat '{rf}' 2>/dev/null || echo '[]')\n\
+         printf '{{\"ok\":true,\"exit_code\":%d,\"read\":%s,\"stat\":[],\"missing\":[],\"written\":[],\"listed\":[]}}\\n' \"$code\" \"$reads\" > \"$out\"\n\
+         exit \"$code\"\n",
+        log = log.display(),
+        rf = reads_file.display(),
+    );
+    fs::write(&bin, script).unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&bin)
+        .status()
+        .unwrap();
+}
+
+/// `@all` (`aigit-test.cmd`) and named blocks without `paths` cover the whole
+/// tree and are never checked by `coverage`, so they must NOT pay FUSE overhead.
+#[test]
+fn all_and_pathless_blocks_do_not_invoke_readfs() {
+    let lab = Lab::new("cover-skip-readfs");
+    let log = lab.root.join("readfs.log");
+    let rf = lab.root.join("reads.json");
+    fs::write(&rf, r#"["a/file.txt"]"#).unwrap();
+    install_mock_readfs(&lab, &log, &rf);
+
+    let repo = lab.repo();
+    lab.git(&repo, &["config", "aigit-test.graphCheck", "false"]);
+    lab.git(&repo, &["config", "aigit-test.cmd", "true"]);
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert!(
+        !log.exists(),
+        "@all must not invoke aigit-readfs: {:?}",
+        fs::read_to_string(&log)
+    );
+
+    // Replace `@all` with one pathless block (`open`) and one block with `paths` (`scoped`).
+    lab.git(&repo, &["config", "--unset", "aigit-test.cmd"]);
+    lab.git(&repo, &["config", "aigit-test.block.open.cmd", "true"]);
+    lab.git(&repo, &["config", "aigit-test.block.scoped.cmd", "true"]);
+    lab.git(&repo, &["config", "aigit-test.block.scoped.paths", "a/"]);
+    assert_eq!(
+        lab.test_run_args(&["run", "--fresh", "--json"])["passed"],
+        true
+    );
+
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    let names: Vec<&str> = calls.lines().collect();
+    assert_eq!(
+        names,
+        vec!["scoped"],
+        "only blocks with paths may invoke aigit-readfs: {calls}"
+    );
+}
+
+/// `run --fresh` on a passing block replaces its stored `read_sets` so
+/// dependencies removed during refactoring stop firing stale `uncovered` alarms.
+#[test]
+fn fresh_passing_run_rebuilds_read_set_and_clears_stale_uncovered() {
+    let lab = Lab::new("cover-fresh-reset");
+    let log = lab.root.join("readfs.log");
+    let rf = lab.root.join("reads.json");
+    install_mock_readfs(&lab, &log, &rf);
+
+    let repo = lab.repo();
+    lab.git(&repo, &["config", "aigit-test.graphCheck", "false"]);
+    lab.git(&repo, &["config", "aigit-test.block.a.cmd", "true"]);
+    lab.git(&repo, &["config", "aigit-test.block.a.paths", "a/"]);
+
+    // First run reads `other.txt` outside `a/` -> `uncovered` alarm.
+    fs::write(&rf, r#"["a/file.txt","other.txt"]"#).unwrap();
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(uncovered(&lab, "a"), [pair("other.txt", "read")]);
+
+    // Normal incremental run no longer reads `other.txt` -> read set only grows.
+    fs::write(&rf, r#"["a/file.txt"]"#).unwrap();
+    let w = lab.connect("w");
+    lab.land_file(&w, "a/file.txt", "v2\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert_eq!(uncovered(&lab, "a"), [pair("other.txt", "read")]);
+
+    // `--fresh` passing run rebuilds the read set -> stale `other.txt` alarm clears!
+    assert_eq!(
+        lab.test_run_args(&["run", "--fresh", "--json"])["passed"],
+        true
+    );
+    assert!(uncovered(&lab, "a").is_empty());
+}

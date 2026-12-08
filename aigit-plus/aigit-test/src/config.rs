@@ -86,6 +86,17 @@ impl BlockConfig {
     }
 }
 
+/// How much of main changed since the last test run, for `Config::select`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectScope<'a> {
+    /// First test run (no `last_tested`) or `--fresh`: run all blocks under their own cache keys.
+    Initial,
+    /// History was rewritten (`last_tested` is not on main's first-parent line): key on whole tree.
+    Rewritten,
+    /// Incremental diff along the first-parent line since `last_tested`.
+    Changed(&'a [String]),
+}
+
 impl Config {
     /// Load `aigit-test.*` configuration strictly from git config (never from checked-out files).
     pub fn load(repo: &Repo) -> Result<Self> {
@@ -225,16 +236,17 @@ impl Config {
         }]
     }
 
-    /// Decide which units to run for a main commit, given the paths changed
-    /// since the last one tested (`None` when never tested before or history
-    /// was rewritten). Units are keyed on the whole tree whenever a path is
-    /// not covered by the blocks' own paths.
-    pub fn select(&self, force_all: bool, changed_paths: Option<&[String]>) -> Vec<TestUnit> {
-        if force_all || self.blocks.is_empty() {
+    /// Decide which units to run for a main commit. Units are keyed on the
+    /// whole tree whenever `force_all`, `mode=all`, history was rewritten,
+    /// no blocks are configured, or a changed path falls outside all blocks.
+    pub fn select(&self, force_all: bool, scope: SelectScope<'_>) -> Vec<TestUnit> {
+        if force_all || self.blocks.is_empty() || self.mode == Mode::All {
             return self.full(true);
         }
-        let Some(paths) = changed_paths.filter(|_| self.mode != Mode::All) else {
-            return self.full(false); // mode=all, or first run / rewritten
+        let paths = match scope {
+            SelectScope::Initial => return self.full(false),
+            SelectScope::Rewritten => return self.full(true),
+            SelectScope::Changed(paths) => paths,
         };
         let mut hit = BTreeMap::new();
         for path in paths {
