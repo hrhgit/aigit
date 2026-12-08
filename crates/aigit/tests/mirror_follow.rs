@@ -269,12 +269,14 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     assert_eq!(strings(&m["paths"]), ["f.txt"]);
     assert_eq!(lab.main(), landing, "nothing was moved");
     assert_eq!(lab.branch_main(), own);
-    assert_eq!(lab.count("branch_apart", None), 1);
-    let apart = lab
+    // Earlier `land` emitted one `blocked` event; committing now emitted one `conflict` event.
+    let conflicts: Vec<_> = lab
         .events()
         .into_iter()
-        .find(|e| e["kind"] == "branch_apart")
-        .unwrap();
+        .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let apart = &conflicts[0];
     assert_eq!(apart["change"], Value::Null);
     assert_eq!(
         apart["data"],
@@ -285,11 +287,12 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     let told = lab.text(&repo, &["events"]);
     assert!(told.contains("冲突，没有并入主干：f.txt"), "{told}");
     // Said once, however far main moves on meanwhile.
+    let total_before = lab.count("branch_apart", None);
     lab.set_line(&w2, "f.txt", 9, "nine");
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), 1);
+    assert_eq!(lab.count("branch_apart", None), total_before);
     assert_eq!(lab.branch_main(), own);
     let before = lab.main();
 

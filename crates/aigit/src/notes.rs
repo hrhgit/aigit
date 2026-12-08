@@ -10,6 +10,7 @@ use aigit_core::Store;
 use aigit_core::error::Result;
 use aigit_core::store::MAIN;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub const NOTES: &str = "refs/notes/aigit";
 
@@ -19,8 +20,9 @@ const LOOK_BACK: usize = 50;
 /// The newest note on main's first-parent line, within its last `LOOK_BACK`
 /// commits: on which commit, how many commits `main` (the one the rest of
 /// the answer speaks of; main now if not given) has gone past it, and what it
-/// says. `null` when there is none. With no notes at all this is one look at
-/// a ref, which the git library answers without starting a git.
+/// says. Each source (`tests:`, `lint:`, …) looks back independently within
+/// those `LOOK_BACK` commits so one plugin's note on a newer commit does not
+/// hide another plugin's note on an earlier commit. `null` when there is none.
 pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
     if !store.git.has_ref(NOTES)? {
         return Ok(Value::Null);
@@ -42,25 +44,38 @@ pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
         "--format=%H%n%N",
         &main,
     ])?;
+    let mut newest: Option<(&str, usize, &str)> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut per_source: Vec<Value> = vec![];
     for (behind, record) in said.split('\0').enumerate() {
         let Some((commit, note)) = record.trim_start().split_once('\n') else {
             continue;
         };
-        if !note.trim().is_empty() {
-            let text = note.trim_end();
-            let latest = latest(text);
-            return Ok(json!({"commit": commit, "behind": behind, "text": text, "latest": latest}));
+        if note.trim().is_empty() {
+            continue;
+        }
+        let text = note.trim_end();
+        if newest.is_none() {
+            newest = Some((commit, behind, text));
+        }
+        for (source, body) in latest_pairs(text) {
+            if seen.insert(source.clone()) {
+                per_source.push(json!({
+                    "source": source,
+                    "text": body,
+                    "commit": commit,
+                    "behind": behind,
+                }));
+            }
         }
     }
-    Ok(Value::Null)
+    let Some((commit, behind, text)) = newest else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({"commit": commit, "behind": behind, "text": text, "latest": per_source}))
 }
 
-/// Of a note, what each one who wrote in it said last, in the order said:
-/// `git notes append` puts a blank line between what is appended, and
-/// whoever says it is named before the first colon of its first line
-/// (`tests: pass` is `tests`'s). A paragraph that names nobody is taken as
-/// said by the same nobody.
-pub fn latest(note: &str) -> Vec<Value> {
+fn latest_pairs(note: &str) -> Vec<(String, String)> {
     let mut said: Vec<(String, String)> = vec![];
     for paragraph in note.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
         let first = paragraph.lines().next().unwrap_or("");
@@ -72,7 +87,13 @@ pub fn latest(note: &str) -> Vec<Value> {
         said.retain(|(who, _)| *who != source);
         said.push((source, paragraph.to_string()));
     }
-    said.into_iter()
+    said
+}
+
+#[cfg(test)]
+fn latest(note: &str) -> Vec<Value> {
+    latest_pairs(note)
+        .into_iter()
         .map(|(source, text)| json!({"source": source, "text": text}))
         .collect()
 }

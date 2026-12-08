@@ -88,18 +88,26 @@ fn set_note(
     paths: &[String],
     why: &str,
 ) -> Result<()> {
-    // That they cannot be joined is told once for one position of the
+    // That the branch cannot stay level is told once for one position of the
     // branch, however often main moves meanwhile.
     let name = store.main_branch.as_str();
-    let told = note(store)
-        .is_some_and(|n| n["name"] == name && n["kind"] == kind && n["branch"] == branch);
+    let prev = note(store);
+    let same = prev
+        .as_ref()
+        .filter(|n| n["name"] == name && n["kind"] == kind && n["branch"] == branch);
+    let told = same.is_some();
+    let since = same.and_then(|n| n["since"].as_i64()).unwrap_or_else(now);
     let value = json!({
-        "name": name, "main": main, "branch": branch, "kind": kind, "paths": paths, "why": why
+        "name": name, "main": main, "branch": branch, "kind": kind,
+        "paths": paths, "why": why, "since": since,
     });
     store.write(|db| {
-        if !told && kind != "blocked" {
-            let data =
+        if !told {
+            let mut data =
                 json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
+            if !why.is_empty() {
+                data["why"] = json!(why);
+            }
             event(db, "branch_apart", None, data)?;
         }
         meta_set(db, NOTE, &value.to_string())
@@ -621,6 +629,9 @@ pub fn state(store: &Store) -> Result<Value> {
         }
         said["paths"] = note["paths"].clone();
         said["why"] = note["why"].clone();
+        if note["since"].is_i64() {
+            said["since"] = note["since"].clone();
+        }
     }
     Ok(said)
 }

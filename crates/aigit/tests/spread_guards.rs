@@ -230,8 +230,9 @@ fn a_directory_whose_landing_is_waiting_is_left_alone() {
             "pause point spread was never reached"
         );
         lab.write(&w2, "mine.txt", "mine\n");
-        lab.quiet(&w2, &["land", "--no-wait"]);
-        let based = (head(&lab, &w2), versions(&lab, &w2));
+        let queued = lab.quiet(&w2, &["land", "--no-wait"]);
+        let change = queued["entry"]["change"].as_str().unwrap().to_string();
+        let based = (head(&lab, &w2), versions(&lab, &w2), change);
         lab.write(&repo, "outside.txt", "by hand\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "by hand"]);
@@ -244,7 +245,7 @@ fn a_directory_whose_landing_is_waiting_is_left_alone() {
         assert_eq!(brought(&r.json), ["w1"], "{}", r.out);
         based
     });
-    let (at, recorded) = based;
+    let (at, recorded, change) = based;
     assert_eq!(head(&lab, &w2), at, "left alone while its landing waits");
     assert!(!w2.join("outside.txt").exists());
     assert_eq!(versions(&lab, &w2), recorded);
@@ -252,7 +253,9 @@ fn a_directory_whose_landing_is_waiting_is_left_alone() {
     assert_eq!(brought(&run), ["w1", "w2"], "{run}");
     assert_eq!(head(&lab, &w2), lab.main());
     assert_eq!(lab.read(&w2, "outside.txt"), "by hand\n");
-    assert_eq!(versions(&lab, &w2), recorded, "nothing was recorded for it");
+    let shown = lab.ok(&repo, &["show", &change]);
+    assert_eq!(shown["versions"], recorded, "nothing was recorded for it");
+    assert_eq!(shown["change"]["state"], "closed", "{shown}");
 }
 
 // 55. 等落地的那条命令刚被告知落地了、还没接着往下做：这个目录算有命令在用，不动它，由那条命令自己并。

@@ -1,0 +1,240 @@
+//! Status landing visibility (#34), auto-closing on `catch_up` with one-time
+//! last-landed notice (#30), per-source lookback and older-commit wording for
+//! main notes (#40), and `branch_apart` / status alarms when `main` checkout
+//! is blocked by uncommitted edits (#55).
+mod common;
+
+use common::{Lab, landed};
+use serde_json::json;
+
+fn note(lab: &Lab, commit: &str, text: &str) {
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "append", "-m", text, commit],
+    );
+}
+
+// #34: 无 onEvent 插件、主干未并回工作目录时，enqueue + queue run 后立即 `aigit status`
+// 必须先刷盘并马上给出 `landed` 事件，文本也明确显示当前版本已落地；而 `publish` 仍不刷盘。
+#[test]
+fn status_shows_landed_immediately_without_sync() {
+    let lab = Lab::new("status-landed-now");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let pub_r = lab.quiet(&w, &["publish"]);
+    let change = lab.change(&w);
+    let version = pub_r["published"].as_str().unwrap().to_string();
+
+    let enq = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    let run = lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(run["processed"], 1, "{run}");
+    let main = lab.main();
+
+    // High-frequency `publish` keeps `on_disk: true` and does not force a flush.
+    let pub_after = lab.quiet(&w, &["publish"]);
+    assert!(
+        pub_after["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "landed"),
+        "publish must keep on_disk: true without flushing: {pub_after}"
+    );
+
+    // `status` flushes and immediately returns the `landed` event.
+    let st = lab.quiet(&w, &["status"]);
+    let has_landed_ev = st["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "landed" && e["data"]["main"] == main.as_str());
+    assert!(
+        has_landed_ev,
+        "status must flush and return landed event immediately: {st}"
+    );
+
+    // Human-readable `status` shows both the current landed status and the landed event.
+    let text = lab.text(&w, &["status"]);
+    assert!(
+        text.contains("当前版本已落地"),
+        "status text must say current version has landed: {text}"
+    );
+    assert!(
+        text.contains(&main[..8]),
+        "status text must include main commit: {text}"
+    );
+    assert!(
+        text.contains("已落地，主干是"),
+        "status text must show landed event: {text}"
+    );
+}
+
+// #30: 最后一次落地、`catch_up` 跟上主干后自动关改动；关了以后第一次 `status` 说“没有进行中的改动”
+// 并一次性带上“上一个改动 … 已落地”，第二次 `status` 不再重复。
+#[test]
+fn catch_up_auto_closes_and_status_shows_last_landed_once() {
+    let lab = Lab::new("catchup-autoclose");
+    let a = lab.connect("a");
+    lab.set_line(&a, "f.txt", 2, "two");
+    let pub_r = lab.ok(&a, &["publish"]);
+    let change = lab.change(&a);
+    let version = pub_r["published"].as_str().unwrap().to_string();
+
+    let enq = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    lab.settle();
+    lab.wait_until("a to catch up to main", || {
+        lab.git(&a, &["rev-parse", "HEAD"]) == lab.main()
+    });
+    let main = lab.main();
+
+    // Change is already closed automatically by `catch_up`, no stale entry in `aigit ls`.
+    let open = lab.ok(&lab.repo(), &["ls"])["changes"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(open, 0, "catch_up must close the landed change");
+    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    assert_eq!(shown["change"]["state"], "closed", "{shown}");
+    assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
+
+    // Background `publish` with no edits does not consume the one-time notice.
+    let p = lab.ok(&a, &["publish"]);
+    assert_eq!(p["last_landed"]["change"], change.as_str(), "{p}");
+
+    // First `status` (text) says no active change + one-time "上一个改动 … 已落地".
+    let first_text = lab.text(&a, &["status"]);
+    assert!(
+        first_text.contains("这个目录没有进行中的改动。"),
+        "{first_text}"
+    );
+    assert!(
+        first_text.contains("上一个改动") && first_text.contains(&change[..8]),
+        "first status must mention last landed change: {first_text}"
+    );
+    assert!(
+        first_text.contains("已落地") && first_text.contains(&main[..8]),
+        "first status must mention landed main commit: {first_text}"
+    );
+
+    // Second `status` no longer repeats the one-time notice.
+    let second_text = lab.text(&a, &["status"]);
+    assert!(second_text.contains("这个目录没有进行中的改动。"));
+    assert!(
+        !second_text.contains("上一个改动"),
+        "second status must not repeat last_landed: {second_text}"
+    );
+    let second_json = lab.ok(&a, &["status"]);
+    assert!(second_json["last_landed"].is_null(), "{second_json}");
+}
+
+// #40: `behind > 0` 标明较早的主干提交（非当前主干）；每个来源各自往回找，别的插件的 note 不能盖掉 `tests:`。
+#[test]
+fn main_notes_look_back_per_source_and_label_older_commits() {
+    let lab = Lab::new("notes-per-source");
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    let c1 = lab.main();
+
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    let c2 = lab.main();
+
+    let w3 = lab.connect("w3");
+    note(&lab, &c1, "tests: fail\n- unit failed");
+    note(&lab, &c2, "lint: ok");
+
+    let st = lab.ok(&w3, &["status"]);
+    let latest = st["main_note"]["latest"].as_array().unwrap();
+    assert_eq!(
+        latest.len(),
+        2,
+        "lint note on c2 must not hide tests note on c1: {st}"
+    );
+    let lint = latest.iter().find(|x| x["source"] == "lint").unwrap();
+    let tests = latest.iter().find(|x| x["source"] == "tests").unwrap();
+    assert_eq!(lint["commit"], c2.as_str());
+    assert_eq!(lint["behind"], 0);
+    assert_eq!(tests["commit"], c1.as_str());
+    assert_eq!(tests["behind"], 1);
+    assert_eq!(tests["text"], "tests: fail\n- unit failed");
+
+    let text = lab.text(&w3, &["status"]);
+    assert!(
+        text.contains(&format!("主干 {} 上有说明：lint: ok", &c2[..8])),
+        "current main note wording: {text}"
+    );
+    assert!(
+        text.contains("较早的主干提交")
+            && text.contains("非当前主干")
+            && text.contains(&c1[..8])
+            && text.contains("tests: fail"),
+        "older commit note must clearly say it is an older commit: {text}"
+    );
+}
+
+// #55: 主检出有没提交的改动挡住 `main`（blocked）时，发一次 `branch_apart`（沿用 told 去重）并进 `status` 末尾“警报：”段。
+#[test]
+fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
+    let lab = Lab::new("mirror-blocked-alarm");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+
+    // Dirty edit in the main checkout blocks `main` from fast-forwarding.
+    lab.set_line(&repo, "f.txt", 5, "dirty local five");
+    lab.set_line(&w1, "f.txt", 5, "landed five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(lab.branch_main(), start);
+
+    // One `branch_apart` event with `kind == "blocked"` and non-empty `why`.
+    let apart: Vec<_> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "branch_apart")
+        .collect();
+    assert_eq!(apart.len(), 1, "blocked must emit branch_apart: {apart:?}");
+    assert_eq!(apart[0]["data"]["kind"], "blocked", "{apart:?}");
+    assert_eq!(apart[0]["data"]["name"], "main", "{apart:?}");
+    assert_eq!(apart[0]["data"]["at"], start.as_str(), "{apart:?}");
+    assert!(
+        apart[0]["data"]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("f.txt")),
+        "blocked event must carry git's reason: {apart:?}"
+    );
+
+    // Event text is formatted as blocked (not conflict).
+    let ev_text = lab.text(&w1, &["events"]);
+    assert!(
+        ev_text.contains("分支 main 还没跟上主干"),
+        "events text must format blocked branch_apart properly: {ev_text}"
+    );
+    assert!(!ev_text.contains("冲突，没有并入主干"), "{ev_text}");
+
+    // Another landing moves main further while branch stays at `start`: deduped by `told`.
+    lab.set_line(&w2, "f.txt", 9, "landed nine");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    assert_eq!(
+        lab.count("branch_apart", None),
+        1,
+        "blocked branch_apart must be deduped for the same branch commit"
+    );
+
+    // `aigit status` includes the blocked mirror state under the trailing `警报：` section.
+    let status_text = lab.text(&w1, &["status"]);
+    let alarm_pos = status_text
+        .find("警报：")
+        .unwrap_or_else(|| panic!("status must include 警报： section:\n{status_text}"));
+    let alarm_section = &status_text[alarm_pos..];
+    assert!(
+        alarm_section.contains("分支 main 还没跟上主干"),
+        "alarm section must report blocked main branch:\n{status_text}"
+    );
+}

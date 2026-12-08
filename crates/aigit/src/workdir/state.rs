@@ -39,12 +39,24 @@ pub struct State {
     /// (`catch_up`), and no command run here has said so yet: what the
     /// files were based on before.
     pub caught_up_from: Option<String>,
+    /// A change closed automatically by `catch_up` after its landing reached
+    /// main, kept until the next `status` or `sync` shows it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_landed: Option<LastLanded>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Merging {
     pub main: String,
     pub head: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct LastLanded {
+    pub change: String,
+    #[serde(default)]
+    pub title: String,
+    pub main: String,
 }
 
 /// The id of the work directory whose git directory is `gitdir`, if it has one.

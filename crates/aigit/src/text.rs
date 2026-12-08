@@ -162,6 +162,13 @@ pub(crate) fn event_line(e: &Value) -> String {
         "branch_apart" if d["kind"] == "unrelated" => {
             format!("分支 {} 和主干没有共同的历史，没有并入主干", s(&d["name"]))
         }
+        "branch_apart" if d["kind"] == "blocked" => {
+            let (name, why) = (s(&d["name"]), s(&d["why"]));
+            match why.is_empty() {
+                true => format!("分支 {name} 还没跟上主干"),
+                false => format!("分支 {name} 还没跟上主干：{why}"),
+            }
+        }
         "branch_apart" => {
             let (name, paths) = (s(&d["name"]), paths(&d["paths"]));
             format!("分支 {name} 上的新提交和主干冲突，没有并入主干：{paths}")
@@ -207,11 +214,66 @@ fn carried_line(carried: &Value) -> Option<String> {
     ))
 }
 
+fn main_note_lines(note: &Value) -> Vec<String> {
+    let format_at = |behind: u64, commit: &str, said: &str| match behind {
+        0 => format!("主干 {commit} 上有说明：{said}"),
+        n => format!("较早的主干提交 {commit}（往回第 {n} 个，非当前主干）上有说明：{said}"),
+    };
+    let Some(text) = note["text"].as_str() else {
+        return note["error"]
+            .as_str()
+            .map(|e| vec![format!("没能读主干上的说明：{e}")])
+            .unwrap_or_default();
+    };
+    let fallback_commit = short(&note["commit"]);
+    let fallback_behind = note["behind"].as_u64().unwrap_or(0);
+    let mut groups: Vec<(u64, String, Vec<&str>)> = vec![];
+    for item in items(&note["latest"]) {
+        let Some(first) = item["text"].as_str().and_then(|t| t.lines().next()) else {
+            continue;
+        };
+        let commit = match item["commit"].as_str() {
+            Some(_) => short(&item["commit"]),
+            None => fallback_commit.clone(),
+        };
+        let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
+        if let Some((_, _, list)) = groups
+            .iter_mut()
+            .find(|(b, c, _)| *b == behind && *c == commit)
+        {
+            list.push(first);
+        } else {
+            groups.push((behind, commit, vec![first]));
+        }
+    }
+    if groups.is_empty() {
+        let first = text.lines().next().unwrap_or("");
+        return vec![format_at(fallback_behind, &fallback_commit, first)];
+    }
+    groups
+        .into_iter()
+        .map(|(behind, commit, list)| format_at(behind, &commit, &list.join("；")))
+        .collect()
+}
+
 pub(crate) fn work_text(r: &Value) -> String {
     let mut lines = vec![];
     let st = &r["status"];
     if st.is_null() {
         lines.push("这个目录没有进行中的改动。".to_string());
+        let last = &r["last_landed"];
+        if last.is_object() {
+            let (id, title, main) = (
+                short(&last["change"]),
+                s(&last["title"]),
+                short(&last["main"]),
+            );
+            let named = match title.is_empty() {
+                true => format!("改动 {id}"),
+                false => format!("改动 {id} “{title}”"),
+            };
+            lines.push(format!("上一个{named}已落地（主干 {main}）。"));
+        }
     } else {
         let (id, title) = (short(&st["change"]["id"]), s(&st["change"]["title"]));
         lines.push(format!("改动 {id} “{title}”，共 {} 版", st["versions"]));
@@ -244,30 +306,19 @@ pub(crate) fn work_text(r: &Value) -> String {
     if let Some(why) = r["main_hook"]["why"].as_str() {
         lines.push(format!("未安装 post-commit 钩子：{why}。"));
     }
-    let note = &r["main_note"];
-    if let Some(text) = note["text"].as_str() {
-        let commit = short(&note["commit"]);
-        let at = match note["behind"].as_u64() {
-            Some(0) => format!("主干 {commit} 上"),
-            _ => format!("主干往回第 {} 个提交 {commit} 上", note["behind"]),
-        };
-        // What each plugin said last; the first line of each.
-        let said: Vec<&str> = items(&note["latest"])
-            .filter_map(|l| l["text"].as_str())
-            .map(|t| t.lines().next().unwrap_or(""))
-            .collect();
-        let said = match said.is_empty() {
-            true => text.lines().next().unwrap_or("").to_string(),
-            false => said.join("；"),
-        };
-        lines.push(format!("{at}有说明：{said}"));
-    } else if let Some(e) = note["error"].as_str() {
-        lines.push(format!("没能读主干上的说明：{e}"));
-    }
+    lines.extend(main_note_lines(&r["main_note"]));
     lines.extend(items(&st["conflicts"]).map(conflict_line));
     let q = &st["queue"];
     if matches!(s(&q["state"]), "queued" | "asking" | "landing" | "waiting") {
         lines.push(format!("落地请求：{}", entry_line(q)));
+    }
+    if r["closed"].is_null()
+        && let Some(cur) = st["version"]["commit"].as_str()
+        && let Some(hit) = items(&st["landed"])
+            .filter(|l| l["reverted"].is_null() && l["version"].as_str() == Some(cur))
+            .last()
+    {
+        lines.push(format!("当前版本已落地（主干 {}）。", short(&hit["main"])));
     }
     match s(&r["closed"]) {
         "landed" => lines.push("这个改动已全部落地，已关闭。".to_string()),

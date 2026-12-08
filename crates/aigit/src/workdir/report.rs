@@ -1,4 +1,6 @@
 //! Catching idle work directories up with main, and reporting work-directory state.
+use super::state::LastLanded;
+use super::sync::end_if_done;
 use super::{Outcome, WorkDir, ask, strings, text};
 use aigit_core::error::Result;
 use aigit_core::store::{MAIN, Store, test_pause};
@@ -11,8 +13,9 @@ use std::collections::HashSet;
 /// and this directory conflict, nothing here is changed at all: that is left
 /// to whoever works here. Returns whether main was brought in.
 ///
-/// Nothing is recorded for the directory's change and it is not closed: what
-/// a directory tells the center is told by commands run in it.
+/// No new version is recorded here. Once the files match main with nothing
+/// queued and no newer version from elsewhere, the change is closed here as
+/// well (`end_if_done`), and a landed closure is remembered for one `status`.
 pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
     // Half way through something: for a command run here to finish.
     if wd.midway().is_some() {
@@ -56,15 +59,41 @@ pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
         Err(e) if e.code == "changed" => return Ok(false),
         other => other?,
     }
-    wd.merging_in(main)?;
+    wd.merging_in(main.clone())?;
     wd.state.caught_up_from.get_or_insert(base);
     wd.save()?;
     wd.finalize(store, &merged)?;
+    if wd.state.merging.is_none()
+        && wd.state.unresolved.is_empty()
+        && let Some(ended) = end_if_done(store, wd, &merged, &main, true)?
+        && ended.reason == "landed"
+    {
+        wd.state.last_landed = Some(LastLanded {
+            change: ended.change,
+            title: ended.title,
+            main: ended.landed_main.unwrap_or(main),
+        });
+        wd.save()?;
+    }
     Ok(true)
 }
 
-/// What the directory and its change look like now.
+/// What the directory and its change look like now, for `aigit status`
+/// (flushes pending events to disk before handing them out).
 pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Result<Value> {
+    report_with(store, wd, out, read, false)
+}
+
+/// What the directory and its change look like now.
+/// `read`: advance the event cursor and clear `caught_up_from` (`sync`/`land`).
+/// `on_disk`: read only already-flushed events without fsync (`publish`).
+pub(super) fn report_with(
+    store: &Store,
+    wd: &mut WorkDir,
+    out: Outcome,
+    read: bool,
+    on_disk: bool,
+) -> Result<Value> {
     test_pause("report");
     let main = store.reconcile()?;
     let base = wd.base(store)?;
@@ -81,10 +110,25 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
     if noted {
         wd.state.caught_up_from = None;
     }
+    let last_landed = if change.is_some() {
+        if wd.state.last_landed.take().is_some() {
+            noted = true;
+        }
+        Value::Null
+    } else if !on_disk {
+        let taken = wd.state.last_landed.take();
+        if taken.is_some() {
+            noted = true;
+        }
+        json!(taken)
+    } else {
+        json!(wd.state.last_landed)
+    };
     if let Some(change) = &change {
         status = ask(store, json!({"op": "status", "change": change}))?;
-        // A report that does not read (`publish`) waits on nothing: it shows
-        // the events already on the disk, and the reading one the rest.
+        // High-frequency `publish` (`on_disk: true`) skips fsync; `status` and
+        // `sync`/`land` (`on_disk: false`) flush before handing out events so
+        // `landed` is visible right away.
         let ev = ask(
             store,
             json!({
@@ -92,7 +136,7 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
                 "since": wd.state.cursor,
                 "change": change,
                 "limit": 200,
-                "on_disk": !read,
+                "on_disk": on_disk,
                 "exclude": ["main_advanced"],
             }),
         )?;
@@ -128,6 +172,7 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "pending": out.pending,
         "unresolved": wd.state.unresolved,
         "closed": out.closed.map(|c| c.1),
+        "last_landed": last_landed,
         "status": status,
         "events": events,
         "carried": carried,

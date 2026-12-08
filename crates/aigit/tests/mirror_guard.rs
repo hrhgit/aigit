@@ -250,18 +250,20 @@ fn what_was_told_of_one_branch_is_told_of_another() {
     lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
     let own = lab.branch_main();
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), 1);
+    let conflict_count = |lab: &Lab| {
+        lab.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
+            .count()
+    };
+    assert_eq!(conflict_count(&lab), 1);
 
     lab.git(&repo, &["branch", "other", &own]);
     lab.git(&repo, &["config", "aigit.main", "other"]);
     let m = mirror(&lab, &w1);
     assert_eq!(m["branch"], "other", "{m}");
     assert_eq!(m["state"], "conflict", "{m}");
-    assert_eq!(
-        lab.count("branch_apart", None),
-        2,
-        "told of the branch named now"
-    );
+    assert_eq!(conflict_count(&lab), 2, "told of the branch named now");
     let last = lab
         .events()
         .into_iter()

@@ -1,12 +1,20 @@
 //! Work-directory commands: `sync`, `land`, `new`, `close`, and `abandon`.
 use super::publish::Adopt;
-use super::report::report;
+use super::report::report_with;
 use super::runner::spawn_runner;
 use super::{Outcome, WorkDir, ask, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+/// What `end_if_done` closed, for callers that report or remember it.
+pub(super) struct ClosedChange {
+    pub change: String,
+    pub reason: String,
+    pub title: String,
+    pub landed_main: Option<String>,
+}
 
 /// `aigit sync`: record the current version, bring main into the files,
 /// report. With `markers`, conflicts are written into the files to be resolved
@@ -95,9 +103,9 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
     if settled {
-        out.closed = end_if_done(store, wd, &tree, &main, false)?;
+        out.closed = end_if_done(store, wd, &tree, &main, false)?.map(|c| (c.change, c.reason));
     }
-    report(store, wd, out, true)
+    report_with(store, wd, out, true, false)
 }
 
 /// The files hold exactly what main holds, and the directory is at main
@@ -105,15 +113,15 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
 /// taken back out of the files. The change ends, as landed if a landing of
 /// it is in effect, else as empty. The caller has checked that the
 /// directory is at `main` and settled. With `unless_queued` it stays open
-/// while a landing of it is still on its way. Returns the change and the
-/// reason when it ended.
+/// while a landing of it is still on its way. Returns details of the closed
+/// change when it ended.
 pub(super) fn end_if_done(
     store: &Store,
     wd: &mut WorkDir,
     tree: &str,
     main: &str,
     unless_queued: bool,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<ClosedChange>> {
     let Some(change) = wd.state.change.clone() else {
         return Ok(None);
     };
@@ -132,8 +140,12 @@ pub(super) fn end_if_done(
     if newest.is_some() && newest != wd.state.last_version.as_deref() {
         return Ok(None);
     }
-    let in_effect = |a: &Vec<Value>| a.iter().any(|l| l["reverted"].is_null());
-    let reason = if st["landed"].as_array().is_some_and(in_effect) {
+    let landed_main = st["landed"]
+        .as_array()
+        .and_then(|a| a.iter().rfind(|l| l["reverted"].is_null()))
+        .and_then(|l| l["main"].as_str())
+        .map(str::to_string);
+    let reason = if landed_main.is_some() {
         "landed"
     } else {
         "empty"
@@ -144,9 +156,15 @@ pub(super) fn end_if_done(
     if closed["change"]["state"] == "open" {
         return Ok(None);
     }
+    let title = text(&st["change"]["title"]);
     wd.forget();
     wd.save()?;
-    Ok(Some((change, reason.to_string())))
+    Ok(Some(ClosedChange {
+        change,
+        reason: reason.to_string(),
+        title,
+        landed_main,
+    }))
 }
 
 /// Ask the center to close `change`, saying why.
@@ -275,6 +293,7 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
         close_change(store, change, "replaced")?;
     }
     wd.forget();
+    wd.state.last_landed = None;
     wd.state.title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
     Ok(json!({"closed": old, "title": wd.state.title}))
@@ -328,6 +347,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
         close_change(store, change, "abandoned")?;
     }
     wd.forget();
+    wd.state.last_landed = None;
     wd.state.merging = None;
     wd.state.unresolved.clear();
     wd.save()?;

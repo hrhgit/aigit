@@ -1,6 +1,6 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
 use super::index::INDEX;
-use super::report::report;
+use super::report::report_with;
 use super::sync::end_if_done;
 use super::{Outcome, WorkDir, ask, text};
 use aigit_core::error::{Error, Result};
@@ -53,6 +53,7 @@ impl WorkDir {
                 return Ok(None); // nothing differs from main: there is no change to speak of
             }
             self.state.change = Some(store.new_id()?);
+            self.state.last_landed = None;
             self.save()?; // before publishing, so that a retry uses the same id
         }
         let change = self.state.change.clone().unwrap_or_default();
@@ -337,7 +338,7 @@ pub fn publish_only(
     // Not while a landing of it is on its way: that one says how it ends.
     let mut out = Outcome::default();
     if base == main && wd.state.merging.is_none() {
-        out.closed = end_if_done(store, wd, &tree, &main, true)?;
+        out.closed = end_if_done(store, wd, &tree, &main, true)?.map(|c| (c.change, c.reason));
     }
     if out.closed.is_none() {
         out.published = match wd.publish(store, &tree, &base, force) {
@@ -346,7 +347,7 @@ pub fn publish_only(
         };
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
-    let mut result = report(store, wd, out, false)?;
+    let mut result = report_with(store, wd, out, false, true)?;
     result["snapshot"] = json!(scan);
     Ok(result)
 }

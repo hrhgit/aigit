@@ -57,8 +57,8 @@ fn a_landing_reaches_the_work_directories_nobody_is_at_work_in() {
     assert_eq!(lab.ok(&w3, &["status"])["caught_up_from"], start.as_str());
 }
 
-// 53. 落地时没有等（--no-wait）：落地之后这个目录也自己跟上。它的文件和主干里的一样，不算挡路。
-//     它的改动留给在这里运行的命令去关。处理程序报出它带了哪些目录。
+// 53. 落地时没有等（--no-wait）：落地之后这个目录也自己跟上。它的文件和主干里的一样，不算挡路，
+//     并入后自动关掉改动并留一次最近落地提示。处理程序报出它带了哪些目录。
 #[test]
 fn a_directory_that_landed_without_waiting_follows_too() {
     let lab = Lab::new("s-nowait");
@@ -79,8 +79,15 @@ fn a_directory_that_landed_without_waiting_follows_too() {
         assert_eq!(lab.read(w, "other.txt"), "other\n");
     }
     let st = lab.ok(&w1, &["status"]);
-    assert_eq!(st["status"]["change"]["state"], "open", "{st}");
-    assert_eq!(lab.ok(&w1, &["sync"])["closed"], "landed");
+    assert!(
+        st["status"].is_null(),
+        "catch_up closes landed change: {st}"
+    );
+    assert!(st["last_landed"]["change"].is_string(), "{st}");
+    assert_eq!(
+        lab.ok(&repo, &["ls"])["changes"].as_array().unwrap().len(),
+        0
+    );
     let again = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(brought(&again), [""; 0], "{again}");
 }
@@ -183,7 +190,15 @@ fn a_directory_whose_landing_was_put_aside_is_brought_along() {
     lab.settle();
     assert_eq!(lab.on_main("g.txt"), "aside");
     assert_eq!(lab.main_line("f.txt", 2), "two");
-    assert_eq!(lab.ok(&w2, &["sync"])["closed"], "landed");
+    // Runner's `catch_up` already brought main into `w2` and closed the landed change.
+    assert!(lab.ok(&w2, &["status"])["status"].is_null());
+    assert_eq!(
+        lab.ok(&lab.repo(), &["ls"])["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 // 目录里自己用 git 提交过：并进来时多一个合并提交，自己的提交和没提交的修改都留着。
