@@ -115,7 +115,7 @@ pub fn test_commit(
         .filter(|s| !s.cached)
         .map(|s| s.block.as_str())
         .collect();
-    if let Err(e) = check_coverage(&mut ctx, &ran, last_tested.as_deref(), main_commit) {
+    if let Err(e) = coverage::check_ran(&mut ctx, &ran, last_tested.as_deref(), main_commit) {
         eprintln!("aigit-test：核对块的配置没做成：{}", e.message);
     }
 
@@ -262,32 +262,6 @@ fn release_checking_on_error(
             notify::release_checking(repo, target, &texts, &paths);
         }
     }
-}
-
-/// Check the configured blocks that ran (`ran`, by name) against their
-/// read sets and the dependency graph (`coverage.rs`).
-fn check_coverage(
-    ctx: &mut EvalCtx<'_>,
-    ran: &[&str],
-    before: Option<&str>,
-    main: &str,
-) -> Result<()> {
-    let config = ctx.config;
-    let blocks: Vec<_> = ran
-        .iter()
-        .filter_map(|name| config.blocks.get(*name))
-        .filter(|b| !b.paths.is_empty())
-        .collect();
-    if blocks.is_empty() {
-        return Ok(());
-    }
-    let tree = ctx.tree_paths(main)?;
-    let mut graphs = coverage::Graphs::new(ctx.repo, before, main);
-    for block in blocks {
-        let graphs = config.graph_check.then_some(&mut graphs);
-        coverage::check(ctx.db, config, block, &tree, graphs)?;
-    }
-    Ok(())
 }
 
 /// Who was told about the block's failure, if anyone.

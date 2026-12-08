@@ -5,6 +5,7 @@
 //! `aigit-test.global` cover. What they miss is kept and shown as an
 //! `uncovered` alarm, for someone to add to the configuration.
 
+use crate::bisect::EvalCtx;
 use crate::config::{BlockConfig, Config};
 use crate::git::Repo;
 use crate::state::StateDb;
@@ -79,6 +80,32 @@ impl<'a> Graphs<'a> {
         }
         Ok(out)
     }
+}
+
+/// Check the configured blocks that ran (`ran`, by name) against their
+/// read sets and the dependency graph (`coverage.rs`).
+pub fn check_ran(
+    ctx: &mut EvalCtx<'_>,
+    ran: &[&str],
+    before: Option<&str>,
+    main: &str,
+) -> Result<()> {
+    let config = ctx.config;
+    let blocks: Vec<_> = ran
+        .iter()
+        .filter_map(|name| config.blocks.get(*name))
+        .filter(|b| !b.paths.is_empty())
+        .collect();
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let tree = ctx.tree_paths(main)?;
+    let mut graphs = Graphs::new(ctx.repo, before, main);
+    for block in blocks {
+        let graphs = config.graph_check.then_some(&mut graphs);
+        check(ctx.db, config, block, &tree, graphs)?;
+    }
+    Ok(())
 }
 
 /// Whether `path` is covered for `block`: by its paths or the globals.

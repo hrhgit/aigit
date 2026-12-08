@@ -1,6 +1,6 @@
 # 代码里谁引用谁（`aigit-graph`）
 
-第一步（共用库 `aigit-plus/aigit-graph` 和外部命令 `aigit graph`）已实现。第二步是接进各插件，负责人 2026-12-07 定的：`aigit-crosscheck` 已接上（签名版交叉检查、先扩后收的发现）；接进 `aigit-test`（自动分块）另一边在做，见 `test.md`。
+第一步（共用库 `aigit-plus/aigit-graph` 和外部命令 `aigit graph`）已实现。第二步是接进各插件，负责人 2026-12-07 定的：`aigit-crosscheck` 已接上（签名版交叉检查、先扩后收的发现）；`aigit-test` 已接上自动分块的第一步（只核对，见 `test.md`）。
 
 好几个插件都要知道代码里谁引用谁：交叉检查要看签名改没改，先扩后收要找还在用旧接口的在途改动，测试分块要知道一块测试牵涉哪些文件，一次验证多个候选要看几个改动的影响范围相不相交，热点榜要看一个文件被多少地方引用。各算各的，同一份代码要解析好几遍，结果还可能对不上，所以做成几个插件共用的一层。
 
@@ -31,6 +31,7 @@
   - `Graph::file` / `Graph::unknown_files` / `Graph::query` / `Graph::query_all`：查单个或批量路径、名字和“不知道”的文件。
   - `Graph::dependencies_of` / `Graph::dependents_of` / `Graph::transitive_dependencies` / `Graph::transitive_dependents`：文件级直接和传递依赖。
   - `diff_signatures`：比较两张图之间名字还在但签名变了的定义。
+  - `Graph::package_roots` / `Graph::package_of` / `Graph::transitive_dependencies_in_package`：按包清单（`Cargo.toml`、`package.json`、`pyproject.toml`、`setup.py`）分包，只沿同一个包里的引用走（`scoped.rs`）。按名字对引用时跨包误连最多。
 - **命令（`aigit graph`）。** 经 aigit 外部命令机制调用 `aigit-graph`，始终输出 JSON（字段只加不改；出错时返回 `{"ok":false,"error":"…","message":"…","data":null}` 且退出码非 0）：
 
 ```
@@ -55,7 +56,7 @@ aigit graph [-C <目录>] [--commit <提交>] [--name <名字>...] [--path <路�
 |---|---|
 | 交叉检查的签名版（`crosscheck.md`，已接上） | 名字还在、定义那一行变了，新写的调用还按旧的写：提示。注释、字符串里碰巧同名的不再算 |
 | 先扩后收的发现（`crosscheck.md` 的“签名”，已接上） | 一个改动改了签名，主干或别的在途改动里还有按旧签名的调用：给改签名的一方一条警告，说还有几个在途改动在用，先把旧的留着；给用旧签名的一方挂话，写清是哪几处，它改到那些文件时说（改的一方落地后是要它办的事）。只发现、只挂话，不替别人改，不挡落地 |
-| 测试分块（`test.md`） | 一块测试依赖的文件，是改动前后两张图上从这块测试的代码一路引用下去的文件，再加上以前跑出来的运行时读集 |
+| 测试分块（`test.md`，第一步已接上） | 一块测试依赖的文件，是改动前后两张图上从这块测试的代码一路引用下去的文件，再加上以前跑出来的运行时读集。第一步只核对：只在同一个包里走（`transitive_dependencies_in_package`），走到的不在手写配置里就报警 |
 | 一次验证多个候选（`../core/not-doing.md`） | 几个落地请求碰的文件，在图上的影响范围不相交，就可以合在一起测；相交的分开测 |
 | 热点榜（`bigfile.md`） | 一个文件被多少文件引用，算进热点 |
 | 合并驱动（`mergedriver.md`，以后） | 要按语法树合并时，用这一层的解析 |
