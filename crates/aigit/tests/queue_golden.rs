@@ -182,7 +182,7 @@ esac"#,
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),
-            "git {args:?} failed: {}",
+            "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -504,19 +504,16 @@ esac"#,
 }
 
 fn load_scenarios() -> Vec<Scenario> {
-    let text = fs::read_to_string(GOLDEN_PATH)
-        .unwrap_or_else(|e| panic!("failed to read {GOLDEN_PATH}: {e}"));
-    let scenarios: Vec<Scenario> = text
+    let text =
+        fs::read_to_string(GOLDEN_PATH).unwrap_or_else(|e| panic!("read {GOLDEN_PATH}: {e}"));
+    let out: Vec<Scenario> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
         .enumerate()
-        .map(|(i, line)| {
-            serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("invalid JSON at line {}: {e}", i + 1))
-        })
+        .map(|(i, l)| serde_json::from_str(l).unwrap_or_else(|e| panic!("line {}: {e}", i + 1)))
         .collect();
-    assert!(!scenarios.is_empty(), "{GOLDEN_PATH} is empty");
-    scenarios
+    assert!(!out.is_empty(), "{GOLDEN_PATH} is empty");
+    out
 }
 
 fn replay_scenario(idx: usize, sc: &Scenario) {
@@ -547,22 +544,12 @@ fn replay_scenario(idx: usize, sc: &Scenario) {
 #[test]
 fn queue_v2_golden_traces_match_kernel() {
     let scenarios = load_scenarios();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4);
-    let chunks: Vec<Vec<(usize, &Scenario)>> = (0..workers)
-        .map(|w| {
-            scenarios
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| i % workers == w)
-                .collect()
-        })
-        .collect();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     std::thread::scope(|scope| {
-        for chunk in chunks {
+        for w in 0..workers {
+            let list = &scenarios;
             scope.spawn(move || {
-                for (idx, sc) in chunk {
+                for (idx, sc) in list.iter().enumerate().filter(|(i, _)| i % workers == w) {
                     replay_scenario(idx, sc);
                 }
             });
@@ -580,20 +567,16 @@ fn command_exit_matches_queue_v2_reask_and_alarm() {
         "no_reask_and_alarm_off",
         "alarm_once_and_behind",
     ] {
-        let sc = scenarios
-            .iter()
-            .find(|s| s.name == target)
-            .unwrap_or_else(|| panic!("missing scenario {target}"));
+        let sc = scenarios.iter().find(|s| s.name == target).unwrap();
         let mut replay = Replay::new(sc, "exit");
-        let repo = replay.lab.repo();
-        let reask_limit = sc.cfg.reask_secs();
+        let (repo, reask_limit) = (replay.lab.repo(), sc.cfg.reask_secs());
         for (step_idx, (act, expected)) in sc.steps.iter().zip(&sc.obs).enumerate() {
             let ctx = format!("exit-path ({}) step {step_idx} act={act:?}", sc.name);
             replay.apply_external(act, &ctx);
             replay.tick_clock();
             replay.write_hook_plan(act, &format!("exit-s{}-{}", sc.seed, step_idx));
-            let expect_ask = replay.has_due_work(reask_limit);
-            let before_asks = replay.total_attempts();
+            let (expect_ask, before_asks) =
+                (replay.has_due_work(reask_limit), replay.total_attempts());
             let r = replay.lab.run(
                 &repo,
                 &["status", "--no-plugins"],

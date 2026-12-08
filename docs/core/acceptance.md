@@ -161,3 +161,4 @@
 159. 请求还排着时同一个改动再请求落地：原位换成新版本，`attempts` 和 `enqueued` 都不变。
 160. `queue cancel` 没取消成（已经被退回、号不存在、已经在落）：退出码非 0，`ok` 为 false，有 `error` 和说清原因的 `message`。`queue retry` 遇到不在等的请求：退出码 0，`retried` 为 false，`message` 说为什么。
 161. 空队列，或者只有没到时长的请求时，命令结束不写库、不拉起处理程序；有请求到了报警时长时写一次，再来的命令不再写。
+162. Lean `QueueV2` 模型生成的对照轨迹（`formal/queue-v2-golden.jsonl`）拿真 `aigit` 程序逐步重放，每步的活动队列、请求状态、`attempts`、报警（`queue_alarm` 事件与 `status` 的 `queue_alarms`）、兜底重问（`reask`）、换版本不清零、主干变动重做与 20 次上限退回都和模型一致。
