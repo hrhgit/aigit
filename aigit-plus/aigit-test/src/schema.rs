@@ -4,10 +4,15 @@
 //! All backward-compatibility DDL/backfill code lives here so it can be removed
 //! cleanly once pre-2026-12 `state.db` files are no longer in circulation.
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Bump whenever `migrate_columns` changes behavior even if `SCHEMA` text is unchanged.
 const MIGRATION_VERSION: u64 = 1;
+/// Max time to retry `SQLITE_BUSY` / `SQLITE_LOCKED` during concurrent WAL switch or migration.
+const MIGRATE_BUSY_WAIT: Duration = Duration::from_secs(30);
+static BUSY_JITTER: AtomicU64 = AtomicU64::new(0);
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
@@ -139,13 +144,37 @@ pub fn schema_mark() -> i64 {
 
 /// Initialize or migrate `conn` atomically under `BEGIN IMMEDIATE` when
 /// `PRAGMA user_version` does not match `schema_mark()`.
+///
+/// Switching a legacy rollback-journal DB to WAL (`PRAGMA journal_mode = WAL`) requires an
+/// exclusive lock upgrade where SQLite may return `SQLITE_BUSY` immediately instead of waiting
+/// on `busy_timeout`. Retry with staggered backoff so concurrent openers serialize cleanly.
 pub fn ensure_current(conn: &mut Connection) -> rusqlite::Result<()> {
     let target = schema_mark();
+    let deadline = Instant::now() + MIGRATE_BUSY_WAIT;
+    let mut attempt: u32 = 0;
+    loop {
+        match try_ensure_current(conn, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_busy(&e) && Instant::now() < deadline => {
+                let base_ms = (5u64 << attempt.min(4)).min(80);
+                let jitter_ms = (BUSY_JITTER.fetch_add(1, Ordering::Relaxed) % 11) + 1;
+                std::thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+                attempt = attempt.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn try_ensure_current(conn: &mut Connection, target: i64) -> rusqlite::Result<()> {
     let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if mark == target {
         return Ok(());
     }
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Re-check inside `BEGIN IMMEDIATE` so concurrent openers never double-migrate.
     let inner_mark: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -155,6 +184,13 @@ pub fn ensure_current(conn: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(&format!("PRAGMA user_version = {target};"))?;
     }
     tx.commit()
+}
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 /// Add columns introduced after the initial `state.db` schema and backfill
