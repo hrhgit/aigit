@@ -93,7 +93,13 @@ impl Machine {
         let first_sync = self.state.meta(SERVER_SEQ)?.is_none();
         let since = self.state.seq(SERVER_SEQ)?;
         let id = self.machine_id()?.unwrap_or_default();
-        let hello = link.call(json!({"op": "hello", "machine": id, "since": since}))?;
+        // 新机首次同步传 `since: null`，让服务端从当前尾号起监听，不把全量历史事件推下来。
+        let hello_since = if first_sync {
+            Value::Null
+        } else {
+            json!(since)
+        };
+        let hello = link.call(json!({"op": "hello", "machine": id, "since": hello_since}))?;
         let hello = checked(hello)?;
         if hello["protocol"].as_i64() != Some(PROTOCOL) {
             let text = format!(

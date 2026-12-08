@@ -119,3 +119,198 @@ fn an_event_starts_the_service_once() {
         w.aigit(&w.server, &["show", &change, "--json"]).code == 0
     });
 }
+
+// 回归 #41：PID 直接写在 daemon.lock 里，不建 daemon.pid；未启动时 status 不建锁文件；停服后清掉锁内 PID。
+#[test]
+fn daemon_stores_pid_in_lock_file_without_separate_pid_file() {
+    let w = World::new("daemon-lock-pid");
+    let a = w.machine("alpha");
+    let up = a.repo.join(".git/aigit/upstream");
+    assert!(status(&w, &a)["running"].is_null());
+    assert!(
+        !up.join("daemon.lock").exists(),
+        "只读 status 不应创建 daemon.lock"
+    );
+
+    let r = w.aigit(&a.repo, &["upstream", "start", "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let _guard = Running(&w, a.clone());
+    let pid = r.json["pid"].as_u64().unwrap();
+    assert!(pid > 0);
+    assert!(!up.join("daemon.pid").exists(), "不应再写独立的 daemon.pid");
+    let in_lock = std::fs::read_to_string(up.join("daemon.lock")).unwrap();
+    assert_eq!(in_lock.trim().parse::<u64>().ok(), Some(pid));
+
+    let stop = w.aigit(&a.repo, &["upstream", "stop", "--json"]);
+    assert_eq!(stop.json["stopped"], true, "{}", stop.out);
+    let after = std::fs::read_to_string(up.join("daemon.lock")).unwrap_or_default();
+    assert!(
+        after.trim().is_empty(),
+        "停服后应清空 daemon.lock：{after:?}"
+    );
+}
+
+// 回归 #41：连着时改 remote.<name>.url，本机服务热检重连到新服务器，无需重启服务。
+#[test]
+fn daemon_hot_reloads_remote_url_while_connected() {
+    let w = World::new("daemon-hot-url");
+    let a = w.machine("alpha");
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+    assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
+    let _guard = Running(&w, a.clone());
+    let pid = status(&w, &a)["running"].clone();
+    assert!(pid.is_u64());
+
+    // 建第二个服务器（与原服务器同起点），在线切换 remote.origin.url。
+    let server2 = w.root.join("server2.git");
+    w.git(
+        &w.root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            w.server.to_str().unwrap(),
+            server2.to_str().unwrap(),
+        ],
+    );
+    w.ok(&server2, &["init"]);
+    w.git(
+        &a.repo,
+        &["remote", "set-url", "origin", server2.to_str().unwrap()],
+    );
+
+    w.edit(&a, "f0.txt", 1, "to-server2");
+    let change = w.change(&a);
+    wait_for(
+        "改动热切换到新服务器",
+        Duration::from_secs(15),
+        || w.aigit(&server2, &["show", &change, "--json"]).code == 0,
+    );
+    assert_eq!(
+        status(&w, &a)["running"],
+        pid,
+        "热切换远端地址不应换掉守护进程"
+    );
+}
+
+// 回归 #41：配置临时写错时本机服务不退出、记 config 警报并退避重试；修好后自动清警并恢复同步。
+#[test]
+fn daemon_survives_transient_config_error_and_alarms() {
+    let w = World::new("daemon-bad-cfg");
+    let a = w.machine("alpha");
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+    assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
+    let _guard = Running(&w, a.clone());
+    let pid = status(&w, &a)["running"].clone();
+    assert!(pid.is_u64());
+
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "not-a-num"]);
+    wait_for("记了 config 警报", Duration::from_secs(10), || {
+        status(&w, &a)["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"] == "config"))
+    });
+    assert_eq!(
+        status(&w, &a)["running"],
+        pid,
+        "配置出错时守护进程必须活着继续退避重试"
+    );
+
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+    w.edit(&a, "f0.txt", 1, "after-cfg-fix");
+    let change = w.change(&a);
+    wait_for(
+        "修好配置后恢复同步",
+        Duration::from_secs(20),
+        || w.aigit(&w.server, &["show", &change, "--json"]).code == 0,
+    );
+    wait_for("config 警报清除", Duration::from_secs(10), || {
+        !status(&w, &a)["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"] == "config"))
+    });
+    assert_eq!(status(&w, &a)["running"], pid);
+}
+
+// 回归 #41：长连接推送仅发轻量提示（不双传 events 载荷），且对端导入和本机上传均无自回声重跑。
+#[test]
+fn long_connection_eliminates_self_echo_and_sends_lightweight_pushes() {
+    let w = World::new("daemon-no-echo");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let up_log = w.root.join("up.jsonl");
+    let down_log = w.root.join("down.jsonl");
+    let wrap = w.root.join("bin").join("wrap-ssh");
+    common::write_exec(
+        &wrap,
+        &format!(
+            "#!/bin/sh\nwhile [ $# -gt 2 ]; do shift; done\nif echo \"$2\" | grep -q \"aigit-upstream serve\"; then\n  tee -a '{}' | sh -c \"$2\" | tee -a '{}'\nelse\n  exec sh -c \"$2\"\nfi\n",
+            up_log.display(),
+            down_log.display()
+        ),
+    );
+    let url = format!("srv:{}", w.server.display());
+    w.git(&a.repo, &["remote", "set-url", "origin", &url]);
+    w.git(
+        &a.repo,
+        &["config", "aigit-upstream.ssh", wrap.to_str().unwrap()],
+    );
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+
+    assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
+    let _guard = Running(&w, a.clone());
+    let count_matching = |path: &std::path::Path, pat: &str| -> usize {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(pat))
+            .count()
+    };
+    wait_for("首次连接完成", Duration::from_secs(10), || {
+        count_matching(&up_log, "\"op\":\"hello\"") >= 1
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let h0 = count_matching(&up_log, "\"op\":\"hello\"");
+    let p0 = count_matching(&down_log, "\"push\":");
+    assert_eq!(h0, 1, "首次连接只同步一次，不应自回声");
+
+    // 1. beta 发一个改动 -> alpha 只多同步 1 次（down::import 不自回声），推送是轻量提示。
+    w.edit(&b, "f1.txt", 1, "beta-change");
+    let cb = w.change(&b);
+    w.sync(&b);
+    wait_for("alpha 拿到 beta 改动", Duration::from_secs(10), || {
+        w.aigit(&a.repo, &["show", &cb, "--json"]).code == 0
+    });
+    std::thread::sleep(Duration::from_millis(1200));
+    let h1 = count_matching(&up_log, "\"op\":\"hello\"");
+    let p1 = count_matching(&down_log, "\"push\":");
+    assert_eq!(h1 - h0, 1, "导入远端改动不应触发自回声同步");
+    assert_eq!(p1 - p0, 1, "服务器应只推一次轻量提示");
+    let push_line = std::fs::read_to_string(&down_log)
+        .unwrap()
+        .lines()
+        .find(|l| l.contains("\"push\":"))
+        .unwrap()
+        .to_string();
+    let push_val: serde_json::Value = serde_json::from_str(&push_line).unwrap();
+    assert_eq!(push_val["push"], "events");
+    assert!(
+        push_val.get("events").is_none(),
+        "推送不能双传完整 events：{push_line}"
+    );
+    assert!(push_line.len() < 80, "轻量推送应很短：{push_line}");
+
+    // 2. alpha 本机发一个改动 -> alpha 只多同步 1 次，且服务器不把 alpha 自己的事件推回来。
+    w.edit(&a, "f0.txt", 1, "alpha-change");
+    let ca = w.change(&a);
+    wait_for(
+        "服务器收到 alpha 改动",
+        Duration::from_secs(10),
+        || w.aigit(&w.server, &["show", &ca, "--json"]).code == 0,
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    let h2 = count_matching(&up_log, "\"op\":\"hello\"");
+    let p2 = count_matching(&down_log, "\"push\":");
+    assert_eq!(h2 - h1, 1, "本机上传改动后不应触发服务器自回声同步");
+    assert_eq!(p2 - p1, 0, "服务器不应把本机自己的 publish 事件推回来");
+}

@@ -1,8 +1,8 @@
 //! `aigit-upstream serve <仓库>`：经 ssh 叫起，跟着连接活着。
 //!
 //! 标准输入一行一个请求，标准输出一行一个回答；另有一个线程看着中心的事件
-//! 和信箱，一有新的就推一行下来（`{"push":"events",…}`、`{"push":"mail",…}`）。
-//! 标准输入关了就退出。
+//! 和信箱，一有与本连接有关的新东西就推一行轻量提示下去（`{"push":"events","next":…}`、
+//! `{"push":"mail","count":…}`）。标准输入关了就退出。
 
 use crate::Result;
 use crate::mail::MailBox;
@@ -66,13 +66,8 @@ pub fn serve(path: &Path) -> Result<()> {
                     continue;
                 }
             };
-            if req["op"] == "hello" {
-                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                s.machine = req["machine"].as_str().unwrap_or("").to_string();
-                s.since = Some(req["since"].as_i64().unwrap_or(0));
-                s.told_mail.clear();
-            }
             let mut answer = server.handle(&req);
+            update_session(&session, &req, &answer);
             answer["re"] = req["call"].clone();
             write_line(&out, &answer);
         }
@@ -86,6 +81,52 @@ pub fn serve(path: &Path) -> Result<()> {
         }
     }
     res
+}
+
+/// 按刚处理完的请求更新连接状态：推进 `events` 游标、清理已回报的信件号，避免重复推送与自回声。
+fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
+    match req["op"].as_str() {
+        Some("hello") => {
+            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+            s.machine = req["machine"].as_str().unwrap_or("").to_string();
+            let since = req["since"]
+                .as_i64()
+                .or_else(|| answer["last_event"].as_i64())
+                .unwrap_or(0);
+            s.since = Some(since);
+            s.told_mail.clear();
+        }
+        Some("events") if answer["ok"] == true && req.get("change").is_none() => {
+            if let Some(next) = answer["next"].as_i64() {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                s.since = Some(s.since.map_or(next, |cur| cur.max(next)));
+            }
+        }
+        Some("mail_done") if answer["ok"] == true => {
+            if let Some(id) = req["mail"].as_i64() {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                s.told_mail.remove(&id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 服务器上的一条事件是否需要叫醒机器 `machine` 跑一次同步。
+/// 过滤掉 `machine` 自己刚写入的版本/关闭事件以及与远端无关的冲突/中间态事件，避免自回声。
+pub(crate) fn event_wakes_machine(e: &Value, machine: &str) -> bool {
+    let kind = e["kind"].as_str().unwrap_or("");
+    let by = e["data"]["who"]["machine_id"].as_str();
+    match kind {
+        "opened" | "version" | "closed" => machine.is_empty() || by != Some(machine),
+        "rejected" | "noop" | "canceled" => {
+            machine.is_empty() || by.is_none() || by == Some(machine)
+        }
+        "main_advanced" | "landed" | "reverted" | "landings_dropped" => true,
+        "enqueued" | "candidate" | "waiting" | "conflict_found" | "conflict_cleared"
+        | "queue_alarm" => false,
+        _ => true,
+    }
 }
 
 fn spawn_while_active<T>(
@@ -141,7 +182,10 @@ fn watch_events(
     running: &Mutex<Option<u32>>,
 ) {
     while !stop.load(Ordering::SeqCst) {
-        let since = session.lock().unwrap_or_else(|e| e.into_inner()).since;
+        let (since, machine) = {
+            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.since, s.machine.clone())
+        };
         let Some(since) = since else {
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -156,13 +200,17 @@ fn watch_events(
         let events = got["events"].as_array().cloned().unwrap_or_default();
         if !events.is_empty() {
             let next = got["next"].as_i64().unwrap_or(since);
-            write_line(
-                out,
-                &json!({"push": "events", "events": events, "next": next}),
-            );
-            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-            if s.since == Some(since) {
-                s.since = Some(next);
+            let should_push = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                let cur = s.since.unwrap_or(0);
+                let ahead = next > cur;
+                if ahead {
+                    s.since = Some(next);
+                }
+                ahead && events.iter().any(|e| event_wakes_machine(e, &machine))
+            };
+            if should_push {
+                write_line(out, &json!({"push": "events", "next": next}));
             }
         } else if got["ok"] != true {
             std::thread::sleep(Duration::from_secs(1));
@@ -193,14 +241,10 @@ fn watch_mail(
                 match mb.pending(&machine) {
                     Ok(pending) => {
                         let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let new: Vec<Value> = pending
-                            .iter()
-                            .filter(|m| s.told_mail.insert(m.id))
-                            .map(|m| m.to_json())
-                            .collect();
+                        let new_count = pending.iter().filter(|m| s.told_mail.insert(m.id)).count();
                         drop(s);
-                        if !new.is_empty() {
-                            write_line(out, &json!({"push": "mail", "mail": new}));
+                        if new_count > 0 {
+                            write_line(out, &json!({"push": "mail", "count": new_count}));
                         }
                     }
                     Err(_) => {
@@ -272,5 +316,56 @@ mod tests {
         };
         assert_eq!(killed, Some(99), "关停路径必须拿到正在启动的子进程 PID");
         assert_eq!(worker.join().unwrap(), Some(()));
+    }
+
+    /// 回归 #41：服务端推送过滤本机自身事件，不丢对端事件与自身队列终态。
+    #[test]
+    fn event_wakes_machine_filters_self_echo_and_keeps_actionable_events() {
+        let me = "m-alpha";
+        let own_ver = json!({"kind": "version", "data": {"who": {"machine_id": me}}});
+        let other_ver = json!({"kind": "version", "data": {"who": {"machine_id": "m-beta"}}});
+        let own_close = json!({"kind": "closed", "data": {"who": {"machine_id": me}}});
+        let own_reject = json!({"kind": "rejected", "data": {"who": {"machine_id": me}}});
+        let other_reject = json!({"kind": "rejected", "data": {"who": {"machine_id": "m-beta"}}});
+        let conflict = json!({"kind": "conflict_found", "data": {}});
+        let main_adv = json!({"kind": "main_advanced", "data": {}});
+
+        assert!(!event_wakes_machine(&own_ver, me));
+        assert!(event_wakes_machine(&other_ver, me));
+        assert!(!event_wakes_machine(&own_close, me));
+        assert!(event_wakes_machine(&own_reject, me));
+        assert!(!event_wakes_machine(&other_reject, me));
+        assert!(!event_wakes_machine(&conflict, me));
+        assert!(event_wakes_machine(&main_adv, me));
+    }
+
+    /// 回归 #41：转发 `events` 推进 `session.since`，`mail_done` 释放 `told_mail`。
+    #[test]
+    fn update_session_advances_since_and_clears_told_mail() {
+        let session = Mutex::new(Session::default());
+        update_session(
+            &session,
+            &json!({"op": "hello", "machine": "m1", "since": null}),
+            &json!({"ok": true, "last_event": 42}),
+        );
+        {
+            let mut s = session.lock().unwrap();
+            assert_eq!(s.machine, "m1");
+            assert_eq!(s.since, Some(42));
+            s.told_mail.insert(7);
+        }
+        update_session(
+            &session,
+            &json!({"op": "events", "since": 42, "limit": 1000}),
+            &json!({"ok": true, "events": [], "next": 50}),
+        );
+        update_session(
+            &session,
+            &json!({"op": "mail_done", "mail": 7, "state": "done"}),
+            &json!({"ok": true, "changed": true}),
+        );
+        let s = session.lock().unwrap();
+        assert_eq!(s.since, Some(50));
+        assert!(!s.told_mail.contains(&7));
     }
 }

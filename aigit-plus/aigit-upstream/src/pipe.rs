@@ -55,7 +55,9 @@ impl PipeLink {
         for var in aigit_plugin_kit::git::LOCATION_VARS {
             cmd.env_remove(var);
         }
-        cmd.env_remove("AIGIT_DIR");
+        cmd.env_remove("AIGIT_DIR")
+            .env_remove("AIGIT_HOOK")
+            .env_remove("AIGIT_NESTED");
         let mut child = cmd
             .spawn()
             .map_err(|e| crate::Error::new("offline", format!("起不来连服务器的程序：{e}")))?;
@@ -88,6 +90,11 @@ impl PipeLink {
             local,
             remote: config.remote()?.to_string(),
         })
+    }
+
+    /// 保留满足 `keep` 的未消费推送（同步完成后丢掉已被本次 `down::scan` 读过的旧事件提示）。
+    pub fn retain_pushes(&mut self, mut keep: impl FnMut(&Value) -> bool) {
+        self.pushes.retain(|p| keep(p));
     }
 
     /// 等服务器推下来的东西，最多等 `d`。有了是 `true`。

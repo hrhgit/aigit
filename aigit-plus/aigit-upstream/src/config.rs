@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 本机服务和一次性同步用的配置。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// `aigit-upstream.remote`：git 远端的名字。不写就不同步。
     pub remote: Option<String>,
