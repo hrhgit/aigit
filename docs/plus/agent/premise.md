@@ -25,7 +25,7 @@
 **主干**：插件给每个目录记着它见到的最新主干（状态文件里目录的 `main`），话的主干和它不是同一个提交，就是主干走到前面了。比提交号、不比树：测试看的就是那个提交。记着的主干只从已经有的来源更新，每次工具调用不为它多跑命令：
 
 - 每次记版本：`aigit publish` 的输出本来就带当前主干；
-- 只读工具之后，目录上有事件留下的记号时（`main_advanced` 给所有目录做记号，要 `aigit agent install` 过）去查的 `aigit status`；回合开始、会话开始、回合结束时的那次查询；`aigit agent status` 查有记号的目录；
+- `on-event` 收到 `main_advanced`、`landed`、`reverted` 时直接更新各目录记着的主干（要 `aigit agent install` 过），只读工具之后目录上有事件记号时也会查一次 `aigit status`；回合开始、会话开始、回合结束时的那次查询也会更新；`aigit agent status` 直接读状态文件，不再对有记号的目录逐个查 `aigit status`；
 - `tell --main` 时读一次当前主干（确认和说话都是）；
 - 回合结束等到这一轮自己的落地结果之后，还有带主干、没说出去的话时，读一次 `refs/aigit/main`（只在回合结束，不在每次工具调用）。
 
