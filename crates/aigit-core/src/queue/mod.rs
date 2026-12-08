@@ -9,7 +9,7 @@
 //! of request makes on main (`candidate.rs`, `rollback.rs`); asking the
 //! programs at `pre-land` (`pre_land.rs`), and the one that holds a request
 //! before it is canceled (`cancel.rs`).
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, err};
 use crate::store::{Store, now, one, parsed};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -33,13 +33,40 @@ pub(crate) use runner::lands_here;
 pub use runner::run;
 pub(crate) use state::{IN_LINE, NOT_LANDED, To, UNSTARTED, WORKED_ON, listed, shift, shift_all};
 
+/// What a queue entry asks the runner to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    Land,
+    Revert,
+    Rollback,
+}
+
+impl Kind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Kind::Land => "land",
+            Kind::Revert => "revert",
+            Kind::Rollback => "rollback",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "land" => Ok(Kind::Land),
+            "revert" => Ok(Kind::Revert),
+            "rollback" => Ok(Kind::Rollback),
+            other => err("db", format!("不认识的队列请求种类：{other}")),
+        }
+    }
+}
+
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
             q.main_at, q.attempts, q.enqueued, q.updated,
-            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id
+            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id, q.kind
      FROM queue q
-     LEFT JOIN reverts rv ON rv.entry=q.id
-     LEFT JOIN rollbacks rb ON rb.entry=q.id";
+     LEFT JOIN reverts rv ON q.kind='revert' AND rv.entry=q.id
+     LEFT JOIN rollbacks rb ON q.kind='rollback' AND rb.entry=q.id";
 
 fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let change: String = r.get(1)?;
@@ -53,6 +80,7 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "reverts": r.get::<_, Option<String>>(12)?,
         "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
         "files": r.get::<_, i64>(15)?, "request_id": r.get::<_, Option<String>>(16)?,
+        "kind": r.get::<_, String>(17)?,
     }))
 }
 
@@ -75,11 +103,14 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
 /// them: the one that is not landing yet, if there is one behind one that
 /// is (`order.rs`).
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
-    let sql = format!(
-        "{ENTRY_SELECT} WHERE q.change_id=?1 AND rv.landing IS NULL ORDER BY q.id DESC LIMIT 1"
-    );
+    let sql = "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail,
+                      q.candidate, q.main_at, q.attempts, q.enqueued, q.updated,
+                      NULL, NULL, NULL, COALESCE(q.files, 0), q.request_id, q.kind
+               FROM queue q
+               WHERE q.change_id=?1 AND q.kind='land'
+               ORDER BY q.id DESC LIMIT 1";
     Ok(db
-        .prepare_cached(&sql)?
+        .prepare_cached(sql)?
         .query_row([change], entry_from_row)
         .optional()?)
 }
@@ -96,11 +127,25 @@ pub(crate) struct Asked<'a> {
 
 /// Inside a write: a new entry at the end of the line. Its number is made
 /// durable before anyone is told it (`Store::hand_out`, by whoever answers).
-pub(crate) fn add(db: &Connection, change: &str, version: &str, asked: Asked) -> Result<i64> {
+pub(crate) fn add(
+    db: &Connection,
+    kind: Kind,
+    change: &str,
+    version: &str,
+    asked: Asked,
+) -> Result<i64> {
     db.execute(
-        "INSERT INTO queue(change_id, version, message, files, request_id, state, enqueued, updated)
-         VALUES(?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
-        params![change, version, asked.message, asked.files, asked.request_id, now()],
+        "INSERT INTO queue(change_id, version, message, files, request_id, kind, state, enqueued, updated)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?7)",
+        params![
+            change,
+            version,
+            asked.message,
+            asked.files,
+            asked.request_id,
+            kind.as_str(),
+            now()
+        ],
     )?;
     Ok(db.last_insert_rowid())
 }
@@ -145,8 +190,7 @@ pub fn has_work(db: &Connection) -> Result<bool> {
 /// what closing it cancels.
 pub(crate) fn unstarted_of(db: &Connection, change: &str) -> Result<Vec<i64>> {
     let sql = format!(
-        "SELECT id FROM queue WHERE change_id=?1 AND state IN {}
-         AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+        "SELECT id FROM queue WHERE change_id=?1 AND state IN {} AND kind='land' ORDER BY id",
         listed(UNSTARTED)
     );
     crate::store::column(db, &sql, [change])

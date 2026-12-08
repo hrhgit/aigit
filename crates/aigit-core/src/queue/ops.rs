@@ -2,7 +2,7 @@
 //! asking the hook again. Each is the part of a request that writes, inside
 //! its transaction (`request.rs`).
 use super::rollback;
-use super::{Asked, IN_LINE, To, UNSTARTED, add, entry_json, listed, order, shift};
+use super::{Asked, IN_LINE, Kind, To, UNSTARTED, add, entry_json, listed, order, shift};
 use crate::error::{Error, Result, err};
 use crate::names::{self, Who};
 use crate::store::{Store, event, one, row, rows};
@@ -30,8 +30,7 @@ pub(crate) fn commit_enqueue(
         return err("closed", "这个改动已经关闭");
     }
     let sql = format!(
-        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {}
-         AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {} AND kind='land' ORDER BY id",
         listed(IN_LINE)
     );
     let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
@@ -60,7 +59,7 @@ pub(crate) fn commit_enqueue(
         event(db, "enqueued", Some(change), data)?;
         return Ok(*id);
     }
-    let id = add(db, change, version, asked)?;
+    let id = add(db, Kind::Land, change, version, asked)?;
     let data = json!({"entry": id, "version": version, "request_id": asked.request_id});
     event(db, "enqueued", Some(change), data)?;
     Ok(id)
@@ -179,7 +178,7 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
         files: 0,
         request_id: p.request_id.as_deref(),
     };
-    let id = add(db, &change, &version, asked)?;
+    let id = add(db, Kind::Revert, &change, &version, asked)?;
     db.execute(
         "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
         params![id, landing, p.who_text],

@@ -11,7 +11,7 @@
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
 use crate::names::{self, Who};
-use crate::queue::{Asked, Made, add};
+use crate::queue::{Asked, Kind, Made, add};
 use crate::store::{Store, event, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -100,7 +100,7 @@ pub(crate) fn commit_enqueue(db: &Connection, p: &PreparedRollback) -> Result<i6
         files: 0,
         request_id: p.request_id.as_deref(),
     };
-    let id = add(db, "", "", asked)?;
+    let id = add(db, Kind::Rollback, "", "", asked)?;
     let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
     db.execute(sql, params![id, p.target, p.main, p.who_text])?;
     let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main,

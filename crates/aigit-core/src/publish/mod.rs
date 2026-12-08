@@ -316,8 +316,7 @@ pub(crate) fn commit_close(
     unless_queued: bool,
 ) -> Result<Vec<i64>> {
     let asked = format!(
-        "SELECT 1 FROM queue WHERE change_id=?1 AND state IN {}
-         AND id NOT IN (SELECT entry FROM reverts)",
+        "SELECT 1 FROM queue WHERE change_id=?1 AND state IN {} AND kind='land'",
         queue::listed(queue::IN_LINE)
     );
     if unless_queued && one::<i64>(db, &asked, [change])?.is_some() {
@@ -332,7 +331,7 @@ pub(crate) fn commit_close(
     }
     let asked = column::<i64>(
         db,
-        "SELECT id FROM queue WHERE change_id=?1 AND id NOT IN (SELECT entry FROM reverts)",
+        "SELECT id FROM queue WHERE change_id=?1 AND kind='land'",
         [change],
     )?;
     let to = queue::To::Ended {

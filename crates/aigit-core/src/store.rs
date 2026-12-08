@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS queue(
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-  files INTEGER, alarmed INTEGER, request_id TEXT);
+  files INTEGER, alarmed INTEGER, request_id TEXT,
+  kind TEXT NOT NULL DEFAULT 'land');
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
 CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
@@ -461,10 +462,7 @@ impl Store {
         };
         std::fs::create_dir_all(dir.join("hooks"))?;
         let db = connect(&dir)?;
-        db.execute_batch(SCHEMA)?;
-        crate::migrate::columns(&db)?;
-        db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
-        meta_new(&db, "format", FORMAT)?;
+        ensure_schema(&db, true)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
         store.reconcile()?; // main starts here, where the branch is
@@ -508,9 +506,7 @@ impl Store {
         // `SCHEMA` than this one: reading all of it is most of an open.
         let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if mark != schema_mark() {
-            db.execute_batch(SCHEMA)?;
-            crate::migrate::columns(&db)?;
-            db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
+            ensure_schema(&db, false)?;
         }
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());
         Ok(Store::with(git, dir, db, main_branch))
@@ -906,6 +902,22 @@ impl Store {
     pub fn take_dropped(&self) -> Vec<Value> {
         self.dropped.take()
     }
+}
+
+/// Create/upgrade schema tables, run column migrations and backfills, and
+/// update `PRAGMA user_version` in one atomic transaction. If a power cut
+/// loses this transaction before it reaches disk, `user_version` stays at the
+/// old mark and the next open runs the migration again cleanly.
+fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    crate::migrate::apply(&tx)?;
+    tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
+    if write_format {
+        meta_new(&tx, "format", FORMAT)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// How long SQLite's log may grow before it is folded into the database.

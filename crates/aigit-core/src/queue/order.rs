@@ -30,7 +30,7 @@ pub(crate) fn newer_than(
     let sql = format!(
         "SELECT q.id, q.version FROM queue q JOIN versions v ON v.commit_sha=q.version
          WHERE q.change_id=?1 AND q.id<>?2 AND v.seq>?3 AND q.state IN {}
-         AND q.id NOT IN (SELECT entry FROM reverts) ORDER BY q.id DESC LIMIT 1",
+         AND q.kind='land' ORDER BY q.id DESC LIMIT 1",
         listed(IN_LINE)
     );
     let but = but.unwrap_or(0);
@@ -76,7 +76,7 @@ pub(crate) fn older(newer: Value) -> Error {
 pub(crate) fn back_in_line(db: &Connection, id: i64, from: &[&str], to: To) -> Result<bool> {
     let sql = "SELECT q.change_id, q.version, v.seq FROM queue q
                JOIN versions v ON v.commit_sha=q.version
-               WHERE q.id=?1 AND q.id NOT IN (SELECT entry FROM reverts)";
+               WHERE q.id=?1 AND q.kind='land'";
     let found: Option<(String, String, i64)> = db
         .prepare_cached(sql)?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))

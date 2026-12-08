@@ -3,9 +3,9 @@
 use super::order::newer_than;
 use super::rollback;
 use super::runner::{Entry, finish, try_land};
-use super::title;
+use super::{Kind, title};
 use crate::conflict::{self, Latest};
-use crate::error::Result;
+use crate::error::{Result, err};
 use crate::git::Merge;
 use crate::message;
 use crate::names::{self, Who};
@@ -85,7 +85,7 @@ impl Version {
 pub(super) fn step(store: &Store, id: i64) -> Result<()> {
     let (main, _) = store.record_main()?;
     let db = &store.db;
-    let sql = "SELECT change_id, version, message, attempts, COALESCE(files, 0) FROM queue
+    let sql = "SELECT change_id, version, message, attempts, COALESCE(files, 0), kind FROM queue
                WHERE id=?1 AND state='queued'";
     let Some(e) = Entry::read(db, sql, id)? else {
         return Ok(()); // landed or canceled meanwhile
@@ -95,25 +95,34 @@ pub(super) fn step(store: &Store, id: i64) -> Result<()> {
         main: &main,
         tree: &main_tree,
     };
-    if let Some(back) = rollback::of(db, id)? {
-        // Put main back to a commit (`rollback.rs`): its candidate is made
-        // there; the rest goes as for any other.
-        let made = match rollback::make(store, &e.message, &back, &main, &main_tree)? {
-            Ok(made) => made,
-            Err((state, reason, detail)) => return finish(store, &e, state, reason, detail),
-        };
-        // About no one change and no version: the hook is told what it puts back.
-        let v = Version::bare(&e, back.upto, made.who.clone());
-        return try_land(store, &e, &v, &main, &main_tree, made);
-    }
-    let reverts: Option<(String, Option<String>)> =
-        row(db, "SELECT landing, who FROM reverts WHERE entry=?1", [id])?;
-    let version = Version::read(db, &e)?;
-    match reverts {
-        None => land_version(store, &e, version, on),
-        Some((landing, who)) => {
+    match e.kind {
+        Kind::Land => {
+            let version = Version::read(db, &e)?;
+            land_version(store, &e, version, on)
+        }
+        Kind::Revert => {
+            let Some((landing, who)): Option<(String, Option<String>)> =
+                row(db, "SELECT landing, who FROM reverts WHERE entry=?1", [id])?
+            else {
+                return err("db", format!("排队记录 {id} 缺少撤回信息"));
+            };
+            let version = Version::read(db, &e)?;
             let who = who.and_then(|s| Who::from_json(&parsed(s)));
             take_back(store, &e, &landing, initiator(store, who), version, on)
+        }
+        Kind::Rollback => {
+            let Some(back) = rollback::of(db, id)? else {
+                return err("db", format!("排队记录 {id} 缺少退回信息"));
+            };
+            // Put main back to a commit (`rollback.rs`): its candidate is made
+            // there; the rest goes as for any other.
+            let made = match rollback::make(store, &e.message, &back, &main, &main_tree)? {
+                Ok(made) => made,
+                Err((state, reason, detail)) => return finish(store, &e, state, reason, detail),
+            };
+            // About no one change and no version: the hook is told what it puts back.
+            let v = Version::bare(&e, back.upto, made.who.clone());
+            try_land(store, &e, &v, &main, &main_tree, made)
         }
     }
 }

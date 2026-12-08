@@ -13,7 +13,7 @@
 //! migration on existing centers automatically.
 use crate::error::Result;
 use crate::store::fnv_more;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::Connection;
 
 /// One migration step from an older format-1 center up to `SCHEMA`.
 /// Both `hash_steps` and `columns` match exhaustively on `Step`, so every new
@@ -23,6 +23,14 @@ enum Step {
         table: &'static str,
         col: &'static str,
         decl: &'static str,
+    },
+    /// Add a column with a default and run an idempotent backfill statement
+    /// in the same migration transaction.
+    ColumnBackfill {
+        table: &'static str,
+        col: &'static str,
+        decl: &'static str,
+        backfill: &'static str,
     },
     /// Rebuild a recomputable cache table when an older center lacks `col`
     /// (e.g. changing its PRIMARY KEY, which SQLite `ALTER TABLE` cannot do).
@@ -83,6 +91,17 @@ const STEPS: &[Step] = &[
                 kinds TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
               CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);",
     },
+    // 2026-12-08: `queue.kind` ('land' | 'revert' | 'rollback') replaces
+    // `NOT IN (SELECT entry FROM reverts)` subqueries and empty-string sentinels.
+    Step::ColumnBackfill {
+        table: "queue",
+        col: "kind",
+        decl: "TEXT NOT NULL DEFAULT 'land'",
+        backfill: "UPDATE queue SET kind='revert'
+                     WHERE kind='land' AND id IN (SELECT entry FROM reverts);
+                   UPDATE queue SET kind='rollback'
+                     WHERE kind='land' AND id IN (SELECT entry FROM rollbacks);",
+    },
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -90,6 +109,17 @@ fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
         match step {
             Step::Column { table, col, decl } => {
                 for part in ["col", *table, *col, *decl] {
+                    h = fnv_more(h, part.as_bytes());
+                    h = fnv_more(h, b"\0");
+                }
+            }
+            Step::ColumnBackfill {
+                table,
+                col,
+                decl,
+                backfill,
+            } => {
+                for part in ["col_backfill", *table, *col, *decl, *backfill] {
                     h = fnv_more(h, part.as_bytes());
                     h = fnv_more(h, b"\0");
                 }
@@ -123,20 +153,35 @@ fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<
     Ok(())
 }
 
-/// Run every migration step in `STEPS` whenever a center was last brought up
-/// to a different `schema_mark()`.
-pub(crate) fn columns(db: &Connection) -> Result<()> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+/// Apply every migration step in `STEPS` inside an existing write transaction.
+pub(crate) fn apply(db: &Connection) -> Result<()> {
     for step in STEPS {
         match step {
-            Step::Column { table, col, decl } => ensure_column(&tx, table, col, decl)?,
+            Step::Column { table, col, decl } => ensure_column(db, table, col, decl)?,
+            Step::ColumnBackfill {
+                table,
+                col,
+                decl,
+                backfill,
+            } => {
+                ensure_column(db, table, col, decl)?;
+                db.execute_batch(backfill)?;
+            }
             Step::RebuildCache { table, col, ddl } => {
-                if !has_column(&tx, table, col)? {
-                    tx.execute_batch(ddl)?;
+                if !has_column(db, table, col)? {
+                    db.execute_batch(ddl)?;
                 }
             }
         }
     }
+    Ok(())
+}
+
+/// Run every migration step in `STEPS` in one immediate transaction.
+#[cfg(test)]
+pub(crate) fn columns(db: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    apply(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -161,6 +206,17 @@ mod tests {
                 Step::Column { table, col, decl } => {
                     extended.push(Step::Column { table, col, decl })
                 }
+                Step::ColumnBackfill {
+                    table,
+                    col,
+                    decl,
+                    backfill,
+                } => extended.push(Step::ColumnBackfill {
+                    table,
+                    col,
+                    decl,
+                    backfill,
+                }),
                 Step::RebuildCache { table, col, ddl } => {
                     extended.push(Step::RebuildCache { table, col, ddl })
                 }
@@ -177,9 +233,9 @@ mod tests {
         db.execute_batch(SCHEMA).unwrap();
         for step in STEPS {
             let (table, col) = match step {
-                Step::Column { table, col, .. } | Step::RebuildCache { table, col, .. } => {
-                    (*table, *col)
-                }
+                Step::Column { table, col, .. }
+                | Step::ColumnBackfill { table, col, .. }
+                | Step::RebuildCache { table, col, .. } => (*table, *col),
             };
             let sql =
                 format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
@@ -224,10 +280,14 @@ mod tests {
             plan("SELECT id FROM changes WHERE state='open'")
         );
         assert!(
-            plan("SELECT id FROM queue WHERE change_id='c1' ORDER BY id DESC LIMIT 1")
-                .contains("queue_change"),
+            plan(
+                "SELECT id FROM queue WHERE change_id='c1' AND kind='land' ORDER BY id DESC LIMIT 1"
+            )
+            .contains("queue_change"),
             "{}",
-            plan("SELECT id FROM queue WHERE change_id='c1' ORDER BY id DESC LIMIT 1")
+            plan(
+                "SELECT id FROM queue WHERE change_id='c1' AND kind='land' ORDER BY id DESC LIMIT 1"
+            )
         );
         assert!(
             plan("UPDATE queue SET state='landed' WHERE candidate='abc' AND state<>'landed'")
@@ -291,5 +351,39 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn legacy_queue_without_kind_migrates_and_backfills() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "DROP TABLE queue;
+             CREATE TABLE queue(
+               id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
+               message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+               detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
+               attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
+               files INTEGER, alarmed INTEGER, request_id TEXT);
+             INSERT INTO queue(id, change_id, version, state, enqueued, updated)
+               VALUES (1, 'c1', 'v1', 'landed', 1, 1),
+                      (2, 'c1', 'v1', 'queued', 2, 2),
+                      (3, '', '', 'queued', 3, 3);
+             INSERT INTO reverts(entry, landing) VALUES (2, 'm1');
+             INSERT INTO rollbacks(entry, target, upto) VALUES (3, 'm0', 'm1');",
+        )
+        .unwrap();
+        columns(&db).unwrap();
+        assert!(has_column(&db, "queue", "kind").unwrap());
+        let kinds: Vec<(i64, String)> =
+            crate::store::rows(&db, "SELECT id, kind FROM queue ORDER BY id", []).unwrap();
+        assert_eq!(
+            kinds,
+            vec![
+                (1, "land".to_string()),
+                (2, "revert".to_string()),
+                (3, "rollback".to_string()),
+            ]
+        );
     }
 }

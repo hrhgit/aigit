@@ -82,8 +82,7 @@ fn add(
     if !taken.contains(commit) {
         let asked = column(
             db,
-            "SELECT id FROM queue WHERE change_id=?1 AND version=?2
-             AND id NOT IN (SELECT entry FROM reverts)",
+            "SELECT id FROM queue WHERE change_id=?1 AND version=?2 AND kind='land'",
             [change, version],
         )?;
         queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;

@@ -136,12 +136,16 @@ fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
     lab.ok(&c, &["publish"]);
     let (cb, cc) = (lab.change(&b), lab.change(&c));
 
-    // queue --all must preserve reverts / to / upto / change fields.
+    // queue --all must preserve reverts / to / upto / change / kind fields.
     let q = lab.ok(&lab.repo(), &["queue", "ls", "--all"]);
     let entries = q["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 4, "{q}");
+    assert_eq!(entries[0]["kind"], "land");
     assert!(entries[0]["reverts"].is_null() && entries[0]["to"].is_null());
+    assert_eq!(entries[1]["kind"], "revert");
     assert_eq!(entries[1]["reverts"], landed_a.as_str());
+    assert_eq!(entries[2]["kind"], "land");
+    assert_eq!(entries[3]["kind"], "rollback");
     assert_eq!(entries[3]["to"], before.as_str());
     assert!(entries[3]["upto"].is_string());
     assert!(entries[3]["change"].is_null());
@@ -182,4 +186,83 @@ fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
     assert_eq!(items[0]["change"], shown_b["change"]);
     assert_eq!(items[0]["version"], shown_b["version"]);
     assert_eq!(items[0]["versions"], shown_b["versions"]);
+}
+
+// 旧中心没有 `queue.kind` 列：打开时原子补列并按 `reverts`/`rollbacks` 回填，
+// 升级后排队的撤回和退回照常处理，关改动也不会误取消已排队的撤回。
+#[test]
+fn old_center_without_queue_kind_migrates_and_backfills_all_kinds() {
+    let lab = Lab::new("migrate-queue-kind");
+    let before = lab.main();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.no_follow();
+
+    lab.set_line(&a, "f.txt", 2, "from-a");
+    assert_eq!(lab.ok(&a, &["land"])["entry"]["state"], "landed");
+    let landed_a = lab.main();
+    lab.settle();
+
+    lab.set_line(&b, "f.txt", 8, "from-b");
+    assert_eq!(lab.ok(&b, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+
+    // Queue a single revert (of landed_a) and a rollback (to before), leaving both queued.
+    let rev = lab.request(json!({"op": "revert", "landing": landed_a}));
+    assert_eq!(rev.code, 0, "{}", rev.out);
+    let rev_id = rev.json["entry"].as_i64().unwrap();
+    let rb = lab.request(json!({"op": "revert", "to": before}));
+    assert_eq!(rb.code, 0, "{}", rb.out);
+    let rb_id = rb.json["entry"].as_i64().unwrap();
+
+    // Rewrite `queue` to the pre-kind layout and reset user_version to trigger migration.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE queue_old(
+           id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
+           message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+           detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
+           attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
+           files INTEGER, alarmed INTEGER, request_id TEXT);
+         INSERT INTO queue_old SELECT id, change_id, version, message, state, reason, detail,
+           candidate, main_at, attempts, enqueued, updated, files, alarmed, request_id FROM queue;
+         DROP TABLE queue;
+         ALTER TABLE queue_old RENAME TO queue;
+         CREATE INDEX queue_state ON queue(state, id);
+         CREATE INDEX queue_change ON queue(change_id, id);
+         CREATE INDEX queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
+         PRAGMA user_version=1;",
+    )
+    .unwrap();
+    drop(db);
+
+    // Opening the center migrates `queue.kind` and backfills land / revert / rollback.
+    let q = lab.quiet(&lab.repo(), &["queue", "ls", "--all"]);
+    let entries = q["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{q}");
+    assert_eq!(entries[0]["kind"], "land", "{q}");
+    assert_eq!(entries[1]["kind"], "land", "{q}");
+    assert_eq!(entries[2]["kind"], "revert", "{q}");
+    assert_eq!(entries[3]["kind"], "rollback", "{q}");
+
+    // Running the migrated queued revert + rollback executes cleanly by kind.
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let rev_done = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == rev_id)
+        .unwrap()
+        .clone();
+    let rb_done = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == rb_id)
+        .unwrap()
+        .clone();
+    assert_eq!(rev_done["state"], "landed", "{rev_done}");
+    assert_eq!(rb_done["state"], "landed", "{rb_done}");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+    assert_eq!(lab.main_line("f.txt", 8), "8");
 }

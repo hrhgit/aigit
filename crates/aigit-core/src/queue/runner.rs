@@ -4,7 +4,7 @@
 use super::candidate::{self, Made, Version};
 use super::order::back_in_line;
 use super::pre_land::{self, Decision, Said};
-use super::{To, WORKED_ON, delete_cand_ref, shift};
+use super::{Kind, To, WORKED_ON, delete_cand_ref, shift};
 use crate::error::{Error, Result};
 use crate::overdue;
 use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause, try_take};
@@ -111,6 +111,7 @@ fn one_step_for_golden() -> bool {
 
 pub(super) struct Entry {
     pub(super) id: i64,
+    pub(super) kind: Kind,
     pub(super) change: String,
     pub(super) version: String,
     pub(super) message: String,
@@ -120,25 +121,32 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// Entry `id` as `sql` reads it: change, version, message, attempts, files.
+    /// Entry `id` as `sql` reads it: change, version, message, attempts, files, kind.
     pub(super) fn read(db: &Connection, sql: &str, id: i64) -> Result<Option<Entry>> {
-        let found = row(db, sql, [id])?;
-        Ok(
-            found.map(|(change, version, message, attempts, files)| Entry {
-                id,
-                change,
-                version,
-                message,
-                attempts,
-                files,
-            }),
-        )
+        type EntryRow = (String, String, String, i64, i64, String);
+        let Some((change, version, message, attempts, files, kind)) =
+            row::<EntryRow>(db, sql, [id])?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Entry {
+            id,
+            kind: Kind::parse(&kind)?,
+            change,
+            version,
+            message,
+            attempts,
+            files,
+        }))
     }
 
     /// The change its events are about: none for one that puts main back,
     /// which is about no one change.
     pub(super) fn said_of(&self) -> Option<&str> {
-        Some(self.change.as_str()).filter(|c| !c.is_empty())
+        match self.kind {
+            Kind::Rollback => None,
+            Kind::Land | Kind::Revert => Some(self.change.as_str()).filter(|c| !c.is_empty()),
+        }
     }
 }
 
@@ -185,7 +193,7 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
             return Err(unread);
         }
     }
-    let sql = "SELECT change_id, version, '', 0, 0 FROM queue WHERE id=?1";
+    let sql = "SELECT change_id, version, '', 0, 0, kind FROM queue WHERE id=?1";
     let Some(e) = Entry::read(&store.db, sql, id)? else {
         return Ok(());
     };
