@@ -129,6 +129,7 @@ impl Scene {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("AIGIT_EXE")
             .env_remove("AIGIT_DIR")
+            .env_remove("AIGIT_AGENT")
             .env_remove("AIGIT_AGENT_REPLY")
             .env_remove("AIGIT_AGENT_LOG")
             .env_remove("GIT_DIR");

@@ -182,3 +182,35 @@ fn notes_after_the_session_ended_are_not_kept() {
         "{answer}"
     );
 }
+
+#[test]
+fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
+    let scene = Scene::new("agent-name", &["a"]);
+    scene.session_start("a", "5f3a9999");
+    scene.edit("a", "5f3a9999", "f.txt", "edited by claude\n");
+    let v1 = scene.version("a");
+    let msg = scene.git(&scene.repo, &["log", "-1", "--format=%B", &v1]);
+    assert!(msg.contains("Aigit-Agent: claude/5f3a9999"), "{msg}");
+    assert!(!msg.contains("Aigit-Label:"), "{msg}");
+
+    let st = scene.status("a");
+    assert_eq!(
+        st["status"]["version"]["who"]["agent"], "claude/5f3a9999",
+        "{st}"
+    );
+    assert_eq!(
+        st["status"]["change"]["who"]["agent"], "claude/5f3a9999",
+        "{st}"
+    );
+    assert_eq!(st["status"]["version"]["labels"], serde_json::json!({}));
+
+    // A later publish from turn end with another session updates Aigit-Agent.
+    scene.write("a", "g.txt", "from turn end\n");
+    scene.stop("a", "88bbccdd", Some(0), false);
+    scene.settle();
+    let main_msg = scene.git(&scene.repo, &["log", "-1", "--format=%B", "refs/aigit/main"]);
+    assert!(
+        main_msg.contains("Aigit-Agent: claude/88bbccdd"),
+        "{main_msg}"
+    );
+}

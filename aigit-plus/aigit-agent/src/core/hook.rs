@@ -34,7 +34,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     let Some(place) = cwd.and_then(|cwd| Place::locate(&cwd)) else {
         return Reply::Nothing;
     };
-    let call = Call {
+    let mut call = Call {
         host,
         event,
         aigit: Aigit::new(&place.root),
@@ -49,6 +49,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
     };
     seen(&mut locked.state, event);
+    call.aigit.set_agent(agent_env(host, event, &locked.state));
     let reply = match event.moment {
         Moment::SessionStart => session_start(&call, &mut locked.state),
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
@@ -60,6 +61,29 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         eprintln!("aigit-agent: {e}");
     }
     reply
+}
+
+/// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions:
+/// host name plus the session id already known for this directory.
+fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<String> {
+    let vendor = if !event.host.is_empty() {
+        event.host.as_str()
+    } else {
+        host.name()
+    };
+    let plain = vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && vendor
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return None;
+    }
+    let session = state.session.as_deref().or(event.session.as_deref())?;
+    let session = session.trim();
+    if session.is_empty() || session.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    Some(format!("{vendor}/{session}"))
 }
 
 /// Note which session works here, whether it has ended, and who is above

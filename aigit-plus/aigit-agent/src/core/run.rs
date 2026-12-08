@@ -15,6 +15,7 @@ pub const MAIN_REF: &str = "refs/aigit/main";
 pub struct Aigit {
     exe: OsString,
     dir: PathBuf,
+    agent: Option<String>,
 }
 
 impl Aigit {
@@ -25,7 +26,13 @@ impl Aigit {
         Aigit {
             exe: exe.unwrap_or_else(|| OsString::from("aigit")),
             dir: dir.to_path_buf(),
+            agent: None,
         }
+    }
+
+    /// Set `AIGIT_AGENT` (`<host>/<session>`) passed to `aigit` when recording versions.
+    pub fn set_agent(&mut self, agent: Option<String>) {
+        self.agent = agent;
     }
 
     /// `aigit -C <dir> <args…>`, answering in JSON. `Err` carries aigit's
@@ -38,6 +45,9 @@ impl Aigit {
     ) -> Result<Value, String> {
         let mut cmd = Command::new(&self.exe);
         cmd.arg("-C").arg(&self.dir).args(args);
+        if let Some(agent) = &self.agent {
+            cmd.env("AIGIT_AGENT", agent);
+        }
         for path in paths {
             cmd.arg("--path").arg(path);
         }
