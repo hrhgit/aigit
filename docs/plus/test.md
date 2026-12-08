@@ -18,14 +18,18 @@
 
 **`part` 怎么挑。** 和上次测过的主干比，某一块依赖的文件内容变了，这一块才跑。改到了不属于任何块的文件，或者改到了全局文件，整套跑；仓库没分块，也是整套跑。
 
-**自动分块（负责人 2026-12-07 定的，分两步上）。** 每块依赖哪些文件不用手写，由两样拼起来：依赖图上，从这块测试的代码一路引用下去的文件（见 `graph.md`）；这块测试以前真跑起来时读过的文件（运行时读集）。第一步只核对，已做；第二步自动算，还没做。
+**自动分块（负责人 2026-12-07 定的，分两步，均已实现）。** 每块依赖哪些文件不用手写，由两样拼起来：依赖图上，从这块测试的代码一路引用下去的文件（见 `graph.md`）；这块测试以前真跑起来时读过的文件（运行时读集）。第一步只核对；第二步由 `aigit-test.autoBlocks`（默认 `false`）打开，自动选块并进缓存键。
 
-- **读集。** 装了 `aigit-readfs`、`aigit-readfs check` 说这台机器能挂时，配了 `paths` 的命名块经 `aigit-readfs run --dir <测试目录> --out <json> -- sh -c <命令>` 跑（二分、确认时也是），只经它的命令和 JSON 来往；`aigit-test.cmd` 和没配 `paths` 的块本身按整棵树算、不需要核对 `paths`，直接原样跑，免付挂载开销（等第二步自动分块需要时再放开）。读集取 `read` 和 `stat`（构建缓存命中时源码只在 `stat` 里），只留主干树里有的文件；`missing` 里在树里某个目录下的路径也记下（以后出现了也会改变结果，第二步用）。存在 `state.db` 的 `read_sets` 里，平时按块只增不减（一次运行看到的可能不全，少读了不删）；`aigit test run --fresh` 通过时会用当次记录替换该块的读集（关闭 `readSet` 或未装 `aigit-readfs` 时清空），让重构删掉的旧依赖不再长期误报 `uncovered`。
+- **读集。** 装了 `aigit-readfs`、`aigit-readfs check` 说这台机器能挂时，需要记读集的命名块经 `aigit-readfs run --dir <测试目录> --out <json> -- sh -c <命令>` 跑（二分、确认时也是），只经它的命令和 JSON 来往。默认（`autoBlocks = false`）只对配了 `paths` 的命名块挂挂载；打开 `autoBlocks = true` 后，所有命名块（含未配 `paths` 的）都记读集，`aigit-test.cmd`（`@all`）按整棵树算、仍直接原样跑，免付挂载开销。读集取 `read` 和 `stat`（构建缓存命中时源码只在 `stat` 里），只留主干树里有的文件；`missing` 里在树里某个目录下的路径也记下（以后出现了会触发重测并使缓存键失效）。存在 `state.db` 的 `read_sets` 里，块通过后记下 `read_set_at`，平时按块只增不减（一次运行看到的可能不全，少读了不删）；`aigit test run --fresh` 或定期干净重跑通过时会用当次记录替换该块的读集（关闭 `readSet` 或未装 `aigit-readfs` 时清空），让重构删掉的旧依赖不再长期残留。
 - **挂不上就跳过。** 没装、`check` 不过（没有 FUSE、别的系统）、`aigit-test.readSet` 设成 `false`：命令照原样跑，不记读集，只核对依赖图。`check` 过了、真挂的时候却挂不上（`unsupported`、`mount`、`busy`，命令没跑）：这一次照原样再跑一遍，这次测试里不再试。命令跑了但没给出记录（超时被杀、卸不掉）：通过和超时照算；失败的照原样再跑一遍，免得把它自己的错算成测试失败。
-- **依赖图。** 从这块手写的 `paths` 在主干树里匹配到的文件出发，沿引用一路走下去；改动前（上次测的主干）、改动后（这次测的主干）两张图都走，合起来。按名字对引用会连到别的包里的同名定义，在本仓库上从一个测试文件走下去几乎走遍整个仓库（343 个能解析的文件走到 330 个），所以只在同一个包里走（`Graph::transitive_dependencies_in_package`：包是离文件最近的、放着 `Cargo.toml`、`package.json`、`pyproject.toml` 或 `setup.py` 的目录）。跨包的依赖靠读集补。`aigit-test.graphCheck` 设成 `false` 就不看图。
-- **报警。** 一块真跑了（不是复用结果）之后核对一次：读集里、图上走得到的文件，主干树里有、却不在这块的 `paths` 和 `aigit-test.global` 里的，记在 `state.db` 的 `uncovered` 里，`aigit test status` 的 `alarms` 里每块一条 `uncovered` 警报（`files` 列出每个文件的 `path`、`source`（`read`、`graph` 或 `read+graph`）、`since`），由 `aigit status` 汇总。配置补上了，下一次看 `status` 警报就没了，不用重跑。只报警，不改选块、不改缓存键。
-- **第二步（还没做）：自动算，手写的可以不写。** 计划是配置项（默认关）打开后，一块依赖的文件 = 手写的 `paths` + 读集（含 `missing`）+ 两张图上走得到的；改到了图上和读集里都没有的文件、或者图上“不知道”的文件，照旧整套跑；缓存键也要换成这些文件。没做的原因：按名字对引用的误差大（见上），读集要先在真用的仓库上稳一阵。手动重建读集可跑 `aigit test run --fresh`；定时从干净构建自动重跑还没做。
-- **开销。** 经挂载跑本仓库的 `cargo test`：2026-12-07 在本仓库量的（WSL2，同时有五个 agent 在编译，负载 25–56，数会抖）：构建缓存热着时整套 `cargo test` 直接跑 169 秒，经挂载 371 秒，慢了约 2.2 倍（前一轮两边都在同一处失败停下，132 对 272 秒，也是约 2 倍）；改一个文件再 `cargo build --tests` 1.8 秒对 8.9 秒。慢在构建目录 `target/` 也在测试目录里、经过挂载：测试程序和编译产物的每次读写都绕一圈用户态。一次 `cargo test` 记下树里的文件约 600 个，`read`、`stat`、`missing` 一共约 4600 条（多数在 `target/` 下，存之前就去掉了）。挂载点和构建缓存的路径每次一样，构建缓存照样有效；只是第一次换成经挂载跑时，`cargo` 认的绝对路径变了，要整个重编一次。想省这份开销，把 `aigit-test.readSet` 设成 `false`，只核对依赖图。原始数据和脚本不进仓库。
+- **依赖图。** 从这块手写的 `paths` 在主干树里匹配到的文件出发（`autoBlocks = true` 时同时从该块读集里存在的文件出发），沿引用一路走下去；改动前（上次测的主干）、改动后（这次测的主干）两张图都走，合起来。按名字对引用会连到别的包里的同名定义，在本仓库上从一个测试文件走下去几乎走遍整个仓库（343 个能解析的文件走到 330 个），所以只在同一个包里走（`Graph::transitive_dependencies_in_package`：包是离文件最近的、放着 `Cargo.toml`、`package.json`、`pyproject.toml` 或 `setup.py` 的目录）。跨包的依赖靠读集补。`aigit-test.graphCheck` 设成 `false` 就不看图。
+- **第一步报警（`autoBlocks = false`）。** 一块真跑了（不是复用结果）之后核对一次：读集里、图上走得到的文件，主干树里有、却不在这块的 `paths` 和 `aigit-test.global` 里的，记在 `state.db` 的 `uncovered` 里，`aigit test status` 的 `alarms` 里每块一条 `uncovered` 警报（`files` 列出每个文件的 `path`、`source`（`read`、`graph` 或 `read+graph`）、`since`），由 `aigit status` 汇总。配置补上了，下一次看 `status` 警报就没了，不用重跑。只报警，不改选块、不改缓存键。打开 `autoBlocks = true` 后依赖已自动纳入，不再报 `uncovered`。
+- **第二步自动选块与缓存键（`autoBlocks = true`）。**
+  - **选块**：每块依赖集 = 手写的 `paths` ∪ 记下的读集（`seen` 与 `missing`）∪ 改动前后两张依赖图上走得到的包内依赖（`graphCheck = true` 时）。未配 `paths` 的命名块也按自动依赖集参与选块。
+  - **安全退回全跑**：任意命名块还没有通过时记下的读集（冷启动，含未装 `aigit-readfs` 或关了 `readSet`），或者改动碰到 `aigit-graph` 标为 `unknown` 的文件（`unsupported_language`、`binary`、`parse_error`，`graphCheck = true` 时），或者改动落在全局文件 / 不属于任何块依赖集的文件上，或者主干历史被改写：安全退回全跑（冷启动时依次跑全部命名块以建立各块读集）。
+  - **缓存键**：非整树模式下纳入自动依赖集内所有存在文件的模式、对象号与路径，并显式编码每个 `missing` 路径此刻存在还是不存在（`present` / `absent`）；缓存版本号升至 `v3/<版本>`，不复用旧键。
+  - **定期干净重跑**：读集只增不减会越积越大。打开 `autoBlocks` 且 `readSet` 可用时，距上次刷新达到 `aigit-test.readSetRefreshDays` 天（默认 `7`，写 `0` 关闭）或累计增量测试达到 `aigit-test.readSetRefreshRuns` 轮（默认 `50`，写 `0` 关闭）时，下一轮自动先清理测试目录里的未跟踪构建缓存（`git clean -fdx`）、置环境变量 `AIGIT_TEST_CLEAN=1`，绕过结果缓存全量重跑全部命名块，通过的块用当次新读集替换旧读集。
+- **开销与构建目录外置。** 经挂载跑本仓库的 `cargo test`：2026-12-07 在本仓库量的（WSL2，同时有五个 agent 在编译，负载 25–56，数会抖）：构建缓存热着时整套 `cargo test` 直接跑 169 秒，经挂载 371 秒，慢了约 2.2 倍（前一轮两边都在同一处失败停下，132 对 272 秒，也是约 2 倍）；改一个文件再 `cargo build --tests` 1.8 秒对 8.9 秒。慢在构建目录 `target/` 也在测试目录里、经过挂载：测试程序和编译产物的每次读写都绕一圈用户态。**开启读集时应把构建产物目录放到挂载点外**（例如 Rust 在测试命令里设 `CARGO_TARGET_DIR=<AIGIT_DIR>/test/target`，其他语言同理；见 `readfs.md` 与 `performance/readfs.md`），源码仍经挂载正常记入读集，编译产物不再走 FUSE，耗时与直接跑基本一致；外置缓存若也要随定期干净重跑一并清理，可在命令里按 `AIGIT_TEST_CLEAN=1` 判断（如 `test -n "$AIGIT_TEST_CLEAN" && cargo clean`）。想完全省去挂载开销，把 `aigit-test.readSet` 设成 `false`。原始数据和脚本不进仓库。
 
 ## 减轻测试量
 
@@ -39,7 +43,7 @@
 
 - **只抓新坏的。** 这一版按块的成败比（上次通过、这次失败才算新坏；按测试名字细分见下面的“单个测试和只进不退”）。等修复的这段时间，已知的失败不会被算到后面的落地头上。
 - **找出是哪次落地。** 在上次通过之后、这次失败之间的主干第一父提交线上二分（包括 `main_advanced` 里的非落地提交），只跑坏掉的那一块。攒了多次落地时先对最新主干 fresh 重跑一次，通过就直接记为“时好时坏”，省去整轮二分；分界两边先测坏侧再测好侧、各 fresh 确认两遍（绕过缓存），结果不一致就记为“时好时坏”，不怪任何一次落地，在 `aigit test status` 里说明。记为“时好时坏”的块在后续主干上再次失败时仍会复核并二分，稳定复现后升为正常失败并归因通知，不会因为先前偶发抖动而吞掉之后的真实失败。
-- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit show <改动> --json` 的 `dir` 找到工作目录（改动关了也有，插件自己不记），通过 `aigit -C <目录> agent tell --key aigit-test --todo --paths-from - --text "aigit-test：…" --main <测的主干提交>` 交给它，标准输入是那次落地改过的文件（落地提交对第一父提交的差别），附上失败命令输出的最后几十行。这是要它办的事，但不插话：它再改到那些文件时，在那次工具调用的结果里说；一直没改到，等它这一轮做完时交（见 `agent/README.md` 的“送话”）。目录在别的机器上（`dir.gone` 是 `null`）时，改用多机同步的信箱 `aigit upstream at <改动> -- agent tell --key aigit-test …` 送过去（信没有标准输入，文件写成 `--path`），之后的 `--checking`、确认和撤话也这样送；信放进信箱就算确认了，那边的话丢了这边不知道。没装 `aigit-agent`（`no_agent`）、目录已经没了（`dir_gone`，`dir.gone` 是 `true`）、目录在别的机器上却送不过去（`dir_remote`：没装 `aigit-upstream`，或者它报错）、中心没记着目录（`dir_unknown`，比如别处用 `aigit request` 交的版本）、或怪到非落地提交时（`external_commit`），把话留在 `aigit test status` 的 `held` 里；其中可恢复的留存（`no_agent`、`tell_failed`、`dir_remote`）在后续主干测试时（包括 `part` 模式下该块未重跑的轮次）会自动重试送出。块重新通过时用 `aigit -C <目录> agent tell --key aigit-test --clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
+- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit show <改动> --json` 的 `dir` 找到工作目录（改动关了也有，插件自己不记），通过 `aigit -C <目录> agent tell --key aigit-test --todo --paths-from - --text "aigit-test：…" --main <测的主干提交>` 交给它，标准输入是那次落地改过的文件（落地提交对第一父提交的差别），附上失败命令输出的最后几十行。这是要它办的事，但不插话：它再改到那些文件时，在那次工具调用的结果里说；一直没改到，等它这一轮做完时交（见 `agent/README.md` 的“送话”）。目录在别的机器上（`dir.gone` 是 `null`）时，改用多机同步的信箱 `aigit upstream at <改动> -- agent tell --key aigit-test …` 送过去（信没有标准输入，文件写成 `--path`），并记下信件编号；之后的 `--checking`、确认和撤话也这样送。下一轮同一块仍失败、准备只发 `--main` 确认前，先看 `aigit upstream status --json` 里上一封信是否已经跑完：若仍为 `new`、`aborted`、`failed` 或查不到状态，则重送完整 `--todo` 请修内容；若对方回报 `dir_gone`，转入 `held`（`dir_gone`）不再重发。没装 `aigit-agent`（`no_agent`）、目录已经没了（`dir_gone`，`dir.gone` 是 `true`）、目录在别的机器上却送不过去（`dir_remote`：没装 `aigit-upstream`，或者它报错）、中心没记着目录（`dir_unknown`，比如别处用 `aigit request` 交的版本）、或怪到非落地提交时（`external_commit`），把话留在 `aigit test status` 的 `held` 里；其中可恢复的留存（`no_agent`、`tell_failed`、`dir_remote`）在后续主干测试时（包括 `part` 模式下该块未重跑的轮次）会自动重试送出。块重新通过时用 `aigit -C <目录> agent tell --key aigit-test --clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
 - **“请修”只对测的那个主干成立。** `--main` 写明是在哪个主干提交上测坏的。主干前进、开始测新的主干时，先给每个说过“请修”、还坏着的目录说 `aigit -C <目录> agent tell --key aigit-test --checking`：修复可能已经落地，测完之前这句话先不说，回合结束也不交。测完，这个目录的失败变了就撤掉或带着新主干重说；没变就只给 `--main <新主干>` 确认，确认不了（话没了、没装 `aigit-agent`）就重说一遍。规则见 `agent/premise.md`；测试跑多久都行，最多等 `aigit-agent.checkWait`（默认 1800 秒，和 `aigit-test.timeout` 的默认一样）。
 - **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
@@ -88,20 +92,23 @@
 | `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
 | `aigit-test.block.<名字>.report` | 无 | 该块的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
 | `aigit-test.global` | 无 | 全局文件路径通配（可多值）；改动命中时触发整套跑，且纳入各块内容缓存键 |
-| `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，并终止整个子进程树 |
+| `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，Unix 先给进程组发 `SIGTERM` 宽限 3.5 秒（让 `aigit-readfs` 干净卸载）再 `SIGKILL` |
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
 | `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集 |
-| `aigit-test.graphCheck` | `true` | 块跑完后沿依赖图核对它的 `paths` |
+| `aigit-test.graphCheck` | `true` | 沿依赖图核对块的 `paths`（`autoBlocks = true` 时同时纳入自动依赖集并检出 `unknown` 文件） |
+| `aigit-test.autoBlocks` | `false` | 自动分块第 2 步开关：按手写 `paths` ∪ 读集（含 `missing`）∪ 依赖图自动选块、算缓存键 |
+| `aigit-test.readSetRefreshDays` | `7` | `autoBlocks` 开启时，距上次读集刷新超过多少天触发一次干净构建全量重跑（`0` 关闭） |
+| `aigit-test.readSetRefreshRuns` | `50` | `autoBlocks` 开启时，每多少轮增量测试触发一次干净构建全量重跑（`0` 关闭） |
 
-执行测试命令时同时设置环境变量 `AIGIT_TEST_JOBS`、`AIGIT_TEST_COMMIT`、`AIGIT_TEST_BLOCK`，一次只跑一个测试命令。
+执行测试命令时同时设置环境变量 `AIGIT_TEST_JOBS`、`AIGIT_TEST_COMMIT`、`AIGIT_TEST_BLOCK`（定期干净重跑时另设 `AIGIT_TEST_CLEAN=1`），一次只跑一个测试命令。
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all` 和历史改写用整树 OID，分块用匹配文件及全局文件的模式+对象号+路径，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动与 `pending_tells` 在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`）：跑法改了（比如 `v1` 的程序没清 `AIGIT_DIR`，留下了错的失败），新程序不用旧结果；`status` 以只读方式打开并校验 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才执行迁移或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
-- 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程或 `status` 能立刻认出并接手。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动与 `pending_tells` 在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`status` 以只读方式打开并校验 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才执行迁移或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
+- 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程抢锁后会先终止 `running` 里记着的遗留测试子进程组（避免与旧进程并发踩踏共享测试目录），再继续接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 
 ## 测部分会漏什么
