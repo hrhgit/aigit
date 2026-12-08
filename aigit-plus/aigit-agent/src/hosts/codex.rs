@@ -1,7 +1,9 @@
 //! Codex CLI host adapter (verified against `codex-cli 0.173.0`).
 
+mod wake;
+
 use super::{Obj, any_bool, exit_code, listed, object};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, WakeCall};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -67,6 +69,24 @@ impl Host for Codex {
             Reply::Context { text: t } | Reply::Continue { reason: t } if t.is_empty() => None,
             _ => super::hook_output(event.moment, reply, false),
         }
+    }
+
+    fn can_wake(&self) -> bool {
+        true
+    }
+
+    /// `codex queue` never cuts into a running turn: Codex holds the words
+    /// until the turn is over.
+    fn wake_checks_idle(&self) -> bool {
+        true
+    }
+
+    fn wake_address(&self, event: &HookEvent) -> Option<String> {
+        wake::wake_address(event)
+    }
+
+    fn wake(&self, call: &WakeCall) -> Result<(), String> {
+        wake::wake(call)
     }
 }
 

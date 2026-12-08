@@ -97,42 +97,22 @@
 
 ---
 
-## 闲着时怎么叫醒
+## 叫醒
 
-只查与记录，不实现。结合本机 `codex-cli 0.173.0` 的 `--help`、`features list`、app-server JSON Schema 及公开资料，Codex 有两条原生入口：
+已在 `codex-cli 0.173.0` 上实测接入（完整触发与退路规则见 `../wake.md`）：
 
-### 1. CLI：`codex queue`
-
-本机 `codex queue --help` 确认的命令格式：
-
-```sh
-codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--remote <ADDR>]
-```
-
-- 不带 `--resume`：只把消息排进目标线程队列，等待线程下次加载/空闲时消费。
-- 带 `--resume`：排队后尝试在本地 `app-server` 守护进程（或 `--remote` 指定的端点）上唤醒并恢复该线程，开新一轮消费消息；若恢复失败只报警告，命令仍返回成功。
-- 底层对应 app-server RPC：`thread/queue/add`、`thread/queue/start`、`thread/resume`。
-- **已知限制**：公开 issue 提到 Codex 对线程维护独占写锁（`thread-writer-locks/`）；若某个空闲 TUI 进程独占持有该线程锁，外部 `codex queue --resume` 可能因锁冲突告警而无法直接拉起新回合，直到该 TUI 退出或释放锁。
-
-### 2. 本地 `app-server` 守护进程与 JSON-RPC 协议
-
-本机 `codex-cli 0.173.0` 的 `features list` 和 `app-server` 子命令确认：
-
-- `daemon_auto_start` 为 `stable` / 默认 **`true`**，`tui_app_server` 已移除并默认启用（`removed` / `true`），说明 0.173.0 的本地架构已围绕统一的本地 `app-server` 守护进程运作。
-- 管理命令：`codex app-server daemon start|stop|restart|version`、`codex app-server proxy [--sock <PATH>]`；TUI 支持 `codex --remote <ws://...|unix://...>` 连接到指定 app-server。
-- 协议原语（本机导出的 `ClientRequest.json` 与 `TurnSteerParams.json` 确认）：
-  - **线程闲着时开新一轮**：`thread/resume` + `turn/start`（或 `thread/queue/add` + `thread/queue/start`）。
-  - **线程正在跑回合时中途插话**：`turn/steer`（必需 `threadId`、`expectedTurnId`、`input`，可选 `additionalContext`），若 `expectedTurnId` 不匹配当前活跃回合会失败，因此只用于运行中转向，不用于闲着时叫醒。
-  - 此外还有 `thread/inject_items`、`thread/backgroundTerminals/list` 等实验性 RPC。
-
-### 各前端是否可用、要不要改启动方式
-
-| 前端 | 能否用 `codex queue --resume` / `app-server` 叫醒 | 是否要改启动方式 | 说明 |
-|---|---|---|---|
-| 命令行非交互（`codex exec`） | 可以（对持久化会话） | 不必（但不能带 `--ephemeral`） | `codex exec` 跑完就退出，线程处于未加载状态，`codex queue --thread <id> --message ... --resume` 可通过本地守护进程唤醒续跑；带 `--ephemeral` 时线程不落盘则不可唤醒。 |
-| 交互式 TUI（`codex`） | 部分受限（待真机实测） | 默认不需改（`daemon_auto_start = true`）；若要共享远端/指定守护进程可用 `--remote` | 虽然 `0.173.0` 已默认启用本地 daemon，但开着空闲的 TUI 若持有 `thread-writer-locks` 独占锁，外部 `codex queue --resume` 可能撞锁；未在本机启真会话实测。 |
-| 桌面端（Codex Desktop App） | 理论上走同一本地 `app-server` 守护进程 | 默认不需改 | 桌面端基于 `codex app-server`；但是否与外部 `codex queue` 共享同一个本地 socket/daemon、以及开着窗口时是否存在 writer lock 冲突，**没查到确切结论**，需真机实测。 |
-| IDE 扩展（VS Code `openai.chatgpt`） | 未确认 | 视扩展是否复用共享 daemon | 扩展启动或连接 `codex app-server`；如果扩展各自起了独立 `stdio://` 子进程而不是共享 daemon socket，外部 `codex queue` 只能操作落盘线程、可能和扩展内活跃会话冲突。**没查到确切文档**，需实测。 |
+- **怎么做的**：
+  - 主 agent 触发 hook 时，通过 `wake_address` 从载荷 `transcript_path`（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-….jsonl`）反推出 `sessions` 的上一级作为 `$CODEX_HOME`；取不到时在叫醒时依次退回环境变量 `CODEX_HOME` 和 `$HOME/.codex`。
+  - 排队前先用 `File::try_lock_shared` 检查 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：只有返回 `WouldBlock`（活着的 TUI 独占持锁）才算会话活着；锁文件不存在或未被占用说明会话已退出，直接记失败、不排队（避免消息留在库里，等用户下次 `codex resume` 时过时执行）。
+  - 确认活着后，带上 `CODEX_HOME` 运行 `PATH` 上的 `codex queue --thread <session_id> --message <text>`（不加 `--resume`、`-c`、`-m`）；若 `$CODEX_HOME/app-server-control/app-server-control.sock` 存在（用户自己开着 app-server daemon），额外加上 `--remote unix://`。
+  - 命令设 10 秒超时；超时杀掉子进程，非零退出码时截取 stderr 前一两行记入 `aigit agent status` 的 `woken.why`，话原样留着。
+- **用户要做什么**：什么都不用做。照常启动 `codex` 即可，不用单独开 daemon，也不用传口令（`aigit agent wake-token` 对 Codex 无须使用）。
+- **局限**：
+  - 依赖实验性的 `codex queue` 命令，后续版本可能变动；失败时不影响 hook 与 `tell`，话照旧留到下一轮。
+  - 活着的 TUI 按轮询取走队列消息，约有 **5 秒**延迟（闲着就开新一轮，忙就排到本轮结束后，不插话）。
+  - 在 TUI 里切换到别的线程后，旧线程若仍持锁，排给旧线程的消息会在后台跑起来。
+  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），目前核心只在 `settled == Some(true)` 时设置空闲标记，见下方第 3 项。
+  - 桌面端与 VS Code 扩展下 `codex queue` 唤醒未做真机实测。
 
 ---
 
@@ -154,7 +134,7 @@ codex queue --thread <SESSION_UUID_OR_NAME> --message "<TEXT>" [--resume] [--rem
 2. **`PostToolUse` 载荷缺少结构化 `exit_code` 时 `tool.ok` 只能返回 `None`**：公开 issue（`openai/codex` #24907、#63283）显示部分版本的 Codex `PostToolUse` 只把 `tool_response` 当原始输出字符串传入，没有独立 `exit_code` 或 `PostToolUseFailure` 钩子。当前实现只在存在明确结构化字段（`success`、`is_error`、`tool_response.exit_code`、`metadata.exit_code`、`status`、`interrupted` 等）时填 `Some(bool)`，纯字符串一律填 `None`，避免把失败的验证命令误判成成功落地；代价是纯字符串场景下“验证通过立刻落地”信号会退回到提交/换目录/10 步/回合结束。
 3. **`Stop` 看不出后台终端或子 agent 状态（还留着）**：标准 schema 没有后台任务清单，普通 `Stop` 的 `settled` 为 `None`。`Interrupt`、显式错误 / 打断字段和载荷中明确仍运行的任务为 `Some(false)`。当前 Codex schema 无法直接给出确认空闲的 `Some(true)`，需由核心结合此前 `tool.background` 事件、后续任务完成事件和工作区变化判断；仍需真实会话验证。
 4. **`PreToolUse` 返回 `additionalContext` 尚未经真模型会话实测**：`codex-cli 0.173.0` 的文档与 `hooks/list`（带有 `additionalContextLimit`）均表明支持 `PreToolUse` 附带 `additionalContext`，但旧版 Codex 曾有 #19385 拒绝该字段。目前 `can_reply(BeforeTool, Context)` 返回 `true` 并按 `hookSpecificOutput` 渲染；如在真实 `0.173.0` 会话里发现被拒，只要把 `can_reply(BeforeTool, Context)` 改为 `false`，核心就会自动退回在 `PostToolUse` 送达。
-5. **桌面端、VS Code 扩展的插件/hook 与 `codex queue` 唤醒均未做真机实测**：本环境无法启动 GUI 前端和真实模型会话，关于桌面端 `trusted_hash` 写入、VS Code 内嵌版本、以及开着 TUI 时 `codex queue --resume` 是否撞 `thread-writer-locks` 均来自文档与源码线索，需在真机验证。
+5. **桌面端、VS Code 扩展的插件/hook 与叫醒未做真机实测**：本环境无法启动 GUI 前端，桌面端 `trusted_hash` 写入、VS Code 内嵌版本以及这两个前端下的 `codex queue` 唤醒均来自文档线索，需在真机验证（交互式 TUI 下的 `codex queue` 已在 `0.173.0` 实测并接入）。
 6. **插件安装、列表和状态检查未统一接入（还留着）**：README 和离线测试覆盖了 Codex 的安装、列表、卸载与 `hooks/list` 校验命令，但适配器没有提供统一的 `aigit-agent` 子命令来执行这些检查。需要外部插件安装流程或后续独立管理命令承接。
 7. **共用约定建议（已解决）**：`Host::can_reply` 现接收 `&HookEvent`，Codex `Interrupt` 映射为不可续行的 `TurnEnd`；`HookEvent::session_source()` 提供启动原因读取方法；`HookEvent.subagent` 保存宿主能提供的子 agent 身份。Codex 插件的人工信任仍是第 1 项。
 

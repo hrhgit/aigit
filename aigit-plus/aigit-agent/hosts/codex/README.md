@@ -52,6 +52,10 @@ codex plugin remove aigit-agent@aigit
 codex plugin marketplace remove aigit
 ```
 
+## 闲着时叫醒
+
+Codex 会话支持闲着时从外面叫醒：照常启动 `codex` 即可，不用开 daemon、也不用传口令（需 `codex` 在 `PATH` 上，底层走实验性的 `codex queue`；规则和局限见仓库文档 `docs/plus/agent/hosts/codex.md`）。
+
 ## 各前端生效情况
 
 按 `codex-cli 0.173.0` 本地检查与公开文档整理（未在本机实测桌面端和 IDE GUI）：
