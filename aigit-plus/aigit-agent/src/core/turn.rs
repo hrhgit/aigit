@@ -69,7 +69,11 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
                 Landing::Blocked => None,
             };
         }
-        record::observe(&mut locked.state, &look, record::head(&call.place));
+        record::observe(
+            &mut locked.state,
+            &look,
+            record::head_of(&call.place, &look),
+        );
     }
     if let Some(entry) = asked {
         let limit = || Config::load(&call.place.root).turn_end_wait;

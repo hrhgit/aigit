@@ -208,7 +208,11 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         }
     }
     if let Some(look) = &look {
-        record::observe(state, look, head);
+        record::observe(
+            state,
+            look,
+            head.or_else(|| record::head_of(&call.place, look)),
+        );
     }
     let wait = confirm_wait(call, state);
     let reply = deliver::say(state, call.host, call.event, &agent, &step.files, wait);

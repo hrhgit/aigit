@@ -170,3 +170,48 @@ fn due_file_from_silent_host_names_only_that_file() {
     assert!(!said.contains("f.txt"), "{said}");
     assert!(!said.contains("g.txt"), "{said}");
 }
+
+#[test]
+fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_signal() {
+    let scene = Scene::new("stirred-head", &["a", "b"]);
+    scene.agent(&scene.repo, &["install"]);
+    let b = scene.dir("b");
+    scene.session_start("b", "sb");
+
+    // b has an unlanded clean local commit (created with a dirty sibling file so
+    // the commit itself did not land, then synced cleanly before main advances).
+    scene.edit("b", "sb", "f.txt", "b local change\n");
+    scene.git(&b, &["commit", "-qam", "b wip"]);
+    scene.write("b", "tmp.txt", "wip\n");
+    scene.bash("b", "sb", "git commit -am 'b wip'");
+    std::fs::remove_file(b.join("tmp.txt")).unwrap();
+    let entries_before = scene.queue().len();
+
+    // a lands g.txt; b catches up with main, advancing b's HEAD and stirring b.
+    scene.edit("a", "sa", "g.txt", "from a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "from a\n");
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+    wait_for("b stirred", || scene.state("b")["stirred"].is_u64());
+
+    let head_after_catch_up = scene.git(&b, &["rev-parse", "HEAD"]);
+    // A read-only tool refreshes b because of `stirred`; it must update `state.head`.
+    scene.read("b", "sb");
+    assert_eq!(
+        scene.state("b")["head"].as_str(),
+        Some(head_after_catch_up.as_str()),
+        "stirred read must observe the caught-up HEAD"
+    );
+
+    // An innocuous shell command afterwards must NOT mistake the caught-up HEAD
+    // for a fresh commit and land b's WIP change.
+    let entries_after_a = scene.queue().len();
+    assert!(entries_after_a > entries_before);
+    scene.bash("b", "sb", "ls");
+    assert_eq!(
+        scene.queue().len(),
+        entries_after_a,
+        "ls after stirred read must not trigger commit landing: {:?}",
+        scene.queue()
+    );
+}
