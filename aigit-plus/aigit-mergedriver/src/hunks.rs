@@ -103,6 +103,15 @@ fn marker_of(line: &[u8], marker: usize) -> Option<u8> {
 /// 解掉两边都是纯插入的冲突块：一样的只留一份，不一样的对方（合进来的那一边）在前、
 /// 我方在后。别的冲突块照 `style` 写回去。
 pub fn solve(parts: &[Part], style: &Style) -> Solved {
+    render(parts, style, true)
+}
+
+/// 不走内置插入规则，把所有冲突块照 `style` 原样留着标记写回去（基础文件为空或没有上下文时用）。
+pub fn keep_conflicts(parts: &[Part], style: &Style) -> Solved {
+    render(parts, style, false)
+}
+
+fn render(parts: &[Part], style: &Style, solve_inserts: bool) -> Solved {
     let eol: &[u8] = if parts.iter().any(has_crlf) {
         b"\r\n"
     } else {
@@ -113,7 +122,7 @@ pub fn solve(parts: &[Part], style: &Style) -> Solved {
     for part in parts {
         match part {
             Part::Text(t) => content.extend_from_slice(t),
-            Part::Hunk { ours, base, theirs } if base.is_empty() => {
+            Part::Hunk { ours, base, theirs } if solve_inserts && base.is_empty() => {
                 solved += 1;
                 if ours == theirs || contains_at_end(ours, theirs) {
                     content.extend_from_slice(ours);
@@ -126,23 +135,7 @@ pub fn solve(parts: &[Part], style: &Style) -> Solved {
             }
             Part::Hunk { ours, base, theirs } => {
                 left += 1;
-                let mark = |c: u8, label: &str, out: &mut Vec<u8>| {
-                    out.extend(std::iter::repeat_n(c, style.marker));
-                    if !label.is_empty() {
-                        out.push(b' ');
-                        out.extend_from_slice(label.as_bytes());
-                    }
-                    out.extend_from_slice(eol);
-                };
-                mark(b'<', &style.labels[0], &mut content);
-                content.extend_from_slice(ours);
-                if style.diff3 {
-                    mark(b'|', &style.labels[1], &mut content);
-                    content.extend_from_slice(base);
-                }
-                mark(b'=', "", &mut content);
-                content.extend_from_slice(theirs);
-                mark(b'>', &style.labels[2], &mut content);
+                write_hunk(&mut content, ours, base, theirs, style, eol);
             }
         }
     }
@@ -151,6 +144,33 @@ pub fn solve(parts: &[Part], style: &Style) -> Solved {
         solved,
         left,
     }
+}
+
+fn write_hunk(
+    content: &mut Vec<u8>,
+    ours: &[u8],
+    base: &[u8],
+    theirs: &[u8],
+    style: &Style,
+    eol: &[u8],
+) {
+    let mark = |c: u8, label: &str, out: &mut Vec<u8>| {
+        out.extend(std::iter::repeat_n(c, style.marker));
+        if !label.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.extend_from_slice(eol);
+    };
+    mark(b'<', &style.labels[0], content);
+    content.extend_from_slice(ours);
+    if style.diff3 {
+        mark(b'|', &style.labels[1], content);
+        content.extend_from_slice(base);
+    }
+    mark(b'=', "", content);
+    content.extend_from_slice(theirs);
+    mark(b'>', &style.labels[2], content);
 }
 
 /// `short` 是 `long` 开头或结尾的整几行：两边插了同样的几行，一边又多插了几行。
@@ -256,5 +276,20 @@ mod tests {
         let merged = hunk("1\r\n", "0\r\n", "2\r\n");
         let s = solve(&parse(merged.as_bytes(), M).unwrap(), &style(false));
         assert!(s.content.starts_with(b"<<<<<<< A\r\n"));
+    }
+
+    #[test]
+    fn keep_conflicts_leaves_empty_base_hunk_marked() {
+        let merged = hunk("{\n  \"a\": 1\n}\n", "", "{\n  \"b\": 2\n}\n");
+        let parts = parse(merged.as_bytes(), M).unwrap();
+        let s = keep_conflicts(&parts, &style(false));
+        assert_eq!((s.solved, s.left), (0, 1));
+        assert_eq!(
+            String::from_utf8(s.content).unwrap(),
+            "<<<<<<< A\n{\n  \"a\": 1\n}\n=======\n{\n  \"b\": 2\n}\n>>>>>>> B\n"
+        );
+        let s3 = keep_conflicts(&parts, &style(true));
+        assert_eq!((s3.solved, s3.left), (0, 1));
+        assert!(String::from_utf8(s3.content).unwrap().contains("||||||| O\n=======\n"));
     }
 }

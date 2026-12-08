@@ -135,3 +135,101 @@ fn same_insert_kept_once() {
     assert_eq!(main.matches("def cmd_help").count(), 1, "{main}");
     assert!(main.contains("def cmd_x"), "{main}");
 }
+
+#[test]
+fn add_add_new_json_file_conflicts_instead_of_concatenating() {
+    // 两边各自新建同名 JSON 文件（add/add 冲突，%O 为空）：不得静默拼接成两份 JSON。
+    let lab = Lab::new("add-add-json", "README.md", "init\n");
+    lab.install();
+    let repo = lab.repo();
+    let json_a = "{\n  \"a\": 1\n}\n";
+    let json_b = "{\n  \"b\": 2\n}\n";
+
+    lab.git(&repo, &["checkout", "-q", "-b", "side-a", "main"]);
+    lab.write(&repo, "config.json", json_a);
+    lab.git(&repo, &["add", "config.json"]);
+    lab.git(&repo, &["commit", "-q", "-m", "add config a"]);
+
+    lab.git(&repo, &["checkout", "-q", "-b", "side-b", "main"]);
+    lab.write(&repo, "config.json", json_b);
+    lab.git(&repo, &["add", "config.json"]);
+    lab.git(&repo, &["commit", "-q", "-m", "add config b"]);
+
+    let r = lab.git_try(&repo, &["merge-tree", "--write-tree", "side-a", "side-b"]);
+    assert_ne!(r.code, 0, "add/add 必须报冲突：out={} err={}", r.out, r.err);
+
+    let tree = r.out.lines().next().expect("merge-tree tree oid").trim();
+    let merged = lab.git(&repo, &["show", &format!("{tree}:config.json")]);
+    assert_ne!(
+        merged,
+        format!("{json_a}{json_b}").trim_end(),
+        "不得把两份 JSON 首尾拼接：{merged}"
+    );
+    assert_ne!(
+        merged,
+        format!("{json_b}{json_a}").trim_end(),
+        "不得把两份 JSON 首尾拼接：{merged}"
+    );
+    assert!(merged.contains("<<<<<<<"), "应保留冲突标记：{merged}");
+    assert!(merged.contains("======="), "应保留冲突标记：{merged}");
+    assert!(merged.contains(">>>>>>>"), "应保留冲突标记：{merged}");
+
+    let st = lab.status();
+    assert_eq!(st["solved"], 0, "{st}");
+    assert!(st["left"].as_u64().unwrap() >= 1, "{st}");
+}
+
+#[test]
+fn add_add_still_tries_configured_tool_and_keeps_conflict_if_tool_fails() {
+    let lab = Lab::new("add-add-tool", "README.md", "init\n");
+    lab.install();
+    let repo = lab.repo();
+    let json_a = "{\n  \"a\": 1\n}\n";
+    let json_b = "{\n  \"b\": 2\n}\n";
+
+    lab.git(&repo, &["checkout", "-q", "-b", "side-a", "main"]);
+    lab.write(&repo, "config.json", json_a);
+    lab.git(&repo, &["add", "config.json"]);
+    lab.git(&repo, &["commit", "-q", "-m", "add config a"]);
+
+    lab.git(&repo, &["checkout", "-q", "-b", "side-b", "main"]);
+    lab.write(&repo, "config.json", json_b);
+    lab.git(&repo, &["add", "config.json"]);
+    lab.git(&repo, &["commit", "-q", "-m", "add config b"]);
+
+    // 1. 配了外部工具且失败时，不回退到内置插入规则，保留冲突标记并退出 1。
+    let bad = lab.bin().join("tool-fail-add-add");
+    std::fs::write(&bad, "#!/bin/sh\necho 'nope' >&2\nexit 1\n").unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&bad)
+        .status()
+        .unwrap();
+    lab.config("aigit-mergedriver.tool", "tool-fail-add-add %O %A %B");
+
+    let r = lab.git_try(&repo, &["merge-tree", "--write-tree", "side-a", "side-b"]);
+    assert_ne!(r.code, 0, "工具失败后 add/add 仍应冲突：{}", r.out);
+    let tree = r.out.lines().next().expect("tree oid").trim();
+    let merged = lab.git(&repo, &["show", &format!("{tree}:config.json")]);
+    assert!(merged.contains("<<<<<<<"), "{merged}");
+
+    // 2. 配了外部工具且工具成功合并时，允许采用工具的结果。
+    let ok = lab.bin().join("tool-ok-add-add");
+    std::fs::write(
+        &ok,
+        "#!/bin/sh\nprintf '{\\n  \"a\": 1,\\n  \"b\": 2\\n}\\n' > \"$2\"\n",
+    )
+    .unwrap();
+    std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&ok)
+        .status()
+        .unwrap();
+    lab.config("aigit-mergedriver.tool", "tool-ok-add-add %O %A %B");
+
+    let r = lab.git_try(&repo, &["merge-tree", "--write-tree", "side-a", "side-b"]);
+    assert_eq!(r.code, 0, "外部工具成功合并应返回 0：{} {}", r.out, r.err);
+    let tree = r.out.lines().next().expect("tree oid").trim();
+    let merged = lab.git(&repo, &["show", &format!("{tree}:config.json")]);
+    assert_eq!(merged, "{\n  \"a\": 1,\n  \"b\": 2\n}");
+}

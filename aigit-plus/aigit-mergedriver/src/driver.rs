@@ -130,7 +130,14 @@ fn merge(a: &Args) -> Result<bool> {
         diff3: cfg.diff3,
         labels: [ours_label, base_label, theirs_label],
     };
-    let solved = hunks::solve(&parts, &style);
+    // 基础文件为空（如 add/add 冲突）或整个结果没有上下文正文时，不走内置插入规则，
+    // 避免把两份独立新建的文件静默拼在一起。
+    let has_context = parts.iter().any(|p| matches!(p, hunks::Part::Text(_)));
+    let solved = if !base_text.is_empty() && has_context {
+        hunks::solve(&parts, &style)
+    } else {
+        hunks::keep_conflicts(&parts, &style)
+    };
     fs::write(ours, &solved.content)?;
     rec.solved = solved.solved;
     rec.left = solved.left;
