@@ -129,6 +129,92 @@ impl WorkDir {
         Ok(())
     }
 
+    /// Paths cached in the index given by `env` (or git's real index when empty)
+    /// that match standard ignore rules (`.gitignore`, `.git/info/exclude`, etc.).
+    fn cached_ignored(&self, env: &[(&str, &str)]) -> Result<Vec<String>> {
+        let out = self.git.exec(
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--ignored",
+                "--exclude-standard",
+            ],
+            env,
+            None,
+        )?;
+        if out.code != 0 {
+            return err("git", format!("git ls-files 失败：{}", out.stderr.trim()));
+        }
+        Ok(out
+            .stdout
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Paths present in `HEAD`, or empty when `HEAD` has no commits yet.
+    fn head_paths(&self) -> Result<BTreeSet<String>> {
+        let head = match self.head() {
+            Ok(head) => head,
+            Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
+            Err(e) => return Err(e),
+        };
+        let out = self
+            .git
+            .exec(&["ls-tree", "-r", "-z", "--name-only", &head], &[], None)?;
+        if out.code != 0 {
+            return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
+        }
+        Ok(out
+            .stdout
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Drop paths from the private index that now match ignore rules (e.g.
+    /// added to `.gitignore` or `git rm --cached`), unless still tracked in
+    /// `HEAD` or the user's real index (`git add -f`).
+    fn drop_newly_ignored(&self, index: &str) -> Result<()> {
+        let env = [("GIT_INDEX_FILE", index)];
+        let ignored = self.cached_ignored(&env)?;
+        if ignored.is_empty() {
+            return Ok(());
+        }
+        let in_real: BTreeSet<String> = self.cached_ignored(&[])?.into_iter().collect();
+        let candidates: Vec<&str> = ignored
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !in_real.contains(*p))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let in_head = self.head_paths()?;
+        let mut input = Vec::new();
+        for path in candidates {
+            if !in_head.contains(path) {
+                input.extend_from_slice(path.as_bytes());
+                input.push(0);
+            }
+        }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let args = ["update-index", "--force-remove", "-z", "--stdin"];
+        let out = self.git.exec_input(&args, &env, Some(&input))?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("git update-index 失败：{}", out.stderr.trim()),
+            );
+        }
+        Ok(())
+    }
+
     /// Everything in the directory as a tree: committed or not, staged or not,
     /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
     pub(super) fn snapshot(&mut self) -> Result<String> {
@@ -136,6 +222,7 @@ impl WorkDir {
         let index = self.private_index()?;
         let env = [("GIT_INDEX_FILE", index.as_str())];
         self.git.run_env(&["add", "-A"], &env, None)?;
+        self.drop_newly_ignored(&index)?;
         failpoint("publish_full_index");
         self.git.run_env(&["write-tree"], &env, None)
     }
