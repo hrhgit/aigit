@@ -182,6 +182,9 @@ pub enum Called {
     OnEvent,
     /// Asked how it stands, for `aigit status`.
     Status,
+    /// Asked to bring main into a work directory's files
+    /// (`aigit.followCommand`): the directory is held, and run in.
+    Follow,
 }
 
 /// The environment of a plugin run as `aigit <name> …`: the caller's, with
@@ -217,7 +220,7 @@ impl Called {
             Called::Status => {
                 cmd.env(IN_PLUGIN_STATUS, "1");
             }
-            Called::OnEvent => {}
+            Called::OnEvent | Called::Follow => {}
         }
     }
 }

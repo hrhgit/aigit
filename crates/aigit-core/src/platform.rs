@@ -130,6 +130,15 @@ pub fn hook_command(path: &Path) -> Command {
     imp::hook_command(path)
 }
 
+/// The command that runs a command line written in the configuration (as
+/// git runs `core.editor` or `core.sshCommand`): through `sh -c`, the sh
+/// that ships with git on Windows.
+pub fn shell_command(line: &str) -> Command {
+    let mut cmd = imp::sh();
+    cmd.arg("-c").arg(line);
+    cmd
+}
+
 /// Encode one path component the way git expects paths from its work tree.
 pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
     imp::path_bytes(path)
@@ -208,6 +217,9 @@ mod imp {
     }
     pub fn hook_command(path: &Path) -> Command {
         Command::new(path)
+    }
+    pub fn sh() -> Command {
+        Command::new("sh")
     }
     pub fn git_program() -> std::path::PathBuf {
         "git".into()
@@ -358,6 +370,9 @@ mod imp {
             format!("{name}.bat"),
             name.to_string(),
         ]
+    }
+    pub fn sh() -> Command {
+        Command::new(shell())
     }
     pub fn hook_command(path: &Path) -> Command {
         // Only .exe/.cmd/.bat are run directly on Windows; anything else
