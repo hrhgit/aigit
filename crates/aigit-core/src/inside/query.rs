@@ -4,6 +4,77 @@ use super::Inside;
 use gix::objs::Kind;
 
 impl Inside {
+    /// Non-empty git notes under `notes_ref` on the first `limit` commits of
+    /// `from`'s first-parent line, newest first as `(commit_sha, behind, text)`.
+    /// Returns `None` when the library cannot guarantee exact parity with
+    /// `git log --notes=<notes_ref>` (caller falls back to git).
+    pub(crate) fn first_parent_notes(
+        &self,
+        from: &str,
+        notes_ref: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, usize, String)>> {
+        if limit == 0 {
+            return Some(vec![]);
+        }
+        // `git log --notes=<ref>` also honors `notes.displayRef` and output re-encoding.
+        if !self.config("notes.displayRef")?.is_empty()
+            || !self.config("i18n.logOutputEncoding")?.is_empty()
+        {
+            return None;
+        }
+        let notes_tree = self.find(notes_ref, Kind::Tree)?.into_tree();
+        let mut at = self.commit(from)?;
+        let mut out = vec![];
+        for behind in 0..limit {
+            let hex = at.to_string();
+            if let Some(note) = self.lookup_note(&notes_tree, &hex)?
+                && !note.trim().is_empty()
+            {
+                out.push((hex, behind, note.trim_end().to_string()));
+            }
+            let commit = self.repo.find_commit(at).ok()?;
+            let Some(parent) = commit.parent_ids().next() else {
+                break;
+            };
+            at = parent.detach();
+        }
+        Some(out)
+    }
+
+    /// Look up the note blob for a 40-char commit hex in a git notes tree,
+    /// supporting arbitrary 2-hex-digit fanout levels.
+    /// Outer `None`: unusual object, NUL byte, or non-UTF-8 -> fall back to git.
+    fn lookup_note(&self, root: &gix::Tree<'_>, hex: &str) -> Option<Option<String>> {
+        let mut cur = root.clone();
+        let mut rem = hex;
+        loop {
+            if let Some(entry) = cur.find_entry(rem) {
+                if entry.mode().is_tree() {
+                    return None;
+                }
+                let obj = entry.object().ok()?;
+                if obj.kind != Kind::Blob || obj.data.contains(&0) {
+                    return None;
+                }
+                let text = std::str::from_utf8(&obj.data).ok()?;
+                return Some(Some(text.to_string()));
+            }
+            if rem.len() <= 2 {
+                return Some(None);
+            }
+            let (prefix, rest) = rem.split_at(2);
+            let Some(entry) = cur.find_entry(prefix) else {
+                return Some(None);
+            };
+            if !entry.mode().is_tree() {
+                return Some(None);
+            }
+            cur = entry.object().ok()?.into_tree();
+            rem = rest;
+        }
+    }
+
     /// Look up `(mode_bits, oid_hex)` for each path in `tree_rev`.
     /// Returns `None` if `tree_rev` cannot be opened as a tree, a subtree
     /// object is missing, or any path hits a directory or non-tree blocker
