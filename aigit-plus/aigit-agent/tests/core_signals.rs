@@ -367,3 +367,117 @@ fn pure_catch_up_with_prior_local_commit_does_not_count_as_commit() {
     );
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
 }
+
+/// Followups #77: replay the real `agy` hook sequence from wave4 (`kfix` inv=40
+/// and `mdfix` inv=9 -> inv=10): parallel multi-file `edit_file` calls emitted
+/// inside a single `PreInvocation` across crates and `docs/` must NOT trigger
+/// premature Signal 4 (`new_place`) landings before the agent gets its next
+/// model step to run `cargo fmt` / tests. A genuinely new place in a *later*
+/// `PreInvocation` still triggers Signal 4 as designed.
+#[test]
+fn agy_parallel_multi_file_edit_in_one_invocation_does_not_land_prematurely() {
+    let scene = Scene::new("agy-multifile", &["a"]);
+    let dir = scene.dir("a");
+    let conv = "conv-mdfix-replay";
+
+    let agy = |event: &str, payload: serde_json::Value| {
+        let out = scene.host_hook("agy", event, &payload);
+        assert!(out.status.success(), "{event}: {out:?}");
+    };
+    let pre_inv = |num: u64| {
+        agy(
+            "PreInvocation",
+            serde_json::json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": conv,
+                "rootConversationId": conv,
+                "cwd": dir,
+                "workspacePaths": [dir],
+                "invocationNum": num,
+            }),
+        );
+    };
+    let edit_file = |id: &str, rel: &str, body: &str| {
+        let path = scene.write("a", rel, body);
+        agy(
+            "PostToolUse",
+            serde_json::json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": conv,
+                "rootConversationId": conv,
+                "cwd": dir,
+                "workspacePaths": [dir],
+                "toolCall": {"id": id, "name": "edit_file", "args": {"Path": path}},
+                "result": "ok",
+                "error": "",
+            }),
+        );
+    };
+
+    agy(
+        "SessionStart",
+        serde_json::json!({
+            "hookEventName": "SessionStart",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": dir,
+            "workspacePaths": [dir],
+        }),
+    );
+
+    // Replay of kfix inv=40 / mdfix inv=9: one PreInvocation followed by
+    // parallel edit_file calls spanning multiple crates and docs/.
+    pre_inv(9);
+    edit_file("c1", "crates/core/src/migrate.rs", "pub fn m() {}\n");
+    edit_file("c2", "crates/core/src/store.rs", "pub fn s() {}\n");
+    edit_file("c3", "crates/cli/src/runner.rs", "pub fn r() {}\n");
+    edit_file("c4", "docs/storage.md", "# storage\n");
+    assert!(
+        scene.queue().is_empty(),
+        "parallel multi-file edits inside one PreInvocation must not trigger Signal 4: {:?}",
+        scene.queue()
+    );
+
+    // Next PreInvocation (inv=10): agent runs cargo fmt + cargo test (passing check).
+    pre_inv(10);
+    let ver_before_check = scene.version("a");
+    agy(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": dir,
+            "workspacePaths": [dir],
+            "toolCall": {
+                "id": "c5",
+                "name": "run_command",
+                "args": {"CommandLine": "cargo fmt -p demo && cargo test -p demo"}
+            },
+            "result": "Command exited with code 0.\nCommand output:\nok\n",
+            "error": "",
+        }),
+    );
+    assert_eq!(
+        newest(&scene).expect("passing check lands").0,
+        ver_before_check
+    );
+    scene.settle();
+
+    // Separate PreInvocations moving to an unrelated place still trigger Signal 4.
+    pre_inv(11);
+    edit_file("c6", "crates/core/src/a.rs", "pub fn a() {}\n");
+    let before_move = scene.version("a");
+    pre_inv(12);
+    edit_file("c7", "docs/new_topic.md", "# new\n");
+    assert_eq!(
+        newest(&scene).expect("later invocation new_place lands").0,
+        before_move
+    );
+    scene.settle();
+    assert_eq!(
+        scene.on_main("crates/core/src/a.rs").unwrap(),
+        "pub fn a() {}\n"
+    );
+    assert!(scene.on_main("docs/new_topic.md").is_none());
+}

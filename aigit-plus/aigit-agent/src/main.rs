@@ -1,7 +1,7 @@
 use aigit_agent::{core, decide, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,6 +64,24 @@ fn is_before_tool(hook_name: Option<&str>, payload: Option<&Value>) -> bool {
     )
 }
 
+/// Fast byte-level scan on raw `BeforeTool` stdin: ordinary tool calls do not
+/// mention any background-launch fields and can short-circuit without JSON
+/// parsing, directory locks, or git calls.
+fn may_start_background(raw: &[u8]) -> bool {
+    const NEEDLES: &[&[u8]] = &[
+        b"run_in_background",
+        b"IsDaemon",
+        b"\"Monitor\"",
+        b"\"schedule\"",
+        b"\"invoke_subagent\"",
+        b"\"swarm\"",
+        b"\"subagent",
+    ];
+    NEEDLES
+        .iter()
+        .any(|needle| raw.windows(needle.len()).any(|w| w == *needle))
+}
+
 /// Report diagnostics on stderr and return the host's normal no-op on errors.
 fn hook(args: &[String]) -> i32 {
     let Some(host) = args.first().and_then(|name| hosts::by_name(name)) else {
@@ -73,14 +91,20 @@ fn hook(args: &[String]) -> i32 {
     let hook_name = args.get(1).map(String::as_str);
     let override_active = std::env::var_os("AIGIT_AGENT_LOG").is_some()
         || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
-    if !override_active && is_before_tool(hook_name, None) {
+    let mut raw = Vec::new();
+    let _ = std::io::stdin().lock().read_to_end(&mut raw);
+    if !override_active && is_before_tool(hook_name, None) && !may_start_background(&raw) {
         let out = host.noop(hook_name, None);
         let _ = std::io::stdout().write_all(out.stdout.as_bytes());
         let _ = std::io::stderr().write_all(out.stderr.as_bytes());
         return out.code;
     }
-    let out = match serde_json::from_reader(std::io::stdin().lock()) {
-        Ok(payload) if !override_active && is_before_tool(hook_name, Some(&payload)) => {
+    let out = match serde_json::from_slice::<Value>(&raw) {
+        Ok(payload)
+            if !override_active
+                && is_before_tool(hook_name, Some(&payload))
+                && !may_start_background(&raw) =>
+        {
             host.noop(hook_name, Some(&payload))
         }
         Ok(payload) => match host.parse(hook_name, &payload) {

@@ -13,10 +13,10 @@ use super::run::{Aigit, git, now};
 use super::state::{self, DirState};
 use super::timing::{self, Landing};
 use super::turn;
-use super::word::{CORE, Word, agent_of};
+use super::where_dir::{attach_main_checkout_warning, main_checkout_warning, where_called};
+use super::word::agent_of;
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
-use std::path::PathBuf;
 
 /// One hook call in one work directory.
 pub struct Call<'a> {
@@ -28,8 +28,14 @@ pub struct Call<'a> {
 
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     // Nothing is said or refused before a tool runs: what is to be said goes
-    // into its result. Not even the state is read.
+    // into its result. Only when the host explicitly declares a background
+    // tool up front (e.g. Claude Bash `run_in_background: true`, Monitor, agy
+    // `IsDaemon: true`) do we pre-acquire `hold` so catch-up merges stay out
+    // between `PreToolUse` and `PostToolUse`.
     if event.moment == Moment::BeforeTool {
+        if event.tool.as_ref().is_some_and(|t| t.background) {
+            before_tool_background(host, event);
+        }
         return Reply::Nothing;
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
@@ -66,53 +72,25 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     reply
 }
 
-/// The work directory a call is about: the one holding the files it names
-/// (a subagent may write in another directory by absolute path); the
-/// session's directory for calls that name none (shell commands), or
-/// whose files are in no directory of a repository using aigit.
-fn where_called(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Place> {
-    let named = event.tool.iter().flat_map(|t| {
-        let writes = t.writes.iter().flatten();
-        writes.chain(&t.reads).chain(&t.looks)
-    });
-    let mut tried = Vec::new();
-    for path in named.take(MAX_LOCATED) {
-        let abs = match (&cwd, path.is_absolute()) {
-            (_, true) => path.clone(),
-            (Some(cwd), false) => cwd.join(path),
-            (None, false) => continue,
-        };
-        let Some(dir) = abs.ancestors().find(|d| d.is_dir()) else {
-            continue;
-        };
-        if tried.iter().any(|t: &PathBuf| t == dir) {
-            continue;
-        }
-        tried.push(dir.to_path_buf());
-        if let Some(mut place) = Place::locate(dir) {
-            // Do not hijack a session's worktree onto the main checkout when an
-            // agent writes outside its own `cwd` into `aigit.main`: stay on the
-            // session's directory so `after_tool` can warn without polluting
-            // main checkout state.
-            if let Some(cwd_dir) = &cwd
-                && !place::is_within(cwd_dir, &place.root)
-                && place
-                    .main_checkout()
-                    .is_some_and(|(main_root, _)| place::is_within(&place.root, &main_root))
-            {
-                continue;
-            }
-            // Relative paths stay relative to where the session is.
-            place.cwd = cwd.clone().unwrap_or_else(|| dir.to_path_buf());
-            return Some(place);
-        }
+/// Pre-acquire the directory's `hold` lock before a declared background tool
+/// starts executing, closing the catch-up merge race between `PreToolUse` and
+/// `PostToolUse`.
+fn before_tool_background(host: &dyn Host, event: &HookEvent) {
+    let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
+    let Some(place) = where_called(event, cwd) else {
+        return;
+    };
+    let dir = place.root.to_string_lossy().into_owned();
+    let Ok(mut locked) = state::lock(&place.data(), &dir) else {
+        return;
+    };
+    seen(&mut locked.state, host, event);
+    locked.state.background.get_or_insert(now());
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
     }
-    cwd.and_then(|cwd| Place::locate(&cwd))
+    hold::ensure(&place.data(), &locked.state);
 }
-
-/// The most paths of one call looked at to find its work directory: a
-/// search may name many, and all of them are mostly in one directory.
-const MAX_LOCATED: usize = 8;
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions:
 /// host name plus the session id already known for this directory.
@@ -204,6 +182,9 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// also looks at the directory (a commit made between turns is not the
 /// agent's).
 fn due(call: &Call, state: &mut DirState) -> Reply {
+    if call.event.moment == Moment::BeforeModel && call.event.subagent.is_none() {
+        state.model_step = state.model_step.saturating_add(1);
+    }
     if call.event.moment == Moment::TurnStart {
         look_now(call, state);
     }
@@ -274,8 +255,11 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         conflict::peers(state, &call.aigit, look, &step.files);
         record::switch(state, look);
     }
-    // Signal 4: written into a new place. Land the version from before.
-    let new_place = step.writes.iter().any(|w| is_new_place(&state.batch, w));
+    // Signal 4: written into a new place. Land the version from before, except
+    // when this batch is still being written inside the same model step
+    // (`PreInvocation` / `BeforeModel` parallel multi-file edit).
+    let same_model_step = state.model_step > 0 && state.model_step == state.batch_step;
+    let new_place = !same_model_step && step.writes.iter().any(|w| is_new_place(&state.batch, w));
     let mut blocked = false;
     if new_place
         && let (Some(before), Some(look)) = (step.before.as_deref(), look.as_ref())
@@ -327,82 +311,6 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         &step.files,
     );
     state.last_files = step.files;
-    reply
-}
-
-const MAIN_CHECKOUT_WARN_KEY: &str = "main-checkout-write";
-
-/// When a tool wrote to target(s) outside `event.cwd` that land inside the
-/// repository's `aigit.main` checkout, return a warning message. Zero extra
-/// git commands when all write targets stay inside `event.cwd`.
-fn main_checkout_warning(call: &Call, tool: &Tool) -> Option<String> {
-    let cwd = call.event.cwd.as_deref()?;
-    let writes = tool.writes.as_deref()?;
-    let outside: Vec<PathBuf> = writes
-        .iter()
-        .map(|p| call.place.absolute(p))
-        .filter(|abs| !place::is_within(abs, cwd))
-        .collect();
-    if outside.is_empty() {
-        return None;
-    }
-    let (main_root, branch) = call.place.main_checkout()?;
-    if place::is_within(cwd, &main_root) {
-        return None;
-    }
-    let mut hit: Vec<String> = outside
-        .iter()
-        .filter_map(|abs| place::relative_to(&main_root, abs))
-        .collect();
-    if hit.is_empty() {
-        return None;
-    }
-    hit.sort();
-    hit.dedup();
-    Some(words::wrote_main_checkout(
-        &main_root.to_string_lossy(),
-        &branch,
-        &hit,
-    ))
-}
-
-fn attach_main_checkout_warning(
-    call: &Call,
-    state: &mut DirState,
-    agent: &str,
-    reply: Reply,
-    warn: String,
-) -> Reply {
-    let formatted = format!("（aigit 附注）{warn}");
-    let can_carry = call.host.can_reply(
-        call.event,
-        &Reply::Context {
-            text: String::new(),
-        },
-    );
-    if can_carry {
-        return match reply {
-            Reply::Nothing => Reply::Context { text: formatted },
-            Reply::Context { mut text } => {
-                text.push('\n');
-                text.push_str(&formatted);
-                Reply::Context { text }
-            }
-            other => other,
-        };
-    }
-    // Hosts that cannot reply on AfterTool (e.g. agy) carry it on the next
-    // BeforeModel / TurnStart via a one-shot due note.
-    let mut word = Word::new(
-        CORE,
-        MAIN_CHECKOUT_WARN_KEY,
-        false,
-        vec![MAIN_CHECKOUT_WARN_KEY.into()],
-        warn,
-    );
-    word.owner = Some(agent.to_string());
-    word.due.push(MAIN_CHECKOUT_WARN_KEY.into());
-    state.put(word, false);
     reply
 }
 
@@ -492,6 +400,9 @@ fn count_step(state: &mut DirState, step: &Step) {
         if !state.batch.contains(file) {
             state.batch.push(file.clone());
         }
+        if place::kind(file) != place::Kind::Test {
+            state.batch_step = state.model_step;
+        }
     }
 }
 
@@ -542,6 +453,7 @@ fn land(
     let landing = timing::land(state, place, aigit, look, version, signal, &message);
     if matches!(landing, Landing::Asked(_)) {
         state.batch.clear();
+        state.batch_step = 0;
     }
     landing
 }

@@ -69,10 +69,22 @@ pub struct DirState {
     pub base: Option<String>,
     /// Files written since landing was last asked for (relative paths).
     pub batch: Vec<String>,
+    /// Monotonic counter incremented on each main-agent `TurnStart` or
+    /// `BeforeModel` (`PreInvocation`), so parallel multi-file edits within
+    /// one model step do not trigger mid-step Signal 4 landings.
+    #[serde(default)]
+    pub model_step: u64,
+    /// `model_step` when `batch` last received a non-test write.
+    #[serde(default)]
+    pub batch_step: u64,
     /// Steps in a row that touched none of `batch`.
     pub idle_steps: u32,
     /// Landings asked for whose result has not been dealt with.
     pub requests: Vec<Request>,
+    /// Most recent rejected landing (`version`, `main`, `reason`, `env_fault`),
+    /// preventing repeated auto-re-enqueue of the exact same `(version, main)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejected: Option<RejectedLanding>,
     /// The conflict with main, while there is one.
     pub main_conflict: Option<MainConflict>,
     /// Landing moments that passed without landing because of a conflict
@@ -161,6 +173,15 @@ pub struct Request {
     pub at: u64,
     /// The batch of files this landing carries: a failure is hung on them.
     pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RejectedLanding {
+    pub version: String,
+    pub main: String,
+    pub reason: String,
+    pub env_fault: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

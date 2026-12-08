@@ -51,7 +51,7 @@
 - **Shell 与命令类工具**（文档 `hooks#bash`、`hooks#powershell`、`agent-sdk/typescript#monitor`）：
   - `Bash`、`PowerShell`：命令在 `tool_input.command`，支持 `tool_input.run_in_background`；成功后 `tool_response` 为对象（含 `stdout`、`stderr`、`interrupted`，通常**没有 `exit_code`**；转后台后有 `backgroundTaskId`，超时自动转后台还有 `timedOutAfterMs`，用户手动转后台有 `backgroundedByUser`）。
   - `Monitor`：持续后台监视工具，运行命令时在 `tool_input.command`（WebSocket 监视时无 `command`），返回即处于后台运行状态。
-- **只读内置工具**（文档 `tools-reference` 逐项核对）：`Read`、`Glob`、`Grep`、`LS`（旧版）、`WebFetch`、`WebSearch`、`LSP`、`AskUserQuestion`、`TodoRead`/`TodoWrite`、`TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`/`TaskStop`/`TaskOutput`、`EnterPlanMode`/`ExitPlanMode`、`ToolSearch`、`WaitForMcpServers`、`ListMcpResourcesTool`/`ReadMcpResourceTool`、`ListAgents`/`SendMessage`、`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`、`PushNotification`/`ReportFindings`/`SendFeedback`/`EndConversation` 等均不写工作区文件。
+- **只读内置工具**（文档 `tools-reference` 逐项核对）：`Read`、`NotebookRead`、`Glob`、`Grep`、`LS`（旧版）、`WebFetch`、`WebSearch`、`LSP`、`AskUserQuestion`、`TodoRead`/`TodoWrite`、`TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`/`TaskStop`/`TaskOutput`、`EnterPlanMode`/`ExitPlanMode`、`ToolSearch`、`WaitForMcpServers`、`ListMcpResourcesTool`/`ReadMcpResourceTool`、`ListAgents`/`SendMessage`、`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`、`PushNotification`/`ReportFindings`/`SendFeedback`/`EndConversation` 等均不写工作区文件。
 - **会间接改文件或未知的工具**：`Agent`（及旧别名 `Task`）、`Workflow`、`REPL`（Code Mode）、`Skill`、`EnterWorktree`/`ExitWorktree`、所有 `mcp__*` 工具与未来未知工具。
 
 ---
@@ -120,7 +120,7 @@
 已接入：通过 Claude Code 默认开启的跨会话消息（Cross-Session Messaging）本机 Unix 域套接字唤醒空闲会话。两行线协议在 Claude Code 2.1.335 上手工实测过；插件整条链路还没在真 Claude Code 上跑过（测试用假套接字），先在真机上验一次再依赖它。
 
 - **怎么做**：
-  - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET` 和 `CLAUDE_CODE_MESSAGING_TOKEN`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`，Unix 权限 `0600`）；换会话时清掉。这个口令是会话级的，会话结束就没用了。
+  - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN` 与可选的 `CLAUDE_CONFIG_DIR`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`，Unix 权限 `0600`）；换会话时清掉。跨进程由 `tell` 或 `on-event` 叫醒时优先使用记下的 `config_dir`，不依赖调用方继承 `CLAUDE_CONFIG_DIR`。这个口令是会话级的，会话结束就没用了。
   - 会话闲着且来了要办的事时，先扫 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/*.json` 找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
   - 核对通过后连上套接字（连接、写入各 3 秒超时），发送 `{"type":"auth","token":"..."}` 与 `{"type":"user","from":"aigit-agent","message":{"role":"user","content":"..."}}` 两行 JSON 后关闭连接。带上 `auth` 行是为了在 `bypassPermissions` 模式下不被扣下等人批准。
 - **用户要做什么**：什么都不用做，照常启动 Claude Code 即可（无需像 `agy` 那样配 `wake-token`）。

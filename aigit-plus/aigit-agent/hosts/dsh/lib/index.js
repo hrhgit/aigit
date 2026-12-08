@@ -184,6 +184,15 @@ export function wire(ctx, callHook) {
     ctx.on('tools/pre-execute', async (exec, next) => {
         if (!isRecord(exec) || typeof exec.name !== 'string')
             return next();
+        const toolInput = isRecord(exec.arguments) ? exec.arguments : {};
+        const testOverride = Boolean(process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY);
+        const startsBackground = toolInput.run_in_background === true ||
+            exec.name === 'subagent' ||
+            exec.name === 'subagent_fork' ||
+            exec.name === 'subagent_claude_code' ||
+            exec.name === 'subagent_codex';
+        if (!testOverride && !startsBackground)
+            return next();
         const agent = isRecord(exec.agent) ? exec.agent : undefined;
         const session = agent?.session;
         const state = stateOf(session);
@@ -195,7 +204,7 @@ export function wire(ctx, callHook) {
             ...basePayload('before-tool', 'tools/pre-execute', session, cwd),
             tool_name: exec.name,
             ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
-            tool_input: isRecord(exec.arguments) ? exec.arguments : {},
+            tool_input: toolInput,
         }, cwd, signal);
         if (reply.action === 'context' && reply.text) {
             agent?.inject?.(createAigitMessage(reply.text));

@@ -26,7 +26,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 
 ## 口令与启动 `agy`
 
-`agy` 进程在本机开了一个 HTTP 服务（监听端口写在 `$HOME/.gemini/antigravity-cli/log/cli-*.log` 里，插件按修改时间从新到旧最多看 50 个日志，找含当前会话号的最新日志里的 HTTP 端口，忽略 HTTPS 端口），发消息需要带 CSRF 口令。
+`agy` 进程在本机开了一个 HTTP 服务（插件在 hook 里优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>` 存进 `wake_to`，找不到时回退到 `$HOME/.gemini/antigravity-cli`；扫 `<app_data_dir>/log/` 下按修改时间从新到旧最多 50 个日志，CLI 目录只看 `cli-*.log`，其余目录看 `*.log`，找含当前会话号的最新日志里的 HTTP 端口，忽略 HTTPS 端口），发消息需要带 CSRF 口令。
 
 因为 `agy` 不会把随机生成的口令交给 hook，插件自己给每个仓库保管一个口令（存在 `.git/aigit/agent/wake-token`，所有工作目录共用，首次取用时生成 32 字节随机十六进制，Unix 上权限为 `600`）：
 

@@ -113,7 +113,7 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
             return Reply::Nothing;
         };
         locked = relocked;
-        timing::results(&mut locked.state, &call.aigit, None);
+        timing::results_with_mode(&mut locked.state, &call.aigit, None, true);
         main_after_landing(call, &mut locked.state);
     }
     let state = &mut locked.state;

@@ -147,8 +147,18 @@ fn apply_one(
                 state.withdraw(CORE, &timing::queue_alarm_key(id));
                 if let Some(pos) = state.requests.iter().position(|r| r.entry == id) {
                     let req = state.requests.remove(pos);
-                    let reason = timing::why(data);
-                    state.put(timing::fail_word(&req, kind, &reason), false);
+                    let reason_code = data["reason"].as_str().unwrap_or("");
+                    let reason_text = timing::why(data);
+                    let entry_main = data["detail"]["main"].as_str();
+                    timing::handle_terminal_failure(
+                        state,
+                        &req,
+                        kind,
+                        reason_code,
+                        &reason_text,
+                        entry_main,
+                        false,
+                    );
                 }
             }
         }
@@ -170,7 +180,9 @@ fn apply_one(
                 state.version_tree = None;
                 state.version_base = None;
                 state.batch.clear();
+                state.batch_step = 0;
                 state.idle_steps = 0;
+                timing::clear_landing_failures(state);
                 conflict::track_main_paths(state, Vec::new());
                 timing::withdraw_queue_alarms(state);
             }
@@ -206,7 +218,7 @@ fn apply_landed(state: &mut DirState, change: Option<&str>, version: Option<&str
             }
         });
     }
-    state.withdraw(CORE, timing::LAND_FAILED);
+    timing::clear_landing_failures(state);
     if !matched.is_empty() {
         for id in matched {
             state.withdraw(CORE, &timing::queue_alarm_key(id));

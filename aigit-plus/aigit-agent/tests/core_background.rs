@@ -231,3 +231,98 @@ fn agy_background_turn_end_skips_landing_until_fully_idle() {
     );
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
 }
+
+/// Followups #15: when the host declares `run_in_background: true` in
+/// `PreToolUse`, `hold` is acquired before the tool starts executing so
+/// landings from other directories cannot merge into the worktree during the
+/// `PreToolUse` -> `PostToolUse` window; ordinary `PreToolUse` still takes no
+/// hold and creates no state file.
+#[test]
+fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
+    let scene = Scene::new("bg-pre-tool", &["a", "b", "c"]);
+
+    // Ordinary PreToolUse (Edit / foreground Bash) must not acquire hold or touch state.
+    assert!(scene.pre_edit("a", "sa", "f.txt").is_null());
+    assert!(!held(&scene, "a"));
+    assert!(!scene.state_file("a").exists());
+
+    let mut pre_fg = common::base(&scene.dir("a"), "sa", "PreToolUse");
+    pre_fg["tool_name"] = json!("Bash");
+    pre_fg["tool_input"] = json!({"command": "cargo test", "run_in_background": false});
+    assert!(scene.hook(&pre_fg).is_null());
+    assert!(!held(&scene, "a"));
+    assert!(!scene.state_file("a").exists());
+
+    // Declared background PreToolUse acquires hold immediately, before PostToolUse ever runs.
+    let mut pre_bg = common::base(&scene.dir("a"), "sa", "PreToolUse");
+    pre_bg["tool_name"] = json!("Bash");
+    pre_bg["tool_input"] = json!({"command": "cargo test", "run_in_background": true});
+    assert!(scene.hook(&pre_bg).is_null());
+    assert!(scene.state("a")["background"].is_u64());
+    assert!(
+        held(&scene, "a"),
+        "hold must be active right after PreToolUse"
+    );
+
+    // Another dir landing while the command is still starting/running must stay out of `a`.
+    assert!(!b_lands_and_a_follows(
+        &scene,
+        "from b during pre-tool bg\n"
+    ));
+
+    // Settled turn end releases hold and lets main merge in again.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    wait_for("let go after settled stop", || !held(&scene, "a"));
+    assert!(b_lands_and_a_follows(&scene, "from b after bg done\n"));
+}
+
+/// Agentfix3 regression (followups #15 on agy): when a foreground `run_command`
+/// (`cargo test`) auto-backgrounds in agy without firing `PostToolUse`, agy
+/// emits `Stop(fullyIdle: false)` while waiting. That `Stop` must acquire
+/// `hold` so other dirs' landings cannot merge into `a` mid-test and corrupt
+/// in-flight compilation / doctest consistency.
+#[test]
+fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
+    let scene = Scene::new("bg-agy-hold", &["a", "b", "c"]);
+    let dir_a = scene.dir("a");
+    scene.edit("a", "conv-bg", "src/lib.rs", "pub fn x() { 10; }\n");
+
+    let stop_waiting = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg",
+        "rootConversationId": "conv-bg",
+        "cwd": dir_a,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": false,
+        "error": "",
+        "continuationActive": false
+    });
+    let out = scene.host_hook("agy", "Stop", &stop_waiting);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        held(&scene, "a"),
+        "agy Stop(fullyIdle: false) must hold aigit-wait.lock while background work runs"
+    );
+    assert!(
+        !b_lands_and_a_follows(&scene, "from b while agy cargo test runs\n"),
+        "main must stay out of a while agy waits on background cargo test"
+    );
+
+    // Once background command finishes, agy sends Stop(fullyIdle: true):
+    // lands a's version and releases hold.
+    let stop_idle = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-bg",
+        "rootConversationId": "conv-bg",
+        "cwd": dir_a,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "error": "",
+        "continuationActive": false
+    });
+    let out = scene.host_hook("agy", "Stop", &stop_idle);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 10; }\n");
+    wait_for("agy hold released", || !held(&scene, "a"));
+    assert!(b_lands_and_a_follows(&scene, "from b after agy finished\n"));
+}

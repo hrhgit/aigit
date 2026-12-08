@@ -191,7 +191,10 @@ fn is_catch_up_merge(parents: &str, subject: &str) -> bool {
 pub fn switch(state: &mut DirState, look: &Look) {
     if look.change != state.change {
         state.batch.clear();
+        state.batch_step = 0;
         state.idle_steps = 0;
+        state.last_rejected = None;
+        state.clear_alarm("land_env");
         state.change = look.change.clone();
     }
 }

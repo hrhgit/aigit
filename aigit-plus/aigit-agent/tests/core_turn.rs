@@ -232,3 +232,132 @@ fn unknown_settled_turn_end_still_waits_for_earlier_enqueued_landing() {
         "{reason}"
     );
 }
+
+/// Followups #78: when `pre-land` fails due to an environment / hook-launch
+/// fault (e.g. `Permission denied` on non-executable `hooks/pre-land`, as hit
+/// by `docfix`), `Stop` does NOT block in a loop: it emits a one-time notice,
+/// raises a `land_env` alarm in `status`, lets the turn end, and does not
+/// re-enqueue the identical `(version, main)` on repeated Stops. Fixing the
+/// hook and landing a newer version clears the alarm.
+#[cfg(unix)]
+#[test]
+fn env_fault_pre_land_releases_stop_raises_alarm_and_does_not_re_enqueue() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = Scene::new("turn-env-fault", &["a"]);
+    let hooks = scene.data().join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook_path = hooks.join("pre-land");
+    std::fs::write(&hook_path, "#!/bin/sh\nexit 0\n").unwrap();
+    // Make pre-land non-executable (`0644`) -> kernel fails with `Permission denied`.
+    let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o644);
+    std::fs::set_permissions(&hook_path, perms).unwrap();
+
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 88; }\n");
+
+    let mut stop_payload = common::base(&scene.dir("a"), "s1", "Stop");
+    stop_payload["stop_hook_active"] = serde_json::json!(false);
+    stop_payload["background_tasks"] = serde_json::json!([]);
+    let out1 = scene.hook_raw(&stop_payload);
+    assert!(out1.status.success(), "{out1:?}");
+    assert!(
+        String::from_utf8_lossy(&out1.stdout).trim().is_empty(),
+        "env fault must let Stop finish instead of blocking: {}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).contains("环境故障"),
+        "expected one-time stderr notice: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(scene.queue().len(), 1, "only one landing entry enqueued");
+
+    let st = scene.agent_status("a");
+    let alarms = st["alarms"].as_array().unwrap();
+    assert!(
+        alarms.iter().any(|a| a["kind"] == "land_env"),
+        "status must show land_env alarm for human: {st}"
+    );
+    assert!(
+        st["held"].as_array().unwrap().is_empty(),
+        "env fault must not leave a blocking land-failed todo: {st}"
+    );
+
+    // Repeating Stop with the exact same `(version, main)` must NOT re-enqueue.
+    let out2 = scene.hook_raw(&stop_payload);
+    assert!(out2.status.success(), "{out2:?}");
+    assert!(String::from_utf8_lossy(&out2.stdout).trim().is_empty());
+    assert_eq!(
+        scene.queue().len(),
+        1,
+        "same (version, main) must not be re-enqueued: {:?}",
+        scene.queue()
+    );
+
+    // Fix hook permissions and make a new edit: lands cleanly and clears `land_env`.
+    let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&hook_path, perms).unwrap();
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 89; }\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 89; }\n");
+    let st_after = scene.agent_status("a");
+    assert!(
+        st_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["kind"] != "land_env"),
+        "land_env alarm must clear after successful landing: {st_after}"
+    );
+}
+
+/// Followups #78 dedup: an actionable pre-land denial (`cargo fmt 没过`) blocks
+/// `Stop` once, and if the agent stops again unchanged (same `version` and
+/// `main`, even when the host sends `continuationActive: false`), `aigit-agent`
+/// does NOT re-enqueue the exact same version in a loop.
+#[test]
+fn actionable_rejection_blocks_once_and_does_not_re_enqueue_unchanged_version() {
+    let scene = Scene::new("turn-reject-dedup", &["a"]);
+    scene.pre_land("echo 'cargo fmt 没过' >&2; exit 1");
+    let dir = scene.dir("a");
+
+    scene.edit("a", "conv-d", "src/lib.rs", "pub fn x() { 91; }\n");
+    let stop_payload = serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-d",
+        "rootConversationId": "conv-d",
+        "cwd": dir,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "error": "",
+        "continuationActive": false
+    });
+    // First Stop: enqueues, pre-land denies -> blocks with `continue`.
+    let out1 = scene.host_hook("agy", "Stop", &stop_payload);
+    assert!(out1.status.success(), "{out1:?}");
+    let v1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(v1["decision"], "continue", "{v1}");
+    assert!(
+        v1["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cargo fmt 没过"),
+        "{v1}"
+    );
+    assert_eq!(scene.queue().len(), 1);
+
+    // Second Stop with identical version & main (and continuationActive still false):
+    // must NOT re-enqueue and must let turn end instead of looping.
+    let out2 = scene.host_hook("agy", "Stop", &stop_payload);
+    assert!(out2.status.success(), "{out2:?}");
+    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2, serde_json::json!({}), "{v2}");
+    assert_eq!(
+        scene.queue().len(),
+        1,
+        "unchanged (version, main) must not be re-enqueued"
+    );
+}

@@ -110,6 +110,18 @@ pub fn not_landed(signal: &str) -> String {
     )
 }
 
+pub fn land_env_note(reason: &str) -> String {
+    format!(
+        "前面的修改没能进主干，属于环境或钩子故障，需要人工处理，不用你改代码。\n{}",
+        quoted(reason)
+    )
+}
+
+pub fn alarm_land_env(reason: &str) -> String {
+    let short: String = reason.chars().take(300).collect();
+    format!("落地因环境故障失败，需要人工处理：{short}")
+}
+
 /// Format a duration in seconds like `30 分钟` or `1 小时 5 分钟`.
 fn how_long(secs: i64) -> String {
     let secs = secs.max(0);

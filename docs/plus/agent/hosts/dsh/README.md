@@ -69,7 +69,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 | `SessionEnd` | `session-end` | `session/disposed` | `Nothing` | 只记录结束/释放事件，不支持回话 |
 | `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
-| `BeforeTool` | `before-tool` | `tools/pre-execute` | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
+| `BeforeTool` | `before-tool` | `tools/pre-execute`（仅在后台启动工具或测试覆盖环境变量生效时调用子进程） | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
 | `AfterTool` | `after-tool` | `tools/post-execute` | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
 | `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 只能观察 |
 
@@ -97,7 +97,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
   - `BeforeTool`：`ok` 恒为 `None`；`run_in_background == true` 或 `subagent*` 工具时 `background = true`。
   - `AfterTool`：
     - `is_error == true`（或下游 `post-execute` 返回 `block`）→ `ok = Some(false), background = false`。
-    - 一次性 `bash` / `pwsh`：`value.kind == "background"` → `(Some(true), true)`；`value.kind == "promoted"`（前台超时转后台）→ `(None, true)`；`value.kind == "foreground"` → 检查 `exitCode == 0` 且未 `timedOut` / `aborted` / `stopped` / 沙箱拒绝，`background = false`。
+    - 一次性 `bash` / `pwsh`：`value.kind == "background"` → `(None, true)`；`value.kind == "promoted"`（前台超时转后台）→ `(None, true)`；`value.kind == "foreground"` → 检查 `exitCode == 0` 且未 `timedOut` / `aborted` / `stopped` / 沙箱拒绝，`background = false`。
     - 持久 `bash` / `pwsh`：根据 `status_tail` 识别 `[Command finished with exit code 0]` / `[shell exited: code 0]` 为 `Some(true)`，非零退出码 / 信号杀死 / 超时 OOM 为 `Some(false)`，交互等待输入无结束标记为 `None`。
     - `terminal_send`：若 `sessionStatus.kind == "exited"` 则按 `exitCode == 0 && signal == null` 判 `Some(bool)`，否则交互未结束填 `None`。
     - `apply_patch`：进入 `phase == "commit"` 后额外核对 `!cancelled` 且全部 `operations[*].status == "completed"`，避免把半途失败的补丁误判成 `Some(true)`。

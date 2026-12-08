@@ -28,6 +28,7 @@ mod tell;
 pub mod timing;
 mod turn;
 mod wake;
+mod where_dir;
 pub mod word;
 mod words;
 
