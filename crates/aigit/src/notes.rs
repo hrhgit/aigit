@@ -34,31 +34,12 @@ pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
             None => return Ok(Value::Null),
         },
     };
-    // A note may hold any character but NUL: one commit per NUL.
-    let said = store.git.run(&[
-        "log",
-        "-z",
-        "--first-parent",
-        &format!("--max-count={LOOK_BACK}"),
-        &format!("--notes={NOTES}"),
-        "--format=%H%n%N",
-        &main,
-    ])?;
-    let mut newest: Option<(&str, usize, &str)> = None;
+    let found = store.git.first_parent_notes(&main, NOTES, LOOK_BACK)?;
+    let mut newest: Option<(String, usize, String)> = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut per_source: Vec<Value> = vec![];
-    for (behind, record) in said.split('\0').enumerate() {
-        let Some((commit, note)) = record.trim_start().split_once('\n') else {
-            continue;
-        };
-        if note.trim().is_empty() {
-            continue;
-        }
-        let text = note.trim_end();
-        if newest.is_none() {
-            newest = Some((commit, behind, text));
-        }
-        for (source, body) in latest_pairs(text) {
+    for (commit, behind, text) in found {
+        for (source, body) in latest_pairs(&text) {
             if seen.insert(source.clone()) {
                 per_source.push(json!({
                     "source": source,
@@ -67,6 +48,9 @@ pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
                     "behind": behind,
                 }));
             }
+        }
+        if newest.is_none() {
+            newest = Some((commit, behind, text));
         }
     }
     let Some((commit, behind, text)) = newest else {

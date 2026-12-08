@@ -180,19 +180,18 @@ impl WorkDir {
         if ignored.is_empty() {
             return Ok(());
         }
-        let in_real: BTreeSet<String> = self.cached_ignored(&[])?.into_iter().collect();
-        let candidates: Vec<&str> = ignored
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !in_real.contains(*p))
-            .collect();
+        // Check `HEAD` first (in-process `gix`, zero subprocesses): repositories with
+        // committed files matching `.gitignore` short-circuit without a second `git ls-files`.
+        let all: Vec<&str> = ignored.iter().map(String::as_str).collect();
+        let in_head = self.head_paths_present(&all)?;
+        let candidates: Vec<&str> = all.into_iter().filter(|p| !in_head.contains(*p)).collect();
         if candidates.is_empty() {
             return Ok(());
         }
-        let in_head = self.head_paths_present(&candidates)?;
+        let in_real: BTreeSet<String> = self.cached_ignored(&[])?.into_iter().collect();
         let mut input = Vec::new();
         for path in candidates {
-            if !in_head.contains(path) {
+            if !in_real.contains(path) {
                 input.extend_from_slice(path.as_bytes());
                 input.push(0);
             }

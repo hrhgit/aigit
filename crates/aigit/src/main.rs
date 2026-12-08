@@ -525,12 +525,12 @@ fn run(
                 if let Some(hook) = mainhook::status(store, &wd.root)? {
                     r["main_hook"] = hook;
                 }
-                // Only words for people: not being able to read them fails nothing.
-                let main = r["main"].as_str().map(str::to_string);
-                r["main_note"] = notes::on_main(store, main.as_deref())
-                    .unwrap_or_else(|e| json!({"error": e.message}));
                 (r, wd.root.clone())
             };
+            // Only words for people: not being able to read them fails nothing.
+            let main = r["main"].as_str().map(str::to_string);
+            r["main_note"] = notes::on_main(store, main.as_deref())
+                .unwrap_or_else(|e| json!({"error": e.message}));
             // Requests in line too long, as they are now (`overdue.rs`).
             let limits = overdue::Limits::of(store);
             r["queue_alarms"] = json!(overdue::alarms(store, limits)?);

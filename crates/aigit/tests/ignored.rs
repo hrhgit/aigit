@@ -253,3 +253,32 @@ fn non_utf8_ignored_filename_is_rejected_with_path_error() {
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "path", "{}", r.out);
 }
+
+// 仓库里有已提交但命中 .gitignore 的文件时，完整扫描先用进程内 gix 查 HEAD 过滤，
+// 全部命中 HEAD 时不再对真实索引起第二次 git ls-files。
+#[test]
+fn committed_ignored_files_skip_second_ls_files_with_library() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("ignored-head-first");
+    let w = lab.connect("w");
+    lab.write(&w, ".gitignore", "*.ignored\n");
+    lab.write(&w, "kept.ignored", "tracked in head\n");
+    lab.git(&w, &["add", ".gitignore"]);
+    lab.git(&w, &["add", "-f", "kept.ignored"]);
+    lab.git(&w, &["commit", "-q", "-m", "commit ignored file"]);
+    lab.ok(&w, &["land", "-m", "commit ignored file"]);
+
+    lab.set_line(&w, "f.txt", 2, "edit-1");
+    lab.ok(&w, &["publish"]);
+
+    lab.set_line(&w, "f.txt", 3, "edit-2");
+    let gits = traced_gits(&lab, &w, "trace-head-first", &["publish"]);
+    let ls_files_count = gits.iter().filter(|g| g.as_str() == "ls-files").count();
+    assert_eq!(
+        ls_files_count, 1,
+        "committed ignored files must short-circuit before real-index ls-files: {gits:?}"
+    );
+    assert!(!gits.iter().any(|g| g == "ls-tree"), "{gits:?}");
+}

@@ -140,3 +140,33 @@ fn status_shows_what_each_said_last() {
     assert!(said.contains("有说明：lint: ok；tests: pass"), "{said}");
     assert!(!said.contains("fail"), "{said}");
 }
+
+// 存在 refs/notes/aigit 时，内置 git 库下 `status --no-plugins` 读说明也不启动任何 git 进程。
+#[test]
+fn with_notes_present_status_starts_no_git_with_library() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("notes-no-git");
+    let first = land(&lab, "w1", 2, "two");
+    let _second = land(&lab, "w2", 8, "eight");
+    note(&lab, &first, "tests: pass");
+    let w = lab.connect("w3");
+
+    let trace = lab.root.join("trace-notes");
+    fs::create_dir_all(&trace).unwrap();
+    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let r = lab.run(&w, &["status", "--no-plugins"], &traced, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["main_note"]["commit"], first.as_str());
+    assert_eq!(r.json["main_note"]["behind"], 1);
+    assert_eq!(r.json["main_note"]["text"], "tests: pass");
+    let mut started = String::new();
+    for file in fs::read_dir(&trace).unwrap() {
+        started += &fs::read_to_string(file.unwrap().path()).unwrap();
+    }
+    assert!(
+        started.is_empty(),
+        "status with notes present must start 0 git processes under gix: {started}"
+    );
+}

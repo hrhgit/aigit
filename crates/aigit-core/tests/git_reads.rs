@@ -444,3 +444,101 @@ fn merge_rules_is_cached_per_work_dir_until_rest() {
     assert_eq!(lib.started(), b1, "worktree rules hit per-work cache");
     assert!(b1 > b0, "worktreeConfig bypassed gix once per worktree");
 }
+
+// first_parent_notes：gix 和 git log 在 0/1/2 级 fanout、空白 note、多条 note 与 limit 边界上
+// 产出完全一致的结果，且内置库路径零 git 子进程。
+#[test]
+fn first_parent_notes_matches_between_library_and_program() {
+    let repo = Repo::new("notes-parity");
+    let c0 = repo.commit("c0");
+    let c1 = repo.commit("c1");
+    let c2 = repo.commit("c2");
+    let c3 = repo.commit("c3");
+    let notes_ref = "refs/notes/aigit";
+
+    // Build a notes commit with mixed fanout: c0 at fanout 2, c2 at fanout 1, c3 at fanout 0,
+    // and c1 with a whitespace-only note (must be skipped).
+    let hash_blob = |text: &str| {
+        let mut child = std::process::Command::new("git")
+            .current_dir(repo.dir())
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let mktree = |input: &str| {
+        let mut child = std::process::Command::new("git")
+            .current_dir(repo.dir())
+            .args(["mktree"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    let b0 = hash_blob("lint: ok\n\ntests: pass\n");
+    let b1 = hash_blob("   \n\t\n");
+    let b2 = hash_blob("left\u{1e}right\n");
+    let b3 = hash_blob("tests: fail\n");
+
+    // Fanout 2 for c0: aa/bb/cc...
+    let t_c0_inner = mktree(&format!("100644 blob {b0}\t{}\n", &c0[4..]));
+    let t_c0_outer = mktree(&format!("040000 tree {t_c0_inner}\t{}\n", &c0[2..4]));
+    // Fanout 1 for c2: xx/yy... (handle possible prefix collision with c0 by using plain fanout 0 if same)
+    let mut root_entries = vec![
+        format!("100644 blob {b1}\t{c1}\n"),
+        format!("100644 blob {b3}\t{c3}\n"),
+    ];
+    if c2[..2] != c0[..2] {
+        let t_c2 = mktree(&format!("100644 blob {b2}\t{}\n", &c2[2..]));
+        root_entries.push(format!("040000 tree {t_c0_outer}\t{}\n", &c0[..2]));
+        root_entries.push(format!("040000 tree {t_c2}\t{}\n", &c2[..2]));
+    } else {
+        root_entries.push(format!("040000 tree {t_c0_outer}\t{}\n", &c0[..2]));
+        root_entries.push(format!("100644 blob {b2}\t{c2}\n"));
+    }
+    root_entries.sort();
+    let root_tree = mktree(&root_entries.concat());
+    let notes_commit = repo.git(&["commit-tree", &root_tree, "-m", "notes"]);
+    repo.git(&["update-ref", notes_ref, &notes_commit]);
+
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    for limit in [0, 1, 2, 3, 4, 50] {
+        let prog_res = program.first_parent_notes(&c3, notes_ref, limit).unwrap();
+        if !library_is_off() {
+            let before = lib.started();
+            let lib_res = lib.first_parent_notes(&c3, notes_ref, limit).unwrap();
+            assert_eq!(lib_res, prog_res, "limit={limit}");
+            assert_eq!(lib.started(), before, "limit={limit} must start 0 git");
+        }
+    }
+    let all = program.first_parent_notes(&c3, notes_ref, 50).unwrap();
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(all[0], (c3.clone(), 0, "tests: fail".to_string()));
+    assert_eq!(all[1], (c2.clone(), 1, "left\u{1e}right".to_string()));
+    assert_eq!(
+        all[2],
+        (c0.clone(), 3, "lint: ok\n\ntests: pass".to_string())
+    );
+}
