@@ -326,6 +326,24 @@ fn write_exec(path: &Path, script: &str) {
     }
 }
 
+/// 等上一次 `aigit queue run` 放开队列与运行锁并退出，避免旧 PATH 的 runner 顺手接走下一条请求。
+fn wait_runner_idle(lab: &Lab) {
+    let data = lab.repo().join(".git").join("aigit");
+    let deadline = std::time::Instant::now() + SOON;
+    for name in ["queue.lock", "runner.lock"] {
+        let path = data.join(name);
+        while std::time::Instant::now() < deadline {
+            let Ok(f) = std::fs::File::options().write(true).open(&path) else {
+                break;
+            };
+            if f.try_lock().is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// 回归 #33：`aigit web start` 之后，再把插件装进启动时 `PATH` 里没有的目录：
 /// 未配 `aigit-web.path` 时网页落地和挂话都报“没有找到程序”并附带可操作提示；配好
 /// 多值 `aigit-web.path` 后无需重启服务，网页落地、挂话与插件状态探测立即可用。
@@ -383,13 +401,15 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
         "挂话找不到插件时也应附带提示：{tell_out}"
     );
 
-    // 配上多值 `aigit-web.path` 后，不重启服务即可落地、挂话并探测到插件状态。
+    // 配上多值 `aigit-web.path` 后，等上一次用旧 PATH 启动的 `aigit queue run` 退出，
+    // 不重启 `aigit-web` 即可落地、挂话并探测到插件状态。
     for dir in [&extra_gate, &extra_agent] {
         lab.git(
             &lab.repo(),
             &["config", "--add", "aigit-web.path", dir.to_str().unwrap()],
         );
     }
+    wait_runner_idle(&lab);
     let (code, out) = act(
         addr,
         &token,
