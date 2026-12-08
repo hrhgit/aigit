@@ -45,7 +45,7 @@
 
 **签名（`kind: "signature"`）。** 只看图知道的文件。一方改了签名：`aigit_graph::diff_signatures` 比它前后两张图，同一个文件里同名同种类的定义还在、签名变了（另一个改动看它的基线到最新一版，主干看用的一方开始时的基线到现在）。另一方“按旧签名在用”：它新写的行上有对这个名字的引用（导入不算，签名变了导入照样成立），而它最新一版的树里这个定义还是旧签名（跟上了新签名的就是按新的写的）。同一种语言里不止一个文件定义了这个名字（`new`、`len` 这类）不报：不做类型推断，分不出用的是哪个。TS 和 TSX 算一种。
 
-- 两方都在途：记在用的一方（`change`），附注，挂在它用的文件上，说“它落地后这里会坏”。改签名的一方在说话时另加一句警告（先扩后收）：还有几个在途改动按旧的在用（列出改动号），先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等它们改完再收；挂在它改签名的文件上。这句警告不另记命中，每次从用的一方的命中现算。改的一方照做（不改旧签名了），下一次检查就都不命中、话撤掉。
+- 两方都在途：记在用的一方（`change`），附注，挂在它用的文件上，说“对方合入主干后这里会编不过”。改签名的一方在说话时按改签名的文件另加一句附注（先扩后收）：还有几个并行工作目录按旧签名在用，先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等对方改完再收；挂在它改签名的文件上。这句警告不另记命中，每次从用的一方的命中现算。改的一方照做（不改旧签名了），下一次检查就都不命中、话撤掉。
 - 改签名的一方先落地：还是记在用的一方的那一条，`other_landed` 变成 true，是要它办的事（跟上主干按新的改）。主干这一方用 `git log -S<旧签名>` 按那个文件找是哪次落地改的，找不到就取最近动过那个文件的那次。
 - 用的一方先落地、改签名的一方还在途：主干上从改的一方开始时的基线到现在新写的行还按旧签名在用（主干里这个定义还是旧签名），而且那一行不是改的一方自己删掉的。记在改的一方（`deletes` 是 true），是要它办的事，挂在它改签名的文件上（`at` 是新签名那一行），`other_at` 是主干上用的那一行：先把旧的留着，或者跟上主干把那里一起改掉。
 - 命中里另记 `old_signature`、`new_signature`（别的命中和旧记录是 `null`）。认同一条命中的键和名字命中一样，种类是 `signature`，所以两方谁先落地都是同一条记录。
@@ -68,21 +68,24 @@
 - 主干自己里面的重号不管，那不是在途改动带来的。
 - 一个改动和它自己落地到主干上的文件（或行）不算重号；按路径查（`in = path`）时，同一个文件（同一路径）不算重号。
 
-**记在哪、记什么。** 数据目录下 `crosscheck/state.json`，整份写、先写临时文件再换名，回答“接住了”之前落盘；读不出来就从头记（`recovered`），命中下一次检查会重新算出来。每条命中：种类（`name` / `signature` / `unique`）、规则、名字或编号、该被告诉的改动（`change`：用了被删名字的一方，主干在用时是删的一方，或后加重号的一方）、是不是“主干在用、这个改动要删”（`deletes`，别的命中和旧记录是 false）、另一方（`other`，主干上认不出是哪次落地时为 `null`）、另一方落没落地（`other_landed`）、两边的文件、行和那一行、所处位置（`within`，唯一编号和缺该字段的旧记录为 `null`）、签名命中的旧签名和新签名、第一次和最后一次看到的时间、上次检查还在不在（`active`）。同一条按“种类、规则、名字或编号、两个改动”认，两个改动不分先后：两方都在途时记在用的一方，用的一方先落地后改记在删的一方，还是同一条记录（第一次看到的时间不变，`change`、`other`、`deletes`、两边的位置换成新的）。做不到的一种：用的一方落地后在主干上认不出是哪次落地（`other` 为 `null`），就是一条新记录，旧的标成不在。检查时没找到的标成不在；活跃命中永久保留，已失效的命中保留 90 天且最多留 1000 条（超出时按最后看到的时间丢最早的）。
+**记在哪、记什么。** 数据目录下 `crosscheck/state.json`，整份写、先写临时文件落盘再换名并同步父目录，回答“接住了”和调外部 `agent tell` 之前先落盘（拟通知的 `(dir, key)` 提前持久化，避免中途崩溃残留孤儿 `--todo`）。真实的读盘 I/O 错误直接报错，不洗白历史；文件内容损坏或格式号不对时标上 `recovered: true`（持锁写路径下挪成 `state.json.bad` 并持久化 `recovered`，同时查 `aigit agent status` 与 `aigit dirs` 清理残留的孤儿提醒；只读 `status` 不改磁盘）。每条命中：种类（`name` / `signature` / `unique`）、规则、名字或编号、该被告诉的改动（`change`：用了被删名字的一方，主干在用时是删的一方，或后加重号的一方）、是不是“主干在用、这个改动要删”（`deletes`，别的命中和旧记录是 false）、另一方（`other`，主干上认不出是哪次落地时为 `null`）、另一方落没落地（`other_landed`）、两边的文件、行和那一行、所处位置（`within`，唯一编号和缺该字段的旧记录为 `null`）、签名命中的旧签名和新签名、第一次和最后一次看到的时间、上次检查还在不在（`active`）。同一条按“种类、规则、名字或编号、两个改动”认，两个改动不分先后：两方都在途时记在用的一方，用的一方先落地后改记在删的一方，还是同一条记录（第一次看到的时间不变，`change`、`other`、`deletes`、两边的位置换成新的）。做不到的一种：用的一方落地后在主干上认不出是哪次落地（`other` 为 `null`），就是一条新记录，旧的标成不在。检查时没找到的标成不在；活跃命中永久保留，已失效的命中保留 90 天且最多留 1000 条（超出时按最后看到的时间丢最早的）。
 
-**和测试对照。** `status` 每次现算，不另存：读主干第一父提交线最近 1000 个提交和 `refs/notes/aigit` 里 `tests` 来源的最后一段（经 `aigit-plugin-kit::notes` 统一解析 `tests: pass` / `tests: fail` 与结构化 `culprit: <完整提交号>`，兼容旧格式失败段落里的提交短号，不再嵌套调用 `aigit test status`）。命中的 `change` 在第一次看到之后最早的那次落地是 `landing`（带 `landed_at`、`lead_secs`、`tests`）；`other` 不为 `null` 时，它在第一次看到之后最早的那次落地是 `other_landing`（带 `other_landed_at`、`other_lead_secs`、`other_tests`）。`lead_secs` / `other_lead_secs` 是比各自落地早发现多少秒，`tests` / `other_tests` 是各自落地之后第一条 `tests` 来源的最新结果（`pass` / `fail`）。两边谁后落地，测试坏的都是后落的那次，所以 `blamed` 看 `landing` 和 `other_landing`（`other` 为 `null` 时只看 `landing`）：任一次被测试归因到，`blamed` 就是 true。`summary` 合计：命中几条、落了几条、测了几条、失败几条（这三项按 `change` 一方）、怪到它的几条（按两方的 `blamed`）；测试一共怪到了几次落地、其中几次事先没有命中（`missed`，有任一条命中的 `landing` 或 `other_landing` 指到的落地都不算）；另带 `by_within` 按 `code`、`comment`、`string` 分别统计名字命中的 `hits`、`tested`、`blamed`（口径和总计一样，`within` 为 `null` 或非名字命中的不计入这三项）。
+**和测试对照。** `status` 每次现算，不另存：读主干第一父提交线最近 1000 个提交和 `refs/notes/aigit` 里 `tests` 来源的最后一段（经 `aigit-plugin-kit::notes` 统一解析 `tests: pass` / `tests: fail` 与结构化 `culprit: <完整提交号>`，兼容旧格式失败段落里的提交短号，不再嵌套调用 `aigit test status`）。命中的 `change` 在第一次看到之后最早的那次落地是 `landing`（带 `landed_at`、`lead_secs`、`tests`）；`other` 不为 `null` 时，它在第一次看到之后最早的那次落地是 `other_landing`（带 `other_landed_at`、`other_lead_secs`、`other_tests`）。`lead_secs` / `other_lead_secs` 是比各自落地早发现多少秒，`tests` / `other_tests` 是各自落地之后第一条 `tests` 来源的最新结果（`pass` / `fail`）。两边谁后落地，测试坏的都是后落的那次，所以 `blamed` 看 `landing` 和 `other_landing`（`other` 为 `null` 时只看 `landing`）：任一次被测试归因到，`blamed` 就是 true。`summary` 合计：命中几条、落了几条、测了几条、失败几条（这三项按 `change` 一方）、怪到它的几条（按两方的 `blamed`）；测试一共怪到了几次落地、其中几次事先没有命中（`missed`，有任一条命中的 `landing` 或 `other_landing` 指到的落地都不算）；另带 `by_within` 按 `code`、`comment`、`string` 分别统计名字命中（仅 `kind == "name"`）的 `hits`、`tested`、`blamed`（口径和总计一样，`within` 为 `null` 或非名字命中的不计入这三项）。
 
-**提示开关。** `aigit-crosscheck.tell`，默认 `true`。打开后每次检查给每个有可提醒命中（代码里的名字命中、签名命中或唯一编号命中）的工作目录（`aigit show` 的 `dir`）说一遍 `aigit -C <目录> agent tell --key aigit-crosscheck`，用 `--path` 挂在这个改动里用到名字、删掉名字或改了签名（主干在用的那种，和先扩后收的警告）或加了重号的文件上，用 `--version` 写明查的是这个改动的哪一版（`aigit show` 的最新一版；目录又记了新版本、这里还没重新查过时，aigit-agent 先不说，见 `agent/README.md` 的“话看的是哪一版”）：有一条命中的另一方已经落地，就是要它办的事（`--todo`），都没落地是附注，什么时候说照 `agent/README.md` 的“送话”；没有可提醒命中了就 `--clear`（单次 `tell` 失败时不误撤旧提醒；关掉开关时撤掉先前发过的话，撤回失败且目录仍在时保留记录以便下次重试）。
+**提示开关。** `aigit-crosscheck.tell`，默认 `true`（`.git/config` 语法损坏等配置错误显式报错，不静默当作无配置）。打开后每次检查对每个有可提醒命中（代码里的名字命中、签名命中或唯一编号命中）的本机工作目录，按 `(文件, 是否已落地)` 拆键经 `aigit -C <目录> agent tell` 分别发送：另一方已落地的用 `--key aigit-crosscheck:todo:<路径>`（`--todo --path <路径>`），尚未落地的和先扩后收附注用 `--key aigit-crosscheck:note:<路径>`（`--path <路径>`），避免不同文件的附注与待办互串或互相吞掉回合末兜底；升级自旧版单键 `aigit-crosscheck` 时对旧键发一次 `--clear` 过渡清理。面向 agent 的话术只说符号、文件行号、`aigit/main` / “另一个并行工作目录”与 `git merge aigit/main`，不出现“改动”“版本”“队列”或内部改动号。用 `--version` 写明查的是这个改动的哪一版；没有可提醒命中了就 `--clear`（同文件替换通知失败时不误撤旧提醒；关闭开关或 `uninstall` 时先持锁撤掉先前发过的话再撤 `onEvent`，撤回失败且目录仍在时保留记录以便下次重试）。目录在远端机器（`dir_remote`）时跳过本机送话、不记本机 `held`；本机缺目录（`dir_gone`/`dir_unknown`）或 `tell` 失败（`no_agent`/`tell_failed`）记入 `held` 供 `status` 与 `aigit status` 展示。
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit crosscheck install` / `uninstall` | 经 `aigit plugin add|remove crosscheck --on-event` 登记到 `aigit.onEvent` / 撤掉，加 `--json` 输出 `ok`、`installed`、`changed` |
+| `aigit crosscheck install` / `uninstall` | 经 `aigit plugin add|remove crosscheck --on-event` 登记到 `aigit.onEvent` / 先撤清已发提醒再撤掉登记，加 `--json` 输出 `ok`、`installed`、`changed` |
 | `aigit crosscheck check [--json]` | 现在就查一遍 |
-| `aigit crosscheck status [--json]` | 看命中和对照；`--json` 顶层另有 `alarms`（将 `problems` 里的规则配置错误映射为 `kind: "config"`、`text`、`since`）和 `held`（空数组） |
+| `aigit crosscheck status [--json]` | 看命中和对照；`--json` 顶层另有实时计算的 `problems` 与 `alarms`（`kind: "config"`、`text`、按问题首次出现时间固定的 `since`）和 `held`（未送出提醒列表） |
 
-**开销。** 每次检查建一次主干的图（按文件内容缓存，热的时候只读缓存），每个还开着的改动的基线、最新一版、开始时的基线从主干的图增量算（只解析改了的文件）；读一次每个改动的 diff，名字在图里查，图不知道的文件再用一条 `git grep` 带全部候选名字搜一次树；“主干在用”那种对每个不同的开始基线读一次它到主干的 diff，再对改动的树搜一次（一条 `git grep -n`，图知道的文件只认图里那一行上的名字）；签名只比图，不再起 git，命中了才用 `git log -S` 找是哪次落地；唯一编号每条规则读一遍主干里符合通配的文件。
+**开销。** 每次检查建一次主干的图（按文件内容缓存，热的时候只读缓存），每个还开着的改动的基线、最新一版、开始时的基线从主干的图增量算（只解析改了的文件）；读一次每个改动的 diff，名字在图里查，图不知道的文件再用一条 `git grep` 带全部候选名字搜一次树；“主干在用”那种对每个不同的开始基线读一次它到主干的 diff，再对改动的树搜一次（一条 `git grep -n`，图知道的文件只认图里那一行上的名字）；签名只比图，不再起 git，命中了才用 `git log -S` 找是哪次落地；唯一编号每条规则读一遍主干里符合通配的文件（进程内复用空树对象），每个改动只跑一次 `git diff --name-only -z --no-renames base tip -- <specs>` 筛变动文件，不再对 `base`/`tip` 扫两遍整树。
 
-量过一次（2026-12-07，这个仓库的克隆：461 个文件，348 个 `.rs`；4 个在途改动；release 版，WSL，同时有几个 agent 在编译）：`aigit graph` 建一次主干的图，缓存全空 0.25 秒，热的 0.05 秒；`aigit crosscheck check` 一次，图缓存全空 0.6 秒，热的 0.21～0.26 秒；只按文本查的旧版同样的场景 0.10～0.12 秒。多出来的主要是建主干的图和每个改动的几张增量图。脚本在这一波的临时目录里，没有进仓库。
+量过两次：
+
+- 2026-12-07（这个仓库的克隆：461 个文件，348 个 `.rs`；4 个在途改动；release 版，WSL，同时有几个 agent 在编译）：`aigit graph` 建一次主干的图，缓存全空 0.25 秒，热的 0.05 秒；`aigit crosscheck check` 一次，图缓存全空 0.6 秒，热的 0.21～0.26 秒；只按文本查的旧版同样的场景 0.10～0.12 秒。多出来的主要是建主干的图和每个改动的几张增量图。
+- 2026-12-08（唯一编号改动路径筛选优化前后对比，5 个在途改动 × 2 条唯一编号规则，debug 版，WSL）：50 / 200 / 500 个文件下，单次 `aigit-crosscheck check` 的 git 子进程数从 **66 次**（含 22 次 `hash-object`、22 次 `diff --name-only`）降到 **36 次**（1 次 `hash-object`、12 次 `diff --name-only`，唯一编号路径筛选调用减少 70%），中位耗时从 **242.5 / 339.0 / 466.8 ms** 降到 **223.9 / 242.2 / 398.5 ms**。脚本在临时目录里，没有进仓库。
 
 **以后。** 文件级的依赖拿来直接提醒 agent 会很吵，不做。历史共改（经常一起改的文件）和覆盖率（每个测试跑到了哪些文件）先不做：一个太吵，一个要接各语言的覆盖率工具，还会拖慢测试。
 
