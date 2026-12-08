@@ -8,6 +8,21 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 impl Graph {
+    /// 查名字在图里是否有任意定义（O(1)，不复制定义列表）。
+    pub fn has_def(&self, name: &str) -> bool {
+        self.defs_by_name.get(name).is_some_and(|v| !v.is_empty())
+    }
+
+    /// 查名字在图里是否有任意引用（O(1)，不复制引用列表）。
+    pub fn has_ref(&self, name: &str) -> bool {
+        self.refs_by_name.get(name).is_some_and(|v| !v.is_empty())
+    }
+
+    /// 查名字在图里是否出现过（有定义或有引用，不复制）。
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.has_def(name) || self.has_ref(name)
+    }
+
     /// 查一个名字在哪些文件里被定义（带种类、行号和签名）。
     pub fn defs_of(&self, name: &str) -> Vec<DefSite> {
         let Some(locs) = self.defs_by_name.get(name) else {

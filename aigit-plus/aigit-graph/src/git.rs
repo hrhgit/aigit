@@ -39,6 +39,25 @@ pub struct TreeDelta {
     pub new_blob: Option<String>,
 }
 
+/// 判断 `s` 是否是规范化的完整 git 对象号（小写 40 位 SHA-1 或 64 位 SHA-256 十六进制串）。
+pub fn is_full_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// 解析 `git cat-file --batch-check=%(objectname) %(objecttype)` 输出中的单行，
+/// 类型与 `expected_kind` 一致且对象号有效时返回对象号。
+fn parse_batch_check_line(line: &str, expected_kind: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let oid = parts.next()?;
+    let kind = parts.next()?;
+    if parts.next().is_some() || kind != expected_kind || !is_full_oid(oid) {
+        return None;
+    }
+    Some(oid.to_string())
+}
+
 impl Repo {
     /// 从 `start` 找仓库；数据目录优先取环境变量 `AIGIT_DIR`。
     pub fn discover(start: &Path) -> Result<Self> {
@@ -107,16 +126,59 @@ impl Repo {
 
     /// 把给定的修订号解析成完整提交号；不给时默认主干（`refs/aigit/main`），还没有主干时退到 `HEAD`。
     pub fn resolve_commit(&self, rev: Option<&str>) -> Result<String> {
-        match rev {
-            Some(r) => self
-                .commit(r)?
-                .ok_or_else(|| Error::new("no_commit", format!("找不到提交：{r}"))),
-            None => {
-                if let Some(c) = self.commit(MAIN_REF)? {
-                    return Ok(c);
+        self.resolve_commit_and_tree(rev).map(|(c, _)| c)
+    }
+
+    /// 一次 git 调用同时解析修订号的完整提交号与对应的树对象号。
+    /// 不给 `rev` 时在同一次调用里优先取主干（`refs/aigit/main`），没有主干时退到 `HEAD`。
+    pub fn resolve_commit_and_tree(&self, rev: Option<&str>) -> Result<(String, String)> {
+        let input = match rev {
+            Some(r) => {
+                if r.is_empty() || r.contains(['\n', '\r', '\0']) {
+                    return err("no_commit", format!("找不到提交：{r}"));
                 }
-                if let Some(c) = self.commit("HEAD")? {
-                    return Ok(c);
+                format!("{r}^{{commit}}\n{r}^{{tree}}\n")
+            }
+            None => format!(
+                "{MAIN_REF}^{{commit}}\n{MAIN_REF}^{{tree}}\nHEAD^{{commit}}\nHEAD^{{tree}}\n"
+            ),
+        };
+        let out = self
+            .run_input(
+                &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                Some(input.as_bytes()),
+            )?
+            .checked(|| "git cat-file --batch-check".to_string())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        match rev {
+            Some(r) => {
+                if lines.len() >= 2
+                    && let (Some(c), Some(t)) = (
+                        parse_batch_check_line(lines[0], "commit"),
+                        parse_batch_check_line(lines[1], "tree"),
+                    )
+                {
+                    return Ok((c, t));
+                }
+                err("no_commit", format!("找不到提交：{r}"))
+            }
+            None => {
+                if lines.len() >= 2
+                    && let (Some(c), Some(t)) = (
+                        parse_batch_check_line(lines[0], "commit"),
+                        parse_batch_check_line(lines[1], "tree"),
+                    )
+                {
+                    return Ok((c, t));
+                }
+                if lines.len() >= 4
+                    && let (Some(c), Some(t)) = (
+                        parse_batch_check_line(lines[2], "commit"),
+                        parse_batch_check_line(lines[3], "tree"),
+                    )
+                {
+                    return Ok((c, t));
                 }
                 err(
                     "no_commit",
@@ -256,5 +318,45 @@ impl Repo {
             );
         }
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_full_oid, parse_batch_check_line};
+
+    #[test]
+    fn full_oid_recognizes_canonical_sha1_and_sha256_only() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_full_oid(sha1));
+        assert!(is_full_oid(sha256));
+        assert!(!is_full_oid(&sha1.to_ascii_uppercase()));
+        assert!(!is_full_oid(&sha1[..39]));
+        assert!(!is_full_oid("HEAD"));
+        assert!(!is_full_oid("refs/aigit/main"));
+        assert!(!is_full_oid("0123456789abcdef0123456789abcdef0123456g"));
+    }
+
+    #[test]
+    fn batch_check_line_validates_kind_and_oid() {
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_batch_check_line(&format!("{oid} commit"), "commit").as_deref(),
+            Some(oid)
+        );
+        assert_eq!(
+            parse_batch_check_line(&format!("{oid} tree"), "commit"),
+            None
+        );
+        assert_eq!(
+            parse_batch_check_line("HEAD^{commit} missing", "commit"),
+            None
+        );
+        assert_eq!(parse_batch_check_line("bad commit", "commit"), None);
+        assert_eq!(
+            parse_batch_check_line(&format!("{oid} commit extra"), "commit"),
+            None
+        );
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::Result;
 use crate::cache;
-use crate::git::{Repo, TreeEntry};
+use crate::git::{Repo, TreeEntry, is_full_oid};
 use crate::model::{BuildStats, FileGraph, Lang, normalize_path};
 use crate::parse::{self, FileAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,10 +55,27 @@ impl Graph {
         Self::build_with(repo, commit, &BuildOptions::default())
     }
 
+    /// 为可选修订号建图（`None` 时默认主干 `refs/aigit/main`，无主干时退到 `HEAD`），
+    /// 一次 git 调用拿到提交号与树号，供命令行等调用方避免重复解析修订号。
+    pub fn build_opt(repo: &Repo, rev: Option<&str>) -> Result<Self> {
+        let (commit, tree) = repo.resolve_commit_and_tree(rev)?;
+        Self::build_resolved(repo, commit, tree, &BuildOptions::default())
+    }
+
     /// 带选项建图。
     pub fn build_with(repo: &Repo, commit: &str, opts: &BuildOptions) -> Result<Self> {
-        let commit = repo.resolve_commit(Some(commit))?;
-        let entries = repo.ls_tree(&commit)?;
+        let (commit, tree) = repo.resolve_commit_and_tree(Some(commit))?;
+        Self::build_resolved(repo, commit, tree, opts)
+    }
+
+    /// 供已拿到 `(commit, tree)` 的调用方直接建图，避免二次调用 git 解析修订号。
+    pub(crate) fn build_resolved(
+        repo: &Repo,
+        commit: String,
+        tree: String,
+        opts: &BuildOptions,
+    ) -> Result<Self> {
+        let entries = repo.ls_tree(&tree)?;
         let (files, stats) = analyze_entries(repo, &entries, opts)?;
         Ok(Self::from_files(commit, opts.parser_version, files, stats))
     }
@@ -98,7 +115,14 @@ impl Graph {
         new_commit: &str,
         opts: &BuildOptions,
     ) -> Result<()> {
-        let new_commit = repo.resolve_commit(Some(new_commit))?;
+        // 调用方已传入规范 40/64 位十六进制提交号时省掉一次 `git rev-parse`，
+        // 由后续 `diff-tree` 的 `<commit>^{commit}` 一并校验提交有效性与类型。
+        let fast_oid = is_full_oid(new_commit);
+        let new_commit = if fast_oid {
+            new_commit.to_string()
+        } else {
+            repo.resolve_commit(Some(new_commit))?
+        };
         if self.parser_version != opts.parser_version {
             *self = Self::build_with(repo, &new_commit, opts)?;
             return Ok(());
@@ -110,7 +134,24 @@ impl Graph {
             return Ok(());
         }
 
-        let deltas = repo.diff_tree(&self.commit, &new_commit)?;
+        let target = if fast_oid {
+            format!("{new_commit}^{{commit}}")
+        } else {
+            new_commit.clone()
+        };
+        let deltas = repo.diff_tree(&self.commit, &target).map_err(|e| {
+            if fast_oid
+                && e.code == "git"
+                && (e.message.contains("ambiguous argument")
+                    || e.message.contains("unknown revision")
+                    || e.message.contains("expected commit type")
+                    || e.message.contains("bad object"))
+            {
+                crate::Error::new("no_commit", format!("找不到提交：{new_commit}"))
+            } else {
+                e
+            }
+        })?;
         let mut changed = Vec::new();
         let mut removed_paths = Vec::new();
         for d in deltas {

@@ -462,8 +462,8 @@ fn collect_main_deletions_and_sigs(
         let mut has_sig_candidate = false;
         for &i in &idxs {
             for (name, list) in &uses[i] {
-                let has_defs = !main_graph.defs_of(name).is_empty();
-                let has_refs = !main_graph.refs_of(name).is_empty();
+                let has_defs = main_graph.has_def(name);
+                let has_refs = main_graph.has_ref(name);
                 if !has_defs && !has_refs {
                     missing_on_main.insert(name.as_str());
                 }

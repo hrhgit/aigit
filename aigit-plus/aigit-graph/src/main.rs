@@ -68,8 +68,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         aigit_plugin_kit::out::line(out);
         return Ok(());
     }
-    let commit = repo.resolve_commit(cli.commit.as_deref())?;
-    let graph = Graph::build(&repo, &commit)?;
+    let graph = Graph::build_opt(&repo, cli.commit.as_deref())?;
     let res = if cli.all {
         graph.query_all(&cli.names)
     } else {

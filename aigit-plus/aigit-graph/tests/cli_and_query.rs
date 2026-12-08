@@ -169,6 +169,72 @@ fn same_name_across_files_matches_all_defs_and_incremental_update_matches_full()
             .iter()
             .any(|r| r.path == "src/top.rs" && r.kind == RefKind::Call && r.lines == vec![4])
     );
+
+    // 存在性查询（不复制 Vec）与 defs_of / refs_of 语义一致。
+    assert!(g2_inc.has_def("compute"));
+    assert!(g2_inc.has_ref("compute"));
+    assert!(g2_inc.has_symbol("compute"));
+    assert!(g2_inc.has_def("top"));
+    assert!(!g2_inc.has_ref("top"));
+    assert!(g2_inc.has_symbol("top"));
+    assert!(!g2_inc.has_def("no_such_symbol_xyz"));
+    assert!(!g2_inc.has_ref("no_such_symbol_xyz"));
+    assert!(!g2_inc.has_symbol("no_such_symbol_xyz"));
+}
+
+#[test]
+fn resolve_commit_and_tree_and_fast_oid_update_validate_inputs() {
+    let lab = Lab::new("resolve-and-fast-oid");
+    let wt = lab.connect("w");
+    let c1 = lab.git(&lab.repo(), &["rev-parse", common::MAIN]);
+    let t1 = lab.git(&lab.repo(), &["rev-parse", &format!("{c1}^{{tree}}")]);
+
+    lab.write(&wt, "src/added.rs", "pub fn fast_oid_fn() -> i32 { 7 }\n");
+    let c2 = lab.land(&wt);
+    let t2 = lab.git(&lab.repo(), &["rev-parse", &format!("{c2}^{{tree}}")]);
+
+    let repo = lab.graph_repo();
+    assert_eq!(
+        repo.resolve_commit_and_tree(Some(&c1)).unwrap(),
+        (c1.clone(), t1.clone())
+    );
+    assert_eq!(
+        repo.resolve_commit_and_tree(None).unwrap(),
+        (c2.clone(), t2.clone())
+    );
+    // 树对象号、区间写法、选项前缀、缺失引用均明确报 no_commit。
+    for bad in [&t1, "HEAD~1..HEAD", "-badflag", "no_such_ref_999", ""] {
+        let err = repo.resolve_commit_and_tree(Some(bad)).unwrap_err();
+        assert_eq!(err.code, "no_commit", "input={bad:?} err={err:?}");
+    }
+
+    // update_in_place_with 传入规范 40 位提交号走快路径（等价于符号修订号），
+    // 且对不存在的 40 位号或树对象号显式报 no_commit。
+    let g1 = Graph::build(&repo, &c1).unwrap();
+    let g2_fast = g1.update(&repo, &c2).unwrap();
+    let g2_sym = g1.update(&repo, common::MAIN).unwrap();
+    assert_eq!(g2_fast.commit, c2);
+    assert_eq!(g2_fast.files, g2_sym.files);
+    assert!(g2_fast.has_def("fast_oid_fn"));
+    assert!(!g1.has_def("fast_oid_fn"));
+
+    // 同提交快路径无改动、统计清零。
+    let mut g2_same = g2_fast.clone();
+    g2_same.update_in_place(&repo, &c2).unwrap();
+    assert_eq!(g2_same.stats.parsed_blobs, 0);
+    assert_eq!(g2_same.stats.cache_hits, 0);
+
+    let bad_zero = "0000000000000000000000000000000000000000";
+    assert_eq!(
+        g1.update(&repo, bad_zero).unwrap_err().code,
+        "no_commit",
+        "nonexistent 40-hex oid must fail"
+    );
+    assert_eq!(
+        g1.update(&repo, &t2).unwrap_err().code,
+        "no_commit",
+        "tree oid must not be accepted as commit"
+    );
 }
 
 #[test]

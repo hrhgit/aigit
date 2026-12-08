@@ -231,7 +231,7 @@ pub fn code_lines(repo: &Repo, g: &Graph, commit: &str, names: &[&str]) -> Resul
 pub fn present(repo: &Repo, g: &Graph, commit: &str, names: &[&str]) -> Result<HashSet<String>> {
     let mut res: HashSet<String> = names
         .iter()
-        .filter(|n| !g.defs_of(n).is_empty() || !g.refs_of(n).is_empty())
+        .filter(|n| g.has_symbol(n))
         .map(|n| n.to_string())
         .collect();
     let rest: Vec<&str> = names
