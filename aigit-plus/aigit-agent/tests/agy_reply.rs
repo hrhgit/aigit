@@ -2,7 +2,7 @@
 //! for the Antigravity (`agy`) host adapter.
 
 use aigit_agent::{
-    contract::{HookEvent, Host, Moment, Reply, TurnEnd},
+    contract::{HookEvent, Host, Moment, Reply, TurnEnd, TurnOutcome},
     hosts::agy::Agy,
 };
 use serde_json::{Value, json};
@@ -37,9 +37,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             cwd: None,
             tool: None,
             turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-                settled: Some(false),
+                outcome: TurnOutcome::Normal,
                 background: Some(true),
-                failed: false,
                 can_continue: true,
                 continued: false,
             }),
@@ -67,9 +66,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         cwd: Some(PathBuf::from("/workspace/project")),
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-            settled: Some(true),
+            outcome: TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: false,
         }),

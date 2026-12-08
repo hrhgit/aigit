@@ -1,6 +1,6 @@
 //! Lifecycle, stop, unrelated, and validation parse tests for the Claude Code host adapter.
 
-use aigit_agent::contract::{Host, Moment, Output, Reply, TurnEnd};
+use aigit_agent::contract::{Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
 use aigit_agent::hosts::claude::Claude;
 use serde_json::json;
 use std::path::Path;
@@ -109,9 +109,8 @@ fn parse_stop_variants() {
     assert_eq!(
         active_bg.turn_end,
         Some(TurnEnd {
-            settled: Some(false),
+            outcome: TurnOutcome::Normal,
             background: Some(true),
-            failed: false,
             can_continue: true,
             continued: true,
         })
@@ -143,9 +142,8 @@ fn parse_stop_variants() {
     assert_eq!(
         settled.turn_end,
         Some(TurnEnd {
-            settled: Some(true),
+            outcome: TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -166,9 +164,8 @@ fn parse_stop_variants() {
     assert_eq!(
         legacy.turn_end,
         Some(TurnEnd {
-            settled: None,
+            outcome: TurnOutcome::Normal,
             background: None,
-            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -216,9 +213,8 @@ fn parse_unrelated_hooks_return_none() {
     assert_eq!(
         stop_failure.turn_end,
         Some(TurnEnd {
-            settled: Some(false),
+            outcome: TurnOutcome::Failed,
             background: None,
-            failed: true,
             can_continue: false,
             continued: false,
         })

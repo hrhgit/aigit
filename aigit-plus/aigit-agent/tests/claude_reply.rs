@@ -1,7 +1,7 @@
 //! Reply capability (`can_reply`) and rendering (`render`) tests
 //! for the Claude Code host adapter.
 
-use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd};
+use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
 use aigit_agent::hosts::claude::Claude;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -39,9 +39,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         cwd: Some(PathBuf::from("/work/demo")),
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-            settled: Some(false),
+            outcome: TurnOutcome::Normal,
             background: Some(true),
-            failed: false,
             can_continue: true,
             continued: false,
         }),

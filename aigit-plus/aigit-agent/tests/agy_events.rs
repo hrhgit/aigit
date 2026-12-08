@@ -2,7 +2,7 @@
 //! for the Antigravity (`agy`) host adapter.
 
 use aigit_agent::{
-    contract::{Host, Moment, TurnEnd},
+    contract::{Host, Moment, TurnEnd, TurnOutcome},
     hosts::agy::Agy,
 };
 use serde_json::json;
@@ -150,9 +150,8 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_bg.turn_end,
         Some(TurnEnd {
-            settled: Some(false),
+            outcome: TurnOutcome::Normal,
             background: Some(true),
-            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -175,9 +174,8 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_idle.turn_end,
         Some(TurnEnd {
-            settled: Some(true),
+            outcome: TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -197,9 +195,8 @@ fn parse_stop_settled_and_continued() {
     assert_eq!(
         ev_cont.turn_end,
         Some(TurnEnd {
-            settled: Some(true),
+            outcome: TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: true,
         })
@@ -223,7 +220,7 @@ fn parse_stop_settled_and_continued() {
             "terminationReason": reason
         });
         let te = host.parse(None, &p).unwrap().unwrap().turn_end.unwrap();
-        assert_eq!(te.settled, Some(false), "{reason} should not be settled");
+        assert_eq!(te.settled(), Some(false), "{reason} should not be settled");
     }
 
     let with_err = json!({
@@ -238,7 +235,7 @@ fn parse_stop_settled_and_continued() {
             .unwrap()
             .turn_end
             .unwrap()
-            .settled,
+            .settled(),
         Some(false)
     );
 
@@ -250,7 +247,7 @@ fn parse_stop_settled_and_continued() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(missing_reason.turn_end.unwrap().settled, None);
+    assert_eq!(missing_reason.turn_end.unwrap().settled(), None);
 
     let missing_idle = host
         .parse(
@@ -263,7 +260,7 @@ fn parse_stop_settled_and_continued() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(missing_idle.turn_end.unwrap().settled, None);
+    assert_eq!(missing_idle.turn_end.unwrap().settled(), None);
 }
 
 #[test]

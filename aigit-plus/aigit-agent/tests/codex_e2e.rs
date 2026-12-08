@@ -1,7 +1,7 @@
 //! End-to-end binary hook flow and offline validation of `hosts/codex/`.
 mod common;
 
-use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd};
+use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd, TurnOutcome};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -212,9 +212,8 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert_eq!(
         events[1].turn_end,
         Some(TurnEnd {
-            settled: None,
+            outcome: TurnOutcome::Normal,
             background: None,
-            failed: false,
             can_continue: true,
             continued: false,
         })

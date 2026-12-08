@@ -7,7 +7,7 @@
 mod wake;
 
 use super::{Obj, exit_code, listed, object, opt_bool, opt_str};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, WakeCall};
+use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, TurnOutcome, WakeCall};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -156,15 +156,14 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
             .get("stop_reason")
             .and_then(Value::as_str)
             .is_some_and(super::is_failed_stop_reason);
-    let settled = if failed || background == Some(true) {
-        Some(false)
+    let outcome = if failed {
+        TurnOutcome::Failed
     } else {
-        background.map(|running| !running)
+        TurnOutcome::Normal
     };
     Ok(TurnEnd {
-        settled,
+        outcome,
         background,
-        failed,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
     })

@@ -1,7 +1,7 @@
 //! End-to-end CLI hook flow and offline validation of `hosts/claude/`.
 mod common;
 
-use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd};
+use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd, TurnOutcome};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -193,9 +193,8 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     assert_eq!(
         logged[2].turn_end,
         Some(TurnEnd {
-            settled: Some(true),
+            outcome: TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: false,
         })

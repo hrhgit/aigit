@@ -126,31 +126,63 @@ pub struct Tool {
     pub background: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// How the turn itself stopped, independent of whether background work remains.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    /// The host confirms the turn stopped normally (e.g. agy `NO_TOOL_CALL`,
+    /// dsh `completed`, Claude/Codex normal `Stop` without failure markers).
+    Normal,
+    /// The turn stopped due to an error, interruption, or limit (e.g. Claude
+    /// `StopFailure`, agy `Stop` with `error` or non-normal `terminationReason`,
+    /// Codex `Interrupt`, dsh error/abort).
+    Failed,
+    /// The host did not provide enough information to prove whether the turn
+    /// stopped normally.
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnEnd {
-    /// Whether the turn is fully settled. `Some(true)` means the host confirms
-    /// no work remains and the turn was not interrupted or failed.
-    /// `Some(false)` means the host has evidence of an error, interruption, or
-    /// active background work. `None` means the host lacks enough information.
-    /// Serde represents these states as JSON `true`, `false`, and `null`.
-    pub settled: Option<bool>,
+    /// How the turn itself stopped, orthogonal to [`Self::background`].
+    #[serde(default)]
+    pub outcome: TurnOutcome,
     /// Whether the host reports background work still running at turn end:
     /// `Some(true)` = background tasks/jobs/subagents are still running;
     /// `Some(false)` = host confirms none remain; `None` = host did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// Whether the turn stopped due to an error, interruption, or limit
-    /// (e.g. Claude `StopFailure`, agy `Stop` with `error` or non-normal
-    /// `terminationReason`, Codex `Interrupt`, dsh error/abort).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub failed: bool,
     /// The specific hook can keep this turn active by returning Continue.
     /// Some hosts report failed or post-hoc endings at the same moment.
     #[serde(default)]
     pub can_continue: bool,
     /// This turn was itself kept going by a `Reply::Continue` (Claude's
     /// `stop_hook_active`, agy's `continuationActive`).
+    #[serde(default)]
     pub continued: bool,
+}
+
+impl TurnEnd {
+    /// Whether the turn is fully settled, derived in one place from the
+    /// orthogonal [`Self::outcome`] and [`Self::background`] facts:
+    /// - `Some(false)`: the turn failed/aborted, or background work still runs;
+    /// - `Some(true)`: the turn ended normally and no background work remains;
+    /// - `None`: either fact is unknown and there is no failure/background work.
+    pub fn settled(&self) -> Option<bool> {
+        if self.outcome == TurnOutcome::Failed || self.background == Some(true) {
+            Some(false)
+        } else if self.outcome == TurnOutcome::Normal && self.background == Some(false) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the turn stopped because of an error, interruption, or limit.
+    pub fn failed(&self) -> bool {
+        self.outcome == TurnOutcome::Failed
+    }
 }
 
 /// What the core wants said back.
@@ -291,32 +323,41 @@ pub struct WakeCall<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::TurnEnd;
+    use super::{TurnEnd, TurnOutcome};
     use serde_json::json;
 
     #[test]
-    fn settled_serializes_as_true_false_or_null() {
-        for (settled, expected) in [
-            (Some(true), json!(true)),
-            (Some(false), json!(false)),
-            (None, json!(null)),
-        ] {
-            let turn_end = TurnEnd {
-                settled,
-                background: None,
-                failed: false,
+    fn settled_is_derived_from_orthogonal_outcome_and_background() {
+        let cases = [
+            (TurnOutcome::Normal, Some(false), Some(true)),
+            (TurnOutcome::Normal, Some(true), Some(false)),
+            (TurnOutcome::Normal, None, None),
+            (TurnOutcome::Failed, Some(false), Some(false)),
+            (TurnOutcome::Failed, Some(true), Some(false)),
+            (TurnOutcome::Failed, None, Some(false)),
+            (TurnOutcome::Unknown, Some(false), None),
+            (TurnOutcome::Unknown, Some(true), Some(false)),
+            (TurnOutcome::Unknown, None, None),
+        ];
+        for (outcome, background, expected) in cases {
+            let te = TurnEnd {
+                outcome,
+                background,
                 can_continue: false,
                 continued: false,
             };
-            let encoded = serde_json::to_value(turn_end).unwrap();
-            assert_eq!(encoded["settled"], expected);
+            assert_eq!(te.settled(), expected, "{outcome:?} / {background:?}");
+            assert_eq!(te.failed(), outcome == TurnOutcome::Failed);
+            let encoded = serde_json::to_value(&te).unwrap();
+            let decoded: TurnEnd = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, te);
         }
 
-        let missing_field: TurnEnd = serde_json::from_value(json!({
-            "can_continue": false,
-            "continued": false
-        }))
-        .unwrap();
-        assert_eq!(missing_field.settled, None);
+        let minimal: TurnEnd = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(minimal.outcome, TurnOutcome::Unknown);
+        assert_eq!(minimal.background, None);
+        assert_eq!(minimal.settled(), None);
+        assert!(!minimal.can_continue);
+        assert!(!minimal.continued);
     }
 }

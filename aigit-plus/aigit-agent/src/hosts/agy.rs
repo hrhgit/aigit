@@ -8,7 +8,9 @@
 mod wake;
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd, WakeCall};
+use crate::contract::{
+    HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd, TurnOutcome, WakeCall,
+};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -354,19 +356,16 @@ fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {
         Some(_) => return Err("terminationReason must be a string".into()),
     };
     let fully_idle = opt_bool(obj, "fullyIdle")?;
-    let failed = normal_reason == Some(false) || has_non_empty_error(obj);
-    let background = fully_idle.map(|idle| !idle);
-    let settled = if failed || background == Some(true) {
-        Some(false)
-    } else if normal_reason == Some(true) && background == Some(false) {
-        Some(true)
+    let outcome = if normal_reason == Some(false) || has_non_empty_error(obj) {
+        TurnOutcome::Failed
+    } else if normal_reason == Some(true) {
+        TurnOutcome::Normal
     } else {
-        None
+        TurnOutcome::Unknown
     };
     Ok(TurnEnd {
-        settled,
-        background,
-        failed,
+        outcome,
+        background: fully_idle.map(|idle| !idle),
         can_continue: true,
         continued,
     })

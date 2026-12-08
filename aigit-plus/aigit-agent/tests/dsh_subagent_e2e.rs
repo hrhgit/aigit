@@ -334,7 +334,7 @@ assert.deepEqual(rootSteered, [])
         })
     );
     assert!(!events[6].turn_end.as_ref().unwrap().can_continue);
-    assert_eq!(events[6].turn_end.as_ref().unwrap().settled, Some(false));
+    assert_eq!(events[6].turn_end.as_ref().unwrap().settled(), Some(false));
 
     // Unknown-parent child carries neither parent nor parent_is_root.
     assert_eq!(

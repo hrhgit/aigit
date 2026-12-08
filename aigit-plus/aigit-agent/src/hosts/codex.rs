@@ -3,7 +3,7 @@
 mod wake;
 
 use super::{Obj, any_bool, exit_code, listed, object};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, WakeCall};
+use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, TurnOutcome, WakeCall};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -343,17 +343,16 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
     };
     // Codex's standard Stop payload has no activity inventory. A prior tool
     // event can still provide background evidence to the core via Tool.
-    let settled = if failed || background == Some(true) {
-        Some(false)
-    } else if event_name == "Stop" && background == Some(false) {
-        Some(true)
+    let outcome = if failed {
+        TurnOutcome::Failed
+    } else if event_name == "Stop" {
+        TurnOutcome::Normal
     } else {
-        None
+        TurnOutcome::Unknown
     };
     Ok(TurnEnd {
-        settled,
+        outcome,
         background,
-        failed,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
     })

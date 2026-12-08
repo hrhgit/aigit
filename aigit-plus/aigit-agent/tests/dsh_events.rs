@@ -210,7 +210,7 @@ fn parse_subagent_lineage_and_end_variants() {
         })
     );
     let stopping_end = stopping.turn_end.as_ref().unwrap();
-    assert_eq!(stopping_end.settled, Some(true));
+    assert_eq!(stopping_end.settled(), Some(true));
     assert!(stopping_end.can_continue);
     assert!(Dsh.can_reply(
         &stopping,
@@ -253,7 +253,7 @@ fn parse_subagent_lineage_and_end_variants() {
             Some(SubagentMoment::End)
         );
         let turn_end = post_hoc.turn_end.as_ref().unwrap();
-        assert_eq!(turn_end.settled, Some(false));
+        assert_eq!(turn_end.settled(), Some(false));
         assert!(!turn_end.can_continue);
         assert!(!Dsh.can_reply(
             &post_hoc,
@@ -368,9 +368,8 @@ fn parse_turn_end_settled_and_continued_variants() {
     assert_eq!(
         settled.turn_end.unwrap(),
         aigit_agent::contract::TurnEnd {
-            settled: Some(true),
+            outcome: aigit_agent::contract::TurnOutcome::Normal,
             background: Some(false),
-            failed: false,
             can_continue: true,
             continued: false,
         }
@@ -393,7 +392,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         .unwrap()
         .turn_end
         .unwrap();
-    assert_eq!(bg_running.settled, Some(false));
+    assert_eq!(bg_running.settled(), Some(false));
     assert!(bg_running.continued);
     assert!(bg_running.can_continue);
 
@@ -417,7 +416,7 @@ fn parse_turn_end_settled_and_continued_variants() {
             .turn_end
             .unwrap();
         assert_eq!(
-            cut_short.settled,
+            cut_short.settled(),
             Some(false),
             "reason {reason} must not be settled"
         );
@@ -429,7 +428,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         .parse(Some("turn-end"), &json!({"stop_reason": "completed"}))
         .unwrap()
         .unwrap();
-    assert_eq!(unknown.turn_end.unwrap().settled, None);
+    assert_eq!(unknown.turn_end.unwrap().settled(), None);
 
     let incomplete_activity = Dsh
         .parse(
@@ -441,7 +440,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(incomplete_activity.turn_end.unwrap().settled, None);
+    assert_eq!(incomplete_activity.turn_end.unwrap().settled(), None);
 }
 
 #[test]

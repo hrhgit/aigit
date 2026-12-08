@@ -1,6 +1,6 @@
 //! Lifecycle, subagent, stop, unrelated, and validation parse tests for the Codex host adapter.
 
-use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd};
+use aigit_agent::contract::{HookEvent, Host, Moment, Output, Reply, TurnEnd, TurnOutcome};
 use aigit_agent::hosts::codex::Codex;
 use serde_json::json;
 use std::path::PathBuf;
@@ -86,21 +86,21 @@ fn parse_subagent_identity_and_previous_event_logs() {
         Some("reviewer")
     );
 
-    // Older event logs do not contain hook_name, subagent, or can_continue.
+    // Event logs may omit optional fields like hook_name, subagent, or can_continue.
     let old_log = json!({
         "host": "codex",
         "moment": "turn_end",
         "session": "thr-parent",
         "cwd": "/work/repo",
         "tool": null,
-        "turn_end": {"settled": true, "continued": false},
+        "turn_end": {"outcome": "normal", "background": false, "continued": false},
         "raw": {}
     });
     let restored: HookEvent = serde_json::from_value(old_log).unwrap();
     assert_eq!(restored.hook_name, "");
     assert_eq!(restored.subagent, None);
     let restored_turn_end = restored.turn_end.unwrap();
-    assert_eq!(restored_turn_end.settled, Some(true));
+    assert_eq!(restored_turn_end.settled(), Some(true));
     assert!(!restored_turn_end.can_continue);
 }
 
@@ -125,9 +125,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: None,
+            outcome: TurnOutcome::Normal,
             background: None,
-            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -145,9 +144,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: None,
+            outcome: TurnOutcome::Normal,
             background: None,
-            failed: false,
             can_continue: true,
             continued: true,
         })
@@ -163,9 +161,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
-            settled: Some(false),
+            outcome: TurnOutcome::Failed,
             background: None,
-            failed: true,
             can_continue: true,
             continued: false,
         })
@@ -178,7 +175,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(stop_with_error.turn_end.unwrap().settled, Some(false));
+    assert_eq!(stop_with_error.turn_end.unwrap().settled(), Some(false));
 
     let stop_with_background = host
         .parse(
@@ -190,7 +187,10 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(stop_with_background.turn_end.unwrap().settled, Some(false));
+    assert_eq!(
+        stop_with_background.turn_end.unwrap().settled(),
+        Some(false)
+    );
 
     let stop_not_idle = host
         .parse(
@@ -199,7 +199,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(stop_not_idle.turn_end.unwrap().settled, Some(false));
+    assert_eq!(stop_not_idle.turn_end.unwrap().settled(), Some(false));
 
     // A complete empty activity inventory is affirmative evidence. The current
     // Codex Stop schema does not provide one, so ordinary Stop remains unknown.
@@ -214,7 +214,7 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stop_with_idle_inventory.turn_end.unwrap().settled,
+        stop_with_idle_inventory.turn_end.unwrap().settled(),
         Some(true)
     );
 
@@ -265,7 +265,10 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         .unwrap()
         .unwrap();
     assert_eq!(interrupted.moment, Moment::TurnEnd);
-    assert_eq!(interrupted.turn_end.as_ref().unwrap().settled, Some(false));
+    assert_eq!(
+        interrupted.turn_end.as_ref().unwrap().settled(),
+        Some(false)
+    );
     let continue_reply = Reply::Continue {
         reason: "retry".into(),
     };

@@ -8,7 +8,7 @@
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, TurnEnd, WakeCall,
+    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, TurnEnd, TurnOutcome, WakeCall,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -189,13 +189,12 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
     } else {
         None
     };
-    let failed = reason_settled == Some(false) || aborted == Some(true) || has_error;
-    let settled = if failed || background == Some(true) {
-        Some(false)
-    } else if reason_settled == Some(true) && background == Some(false) {
-        Some(true)
+    let outcome = if reason_settled == Some(false) || aborted == Some(true) || has_error {
+        TurnOutcome::Failed
+    } else if reason_settled == Some(true) {
+        TurnOutcome::Normal
     } else {
-        None
+        TurnOutcome::Unknown
     };
     let can_continue = match obj.get("dsh_event").and_then(Value::as_str) {
         Some("agent/turn-stopping") => true,
@@ -206,9 +205,8 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
         }
     };
     Ok(TurnEnd {
-        settled,
+        outcome,
         background,
-        failed,
         can_continue,
         continued,
     })

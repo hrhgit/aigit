@@ -58,8 +58,8 @@ fn subagent_end(call: &Call, state: &mut DirState) -> Reply {
 /// main still there), unless the turn was already kept going once.
 fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     let turn_end = call.event.turn_end.as_ref();
-    let settled = turn_end.and_then(|t| t.settled);
-    let failed = turn_end.is_some_and(|t| t.failed);
+    let settled = turn_end.and_then(crate::contract::TurnEnd::settled);
+    let failed = turn_end.is_some_and(crate::contract::TurnEnd::failed);
     let host_bg = turn_end.and_then(|t| t.background);
     // When the host explicitly reports whether background work is still running,
     // trust it (so a finished command does not stay blocked by a `hold` that is
