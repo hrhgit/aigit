@@ -72,6 +72,18 @@ fn parse_args(raw: &[String]) -> Option<Args> {
     })
 }
 
+/// 合并完成后写遥测记录：失败只往 stderr 发警告，不影响合并结果和退出码。
+fn warn_log(repo: Option<&Repo>, rec: &Record) {
+    if let Some(repo) = repo
+        && let Err(e) = record::append(repo, rec)
+    {
+        eprintln!(
+            "{NAME} driver：警告：写记录失败（{}）：{}",
+            rec.path, e.message
+        );
+    }
+}
+
 /// 合一个文件。合好了是 `true`。
 fn merge(a: &Args) -> Result<bool> {
     let cwd = std::env::current_dir()?;
@@ -93,7 +105,7 @@ fn merge(a: &Args) -> Result<bool> {
                 binary: true,
                 ..new_record()
             };
-            record::append(&repo, &rec)?;
+            warn_log(Some(&repo), &rec);
         }
         return Ok(false);
     }
@@ -115,7 +127,6 @@ fn merge(a: &Args) -> Result<bool> {
         return Ok(true);
     }
     let repo = Repo::discover(&cwd, true).ok();
-    let log = |rec: &Record| repo.as_ref().map_or(Ok(()), |r| record::append(r, rec));
     let cfg = config(repo.as_ref());
     let mut rec = new_record();
     if let Some(template) = &cfg.tool {
@@ -123,7 +134,7 @@ fn merge(a: &Args) -> Result<bool> {
         rec.tool = Some((tool::name(template), result, said));
         if result == "merged" {
             rec.by = Some("tool");
-            log(&rec)?;
+            warn_log(repo.as_ref(), &rec);
             return Ok(true);
         }
         // 工具可能在 `%A` 里留了半截结果：放回原样，再用内置规则。
@@ -149,6 +160,6 @@ fn merge(a: &Args) -> Result<bool> {
     if solved.left == 0 {
         rec.by = Some("inserts");
     }
-    log(&rec)?;
+    warn_log(repo.as_ref(), &rec);
     Ok(solved.left == 0)
 }
