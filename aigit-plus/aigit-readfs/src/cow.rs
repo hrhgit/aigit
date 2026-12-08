@@ -5,11 +5,10 @@
 
 use crate::layers::{TREE, WHITEOUTS};
 use crate::record::key;
-use crate::slots::io_error;
+use crate::slots::{Lock, io_error};
 use crate::whiteouts::Whiteouts;
 use crate::{Error, Result};
 use serde::Serialize;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// 上层比下层改了什么。路径相对根、用 `/` 分隔。
@@ -54,7 +53,7 @@ fn walk_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Resul
 pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 占住层目录：建好，锁上。别人挂着时报 `busy`。下层和层目录不能互相套着。
-pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, File)> {
+pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, Lock)> {
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
     if !lower.is_dir() {
         return Err(Error::new("io", format!("{} 不是目录", lower.display())));

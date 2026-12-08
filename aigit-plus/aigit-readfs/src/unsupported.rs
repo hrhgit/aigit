@@ -28,6 +28,10 @@ pub fn is_mounted(_mountpoint: &Path) -> Result<bool> {
     Err(unsupported())
 }
 
+pub fn mounted_under(_base: &Path) -> Result<Vec<PathBuf>> {
+    Err(unsupported())
+}
+
 pub fn force_unmount(_mountpoint: &Path) -> Result<()> {
     Err(unsupported())
 }

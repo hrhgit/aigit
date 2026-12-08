@@ -4,19 +4,25 @@
 //! 号还在（打开着的文件还能用），只是不再对应路径。以后加写时复制时，换的是“路径在哪
 //! 一层”，这张表不用变。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// 原目录自己的编号，FUSE 规定是 1。
 pub const ROOT: u64 = 1;
 
+/// `lookups == 0` 的预分配提示节点（来自 `readdir`）最多留多少个。
+/// 内核不会为未 `lookup` 过的目录项发 `forget`，必须设上限避免内存与 `rename` 扫描无界增长。
+const MAX_HINTS: usize = 16_384;
+
 #[derive(Debug)]
 struct Node {
     /// 相对原目录的路径；删掉、被改名盖掉以后是 `None`。
     path: Option<PathBuf>,
-    /// 内核手里还有几次引用，到 0 就忘掉。
+    /// 内核手里还有几次引用，到 0 就忘掉（`readdir` 预分配的提示节点初始为 0）。
     lookups: u64,
+    /// 最近一次作为 `lookups == 0` 提示节点被访问的序号（用于 LRU 淘汰）。
+    hint_tick: u64,
 }
 
 #[derive(Debug)]
@@ -24,6 +30,10 @@ struct Inner {
     by_ino: HashMap<u64, Node>,
     by_path: HashMap<PathBuf, u64>,
     next: u64,
+    hint_cap: usize,
+    hint_count: usize,
+    hint_tick: u64,
+    hint_queue: VecDeque<(u64, u64)>,
 }
 
 /// 编号表。
@@ -34,22 +44,31 @@ pub struct Nodes {
 
 impl Default for Nodes {
     fn default() -> Self {
+        Self::with_hint_cap(MAX_HINTS)
+    }
+}
+
+impl Nodes {
+    /// 创建可自定义 `lookups == 0` 提示节点上限的编号表。
+    pub(crate) fn with_hint_cap(hint_cap: usize) -> Self {
         let root = Node {
             path: Some(PathBuf::new()),
             lookups: u64::MAX,
+            hint_tick: 0,
         };
         let inner = Inner {
             by_ino: HashMap::from([(ROOT, root)]),
             by_path: HashMap::from([(PathBuf::new(), ROOT)]),
             next: ROOT + 1,
+            hint_cap,
+            hint_count: 0,
+            hint_tick: 0,
+            hint_queue: VecDeque::new(),
         };
         Self {
             inner: Mutex::new(inner),
         }
     }
-}
-
-impl Nodes {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -61,19 +80,34 @@ impl Nodes {
 
     /// 取 `path` 对应的合成编号（没有就预分配一个，`lookups = 0`），不增加内核引用计数。
     /// 供 `readdir` 返回与 `lookup`/`getattr` 一致的 `d_ino == st_ino`。
+    /// `lookups == 0` 节点受 `hint_cap` 上限约束，超出时按 LRU 淘汰最久未用的条目。
     pub fn ino_for(&self, path: &Path) -> u64 {
         let mut inner = self.lock();
         if let Some(&ino) = inner.by_path.get(path) {
+            if inner.by_ino.get(&ino).is_some_and(|n| n.lookups == 0) {
+                let tick = touch_hint(&mut inner, ino);
+                if let Some(node) = inner.by_ino.get_mut(&ino) {
+                    node.hint_tick = tick;
+                }
+                compact_hints(&mut inner);
+            }
             return ino;
         }
         let ino = inner.next;
         inner.next += 1;
+        if inner.hint_cap == 0 {
+            return ino;
+        }
+        let tick = touch_hint(&mut inner, ino);
         let node = Node {
             path: Some(path.to_path_buf()),
             lookups: 0,
+            hint_tick: tick,
         };
         inner.by_ino.insert(ino, node);
         inner.by_path.insert(path.to_path_buf(), ino);
+        inner.hint_count += 1;
+        evict_hints(&mut inner);
         ino
     }
 
@@ -81,8 +115,15 @@ impl Nodes {
     pub fn lookup(&self, path: &Path) -> u64 {
         let mut inner = self.lock();
         if let Some(&ino) = inner.by_path.get(path) {
-            if let Some(node) = inner.by_ino.get_mut(&ino) {
+            let was_hint = if let Some(node) = inner.by_ino.get_mut(&ino) {
+                let was_hint = node.lookups == 0;
                 node.lookups = node.lookups.saturating_add(1);
+                was_hint
+            } else {
+                false
+            };
+            if was_hint {
+                inner.hint_count -= 1;
             }
             return ino;
         }
@@ -91,6 +132,7 @@ impl Nodes {
         let node = Node {
             path: Some(path.to_path_buf()),
             lookups: 1,
+            hint_tick: 0,
         };
         inner.by_ino.insert(ino, node);
         inner.by_path.insert(path.to_path_buf(), ino);
@@ -106,12 +148,16 @@ impl Nodes {
         let Some(node) = inner.by_ino.get_mut(&ino) else {
             return;
         };
+        let was_hint = node.lookups == 0;
         node.lookups = node.lookups.saturating_sub(n);
         if node.lookups > 0 {
             return;
         }
         let path = node.path.take();
         inner.by_ino.remove(&ino);
+        if was_hint {
+            inner.hint_count -= 1;
+        }
         if let Some(path) = path
             && inner.by_path.get(&path) == Some(&ino)
         {
@@ -150,7 +196,11 @@ impl Nodes {
             inner.by_path.remove(old);
         }
         for (_, new, ino) in moved {
-            inner.by_path.insert(new.clone(), ino);
+            if let Some(old_ino) = inner.by_path.insert(new.clone(), ino)
+                && old_ino != ino
+            {
+                detach_ino_locked(&mut inner, old_ino);
+            }
             if let Some(node) = inner.by_ino.get_mut(&ino) {
                 node.path = Some(new);
             }
@@ -176,7 +226,11 @@ impl Nodes {
             inner.by_path.remove(old);
         }
         for (_, new, ino) in moved {
-            inner.by_path.insert(new.clone(), ino);
+            if let Some(old_ino) = inner.by_path.insert(new.clone(), ino)
+                && old_ino != ino
+            {
+                detach_ino_locked(&mut inner, old_ino);
+            }
             if let Some(node) = inner.by_ino.get_mut(&ino) {
                 node.path = Some(new);
             }
@@ -214,7 +268,11 @@ impl Nodes {
         }
 
         let mut mapped = 0usize;
+        let mut actual_hints = 0usize;
         for (&ino, node) in &inner.by_ino {
+            if ino != ROOT && node.lookups == 0 {
+                actual_hints += 1;
+            }
             if ino != ROOT && node.path.is_none() {
                 assert!(
                     node.lookups > 0,
@@ -232,7 +290,63 @@ impl Nodes {
             }
         }
         assert_eq!(mapped, inner.by_path.len());
+        assert_eq!(actual_hints, inner.hint_count);
+        assert!(
+            inner.hint_count <= inner.hint_cap,
+            "hint_count {} exceeded cap {}",
+            inner.hint_count,
+            inner.hint_cap
+        );
+        let q_limit = inner.hint_cap.saturating_mul(2).max(64);
+        assert!(
+            inner.hint_queue.len() <= q_limit,
+            "hint_queue {} exceeded limit {q_limit}",
+            inner.hint_queue.len()
+        );
     }
+}
+
+fn touch_hint(inner: &mut Inner, ino: u64) -> u64 {
+    inner.hint_tick = inner.hint_tick.wrapping_add(1);
+    let tick = inner.hint_tick;
+    inner.hint_queue.push_back((tick, ino));
+    tick
+}
+
+fn compact_hints(inner: &mut Inner) {
+    let limit = inner.hint_cap.saturating_mul(2).max(64);
+    if inner.hint_queue.len() > limit {
+        let by_ino = &inner.by_ino;
+        inner.hint_queue.retain(|&(tick, ino)| {
+            by_ino
+                .get(&ino)
+                .is_some_and(|n| n.lookups == 0 && n.hint_tick == tick)
+        });
+    }
+}
+
+fn evict_hints(inner: &mut Inner) {
+    while inner.hint_count > inner.hint_cap {
+        let Some((tick, ino)) = inner.hint_queue.pop_front() else {
+            break;
+        };
+        let live_hint = inner
+            .by_ino
+            .get(&ino)
+            .is_some_and(|n| n.lookups == 0 && n.hint_tick == tick);
+        if !live_hint {
+            continue;
+        }
+        if let Some(node) = inner.by_ino.remove(&ino) {
+            inner.hint_count -= 1;
+            if let Some(path) = node.path
+                && inner.by_path.get(&path) == Some(&ino)
+            {
+                inner.by_path.remove(&path);
+            }
+        }
+    }
+    compact_hints(inner);
 }
 
 fn rebase(path: &Path, from: &Path, to: &Path) -> PathBuf {
@@ -244,18 +358,23 @@ fn rebase(path: &Path, from: &Path, to: &Path) -> PathBuf {
     }
 }
 
+fn detach_ino_locked(inner: &mut Inner, ino: u64) {
+    if let Some(node) = inner.by_ino.get_mut(&ino) {
+        if node.lookups == 0 && ino != ROOT {
+            inner.by_ino.remove(&ino);
+            inner.hint_count -= 1;
+        } else {
+            node.path = None;
+        }
+    }
+}
+
 fn remove_locked(inner: &mut Inner, path: &Path) {
     if path.as_os_str().is_empty() {
         return;
     }
-    if let Some(ino) = inner.by_path.remove(path)
-        && let Some(node) = inner.by_ino.get_mut(&ino)
-    {
-        if node.lookups == 0 && ino != ROOT {
-            inner.by_ino.remove(&ino);
-        } else {
-            node.path = None;
-        }
+    if let Some(ino) = inner.by_path.remove(path) {
+        detach_ino_locked(inner, ino);
     }
 }
 

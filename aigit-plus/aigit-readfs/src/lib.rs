@@ -143,7 +143,7 @@ pub struct Mount {
     // 放在 `session` 后面：先卸载，再放开挂载点的锁。
     slot: slots::Slot,
     // 写时复制时层目录的锁，最后放开。
-    _layer_lock: Option<std::fs::File>,
+    _layer_lock: Option<slots::Lock>,
 }
 
 impl Mount {

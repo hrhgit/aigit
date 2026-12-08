@@ -16,11 +16,25 @@ use std::time::{Duration, Instant};
 /// 同一个目录最多同时挂几次。
 const MAX_SLOTS: u32 = 64;
 
+/// 持有的排他文件锁。丢掉前显式 `unlock()`：
+///
+/// Linux 的 `flock` 绑在打开文件描述上。如果同进程别的线程正在 `fork` 子进程，子进程在
+/// `execve` 之前短暂继承了一份文件描述符；只 `close` 不会放锁，而显式 `unlock()` 直接
+/// 解开该打开文件描述的锁，不会被未完成 `execve` 的子进程拖住。
+#[derive(Debug)]
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// 占住的一个挂载点。锁跟着它走，丢掉就放开。
 #[derive(Debug)]
 pub struct Slot {
     pub mountpoint: PathBuf,
-    _lock: File,
+    _lock: Lock,
 }
 
 /// 给 `source`（已经是绝对路径）找一个挂载点并占住；上次没卸掉的先卸掉。
@@ -64,24 +78,18 @@ pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Sl
 }
 
 /// 卸掉 `base` 下所有没人在用却还挂着的挂载点，返回卸了哪些。
+///
+/// 单次读 `/proc/self/mountinfo` 筛出位于 `base` 下的挂载点，再只对它们检锁，
+/// 避免对着永不删除的历史 `.lock` 逐个重读 `mountinfo`。
 pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(base) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_error(base, e)),
-    };
+    let mounted = imp::mounted_under(base)?;
     let mut cleaned = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| io_error(base, e))?.path();
-        if path.extension().is_none_or(|ext| ext != "lock") {
+    for mountpoint in mounted {
+        let lock = lock_path(&mountpoint);
+        if !lock.exists() {
             continue;
         }
-        let mountpoint = path.with_extension("");
-        // 先看挂没挂着，没挂的不去锁：锁一下也会让正在找挂载点的人以为有人在用，跳到下一个号。
-        if !imp::is_mounted(&mountpoint)? {
-            continue;
-        }
-        let Some(_lock) = try_lock(&path)? else {
+        let Some(_lock) = try_lock_within(&lock, Duration::ZERO)? else {
             continue;
         };
         if imp::is_mounted(&mountpoint)? {
@@ -98,15 +106,14 @@ fn lock_path(mountpoint: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// 锁上就返回文件；别人锁着，等到 `patience` 还锁着，返回 `None`。
+/// 锁上就返回守卫；别人锁着，等到 `patience` 还锁着，返回 `None`。
 ///
-/// 要等是因为锁会被短暂地多拿一会儿：别的线程这时起子进程，子进程在换成新程序之前带着
-/// 这个文件的一份，放锁的人关了自己那份，锁还在，直到子进程换完。负载重时能有几十毫秒。
-pub fn try_lock_within(path: &Path, patience: Duration) -> Result<Option<File>> {
+/// 除丢掉守卫时显式 `unlock()` 外，这里还保留短暂等待以兜底进程被强杀或并发卸载的间隙。
+pub fn try_lock_within(path: &Path, patience: Duration) -> Result<Option<Lock>> {
     let start = Instant::now();
     loop {
         if let Some(file) = try_lock(path)? {
-            return Ok(Some(file));
+            return Ok(Some(Lock(file)));
         }
         if start.elapsed() >= patience {
             return Ok(None);
@@ -173,5 +180,26 @@ mod tests {
         assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
         assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
         assert_eq!(lock_path(Path::new("/t/x-1")), PathBuf::from("/t/x-1.lock"));
+    }
+
+    #[test]
+    fn lock_drop_releases_even_when_fd_is_cloned() {
+        let dir = std::env::temp_dir().join(format!("aigit-readfs-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layer.lock");
+
+        let lock = try_lock_within(&path, Duration::ZERO).unwrap().unwrap();
+        // `try_clone` 共享同一个打开文件描述，模拟同进程另一线程 `fork` 后、`execve` 前的继承。
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(try_lock(&path).unwrap().is_none());
+
+        drop(lock);
+        // 即使继承的 fd 尚未关闭，显式 unlock 已经立刻释放锁，不报 busy。
+        let again = try_lock(&path).unwrap();
+        assert!(again.is_some());
+        drop(again);
+        drop(inherited);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

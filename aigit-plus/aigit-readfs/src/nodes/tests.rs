@@ -367,3 +367,49 @@ fn ino_for_matches_lookup_without_bumping_refcount() {
     assert_eq!(n.len(), 1);
     n.assert_invariants();
 }
+
+#[test]
+fn ino_for_hints_evict_lru_and_stay_bounded() {
+    let n = Nodes::with_hint_cap(4);
+    let a = n.ino_for(Path::new("a"));
+    let b = n.ino_for(Path::new("b"));
+    let c = n.ino_for(Path::new("c"));
+    let d = n.ino_for(Path::new("d"));
+    assert_eq!(n.len(), 5); // ROOT + 4 hints
+
+    // 再次访问 `a` 刷新其 LRU 顺序；随后把 `b` 提升为 lookup(1)，不再占提示配额。
+    assert_eq!(n.ino_for(Path::new("a")), a);
+    assert_eq!(n.lookup(Path::new("b")), b);
+    // 此时只有 3 个提示（c, d, a）+ 1 个 lookup（b）；新增 2 个提示应只淘汰最旧的 `c`。
+    let e = n.ino_for(Path::new("e"));
+    let f = n.ino_for(Path::new("f"));
+    assert_eq!(n.path(c), None, "最久未用的提示节点 c 应被淘汰");
+    assert_eq!(n.path(a).as_deref(), Some(Path::new("a")));
+    assert_eq!(n.path(b).as_deref(), Some(Path::new("b")));
+    assert_eq!(n.path(d).as_deref(), Some(Path::new("d")));
+    assert_eq!(n.path(e).as_deref(), Some(Path::new("e")));
+    assert_eq!(n.path(f).as_deref(), Some(Path::new("f")));
+    assert_eq!(n.len(), 6); // ROOT + b(lookup) + 4 hints
+    n.assert_invariants();
+
+    // 大量只走 readdir 的条目不会导致表或队列无界膨胀。
+    for i in 0..500 {
+        let p = PathBuf::from(format!("dir/file-{i}"));
+        let _ = n.ino_for(&p);
+    }
+    assert_eq!(n.len(), 6); // ROOT + b(lookup) + 4 hints
+    assert_eq!(n.path(b).as_deref(), Some(Path::new("b")));
+    n.assert_invariants();
+
+    // 反复碰同一个提示节点也不会撑大队列。
+    let hot = Path::new("dir/file-499");
+    let hot_ino = n.ino_for(hot);
+    for _ in 0..300 {
+        assert_eq!(n.ino_for(hot), hot_ino);
+    }
+    n.assert_invariants();
+
+    n.forget(b, 1);
+    assert_eq!(n.len(), 5); // ROOT + 4 hints
+    n.assert_invariants();
+}

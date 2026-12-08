@@ -143,3 +143,83 @@ fn sigterm_unmounts_cleanly_without_dangling_mount() {
     assert_eq!(status.code(), Some(143), "应返回 128+SIGTERM：{status:?}");
     assert!(!mounted(&mp), "SIGTERM 后必须干净卸载，不应残留挂载点");
 }
+
+/// `$TMPDIR` 含符号链接时，`base_dir()` 必须规范化，使挂载点与 `/proc/self/mountinfo` 对得上，
+/// 进程被强杀后 `clean` 能识别并卸掉残留挂载点。
+#[cfg(unix)]
+#[test]
+fn symlinked_tmpdir_cleans_stale_mounts() {
+    if !fuse_or_skip("symlinked_tmpdir_cleans_stale_mounts") {
+        return;
+    }
+    let lab = Scratch::new("symtmp");
+    let src = lab.path("src");
+    lab.write("src/a.txt", "a\n");
+    let real_tmp = lab.path("real-tmp");
+    std::fs::create_dir_all(&real_tmp).unwrap();
+    let link_tmp = lab.path("link-tmp");
+    std::os::unix::fs::symlink(&real_tmp, &link_tmp).unwrap();
+    let canon_tmp = std::fs::canonicalize(&real_tmp).unwrap();
+
+    let note = lab.path("mountpoint.txt");
+    let pid = lab.path("pid.txt");
+    let script = format!(
+        "echo $$ > '{}'; echo \"$AIGIT_READFS_MOUNT\" > '{}'; exec sleep 30",
+        pid.display(),
+        note.display()
+    );
+    let mut child = readfs()
+        .env("TMPDIR", &link_tmp)
+        .arg("run")
+        .arg("--dir")
+        .arg(&src)
+        .args(["--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mp = loop {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && text.ends_with('\n')
+        {
+            break std::path::PathBuf::from(text.trim());
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "命令没起来");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        mp.starts_with(&canon_tmp),
+        "挂载点应落在规范路径 {} 下，实际为 {}",
+        canon_tmp.display(),
+        mp.display()
+    );
+    assert!(mounted(&mp));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(mounted(&mp));
+
+    let out = readfs()
+        .env("TMPDIR", &link_tmp)
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cleaned = json["cleaned"].as_array().unwrap();
+    assert!(
+        cleaned
+            .iter()
+            .any(|v| v.as_str() == Some(mp.to_str().unwrap())),
+        "符号链接 TMPDIR 下的残留挂载点必须被 clean 卸掉：{json}"
+    );
+    assert!(!mounted(&mp));
+
+    if let Ok(pid) = std::fs::read_to_string(&pid) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.trim()])
+            .status();
+    }
+}

@@ -49,26 +49,46 @@ pub fn check() -> Result<()> {
 }
 
 /// 每个用户一份放挂载点的目录，只有自己能进。
+/// 规范化路径：`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上。
 pub fn base_dir() -> Result<PathBuf> {
     // SAFETY: geteuid 不会失败，也不碰内存。
     let uid = unsafe { libc::geteuid() };
     let base = std::env::temp_dir().join(format!("aigit-readfs-{uid}"));
     match std::fs::DirBuilder::new().mode(0o700).create(&base) {
-        Ok(()) => Ok(base),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(base),
-        Err(e) => Err(crate::slots::io_error(&base, e)),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(crate::slots::io_error(&base, e)),
     }
+    let canon = std::fs::canonicalize(&base).map_err(|e| crate::slots::io_error(&base, e))?;
+    if !canon.is_dir() {
+        return Err(Error::new("io", format!("{} 不是目录", canon.display())));
+    }
+    Ok(canon)
+}
+
+fn parse_mountpoints(info: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
+    info.split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .map(|field| path_from_bytes(&unescape(field)))
 }
 
 /// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的。
 pub fn is_mounted(mountpoint: &Path) -> Result<bool> {
     let info = std::fs::read("/proc/self/mountinfo")
         .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
-    let want = mountpoint.as_os_str().as_bytes();
-    Ok(info
-        .split(|&b| b == b'\n')
-        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
-        .any(|field| unescape(field) == want))
+    Ok(parse_mountpoints(&info).any(|p| p == mountpoint))
+}
+
+/// `/proc/self/mountinfo` 里挂在 `base` 下的全部挂载点（单次读完）。
+pub fn mounted_under(base: &Path) -> Result<Vec<PathBuf>> {
+    let info = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
+    let mut found: Vec<PathBuf> = parse_mountpoints(&info)
+        .filter(|p| p.parent() == Some(base))
+        .collect();
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// mountinfo 把空格等写成 `\040` 这样的八进制。
@@ -241,10 +261,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mountinfo_escapes() {
+    fn mountinfo_escapes_and_filtering() {
         assert_eq!(unescape(br"/tmp/a\040b"), b"/tmp/a b");
         assert_eq!(unescape(br"/tmp/x\\y"), br"/tmp/x\\y");
         assert_eq!(unescape(b"/plain"), b"/plain");
+
+        let sample = b"1 0 0:1 / /tmp/base/dir-1 rw - fuse.aigit-readfs aigit-readfs rw\n\
+                       2 0 0:2 / /tmp/base/dir\\0402 rw - fuse.aigit-readfs aigit-readfs rw\n\
+                       3 0 0:3 / /tmp/base/dir-1/nested rw - fuse.aigit-readfs aigit-readfs rw\n\
+                       4 0 0:4 / /tmp/other/dir-3 rw - fuse.aigit-readfs aigit-readfs rw\n";
+        let base = Path::new("/tmp/base");
+        let under: Vec<PathBuf> = parse_mountpoints(sample)
+            .filter(|p| p.parent() == Some(base))
+            .collect();
+        assert_eq!(
+            under,
+            vec![
+                PathBuf::from("/tmp/base/dir-1"),
+                PathBuf::from("/tmp/base/dir 2")
+            ]
+        );
     }
 
     fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
