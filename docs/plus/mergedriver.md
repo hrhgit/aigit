@@ -86,7 +86,7 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 ## 记录和 `status`
 
-驱动在有冲突块时记一行，放在数据目录下的 `mergedriver/log.jsonl`：`time`、`path`、`key`、`by`（`tool`、`inserts`，没解掉是 `null`）、`solved`、`left`（内置规则解掉、留着的块数）、`binary`、`tool`（`name`，`result` 是 `merged`、`failed` 或 `missing`，`said` 它说的话）。只往后追加，一次写一整行，几个驱动同时写不互相盖掉；单文件超过 1 MiB 时轮转到 `log.jsonl.1`（只保留最近两份）。没 `aigit init` 过的仓库不记。
+驱动在有冲突块时记一行，放在数据目录下的 `mergedriver/log.jsonl`：`time`、`path`、`key`、`by`（`tool`、`inserts`，没解掉是 `null`）、`solved`、`left`（内置规则解掉、留着的块数）、`binary`、`tool`（`name`，`result` 是 `merged`、`failed` 或 `missing`，`said` 它说的话）。写入在 `log.lock` 排他锁下完成大小检查、原子改名轮转（单文件超过 1 MiB 时直接改名覆盖 `log.jsonl.1`，只保留最近两份）与单行追加，`status` 读取在共享锁下依次读 `log.jsonl.1` 和 `log.jsonl`，拿不到锁或写失败只往 stderr 发警告、不影响合并结果。没 `aigit init` 过的仓库不记。
 
 同一份冲突会被合好几次：内核算两个改动之间的冲突、算和主干的冲突、落地时做候选，各合一次，两个改动之间算时谁当我方还不一定。所以 `key` 按文件名和三边的内容算，两边对调也是同一个；数的时候同一个 `key` 只算一次，按最后一次的结果。
 
