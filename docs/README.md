@@ -12,6 +12,7 @@
 |---|---|
 | `README.md` | 目标、内核只做四件事、名词、一个模型 |
 | `storage.md` | 数据怎么存 |
+| `names.md` | 名字：主人、机器、agent 三段，存在哪、在哪里看到 |
 | `merge.md` | 合并只有一条规则；收版本、发现冲突、排队和落地、落地前问 hook |
 | `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟着主干 |
 | `main-branch.md` | `main` 分支和主干自动对齐 |
@@ -42,4 +43,7 @@
 | `test.md` | `aigit-test`：落地之后测试 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
+| `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（设计，还没做） |
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
+| `upstream.md` | `aigit-upstream`：几台机器、几个人共用一个主干（设计，还没做） |
+| `web.md` | `aigit-web`：网页总览，多机同步的前端（设计，还没做） |

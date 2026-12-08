@@ -2,15 +2,16 @@
 
 尽量用 git 自己的东西存，SQLite 只存 git 存不了的。
 
-**版本是一个普通的 git 提交。** 它的树是工作目录当时的完整内容，唯一的父提交是基线。名字是提交的作者，标题是提交说明的第一行，改动号和标签写在提交说明末尾：
+**版本是一个普通的 git 提交。** 它的树是工作目录当时的完整内容，唯一的父提交是基线。标题是提交说明的第一行。名字的主人一段是提交的作者；机器、agent 两段和改动号、标签写在提交说明末尾（名字见 `names.md`）：
 
 ```
 修登录超时
 
 Aigit-Change: 3f9a…
 Aigit-Previous: 81c0…
-Aigit-Label: agent=codex
-Aigit-Label: session=…
+Aigit-Machine: 7f3c9a… laptop
+Aigit-Agent: codex/…
+Aigit-Label: task=login
 ```
 
 所以用任何 git 工具看一个版本，看到的就是这个改动相对主干的全部差别。版本存在引用 `refs/aigit/v/<改动号>/<提交号>` 下。工作目录发的版本还写着 `Aigit-Previous`：这个目录上一次发的是哪一版（第一版没有这一行）。中心丢了版本时，靠它往回找这个目录发过、中心还有的那一版，见 `merge.md` 的“断电之后”。
@@ -36,7 +37,7 @@ Aigit-Version: <版本的提交号>
 
 **aigit 不看 `git replace`。** 它启动的每个 git 都带着 `GIT_NO_REPLACE_OBJECTS=1`，编在程序里的 git 库也关掉了替换。一个提交号对应的内容就是那个对象本身，不会因为仓库里设了替换而变成别的；所以“这个提交的树是什么、两个提交的共同祖先是谁”这类答案可以只问一次、可以存进库里。
 
-**标签**是一组“键=值”，内核只存、只展示，不解释。agent 软件名、会话号都放这里。一个标签写成一行 `键=值`，键不能空，写法不对就拒绝。
+**标签**是一组“键=值”，内核只存、只展示，不解释。主人、机器、agent 三段名字不放这里，见 `names.md`。一个标签写成一行 `键=值`，键不能空，写法不对就拒绝。
 
 标签、标题和落地说明都按写的原样记，不改写。内核只认提交说明最后一段里的 `Aigit-` 行，所以正文里出现长得像的行，只是文字。
 
@@ -44,6 +45,6 @@ Aigit-Version: <版本的提交号>
 
 库用 SQLite 的日志方式（WAL）打开。每条命令是一个单独的进程，最后一个关库的进程不把日志并进库、不删日志（并一次、下一个再建日志要等磁盘五次）；日志攒到 64 页时由写的那个进程并进去。日志留短：每个进程第一次打开时要把它整个读一遍。库的表结构记一个号（`PRAGMA user_version`，由建表语句算出来），号对得上就不再执行建表语句；换了程序版本、建表语句变了，第一次打开时补上新表。
 
-**配置**用 git 的配置，全部有默认值，一项不写也能用：`aigit.main`（`main` 分支是哪一个）、`aigit.follow`（落地之后带不带动 `main` 分支，默认带）、`aigit.name`、`aigit.hookTimeout`、`aigit.preLand` 和 `aigit.onEvent`（登记的插件，各自可以写多行）、`aigit.eventTimeout`、`aigit.eventRetry`。
+**配置**用 git 的配置，全部有默认值，一项不写也能用：`aigit.main`（`main` 分支是哪一个）、`aigit.follow`（落地之后带不带动 `main` 分支，默认带）、`aigit.name`、`aigit.machineName`（这台机器给人看的名字，默认主机名，见 `names.md`）、`aigit.hookTimeout`、`aigit.preLand` 和 `aigit.onEvent`（登记的插件，各自可以写多行）、`aigit.eventTimeout`、`aigit.eventRetry`。
 
 **hook** 是数据目录里的程序：`.git/aigit/hooks/pre-land`（落地前问它）和 `.git/aigit/hooks/on-event`（有事件时告诉它）。它们不在工作目录里，改动碰不到。**插件**是 PATH 上叫 `aigit-<名字>` 的程序，在配置里登记，见 `plugins.md`。
