@@ -32,8 +32,11 @@ struct PendingMove {
 fn save_journal(store: &Store, move_: &PendingMove) -> Result<()> {
     let path = store.dir.join(JOURNAL);
     let tmp = store.dir.join(format!("{JOURNAL}.tmp"));
-    fs::write(&tmp, serde_json::to_string(move_)?)?;
-    fs::rename(&tmp, &path)?;
+    let body = serde_json::to_string(move_)?;
+    if let Err(e) = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -41,8 +44,8 @@ fn clear_journal(store: &Store) {
     let _ = fs::remove_file(store.dir.join(JOURNAL));
 }
 
-/// Complete a branch-ref move left unfinished if `main-hook` crashed between
-/// `read-tree -m -u` and `update-ref`. Fast no-op when no journal exists.
+/// Complete a branch-ref move left unfinished if `main-hook` crashed or hit a
+/// transient ref-lock error between `read-tree -m -u` and `update-ref`.
 pub fn recover(store: &Store) -> Result<()> {
     let path = store.dir.join(JOURNAL);
     let text = match fs::read_to_string(&path) {
@@ -55,7 +58,7 @@ pub fn recover(store: &Store) -> Result<()> {
         return Ok(());
     };
     if store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str()) {
-        let _ = store.git.exec(
+        let out = store.git.exec(
             &[
                 "update-ref",
                 "--no-deref",
@@ -68,6 +71,18 @@ pub fn recover(store: &Store) -> Result<()> {
             &[],
             None,
         )?;
+        if out.code != 0
+            && store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str())
+        {
+            return err(
+                "git",
+                format!(
+                    "恢复主干分支 {} 失败：{}",
+                    pending.branch,
+                    out.stderr.trim()
+                ),
+            );
+        }
     }
     clear_journal(store);
     Ok(())
@@ -333,12 +348,11 @@ fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
 }
 
 fn create_commit(git: &Git, tree: &str, parent: &str, raw: &RawCommit) -> Result<String> {
-    let encoding = raw
-        .encoding
-        .as_ref()
-        .map(|e| format!("i18n.commitEncoding={e}"));
-    let mut args: Vec<&str> = encoding.iter().flat_map(|e| ["-c", e.as_str()]).collect();
-    args.extend(["commit-tree", tree, "-p", parent]);
+    let encoding = format!(
+        "i18n.commitEncoding={}",
+        raw.encoding.as_deref().unwrap_or("UTF-8")
+    );
+    let args = ["-c", encoding.as_str(), "commit-tree", tree, "-p", parent];
     let envs: Vec<(&str, &str)> = raw
         .who
         .iter()
@@ -422,6 +436,66 @@ fn linear_chain(
     Ok(Some(chain))
 }
 
+fn apply_rebased_tree(
+    store: &Store,
+    wd: &WorkDir,
+    pending: &PendingMove,
+    head_tree: &str,
+    onto_tree: &str,
+    main: &str,
+) -> Result<Value> {
+    let updated_tree = head_tree != onto_tree;
+    let read_tree =
+        |from: &str, to: &str| wd.git.exec(&["read-tree", "-m", "-u", from, to], &[], None);
+    if updated_tree {
+        let out = read_tree(head_tree, onto_tree)?;
+        if out.code != 0 {
+            eprintln!(
+                "aigit: 有未提交的修改挡着要更新的文件，这次提交暂不接到主干后面，将在下次 aigit 命令时并入主干。"
+            );
+            return Ok(json!({"action": "blocked", "detail": out.stderr.trim()}));
+        }
+        if let Err(e) = save_journal(store, pending) {
+            let _ = read_tree(onto_tree, head_tree);
+            return Err(e);
+        }
+    }
+    test_pause("main_hook_move");
+    failpoint("main_hook_before_ref");
+    let ask = [
+        "update-ref",
+        "--no-deref",
+        "-m",
+        "aigit: main-hook",
+        &pending.branch,
+        &pending.to,
+        &pending.from,
+    ];
+    let moved = wd.git.exec(&ask, &[], None)?;
+    if moved.code != 0 {
+        let name = &store.main_branch;
+        if store.git.ref_commit(&pending.branch)?.as_deref() != Some(pending.from.as_str()) {
+            if updated_tree {
+                clear_journal(store);
+                let back = read_tree(onto_tree, head_tree)?;
+                if back.code != 0 {
+                    return err("git", format!("撤回工作区更新失败：{}", back.stderr.trim()));
+                }
+            }
+            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
+            return Ok(json!({"action": "skip", "reason": "branch_moved"}));
+        }
+        return err(
+            "git",
+            format!("移动分支 {name} 失败：{}", moved.stderr.trim()),
+        );
+    }
+    if updated_tree {
+        clear_journal(store);
+    }
+    Ok(json!({"action": "rebased", "from": pending.from, "to": pending.to, "main": main}))
+}
+
 fn replay(
     store: &Store,
     wd: &WorkDir,
@@ -449,8 +523,7 @@ fn replay(
         onto_tree = merged.tree;
     }
     let head_tree = store.git.tree_of(head)?;
-    let updated_tree = head_tree != onto_tree;
-    if updated_tree {
+    if head_tree != onto_tree {
         let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
         let ignored = wd.ignored_in_the_way(&head_tree, &onto_tree, &real_index)?;
         if !ignored.is_empty() {
@@ -461,57 +534,12 @@ fn replay(
             return Ok(json!({"action": "blocked", "ignored": ignored}));
         }
     }
-    let read_tree =
-        |from: &str, to: &str| wd.git.exec(&["read-tree", "-m", "-u", from, to], &[], None);
-    if updated_tree {
-        let out = read_tree(&head_tree, &onto_tree)?;
-        if out.code != 0 {
-            eprintln!(
-                "aigit: 有未提交的修改挡着要更新的文件，这次提交暂不接到主干后面，将在下次 aigit 命令时并入主干。"
-            );
-            return Ok(json!({"action": "blocked", "detail": out.stderr.trim()}));
-        }
-        save_journal(
-            store,
-            &PendingMove {
-                branch: wanted_branch.to_string(),
-                from: head.to_string(),
-                to: onto.clone(),
-            },
-        )?;
-    }
-    test_pause("main_hook_move");
-    failpoint("main_hook_before_ref");
-    let note = "aigit: main-hook";
-    let ask = [
-        "update-ref",
-        "--no-deref",
-        "-m",
-        note,
-        wanted_branch,
-        &onto,
-        head,
-    ];
-    let moved = wd.git.exec(&ask, &[], None)?;
-    if moved.code != 0 {
-        if updated_tree {
-            let _ = read_tree(&onto_tree, &head_tree);
-            clear_journal(store);
-        }
-        let name = &store.main_branch;
-        if store.git.ref_commit(wanted_branch)?.as_deref() != Some(head) {
-            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
-            return Ok(json!({"action": "skip", "reason": "branch_moved"}));
-        }
-        return err(
-            "git",
-            format!("移动分支 {name} 失败：{}", moved.stderr.trim()),
-        );
-    }
-    if updated_tree {
-        clear_journal(store);
-    }
-    Ok(json!({"action": "rebased", "from": head, "to": onto, "main": main}))
+    let pending = PendingMove {
+        branch: wanted_branch.to_string(),
+        from: head.to_string(),
+        to: onto,
+    };
+    apply_rebased_tree(store, wd, &pending, &head_tree, &onto_tree, main)
 }
 
 fn try_run(dir: &Path) -> Result<Value> {
