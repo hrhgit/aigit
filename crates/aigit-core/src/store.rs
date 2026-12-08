@@ -214,7 +214,7 @@ fn taken_back(
     }
     // Requests to take it back that are still to be carried out are done.
     db.execute(
-        "UPDATE queue SET state='landed', updated=?1 WHERE state IN ('queued', 'asking', 'waiting')
+        "UPDATE queue SET state='landed', updated=?1 WHERE state IN ('queued', 'asking', 'landing', 'waiting')
          AND id IN (SELECT entry FROM reverts WHERE landing=?2)",
         params![now(), landing],
     )?;

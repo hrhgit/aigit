@@ -118,7 +118,8 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
         if let Some((id, old, _)) = active.iter().find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting")) {
             // Not started yet: keep the place in line, land the newer version instead.
             db.execute(
-                "UPDATE queue SET version=?2, message=?3, state='queued', reason='', updated=?4 WHERE id=?1",
+                "UPDATE queue SET version=?2, message=?3, state='queued', reason='',
+                 detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?4 WHERE id=?1",
                 params![id, version, message, now()],
             )?;
             event(db, "enqueued", Some(change), json!({"entry": id, "version": version, "replaces": old}))?;
@@ -262,16 +263,30 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         if !try_take(&lock)? {
             return Ok(json!({"running": true, "processed": processed}));
         }
-        // We hold the lock, so an entry still marked as being worked on belongs to a
-        // runner that died. If it got as far as landing, reading main below says so.
-        store.write(|db| {
-            let sql =
-                "UPDATE queue SET state='queued', updated=?1 WHERE state IN ('asking', 'landing')";
-            db.execute(sql, [now()])?;
-            Ok(())
-        })?;
-        // If this fails, every step fails the same way and tells whoever asked.
-        let _ = store.reconcile();
+        // Read main first: a runner that died after advancing main already
+        // landed its candidate, and that entry must not go back to 'queued'.
+        if let Err(e) = store.reconcile() {
+            // Never reset stuck 'asking'/'landing' entries without reading main;
+            // queued entries still run through step() -> give_up() to report the error.
+            let stuck: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('asking', 'landing'))",
+                [],
+                |r| r.get(0),
+            )?;
+            if stuck {
+                return Err(e);
+            }
+        } else {
+            // We hold the lock and main has been checked, so any entry still
+            // marked as being worked on belongs to a runner that died before
+            // advancing main.
+            store.write(|db| {
+                let sql = "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
+                           WHERE state IN ('asking', 'landing')";
+                db.execute(sql, [now()])?;
+                Ok(())
+            })?;
+        }
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = step(store, id) {
