@@ -10,13 +10,13 @@
 //! kinds are found and run the same way: `hook.rs`.)
 use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
-use aigit_core::error::Result;
+use aigit_core::error::{Result, err};
 use aigit_core::store::{meta_new, meta_set, now, test_pause};
-use aigit_core::{Store, git, hook, platform, publish, queue};
+use aigit_core::{Git, Store, git, hook, platform, publish, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const POINT: &str = "on-event";
@@ -306,6 +306,128 @@ pub fn list_text(listed: &Value) -> String {
         line
     };
     lines_or(&listed["plugins"], line, "没有登记的程序")
+}
+
+fn local_values(git: &Git, key: &str) -> Result<Vec<String>> {
+    let out = git.exec(&["config", "--local", "--get-all", "-z", key], &[], None)?;
+    match out.code {
+        0 => Ok(out
+            .stdout
+            .split('\0')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect()),
+        1 => Ok(vec![]),
+        _ => err(
+            "git",
+            format!(
+                "git config --local --get-all {key} 失败：{}",
+                out.stderr.trim()
+            ),
+        ),
+    }
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if hook::plain(name) {
+        return Ok(());
+    }
+    let shown = name.escape_debug();
+    err(
+        "usage",
+        format!("插件名 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"),
+    )
+}
+
+fn targets(on_event: bool, pre_land: bool, default_all: bool) -> Result<Vec<(&'static str, &'static str)>> {
+    let (on_event, pre_land) = if default_all && !on_event && !pre_land {
+        (true, true)
+    } else {
+        (on_event, pre_land)
+    };
+    let mut list = vec![];
+    if pre_land {
+        list.push((queue::POINT, queue::KEY));
+    }
+    if on_event {
+        list.push((POINT, KEY));
+    }
+    if list.is_empty() {
+        return err("usage", "请说明登记在哪个点：--on-event 或 --pre-land（可以都写）");
+    }
+    Ok(list)
+}
+
+/// Register plugin `name` on the chosen points in local git config (idempotent).
+pub fn add(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Result<Value> {
+    check_name(name)?;
+    let list = targets(on_event, pre_land, false)?;
+    let git = Git::new(common);
+    let mut changed = false;
+    for (_, key) in &list {
+        if !local_values(&git, key)?.iter().any(|v| v == name) {
+            git.run(&["config", "--local", "--add", key, name])?;
+            changed = true;
+        }
+    }
+    let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
+    Ok(json!({
+        "name": name,
+        "installed": true,
+        "changed": changed,
+        "points": points,
+    }))
+}
+
+/// Remove plugin `name` from the chosen points (both if neither flag is given).
+pub fn remove(common: &Path, name: &str, on_event: bool, pre_land: bool) -> Result<Value> {
+    check_name(name)?;
+    let list = targets(on_event, pre_land, true)?;
+    let git = Git::new(common);
+    let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));
+    let mut changed = false;
+    for (_, key) in &list {
+        if local_values(&git, key)?.iter().any(|v| v == name) {
+            git.run(&["config", "--local", "--unset-all", key, &pattern])?;
+            changed = true;
+        }
+    }
+    let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
+    Ok(json!({
+        "name": name,
+        "installed": false,
+        "changed": changed,
+        "points": points,
+    }))
+}
+
+fn point_keys(points: &Value) -> String {
+    let keys: Vec<&str> = points
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|p| if p == POINT { KEY } else { queue::KEY })
+        .collect();
+    keys.join("、")
+}
+
+pub fn add_text(r: &Value) -> String {
+    let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
+    if r["changed"] == true {
+        format!("已把插件 {name} 登记到 {keys}")
+    } else {
+        format!("插件 {name} 已经登记在 {keys}")
+    }
+}
+
+pub fn remove_text(r: &Value) -> String {
+    let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
+    if r["changed"] == true {
+        format!("已从 {keys} 撤掉插件 {name}")
+    } else {
+        format!("插件 {name} 没有登记在 {keys}")
+    }
 }
 
 #[cfg(test)]

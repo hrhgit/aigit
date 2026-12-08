@@ -180,6 +180,26 @@ enum PluginCmd {
     Ls,
     /// 把还没送出的事件交给登记的程序（平时由留下事件的命令自动拉起）
     Run,
+    /// 把插件登记到 aigit.onEvent 和/或 aigit.preLand
+    Add {
+        name: String,
+        /// 有事件时告诉它（登记到 aigit.onEvent）
+        #[arg(long)]
+        on_event: bool,
+        /// 落地前问它（登记到 aigit.preLand）
+        #[arg(long)]
+        pre_land: bool,
+    },
+    /// 从 aigit.onEvent 和/或 aigit.preLand 撤掉插件登记
+    Remove {
+        name: String,
+        /// 只从 aigit.onEvent 撤掉
+        #[arg(long)]
+        on_event: bool,
+        /// 只从 aigit.preLand 撤掉
+        #[arg(long)]
+        pre_land: bool,
+    },
 }
 
 struct Out {
@@ -636,26 +656,43 @@ fn run(
             let r = mirror::dirs(store)?;
             told(r, dirs_text)
         }
-        Cmd::Plugin { cmd } => {
-            let store = center()?;
-            match cmd {
-                PluginCmd::Ls => {
-                    let r = plugin::list(store)?;
-                    told(r, plugin::list_text)
-                }
-                PluginCmd::Run => {
-                    let r = plugin::run(store)?;
-                    let text = if r["running"] == true {
-                        "已经有一个程序在送事件".to_string()
-                    } else {
-                        let told = r["told"].as_object().into_iter().flatten();
-                        let sum: u64 = told.filter_map(|(_, n)| n.as_u64()).sum();
-                        format!("交出了 {sum} 个事件")
-                    };
-                    out(r, text)
-                }
+        Cmd::Plugin { cmd } => match cmd {
+            PluginCmd::Ls => {
+                let store = center()?;
+                let r = plugin::list(store)?;
+                told(r, plugin::list_text)
             }
-        }
+            PluginCmd::Run => {
+                let store = center()?;
+                let r = plugin::run(store)?;
+                let text = if r["running"] == true {
+                    "已经有一个程序在送事件".to_string()
+                } else {
+                    let told = r["told"].as_object().into_iter().flatten();
+                    let sum: u64 = told.filter_map(|(_, n)| n.as_u64()).sum();
+                    format!("交出了 {sum} 个事件")
+                };
+                out(r, text)
+            }
+            PluginCmd::Add {
+                name,
+                on_event,
+                pre_land,
+            } => {
+                let common = Store::common_dir(&dir)?;
+                let r = plugin::add(&common, &name, on_event, pre_land)?;
+                told(r, plugin::add_text)
+            }
+            PluginCmd::Remove {
+                name,
+                on_event,
+                pre_land,
+            } => {
+                let common = Store::common_dir(&dir)?;
+                let r = plugin::remove(&common, &name, on_event, pre_land)?;
+                told(r, plugin::remove_text)
+            }
+        },
         Cmd::Request => {
             // Read and checked first: a request refused for how it is
             // written has done nothing, not even what every command does
