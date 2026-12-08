@@ -11,7 +11,7 @@
 5. 主 agent 与后台子任务可独立停止。停止原因正常且活动子 agent、作业数都为零才算 settled；查询失败为未知。`notifySettlement` 默认给闲置父 agent 发 followup，忙时 steer；`delivery:caller` 不另发通知。
 6. `dsh-tool-subagent` 的 `cwd` 参数可单独指定初始目录，缺省继承。bridge 按子 session 查 `workingDirectory`，退回该 session 的目录，不拿主 agent 的目录冒充。
 
-桥接（`hosts/dsh/src/`）仅在 `session.header.origin === 'subagent'` 时附带 `subagent`（`id`、`kind`，`delegationDepth === 1` 时只带 `parent_is_root: true`，其余有 `parentSession` 时带 `parent`，查不到则都不带）；本地子 agent 的 `agent/turn-stopping` 作为子 agent 结束转发并在收到 `Continue` 时对该子 agent `steer`，异常 `turn/end` 与未重复的父侧 `subagent/end` 仅做事后通知、不续行。
+桥接（`hosts/dsh/src/`）仅在 `session.header.origin === 'subagent'` 时附带 `subagent`（`id`、`kind`，`delegationDepth === 1` 时只带 `parent_is_root: true`，其余有 `parentSession` 时带 `parent`，查不到则都不带）；本地子 agent 的 `agent/turn-stopping` 在没有活动后台任务（`active_jobs`/`active_subagents` 不大于 0）时标为子 agent 结束并登记去重，收到 `Continue` 时对该子 agent `steer`，仍有后台任务在跑时不标结束也不屏蔽后续的 `subagent/end`；异常 `turn/end` 与未重复的父侧 `subagent/end` 仅做事后通知、不续行。
 
 本文档面向后续编写 `aigit-plus/aigit-agent/src/decide.rs` 与维护 `dsh` 适配的开发者，记录 `dsh 0.2.2-rc.1`（本机 `/usr/local/bin/dsh` → `/usr/local/node/lib/node_modules/@deepseek-ai/dsh`）的生命周期机制、桥接协议、约定映射与遗留问题。
 
@@ -91,7 +91,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
   - `apply_patch`：按 `@deepseek-ai/dsh-fs-patch` 语法解析 `input`（兼容 `patch`）中顶格的 `*** Add File: `、`*** Update File: `、`*** Delete File: ` 与 `*** Move to: `（移动前后的两个路径都收录并去重；以 `+`、`-`、空格开头的补丁内容行不会误匹配；空补丁返回 `Some(vec![])`）。
   - 已知只读 / 元数据工具（`read`、`read_image`、`glob`、`grep`、`working_directory`、`todo_write`、`ask_user_question`、`present`、`skill`、`web_search`、`web_fetch`、`job_*`、`terminal_read`、`terminal_list`、`*_goal`、`schedule_*`、`session_*`、`cordis_inspect_*`、`load_workspace_dependencies`、`list_agents`、`list_subagent_models`、`team_task_*`）：`Some(vec![])`。
   - Shell 工具（`bash`、`pwsh`、`terminal_send`）、PTC 代码执行（`run_code`）、子任务委派（`subagent*`、`workflow`、`ralph`）、`create_worktree`、`plugin_manager` 以及未知 / MCP 工具：`None`。
-- **`tool.looks`（读过的路径）**：`read` 和 `command: view` 的 `str_replace_editor` 取读的文件；`glob`、`grep` 取 `path`（`@deepseek-ai/dsh-tool-fs-search` 的参数），没给就是搜整个目录，不记。其他工具为空。
+- **`tool.reads` 与 `tool.looks`（读过的路径）**：`read` 和 `command: view` 的 `str_replace_editor` 在不带范围参数（`offset`、`limit`、`pages`、`view_range`、`start_line`、`end_line`）时记入 `reads`（完整读过文件），带范围参数时只记入 `looks`；`glob`、`grep` 取 `path`（`@deepseek-ai/dsh-tool-fs-search` 的参数）记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
 - **`tool.command`**：`bash` 与 `pwsh` 取 `command`；`terminal_send` 在 `submit != false` 时取 `text`；其余为 `None`。
 - **`tool.background` 与 `tool.ok`**：
   - `BeforeTool`：`ok` 恒为 `None`；`run_in_background == true` 或 `subagent*` 工具时 `background = true`。
