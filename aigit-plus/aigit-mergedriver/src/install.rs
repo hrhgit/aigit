@@ -10,6 +10,11 @@
 use crate::git::{self, Repo};
 use crate::{NAME, Result, err};
 
+/// 驱动名字的那一项配置。
+pub fn name_key() -> String {
+    format!("merge.{NAME}.name")
+}
+
 /// 驱动的那一项配置。
 pub fn driver_key() -> String {
     format!("merge.{NAME}.driver")
@@ -64,18 +69,27 @@ pub fn install(repo: &Repo) -> Result<bool> {
 }
 
 /// 拿掉：只撤掉本仓库（`--local`）里的 `merge.default`（只在它指着这个驱动时）
-/// 和驱动的整节配置，不因全局配置而失败。记下的不删。
+/// 和驱动的 `name`/`driver`（节里没有别的键如 `tool` 时再删空节），不因全局配置而失败。记下的不删。
 pub fn uninstall(repo: &Repo) -> Result<bool> {
     let mut changed = false;
     if git::local_config(repo, "merge.default")?.as_deref() == Some(NAME) {
         repo.ok(&["config", "--local", "--unset-all", "merge.default"])?;
         changed = true;
     }
-    let section = format!("merge.{NAME}");
-    let pattern = format!("^merge\\.{NAME}\\.");
-    if git::has_local_regexp(repo, &pattern)? {
-        repo.ok(&["config", "--local", "--remove-section", &section])?;
-        changed = true;
+    let mut section_touched = false;
+    for key in [name_key(), driver_key()] {
+        if git::local_config(repo, &key)?.is_some() {
+            repo.ok(&["config", "--local", "--unset-all", &key])?;
+            changed = true;
+            section_touched = true;
+        }
+    }
+    if section_touched {
+        let section = format!("merge.{NAME}");
+        let pattern = format!("^merge\\.{NAME}\\.");
+        if !git::has_local_regexp(repo, &pattern)? {
+            repo.ok(&["config", "--local", "--remove-section", &section])?;
+        }
     }
     Ok(changed)
 }

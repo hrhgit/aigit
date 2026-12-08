@@ -24,18 +24,19 @@ fn config(repo: Option<&Repo>) -> Config {
     let Some(repo) = repo else {
         return Config::default();
     };
-    let pattern = format!("^({NAME}\\.tool|merge\\.conflictstyle)$");
-    let mut c = Config::default();
-    for (k, v) in repo.config_regexp(&pattern).unwrap_or_default() {
+    let pattern = format!("^({}|merge\\.conflictstyle)$", tool::config_key_pattern());
+    let pairs = repo.config_regexp(&pattern).unwrap_or_default();
+    let mut c = Config {
+        tool: tool::resolve_from_pairs(&pairs).map(|t| t.command),
+        conflict_style: ConflictStyle::Merge,
+    };
+    for (k, v) in &pairs {
         if k == "merge.conflictstyle" {
             c.conflict_style = match v.trim().to_ascii_lowercase().as_str() {
                 "zdiff3" => ConflictStyle::Zdiff3,
                 "diff3" => ConflictStyle::Diff3,
                 _ => ConflictStyle::Merge,
             };
-        } else {
-            let v = v.trim();
-            c.tool = (!v.is_empty()).then(|| v.to_string());
         }
     }
     c

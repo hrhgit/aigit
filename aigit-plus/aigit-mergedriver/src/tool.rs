@@ -1,12 +1,76 @@
 //! 懂语法的外部合并工具（比如 Mergiraf）：配置了就先交给它。
 //!
-//! 配置 `aigit-mergedriver.tool` 是一行命令，按空白分成参数（带空格的路径或参数可用
+//! 配置 `merge.aigit-mergedriver.tool` 是一行命令，按空白分成参数（带空格的路径或参数可用
 //! 单引号、双引号或 `\ ` 括起/转义），不经过 shell；参数里的 `%O %A %B %L %P %S %X %Y`
 //! 和 git 的合并驱动一样换成文件和名字，`%%` 是一个 `%`。
 //! 工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 表示合好了。
 
+use crate::git::Repo;
+use crate::{NAME, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+/// 过渡兼容：旧配置键 `aigit-mergedriver.tool`（不在 `merge.*` 下，不进内核 `merge_rules` 指纹）。
+/// 删除条件：既有仓库全部迁至 `merge.aigit-mergedriver.tool` 后（最早下个大版本或 2027-06）整段移除。
+const LEGACY_CONFIG_KEY: &str = "aigit-mergedriver.tool";
+
+/// 解析出的外部工具配置（命令模板与生效的配置键名）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredTool {
+    pub command: String,
+    pub key: String,
+}
+
+/// 外部工具的正式配置键：`merge.aigit-mergedriver.tool`。
+/// 放在 `merge.*` 节内，使内核的 `merge_rules` 指纹自然涵盖它（改工具立刻失效缓存，多机核对也能检出差异）。
+pub fn config_key() -> String {
+    format!("merge.{NAME}.tool")
+}
+
+/// 用于 `git config --get-regexp` 的键正则片段（含新键与过渡兼容旧键，集中于此一处）。
+pub(crate) fn config_key_pattern() -> String {
+    format!(
+        "merge\\.{NAME}\\.tool|{}",
+        LEGACY_CONFIG_KEY.replace('.', "\\.")
+    )
+}
+
+/// 从按配置生效顺序排列的 `(key, value)` 中解析外部工具：新键优先（显式设为空串视为禁用，
+/// 不回退旧键），未配置新键时过渡回退到旧键 `aigit-mergedriver.tool`。
+pub fn resolve_from_pairs(pairs: &[(String, String)]) -> Option<ConfiguredTool> {
+    let new_key = config_key();
+    let mut new_val: Option<&str> = None;
+    let mut legacy_val: Option<&str> = None;
+    for (k, v) in pairs {
+        if k == &new_key {
+            new_val = Some(v.as_str());
+        } else if k == LEGACY_CONFIG_KEY {
+            legacy_val = Some(v.as_str());
+        }
+    }
+    if let Some(raw) = new_val {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| ConfiguredTool {
+            command: trimmed.to_string(),
+            key: new_key,
+        });
+    }
+    if let Some(raw) = legacy_val {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| ConfiguredTool {
+            command: trimmed.to_string(),
+            key: LEGACY_CONFIG_KEY.to_string(),
+        });
+    }
+    None
+}
+
+/// 从仓库 git 配置读取生效的外部工具（新键优先，兼容旧键）。
+pub fn read_config(repo: &Repo) -> Result<Option<ConfiguredTool>> {
+    let pattern = format!("^({})$", config_key_pattern());
+    let pairs = repo.config_regexp(&pattern)?;
+    Ok(resolve_from_pairs(&pairs))
+}
 
 /// git 给驱动的那几样。
 #[derive(Debug, Clone)]
