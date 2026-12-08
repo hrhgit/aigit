@@ -67,7 +67,8 @@ fn perf_20k_files_cold_warm_and_incremental() {
 
     // 抽查跨文件查询仍然正确。
     assert_eq!(g3_inc.defs_of("fn_0").len(), 1);
-    assert!(!g3_inc.refs_of("fn_0").is_empty());
+    assert_eq!(g3_inc.defs_of("fn_100").len(), 1);
+    assert!(!g3_inc.refs_of("fn_100").is_empty());
 
     eprintln!(
         "aigit-graph 20k bench (gen={gen_ms}ms): cold_build={:.3}s, warm_build_5delta={:.3}s, update_5delta_parse={:.3}s, update_5delta_cached={:.3}s",
