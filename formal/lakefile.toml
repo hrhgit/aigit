@@ -1,0 +1,9 @@
+name = "aigit_formal"
+defaultTargets = ["AigitFormal"]
+
+[[lean_lib]]
+name = "AigitFormal"
+
+[[lean_exe]]
+name = "queue_golden"
+root = "QueueGolden"
