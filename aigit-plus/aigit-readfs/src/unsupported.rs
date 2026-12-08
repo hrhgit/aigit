@@ -60,9 +60,21 @@ pub fn wait_stop_signal() -> Result<i32> {
     Err(unsupported())
 }
 
-pub fn unblock_stop_signals_in_child(_cmd: &mut std::process::Command) {}
+pub fn try_take_stop_signal() -> Option<i32> {
+    None
+}
 
-pub fn send_signal(_pid: u32, _sig: i32) {}
+pub fn stdin_is_tty() -> bool {
+    false
+}
+
+pub fn prepare_child(_cmd: &mut std::process::Command, _unblock_stop: bool, _own_pgrp: bool) {}
+
+pub fn send_signal(_pid: u32, _sig: i32, _pgrp: bool) {}
+
+pub fn pgrp_alive(_pid: u32) -> bool {
+    false
+}
 
 pub const SIGKILL: i32 = 9;
 

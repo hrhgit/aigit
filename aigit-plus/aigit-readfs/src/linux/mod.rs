@@ -196,32 +196,69 @@ pub fn wait_stop_signal() -> Result<i32> {
     Ok(sig)
 }
 
-/// 让子进程在 `exec` 前恢复默认信号屏蔽字（不被父进程的 `block_stop_signals` 屏蔽）。
-pub fn unblock_stop_signals_in_child(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
+/// 非阻塞取走一个待处理的叫停信号；没有则返回 `None`。
+pub fn try_take_stop_signal() -> Option<i32> {
     let set = stop_signals();
-    // SAFETY: `sigprocmask` 是 POSIX 异步信号安全函数，只读局部拷贝的 `set`。
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    let ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `set`、`ts` 均合法；info 指针可为 null。
+    let rc = unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &ts) };
+    (rc > 0).then_some(rc)
+}
+
+/// 标准输入是不是终端（TTY）。交互终端里保留前台进程组，非交互时给子命令建独立进程组。
+pub fn stdin_is_tty() -> bool {
+    // SAFETY: isatty 只查询 fd 属性，无内存副作用。
+    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
+}
+
+/// 为子进程配置信号屏蔽字与独立进程组（`exec` 前生效）。
+pub fn prepare_child(cmd: &mut Command, unblock_stop: bool, own_pgrp: bool) {
+    use std::os::unix::process::CommandExt;
+    if own_pgrp {
+        cmd.process_group(0);
+    }
+    if unblock_stop {
+        let set = stop_signals();
+        // SAFETY: `sigprocmask` 是 POSIX 异步信号安全函数，只读局部拷贝的 `set`。
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 }
 
-/// 给子进程转发信号（`sig == 0` 或非正 PID 时忽略）。
-pub fn send_signal(pid: u32, sig: i32) {
+/// 给子进程或整个子进程组转发信号（`sig <= 0` 或非正 PID 时忽略）。
+pub fn send_signal(pid: u32, sig: i32, pgrp: bool) {
     if let Ok(pid) = i32::try_from(pid)
         && pid > 0
         && sig > 0
     {
-        // SAFETY: 向已确认存活的子进程发信号。
+        let target = if pgrp { -pid } else { pid };
+        // SAFETY: 向已确认的子进程或子进程组发信号。
         unsafe {
-            libc::kill(pid, sig);
+            libc::kill(target, sig);
         }
     }
+}
+
+/// 进程组 `pid` 里是否还有活着的进程。
+pub fn pgrp_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: 信号 0 只探测进程组存在性，不发送真实信号。
+    let rc = unsafe { libc::kill(-pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// 强杀信号号（`SIGKILL`）。

@@ -102,29 +102,49 @@ pub fn clean_stale() -> Result<Vec<PathBuf>> {
     slots::clean_stale(&imp::base_dir()?)
 }
 
-/// 挡住叫停的信号（`SIGINT`、`SIGTERM`、`SIGHUP`），留给 [`wait_stop_signal`] 收。
-/// 要在挂载之前调：挂载起的线程照样挡着，信号不会把进程直接杀掉、留下残留的挂载点。
-pub fn block_stop_signals() -> Result<()> {
-    imp::block_stop_signals()
-}
+/// 命令行内部用的信号原语，不作为库对外 API 承诺。
+#[doc(hidden)]
+pub mod signal {
+    use crate::{Result, imp};
 
-/// 等到收到叫停的信号，返回信号号。
-pub fn wait_stop_signal() -> Result<i32> {
-    imp::wait_stop_signal()
-}
+    /// 强杀信号号。
+    pub const SIGKILL: i32 = imp::SIGKILL;
 
-/// 让子进程在 `exec` 前解除对叫停信号的屏蔽，保证子进程照常响应 `SIGINT`/`SIGTERM`。
-pub fn unblock_stop_signals_in_child(cmd: &mut std::process::Command) {
-    imp::unblock_stop_signals_in_child(cmd);
-}
+    /// 挡住叫停的信号（`SIGINT`、`SIGTERM`、`SIGHUP`），留给 [`wait_stop`] 收。
+    pub fn block_stop() -> Result<()> {
+        imp::block_stop_signals()
+    }
 
-/// 给子进程转发信号。
-pub fn send_signal(pid: u32, sig: i32) {
-    imp::send_signal(pid, sig);
-}
+    /// 等到收到叫停的信号，返回信号号。
+    pub fn wait_stop() -> Result<i32> {
+        imp::wait_stop_signal()
+    }
 
-/// 强杀信号号。
-pub const SIGKILL: i32 = imp::SIGKILL;
+    /// 非阻塞取走一个待处理的叫停信号。
+    pub fn try_take_stop() -> Option<i32> {
+        imp::try_take_stop_signal()
+    }
+
+    /// 标准输入是否是交互终端。
+    pub fn stdin_is_tty() -> bool {
+        imp::stdin_is_tty()
+    }
+
+    /// 配置子进程的信号屏蔽字与进程组。
+    pub fn prepare_child(cmd: &mut std::process::Command, unblock_stop: bool, own_pgrp: bool) {
+        imp::prepare_child(cmd, unblock_stop, own_pgrp);
+    }
+
+    /// 给子进程或子进程组转发信号。
+    pub fn send(pid: u32, sig: i32, pgrp: bool) {
+        imp::send_signal(pid, sig, pgrp);
+    }
+
+    /// 进程组是否仍有存活成员。
+    pub fn pgrp_alive(pid: u32) -> bool {
+        imp::pgrp_alive(pid)
+    }
+}
 
 /// 卸载以后交出来的东西。
 #[derive(Debug, Clone)]

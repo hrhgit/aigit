@@ -1,7 +1,7 @@
 //! `aigit-readfs cow`：写时复制的几条命令。
 
-use crate::{emit, fail, run};
-use aigit_readfs::{Error, Mount};
+use crate::{cli_run::run, emit, fail};
+use aigit_readfs::{Error, Mount, signal};
 use clap::Subcommand;
 use serde_json::json;
 use std::io::Write;
@@ -66,7 +66,7 @@ pub fn main(cmd: CowCmd) -> i32 {
 
 fn mount(lower: &Path, layer: &Path) -> i32 {
     // 先挡住信号再挂：挂载的线程跟着挡，叫停时由这里卸载，不留残留。
-    if let Err(e) = aigit_readfs::block_stop_signals() {
+    if let Err(e) = signal::block_stop() {
         return fail(&e, None);
     }
     let start = Instant::now();
@@ -93,7 +93,7 @@ fn mount(lower: &Path, layer: &Path) -> i32 {
         }
         return fail(&Error::new("io", format!("标准输出：{e}")), None);
     }
-    let signal = match aigit_readfs::wait_stop_signal() {
+    let signal = match signal::wait_stop() {
         Ok(sig) => sig,
         Err(e) => {
             let _ = mount.unmount();
