@@ -138,33 +138,30 @@ impl<'a> EvalCtx<'a> {
             }
             push_field(&mut buf, &self.root_trees[commit]);
         } else if self.config.auto_blocks {
-            let (extra_deps, missing_paths) = crate::auto::cache_deps(self, unit, commit)?;
+            let extra_deps = crate::auto::cache_deps(self, unit, commit)?;
             push_field(&mut buf, "auto");
             if !self.ls_trees.contains_key(commit) {
                 let entries = self.repo.ls_tree(commit)?;
                 self.ls_trees.insert(commit.to_string(), entries);
             }
             let entries = &self.ls_trees[commit];
-            let present: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            let mut present: HashSet<&str> = HashSet::new();
             for e in entries {
                 if glob::matches_any(&unit.paths, &e.path)
                     || glob::matches_any(&self.config.globals, &e.path)
                     || extra_deps.contains(&e.path)
                 {
+                    present.insert(e.path.as_str());
                     for field in [&e.mode, &e.oid, &e.path] {
                         push_field(&mut buf, field);
                     }
                 }
             }
-            push_field(&mut buf, "missing");
-            for path in &missing_paths {
-                push_field(&mut buf, path);
-                let state = if present.contains(path.as_str()) {
-                    "present"
-                } else {
-                    "absent"
-                };
-                push_field(&mut buf, state);
+            push_field(&mut buf, "absent");
+            for path in &extra_deps {
+                if !present.contains(path.as_str()) {
+                    push_field(&mut buf, path);
+                }
             }
         } else {
             push_field(&mut buf, "part");

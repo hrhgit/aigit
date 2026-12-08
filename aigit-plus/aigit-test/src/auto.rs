@@ -183,19 +183,20 @@ pub fn build_selection(
     })
 }
 
-/// Compute `(extra_deps, missing_paths)` for `unit`'s auto cache key on `commit`.
+/// Compute `extra_deps` (`reads.seen ∪ reads.missing ∪ graph deps`) for `unit`'s
+/// auto cache key on `commit`.
 pub fn cache_deps(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
     commit: &str,
-) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+) -> Result<BTreeSet<String>> {
     let reads = ctx.block_reads(&unit.key)?.clone();
     let mut extra: BTreeSet<String> = reads.seen.iter().chain(&reads.missing).cloned().collect();
     if ctx.config.graph_check {
         let seeds = block_graph_seeds(ctx, commit, &unit.paths, &reads)?;
         extra.extend(ctx.reached_in_package(commit, &seeds)?);
     }
-    Ok((extra, reads.missing))
+    Ok(extra)
 }
 
 /// Decide which units to run for `main_commit`, whether a periodic clean rebuild
@@ -224,7 +225,11 @@ pub fn select_units(
         return Ok((config.select(opts.force_all, scope), false, false));
     }
     let cold_start = is_cold_start(ctx.db, config, existing)?;
+    let any_failing = existing
+        .values()
+        .any(|b| config.has_unit_key(&b.block_key) && b.state == "failing");
     let clean_refresh = !cold_start
+        && !any_failing
         && !opts.force_all
         && !opts.fresh
         && config.mode == Mode::Part
@@ -268,10 +273,7 @@ pub fn plan_refresh_update(
         let key = block_key(n);
         recorded_keys.contains(&key) || existing.get(&key).is_some_and(|b| b.read_set_at.is_some())
     });
-    if clean_refresh && readfs_ok {
-        return Ok(RefreshUpdate::Reset(now()));
-    }
-    if manual_fresh && all_ran_ok && readfs_ok {
+    if (clean_refresh || manual_fresh) && all_ran_ok && readfs_ok {
         return Ok(RefreshUpdate::Reset(now()));
     }
     let has_stamp = db.get_meta(META_REFRESHED_AT)?.is_some();

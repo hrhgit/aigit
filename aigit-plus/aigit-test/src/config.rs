@@ -132,49 +132,17 @@ impl Config {
         for (key, val) in repo.config_regexp(r"^aigit-test\.")? {
             let val = val.trim();
             if let Some(rest) = key.strip_prefix("aigit-test.block.") {
-                let Some((name, raw_field)) = rest.rsplit_once('.') else {
-                    continue;
-                };
-                let field = raw_field.to_ascii_lowercase();
-                if !matches!(field.as_str(), "cmd" | "paths" | "report") {
-                    continue;
-                }
-                if name.is_empty() {
-                    return err("config", "配置错误：块名不能为空");
-                }
-                let (name, val) = (name.to_string(), val.to_string());
-                if val.is_empty() {
-                    continue;
-                }
-                match field.as_str() {
-                    "cmd" => {
-                        let block = BlockConfig {
-                            name: name.clone(),
-                            cmd: val,
-                            paths: vec![],
-                            report: vec![],
-                        };
-                        config.blocks.insert(name, block);
-                    }
-                    "paths" => block_paths.entry(name).or_default().push(val),
-                    _ => block_reports.entry(name).or_default().push(val),
-                }
+                parse_block_entry(
+                    rest,
+                    val,
+                    &mut config.blocks,
+                    &mut block_paths,
+                    &mut block_reports,
+                )?;
                 continue;
             }
-            let positive = |key: &str| match val.parse::<u64>() {
-                Ok(v) if v > 0 => Ok(v),
-                _ => err(
-                    "config",
-                    format!("配置错误：{key} 必须是正整数（当前：{val:?}）"),
-                ),
-            };
-            let non_negative = |key: &str| match val.parse::<u64>() {
-                Ok(v) => Ok(v),
-                _ => err(
-                    "config",
-                    format!("配置错误：{key} 必须是非负整数（当前：{val:?}）"),
-                ),
-            };
+            let positive = |key: &str| parse_u64(key, val, true);
+            let non_negative = |key: &str| parse_u64(key, val, false);
             match key.to_ascii_lowercase().as_str() {
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
@@ -206,26 +174,8 @@ impl Config {
                 _ => {}
             }
         }
-        for (name, paths) in block_paths {
-            let Some(block) = config.blocks.get_mut(&name) else {
-                return err(
-                    "config",
-                    format!("配置错误：块 {name} 配了 paths，但没有配 aigit-test.block.{name}.cmd"),
-                );
-            };
-            block.paths = paths;
-        }
-        for (name, report) in block_reports {
-            let Some(block) = config.blocks.get_mut(&name) else {
-                return err(
-                    "config",
-                    format!(
-                        "配置错误：块 {name} 配了 report，但没有配 aigit-test.block.{name}.cmd"
-                    ),
-                );
-            };
-            block.report = report;
-        }
+        attach_block_lists(&mut config.blocks, block_paths, "paths")?;
+        attach_block_lists(&mut config.blocks, block_reports, "report")?;
         Ok(config)
     }
 
@@ -339,6 +289,83 @@ impl Config {
             }
         }
         hit.into_values().map(|b| b.unit(false, is_auto)).collect()
+    }
+}
+
+fn parse_block_entry(
+    rest: &str,
+    val: &str,
+    blocks: &mut BTreeMap<String, BlockConfig>,
+    block_paths: &mut BTreeMap<String, Vec<String>>,
+    block_reports: &mut BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let Some((name, raw_field)) = rest.rsplit_once('.') else {
+        return Ok(());
+    };
+    let field = raw_field.to_ascii_lowercase();
+    if !matches!(field.as_str(), "cmd" | "paths" | "report") {
+        return Ok(());
+    }
+    if name.is_empty() {
+        return err("config", "配置错误：块名不能为空");
+    }
+    if val.is_empty() {
+        return Ok(());
+    }
+    let (name, val) = (name.to_string(), val.to_string());
+    match field.as_str() {
+        "cmd" => {
+            blocks.insert(
+                name.clone(),
+                BlockConfig {
+                    name,
+                    cmd: val,
+                    paths: vec![],
+                    report: vec![],
+                },
+            );
+        }
+        "paths" => block_paths.entry(name).or_default().push(val),
+        _ => block_reports.entry(name).or_default().push(val),
+    }
+    Ok(())
+}
+
+fn attach_block_lists(
+    blocks: &mut BTreeMap<String, BlockConfig>,
+    lists: BTreeMap<String, Vec<String>>,
+    field: &str,
+) -> Result<()> {
+    for (name, items) in lists {
+        let Some(block) = blocks.get_mut(&name) else {
+            return err(
+                "config",
+                format!("配置错误：块 {name} 配了 {field}，但没有配 aigit-test.block.{name}.cmd"),
+            );
+        };
+        if field == "paths" {
+            block.paths = items;
+        } else {
+            block.report = items;
+        }
+    }
+    Ok(())
+}
+
+fn parse_u64(key: &str, val: &str, positive_only: bool) -> Result<u64> {
+    match val.parse::<u64>() {
+        Ok(v) if !positive_only || v > 0 => Ok(v),
+        _ => {
+            let kind = if positive_only {
+                "正整数"
+            } else {
+                "非负整数"
+            };
+            err(
+                "config",
+                format!("配置错误：{key} 必须是{kind}（当前：{val:?}）"),
+            )
+        }
     }
 }
 

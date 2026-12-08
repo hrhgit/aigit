@@ -132,36 +132,45 @@ pub fn test_commit(
     commit_round(db, &round, main_commit, gone_cutoff)?;
     deliver::flush_pending_tells(repo, db, config)?;
 
-    let ran: Vec<&str> = round
-        .summaries
+    finish_report(
+        &mut ctx,
+        last_tested.as_deref(),
+        main_commit,
+        is_new_commit,
+        round.summaries,
+    )
+}
+
+fn finish_report(
+    ctx: &mut EvalCtx<'_>,
+    last_tested: Option<&str>,
+    main_commit: &str,
+    is_new_commit: bool,
+    summaries: Vec<UnitSummary>,
+) -> Result<RunReport> {
+    let ran: Vec<&str> = summaries
         .iter()
         .filter(|s| !s.cached)
         .map(|s| s.block.as_str())
         .collect();
-    if let Err(e) = coverage::check_ran(&mut ctx, &ran, last_tested.as_deref(), main_commit) {
+    if let Err(e) = coverage::check_ran(ctx, &ran, last_tested, main_commit) {
         eprintln!("aigit-test：核对块的配置没做成：{}", e.message);
     }
 
-    let all_blocks = db.list_blocks()?;
+    let all_blocks = ctx.db.list_blocks()?;
     let problems: Vec<&BlockRecord> = all_blocks
         .iter()
         .filter(|b| b.state == "failing" || b.state == "flaky")
         .collect();
     let passed = problems.is_empty();
-    let note = write_note_if_changed(
-        repo,
-        main_commit,
-        is_new_commit,
-        &round.summaries,
-        &problems,
-    )?;
+    let note = write_note_if_changed(ctx.repo, main_commit, is_new_commit, &summaries, &problems)?;
     Ok(RunReport {
         ok: true,
         skipped: false,
         notice: None,
         commit: Some(main_commit.to_string()),
         passed,
-        units: round.summaries,
+        units: summaries,
         note,
     })
 }
