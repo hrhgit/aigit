@@ -59,13 +59,9 @@ pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Sl
     for n in 0..MAX_SLOTS {
         let mountpoint = base.join(format!("{stem}-{n}"));
         let wait = if n == 0 { patience } else { Duration::ZERO };
-        let Some(lock) = try_lock_within(&lock_path(&mountpoint), wait)? else {
+        let Some(lock) = try_claim_slot(&mountpoint, wait)? else {
             continue;
         };
-        if imp::is_mounted(&mountpoint)? {
-            imp::force_unmount(&mountpoint)?;
-        }
-        std::fs::create_dir_all(&mountpoint).map_err(|e| io_error(&mountpoint, e))?;
         return Ok(Slot {
             mountpoint,
             _lock: lock,
@@ -77,10 +73,36 @@ pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Sl
     ))
 }
 
+/// 尝试占住单个槽位：先等该槽位可能正在进行的 `clean_stale` 结束（`.clean.lock`），
+/// 再抢 `.lock`，避免把“别的进程正在帮着清残留”误判成“活挂载占着槽位”而顺延到 `-1`。
+fn try_claim_slot(mountpoint: &Path, patience: Duration) -> Result<Option<Lock>> {
+    let slot_lock = lock_path(mountpoint);
+    let clean_lock = clean_lock_path(mountpoint);
+    let start = Instant::now();
+    loop {
+        let _clean = lock_blocking(&clean_lock)?;
+        if let Some(file) = try_lock(&slot_lock)? {
+            let lock = Lock(file);
+            if imp::is_mounted(mountpoint)? {
+                imp::force_unmount(mountpoint)?;
+            }
+            std::fs::create_dir_all(mountpoint).map_err(|e| io_error(mountpoint, e))?;
+            return Ok(Some(lock));
+        }
+        drop(_clean);
+        if start.elapsed() >= patience {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 卸掉 `base` 下所有没人在用却还挂着的挂载点，返回卸了哪些。
 ///
 /// 单次读 `/proc/self/mountinfo` 筛出位于 `base` 下的挂载点，再只对它们检锁，
 /// 避免对着永不删除的历史 `.lock` 逐个重读 `mountinfo`。
+/// 清理前先持 `.clean.lock` 再抢 `.lock`（先放 `.lock` 再放 `.clean.lock`），
+/// 保证并发的 `clean` 不会在卸载未完成时提前返回，并发的 `claim` 也不会误跳过 `-0`。
 pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
     let mounted = imp::mounted_under(base)?;
     let mut cleaned = Vec::new();
@@ -89,13 +111,16 @@ pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
         if !lock.exists() {
             continue;
         }
-        let Some(_lock) = try_lock_within(&lock, Duration::ZERO)? else {
-            continue;
-        };
-        if imp::is_mounted(&mountpoint)? {
-            imp::force_unmount(&mountpoint)?;
-            cleaned.push(mountpoint);
+        let clean = lock_blocking(&clean_lock_path(&mountpoint))?;
+        if let Some(slot_lock) = try_lock_within(&lock, Duration::ZERO)? {
+            if imp::is_mounted(&mountpoint)? {
+                imp::force_unmount(&mountpoint)?;
+                cleaned.push(mountpoint);
+            }
+            // 先释放槽位锁再释放清理锁：唤醒的 `claim` 立刻能拿到同一个槽位。
+            drop(slot_lock);
         }
+        drop(clean);
     }
     Ok(cleaned)
 }
@@ -104,6 +129,23 @@ fn lock_path(mountpoint: &Path) -> PathBuf {
     let mut name = mountpoint.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
+}
+
+fn clean_lock_path(mountpoint: &Path) -> PathBuf {
+    let mut name = mountpoint.as_os_str().to_owned();
+    name.push(".clean.lock");
+    PathBuf::from(name)
+}
+
+fn lock_blocking(path: &Path) -> Result<Lock> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| io_error(path, e))?;
+    file.lock().map_err(|e| io_error(path, e))?;
+    Ok(Lock(file))
 }
 
 /// 锁上就返回守卫；别人锁着，等到 `patience` 还锁着，返回 `None`。
@@ -180,6 +222,45 @@ mod tests {
         assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
         assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
         assert_eq!(lock_path(Path::new("/t/x-1")), PathBuf::from("/t/x-1.lock"));
+        assert_eq!(
+            clean_lock_path(Path::new("/t/x-1")),
+            PathBuf::from("/t/x-1.clean.lock")
+        );
+    }
+
+    #[test]
+    fn claim_waits_for_active_clean_instead_of_skipping_to_slot_one() {
+        let dir =
+            std::env::temp_dir().join(format!("aigit-readfs-clean-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("base");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        let stem = format!("{}-{:016x}", name_of(&src), fnv(&src));
+        let mp0 = base.join(format!("{stem}-0"));
+        let clean = lock_blocking(&clean_lock_path(&mp0)).unwrap();
+        let slot = Lock(try_lock(&lock_path(&mp0)).unwrap().unwrap());
+
+        let base_t = base.clone();
+        let src_t = src.clone();
+        let handle = std::thread::spawn(move || claim(&base_t, &src_t).unwrap());
+
+        // 模拟 `clean_stale` 正在跑 `fusermount3 -u -z`，随后按规定先放槽位锁再放清理锁。
+        std::thread::sleep(Duration::from_millis(60));
+        drop(slot);
+        drop(clean);
+
+        let claimed = handle.join().unwrap();
+        assert_eq!(claimed.mountpoint, mp0, "并发清理结束后应复用 -0 槽位");
+
+        // 活挂载只持 `.lock` 不持 `.clean.lock`，并发再挂应立刻拿到 `-1`。
+        let second = claim(&base, &src).unwrap();
+        assert_eq!(second.mountpoint, base.join(format!("{stem}-1")));
+        drop(second);
+        drop(claimed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
