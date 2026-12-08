@@ -118,10 +118,10 @@ fn partial_pass_before_run_units_error_does_not_tear_db_or_confirm_stale_tell() 
     let m1 = lab.land_keep_change(&w1, "b/file.txt", "bad\n");
     assert_eq!(lab.test_run(false)["passed"], false);
 
-    // Fix `a` while keeping `b` broken, and poison `.git/index.lock` as a directory
-    // right after `a` passes so `checkout_into` for `b` returns `Err`.
+    // Fix `a` with fresh content (not cached) while keeping `b` broken, and poison
+    // `.git/index.lock` as a directory right after `a` passes so `checkout_into` for `b` fails.
     fs::write(&poison, "1").unwrap();
-    lab.write(&w1, "a/file.txt", "ok\n");
+    lab.write(&w1, "a/file.txt", "ok-v2\n");
     let m2 = lab.land_keep_change(&w1, "b/file.txt", "still bad\n");
     let errored = lab.test_cmd(&["run", "--json"]);
     assert_eq!(errored.code, 2, "{} {}", errored.out, errored.err);
