@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS running (
     phase TEXT NOT NULL,
     block_name TEXT NOT NULL,
     started_at INTEGER NOT NULL,
-    target_commit TEXT
+    target_commit TEXT,
+    child_pgid INTEGER
 );
 CREATE TABLE IF NOT EXISTS block_state (
     block_key TEXT PRIMARY KEY,
@@ -160,6 +161,7 @@ pub fn ensure_current(conn: &mut Connection) -> rusqlite::Result<()> {
 fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let migrations: &[(&str, &str, &str)] = &[
         ("running", "target_commit", "TEXT"),
+        ("running", "child_pgid", "INTEGER"),
         ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "report_error", "TEXT"),
         ("block_state", "report_error_since", "INTEGER"),

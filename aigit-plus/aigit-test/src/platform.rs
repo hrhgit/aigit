@@ -10,6 +10,11 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+/// Grace period after `SIGTERM` before escalating to `SIGKILL` on Unix.
+/// Longer than `aigit-readfs`'s 2s `STOP_GRACE` so FUSE unmounts cleanly.
+const TERM_GRACE: Duration = Duration::from_millis(3500);
 
 // `own_group`: put a child in a process group of its own, so that its whole
 // tree can be killed (`kill_tree`). `kill_pid`: kill one process (tests and
@@ -68,10 +73,20 @@ pub fn spawn_detached(
 }
 
 /// Terminate a child started with `own_group`, along with all its descendants.
+/// On Unix, sends `SIGTERM` to the process group and waits up to `TERM_GRACE`
+/// (giving wrappers like `aigit-readfs` time to stop descendants and unmount)
+/// before escalating to `SIGKILL`.
 pub fn kill_tree(child: &mut Child) {
-    imp::kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
+    imp::kill_tree(child, TERM_GRACE);
+}
+
+/// Terminate an orphaned test-command process group left behind when a prior
+/// worker crashed or was killed abruptly, skipping pre-boot / invalid PGIDs.
+pub fn terminate_stale_group(pgid: u32, started_at: i64) {
+    if pgid == 0 || pgid == std::process::id() {
+        return;
+    }
+    imp::terminate_stale_group(pgid, started_at, TERM_GRACE);
 }
 
 /// Whether `name` exists on `PATH` (in an absolute directory, matching `aigit`'s
@@ -102,7 +117,8 @@ mod imp {
     use super::quietly;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
 
     pub fn shell() -> PathBuf {
         "sh".into()
@@ -116,11 +132,84 @@ mod imp {
         cmd.process_group(0);
     }
 
-    pub fn kill_group(pid: u32) {
+    fn terminate_group(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        quietly("kill", &["-s", "TERM", "--", &format!("-{pid}")]);
+    }
+
+    fn kill_group(pid: u32) {
+        if pid == 0 {
+            return;
+        }
         quietly("kill", &["-s", "KILL", "--", &format!("-{pid}")]);
     }
 
+    fn is_group_alive(pid: u32) -> bool {
+        pid > 0 && quietly("kill", &["-0", "--", &format!("-{pid}")])
+    }
+
+    fn boot_time_secs() -> Option<i64> {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        stat.lines()
+            .find_map(|l| l.strip_prefix("btime "))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    }
+
+    pub fn kill_tree(child: &mut Child, grace: Duration) {
+        let pgid = child.id();
+        if pgid == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        terminate_group(pgid);
+        let deadline = Instant::now() + grace;
+        let mut exited = false;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            kill_group(pgid);
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if is_group_alive(pgid) {
+            kill_group(pgid);
+        }
+    }
+
+    pub fn terminate_stale_group(pgid: u32, started_at: i64, grace: Duration) {
+        if started_at > 0
+            && let Some(btime) = boot_time_secs()
+            && started_at < btime
+        {
+            return;
+        }
+        if !is_group_alive(pgid) {
+            return;
+        }
+        terminate_group(pgid);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline && is_group_alive(pgid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if is_group_alive(pgid) {
+            kill_group(pgid);
+        }
+    }
+
     pub fn kill_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
         quietly("kill", &["-s", "KILL", &pid.to_string()]);
     }
 
@@ -156,7 +245,8 @@ mod imp {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Child, Command};
+    use std::time::Duration;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -209,11 +299,29 @@ mod imp {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    pub fn kill_group(pid: u32) {
+    pub fn kill_tree(child: &mut Child, _grace: Duration) {
+        kill_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    pub fn terminate_stale_group(pgid: u32, _started_at: i64, _grace: Duration) {
+        if is_process_alive(pgid) {
+            kill_group(pgid);
+        }
+    }
+
+    fn kill_group(pid: u32) {
+        if pid == 0 {
+            return;
+        }
         quietly("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
     }
 
     pub fn kill_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
         quietly("taskkill", &["/F", "/PID", &pid.to_string()]);
     }
 

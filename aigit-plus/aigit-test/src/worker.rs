@@ -91,6 +91,19 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     Ok((has_pending || last_tested.as_deref() != Some(main.as_str())).then_some(main))
 }
 
+/// If a previous worker crashed or was killed mid-command, terminate its
+/// orphaned test-command process group before touching the shared test dir.
+fn cleanup_stale_running(db: &StateDb) {
+    if let Ok(Some(prev)) = db.get_running() {
+        if prev.pid != std::process::id()
+            && let Some(pgid) = prev.child_pgid
+        {
+            platform::terminate_stale_group(pgid, prev.started_at);
+        }
+        let _ = db.clear_running();
+    }
+}
+
 /// Background worker loop: holds `worker.lock`, tests latest `refs/aigit/main`
 /// repeatedly until no new landings remain, then rechecks after dropping the lock.
 pub fn run_worker(repo: &Repo) -> Result<()> {
@@ -99,8 +112,11 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
             return Ok(());
         };
         let tested = (|| -> Result<()> {
-            if let (Ok(config), Ok(db)) = (Config::load(repo), StateDb::open(&repo.state_dir)) {
-                deliver::flush_pending_tells(repo, &db, &config)?;
+            if let Ok(db) = StateDb::open(&repo.state_dir) {
+                cleanup_stale_running(&db);
+                if let Ok(config) = Config::load(repo) {
+                    deliver::flush_pending_tells(repo, &db, &config)?;
+                }
             }
             while let Some((config, main, db)) = untested(repo)? {
                 engine::test_commit(repo, &db, &config, &main, RunOpts::default())?;
@@ -149,6 +165,7 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
         );
     };
     let db = StateDb::open(&repo.state_dir)?;
+    cleanup_stale_running(&db);
     let res = engine::test_commit(repo, &db, &config, &main, opts);
     let _ = db.clear_running();
     drop(db);

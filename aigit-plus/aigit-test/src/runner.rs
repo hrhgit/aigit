@@ -33,7 +33,9 @@ pub struct RunOutcome {
 
 /// Run `cmd` (a test command: `sh -c <script>`, perhaps under
 /// `aigit-readfs`) in `test_dir` with `AIGIT_TEST_JOBS` set and a hard
-/// `timeout_secs` limit. Kills the entire child process group on timeout.
+/// `timeout_secs` limit. Kills the entire child process group on timeout
+/// and reports the active child PGID via `on_pgid` for crash recovery.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_command(
     mut cmd: Command,
     test_dir: &Path,
@@ -42,6 +44,7 @@ pub fn execute_command(
     block_name: &str,
     jobs: usize,
     timeout_secs: u64,
+    mut on_pgid: impl FnMut(Option<u32>),
 ) -> Result<RunOutcome> {
     fs::create_dir_all(state_dir)?;
     let out_path = state_dir.join(format!("run-{}.out", std::process::id()));
@@ -75,6 +78,7 @@ pub fn execute_command(
             return Err(Error::new("exec", format!("无法启动测试命令：{e}")));
         }
     };
+    on_pgid(Some(child.id()));
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut poll = FIRST_POLL;
@@ -92,11 +96,13 @@ pub fn execute_command(
             }
             Err(e) => {
                 platform::kill_tree(&mut child);
+                on_pgid(None);
                 let _ = fs::remove_file(&out_path);
                 return Err(e.into());
             }
         }
     };
+    on_pgid(None);
 
     let tail = read_tail(&out_path);
     let _ = fs::remove_file(&out_path);

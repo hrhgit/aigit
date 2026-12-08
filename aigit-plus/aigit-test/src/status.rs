@@ -119,6 +119,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
                 block: String::new(),
                 started_at: crate::now(),
                 target_commit: None,
+                child_pgid: None,
             })
         })
     } else {

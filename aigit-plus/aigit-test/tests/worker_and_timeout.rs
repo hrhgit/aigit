@@ -279,3 +279,105 @@ fn foreground_run_wakes_worker_for_landing_arriving_while_locked() {
     assert_eq!(st["last_passed"], c2, "{st}");
     assert_eq!(st["untested"]["count"], 0, "{st}");
 }
+
+#[test]
+fn timeout_under_readfs_unmounts_cleanly_via_sigterm_grace() {
+    let lab = Lab::new("timeout-readfs-grace");
+    if !lab.install_readfs() {
+        return;
+    }
+    let test_dir = lab.root.join("readfs-grace-dir");
+    let pid_file = lab.root.join("grandchild.pid");
+    let script = format!(
+        "cat a/file.txt > /dev/null; sleep 60 & echo $! > '{}'; wait",
+        pid_file.display()
+    );
+    let repo = lab.repo();
+    lab.git(
+        &repo,
+        &["config", "aigit-test.dir", test_dir.to_str().unwrap()],
+    );
+    lab.git(&repo, &["config", "aigit-test.readSet", "true"]);
+    lab.git(&repo, &["config", "aigit-test.graphCheck", "false"]);
+    lab.git(&repo, &["config", "aigit-test.block.a.cmd", &script]);
+    lab.git(&repo, &["config", "aigit-test.block.a.paths", "a/"]);
+    lab.git(&repo, &["config", "aigit-test.timeout", "1"]);
+
+    let run = lab.test_cmd(&["run", "--json"]);
+    assert_eq!(run.code, 2, "timeout exits 2: {} {}", run.out, run.err);
+    assert_eq!(run.json["units"][0]["timed_out"], true, "{}", run.out);
+    assert!(
+        !run.err.contains("aigit-readfs 没给出记录"),
+        "SIGTERM grace should let aigit-readfs unmount and write --out cleanly:\n{}",
+        run.err
+    );
+
+    let gpid: u32 = fs::read_to_string(&pid_file)
+        .expect("grandchild.pid written")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    lab.wait_until("grandchild process to exit under readfs timeout", || {
+        !platform::is_process_alive(gpid)
+    });
+
+    if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+        assert!(
+            !mountinfo.contains("readfs-grace-dir-"),
+            "stale FUSE mount left behind after timeout:\n{mountinfo}"
+        );
+    }
+}
+
+#[test]
+fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
+    let lab = Lab::new("dead-worker-stale-pgid");
+    let started = lab.root.join("started");
+    let child_pid_file = lab.root.join("orphan.pid");
+    let script = format!(
+        "if [ ! -f '{s}' ]; then sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
+        s = started.display(),
+        p = child_pid_file.display()
+    );
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", &script]);
+
+    let ev = format!(
+        "{{\"seq\":1,\"time\":1,\"kind\":\"landed\",\"change\":\"x\",\"data\":{{\"main\":\"{}\"}}}}\n",
+        lab.main()
+    );
+    let (out, _) = lab.call_on_event(&ev);
+    assert_eq!(out.code, 0);
+
+    lab.wait_until("worker starts and writes running pid", || {
+        started.exists()
+            && child_pid_file.exists()
+            && lab.test_status()["running"]["pid"]
+                .as_u64()
+                .is_some_and(|p| p > 0)
+    });
+
+    let worker_pid = lab.test_status()["running"]["pid"].as_u64().unwrap() as u32;
+    let orphan_pid: u32 = fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(platform::is_process_alive(orphan_pid));
+
+    // Kill ONLY the worker abruptly; do NOT manually kill its test child process group.
+    platform::kill_pid(worker_pid);
+    lab.wait_until("status detects dead worker", || {
+        lab.test_status()["running"].is_null()
+    });
+    assert!(
+        platform::is_process_alive(orphan_pid),
+        "test setup expects orphan process group to survive abrupt worker SIGKILL"
+    );
+
+    // Takeover by foreground run must terminate the stale child process group automatically.
+    let r = lab.test_run(false);
+    assert_eq!(r["passed"], true, "{r}");
+    lab.wait_until("orphan child group terminated on takeover", || {
+        !platform::is_process_alive(orphan_pid)
+    });
+}

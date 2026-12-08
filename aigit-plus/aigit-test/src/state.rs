@@ -75,6 +75,9 @@ pub struct RunningInfo {
     pub started_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_commit: Option<String>,
+    /// Active test-command process group ID, used to clean up orphans after a worker crash.
+    #[serde(skip_serializing)]
+    pub child_pgid: Option<u32>,
 }
 
 /// What is known of one block, as `block_state` keeps it.
@@ -230,9 +233,10 @@ impl StateDb {
     }
 
     pub fn get_running(&self) -> Result<Option<RunningInfo>> {
-        let sql = "SELECT pid, commit_sha, phase, block_name, started_at, target_commit \
+        let sql = "SELECT pid, commit_sha, phase, block_name, started_at, target_commit, child_pgid \
                    FROM running WHERE id=1";
         let read = |r: &rusqlite::Row<'_>| {
+            let child_pgid: Option<i64> = r.get(6)?;
             Ok(RunningInfo {
                 pid: r.get::<_, i64>(0)? as u32,
                 commit: r.get(1)?,
@@ -240,6 +244,7 @@ impl StateDb {
                 block: r.get(3)?,
                 started_at: r.get(4)?,
                 target_commit: r.get(5)?,
+                child_pgid: child_pgid.filter(|&p| p > 0).map(|p| p as u32),
             })
         };
         Ok(self.conn.query_row(sql, [], read).optional()?)
@@ -247,16 +252,26 @@ impl StateDb {
 
     pub fn set_running(&self, i: &RunningInfo) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO running(id, pid, commit_sha, phase, block_name, started_at, target_commit)
-             VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO running(
+                id, pid, commit_sha, phase, block_name, started_at, target_commit, child_pgid
+             ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 i.pid as i64,
                 i.commit,
                 i.phase,
                 i.block,
                 i.started_at,
-                i.target_commit
+                i.target_commit,
+                i.child_pgid.map(i64::from),
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_running_child_pgid(&self, pgid: Option<u32>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE running SET child_pgid=?1 WHERE id=1",
+            [pgid.map(i64::from)],
         )?;
         Ok(())
     }

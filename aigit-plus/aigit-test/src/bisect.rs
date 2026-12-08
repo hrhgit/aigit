@@ -144,7 +144,7 @@ impl<'a> EvalCtx<'a> {
         unit: &TestUnit,
         commit: &str,
     ) -> Result<(RunOutcome, ReadsOutcome)> {
-        let (dir, state) = (&self.config.dir, &self.repo.state_dir);
+        let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
         let run = |cmd| {
             runner::execute_command(
                 cmd,
@@ -154,6 +154,9 @@ impl<'a> EvalCtx<'a> {
                 &unit.name,
                 self.config.jobs,
                 self.config.timeout_secs,
+                |pgid| {
+                    let _ = db.set_running_child_pgid(pgid);
+                },
             )
         };
         let plain = || platform::shell_command(&unit.cmd);
@@ -242,6 +245,7 @@ impl<'a> EvalCtx<'a> {
             block: unit.name.clone(),
             started_at: crate::now(),
             target_commit: Some(self.target_commit.clone()),
+            child_pgid: None,
         })?;
         junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;
