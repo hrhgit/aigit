@@ -1,0 +1,150 @@
+//! 挂载点放在哪、谁在用、哪些是被杀掉的进程留下的。和系统无关，真正卸载交给 `imp`。
+//!
+//! 挂载点在一个每个用户一份的目录下，名字由原目录定：`<目录名>-<路径的哈希>-<号>`。
+//! 同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变（不然 cargo 会把
+//! 整个工作区当成新的重编）；同一个目录同时挂几次，号往上加。
+//!
+//! 每个挂载点旁边有一个 `.lock` 文件，挂着的进程一直锁着它。进程不管怎么死的，锁都由
+//! 系统放掉：拿得到锁、却还挂着的，就是残留，卸掉再用。
+
+use crate::{Error, Result, imp};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+
+/// 同一个目录最多同时挂几次。
+const MAX_SLOTS: u32 = 64;
+
+/// 占住的一个挂载点。锁跟着它走，丢掉就放开。
+#[derive(Debug)]
+pub struct Slot {
+    pub mountpoint: PathBuf,
+    _lock: File,
+}
+
+/// 给 `source`（已经是绝对路径）找一个挂载点并占住；上次没卸掉的先卸掉。
+pub fn claim(base: &Path, source: &Path) -> Result<Slot> {
+    if base.starts_with(source) {
+        return Err(Error::new(
+            "mount",
+            format!(
+                "挂载点所在的目录 {} 在要挂的目录 {} 里面，会自己挂自己",
+                base.display(),
+                source.display()
+            ),
+        ));
+    }
+    let stem = format!("{}-{:016x}", name_of(source), fnv(source));
+    for n in 0..MAX_SLOTS {
+        let mountpoint = base.join(format!("{stem}-{n}"));
+        let Some(lock) = try_lock(&lock_path(&mountpoint))? else {
+            continue;
+        };
+        if imp::is_mounted(&mountpoint)? {
+            imp::force_unmount(&mountpoint)?;
+        }
+        std::fs::create_dir_all(&mountpoint).map_err(|e| io_error(&mountpoint, e))?;
+        return Ok(Slot {
+            mountpoint,
+            _lock: lock,
+        });
+    }
+    Err(Error::new(
+        "busy",
+        format!("{} 已经同时挂了 {MAX_SLOTS} 次", source.display()),
+    ))
+}
+
+/// 卸掉 `base` 下所有没人在用却还挂着的挂载点，返回卸了哪些。
+pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error(base, e)),
+    };
+    let mut cleaned = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| io_error(base, e))?.path();
+        if path.extension().is_none_or(|ext| ext != "lock") {
+            continue;
+        }
+        let mountpoint = path.with_extension("");
+        let Some(_lock) = try_lock(&path)? else {
+            continue;
+        };
+        if imp::is_mounted(&mountpoint)? {
+            imp::force_unmount(&mountpoint)?;
+            cleaned.push(mountpoint);
+        }
+    }
+    Ok(cleaned)
+}
+
+fn lock_path(mountpoint: &Path) -> PathBuf {
+    let mut name = mountpoint.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// 锁上就返回文件；别人锁着返回 `None`。
+fn try_lock(path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| io_error(path, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(io_error(path, e)),
+    }
+}
+
+/// 目录名里只留字母、数字和 `-_.`，给人认得出是哪个目录。
+fn name_of(source: &Path) -> String {
+    let name: String = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "root".into())
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    name
+}
+
+/// FNV-1a：稳定、不依赖别的包，够用来分开不同的目录。
+fn fnv(path: &Path) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_os_str().as_encoded_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub fn io_error(path: &Path, e: std::io::Error) -> Error {
+    Error::new("io", format!("{}：{e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_stable_and_tidy() {
+        assert_eq!(name_of(Path::new("/a/my dir!")), "my_dir_");
+        assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
+        assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
+        assert_eq!(
+            lock_path(Path::new("/t/x-1")),
+            PathBuf::from("/t/x-1.lock")
+        );
+    }
+}
