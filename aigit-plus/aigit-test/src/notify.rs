@@ -3,7 +3,6 @@
 use crate::git::{Repo, short_id};
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
-use std::process::Output;
 
 pub const TELL_KEY: &str = "aigit-test";
 pub const GONE_TELL_PREFIX: &str = "aigit-test-gone";
@@ -125,40 +124,112 @@ fn preview_names(tests: &[String]) -> String {
     }
 }
 
-/// Run `aigit -C <dir> agent tell --key aigit-test <args…>`, with `input`
-/// (if any) on its stdin. `None`: it could not be started.
-fn tell(repo: &Repo, dir: &str, args: &[&str], input: Option<String>) -> Option<Output> {
-    let input = input.as_ref().map(String::as_bytes);
-    aigit::tell(&repo.common_dir, dir, TELL_KEY, args, input)
+/// Who is told: a directory on this machine, or one on another machine,
+/// reached through the multi-machine mailbox (`aigit upstream at <change>`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Target {
+    /// What the words are kept under (`told_dir`): the directory, or
+    /// `<machine>:<path>` for one on another machine.
+    pub dir: String,
+    /// The change to send through (`told_change`); `None`: told here.
+    pub via: Option<String>,
 }
 
-/// Attempt to tell the agent in `dir` about the failure via `aigit -C <dir>
-/// agent tell`. `main`: the main commit the failure was seen on; the words
-/// hold only while main is there (`--main`, see `docs/plus/agent/`).
-/// `Err`: why the words could not be delivered, to keep them in `aigit test status`.
-pub fn send_tell(
-    repo: &Repo,
-    dir: &str,
-    text: &str,
-    paths: &[String],
-    main: &str,
-) -> Result<(), &'static str> {
-    let args = [
-        "--todo",
-        "--paths-from",
-        "-",
-        "--text",
-        text,
-        "--main",
-        main,
-    ];
-    let input = paths.iter().map(|p| format!("{p}\n")).collect();
-    let out = tell(repo, dir, &args, Some(input)).ok_or("no_agent")?;
-    if out.status.success() {
+impl Target {
+    pub fn here(dir: &str) -> Self {
+        let (dir, via) = (dir.to_string(), None);
+        Self { dir, via }
+    }
+
+    pub fn far(machine: &str, path: &str, change: &str) -> Self {
+        let dir = format!("{machine}:{path}");
+        Self {
+            dir,
+            via: Some(change.to_string()),
+        }
+    }
+}
+
+/// Who to tell about what `change` did: its directory here, or on
+/// another machine through the mailbox. `Err`: `dir_gone` or `dir_unknown`.
+pub fn target_of(repo: &Repo, change: &str) -> Result<Target, &'static str> {
+    match aigit::change_place(&repo.common_dir, change)? {
+        aigit::Place::Here(dir) => Ok(Target::here(&dir)),
+        aigit::Place::Remote { machine, path } => Ok(Target::far(&machine, &path, change)),
+    }
+}
+
+/// What a tell came to: whether it went, and what `aigit agent tell` said
+/// on its standard output (for one sent through the mailbox and not yet
+/// run there, `aigit upstream at`'s own answer).
+struct Told {
+    ok: bool,
+    said: Value,
+    text: String,
+}
+
+/// Run `aigit agent tell --key <key> <args…>` for `target`, with `paths`
+/// attached. Here: `aigit -C <dir>`, the paths on standard input. On
+/// another machine: `aigit upstream at <change> -- agent tell …`, the paths
+/// as `--path` (a letter in the mailbox has no standard input).
+/// `None`: it could not be started.
+fn tell(repo: &Repo, target: &Target, key: &str, args: &[&str], paths: &[String]) -> Option<Told> {
+    let Some(change) = &target.via else {
+        let (args, input) = if paths.is_empty() {
+            (args.to_vec(), None)
+        } else {
+            let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
+            // After `--todo`, as it always was written.
+            let at = usize::from(args.first() == Some(&"--todo"));
+            let args = [&args[..at], &["--paths-from", "-"], &args[at..]].concat();
+            (args, Some(input))
+        };
+        let input = input.as_ref().map(String::as_bytes);
+        let out = aigit::tell(&repo.common_dir, &target.dir, key, &args, input)?;
+        return Some(Told {
+            ok: out.status.success(),
+            said: serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+            text: String::from_utf8_lossy(&[&out.stderr[..], b"\n", &out.stdout[..]].concat())
+                .into_owned(),
+        });
+    };
+    let mut full = vec!["upstream", "at", change.as_str(), "--json", "--"];
+    full.extend(["agent", "tell", "--key", key]);
+    for p in paths {
+        full.extend(["--path", p.as_str()]);
+    }
+    full.extend_from_slice(args);
+    let out = aigit::run(&repo.common_dir, &full, None)?;
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let ok = out.status.success() && answer["ok"] == true;
+    // Ran right away (the directory is on this machine after all): what it said.
+    let said = match answer["output"].as_str() {
+        Some(output) if answer["ran"] == true => {
+            serde_json::from_str(output.trim()).unwrap_or(Value::Null)
+        }
+        _ => answer.clone(),
+    };
+    let text =
+        String::from_utf8_lossy(&[&out.stderr[..], b"\n", &out.stdout[..]].concat()).into_owned();
+    Some(Told { ok, said, text })
+}
+
+/// Why words could not be delivered, from what was said when they failed.
+/// Through the mailbox any failure means it cannot be reached
+/// (`aigit-upstream` not installed, no upstream): `dir_remote`.
+fn why_not(target: &Target, told: Option<Told>) -> Result<(), &'static str> {
+    let far = target.via.is_some();
+    let Some(told) = told else {
+        return Err(if far { "dir_remote" } else { "no_agent" });
+    };
+    if told.ok {
         return Ok(());
     }
-    let said = [&out.stderr[..], b"\n", &out.stdout[..]].concat();
-    let said = String::from_utf8_lossy(&said);
+    if far {
+        return Err("dir_remote");
+    }
+    let mut said = told.text;
+    said.push_str(&told.said.to_string());
     if ["aigit-agent", "不认识的命令", "usage"]
         .iter()
         .any(|w| said.contains(w))
@@ -167,72 +238,66 @@ pub fn send_tell(
     } else {
         Err("tell_failed")
     }
+}
+
+/// Attempt to tell the agent in `target` about the failure via `aigit agent
+/// tell`. `main`: the main commit the failure was seen on; the words hold
+/// only while main is there (`--main`, see `docs/plus/agent/`).
+/// `Err`: why the words could not be delivered, to keep them in `aigit test status`.
+pub fn send_tell(
+    repo: &Repo,
+    target: &Target,
+    text: &str,
+    paths: &[String],
+    main: &str,
+) -> Result<(), &'static str> {
+    let args = ["--todo", "--text", text, "--main", main];
+    why_not(target, tell(repo, target, TELL_KEY, &args, paths))
 }
 
 /// Send a non-todo note (`aigit agent tell` without `--todo`) to `dir` when
 /// previously passing tests disappeared or were skipped.
 pub fn send_gone_note(
     repo: &Repo,
-    dir: &str,
+    target: &Target,
     block_name: &str,
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
     let key = format!("{GONE_TELL_PREFIX}:{block_name}");
-    let (args, input): (Vec<&str>, Option<Vec<u8>>) = if paths.is_empty() {
-        (vec!["--text", text], None)
-    } else {
-        let joined: String = paths.iter().map(|p| format!("{p}\n")).collect();
-        (
-            vec!["--paths-from", "-", "--text", text],
-            Some(joined.into_bytes()),
-        )
-    };
-    let out =
-        aigit::tell(&repo.common_dir, dir, &key, &args, input.as_deref()).ok_or("no_agent")?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let said = [&out.stderr[..], b"\n", &out.stdout[..]].concat();
-    let said = String::from_utf8_lossy(&said);
-    if ["aigit-agent", "不认识的命令", "usage"]
-        .iter()
-        .any(|w| said.contains(w))
-    {
-        Err("no_agent")
-    } else {
-        Err("tell_failed")
-    }
+    why_not(target, tell(repo, target, &key, &["--text", text], paths))
 }
 
-/// Clear a previously delivered `aigit-test` message on `dir`, or replace it with
-/// remaining failures (seen on `main`) if other blocks blamed on `dir` are still failing.
+/// Clear a previously delivered `aigit-test` message on `target`, or replace it with
+/// remaining failures (seen on `main`) if other blocks blamed on it are still failing.
 pub fn clear_or_update_tell(
     repo: &Repo,
-    dir: &str,
+    target: &Target,
     remaining_texts: &[String],
     remaining_paths: &[String],
     main: &str,
 ) {
     if remaining_texts.is_empty() {
-        tell(repo, dir, &["--clear"], None);
+        tell(repo, target, TELL_KEY, &["--clear"], &[]);
     } else {
         let joined = remaining_texts.join("\n\n---\n\n");
-        let _ = send_tell(repo, dir, &joined, remaining_paths, main);
+        let _ = send_tell(repo, target, &joined, remaining_paths, main);
     }
 }
 
-/// Main moved on and is being tested: what was told to `dir` may no longer
+/// Main moved on and is being tested: what was told to `target` may no longer
 /// hold, so the agent waits for the result (`tell --checking`).
-pub fn mark_checking(repo: &Repo, dir: &str) {
-    tell(repo, dir, &["--checking"], None);
+pub fn mark_checking(repo: &Repo, target: &Target) {
+    tell(repo, target, TELL_KEY, &["--checking"], &[]);
 }
 
-/// The failures told to `dir` still hold on `main` (`tell --main` with no
+/// The failures told to `target` still hold on `main` (`tell --main` with no
 /// text: the words stay as they were). Whether the agent had them to
 /// confirm; when not (lost, or no `aigit-agent`), the caller tells again.
-pub fn confirm_tell(repo: &Repo, dir: &str, main: &str) -> bool {
-    tell(repo, dir, &["--main", main], None).is_some_and(|out| {
-        serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|v| v["confirmed"] == true)
+/// Through the mailbox the answer only comes later, so a letter put in the
+/// mailbox counts as confirmed (words lost over there stay lost).
+pub fn confirm_tell(repo: &Repo, target: &Target, main: &str) -> bool {
+    tell(repo, target, TELL_KEY, &["--main", main], &[]).is_some_and(|t| {
+        t.ok && (t.said["confirmed"] == true || (target.via.is_some() && t.said["mail"].is_i64()))
     })
 }

@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS block_state (
     updated_at INTEGER NOT NULL,
     failed_tests TEXT NOT NULL DEFAULT '[]',
     report_error TEXT,
-    report_error_since INTEGER
+    report_error_since INTEGER,
+    told_change TEXT
 );
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
@@ -96,7 +97,7 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
-    failed_tests, report_error, report_error_since";
+    failed_tests, report_error, report_error_since, told_change";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -165,6 +166,8 @@ pub struct BlockRecord {
     pub culprit_change: Option<String>,
     pub culprit_dir: Option<String>,
     pub culprit_external: bool,
+    /// Where the words went: the directory, or `<machine>:<path>` for one
+    /// on another machine, told through `aigit upstream at` (`told_change`).
     pub told_dir: Option<String>,
     pub subsequent_failures: u32,
     pub timed_out: bool,
@@ -179,6 +182,9 @@ pub struct BlockRecord {
     pub failed_tests: Vec<String>,
     pub report_error: Option<String>,
     pub report_error_since: Option<i64>,
+    /// The change whose directory, on another machine, was told through
+    /// the multi-machine mailbox (`None`: told here).
+    pub told_change: Option<String>,
 }
 
 impl BlockRecord {
@@ -316,7 +322,7 @@ impl StateDb {
     }
 
     pub fn upsert_block(&self, b: &BlockRecord) -> Result<()> {
-        let marks = (1..=25)
+        let marks = (1..=26)
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -349,6 +355,7 @@ impl StateDb {
                 serde_json::to_string(&b.failed_tests)?,
                 b.report_error,
                 b.report_error_since,
+                b.told_change,
             ],
         )?;
         Ok(())
@@ -449,6 +456,7 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         failed_tests: serde_json::from_str(&raw_failed).unwrap_or_default(),
         report_error: r.get(23)?,
         report_error_since: r.get(24)?,
+        told_change: r.get(25)?,
     })
 }
 
@@ -474,6 +482,7 @@ fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
         ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "report_error", "TEXT"),
         ("block_state", "report_error_since", "INTEGER"),
+        ("block_state", "told_change", "TEXT"),
         ("cache", "report_error", "TEXT"),
         ("cache", "report_cases", "TEXT"),
     ];

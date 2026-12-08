@@ -2,7 +2,7 @@
 //! and foreground `run [--all]` entrypoint.
 
 use crate::config::{Config, Mode};
-use crate::engine::{self, RunReport};
+use crate::engine::{self, RunOpts, RunReport};
 use crate::git::Repo;
 use crate::state::{StateDb, WorkerLock, is_worker_locked};
 use crate::{Result, err, platform};
@@ -78,7 +78,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         };
         let tested = (|| -> Result<()> {
             while let Some((config, main, db)) = untested(repo)? {
-                engine::test_commit(repo, &db, &config, &main, false)?;
+                engine::test_commit(repo, &db, &config, &main, RunOpts::default())?;
             }
             Ok(())
         })();
@@ -95,7 +95,8 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
 }
 
 /// Foreground `aigit test run [--all]`: waits for any active worker, tests latest main, returns.
-pub fn run_foreground(repo: &Repo, force_all: bool) -> Result<RunReport> {
+pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
+    let force_all = opts.force_all;
     let config = Config::load(repo)?;
     let skipped = if !config.is_configured() {
         Some("没有配测试命令")
@@ -123,7 +124,7 @@ pub fn run_foreground(repo: &Repo, force_all: bool) -> Result<RunReport> {
         );
     };
     let db = StateDb::open(&repo.state_dir)?;
-    let res = engine::test_commit(repo, &db, &config, &main, force_all);
+    let res = engine::test_commit(repo, &db, &config, &main, opts);
     let _ = db.clear_running();
     drop(db);
     drop(lock);

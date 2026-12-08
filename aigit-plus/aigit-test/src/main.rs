@@ -1,6 +1,6 @@
 //! CLI entry point for `aigit-test`.
 
-use aigit_test::engine::RunReport;
+use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
 use aigit_test::{Result, status, worker};
 use clap::{Parser, Subcommand};
@@ -34,6 +34,9 @@ enum Cmd {
         /// 忽略 aigit-test.mode，强制整套跑
         #[arg(long)]
         all: bool,
+        /// 这一次不用缓存的结果，每块都重跑
+        #[arg(long)]
+        fresh: bool,
     },
     /// 由 aigit 调用：收到事件后唤醒后台测试进程并马上退出
     #[command(name = "on-event")]
@@ -78,8 +81,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let text = status::render_text(&report);
             (serde_json::to_string(&report)?, text, 0)
         }
-        Cmd::Run { all } => {
-            let report = worker::run_foreground(&repo, *all)?;
+        Cmd::Run { all, fresh } => {
+            let opts = RunOpts {
+                force_all: *all,
+                fresh: *fresh,
+            };
+            let report = worker::run_foreground(&repo, opts)?;
             let (text, code) = (render_run_text(&report), run_exit_code(&report));
             (serde_json::to_string(&report)?, text, code)
         }

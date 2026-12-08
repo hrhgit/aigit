@@ -29,10 +29,10 @@ pub fn aigit_bin() -> &'static Path {
         if !exe.is_file() {
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let status = Command::new(cargo)
-                .args(["build", "--bin", "aigit"])
+                .args(["build", "-p", "aigit", "--bin", "aigit"])
                 .status()
-                .expect("spawn cargo build --bin aigit");
-            assert!(status.success(), "cargo build --bin aigit failed");
+                .expect("spawn cargo build -p aigit --bin aigit");
+            assert!(status.success(), "cargo build -p aigit --bin aigit failed");
         }
         assert!(exe.is_file(), "aigit binary not found at {}", exe.display());
         exe
@@ -232,6 +232,14 @@ impl Lab {
             r.out,
             r.err
         );
+        r.json
+    }
+
+    /// Run `aigit test <args>` (with `--json` among them) and check the exit code.
+    pub fn test_run_args(&self, args: &[&str]) -> Value {
+        let r = self.test_cmd(args);
+        assert_eq!(r.json["ok"], true, "{} {}", r.out, r.err);
+        assert_eq!(r.code, expected_run_code(&r.json), "{} {}", r.out, r.err);
         r.json
     }
 

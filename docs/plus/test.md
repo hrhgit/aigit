@@ -37,11 +37,11 @@
 
 - **只抓新坏的。** 这一版按块的成败比（上次通过、这次失败才算新坏；按测试名字细分见下面的“单个测试和只进不退”）。等修复的这段时间，已知的失败不会被算到后面的落地头上。
 - **找出是哪次落地。** 在上次通过之后、这次失败之间的主干第一父提交线上二分（包括 `main_advanced` 里的非落地提交），只跑坏掉的那一块。分界两边各 fresh 确认两遍（绕过缓存），结果不一致就记为“时好时坏”，不怪任何一次落地，在 `aigit test status` 里说明。
-- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit show <改动> --json` 的 `dir` 找到工作目录（改动关了也有，插件自己不记），通过 `aigit -C <目录> agent tell --key aigit-test --todo --paths-from - --text "aigit-test：…" --main <测的主干提交>` 交给它，标准输入是那次落地改过的文件（落地提交对第一父提交的差别），附上失败命令输出的最后几十行。这是要它办的事，但不插话：它再改到那些文件时，在那次工具调用的结果里说；一直没改到，等它这一轮做完时交（见 `agent/README.md` 的“送话”）。没装 `aigit-agent`（`no_agent`）、目录已经没了（`dir_gone`，`dir.gone` 是 `true`）、目录在别的机器上（`dir_remote`，`dir.gone` 是 `null`）、中心没记着目录（`dir_unknown`，比如别处用 `aigit request` 交的版本）、或怪到非落地提交时（`external_commit`），把话留在 `aigit test status` 的 `held` 里。块重新通过时用 `aigit -C <目录> agent tell --key aigit-test --clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
+- **往前修，不撤回。** 从那次落地的 `Aigit-Change` 和 `aigit show <改动> --json` 的 `dir` 找到工作目录（改动关了也有，插件自己不记），通过 `aigit -C <目录> agent tell --key aigit-test --todo --paths-from - --text "aigit-test：…" --main <测的主干提交>` 交给它，标准输入是那次落地改过的文件（落地提交对第一父提交的差别），附上失败命令输出的最后几十行。这是要它办的事，但不插话：它再改到那些文件时，在那次工具调用的结果里说；一直没改到，等它这一轮做完时交（见 `agent/README.md` 的“送话”）。目录在别的机器上（`dir.gone` 是 `null`）时，改用多机同步的信箱 `aigit upstream at <改动> -- agent tell --key aigit-test …` 送过去（信没有标准输入，文件写成 `--path`），之后的 `--checking`、确认和撤话也这样送；信放进信箱就算确认了，那边的话丢了这边不知道。没装 `aigit-agent`（`no_agent`）、目录已经没了（`dir_gone`，`dir.gone` 是 `true`）、目录在别的机器上却送不过去（`dir_remote`：没装 `aigit-upstream`，或者它报错）、中心没记着目录（`dir_unknown`，比如别处用 `aigit request` 交的版本）、或怪到非落地提交时（`external_commit`），把话留在 `aigit test status` 的 `held` 里。块重新通过时用 `aigit -C <目录> agent tell --key aigit-test --clear` 撤掉（同时撤掉留存的话）。哪个插件都不自动撤回；内核的 `aigit revert` 留着，只给人手动用。
 - **“请修”只对测的那个主干成立。** `--main` 写明是在哪个主干提交上测坏的。主干前进、开始测新的主干时，先给每个说过“请修”、还坏着的目录说 `aigit -C <目录> agent tell --key aigit-test --checking`：修复可能已经落地，测完之前这句话先不说，回合结束也不交。测完，这个目录的失败变了就撤掉或带着新主干重说；没变就只给 `--main <新主干>` 确认，确认不了（话没了、没装 `aigit-agent`）就重说一遍。规则见 `agent/premise.md`；测试跑多久都行，最多等 `aigit-agent.checkWait`（默认 1800 秒，和 `aigit-test.timeout` 的默认一样）。
 - **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
-- **结果写在主干上。** 每次测完，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到测的那个主干提交上，`aigit status` 的 `main_note` 会显示。
+- **结果写在主干上。** 测完一个新的主干提交，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到那个提交上，`aigit status` 的 `main_note` 会显示。同一个提交重测、结果变了（失败变通过、失败的块变了）也再追加一段；结果没变不写。所以最后一段总是最新的结果。
 
 ## 单个测试和只进不退
 
@@ -58,7 +58,7 @@
 | `aigit test install` | 经 `aigit plugin add test --on-event` 把 `test` 登记到 `aigit.onEvent`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test uninstall` | 经 `aigit plugin remove test --on-event` 从 `aigit.onEvent` 撤掉 `test`（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息）；未配命令时提示“没有配测试命令” |
-| `aigit test run [--all] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
+| `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，每块都重跑，跑出来的照样存进缓存）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
 
 ## 配置
@@ -84,7 +84,7 @@
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、按内容哈希（整套用树 OID，分块用匹配文件及全局文件的模式+对象号+路径，配了报告时纳入报告通配）的结果缓存；若数据库损坏会移作 `state.db.bad` 并重建重算。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、按内容哈希（整套用树 OID，分块用匹配文件及全局文件的模式+对象号+路径，配了报告时纳入报告通配）的结果缓存。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`）：跑法改了（比如 `v1` 的程序没清 `AIGIT_DIR`，留下了错的失败），新程序不用旧结果；若数据库损坏会移作 `state.db.bad` 并重建重算。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程或 `status` 能立刻认出并接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

@@ -64,6 +64,39 @@ pub fn change_dir(cwd: &Path, change: &str) -> Result<String, &'static str> {
     parse_change_dir(dir)
 }
 
+/// 改动的目录在哪：在这台机器上，或者在别的机器上（`dir.gone` 是 `null`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Here(String),
+    Remote { machine: String, path: String },
+}
+
+fn parse_change_place(dir: &Value) -> Result<Place, &'static str> {
+    match (
+        parse_change_dir(dir),
+        dir["machine"].as_str(),
+        dir["path"].as_str(),
+    ) {
+        (Ok(path), _, _) => Ok(Place::Here(path)),
+        (Err("dir_remote"), Some(machine), Some(path)) => Ok(Place::Remote {
+            machine: machine.to_string(),
+            path: path.to_string(),
+        }),
+        (Err("dir_remote"), None, _) => Err("dir_unknown"),
+        (Err(why), _, _) => Err(why),
+    }
+}
+
+/// 同 `change_dir`，目录在别的机器上时也给出那台机器和目录（不报 `dir_remote`），
+/// 给要经多机同步的信箱把话送过去的插件用。
+pub fn change_place(cwd: &Path, change: &str) -> Result<Place, &'static str> {
+    let shown = json(cwd, &["show", change, "--json"]).filter(|(ok, _)| *ok);
+    let dir = shown
+        .as_ref()
+        .map_or(&Value::Null, |(_, shown)| &shown["dir"]);
+    parse_change_place(dir)
+}
+
 /// `aigit -C <dir> agent tell --key <key> <args…>`：经 aigit-agent 把话交给 `dir`
 /// 里的 agent（或撤掉、确认）。没能运行是 `None`。
 pub fn tell(
@@ -120,7 +153,7 @@ pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_change_dir;
+    use super::{Place, parse_change_dir, parse_change_place};
     use serde_json::{Value, json};
 
     #[test]
@@ -143,5 +176,25 @@ mod tests {
             parse_change_dir(&json!({"path": null, "gone": false})),
             Err("dir_unknown")
         );
+    }
+
+    #[test]
+    fn change_place_says_which_machine() {
+        let local = json!({"machine": "m1", "path": "/work/a", "gone": false});
+        assert_eq!(
+            parse_change_place(&local),
+            Ok(Place::Here("/work/a".to_string()))
+        );
+        let remote = json!({"machine": "m2", "path": "/work/a", "gone": null});
+        let far = Place::Remote {
+            machine: "m2".to_string(),
+            path: "/work/a".to_string(),
+        };
+        assert_eq!(parse_change_place(&remote), Ok(far));
+        let gone = json!({"machine": "m1", "path": "/work/a", "gone": true});
+        assert_eq!(parse_change_place(&gone), Err("dir_gone"));
+        let nameless = json!({"path": "/work/a", "gone": null});
+        assert_eq!(parse_change_place(&nameless), Err("dir_unknown"));
+        assert_eq!(parse_change_place(&Value::Null), Err("dir_unknown"));
     }
 }

@@ -6,11 +6,10 @@ use crate::Result;
 use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, TestUnit, block_key};
 use crate::git::{Repo, short_id, trailers};
-use crate::notify;
+use crate::notify::{self, Target};
 use crate::regression;
 use crate::runner::RunOutcome;
 use crate::state::{BlockRecord, StateDb};
-use aigit_plugin_kit::aigit;
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -38,6 +37,15 @@ pub struct RunReport {
     pub note: Option<String>,
 }
 
+/// How one test of main goes (`aigit test run`'s options).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunOpts {
+    /// `--all`: the whole suite, whatever `aigit-test.mode` says.
+    pub force_all: bool,
+    /// `--fresh`: every block, and no outcome taken from the cache.
+    pub fresh: bool,
+}
+
 /// Evaluate `main_commit` according to `config` (or full suite when `force_all`),
 /// update state, send/clear notifications, raise/clear alerts, and append a git note.
 pub fn test_commit(
@@ -45,11 +53,14 @@ pub fn test_commit(
     db: &StateDb,
     config: &Config,
     main_commit: &str,
-    force_all: bool,
+    opts: RunOpts,
 ) -> Result<RunReport> {
+    let force_all = opts.force_all;
     let last_tested = db.get_meta("last_tested")?;
     let is_new_commit = last_tested.as_deref() != Some(main_commit);
     let changed = match last_tested.as_deref() {
+        // Fresh: as if nothing had been tested, every block runs.
+        _ if opts.fresh => None,
         Some(prev) if prev == main_commit => Some(vec![]),
         Some(prev) if repo.first_parent_chain(prev, main_commit)?.is_some() => {
             Some(repo.changed_paths(prev, main_commit)?)
@@ -64,17 +75,14 @@ pub fn test_commit(
     let mut told = BTreeSet::new();
     if is_new_commit {
         let blocks = db.list_blocks()?.into_iter();
-        told.extend(
-            blocks
-                .filter(|b| b.state == "failing")
-                .filter_map(|b| b.told_dir),
-        );
-        for dir in &told {
-            notify::mark_checking(repo, dir);
+        told.extend(blocks.filter(|b| b.state == "failing").filter_map(told_to));
+        for target in &told {
+            notify::mark_checking(repo, target);
         }
     }
 
     let mut ctx = EvalCtx::new(repo, db, config);
+    ctx.fresh = opts.fresh;
     let (summaries, changed_dirs, full_cmd_passed) =
         run_units(&mut ctx, &units, main_commit, is_new_commit)?;
 
@@ -93,10 +101,10 @@ pub fn test_commit(
     // Directories whose failures changed get them told again or cleared;
     // the other told directories have their words confirmed on
     // `main_commit`, told again when there was nothing to confirm.
-    for dir in told.union(&changed_dirs) {
-        if changed_dirs.contains(dir) || !notify::confirm_tell(repo, dir, main_commit) {
-            let (texts, paths) = dir_failures(repo, db, config, dir, None)?;
-            notify::clear_or_update_tell(repo, dir, &texts, &paths, main_commit);
+    for target in told.union(&changed_dirs) {
+        if changed_dirs.contains(target) || !notify::confirm_tell(repo, target, main_commit) {
+            let (texts, paths) = dir_failures(repo, db, config, &target.dir, None)?;
+            notify::clear_or_update_tell(repo, target, &texts, &paths, main_commit);
         }
     }
 
@@ -110,8 +118,11 @@ pub fn test_commit(
     if passed {
         db.set_meta("last_passed", main_commit)?;
     }
-    let note = if is_new_commit || force_all {
-        let text = build_note(&summaries, &problems);
+    // The last paragraph of the note is the newest result: written for a
+    // new main, and again whenever the result on the same main changed.
+    let text = build_note(&summaries, &problems);
+    let last = repo.note(main_commit)?;
+    let note = if is_new_commit || !same_result(last_paragraph(last.as_deref()), &text) {
         repo.append_note(main_commit, &text)?;
         Some(text)
     } else {
@@ -136,7 +147,7 @@ fn run_units(
     units: &[TestUnit],
     main_commit: &str,
     is_new_commit: bool,
-) -> Result<(Vec<UnitSummary>, BTreeSet<String>, bool)> {
+) -> Result<(Vec<UnitSummary>, BTreeSet<Target>, bool)> {
     let db = ctx.db;
     let mut summaries = Vec::new();
     let mut changed_dirs = BTreeSet::new();
@@ -200,6 +211,15 @@ fn run_units(
     Ok((summaries, changed_dirs, full_cmd_passed))
 }
 
+/// Who was told about the block's failure, if anyone.
+fn told_to(b: BlockRecord) -> Option<Target> {
+    let dir = b.told_dir?;
+    Some(Target {
+        dir,
+        via: b.told_change,
+    })
+}
+
 /// The block as stored, or a new one that has not failed.
 fn stored(db: &StateDb, key: String, name: String) -> Result<BlockRecord> {
     Ok(db
@@ -208,7 +228,7 @@ fn stored(db: &StateDb, key: String, name: String) -> Result<BlockRecord> {
 }
 
 /// The block passed on `commit`: whatever was known of a failure goes.
-/// Returns the directory that had been told about it.
+/// Returns who had been told about it.
 /// `report_error_update`: `Some(err)` updates `report_error` from this run;
 /// `None` preserves any previous `report_error` (when cleared via `@all`).
 fn mark_passed(
@@ -216,7 +236,7 @@ fn mark_passed(
     rec: BlockRecord,
     commit: &str,
     report_error_update: Option<Option<String>>,
-) -> Result<Option<String>> {
+) -> Result<Option<Target>> {
     let mut fresh = rec.restart("ok");
     fresh.last_passed_commit = Some(commit.to_string());
     fresh.last_tested_commit = Some(commit.to_string());
@@ -224,7 +244,7 @@ fn mark_passed(
         fresh.set_report_error(err);
     }
     db.upsert_block(&fresh)?;
-    Ok(rec.told_dir)
+    Ok(told_to(rec))
 }
 
 /// The block failed on `main_commit`. Already failing (or flaky), it only
@@ -382,32 +402,38 @@ fn blame_and_notify(
     );
     rec.culprit_external = change.is_none();
     rec.culprit_dir = None;
-    let dir = match &change {
+    let target = match &change {
         None => Err("external_commit"),
-        Some(change) => aigit::change_dir(&repo.common_dir, change),
+        Some(change) => notify::target_of(repo, change),
     };
     rec.culprit_change = change;
-    let told = match dir {
+    let told = match target {
         Err(reason) => Err(reason),
-        Ok(dir) => {
-            rec.culprit_dir = Some(dir.clone());
+        Ok(target) => {
+            let path = match &target.via {
+                Some(_) => target.dir.split_once(':').map_or("", |(_, p)| p),
+                None => &target.dir,
+            };
+            rec.culprit_dir = Some(path.to_string());
             let (mut texts, mut all_paths) =
-                dir_failures(repo, ctx.db, config, &dir, Some(&rec.block_key))?;
+                dir_failures(repo, ctx.db, config, &target.dir, Some(&rec.block_key))?;
             texts.push(text.clone());
             all_paths.extend(paths.iter().cloned());
             all_paths.sort();
             all_paths.dedup();
             let combined = texts.join("\n\n---\n\n");
-            notify::send_tell(repo, &dir, &combined, &all_paths, main).map(|()| dir)
+            notify::send_tell(repo, &target, &combined, &all_paths, main).map(|()| target)
         }
     };
     match told {
-        Ok(dir) => {
-            rec.told_dir = Some(dir);
+        Ok(target) => {
+            rec.told_dir = Some(target.dir);
+            rec.told_change = target.via;
             rec.clear_held();
         }
         Err(reason) => {
             rec.told_dir = None;
+            rec.told_change = None;
             rec.held_text = Some(text);
             rec.held_reason = Some(reason.to_string());
             rec.held_paths = paths;
@@ -487,6 +513,26 @@ pub fn describe_problem(
         s.push_str(&format!("，源自 {}", short_id(c)));
     }
     s
+}
+
+/// The last paragraph of a note (`git notes append` puts a blank line
+/// between paragraphs; ours have none inside).
+fn last_paragraph(note: Option<&str>) -> Option<&str> {
+    let note = note?.trim_end();
+    Some(note.rsplit("\n\n").next().unwrap_or(note))
+}
+
+/// Whether the note `old` says the same as `new`: the same failures, or
+/// both passing (which blocks ran this time does not matter).
+fn same_result(old: Option<&str>, new: &str) -> bool {
+    let verdict = |s: &str| {
+        if s.starts_with("tests: pass") {
+            "tests: pass".to_string()
+        } else {
+            s.trim().to_string()
+        }
+    };
+    old.is_some_and(|old| verdict(old) == verdict(new))
 }
 
 fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> String {

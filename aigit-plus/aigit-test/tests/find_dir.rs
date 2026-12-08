@@ -55,13 +55,12 @@ fn one_step_land_still_finds_the_directory() {
     assert!(log.contains("stdin=a/file.txt,"), "{log}");
 }
 
-/// A landing from another machine (`dir.gone == null`) must NOT be treated as a
-/// local directory even if the same path exists locally: no `agent tell` call is
-/// made and `status` keeps it in `held` with reason `dir_remote`.
-#[test]
-fn remote_machine_dir_is_held_as_dir_remote() {
-    let lab = Lab::new("find-dir-remote");
-    lab.install_mock_agent();
+const FAR_CHANGE: &str = "0123456789abcdef0123456789abcdef";
+
+/// Land, through `aigit request`, a change that breaks `a/file.txt` and was
+/// published from another machine whose `path` happens to exist here.
+/// Returns that path.
+fn land_from_afar(lab: &Lab) -> String {
     lab.git(
         &lab.repo(),
         &[
@@ -72,14 +71,12 @@ fn remote_machine_dir_is_held_as_dir_remote() {
     );
     assert_eq!(lab.test_run(false)["passed"], true);
 
-    // Prepare a commit that writes bad content, then publish & land via `aigit request`
-    // carrying a `dir` from another machine whose `path` happens to exist locally.
     let w1 = lab.connect("w1");
     let main = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
     lab.write(&w1, "a/file.txt", "bad\n");
     lab.git(&w1, &["add", "-A"]);
     let tree = lab.git(&w1, &["write-tree"]);
-    let change = "0123456789abcdef0123456789abcdef";
+    let change = FAR_CHANGE;
     let msg = format!("from afar\n\nAigit-Change: {change}\n");
     let commit = lab.git(&w1, &["commit-tree", &tree, "-p", &main, "-m", &msg]);
     let far = serde_json::json!({
@@ -104,6 +101,18 @@ fn remote_machine_dir_is_held_as_dir_remote() {
 
     let shown = lab.aigit_ok(&lab.repo(), &["show", change]);
     assert_eq!(shown["dir"]["gone"], serde_json::Value::Null, "{shown}");
+    w1.to_str().unwrap().to_string()
+}
+
+/// A landing from another machine (`dir.gone == null`) must NOT be treated as a
+/// local directory even if the same path exists locally: no `agent tell` call is
+/// made, and without `aigit-upstream` `status` keeps it in `held` with reason
+/// `dir_remote`.
+#[test]
+fn remote_machine_dir_is_held_as_dir_remote() {
+    let lab = Lab::new("find-dir-remote");
+    lab.install_mock_agent();
+    let path = land_from_afar(&lab);
 
     assert_eq!(lab.test_run(false)["passed"], false);
     assert!(
@@ -114,5 +123,59 @@ fn remote_machine_dir_is_held_as_dir_remote() {
     let st = lab.test_status();
     assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
     assert_eq!(st["held"][0]["reason"], "dir_remote", "{st}");
-    assert_eq!(st["held"][0]["dir"], serde_json::Value::Null, "{st}");
+    assert_eq!(st["held"][0]["dir"], path.as_str(), "{st}");
+}
+
+/// With `aigit-upstream` installed, the words for a directory on another
+/// machine go through its mailbox (`aigit upstream at <change> -- agent tell
+/// …`), the files as `--path`; so do `--checking`, the confirmation and
+/// `--clear` after (`docs/plus/upstream.md`, the mailbox).
+#[test]
+fn remote_machine_dir_is_told_through_the_mailbox() {
+    let lab = Lab::new("find-dir-mailbox");
+    lab.install_mock_agent();
+    let log = lab.root.join("upstream.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$*\" | tr '\\n' '~' >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
+        log.display()
+    );
+    // One line per call, the newlines of the words written as `~`.
+    let bin = lab.root.join("bin").join("aigit-upstream");
+    std::fs::write(&bin, script).unwrap();
+    std::process::Command::new("chmod")
+        .args(["+x"])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    land_from_afar(&lab);
+
+    let broken = lab.main();
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let st = lab.test_status();
+    assert!(st["held"].as_array().unwrap().is_empty(), "{st}");
+    assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
+    let said = std::fs::read_to_string(&log).unwrap();
+    let head = format!("at {FAR_CHANGE} --json -- agent tell --key aigit-test");
+    let first = said.lines().next().unwrap_or("");
+    assert!(
+        first.starts_with(&format!(
+            "{head} --path a/file.txt --todo --text aigit-test："
+        )),
+        "{said}"
+    );
+    assert!(first.ends_with(&format!("--main {broken}")), "{said}");
+
+    // Fixed here: main moves on, the remote directory is told it is being
+    // checked, then the words are taken back, both through the mailbox.
+    let w2 = lab.connect("w2");
+    lab.land_file(&w2, "a/file.txt", "ok\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let said = std::fs::read_to_string(&log).unwrap();
+    let rest: Vec<&str> = said.lines().skip(1).collect();
+    assert_eq!(
+        rest,
+        [format!("{head} --checking"), format!("{head} --clear")],
+        "{said}"
+    );
+    assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
 }

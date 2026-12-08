@@ -13,7 +13,6 @@ use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
 use crate::notify;
 use crate::state::StateDb;
-use aigit_plugin_kit::aigit;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Comparison between a block's stored baseline and a new JUnit report.
@@ -195,7 +194,7 @@ fn tell_gone_author(
     let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
         return;
     };
-    let Ok(dir) = aigit::change_dir(&ctx.repo.common_dir, &change) else {
+    let Ok(target) = notify::target_of(ctx.repo, &change) else {
         return;
     };
     let mut paths: BTreeSet<String> = ctx
@@ -206,7 +205,7 @@ fn tell_gone_author(
         .collect();
     paths.extend(junit_files.iter().cloned());
     let paths: Vec<String> = paths.into_iter().collect();
-    let _ = notify::send_gone_note(ctx.repo, &dir, &unit.name, text, &paths);
+    let _ = notify::send_gone_note(ctx.repo, &target, &unit.name, text, &paths);
 }
 
 /// Find the first commit after `prev_passed` where any of `gone` became absent

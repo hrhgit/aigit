@@ -10,10 +10,20 @@ use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob};
 use std::collections::HashMap;
 
+/// How results are made, in the cache key: a result cached by an
+/// aigit-test that ran tests differently is not reused. Add one to the
+/// number whenever the way a command is run changes (its environment, its
+/// directory, what counts as passing); the package version is in it too.
+/// `v2`: up to `v1`, `AIGIT_DIR` reached test commands and made them fail.
+pub const CACHE_VERSION: &str = concat!("v2/", env!("CARGO_PKG_VERSION"));
+
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
     pub db: &'a StateDb,
     pub config: &'a Config,
+    /// `run --fresh`: no outcome is taken from the cache this time (what
+    /// runs is still remembered).
+    pub fresh: bool,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
 }
@@ -36,6 +46,7 @@ impl<'a> EvalCtx<'a> {
             repo,
             db,
             config,
+            fresh: false,
             root_trees,
             ls_trees,
         }
@@ -45,7 +56,7 @@ impl<'a> EvalCtx<'a> {
     /// either the whole tree or the files its paths and the globals match.
     pub fn cache_key(&mut self, unit: &TestUnit, commit: &str) -> Result<String> {
         let mut buf = Vec::new();
-        for field in ["v1", &unit.key, &unit.cmd] {
+        for field in [CACHE_VERSION, &unit.key, &unit.cmd] {
             push_field(&mut buf, field);
         }
         if !unit.report.is_empty() {
@@ -96,6 +107,7 @@ impl<'a> EvalCtx<'a> {
         let cache_key = self.cache_key(unit, commit)?;
         // A time-out under a shorter limit than now says nothing.
         if use_cache
+            && !self.fresh
             && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
             && !(outcome.timed_out && timeout < self.config.timeout_secs)
         {

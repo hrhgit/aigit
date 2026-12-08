@@ -52,7 +52,7 @@
 - 服务器上的插件用 `aigit upstream at <改动号> -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a -- agent tell --key aigit-test --todo --text …`：这个改动的目录在哪台机器，就把这条命令放进那台机器的信箱。改动没记着目录，报 `dir_unknown`，不放。
 - 那台机器的本机服务收到后，在那个目录里运行 `aigit -C <目录> <参数…>`，跑完告诉服务器删掉。每封有编号，重复取到的只跑一次。目录已经没了，回报 `dir_gone`，留在服务器的 `aigit upstream status` 里。
 - 只能放 aigit 的命令，不能放任意程序。
-- `aigit-test` 遇到 `dir_remote` 时改用这条，装了 `aigit-upstream` 才这样做（还没做，见最后）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`agent/wake.md`）。
+- `aigit-test` 遇到目录在别的机器上时改用这条，之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`agent/wake.md`）。
 
 ## 本机服务
 
@@ -154,7 +154,7 @@
 
 ## 这一版还没做的
 
-- `aigit-test` 遇到 `dir_remote` 时改用 `aigit upstream at`：要连它之后的撤话、确认、`--checking` 一起经信箱送，还没做；现在照旧留在 `held` 里。
+- 经信箱的确认（`agent tell --main`）拿不到那边的回答：`aigit-test` 把信放进信箱就算确认了，那边的话已经没了时不会重说。
 - `aigit upstream status` 比两边的合并规则指纹：内核没有命令给出指纹，还没做。
 - “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
 - 往下拿时只看服务器上的改动；服务器上直接关掉本机的改动，本机不跟着关。

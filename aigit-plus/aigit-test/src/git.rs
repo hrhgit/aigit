@@ -139,6 +139,12 @@ impl Repo {
         self.ok(&["log", "-1", "--format=%B", commit])
     }
 
+    /// The note on `commit` under `refs/notes/aigit`, if it has one.
+    pub fn note(&self, commit: &str) -> Result<Option<String>> {
+        let out = self.run(&["notes", "--ref", NOTES_REF, "show", commit])?;
+        Ok((out.code == 0).then(|| out.text()))
+    }
+
     /// Append a note to `commit` under `refs/notes/aigit`. Should git have
     /// no identity to write it under, it is tried again under aigit-test's.
     pub fn append_note(&self, commit: &str, message: &str) -> Result<()> {
