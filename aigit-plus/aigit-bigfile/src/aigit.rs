@@ -4,8 +4,12 @@ use crate::git::Repo;
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
 
-/// 夹带那一条的键。为撑过上限插的话一个文件一个键：`aigit-bigfile:split:<路径>`。
+/// 过渡兼容旧版单键；新版按文件拆成 `aigit-bigfile:notice:<路径>` 与 `aigit-bigfile:split:<路径>`。
 pub const KEY: &str = "aigit-bigfile";
+
+pub fn notice_key(path: &str) -> String {
+    format!("{KEY}:notice:{path}")
+}
 
 pub fn split_key(path: &str) -> String {
     format!("{KEY}:split:{path}")
@@ -69,13 +73,28 @@ pub fn open_changes(repo: &Repo) -> Option<Vec<OpenChange>> {
     Some(res)
 }
 
-/// 改动的工作目录：中心记着这个改动是从哪个目录交上来的。目录没了、在别的机器上或者不知道，是 `None`。
-pub fn dir_of(repo: &Repo, change: &str) -> Option<String> {
-    aigit::change_dir(&repo.common_dir, change).ok()
+/// 从中心读 `seq > since` 的历史事件（最多 `limit` 条），供状态文件损坏时静默重放恢复。
+pub fn events_since(repo: &Repo, since: i64, limit: usize) -> Option<Vec<Value>> {
+    let since_s = since.to_string();
+    let limit_s = limit.to_string();
+    let v = run_json(repo, &["events", "--since", &since_s, "--limit", &limit_s])?;
+    Some(v["events"].as_array().cloned().unwrap_or_default())
 }
 
-/// 交一句话，说交上了没有。
-pub fn tell(repo: &Repo, dir: &str, key: &str, todo: bool, paths: &[String], text: &str) -> bool {
+/// 改动的工作目录：区分本机目录、`dir_gone`、`dir_remote`、`dir_unknown`。
+pub fn dir_of(repo: &Repo, change: &str) -> std::result::Result<String, &'static str> {
+    aigit::change_dir(&repo.common_dir, change)
+}
+
+/// 交一句话；失败时区分 `no_agent` 与 `tell_failed`。
+pub fn tell(
+    repo: &Repo,
+    dir: &str,
+    key: &str,
+    todo: bool,
+    paths: &[String],
+    text: &str,
+) -> std::result::Result<(), &'static str> {
     let mut args: Vec<&str> = vec![];
     if todo {
         args.push("--todo");
@@ -84,11 +103,7 @@ pub fn tell(repo: &Repo, dir: &str, key: &str, todo: bool, paths: &[String], tex
         args.extend(["--path", path]);
     }
     args.extend(["--text", text]);
-    let Some(out) = aigit::tell(&repo.common_dir, dir, key, &args, None) else {
-        return false;
-    };
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    out.status.success() && json["ok"] == true
+    aigit::tell_result(&repo.common_dir, dir, key, &args, None)
 }
 
 /// 撤掉一句话。没装 aigit-agent 时没什么可撤的，不管结果。

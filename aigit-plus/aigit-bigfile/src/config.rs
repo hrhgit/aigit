@@ -34,14 +34,27 @@ impl Config {
     /// 按 `get` 给的配置值（一项可以写几次）算出配置，没配的用默认值。
     fn read(get: impl Fn(&str) -> Result<Vec<String>>) -> Result<Self> {
         let number = |key: &str, default: u64| -> Result<u64> {
-            let last = get(key)?.last().and_then(|v| v.trim().parse().ok());
-            Ok(last.unwrap_or(default))
+            let vals = get(key)?;
+            let Some(raw) = vals.last() else {
+                return Ok(default);
+            };
+            let trimmed = raw.trim();
+            trimmed.parse::<u64>().map_err(|_| {
+                crate::Error::new(
+                    "config",
+                    format!("aigit-bigfile.{key} 需要非负整数，不能是 `{trimmed}`"),
+                )
+            })
         };
         let list = |key: &str| -> Result<Vec<String>> {
             let all = get(key)?.into_iter().map(|v| v.trim().to_string());
             Ok(all.filter(|v| !v.is_empty()).collect())
         };
         let docs = list("docs")?;
+        let days = number("days", 14)?;
+        if days == 0 {
+            return crate::err("config", "aigit-bigfile.days 必须大于 0");
+        }
         Ok(Self {
             code: Limits {
                 warn: number("warnLines", 600)?,
@@ -57,7 +70,7 @@ impl Config {
                 docs
             },
             exclude: list("exclude")?,
-            days: number("days", 14)?.max(1),
+            days,
         })
     }
 
@@ -79,11 +92,71 @@ impl Config {
         crate::now() / 86_400 - self.days as i64 + 1
     }
 
+    /// 一类文件里最低的一条开着的线；比它短（字节数 <= 它）的文件不可能过线。
+    pub fn min_limit(limits: Limits) -> Option<u64> {
+        [limits.warn, limits.max]
+            .into_iter()
+            .filter(|&n| n > 0)
+            .min()
+    }
+
+    /// 影响主干大文件扫描结果的配置指纹，用于 `scan-cache.json` 失效判定。
+    pub fn scan_fingerprint(&self) -> String {
+        serde_json::json!({
+            "cw": self.code.warn,
+            "cm": self.code.max,
+            "dw": self.doc.warn,
+            "dm": self.doc.max,
+            "docs": self.docs,
+            "exclude": self.exclude,
+        })
+        .to_string()
+    }
+
     /// 最低的一条开着的线；比它短的文件不用数。没有开着的线就是 `None`。
     pub fn lowest(&self) -> Option<u64> {
         [self.code.warn, self.code.max, self.doc.warn, self.doc.max]
             .into_iter()
             .filter(|&n| n > 0)
             .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn rejects_invalid_numbers_and_zero_days() {
+        let bad = Config::read(|k| {
+            Ok(if k == "maxLines" {
+                vec!["abc".into()]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap_err();
+        assert_eq!(bad.code, "config");
+
+        let zero_days = Config::read(|k| {
+            Ok(if k == "days" {
+                vec!["0".into()]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap_err();
+        assert_eq!(zero_days.code, "config");
+
+        // 0 对 warn/max 仍表示关掉该上限。
+        let ok = Config::read(|k| {
+            Ok(if k == "maxLines" {
+                vec!["0".into()]
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        assert_eq!(ok.code.max, 0);
     }
 }

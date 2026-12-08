@@ -42,6 +42,24 @@ pub fn line_counts(repo: &Repo, oids: &[String]) -> Result<Vec<Option<u64>>> {
         .collect())
 }
 
+/// 某个提交上一个文件的行数：不存在、跳过、二进制是 `Ok(None)`；
+/// 提交无效、树项指向的对象缺失或 git 读取失败返回 `Err`（不误当“文件没超限”）。
+pub fn lines_on(repo: &Repo, cfg: &Config, commit: &str, path: &str) -> Result<Option<u64>> {
+    let Some(e) = repo.entry(commit, path)? else {
+        return Ok(None);
+    };
+    if !is_regular(&e.mode) || skipped_path(cfg, path) {
+        return Ok(None);
+    }
+    let Some(bytes) = repo.blobs(std::slice::from_ref(&e.oid))?.pop().flatten() else {
+        return crate::err(
+            "git",
+            format!("提交 {commit} 中 {path} 的对象 {} 缺失", e.oid),
+        );
+    };
+    Ok(count_lines(&bytes))
+}
+
 /// 过了哪条线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {

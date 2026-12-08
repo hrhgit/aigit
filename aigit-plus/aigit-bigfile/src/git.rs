@@ -5,7 +5,6 @@ use crate::{Error, Result};
 pub use aigit_plugin_kit::git::MAIN_REF;
 use aigit_plugin_kit::git::{Git, Out};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -116,54 +115,72 @@ impl Repo {
         ))
     }
 
-    /// 一个提交里一个文件的位置，没有就是 `None`。git 起不来照样报错；
-    /// 起来了却读不出（退出码不是 0）当作没有。
+    /// 一个提交里一个文件的位置，路径不存在时是 `None`；git 读取失败（提交损坏等）报错不吞。
     pub fn entry(&self, commit: &str, path: &str) -> Result<Option<Entry>> {
         let out = self.run(&["ls-tree", "-l", "-z", commit, "--", path])?;
         if out.code != 0 {
-            return Ok(None);
+            return crate::err(
+                "git",
+                format!("读 {commit}:{path} 失败：{}", out.stderr.trim()),
+            );
         }
         Ok(Self::tree(&out).into_iter().find(|e| e.path == path))
     }
 
-    /// 成批读对象内容：起一个 `git cat-file --batch`，按顺序给回。读不到的是 `None`。
+    /// 一次查提交里多个路径的目录项（供缓存命中时批量补查热点文件）。
+    pub fn entries_for(&self, commit: &str, paths: &[String]) -> Result<Vec<Entry>> {
+        if paths.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut args = vec!["ls-tree", "-r", "-l", "-z", commit, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let out = self.run(&args)?;
+        if out.code != 0 {
+            return crate::err(
+                "git",
+                format!("读 {commit} 路径列表失败：{}", out.stderr.trim()),
+            );
+        }
+        Ok(Self::tree(&out))
+    }
+
+    /// 成批读对象内容：起一个 `git cat-file --batch`，按顺序给回。缺对象是 `None`；进程失败或输出截断报错。
     pub fn blobs(&self, oids: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         if oids.is_empty() {
             return Ok(vec![]);
         }
-        let mut child = self
-            .command()
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
-        let mut stdin = child.stdin.take().expect("stdin");
         let list: String = oids.iter().map(|o| format!("{o}\n")).collect();
-        let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(list.as_bytes());
-        });
-        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let out = self
+            .run_input(&["cat-file", "--batch"], Some(list.as_bytes()))?
+            .checked(|| "git cat-file --batch".to_string())?;
+        let mut rest = &out.stdout[..];
         let mut result = Vec::with_capacity(oids.len());
-        for _ in oids {
-            let mut header = String::new();
-            if reader.read_line(&mut header)? == 0 {
-                break;
-            }
+        for oid in oids {
+            let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+                return crate::err("git", format!("git cat-file 输出提前结束（{oid}）"));
+            };
+            let header = std::str::from_utf8(&rest[..nl])
+                .map_err(|e| Error::new("git", format!("git cat-file 头无效：{e}")))?;
+            rest = &rest[nl + 1..];
             // `<oid> <类型> <大小>`，内容后面跟一个换行；缺的对象只有一行 `missing`。
             let f: Vec<&str> = header.split_whitespace().collect();
-            let mut data = Vec::new();
-            if let [_, _, size] = f[..] {
-                data = vec![0; size.parse::<usize>().unwrap_or(0) + 1];
-                reader.read_exact(&mut data)?;
-                data.pop();
+            if f.last() == Some(&"missing") {
+                result.push(None);
+                continue;
             }
-            result.push((f.len() == 3 && f[1] == "blob").then_some(data));
+            let [_, kind, size_str] = f[..] else {
+                return crate::err("git", format!("git cat-file 头无法解析：{header}"));
+            };
+            let size: usize = size_str
+                .parse()
+                .map_err(|_| Error::new("git", format!("git cat-file 大小无效：{header}")))?;
+            if rest.len() < size {
+                return crate::err("git", format!("git cat-file 对象 {oid} 内容被截断"));
+            }
+            let data = rest[..size].to_vec();
+            rest = &rest[(size + 1).min(rest.len())..];
+            result.push((kind == "blob").then_some(data));
         }
-        let _ = writer.join();
-        let _ = child.wait();
-        result.resize(oids.len(), None);
         Ok(result)
     }
 

@@ -2,164 +2,381 @@
 //!
 //! 按序号认重复（处理过的跳过）。同一个改动在这一批里发了几版，只按最后一版提醒；
 //! 每一版改过哪些文件都拿来数热度。不认识的种类跳过。
+//! 状态文件损坏时从 `aigit events --since 0` 静默重放重建拆分任务，不重发历史提醒。
 
 use crate::aigit;
 use crate::config::Config;
 use crate::git::Repo;
-use crate::remind::{self, Look};
-use crate::state::{self, ChangeRec};
+use crate::remind::{self, DirCache, Look};
+use crate::state::{self, ChangeRec, Locked, State};
 use crate::{Result, hot};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const DAY: i64 = 86_400;
 /// 热度至少留这么多天，`aigit-bigfile.days` 更长时按它。
 const KEEP_DAYS: i64 = 90;
+/// 每处理这么多条事件中途落一次盘，避免超大批次超时后前功尽弃。
+const CHECKPOINT_EVERY: usize = 50;
+const REPLAY_PAGE: usize = 1000;
+
+#[derive(Default)]
+struct BatchCache {
+    versions: HashMap<String, Option<(String, String)>>,
+    dirs: DirCache,
+}
+
+impl BatchCache {
+    fn change_version(&mut self, repo: &Repo, change: &str) -> Option<(String, String)> {
+        self.versions
+            .entry(change.to_string())
+            .or_insert_with(|| aigit::change_version(repo, change))
+            .clone()
+    }
+}
 
 pub fn handle(repo: &Repo, input: &str) -> Result<()> {
     let cfg = Config::load(repo)?;
     let mut locked = state::lock(repo)?;
-    let st = &mut locked.state;
+    let mut cache = BatchCache::default();
+    let incoming: Vec<Value> = input
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .collect();
+
+    if locked.quarantined {
+        let stop_before = incoming
+            .iter()
+            .filter_map(|ev| ev["seq"].as_i64())
+            .filter(|&s| s > 0)
+            .min();
+        replay_history(repo, &cfg, &mut locked, stop_before, &mut cache)?;
+    }
+
     let mut latest: BTreeMap<String, Look> = BTreeMap::new();
     let mut today = 0;
-    for line in input.lines() {
-        let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let seq = ev["seq"].as_i64().unwrap_or(0);
-        if seq <= st.seq {
-            continue;
-        }
-        st.seq = seq;
-        let day = ev["time"].as_i64().unwrap_or_else(crate::now) / DAY;
-        today = today.max(day);
-        let change = ev["change"].as_str().unwrap_or("").to_string();
-        let data = &ev["data"];
-        match ev["kind"].as_str().unwrap_or("") {
-            "version" => {
-                let (Some(version), Some(base)) = (data["version"].as_str(), data["base"].as_str())
-                else {
-                    continue;
-                };
-                // 读不出来的版本（对象没了）不挡后面的事件，只是这一版不提醒。
-                let look = remind::look(repo, &cfg, base, version).unwrap_or_default();
-                let rec = st.changes.entry(change.clone()).or_default();
-                rec.closed = None;
-                rec.version = version.to_string();
-                rec.base = base.to_string();
-                rec.paths = look.paths.clone();
-                rec.crossed = look.crossed.clone();
-                let paths = look.paths.clone();
-                remind::split_done_elsewhere(
-                    repo,
-                    &cfg,
-                    &mut st.changes,
-                    &change,
-                    base,
-                    version,
-                    &paths,
-                );
-                latest.insert(change, look);
-                hot::count_busy(st, &paths, day);
+    let mut processed = 0usize;
+    for ev in &incoming {
+        if apply_event(
+            repo,
+            &cfg,
+            &mut locked.state,
+            ev,
+            &mut latest,
+            &mut cache,
+            &mut today,
+            false,
+            None,
+        ) {
+            processed += 1;
+            if processed.is_multiple_of(CHECKPOINT_EVERY) {
+                locked.save()?;
             }
-            "conflict_found" => {
-                let paths = data["paths"].as_array().into_iter().flatten();
-                let paths: Vec<String> = paths.filter_map(|p| Some(p.as_str()?.into())).collect();
-                hot::conflict_found(repo, &cfg, st, &change, data["with"].as_str(), &paths, day);
-            }
-            "conflict_cleared" => {
-                st.pairs
-                    .remove(&state::pair_key(&change, data["with"].as_str()));
-            }
-            "enqueued" => {
-                if data["retry"] == true {
-                    continue;
-                }
-                let Some(version) = data["version"].as_str() else {
-                    continue;
-                };
-                handle_enqueued(repo, &cfg, st, &change, version, &mut latest);
-            }
-            "landed" => {
-                if let Some(main) = data["main"].as_str() {
-                    remind::split_done_on_main(
-                        repo,
-                        &cfg,
-                        &mut st.changes,
-                        Some(change.as_str()),
-                        None,
-                        main,
-                    );
-                }
-            }
-            "main_advanced" => {
-                if let Some(main) = data["to"].as_str() {
-                    remind::split_done_on_main(
-                        repo,
-                        &cfg,
-                        &mut st.changes,
-                        None,
-                        data["from"].as_str(),
-                        main,
-                    );
-                }
-            }
-            "closed" => {
-                flush(repo, &cfg, &mut st.changes, &change, &mut latest);
-                if let Some(rec) = st.changes.get_mut(&change) {
-                    remind::closed(repo, rec);
-                    rec.notice = None;
-                    rec.paths.clear();
-                    rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
-                    if rec.live_splits().next().is_none() {
-                        st.changes.remove(&change);
-                    }
-                }
-                forget_closed(st);
-                st.pairs
-                    .retain(|k, _| !k.split('|').any(|side| side == change));
-            }
-            _ => {}
         }
     }
-    let changes: Vec<String> = latest.keys().cloned().collect();
-    for change in changes {
-        flush(repo, &cfg, &mut st.changes, &change, &mut latest);
-    }
+    flush_all(
+        repo,
+        &cfg,
+        &mut locked.state.changes,
+        &mut latest,
+        &mut cache,
+    );
     if today > 0 {
-        st.prune(today, KEEP_DAYS.max(cfg.days as i64));
+        locked.state.prune(today, KEEP_DAYS.max(cfg.days as i64));
     }
     locked.save()
 }
 
-/// 按这个改动在这一批里最新的一版更新夹带的那一条。
+/// 状态文件损坏后从中心历史事件静默重放：重建拆分待办与热度，不重发历史 `--text`，
+/// 并对已缩回或消失的文件补发 `--clear` 避免孤儿 `--todo`。
+fn replay_history(
+    repo: &Repo,
+    cfg: &Config,
+    locked: &mut Locked,
+    stop_before: Option<i64>,
+    cache: &mut BatchCache,
+) -> Result<()> {
+    let mut since = locked.state.seq;
+    let mut latest: BTreeMap<String, Look> = BTreeMap::new();
+    let mut today = 0;
+    let mut replay_cleared: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut replayed = 0usize;
+    while let Some(page) = aigit::events_since(repo, since, REPLAY_PAGE) {
+        if page.is_empty() {
+            break;
+        }
+        let full = page.len() == REPLAY_PAGE;
+        let mut hit_stop = false;
+        for ev in &page {
+            let seq = ev["seq"].as_i64().unwrap_or(0);
+            if stop_before.is_some_and(|limit| seq >= limit) {
+                hit_stop = true;
+                break;
+            }
+            if seq > since {
+                since = seq;
+            }
+            if apply_event(
+                repo,
+                cfg,
+                &mut locked.state,
+                ev,
+                &mut latest,
+                cache,
+                &mut today,
+                true,
+                Some(&mut replay_cleared),
+            ) {
+                replayed += 1;
+                if replayed.is_multiple_of(CHECKPOINT_EVERY) {
+                    locked.save()?;
+                }
+            }
+        }
+        if hit_stop || !full {
+            break;
+        }
+    }
+    if let Ok(Some(main)) = repo.main_or_head() {
+        remind::split_done_on_main(
+            repo,
+            cfg,
+            &mut locked.state.changes,
+            None,
+            None,
+            &main,
+            Some(&mut replay_cleared),
+        );
+    }
+    // 仍挂着的拆分待办不撤，其余在历史重放里已经缩回的补发一次幂等 `--clear`。
+    let still_live: BTreeSet<(String, String)> = locked
+        .state
+        .changes
+        .values()
+        .filter_map(|rec| {
+            let dir = rec.dir.as_deref()?;
+            Some(
+                rec.live_splits()
+                    .map(move |(p, _)| (dir.to_string(), aigit::split_key(p))),
+            )
+        })
+        .flatten()
+        .collect();
+    for (dir, key) in replay_cleared {
+        if !still_live.contains(&(dir.clone(), key.clone())) {
+            aigit::clear(repo, &dir, &key);
+        }
+    }
+    if today > 0 {
+        locked.state.prune(today, KEEP_DAYS.max(cfg.days as i64));
+    }
+    locked.save()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_event(
+    repo: &Repo,
+    cfg: &Config,
+    st: &mut State,
+    ev: &Value,
+    latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
+    today: &mut i64,
+    silent: bool,
+    replay_cleared: Option<&mut BTreeSet<(String, String)>>,
+) -> bool {
+    let seq = ev["seq"].as_i64().unwrap_or(0);
+    if seq <= st.seq {
+        return false;
+    }
+    st.seq = seq;
+    let day = ev["time"].as_i64().unwrap_or_else(crate::now) / DAY;
+    *today = (*today).max(day);
+    let change = ev["change"].as_str().unwrap_or("").to_string();
+    let data = &ev["data"];
+    match ev["kind"].as_str().unwrap_or("") {
+        "version" => handle_version(
+            repo,
+            cfg,
+            st,
+            &change,
+            data,
+            day,
+            latest,
+            silent,
+            replay_cleared,
+        ),
+        "conflict_found" => {
+            let paths = data["paths"].as_array().into_iter().flatten();
+            let paths: Vec<String> = paths.filter_map(|p| Some(p.as_str()?.into())).collect();
+            hot::conflict_found(repo, cfg, st, &change, data["with"].as_str(), &paths, day);
+        }
+        "conflict_cleared" => {
+            st.pairs
+                .remove(&state::pair_key(&change, data["with"].as_str()));
+        }
+        "enqueued" => {
+            if data["retry"] == true
+                || change.is_empty()
+                || !data["reverts"].is_null()
+                || !data["to"].is_null()
+            {
+                return true;
+            }
+            let Some(version) = data["version"].as_str().filter(|v| !v.is_empty()) else {
+                return true;
+            };
+            handle_enqueued(repo, cfg, st, &change, version, latest, cache, silent);
+        }
+        "landed" => {
+            if let Some(main) = data["main"].as_str() {
+                remind::split_done_on_main(
+                    repo,
+                    cfg,
+                    &mut st.changes,
+                    Some(change.as_str()),
+                    None,
+                    main,
+                    replay_cleared,
+                );
+            }
+        }
+        "main_advanced" => {
+            if let Some(main) = data["to"].as_str() {
+                remind::split_done_on_main(
+                    repo,
+                    cfg,
+                    &mut st.changes,
+                    None,
+                    data["from"].as_str(),
+                    main,
+                    replay_cleared,
+                );
+            }
+        }
+        "closed" => handle_closed(repo, cfg, st, &change, ev, latest, cache, silent),
+        _ => {}
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_version(
+    repo: &Repo,
+    cfg: &Config,
+    st: &mut State,
+    change: &str,
+    data: &Value,
+    day: i64,
+    latest: &mut BTreeMap<String, Look>,
+    silent: bool,
+    replay_cleared: Option<&mut BTreeSet<(String, String)>>,
+) {
+    let (Some(version), Some(base)) = (data["version"].as_str(), data["base"].as_str()) else {
+        return;
+    };
+    // 读不出来的版本（对象没了）不挡后面的事件，只是这一版不提醒。
+    let look = remind::look(repo, cfg, base, version).unwrap_or_default();
+    let rec = st.changes.entry(change.to_string()).or_default();
+    rec.closed = None;
+    rec.version = version.to_string();
+    rec.base = base.to_string();
+    rec.paths = look.paths.clone();
+    rec.crossed = look.crossed.clone();
+    let paths = look.paths.clone();
+    remind::split_done_elsewhere(
+        repo,
+        cfg,
+        &mut st.changes,
+        change,
+        base,
+        version,
+        &paths,
+        replay_cleared,
+    );
+    if !silent {
+        latest.insert(change.to_string(), look);
+    }
+    hot::count_busy(st, &paths, day);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_closed(
+    repo: &Repo,
+    cfg: &Config,
+    st: &mut State,
+    change: &str,
+    ev: &Value,
+    latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
+    silent: bool,
+) {
+    if !silent {
+        flush(repo, cfg, &mut st.changes, change, latest, cache);
+    }
+    if let Some(rec) = st.changes.get_mut(change) {
+        if !silent {
+            remind::closed(repo, rec);
+        }
+        rec.notice = None;
+        rec.notices.clear();
+        rec.paths.clear();
+        rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
+        if rec.live_splits().next().is_none() {
+            st.changes.remove(change);
+        }
+    }
+    forget_closed(st);
+    st.pairs
+        .retain(|k, _| !k.split('|').any(|side| side == change));
+}
+
+fn flush_all(
+    repo: &Repo,
+    cfg: &Config,
+    changes: &mut BTreeMap<String, ChangeRec>,
+    latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
+) {
+    let ids: Vec<String> = latest.keys().cloned().collect();
+    for change in ids {
+        flush(repo, cfg, changes, &change, latest, cache);
+    }
+}
+
+/// 按这个改动在这一批里最新的一版更新夹带附注。
 fn flush(
     repo: &Repo,
     cfg: &Config,
     changes: &mut BTreeMap<String, ChangeRec>,
     change: &str,
     latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
 ) {
     if let (Some(rec), Some(look)) = (changes.get_mut(change), latest.remove(change)) {
-        remind::update(repo, cfg, change, rec, &look);
+        remind::update(repo, cfg, change, rec, &look, &mut cache.dirs);
     }
 }
 
 /// 处理 `enqueued`：即使这个改动在安装插件或状态重建之前就已存在，也从中心/父提交补齐并提醒拆分。
+#[allow(clippy::too_many_arguments)]
 fn handle_enqueued(
     repo: &Repo,
     cfg: &Config,
-    st: &mut crate::state::State,
+    st: &mut State,
     change: &str,
     version: &str,
     latest: &mut BTreeMap<String, Look>,
+    cache: &mut BatchCache,
+    silent: bool,
 ) {
-    // 先按这一批里更早的版本把夹带那一条更新好，再插话。
-    flush(repo, cfg, &mut st.changes, change, latest);
+    if !silent {
+        flush(repo, cfg, &mut st.changes, change, latest, cache);
+    }
     let crossed = if let Some(rec) = st.changes.get(change).filter(|r| r.version == version) {
         rec.crossed.clone()
     } else {
-        let current = aigit::change_version(repo, change);
+        let current = cache.change_version(repo, change);
         let is_latest = current.as_ref().is_some_and(|(v, _)| v == version);
         let base = current
             .filter(|(v, _)| v == version)
@@ -188,12 +405,12 @@ fn handle_enqueued(
         }
     };
     if let Some(rec) = st.changes.get_mut(change) {
-        remind::split_on_land(repo, change, rec, &crossed);
+        remind::split_on_land(repo, change, rec, &crossed, &mut cache.dirs, silent);
     }
 }
 
 /// 关掉的改动最多留这么多个，最早关掉的先丢。
-fn forget_closed(st: &mut crate::state::State) {
+fn forget_closed(st: &mut State) {
     let mut closed: Vec<(i64, String)> = st
         .changes
         .iter()

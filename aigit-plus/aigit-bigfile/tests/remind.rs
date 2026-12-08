@@ -3,7 +3,8 @@
 mod common;
 use common::{Lab, lines, text_of};
 
-const KEY: &str = "aigit-bigfile";
+const NOTICE_BIG: &str = "aigit-bigfile:notice:src/big.rs";
+const NOTICE_MORE: &str = "aigit-bigfile:notice:src/more.rs";
 const SPLIT: &str = "aigit-bigfile:split:src/big.rs";
 
 fn small_limits(lab: &Lab) {
@@ -20,10 +21,10 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     small_limits(&lab);
     let a = lab.connect("a");
     lab.publish(&a, "src/big.rs", &lines("x", 12));
-    let calls = lab.tells(KEY);
+    let calls = lab.tells(NOTICE_BIG);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let call = &calls[0];
-    assert_eq!(&call[..3], ["tell", "--key", KEY]);
+    assert_eq!(&call[..3], ["tell", "--key", NOTICE_BIG]);
     assert!(
         !call.contains(&"--todo".to_string()),
         "附注，不加 --todo：{call:?}"
@@ -40,37 +41,52 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let text = text_of(call).unwrap();
     assert!(text.starts_with("aigit-bigfile："), "{text}");
     assert!(
-        text.contains("`src/big.rs`：现在 12 行，上限 10 行"),
+        text.contains("`src/big.rs`") && text.contains("现在 12 行，上限 10 行"),
         "{text}"
     );
     assert!(text.contains("按事情拆成几个文件"), "{text}");
 
     // 别的文件变了，要说的话没变：不再交。
     lab.publish(&a, "src/other.rs", "fn other() {}\n");
-    assert_eq!(lab.tells(KEY).len(), 1);
+    assert_eq!(lab.tells(NOTICE_BIG).len(), 1);
 
-    // 又一个文件撑过：原地更新，两个都说，两个都挂 --path。
+    // 又一个文件撑过：按文件独立发新键，不重发 src/big.rs。
     lab.publish(&a, "src/more.rs", &lines("m", 11));
-    let calls = lab.tells(KEY);
-    assert_eq!(calls.len(), 2);
-    assert!(
-        calls[1].windows(2).any(|w| w == ["--path", "src/big.rs"])
-            && calls[1].windows(2).any(|w| w == ["--path", "src/more.rs"]),
-        "{:?}",
-        calls[1]
+    assert_eq!(
+        lab.tells(NOTICE_BIG).len(),
+        1,
+        "新增别的文件不应重发 src/big.rs"
     );
-    let text = text_of(&calls[1]).unwrap();
+    let more_calls = lab.tells(NOTICE_MORE);
+    assert_eq!(more_calls.len(), 1, "{more_calls:?}");
     assert!(
-        text.contains("src/big.rs") && text.contains("`src/more.rs`：现在 11 行"),
+        more_calls[0]
+            .windows(2)
+            .any(|w| w == ["--path", "src/more.rs"]),
+        "{:?}",
+        more_calls[0]
+    );
+    let text = text_of(&more_calls[0]).unwrap();
+    assert!(
+        text.contains("`src/more.rs`") && text.contains("现在 11 行"),
         "{text}"
     );
 
-    // 都降回上限以内：撤掉。
+    // 都降回上限以内：各自撤掉。
     lab.write(&a, "src/more.rs", "short\n");
     lab.publish(&a, "src/big.rs", &lines("x", 8));
-    let calls = lab.tells(KEY);
-    assert_eq!(calls.len(), 3);
-    assert!(calls[2].contains(&"--clear".to_string()), "{calls:?}");
+    let big_calls = lab.tells(NOTICE_BIG);
+    assert_eq!(big_calls.len(), 2, "{big_calls:?}");
+    assert!(
+        big_calls[1].contains(&"--clear".to_string()),
+        "{big_calls:?}"
+    );
+    let more_calls = lab.tells(NOTICE_MORE);
+    assert_eq!(more_calls.len(), 2, "{more_calls:?}");
+    assert!(
+        more_calls[1].contains(&"--clear".to_string()),
+        "{more_calls:?}"
+    );
     // 只过提醒线（8 > 5）不跟 agent 说，只进 status。
     let st = lab.status();
     let row = st["files"]
@@ -91,12 +107,12 @@ fn already_over_and_growing_asks_not_to_add() {
     lab.land(&a);
     let b = lab.connect("b");
     lab.publish(&b, "src/big.rs", &format!("{}y\ny\n", lines("x", 12)));
-    let calls = lab.tells(KEY);
+    let calls = lab.tells(NOTICE_BIG);
     let last = calls.last().unwrap();
     let text = text_of(last).unwrap();
     assert!(text.contains("本来就超过上限，这次又变长了"), "{text}");
     assert!(
-        text.contains("`src/big.rs`：现在 14 行，原来 12 行，上限 10 行"),
+        text.contains("`src/big.rs`") && text.contains("现在 14 行，原来 12 行，上限 10 行"),
         "{text}"
     );
     assert!(text.contains("请别再往里加"), "{text}");
@@ -109,7 +125,7 @@ fn already_over_and_growing_asks_not_to_add() {
     let before = lab.tells("aigit-bigfile:split:src/big.rs").len();
     // 变短了（还超，但不比基线长）：撤掉。
     lab.publish(&b, "src/big.rs", &lines("x", 11));
-    let calls = lab.tells(KEY);
+    let calls = lab.tells(NOTICE_BIG);
     assert!(
         calls.last().unwrap().contains(&"--clear".to_string()),
         "{calls:?}"
@@ -149,7 +165,7 @@ fn landing_interrupts_once_per_file() {
         "{text}"
     );
     // 改动全部落地关掉了：夹带那一条撤掉，插话留着。
-    let main_key = lab.tells(KEY);
+    let main_key = lab.tells(NOTICE_BIG);
     assert!(
         main_key.last().unwrap().contains(&"--clear".to_string()),
         "{main_key:?}"
@@ -218,25 +234,42 @@ fn docs_exclude_lock_and_binary() {
     lab.write(&a, "Cargo.lock", &lines("l", 50));
     lab.write(&a, "blob.bin", &format!("\0{}", lines("b", 50)));
     lab.publish(&a, "notes.md", &lines("n", 7));
-    let calls = lab.tells(KEY);
+    let notes_key = "aigit-bigfile:notice:notes.md";
+    let story_key = "aigit-bigfile:notice:story.txt";
+    let calls = lab.tells(notes_key);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let text = text_of(&calls[0]).unwrap();
-    assert!(text.contains("`notes.md`：现在 7 行，上限 6 行"), "{text}");
+    assert!(
+        text.contains("`notes.md`") && text.contains("现在 7 行，上限 6 行"),
+        "{text}"
+    );
     for skipped in ["gen/out.rs", "data.csv", "Cargo.lock", "blob.bin"] {
-        assert!(!text.contains(skipped), "{skipped} 该跳过：{text}");
+        assert!(
+            lab.tells(&format!("aigit-bigfile:notice:{skipped}"))
+                .is_empty(),
+            "{skipped} 该跳过"
+        );
     }
-    // 换了文档的通配：.md 不再算文档，按源码的上限 10 行，7 行不说了。
+    // 换了文档的通配：.md 不再算文档，按源码的上限 10 行，notes.md 撤掉、story.txt 发新键。
     lab.config("aigit-bigfile.docs", "*.txt");
     lab.publish(&a, "story.txt", &lines("s", 7));
-    let calls = lab.tells(KEY);
-    let text = text_of(calls.last().unwrap()).unwrap();
-    assert!(text.contains("`story.txt`：现在 7 行，上限 6 行"), "{text}");
-    assert!(!text.contains("notes.md"), "{text}");
+    assert!(
+        lab.tells(notes_key)
+            .last()
+            .unwrap()
+            .contains(&"--clear".to_string())
+    );
+    let story_calls = lab.tells(story_key);
+    let text = text_of(story_calls.last().unwrap()).unwrap();
+    assert!(
+        text.contains("`story.txt`") && text.contains("现在 7 行，上限 6 行"),
+        "{text}"
+    );
     // 上限写 0 关掉那一项。
     lab.config("aigit-bigfile.docMaxLines", "0");
     lab.publish(&a, "story.txt", &lines("s", 8));
     assert!(
-        lab.tells(KEY)
+        lab.tells(story_key)
             .last()
             .unwrap()
             .contains(&"--clear".to_string())
@@ -252,7 +285,7 @@ fn without_aigit_agent_words_stay_in_status() {
     let st = lab.status();
     let held = st["held"].as_array().unwrap();
     assert_eq!(held.len(), 1, "{st}");
-    assert_eq!(held[0]["key"], KEY);
+    assert_eq!(held[0]["key"], NOTICE_BIG);
     assert_eq!(held[0]["reason"], "no_agent");
     assert_eq!(held[0]["todo"], false);
     assert_eq!(held[0]["paths"], serde_json::json!(["src/big.rs"]));
@@ -295,15 +328,16 @@ fn remote_machine_dir_is_not_told_locally() {
     lab.deliver();
 
     assert!(
-        lab.tells(KEY).is_empty(),
+        lab.agent_calls().is_empty(),
         "远端目录不应往本机 agent 交话：{:?}",
-        lab.tells(KEY)
+        lab.agent_calls()
     );
     let st = lab.status();
     let held = st["held"].as_array().unwrap();
-    assert_eq!(held.len(), 1, "{st}");
-    assert_eq!(held[0]["reason"], "no_dir", "{st}");
-    assert_eq!(held[0]["dir"], serde_json::Value::Null, "{st}");
+    assert!(
+        held.is_empty(),
+        "远端目录 dir_remote 不应污染本机 held：{st}"
+    );
 }
 
 #[test]

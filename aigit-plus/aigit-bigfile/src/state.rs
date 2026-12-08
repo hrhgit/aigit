@@ -9,14 +9,15 @@ use crate::Result;
 use crate::git::Repo;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FORMAT: u32 = 1;
 const FILE: &str = "state.json";
 const LOCK: &str = "state.lock";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 pub const KEEP_CLOSED: usize = 50;
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -44,8 +45,13 @@ pub struct ChangeRec {
     pub paths: BTreeSet<String>,
     /// 上次找到的工作目录。
     pub dir: Option<String>,
-    /// 夹在工具返回里的那一条（键 `aigit-bigfile`）。
+    /// 过渡兼容旧单键 `aigit-bigfile`：升级后在下次更新或改动关闭时发一次 `--clear` 清空。
+    /// 删除条件：所有部署迁移到按文件键 `aigit-bigfile:notice:<path>` 并跑过至少一轮事件后可删除。
+    #[serde(default)]
     pub notice: Option<Notice>,
+    /// 按文件独立键（`aigit-bigfile:notice:<path>`）的附注，避免一行波动刷屏与跨文件重发。
+    #[serde(default)]
+    pub notices: BTreeMap<String, Notice>,
     /// 撑过上限的文件：路径 → 行数和上限。
     pub crossed: BTreeMap<String, (u64, u64)>,
     /// 为撑过上限插过话的文件（每个文件只插一次），和插的话。
@@ -77,9 +83,12 @@ pub struct Notice {
     pub paths: Vec<String>,
     /// 交给了 `aigit agent tell`。
     pub sent: bool,
-    /// 没交出去的原因：`no_dir`（找不到工作目录）、`no_agent`（没装 aigit-agent 或它出错）。
+    /// 没交出去的原因：`dir_gone`、`dir_unknown`、`no_agent`、`tell_failed` 或已撤回的 `cleared`。
     pub reason: Option<String>,
     pub since: i64,
+    /// 附注类别（`"crossed"` / `"grown"`），用于按 `(path, kind)` 判重；拆分任务和旧记录为 `None`。
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -115,12 +124,14 @@ pub fn pair_key(change: &str, with: Option<&str>) -> String {
 /// 拿着锁的状态。
 pub struct Locked {
     pub state: State,
+    /// 这次加锁时是否刚隔离了损坏的 `state.json`（需静默重放历史事件恢复拆分待办）。
+    pub quarantined: bool,
     repo: Repo,
     _lock: File,
 }
 
 impl Locked {
-    /// 写回去：新文件落盘后改名换上。
+    /// 写回去：新文件落盘后改名换上并同步父目录。
     pub fn save(&self) -> Result<()> {
         let dir = &self.repo.state_dir;
         let tmp = dir.join(format!(
@@ -143,6 +154,9 @@ impl Locked {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     }
 }
@@ -160,18 +174,36 @@ fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resu
     unreachable!()
 }
 
-/// 拿锁、读出来。读不出来时在持锁下挪成 `state.json.bad` 并立刻写回 `recovered`。
+/// 拿锁、读出来（带超时，防止永久死等撞 `eventTimeout`）。
+/// 读不出来时在持锁下挪成 `state.json.bad` 并立刻写回 `recovered`。
 pub fn lock(repo: &Repo) -> Result<Locked> {
+    lock_with_timeout(repo, LOCK_TIMEOUT)
+}
+
+pub fn lock_with_timeout(repo: &Repo, timeout: Duration) -> Result<Locked> {
     fs::create_dir_all(&repo.state_dir)?;
     let lock = File::options()
         .create(true)
         .write(true)
         .truncate(false)
         .open(repo.state_dir.join(LOCK))?;
-    lock.lock()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return crate::err("busy", "等待 bigfile 状态锁超时");
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     let (state, quarantined) = load(repo, true)?;
     let locked = Locked {
         state,
+        quarantined,
         repo: repo.clone(),
         _lock: lock,
     };
