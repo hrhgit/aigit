@@ -13,7 +13,7 @@ use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{meta_new, meta_set, now, test_pause};
-use aigit_core::{Git, Store, git, hook, platform, publish, queue};
+use aigit_core::{Git, Store, hook, platform, publish, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -117,10 +117,14 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     let Some(mut at) = seen(store, name)? else {
         return Ok(Told::All(0)); // named while this command ran: the next one notices it
     };
-    let failed = failure(store, name);
+    let mut failed = failure(store, name);
     if failed.as_ref().is_some_and(|f| now() < retry_at(store, f)) {
         return Ok(Told::Later);
     }
+    let places = hook::Places::of(store);
+    let limit = store.config_secs("aigit.eventTimeout", 60);
+    let part = Some(name.as_str()).filter(|n| !n.is_empty());
+    let scratch = hook::scratch(&store.dir, &format!("event-{}", part.unwrap_or("hook")))?;
     let mut told = 0;
     loop {
         let batch = publish::events(store, at, None, BATCH, false, Default::default())?;
@@ -131,47 +135,14 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         let (first, last) = (first["seq"].as_i64(), last["seq"].as_i64().unwrap_or(at));
         let input: String = events.iter().map(|event| format!("{event}\n")).collect();
         test_pause("tell");
-        let why = match program.command(POINT) {
+        // It holds nothing of ours and may run any command of ours
+        // (`hook::Called::OnEvent`).
+        let why = match program.command(POINT, hook::Called::OnEvent, &places) {
             Err(why) => Some(why),
             Ok(mut cmd) => {
-                // It holds nothing of ours and may run any command of ours:
-                // none of what marks a hook that must not wait is passed on.
-                cmd.current_dir(&store.git.common)
-                    .env("AIGIT_DIR", &store.dir)
-                    .env_remove(queue::IN_HOOK)
-                    .env_remove(git::NESTED);
-                for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-                    cmd.env_remove(key);
-                }
-                let limit = store.config_secs("aigit.eventTimeout", 60);
-                let part = Some(name.as_str()).filter(|n| !n.is_empty());
-                let part = part.unwrap_or("hook");
-                let scratch = store.dir.join(format!("event-{part}"));
+                cmd.current_dir(&store.git.common);
                 store.git.rest(); // it may run for a while
-                match hook::run(cmd, &scratch, &input, limit, &|| Ok(false))? {
-                    hook::Ran::Exited { status, .. } if status.success() => None,
-                    hook::Ran::Exited {
-                        status,
-                        stdout,
-                        stderr,
-                    } => {
-                        let said = format!("{}\n{}", stderr.trim(), stdout.trim());
-                        let said = hook::tail(said.trim(), 2000);
-                        Some(if said.is_empty() {
-                            format!("没有成功（{status}）")
-                        } else {
-                            said
-                        })
-                    }
-                    hook::Ran::NoStart(err) => Some(format!("无法启动：{err}")),
-                    hook::Ran::Timeout => {
-                        Some(format!("超过 {} 秒没有结束，已终止", limit.as_secs()))
-                    }
-                    hook::Ran::Flood => {
-                        Some(format!("输出超过 {} MB，已终止", hook::OUTPUT_MAX >> 20))
-                    }
-                    hook::Ran::Stopped => Some("被停下了".to_string()),
-                }
+                hook::run(cmd, &scratch, &input, limit, &|| Ok(false))?.failure(limit, 2000)
             }
         };
         let note = format!("{FAILED}:{name}");
@@ -183,6 +154,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
                 })?;
                 at = last;
                 told += events.len();
+                failed = None; // a failure after this one is the first in a row
             }
             Some(why) => {
                 let tries = failed.as_ref().and_then(|f| f["tries"].as_i64());
@@ -195,6 +167,36 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     }
 }
 
+/// Tell every program in `programs` what it is owed, all at once: one that
+/// takes long (up to `aigit.eventTimeout`) holds up none of the others.
+/// Each is told with a store of its own (a store is not shared between
+/// threads); what each has been told is kept under its own name.
+fn tell_all(store: &Store, programs: &[hook::Program]) -> Vec<(String, Result<Told>)> {
+    if let [program] = programs {
+        return vec![(program.shown(POINT), tell(store, program))];
+    }
+    let common = &store.git.common;
+    store.git.rest();
+    std::thread::scope(|scope| {
+        let running: Vec<_> = programs
+            .iter()
+            .map(|program| {
+                let told = scope.spawn(move || tell(&Store::open(common)?, program));
+                (program.shown(POINT), told)
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|(shown, told)| {
+                let told = told
+                    .join()
+                    .unwrap_or_else(|_| err("internal", "送事件的线程异常退出"));
+                (shown, told)
+            })
+            .collect()
+    })
+}
+
 /// Hand over what is owed. One at a time: a second one returns at once.
 /// `told`: how many events each program took.
 pub fn run(store: &Store) -> Result<Value> {
@@ -205,25 +207,38 @@ pub fn run(store: &Store) -> Result<Value> {
         if !try_take(&lock)? {
             return Ok(json!({"running": true, "told": told}));
         }
-        for program in hook::programs(store, POINT, KEY)? {
-            if skip.contains(&program.name) {
-                continue;
-            }
-            let count = match tell(store, &program)? {
-                Told::All(count) => count,
-                Told::Failed(count) => {
+        // Only the one holding the lock tells: what is in `tmp/` is left
+        // by one that was killed.
+        hook::sweep(&store.dir, "event-", std::time::Duration::ZERO);
+        let programs: Vec<hook::Program> = hook::programs(store, POINT, KEY)?
+            .into_iter()
+            .filter(|program| !skip.contains(&program.name))
+            .collect();
+        let mut first_error = None;
+        for (program, (shown, result)) in programs.iter().zip(tell_all(store, &programs)) {
+            let count = match result {
+                Ok(Told::All(count)) => count,
+                Ok(Told::Failed(count)) => {
                     skip.insert(program.name.clone());
                     count
                 }
-                Told::Later => {
+                Ok(Told::Later) => {
                     skip.insert(program.name.clone());
                     0
                 }
+                Err(e) => {
+                    skip.insert(program.name.clone());
+                    first_error.get_or_insert(e);
+                    0
+                }
             };
-            let sum = told.entry(program.shown(POINT)).or_insert(json!(0));
+            let sum = told.entry(shown).or_insert(json!(0));
             *sum = json!(sum.as_u64().unwrap_or(0) + count as u64);
         }
         drop(lock);
+        if let Some(e) = first_error {
+            return Err(e);
+        }
         // Events may have come while we were letting go, to someone who found the lock taken.
         if !pending(store, &skip)? {
             return Ok(json!({"running": false, "told": told}));
@@ -451,12 +466,38 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     if !left && !local_values(&git, &key)?.is_empty() {
         git.run(&["config", "--local", "--unset-all", &key])?;
     }
+    // Registered in a configuration other than this repository's (global,
+    // system, an include): `plugin` does not write there, so it is still
+    // asked or told. Said, not passed over.
+    let mut still = vec![];
+    for (point, key) in &list {
+        if git.config_all(key)?.iter().any(|v| v == name) {
+            still.push(*point);
+        }
+    }
+    // Off `on-event` everywhere: where it had got to and its last failure
+    // go, so that added again it starts from then (`notice`), not from here
+    // with what came in between and an old wait before the next try.
+    if !git.config_all(KEY)?.iter().any(|v| v == name)
+        && let Ok(store) = Store::open(common)
+    {
+        store.write(|db| {
+            for prefix in [SEEN, FAILED] {
+                db.execute(
+                    "DELETE FROM meta WHERE key=?1",
+                    [format!("{prefix}:{name}")],
+                )?;
+            }
+            Ok(())
+        })?;
+    }
     let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     Ok(json!({
         "name": name,
-        "installed": false,
+        "installed": !still.is_empty(),
         "changed": changed,
         "points": points,
+        "still": still,
     }))
 }
 
@@ -486,11 +527,18 @@ pub fn add_text(r: &Value) -> String {
 
 pub fn remove_text(r: &Value) -> String {
     let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
-    if r["changed"] == true {
+    let mut text = if r["changed"] == true {
         format!("已从 {keys} 撤掉插件 {name}")
     } else {
-        format!("插件 {name} 没有登记在 {keys}")
+        format!("插件 {name} 没有登记在本仓库的 {keys}")
+    };
+    if r["still"].as_array().is_some_and(|still| !still.is_empty()) {
+        let still = point_keys(&r["still"]);
+        text.push_str(&format!(
+            "；{still} 里还有它，登记在本仓库以外的配置里（全局、系统或 include），要在那里撤掉"
+        ));
     }
+    text
 }
 
 #[cfg(test)]

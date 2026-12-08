@@ -8,16 +8,16 @@
 //! JSON object, is said with `ok: false` and why, never skipped.
 use crate::plugin;
 use aigit_core::error::Result;
-use aigit_core::{Store, git, hook, queue};
+use aigit_core::{Store, hook, queue};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 pub const POINT: &str = "status";
 pub const KEY: &str = "aigit.status";
 /// Set in child plugin environments so a plugin calling `aigit status` from
 /// inside its own `status --json` never recurses.
-pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
+pub use hook::IN_PLUGIN_STATUS;
 pub const TIMEOUT_KEY: &str = "aigit.pluginStatusTimeout";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 2;
 
@@ -70,12 +70,19 @@ pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
         return Ok(json!([]));
     }
     let limit = store.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
-    let data_dir = &store.dir;
     let pid = std::process::id();
     store.git.rest();
+    // What an `aigit status` killed while it asked left behind: none runs
+    // anywhere near this long.
+    hook::sweep(
+        &store.dir,
+        "status-",
+        Duration::from_secs(3600).max(limit * 2),
+    );
 
+    let at = &hook::Places::of(store);
     if programs.len() == 1 {
-        let one = query_one(&programs[0], 0, cwd, data_dir, limit, pid);
+        let one = query_one(&programs[0], 0, cwd, at, limit, pid);
         return Ok(Value::Array(vec![one]));
     }
 
@@ -83,9 +90,7 @@ pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
         let handles: Vec<_> = programs
             .iter()
             .enumerate()
-            .map(|(idx, program)| {
-                scope.spawn(move || query_one(program, idx, cwd, data_dir, limit, pid))
-            })
+            .map(|(idx, program)| scope.spawn(move || query_one(program, idx, cwd, at, limit, pid)))
             .collect();
         handles
             .into_iter()
@@ -104,44 +109,32 @@ fn query_one(
     program: &hook::Program,
     idx: usize,
     cwd: &Path,
-    data_dir: &Path,
+    at: &hook::Places,
     limit: Duration,
     pid: u32,
 ) -> Value {
     let name = program.name.as_str();
-    let mut cmd = match program.command(POINT) {
+    let mut cmd = match program.command(POINT, hook::Called::Status, at) {
         Ok(cmd) => cmd,
         Err(why) => return fail_entry(name, why),
     };
     if !name.is_empty() {
         cmd.arg("--json");
     }
-    cmd.current_dir(cwd)
-        .env("AIGIT_DIR", data_dir)
-        .env(IN_PLUGIN_STATUS, "1")
-        .env_remove(queue::IN_HOOK)
-        .env_remove(git::NESTED);
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-        cmd.env_remove(key);
-    }
+    cmd.current_dir(cwd);
     let part = if name.is_empty() { "hook" } else { name };
-    let scratch: PathBuf = data_dir.join(format!("status-{pid}-{idx}-{part}"));
+    let scratch = match hook::scratch(&at.data_dir, &format!("status-{pid}-{idx}-{part}")) {
+        Ok(scratch) => scratch,
+        Err(e) => return fail_entry(name, e.message),
+    };
     match hook::run(cmd, &scratch, "", limit, &|| Ok(false)) {
         Err(e) => fail_entry(name, e.message),
-        Ok(hook::Ran::NoStart(e)) => fail_entry(name, format!("无法启动：{e}")),
-        Ok(hook::Ran::Timeout) => {
-            fail_entry(name, format!("超过 {} 秒没有结束，已终止", limit.as_secs()))
-        }
-        Ok(hook::Ran::Flood) => fail_entry(
-            name,
-            format!("输出超过 {} MB，已终止", hook::OUTPUT_MAX >> 20),
-        ),
-        Ok(hook::Ran::Stopped) => fail_entry(name, "被停下了".to_string()),
         Ok(hook::Ran::Exited {
             status,
             stdout,
             stderr,
         }) => parse_output(name, status, &stdout, &stderr),
+        Ok(other) => fail_entry(name, other.failure(limit, 200).unwrap_or_default()),
     }
 }
 

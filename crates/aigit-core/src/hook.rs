@@ -117,19 +117,137 @@ impl Program {
         }
     }
 
-    /// The command that runs it at `point`. The file in `hooks/` is run as
-    /// it is; a plugin is told the point as its first argument. Either can
-    /// reach the aigit that started it as `$AIGIT_EXE`.
-    pub fn command(&self, point: &str) -> std::result::Result<Command, String> {
+    /// The command that runs it at `point`, called as `called` says (its
+    /// environment, `Called::prepare`) for the repository `at`. The file in
+    /// `hooks/` is run as it is; a plugin is told the point as its first
+    /// argument.
+    pub fn command(
+        &self,
+        point: &str,
+        called: Called,
+        at: &Places,
+    ) -> std::result::Result<Command, String> {
         let path = self.path.as_ref().map_err(String::clone)?;
         let mut cmd = platform::hook_command(path);
         if !self.name.is_empty() {
             cmd.arg(point);
         }
+        called.prepare(&mut cmd, at);
+        Ok(cmd)
+    }
+}
+
+/// Set for a program asked how it stands for `aigit status`, and so for
+/// whatever it starts: an `aigit status` it runs does not ask the plugins
+/// again (which would ask it again).
+pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
+
+/// Where git is told to look by the environment. A program of ours runs in
+/// a repository it is given, never in the one its caller happened to be in.
+const GIT_PLACES: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+/// Where a repository's things are, for a program run for it: its data
+/// directory and git's common directory. Plain paths, so threads share it.
+#[derive(Clone, Debug)]
+pub struct Places {
+    pub data_dir: PathBuf,
+    pub common: PathBuf,
+}
+
+impl Places {
+    pub fn of(store: &Store) -> Places {
+        Places {
+            data_dir: store.dir.clone(),
+            common: store.git.common.clone(),
+        }
+    }
+}
+
+/// How a program from outside is called: one environment per way, set in
+/// one place (`docs/plugins/environment.md`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Called {
+    /// Asked before a landing (or a cancel): the queue holds its lock and
+    /// waits; `GIT_DIR` is the repository, `AIGIT_HOOK` says so.
+    PreLand,
+    /// Told of events: holds nothing of ours.
+    OnEvent,
+    /// Asked how it stands, for `aigit status`.
+    Status,
+}
+
+/// The environment of a plugin run as `aigit <name> …`: the caller's, with
+/// `AIGIT_EXE` and without a data directory of ours (one left from whoever
+/// ran this aigit would name another repository than the one the plugin
+/// finds from where it runs).
+pub fn as_command(cmd: &mut Command) {
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env("AIGIT_EXE", exe);
+    }
+    cmd.env_remove("AIGIT_DIR");
+}
+
+impl Called {
+    /// Set `cmd`'s environment for this way of calling. Every way gets
+    /// `AIGIT_EXE`, the aigit that started it.
+    pub fn prepare(self, cmd: &mut Command, at: &Places) {
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("AIGIT_EXE", exe);
         }
-        Ok(cmd)
+        for key in GIT_PLACES {
+            cmd.env_remove(key);
+        }
+        cmd.env("AIGIT_DIR", &at.data_dir)
+            .env_remove(crate::queue::IN_HOOK)
+            .env_remove(crate::git::NESTED)
+            .env_remove(IN_PLUGIN_STATUS);
+        match self {
+            Called::PreLand => {
+                cmd.env("GIT_DIR", &at.common)
+                    .env(crate::queue::IN_HOOK, crate::queue::POINT);
+            }
+            Called::Status => {
+                cmd.env(IN_PLUGIN_STATUS, "1");
+            }
+            Called::OnEvent => {}
+        }
+    }
+}
+
+/// Where a run keeps what goes in and comes out: a file named `name` (and
+/// endings) in the data directory's `tmp/`.
+pub fn scratch(data_dir: &Path, name: &str) -> Result<PathBuf> {
+    let dir = data_dir.join("tmp");
+    fs::create_dir_all(&dir)?;
+    Ok(dir.join(name))
+}
+
+/// Remove what a run that was killed left in `tmp/`: the files whose name
+/// starts with `prefix`, those not touched for `older` at least. Called by
+/// whoever holds the lock that only such runs take, so none of them is
+/// still at work.
+pub fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
+    let Ok(list) = fs::read_dir(data_dir.join("tmp")) else {
+        return;
+    };
+    for entry in list.flatten() {
+        let ours = entry.file_name().to_string_lossy().starts_with(prefix);
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if ours && age.is_some_and(|age| age >= older) {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -232,6 +350,34 @@ pub fn run(
         stdout: stdout?,
         stderr: stderr?,
     })
+}
+
+impl Ran {
+    /// Why a run that ended otherwise than with success did not do: `None`
+    /// for success. `limit` is the time it had; `max` how much of what it
+    /// said to keep.
+    pub fn failure(&self, limit: Duration, max: usize) -> Option<String> {
+        match self {
+            Ran::Exited { status, .. } if status.success() => None,
+            Ran::Exited {
+                status,
+                stdout,
+                stderr,
+            } => {
+                let said = format!("{}\n{}", stderr.trim(), stdout.trim());
+                let said = tail(said.trim(), max);
+                Some(if said.is_empty() {
+                    format!("没有成功（{status}）")
+                } else {
+                    said
+                })
+            }
+            Ran::NoStart(err) => Some(format!("无法启动：{err}")),
+            Ran::Timeout => Some(format!("超过 {} 秒没有结束，已终止", limit.as_secs())),
+            Ran::Flood => Some(format!("输出超过 {} MB，已终止", OUTPUT_MAX >> 20)),
+            Ran::Stopped => Some("被停下了".to_string()),
+        }
+    }
 }
 
 /// The end of what a program said, for a message: at most `max` characters.

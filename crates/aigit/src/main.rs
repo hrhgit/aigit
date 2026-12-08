@@ -13,7 +13,7 @@ mod text;
 mod wait;
 mod workdir;
 
-use aigit_core::error::{Result, err};
+use aigit_core::error::{Error, Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store, git, hook, overdue, platform, queue};
 use clap::{Args, Parser, Subcommand};
@@ -800,13 +800,17 @@ fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
     };
     let path = match found {
         Ok(path) => path,
-        Err(why) => return err("usage", format!("不认识的命令：{name}（{why}）")),
+        // Its own code: a caller can tell "no such plugin" from a plugin
+        // that refused its arguments (`usage`).
+        Err(why) => {
+            let text = format!("不认识的命令：{name}（{why}）");
+            let data = json!({"name": name, "program": program});
+            return Err(Error::new("plugin_not_found", text).with(data));
+        }
     };
     let mut cmd = platform::hook_command(&path);
     cmd.args(&args[1.min(args.len())..]).current_dir(dir);
-    if let Ok(exe) = std::env::current_exe() {
-        cmd.env("AIGIT_EXE", exe);
-    }
+    hook::as_command(&mut cmd);
     match cmd.status() {
         Ok(status) => Ok(Out {
             value: Value::Null,

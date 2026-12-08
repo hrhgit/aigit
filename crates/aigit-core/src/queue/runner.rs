@@ -28,6 +28,9 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         if !try_take(&lock)? {
             return Ok(json!({"running": true, "processed": processed}));
         }
+        // Only a runner asks the programs at `pre-land`, and we are it now:
+        // what one left in `tmp/` is from a runner that was killed.
+        crate::hook::sweep(&store.dir, "hook-", std::time::Duration::ZERO);
         // Read main first: a runner that died after advancing main already
         // landed its candidate, and that entry must not go back to 'queued'.
         // Conflicts are worked out once the batch is done, outside the lock.

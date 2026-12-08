@@ -169,3 +169,7 @@
 167. `aigit request --stream`：一行一个请求、一行一个回答，按次序；不是请求的那一行回答它的错误（带 `protocol`）后接着读；空行跳过；读到头退出；排进队列的请求照样被处理。
 168. `aigit plugin add <名字> --status` 登记到 `aigit.status`：`aigit status` 只问这个点上的插件和 `hooks/status`，只接事件、落地前被问的插件不被问状态；`plugin ls` 列出这个点；撤掉之后这个点上一个都没有时照旧问另外两个点上的插件（过渡）。
 169. `aigit plugin add` 记下插件程序在哪（`aigit.<名字>.program`）：调用者的 PATH 上没有它时，落地前问、问状态、`aigit <名字>`、`plugin ls` 都找到登记的那一个；记下的程序不在了明说（带配置名），不去 PATH 上另找；每个点都撤掉时这条配置也撤掉。
+170. 几个被告诉事件的程序同时送：一个慢的（直到 `aigit.eventTimeout`）不耽误别的。
+171. 撤掉插件再登记：从再登记起的事件交给它，中间的不补，上次没接住的等待也不留；只在本仓库以外的配置里登记着时，`plugin remove` 回答 `installed: true`、`still` 列出还在的点。
+172. 被告诉事件、落地前被问、被问情况的程序拿到 `AIGIT_DIR`，拿不到调用者的 `GIT_COMMON_DIR`、`GIT_PREFIX` 等指路的变量；只有被问情况的带 `AIGIT_IN_PLUGIN_STATUS`；`aigit <名字>` 不带 `AIGIT_DIR`。被杀的程序在数据目录 `tmp/` 里留下的临时文件，由下一个拿同一把锁的清掉。
+173. `aigit <名字>` 找不到 `aigit-<名字>`：报 `plugin_not_found`，`data` 里有 `program`。

@@ -2,7 +2,7 @@
 
 ## 当命令用
 
-有人运行 `aigit <名字> 参数…`，而 aigit 自己没有这条命令时，就运行 `aigit-<名字> 参数…`：在那个人所在的目录里，标准输入输出原样接上，你的退出码就是这条命令的退出码。
+有人运行 `aigit <名字> 参数…`，而 aigit 自己没有这条命令时，就运行 `aigit-<名字> 参数…`：在那个人所在的目录里，标准输入输出原样接上，你的退出码就是这条命令的退出码。找不到 `aigit-<名字>` 时报 `plugin_not_found`（`data` 里有 `name`、`program`），和插件自己报的 `usage` 分得开：要知道装没装某个插件，运行它、看这个错误码就行，不用自己去 PATH 上找。
 
 常见的用法是给插件带一条安装命令：`aigit <名字> install` 运行 `aigit plugin add <名字> …` 登记要接的点（有 `status` 的加上 `--status`），`aigit <名字> uninstall` 用同样的点 `aigit plugin remove`。aigit 自己不管插件的下载、版本和卸载。
 

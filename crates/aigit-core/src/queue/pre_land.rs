@@ -88,18 +88,13 @@ pub(super) fn ask_hook(
 
 /// Ask one program. `input` is what it reads.
 fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Result<Decision> {
-    let mut cmd = match program.command(POINT) {
+    let mut cmd = match program.command(POINT, hook::Called::PreLand, &hook::Places::of(store)) {
         Ok(cmd) => cmd,
         Err(why) => return Ok(Decision::Deny(why)),
     };
-    cmd.current_dir(&store.dir)
-        .env("GIT_DIR", &store.git.common)
-        .env("AIGIT_DIR", &store.dir)
-        .env(IN_HOOK, POINT)
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    cmd.current_dir(&store.dir);
     let limit = store.config_secs("aigit.hookTimeout", 3600);
-    let scratch = store.dir.join(format!("hook-{}", e.id));
+    let scratch = hook::scratch(&store.dir, &format!("hook-{}", e.id))?;
     // Canceled meanwhile: nobody wants the answer any more.
     let stop = || {
         let state: Option<String> = one(&store.db, "SELECT state FROM queue WHERE id=?1", [e.id])?;
