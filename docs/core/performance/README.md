@@ -27,3 +27,4 @@
 | `graph.md` | 依赖图建图与增量更新（`aigit-graph`） |
 | `readfs.md` | 读文件记录层（`aigit-readfs`） |
 | `write-tree.md` | 索引的树在进程里写 |
+| `queue.md` | 一批落地时冲突在锁外算一次 |

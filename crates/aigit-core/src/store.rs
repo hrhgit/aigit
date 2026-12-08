@@ -638,6 +638,21 @@ impl Store {
     /// of its history is read again: a landing that is no longer in main is no
     /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
+        let (main, news) = self.record_main()?;
+        if news {
+            return self.recorded(main);
+        }
+        crate::conflict::catch_up(self); // a refresh that was cut short
+        Ok(main)
+    }
+
+    /// `reconcile` without working out the conflicts: main is recorded, and
+    /// when it is newer the conflicts are left owed (the `stale` note the
+    /// same write leaves), for whoever comes next. For the queue's runner,
+    /// which lands one after another holding its lock and works them out
+    /// once the batch is done (`queue::run`). Returns main, and whether it
+    /// was newer than what was recorded.
+    pub(crate) fn record_main(&self) -> Result<(String, bool)> {
         // Main is read before the database is taken, so that nobody waits
         // for git. If someone else records a newer main in between, look
         // again. If that keeps happening, read with the database held:
@@ -650,11 +665,11 @@ impl Store {
         for _ in 0..tries {
             let seen = self.look(true)?;
             if seen.last.as_deref() == Some(seen.main.as_str()) {
-                crate::conflict::catch_up(self); // a refresh that was cut short
-                return Ok(seen.main);
+                return Ok((seen.main, false));
             }
             if self.write(|db| self.record(db, &seen))? {
-                return self.recorded(seen.main);
+                failpoint("after_main");
+                return Ok((seen.main, true));
             }
         }
         let (main, news) = self.write(|db| {
@@ -669,10 +684,9 @@ impl Store {
             Ok((seen.main, news))
         })?;
         if news {
-            return self.recorded(main);
+            failpoint("after_main");
         }
-        crate::conflict::catch_up(self);
-        Ok(main)
+        Ok((main, news))
     }
 
     fn look(&self, check_resolved: bool) -> Result<Seen> {
@@ -834,8 +848,8 @@ impl Store {
     }
 
     /// A newer main was recorded: the conflicts have to be worked out again.
-    fn recorded(&self, main: String) -> Result<String> {
-        failpoint("after_main");
+    /// A failure is noted for the caller to report (`take_refresh_errors`).
+    pub(crate) fn recorded(&self, main: String) -> Result<String> {
         if let Err(error) = crate::conflict::refresh(self, None) {
             // The transaction that recorded main already left an all-changes
             // stale note. The refresh only clears it when its results commit.

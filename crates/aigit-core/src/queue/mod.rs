@@ -314,14 +314,14 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         }
         // Read main first: a runner that died after advancing main already
         // landed its candidate, and that entry must not go back to 'queued'.
-        if let Err(e) = store.reconcile() {
+        // Conflicts are worked out once the batch is done, outside the lock.
+        let read = store.record_main();
+        let mut owed = matches!(read, Ok((_, true)));
+        if let Err(e) = read {
             // Never reset stuck 'asking'/'landing' entries without reading main;
             // queued entries still run through step() -> give_up() to report the error.
-            let stuck: bool = store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('asking', 'landing'))",
-                [],
-                |r| r.get(0),
-            )?;
+            let sql = "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('asking', 'landing'))";
+            let stuck: bool = store.db.query_row(sql, [], |r| r.get(0))?;
             if stuck {
                 return Err(e);
             }
@@ -346,8 +346,8 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         let limits = overdue::Limits::of(store);
         overdue::reask(store, limits)?;
         overdue::raise(store, limits)?;
-        // Tests that replay one ask per step stop the runner after a single entry.
-        let one_step = std::env::var_os("AIGIT_TEST_ONE_STEP").is_some();
+        let before = store.meta("last_main")?;
+        let one_step = one_step_for_golden();
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = step(store, id) {
@@ -359,12 +359,29 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             }
         }
         drop(lock);
+        // Main moved in this batch: the conflicts are worked out once, for
+        // main as it is after it, and not once for each landing with the
+        // next one waiting (the `stale` note left by each recording of main
+        // keeps them owed meanwhile).
+        let now = store.meta("last_main")?;
+        owed |= now != before;
+        if let Some(main) = now.filter(|_| owed) {
+            store.recorded(main)?;
+        }
         after(store);
         // Someone may have enqueued meanwhile and found the lock taken.
         if one_step || !has_work(&store.db)? {
             return Ok(json!({"running": false, "processed": processed}));
         }
     }
+}
+
+/// Test hook, for `tests/queue_golden.rs` only: with `AIGIT_TEST_ONE_STEP`
+/// set, a runner asks about one entry and stops, as the `QueueV2` model asks
+/// one per step. A limit of how many a run takes would be no use outside a
+/// replay: what is left waits for the next command to start a runner.
+fn one_step_for_golden() -> bool {
+    std::env::var_os("AIGIT_TEST_ONE_STEP").is_some()
 }
 
 struct Entry {
@@ -458,7 +475,7 @@ fn finish(
 fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
     delete_cand_ref(store, id);
     // If it landed before things went wrong, this says so.
-    if let Err(unread) = store.reconcile() {
+    if let Err(unread) = store.record_main() {
         let sql = "SELECT state FROM queue WHERE id=?1";
         if one::<String>(&store.db, sql, [id])?.as_deref() == Some("landing") {
             return Err(unread);
@@ -476,7 +493,7 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
 }
 
 fn step(store: &Store, id: i64) -> Result<()> {
-    let main = store.reconcile()?;
+    let (main, _) = store.record_main()?;
     let db = &store.db;
     let sql = "SELECT change_id, version, message, attempts, COALESCE(files, 0) FROM queue
                WHERE id=?1 AND state='queued'";
@@ -738,7 +755,7 @@ fn try_land(
                 {
                     test_pause("landed");
                     failpoint("after_land");
-                    store.reconcile()?; // records the landing and marks the entry
+                    store.record_main()?; // records the landing and marks the entry
                     return Ok(());
                 }
                 if e.attempts + 1 >= MAX_ATTEMPTS {
