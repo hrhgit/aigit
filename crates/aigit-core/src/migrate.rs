@@ -260,6 +260,16 @@ mod tests {
             latest_open_plan.contains("change_id=? AND seq=?"),
             "latest_open must point-seek on (change_id, seq): {latest_open_plan}"
         );
+        // #24: `publish::events` with a change filter must use `events_change` via MULTI-INDEX OR.
+        let events_plan = plan(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE seq>0 AND seq<=100 AND (change_id='c1' OR change_id IS NULL)
+             ORDER BY seq LIMIT 100",
+        );
+        assert!(
+            events_plan.contains("events_change"),
+            "events query should use events_change index: {events_plan}"
+        );
     }
 
     #[test]

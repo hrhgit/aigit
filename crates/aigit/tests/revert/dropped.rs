@@ -528,3 +528,51 @@ fn carrier_disjoint_edit_on_dropped_file_avoids_merge_tree() {
         .unwrap();
     assert_eq!(cached, 0, "read-only status must not write merges cache");
 }
+
+// #18：高竞争持锁路径（AIGIT_TEST_HELD=1）记下主干时跳过 dropped::resolved，
+// 下一次无竞争 reconcile 即使主干未再前进也应在锁外补清已恢复的 dropped 行。
+#[test]
+fn deferred_dropped_cleanup_runs_on_next_uncontended_reconcile() {
+    let lab = Lab::new("dropped-held-defer");
+    let before = lab.main();
+    let w1 = lab.connect("w1");
+    lab.write(&w1, "d.txt", "val\n");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+
+    let repo = lab.repo();
+    lab.git(&repo, &["reset", "-q", "--hard", &before]);
+    lab.quiet(&repo, &["ls"]);
+    let count_dropped = || -> i64 {
+        rusqlite::Connection::open(lab.data().join("state.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM dropped", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count_dropped(), 1);
+
+    // Restore content on `refs/aigit/main`, then run a single `reconcile` via the
+    // contended held-lock path (`op: main` invokes `reconcile` once without `mirror`).
+    lab.write(&repo, "d.txt", "val\n");
+    lab.git(&repo, &["add", "d.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "restore d"]);
+    let restored = lab.git(&repo, &["rev-parse", "HEAD"]);
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &restored]);
+    let req = serde_json::json!({"op": "main"}).to_string();
+    let held = lab.run(&repo, &["request"], &[("AIGIT_TEST_HELD", "1")], Some(&req));
+    assert_eq!(held.code, 0, "{} {}", held.out, held.err);
+    assert_eq!(
+        count_dropped(),
+        1,
+        "contended held-lock path must defer dropped::resolved"
+    );
+
+    // Next non-contended reconcile (without advancing main) prunes the resolved row.
+    let next = lab.run(&repo, &["request"], &[], Some(&req));
+    assert_eq!(next.code, 0, "{} {}", next.out, next.err);
+    assert_eq!(
+        count_dropped(),
+        0,
+        "next uncontended reconcile must prune deferred dropped row"
+    );
+}

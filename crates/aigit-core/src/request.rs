@@ -220,7 +220,7 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
         let cutoff = now() - 7 * 86400;
         // Fast-path read-only lookup avoids reconcile/git work on replays.
         if let Some(cached) = lookup_request(&store.db, id, &digest, cutoff)? {
-            return Ok(cached);
+            return publish::after_replay(store, op, req, id, cached);
         }
         // Phase 1: all reconcile/git work runs outside SQLite's write lock so
         // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
@@ -243,7 +243,7 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
         })?;
         // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
         match outcome {
-            WriteOutcome::Cached(resp) => Ok(resp),
+            WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, id, resp),
             WriteOutcome::Fresh(response, post) => finish_post(store, response, post, Some(id)),
         }
     } else {

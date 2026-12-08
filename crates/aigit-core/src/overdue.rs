@@ -107,7 +107,11 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
     if limits.reask <= 0 {
         return Ok(0);
     }
-    let cutoff = now() - limits.reask;
+    let at = now();
+    if !look(&store.db)?.reask_due(limits, at) {
+        return Ok(0);
+    }
+    let cutoff = at - limits.reask;
     store.write(|db| {
         let sql = "SELECT id, change_id, version FROM queue WHERE state='waiting' AND updated <= ?1
                    ORDER BY id";
@@ -152,21 +156,20 @@ pub fn raise(store: &Store, limits: Limits) -> Result<usize> {
     if limits.alarm <= 0 {
         return Ok(0);
     }
-    let cutoff = now() - limits.alarm;
-    let in_line = queue::listed(queue::IN_LINE);
+    let at = now();
+    if !look(&store.db)?.alarm_due(limits, at) {
+        return Ok(0);
+    }
+    let cutoff = at - limits.alarm;
     store.write(|db| {
-        let sql = format!(
-            "SELECT id FROM queue WHERE state IN {in_line} AND alarmed IS NULL AND enqueued <= ?1 ORDER BY id"
-        );
-        let due: Vec<(i64,)> = rows(db, &sql, [cutoff])?;
-        let at = now();
-        for (id,) in &due {
-            let Some(alarm) = one_alarm(db, *id, at)? else {
-                continue;
-            };
-            db.execute("UPDATE queue SET alarmed=?2 WHERE id=?1", params![id, at])?;
+        let now_at = now();
+        let due = in_line_alarms(db, cutoff, now_at, true)?;
+        let mut mark = db.prepare_cached("UPDATE queue SET alarmed=?2 WHERE id=?1")?;
+        for alarm in &due {
+            let id = alarm["entry"].as_i64().unwrap_or(0);
+            mark.execute(params![id, now_at])?;
             let change = alarm["change"].as_str().map(str::to_string);
-            event(db, "queue_alarm", change.as_deref(), alarm)?;
+            event(db, "queue_alarm", change.as_deref(), alarm.clone())?;
         }
         Ok(due.len())
     })
@@ -179,45 +182,41 @@ pub fn alarms(store: &Store, limits: Limits) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     let at = now();
-    let in_line = queue::listed(queue::IN_LINE);
-    let sql =
-        format!("SELECT id FROM queue WHERE state IN {in_line} AND enqueued <= ?1 ORDER BY id");
-    let ids: Vec<(i64,)> = rows(&store.db, &sql, [at - limits.alarm])?;
-    let mut found = vec![];
-    for (id,) in ids {
-        found.extend(one_alarm(&store.db, id, at)?);
-    }
-    Ok(found)
+    in_line_alarms(&store.db, at - limits.alarm, at, false)
 }
 
-/// What is said of one request in line: its number, change, version, how
-/// long it has been in line (`waited`, seconds), where it is held up
-/// (`state`; for one that waits, `by` and `message`: which program said so
-/// and why), and how many requests are ahead of it.
-fn one_alarm(db: &Connection, id: i64, at: i64) -> Result<Option<Value>> {
+type QueueAlarmRow = (i64, String, String, String, String, i64, Option<i64>);
+
+/// Single O(Q) query over all in-line queue entries (`ORDER BY id`) computing
+/// each entry's `ahead` count by position instead of N+1 correlated `COUNT(*)`
+/// subqueries (#25).
+fn in_line_alarms(db: &Connection, cutoff: i64, at: i64, unsaid_only: bool) -> Result<Vec<Value>> {
     let in_line = queue::listed(queue::IN_LINE);
     let sql = format!(
-        "SELECT change_id, version, state, detail, enqueued,
-                (SELECT COUNT(*) FROM queue a WHERE a.state IN {in_line} AND a.id < q.id)
-         FROM queue q WHERE id=?1 AND state IN {in_line}"
+        "SELECT id, change_id, version, state, detail, enqueued, alarmed
+         FROM queue WHERE state IN {in_line} ORDER BY id"
     );
-    let found: Vec<(String, String, String, String, i64, i64)> = rows(db, &sql, [id])?;
-    Ok(found
-        .into_iter()
-        .next()
-        .map(|(change, version, state, detail, enqueued, ahead)| {
-            let detail = parsed(detail);
-            let waits = state == "waiting";
-            json!({
-                "entry": id,
-                "change": (!change.is_empty()).then_some(change),
-                "version": version,
-                "state": state,
-                "enqueued": enqueued,
-                "waited": at - enqueued,
-                "ahead": ahead,
-                "by": if waits { detail["by"].clone() } else { Value::Null },
-                "message": if waits { detail["message"].clone() } else { Value::Null },
-            })
-        }))
+    let items: Vec<QueueAlarmRow> = rows(db, &sql, [])?;
+    let mut out = vec![];
+    for (ahead, (id, change, version, state, detail, enqueued, alarmed)) in
+        items.into_iter().enumerate()
+    {
+        if enqueued > cutoff || (unsaid_only && alarmed.is_some()) {
+            continue;
+        }
+        let detail = parsed(detail);
+        let waits = state == "waiting";
+        out.push(json!({
+            "entry": id,
+            "change": (!change.is_empty()).then_some(change),
+            "version": version,
+            "state": state,
+            "enqueued": enqueued,
+            "waited": at - enqueued,
+            "ahead": ahead as i64,
+            "by": if waits { detail["by"].clone() } else { Value::Null },
+            "message": if waits { detail["message"].clone() } else { Value::Null },
+        }));
+    }
+    Ok(out)
 }

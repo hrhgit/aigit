@@ -202,6 +202,75 @@ pub(crate) fn after_publish(store: &Store, change: &str, added: bool) -> bool {
     }
 }
 
+/// Replay recovery for `request_id`-deduplicated `publish` (#15): if the
+/// original request crashed after Phase 2 committed `requests.response` (with
+/// pre-refresh `conflicts: []`) and left `stale` pending, finish the conflict
+/// refresh and backfill `conflicts` into both the returned and stored answer
+/// while `commit` is still the open change's latest version.
+pub(crate) fn after_replay(
+    store: &Store,
+    op: &str,
+    req: &Value,
+    request_id: &str,
+    mut cached: Value,
+) -> Result<Value> {
+    if op != "publish" || cached.get("added").and_then(Value::as_bool) != Some(true) {
+        return Ok(cached);
+    }
+    let Some(change) = req.get("change").and_then(Value::as_str) else {
+        return Ok(cached);
+    };
+    let Some(commit) = cached
+        .get("version")
+        .and_then(|v| v.get("commit"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Ok(cached);
+    };
+    let stale_all = one::<i64>(
+        &store.db,
+        "SELECT 1 FROM stale WHERE change_id='' LIMIT 1",
+        [],
+    )?
+    .is_some();
+    let stale_me = !stale_all
+        && one::<i64>(
+            &store.db,
+            "SELECT 1 FROM stale WHERE change_id=?1 LIMIT 1",
+            [change],
+        )?
+        .is_some();
+    if !stale_all && !stale_me {
+        return Ok(cached);
+    }
+    let scope = (!stale_all).then_some(change);
+    if let Err(error) = conflict::refresh(store, scope) {
+        store.note_refresh_error(error);
+        return Ok(cached);
+    }
+    let mut candidate = cached.clone();
+    if store
+        .write(|db| {
+            let state = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+            let latest = conflict::latest(db, change)?;
+            if state.as_deref() != Some("open") || !latest.is_some_and(|l| l.version == commit) {
+                return Ok(false);
+            }
+            candidate["conflicts"] = json!(conflicts_of(db, change)?);
+            db.execute(
+                "UPDATE requests SET response=?2 WHERE id=?1",
+                params![request_id, candidate.to_string()],
+            )?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    {
+        cached = candidate;
+    }
+    Ok(cached)
+}
+
 /// Record `commit` as the next version of `change`.
 ///
 /// The commit must have exactly one parent, the base, and the base must be
@@ -329,10 +398,20 @@ pub fn events(
             false => i64::MAX,
         };
         let found: Vec<Event> = if !kinds.any() {
-            let sql = "SELECT seq, time, kind, change_id, data FROM events
-                 WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
-                 ORDER BY seq LIMIT ?3";
-            rows::<Event>(db, sql, params![since, change, capped, upto])?
+            match change {
+                Some(ch) => {
+                    let sql = "SELECT seq, time, kind, change_id, data FROM events
+                         WHERE seq>?1 AND seq<=?4 AND (change_id=?2 OR change_id IS NULL)
+                         ORDER BY seq LIMIT ?3";
+                    rows::<Event>(db, sql, params![since, ch, capped, upto])?
+                }
+                None => {
+                    let sql = "SELECT seq, time, kind, change_id, data FROM events
+                         WHERE seq>?1 AND seq<=?3
+                         ORDER BY seq LIMIT ?2";
+                    rows::<Event>(db, sql, params![since, capped, upto])?
+                }
+            }
         } else {
             let marks = |n: usize| vec!["?"; n].join(", ");
             let mut filter = String::new();
@@ -342,18 +421,23 @@ pub fn events(
             if !kinds.skip.is_empty() {
                 filter.push_str(&format!(" AND kind NOT IN ({})", marks(kinds.skip.len())));
             }
+            let ch_clause = if change.is_some() {
+                " AND (change_id=? OR change_id IS NULL)"
+            } else {
+                ""
+            };
             let sql = format!(
                 "SELECT seq, time, kind, change_id, data FROM events
-                 WHERE seq>? AND seq<=? AND (? IS NULL OR change_id=? OR change_id IS NULL)
-                   {filter}
+                 WHERE seq>? AND seq<=?{ch_clause}{filter}
                  ORDER BY seq LIMIT ?"
             );
-            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + kinds.only.len());
+            let mut vals: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(4 + kinds.only.len() + kinds.skip.len());
             vals.push(since.into());
             vals.push(upto.into());
-            let ch_val: rusqlite::types::Value = change.map(str::to_string).into();
-            vals.push(ch_val.clone());
-            vals.push(ch_val);
+            if let Some(ch) = change {
+                vals.push(ch.to_string().into());
+            }
             for &kind in kinds.only.iter().chain(kinds.skip) {
                 vals.push(kind.to_string().into());
             }

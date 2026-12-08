@@ -545,3 +545,54 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
     assert_eq!(res2.json["added"], true, "{}", res2.out);
     assert_eq!(lab.request(req2).json, res2.json);
 }
+
+// #15：带 request_id 的 publish 崩在 after_version 后，同号重放应补算冲突、清掉 stale 并回填缓存回答。
+#[test]
+fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() {
+    let lab = Lab::new("pub-replay-stale");
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "from w1");
+    lab.quiet(&w1, &["publish"]);
+
+    let c2 = "abcdef0123456789abcdef0123456789";
+    let v2 = helper_version(
+        &lab,
+        c2,
+        &lab.main(),
+        &lab.main(),
+        "f.txt",
+        "1\nfrom c2\n3\n",
+    );
+    let req = json!({
+        "op": "publish", "change": c2, "commit": v2,
+        "request_id": "pub-after-version-crash"
+    });
+    let crashed = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "after_version"),
+        ],
+        Some(&req.to_string()),
+    );
+    assert_eq!(crashed.code, 86, "{} {}", crashed.out, crashed.err);
+
+    // Immediately replay the same request_id without any intervening command.
+    let replay = lab.request(req.clone());
+    assert_eq!(replay.code, 0, "{} {}", replay.out, replay.err);
+    assert_eq!(replay.json["added"], true, "{}", replay.out);
+    assert_eq!(
+        replay.json["conflicts"].as_array().unwrap().len(),
+        1,
+        "replay must backfill fresh conflicts: {}",
+        replay.out
+    );
+    let stale_left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stale_left, 0, "replay must clear stale");
+    // A subsequent replay returns the updated stored answer identically.
+    assert_eq!(lab.request(req).json, replay.json);
+}

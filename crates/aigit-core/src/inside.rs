@@ -146,7 +146,8 @@ impl Inside {
             && set("extensions.refStorage").is_none_or(|kind| kind.eq_ignore_ascii_case(b"files"))
             // The work tree is not where the git directory says it is.
             && set("core.worktree").is_none()
-            && !repo.common_dir().join("info").join("grafts").exists();
+            && !repo.common_dir().join("info").join("grafts").exists()
+            && !repo.common_dir().join("shallow").exists();
         if !plain {
             return None;
         }

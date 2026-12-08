@@ -423,3 +423,57 @@ fn a_rollback_asked_again_is_about_no_change() {
     let stored: bool = db(&lab).query_row(sql, [seq], |r| r.get(0)).unwrap();
     assert!(stored, "kept as no change, not as an empty one");
 }
+
+// #25：多条排队/等待请求同时超期时，alarms 和 raise 的 ahead 计数与排队顺序一致，
+// 且无到期请求时 reask/raise 不开启 SQLite 写事务。
+#[test]
+fn multiple_overdue_entries_report_exact_ahead_and_skip_writes_when_not_due() {
+    let lab = Lab::new("overdue-ahead-batch");
+    lab.git(&lab.repo(), &["config", "aigit.queueAlarm", "60"]);
+    let (_w1, _, e1) = queued(&lab, "w1", 2, "two");
+    let (_w2, _, e2) = queued(&lab, "w2", 5, "five");
+    let (_w3, _, e3) = queued(&lab, "w3", 8, "eight");
+    let (id1, _id2, id3) = (
+        e1["entry"].as_i64().unwrap(),
+        e2["entry"].as_i64().unwrap(),
+        e3["entry"].as_i64().unwrap(),
+    );
+
+    // Nothing due yet -> reask/raise should do zero DB writes (data_version stays unchanged).
+    let store = aigit_core::Store::open(&lab.repo().join(".git")).unwrap();
+    let limits = aigit_core::overdue::Limits::of(&store);
+    let probe = db(&lab);
+    let ver_before: i64 = probe
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(aigit_core::overdue::reask(&store, limits).unwrap(), 0);
+    assert_eq!(aigit_core::overdue::raise(&store, limits).unwrap(), 0);
+    let ver_after: i64 = probe
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver_before, ver_after, "no-op reask/raise must not write DB");
+
+    // Age e1 (ahead=0) and e3 (ahead=2), leaving e2 fresh in the middle.
+    age(&lab, id1, "enqueued", 120);
+    age(&lab, id3, "enqueued", 120);
+    let list = aigit_core::overdue::alarms(&store, limits).unwrap();
+    let pairs: Vec<(i64, i64)> = list
+        .iter()
+        .map(|a| (a["entry"].as_i64().unwrap(), a["ahead"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(pairs, vec![(id1, 0), (id3, 2)], "{list:?}");
+    assert_eq!(aigit_core::overdue::raise(&store, limits).unwrap(), 2);
+    assert_eq!(aigit_core::overdue::raise(&store, limits).unwrap(), 0);
+    let emitted: Vec<(i64, i64)> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "queue_alarm")
+        .map(|e| {
+            (
+                e["data"]["entry"].as_i64().unwrap(),
+                e["data"]["ahead"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(emitted, vec![(id1, 0), (id3, 2)]);
+}

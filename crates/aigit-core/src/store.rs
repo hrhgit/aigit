@@ -359,6 +359,8 @@ struct Seen {
     carriers: Vec<Value>,
     /// Previously dropped landings now resolved (back in main or GC'd).
     resolved_dropped: Vec<String>,
+    /// Whether `dropped::resolved` was evaluated during `look`.
+    checked_resolved: bool,
 }
 
 /// Main was found missing: it starts where `branch` is. Git is asked to make
@@ -664,8 +666,30 @@ impl Store {
         if news {
             return self.recorded(main);
         }
+        self.prune_deferred_dropped(&main)?;
         crate::conflict::catch_up(self); // a refresh that was cut short
         Ok(main)
+    }
+
+    /// Finish `dropped::resolved` pruning deferred by the contended write-lock
+    /// fallback in `record_main` (#18), running git merges outside any write lock.
+    fn prune_deferred_dropped(&self, main: &str) -> Result<()> {
+        let Some(pending) = self.meta("dropped_check")? else {
+            return Ok(());
+        };
+        let done = crate::dropped::resolved(self, main)?;
+        self.write(|db| {
+            if meta_get(db, "last_main")?.as_deref() != Some(main)
+                || meta_get(db, "dropped_check")?.as_deref() != Some(pending.as_str())
+            {
+                return Ok(());
+            }
+            for landing in &done {
+                db.execute("DELETE FROM dropped WHERE landing=?1", [landing])?;
+            }
+            db.execute("DELETE FROM meta WHERE key='dropped_check'", [])?;
+            Ok(())
+        })
     }
 
     /// `reconcile` without working out the conflicts: main is recorded, and
@@ -753,6 +777,7 @@ impl Store {
         }
         if check_resolved {
             seen.resolved_dropped = crate::dropped::resolved(self, &seen.main)?;
+            seen.checked_resolved = true;
         }
         Ok(seen)
     }
@@ -830,6 +855,13 @@ impl Store {
             "DELETE FROM dropped WHERE created < ?1",
             [now() - 30 * 86400],
         )?;
+        if seen.checked_resolved {
+            if meta_get(db, "dropped_check")?.is_some() {
+                db.execute("DELETE FROM meta WHERE key='dropped_check'", [])?;
+            }
+        } else if one::<i64>(db, "SELECT 1 FROM dropped LIMIT 1", [])?.is_some() {
+            meta_set(db, "dropped_check", &seen.main)?;
+        }
         if let Some(said) = crate::dropped::record(
             db,
             &seen.lost,

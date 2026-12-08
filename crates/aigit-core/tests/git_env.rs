@@ -396,3 +396,57 @@ fn config_and_config_all_surface_git_errors() {
         assert_eq!(err_all.code, "git", "{how:?}: {err_all}");
     }
 }
+
+// #13：存在 .git/shallow 的浅克隆仓库里，内置库应退回 git 命令行，避免越过浅边界读旧提交和 notes。
+#[test]
+fn shallow_repo_falls_back_to_git_for_history_and_notes() {
+    let repo = Repo::new("shallow-fallback");
+    let c1 = repo.commit("c1");
+    let c2 = repo.commit("c2");
+    let c3 = repo.commit("c3");
+    repo.git(&[
+        "notes",
+        "--ref=refs/notes/aigit",
+        "add",
+        "-m",
+        "old note",
+        &c1,
+    ]);
+    fs::write(repo.dir().join(".git/shallow"), format!("{c2}\n")).unwrap();
+
+    let prog = repo.open(How::Program);
+    let lib = repo.open(How::Library);
+    assert_eq!(
+        lib.first_parent_notes(&c3, "refs/notes/aigit", 10).unwrap(),
+        prog.first_parent_notes(&c3, "refs/notes/aigit", 10)
+            .unwrap()
+    );
+    assert!(
+        lib.first_parent_notes(&c3, "refs/notes/aigit", 10)
+            .unwrap()
+            .is_empty()
+    );
+    let lib_log: Vec<String> = lib
+        .log_first_parent(None, &c3)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let prog_log: Vec<String> = prog
+        .log_first_parent(None, &c3)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(lib_log, prog_log);
+    assert_eq!(lib_log, vec![c2.clone(), c3.clone()]);
+    assert_eq!(
+        lib.is_ancestor(&c1, &c3).unwrap(),
+        prog.is_ancestor(&c1, &c3).unwrap()
+    );
+    assert!(!lib.is_ancestor(&c1, &c3).unwrap());
+    assert_eq!(
+        lib.merge_base(&c1, &c3).unwrap(),
+        prog.merge_base(&c1, &c3).unwrap()
+    );
+}
