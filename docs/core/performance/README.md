@@ -27,5 +27,6 @@
 | `write-tree.md` | 索引的树在进程里写 |
 | `kernel-scale.md` | 内核随规模变慢的几处优化（索引、查询、缓存、`dropped`、冲突重算） |
 | `queue.md` | 一批落地时冲突在锁外算一次 |
+| `first-parent.md` | 第一父提交线单遍遍历与队列 `kind` 列 |
 
 aigit-plus 插件的实测在 `../../plus/performance/`（`graph.md`、`readfs.md`）。
