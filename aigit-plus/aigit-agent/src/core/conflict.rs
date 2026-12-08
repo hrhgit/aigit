@@ -63,15 +63,16 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
     }
 }
 
-/// The end of the main agent's turn with the conflict still there: ask
-/// for the merge, unless the first word, not said yet, asks for it already.
-pub fn at_turn_end(state: &mut DirState) {
+/// The end of a turn with the conflict still there: ask for the merge, unless
+/// the first word, not said yet and deliverable to this turn's owner (`mine`),
+/// asks for it already.
+pub fn at_turn_end(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
     if state.repo.main_conflict.is_none() {
         return;
     }
     let first_waits = state
         .word(CORE, FIRST)
-        .is_some_and(|w| w.said.is_none() && w.owner.as_deref().is_none_or(|o| o == MAIN));
+        .is_some_and(|w| w.said.is_none() && mine(w.owner.as_deref()));
     if !first_waits {
         again(state);
     }

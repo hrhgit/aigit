@@ -198,7 +198,7 @@ fn finish_turn(call: &Call, mut locked: Locked, standalone_agent: Option<String>
         // On `continued == true`, `hand_over` will not block again: do not put
         // a fresh `main-conflict-again` todo that would trigger a wake loop (M-02).
         if !continued {
-            conflict::at_turn_end(state);
+            conflict::at_turn_end(state, mine);
         }
         let wait = confirm_wait(call, state);
         if wait != Wait::default() {

@@ -169,7 +169,7 @@ fn s06_standalone_worktree_subagents_land_release_hold_and_alarm_on_unlanded_exi
 
     // (c) Standalone subagent whose landing is rejected and exits on `continued: true`
     //     must raise `session_ended` alarm so unlanded work is not silently lost.
-    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"reject","reason":"bad code"}\n'"#);
+    scene.pre_land("echo 'bad code' >&2; exit 1");
     let dir_c = scene.dir("c");
     let c_file = scene.write("c", "bad.rs", "bad\n");
     let mut c_edit = post_tool(&dir_c, "s-main", "Write", json!({"file_path": c_file}));

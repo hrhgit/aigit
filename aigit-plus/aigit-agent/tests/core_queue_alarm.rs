@@ -287,17 +287,113 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
 }
 
 /// M-20: empty-path `queue_alarm` is ignored, real `queue_alarm` is a
-/// non-blocking note without kernel jargon that never wakes idle or blocks Stop.
+/// non-blocking note without kernel jargon that never wakes an idle session,
+/// never blocks Stop, and still delivers inline when touching related files.
 #[test]
 fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
     let scene = Scene::new("m20-queue-note", &["a"]);
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
+    scene.config("aigit-agent.turnEndWait", "1");
+    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_bg = Arc::clone(&wakes);
+    let stop_flag = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop_flag);
+    let handle = std::thread::spawn(move || {
+        while stop_bg.load(Ordering::Relaxed) == 0 {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    wakes_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(b"{\"ok\":true}\n");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir_a = scene.dir("a");
+    let wake_obj = json!({"port": port, "token": "tok-m20"});
+    let dsh_start = json!({
+        "hook": "session-start",
+        "dsh_event": "agent/created",
+        "session_id": "sa-m20",
+        "cwd": dir_a,
+        "source": "startup",
+        "aigit_wake": wake_obj
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "session-start", &dsh_start)
+            .status
+            .success()
+    );
+
+    scene.write("a", "f.txt", "one\ntwo-a\nthree\n");
+    let dsh_edit = json!({
+        "hook": "after-tool",
+        "dsh_event": "tools/post-execute",
+        "session_id": "sa-m20",
+        "cwd": dir_a,
+        "aigit_wake": wake_obj,
+        "tool_name": "edit",
+        "tool_input": {"file_path": dir_a.join("f.txt")},
+        "tool_result": {"is_error": false}
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "after-tool", &dsh_edit)
+            .status
+            .success()
+    );
+
     let change_a = scene.status("a")["status"]["change"]["id"]
         .as_str()
         .unwrap()
         .to_string();
     let version_a = scene.version("a");
+
+    // Enqueue a real landing entry kept in `waiting` by pre-land.
+    let land_val = scene.aigit(&dir_a, &["land", "--no-wait"]);
+    let entry_id = land_val["entry"]["entry"].as_i64().unwrap();
+    wait_for("entry in waiting", || {
+        scene
+            .queue()
+            .iter()
+            .any(|e| e["entry"] == entry_id && e["state"] == "waiting")
+    });
+
+    // Make session idle first (using `turn-end` with `active_jobs: 0, active_subagents: 0`).
+    let dsh_stop = json!({
+        "hook": "turn-end",
+        "dsh_event": "agent/turn-stopping",
+        "session_id": "sa-m20",
+        "cwd": dir_a,
+        "aigit_wake": wake_obj,
+        "stop_reason": "completed",
+        "active_jobs": 0,
+        "active_subagents": 0,
+        "continued": false
+    });
+    let stop_out = scene.host_hook("dsh", "turn-end", &dsh_stop);
+    assert!(stop_out.status.success(), "{stop_out:?}");
+    assert!(scene.agent_status("a")["idle"].is_u64());
 
     // 1. Empty-path queue_alarm (no version, no request files) is ignored.
     feed_events(
@@ -307,7 +403,7 @@ fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
             "kind": "queue_alarm",
             "change": change_a,
             "data": {
-                "entry": 50,
+                "entry": 999,
                 "change": change_a,
                 "version": "",
                 "state": "queued",
@@ -325,7 +421,8 @@ fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
         "M-20: queue_alarm without file paths must not be hung as pathless note"
     );
 
-    // 2. Real queue_alarm with version files: hung as non-blocking note (`todo: false`).
+    // 2. Real queue_alarm arrives while session is idle: hung as note (`todo: false`)
+    //    and MUST NOT wake the idle session!
     feed_events(
         &scene,
         &[json!({
@@ -333,7 +430,7 @@ fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
             "kind": "queue_alarm",
             "change": change_a,
             "data": {
-                "entry": 51,
+                "entry": entry_id,
                 "change": change_a,
                 "version": version_a,
                 "state": "waiting",
@@ -345,18 +442,32 @@ fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
             }
         })],
     );
+    stop_flag.store(1, Ordering::Relaxed);
+    let _ = handle.join();
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        0,
+        "M-20: non-blocking queue_alarm must NOT wake idle session"
+    );
     let held = scene.agent_status("a")["held"].clone();
     assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
     assert_eq!(
         held[0]["todo"], false,
         "M-20: queue_alarm must be a non-blocking note (todo: false): {held}"
     );
+
+    // 3. Untouched queue_alarm does NOT block Stop, and touching `f.txt` delivers it inline!
+    let stop_out2 = scene.host_hook("dsh", "turn-end", &dsh_stop);
+    assert!(stop_out2.status.success(), "{stop_out2:?}");
     assert!(
-        scene.stop("a", "sa", None, false).is_null(),
+        String::from_utf8_lossy(&stop_out2.stdout).trim().is_empty(),
         "M-20: untouched queue_alarm must not block Stop"
     );
-    let reply = scene.edit("a", "sa", "f.txt", "one\ntwo-a2\nthree\n");
-    let said = Scene::said(&reply);
+    scene.write("a", "f.txt", "one\ntwo-a2\nthree\n");
+    let edit_out = scene.host_hook("dsh", "after-tool", &dsh_edit);
+    assert!(edit_out.status.success(), "{edit_out:?}");
+    let edit_json: Value = serde_json::from_slice(&edit_out.stdout).unwrap();
+    let said = edit_json["text"].as_str().unwrap_or("");
     assert!(said.starts_with("（aigit 附注）"), "{said}");
     assert!(said.contains("aigit-upstream"), "{said}");
     assert!(said.contains("等人审批"), "{said}");
