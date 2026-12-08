@@ -521,6 +521,8 @@ fn platform_code_lives_in_one_file() {
                 "cfg(target_os",
                 "nix::",
                 "/bin/sh",
+                "extern \"",
+                ".exe",
             ] {
                 assert!(!text.contains(word), "{} mentions {word}", path.display());
             }

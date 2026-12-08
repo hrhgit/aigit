@@ -66,6 +66,11 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// File names git looks for when running a hook named `name`.
+pub fn git_hook_names(name: &str) -> Vec<String> {
+    imp::git_hook_names(name)
+}
+
 /// Find the hook program `name` in `dir`, if one is installed.
 pub fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
     imp::hook_candidates(name)
@@ -148,9 +153,19 @@ mod imp {
         cmd.process_group(0);
     }
     pub fn kill_group(pid: u32) {
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .output();
+        const SIGKILL: std::ffi::c_int = 9;
+        if let Ok(pgid) = std::ffi::c_int::try_from(pid)
+            && pgid > 0
+        {
+            // SAFETY: `pgid > 0`, so `-pgid` targets only that process group
+            // (never -1/all processes or 0/our own group).
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+    pub fn git_hook_names(name: &str) -> Vec<String> {
+        vec![name.to_string()]
     }
     pub fn hook_candidates(name: &str) -> Vec<String> {
         vec![name.to_string()]
@@ -166,10 +181,13 @@ mod imp {
     }
     pub fn make_executable(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        let exec = (mode & 0o444) >> 2;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | exec))
     }
     unsafe extern "C" {
         fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
     }
     pub fn hostname() -> Option<String> {
         let mut buf = [0u8; 256];
@@ -190,9 +208,11 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::OnceLock;
 
     fn on_path(name: &str) -> Option<PathBuf> {
         std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     }
@@ -219,22 +239,25 @@ mod imp {
     }
 
     /// The `sh` that comes with git. It is usually not on PATH outside Git Bash.
-    fn shell() -> PathBuf {
-        if let Some(sh) = on_path("sh.exe") {
-            return sh;
-        }
-        let git = on_path("git.exe");
-        // …\cmd\git.exe, …\bin\git.exe or …\mingw64\bin\git.exe: sh is one or two levels up.
-        let near = git.iter().flat_map(|g| g.ancestors().skip(2).take(2));
-        for root in near {
-            for dir in ["bin", "usr\\bin"] {
-                let sh = root.join(dir).join("sh.exe");
-                if sh.is_file() {
-                    return sh;
+    fn shell() -> &'static Path {
+        static SHELL: OnceLock<PathBuf> = OnceLock::new();
+        SHELL.get_or_init(|| {
+            if let Some(sh) = on_path("sh.exe") {
+                return sh;
+            }
+            let git = on_path("git.exe");
+            // …\cmd\git.exe, …\bin\git.exe or …\mingw64\bin\git.exe: sh is one or two levels up.
+            let near = git.iter().flat_map(|g| g.ancestors().skip(2).take(2));
+            for root in near {
+                for dir in ["bin", "usr\\bin"] {
+                    let sh = root.join(dir).join("sh.exe");
+                    if sh.is_file() {
+                        return sh;
+                    }
                 }
             }
-        }
-        "sh".into()
+            "sh".into()
+        })
     }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -283,6 +306,9 @@ mod imp {
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .output();
+    }
+    pub fn git_hook_names(name: &str) -> Vec<String> {
+        vec![name.to_string(), format!("{name}.exe")]
     }
     pub fn hook_candidates(name: &str) -> Vec<String> {
         vec![
@@ -352,5 +378,42 @@ mod tests {
         assert!(!is_windows_executable(Path::new("pre-land")));
         assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
         assert!(!is_windows_executable(Path::new("aigit-v1.2")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_executable_respects_existing_read_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "aigit-platform-chmod-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        super::imp::make_executable(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        super::imp::make_executable(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_terminates_process_group_without_external_kill() {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        super::own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        super::kill_tree(&mut child);
+        // `kill_tree` already waited; verify child is gone.
+        assert!(child.try_wait().unwrap().is_some());
     }
 }

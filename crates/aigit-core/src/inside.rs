@@ -471,8 +471,9 @@ impl Inside {
         // Hooks kept somewhere else are not looked for: git moves the refs.
         self.config("core.hooksPath")
             .is_some_and(|set| set.is_empty())
-            && none("reference-transaction")
-            && none("reference-transaction.exe")
+            && crate::platform::git_hook_names("reference-transaction")
+                .iter()
+                .all(|name| none(name))
     }
 
     /// The commit HEAD is at and the full name of the branch it is on

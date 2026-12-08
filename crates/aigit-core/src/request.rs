@@ -340,9 +340,18 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             store.reconcile()?;
             publish::status(store, need("change")?)
         }
-        "changes" => publish::changes(store, flag("all")),
-        "show" => publish::show(store, need("id")?),
-        "latest" => publish::latest(store, req.get("ids")),
+        "changes" => {
+            store.reconcile()?;
+            publish::changes(store, flag("all"))
+        }
+        "show" => {
+            store.reconcile()?;
+            publish::show(store, need("id")?)
+        }
+        "latest" => {
+            store.reconcile()?;
+            publish::latest(store, req.get("ids"))
+        }
         "events" => {
             let excluded = exclude_kinds(req)?;
             let refs: Vec<&str> = excluded.iter().map(String::as_str).collect();
