@@ -5,7 +5,7 @@ use crate::queue;
 use crate::store::{
     Store, column, event, failpoint, mark_stale, meta_get, now, one, parsed, rows, test_pause,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 /// Change ids are lowercase hex, so they are safe inside ref names.
@@ -501,39 +501,63 @@ pub fn events(
     on_disk: bool,
     exclude: &[&str],
 ) -> Result<Value> {
-    let upto = match on_disk {
-        true => store.durable_events()?,
-        false => i64::MAX,
-    };
     let capped = limit.clamp(1, 100_000);
     type Event = (i64, i64, String, Option<String>, String);
-    let found: Vec<Event> = if exclude.is_empty() {
-        let sql = "SELECT seq, time, kind, change_id, data FROM events
-             WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
-             ORDER BY seq LIMIT ?3";
-        rows::<Event>(&store.db, sql, params![since, change, capped, upto])?
-    } else {
-        let marks: Vec<&str> = (0..exclude.len()).map(|_| "?").collect();
-        let sql = format!(
-            "SELECT seq, time, kind, change_id, data FROM events
-             WHERE seq>? AND seq<=? AND (? IS NULL OR change_id=? OR change_id IS NULL)
-               AND kind NOT IN ({})
-             ORDER BY seq LIMIT ?",
-            marks.join(", ")
-        );
-        let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + exclude.len());
-        vals.push(since.into());
-        vals.push(upto.into());
-        let ch_val: rusqlite::types::Value = change.map(str::to_string).into();
-        vals.push(ch_val.clone());
-        vals.push(ch_val);
-        for &kind in exclude {
-            vals.push(kind.to_string().into());
+    // Keep both queries (and `durable_events`) on a single WAL read snapshot so
+    // concurrent writes cannot push `MAX(seq)` past events query 1 did not see.
+    let (found, max_seq) = {
+        let tx = store
+            .db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
+            .transpose()?;
+        let db: &Connection = tx.as_deref().unwrap_or(&store.db);
+        let upto = match on_disk {
+            true => store.durable_events()?,
+            false => i64::MAX,
+        };
+        let found: Vec<Event> = if exclude.is_empty() {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
+                 ORDER BY seq LIMIT ?3";
+            rows::<Event>(db, sql, params![since, change, capped, upto])?
+        } else {
+            let marks: Vec<&str> = (0..exclude.len()).map(|_| "?").collect();
+            let sql = format!(
+                "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>? AND seq<=? AND (? IS NULL OR change_id=? OR change_id IS NULL)
+                   AND kind NOT IN ({})
+                 ORDER BY seq LIMIT ?",
+                marks.join(", ")
+            );
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + exclude.len());
+            vals.push(since.into());
+            vals.push(upto.into());
+            let ch_val: rusqlite::types::Value = change.map(str::to_string).into();
+            vals.push(ch_val.clone());
+            vals.push(ch_val);
+            for &kind in exclude {
+                vals.push(kind.to_string().into());
+            }
+            vals.push(capped.into());
+            let mut stmt = db.prepare(&sql)?;
+            let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| Event::try_from(r))?;
+            iter.collect::<rusqlite::Result<_>>()?
+        };
+        let max_seq = if !exclude.is_empty() && (found.len() as i64) < capped {
+            test_pause("events_exclude_after_select");
+            Some(db.query_row(
+                "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
+                params![since, upto],
+                |r| r.get::<_, i64>(0),
+            )?)
+        } else {
+            None
+        };
+        if let Some(tx) = tx {
+            tx.commit()?;
         }
-        vals.push(capped.into());
-        let mut stmt = store.db.prepare(&sql)?;
-        let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| Event::try_from(r))?;
-        iter.collect::<rusqlite::Result<_>>()?
+        (found, max_seq)
     };
     let mut list = Vec::with_capacity(found.len());
     for (seq, time, kind, change, data) in found {
@@ -541,13 +565,7 @@ pub fn events(
         list.push(json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": data}));
     }
     let mut next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
-    if !exclude.is_empty() && (list.len() as i64) < capped {
-        test_pause("events_exclude_after_select");
-        let max_seq: i64 = store.db.query_row(
-            "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
-            params![since, upto],
-            |r| r.get(0),
-        )?;
+    if let Some(max_seq) = max_seq {
         next = next.max(max_seq);
     }
     if next > since && !on_disk {
