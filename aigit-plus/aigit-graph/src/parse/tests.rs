@@ -494,3 +494,104 @@ export class Service {
         "export const doubleVal = (n: number): number =>"
     );
 }
+
+#[test]
+fn refs_distinguish_method_free_assoc_and_qualifiers() {
+    use crate::model::RefForm;
+
+    let rs = r#"
+use std::fs::File;
+use crate::slots::{try_lock};
+
+fn demo(f: &File) {
+    let _ = f.try_lock();
+    let _ = try_lock();
+    let _ = crate::slots::try_lock();
+    let _ = std::fs::File::try_lock(f);
+    let _ = Foo::<i32>::bar();
+}
+"#;
+    let a = parse_bytes(Lang::Rust, rs.as_bytes());
+    let find_ref = |name: &str, kind: RefKind, form: Option<RefForm>, qual: Option<&str>| {
+        a.refs.iter().any(|r| {
+            r.name == name && r.kind == kind && r.form == form && r.qualifier.as_deref() == qual
+        })
+    };
+    assert!(
+        find_ref("try_lock", RefKind::Call, Some(RefForm::Method), None),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref("try_lock", RefKind::Call, Some(RefForm::Free), None),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref(
+            "try_lock",
+            RefKind::Call,
+            Some(RefForm::Free),
+            Some("crate::slots")
+        ),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref(
+            "try_lock",
+            RefKind::Call,
+            Some(RefForm::Assoc),
+            Some("std::fs::File")
+        ),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref("bar", RefKind::Call, Some(RefForm::Assoc), Some("Foo")),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref("try_lock", RefKind::Import, None, Some("crate::slots")),
+        "{:?}",
+        a.refs
+    );
+    assert!(
+        find_ref("File", RefKind::Import, None, Some("std::fs")),
+        "{:?}",
+        a.refs
+    );
+
+    let py = "class A:\n    def m(self):\n        self.run()\n        mod.run()\n        run()\n";
+    let ap = parse_bytes(Lang::Python, py.as_bytes());
+    assert!(ap.refs.iter().any(|r| {
+        r.name == "run" && r.form == Some(RefForm::Method) && r.qualifier.as_deref() == Some("self")
+    }));
+    assert!(ap.refs.iter().any(|r| {
+        r.name == "run" && r.form == Some(RefForm::Member) && r.qualifier.as_deref() == Some("mod")
+    }));
+    assert!(
+        ap.refs
+            .iter()
+            .any(|r| r.name == "run" && r.form == Some(RefForm::Free) && r.qualifier.is_none())
+    );
+
+    let ts = "class C { m() { this.run(); other.run(); run(); } }\n";
+    let at = parse_bytes(Lang::TypeScript, ts.as_bytes());
+    assert!(
+        at.refs
+            .iter()
+            .any(|r| r.name == "run" && r.form == Some(RefForm::Method))
+    );
+    assert!(
+        at.refs
+            .iter()
+            .any(|r| r.name == "run" && r.form == Some(RefForm::Member))
+    );
+    assert!(
+        at.refs
+            .iter()
+            .any(|r| r.name == "run" && r.form == Some(RefForm::Free))
+    );
+}

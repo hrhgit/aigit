@@ -4,6 +4,7 @@ use crate::aigit::{self, OpenChange};
 use crate::code::Trees;
 use crate::diff::{self, FileDiff};
 use crate::git::Repo;
+use crate::resolve::PackageMap;
 use crate::state::{self, Hit, State};
 use crate::{Result, main_uses, names, signature, unique};
 use aigit_graph::{Graph, SignatureChange, diff_signatures};
@@ -109,6 +110,7 @@ fn name_hits(
     diffs: &[Vec<FileDiff>],
 ) -> Result<Vec<Hit>> {
     let main_graph = trees.get(main)?;
+    let pkgs = PackageMap::build(repo, main, &main_graph);
     let graphs: Vec<Graphs> = changes
         .iter()
         .map(|c| {
@@ -141,9 +143,10 @@ fn name_hits(
                 tip: &graphs[i].tip,
                 diff: &diffs[i],
             };
-            hits.extend(main_uses::check(repo, main, &main_graph, &side, md)?);
+            hits.extend(main_uses::check(repo, &pkgs, main, &main_graph, &side, md)?);
             hits.extend(signature::main_user_hits(
                 repo,
+                &pkgs,
                 main,
                 &main_graph,
                 c,
@@ -156,7 +159,7 @@ fn name_hits(
     let uses: Vec<_> = diffs
         .iter()
         .zip(&graphs)
-        .map(|(d, g)| names::uses(&g.tip, d))
+        .map(|(d, g)| names::uses_all(&g.tip, d))
         .collect();
     if uses.iter().all(HashMap::is_empty) {
         return Ok(hits);
@@ -169,7 +172,7 @@ fn name_hits(
         .map(|((c, d), g)| names::gone(repo, &g.base, &g.tip, d, &c.commit))
         .collect::<Result<_>>()?;
     // 主干从每个改动开始时的基线到现在整个删掉的名字、改了签名的定义。
-    let mut main_gone: HashMap<&str, HashMap<String, String>> = HashMap::new();
+    let mut main_gone: HashMap<&str, HashMap<String, names::GoneName>> = HashMap::new();
     let mut main_sigs: HashMap<&str, Vec<SignatureChange>> = HashMap::new();
     for (origin, d) in &main_diffs {
         let og = trees.get(origin)?;
@@ -209,13 +212,13 @@ fn name_hits(
             origin_graph: &graphs[i].origin,
             uses: &uses[i],
         };
-        hits.extend(names::check(repo, &user, &deleters)?);
+        hits.extend(names::check(repo, &pkgs, &user, &deleters)?);
         let user = signature::User {
             change: u,
             uses: &uses[i],
             tip: &graphs[i].tip,
         };
-        hits.extend(signature::user_hits(repo, main, &user, &changers)?);
+        hits.extend(signature::user_hits(repo, &pkgs, main, &user, &changers)?);
     }
     Ok(hits)
 }

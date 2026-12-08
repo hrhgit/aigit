@@ -52,13 +52,20 @@ impl Graph {
             }
         }
         while let Some(cur) = queue.pop_front() {
+            let cur_fg = &self.files[&cur];
+            let Some(fam) = cur_fg.lang_family() else {
+                continue;
+            };
             let pkg = Self::package_of(&packages, &cur);
-            for r in &self.files[&cur].refs {
+            for r in &cur_fg.refs {
                 let Some(locs) = self.defs_by_name.get(&r.name) else {
                     continue;
                 };
                 for (p, _) in locs.iter() {
-                    if !seen.contains(p) && Self::package_of(&packages, p) == pkg {
+                    if !seen.contains(p)
+                        && self.files[p].lang_family() == Some(fam)
+                        && Self::package_of(&packages, p) == pkg
+                    {
                         seen.insert(p.clone());
                         queue.push_back(p.clone());
                     }

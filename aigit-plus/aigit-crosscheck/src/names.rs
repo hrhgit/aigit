@@ -7,9 +7,10 @@
 use crate::code::{self, Name};
 use crate::diff::FileDiff;
 use crate::git::Repo;
+use crate::resolve::{DefInfo, PackageMap, RefInfo, ref_matches_def};
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
-use aigit_graph::{Graph, RefKind};
+use aigit_graph::{DefKind, Graph, RefForm, RefKind};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -35,7 +36,7 @@ pub fn names_in(line: &str) -> impl Iterator<Item = &str> {
     names_at(line).map(|(_, n)| n)
 }
 
-/// 一个改动里用到某个名字的记录：第一次出现的位置和所处上下文。
+/// 一个改动里用到某个名字的记录：位置、所处上下文与图引用形态/限定路径。
 #[derive(Debug, Clone)]
 pub struct Use {
     pub place: Place,
@@ -43,6 +44,10 @@ pub struct Use {
     pub within: &'static str,
     /// 图里的引用种类；按文本切出来的是 `None`。
     pub kind: Option<RefKind>,
+    /// 调用形态（方法、自由函数、关联调用等）。
+    pub form: Option<RefForm>,
+    /// 源码里直接可见的限定路径前缀。
+    pub qualifier: Option<String>,
 }
 
 /// 一处名字出现的优先级：非导入的图引用 > 图导入 > 非文档代码行 > 非文档注释/字符串 > 文档路径。
@@ -57,36 +62,63 @@ pub(crate) fn use_rank(path: &str, within: &str, kind: Option<RefKind>) -> u8 {
     }
 }
 
-/// 一组改动新写的行里用到的名字（引用，不算定义），每个名字留优先级最高的那一处（同级留首次）。
-/// `tip` 是改动之后那棵树的图。
-pub fn uses(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Use> {
-    let mut res: HashMap<String, (u8, Use)> = HashMap::new();
+/// 一组改动新写的行里用到的名字，按 `(form, qualifier)` 分别保留优先级最高的一处，
+/// 防止同一改动里既写了方法调用（如 `f.try_lock()`）又写了自由调用（如 `try_lock()`）时互相遮蔽。
+pub fn uses_all(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Vec<Use>> {
+    type VariantKey = (Option<RefForm>, Option<String>);
+    let mut by_name: HashMap<String, Vec<(VariantKey, u8, Use)>> = HashMap::new();
     for f in files {
         for (line, text, names) in code::added_names(tip, f, false) {
-            for Name { name, kind, within } in names {
+            for Name {
+                name,
+                kind,
+                form,
+                qualifier,
+                within,
+            } in names
+            {
                 let rank = use_rank(&f.path, within, kind);
-                let replace = res.get(&name).is_none_or(|(old, _)| rank > *old);
-                if replace {
-                    res.insert(
-                        name,
-                        (
-                            rank,
-                            Use {
-                                place: Place {
-                                    file: f.path.clone(),
-                                    line,
-                                    text: clip(text),
-                                },
-                                within,
-                                kind,
-                            },
-                        ),
-                    );
+                let vkey = (form, qualifier.clone());
+                let entry = by_name.entry(name).or_default();
+                let candidate = Use {
+                    place: Place {
+                        file: f.path.clone(),
+                        line,
+                        text: clip(text),
+                    },
+                    within,
+                    kind,
+                    form,
+                    qualifier,
+                };
+                if let Some((_, old_rank, old_use)) = entry.iter_mut().find(|(k, _, _)| *k == vkey)
+                {
+                    if rank > *old_rank {
+                        *old_rank = rank;
+                        *old_use = candidate;
+                    }
+                } else {
+                    entry.push((vkey, rank, candidate));
                 }
             }
         }
     }
-    res.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    by_name
+        .into_iter()
+        .map(|(name, mut items)| {
+            items.sort_by_key(|a| std::cmp::Reverse(a.1));
+            (name, items.into_iter().map(|(_, _, u)| u).collect())
+        })
+        .collect()
+}
+
+/// 一组改动新写的行里用到的名字（引用，不算定义），每个名字留优先级最高的那一处（同级留首次）。
+/// `tip` 是改动之后那棵树的图。
+pub fn uses(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Use> {
+    uses_all(tip, files)
+        .into_iter()
+        .filter_map(|(k, mut v)| (!v.is_empty()).then(|| (k, v.remove(0))))
+        .collect()
 }
 
 /// 判断 `line` 里第一次出现的名字 `name` 是在 `code`、`comment` 还是 `string` 里。
@@ -220,18 +252,82 @@ pub fn removed_names(base: &Graph, tip: &Graph, files: &[FileDiff]) -> HashMap<S
     res
 }
 
+/// 被删名字在改前图里的定义快照（用于区分方法与自由函数、跨 crate 与可见性）。
+#[derive(Debug, Clone)]
+pub struct DeletedDef {
+    pub path: String,
+    pub kind: DefKind,
+    pub signature: String,
+    pub container: Option<String>,
+}
+
+/// 一方整个删掉的一个名字：首次删掉的文件以及改前图里被删的定义列表。
+#[derive(Debug, Clone)]
+pub struct GoneName {
+    pub file: String,
+    pub defs: Vec<DeletedDef>,
+}
+
+/// 从 `base` 图中提取 `touched` 文件集合里对 `name` 的所有定义。
+pub(crate) fn deleted_defs_in(
+    base: &Graph,
+    touched: &HashSet<&str>,
+    name: &str,
+) -> Vec<DeletedDef> {
+    base.defs_of(name)
+        .into_iter()
+        .filter(|d| touched.contains(d.path.as_str()))
+        .map(|d| DeletedDef {
+            path: d.path,
+            kind: d.kind,
+            signature: d.signature,
+            container: d.container,
+        })
+        .collect()
+}
+
+/// 判断一处引用是否能对上被删名字的任一定义（非图文件没有定义信息时保守放行）。
+pub(crate) fn matches_deleted_defs(
+    pkgs: &PackageMap,
+    graph: &Graph,
+    defs: &[DeletedDef],
+    usage: &RefInfo<'_>,
+) -> bool {
+    if defs.is_empty() {
+        return true;
+    }
+    defs.iter().any(|d| {
+        let info = DefInfo {
+            path: &d.path,
+            kind: d.kind,
+            signature: &d.signature,
+            container: d.container.as_deref(),
+        };
+        ref_matches_def(pkgs, graph, &info, usage)
+    })
+}
+
 /// 一组改动把哪些名字整个删掉了：删掉的行里有、加的行里没有、`tip` 整棵树的代码里也没有。
-/// 值是删掉它的那个文件。
 pub fn gone(
     repo: &Repo,
     base: &Graph,
     tip: &Graph,
     files: &[FileDiff],
     tip_commit: &str,
-) -> Result<HashMap<String, String>> {
-    let mut cand: HashMap<String, String> = removed_names(base, tip, files)
+) -> Result<HashMap<String, GoneName>> {
+    let touched: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut cand: HashMap<String, GoneName> = removed_names(base, tip, files)
         .into_iter()
-        .map(|(n, at)| (n, at.file))
+        .map(|(n, at)| {
+            let defs = deleted_defs_in(base, &touched, &n);
+            (
+                n,
+                GoneName {
+                    file: at.file,
+                    defs,
+                },
+            )
+        })
         .collect();
     let list: Vec<&str> = cand.keys().map(String::as_str).collect();
     let present = code::present(repo, tip, tip_commit, &list)?;
@@ -245,7 +341,7 @@ pub struct Deleter<'a> {
     pub change: Option<&'a str>,
     /// 主干这一方时，从哪个提交（用的一方开始时的基线）看到哪个提交（主干）。
     pub main_range: Option<(&'a str, &'a str)>,
-    pub gone: &'a HashMap<String, String>,
+    pub gone: &'a HashMap<String, GoneName>,
 }
 
 /// 用的一方。
@@ -254,28 +350,45 @@ pub struct User<'a> {
     /// 改动开始时的基线，和它的图。
     pub origin: &'a str,
     pub origin_graph: &'a Graph,
-    pub uses: &'a HashMap<String, Use>,
+    pub uses: &'a HashMap<String, Vec<Use>>,
 }
 
 /// 对一个用的一方，查所有删的一方，给出命中。
 /// 只算改动开始时的基线里原本就有的名字：这个改动自己新起的名字不算“还在用”。
 /// 用开始时的基线，不用最新一版的：工作目录跟上主干以后，基线里已经没有被删的名字了。
-pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>> {
-    let mut pairs: Vec<(&Deleter, &str)> = Vec::new();
+pub fn check(
+    repo: &Repo,
+    pkgs: &PackageMap,
+    user: &User,
+    deleters: &[Deleter],
+) -> Result<Vec<Hit>> {
+    let mut pairs: Vec<(&Deleter, &str, &Use)> = Vec::new();
     for d in deleters {
-        for n in user.uses.keys() {
-            if d.gone.contains_key(n) {
-                pairs.push((d, n));
+        for (n, list) in user.uses {
+            let Some(gone) = d.gone.get(n) else {
+                continue;
+            };
+            let matched = list.iter().find(|u| {
+                let rinfo = RefInfo {
+                    path: &u.place.file,
+                    kind: u.kind,
+                    form: u.form,
+                    qualifier: u.qualifier.as_deref(),
+                };
+                matches_deleted_defs(pkgs, user.origin_graph, &gone.defs, &rinfo)
+            });
+            if let Some(u) = matched {
+                pairs.push((d, n, u));
             }
         }
     }
     if pairs.is_empty() {
         return Ok(vec![]);
     }
-    let names: Vec<&str> = pairs.iter().map(|(_, n)| *n).collect();
+    let names: Vec<&str> = pairs.iter().map(|(_, n, _)| *n).collect();
     let in_base = code::present(repo, user.origin_graph, user.origin, &names)?;
     let mut hits = Vec::new();
-    for (d, n) in pairs {
+    for (d, n, u) in pairs {
         if !in_base.contains(n) {
             continue;
         }
@@ -290,7 +403,6 @@ pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>>
             }
             (None, None) => (None, true),
         };
-        let u = &user.uses[n];
         hits.push(Hit {
             kind: "name".into(),
             key: n.to_string(),
@@ -299,7 +411,7 @@ pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>>
             other_landed,
             at: u.place.clone(),
             other_at: Place {
-                file: d.gone[n].clone(),
+                file: d.gone[n].file.clone(),
                 ..Place::default()
             },
             within: Some(u.within.to_string()),

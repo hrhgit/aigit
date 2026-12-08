@@ -10,6 +10,7 @@ pub mod git;
 pub mod main_uses;
 pub mod names;
 pub mod report;
+pub mod resolve;
 pub mod signature;
 pub mod state;
 pub mod unique;

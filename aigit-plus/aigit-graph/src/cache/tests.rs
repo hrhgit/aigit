@@ -1,7 +1,7 @@
 //! 缓存读写、mtime 刷新与 GC 节流的单元测试。
 
-use super::gc::{GC_CHECK_INTERVAL, GC_STAMP_FILE, LAST_GC, touch_stamp};
-use super::{entry_path, gc, maybe_gc, read, version_dir, write, write_tmp_with_retry};
+use super::gc::{GC_CHECK_INTERVAL, GC_STAMP_FILE, LAST_GC, maybe_gc, touch_stamp};
+use super::{entry_path, gc, read, version_dir, write, write_tmp_with_retry};
 use crate::model::{Def, DefKind, FileStatus, Lang, Ref, RefKind};
 use crate::parse::FileAnalysis;
 use std::fs::{self, OpenOptions};
@@ -22,6 +22,8 @@ fn sample_analysis() -> FileAnalysis {
             name: "bar".into(),
             kind: RefKind::Call,
             lines: vec![2],
+            form: None,
+            qualifier: None,
         }],
     }
 }
@@ -61,7 +63,9 @@ fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shar
     let b2 = "2222222222222222222222222222222222222222";
     let b3 = "3333333333333333333333333333333333333333";
     let b4 = "4444444444444444444444444444444444444444";
-    write(&dir, b1, Lang::Rust, 1, &sample).unwrap(); // stale version dir v1
+    let b5 = "5555555555555555555555555555555555555555";
+    write(&dir, b1, Lang::Rust, 1, &sample).unwrap(); // stale version dir v1 (< 2)
+    write(&dir, b5, Lang::Rust, 5, &sample).unwrap(); // newer version dir v5 (> 2) must be kept!
     // 模拟旧版平铺缓存（v2 及以前），同样应被清理。
     let legacy = dir.join("aa").join("bb.rust.json");
     fs::create_dir_all(legacy.parent().unwrap()).unwrap();
@@ -82,7 +86,12 @@ fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shar
     assert_eq!(stats.kept, 1, "{stats:?}");
     assert!(read(&dir, b3, Lang::Rust, 2).is_some());
     assert!(read(&dir, b1, Lang::Rust, 1).is_none());
+    assert!(
+        read(&dir, b5, Lang::Rust, 5).is_some(),
+        "older binary gc must never delete newer parser_version dir"
+    );
     assert!(!version_dir(&dir, 1).exists());
+    assert!(version_dir(&dir, 5).is_dir());
     assert!(!dir.join("aa").exists());
     // 当前版本已清空的分片目录必须保留，不与并发 write 竞争 ENOENT。
     assert!(

@@ -1,6 +1,6 @@
 //! Python 语法树提取器：定义、签名、调用、类型标注、导入和值引用。
 
-use crate::model::{DefKind, RefKind};
+use crate::model::{DefKind, RefForm, RefKind};
 use crate::parse::{Collector, Scope, header_sig, line_of, line_sig, node_text};
 use tree_sitter::Node;
 
@@ -113,7 +113,13 @@ fn walk_decorator(node: Node, src: &str, out: &mut Collector, scope: &mut Scope)
             "identifier" => {
                 let name = node_text(child, src);
                 if !SKIP_IDENTS.contains(&name) && !scope.is_local(name) {
-                    out.add_ref(name, RefKind::Call, line_of(child));
+                    out.add_ref_full(
+                        name,
+                        RefKind::Call,
+                        line_of(child),
+                        Some(RefForm::Free),
+                        None,
+                    );
                 }
             }
             "attribute" => walk_call_attr(child, src, out, scope),
@@ -386,7 +392,13 @@ fn handle_call(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
             "identifier" => {
                 let name = node_text(func, src);
                 if !SKIP_IDENTS.contains(&name) && !scope.is_local(name) {
-                    out.add_ref(name, RefKind::Call, line_of(func));
+                    out.add_ref_full(
+                        name,
+                        RefKind::Call,
+                        line_of(func),
+                        Some(RefForm::Free),
+                        None,
+                    );
                 }
             }
             "attribute" => walk_call_attr(func, src, out, scope),
@@ -399,11 +411,39 @@ fn handle_call(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
 }
 
 fn walk_call_attr(attr_node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+    let mut form = RefForm::Member;
+    let mut qualifier = None;
     if let Some(obj) = attr_node.child_by_field_name("object") {
+        let obj_text = node_text(obj, src).trim();
+        if obj_text == "self" || obj_text == "cls" {
+            form = RefForm::Method;
+            qualifier = Some(obj_text.to_string());
+        } else if is_dotted_ident(obj) {
+            let root = obj_text.split('.').next().unwrap_or("");
+            if !scope.is_local(root) {
+                qualifier = Some(obj_text.to_string());
+            }
+        }
         walk(obj, src, out, scope);
     }
     if let Some(attr) = attr_node.child_by_field_name("attribute") {
-        out.add_ref(node_text(attr, src), RefKind::Call, line_of(attr));
+        out.add_ref_full(
+            node_text(attr, src),
+            RefKind::Call,
+            line_of(attr),
+            Some(form),
+            qualifier,
+        );
+    }
+}
+
+fn is_dotted_ident(node: Node) -> bool {
+    match node.kind() {
+        "identifier" => true,
+        "attribute" => node
+            .child_by_field_name("object")
+            .is_some_and(is_dotted_ident),
+        _ => false,
     }
 }
 

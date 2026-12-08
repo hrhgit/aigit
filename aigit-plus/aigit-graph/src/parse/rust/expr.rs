@@ -1,7 +1,7 @@
 //! Rust 语法树提取器：调用、宏与 token 树、路径、导入、形参、模式与泛型绑定。
 
 use super::{SKIP_IDENTS, walk};
-use crate::model::RefKind;
+use crate::model::{RefForm, RefKind};
 use crate::parse::{Collector, Scope, line_of, node_text};
 use tree_sitter::Node;
 
@@ -19,7 +19,13 @@ fn walk_callee(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
         "identifier" => {
             let name = node_text(node, src);
             if !SKIP_IDENTS.contains(&name) && !scope.is_local(name) {
-                out.add_ref(name, RefKind::Call, line_of(node));
+                out.add_ref_full(
+                    name,
+                    RefKind::Call,
+                    line_of(node),
+                    Some(RefForm::Free),
+                    None,
+                );
             }
         }
         "field_expression" => {
@@ -27,7 +33,13 @@ fn walk_callee(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
                 walk(val, src, out, scope, false);
             }
             if let Some(field) = node.child_by_field_name("field") {
-                out.add_ref(node_text(field, src), RefKind::Call, line_of(field));
+                out.add_ref_full(
+                    node_text(field, src),
+                    RefKind::Call,
+                    line_of(field),
+                    Some(RefForm::Method),
+                    None,
+                );
             }
         }
         "scoped_identifier" => handle_scoped_ident(node, src, out, scope, RefKind::Call),
@@ -46,7 +58,13 @@ fn walk_callee(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
 pub(super) fn handle_macro_call(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     if let Some(m) = node.child_by_field_name("macro") {
         match m.kind() {
-            "identifier" => out.add_ref(node_text(m, src), RefKind::Call, line_of(m)),
+            "identifier" => out.add_ref_full(
+                node_text(m, src),
+                RefKind::Call,
+                line_of(m),
+                Some(RefForm::Free),
+                None,
+            ),
             "scoped_identifier" => handle_scoped_ident(m, src, out, scope, RefKind::Call),
             _ => walk(m, src, out, scope, false),
         }
@@ -89,14 +107,67 @@ pub(super) fn handle_scoped_ident(
     scope: &mut Scope,
     leaf_kind: RefKind,
 ) {
-    if let Some(path) = node.child_by_field_name("path") {
+    let path_node = node.child_by_field_name("path");
+    if let Some(path) = path_node {
         walk_path_prefix(path, src, out, scope);
     }
     if let Some(name) = node.child_by_field_name("name") {
         let text = node_text(name, src);
         if !SKIP_IDENTS.contains(&text) {
-            out.add_ref(text, leaf_kind, line_of(name));
+            let qualifier = path_node.and_then(|p| extract_rust_qualifier(p, src));
+            let form = if leaf_kind == RefKind::Call {
+                Some(call_form_for_path(path_node, qualifier.as_deref()))
+            } else {
+                None
+            };
+            out.add_ref_full(text, leaf_kind, line_of(name), form, qualifier);
         }
+    }
+}
+
+/// 根据限定路径的末尾段判断 Rust `a::b::foo()` 是类型关联调用（`Assoc`）还是模块路径自由调用（`Free`）。
+fn call_form_for_path(path_node: Option<Node>, qualifier: Option<&str>) -> RefForm {
+    if let Some(p) = path_node
+        && matches!(
+            p.kind(),
+            "generic_type" | "generic_type_with_turbofish" | "bracketed_type"
+        )
+    {
+        return RefForm::Assoc;
+    }
+    if let Some(last) = qualifier.and_then(|q| q.rsplit("::").next())
+        && (last == "Self" || last.chars().next().is_some_and(char::is_uppercase))
+    {
+        return RefForm::Assoc;
+    }
+    RefForm::Free
+}
+
+/// 从路径 AST 节点拼出不含泛型参数的规整限定路径（如 `crate::slots`、`std::fs::File`、`Foo`）。
+fn extract_rust_qualifier(node: Node, src: &str) -> Option<String> {
+    match node.kind() {
+        "identifier" | "type_identifier" | "crate" | "self" | "super" | "metavariable" => {
+            let t = node_text(node, src).trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            let head = node
+                .child_by_field_name("path")
+                .and_then(|p| extract_rust_qualifier(p, src));
+            let tail = node
+                .child_by_field_name("name")
+                .and_then(|n| extract_rust_qualifier(n, src));
+            match (head, tail) {
+                (Some(h), Some(t)) => Some(format!("{h}::{t}")),
+                (None, Some(t)) => Some(t),
+                (Some(h), None) => Some(h),
+                (None, None) => None,
+            }
+        }
+        "generic_type" | "generic_type_with_turbofish" => node
+            .child_by_field_name("type")
+            .and_then(|t| extract_rust_qualifier(t, src)),
+        _ => None,
     }
 }
 
@@ -137,22 +208,63 @@ fn walk_path_prefix(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
 }
 
 pub(super) fn walk_use(node: Node, src: &str, out: &mut Collector) {
+    walk_use_with(node, src, out, None);
+}
+
+fn join_prefix(base: Option<&str>, seg: Option<String>) -> Option<String> {
+    match (base, seg) {
+        (Some(b), Some(s)) if !b.is_empty() && !s.is_empty() => Some(format!("{b}::{s}")),
+        (Some(b), _) if !b.is_empty() => Some(b.to_string()),
+        (_, Some(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+fn walk_use_with(node: Node, src: &str, out: &mut Collector, prefix: Option<&str>) {
     match node.kind() {
         "identifier" => {
             let text = node_text(node, src);
             if !SKIP_IDENTS.contains(&text) {
-                out.add_ref(text, RefKind::Import, line_of(node));
+                out.add_ref_full(
+                    text,
+                    RefKind::Import,
+                    line_of(node),
+                    None,
+                    prefix.map(str::to_string),
+                );
             }
         }
         "use_as_clause" => {
             if let Some(path) = node.child_by_field_name("path") {
-                walk_use(path, src, out);
+                walk_use_with(path, src, out, prefix);
             }
         }
-        "scoped_identifier" | "scoped_use_list" | "use_wildcard" | "use_list" => {
+        "scoped_identifier" => {
+            let next = if let Some(path) = node.child_by_field_name("path") {
+                walk_use_with(path, src, out, prefix);
+                join_prefix(prefix, extract_rust_qualifier(path, src))
+            } else {
+                prefix.map(str::to_string)
+            };
+            if let Some(name) = node.child_by_field_name("name") {
+                walk_use_with(name, src, out, next.as_deref());
+            }
+        }
+        "scoped_use_list" => {
+            let next = if let Some(path) = node.child_by_field_name("path") {
+                walk_use_with(path, src, out, prefix);
+                join_prefix(prefix, extract_rust_qualifier(path, src))
+            } else {
+                prefix.map(str::to_string)
+            };
+            if let Some(list) = node.child_by_field_name("list") {
+                walk_use_with(list, src, out, next.as_deref());
+            }
+        }
+        "use_wildcard" | "use_list" => {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                walk_use(child, src, out);
+                walk_use_with(child, src, out, prefix);
             }
         }
         _ => {}

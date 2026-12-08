@@ -1,7 +1,7 @@
 //! TypeScript / TSX 语法树提取器：类字段、变量与解构声明、调用、JSX、成员访问、导入与参数绑定。
 
 use super::{SKIP_IDENTS, walk};
-use crate::model::{DefKind, RefKind};
+use crate::model::{DefKind, RefForm, RefKind};
 use crate::parse::{Collector, Scope, header_sig, line_of, line_sig, node_text};
 use tree_sitter::Node;
 
@@ -229,15 +229,32 @@ pub(super) fn handle_call_or_new(node: Node, src: &str, out: &mut Collector, sco
             "identifier" => {
                 let name = node_text(func, src);
                 if !SKIP_IDENTS.contains(&name) && !scope.is_local(name) {
-                    out.add_ref(name, RefKind::Call, line_of(func));
+                    out.add_ref_full(
+                        name,
+                        RefKind::Call,
+                        line_of(func),
+                        Some(RefForm::Free),
+                        None,
+                    );
                 }
             }
             "member_expression" => {
+                let mut form = RefForm::Member;
                 if let Some(obj) = func.child_by_field_name("object") {
+                    let obj_text = node_text(obj, src).trim();
+                    if obj_text == "this" || obj_text == "super" {
+                        form = RefForm::Method;
+                    }
                     walk(obj, src, out, scope, None);
                 }
                 if let Some(prop) = func.child_by_field_name("property") {
-                    out.add_ref(node_text(prop, src), RefKind::Call, line_of(prop));
+                    out.add_ref_full(
+                        node_text(prop, src),
+                        RefKind::Call,
+                        line_of(prop),
+                        Some(form),
+                        None,
+                    );
                 }
             }
             _ => walk(func, src, out, scope, None),
@@ -256,7 +273,13 @@ pub(super) fn handle_jsx(node: Node, src: &str, out: &mut Collector, scope: &mut
         let text = node_text(name, src);
         // 大写开头的是组件（如 `<MyButton />`），小写是 HTML 标签。
         if name.kind() == "identifier" && text.chars().next().is_some_and(char::is_uppercase) {
-            out.add_ref(text, RefKind::Call, line_of(name));
+            out.add_ref_full(
+                text,
+                RefKind::Call,
+                line_of(name),
+                Some(RefForm::Free),
+                None,
+            );
         } else if name.kind() == "member_expression" {
             handle_member(name, src, out, scope);
         }

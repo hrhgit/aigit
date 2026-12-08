@@ -13,7 +13,8 @@ use crate::aigit::OpenChange;
 use crate::code;
 use crate::diff::FileDiff;
 use crate::git::Repo;
-use crate::names::{clip, removed_names, use_rank};
+use crate::names::{clip, deleted_defs_in, matches_deleted_defs, removed_names, use_rank};
+use crate::resolve::{PackageMap, RefInfo};
 use crate::state::{Hit, Place};
 use aigit_graph::Graph;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,35 +31,50 @@ pub struct Side<'a> {
 /// 新写的行，给出命中。
 pub fn check(
     repo: &Repo,
+    pkgs: &PackageMap,
     main: &str,
     main_graph: &Graph,
     side: &Side,
     main_diff: &[FileDiff],
 ) -> Result<Vec<Hit>> {
     let (change, diff) = (side.change, side.diff);
-    // 这个改动删掉、没再写的名字，各记第一次删在哪个文件、哪一行。
+    // 这个改动删掉、没再写的名字，各记第一次删在哪个文件、哪一行，以及改前图里被删的定义。
     let removed_at = removed_names(side.base, side.tip, diff);
     if removed_at.is_empty() {
         return Ok(vec![]);
     }
+    let touched: HashSet<&str> = diff.iter().map(|f| f.path.as_str()).collect();
+    let deleted_defs: HashMap<&str, Vec<_>> = removed_at
+        .keys()
+        .map(|n| (n.as_str(), deleted_defs_in(side.base, &touched, n)))
+        .collect();
     let removed_lines: HashSet<(&str, &str)> = diff
         .iter()
         .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
         .collect();
-    // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉的。
+    // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉且与被删定义相容的。
     let mut main_lines: HashMap<String, HashSet<(&str, &str)>> = HashMap::new();
     let mut live: BTreeMap<String, (u8, &str, u32, &str, &'static str)> = BTreeMap::new();
     for f in main_diff {
         for (line, t, names) in code::added_names(main_graph, f, false) {
             for n in names {
-                if !removed_at.contains_key(&n.name) {
+                let Some(defs) = deleted_defs.get(n.name.as_str()) else {
                     continue;
-                }
+                };
                 main_lines
                     .entry(n.name.clone())
                     .or_default()
                     .insert((&f.path, t));
                 if !removed_lines.contains(&(f.path.as_str(), t)) {
+                    let rinfo = RefInfo {
+                        path: &f.path,
+                        kind: n.kind,
+                        form: n.form,
+                        qualifier: n.qualifier.as_deref(),
+                    };
+                    if !matches_deleted_defs(pkgs, side.base, defs, &rinfo) {
+                        continue;
+                    }
                     let rank = use_rank(&f.path, n.within, n.kind);
                     let replace = live.get(&n.name).is_none_or(|cur| rank > cur.0);
                     if replace {

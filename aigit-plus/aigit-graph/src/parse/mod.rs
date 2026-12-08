@@ -8,7 +8,7 @@ mod rust;
 mod tests;
 mod typescript;
 
-use crate::model::{Def, DefKind, FileStatus, Lang, Ref, RefKind, UnknownReason};
+use crate::model::{Def, DefKind, FileStatus, Lang, Ref, RefForm, RefKind, UnknownReason};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tree_sitter::{Language, Node, Parser};
 
@@ -148,11 +148,13 @@ fn count_non_ws(s: &str) -> usize {
     s.bytes().filter(|b| !b.is_ascii_whitespace()).count()
 }
 
+type RefKey = (String, RefKind, Option<RefForm>, Option<String>);
+
 /// 收集单个文件里的定义与引用。
 #[derive(Default)]
 pub(crate) struct Collector {
     defs: Vec<Def>,
-    refs: BTreeMap<(String, RefKind), BTreeSet<u32>>,
+    refs: BTreeMap<RefKey, BTreeSet<u32>>,
     containers: Vec<String>,
 }
 
@@ -185,12 +187,26 @@ impl Collector {
     }
 
     pub(crate) fn add_ref(&mut self, name: &str, kind: RefKind, line: u32) {
+        self.add_ref_full(name, kind, line, None, None);
+    }
+
+    pub(crate) fn add_ref_full(
+        &mut self,
+        name: &str,
+        kind: RefKind,
+        line: u32,
+        form: Option<RefForm>,
+        qualifier: Option<String>,
+    ) {
         let name = name.trim();
         if name.is_empty() || name == "_" {
             return;
         }
+        let qualifier = qualifier
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
         self.refs
-            .entry((name.to_string(), kind))
+            .entry((name.to_string(), kind, form, qualifier))
             .or_default()
             .insert(line);
     }
@@ -199,10 +215,12 @@ impl Collector {
         let refs = self
             .refs
             .into_iter()
-            .map(|((name, kind), lines)| Ref {
+            .map(|((name, kind, form, qualifier), lines)| Ref {
                 name,
                 kind,
                 lines: lines.into_iter().collect(),
+                form,
+                qualifier,
             })
             .collect();
         (self.defs, refs)

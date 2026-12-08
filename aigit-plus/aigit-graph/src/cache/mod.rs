@@ -7,8 +7,8 @@ mod gc;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use gc::maybe_gc;
-pub use gc::{DEFAULT_MAX_AGE, DEFAULT_MAX_ENTRIES, GcStats, gc};
+pub(crate) use gc::maybe_gc_with;
+pub use gc::{CachePolicy, DEFAULT_MAX_AGE, DEFAULT_MAX_ENTRIES, GcStats, gc, gc_with_policy};
 
 use crate::Result;
 use crate::model::{Def, FileStatus, Lang, Ref, UnknownReason};

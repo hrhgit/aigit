@@ -34,6 +34,14 @@ impl Lang {
             Self::Tsx => "tsx",
         }
     }
+
+    /// 语言家族：TS 与 TSX（及 JS/JSX）互相引用，归为同一家族；其余语言各自独立。
+    pub fn family(self) -> Self {
+        match self {
+            Self::Tsx => Self::TypeScript,
+            other => other,
+        }
+    }
 }
 
 /// 定义的种类。
@@ -80,13 +88,33 @@ pub enum RefKind {
     Value,
 }
 
-/// 文件里对一个名字的引用，按 `(name, kind)` 合并并记下行号。
+/// 引用的写法形态：区分自由调用、实例方法调用、成员调用与类型关联调用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefForm {
+    /// 自由调用或模块路径调用（如 `foo()`、`mod::foo()`、`crate::a::foo()`）。
+    Free,
+    /// 实例方法调用（Rust `x.foo()`、Python `self.foo()`/`cls.foo()`、TS `this.foo()`）。
+    Method,
+    /// 成员调用，可能是对象方法也可能是模块/命名空间函数（Python/TS `obj.foo()`）。
+    Member,
+    /// 类型关联调用（Rust `Type::foo()`、`Self::new()`、`std::fs::File::try_lock()`）。
+    Assoc,
+}
+
+/// 文件里对一个名字的引用，按 `(name, kind, form, qualifier)` 合并并记下行号。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ref {
     pub name: String,
     pub kind: RefKind,
     /// 1-based、升序去重后的行号。
     pub lines: Vec<u32>,
+    /// 引用形态（主要给 `Call` 使用；旧数据省略时为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<RefForm>,
+    /// 源码里直接可见的限定路径前缀（如 `"crate::slots"`、`"std::fs::File"`）；无前缀或动态接收者时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
 }
 
 /// 文件标成“不知道”的原因。
@@ -135,6 +163,10 @@ impl FileGraph {
 
     pub fn is_unknown(&self) -> bool {
         self.status == FileStatus::Unknown
+    }
+
+    pub fn lang_family(&self) -> Option<Lang> {
+        self.lang.map(Lang::family)
     }
 
     pub fn unsupported(path: String, blob: String) -> Self {
@@ -190,6 +222,10 @@ pub struct RefSite {
     pub path: String,
     pub kind: RefKind,
     pub lines: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<RefForm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
 }
 
 /// 带名字的一处引用（用于路径查询的 `referenced_by`）。
@@ -199,6 +235,10 @@ pub struct NamedRefSite {
     pub path: String,
     pub kind: RefKind,
     pub lines: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<RefForm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifier: Option<String>,
 }
 
 /// 按名字查询的结果。

@@ -352,8 +352,13 @@ fn analyze_entries(
     let parsed_blobs = missed.len();
     if !missed.is_empty() {
         let sample_blob = missed[0].0.clone();
-        parse_and_cache_misses(repo, &missed, opts.parser_version, threads, &mut analyzed)?;
-        cache::maybe_gc(repo.cache_dir(), opts.parser_version, &sample_blob);
+        let any_written =
+            parse_and_cache_misses(repo, &missed, opts.parser_version, threads, &mut analyzed)?;
+        if any_written {
+            cache::maybe_gc_with(repo.cache_dir(), opts.parser_version, &sample_blob, || {
+                repo.cache_policy().unwrap_or_default()
+            });
+        }
     }
 
     let mut cache_hits = 0;
@@ -466,8 +471,9 @@ fn parse_and_cache_misses(
     parser_version: u32,
     threads: usize,
     out: &mut AnalysisMap,
-) -> Result<()> {
+) -> Result<bool> {
     let cache_dir = repo.cache_dir();
+    let mut any_written = false;
     for chunk in missed.chunks(BLOB_CHUNK) {
         let mut unique_oids: Vec<String> = Vec::new();
         let mut oid_idx: HashMap<&str, usize> = HashMap::new();
@@ -493,35 +499,44 @@ fn parse_and_cache_misses(
             let mut parser = Parser::new();
             for (blob, lang, data) in items {
                 let analysis = parse::parse_with_parser(&mut parser, lang, data);
-                cache::write(cache_dir, blob, lang, parser_version, &analysis)?;
+                // 缓存落盘失败（例如只读仓库）降级为仅返回内存解析结果，不令只读查询失败。
+                if cache::write(cache_dir, blob, lang, parser_version, &analysis).is_ok() {
+                    any_written = true;
+                }
                 out.insert((blob.to_string(), lang), analysis);
             }
         } else {
             let per = items.len().div_ceil(threads);
-            let results: Vec<Result<Vec<(BlobKey, FileAnalysis)>>> = std::thread::scope(|s| {
+            let results: Vec<(Vec<(BlobKey, FileAnalysis)>, bool)> = std::thread::scope(|s| {
                 let handles: Vec<_> = items
                     .chunks(per)
                     .map(|slice| {
                         s.spawn(move || {
                             let mut parser = Parser::new();
                             let mut local = Vec::with_capacity(slice.len());
+                            let mut wrote = false;
                             for &(blob, lang, data) in slice {
                                 let analysis = parse::parse_with_parser(&mut parser, lang, data);
-                                cache::write(cache_dir, blob, lang, parser_version, &analysis)?;
+                                if cache::write(cache_dir, blob, lang, parser_version, &analysis)
+                                    .is_ok()
+                                {
+                                    wrote = true;
+                                }
                                 local.push(((blob.to_string(), lang), analysis));
                             }
-                            Ok(local)
+                            (local, wrote)
                         })
                     })
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            for res in results {
-                for (k, v) in res? {
+            for (entries, wrote) in results {
+                any_written |= wrote;
+                for (k, v) in entries {
                     out.insert(k, v);
                 }
             }
         }
     }
-    Ok(())
+    Ok(any_written)
 }

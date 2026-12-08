@@ -239,3 +239,69 @@ fn test_3_unparseable_and_unsupported_files_marked_unknown_never_empty_ok() {
         .all(|p| g.file(p).is_some_and(|f| f.is_ok()));
     assert!(can_slice);
 }
+
+#[test]
+fn unwritable_cache_degrades_to_memory_and_cli_gc_respects_config_and_newer_versions() {
+    let lab = Lab::new("cache-ro-and-gc");
+    let commit = lab.git(&lab.repo(), &["rev-parse", common::MAIN]);
+
+    // 1. 缓存路径不可写（把 `<data>/graph` 占成普通文件）：只读建图必须降级返回内存结果，不报错。
+    let ro_data = lab.root.join("ro-data");
+    fs::create_dir_all(&ro_data).unwrap();
+    fs::write(ro_data.join("graph"), b"not-a-dir").unwrap();
+    let ro_repo = aigit_graph::Repo::open(&lab.repo(), &ro_data).unwrap();
+    let g_mem = Graph::build(&ro_repo, &commit).expect("read-only cache must degrade cleanly");
+    assert_eq!(g_mem.stats.parsed_files, 6);
+    assert!(
+        g_mem
+            .refs_of("compute")
+            .iter()
+            .any(|r| r.path == "src/app.rs")
+    );
+
+    // 2. 正常建图后，放置一个旧版本 v1 目录与一个更高版本 v999 目录，再设 cacheMaxEntries=2 跑 `aigit graph gc`。
+    let repo = lab.graph_repo();
+    let _ = Graph::build(&repo, &commit).unwrap();
+    let old_file = cache::entry_path(
+        repo.cache_dir(),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Lang::Rust,
+        1,
+    );
+    fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::write(&old_file, b"{}").unwrap();
+    let newer_ver = aigit_graph::PARSER_VERSION + 10;
+    let newer_file = cache::entry_path(
+        repo.cache_dir(),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        Lang::Rust,
+        newer_ver,
+    );
+    fs::create_dir_all(newer_file.parent().unwrap()).unwrap();
+    fs::write(&newer_file, b"{}").unwrap();
+
+    lab.git(&lab.repo(), &["config", "aigit-graph.cacheMaxEntries", "2"]);
+    let gc_out = lab.graph_cli(&["gc"]);
+    assert_eq!(gc_out["ok"], true, "{gc_out}");
+    assert_eq!(gc_out["removed_stale_version"], 1, "{gc_out}");
+    assert_eq!(gc_out["kept"], 2, "{gc_out}");
+    assert!(
+        gc_out["removed_overflow"].as_u64().unwrap() >= 4,
+        "{gc_out}"
+    );
+    assert!(!cache::version_dir(repo.cache_dir(), 1).exists());
+    assert!(
+        newer_file.is_file(),
+        "gc must never remove newer parser_version dir"
+    );
+
+    // 3. 非法配置值在 `aigit graph gc` 中显式报 config 错。
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-graph.cacheMaxAgeDays", "not-a-num"],
+    );
+    let bad = lab.graph_cli_raw(&lab.repo(), &["gc"]);
+    assert!(!bad.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(err_json["error"], "config", "{err_json}");
+}

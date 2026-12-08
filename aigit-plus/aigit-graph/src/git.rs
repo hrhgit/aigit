@@ -1,11 +1,13 @@
 //! 跑 git：找仓库和 `<AIGIT_DIR>/graph/`，列树、比树、批量读 blob 内容。
 
+use crate::cache::{CachePolicy, DEFAULT_MAX_AGE, DEFAULT_MAX_ENTRIES};
 use crate::{Error, Result, err};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 /// 仓库以及依赖图的缓存目录（`<AIGIT_DIR>/graph`）。
 #[derive(Debug, Clone)]
@@ -68,6 +70,39 @@ impl Repo {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
+    }
+
+    /// 从 git 配置读取缓存淘汰策略（`aigit-graph.cacheMaxAgeDays` 默认 30，`aigit-graph.cacheMaxEntries` 默认 50000；
+    /// 写 0 关闭对应项；非数字显式报 `config` 错）。
+    pub fn cache_policy(&self) -> Result<CachePolicy> {
+        let max_age = match self.config("aigit-graph.cacheMaxAgeDays")? {
+            None => Some(DEFAULT_MAX_AGE),
+            Some(raw) => {
+                let days: u64 = raw.trim().parse().map_err(|_| {
+                    Error::new(
+                        "config",
+                        format!("aigit-graph.cacheMaxAgeDays 需要非负整数，不是 {raw:?}"),
+                    )
+                })?;
+                (days > 0).then(|| Duration::from_secs(days.saturating_mul(86_400)))
+            }
+        };
+        let max_entries = match self.config("aigit-graph.cacheMaxEntries")? {
+            None => Some(DEFAULT_MAX_ENTRIES),
+            Some(raw) => {
+                let n: usize = raw.trim().parse().map_err(|_| {
+                    Error::new(
+                        "config",
+                        format!("aigit-graph.cacheMaxEntries 需要非负整数，不是 {raw:?}"),
+                    )
+                })?;
+                (n > 0).then_some(n)
+            }
+        };
+        Ok(CachePolicy {
+            max_age,
+            max_entries,
+        })
     }
 
     /// 把给定的修订号解析成完整提交号；不给时默认主干（`refs/aigit/main`），还没有主干时退到 `HEAD`。

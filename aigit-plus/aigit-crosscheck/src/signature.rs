@@ -16,36 +16,57 @@ use crate::code;
 use crate::diff::FileDiff;
 use crate::git::Repo;
 use crate::names::{Use, clip};
+use crate::resolve::{DefInfo, PackageMap, RefInfo, ref_matches_def};
 use crate::short_id;
 use crate::state::{Hit, Place};
 use aigit_graph::{Graph, Lang, RefKind, SignatureChange};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-/// 语言的大类：TS 和 TSX 互相引用，算一类。
+/// 语言的大类：复用 `aigit_graph::Lang::family`（TS 和 TSX 归为一类）。
 fn family(path: &str) -> Option<Lang> {
-    Lang::from_path(path).map(|l| match l {
-        Lang::Tsx => Lang::TypeScript,
-        l => l,
-    })
+    Lang::from_path(path).map(Lang::family)
 }
 
-/// 在图 `g` 里，`sc` 说的那个定义还是旧签名，而且同一种语言里只有这一个文件定义了这个名字。
-fn still_old(g: &Graph, sc: &SignatureChange, user_path: &str) -> bool {
+/// 在图 `g` 里，`sc` 说的那个定义还是旧签名、能对上这处引用（区分方法与自由函数、crate 路径与可见性），
+/// 而且同一语言家族里只有一个可达文件定义了与之相容的这个名字。
+fn still_old(pkgs: &PackageMap, g: &Graph, sc: &SignatureChange, usage: &RefInfo<'_>) -> bool {
     let fam = family(&sc.path);
-    if fam.is_none() || family(user_path) != fam {
+    if fam.is_none() || family(usage.path) != fam {
+        return false;
+    }
+    let sc_def = DefInfo {
+        path: &sc.path,
+        kind: sc.kind,
+        signature: &sc.old_signature,
+        container: sc.container.as_deref(),
+    };
+    if !ref_matches_def(pkgs, g, &sc_def, usage) {
         return false;
     }
     let defs: Vec<_> = g
         .defs_of(&sc.name)
         .into_iter()
-        .filter(|d| family(&d.path) == fam)
+        .filter(|d| {
+            family(&d.path) == fam
+                && ref_matches_def(
+                    pkgs,
+                    g,
+                    &DefInfo {
+                        path: &d.path,
+                        kind: d.kind,
+                        signature: &d.signature,
+                        container: d.container.as_deref(),
+                    },
+                    usage,
+                )
+        })
         .collect();
     let files: BTreeSet<&str> = defs.iter().map(|d| d.path.as_str()).collect();
     files.len() == 1
         && files.contains(sc.path.as_str())
-        && defs
-            .iter()
-            .any(|d| d.kind == sc.kind && d.signature == sc.old_signature)
+        && defs.iter().any(|d| {
+            d.kind == sc.kind && d.container == sc.container && d.signature == sc.old_signature
+        })
 }
 
 /// 算“用”的引用：图里的引用（不是按文本切的），导入除外。
@@ -62,24 +83,43 @@ pub struct Changer<'a> {
 /// 用的一方：在途的改动，它新写的行里用到的名字，和它最新一版的图。
 pub struct User<'a> {
     pub change: &'a OpenChange,
-    pub uses: &'a HashMap<String, Use>,
+    pub uses: &'a HashMap<String, Vec<Use>>,
     pub tip: &'a Graph,
 }
 
 /// 对一个用的一方，查所有改了签名的一方。
-pub fn user_hits(repo: &Repo, main: &str, user: &User, changers: &[Changer]) -> Result<Vec<Hit>> {
+pub fn user_hits(
+    repo: &Repo,
+    pkgs: &PackageMap,
+    main: &str,
+    user: &User,
+    changers: &[Changer],
+) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     for ch in changers {
         if ch.change.is_some_and(|c| c.id == user.change.id) {
             continue;
         }
         for sc in ch.sigs {
-            let Some(u) = user.uses.get(&sc.name) else {
+            let Some(list) = user.uses.get(&sc.name) else {
                 continue;
             };
-            if !counts(u.kind) || !still_old(user.tip, sc, &u.place.file) {
+            let Some(u) = list.iter().find(|u| {
+                counts(u.kind)
+                    && still_old(
+                        pkgs,
+                        user.tip,
+                        sc,
+                        &RefInfo {
+                            path: &u.place.file,
+                            kind: u.kind,
+                            form: u.form,
+                            qualifier: u.qualifier.as_deref(),
+                        },
+                    )
+            }) else {
                 continue;
-            }
+            };
             let (other, other_landed) = match ch.change {
                 Some(c) => (Some(c.id.clone()), false),
                 None => {
@@ -129,8 +169,10 @@ fn def_place(sc: &SignatureChange) -> Place {
 
 /// 改了签名的一方还在途，主干上从它开始时的基线到现在新写的行还按旧签名在用（主干里这个定义还是旧的）。
 /// 这个改动一落地主干就坏，是它要办的事。
+#[allow(clippy::too_many_arguments)]
 pub fn main_user_hits(
     repo: &Repo,
+    pkgs: &PackageMap,
     main: &str,
     main_graph: &Graph,
     change: &OpenChange,
@@ -141,32 +183,42 @@ pub fn main_user_hits(
     if sigs.is_empty() {
         return Ok(vec![]);
     }
-    let by_name: HashMap<&str, &SignatureChange> =
-        sigs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let mut by_name: HashMap<&str, Vec<&SignatureChange>> = HashMap::new();
+    for s in sigs {
+        by_name.entry(s.name.as_str()).or_default().push(s);
+    }
     let removed_lines: HashSet<(&str, &str)> = diff
         .iter()
         .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
         .collect();
-    // 每个名字取主干上第一处还在用的。
-    let mut live: BTreeMap<&str, (&str, u32, &str)> = BTreeMap::new();
+    // 每个名字取主干上第一处还在用且与该定义相容的。
+    let mut live: BTreeMap<&str, (&SignatureChange, &str, u32, &str)> = BTreeMap::new();
     for f in main_diff {
         for (line, text, names) in code::added_names(main_graph, f, false) {
             if removed_lines.contains(&(f.path.as_str(), text)) {
                 continue;
             }
             for n in names.iter().filter(|n| counts(n.kind)) {
-                let Some(sc) = by_name.get(n.name.as_str()) else {
+                let Some(cands) = by_name.get(n.name.as_str()) else {
                     continue;
                 };
-                if still_old(main_graph, sc, &f.path) {
-                    live.entry(&sc.name).or_insert((&f.path, line, text));
+                let rinfo = RefInfo {
+                    path: &f.path,
+                    kind: n.kind,
+                    form: n.form,
+                    qualifier: n.qualifier.as_deref(),
+                };
+                if let Some(&sc) = cands
+                    .iter()
+                    .find(|sc| still_old(pkgs, main_graph, sc, &rinfo))
+                {
+                    live.entry(&sc.name).or_insert((sc, &f.path, line, text));
                 }
             }
         }
     }
     let mut hits = Vec::new();
-    for (name, (path, line, text)) in live {
-        let sc = by_name[name];
+    for (name, (sc, path, line, text)) in live {
         // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
         let Some(other) =
             repo.who_on_main_except(&change.origin, main, Some(name), Some(path), &change.id)?

@@ -39,22 +39,27 @@ impl Graph {
                     path: path.clone(),
                     kind: r.kind,
                     lines: r.lines.clone(),
+                    form: r.form,
+                    qualifier: r.qualifier.clone(),
                 }
             })
             .collect()
     }
 
-    /// 查某文件直接依赖的其它文件（按名字匹配，不含自身）。
+    /// 查某文件直接依赖的其它文件（按名字匹配，不含自身，只匹配同一语言家族）。
     pub fn dependencies_of(&self, path: &str) -> Vec<String> {
         let key = normalize_path(path);
         let Some(fg) = self.files.get(&key) else {
+            return Vec::new();
+        };
+        let Some(fam) = fg.lang_family() else {
             return Vec::new();
         };
         let mut out = BTreeSet::new();
         for r in &fg.refs {
             if let Some(locs) = self.defs_by_name.get(&r.name) {
                 for (p, _) in locs.iter() {
-                    if p != &key {
+                    if p != &key && self.files[p].lang_family() == Some(fam) {
                         out.insert(p.clone());
                     }
                 }
@@ -63,17 +68,20 @@ impl Graph {
         out.into_iter().collect()
     }
 
-    /// 查直接引用了某文件所定义名字的其它文件（不含自身）。
+    /// 查直接引用了某文件所定义名字的其它文件（不含自身，只匹配同一语言家族）。
     pub fn dependents_of(&self, path: &str) -> Vec<String> {
         let key = normalize_path(path);
         let Some(fg) = self.files.get(&key) else {
+            return Vec::new();
+        };
+        let Some(fam) = fg.lang_family() else {
             return Vec::new();
         };
         let mut out = BTreeSet::new();
         for d in &fg.defs {
             if let Some(locs) = self.refs_by_name.get(&d.name) {
                 for (p, _) in locs.iter() {
-                    if p != &key {
+                    if p != &key && self.files[p].lang_family() == Some(fam) {
                         out.insert(p.clone());
                     }
                 }
@@ -168,21 +176,27 @@ impl Graph {
             };
         };
 
+        let fam = fg.lang_family();
         let mut defined_in = Vec::new();
         let mut seen_defs = HashSet::new();
-        for r in &fg.refs {
-            if let Some(locs) = self.defs_by_name.get(&r.name) {
-                for (p, idx) in locs.iter() {
-                    if p != &key && seen_defs.insert((p.as_str(), *idx)) {
-                        let d = &self.files[p].defs[*idx];
-                        defined_in.push(NamedDefSite {
-                            name: d.name.clone(),
-                            path: p.clone(),
-                            kind: d.kind,
-                            line: d.line,
-                            signature: d.signature.clone(),
-                            container: d.container.clone(),
-                        });
+        if let Some(fam) = fam {
+            for r in &fg.refs {
+                if let Some(locs) = self.defs_by_name.get(&r.name) {
+                    for (p, idx) in locs.iter() {
+                        if p != &key
+                            && self.files[p].lang_family() == Some(fam)
+                            && seen_defs.insert((p.as_str(), *idx))
+                        {
+                            let d = &self.files[p].defs[*idx];
+                            defined_in.push(NamedDefSite {
+                                name: d.name.clone(),
+                                path: p.clone(),
+                                kind: d.kind,
+                                line: d.line,
+                                signature: d.signature.clone(),
+                                container: d.container.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -190,17 +204,24 @@ impl Graph {
 
         let mut referenced_by = Vec::new();
         let mut seen_refs = HashSet::new();
-        for d in &fg.defs {
-            if let Some(locs) = self.refs_by_name.get(&d.name) {
-                for (p, idx) in locs.iter() {
-                    if p != &key && seen_refs.insert((p.as_str(), *idx)) {
-                        let r = &self.files[p].refs[*idx];
-                        referenced_by.push(NamedRefSite {
-                            name: r.name.clone(),
-                            path: p.clone(),
-                            kind: r.kind,
-                            lines: r.lines.clone(),
-                        });
+        if let Some(fam) = fam {
+            for d in &fg.defs {
+                if let Some(locs) = self.refs_by_name.get(&d.name) {
+                    for (p, idx) in locs.iter() {
+                        if p != &key
+                            && self.files[p].lang_family() == Some(fam)
+                            && seen_refs.insert((p.as_str(), *idx))
+                        {
+                            let r = &self.files[p].refs[*idx];
+                            referenced_by.push(NamedRefSite {
+                                name: r.name.clone(),
+                                path: p.clone(),
+                                kind: r.kind,
+                                lines: r.lines.clone(),
+                                form: r.form,
+                                qualifier: r.qualifier.clone(),
+                            });
+                        }
                     }
                 }
             }

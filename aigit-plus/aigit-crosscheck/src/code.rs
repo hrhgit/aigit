@@ -5,7 +5,7 @@ use crate::Result;
 use crate::diff::FileDiff;
 use crate::git::Repo;
 use crate::names::{MIN_NAME, names_at, within_at};
-use aigit_graph::{FileGraph, Graph, RefKind};
+use aigit_graph::{FileGraph, Graph, RefForm, RefKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -52,21 +52,34 @@ pub struct Name {
     pub name: String,
     /// 图里的引用种类；是定义或按文本切出来的是 `None`。
     pub kind: Option<RefKind>,
+    /// 图里引用的调用形态（区分自由函数、实例方法、成员、类型关联）；非调用或非图文件为 `None`。
+    pub form: Option<RefForm>,
+    /// 源码里直接可见的限定路径前缀（如 `"crate::slots"`、`"std::fs::File"`）。
+    pub qualifier: Option<String>,
     /// `code`、`comment` 或 `string`：图给的都是 `code`，按文本切的照 `names::within` 判断。
     pub within: &'static str,
 }
 
+type LineName<'a> = (&'a str, Option<RefKind>, Option<RefForm>, Option<&'a str>);
+
 /// 文件里每一行上的名字（引用，`defs` 时也算定义），按行号查。
-fn line_index(fg: &FileGraph, defs: bool) -> HashMap<u32, Vec<(&str, Option<RefKind>)>> {
-    let mut idx: HashMap<u32, Vec<(&str, Option<RefKind>)>> = HashMap::new();
+fn line_index(fg: &FileGraph, defs: bool) -> HashMap<u32, Vec<LineName<'_>>> {
+    let mut idx: HashMap<u32, Vec<LineName<'_>>> = HashMap::new();
     for r in &fg.refs {
         for l in &r.lines {
-            idx.entry(*l).or_default().push((&r.name, Some(r.kind)));
+            idx.entry(*l).or_default().push((
+                &r.name,
+                Some(r.kind),
+                r.form,
+                r.qualifier.as_deref(),
+            ));
         }
     }
     if defs {
         for d in &fg.defs {
-            idx.entry(d.line).or_default().push((&d.name, None));
+            idx.entry(d.line)
+                .or_default()
+                .push((&d.name, None, None, None));
         }
     }
     idx
@@ -87,6 +100,8 @@ pub fn lines_names<'d>(
                     .map(|(pos, n)| Name {
                         name: n.to_string(),
                         kind: None,
+                        form: None,
+                        qualifier: None,
                         within: within_at(text, pos),
                     })
                     .collect();
@@ -98,9 +113,16 @@ pub fn lines_names<'d>(
     lines
         .map(|(no, text)| {
             let mut found: Vec<(usize, Name)> = Vec::new();
-            for (n, kind) in idx.get(&no).into_iter().flatten() {
-                // 太短的名字和按文本切时一样不算。
-                if n.len() < MIN_NAME || found.iter().any(|(_, x)| x.name == *n) {
+            for (n, kind, form, qualifier) in idx.get(&no).into_iter().flatten() {
+                // 太短的名字和按文本切时一样不算；同行不同形态/限定路径的同名引用都保留。
+                if n.len() < MIN_NAME
+                    || found.iter().any(|(_, x)| {
+                        x.name == *n
+                            && x.kind == *kind
+                            && x.form == *form
+                            && x.qualifier.as_deref() == *qualifier
+                    })
+                {
                     continue;
                 }
                 let pos = names_at(text)
@@ -111,6 +133,8 @@ pub fn lines_names<'d>(
                     Name {
                         name: n.to_string(),
                         kind: *kind,
+                        form: *form,
+                        qualifier: qualifier.map(str::to_string),
                         within: "code",
                     },
                 ));
@@ -159,7 +183,7 @@ pub fn code_lines(repo: &Repo, g: &Graph, commit: &str, names: &[&str]) -> Resul
                 for (l, ns) in line_index(fg, true) {
                     m.entry(l)
                         .or_default()
-                        .extend(ns.into_iter().map(|(n, _)| n.to_string()));
+                        .extend(ns.into_iter().map(|(n, _, _, _)| n.to_string()));
                 }
                 m
             })

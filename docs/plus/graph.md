@@ -7,8 +7,8 @@
 ## 抽什么
 
 - 每个文件定义了哪些名字（函数、方法、结构体、枚举、trait、类、接口、类型别名、常量、变量、模块、宏），带种类 `kind`、行号 `line`、签名 `signature`（定义那一行，去掉函数/类体并把空白规整成单空格）和所属容器 `container`（如 `impl Foo`、`trait Bar`、`class Baz`，顶层定义省略）。
-- 每个文件引用了哪些名字（`call` 调用、`type` 用到的类型、`import` 导入、`value` 表达式里的值引用），带行号列表 `lines`；注释、字符串和局部绑定不计入引用。
-- 引用按名字对上定义，不做类型推断：同名的定义都算上。有误差，所以只拿来提示和挑范围，不挡落地。
+- 每个文件引用了哪些名字（`call` 调用、`type` 用到的类型、`import` 导入、`value` 表达式里的值引用），带行号列表 `lines`、可选调用形态 `form`（`free` 自由/模块路径调用、`method` 实例方法调用、`member` 成员调用、`assoc` 类型关联调用）与源码直接可见的限定路径前缀 `qualifier`（如 `crate::slots`、`std::fs::File`）；注释、字符串和局部绑定不计入引用。
+- 引用按名字对上定义，只匹配同一语言家族（`Lang::family`，TS/TSX 与 JS/JSX 互通，其余语言互不相连），不做类型推断：同家族内同名的定义都算上。有误差，所以只拿来提示和挑范围，不挡落地。
 - 语言先做 Rust（`.rs`）、Python（`.py`、`.pyi`）、TypeScript / JavaScript / TSX / JSX（`.ts`、`.mts`、`.cts`、`.tsx`、`.js`、`.mjs`、`.cjs`、`.jsx`），用 tree-sitter。别的语言退回 `aigit-crosscheck` 按文本切名字的做法。
 - 解析不了的文件（不认识的语言 `unsupported_language`、二进制或非 UTF-8 `binary`、语法错太多 `parse_error`）记成“不知道”（`status: "unknown"`，带 `reason`），不记成“没有引用”。用到它的地方退回保守的做法：测试整套跑，交叉检查按文本查。
 
@@ -17,7 +17,7 @@
 - 按文件内容缓存：键是 git 的 blob 号、语言和解析器版本号（`PARSER_VERSION`），值是这个文件的定义、引用和状态。同样的内容只解析一次，主干和所有在途版本共用。
 - 一棵树的图就是树里各文件的结果拼起来。一个改动只碰了几个文件，只解析那几个。
 - 缓存放在 `<AIGIT_DIR>/graph/v<解析器版本>/<blob前2位>/<blob其余>.<语言>.json`。先写同目录临时文件再改名，谁先算出来谁写，几个插件同时算同一个文件也不冲突。
-- 缓存文件截断、读不出来、blob/语言/解析器版本对不上：当成没算过，重新算并覆盖，不当成“这个文件什么都不引用”。读命中且文件超过 1 天未更新时顺带刷新 `mtime`，避免活跃文件满 30 天时集体过期。写入新缓存时经 `<AIGIT_DIR>/graph/.gc-stamp` 做跨进程节流（默认 10 分钟），仅抽检旧版本目录、分片大小与少量样本的 `mtime`（不解析 JSON），并在发现旧版本/过期（默认 30 天）/超量（默认 50,000 条）时清理，保留当前版本的分片目录避免与并发写入竞争，也提供 `cache::gc` 供显式回收。
+- 缓存文件截断、读不出来、blob/语言/解析器版本对不上：当成没算过，重新算并覆盖，不当成“这个文件什么都不引用”；缓存目录不可写（如只读仓库）时降级仅返回内存解析结果，不令只读查询失败。读命中且文件超过 1 天未更新时顺带刷新 `mtime`，避免活跃文件满 30 天时集体过期。写入新缓存时经 `<AIGIT_DIR>/graph/.gc-stamp` 做跨进程节流（默认 10 分钟），仅抽检低于当前版本的旧目录、分片大小与少量样本的 `mtime`（不解析 JSON），在发现旧版本/过期（`aigit-graph.cacheMaxAgeDays`，默认 30 天，写 0 关闭）/超量（`aigit-graph.cacheMaxEntries`，默认 50,000 条，写 0 关闭）时清理；绝不删除更高版本的 `v<M>` 目录（避免多个插件分批升级时互清）和当前版本的分片目录，也提供 `cache::gc` / `aigit graph gc` 供显式回收。
 - 不常驻：用的时候算，算过的留着。批量读 blob 走 `git cat-file --batch`，文件多时多线程并行读缓存与解析。
 
 ## 怎么用
@@ -36,6 +36,7 @@
 
 ```
 aigit graph [-C <目录>] [--commit <提交>] [--name <名字>...] [--path <路径>...] [--all]
+aigit graph [-C <目录>] gc
 ```
 
 不传 `--commit` 时默认查主干（`refs/aigit/main`），还没有主干时退到 `HEAD`。
@@ -46,7 +47,7 @@ aigit graph [-C <目录>] [--commit <提交>] [--name <名字>...] [--path <路�
 | `commit` | 查的完整提交号 |
 | `parser_version` | 解析器版本号 |
 | `stats` | `total_files`、`parsed_files`、`unknown_files`、`cache_hits`、`cache_misses`、`parsed_blobs` |
-| `names` | 每个 `--name` 一项：`name`、`defs`（`path`、`kind`、`line`、`signature`）、`refs`（`path`、`kind`、`lines`） |
+| `names` | 每个 `--name` 一项：`name`、`defs`（`path`、`kind`、`line`、`signature`、`container`）、`refs`（`path`、`kind`、`lines`、`form`、`qualifier`） |
 | `paths` | 每个 `--path`（或 `--all` 时全部路径）一项：`path`、`exists`、`blob`、`lang`、`status`（`ok` / `unknown` / `missing`）、`reason`、`defs`、`refs`、`defined_in`（引用的名字在其他文件里的定义）、`referenced_by`（本文件定义被其他文件的引用） |
 | `unknown` | 这棵树里全部标成“不知道”的文件：`path`、`blob`、`lang`、`reason` |
 
