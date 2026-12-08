@@ -5,6 +5,7 @@
 //! a single `BEGIN IMMEDIATE` transaction once `run_units` succeeds.
 
 use crate::Result;
+use crate::auto::{META_REFRESHED_AT, META_RUNS_SINCE_REFRESH, RefreshUpdate};
 use crate::case_store::{self, GoneTarget};
 use crate::config::{Config, TestUnit, block_key};
 use crate::deliver::{self, PendingBlock, PendingGoneSend, PendingTell};
@@ -18,7 +19,8 @@ use crate::state::{self, BlockRecord, StateDb};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) enum ReadUpdate {
-    Add(String, Touched),
+    /// Merge reads into `read_sets`; 3rd field marks `block_state.read_set_at` on pass.
+    Add(String, Touched, bool),
     Replace(String, Touched),
     Clear(String),
 }
@@ -37,6 +39,7 @@ pub(crate) struct RoundPlan {
     pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
     pub passed: bool,
+    pub refresh_update: RefreshUpdate,
 }
 
 /// Build the passing `BlockRecord` without touching SQLite; returns previous `told_to`.
@@ -222,7 +225,7 @@ pub(crate) fn commit_round(
     }
     for ru in &round.read_updates {
         match ru {
-            ReadUpdate::Add(k, t) => readset::add_reads_tx(&tx, k, t)?,
+            ReadUpdate::Add(k, t, mark) => readset::add_reads_tx(&tx, k, t, *mark)?,
             ReadUpdate::Replace(k, t) => readset::replace_reads_tx(&tx, k, t)?,
             ReadUpdate::Clear(k) => readset::clear_reads_tx(&tx, k)?,
         }
@@ -244,6 +247,16 @@ pub(crate) fn commit_round(
     state::set_meta_tx(&tx, "last_tested", main_commit)?;
     if round.passed {
         state::set_meta_tx(&tx, "last_passed", main_commit)?;
+    }
+    match round.refresh_update {
+        RefreshUpdate::None => {}
+        RefreshUpdate::Reset(at) => {
+            state::set_meta_tx(&tx, META_REFRESHED_AT, &at.to_string())?;
+            state::set_meta_tx(&tx, META_RUNS_SINCE_REFRESH, "0")?;
+        }
+        RefreshUpdate::Increment(runs) => {
+            state::set_meta_tx(&tx, META_RUNS_SINCE_REFRESH, &runs.to_string())?;
+        }
     }
     tx.commit()?;
     Ok(())

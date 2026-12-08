@@ -4,8 +4,9 @@
 //! and appends git notes.
 
 use crate::Result;
+use crate::auto;
 use crate::bisect::{BisectResult, EvalCtx, ReadsOutcome, bisect_unit};
-use crate::config::{Config, SelectScope, TestUnit};
+use crate::config::{Config, TestUnit};
 use crate::coverage;
 use crate::deliver::{self, PendingBlock};
 use crate::git::Repo;
@@ -66,7 +67,6 @@ pub fn test_commit(
     deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
     let is_new_commit = last_tested.as_deref() != Some(main_commit);
-    let units = select_units(repo, config, last_tested.as_deref(), main_commit, opts)?;
 
     let existing: BTreeMap<String, BlockRecord> = db
         .list_blocks()?
@@ -78,10 +78,22 @@ pub fn test_commit(
         .filter(|k| !config.has_unit_key(k))
         .cloned()
         .collect();
-    let told = mark_checking_if_new(repo, &existing, is_new_commit);
 
     let mut ctx = EvalCtx::new(repo, db, config, main_commit);
     ctx.fresh = opts.fresh;
+    let (units, clean_refresh, cold_start) = auto::select_units(
+        &mut ctx,
+        &existing,
+        last_tested.as_deref(),
+        main_commit,
+        opts,
+    )?;
+    if clean_refresh {
+        repo.clean_test_dir(&config.dir)?;
+        ctx.fresh = true;
+        ctx.clean = true;
+    }
+    let told = mark_checking_if_new(repo, &existing, is_new_commit);
     let mut round = match run_units(
         &mut ctx,
         &units,
@@ -107,6 +119,15 @@ pub fn test_commit(
         is_new_commit,
         &mut round,
     );
+    round.refresh_update = plan_refresh(
+        &mut ctx,
+        &existing,
+        &round,
+        clean_refresh,
+        opts.fresh,
+        cold_start,
+        is_new_commit,
+    )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     commit_round(db, &round, main_commit, gone_cutoff)?;
     deliver::flush_pending_tells(repo, db, config)?;
@@ -145,25 +166,36 @@ pub fn test_commit(
     })
 }
 
-fn select_units(
-    repo: &Repo,
-    config: &Config,
-    last_tested: Option<&str>,
-    main_commit: &str,
-    opts: RunOpts,
-) -> Result<Vec<TestUnit>> {
-    let changed_buf: Vec<String>;
-    let scope = match last_tested {
-        None => SelectScope::Initial,
-        _ if opts.fresh => SelectScope::Initial,
-        Some(prev) if prev == main_commit => SelectScope::Changed(&[]),
-        Some(prev) if repo.first_parent_chain(prev, main_commit)?.is_some() => {
-            changed_buf = repo.changed_paths(prev, main_commit)?;
-            SelectScope::Changed(&changed_buf)
-        }
-        Some(_) => SelectScope::Rewritten,
-    };
-    Ok(config.select(opts.force_all, scope))
+fn plan_refresh(
+    ctx: &mut EvalCtx<'_>,
+    existing: &BTreeMap<String, BlockRecord>,
+    round: &RoundPlan,
+    clean_refresh: bool,
+    manual_fresh: bool,
+    cold_start: bool,
+    is_new_commit: bool,
+) -> Result<auto::RefreshUpdate> {
+    let recorded_keys: BTreeSet<String> = round
+        .read_updates
+        .iter()
+        .filter_map(|ru| match ru {
+            ReadUpdate::Replace(k, _) | ReadUpdate::Add(k, _, true) => Some(k.clone()),
+            _ => None,
+        })
+        .collect();
+    let readfs_ok = !ctx.readfs_had_transient_err() && ctx.has_readfs();
+    auto::plan_refresh_update(
+        ctx.db,
+        ctx.config,
+        existing,
+        &round.upserts,
+        &recorded_keys,
+        clean_refresh,
+        manual_fresh,
+        cold_start,
+        is_new_commit,
+        readfs_ok,
+    )
 }
 
 fn mark_checking_if_new(
@@ -225,6 +257,7 @@ fn run_units(
         stage_read_update(
             &mut round.read_updates,
             unit,
+            ctx.config.auto_blocks,
             eval.outcome.passed,
             ctx.fresh,
             eval.reads,
@@ -289,16 +322,18 @@ fn run_units(
 fn stage_read_update(
     updates: &mut Vec<ReadUpdate>,
     unit: &TestUnit,
+    auto_blocks: bool,
     passed: bool,
     fresh: bool,
     reads: ReadsOutcome,
 ) {
+    let tracks_reads = !unit.paths.is_empty() || (auto_blocks && unit.key != "@all");
     match reads {
         ReadsOutcome::Touched(t) if fresh && passed => {
             updates.push(ReadUpdate::Replace(unit.key.clone(), t));
         }
-        ReadsOutcome::Touched(t) => updates.push(ReadUpdate::Add(unit.key.clone(), t)),
-        ReadsOutcome::Disabled if fresh && passed && !unit.paths.is_empty() => {
+        ReadsOutcome::Touched(t) => updates.push(ReadUpdate::Add(unit.key.clone(), t, passed)),
+        ReadsOutcome::Disabled if fresh && passed && tracks_reads => {
             updates.push(ReadUpdate::Clear(unit.key.clone()));
         }
         _ => {}

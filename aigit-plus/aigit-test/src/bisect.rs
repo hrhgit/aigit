@@ -1,22 +1,24 @@
 //! Evaluation context (content-addressed cache lookup & command execution)
 //! and first-parent bisect with 2x confirmation on both sides of the boundary.
 
+use crate::auto::GraphCache;
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, TreeEntry};
 use crate::hash::{push_field, sha256_hex};
 use crate::junit::{self, CaseStatus};
 use crate::readset::{self, ReadFs, Recorded, Touched};
-use crate::runner::{self, RunOutcome};
+use crate::runner::{self, RunEnv, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob, platform};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// How results are made, in the cache key: a result cached by an
 /// aigit-test that ran tests differently is not reused. Add one to the
 /// number whenever the way a command is run changes (its environment, its
 /// directory, what counts as passing); the package version is in it too.
 /// `v2`: up to `v1`, `AIGIT_DIR` reached test commands and made them fail.
-pub const CACHE_VERSION: &str = concat!("v2/", env!("CARGO_PKG_VERSION"));
+/// `v3`: auto-block dependency sets and missing-file presence enter cache keys.
+pub const CACHE_VERSION: &str = concat!("v3/", env!("CARGO_PKG_VERSION"));
 
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
@@ -25,11 +27,16 @@ pub struct EvalCtx<'a> {
     /// The main commit this test cycle is evaluating (preserved across bisect
     /// and confirmation probes so `status` computes `untested` accurately).
     pub target_commit: String,
-    /// `run --fresh`: no outcome is taken from the cache this time (what
-    /// runs is still remembered).
+    /// `run --fresh` or periodic clean rebuild: skip cache reads this round.
     pub fresh: bool,
+    /// Periodic clean rebuild: pass `AIGIT_TEST_CLEAN=1` to commands.
+    pub clean: bool,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
+    /// Snapshot of stored `read_sets` per block key, stable for the whole round.
+    reads_cache: HashMap<String, Touched>,
+    /// Per-commit dependency graphs shared by selection, cache keys, and coverage.
+    graphs: GraphCache<'a>,
     /// `aigit-readfs`, once looked for: `Some(None)` when it is off, not
     /// installed or cannot mount here.
     readfs: Option<Option<ReadFs>>,
@@ -63,22 +70,55 @@ pub enum BisectResult {
 
 impl<'a> EvalCtx<'a> {
     pub fn new(repo: &'a Repo, db: &'a StateDb, config: &'a Config, target_commit: &str) -> Self {
-        let (root_trees, ls_trees) = (HashMap::new(), HashMap::new());
         Self {
             repo,
             db,
             config,
             target_commit: target_commit.to_string(),
             fresh: false,
-            root_trees,
-            ls_trees,
+            clean: false,
+            root_trees: HashMap::new(),
+            ls_trees: HashMap::new(),
+            reads_cache: HashMap::new(),
+            graphs: GraphCache::new(repo),
             readfs: None,
             readfs_transient_err: false,
         }
     }
 
+    pub fn readfs_had_transient_err(&self) -> bool {
+        self.readfs_transient_err
+    }
+
+    pub fn has_readfs(&mut self) -> bool {
+        self.readfs().is_some()
+    }
+
+    /// Snapshot of `block_key`'s stored read set, cached for the duration of this round
+    /// so `cache_key` stays stable across bisect/confirm probes.
+    pub fn block_reads(&mut self, block_key: &str) -> Result<&Touched> {
+        if !self.reads_cache.contains_key(block_key) {
+            let reads = self.db.reads(block_key)?;
+            self.reads_cache.insert(block_key.to_string(), reads);
+        }
+        Ok(&self.reads_cache[block_key])
+    }
+
+    pub fn graph_of(&mut self, commit: &str) -> Result<&aigit_graph::Graph> {
+        self.graphs.get(commit)
+    }
+
+    pub fn reached_in_package(
+        &mut self,
+        commit: &str,
+        seeds: &[String],
+    ) -> Result<BTreeSet<String>> {
+        self.graphs.reached_in_package(commit, seeds)
+    }
+
     /// What the outcome of `unit` on `commit` depends on: its command and
-    /// either the whole tree or the files its paths and the globals match.
+    /// either the whole tree, manual `paths + globals`, or auto-block
+    /// dependencies (`paths ∪ globals ∪ read_sets ∪ graph`) plus `missing` presence.
     pub fn cache_key(&mut self, unit: &TestUnit, commit: &str) -> Result<String> {
         let mut buf = Vec::new();
         for field in [CACHE_VERSION, &unit.key, &unit.cmd] {
@@ -97,6 +137,35 @@ impl<'a> EvalCtx<'a> {
                 self.root_trees.insert(commit.to_string(), tree);
             }
             push_field(&mut buf, &self.root_trees[commit]);
+        } else if self.config.auto_blocks {
+            let (extra_deps, missing_paths) = crate::auto::cache_deps(self, unit, commit)?;
+            push_field(&mut buf, "auto");
+            if !self.ls_trees.contains_key(commit) {
+                let entries = self.repo.ls_tree(commit)?;
+                self.ls_trees.insert(commit.to_string(), entries);
+            }
+            let entries = &self.ls_trees[commit];
+            let present: HashSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            for e in entries {
+                if glob::matches_any(&unit.paths, &e.path)
+                    || glob::matches_any(&self.config.globals, &e.path)
+                    || extra_deps.contains(&e.path)
+                {
+                    for field in [&e.mode, &e.oid, &e.path] {
+                        push_field(&mut buf, field);
+                    }
+                }
+            }
+            push_field(&mut buf, "missing");
+            for path in &missing_paths {
+                push_field(&mut buf, path);
+                let state = if present.contains(path.as_str()) {
+                    "present"
+                } else {
+                    "absent"
+                };
+                push_field(&mut buf, state);
+            }
         } else {
             push_field(&mut buf, "part");
             if !self.ls_trees.contains_key(commit) {
@@ -136,31 +205,31 @@ impl<'a> EvalCtx<'a> {
     }
 
     /// Run `unit`'s command on `commit` (checked out in the test directory),
-    /// under `aigit-readfs` only for named blocks with `paths` when it can mount
-    /// here. `@all` and pathless blocks cover the whole tree and are never checked
-    /// by `coverage`, so they run directly without paying FUSE overhead.
+    /// under `aigit-readfs` when it can mount here. In Step 1 (`autoBlocks = false`),
+    /// only named blocks with `paths` run under `aigit-readfs`; when `autoBlocks = true`,
+    /// all named blocks (even pathless ones) record read sets while `@all` still runs directly.
     fn run_recording(
         &mut self,
         unit: &TestUnit,
         commit: &str,
     ) -> Result<(RunOutcome, ReadsOutcome)> {
         let (dir, state, db) = (&self.config.dir, &self.repo.state_dir, self.db);
+        let run_env = RunEnv {
+            commit,
+            block_name: &unit.name,
+            jobs: self.config.jobs,
+            timeout_secs: self.config.timeout_secs,
+            clean: self.clean,
+        };
         let run = |cmd| {
-            runner::execute_command(
-                cmd,
-                dir,
-                state,
-                commit,
-                &unit.name,
-                self.config.jobs,
-                self.config.timeout_secs,
-                |pgid| {
-                    let _ = db.set_running_child_pgid(pgid);
-                },
-            )
+            runner::execute_command(cmd, dir, state, &run_env, |pgid| {
+                let _ = db.set_running_child_pgid(pgid);
+            })
         };
         let plain = || platform::shell_command(&unit.cmd);
-        if unit.paths.is_empty() {
+        let tracks_reads =
+            !unit.paths.is_empty() || (self.config.auto_blocks && unit.key != "@all");
+        if !tracks_reads {
             return Ok((run(plain())?, ReadsOutcome::Disabled));
         }
         let Some(readfs) = self.readfs() else {

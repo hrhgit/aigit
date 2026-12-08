@@ -31,19 +31,25 @@ pub struct RunOutcome {
     pub report_error: Option<String>,
 }
 
+/// Per-invocation environment and timeout settings for `execute_command`.
+pub struct RunEnv<'a> {
+    pub commit: &'a str,
+    pub block_name: &'a str,
+    pub jobs: usize,
+    pub timeout_secs: u64,
+    /// Set `AIGIT_TEST_CLEAN=1` during periodic clean rebuilds.
+    pub clean: bool,
+}
+
 /// Run `cmd` (a test command: `sh -c <script>`, perhaps under
 /// `aigit-readfs`) in `test_dir` with `AIGIT_TEST_JOBS` set and a hard
-/// `timeout_secs` limit. Kills the entire child process group on timeout
-/// and reports the active child PGID via `on_pgid` for crash recovery.
-#[allow(clippy::too_many_arguments)]
+/// timeout. Kills the entire child process group on timeout and reports the
+/// active child PGID via `on_pgid` for crash recovery.
 pub fn execute_command(
     mut cmd: Command,
     test_dir: &Path,
     state_dir: &Path,
-    commit: &str,
-    block_name: &str,
-    jobs: usize,
-    timeout_secs: u64,
+    env: &RunEnv<'_>,
     mut on_pgid: impl FnMut(Option<u32>),
 ) -> Result<RunOutcome> {
     fs::create_dir_all(state_dir)?;
@@ -55,9 +61,14 @@ pub fn execute_command(
         .stdin(Stdio::null())
         .stdout(out_file)
         .stderr(err_file)
-        .env("AIGIT_TEST_JOBS", jobs.to_string())
-        .env("AIGIT_TEST_COMMIT", commit)
-        .env("AIGIT_TEST_BLOCK", block_name);
+        .env("AIGIT_TEST_JOBS", env.jobs.to_string())
+        .env("AIGIT_TEST_COMMIT", env.commit)
+        .env("AIGIT_TEST_BLOCK", env.block_name);
+    if env.clean {
+        cmd.env("AIGIT_TEST_CLEAN", "1");
+    } else {
+        cmd.env_remove("AIGIT_TEST_CLEAN");
+    }
 
     // Clear repository/hook overrides so test commands interact cleanly with `test_dir`.
     for var in LOCATION_VARS
@@ -80,7 +91,7 @@ pub fn execute_command(
     };
     on_pgid(Some(child.id()));
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(env.timeout_secs);
     let mut poll = FIRST_POLL;
     let status = loop {
         match child.try_wait() {
@@ -107,7 +118,7 @@ pub fn execute_command(
     let tail = read_tail(&out_path);
     let _ = fs::remove_file(&out_path);
     let Some(status) = status else {
-        let note = format!("测试命令超时（超过 {timeout_secs} 秒），已终止子进程");
+        let note = format!("测试命令超时（超过 {} 秒），已终止子进程", env.timeout_secs);
         let output_tail = if tail.is_empty() {
             note
         } else {

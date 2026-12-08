@@ -22,7 +22,7 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
     failed_tests, report_error, report_error_since, told_change, failed_files, cases_commit, \
-    told_mail_id";
+    told_mail_id, read_set_at";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -122,6 +122,8 @@ pub struct BlockRecord {
     /// Last `aigit-upstream` mailbox letter ID sent for this block's remote `--todo`
     /// or `--main` confirmation (`None` for local targets or before first mailbox send).
     pub told_mail_id: Option<i64>,
+    /// Unix timestamp when a passing run last recorded this block's read set (`None` = cold start).
+    pub read_set_at: Option<i64>,
 }
 
 impl BlockRecord {
@@ -155,6 +157,7 @@ impl BlockRecord {
         fresh.report_error = self.report_error.clone();
         fresh.report_error_since = self.report_error_since;
         fresh.cases_commit = self.cases_commit.clone();
+        fresh.read_set_at = self.read_set_at;
         fresh
     }
 
@@ -383,7 +386,7 @@ pub(crate) fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Resul
 }
 
 pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<()> {
-    let marks = (1..=29)
+    let marks = (1..=30)
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -420,6 +423,7 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
             serde_json::to_string(&b.failed_files)?,
             b.cases_commit,
             b.told_mail_id,
+            b.read_set_at,
         ],
     )?;
     Ok(())
@@ -459,6 +463,7 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         failed_files: serde_json::from_str(&raw_files).unwrap_or_default(),
         cases_commit: r.get(27)?,
         told_mail_id: r.get(28)?,
+        read_set_at: r.get(29)?,
     })
 }
 

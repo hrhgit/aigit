@@ -312,8 +312,11 @@ fn collect_gone_items(
 }
 
 /// One `uncovered` alarm per configured block with files it depends on
-/// that its configuration does not cover.
+/// that its configuration does not cover (Step 1 only; suppressed when `autoBlocks` is on).
 fn uncovered_alarms(db: &StateDb, config: &Config) -> Result<Vec<AlarmInfo>> {
+    if config.auto_blocks {
+        return Ok(Vec::new());
+    }
     let mut alarms = Vec::new();
     for block in config.blocks.values() {
         let files = coverage::alarm_files(db, config, block)?;

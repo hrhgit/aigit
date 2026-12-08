@@ -1,5 +1,6 @@
 //! Configuration parsing (`aigit-test.*` in git config) and test-unit selection.
 
+use crate::auto::AutoSelection;
 use crate::git::Repo;
 use crate::{Result, err, glob, platform};
 use std::collections::BTreeMap;
@@ -8,6 +9,8 @@ use std::path::PathBuf;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_ALARM_AFTER: u32 = 3;
 pub const DEFAULT_GONE_DAYS: u32 = 14;
+pub const DEFAULT_READ_SET_REFRESH_DAYS: u32 = 7;
+pub const DEFAULT_READ_SET_REFRESH_RUNS: u64 = 50;
 
 /// `aigit-test.mode`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,12 @@ pub struct Config {
     pub read_set: bool,
     /// `aigit-test.graphCheck`: check blocks against the dependency graph.
     pub graph_check: bool,
+    /// `aigit-test.autoBlocks`: auto-select blocks & key cache using read sets + graph.
+    pub auto_blocks: bool,
+    /// `aigit-test.readSetRefreshDays`: max days between clean-build read-set rebuilds (`0` off).
+    pub read_set_refresh_days: u32,
+    /// `aigit-test.readSetRefreshRuns`: max incremental rounds between clean rebuilds (`0` off).
+    pub read_set_refresh_runs: u64,
 }
 
 /// A testable unit: either the whole-repo command (`aigit-test.cmd`) or a named block.
@@ -73,13 +82,14 @@ pub struct TestUnit {
 }
 
 impl BlockConfig {
-    /// The block as a unit. A block without paths depends on everything.
-    fn unit(&self, whole_tree: bool) -> TestUnit {
+    /// The block as a unit. When `auto_blocks` is off, a block without paths
+    /// depends on everything; when on, its read set & graph define its scope.
+    fn unit(&self, whole_tree: bool, auto_blocks: bool) -> TestUnit {
         TestUnit {
             key: block_key(&self.name),
             name: self.name.clone(),
             cmd: self.cmd.clone(),
-            whole_tree: whole_tree || self.paths.is_empty(),
+            whole_tree: whole_tree || (!auto_blocks && self.paths.is_empty()),
             paths: self.paths.clone(),
             report: self.report.clone(),
         }
@@ -113,6 +123,9 @@ impl Config {
             gone_days: DEFAULT_GONE_DAYS,
             read_set: true,
             graph_check: true,
+            auto_blocks: false,
+            read_set_refresh_days: DEFAULT_READ_SET_REFRESH_DAYS,
+            read_set_refresh_runs: DEFAULT_READ_SET_REFRESH_RUNS,
         };
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -155,6 +168,13 @@ impl Config {
                     format!("配置错误：{key} 必须是正整数（当前：{val:?}）"),
                 ),
             };
+            let non_negative = |key: &str| match val.parse::<u64>() {
+                Ok(v) => Ok(v),
+                _ => err(
+                    "config",
+                    format!("配置错误：{key} 必须是非负整数（当前：{val:?}）"),
+                ),
+            };
             match key.to_ascii_lowercase().as_str() {
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
@@ -169,6 +189,16 @@ impl Config {
                 "aigit-test.readset" => config.read_set = parse_bool("aigit-test.readSet", val)?,
                 "aigit-test.graphcheck" => {
                     config.graph_check = parse_bool("aigit-test.graphCheck", val)?;
+                }
+                "aigit-test.autoblocks" => {
+                    config.auto_blocks = parse_bool("aigit-test.autoBlocks", val)?;
+                }
+                "aigit-test.readsetrefreshdays" => {
+                    config.read_set_refresh_days =
+                        non_negative("aigit-test.readSetRefreshDays")? as u32;
+                }
+                "aigit-test.readsetrefreshruns" => {
+                    config.read_set_refresh_runs = non_negative("aigit-test.readSetRefreshRuns")?;
                 }
                 "aigit-test.gonedays" => {
                     config.gone_days = positive("aigit-test.goneDays")? as u32;
@@ -221,10 +251,18 @@ impl Config {
         }
     }
 
+    /// All configured named blocks (used by auto-blocks cold start and clean refresh).
+    pub fn all_blocks(&self, whole_tree: bool) -> Vec<TestUnit> {
+        self.blocks
+            .values()
+            .map(|b| b.unit(whole_tree, self.auto_blocks))
+            .collect()
+    }
+
     /// The full suite: `aigit-test.cmd` if set, otherwise all blocks.
     fn full(&self, whole_tree: bool) -> Vec<TestUnit> {
         let Some(cmd) = &self.cmd else {
-            return self.blocks.values().map(|b| b.unit(whole_tree)).collect();
+            return self.all_blocks(whole_tree);
         };
         vec![TestUnit {
             key: "@all".to_string(),
@@ -236,18 +274,50 @@ impl Config {
         }]
     }
 
-    /// Decide which units to run for a main commit. Units are keyed on the
-    /// whole tree whenever `force_all`, `mode=all`, history was rewritten,
-    /// no blocks are configured, or a changed path falls outside all blocks.
+    /// Decide which units to run for a main commit (manual `paths` mode).
     pub fn select(&self, force_all: bool, scope: SelectScope<'_>) -> Vec<TestUnit> {
+        self.select_with_auto(force_all, scope, None)
+    }
+
+    /// Decide which units to run for a main commit, optionally incorporating
+    /// automatic dependency sets (`aigit-test.autoBlocks = true`).
+    pub fn select_with_auto(
+        &self,
+        force_all: bool,
+        scope: SelectScope<'_>,
+        auto: Option<&AutoSelection>,
+    ) -> Vec<TestUnit> {
         if force_all || self.blocks.is_empty() || self.mode == Mode::All {
             return self.full(true);
         }
+        let is_auto = auto.is_some();
         let paths = match scope {
-            SelectScope::Initial => return self.full(false),
-            SelectScope::Rewritten => return self.full(true),
+            SelectScope::Initial => {
+                if let Some(a) = auto {
+                    return self.all_blocks(a.cold_start);
+                }
+                return self.full(false);
+            }
+            SelectScope::Rewritten => {
+                return if auto.is_some_and(|a| a.cold_start) {
+                    self.all_blocks(true)
+                } else {
+                    self.full(true)
+                };
+            }
             SelectScope::Changed(paths) => paths,
         };
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if let Some(a) = auto {
+            if a.cold_start {
+                return self.all_blocks(true);
+            }
+            if a.has_unknown_change {
+                return self.full(true);
+            }
+        }
         let mut hit = BTreeMap::new();
         for path in paths {
             if glob::matches_any(&self.globals, path) {
@@ -255,7 +325,11 @@ impl Config {
             }
             let mut matched = false;
             for (name, block) in &self.blocks {
-                if glob::matches_any(&block.paths, path) {
+                let in_paths = glob::matches_any(&block.paths, path);
+                let in_auto = auto
+                    .and_then(|a| a.extra_deps.get(name))
+                    .is_some_and(|deps| deps.contains(path));
+                if in_paths || in_auto {
                     matched = true;
                     hit.insert(name, block);
                 }
@@ -264,7 +338,7 @@ impl Config {
                 return self.full(true);
             }
         }
-        hit.into_values().map(|b| b.unit(false)).collect()
+        hit.into_values().map(|b| b.unit(false, is_auto)).collect()
     }
 }
 

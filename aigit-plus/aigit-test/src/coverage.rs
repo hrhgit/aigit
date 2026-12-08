@@ -73,7 +73,8 @@ impl<'a> Graphs<'a> {
 }
 
 /// Check the configured blocks that ran (`ran`, by name) against their
-/// read sets and the dependency graph (`coverage.rs`).
+/// read sets and the dependency graph (`coverage.rs`). Skipped when Step 2
+/// (`autoBlocks`) is on because dependencies are tracked automatically.
 pub fn check_ran(
     ctx: &mut EvalCtx<'_>,
     ran: &[&str],
@@ -81,19 +82,43 @@ pub fn check_ran(
     main: &str,
 ) -> Result<()> {
     let config = ctx.config;
-    let blocks: Vec<_> = ran
+    if config.auto_blocks {
+        return Ok(());
+    }
+    let blocks: Vec<BlockConfig> = ran
         .iter()
         .filter_map(|name| config.blocks.get(*name))
         .filter(|b| !b.paths.is_empty())
+        .cloned()
         .collect();
     if blocks.is_empty() {
         return Ok(());
     }
     let tree = ctx.tree_paths(main)?;
-    let mut graphs = Graphs::new(ctx.repo, before, main);
-    for block in blocks {
-        let graphs = config.graph_check.then_some(&mut graphs);
-        check(ctx.db, config, block, &tree, graphs)?;
+    let commits: Vec<&str> = match before {
+        Some(b) if b != main => vec![b, main],
+        _ => vec![main],
+    };
+    for block in &blocks {
+        let graph_reached = if config.graph_check {
+            let seeds: Vec<String> = tree
+                .iter()
+                .filter(|p| glob::matches_any(&block.paths, p))
+                .cloned()
+                .collect();
+            let mut reached = BTreeSet::new();
+            for &commit in &commits {
+                if let Ok(paths) = ctx.reached_in_package(commit, &seeds) {
+                    reached.extend(paths);
+                } else if commit == main {
+                    reached.extend(ctx.reached_in_package(commit, &seeds)?);
+                }
+            }
+            Some(reached)
+        } else {
+            None
+        };
+        check_with_reached(ctx.db, config, block, &tree, graph_reached.as_ref())?;
     }
     Ok(())
 }
@@ -112,6 +137,27 @@ pub fn check(
     tree: &[String],
     graphs: Option<&mut Graphs<'_>>,
 ) -> Result<()> {
+    let graph_reached = match graphs {
+        Some(graphs) if !block.paths.is_empty() => {
+            let seeds: Vec<String> = tree
+                .iter()
+                .filter(|p| glob::matches_any(&block.paths, p))
+                .cloned()
+                .collect();
+            Some(graphs.reached(&seeds)?)
+        }
+        _ => None,
+    };
+    check_with_reached(db, config, block, tree, graph_reached.as_ref())
+}
+
+fn check_with_reached(
+    db: &StateDb,
+    config: &Config,
+    block: &BlockConfig,
+    tree: &[String],
+    graph_reached: Option<&BTreeSet<String>>,
+) -> Result<()> {
     if block.paths.is_empty() {
         return Ok(()); // a block without paths depends on everything
     }
@@ -121,14 +167,9 @@ pub fn check(
     for path in db.reads(&key)?.seen {
         found.entry(path).or_default().insert("read");
     }
-    if let Some(graphs) = graphs {
-        let seeds: Vec<String> = tree
-            .iter()
-            .filter(|p| glob::matches_any(&block.paths, p))
-            .cloned()
-            .collect();
-        for path in graphs.reached(&seeds)? {
-            found.entry(path).or_default().insert("graph");
+    if let Some(reached) = graph_reached {
+        for path in reached {
+            found.entry(path.clone()).or_default().insert("graph");
         }
     }
     let now: BTreeMap<String, String> = found

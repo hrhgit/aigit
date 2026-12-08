@@ -2,6 +2,7 @@
 //!
 //! Communicates with aigit strictly via `aigit` / `git` commands and JSON.
 
+pub mod auto;
 pub mod bisect;
 pub mod case_store;
 pub mod config;

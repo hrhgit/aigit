@@ -145,7 +145,7 @@ impl StateDb {
     /// Add what `block_key` touched to its read set (nothing is taken out).
     pub fn add_reads(&self, block_key: &str, touched: &Touched) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        add_reads_tx(&tx, block_key, touched)?;
+        add_reads_tx(&tx, block_key, touched, false)?;
         tx.commit()?;
         Ok(())
     }
@@ -194,6 +194,7 @@ pub(crate) fn add_reads_tx(
     tx: &rusqlite::Transaction<'_>,
     block_key: &str,
     touched: &Touched,
+    mark_recorded: bool,
 ) -> Result<()> {
     let mut put = tx.prepare(
         "INSERT INTO read_sets(block_key, path, missing, first_seen) VALUES(?1, ?2, ?3, ?4)
@@ -206,6 +207,13 @@ pub(crate) fn add_reads_tx(
     for p in &touched.missing {
         put.execute(params![block_key, p, 1, now])?;
     }
+    drop(put);
+    if mark_recorded {
+        tx.execute(
+            "UPDATE block_state SET read_set_at=?1 WHERE block_key=?2",
+            params![now, block_key],
+        )?;
+    }
     Ok(())
 }
 
@@ -215,11 +223,15 @@ pub(crate) fn replace_reads_tx(
     touched: &Touched,
 ) -> Result<()> {
     clear_reads_tx(tx, block_key)?;
-    add_reads_tx(tx, block_key, touched)
+    add_reads_tx(tx, block_key, touched, true)
 }
 
 pub(crate) fn clear_reads_tx(tx: &rusqlite::Transaction<'_>, block_key: &str) -> Result<()> {
     tx.execute("DELETE FROM read_sets WHERE block_key=?1", [block_key])?;
+    tx.execute(
+        "UPDATE block_state SET read_set_at=NULL WHERE block_key=?1",
+        [block_key],
+    )?;
     Ok(())
 }
 

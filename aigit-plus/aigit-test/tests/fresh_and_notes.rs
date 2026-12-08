@@ -137,6 +137,6 @@ fn failing_note_writes_structured_culprit_commit() {
 #[test]
 fn cache_key_names_the_way_results_are_made() {
     let v = aigit_test::bisect::CACHE_VERSION;
-    assert!(v.starts_with("v2/"), "{v}");
+    assert!(v.starts_with("v3/"), "{v}");
     assert!(v.ends_with(env!("CARGO_PKG_VERSION")), "{v}");
 }

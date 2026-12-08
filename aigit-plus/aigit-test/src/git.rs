@@ -217,6 +217,18 @@ impl Repo {
         let args = ["checkout", "-q", "--force", "--detach", commit];
         in_test_dir(&args, &format!("检出 {commit} 到测试目录"))
     }
+
+    /// Remove all untracked and ignored build artifacts from `test_dir` while
+    /// keeping its isolated `.git` directory and alternates intact.
+    pub fn clean_test_dir(&self, test_dir: &Path) -> Result<()> {
+        let inner_git = test_dir.join(".git");
+        if !inner_git.is_dir() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(inner_git.join("index.lock"));
+        let out = output(command(test_dir).args(["clean", "-fdx"]), None)?;
+        out.checked(|| "清理测试目录构建缓存".to_string()).map(drop)
+    }
 }
 
 /// Extract trailer values (`Key: value`) from the last paragraph of a commit message.

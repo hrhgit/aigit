@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS block_state (
     told_change TEXT,
     failed_files TEXT NOT NULL DEFAULT '[]',
     cases_commit TEXT,
-    told_mail_id INTEGER
+    told_mail_id INTEGER,
+    read_set_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
@@ -170,6 +171,7 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "cases_commit", "TEXT"),
         ("block_state", "told_mail_id", "INTEGER"),
+        ("block_state", "read_set_at", "INTEGER"),
         ("cache", "report_error", "TEXT"),
         ("cache", "report_cases", "TEXT"),
         ("gone_alarms", "held_text", "TEXT"),
@@ -195,6 +197,12 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             AND last_passed_commit IS NOT NULL
             AND EXISTS (
                 SELECT 1 FROM test_cases WHERE test_cases.block_key = block_state.block_key
+            );
+         UPDATE block_state
+            SET read_set_at = updated_at
+          WHERE read_set_at IS NULL
+            AND EXISTS (
+                SELECT 1 FROM read_sets WHERE read_sets.block_key = block_state.block_key
             );",
     )?;
     Ok(())
