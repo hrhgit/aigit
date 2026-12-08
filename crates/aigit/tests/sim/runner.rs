@@ -1,4 +1,4 @@
-//! Scenario execution engine, recovery passes, and invariant verification.
+//! Scenario execution state, recovery passes, and top-level runner.
 use crate::common::Lab;
 use crate::faults::{inject_fault, install_hook, unblock_hook};
 use crate::invariants::{
@@ -7,9 +7,8 @@ use crate::invariants::{
     check_queue_drains_when_hook_resolves, check_recorded_versions_not_lost,
     check_recovery_idempotent,
 };
-use crate::rng::{CloseKind, EditTarget, Scenario, StepOp};
+use crate::rng::Scenario;
 use rusqlite::Connection;
-use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -107,7 +106,8 @@ impl SimState {
         let idx = self.workdirs.len();
         let name = format!("w{idx}");
         let path = self.lab.root.join(&name);
-        self.lab.quiet(&self.lab.repo(), &["connect", path.to_str().unwrap()]);
+        self.lab
+            .quiet(&self.lab.repo(), &["connect", path.to_str().unwrap()]);
         self.workdirs.push(WdSlot {
             name,
             path,
@@ -117,27 +117,19 @@ impl SimState {
         idx
     }
 
-    pub fn ensure_two_live_wds(&mut self) -> (usize, usize) {
-        let first = self.ensure_live_wd(0);
-        if let Some(second) = self
-            .workdirs
-            .iter()
-            .enumerate()
-            .position(|(i, w)| i != first && w.alive)
-        {
-            return (first, second);
+    /// Connect (or reuse) a clean helper workdir that only touches `prep.txt`.
+    pub fn prep_wd(&mut self) -> PathBuf {
+        let path = self.lab.root.join("w_prep");
+        if !path.exists() {
+            let r = self.lab.run(
+                &self.lab.repo(),
+                &["connect", path.to_str().unwrap()],
+                &[("AIGIT_NO_RUNNER", "1")],
+                None,
+            );
+            assert_eq!(r.code, 0, "connect w_prep failed: {} {}", r.out, r.err);
         }
-        let idx = self.workdirs.len();
-        let name = format!("w{idx}");
-        let path = self.lab.root.join(&name);
-        self.lab.quiet(&self.lab.repo(), &["connect", path.to_str().unwrap()]);
-        self.workdirs.push(WdSlot {
-            name,
-            path,
-            alive: true,
-            edit_seq: 0,
-        });
-        (first, idx)
+        path
     }
 
     pub fn edit_private(&mut self, wd: usize, tag: &str) -> String {
@@ -148,30 +140,6 @@ impl SimState {
         self.lab
             .write(&path, &file, &format!("{tag}-w{wd}-{seq}\n"));
         file
-    }
-
-    fn apply_edit(&mut self, wd: usize, target: EditTarget, tag: &str) -> String {
-        self.workdirs[wd].edit_seq += 1;
-        let seq = self.workdirs[wd].edit_seq;
-        let path = self.wd_path(wd);
-        match target {
-            EditTarget::SharedLine(line) => {
-                self.lab
-                    .set_line(&path, "f.txt", line, &format!("{tag}-w{wd}-{seq}"));
-                "f.txt".to_string()
-            }
-            EditTarget::SharedG => {
-                self.lab
-                    .write(&path, "g.txt", &format!("{tag}-w{wd}-{seq}\n"));
-                "g.txt".to_string()
-            }
-            EditTarget::PrivateFile => {
-                let file = format!("w{wd}.txt");
-                self.lab
-                    .write(&path, &file, &format!("{tag}-w{wd}-{seq}\n"));
-                file
-            }
-        }
     }
 
     /// Record any newly-committed versions from SQLite into `recorded_versions`.
@@ -221,23 +189,12 @@ impl SimState {
         Ok((change, ver))
     }
 
-    /// Enqueue a guaranteed clean private-file edit on `wd`.
-    pub fn enqueue_clean_private(&mut self, wd: usize, tag: &str) -> Result<i64, String> {
-        let path = self.wd_path(wd);
-        // Reset workdir cleanly onto main if it has unresolved conflicts on shared files.
-        let sync_r = self
-            .lab
-            .run(&path, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
-        if sync_r.code != 0
-            || !sync_r.json["pending"]
-                .as_array()
-                .is_none_or(Vec::is_empty)
-        {
-            let _ = self
-                .lab
-                .run(&path, &["abandon"], &[("AIGIT_NO_RUNNER", "1")], None);
-        }
-        self.edit_private(wd, tag);
+    /// Enqueue a guaranteed conflict-free edit on `w_prep` (`prep.txt`).
+    pub fn enqueue_clean_prep(&mut self, tag: &str) -> Result<i64, String> {
+        let path = self.prep_wd();
+        self.req_seq += 1;
+        let seq = self.req_seq;
+        self.lab.write(&path, "prep.txt", &format!("{tag}-{seq}\n"));
         let r = self.lab.run(
             &path,
             &["land", "--no-wait"],
@@ -247,28 +204,31 @@ impl SimState {
         self.sync_recorded_from_db();
         self.record_main();
         if r.code != 0 {
-            return Err(format!(
-                "enqueue_clean_private on w{wd} failed: {} {}",
-                r.out, r.err
-            ));
+            return Err(format!("enqueue_clean_prep failed: {} {}", r.out, r.err));
         }
         r.json["entry"]["entry"]
             .as_i64()
             .ok_or_else(|| format!("missing entry id in land output: {}", r.out))
     }
 
-    /// Enqueue and immediately land a clean private-file edit (forcing hook allow).
-    pub fn land_clean_now(&mut self, wd: usize, tag: &str) -> Result<(), String> {
-        let entry_id = self.enqueue_clean_private(wd, tag)?;
+    /// Enqueue and immediately land a clean `prep.txt` edit (forcing hook allow).
+    pub fn land_clean_prep_now(&mut self, tag: &str) -> Result<(), String> {
+        let entry_id = self.enqueue_clean_prep(tag)?;
         let flag = self.lab.data().join("sim-hook-force-allow");
         std::fs::write(&flag, "").unwrap();
-        let r = self
-            .lab
-            .run(&self.lab.repo(), &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None);
+        let r = self.lab.run(
+            &self.lab.repo(),
+            &["queue", "run"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
         let _ = std::fs::remove_file(&flag);
         self.record_main();
         if r.code != 0 {
-            return Err(format!("land_clean_now queue run failed: {} {}", r.out, r.err));
+            return Err(format!(
+                "land_clean_prep_now queue run failed: {} {}",
+                r.out, r.err
+            ));
         }
         let state = self.lab.quiet(&self.lab.repo(), &["queue", "ls", "--all"])["entries"]
             .as_array()
@@ -277,9 +237,45 @@ impl SimState {
             .unwrap_or("")
             .to_string();
         if state != "landed" {
-            return Err(format!("expected prep entry {entry_id} to land, got {state:?}"));
+            return Err(format!(
+                "expected prep entry {entry_id} to land, got {state:?}"
+            ));
         }
         Ok(())
+    }
+
+    /// Pick a live workdir that cleanly syncs to current main, or connect a new one.
+    pub fn pick_clean_sync_wd(&mut self) -> usize {
+        for i in 0..self.workdirs.len() {
+            if !self.workdirs[i].alive {
+                continue;
+            }
+            let p = self.wd_path(i);
+            let sr = self
+                .lab
+                .run(&p, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+            self.sync_recorded_from_db();
+            self.record_main();
+            if sr.code == 0
+                && sr.json["pending"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+            {
+                return i;
+            }
+        }
+        let idx = self.workdirs.len();
+        let name = format!("w{idx}");
+        let path = self.lab.root.join(&name);
+        self.lab
+            .quiet(&self.lab.repo(), &["connect", path.to_str().unwrap()]);
+        self.workdirs.push(WdSlot {
+            name,
+            path,
+            alive: true,
+            edit_seq: 0,
+        });
+        idx
     }
 
     pub fn poll_events(&mut self) {
@@ -301,282 +297,21 @@ impl SimState {
         }
     }
 
-    fn run_op(&mut self, step: usize, op: &StepOp) {
-        match op {
-            StepOp::Publish {
-                wd,
-                target,
-                commit_first,
-                by_path,
-            } => self.op_publish(step, *wd, *target, *commit_first, *by_path),
-            StepOp::Land { wd, edit } => self.op_land(step, *wd, *edit),
-            StepOp::RunQueue => {
-                let r = self.lab.run(
-                    &self.lab.repo(),
-                    &["queue", "run"],
-                    &[("AIGIT_NO_RUNNER", "1")],
-                    None,
-                );
-                self.record_main();
-                self.log(format!("step {step:02}: queue run -> code={}", r.code));
-            }
-            StepOp::Cancel { pick } => self.op_cancel(step, *pick),
-            StepOp::Retry { pick } => self.op_retry(step, *pick),
-            StepOp::Revert { pick, by_change } => self.op_revert(step, *pick, *by_change),
-            StepOp::Close { wd, kind } => self.op_close(step, *wd, *kind),
-            StepOp::Sync { wd } => self.op_sync(step, *wd),
-            StepOp::PollEvents => {
-                self.poll_events();
-                self.log(format!(
-                    "step {step:02}: poll_events -> cursor={}",
-                    self.event_cursor
-                ));
-            }
-            StepOp::RequestIdReplay { wd } => self.op_request_id_replay(step, *wd),
-        }
-    }
-
-    fn op_publish(
-        &mut self,
-        step: usize,
-        wd: usize,
-        target: EditTarget,
-        commit_first: bool,
-        by_path: bool,
-    ) {
-        if !self.workdirs[wd].alive {
-            self.log(format!("step {step:02}: publish w{wd} skipped (removed)"));
-            return;
-        }
-        let file = self.apply_edit(wd, target, &format!("s{step}"));
-        let path = self.wd_path(wd);
-        if commit_first {
-            self.lab.git(&path, &["add", &file]);
-            let _ = self
-                .lab
-                .git_code(&path, &["commit", "-q", "-m", &format!("sim s{step}")]);
-        }
-        let args: Vec<&str> = if by_path {
-            vec!["publish", "--path", &file]
-        } else {
-            vec!["publish"]
-        };
-        let r = self
-            .lab
-            .run(&path, &args, &[("AIGIT_NO_RUNNER", "1")], None);
-        self.sync_recorded_from_db();
-        self.record_main();
-        self.log(format!(
-            "step {step:02}: publish w{wd} ({file}, commit={commit_first}, by_path={by_path}) -> code={}",
-            r.code
-        ));
-    }
-
-    fn op_land(&mut self, step: usize, wd: usize, edit: Option<EditTarget>) {
-        if !self.workdirs[wd].alive {
-            self.log(format!("step {step:02}: land w{wd} skipped (removed)"));
-            return;
-        }
-        if let Some(target) = edit {
-            self.apply_edit(wd, target, &format!("l{step}"));
-        }
-        let path = self.wd_path(wd);
-        let r = self.lab.run(
-            &path,
-            &["land", "--no-wait"],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        self.sync_recorded_from_db();
-        self.record_main();
-        self.log(format!(
-            "step {step:02}: land --no-wait w{wd} -> code={} err={}",
-            r.code,
-            r.json["error"].as_str().unwrap_or("")
-        ));
-    }
-
-    fn op_cancel(&mut self, step: usize, pick: usize) {
-        let active = self.lab.quiet(&self.lab.repo(), &["queue", "ls"])["entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if active.is_empty() {
-            self.log(format!("step {step:02}: cancel skipped (no active entries)"));
-            return;
-        }
-        let chosen = &active[pick % active.len()];
-        let id = chosen["entry"].as_i64().unwrap();
-        let r = self.lab.run(
-            &self.lab.repo(),
-            &["queue", "cancel", &id.to_string()],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        self.log(format!(
-            "step {step:02}: cancel entry {id} -> code={} state={}",
-            r.code,
-            r.json["state"].as_str().unwrap_or("")
-        ));
-    }
-
-    fn op_retry(&mut self, step: usize, pick: usize) {
-        let waiting: Vec<Value> = self.lab.quiet(&self.lab.repo(), &["queue", "ls"])["entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|e| e["state"] == "waiting")
-            .collect();
-        if waiting.is_empty() {
-            self.log(format!("step {step:02}: retry skipped (no waiting entries)"));
-            return;
-        }
-        let chosen = &waiting[pick % waiting.len()];
-        let id = chosen["entry"].as_i64().unwrap();
-        let r = self.lab.run(
-            &self.lab.repo(),
-            &["queue", "retry", &id.to_string()],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        self.log(format!("step {step:02}: retry entry {id} -> code={}", r.code));
-    }
-
-    fn op_revert(&mut self, step: usize, pick: usize, by_change: bool) {
-        let db = Connection::open(self.lab.data().join("state.db")).unwrap();
-        let live_landings: Vec<(String, String)> = db
-            .prepare(
-                "SELECT main_commit, change_id FROM landings
-                 WHERE main_commit NOT IN (SELECT landing FROM reverted)
-                 ORDER BY rowid",
-            )
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        if live_landings.is_empty() {
-            self.log(format!("step {step:02}: revert skipped (no live landings)"));
-            return;
-        }
-        let (landing, change) = &live_landings[pick % live_landings.len()];
-        let req = if by_change {
-            json!({"op": "revert", "change": change})
-        } else {
-            json!({"op": "revert", "landing": landing})
-        };
-        let r = self.lab.request(req);
-        self.record_main();
-        self.log(format!(
-            "step {step:02}: revert ({}) -> code={}",
-            if by_change { change } else { landing },
-            r.code
-        ));
-    }
-
-    fn op_close(&mut self, step: usize, wd: usize, kind: CloseKind) {
-        if !self.workdirs[wd].alive {
-            self.log(format!("step {step:02}: close w{wd} skipped (removed)"));
-            return;
-        }
-        let path = self.wd_path(wd);
-        match kind {
-            CloseKind::Close => {
-                let r = self
-                    .lab
-                    .run(&path, &["close"], &[("AIGIT_NO_RUNNER", "1")], None);
-                self.power_expected_changes.retain(|(w, _)| *w != wd);
-                self.log(format!("step {step:02}: close w{wd} -> code={}", r.code));
-            }
-            CloseKind::Abandon => {
-                let r = self
-                    .lab
-                    .run(&path, &["abandon"], &[("AIGIT_NO_RUNNER", "1")], None);
-                self.power_expected_files.retain(|(w, _, _)| *w != wd);
-                self.power_expected_changes.retain(|(w, _)| *w != wd);
-                self.log(format!("step {step:02}: abandon w{wd} -> code={}", r.code));
-            }
-            CloseKind::RemoveWorktree => {
-                // Keep at least 1 workdir alive for the rest of the scenario.
-                let alive_count = self.workdirs.iter().filter(|w| w.alive).count();
-                if alive_count <= 1 {
-                    let r = self
-                        .lab
-                        .run(&path, &["close"], &[("AIGIT_NO_RUNNER", "1")], None);
-                    self.log(format!(
-                        "step {step:02}: close (fallback for last wd) w{wd} -> code={}",
-                        r.code
-                    ));
-                    return;
-                }
-                self.lab.git(
-                    &self.lab.repo(),
-                    &["worktree", "remove", "--force", path.to_str().unwrap()],
-                );
-                self.workdirs[wd].alive = false;
-                self.log(format!("step {step:02}: worktree remove w{wd}"));
-            }
-        }
-    }
-
-    fn op_sync(&mut self, step: usize, wd: usize) {
-        if !self.workdirs[wd].alive {
-            self.log(format!("step {step:02}: sync w{wd} skipped (removed)"));
-            return;
-        }
-        let path = self.wd_path(wd);
-        let r = self
-            .lab
-            .run(&path, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
-        self.sync_recorded_from_db();
-        self.record_main();
-        self.log(format!("step {step:02}: sync w{wd} -> code={}", r.code));
-    }
-
-    fn op_request_id_replay(&mut self, step: usize, wd: usize) {
-        if !self.workdirs[wd].alive {
-            return;
-        }
-        self.edit_private(wd, &format!("reqid{step}"));
-        let Ok((change, ver)) = self.publish_wd(wd, false) else {
-            return;
-        };
-        if change.is_empty() || ver.is_empty() {
-            return;
-        }
-        self.req_seq += 1;
-        let rid = format!("sim-{}-{}", self.seed, self.req_seq);
-        let req = json!({
-            "op": "enqueue",
-            "change": change,
-            "version": ver,
-            "message": format!("sim req {rid}"),
-            "request_id": rid,
-        });
-        let r1 = self.lab.request(req.clone());
-        let r2 = self.lab.request(req);
-        self.log(format!(
-            "step {step:02}: request_id replay {rid} -> codes=({},{}) same={}",
-            r1.code,
-            r2.code,
-            r1.json == r2.json
-        ));
-    }
-
-    /// Run one full recovery pass (mirroring existing tests: reconcile/status,
-    /// retry any waiting entries once hook is unblocked, drain queue, sync live workdirs).
     fn run_recovery_pass(&mut self, pass: usize) -> Result<(), String> {
-        // 1. Kick status/ls to reconcile main & close gone workdirs.
-        let r = self
-            .lab
-            .run(&self.lab.repo(), &["ls", "--all"], &[("AIGIT_NO_RUNNER", "1")], None);
+        let r = self.lab.run(
+            &self.lab.repo(),
+            &["ls", "--all"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
         if r.code != 0 {
-            return Err(format!("recovery pass {pass} `ls --all` failed: {} {}", r.out, r.err));
+            return Err(format!(
+                "recovery pass {pass} `ls --all` failed: {} {}",
+                r.out, r.err
+            ));
         }
         self.record_main();
 
-        // 2. Drain queue, retrying any `waiting` entries now that the hook can answer.
         for round in 0..12 {
             let waiting: Vec<i64> = self.lab.quiet(&self.lab.repo(), &["queue", "ls"])["entries"]
                 .as_array()
@@ -633,7 +368,6 @@ impl SimState {
         self.lab.settle();
         self.record_main();
 
-        // 3. Sync every surviving workdir (finishes interrupted merges & re-records power-lost versions).
         let live_paths: Vec<(usize, PathBuf)> = self
             .workdirs
             .iter()
@@ -730,7 +464,6 @@ pub fn run_scenario(seed: u64) -> Result<(), String> {
             sim.run_op(idx, op);
         }
 
-        // Unblock hook so all waiting entries can receive a final answer, then recover twice.
         unblock_hook(&sim.lab);
         sim.run_recovery_pass(1)?;
         let active_wds: Vec<(String, PathBuf)> = sim
@@ -744,7 +477,6 @@ pub fn run_scenario(seed: u64) -> Result<(), String> {
         sim.run_recovery_pass(2)?;
         let snap2 = capture_recovery_snapshot(&sim.lab, &active_wds, sim.follow);
 
-        // Verify all 6 independent invariants + power-cut recovery guarantees.
         check_main_first_parent_monotonic(&sim.lab, &sim.main_history)?;
         check_landings_match_main(&sim.lab)?;
         check_recorded_versions_not_lost(&sim.lab, &sim.recorded_versions, &sim.power_lost_commits)?;

@@ -3,10 +3,10 @@
 //! Each check is written as a standalone function so future multi-machine sync
 //! simulations can reuse the same checks against both local and upstream centers.
 use crate::common::{Lab, MAIN};
+pub use crate::snapshot::{capture_recovery_snapshot, check_recovery_idempotent};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 /// A version that was confirmed recorded in the center.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,42 +23,6 @@ pub struct ObservedEvent {
     pub kind: String,
     pub change: Option<String>,
     pub data: Value,
-}
-
-/// Snapshot of a surviving workdir's observable state.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkdirSnap {
-    pub name: String,
-    pub head: String,
-    pub git_status: String,
-    pub change_id: String,
-    pub change_state: String,
-    pub versions: Value,
-    pub landed: Value,
-    pub conflicts: Value,
-}
-
-/// Complete observable state captured after a recovery pass to check idempotency.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecoverySnapshot {
-    pub main: String,
-    pub branch_main: Option<String>,
-    pub landings: Vec<(String, String, String)>,
-    pub reverted: Vec<(String, String)>,
-    pub changes: Vec<(String, String, Option<String>)>,
-    pub versions: Vec<(String, String, i64, String, String)>,
-    pub queue: Vec<(
-        i64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-    )>,
-    pub events: Vec<(i64, String, Option<String>, String)>,
-    pub workdirs: Vec<WorkdirSnap>,
 }
 
 fn open_db(lab: &Lab) -> Connection {
@@ -78,14 +42,11 @@ fn trailers(message: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
+type LandingMap = BTreeMap<String, (String, String)>;
+type RevertedMap = BTreeMap<String, String>;
+
 /// Parse main's first-parent history using the same trailer rules as `Store::record`.
-fn parse_main_history(
-    lab: &Lab,
-) -> (
-    BTreeMap<String, (String, String)>,
-    BTreeMap<String, String>,
-    BTreeSet<String>,
-) {
+fn parse_main_history(lab: &Lab) -> (LandingMap, RevertedMap, BTreeSet<String>) {
     let raw = lab.git(
         &lab.repo(),
         &[
@@ -96,15 +57,12 @@ fn parse_main_history(
             MAIN,
         ],
     );
-    let mut landings: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut reverted: BTreeMap<String, String> = BTreeMap::new();
+    let mut landings: LandingMap = BTreeMap::new();
+    let mut reverted: RevertedMap = BTreeMap::new();
     let mut all_commits: BTreeSet<String> = BTreeSet::new();
 
     for rec in raw.split('\u{1e}') {
         let rec = rec.trim_start_matches('\n');
-        if rec.is_empty() {
-            continue;
-        }
         let Some((sha, msg)) = rec.split_once('\u{1f}') else {
             continue;
         };
@@ -172,62 +130,61 @@ pub fn check_main_first_parent_monotonic(
     Ok(())
 }
 
-/// Invariant 2: 落地记录和主干对得上。
-pub fn check_landings_match_main(lab: &Lab) -> Result<(), String> {
-    let (expected_landings, expected_reverted, main_commits) = parse_main_history(lab);
+fn check_db_landings(
+    lab: &Lab,
+    expected_landings: &LandingMap,
+    expected_reverted: &RevertedMap,
+) -> Result<(), String> {
     let current_main = lab.main();
     let db = open_db(lab);
-
     let last_main: Option<String> = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='last_main'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
+            r.get(0)
+        })
         .ok();
     if last_main.as_deref() != Some(current_main.as_str()) {
         return Err(format!(
             "meta.last_main ({last_main:?}) != refs/aigit/main ({current_main})"
         ));
     }
-
     let mut stmt = db
         .prepare("SELECT main_commit, change_id, version FROM landings")
         .map_err(|e| e.to_string())?;
-    let db_landings: BTreeMap<String, (String, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
-            ))
-        })
+    let db_landings: LandingMap = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())?;
-    if db_landings != expected_landings {
+    if &db_landings != expected_landings {
         return Err(format!(
             "SQLite landings mismatch main first-parent history:\n  db={db_landings:?}\n  main={expected_landings:?}"
         ));
     }
-
     let mut stmt = db
         .prepare("SELECT landing, main_commit FROM reverted")
         .map_err(|e| e.to_string())?;
-    let db_reverted: BTreeMap<String, String> = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    let db_reverted: RevertedMap = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())?;
-    if db_reverted != expected_reverted {
+    if &db_reverted != expected_reverted {
         return Err(format!(
             "SQLite reverted mismatch main first-parent history:\n  db={db_reverted:?}\n  main={expected_reverted:?}"
         ));
     }
+    Ok(())
+}
 
-    // Verify `show` reports exact landed & reverted sets per change.
+fn check_cli_landings_and_queue(
+    lab: &Lab,
+    expected_landings: &LandingMap,
+    expected_reverted: &RevertedMap,
+    main_commits: &BTreeSet<String>,
+) -> Result<(), String> {
     let mut by_change: BTreeMap<String, BTreeMap<String, (String, Option<String>)>> =
         BTreeMap::new();
-    for (mc, (ch, ver)) in &expected_landings {
+    for (mc, (ch, ver)) in expected_landings {
         by_change.entry(ch.clone()).or_default().insert(
             mc.clone(),
             (ver.clone(), expected_reverted.get(mc).cloned()),
@@ -260,7 +217,6 @@ pub fn check_landings_match_main(lab: &Lab) -> Result<(), String> {
         ));
     }
 
-    // Verify queue entries agree with main history.
     let landed_pairs: BTreeSet<(String, String)> = expected_landings.values().cloned().collect();
     let entries = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
         .as_array()
@@ -271,16 +227,14 @@ pub fn check_landings_match_main(lab: &Lab) -> Result<(), String> {
         let state = e["state"].as_str().unwrap_or("");
         let ch = e["change"].as_str().unwrap_or("").to_string();
         let ver = e["version"].as_str().unwrap_or("").to_string();
-        let rev_target = e["reverts"].as_str();
-        let rollback_to = e["to"].as_str();
         if state == "landed" {
-            if let Some(target) = rev_target {
+            if let Some(target) = e["reverts"].as_str() {
                 if !expected_reverted.contains_key(target) {
                     return Err(format!(
                         "revert queue entry {id} is landed, but target {target} is not reverted on main"
                     ));
                 }
-            } else if rollback_to.is_none() && !landed_pairs.contains(&(ch.clone(), ver.clone())) {
+            } else if e["to"].is_null() && !landed_pairs.contains(&(ch.clone(), ver.clone())) {
                 return Err(format!(
                     "queue entry {id} ({ch}, {ver}) is landed, but not present on main"
                 ));
@@ -298,6 +252,13 @@ pub fn check_landings_match_main(lab: &Lab) -> Result<(), String> {
     Ok(())
 }
 
+/// Invariant 2: 落地记录和主干对得上。
+pub fn check_landings_match_main(lab: &Lab) -> Result<(), String> {
+    let (expected_landings, expected_reverted, main_commits) = parse_main_history(lab);
+    check_db_landings(lab, &expected_landings, &expected_reverted)?;
+    check_cli_landings_and_queue(lab, &expected_landings, &expected_reverted, &main_commits)
+}
+
 /// Invariant 3: 记过的版本不丢。
 pub fn check_recorded_versions_not_lost(
     lab: &Lab,
@@ -309,12 +270,7 @@ pub fn check_recorded_versions_not_lost(
         .prepare("SELECT commit_sha, change_id, tree FROM versions")
         .map_err(|e| e.to_string())?;
     let db_versions: BTreeMap<String, (String, String)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
-            ))
-        })
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<_>>()
         .map_err(|e| e.to_string())?;
@@ -328,8 +284,7 @@ pub fn check_recorded_versions_not_lost(
             Some((ch, tree)) if ch == &rv.change && tree == &rv.tree => {}
             other => {
                 return Err(format!(
-                    "recorded version {:?} missing or altered in SQLite versions: found={other:?}",
-                    rv
+                    "recorded version {rv:?} missing or altered in SQLite versions: found={other:?}"
                 ));
             }
         }
@@ -399,7 +354,6 @@ pub fn check_event_seqs_monotonic_unique(
         }
     }
 
-    // Verify SQLite events table matches strictly increasing seqs too.
     let db = open_db(lab);
     let mut stmt = db
         .prepare("SELECT seq FROM events ORDER BY rowid")
@@ -416,15 +370,14 @@ pub fn check_event_seqs_monotonic_unique(
         ));
     }
 
-    // Every event previously handed out must still exist unchanged (never lost or reused).
     for obs in previously_seen {
         match by_seq.get(&obs.seq) {
             Some((kind, change, data))
                 if kind == &obs.kind && change == &obs.change && data == &obs.data => {}
             other => {
                 return Err(format!(
-                    "previously handed-out event seq={} ({:?}) changed or disappeared: now={other:?}",
-                    obs.seq, obs,
+                    "previously handed-out event seq={} ({obs:?}) changed or disappeared: now={other:?}",
+                    obs.seq,
                 ));
             }
         }
@@ -447,175 +400,6 @@ pub fn check_event_seqs_monotonic_unique(
         }
     }
     Ok(())
-}
-
-/// Capture full observable state of the center and surviving workdirs.
-pub fn capture_recovery_snapshot(
-    lab: &Lab,
-    active_workdirs: &[(String, PathBuf)],
-    follow: bool,
-) -> RecoverySnapshot {
-    let main = lab.main();
-    let branch_main = follow.then(|| lab.branch_main());
-    let db = open_db(lab);
-
-    let landings = db
-        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY main_commit")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let reverted = db
-        .prepare("SELECT landing, main_commit FROM reverted ORDER BY landing")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let changes = db
-        .prepare("SELECT id, state, close_reason FROM changes ORDER BY id")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let versions = db
-        .prepare("SELECT commit_sha, change_id, seq, tree, base FROM versions ORDER BY change_id, seq")
-        .unwrap()
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let queue = db
-        .prepare("SELECT id, change_id, version, state, reason, candidate, main_at, attempts FROM queue ORDER BY id")
-        .unwrap()
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let events = db
-        .prepare("SELECT seq, kind, change_id, data FROM events ORDER BY seq")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-
-    let mut workdirs = Vec::with_capacity(active_workdirs.len());
-    for (name, path) in active_workdirs {
-        let head = lab.git(path, &["rev-parse", "HEAD"]);
-        let git_status = lab.status(path);
-        let st = lab.quiet(path, &["status"]);
-        let change_id = st["status"]["change"]["id"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        let change_state = st["status"]["change"]["state"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        workdirs.push(WorkdirSnap {
-            name: name.clone(),
-            head,
-            git_status,
-            change_id,
-            change_state,
-            versions: st["status"]["versions"].clone(),
-            landed: st["status"]["landed"].clone(),
-            conflicts: st["status"]["conflicts"].clone(),
-        });
-    }
-
-    RecoverySnapshot {
-        main,
-        branch_main,
-        landings,
-        reverted,
-        changes,
-        versions,
-        queue,
-        events,
-        workdirs,
-    }
-}
-
-/// Invariant 5: 恢复跑两遍和跑一遍结果一样。
-pub fn check_recovery_idempotent(
-    first: &RecoverySnapshot,
-    second: &RecoverySnapshot,
-) -> Result<(), String> {
-    if first == second {
-        return Ok(());
-    }
-    let mut diffs = Vec::new();
-    if first.main != second.main {
-        diffs.push(format!("main: {:?} -> {:?}", first.main, second.main));
-    }
-    if first.branch_main != second.branch_main {
-        diffs.push(format!(
-            "branch_main: {:?} -> {:?}",
-            first.branch_main, second.branch_main
-        ));
-    }
-    if first.landings != second.landings {
-        diffs.push(format!(
-            "landings: {:?} -> {:?}",
-            first.landings, second.landings
-        ));
-    }
-    if first.reverted != second.reverted {
-        diffs.push(format!(
-            "reverted: {:?} -> {:?}",
-            first.reverted, second.reverted
-        ));
-    }
-    if first.changes != second.changes {
-        diffs.push(format!(
-            "changes: {:?} -> {:?}",
-            first.changes, second.changes
-        ));
-    }
-    if first.versions != second.versions {
-        diffs.push(format!(
-            "versions: {:?} -> {:?}",
-            first.versions, second.versions
-        ));
-    }
-    if first.queue != second.queue {
-        diffs.push(format!("queue: {:?} -> {:?}", first.queue, second.queue));
-    }
-    if first.events != second.events {
-        diffs.push(format!(
-            "events: len {} -> {} (extra: {:?})",
-            first.events.len(),
-            second.events.len(),
-            second.events.get(first.events.len()..)
-        ));
-    }
-    if first.workdirs != second.workdirs {
-        diffs.push(format!(
-            "workdirs:\n  first={:?}\n  second={:?}",
-            first.workdirs, second.workdirs
-        ));
-    }
-    Err(format!(
-        "second recovery pass changed state:\n{}",
-        diffs.join("\n")
-    ))
 }
 
 /// Invariant 6: hook 最终会回答时，排队的请求最终都离开队列。

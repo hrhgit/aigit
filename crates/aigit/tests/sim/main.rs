@@ -9,8 +9,11 @@
 mod common;
 mod faults;
 mod invariants;
+mod ops;
+mod races;
 mod rng;
 mod runner;
+mod snapshot;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
