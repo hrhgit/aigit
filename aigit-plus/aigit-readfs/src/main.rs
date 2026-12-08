@@ -31,6 +31,8 @@ const EXIT_OTHER: i32 = 124;
     about = "透明的读文件记录层：把目录原样挂出来，在里面跑命令，记下碰过哪些文件"
 )]
 struct Cli {
+    #[command(flatten)]
+    global: aigit_plugin_kit::Global,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -40,7 +42,7 @@ enum Cmd {
     /// 挂上目录，在挂载点里跑命令，卸载，输出 JSON（读了哪些、写了哪些、命令退出码）
     Run {
         /// 要挂的目录（默认当前目录）
-        #[arg(long, value_name = "目录")]
+        #[arg(id = "target_dir", long = "dir", value_name = "目录")]
         dir: Option<PathBuf>,
         /// JSON 写到这个文件，不写到标准输出（命令自己的输出也在标准输出上）
         #[arg(long, value_name = "文件")]
@@ -62,6 +64,15 @@ enum Cmd {
 
 fn main() {
     let cli = Cli::parse();
+    if let Some(ref dir) = cli.global.dir
+        && let Err(e) = std::env::set_current_dir(dir)
+    {
+        let code = fail(
+            &Error::new("io", format!("切不到 {}：{e}", dir.display())),
+            None,
+        );
+        std::process::exit(code);
+    }
     let code = match cli.cmd {
         Cmd::Run { dir, out, command } => {
             let mount = |cwd: &Path| Mount::new(dir.as_deref().unwrap_or(cwd));
@@ -71,14 +82,14 @@ fn main() {
         Cmd::Clean => match aigit_readfs::clean_stale() {
             Ok(cleaned) => {
                 let cleaned: Vec<_> = cleaned.iter().map(|p| p.display().to_string()).collect();
-                println!("{}", json!({"ok": true, "cleaned": cleaned}));
+                aigit_plugin_kit::out::line(json!({"ok": true, "cleaned": cleaned}));
                 0
             }
             Err(e) => fail(&e, None),
         },
         Cmd::Check => match aigit_readfs::check() {
             Ok(()) => {
-                println!("{}", json!({"ok": true}));
+                aigit_plugin_kit::out::line(json!({"ok": true}));
                 0
             }
             Err(e) => fail(&e, None),
@@ -223,7 +234,7 @@ pub(crate) fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
         Some(path) => std::fs::write(path, format!("{value}\n"))
             .map_err(|e| Error::new("io", format!("写不了 {}：{e}", path.display()))),
         None => {
-            println!("{value}");
+            aigit_plugin_kit::out::line(value);
             Ok(())
         }
     }
@@ -232,7 +243,7 @@ pub(crate) fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
 /// 出错：那句话写到标准错误，JSON 照常输出，按“挂不上”还是别的给退出码。
 pub(crate) fn fail(e: &Error, out: Option<&Path>) -> i32 {
     eprintln!("aigit-readfs：{}", e.message);
-    let value = json!({"ok": false, "error": e.code, "message": e.message, "data": null});
+    let value = e.to_json();
     if let Err(write_err) = emit(&value, out) {
         eprintln!("aigit-readfs：{}", write_err.message);
     }

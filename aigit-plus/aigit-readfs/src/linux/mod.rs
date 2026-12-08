@@ -29,12 +29,9 @@ fn fusermount() -> Option<PathBuf> {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    ["fusermount3", "fusermount"].iter().find_map(|name| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
-    })
+    ["fusermount3", "fusermount"]
+        .into_iter()
+        .find_map(aigit_plugin_kit::platform::on_path)
 }
 
 pub fn check() -> Result<()> {

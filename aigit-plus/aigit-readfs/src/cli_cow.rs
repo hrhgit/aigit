@@ -56,7 +56,7 @@ pub fn main(cmd: CowCmd) -> i32 {
                 {
                     map.extend(c);
                 }
-                println!("{res}");
+                aigit_plugin_kit::out::line(res);
                 0
             }
             Err(e) => fail(&e, None),
@@ -81,16 +81,24 @@ fn mount(lower: &Path, layer: &Path) -> i32 {
         "layer": mount.source().display().to_string(),
         "mount_ms": start.elapsed().as_secs_f64() * 1000.0,
     });
-    if let Err(e) = emit(&ready, None).and_then(|()| {
-        std::io::stdout()
-            .flush()
-            .map_err(|e| Error::new("io", format!("标准输出：{e}")))
-    }) {
-        return fail(&e, None);
+    // 已经挂上之后再输出就绪行：不能直接调 `out::line`（BrokenPipe 会直接 exit 跳过卸载）。
+    let wrote = {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{ready}").and_then(|()| out.flush())
+    };
+    if let Err(e) = wrote {
+        let _ = mount.unmount();
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return aigit_plugin_kit::out::BROKEN_PIPE;
+        }
+        return fail(&Error::new("io", format!("标准输出：{e}")), None);
     }
     let signal = match aigit_readfs::wait_stop_signal() {
         Ok(sig) => sig,
-        Err(e) => return fail(&e, None),
+        Err(e) => {
+            let _ = mount.unmount();
+            return fail(&e, None);
+        }
     };
     match mount.unmount() {
         Ok(done) => {

@@ -65,6 +65,17 @@ impl Error {
     pub fn is_mount_failure(&self) -> bool {
         matches!(self.code, "unsupported" | "mount" | "busy")
     }
+
+    /// 按插件统一格式序列化错误 JSON。
+    pub fn to_json(&self) -> serde_json::Value {
+        aigit_plugin_kit::Error::new(self.code, self.message.clone()).to_json()
+    }
+}
+
+impl From<aigit_plugin_kit::Error> for Error {
+    fn from(e: aigit_plugin_kit::Error) -> Self {
+        Self::new(e.code, e.message)
+    }
 }
 
 impl std::fmt::Display for Error {
