@@ -359,6 +359,13 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     if let Some(what) = wd.midway() {
         return Ok(Followed::No(format!("检出它的目录 {shown} 里{what}")));
     }
+    test_pause("follow_checked_out");
+    if wd.branch().ok().flatten().as_deref() != Some(name.as_str())
+        || wd.head().ok().as_deref() != Some(branch)
+    {
+        return Ok(Followed::Later);
+    }
+    test_pause("follow_merge");
     // Git moves the files, its index and the branch together or not at all,
     // and from where the branch is by then: a commit made there meanwhile
     // makes it refuse. What is uncommitted there stays; if it is in the way,
@@ -383,6 +390,9 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     ];
     let out = wd.git.exec(&ask, &[("GIT_REFLOG_ACTION", "aigit")], None)?;
     if out.code == 0 {
+        if branch_at(store)?.as_deref() != Some(main) {
+            return Ok(Followed::Later);
+        }
         return Ok(Followed::Yes);
     }
     let said: String = out.stderr.trim().chars().take(600).collect();

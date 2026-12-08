@@ -372,3 +372,113 @@ fn a_command_leaves_the_branch_alone_while_the_runner_brings_it_along() {
     });
     assert_eq!(lab.main(), first);
 }
+
+// 刚查完检出 main 的目录、正要 merge --ff-only 的窗口里切走分支：
+// 不应把新分支当成 main 记进 branch_seen，也不得让 refs/aigit/main 后退丢掉已落地提交。
+#[test]
+fn switching_branch_during_follow_does_not_rewind_main() {
+    for pause_point in ["follow_checked_out", "follow_merge"] {
+        let lab = Lab::new(&format!("m-switch-{pause_point}"));
+        let (repo, w1) = (lab.repo(), lab.connect("w1"));
+        let start = lab.main();
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let gate = lab.root.join("gate");
+        fs::create_dir_all(&gate).unwrap();
+        let pause = format!("{pause_point}={}", gate.display());
+        let landed = std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                lab.run(
+                    &repo,
+                    &["queue", "run"],
+                    &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                    None,
+                )
+            });
+            lab.wait_until("follow to pause before merge", || {
+                gate.join("reached").exists() || running.is_finished()
+            });
+            assert!(
+                gate.join("reached").exists(),
+                "pause point {pause_point} was never reached"
+            );
+            let landed = lab.main();
+            assert_ne!(landed, start);
+            lab.git(&repo, &["switch", "-q", "-c", "topic"]);
+            fs::write(gate.join("go"), "").unwrap();
+            let r = running.join().unwrap();
+            assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+            landed
+        });
+        if pause_point == "follow_checked_out" {
+            assert_eq!(
+                lab.git(&repo, &["rev-parse", "refs/heads/topic"]),
+                start,
+                "pre-merge check must leave topic untouched"
+            );
+        }
+        // Next command must not mistake untouched refs/heads/main for a git reset.
+        lab.ok(&w1, &["status"]);
+        assert_eq!(
+            lab.main(),
+            landed,
+            "{pause_point}: refs/aigit/main must not rewind"
+        );
+        assert_eq!(lab.main_line("f.txt", 2), "two", "{pause_point}");
+        assert_eq!(
+            lab.branch_main(),
+            landed,
+            "{pause_point}: main branch advances on next align"
+        );
+        let moves = moves_of_main(&lab);
+        assert!(
+            moves.iter().all(|e| e["data"]["rewritten"] == false),
+            "{pause_point}: {moves:?}"
+        );
+    }
+}
+
+// checked_out 之后、merge 之前用户在 main 上执行 git reset --hard：follow 不吞掉这次回退。
+#[test]
+fn resetting_main_before_follow_merge_is_not_overwritten() {
+    let lab = Lab::new("m-reset-before-merge");
+    let repo = lab.repo();
+    let first = lab.main();
+    lab.write(&repo, "extra.txt", "second\n");
+    lab.git(&repo, &["add", "extra.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "second"]);
+    lab.ok(&repo, &["ls"]);
+    let second = lab.main();
+    assert_ne!(second, first);
+
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("follow_checked_out={}", gate.display());
+    std::thread::scope(|s| {
+        let running = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("follow to pause after checked_out", || {
+            gate.join("reached").exists() || running.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+        lab.git(&repo, &["reset", "-q", "--hard", &first]);
+        fs::write(gate.join("go"), "").unwrap();
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    assert_eq!(
+        lab.branch_main(),
+        first,
+        "follow must not fast-forward over a concurrent git reset"
+    );
+}
+
