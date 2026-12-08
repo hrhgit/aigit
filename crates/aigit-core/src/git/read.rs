@@ -355,4 +355,44 @@ impl Git {
         }
         Ok(commits)
     }
+
+    /// Non-empty git notes under `notes_ref` on the first `limit` commits of
+    /// `from`'s first-parent line, newest first as `(commit_sha, behind, text)`.
+    /// Answered in-process via `gix` when possible; falls back to `git log`.
+    pub fn first_parent_notes(
+        &self,
+        from: &str,
+        notes_ref: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, usize, String)>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
+        if shared(from)
+            && shared(notes_ref)
+            && let Some(found) = self.inside(|lib| lib.first_parent_notes(from, notes_ref, limit))
+        {
+            return Ok(found);
+        }
+        // A note may hold any character but NUL: one commit per NUL.
+        let said = self.run(&[
+            "log",
+            "-z",
+            "--first-parent",
+            &format!("--max-count={limit}"),
+            &format!("--notes={notes_ref}"),
+            "--format=%H%n%N",
+            from,
+        ])?;
+        let mut out = vec![];
+        for (behind, record) in said.split('\0').enumerate() {
+            let Some((commit, note)) = record.trim_start().split_once('\n') else {
+                continue;
+            };
+            if !note.trim().is_empty() {
+                out.push((commit.to_string(), behind, note.trim_end().to_string()));
+            }
+        }
+        Ok(out)
+    }
 }
