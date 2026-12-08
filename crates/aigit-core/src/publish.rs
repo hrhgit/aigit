@@ -405,7 +405,6 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
     Ok(json!({"changes": found}))
 }
 
-/// One change with all its versions.
 /// The most ids one `latest` request takes.
 pub const LATEST_MAX: usize = 1000;
 
@@ -460,6 +459,7 @@ pub fn latest(store: &Store, ids: Option<&Value>) -> Result<Value> {
     Ok(json!({"changes": items}))
 }
 
+/// One change with all its versions.
 pub fn show(store: &Store, id: &str) -> Result<Value> {
     let change = resolve(&store.db, id)?;
     let sql = "SELECT commit_sha FROM versions WHERE change_id=?1 ORDER BY seq";

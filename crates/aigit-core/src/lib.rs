@@ -12,6 +12,7 @@ mod merges;
 mod message;
 mod migrate;
 pub mod names;
+pub mod overdue;
 pub mod platform;
 pub mod publish;
 pub mod queue;

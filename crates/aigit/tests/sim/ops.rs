@@ -146,7 +146,11 @@ impl SimState {
         self.log(format!(
             "step {step:02}: cancel entry {id} -> code={} state={}",
             r.code,
-            r.json["state"].as_str().unwrap_or("")
+            // Not taken back: the request as it is comes with the error.
+            r.json["state"]
+                .as_str()
+                .or(r.json["data"]["state"].as_str())
+                .unwrap_or("")
         ));
     }
 

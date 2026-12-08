@@ -247,7 +247,7 @@ fn recovery_reconciles_before_resetting_landing_and_clears_stale_candidate() {
         "must not cancel during recovery reconcile: {}",
         cancel.out
     );
-    assert_eq!(cancel.json["state"], "landing", "{}", cancel.out);
+    assert_eq!(cancel.json["data"]["state"], "landing", "{}", cancel.out);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("canceled", Some(&change)), 0);
     assert_eq!(lab.commits_on_main(), 2);
@@ -309,7 +309,8 @@ fn recovery_reconciles_before_resetting_landing_and_clears_stale_candidate() {
     assert_eq!(lab2.entry(id2)["state"], "landed");
 }
 
-// waiting 条目被新版本原地替换时，清空旧候选相关的 candidate、main_at、detail 与 attempts。
+// waiting 条目被新版本原地替换时，清空旧候选相关的 candidate、main_at 与 detail；
+// attempts 不清零（同一个请求，见 kernel_overdue.rs 的 159）。
 #[test]
 fn enqueue_in_place_replacement_clears_previous_attempt_fields() {
     let lab = Lab::new("h1-enqueue-clear");
@@ -335,7 +336,7 @@ fn enqueue_in_place_replacement_clears_previous_attempt_fields() {
     assert!(replaced["candidate"].is_null(), "{replaced}");
     assert!(replaced["main_at"].is_null(), "{replaced}");
     assert!(replaced["detail"].is_null(), "{replaced}");
-    assert_eq!(replaced["attempts"], 0, "{replaced}");
+    assert_eq!(replaced["attempts"], 1, "{replaced}");
 }
 
 // 外部或另一条撤回提交已把某次落地撤出主干时，处于 landing 状态的撤回排队条目也会被标成 landed。

@@ -8,13 +8,13 @@ use crate::git::Merge;
 use crate::hook;
 use crate::message;
 use crate::names::{self, Who};
+use crate::overdue;
 use crate::rollback;
 use crate::store::{
     MAIN, Store, event, failpoint, now, one, parsed, row, rows, test_pause, try_take,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::path::Path;
 
 /// Set for the pre-land hook, and so for whatever it starts. A command of
 /// ours that waited there for the queue would wait for the runner, which
@@ -142,10 +142,13 @@ pub(crate) fn commit_enqueue(
         .iter()
         .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
     {
-        // Not started yet: keep the place in line, land the newer version instead.
+        // Not started yet: keep the place in line, land the newer version
+        // instead. It is the same request: how often it was asked about and
+        // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
+        // or asking again and again would start the count over each time.
         db.execute(
             "UPDATE queue SET version=?2, message=?3, files=?4, state='queued', reason='',
-             detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?5 WHERE id=?1",
+             detail='null', candidate=NULL, main_at=NULL, updated=?5 WHERE id=?1",
             params![id, version, message, files, now()],
         )?;
         event(
@@ -339,13 +342,6 @@ pub fn has_work(db: &Connection) -> Result<bool> {
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
-/// Check for queue work from the CLI's command-exit path without opening git.
-pub fn runner_needed(data_dir: &Path) -> Result<bool> {
-    let db =
-        Connection::open_with_flags(data_dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    has_work(&db)
-}
-
 /// Process the queue until it is empty. Only one runner works at a time; a
 /// second one returns at once.
 ///
@@ -395,6 +391,11 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
                 delete_cand_ref(store, id);
             }
         }
+        // Requests told to wait that nobody came back for are asked again;
+        // those in line too long are said (`overdue.rs`).
+        let limits = overdue::Limits::of(store);
+        overdue::reask(store, limits)?;
+        overdue::raise(store, limits)?;
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = step(store, id) {

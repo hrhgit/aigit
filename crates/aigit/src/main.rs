@@ -6,13 +6,14 @@ mod mirror;
 mod notes;
 mod plugin;
 mod plugin_status;
+mod queue_text;
 mod revert;
 mod text;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::MAIN;
-use aigit_core::{Git, Store, git, hook, platform, queue, request};
+use aigit_core::{Git, Store, git, hook, overdue, platform, queue, request};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
@@ -21,7 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use text::{
-    change_line, dirs_text, entry_line, event_line, land_text, lines_or, s, short, show_text,
+    change_line, dirs_text, entry_line, event_line, land_text, lines_or, short, show_text,
     work_text,
 };
 use workdir::{Outcome, WorkDir, ask};
@@ -281,16 +282,17 @@ fn main() {
             1
         }
     };
-    // Whatever this command left behind for the plugins that are told of
-    // events is handed to them by a program of its own. Nobody waits for it.
-    if !handing && !is_hook {
-        plugin::kick(opened.get());
-    }
+    // Before the plugins are kicked: an alarm said here is theirs too.
     if !queue_run
         && !is_hook
         && let Some(common) = common.get()
     {
         workdir::kick_runner(common, opened.get(), spread.get());
+    }
+    // Whatever this command left behind for the plugins that are told of
+    // events is handed to them by a program of its own. Nobody waits for it.
+    if !handing && !is_hook {
+        plugin::kick(opened.get());
     }
     if let Some(store) = opened.into_inner() {
         for error in store.take_refresh_errors() {
@@ -527,6 +529,9 @@ fn run(
                     .unwrap_or_else(|e| json!({"error": e.message}));
                 (r, wd.root.clone())
             };
+            // Requests in line too long, as they are now (`overdue.rs`).
+            let limits = overdue::Limits::of(store);
+            r["queue_alarms"] = json!(overdue::alarms(store, limits)?);
             // Release the workdir lock before invoking plugins so any plugin
             // inspecting this workdir cannot deadlock on it.
             r["plugins"] = if no_plugins || plugin_status::in_plugin_status() {
@@ -666,16 +671,12 @@ fn run(
                 }
                 QueueCmd::Retry { entry } => {
                     let r = ask(store, json!({"op": "retry", "entry": entry}))?;
-                    told(r, entry_line)
+                    let (r, text) = queue_text::retried(r);
+                    out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let value = ask(store, json!({"op": "cancel", "entry": entry}))?;
-                    let (text, code) = match s(&value["state"]) {
-                        "canceled" => (entry_line(&value), 0),
-                        "landing" => (format!("第 {entry} 号已经开始落地，取消不了"), 1),
-                        _ => (format!("没有取消。{}", entry_line(&value)), 1),
-                    };
-                    Ok(Out { value, text, code })
+                    let r = ask(store, json!({"op": "cancel", "entry": entry}))?;
+                    told(queue_text::canceled(r)?, entry_line)
                 }
             }
         }

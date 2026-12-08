@@ -2,8 +2,8 @@
 use super::state::{DIR_ID, OWNED, owner};
 use super::{ask, lock_at, try_take};
 use aigit_core::error::Result;
-use aigit_core::store::Store;
-use aigit_core::{platform, queue};
+use aigit_core::store::{Store, now};
+use aigit_core::{overdue, platform};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::path::Path;
@@ -108,21 +108,53 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
 }
 
 /// At command exit, resume work left queued or interrupted by a dead runner,
-/// or main not yet taken to the work directories. Reuse the command's
-/// connection when it opened the center.
+/// or main not yet taken to the work directories; ask again the requests
+/// told to wait that nobody came back for, and say those in line too long
+/// (`overdue.rs`). Reuse the command's connection when it opened the center.
+///
+/// An empty queue costs one query and nothing else: the configuration is
+/// read only when something waits or is in line, the database written only
+/// when an alarm is due.
 pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
+    let data_dir = common.join("aigit");
+    let look = match store {
+        Some(store) => overdue::look(&store.db),
+        None => overdue::look_at(&data_dir),
+    };
+    let look = look.unwrap_or_default();
+    let reask = look.maybe_due() && overdue_now(common, store, look);
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    let data_dir = common.join("aigit");
-    let has_work = || match store {
-        Some(store) => queue::has_work(&store.db),
-        None => queue::runner_needed(&data_dir),
-    };
     // A runner that died after it moved main owes the work directories main.
     let owed = || store.is_some_and(crate::mirror::spread_owed) && !runner_alive(&data_dir);
-    if !spread && !has_work().unwrap_or(false) && !owed() {
+    if !spread && !look.work && !reask && !owed() {
         return;
     }
     spawn_runner(common, &data_dir);
+}
+
+/// Say the requests in line too long, now, without waiting for a runner
+/// (one may be held up by a hook for long). Returns whether a request told
+/// to wait is due to be asked again: that is for a runner.
+fn overdue_now(common: &Path, store: Option<&Store>, look: overdue::Look) -> bool {
+    let opened;
+    let store = match store {
+        Some(store) => store,
+        None => match Store::open(common) {
+            Ok(store) => {
+                opened = store;
+                &opened
+            }
+            Err(_) => return false,
+        },
+    };
+    let limits = overdue::Limits::of(store);
+    let at = now();
+    if look.alarm_due(limits, at)
+        && let Err(e) = overdue::raise(store, limits)
+    {
+        eprintln!("aigit: 没能记下排得太久的落地请求：{}", e.message);
+    }
+    look.reask_due(limits, at)
 }

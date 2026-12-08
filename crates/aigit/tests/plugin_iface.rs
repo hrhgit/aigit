@@ -206,10 +206,12 @@ exit 0
         "{garbled}"
     );
 
-    // Human-readable output lists alarmed plugins and errors at the end.
+    // Human-readable output says the alarms themselves (the first line of
+    // each, up to three a plugin), and the plugins that failed, at the end.
     let text = lab.text(&dir, &["status"]);
-    assert!(text.contains("插件警报："), "{text}");
-    assert!(text.contains("aigit-alarmed：2 条警报"), "{text}");
+    assert!(text.contains("警报：\n"), "{text}");
+    assert!(text.contains("  aigit-alarmed：主干测试失败\n"), "{text}");
+    assert!(text.contains("  aigit-alarmed：需要处理"), "{text}");
     assert!(text.contains("aigit-ghost"), "{text}");
     assert!(text.contains("aigit-slow"), "{text}");
     assert!(text.contains("aigit-garbled"), "{text}");
@@ -244,7 +246,7 @@ exit 0
     assert_eq!(q["alarm_count"], 0, "{q}");
     assert_eq!(q["held_count"], 0, "{q}");
     let quiet_text = lab.text(&dir, &["status"]);
-    assert!(!quiet_text.contains("插件警报"), "{quiet_text}");
+    assert!(!quiet_text.contains("警报："), "{quiet_text}");
     assert!(!quiet_text.contains("没能查插件"), "{quiet_text}");
 }
 

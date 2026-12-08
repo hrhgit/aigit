@@ -1,0 +1,187 @@
+//! Words about the queue for the commands that act on one request
+//! (`queue cancel`, `queue retry`) and for the alarms `aigit status` lists.
+use crate::text::{entry_line, s, short};
+use aigit_core::error::{Error, Result};
+use serde_json::{Value, json};
+
+/// How many alarms of one plugin `aigit status` lists; it counts the rest.
+const SHOWN: usize = 3;
+
+/// What became of a request, said for someone who wanted it taken back
+/// and did not get that; `None` when it is taken back.
+fn not_canceled(e: &Value) -> Option<String> {
+    let n = &e["entry"];
+    let state = s(&e["state"]);
+    let why = s(&e["detail"]["message"]);
+    let why = match why.is_empty() {
+        true => String::new(),
+        false => format!("：{why}"),
+    };
+    Some(match state {
+        "canceled" => return None,
+        "landing" => format!("第 {n} 号已经开始落地，取消不了（landing）"),
+        "landed" => format!("第 {n} 号已经落地了，取消不了（landed）"),
+        "rejected" => format!("第 {n} 号已经被退回了，不用取消（rejected）{why}"),
+        "noop" => format!("第 {n} 号没有要落的内容，已经结束了（noop）"),
+        other => format!("第 {n} 号现在是 {other}，没有取消"),
+    })
+}
+
+/// The answer to `queue cancel`: the request when it is taken back; an
+/// error that says why when it is not, with the request as it is in `data`.
+pub(crate) fn canceled(e: Value) -> Result<Value> {
+    match not_canceled(&e) {
+        None => Ok(e),
+        Some(why) => Err(Error::new("cannot_cancel", why).with(e)),
+    }
+}
+
+/// The answer to `queue retry`, and its words. A request that no longer
+/// waits is not an error (whoever said to wait may come back late, after
+/// the kernel asked again or the request was taken back): `retried` says
+/// whether it is in line to be asked now, `message` why not.
+pub(crate) fn retried(mut e: Value) -> (Value, String) {
+    let n = e["entry"].clone();
+    let state = s(&e["state"]).to_string();
+    let asked = matches!(state.as_str(), "queued" | "asking");
+    e["retried"] = json!(asked);
+    if asked {
+        return (e.clone(), entry_line(&e));
+    }
+    let why = format!("第 {n} 号现在不在等（{state}），没有重问");
+    e["message"] = json!(why);
+    let text = format!("{why}\n{}", entry_line(&e));
+    (e, text)
+}
+
+/// "35 分钟" and the like.
+fn how_long(secs: i64) -> String {
+    let secs = secs.max(0);
+    match secs {
+        s if s < 60 => format!("{s} 秒"),
+        s if s < 3600 => format!("{} 分钟", s / 60),
+        s if s % 3600 < 60 => format!("{} 小时", s / 3600),
+        s => format!("{} 小时 {} 分钟", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// One request in line too long: number, change, how long, where it is.
+fn queue_alarm_line(a: &Value) -> String {
+    let n = &a["entry"];
+    let what = match a["change"].is_string() {
+        true => format!("第 {n} 号（改动 {}）", short(&a["change"])),
+        false => format!("第 {n} 号"),
+    };
+    let waited = how_long(a["waited"].as_i64().unwrap_or(0));
+    let at = match s(&a["state"]) {
+        "waiting" => {
+            // What a plugin said is passed on under its name already.
+            let why = s(&a["message"]).lines().next().unwrap_or("");
+            match (s(&a["by"]), why) {
+                ("", "") => "在等 hook".to_string(),
+                ("", why) => format!("在等 hook：{why}"),
+                (by, "") => format!("在等 aigit-{by}"),
+                (_, why) => format!("在等 {why}"),
+            }
+        }
+        "asking" => "正在问 hook".to_string(),
+        "landing" => "正在落地".to_string(),
+        _ => match a["ahead"].as_i64().unwrap_or(0) {
+            0 => "排在最前面".to_string(),
+            ahead => format!("前面还有 {ahead} 个请求"),
+        },
+    };
+    format!("  队列：{what}排了 {waited}，{at}")
+}
+
+/// The alarms `aigit status` says, queue and plugins alike: one line each,
+/// the first line of what was said. Plugins that could not be asked follow.
+pub(crate) fn alarm_lines(r: &Value) -> Vec<String> {
+    let mut alarms: Vec<String> = items(&r["queue_alarms"]).map(queue_alarm_line).collect();
+    let mut failed = vec![];
+    for p in items(&r["plugins"]) {
+        let name = s(&p["name"]);
+        if p["ok"] == false {
+            failed.push(format!(
+                "没能查插件 aigit-{name} 的状态：{}",
+                s(&p["error"])
+            ));
+            continue;
+        }
+        let said: Vec<&Value> = items(&p["alarms"]).collect();
+        let count = (p["alarm_count"].as_u64().unwrap_or(0) as usize).max(said.len());
+        for a in said.iter().take(SHOWN) {
+            let text = s(&a["text"]).lines().next().unwrap_or("");
+            let text = match text.is_empty() {
+                true => s(&a["kind"]),
+                false => text,
+            };
+            alarms.push(format!("  aigit-{name}：{text}"));
+        }
+        let shown = said.len().min(SHOWN);
+        if count > shown {
+            let more = count - shown;
+            alarms.push(format!(
+                "  aigit-{name}：还有 {more} 条（aigit {name} status）"
+            ));
+        }
+    }
+    let mut out = vec![];
+    if !alarms.is_empty() {
+        out.push("警报：".to_string());
+        out.extend(alarms);
+    }
+    out.extend(failed);
+    out
+}
+
+fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn how_long_reads_well() {
+        assert_eq!(how_long(5), "5 秒");
+        assert_eq!(how_long(35 * 60 + 4), "35 分钟");
+        assert_eq!(how_long(7200 + 30), "2 小时");
+        assert_eq!(how_long(3600 + 5 * 60), "1 小时 5 分钟");
+    }
+
+    #[test]
+    fn plugin_alarms_show_three_and_count_the_rest() {
+        let alarms: Vec<Value> = (1..=5)
+            .map(|i| json!({"kind": "k", "text": format!("第 {i} 条\n细节")}))
+            .collect();
+        let r =
+            json!({"plugins": [{"name": "agent", "ok": true, "alarm_count": 5, "alarms": alarms}]});
+        let lines = alarm_lines(&r);
+        assert_eq!(lines[0], "警报：");
+        assert_eq!(lines[1], "  aigit-agent：第 1 条");
+        assert_eq!(lines[3], "  aigit-agent：第 3 条");
+        assert_eq!(lines[4], "  aigit-agent：还有 2 条（aigit agent status）");
+        assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn a_request_that_waits_says_on_whom() {
+        let a = json!({"entry": 3, "change": "abcdef0123456789", "state": "waiting",
+                       "waited": 2400, "by": "test", "message": "aigit-test：跑测试中\n第二行"});
+        let line = queue_alarm_line(&a);
+        assert!(line.contains("第 3 号"), "{line}");
+        assert!(line.contains("排了 40 分钟"), "{line}");
+        assert!(line.ends_with("在等 aigit-test：跑测试中"), "{line}");
+    }
+
+    #[test]
+    fn cancel_that_did_not_happen_is_an_error() {
+        let e = json!({"entry": 4, "state": "rejected", "detail": {"message": "冲突"}});
+        let err = canceled(e).unwrap_err();
+        assert_eq!(err.code, "cannot_cancel");
+        assert!(err.message.contains("rejected"), "{}", err.message);
+        assert!(canceled(json!({"entry": 4, "state": "canceled"})).is_ok());
+    }
+}

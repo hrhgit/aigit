@@ -13,6 +13,8 @@
 //! - 2026-12-08: the three-part names of versions, landings, reverts and
 //!   rollbacks (`names.md`).
 //! - 2026-12-08: `queue.files`, how many changed files a landing names.
+//! - 2026-12-09: `queue.alarmed`, when a request that waited too long in
+//!   line was said to (`overdue.rs`).
 use crate::error::Result;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -40,6 +42,7 @@ pub(crate) fn columns(db: &Connection) -> Result<()> {
     ensure_column(&tx, "reverts", "who", "TEXT")?;
     ensure_column(&tx, "rollbacks", "who", "TEXT")?;
     ensure_column(&tx, "queue", "files", "INTEGER")?;
+    ensure_column(&tx, "queue", "alarmed", "INTEGER")?;
     tx.commit()?;
     Ok(())
 }

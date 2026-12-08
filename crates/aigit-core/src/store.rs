@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS queue(
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-  files INTEGER);
+  files INTEGER, alarmed INTEGER);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
