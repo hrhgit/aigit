@@ -23,4 +23,9 @@ import AigitFormal
 #print axioms Upstream.mail_twice_without_atomic
 #print axioms Upstream.queued_twice_if_ids_expire
 #print axioms QueueV2.eventually_leaves
+#print axioms QueueV2.no_early_alarm
+#print axioms QueueV2.no_early_alarm_target
+#print axioms QueueV2.alarm_once
+#print axioms QueueV2.leaves_unless_pending
 #print axioms QueueV2.stuck_without_reask
+#print axioms QueueV2.leaves_with_fallback
