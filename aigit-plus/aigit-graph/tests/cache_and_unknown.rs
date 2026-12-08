@@ -82,7 +82,12 @@ fn test_2_truncated_corrupted_or_stale_version_cache_recomputes() {
 
     let initial = Graph::build(&repo, &commit).unwrap();
     let app_blob = initial.file("src/app.rs").unwrap().blob.clone();
-    let cache_path = cache::entry_path(repo.cache_dir(), &app_blob, Lang::Rust);
+    let cache_path = cache::entry_path(
+        repo.cache_dir(),
+        &app_blob,
+        Lang::Rust,
+        aigit_graph::PARSER_VERSION,
+    );
     assert!(cache_path.is_file());
 
     // 情况 A：缓存文件被截断一半。

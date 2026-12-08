@@ -230,7 +230,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         if p.is_dir() {
             collect_files(&p, out);
-        } else {
+        } else if p.file_name().and_then(|n| n.to_str()) != Some(".gc-stamp") {
             out.push(p);
         }
     }
