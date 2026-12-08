@@ -5,10 +5,11 @@
 //! `aigit land` 那样等到有结果，最多等 `WAIT`，还没结果就说还在队里，结果随事件推到页面。
 //! 放不放行在 `guard` 里查过了；这里只认请求本身对不对，不对就报 `usage`，什么也不做。
 
-use crate::fetch::{Ran, Source, run_aigit};
+use crate::fetch::{Ran, Source, aigit_command, run_aigit};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 排进队的请求最多等多久出结果。
@@ -50,7 +51,17 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         "ok": false, "op": op, "command": plan.command, "answer": null, "entry": null,
         "pending": false, "error": null, "message": null,
     });
-    let ran = match run_aigit(cwd, &args, input.as_deref(), source.timeout) {
+    let path_env = match crate::config::path_env(&source.git) {
+        Ok(p) => p,
+        Err(e) => return failed(out, e.code, e.message),
+    };
+    let ran = match run_aigit(
+        cwd,
+        &args,
+        input.as_deref(),
+        source.timeout,
+        path_env.as_deref(),
+    ) {
         Ok(ran) => ran,
         Err(e) => return failed(out, "aigit", e),
     };
@@ -65,14 +76,14 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         } else if message.is_empty() {
             message = "退出码不是 0，没说原因".to_string();
         }
-        return failed(out, &code, message);
+        return failed(out, &code, with_path_hint(message));
     }
     if !plan.queued {
         out["ok"] = json!(true);
         return (200, out);
     }
     let entry = entry_of(&ran.value);
-    let entry = wait(source, entry);
+    let entry = wait(source, entry, path_env.as_deref());
     settle(out, entry)
 }
 
@@ -132,7 +143,7 @@ fn land(source: &Source, req: &Value) -> Result<Plan, String> {
     let change = hex(req, "change")?;
     let version = match req.get("version") {
         None | Some(Value::Null) => {
-            let shown = run_aigit(&source.cwd, &["show", change], None, source.timeout)?;
+            let shown = run_aigit(&source.cwd, &["show", change], None, source.timeout, None)?;
             if !succeeded(&shown) {
                 return Err(format!("没找到改动 {change}：{}", shown.message()));
             }
@@ -170,7 +181,7 @@ fn revert(req: &Value) -> Result<Plan, String> {
 /// 每句话一个新键，不顶掉之前挂的。
 fn tell(source: &Source, req: &Value) -> Result<Plan, String> {
     let dir = req["dir"].as_str().unwrap_or("");
-    let listed = run_aigit(&source.cwd, &["dirs"], None, source.timeout)?;
+    let listed = run_aigit(&source.cwd, &["dirs"], None, source.timeout, None)?;
     if !succeeded(&listed) {
         return Err(format!("没能列出工作目录：{}", listed.message()));
     }
@@ -233,7 +244,7 @@ fn unsettled(entry: &Value) -> bool {
 
 /// 等排进队的请求出结果，像 `aigit land` 那样：隔一会儿问一次 `entry`，久了没动就拉一个处理
 /// 队列的程序。最多等 `WAIT`，到时候给出那时的样子。
-fn wait(source: &Source, mut entry: Value) -> Value {
+fn wait(source: &Source, mut entry: Value, path_env: Option<&OsStr>) -> Value {
     let Some(id) = entry["entry"].as_i64() else {
         return entry;
     };
@@ -242,7 +253,7 @@ fn wait(source: &Source, mut entry: Value) -> Value {
     let ask = json!({"op": "entry", "entry": id}).to_string();
     while unsettled(&entry) && start.elapsed() < WAIT {
         if kicked.elapsed() > KICK_AFTER {
-            kick(&source.cwd);
+            kick(&source.cwd, path_env);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < KICK_AFTER {
@@ -256,6 +267,7 @@ fn wait(source: &Source, mut entry: Value) -> Value {
             &["request"],
             Some(ask.as_bytes()),
             source.timeout,
+            path_env,
         ) && succeeded(&ran)
         {
             entry = ran.value;
@@ -265,18 +277,25 @@ fn wait(source: &Source, mut entry: Value) -> Value {
 }
 
 /// 在后台拉一个 `aigit queue run`，不等它；它自己处理完队列就退出（已经有一个在跑就马上退）。
-fn kick(cwd: &Path) {
-    let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
+fn kick(cwd: &Path, path_env: Option<&OsStr>) {
+    let mut cmd = aigit_command(cwd, path_env);
     cmd.args(["queue", "run"])
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for var in aigit_plugin_kit::git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
     if let Ok(mut child) = cmd.spawn() {
         std::thread::spawn(move || child.wait());
+    }
+}
+
+/// 报错提到“没有找到程序”时，补一句说明服务继承启动时的 `PATH` 以及如何处理。
+fn with_path_hint(message: String) -> String {
+    if message.contains("没有找到程序") {
+        format!(
+            "{message}（aigit-web 继承启动时的 PATH；若插件装在后来加入的目录，可配 git config --add aigit-web.path <目录> 或重启服务：aigit web stop && aigit web start）"
+        )
+    } else {
+        message
     }
 }
 
@@ -319,6 +338,7 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
             "rejected"
         });
     }
+    let message = if ok { message } else { with_path_hint(message) };
     out["message"] = json!(message);
     (200, out)
 }
@@ -339,6 +359,19 @@ mod tests {
         assert_eq!(out["ok"], false);
         assert_eq!(out["error"], "rejected");
         assert!(out["message"].as_str().unwrap().contains("测试没过"));
+        assert!(!out["message"].as_str().unwrap().contains("aigit-web.path"));
+
+        let missing = json!({"entry": 3, "state": "rejected", "reason": "hook",
+            "detail": {"message": "aigit-gate：没有找到程序 aigit-gate（配置 aigit.preLand 里登记了 gate）"}});
+        let (_, out) = settle(base.clone(), missing);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "rejected");
+        let msg = out["message"].as_str().unwrap();
+        assert!(msg.contains("没有找到程序 aigit-gate"), "{msg}");
+        assert!(
+            msg.contains("aigit-web.path") && msg.contains("aigit web stop"),
+            "{msg}"
+        );
         let (_, out) = settle(base, json!({"entry": 3, "state": "queued"}));
         assert_eq!(
             (out["ok"].clone(), out["pending"].clone()),

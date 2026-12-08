@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 /// 整理一遍。`now` 是现在的 Unix 秒，判断会话忙闲用。
 pub fn build(raw: &Raw, now: i64) -> Value {
     let mut errors = vec![];
+    if let Some(e) = &raw.path_error {
+        errors.push(json!({"what": "aigit-web.path", "message": e}));
+    }
     let mut take = |what: &str, f: &Option<Fetched>| -> Option<Value> {
         match f {
             Some(Ok(v)) => Some(v.clone()),

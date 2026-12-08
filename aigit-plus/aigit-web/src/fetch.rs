@@ -1,13 +1,13 @@
 //! 拿数据：只经 aigit、各插件的命令和 JSON，加上读主干的 git 命令。不整理，整理在 `view`。
 
 use aigit_plugin_kit::git::{Git, MAIN_REF};
-use aigit_plugin_kit::platform::on_path;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit};
 
 /// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
 /// git 的配置里，服务器上 `upstream` 也不登记在钩子里）。PATH 上没有这个程序就算没装。
@@ -26,9 +26,6 @@ const MAX_FILES: usize = 200;
 const SHOW_TTL: Duration = Duration::from_secs(60);
 /// `Cache.culprits` 上限，超出时按当前在用集裁剪。
 const MAX_CULPRITS: usize = 256;
-
-/// 一条命令的结果：读成的 JSON，或者出错的那句话。
-pub type Fetched = Result<Value, String>;
 
 /// 一个插件问到的情况。
 #[derive(Debug, Clone)]
@@ -57,6 +54,8 @@ pub struct Raw {
     /// 超出最近 N 条主干记录、但被 `aigit-test` 指为 `culprit` 的落地提交。
     pub culprit_landings: BTreeMap<String, Value>,
     pub plugins: BTreeMap<String, PluginState>,
+    /// `aigit-web.path` 配置写错时的报错，放进 `errors` 提示人。
+    pub path_error: Option<String>,
 }
 
 /// 在哪里、怎么拿。
@@ -95,141 +94,25 @@ impl Cache {
     }
 }
 
-/// 跑一条 aigit（`args` 后面自己加 `--json`），最多等 `timeout`。
-pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration) -> Fetched {
-    let ran = run_aigit(cwd, args, None, timeout)?;
-    if ran.ok && ran.value.is_object() && ran.value["ok"] != false {
-        return Ok(ran.value);
-    }
-    let message = match ran.message() {
-        m if m.is_empty() => "退出码不是 0，没说原因".to_string(),
-        m => m,
-    };
-    Err(format!("{}：{message}", ran.what))
-}
-
-/// 一条 aigit 命令跑完的样子：退出码是不是 0、读成的 JSON（不是 JSON 是 `null`）、标准错误。
-pub struct Ran {
-    pub what: String,
-    pub ok: bool,
-    pub value: Value,
-    pub stderr: String,
-}
-
-impl Ran {
-    /// 没成时的那句话：命令自己的 `message`，没有就是标准错误。
-    pub fn message(&self) -> String {
-        if let Some(m) = self.value["message"]
-            .as_str()
-            .filter(|m| !m.trim().is_empty())
-        {
-            return m.to_string();
-        }
-        match self.stderr.trim() {
-            "" if self.value.is_object() => String::new(),
-            "" => "输出不是 JSON".to_string(),
-            err => err.to_string(),
-        }
-    }
-}
-
-/// 跑一条 aigit（`args` 后面自己加 `--json`），`input` 写进它的标准输入，最多等 `timeout`。
-/// 没能跑起来、超时是 `Err`；跑完了不管成没成都是 `Ok`。
-pub fn run_aigit(
-    cwd: &Path,
-    args: &[&str],
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<Ran, String> {
-    let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
-    cmd.args(args).arg("--json").current_dir(cwd);
-    for var in aigit_plugin_kit::git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    let what = format!("aigit {}", args.join(" "));
-    let (ok, stdout, stderr) =
-        run_timed(&mut cmd, input, timeout).map_err(|e| format!("{what}：{e}"))?;
-    Ok(Ran {
-        what,
-        ok,
-        value: serde_json::from_slice(&stdout).unwrap_or(Value::Null),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    })
-}
-
-/// 跑起来，最多等 `timeout`，过了就杀掉。退出码是不是 0、标准输出、标准错误。
-fn run_timed(
-    cmd: &mut Command,
-    input: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("没能运行：{e}"))?;
-    let read = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = vec![];
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let out = read(child.stdout.take().map(|p| Box::new(p) as _));
-    let err = read(child.stderr.take().map(|p| Box::new(p) as _));
-    let writer = if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
-        let data = input.to_vec();
-        Some(std::thread::spawn(move || {
-            let _ = pipe.write_all(&data);
-        }))
-    } else {
-        None
-    };
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(w) = writer {
-                    let _ = w.join();
-                }
-                return Err(format!("超过 {} 秒没结束，停掉了", timeout.as_secs()));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    Ok((status.success(), stdout, stderr))
-}
-
 impl Source {
-    fn json(&self, args: &[&str]) -> Fetched {
-        aigit_json(&self.cwd, args, self.timeout)
+    fn json(&self, args: &[&str], path_env: Option<&OsStr>) -> Fetched {
+        aigit_json(&self.cwd, args, self.timeout, path_env)
     }
 
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
     pub fn fetch(&self, cache: &mut Cache) -> Raw {
+        let (path_env, path_error) = match crate::config::path_env(&self.git) {
+            Ok(p) => (p, None),
+            Err(e) => (None, Some(e.message)),
+        };
+        let path = path_env.as_deref();
         if cache.machine.is_none()
             && let Ok(ran) = run_aigit(
                 &self.cwd,
                 &["request"],
                 Some(br#"{"op":"main"}"#),
                 self.timeout,
+                path,
             )
             && ran.ok
             && let Some(id) = ran.value["machine"].as_str().filter(|s| !s.is_empty())
@@ -238,18 +121,19 @@ impl Source {
         }
         let mut raw = Raw {
             machine: cache.machine.clone(),
+            path_error,
             ..Raw::default()
         };
         let plugins = std::thread::scope(|s| {
-            let plugins = s.spawn(|| self.plugins());
-            raw.changes = Some(self.json(&["ls"]));
-            raw.dirs = Some(self.json(&["dirs"]));
-            raw.queue = Some(self.json(&["queue", "ls"]));
+            let plugins = s.spawn(|| self.plugins(path));
+            raw.changes = Some(self.json(&["ls"], path));
+            raw.dirs = Some(self.json(&["dirs"], path));
+            raw.queue = Some(self.json(&["queue", "ls"], path));
             raw.landings = Some(self.landings());
             plugins.join().unwrap_or_default()
         });
         raw.plugins = plugins;
-        self.fetch_changes(&mut raw, cache);
+        self.fetch_changes(&mut raw, cache, path);
         self.fetch_culprits(&mut raw, cache);
         raw
     }
@@ -310,7 +194,7 @@ impl Source {
 
     /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的字段未变、本地目录列表未变化、
     /// 缓存未过期且无新事件提到它时复用上次结果。
-    fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache) {
+    fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache, path_env: Option<&OsStr>) {
         let Some(Ok(changes)) = &raw.changes else {
             return;
         };
@@ -342,7 +226,7 @@ impl Source {
                 .filter(|(k, v, at)| show_cache_valid(k, &key, v, *at, local_dirs.as_ref()));
             let show = match cached {
                 Some((_, v, _)) => Ok(v.clone()),
-                None => self.json(&["show", id]).map(|mut v| {
+                None => self.json(&["show", id], path_env).map(|mut v| {
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("all_versions");
                     }
@@ -428,11 +312,11 @@ impl Source {
     }
 
     /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里 PATH 上有程序的。几个一起问。
-    fn plugins(&self) -> BTreeMap<String, PluginState> {
+    fn plugins(&self, path_env: Option<&OsStr>) -> BTreeMap<String, PluginState> {
         let mut names: BTreeSet<String> = KNOWN_PLUGINS.iter().map(|s| s.to_string()).collect();
-        if let Ok(listed) = self.json(&["plugin", "ls"]) {
+        if let Ok(listed) = self.json(&["plugin", "ls"], path_env) {
             for p in listed["plugins"].as_array().into_iter().flatten() {
-                if let Some(name) = p["name"].as_str() {
+                if let Some(name) = p["name"].as_str().filter(|n| !n.is_empty()) {
                     names.insert(name.to_string());
                 }
             }
@@ -441,18 +325,20 @@ impl Source {
         std::thread::scope(|s| {
             let asked: Vec<_> = names
                 .into_iter()
-                .map(|name| s.spawn(move || (name.clone(), self.plugin(&name))))
+                .map(|name| s.spawn(move || (name.clone(), self.plugin(&name, path_env))))
                 .collect();
             asked.into_iter().filter_map(|h| h.join().ok()).collect()
         })
     }
 
-    fn plugin(&self, name: &str) -> PluginState {
+    fn plugin(&self, name: &str, path_env: Option<&OsStr>) -> PluginState {
         let program = format!("aigit-{name}{}", std::env::consts::EXE_SUFFIX);
-        if on_path(&program).is_none() && on_path(&format!("aigit-{name}")).is_none() {
+        let found = crate::config::find_on_path(&program, path_env)
+            .or_else(|| crate::config::find_on_path(&format!("aigit-{name}"), path_env));
+        if found.is_none() {
             return PluginState::Missing;
         }
-        match self.json(&[name, "status"]) {
+        match self.json(&[name, "status"], path_env) {
             Ok(v) if v["installed"] == false => PluginState::Missing,
             Ok(v) => PluginState::Ok(v),
             Err(e) => PluginState::Failed(e),

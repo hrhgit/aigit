@@ -2,7 +2,10 @@
 
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::platform::on_path;
+use std::ffi::{OsStr, OsString};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 
 /// 默认听的地址：只听本机。
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7171";
@@ -19,6 +22,8 @@ pub struct Config {
     pub refresh: u64,
     /// 最近的落地列几次。
     pub landings: usize,
+    /// 额外的插件搜索目录（多值，默认空），拼在子进程 `PATH` 最前。
+    pub path: Vec<PathBuf>,
 }
 
 impl Config {
@@ -41,7 +46,75 @@ impl Config {
             listen,
             refresh: number("aigit-web.refresh", DEFAULT_REFRESH)?,
             landings: number("aigit-web.landings", DEFAULT_LANDINGS as u64)? as usize,
+            path: load_paths(git)?,
         })
+    }
+}
+
+/// 读 `aigit-web.path`（多值，默认空）：额外的插件搜索目录，必须是绝对路径。
+pub fn load_paths(git: &Git) -> Result<Vec<PathBuf>> {
+    if git.common_dir.as_os_str().is_empty() {
+        return Ok(vec![]);
+    }
+    parse_paths(&git.config_all("aigit-web.path")?)
+}
+
+/// 校验并解析 `aigit-web.path` 各条：只认绝对路径（内核查找插件也会忽略相对路径），
+/// 同时检查能放进系统 `PATH`。
+pub fn parse_paths(raw: &[String]) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::with_capacity(raw.len());
+    for item in raw {
+        let trimmed = item.trim();
+        let path = PathBuf::from(trimmed);
+        if trimmed.is_empty() || !path.is_absolute() {
+            return err(
+                "config",
+                format!("aigit-web.path 要写绝对路径，现在是 {item:?}"),
+            );
+        }
+        dirs.push(path);
+    }
+    if !dirs.is_empty() {
+        std::env::join_paths(&dirs).map_err(|e| {
+            crate::Error::new(
+                "config",
+                format!("aigit-web.path 里有不能放进 PATH 的路径：{e}"),
+            )
+        })?;
+    }
+    Ok(dirs)
+}
+
+/// 读最新 `aigit-web.path` 并拼到当前进程 `PATH` 最前；没配时返回 `Ok(None)`（照旧继承）。
+pub fn path_env(git: &Git) -> Result<Option<OsString>> {
+    let extra = load_paths(git)?;
+    compose_path(&extra, std::env::var_os("PATH").as_deref())
+}
+
+/// 把额外的搜索目录拼在 `base`（当前 `PATH`）最前；`extra` 为空返回 `Ok(None)`。
+pub fn compose_path(extra: &[PathBuf], base: Option<&OsStr>) -> Result<Option<OsString>> {
+    if extra.is_empty() {
+        return Ok(None);
+    }
+    let mut dirs = extra.to_vec();
+    if let Some(base) = base {
+        dirs.extend(std::env::split_paths(base));
+    }
+    std::env::join_paths(dirs).map(Some).map_err(|e| {
+        crate::Error::new(
+            "config",
+            format!("aigit-web.path 里有不能放进 PATH 的路径：{e}"),
+        )
+    })
+}
+
+/// 在 `path_env`（或当前进程 `PATH`）里找叫 `name` 的文件。
+pub fn find_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    match path_env {
+        Some(paths) => std::env::split_paths(paths)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file()),
+        None => on_path(name),
     }
 }
 
@@ -76,7 +149,8 @@ pub fn parse_listen(text: &str) -> Result<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_listen;
+    use super::{compose_path, parse_listen, parse_paths};
+    use std::path::PathBuf;
 
     #[test]
     fn listen_takes_loopback_and_bare_port_and_refuses_others() {
@@ -89,5 +163,30 @@ mod tests {
         assert_eq!(parse_listen("0.0.0.0:80").unwrap_err().code, "not_local");
         assert_eq!(parse_listen("10.1.2.3:80").unwrap_err().code, "not_local");
         assert_eq!(parse_listen("nonsense").unwrap_err().code, "config");
+    }
+
+    #[test]
+    fn paths_require_absolute_and_prepend_to_base_path() {
+        assert_eq!(parse_paths(&[]).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(parse_paths(&["".into()]).unwrap_err().code, "config");
+        assert_eq!(parse_paths(&["./bin".into()]).unwrap_err().code, "config");
+        assert_eq!(parse_paths(&["rel/bin".into()]).unwrap_err().code, "config");
+
+        let root = std::env::temp_dir();
+        let a = root.join("aigit-web-path-a");
+        let b = root.join("aigit-web-path-b");
+        let base = root.join("aigit-web-path-base");
+        let parsed = parse_paths(&[
+            a.to_string_lossy().into_owned(),
+            format!(" {} ", b.to_string_lossy()),
+        ])
+        .unwrap();
+        assert_eq!(parsed, vec![a.clone(), b.clone()]);
+
+        let base_env = std::env::join_paths([&base]).unwrap();
+        assert_eq!(compose_path(&[], Some(&base_env)).unwrap(), None);
+        let joined = compose_path(&parsed, Some(&base_env)).unwrap().unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(parts, vec![a, b, base]);
     }
 }

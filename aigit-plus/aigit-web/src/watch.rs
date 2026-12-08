@@ -1,12 +1,12 @@
 //! 后台事件监听：直接跑内核的 `aigit events --since N --wait 30 --json`，
 //! 有新事件就叫醒 `Hub`，停服时立即终止在等的子进程，不登记 `aigit.onEvent`。
 
-use crate::fetch::Source;
+use crate::fetch::{Source, aigit_command};
 use crate::hub::Hub;
 use crate::platform;
 use serde_json::Value;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -72,7 +72,7 @@ impl Watcher {
 
     fn wait_once(&self, source: &Source, since: i64) -> Option<Value> {
         let since_text = since.to_string();
-        let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
+        let mut cmd = aigit_command(&source.cwd, None);
         cmd.args([
             "events",
             "--since",
@@ -81,13 +81,9 @@ impl Watcher {
             WAIT_SECS,
             "--json",
         ])
-        .current_dir(&source.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-        for var in aigit_plugin_kit::git::LOCATION_VARS {
-            cmd.env_remove(var);
-        }
         let mut child = spawn_while_active(&self.stop, &self.child_pid, || {
             let child = cmd.spawn()?;
             Ok((child.id(), child))

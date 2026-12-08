@@ -5,6 +5,7 @@
 //! 网页上动手（`act`）也只调现有的命令，放不放行在 `guard` 里查。设计见 `docs/plus/web.md`。
 
 pub mod act;
+mod cmd;
 pub mod config;
 pub mod fetch;
 pub mod guard;

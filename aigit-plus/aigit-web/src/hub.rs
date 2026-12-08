@@ -68,8 +68,14 @@ impl Drop for ClientGuard<'_> {
 impl Hub {
     /// 从中心现在的最后一个事件起看，先整理一遍总览。
     pub fn new(source: Source, refresh: u64) -> crate::Result<(Arc<Self>, Cache)> {
-        let listed = aigit_json(&source.cwd, &["plugin", "ls"], source.timeout)
-            .map_err(|e| crate::Error::new("aigit", e))?;
+        let path_env = crate::config::path_env(&source.git).ok().flatten();
+        let listed = aigit_json(
+            &source.cwd,
+            &["plugin", "ls"],
+            source.timeout,
+            path_env.as_deref(),
+        )
+        .map_err(|e| crate::Error::new("aigit", e))?;
         let seq = listed["last_event"].as_i64().unwrap_or(0);
         let mut cache = Cache::default();
         let state = Self::snapshot(&source, &mut cache, seq, vec![]);
@@ -410,7 +416,7 @@ fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, O
         }
         let (s, limit) = (from.to_string(), PAGE.to_string());
         let args = ["events", "--since", &s, "--limit", &limit];
-        let page = match aigit_json(&source.cwd, &args, source.timeout) {
+        let page = match aigit_json(&source.cwd, &args, source.timeout, None) {
             Ok(page) => page,
             Err(e) => return (out, Some(e)),
         };
@@ -440,6 +446,7 @@ fn has_unseen_events(source: &Source, since: i64) -> bool {
         &source.cwd,
         &["events", "--since", &s, "--limit", "1"],
         source.timeout,
+        None,
     ) else {
         return false;
     };

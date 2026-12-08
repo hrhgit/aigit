@@ -313,3 +313,77 @@ fn fake_agent(lab: &Lab) -> std::path::PathBuf {
     }
     log
 }
+
+/// 回归 #33：`aigit web start` 之后，再把 `pre-land` 插件装进启动时 `PATH` 里没有的目录：
+/// 未配 `aigit-web.path` 时网页落地报“没有找到程序”并附带可操作提示；配好 `aigit-web.path`
+/// 后无需重启服务，网页落地与插件状态探测立即可用。
+#[test]
+fn plugin_installed_after_start_hints_and_works_with_web_path() {
+    let lab = Lab::new("late-plugin");
+    let (_, change, version) = one_change(&lab);
+    let addr = lab.start();
+    let token = page_token(addr);
+
+    let extra_dir = lab.root.join("extra-bin");
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let ran_flag = lab.root.join("gate-ran.txt");
+    let gate = extra_dir.join("aigit-gate");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\npre-land) cat > /dev/null; echo ok > '{}'; echo '{{\"decision\":\"allow\"}}' ;;\nstatus|--json) echo '{{\"ok\":true,\"installed\":true,\"alarms\":[],\"held\":[]}}' ;;\n*) cat > /dev/null ;;\nesac\n",
+        ran_flag.display()
+    );
+    std::fs::write(&gate, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.aigit(&lab.repo(), &["plugin", "add", "gate", "--pre-land"]);
+
+    // 未配 `aigit-web.path`：服务继承启动时 PATH，找不到 `aigit-gate`，报错应附带提示。
+    let (code, out) = act(
+        addr,
+        &token,
+        &json!({"op": "land", "change": change, "version": version}),
+    );
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"], "rejected", "{out}");
+    let msg = out["message"].as_str().unwrap_or("");
+    assert!(msg.contains("没有找到程序"), "应保留内核原话：{out}");
+    assert!(
+        msg.contains("aigit-web.path") && msg.contains("aigit web stop"),
+        "应提示可配 aigit-web.path 或重启服务：{out}"
+    );
+    assert!(!ran_flag.exists(), "没找到程序时插件不该跑过");
+
+    // 配上 `aigit-web.path` 后，不重启服务即可落地成功并探测到该插件状态。
+    lab.git(
+        &lab.repo(),
+        &[
+            "config",
+            "--add",
+            "aigit-web.path",
+            extra_dir.to_str().unwrap(),
+        ],
+    );
+    let (code, out) = act(
+        addr,
+        &token,
+        &json!({"op": "land", "change": change, "version": version}),
+    );
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["entry"]["state"], "landed", "{out}");
+    assert!(ran_flag.exists(), "aigit-gate 应实际被 pre-land 调起");
+
+    // 网页总览也能通过 `aigit-web.path` 看到该插件状态。
+    let state = get_json(addr, "/api/state");
+    let gate_row = state["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "gate")
+        .unwrap_or_else(|| panic!("plugins 里应有 gate：{state}"));
+    assert_eq!(gate_row["state"], "ok", "{gate_row}");
+}
