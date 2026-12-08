@@ -85,11 +85,7 @@ impl Who {
     }
 
     pub fn display(&self) -> String {
-        format_parts(
-            &self.name,
-            self.machine.as_deref(),
-            self.agent.as_deref(),
-        )
+        format_parts(&self.name, self.machine.as_deref(), self.agent.as_deref())
     }
 }
 
@@ -321,7 +317,13 @@ pub fn format_who(who: &Value, fallback_name: &str) -> String {
     format_parts(name, machine, agent)
 }
 
-type WhoRow = (String, String, Option<String>, Option<String>, Option<String>);
+type WhoRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn from_row((name, email, machine, machine_id, agent): WhoRow) -> Who {
     Who {
@@ -454,10 +456,7 @@ mod tests {
             format_parts("alice", Some("laptop"), Some("claude/5f3a9876")),
             "alice@laptop/claude#5f3a"
         );
-        assert_eq!(
-            format_parts("alice", Some("laptop"), None),
-            "alice@laptop"
-        );
+        assert_eq!(format_parts("alice", Some("laptop"), None), "alice@laptop");
         assert_eq!(
             format_parts("alice", None, Some("claude/5f3a9876")),
             "alice/claude#5f3a"

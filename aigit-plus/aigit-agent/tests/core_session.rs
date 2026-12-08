@@ -208,7 +208,10 @@ fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
     scene.write("a", "g.txt", "from turn end\n");
     scene.stop("a", "88bbccdd", Some(0), false);
     scene.settle();
-    let main_msg = scene.git(&scene.repo, &["log", "-1", "--format=%B", "refs/aigit/main"]);
+    let main_msg = scene.git(
+        &scene.repo,
+        &["log", "-1", "--format=%B", "refs/aigit/main"],
+    );
     assert!(
         main_msg.contains("Aigit-Agent: claude/88bbccdd"),
         "{main_msg}"

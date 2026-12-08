@@ -82,7 +82,10 @@ fn acceptance_148_three_part_names_and_defaults() {
 
     // Human-readable output formats as alice@my laptop/claude#5f3a.
     let show_txt = lab.text(&repo, &["show", &c1]);
-    assert!(show_txt.contains("alice@my laptop/claude#5f3a"), "{show_txt}");
+    assert!(
+        show_txt.contains("alice@my laptop/claude#5f3a"),
+        "{show_txt}"
+    );
     let ls_txt = lab.text(&repo, &["ls"]);
     assert!(ls_txt.contains("alice@my laptop/claude#5f3a"), "{ls_txt}");
 
@@ -107,10 +110,7 @@ fn acceptance_148_three_part_names_and_defaults() {
     let v2 = p2["published"].as_str().unwrap().to_string();
     let v2_msg = lab.git(&repo, &["log", "-1", "--format=%B", &v2]);
     let m2_line = trailer(&v2_msg, "Aigit-Machine").expect("Aigit-Machine present");
-    assert!(
-        m2_line.starts_with(&format!("{machine_id} ")),
-        "{m2_line}"
-    );
+    assert!(m2_line.starts_with(&format!("{machine_id} ")), "{m2_line}");
     let default_host = m2_line
         .strip_prefix(&format!("{machine_id} "))
         .unwrap()
@@ -175,17 +175,11 @@ fn acceptance_148_three_part_names_and_defaults() {
         "machine_id": machine_id,
         "agent": "codex/abcd1234",
     });
-    let land = lab.run(
-        &w1,
-        &["land"],
-        &[("AIGIT_AGENT", "codex/abcd1234")],
-        None,
-    );
+    let land = lab.run(&w1, &["land"], &[("AIGIT_AGENT", "codex/abcd1234")], None);
     assert_eq!(land.code, 0, "{} {}", land.out, land.err);
     assert!(landed(&land.json), "{}", land.out);
 
-    let hook_json: Value =
-        serde_json::from_str(&fs::read_to_string(&hook_in).unwrap()).unwrap();
+    let hook_json: Value = serde_json::from_str(&fs::read_to_string(&hook_in).unwrap()).unwrap();
     assert_eq!(hook_json["who"], expect_w1b, "{hook_json}");
     assert_eq!(hook_json["change"]["who"], expect_w1b, "{hook_json}");
 
@@ -464,7 +458,10 @@ fn acceptance_151_early_version_without_machine_or_agent_trailers() {
     assert_eq!(ls["changes"][0]["who"], expected, "{ls}");
 
     let show_txt = lab.text(&repo, &["show", change]);
-    assert!(show_txt.contains("tester") && !show_txt.contains("tester@"), "{show_txt}");
+    assert!(
+        show_txt.contains("tester") && !show_txt.contains("tester@"),
+        "{show_txt}"
+    );
 
     let evs = lab.events();
     let opened = evs
@@ -483,8 +480,7 @@ fn acceptance_151_early_version_without_machine_or_agent_trailers() {
     assert_eq!(enq.code, 0, "{}", enq.out);
     assert_eq!(lab.run(&repo, &["queue", "run"], &[], None).code, 0);
 
-    let hook_json: Value =
-        serde_json::from_str(&fs::read_to_string(&hook_in).unwrap()).unwrap();
+    let hook_json: Value = serde_json::from_str(&fs::read_to_string(&hook_in).unwrap()).unwrap();
     assert_eq!(hook_json["who"], expected, "{hook_json}");
     assert_eq!(hook_json["change"]["who"], expected, "{hook_json}");
 

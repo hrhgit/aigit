@@ -535,10 +535,13 @@ fn try_land(
     if merged.tree == main_tree && !made.always {
         return finish(store, e, "noop", "empty", json!({"main": main}));
     }
-    let candidate =
-        store
-            .git
-            .commit_tree(&merged.tree, &[main], &made.message, &made.who.ident(), now())?;
+    let candidate = store.git.commit_tree(
+        &merged.tree,
+        &[main],
+        &made.message,
+        &made.who.ident(),
+        now(),
+    )?;
     let candidate_ref = format!("refs/aigit/cand/{}", e.id);
     store.git.update_ref(&candidate_ref, &candidate, None)?;
     test_pause("claim");
@@ -560,7 +563,8 @@ fn try_land(
     if claimed {
         failpoint("after_candidate");
         let trees = [main_tree, merged.tree.as_str()];
-        let (decision, by) = ask_hook(store, e, v, &made.who, main, &candidate, trees, &made.extra)?;
+        let (decision, by) =
+            ask_hook(store, e, v, &made.who, main, &candidate, trees, &made.extra)?;
         // Which plugin said so, when it was one and not the file in `hooks/`.
         let said = |why: &str| {
             let mut said = json!({"message": why});
