@@ -154,6 +154,7 @@ fn a_commit_made_with_git_is_on_main_at_the_next_command() {
     );
 
     // A landing after it is asked about, and goes on top.
+    lab.settle();
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
@@ -399,6 +400,9 @@ fn with_nothing_remembered_the_two_are_told_apart_by_what_they_hold() {
     lab.ok(&w1, &["status"]);
     assert_eq!(lab.main(), lab.branch_main());
     assert_eq!(lab.main_line("f.txt", 9), "nine");
+    // `status` took the branch commit into main and kicked a background spread
+    // into `w1`; let it finish before writing `w1/f.txt` below.
+    lab.settle();
 
     // Each has something: joined.
     off(true);

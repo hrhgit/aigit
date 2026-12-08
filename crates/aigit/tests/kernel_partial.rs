@@ -20,7 +20,7 @@ fn land_version(lab: &Lab, change: &str, version: &str) {
     lab.no_follow();
     let r = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.ok(&lab.repo(), &["queue", "run"])["running"], false);
     let landed = lab.ok(&lab.repo(), &["show", change])["landed"].clone();
     let landed = landed.as_array().unwrap();
     assert!(landed.iter().any(|l| l["version"] == version), "{landed:?}");

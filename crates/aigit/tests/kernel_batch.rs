@@ -63,6 +63,7 @@ fn a_landing_names_what_it_changes_on_main() {
     lab.write(&a, "g.txt", "same\n");
     lab.write(&b, "g.txt", "same\n");
     lab.ok(&b, &["land", "-m", "b"]);
+    lab.settle();
     lab.set_line(&a, "f.txt", 2, "two");
     for name in ["h1.txt", "h2.txt", "h3.txt"] {
         lab.write(&a, name, "new\n");

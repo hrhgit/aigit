@@ -147,13 +147,11 @@ impl Lab {
             c.env(k, v);
         }
         let mut child = c.spawn().unwrap();
-        if let Some(text) = stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+        if let Some(text) = stdin
+            && let Err(e) = child.stdin.take().unwrap().write_all(text.as_bytes())
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed writing stdin: {e}");
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -337,11 +335,38 @@ impl Lab {
         }
     }
 
+    /// Wait until every named lock file in the data directory is free twice running.
+    fn wait_locks_free(&self, locks: &[&str], limit: Duration) -> bool {
+        let free = |name: &str| {
+            let lock = fs::File::open(self.data().join(name));
+            lock.map_or(true, |lock| lock.try_lock().is_ok())
+        };
+        let until = Instant::now() + limit;
+        let mut quiet = 0;
+        while quiet < 2 && Instant::now() < until {
+            let all = locks.iter().all(|name| free(name));
+            quiet = if all { quiet + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        quiet >= 2
+    }
+
     /// Wait until no queue runner is working and nothing is left to do.
+    ///
+    /// Also waits for any background runner that finished its batch to release
+    /// `runner.lock`, so it cannot loop back on `has_work` and pick up work
+    /// enqueued later with `AIGIT_NO_RUNNER=1`.
     pub fn settle(&self) {
         self.wait_until("the queue to drain", || {
             self.ok(&self.repo(), &["queue", "run"])["running"] == false
         });
+        assert!(
+            self.wait_locks_free(
+                &["runner.lock", "queue.lock", "branch.lock", "spread.lock"],
+                Duration::from_secs(60),
+            ),
+            "timed out waiting for background runner locks to clear"
+        );
     }
 
     /// `git status --short` of a directory.
@@ -368,24 +393,16 @@ impl Drop for Lab {
         // directories; removed under it, the directory would come back half
         // made. Free twice running: a command holds none for a moment in
         // between.
-        let free = |name: &str| {
-            let lock = fs::File::open(self.data().join(name));
-            lock.map_or(true, |lock| lock.try_lock().is_ok())
-        };
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut quiet = 0;
-        while quiet < 2 && Instant::now() < until {
-            let locks = [
+        let _ = self.wait_locks_free(
+            &[
                 "runner.lock",
                 "queue.lock",
                 "branch.lock",
                 "spread.lock",
                 "event.lock",
-            ];
-            let all = locks.iter().all(|name| free(name));
-            quiet = if all { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            ],
+            Duration::from_secs(10),
+        );
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -507,12 +524,15 @@ pub fn helper_version(
             .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
         c.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = c.spawn().unwrap();
-        child
+        if let Err(e) = child
             .stdin
             .take()
             .unwrap()
             .write_all(stdin.unwrap_or("").as_bytes())
-            .unwrap();
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed writing git stdin: {e}");
+        }
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "git {args:?}");
         String::from_utf8_lossy(&out.stdout).trim().to_string()

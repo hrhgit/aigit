@@ -506,6 +506,7 @@ fn revert_and_rollback_requests_honor_optional_who() {
     lab.set_line(&w1, "f.txt", 2, "two");
     let l1 = lab.ok(&w1, &["land"]);
     assert!(landed(&l1), "{l1}");
+    lab.settle();
     let landing1 = lab.main();
 
     let remote_who = json!({
@@ -540,7 +541,7 @@ fn revert_and_rollback_requests_honor_optional_who() {
         "op": "revert", "landing": landing1, "who": remote_who
     }));
     assert_eq!(r1.code, 0, "{}", r1.out);
-    lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["running"], false);
     let rev1 = lab.main();
     assert_eq!(
         lab.git(&repo, &["log", "-1", "--format=%an <%ae>", &rev1]),
@@ -563,7 +564,7 @@ fn revert_and_rollback_requests_honor_optional_who() {
         "op": "revert", "to": start, "who": remote_who
     }));
     assert_eq!(r2.code, 0, "{}", r2.out);
-    lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(lab.ok(&repo, &["queue", "run"])["running"], false);
     let rev2 = lab.main();
     assert_eq!(
         lab.git(&repo, &["log", "-1", "--format=%an <%ae>", &rev2]),

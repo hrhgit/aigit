@@ -614,6 +614,17 @@ fn run(
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
+            // Take the shared runner-alive lock before `center()` runs `mirror::align`
+            // so callers checking `runner_alive` (and tests waiting for runners to exit)
+            // see this runner for its whole lifetime, not only after `center()` finishes.
+            let _alive = if matches!(cmd, QueueCmd::Run)
+                && let Ok(found) = Store::common_dir(&dir)
+                && found.join("aigit").join("state.db").is_file()
+            {
+                Some(workdir::runner_lives(&found.join("aigit"))?)
+            } else {
+                None
+            };
             let store = center()?;
             match cmd {
                 QueueCmd::Ls { all } => {
@@ -626,7 +637,10 @@ fn run(
                     // Before it lands anything it notes that it owes the work
                     // directories main: dead before it has gone through
                     // them, it is followed by another (`kick_runner`).
-                    let _alive = workdir::runner_lives(&store.dir)?;
+                    let _alive = match _alive {
+                        Some(lock) => lock,
+                        None => workdir::runner_lives(&store.dir)?,
+                    };
                     if queue::has_work(&store.db)? {
                         mirror::owe_spread(store)?;
                     }

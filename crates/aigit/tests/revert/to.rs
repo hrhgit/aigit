@@ -20,7 +20,9 @@ fn ask_to(lab: &Lab, to: &str) -> i64 {
 }
 
 fn run(lab: &Lab) {
-    lab.quiet(&lab.repo(), &["queue", "run"]);
+    lab.wait_until("queue run without another runner", || {
+        lab.quiet(&lab.repo(), &["queue", "run"])["running"] == false
+    });
 }
 
 fn state(lab: &Lab, change: &str) -> Value {

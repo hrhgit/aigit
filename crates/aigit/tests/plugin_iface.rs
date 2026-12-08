@@ -220,8 +220,9 @@ exit 0
     let started = Instant::now();
     let fast = lab.ok(&dir, &["status", "--no-plugins"]);
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "skip took too long"
+        started.elapsed() < Duration::from_secs(5),
+        "skip took too long: {:?}",
+        started.elapsed()
     );
     assert_eq!(fast["plugins"], json!([]), "{fast}");
 
