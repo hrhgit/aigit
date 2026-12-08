@@ -201,13 +201,21 @@ impl Machine {
         }
     }
 
-    /// 配了上游，本机不落地靠的是 `aigit.preLand` 最后一个是这个插件：不是就记警报。
-    fn check_installed(&self) -> Result<()> {
+    /// 配了上游，本机不落地由内核 `aigit.landHere false` 兜底，转发与取消确认靠
+    /// `aigit.preLand` 登记：缺任一项就记 `not_installed` 警报（断网也查）。
+    pub fn check_installed(&self) -> Result<()> {
+        crate::install::ensure_land_here_compat(&self.git)?;
+        let land_off = crate::install::lands_here_disabled(&self.git)?;
         let pre = self.git.config_all("aigit.preLand")?;
-        if pre.last().map(|s| s.trim()) == Some(crate::NAME) {
+        let has_pre = pre.iter().any(|s| s.trim() == crate::NAME);
+        if land_off && has_pre {
             return self.state.clear_alarm("not_installed");
         }
-        let text = "配了 aigit-upstream.remote，但 aigit-upstream 不是 aigit.preLand 的最后一个：本机中心可能自己落地。运行 aigit upstream install";
+        let text = if !land_off {
+            "配了 aigit-upstream.remote，但没有设 aigit.landHere false：本机中心可能自己落地。运行 aigit upstream install"
+        } else {
+            "配了 aigit-upstream.remote，但 aigit-upstream 没有登记在 aigit.preLand：本机落地请求不会送上服务器。运行 aigit upstream install"
+        };
         self.state
             .alarm("not_installed", text, aigit_plugin_kit::now())
     }

@@ -141,24 +141,30 @@ fn a_local_cancel_is_forwarded() {
     assert_eq!(q["entries"][0]["state"], "canceled", "{q}");
 }
 
-// 配了上游，但 aigit-upstream 不在 aigit.preLand 的最后：记警报（本机中心可能自己落地）。
+// 配了上游，但没设 `aigit.landHere false` 或撤掉了 `aigit.preLand`：记 `not_installed` 警报；
+// 运行 `aigit upstream install` 补齐 `aigit.landHere false` 并把 `upstream` 放到 `aigit.preLand` 最后。
 #[test]
-fn not_being_last_in_pre_land_is_an_alarm() {
-    let w = World::new("not-last");
+fn missing_land_here_or_pre_land_is_an_alarm() {
+    let w = World::new("not-installed");
     let a = w.machine("alpha");
     w.sync(&a);
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(st["alarms"], serde_json::json!([]), "{st}");
-    w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
+    w.git(&a.repo, &["config", "--local", "aigit.landHere", "true"]);
     w.sync(&a);
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(st["alarms"][0]["kind"], "not_installed", "{st}");
+    w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
     w.aigit(&a.repo, &["upstream", "install"]);
     let pre = w.git(&a.repo, &["config", "--get-all", "aigit.preLand"]);
     assert_eq!(
         pre.lines().last(),
         Some("upstream"),
         "install 挪到最后：{pre}"
+    );
+    assert_eq!(
+        w.git(&a.repo, &["config", "--local", "--get", "aigit.landHere"]),
+        "false"
     );
 }
 

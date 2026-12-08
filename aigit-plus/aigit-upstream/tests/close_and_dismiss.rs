@@ -162,7 +162,7 @@ fn dismiss_clears_one_shot_alarms_and_refuses_state_or_new_mail() {
         .to_string();
 
     // 顺手再制造一个状态型警报（not_installed）验证 dismiss 拒绝清状态型警报，--all 也保留它。
-    w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
+    w.git(&a.repo, &["config", "--local", "aigit.landHere", "true"]);
     w.sync(&a);
     for state_kind in [
         "offline",

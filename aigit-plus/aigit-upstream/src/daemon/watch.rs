@@ -216,6 +216,7 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
             }
             Err(e) => eprintln!("aigit-upstream：连不上服务器：{}", e.message),
         }
+        let _ = machine.check_installed();
         offline(&machine, &live.config, clock)?;
         clock.sleep(backoff.wait());
     }

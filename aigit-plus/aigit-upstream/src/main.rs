@@ -111,7 +111,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let v = install::install(&git)?;
             g.say(
                 &v,
-                "aigit-upstream：已登记（aigit.preLand 的最后、aigit.onEvent）",
+                "aigit-upstream：已设 aigit.landHere false 并登记（aigit.preLand、aigit.onEvent、aigit.status）",
             );
         }
         Some(Cmd::Uninstall) => {

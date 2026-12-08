@@ -17,7 +17,7 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
     match kind {
         "offline" => Some("连上服务器并同步成功后会自动清除"),
         "not_installed" => {
-            Some("运行 aigit upstream install 把插件排到 aigit.preLand 最后后会自动清除")
+            Some("运行 aigit upstream install 设上 aigit.landHere false 并登记插件后会自动清除")
         }
         "rewound" => Some("运行 aigit upstream reset 把本机主干对齐到服务器主干后会自动清除"),
         "main_conflict" => {

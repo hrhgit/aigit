@@ -187,6 +187,7 @@ pub fn once(git: &Git) -> Result<crate::machine::Report> {
     let mut link = match PipeLink::connect(git, &config) {
         Ok(l) => l,
         Err(e) => {
+            let _ = machine.check_installed();
             offline(&machine, &config, &crate::clock::SystemClock::default())?;
             return Err(e);
         }
