@@ -3,7 +3,7 @@
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Logged, is_id, trailers};
+use crate::git::{Git, Logged, trailers};
 use crate::queue;
 use rusqlite::config::DbConfig;
 use rusqlite::types::FromSql;
@@ -12,11 +12,9 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-type ChangedCache = HashMap<(String, String), Vec<(String, bool)>>;
 
 pub struct Store {
     pub git: Git,
@@ -36,8 +34,6 @@ pub struct Store {
     pub(crate) rules_checked: RefCell<Option<String>>,
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
-    /// In-memory L1 cache for `Store::changed`, checked before SQLite `diffs`.
-    diffs: RefCell<ChangedCache>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -108,7 +104,7 @@ CREATE TABLE IF NOT EXISTS origins(change_id TEXT PRIMARY KEY, dir TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
-  time INTEGER NOT NULL, PRIMARY KEY(a, b));
+  kinds TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
 CREATE INDEX IF NOT EXISTS merges_time ON merges(time);
 CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
@@ -483,7 +479,6 @@ impl Store {
             hand_out_pending: Cell::default(),
             rules_checked: RefCell::default(),
             machine_id: OnceCell::new(),
-            diffs: RefCell::default(),
             main_branch,
         }
     }
@@ -846,8 +841,7 @@ impl Store {
         }
         db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
         db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
-        trim_cache(db, "merges", MAX_CACHE_ROWS)?;
-        trim_cache(db, "diffs", MAX_CACHE_ROWS)?;
+        crate::merges::trim_caches(db)?;
         meta_set(db, "last_main", &seen.main)?;
         mark_stale(db, "")?;
         Ok(true)
@@ -880,78 +874,6 @@ impl Store {
     pub fn take_dropped(&self) -> Vec<Value> {
         self.dropped.take()
     }
-
-    /// What differs between two trees, remembered like merges are: each
-    /// path, and whether it is a submodule pointer on either side. Every
-    /// conflict check wants this for every open change.
-    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
-        if a == b || !(is_id(a) && is_id(b)) {
-            return self.git.changed(a, b);
-        }
-        let key = (a.to_string(), b.to_string());
-        if let Some(cached) = self.diffs.borrow().get(&key) {
-            return Ok(cached.clone());
-        }
-        if let Some(found) = self.git.cached_changed(a, b) {
-            self.remember_diff(key, found.clone());
-            return Ok(found);
-        }
-        let sql = "SELECT paths, links FROM diffs WHERE a=?1 AND b=?2";
-        if let Some((paths, links)) = row::<(String, String)>(&self.db, sql, [a, b])? {
-            let paths: Vec<String> = serde_json::from_str(&paths)?;
-            let links: HashSet<String> = serde_json::from_str(&links)?;
-            let found: Vec<(String, bool)> = paths
-                .into_iter()
-                .map(|p| {
-                    let link = links.contains(&p);
-                    (p, link)
-                })
-                .collect();
-            self.remember_diff(key, found.clone());
-            return Ok(found);
-        }
-        let found = self.git.changed(a, b)?;
-        let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
-        let links: Vec<&str> = found.iter().filter(|f| f.1).map(|f| f.0.as_str()).collect();
-        let (paths, links) = (json!(paths).to_string(), json!(links).to_string());
-        self.db
-            .prepare_cached(
-                "INSERT OR IGNORE INTO diffs(a, b, paths, links, time) VALUES(?1, ?2, ?3, ?4, ?5)",
-            )?
-            .execute(params![a, b, paths, links, now()])?;
-        self.remember_diff(key, found.clone());
-        Ok(found)
-    }
-
-    fn remember_diff(&self, key: (String, String), found: Vec<(String, bool)>) {
-        let mut cache = self.diffs.borrow_mut();
-        if cache.len() >= 10_000 {
-            cache.clear();
-        }
-        cache.insert(key, found);
-    }
-
-    /// Paths that differ between two trees.
-    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
-        Ok(self.changed(a, b)?.into_iter().map(|(p, _)| p).collect())
-    }
-}
-
-/// Maximum rows kept in each recomputable cache table (`merges`, `diffs`).
-const MAX_CACHE_ROWS: i64 = 50_000;
-
-fn trim_cache(db: &Connection, table: &str, max_rows: i64) -> Result<()> {
-    let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
-    if count > max_rows {
-        let drop_n = count - max_rows;
-        db.execute(
-            &format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY time ASC LIMIT ?1)"
-            ),
-            [drop_n],
-        )?;
-    }
-    Ok(())
 }
 
 /// How long SQLite's log may grow before it is folded into the database.

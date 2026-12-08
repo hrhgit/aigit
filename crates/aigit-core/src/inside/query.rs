@@ -113,4 +113,15 @@ impl Inside {
         }
         Some(out)
     }
+
+    /// Read raw bytes of a blob by full hex OID if its size is at most `max_bytes`.
+    pub(crate) fn blob_bytes(&self, oid_hex: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let id = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        let header = self.repo.try_find_header(id).ok()??;
+        if header.kind() != Kind::Blob || header.size() as usize > max_bytes {
+            return None;
+        }
+        let obj = self.repo.try_find_object(id).ok()??;
+        (obj.kind == Kind::Blob && obj.data.len() <= max_bytes).then(|| obj.detach().data)
+    }
 }

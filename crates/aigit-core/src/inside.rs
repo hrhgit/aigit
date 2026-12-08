@@ -236,9 +236,13 @@ impl Inside {
     }
 
     /// The files that differ between two trees, in path order, each with
-    /// whether it is a submodule pointer on either side, and whether `a` has
-    /// no file there (only `b` has).
-    pub(crate) fn changed(&self, a: &str, b: &str) -> Option<Vec<(Vec<u8>, bool, bool)>> {
+    /// whether it is a submodule pointer on either side and its change kind.
+    pub(crate) fn changed(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> Option<Vec<(Vec<u8>, bool, crate::git::DiffKind)>> {
+        use crate::git::DiffKind;
         use gix::diff::tree::recorder::Change::*;
         let hash = self.repo.object_hash();
         let old = self.find(a, Kind::Tree)?;
@@ -252,38 +256,46 @@ impl Inside {
             &mut seen,
         )
         .ok()?;
-        let mut files: BTreeMap<Vec<u8>, (bool, bool)> = BTreeMap::new();
+        // Track `(link, present_in_a, present_in_b)` per non-tree path so
+        // directory/file replacements and mode changes classify identically
+        // to `git diff-tree -r --raw --no-renames`.
+        let mut files: BTreeMap<Vec<u8>, (bool, bool, bool)> = BTreeMap::new();
         for change in seen.records {
-            // `came`: there was no file at this path in `a`.
-            let (path, modes, came) = match change {
+            let (path, old_mode, new_mode) = match change {
                 Addition {
                     entry_mode, path, ..
-                } => (path, [Some(entry_mode), None], true),
+                } => (path, None, Some(entry_mode)),
                 Deletion {
                     entry_mode, path, ..
-                } => (path, [Some(entry_mode), None], false),
+                } => (path, Some(entry_mode), None),
                 Modification {
                     previous_entry_mode,
                     entry_mode,
                     path,
                     ..
-                } => {
-                    let came = previous_entry_mode.is_tree();
-                    (path, [Some(previous_entry_mode), Some(entry_mode)], came)
-                }
+                } => (path, Some(previous_entry_mode), Some(entry_mode)),
             };
-            // Directories are not listed, only what is in them.
-            let mut sides = modes.into_iter().flatten().filter(|mode| !mode.is_tree());
-            let Some(first) = sides.next() else {
+            let old_file = old_mode.filter(|m| !m.is_tree());
+            let new_file = new_mode.filter(|m| !m.is_tree());
+            if old_file.is_none() && new_file.is_none() {
                 continue;
-            };
-            let link = first.is_commit() || sides.any(|mode| mode.is_commit());
-            let file = files.entry(path.into()).or_insert((false, true));
-            file.0 |= link;
-            file.1 &= came;
+            }
+            let link =
+                old_file.is_some_and(|m| m.is_commit()) || new_file.is_some_and(|m| m.is_commit());
+            let entry = files.entry(path.into()).or_insert((false, false, false));
+            entry.0 |= link;
+            entry.1 |= old_file.is_some();
+            entry.2 |= new_file.is_some();
         }
-        let flat = |(path, (link, came))| (path, link, came);
-        Some(files.into_iter().map(flat).collect())
+        let classify = |(path, (link, in_a, in_b))| {
+            let kind = match (in_a, in_b) {
+                (false, true) => DiffKind::Added,
+                (true, false) => DiffKind::Deleted,
+                _ => DiffKind::Modified,
+            };
+            (path, link, kind)
+        };
+        Some(files.into_iter().map(classify).collect())
     }
 
     /// The commits on the first-parent line after `from` (or from the very

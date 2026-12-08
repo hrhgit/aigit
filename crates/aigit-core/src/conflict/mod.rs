@@ -2,6 +2,7 @@
 //!
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
+pub(crate) mod filter;
 mod refresh;
 pub use refresh::{catch_up, refresh};
 
@@ -47,7 +48,7 @@ pub fn latest(db: &Connection, change: &str) -> Result<Option<Latest>> {
 pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
     let sql = format!(
         "{LATEST} JOIN changes c ON c.id=v.change_id WHERE c.state='open'
-         AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=v.change_id) ORDER BY v.change_id"
+         AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id) ORDER BY v.change_id"
     );
     rows(db, &sql, [])
 }

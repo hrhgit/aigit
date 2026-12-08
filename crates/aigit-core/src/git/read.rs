@@ -1,8 +1,9 @@
 //! Reading refs, commits, ancestry, history, and tree diffs.
 use super::exec::{names, unreadable_name};
-use super::{CommitInfo, Git, Logged, is_id, shared};
+use super::{CommitInfo, DiffEntry, DiffKind, Git, Logged, is_id, shared};
 use crate::error::{Result, err};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 impl Git {
     /// Resolve a name to a commit id, or `None` if it does not exist.
@@ -149,6 +150,15 @@ impl Git {
         self.inside(|lib| lib.tree_entries(tree, paths))
     }
 
+    /// Read raw blob bytes in-process via `gix` when the object is a blob of at
+    /// most `max_bytes`. Returns `None` when unavailable or larger than `max_bytes`.
+    pub(crate) fn blob_bytes_inside(&self, oid_hex: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        if !is_id(oid_hex) {
+            return None;
+        }
+        self.inside(|lib| lib.blob_bytes(oid_hex, max_bytes))
+    }
+
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
         let known = shared(sha).then(|| self.inside(|lib| lib.commit_text(sha)));
         let text = match known.flatten() {
@@ -240,38 +250,11 @@ impl Git {
         Ok(base)
     }
 
-    /// What differs between two trees: each path, and whether it is a
-    /// submodule pointer on either side.
-    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
-        let files = self.differing(a, b)?;
-        Ok(files.into_iter().map(|file| (file.0, file.1)).collect())
-    }
-
-    /// The files that tree `b` has where tree `a` has none.
-    pub fn added(&self, a: &str, b: &str) -> Result<Vec<String>> {
-        let files = self.differing(a, b)?.into_iter();
-        Ok(files.filter(|file| file.2).map(|file| file.0).collect())
-    }
-
-    /// In-memory lookup of a previously computed tree diff for `(a, b)`, if any.
-    pub(crate) fn cached_changed(&self, a: &str, b: &str) -> Option<Vec<(String, bool)>> {
-        if !(is_id(a) && is_id(b)) {
-            return None;
-        }
-        let guard = self.diffs.lock().unwrap();
-        guard.get(&(a.to_string(), b.to_string())).map(|files| {
-            files
-                .iter()
-                .map(|(p, link, _)| (p.clone(), *link))
-                .collect()
-        })
-    }
-
-    /// Per file that differs: the path, whether it is a submodule pointer on
-    /// either side, and whether `a` has no file there.
-    fn differing(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {
+    /// Structured diff between two trees, cached in-process as an `Arc` slice
+    /// so callers share one copy without cloning paths.
+    pub fn diff(&self, a: &str, b: &str) -> Result<Arc<[DiffEntry]>> {
         if a == b {
-            return Ok(vec![]);
+            return Ok(Arc::from([]));
         }
         let keep = is_id(a) && is_id(b);
         if keep
@@ -283,26 +266,68 @@ impl Git {
         {
             return Ok(known.clone());
         }
-        let files = match self.inside(|lib| lib.changed(a, b)) {
+        let files: Vec<DiffEntry> = match self.inside(|lib| lib.changed(a, b)) {
             Some(files) => {
-                let text =
-                    |(path, link, came)| String::from_utf8(path).map(|path| (path, link, came));
+                let text = |(path, link, kind)| {
+                    String::from_utf8(path).map(|path| DiffEntry { path, link, kind })
+                };
                 let files: std::result::Result<Vec<_>, _> = files.into_iter().map(text).collect();
                 files.or_else(|_| unreadable_name())?
             }
             None => self.changed_says_git(a, b)?,
         };
+        let shared: Arc<[DiffEntry]> = Arc::from(files);
         if keep {
-            let mut diffs = self.diffs.lock().unwrap();
-            if diffs.len() >= super::FACTS_MAX {
-                diffs.clear();
-            }
-            diffs.insert((a.to_string(), b.to_string()), files.clone());
+            self.remember_diff(a, b, shared.clone());
         }
-        Ok(files)
+        Ok(shared)
     }
 
-    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {
+    /// In-memory lookup of a previously computed tree diff for `(a, b)`.
+    pub(crate) fn cached_diff(&self, a: &str, b: &str) -> Option<Arc<[DiffEntry]>> {
+        if !(is_id(a) && is_id(b)) {
+            return None;
+        }
+        self.diffs
+            .lock()
+            .unwrap()
+            .get(&(a.to_string(), b.to_string()))
+            .cloned()
+    }
+
+    /// Populate the shared in-memory diff cache (e.g. from SQLite `diffs`).
+    pub(crate) fn remember_diff(&self, a: &str, b: &str, entries: Arc<[DiffEntry]>) {
+        if !(is_id(a) && is_id(b)) {
+            return;
+        }
+        let mut diffs = self.diffs.lock().unwrap();
+        if diffs.len() >= super::FACTS_MAX {
+            diffs.clear();
+        }
+        diffs.insert((a.to_string(), b.to_string()), entries);
+    }
+
+    /// What differs between two trees: each path, and whether it is a
+    /// submodule pointer on either side.
+    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+        Ok(self
+            .diff(a, b)?
+            .iter()
+            .map(|e| (e.path.clone(), e.link))
+            .collect())
+    }
+
+    /// The files that tree `b` has where tree `a` has none.
+    pub fn added(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        Ok(self
+            .diff(a, b)?
+            .iter()
+            .filter(|e| e.kind == DiffKind::Added)
+            .map(|e| e.path.clone())
+            .collect())
+    }
+
+    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<DiffEntry>> {
         let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
         let out = self.exec(&args, &[], None)?;
         if out.code != 0 {
@@ -317,7 +342,18 @@ impl Git {
                 .split(' ')
                 .take(2)
                 .any(|mode| mode.trim_start_matches(':') == "160000");
-            files.push((path.to_string(), link, meta.ends_with(" A")));
+            let kind = if meta.ends_with(" A") {
+                DiffKind::Added
+            } else if meta.ends_with(" D") {
+                DiffKind::Deleted
+            } else {
+                DiffKind::Modified
+            };
+            files.push(DiffEntry {
+                path: path.to_string(),
+                link,
+                kind,
+            });
         }
         Ok(files)
     }

@@ -30,8 +30,24 @@ pub const NESTED: &str = "AIGIT_NESTED";
 /// the hook is not run for them (see `docs/core/platforms.md`).
 pub const BRANCHES_ONLY: &str = "# aigit: only refs/heads/ moves are looked at";
 
-type DiffEntry = (String, bool, bool);
-type DiffCache = HashMap<(String, String), Vec<DiffEntry>>;
+/// How a path differs between two trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Deleted,
+    Modified,
+}
+
+/// One differing non-tree entry between two trees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub path: String,
+    /// Whether either side is a submodule pointer (`160000`).
+    pub link: bool,
+    pub kind: DiffKind,
+}
+
+type DiffCache = HashMap<(String, String), Arc<[DiffEntry]>>;
 
 #[derive(Clone, Debug)]
 pub struct Git {

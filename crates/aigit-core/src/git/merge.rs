@@ -170,6 +170,68 @@ impl Git {
         Some((renormalize, dir_renames_true))
     }
 
+    /// True only when in-process config proves standard built-in 3-way text
+    /// merge applies with no custom merge default, no renormalization, no
+    /// `core.autocrlf`, and no non-empty repo/global attributes files.
+    pub(crate) fn plain_text_merge_only(&self) -> bool {
+        let Some(entries) = self.inside(|lib| lib.merge_rule_config()) else {
+            return false;
+        };
+        let mut effective = BTreeMap::new();
+        for (k, v) in entries {
+            effective.insert(k, v);
+        }
+        let non_false = |v: Option<&Option<String>>| -> bool {
+            match v {
+                None => false,
+                Some(None) => true,
+                Some(Some(s)) => !matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "false" | "no" | "off" | "0" | ""
+                ),
+            }
+        };
+        if effective
+            .get("merge.default")
+            .is_some_and(|v| v.as_deref().is_none_or(|s| !s.trim().is_empty()))
+            || non_false(effective.get("merge.renormalize"))
+            || non_false(effective.get("core.autocrlf"))
+        {
+            return false;
+        }
+        let has_attr_rules = |path: &std::path::Path| -> bool {
+            std::fs::read(path).is_ok_and(|bytes| {
+                bytes.split(|&b| b == b'\n').any(|line| {
+                    let t = line.trim_ascii();
+                    !t.is_empty() && !t.starts_with(b"#")
+                })
+            })
+        };
+        if has_attr_rules(&self.common.join("info").join("attributes")) {
+            return false;
+        }
+        let Ok(Some(global)) =
+            resolve_global_attributes(self, effective.get("core.attributesfile"), false)
+        else {
+            return false;
+        };
+        !global.as_deref().is_some_and(has_attr_rules)
+    }
+
+    /// Whether any custom `merge.<name>.driver` may be active (conservatively
+    /// `true` when in-process config is unavailable).
+    pub(crate) fn has_custom_merge_driver(&self) -> bool {
+        let Some(entries) = self.inside(|lib| lib.config_entries("merge")) else {
+            return true;
+        };
+        entries.iter().any(|(k, v)| {
+            k.starts_with("merge.")
+                && k.ends_with(".driver")
+                && k.len() > "merge..driver".len()
+                && v.as_deref().is_none_or(|s| !s.trim().is_empty())
+        })
+    }
+
     fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
         let who = Ident {
             name: "aigit".into(),

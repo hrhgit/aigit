@@ -543,8 +543,8 @@ fn scoped_publish_skips_unrelated_merges_and_catch_up_batches_stale() {
         }
     }
     assert_eq!(
-        merge_trees, 1,
-        "scoped publish must only merge3 its own onto_main, not unrelated changes"
+        merge_trees, 0,
+        "scoped publish on a path independent of main's diff needs 0 merge-tree spawns"
     );
 
     // Pair conflict -> one side starts conflicting with main -> old pair conflict is cleared.

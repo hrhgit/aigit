@@ -72,6 +72,17 @@ const STEPS: &[Step] = &[
                 PRIMARY KEY(rules, base, ours, theirs));
               CREATE INDEX IF NOT EXISTS merges_time ON merges(time);",
     },
+    // 2026-12-08: `diffs.kinds` records Added/Deleted/Modified per path so
+    // `Store::diff` and `Git::diff` share one cache without extra git diffs.
+    Step::RebuildCache {
+        table: "diffs",
+        col: "kinds",
+        ddl: "DROP TABLE IF EXISTS diffs;
+              CREATE TABLE diffs(
+                a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
+                kinds TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
+              CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);",
+    },
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -238,6 +249,16 @@ mod tests {
         assert!(
             res_plan.contains("SEARCH changes") && !res_plan.contains("SCAN changes"),
             "{res_plan}"
+        );
+        // #20: `conflict::latest_open` must seek versions by `(change_id=? AND seq=?)`, not scan all V versions.
+        let latest_open_plan = plan(
+            "SELECT v.change_id, v.commit_sha, v.seq, v.tree, v.base FROM versions v
+             JOIN changes c ON c.id=v.change_id WHERE c.state='open'
+             AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id) ORDER BY v.change_id",
+        );
+        assert!(
+            latest_open_plan.contains("change_id=? AND seq=?"),
+            "latest_open must point-seek on (change_id, seq): {latest_open_plan}"
         );
     }
 
