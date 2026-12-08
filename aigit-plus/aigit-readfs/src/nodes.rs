@@ -125,24 +125,31 @@ impl Nodes {
         remove_locked(&mut inner, path);
     }
 
-    /// `from` 改名成了 `to`：单次持锁原子移除 `to` 并搬移 `from` 及其子树，避免并发锁间隙。
+    /// `from` 改名成了 `to`：单次持锁原子解绑 `to`（及其子树）并搬移 `from` 及其子树，避免并发锁间隙。
+    ///
+    /// 要扫一遍认得的路径找 `from` 和 `to` 下面的，开销随内核手里的编号数增长；改名本来就少。
     pub fn rename(&self, from: &Path, to: &Path) {
-        if from == to {
+        // 同路径、空路径（根）、祖先/后代关系在目录树里都不合法或无操作；直接返回不破坏表。
+        if from.starts_with(to) || to.starts_with(from) {
             return;
         }
         let mut inner = self.lock();
-        remove_locked(&mut inner, to);
-        let moved: Vec<(PathBuf, u64)> = inner
-            .by_path
-            .iter()
-            .filter(|(p, _)| p.starts_with(from))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-        for (old, _) in &moved {
+        let mut overwritten = Vec::new();
+        let mut moved = Vec::new();
+        for (p, &ino) in &inner.by_path {
+            if p.starts_with(to) {
+                overwritten.push(p.clone());
+            } else if p.starts_with(from) {
+                moved.push((p.clone(), rebase(p, from, to), ino));
+            }
+        }
+        for old in overwritten {
+            remove_locked(&mut inner, &old);
+        }
+        for (old, _, _) in &moved {
             inner.by_path.remove(old);
         }
-        for (old, ino) in moved {
-            let new = remap_prefix(&old, from, to);
+        for (_, new, ino) in moved {
             inner.by_path.insert(new.clone(), ino);
             if let Some(node) = inner.by_ino.get_mut(&ino) {
                 node.path = Some(new);
@@ -152,34 +159,23 @@ impl Nodes {
 
     /// `a` 和 `b` 对调了（`RENAME_EXCHANGE`）：单次持锁原子互换两棵子树，不用共享临时路径。
     pub fn exchange(&self, a: &Path, b: &Path) {
-        if a == b {
+        // 同路径、空路径（根）或祖先/后代之间不能对调子树；直接返回，保持双向映射不变。
+        if a.starts_with(b) || b.starts_with(a) {
             return;
         }
         let mut inner = self.lock();
-        let from_a: Vec<(PathBuf, u64)> = inner
-            .by_path
-            .iter()
-            .filter(|(p, _)| p.starts_with(a))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-        let from_b: Vec<(PathBuf, u64)> = inner
-            .by_path
-            .iter()
-            .filter(|(p, _)| p.starts_with(b))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-        for (old, _) in from_a.iter().chain(from_b.iter()) {
-            inner.by_path.remove(old);
-        }
-        for (old, ino) in from_a {
-            let new = remap_prefix(&old, a, b);
-            inner.by_path.insert(new.clone(), ino);
-            if let Some(node) = inner.by_ino.get_mut(&ino) {
-                node.path = Some(new);
+        let mut moved = Vec::new();
+        for (p, &ino) in &inner.by_path {
+            if p.starts_with(a) {
+                moved.push((p.clone(), rebase(p, a, b), ino));
+            } else if p.starts_with(b) {
+                moved.push((p.clone(), rebase(p, b, a), ino));
             }
         }
-        for (old, ino) in from_b {
-            let new = remap_prefix(&old, b, a);
+        for (old, _, _) in &moved {
+            inner.by_path.remove(old);
+        }
+        for (_, new, ino) in moved {
             inner.by_path.insert(new.clone(), ino);
             if let Some(node) = inner.by_ino.get_mut(&ino) {
                 node.path = Some(new);
@@ -192,9 +188,66 @@ impl Nodes {
     fn len(&self) -> usize {
         self.lock().by_ino.len()
     }
+
+    /// 检查 `by_ino` 和 `by_path` 的双向对应、根节点和引用计数没有被破坏。
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        let inner = self.lock();
+        let root = inner.by_ino.get(&ROOT).expect("ROOT missing from by_ino");
+        assert_eq!(root.path.as_deref(), Some(Path::new("")));
+        assert_eq!(inner.by_path.get(Path::new("")), Some(&ROOT));
+
+        for (path, &ino) in &inner.by_path {
+            assert!(
+                !path.to_string_lossy().contains('\0'),
+                "sentinel path leaked: {path:?}"
+            );
+            let node = inner
+                .by_ino
+                .get(&ino)
+                .unwrap_or_else(|| panic!("by_path[{path:?}]={ino} missing from by_ino"));
+            assert_eq!(
+                node.path.as_deref(),
+                Some(path.as_path()),
+                "bijection mismatch for ino {ino}"
+            );
+        }
+
+        let mut mapped = 0usize;
+        for (&ino, node) in &inner.by_ino {
+            if ino != ROOT && node.path.is_none() {
+                assert!(
+                    node.lookups > 0,
+                    "detached node {ino} leaked with 0 lookups"
+                );
+            }
+            if let Some(path) = &node.path {
+                mapped += 1;
+                assert_eq!(
+                    inner.by_path.get(path),
+                    Some(&ino),
+                    "by_ino[{ino}] points to {path:?}, but by_path has {:?}",
+                    inner.by_path.get(path)
+                );
+            }
+        }
+        assert_eq!(mapped, inner.by_path.len());
+    }
+}
+
+fn rebase(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    let rest = path.strip_prefix(from).unwrap_or(Path::new(""));
+    if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    }
 }
 
 fn remove_locked(inner: &mut Inner, path: &Path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
     if let Some(ino) = inner.by_path.remove(path)
         && let Some(node) = inner.by_ino.get_mut(&ino)
     {
@@ -206,99 +259,5 @@ fn remove_locked(inner: &mut Inner, path: &Path) {
     }
 }
 
-fn remap_prefix(old: &Path, from: &Path, to: &Path) -> PathBuf {
-    let rest = old.strip_prefix(from).unwrap_or(Path::new(""));
-    if rest.as_os_str().is_empty() {
-        to.to_path_buf()
-    } else {
-        to.join(rest)
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_path_same_number_until_forgotten() {
-        let n = Nodes::default();
-        let a = n.lookup(Path::new("a"));
-        assert_eq!(n.lookup(Path::new("a")), a);
-        assert_eq!(n.path(a).unwrap(), Path::new("a"));
-        n.forget(a, 2);
-        assert_eq!(n.path(a), None);
-        assert_ne!(n.lookup(Path::new("a")), a);
-    }
-
-    #[test]
-    fn rename_moves_children_and_hides_target() {
-        let n = Nodes::default();
-        let d = n.lookup(Path::new("d"));
-        let f = n.lookup(Path::new("d/f"));
-        let old = n.lookup(Path::new("e"));
-        n.rename(Path::new("d"), Path::new("e"));
-        assert_eq!(n.path(d).unwrap(), Path::new("e"));
-        assert_eq!(n.path(f).unwrap(), Path::new("e/f"));
-        assert_eq!(n.path(old), None);
-        // 名字只是前缀相同的不跟着走。
-        let other = n.lookup(Path::new("ee"));
-        n.rename(Path::new("e"), Path::new("x"));
-        assert_eq!(n.path(other).unwrap(), Path::new("ee"));
-    }
-
-    #[test]
-    fn exchange_swaps_and_remove_detaches() {
-        let n = Nodes::default();
-        let a = n.lookup(Path::new("a"));
-        let b = n.lookup(Path::new("b"));
-        n.exchange(Path::new("a"), Path::new("b"));
-        assert_eq!(n.path(a).unwrap(), Path::new("b"));
-        assert_eq!(n.path(b).unwrap(), Path::new("a"));
-        n.remove(Path::new("a"));
-        assert_eq!(n.path(b), None);
-        n.forget(b, 1);
-        assert_eq!(n.len(), 2);
-        n.forget(ROOT, 10);
-        assert_eq!(n.path(ROOT).unwrap(), Path::new(""));
-    }
-
-    #[test]
-    fn ino_for_matches_lookup_without_bumping_refcount() {
-        let n = Nodes::default();
-        let hinted = n.ino_for(Path::new("sub/a.txt"));
-        assert_eq!(n.lookup(Path::new("sub/a.txt")), hinted);
-        // 只有一次 lookup，forget(1) 后应正常释放。
-        n.forget(hinted, 1);
-        assert_eq!(n.path(hinted), None);
-        assert_eq!(n.len(), 1);
-    }
-
-    #[test]
-    fn concurrent_exchange_has_no_shared_sentinel_race() {
-        use std::sync::Arc;
-        let n = Arc::new(Nodes::default());
-        let a1 = n.lookup(Path::new("dir1/a"));
-        let b1 = n.lookup(Path::new("dir1/b"));
-        let a2 = n.lookup(Path::new("dir2/a"));
-        let b2 = n.lookup(Path::new("dir2/b"));
-        std::thread::scope(|s| {
-            let n1 = Arc::clone(&n);
-            let n2 = Arc::clone(&n);
-            s.spawn(move || {
-                for _ in 0..200 {
-                    n1.exchange(Path::new("dir1/a"), Path::new("dir1/b"));
-                }
-            });
-            s.spawn(move || {
-                for _ in 0..200 {
-                    n2.exchange(Path::new("dir2/a"), Path::new("dir2/b"));
-                }
-            });
-        });
-        // 偶数次互换回到原位，且四条路径都完好无损。
-        assert_eq!(n.path(a1).as_deref(), Some(Path::new("dir1/a")));
-        assert_eq!(n.path(b1).as_deref(), Some(Path::new("dir1/b")));
-        assert_eq!(n.path(a2).as_deref(), Some(Path::new("dir2/a")));
-        assert_eq!(n.path(b2).as_deref(), Some(Path::new("dir2/b")));
-    }
-}
+mod tests;

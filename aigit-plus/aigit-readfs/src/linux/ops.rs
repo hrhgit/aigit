@@ -240,12 +240,13 @@ impl Filesystem for Fs {
                     flags.bits(),
                 )
             })?;
-            self.layers.renamed(&from, &to, exchange).map_err(errno)?;
+            let renamed = self.layers.renamed(&from, &to, exchange).map_err(errno);
             if exchange {
                 self.nodes.exchange(&from, &to);
             } else {
                 self.nodes.rename(&from, &to);
             }
+            renamed?;
             self.rec.note(Kind::Written, &from);
             self.rec.note(Kind::Written, &to);
             Ok(())
