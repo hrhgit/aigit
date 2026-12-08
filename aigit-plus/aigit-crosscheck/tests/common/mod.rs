@@ -205,12 +205,16 @@ impl Lab {
     /// 落地当前这一版但不关闭该工作目录的改动（模拟中途落地、目录接着改的窗口）。
     /// 关闭后台队列进程（`AIGIT_NO_RUNNER=1`）并确认入队条目落到主干后才返回，
     /// 避免和后台 `queue run` 抢锁导致条目尚未落地就继续。
+    /// 目录和主干一样时，跟上主干就会关掉改动（`docs/core/workdir.md`）；
+    /// 所以入队之后、落地期间先留一处没记下的修改，模拟 agent 还在改，落地后再删掉。
     pub fn land_keep_open(&self, dir: &Path) -> String {
         let env = [("AIGIT_NO_RUNNER", "1")];
         let enq = self.aigit_with_env(dir, &["land", "--no-wait"], &env);
         let entry_id = enq["entry"]["entry"]
             .as_i64()
             .unwrap_or_else(|| panic!("missing entry id: {enq}"));
+        let wip = dir.join("land-keep-open.wip");
+        fs::write(&wip, "still editing\n").unwrap();
         self.wait_until("queue entry landed", || {
             let _ = self.aigit_with_env(&self.repo(), &["queue", "run"], &env);
             let ls = self.aigit_with_env(&self.repo(), &["queue", "ls", "--all"], &env);
@@ -228,6 +232,7 @@ impl Lab {
                     state == "landed"
                 })
         });
+        fs::remove_file(&wip).unwrap();
         self.git(&self.repo(), &["rev-parse", MAIN])
     }
 
