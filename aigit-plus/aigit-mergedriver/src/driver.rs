@@ -99,10 +99,15 @@ fn merge(a: &Args) -> Result<bool> {
     }
     // 解析用的标记比 git 给的长得多，文件里本来有的标记不会被认成冲突块。
     let wide = a.marker + 32;
-    let merged = git::merge_file(&cwd, ours, base, theirs, wide)?;
+    let (code, merged) = git::merge_file(&cwd, ours, base, theirs, wide)?;
+    if code == 0 {
+        fs::write(ours, &merged)?;
+        return Ok(true);
+    }
     let Some(parts) = hunks::parse(&merged, wide) else {
         // 标记对不上时不解，照 git 平常的样子留下冲突标记。
-        fs::write(ours, git::merge_file(&cwd, ours, base, theirs, a.marker)?)?;
+        let (_, plain) = git::merge_file(&cwd, ours, base, theirs, a.marker)?;
+        fs::write(ours, plain)?;
         return Ok(false);
     };
     if !parts.iter().any(|p| matches!(p, hunks::Part::Hunk { .. })) {

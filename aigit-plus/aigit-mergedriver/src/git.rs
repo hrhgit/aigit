@@ -37,14 +37,14 @@ pub fn version(repo: &Repo) -> Result<(u32, u32)> {
 }
 
 /// 三方合并一个文件，冲突块照 diff3 的样子留着（基础那一段也在），标记长 `marker`。
-/// 不改任何文件，合并的结果从标准输出拿。冲突块的个数只看结果里的标记，不看退出码。
+/// 不改任何文件，返回 `(退出码, 标准输出)`：退出码 0 表示无冲突，正数是冲突块的个数（最多 127）。
 pub fn merge_file(
     cwd: &Path,
     ours: &Path,
     base: &Path,
     theirs: &Path,
     marker: usize,
-) -> Result<Vec<u8>> {
+) -> Result<(i32, Vec<u8>)> {
     let size = format!("--marker-size={marker}");
     let mut cmd = command(cwd);
     cmd.args(["merge-file", "-p", "--diff3", &size])
@@ -57,5 +57,5 @@ pub fn merge_file(
     if !(0..=127).contains(&out.code) {
         return err("git", format!("git merge-file 失败：{}", out.stderr.trim()));
     }
-    Ok(out.stdout)
+    Ok((out.code, out.stdout))
 }
