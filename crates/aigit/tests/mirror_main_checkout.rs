@@ -198,3 +198,64 @@ fn external_main_advance_triggers_spread_and_auto_closes_landed_change() {
     );
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
 }
+
+// #19a: `catch_up` 在 `apply` 与 `finalize` 之间如果 HEAD 被外部切走（`finalize` 放弃移 HEAD），
+// 调 `end_if_done` 前必须复核 `base == main`，不能在目录仍停在旧基线时把改动误关掉。
+#[test]
+fn catch_up_does_not_close_change_when_head_switches_before_finalize() {
+    let lab = Lab::new("catchup-head-switch");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let m0 = lab.main();
+
+    // Start w1 at a local commit on top of m0 so `merging.head` is that commit;
+    // soft-resetting back to m0 before `finalize` makes `!is_ancestor(merging.head, HEAD)`.
+    lab.git(&w1, &["commit", "-q", "--allow-empty", "-m", "w1-local"]);
+    let w1_head = lab.git(&w1, &["rev-parse", "HEAD"]);
+    assert_ne!(w1_head, m0);
+
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let queued = lab.quiet(&w1, &["land", "--no-wait"]);
+    let c1 = queued["entry"]["change"].as_str().unwrap().to_string();
+
+    let gate = lab.root.join("catchup-gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("catch_up_before_finalize={}", gate.display());
+
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("catch_up paused before finalize", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(gate.join("reached").exists(), "pause point must be reached");
+
+        // Move w1's HEAD back to m0 (not a descendant of `merging.head == w1_head`),
+        // without touching files (soft reset), so `finalize` clears `merging` and leaves HEAD at m0.
+        lab.git(&w1, &["reset", "-q", "--soft", &m0]);
+
+        std::fs::write(gate.join("go"), "").unwrap();
+        let r = runner.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+
+    assert_eq!(
+        lab.git(&w1, &["rev-parse", "HEAD"]),
+        m0,
+        "HEAD must stay at m0 after finalize aborted"
+    );
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(
+        shown["change"]["state"], "open",
+        "catch_up must not close change when base != main after finalize: {shown}"
+    );
+}

@@ -6,6 +6,7 @@ use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
 use aigit_core::{overdue, platform};
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -22,8 +23,13 @@ use std::path::Path;
 /// change, one at a file.
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
+    let mut checked: HashMap<(String, Option<String>), bool> = HashMap::new();
     for origin in open_local_origins(store)? {
-        if dir_there(store, &origin.git_dir, origin.id.as_deref()) {
+        let key = (origin.git_dir, origin.id);
+        let alive = *checked
+            .entry(key)
+            .or_insert_with_key(|(git_dir, id)| dir_there(store, git_dir, id.as_deref()));
+        if alive {
             continue;
         }
         let close = json!({

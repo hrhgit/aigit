@@ -152,12 +152,13 @@ mod imp {
     pub fn own_group(cmd: &mut Command) {
         cmd.process_group(0);
     }
+    pub(super) fn group_target(pid: u32) -> Option<std::ffi::c_int> {
+        std::ffi::c_int::try_from(pid).ok().filter(|&pgid| pgid > 1)
+    }
     pub fn kill_group(pid: u32) {
         const SIGKILL: std::ffi::c_int = 9;
-        if let Ok(pgid) = std::ffi::c_int::try_from(pid)
-            && pgid > 0
-        {
-            // SAFETY: `pgid > 0`, so `-pgid` targets only that process group
+        if let Some(pgid) = group_target(pid) {
+            // SAFETY: `pgid > 1`, so `-pgid < -1` targets only that process group
             // (never -1/all processes or 0/our own group).
             unsafe {
                 kill(-pgid, SIGKILL);
@@ -415,5 +416,14 @@ mod tests {
         super::kill_tree(&mut child);
         // `kill_tree` already waited; verify child is gone.
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_group_rejects_zero_one_and_overflow() {
+        assert_eq!(super::imp::group_target(0), None);
+        assert_eq!(super::imp::group_target(1), None);
+        assert_eq!(super::imp::group_target(u32::MAX), None);
+        assert_eq!(super::imp::group_target(2), Some(2));
     }
 }

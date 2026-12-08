@@ -99,9 +99,11 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
     wd.merging_in(main.clone())?;
     wd.state.caught_up_from.get_or_insert(base);
     wd.save()?;
+    test_pause("catch_up_before_finalize");
     wd.finalize_with(store, &merged, note_main_branch)?;
     if wd.state.merging.is_none()
         && wd.state.unresolved.is_empty()
+        && wd.base(store).ok().as_deref() == Some(main.as_str())
         && let Some(ended) = end_if_done(store, wd, &merged, &main, true, None)?
         && ended.reason == "landed"
     {
