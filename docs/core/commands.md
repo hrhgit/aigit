@@ -4,7 +4,11 @@
 
 `aigit revert <落地提交 | 改动号>` 撤回一次落地；`aigit revert --to <提交>` 把主干退回到那个提交的内容（见 `merge.md` 的“撤回一次落地”和“退回到某个提交”）。两种都和 `land` 一样等结果（退回时退出码 1，还要等时 2），加 `--no-wait` 排上队就返回；`-m` 给撤回提交写说明。它包的是请求 `{"op":"revert",...}`：退回到某个提交是这个请求多了一个可选字段 `to`，所以不加协议版本号；旧的中心不认识 `to`，只给了 `to` 的请求在那里报 `usage`，不会退错。
 
-给程序用的，输出固定的 JSON：`publish`、`events`、`ls`、`show`、`dirs`、`queue ls|run|retry|cancel`、`plugin ls|run`、`request`。所有命令都可以加 `--json`。插件当命令用时（`aigit <插件> …`），`--json` 写在插件名前面也交给插件，`aigit --json <插件> …` 和 `aigit <插件> --json …` 一样；两处都写了只交一个。
+给程序用的，输出固定的 JSON：`publish`、`events`、`ls`、`show`、`dirs`、`queue ls|run|retry|cancel`、`plugin ls|run|add|remove`、`request`。所有命令都可以加 `--json`。插件当命令用时（`aigit <插件> …`），`--json` 写在插件名前面也交给插件，`aigit --json <插件> …` 和 `aigit <插件> --json …` 一样；两处都写了只交一个。
+
+`aigit plugin add <名字> [--on-event] [--pre-land]` 把插件登记到本机仓库配置 `aigit.onEvent`、`aigit.preLand`（至少选一个点，重复登记不重复写）；`aigit plugin remove <名字> [--on-event] [--pre-land]` 撤掉登记（不带点选项时两边都撤，没登记不报错）。两者的 `--json` 固定给出 `ok`、`name`、`installed`、`changed`、`points`。
+
+`aigit status [--no-plugins]` 除了工作目录本身的状态，还并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `aigit-<名字> status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；加 `--no-plugins` 跳过）。`--json` 的 `plugins` 数组给每个插件列 `name`、`ok`、`error`、`alarm_count`、`alarms`、`held_count`、`held`；找不到程序、超时、退出非 0 或输出不是合法 JSON 时 `ok` 为 false 并写明 `error`。给人看的输出末尾列出有警报的插件和条数，没有警报不多说。
 
 `aigit request` 从标准输入读一个 JSON 请求、输出 JSON 回答，是内核唯一的入口，其余命令都是它的包装。以后多机传输就是把这个请求送到另一台机器上去执行。
 

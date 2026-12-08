@@ -4,7 +4,7 @@
 
 **这一层不另起 AI。** 只把话交给已经在跑的 agent；要另派一个 AI 去做的事（比如替作者解冲突）不在这里。
 
-**一个安装包，几个插件。** aigit-plus 是安装包的名字，一次把下面的插件都装上。用的时候没有 `aigit plus` 这条命令：每个插件是自己的程序 `aigit-<名字>`，有自己的命令（`aigit <名字> …`）、自己的 `install` 和 `uninstall`，互不依赖，单装、单拿掉都行。它们和 aigit 的来往只用 `docs/plugins/README.md` 里的四种，不改内核。几个插件都要的找仓库、读 git 配置、调 aigit、登记 `aigit.onEvent`、命令行公共选项和出错格式放在库 `aigit-plugin-kit` 里，免得每个插件各写一遍；它只是编进每个插件的代码，不是单独的程序，插件照样各自运行、互不依赖。
+**一个安装包，几个插件。** aigit-plus 是安装包的名字，一次把下面的插件都装上。用的时候没有 `aigit plus` 这条命令：每个插件是自己的程序 `aigit-<名字>`，有自己的命令（`aigit <名字> …`）、自己的 `install` 和 `uninstall`，互不依赖，单装、单拿掉都行。它们和 aigit 的来往只用 `docs/plugins/README.md` 里的接口，不改内核。几个插件都要的找仓库、读 git 配置、调 aigit、经 `aigit plugin add|remove` 登记 `aigit.onEvent`、命令行公共选项和出错格式放在库 `aigit-plugin-kit` 里，免得每个插件各写一遍；它只是编进每个插件的代码，不是单独的程序，插件照样各自运行、互不依赖。
 
 插件的名字、配置项的名字都是暂定的。
 
@@ -23,7 +23,7 @@
 
 处理不了的事变成警报挂着，不停在等谁的地方。多机同步也是插件 `aigit-upstream`，设计见 `upstream.md`（还没做）。
 
-**警报。** 这一版每个插件自己记警报：出现时记下，解决了自己撤掉，用插件自己的 `status` 命令看（`aigit agent status`、`aigit test status`）。落地后测试的结果另外写成主干提交上的 git notes，`aigit status` 的 `main_note` 里看得到。警报怎么处理（推到哪里、谁来管）以后再定；几个插件共用一个报警出口、让 `aigit status` 统一显示，要内核补接口，等定了再加。
+**警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json` 顶层统一给出 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（还没交给 agent 的话，没有这个概念的插件给空数组）。`aigit status` 并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒）：`--json` 汇总在 `plugins` 里，给人看的输出末尾列出有警报的插件和条数（没有警报就不多说），插件找不到、超时或输出不是 JSON 时显式报错不静默跳过。落地后测试的结果另外写成主干提交上的 git notes，`aigit status` 的 `main_note` 里看得到。
 
 ## 不做的
 

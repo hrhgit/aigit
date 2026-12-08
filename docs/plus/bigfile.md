@@ -78,12 +78,12 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | 命令 | 做什么 |
 |---|---|
 | `aigit bigfile rules` | 打印规范；关掉的线不说 |
-| `aigit bigfile install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
+| `aigit bigfile install` / `uninstall` | 经 `aigit plugin add|remove bigfile --on-event` 登记、撤掉 `aigit.onEvent` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
 | `aigit bigfile status` | 热点榜和没交出去的话 |
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
 | `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |
 
-都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 是 `no_dir` 或 `no_agent`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
+都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`alarms`（总是空数组）、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 是 `no_dir` 或 `no_agent`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
 
 **提纲**：文档是 Markdown 的 `#` 标题、AsciiDoc 的 `=` 标题、下面画线的 reStructuredText 标题；代码是顶格写的行，去掉收尾的括号、注释、`#` 开头的、引用（`use`、`import`、`from`、`package`）。
 

@@ -197,10 +197,7 @@ exit 0
 
     let slow = plugin_row(&st, "slow");
     assert_eq!(slow["ok"], false, "{slow}");
-    assert!(
-        slow["error"].as_str().unwrap().contains("1 秒"),
-        "{slow}"
-    );
+    assert!(slow["error"].as_str().unwrap().contains("1 秒"), "{slow}");
 
     let garbled = plugin_row(&st, "garbled");
     assert_eq!(garbled["ok"], false, "{garbled}");
@@ -220,7 +217,10 @@ exit 0
     // `--no-plugins` skips plugin queries completely and finishes fast.
     let started = Instant::now();
     let fast = lab.ok(&dir, &["status", "--no-plugins"]);
-    assert!(started.elapsed() < Duration::from_secs(1), "skip took too long");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "skip took too long"
+    );
     assert_eq!(fast["plugins"], json!([]), "{fast}");
 
     // When all registered plugins are healthy with zero alarms, human text stays quiet.

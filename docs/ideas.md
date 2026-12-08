@@ -56,8 +56,8 @@
 
 ## 接口
 
-- **内核出 `aigit plugin add|remove <名字> [--on-event] [--pre-land]`。** 现在每个插件的 `install`、`uninstall` 各写一遍，做的都是改 `aigit.onEvent`。有了这一条，插件的 `install` 只调用它。等第五个插件出现再做。
-- **统一的报警出口。** 各插件的警报现在各在各的 `status` 里；以后让 `aigit status` 汇总，要内核补接口（见 `plus/README.md` 的“警报”）。先把各插件 `status --json` 的字段统一成 `alarms`、`held`，到时就不用为某一个插件开特例。
+- **内核出 `aigit plugin add|remove <名字> [--on-event] [--pre-land]`。** 已做。命令改仓库本机配置里的 `aigit.onEvent`、`aigit.preLand`，重复 add 不重复写，remove 没登记的不报错，`--json` 给出 `ok`、`name`、`installed`、`changed`、`points`。各插件的 `install`、`uninstall` 改为调用它（公用封装在 `aigit-plugin-kit`）。
+- **统一的报警出口。** 已做。五个插件的 `status --json` 都统一给出顶层 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（没有这个概念的给空数组）；`aigit status` 并行调用已登记插件的 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒），`--json` 里汇总进 `plugins`，给人看的输出末尾列出有警报的插件和条数（见 `plus/README.md` 的“警报”）。
 - **给人看的总览。** 汇总各插件的 `status --json`：谁在改什么、谁卡在哪、主干坏没坏；要人决定时，摆出几个选项和各自的后果。负责人定了（2026-12-07）：做成网页，和多机同步的前端是同一个，见 `plus/web.md`。
 
 ## 远期

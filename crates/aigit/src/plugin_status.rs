@@ -128,12 +128,7 @@ fn query_one(
     }
 }
 
-fn parse_output(
-    name: &str,
-    status: std::process::ExitStatus,
-    stdout: &str,
-    stderr: &str,
-) -> Value {
+fn parse_output(name: &str, status: std::process::ExitStatus, stdout: &str, stderr: &str) -> Value {
     let trimmed = stdout.trim();
     let parsed = serde_json::from_str::<Value>(trimmed);
     if !status.success() {

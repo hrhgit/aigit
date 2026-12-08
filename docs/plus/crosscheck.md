@@ -63,9 +63,9 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit crosscheck install` / `uninstall` | 登记到 `aigit.onEvent` / 撤掉，加 `--json` 输出 `ok`、`installed`、`changed` |
+| `aigit crosscheck install` / `uninstall` | 经 `aigit plugin add|remove crosscheck --on-event` 登记到 `aigit.onEvent` / 撤掉，加 `--json` 输出 `ok`、`installed`、`changed` |
 | `aigit crosscheck check [--json]` | 现在就查一遍 |
-| `aigit crosscheck status [--json]` | 看命中和对照 |
+| `aigit crosscheck status [--json]` | 看命中和对照；`--json` 顶层另有 `alarms`（将 `problems` 里的规则配置错误映射为 `kind: "config"`、`text`、`since`）和 `held`（空数组） |
 
 **开销。** 每次检查对每个还开着的改动读一次 diff，名字各搜一次树（一条 `git grep` 带全部候选名字）；“主干在用”那种对每个不同的开始基线读一次它到主干的 diff，再对每个改动删掉、主干新写的行里又有的名字搜一次它的树（一条 `git grep`）；唯一编号每条规则读一遍主干里符合通配的文件。改动多、规则管的文件大时会慢，到时再按对象号缓存。
 

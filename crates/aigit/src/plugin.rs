@@ -339,7 +339,11 @@ fn check_name(name: &str) -> Result<()> {
     )
 }
 
-fn targets(on_event: bool, pre_land: bool, default_all: bool) -> Result<Vec<(&'static str, &'static str)>> {
+fn targets(
+    on_event: bool,
+    pre_land: bool,
+    default_all: bool,
+) -> Result<Vec<(&'static str, &'static str)>> {
     let (on_event, pre_land) = if default_all && !on_event && !pre_land {
         (true, true)
     } else {
@@ -353,7 +357,10 @@ fn targets(on_event: bool, pre_land: bool, default_all: bool) -> Result<Vec<(&'s
         list.push((POINT, KEY));
     }
     if list.is_empty() {
-        return err("usage", "请说明登记在哪个点：--on-event 或 --pre-land（可以都写）");
+        return err(
+            "usage",
+            "请说明登记在哪个点：--on-event 或 --pre-land（可以都写）",
+        );
     }
     Ok(list)
 }
