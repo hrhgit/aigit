@@ -44,7 +44,7 @@ pub const MAIN: &str = "refs/aigit/main";
 /// steps in `migrate.rs` go.
 const FORMAT: &str = "1";
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS changes(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL,
@@ -95,16 +95,24 @@ CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
-/// What `SCHEMA` is, in the 31 bits SQLite keeps for it (`user_version`).
-fn schema_mark() -> i64 {
-    (fnv(SCHEMA.as_bytes()) & 0x7fff_ffff) as i64
+/// What `SCHEMA` and the migration steps (`migrate.rs`) together are, in the
+/// 31 bits SQLite keeps for it (`user_version`).
+pub(crate) fn schema_mark() -> i64 {
+    let h = fnv_more(fnv(SCHEMA.as_bytes()), b"\0");
+    let h = crate::migrate::hash_steps(h);
+    (h & 0x7fff_ffff) as i64
 }
 
 /// FNV-1a: a stable hash, the same in every build.
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    fnv_more(0xcbf2_9ce4_8422_2325u64, bytes)
+}
+
+/// Continue an FNV-1a hash with more bytes.
+pub(crate) fn fnv_more(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// A column of JSON text, as the value it writes (`null` when it is none).

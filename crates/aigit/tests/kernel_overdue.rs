@@ -285,3 +285,56 @@ fn a_command_exit_with_nothing_due_writes_nothing() {
     lab.ok(&lab.repo(), &["queue", "ls"]);
     assert_eq!(data_version(&look), before, "said twice");
 }
+
+// 旧中心升级（含仅按 SCHEMA 文本算出的 user_version）：缺 queue.alarmed 时打开或外置插件退出都能补列并正常推进队列。
+#[test]
+fn old_center_without_alarmed_upgrades_on_open_and_external_exit() {
+    let lab = Lab::new("migrate-alarmed");
+    let (_w, _, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+
+    // Recreate `queue` without `alarmed` (pre-27a3b50 layout) while keeping the queued row,
+    // and stamp `user_version` with the SCHEMA-only mark (1180315261) to prove migration
+    // does not rely on SCHEMA text changing alone.
+    let conn = db(&lab);
+    conn.execute_batch(
+        "CREATE TABLE queue_old(
+           id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
+           message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+           detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
+           attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
+           files INTEGER);
+         INSERT INTO queue_old SELECT id, change_id, version, message, state, reason, detail,
+           candidate, main_at, attempts, enqueued, updated, files FROM queue;
+         DROP TABLE queue;
+         ALTER TABLE queue_old RENAME TO queue;
+         CREATE INDEX queue_state ON queue(state, id);
+         PRAGMA user_version=1180315261;",
+    )
+    .unwrap();
+    drop(conn);
+
+    // An external plugin command uses `overdue::look_at` on exit without having opened `Store`:
+    // it must fall back to `Store::open` (migrating `queue.alarmed`) and still kick the runner.
+    lab.plugin("noop", "exit 0");
+    let out = lab.run(&lab.repo(), &["noop"], &[], None);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+
+    // Verify the `alarmed` column was migrated immediately during `noop`'s exit path.
+    let conn = db(&lab);
+    let has_alarmed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='alarmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    assert!(has_alarmed, "queue.alarmed must be migrated");
+
+    lab.wait_until("migrated runner to land queued entry", || {
+        lab.entry(id)["state"] == "landed"
+    });
+    lab.settle();
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+}

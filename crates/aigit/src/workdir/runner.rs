@@ -117,9 +117,23 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
 /// when an alarm is due.
 pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
     let data_dir = common.join("aigit");
-    let look = match store {
-        Some(store) => overdue::look(&store.db),
-        None => overdue::look_at(&data_dir),
+    let opened;
+    let (store, look) = match store {
+        Some(store) => (Some(store), overdue::look(&store.db)),
+        None => match overdue::look_at(&data_dir) {
+            Ok(look) => (None, Ok(look)),
+            // Read-only `look_at` can fail on an older un-migrated DB (e.g.
+            // missing `queue.alarmed`): open once via `Store::open` to migrate.
+            Err(_) if data_dir.join("state.db").is_file() => match Store::open(common) {
+                Ok(s) => {
+                    opened = s;
+                    let look = overdue::look(&opened.db);
+                    (Some(&opened), look)
+                }
+                Err(e) => (None, Err(e)),
+            },
+            Err(e) => (None, Err(e)),
+        },
     };
     let look = look.unwrap_or_default();
     let reask = look.maybe_due() && overdue_now(common, store, look);
