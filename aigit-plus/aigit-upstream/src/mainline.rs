@@ -52,25 +52,60 @@ pub fn carries_dropped(run: &Runner, local: &str, server: &str) -> Result<Option
 }
 
 /// `commit` 里不在 `main` 上、带着落地说明行的提交（提交号）。
+///
+/// 照内核 `crates/aigit-core/src/git/mod.rs::trailers` 的口径读原始提交说明（`%B`）的
+/// 最后一段，不依赖 `git %(trailers)` 的启发式（单段说明或混有普通文字的末段会被
+/// `%(trailers)` 略过，但内核仍会认作落地）。
 pub fn landing_lines(run: &Runner, main: &str, commit: &str) -> Result<Vec<String>> {
     let range = format!("{main}..{commit}");
-    let format = "--format=%H%x00%(trailers:only,unfold)%x1e";
-    let text = run.git_ok(&["log", format, &range])?;
+    let out = run.git(&["log", "-z", "--format=%H%n%B", &range])?;
+    let out = out.checked(|| format!("git log -z --format=%H%n%B {range}"))?;
     let mut found = vec![];
-    for record in text.split('\x1e') {
-        let Some((id, trailers)) = record.trim_start().split_once('\0') else {
+    for record in out.records() {
+        let Some((id, body)) = record.split_once('\n') else {
             continue;
         };
-        let landing = trailers.lines().any(|line| {
-            line.split_once(':').is_some_and(|(key, _)| {
-                LANDING_KEYS
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(key.trim()))
-            })
-        });
-        if landing {
-            found.push(id.to_string());
+        if has_landing_trailer(body) {
+            found.push(id.trim().to_string());
         }
     }
     Ok(found)
+}
+
+/// 提交说明最后一段里有没有内核认作落地、撤回、退回的说明行。
+pub(crate) fn has_landing_trailer(message: &str) -> bool {
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    lines[start..].iter().any(|line| {
+        line.split_once(':').is_some_and(|(key, _)| {
+            LANDING_KEYS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key.trim()))
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_landing_trailer;
+
+    #[test]
+    fn landing_trailer_catches_single_and_mixed_paragraphs() {
+        assert!(has_landing_trailer(
+            "single paragraph\nAigit-Change: 0123456789abcdef\nAigit-Version: 0123456789abcdef"
+        ));
+        assert!(has_landing_trailer(
+            "subject\n\nline 1\nline 2\nline 3\nline 4\nAigit-Revert: 0123456789abcdef\n"
+        ));
+        assert!(has_landing_trailer(
+            "subject\n\naigit-rollback: 0123456789abcdef"
+        ));
+        assert!(!has_landing_trailer(
+            "subject\n\nAigit-Version: quoted above\n\nnormal last paragraph\n"
+        ));
+        assert!(!has_landing_trailer("normal commit message\n"));
+    }
 }

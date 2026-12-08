@@ -12,10 +12,10 @@ use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// 原样转给中心的请求。只读的和本机要用到的写操作；撤回、退回主干这一版不经这里。
-pub const FORWARDED: [&str; 12] = [
-    "publish", "close", "enqueue", "cancel", "entry", "show", "latest", "events", "main", "queue",
-    "changes", "status",
+/// 原样转给中心的请求。只读的和本机要用到的写操作（含带 `who` 的撤回/退回主干）。
+pub const FORWARDED: [&str; 13] = [
+    "publish", "close", "enqueue", "revert", "cancel", "entry", "show", "latest", "events", "main",
+    "queue", "changes", "status",
 ];
 
 pub struct Server {
@@ -28,22 +28,35 @@ fn fail(code: &str, message: impl Into<String>) -> Value {
 }
 
 impl Server {
-    /// 服务器上的仓库 `path`（可以是裸仓库）。
+    /// 服务器上的仓库 `path`（可以是裸仓库）。通过中心 `{"op":"main"}` 核对是否已初始化，
+    /// 不探测内核私有文件名。
     pub fn open(path: &Path) -> Result<Self> {
         let git = Git::discover(path, false)?;
-        if !git.data_dir.join("aigit.db").is_file() && !git.data_dir.is_dir() {
-            return crate::err(
-                "not_a_center",
-                format!(
-                    "{} 还不是 aigit 中心，先在那里运行 aigit init",
-                    path.display()
-                ),
-            );
+        let run = Runner::new(&git.common_dir);
+        Self::open_with_git(path, git, run)
+    }
+
+    /// 同 `open`，用指定的 `Runner` 调 aigit（测试用来指向刚编出来的 `aigit`）。
+    pub fn open_with(path: &Path, run: Runner) -> Result<Self> {
+        let git = Git::discover(path, false)?;
+        Self::open_with_git(path, git, run)
+    }
+
+    fn open_with_git(path: &Path, git: Git, run: Runner) -> Result<Self> {
+        let said = run.request(&json!({"op": "main"}));
+        if said["ok"] != true {
+            if said["error"] == "not_initialized" {
+                return crate::err(
+                    "not_a_center",
+                    format!(
+                        "{} 还不是 aigit 中心，先在那里运行 aigit init",
+                        path.display()
+                    ),
+                );
+            }
+            crate::machine::checked(said)?;
         }
-        Ok(Self {
-            run: Runner::new(&git.common_dir),
-            git,
-        })
+        Ok(Self { run, git })
     }
 
     pub fn mailbox(&self) -> Result<MailBox> {
@@ -81,17 +94,23 @@ impl Server {
     }
 
     fn hello(&self) -> Result<Value> {
-        // 先让中心对齐一次（主干和 main 分支），回答的才是现在的主干。
-        let main = self.run.request(&json!({"op": "main"}));
-        let main = main["main"].as_str().map(String::from);
-        let main = match main {
-            Some(m) => m,
+        // 先让中心对齐一次（主干和 main 分支），回答的才是现在的主干和合并规则指纹。
+        let info = self.run.request(&json!({"op": "main"}));
+        let main = match info["main"].as_str() {
+            Some(m) => m.to_string(),
             None => self.main_commit()?,
         };
+        let merge_rules = info["merge_rules"].clone();
         // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
         // 从头来过了（重建、从备份恢复），本机从头读。
         let last = self.run.aigit(&["plugin", "ls", "--json"])["last_event"].clone();
-        Ok(json!({"ok": true, "protocol": PROTOCOL, "main": main, "last_event": last}))
+        Ok(json!({
+            "ok": true,
+            "protocol": PROTOCOL,
+            "main": main,
+            "last_event": last,
+            "merge_rules": merge_rules,
+        }))
     }
 
     /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。

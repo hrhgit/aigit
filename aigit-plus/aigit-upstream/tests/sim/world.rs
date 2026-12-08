@@ -27,8 +27,7 @@ pub struct Sim {
 impl Sim {
     pub fn new(name: &str, machines: usize, seed: u64) -> Self {
         let w = World::new(name);
-        let mut server = Server::open(&w.server).unwrap();
-        server.run = runner(&w, &w.server);
+        let server = Server::open_with(&w.server, runner(&w, &w.server)).unwrap();
         let names = ["alpha", "beta", "gamma", "delta"];
         let ms: Vec<Mach> = (0..machines).map(|i| w.machine(names[i])).collect();
         let mains = ms.iter().map(|m| w.main_of(&m.repo)).collect();

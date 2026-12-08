@@ -46,6 +46,8 @@ impl Report {
 pub const MACHINE_KEY: &str = "machine";
 pub const LOCAL_SEQ: &str = "local_seq";
 pub const SERVER_SEQ: &str = "server_seq";
+pub const MERGE_RULES_KEY: &str = "merge_rules";
+pub const UPSTREAM_MERGE_RULES_KEY: &str = "upstream_merge_rules";
 
 impl Machine {
     pub fn open(start: &Path) -> Result<Self> {
@@ -103,6 +105,7 @@ impl Machine {
         }
         self.state.clear_alarm("protocol")?;
         self.server_main = hello["main"].as_str().map(String::from);
+        self.check_merge_rules(&hello)?;
         // 读事件的位置只是个记号：往下拿的东西都从服务器现在的状态重新拿。服务器
         // 的事件从头来过了（位置比它最后一个还大），就从头读。
         if hello["last_event"]
@@ -131,6 +134,31 @@ impl Machine {
 }
 
 impl Machine {
+    /// 比对本机和服务器的合并规则指纹（`merge.*` 配置和 `info/attributes`）：不一致记警报。
+    fn check_merge_rules(&self, hello: &Value) -> Result<()> {
+        let Some(server) = hello["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        self.state.set_meta(UPSTREAM_MERGE_RULES_KEY, server)?;
+        let info = self.run.request(&json!({"op": "main"}));
+        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty())
+            && self.state.meta(MACHINE_KEY)?.as_deref() != Some(id)
+        {
+            self.state.set_meta(MACHINE_KEY, id)?;
+        }
+        let Some(local) = info["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        self.state.set_meta(MERGE_RULES_KEY, local)?;
+        if local == server {
+            self.state.clear_alarm("merge_rules_mismatch")
+        } else {
+            let text = merge_rules_mismatch_text(local, server);
+            self.state
+                .alarm("merge_rules_mismatch", &text, aigit_plugin_kit::now())
+        }
+    }
+
     /// 配了上游，本机不落地靠的是 `aigit.preLand` 最后一个是这个插件：不是就记警报。
     fn check_installed(&self) -> Result<()> {
         let pre = self.git.config_all("aigit.preLand")?;
@@ -166,10 +194,19 @@ pub fn checked(v: Value) -> Result<Value> {
     }
 }
 
+/// 合并规则指纹不一致时的警报说明（`pass` 和 `status` 共用）。
+pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
+    format!(
+        "本机和服务器的合并规则指纹不同（本机 {local}，服务器 {server}）：检查两边的 merge.* 配置（如 aigit-mergedriver）和 info/attributes，免得两边算出的冲突不一样"
+    )
+}
+
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 14] = [
+    const KNOWN: [&str; 20] = [
         "not_found",
+        "not_initialized",
+        "not_a_center",
         "invalid",
         "stale",
         "closed",
@@ -183,6 +220,10 @@ fn leak(code: String) -> &'static str {
         "git",
         "aigit",
         "offline",
+        "reverted",
+        "not_on_main",
+        "empty",
+        "bad_name",
     ];
     KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

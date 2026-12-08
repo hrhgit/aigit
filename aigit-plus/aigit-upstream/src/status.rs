@@ -20,7 +20,7 @@ pub fn collect(git: &Git) -> Result<Value> {
         .map(|(kind, text, since)| json!({"kind": kind, "text": text, "since": since}))
         .collect();
     let requests: Vec<Value> = state
-        .requests(&["new", "sending", "sent", "denied"])?
+        .requests(&["new", "sending", "sent", "settling", "denied"])?
         .into_iter()
         .map(|r| {
             json!({"entry": r.entry, "change": r.change, "version": r.version, "state": r.state,
@@ -55,6 +55,34 @@ pub fn collect(git: &Git) -> Result<Value> {
         vec![]
     };
     let machine = crate::machine::resolve_machine_id(&state, &run)?;
+    let upstream_merge_rules = state
+        .meta(crate::machine::UPSTREAM_MERGE_RULES_KEY)?
+        .filter(|s| !s.is_empty());
+    let local_merge_rules = if remote.is_some() && upstream_merge_rules.is_some() {
+        let info = run.request(&json!({"op": "main"}));
+        info["merge_rules"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(state
+                .meta(crate::machine::MERGE_RULES_KEY)?
+                .filter(|s| !s.is_empty()))
+    } else {
+        state
+            .meta(crate::machine::MERGE_RULES_KEY)?
+            .filter(|s| !s.is_empty())
+    };
+    if let (Some(local), Some(server)) = (&local_merge_rules, &upstream_merge_rules) {
+        if local == server {
+            alarms.retain(|a| a["kind"] != "merge_rules_mismatch");
+        } else if !alarms.iter().any(|a| a["kind"] == "merge_rules_mismatch") {
+            alarms.push(json!({
+                "kind": "merge_rules_mismatch",
+                "text": crate::machine::merge_rules_mismatch_text(local, server),
+                "since": aigit_plugin_kit::now(),
+            }));
+        }
+    }
     Ok(json!({
         "ok": true,
         "remote": remote,
@@ -62,6 +90,8 @@ pub fn collect(git: &Git) -> Result<Value> {
         "main": run.rev(MAIN_REF)?,
         "upstream_main": run.rev(crate::up::UPSTREAM_MAIN)?,
         "machine": machine,
+        "merge_rules": local_merge_rules,
+        "upstream_merge_rules": upstream_merge_rules,
         "last_ok": state.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok()),
         "alarms": alarms,
         "requests": requests,
@@ -98,6 +128,7 @@ pub fn render(v: &Value) -> String {
             Some("new") => "还没送上去",
             Some("sending") => "送过、还没收到服务器的回答",
             Some("sent") => "在服务器上排队",
+            Some("settling") => "服务器已落，等本机收尾",
             _ => "服务器没落，等本机退回",
         };
         out.push(format!("落地请求 {}：{state}", r["entry"]));

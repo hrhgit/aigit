@@ -40,11 +40,11 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     for args in [&["status"][..], &["status", "--json"]] {
         run_into_closed_pipe(&w, &a.repo, args, None);
     }
-    // `pre-land` 输出拒绝决策 JSON 时也走 out::line，管道关闭后安静退出 141。
+    // `pre-land` 输出决策 JSON 时也走 out::line，管道关闭后安静退出 141。
     run_into_closed_pipe(
         &w,
         &a.repo,
         &["pre-land"],
-        Some(r#"{"reverts":"deadbeef"}"#),
+        Some(r#"{"entry":1,"reverts":"deadbeef"}"#),
     );
 }

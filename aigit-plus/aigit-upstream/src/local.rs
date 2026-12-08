@@ -7,7 +7,7 @@
 
 use crate::Result;
 use crate::mail::open_db;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -16,12 +16,14 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS up_dirty(change TEXT PRIMARY KEY);
 -- 每个本机改动上次送到服务器的那一版，关了没有。
 CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
--- 本机的落地请求：本机队列的号、版本，在服务器上的号和结果。
+-- 本机的落地/撤回/退回请求：本机队列的号、改动、版本、撤回目标、发起人，在服务器上的号和结果。
 CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
-    state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL);
+    state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
+    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '', who TEXT NOT NULL DEFAULT '');
 -- 被本机原位换掉、要到服务器上取消的旧排队请求。
 CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
-    version TEXT NOT NULL, server_entry INTEGER);
+    version TEXT NOT NULL, server_entry INTEGER,
+    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '');
 -- 别的机器的改动有了新的版本或关了，要拿进本机中心。
 CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
@@ -32,26 +34,59 @@ CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, res
 CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
 ";
 
-/// 一个落地请求。
+/// 一个落地、撤回或退回主干的请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub entry: i64,
     pub change: String,
     pub version: String,
+    /// 撤回单次落地时是主干上的落地提交号，否则为空。
+    pub reverts: String,
+    /// `revert --to` 时是退回目标提交号，否则为空。
+    pub rollback_to: String,
+    /// 发起撤回/退回时的三段名字 JSON（空字符串表示未记）。
+    pub who: String,
     /// `new` 还没送上去，`sending` 送过、还没收到回答（服务器上可能已经排着），
-    /// `sent` 在服务器上排着，`landed` 服务器落了，
-    /// `denied` 服务器没落（`reason` 是它的原因），`told` 已经照抄给本机。
+    /// `sent` 在服务器上排着，`settling` 服务器已落、等本机退回请求收尾，`landed` 服务器落了，
+    /// `denied` 服务器没落（`reason` 是它的原因），`told` 已经照抄给本机，`canceled` 已取消。
     pub state: String,
     pub server_entry: Option<i64>,
     pub reason: String,
 }
 
-/// 被本机原位换掉、要到服务器上取消的旧排队请求。
+impl Request {
+    pub fn is_revert(&self) -> bool {
+        !self.reverts.is_empty()
+    }
+
+    pub fn is_rollback(&self) -> bool {
+        !self.rollback_to.is_empty()
+    }
+
+    pub fn is_land(&self) -> bool {
+        self.reverts.is_empty() && self.rollback_to.is_empty()
+    }
+}
+
+/// 落地前程序记下一条请求时传入的参数（统一覆盖普通落地、单次撤回和退回主干）。
+#[derive(Debug, Clone, Copy)]
+pub struct Ask<'a> {
+    pub entry: i64,
+    pub change: &'a str,
+    pub version: &'a str,
+    pub reverts: &'a str,
+    pub rollback_to: &'a str,
+    pub who: &'a str,
+}
+
+/// 被本机原位换掉或送出未获答复后取消、要到服务器上取消的旧排队请求。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Superseded {
     pub id: i64,
     pub change: String,
     pub version: String,
+    pub reverts: String,
+    pub rollback_to: String,
     pub server_entry: Option<i64>,
 }
 
@@ -59,9 +94,50 @@ pub struct State {
     pub db: Connection,
 }
 
+const REQUEST_COLS: &str =
+    "entry, change, version, state, server_entry, reason, reverts, rollback_to, who";
+
+fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols.iter().any(|c| c == col))
+}
+
+/// 旧版 `state.db` 升级加列：先只读检查，缺列时在 `BEGIN IMMEDIATE` 事务内幂等补齐。
+fn migrate(db: &Connection) -> Result<()> {
+    const ADDED: [(&str, &str, &str); 5] = [
+        ("requests", "reverts", "TEXT NOT NULL DEFAULT ''"),
+        ("requests", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
+        ("requests", "who", "TEXT NOT NULL DEFAULT ''"),
+        ("superseded", "reverts", "TEXT NOT NULL DEFAULT ''"),
+        ("superseded", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    let mut missing = false;
+    for (table, col, _) in ADDED {
+        if !has_column(db, table, col)? {
+            missing = true;
+            break;
+        }
+    }
+    if !missing {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    for (table, col, ty) in ADDED {
+        if !has_column(&tx, table, col)? {
+            tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
+        migrate(&db)?;
         Ok(Self { db })
     }
 
@@ -146,8 +222,8 @@ impl State {
     }
 
     pub fn request(&self, entry: i64) -> Result<Option<Request>> {
-        let sql = "SELECT entry, change, version, state, server_entry, reason FROM requests WHERE entry=?1";
-        Ok(self.db.query_row(sql, [entry], read_request).optional()?)
+        let sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE entry=?1");
+        Ok(self.db.query_row(&sql, [entry], read_request).optional()?)
     }
 
     pub fn requests(&self, states: &[&str]) -> Result<Vec<Request>> {
@@ -156,9 +232,8 @@ impl State {
             .map(|s| format!("'{s}'"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!(
-            "SELECT entry, change, version, state, server_entry, reason FROM requests WHERE state IN ({list}) ORDER BY entry"
-        );
+        let sql =
+            format!("SELECT {REQUEST_COLS} FROM requests WHERE state IN ({list}) ORDER BY entry");
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map([], read_request)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -167,61 +242,73 @@ impl State {
     /// 落地前程序问到的请求：新的，或者换了版本的，记成 `new`。
     /// 换掉还在等服务器结果的旧版本时，清掉旧的 `server_entry` 并记进 `superseded`，
     /// 下次同步到服务器上取消，免得旧版还能落地。
-    pub fn ask(&self, entry: i64, change: &str, version: &str) -> Result<Request> {
+    pub fn ask(&self, ask: Ask<'_>) -> Result<Request> {
         let tx = self.db.unchecked_transaction()?;
-        let old = tx
-            .query_row(
-                "SELECT entry, change, version, state, server_entry, reason FROM requests WHERE entry=?1",
-                [entry],
-                read_request,
-            )
-            .optional()?;
-        let fresh = old
-            .as_ref()
-            .is_none_or(|r| r.version != version || r.change != change);
+        let sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE entry=?1");
+        let old = tx.query_row(&sql, [ask.entry], read_request).optional()?;
+        let fresh = old.as_ref().is_none_or(|r| {
+            r.version != ask.version
+                || r.change != ask.change
+                || r.reverts != ask.reverts
+                || r.rollback_to != ask.rollback_to
+        });
         if fresh {
             if let Some(old) = &old
                 && matches!(old.state.as_str(), "new" | "sending" | "sent")
             {
                 tx.execute(
-                    "INSERT INTO superseded(change, version, server_entry) VALUES(?1, ?2, ?3)",
-                    params![old.change, old.version, old.server_entry],
+                    "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![old.change, old.version, old.server_entry, old.reverts, old.rollback_to],
                 )?;
             }
             tx.execute(
-                "INSERT INTO requests(entry, change, version, state, server_entry, updated) VALUES(?1, ?2, ?3, 'new', NULL, ?4)
+                "INSERT INTO requests(entry, change, version, state, server_entry, updated, reverts, rollback_to, who)
+                 VALUES(?1, ?2, ?3, 'new', NULL, ?4, ?5, ?6, ?7)
                  ON CONFLICT(entry) DO UPDATE SET change=excluded.change, version=excluded.version,
-                 state='new', server_entry=NULL, reason='', updated=excluded.updated",
-                params![entry, change, version, aigit_plugin_kit::now()],
+                 state='new', server_entry=NULL, reason='', updated=excluded.updated,
+                 reverts=excluded.reverts, rollback_to=excluded.rollback_to, who=excluded.who",
+                params![
+                    ask.entry,
+                    ask.change,
+                    ask.version,
+                    aigit_plugin_kit::now(),
+                    ask.reverts,
+                    ask.rollback_to,
+                    ask.who,
+                ],
             )?;
         }
         tx.commit()?;
-        Ok(self.request(entry)?.expect("just written"))
+        Ok(self.request(ask.entry)?.expect("just written"))
     }
 
     pub fn note_superseded(
         &self,
         change: &str,
         version: &str,
+        reverts: &str,
+        rollback_to: &str,
         server_entry: Option<i64>,
     ) -> Result<()> {
         self.db.execute(
-            "INSERT INTO superseded(change, version, server_entry) VALUES(?1, ?2, ?3)",
-            params![change, version, server_entry],
+            "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![change, version, server_entry, reverts, rollback_to],
         )?;
         Ok(())
     }
 
     pub fn superseded(&self) -> Result<Vec<Superseded>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT id, change, version, server_entry FROM superseded ORDER BY id")?;
+        let mut stmt = self.db.prepare(
+            "SELECT id, change, version, server_entry, reverts, rollback_to FROM superseded ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(Superseded {
                 id: r.get(0)?,
                 change: r.get(1)?,
                 version: r.get(2)?,
                 server_entry: r.get(3)?,
+                reverts: r.get(4)?,
+                rollback_to: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -311,5 +398,70 @@ fn read_request(r: &rusqlite::Row) -> rusqlite::Result<Request> {
         state: r.get(3)?,
         server_entry: r.get(4)?,
         reason: r.get(5)?,
+        reverts: r.get(6)?,
+        rollback_to: r.get(7)?,
+        who: r.get(8)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归 #38：旧版 `state.db` 缺 `reverts`/`rollback_to`/`who` 列时，`State::open` 自动迁移且保留旧行。
+    #[test]
+    fn old_state_db_migrates_requests_and_superseded_columns() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-mig-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let up = root.join("upstream");
+        std::fs::create_dir_all(&up).unwrap();
+        let db = Connection::open(up.join("state.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE up_dirty(change TEXT PRIMARY KEY);
+             CREATE TABLE sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
+                 state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL);
+             CREATE TABLE superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
+                 version TEXT NOT NULL, server_entry INTEGER);
+             CREATE TABLE down_dirty(change TEXT PRIMARY KEY);
+             CREATE TABLE imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
+             INSERT INTO requests(entry, change, version, state, server_entry, reason, updated)
+                 VALUES(1, 'cccccccc', 'vvvvvvvv', 'sent', 9, '', 100);
+             INSERT INTO superseded(change, version, server_entry) VALUES('cccccccc', 'oldver', 8);",
+        )
+        .unwrap();
+        drop(db);
+
+        let st = State::open(&root).unwrap();
+        let old = st.request(1).unwrap().expect("旧请求行保留");
+        assert_eq!(old.state, "sent");
+        assert_eq!(old.reverts, "");
+        assert_eq!(old.rollback_to, "");
+        assert_eq!(old.who, "");
+        let sup = st.superseded().unwrap();
+        assert_eq!(sup.len(), 1);
+        assert_eq!(sup[0].reverts, "");
+        assert_eq!(sup[0].rollback_to, "");
+
+        let added = st
+            .ask(Ask {
+                entry: 2,
+                change: "cccccccc",
+                version: "vvvvvvvv",
+                reverts: "landing123",
+                rollback_to: "",
+                who: r#"{"name":"beta"}"#,
+            })
+            .unwrap();
+        assert_eq!(added.reverts, "landing123");
+        assert_eq!(added.who, r#"{"name":"beta"}"#);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
