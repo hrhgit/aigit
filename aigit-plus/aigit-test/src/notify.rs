@@ -253,6 +253,11 @@ pub fn send_tell(
     why_not(target, tell(repo, target, TELL_KEY, &args, paths))
 }
 
+/// Key under which `tests_gone` non-todo notes are stored for `block_name`.
+pub fn gone_key(block_name: &str) -> String {
+    format!("{GONE_TELL_PREFIX}:{block_name}")
+}
+
 /// Send a non-todo note (`aigit agent tell` without `--todo`) to `target` when
 /// previously passing tests disappeared or were skipped.
 ///
@@ -265,11 +270,31 @@ pub fn send_gone_note(
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
+    send_gone_note_key(repo, target, &gone_key(block_name), text, paths)
+}
+
+/// Send a non-todo `tests_gone` note under an explicit `key`.
+pub fn send_gone_note_key(
+    repo: &Repo,
+    target: &Target,
+    key: &str,
+    text: &str,
+    paths: &[String],
+) -> Result<(), &'static str> {
     if paths.is_empty() {
         return Err("no_paths");
     }
-    let key = format!("{GONE_TELL_PREFIX}:{block_name}");
-    why_not(target, tell(repo, target, &key, &["--text", text], paths))
+    why_not(target, tell(repo, target, key, &["--text", text], paths))
+}
+
+/// Clear any previously delivered `aigit-agent` message under `key` on `target`.
+pub fn clear_key(repo: &Repo, target: &Target, key: &str) {
+    tell(repo, target, key, &["--clear"], &[]);
+}
+
+/// Clear a previously delivered `aigit-test` message on `target`.
+pub fn clear_tell(repo: &Repo, target: &Target) {
+    clear_key(repo, target, TELL_KEY);
 }
 
 /// Clear a previously delivered `aigit-test` message on `target`, or replace it with
@@ -282,7 +307,7 @@ pub fn clear_or_update_tell(
     main: &str,
 ) {
     if remaining_texts.is_empty() {
-        tell(repo, target, TELL_KEY, &["--clear"], &[]);
+        clear_tell(repo, target);
     } else {
         let joined = remaining_texts.join("\n\n---\n\n");
         let _ = send_tell(repo, target, &joined, remaining_paths, main);

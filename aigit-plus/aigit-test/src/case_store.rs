@@ -8,9 +8,11 @@
 //!   nothing changed).
 
 use crate::Result;
+use crate::gone_store::list_block_gone_targets_tx;
+pub use crate::gone_store::{GoneAlarm, GoneHeld, GoneTarget};
 use crate::junit::{CaseStatus, TestCase};
 use crate::state::StateDb;
-use rusqlite::params;
+use rusqlite::{Transaction, params};
 use std::collections::{HashMap, HashSet};
 
 /// One stored test case in `test_cases`.
@@ -26,37 +28,6 @@ pub struct SyncStats {
     pub inserted: usize,
     pub updated: usize,
     pub deleted: usize,
-}
-
-/// Undelivered `tests_gone` author note held for `aigit test status`.
-#[derive(Debug, Clone)]
-pub struct GoneHeld {
-    pub dir: Option<String>,
-    pub change: Option<String>,
-    pub paths: Vec<String>,
-    pub text: String,
-    pub reason: String,
-}
-
-/// One persisted `tests_gone` alarm in `gone_alarms`.
-#[derive(Debug, Clone)]
-pub struct GoneAlarm {
-    pub id: i64,
-    pub block_key: String,
-    pub display_name: String,
-    pub commit_sha: String,
-    pub text: String,
-    pub gone_tests: Vec<String>,
-    pub skipped_tests: Vec<String>,
-    pub added_tests: Vec<String>,
-    pub created_at: i64,
-    pub held_text: Option<String>,
-    pub held_reason: Option<String>,
-    pub held_paths: Vec<String>,
-    pub held_dir: Option<String>,
-    pub held_change: Option<String>,
-    pub told_dir: Option<String>,
-    pub told_change: Option<String>,
 }
 
 impl StateDb {
@@ -87,73 +58,19 @@ impl StateDb {
         prev: &HashMap<String, StoredTestCase>,
         curr: &[TestCase],
     ) -> Result<SyncStats> {
-        let mut stats = SyncStats::default();
-        let mut seen: HashSet<&str> = HashSet::with_capacity(curr.len());
-        let mut to_upsert: Vec<&TestCase> = Vec::new();
-        for case in curr {
-            seen.insert(case.name.as_str());
-            match prev.get(&case.name) {
-                None => {
-                    stats.inserted += 1;
-                    to_upsert.push(case);
-                }
-                Some(old) if old.status != case.status || old.file != case.file => {
-                    stats.updated += 1;
-                    to_upsert.push(case);
-                }
-                Some(_) => {}
-            }
+        let tx = self.conn().unchecked_transaction()?;
+        let stats = sync_test_cases_tx(&tx, block_key, prev, curr)?;
+        if stats.inserted > 0 || stats.updated > 0 || stats.deleted > 0 {
+            tx.commit()?;
         }
-        let to_delete: Vec<&str> = prev
-            .keys()
-            .filter(|name| !seen.contains(name.as_str()))
-            .map(String::as_str)
-            .collect();
-        stats.deleted = to_delete.len();
-
-        if to_upsert.is_empty() && to_delete.is_empty() {
-            return Ok(stats);
-        }
-
-        let ts = crate::now();
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
-        if !to_delete.is_empty() {
-            let mut del =
-                tx.prepare("DELETE FROM test_cases WHERE block_key=?1 AND test_name=?2")?;
-            for name in to_delete {
-                del.execute(params![block_key, name])?;
-            }
-        }
-        if !to_upsert.is_empty() {
-            let mut ins = tx.prepare(
-                "INSERT INTO test_cases(block_key, test_name, status, file, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(block_key, test_name) DO UPDATE SET
-                   status=excluded.status,
-                   file=excluded.file,
-                   updated_at=excluded.updated_at",
-            )?;
-            for case in to_upsert {
-                ins.execute(params![
-                    block_key,
-                    case.name,
-                    case.status.as_str(),
-                    case.file,
-                    ts,
-                ])?;
-            }
-        }
-        tx.commit()?;
         Ok(stats)
     }
 
     /// Record the main commit whose JUnit report last synced `test_cases`.
     pub fn set_block_cases_commit(&self, block_key: &str, commit: &str) -> Result<()> {
-        self.conn().execute(
-            "UPDATE block_state SET cases_commit=?1 WHERE block_key=?2",
-            params![commit, block_key],
-        )?;
+        let tx = self.conn().unchecked_transaction()?;
+        set_block_cases_commit_tx(&tx, block_key, commit)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -161,143 +78,102 @@ impl StateDb {
     /// `test_cases`, `gone_alarms`, `read_sets`, `uncovered`).
     pub fn delete_block(&self, block_key: &str) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        for table in [
-            "block_state",
-            "test_cases",
-            "gone_alarms",
-            "read_sets",
-            "uncovered",
-        ] {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE block_key=?1"),
-                [block_key],
-            )?;
-        }
+        delete_block_tx(&tx, block_key)?;
         tx.commit()?;
         Ok(())
     }
+}
 
-    /// Record a new `tests_gone` alarm (and optional undelivered note for `held`)
-    /// and prune expired alarms older than `cutoff`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_gone_alarm(
-        &self,
-        block_key: &str,
-        display_name: &str,
-        commit_sha: &str,
-        text: &str,
-        gone_tests: &[String],
-        skipped_tests: &[String],
-        added_tests: &[String],
-        held: Option<&GoneHeld>,
-        cutoff: i64,
-    ) -> Result<()> {
-        let held_paths = held
-            .map(|h| serde_json::to_string(&h.paths))
-            .transpose()?
-            .unwrap_or_else(|| "[]".to_string());
-        self.conn().execute(
-            "INSERT INTO gone_alarms(
-                block_key, display_name, commit_sha, text,
-                gone_tests, skipped_tests, added_tests, created_at,
-                held_text, held_reason, held_paths, held_dir, held_change
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                block_key,
-                display_name,
-                commit_sha,
-                text,
-                serde_json::to_string(gone_tests)?,
-                serde_json::to_string(skipped_tests)?,
-                serde_json::to_string(added_tests)?,
-                crate::now(),
-                held.map(|h| h.text.as_str()),
-                held.map(|h| h.reason.as_str()),
-                held_paths,
-                held.and_then(|h| h.dir.as_deref()),
-                held.and_then(|h| h.change.as_deref()),
-            ],
-        )?;
-        let _ = self
-            .conn()
-            .execute("DELETE FROM gone_alarms WHERE created_at < ?1", [cutoff]);
-        Ok(())
-    }
-
-    /// List active `tests_gone` alarms created at or after `cutoff`.
-    pub fn list_gone_alarms(&self, cutoff: i64) -> Result<Vec<GoneAlarm>> {
-        let mut stmt = self.conn().prepare(
-            "SELECT id, block_key, display_name, commit_sha, text,
-                    gone_tests, skipped_tests, added_tests, created_at,
-                    held_text, held_reason, held_paths, held_dir, held_change,
-                    told_dir, told_change
-             FROM gone_alarms
-             WHERE created_at >= ?1
-             ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([cutoff], |r| {
-            let gone_raw: String = r.get(5)?;
-            let skip_raw: String = r.get(6)?;
-            let add_raw: String = r.get(7)?;
-            let held_paths_raw: String = r.get(11)?;
-            Ok(GoneAlarm {
-                id: r.get(0)?,
-                block_key: r.get(1)?,
-                display_name: r.get(2)?,
-                commit_sha: r.get(3)?,
-                text: r.get(4)?,
-                gone_tests: serde_json::from_str(&gone_raw).unwrap_or_default(),
-                skipped_tests: serde_json::from_str(&skip_raw).unwrap_or_default(),
-                added_tests: serde_json::from_str(&add_raw).unwrap_or_default(),
-                created_at: r.get(8)?,
-                held_text: r.get(9)?,
-                held_reason: r.get(10)?,
-                held_paths: serde_json::from_str(&held_paths_raw).unwrap_or_default(),
-                held_dir: r.get(12)?,
-                held_change: r.get(13)?,
-                told_dir: r.get(14)?,
-                told_change: r.get(15)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Delete any `tests_gone` alarms for `block_key` whose disappeared/skipped
-    /// tests are all passing again in `curr`.
-    pub fn resolve_restored_gone_alarms(&self, block_key: &str, curr: &[TestCase]) -> Result<()> {
-        let passing: HashSet<&str> = curr
-            .iter()
-            .filter(|c| c.status == CaseStatus::Pass)
-            .map(|c| c.name.as_str())
-            .collect();
-        let mut stmt = self
-            .conn()
-            .prepare("SELECT id, gone_tests, skipped_tests FROM gone_alarms WHERE block_key=?1")?;
-        let mut to_remove = Vec::new();
-        let mut rows = stmt.query([block_key])?;
-        while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let gone: Vec<String> =
-                serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
-            let skipped: Vec<String> =
-                serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
-            if (!gone.is_empty() || !skipped.is_empty())
-                && gone
-                    .iter()
-                    .chain(&skipped)
-                    .all(|t| passing.contains(t.as_str()))
-            {
-                to_remove.push(id);
+pub(crate) fn sync_test_cases_tx(
+    tx: &Transaction<'_>,
+    block_key: &str,
+    prev: &HashMap<String, StoredTestCase>,
+    curr: &[TestCase],
+) -> Result<SyncStats> {
+    let mut stats = SyncStats::default();
+    let mut seen: HashSet<&str> = HashSet::with_capacity(curr.len());
+    let mut to_upsert: Vec<&TestCase> = Vec::new();
+    for case in curr {
+        seen.insert(case.name.as_str());
+        match prev.get(&case.name) {
+            None => {
+                stats.inserted += 1;
+                to_upsert.push(case);
             }
+            Some(old) if old.status != case.status || old.file != case.file => {
+                stats.updated += 1;
+                to_upsert.push(case);
+            }
+            Some(_) => {}
         }
-        drop(rows);
-        drop(stmt);
-        for id in to_remove {
-            self.conn()
-                .execute("DELETE FROM gone_alarms WHERE id=?1", [id])?;
-        }
-        Ok(())
     }
+    let to_delete: Vec<&str> = prev
+        .keys()
+        .filter(|name| !seen.contains(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    stats.deleted = to_delete.len();
+    if to_upsert.is_empty() && to_delete.is_empty() {
+        return Ok(stats);
+    }
+    let ts = crate::now();
+    if !to_delete.is_empty() {
+        let mut del = tx.prepare("DELETE FROM test_cases WHERE block_key=?1 AND test_name=?2")?;
+        for name in to_delete {
+            del.execute(params![block_key, name])?;
+        }
+    }
+    if !to_upsert.is_empty() {
+        let mut ins = tx.prepare(
+            "INSERT INTO test_cases(block_key, test_name, status, file, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(block_key, test_name) DO UPDATE SET
+               status=excluded.status,
+               file=excluded.file,
+               updated_at=excluded.updated_at",
+        )?;
+        for case in to_upsert {
+            ins.execute(params![
+                block_key,
+                case.name,
+                case.status.as_str(),
+                case.file,
+                ts,
+            ])?;
+        }
+    }
+    Ok(stats)
+}
+
+pub(crate) fn set_block_cases_commit_tx(
+    tx: &Transaction<'_>,
+    block_key: &str,
+    commit: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE block_state SET cases_commit=?1 WHERE block_key=?2",
+        params![commit, block_key],
+    )?;
+    Ok(())
+}
+
+/// Delete all rows for `block_key` and return every previously told
+/// `tests_gone` target whose agent note must now be `--clear`ed.
+pub(crate) fn delete_block_tx(tx: &Transaction<'_>, block_key: &str) -> Result<Vec<GoneTarget>> {
+    let targets = list_block_gone_targets_tx(tx, block_key)?;
+    for table in [
+        "block_state",
+        "test_cases",
+        "gone_alarms",
+        "read_sets",
+        "uncovered",
+    ] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE block_key=?1"),
+            [block_key],
+        )?;
+    }
+    Ok(targets)
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::Serialize;
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
@@ -187,6 +189,10 @@ impl StateDb {
         &self.conn
     }
 
+    pub(crate) fn immediate_tx(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+    }
+
     /// Open `state.db` read-only if it exists, without running WAL/DDL
     /// migrations or competing for SQLite write locks during `status`.
     ///
@@ -277,44 +283,9 @@ impl StateDb {
     }
 
     pub fn upsert_block(&self, b: &BlockRecord) -> Result<()> {
-        let marks = (1..=28)
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("INSERT OR REPLACE INTO block_state({BLOCK_COLUMNS}) VALUES({marks})");
-        self.conn.execute(
-            &sql,
-            params![
-                b.block_key,
-                b.display_name,
-                b.last_passed_commit,
-                b.last_tested_commit,
-                b.state,
-                b.first_failed_commit,
-                b.last_good_commit,
-                b.culprit_commit,
-                b.culprit_change,
-                b.culprit_dir,
-                i64::from(b.culprit_external),
-                b.told_dir,
-                b.subsequent_failures as i64,
-                i64::from(b.timed_out),
-                b.output_tail,
-                b.alarm_text,
-                b.alarm_since,
-                b.held_text,
-                b.held_reason,
-                serde_json::to_string(&b.held_paths)?,
-                b.held_since,
-                b.updated_at,
-                serde_json::to_string(&b.failed_tests)?,
-                b.report_error,
-                b.report_error_since,
-                b.told_change,
-                serde_json::to_string(&b.failed_files)?,
-                b.cases_commit,
-            ],
-        )?;
+        let tx = self.immediate_tx()?;
+        upsert_block_tx(&tx, b)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -382,6 +353,56 @@ impl StateDb {
             .execute("DELETE FROM cache WHERE cache_key=?1", [cache_key])?;
         Ok(())
     }
+}
+
+pub(crate) fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        [key, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<()> {
+    let marks = (1..=28)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("INSERT OR REPLACE INTO block_state({BLOCK_COLUMNS}) VALUES({marks})");
+    tx.execute(
+        &sql,
+        params![
+            b.block_key,
+            b.display_name,
+            b.last_passed_commit,
+            b.last_tested_commit,
+            b.state,
+            b.first_failed_commit,
+            b.last_good_commit,
+            b.culprit_commit,
+            b.culprit_change,
+            b.culprit_dir,
+            i64::from(b.culprit_external),
+            b.told_dir,
+            b.subsequent_failures as i64,
+            i64::from(b.timed_out),
+            b.output_tail,
+            b.alarm_text,
+            b.alarm_since,
+            b.held_text,
+            b.held_reason,
+            serde_json::to_string(&b.held_paths)?,
+            b.held_since,
+            b.updated_at,
+            serde_json::to_string(&b.failed_tests)?,
+            b.report_error,
+            b.report_error_since,
+            b.told_change,
+            serde_json::to_string(&b.failed_files)?,
+            b.cases_commit,
+        ],
+    )?;
+    Ok(())
 }
 
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {

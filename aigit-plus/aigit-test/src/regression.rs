@@ -11,7 +11,7 @@ use crate::case_store::{GoneHeld, StoredTestCase};
 use crate::config::TestUnit;
 use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
-use crate::notify;
+use crate::notify::{self, Target};
 use crate::state::StateDb;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -133,21 +133,51 @@ pub fn failed_tests_for_run(
     Ok((diff.failed_for_report().to_vec(), diff.failed_files))
 }
 
-/// Process a passing run's parsed JUnit report: detect disappeared/skipped tests,
-/// notify the landing author with a non-todo note, record a `tests_gone` alarm,
-/// clear any restored alarms, and incrementally sync `test_cases`.
-pub fn handle_passing_report(
+/// How a newly detected `tests_gone` note should be delivered after round commit.
+pub enum GoneDelivery {
+    Send {
+        target: Target,
+        display_dir: String,
+        change: String,
+        text: String,
+        paths: Vec<String>,
+    },
+    Hold(GoneHeld),
+}
+
+/// Staged `tests_gone` alarm to persist inside the atomic round transaction.
+pub struct GonePlan {
+    pub display_name: String,
+    pub culprit: String,
+    pub alarm_text: String,
+    pub gone: Vec<String>,
+    pub skipped: Vec<String>,
+    pub added: Vec<String>,
+    pub delivery: GoneDelivery,
+}
+
+/// Staged JUnit updates for a passing unit, committed atomically at round end.
+pub struct PassingReportPlan {
+    pub block_key: String,
+    pub prev: HashMap<String, StoredTestCase>,
+    pub curr: Vec<TestCase>,
+    pub gone: Option<GonePlan>,
+}
+
+/// Plan updates for a passing run's JUnit report without mutating `state.db`
+/// or calling `aigit agent tell` yet. Bisect probes (when batched landings
+/// hid the culprit) run here while leaving `test_cases` and `gone_alarms`
+/// untouched until the whole round commits atomically.
+pub fn plan_passing_report(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
     prev_passed_commit: Option<&str>,
     main_commit: &str,
-    curr: &[TestCase],
-) -> Result<()> {
+    curr: Vec<TestCase>,
+) -> Result<PassingReportPlan> {
     let prev = ctx.db.list_test_cases(&unit.key)?;
-    ctx.db.resolve_restored_gone_alarms(&unit.key, curr)?;
-    let diff = diff_cases(&prev, curr);
-
-    if diff.has_regression() {
+    let diff = diff_cases(&prev, &curr);
+    let gone = if diff.has_regression() {
         let culprit = find_gone_culprit(
             ctx,
             unit,
@@ -165,32 +195,34 @@ pub fn handle_passing_report(
             &diff.skipped,
             &diff.added,
         );
-        let held = tell_gone_author(ctx, unit, &culprit, &note_text, &diff.gone_files);
-        let cutoff = crate::now() - i64::from(ctx.config.gone_days) * 86400;
-        ctx.db.add_gone_alarm(
-            &unit.key,
-            &unit.name,
-            &culprit,
-            &alarm_text,
-            &diff.gone,
-            &diff.skipped,
-            &diff.added,
-            held.as_ref(),
-            cutoff,
-        )?;
-    }
-
-    ctx.db.sync_test_cases(&unit.key, &prev, curr)?;
-    Ok(())
+        let delivery = plan_gone_delivery(ctx, unit, &culprit, note_text, &diff.gone_files);
+        Some(GonePlan {
+            display_name: unit.name.clone(),
+            culprit,
+            alarm_text,
+            gone: diff.gone,
+            skipped: diff.skipped,
+            added: diff.added,
+            delivery,
+        })
+    } else {
+        None
+    };
+    Ok(PassingReportPlan {
+        block_key: unit.key.clone(),
+        prev,
+        curr,
+        gone,
+    })
 }
 
-fn tell_gone_author(
+fn plan_gone_delivery(
     ctx: &EvalCtx<'_>,
     unit: &TestUnit,
     culprit: &str,
-    text: &str,
+    text: String,
     junit_files: &[String],
-) -> Option<GoneHeld> {
+) -> GoneDelivery {
     let mut paths: BTreeSet<String> = ctx
         .repo
         .commit_paths(culprit)
@@ -205,39 +237,42 @@ fn tell_gone_author(
 
     let msg = ctx.repo.commit_message(culprit).unwrap_or_default();
     let Some(change) = trailers(&msg, "Aigit-Change").pop() else {
-        return Some(GoneHeld {
+        return GoneDelivery::Hold(GoneHeld {
             dir: None,
             change: None,
             paths,
-            text: text.to_string(),
+            text,
             reason: "external_commit".to_string(),
         });
     };
     let target = match notify::target_of(ctx.repo, &change) {
         Ok(t) => t,
         Err(reason) => {
-            return Some(GoneHeld {
+            return GoneDelivery::Hold(GoneHeld {
                 dir: None,
                 change: Some(change),
                 paths,
-                text: text.to_string(),
+                text,
                 reason: reason.to_string(),
             });
         }
     };
-    let display_dir = match &target.via {
-        Some(_) => target.dir.split_once(':').map_or("", |(_, p)| p),
-        None => &target.dir,
-    };
-    match notify::send_gone_note(ctx.repo, &target, &unit.name, text, &paths) {
-        Ok(()) => None,
-        Err(reason) => Some(GoneHeld {
-            dir: Some(display_dir.to_string()),
+    let display_dir = crate::deliver::display_dir(&target);
+    if paths.is_empty() {
+        return GoneDelivery::Hold(GoneHeld {
+            dir: Some(display_dir),
             change: Some(change),
             paths,
-            text: text.to_string(),
-            reason: reason.to_string(),
-        }),
+            text,
+            reason: "no_paths".to_string(),
+        });
+    }
+    GoneDelivery::Send {
+        target,
+        display_dir,
+        change,
+        text,
+        paths,
     }
 }
 

@@ -2,6 +2,7 @@
 //! and foreground `run [--all]` entrypoint.
 
 use crate::config::{Config, Mode};
+use crate::deliver;
 use crate::engine::{self, RunOpts, RunReport};
 use crate::git::Repo;
 use crate::state::{StateDb, WorkerLock, is_worker_locked};
@@ -69,8 +70,9 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
     Ok(Some((config, main, db)))
 }
 
-/// Read-only post-drop check for whether main still needs testing, without
-/// opening `state.db` writable or quarantining outside `worker.lock`.
+/// Read-only post-drop check for whether main still needs testing or pending
+/// notifications remain from a prior crash, without opening `state.db` writable
+/// or quarantining outside `worker.lock`.
 fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     let config = Config::load(repo)?;
     if !config.is_active() {
@@ -79,11 +81,14 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     let Some(main) = repo.main_commit()? else {
         return Ok(None);
     };
-    let last_tested = match StateDb::open_if_exists(&repo.state_dir)? {
-        Some(db) => db.get_meta("last_tested")?,
-        None => None,
+    let (last_tested, has_pending) = match StateDb::open_if_exists(&repo.state_dir)? {
+        Some(db) => (
+            db.get_meta("last_tested")?,
+            deliver::has_pending_tells(&db)?,
+        ),
+        None => (None, false),
     };
-    Ok((last_tested.as_deref() != Some(main.as_str())).then_some(main))
+    Ok((has_pending || last_tested.as_deref() != Some(main.as_str())).then_some(main))
 }
 
 /// Background worker loop: holds `worker.lock`, tests latest `refs/aigit/main`
@@ -94,6 +99,9 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
             return Ok(());
         };
         let tested = (|| -> Result<()> {
+            if let (Ok(config), Ok(db)) = (Config::load(repo), StateDb::open(&repo.state_dir)) {
+                deliver::flush_pending_tells(repo, &db, &config)?;
+            }
             while let Some((config, main, db)) = untested(repo)? {
                 engine::test_commit(repo, &db, &config, &main, RunOpts::default())?;
             }
