@@ -118,44 +118,51 @@ pub(crate) fn record(
     Ok(Some(said))
 }
 
-/// Tree-entry fast path for `carried_in` (`reverse = true`) and `on_main`
-/// (`reverse = false`). Returns `Some(answer)` when comparing the blob mode+OID
-/// of every changed path is conclusive without spawning `git merge-tree`.
-fn quick_check(
+/// Tree-entry fast path for `is_merge_noop(base, ours, target)` — whether
+/// `merge3(base, ours, target)` succeeds cleanly with `tree == target`, where
+/// `paths` is the exact diff of `base` vs `ours`.
+///
+/// Only returns `Some(answer)` when the answer is guaranteed to match
+/// `git merge-tree` (`merge-ort`), accounting for file renames, directory
+/// renames, and `merge.renormalize`; otherwise returns `None` to fall back
+/// to `merge3`.
+fn quick_noop(
     store: &Store,
-    before: &str,
-    after: &str,
+    base: &str,
+    ours: &str,
     target: &str,
     paths: &[String],
-    reverse: bool,
 ) -> Option<bool> {
     if paths.is_empty() {
         return None;
     }
+    let (renormalize, dir_renames_true) = store.git.quick_merge_flags()?;
+    if renormalize {
+        return None;
+    }
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let b = store.git.tree_entries_inside(before, &refs)?;
-    let a = store.git.tree_entries_inside(after, &refs)?;
+    let b = store.git.tree_entries_inside(base, &refs)?;
+    let o = store.git.tree_entries_inside(ours, &refs)?;
     let t = store.git.tree_entries_inside(target, &refs)?;
-    if reverse {
-        // Does `head` (descendant of `after`) still carry `before -> after`?
-        // Any path still at `after` (where `after != before`) means undoing changes it.
-        if (0..refs.len()).any(|i| a[i] != b[i] && t[i] == a[i]) {
-            return Some(true);
-        }
-        // Every changed path back at `before`: undoing is a clean no-op.
-        if (0..refs.len()).all(|i| t[i] == b[i]) {
-            return Some(false);
-        }
-    } else {
-        // Does `main` already have `before -> after`?
-        // Any path still at `before` (where `after != before`) means replaying changes it.
-        if (0..refs.len()).any(|i| b[i] != a[i] && t[i] == b[i]) {
-            return Some(false);
-        }
-        // Every changed path already matches `after`: replaying is a clean no-op.
-        if (0..refs.len()).all(|i| t[i] == a[i]) {
-            return Some(true);
-        }
+    // 1. Some path unchanged on `target` (`t == b`) was changed by `ours` (`o != b`):
+    //    - If `b[i]` exists, `target` kept it verbatim (no rename on `target`), so
+    //      `ours` modifying, deleting, or renaming it cannot leave `target` unchanged.
+    //    - If `b[i]` is absent (`ours` added `paths[i]` and `target` lacks it), result
+    //      cannot cleanly equal `target` unless `merge.directoryRenames=true` silently
+    //      relocates a nested path onto an identical file in a renamed directory.
+    let changed_on_untouched = (0..refs.len()).any(|i| {
+        b[i] != o[i]
+            && t[i] == b[i]
+            && (b[i].is_some() || !dir_renames_true || !refs[i].contains('/'))
+    });
+    if changed_on_untouched {
+        return Some(false);
+    }
+    // 2. `base -> ours` has no deletions (`o[i].is_some()` for all `i`, so no renames
+    //    or directory renames on `ours`) and `target` already has `ours`'s exact
+    //    `(mode, oid)` at every changed path -> clean no-op.
+    if (0..refs.len()).all(|i| o[i].is_some() && t[i] == o[i]) {
+        return Some(true);
     }
     None
 }
@@ -176,8 +183,8 @@ fn carried_in(
     if head_tree == after {
         return Ok(true);
     }
-    if let Some(ans) = quick_check(store, before, after, head_tree, paths, true) {
-        return Ok(ans);
+    if let Some(noop) = quick_noop(store, after, before, head_tree, paths) {
+        return Ok(!noop);
     }
     let undone = store.merge3_readonly(after, before, head_tree)?;
     Ok(!undone.clean() || undone.tree != head_tree)
@@ -202,8 +209,8 @@ fn on_main(
     if main_tree == before {
         return Ok(false);
     }
-    if let Some(ans) = quick_check(store, before, after, main_tree, paths, false) {
-        return Ok(ans);
+    if let Some(noop) = quick_noop(store, before, after, main_tree, paths) {
+        return Ok(noop);
     }
     let replayed = if persist {
         store.merge3(before, after, main_tree)?

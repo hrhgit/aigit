@@ -135,6 +135,35 @@ impl Git {
         Ok(Some(rules))
     }
 
+    /// In-process `(renormalize, dir_renames_true)` flags from `merge.*` config,
+    /// used to guard tree-entry fast paths (`dropped.rs`). `None` when the
+    /// library cannot read a single worktree-independent configuration.
+    pub(crate) fn quick_merge_flags(&self) -> Option<(bool, bool)> {
+        let entries = self.inside(|lib| lib.config_entries("merge"))?;
+        let mut renormalize = false;
+        let mut dir_renames_true = false;
+        for (k, v) in entries {
+            if k == "merge.renormalize" {
+                renormalize = match v {
+                    None => true,
+                    Some(s) => !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0" | ""
+                    ),
+                };
+            } else if k == "merge.directoryrenames" {
+                dir_renames_true = match v {
+                    None => true,
+                    Some(s) => !matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "false" | "no" | "off" | "0" | "conflict" | ""
+                    ),
+                };
+            }
+        }
+        Some((renormalize, dir_renames_true))
+    }
+
     fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
         let who = Ident {
             name: "aigit".into(),
