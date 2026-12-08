@@ -1,178 +1,17 @@
-//! 本机服务：和服务器保持一条连接，一有事就同步一次；断了按退避重连。
-//!
-//! 照 git 的 `fsmonitor--daemon`：配了 `aigit-upstream.remote` 之后，本机第一次
-//! 需要同步时（被告诉事件、被问落地）由插件拉起，之后一直跑着；也可以
-//! `aigit upstream start|stop`。每个仓库一个，进程号直接写在已锁的 `upstream/daemon.lock` 里。
+//! 本机服务的长连接主循环、本机事件监听与配置热检。
 
+use super::{DAEMON_PID_META, DaemonLock, dir, open_lock, write_lock_pid};
+use crate::Result;
 use crate::clock::{Backoff, Clock};
 use crate::config::Config;
 use crate::link::Link;
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::pipe::PipeLink;
-use crate::{Result, platform};
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
-use std::fs::{File, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::fs::TryLockError;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
-
-/// 测试用：设了就不自动拉起本机服务（`start` 照样能起）。
-pub const NO_DAEMON_ENV: &str = "AIGIT_UPSTREAM_NO_DAEMON";
-
-/// 供 Windows（强制文件锁阻塞跨进程读锁文件）回退读取的进程号元信息键。
-const DAEMON_PID_META: &str = "daemon_pid";
-
-fn dir(git: &Git) -> PathBuf {
-    git.data_dir.join("upstream")
-}
-
-fn lock_path(git: &Git) -> PathBuf {
-    dir(git).join("daemon.lock")
-}
-
-fn open_lock(git: &Git, create: bool) -> Result<Option<File>> {
-    let path = lock_path(git);
-    if !create && !path.exists() {
-        return Ok(None);
-    }
-    if create {
-        std::fs::create_dir_all(dir(git))?;
-    }
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .open(path)?;
-    Ok(Some(file))
-}
-
-fn write_lock_pid(file: &mut File, pid: u32) -> Result<()> {
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    writeln!(file, "{pid}")?;
-    file.flush()?;
-    Ok(())
-}
-
-/// 从已锁住的 `daemon.lock` 读 PID；仅在读操作本身报系统错误（如 Windows 强制锁）时回退 `state.db`。
-fn read_locked_pid(file: &mut File, git: &Git) -> u32 {
-    let mut text = String::new();
-    match file
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_to_string(&mut text))
-    {
-        Ok(_) => text.trim().parse().unwrap_or(0),
-        Err(_) => {
-            if !dir(git).join("state.db").is_file() {
-                return 0;
-            }
-            crate::local::State::open(&git.data_dir)
-                .ok()
-                .and_then(|s| s.meta(DAEMON_PID_META).ok().flatten())
-                .and_then(|p| p.trim().parse().ok())
-                .unwrap_or(0)
-        }
-    }
-}
-
-/// 持有 `daemon.lock` 的守卫：退出时清空文件里的 PID，避免留下陈旧进程号。
-struct DaemonLock(File);
-
-impl Drop for DaemonLock {
-    fn drop(&mut self) {
-        let _ = self.0.set_len(0);
-    }
-}
-
-/// 本机服务在跑的话，它的进程号（0 表示刚拿锁、正在写入进程号）。
-pub fn running(git: &Git) -> Result<Option<u32>> {
-    let Some(mut file) = open_lock(git, false)? else {
-        return Ok(None);
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.set_len(0);
-            Ok(None)
-        }
-        Err(TryLockError::WouldBlock) => Ok(Some(read_locked_pid(&mut file, git))),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-/// 起本机服务（已经在跑就什么也不做）。返回它的进程号。
-pub fn start(git: &Git) -> Result<u32> {
-    if let Some(pid) = wait_running_pid(git, Duration::from_millis(500))? {
-        return Ok(pid);
-    }
-    Config::load(git)?.remote()?;
-    let common = git.common_dir.to_string_lossy().into_owned();
-    let exe = aigit_plugin_kit::aigit::exe();
-    let spawned = platform::spawn_detached(
-        &std::env::current_exe()?,
-        &["-C", &common, "_daemon"],
-        &git.common_dir,
-        &dir(git).join("daemon.log"),
-        &[("AIGIT_EXE", exe.as_os_str())],
-    )?;
-    // 等它拿到锁并把自己的 PID 写进 daemon.lock，`start` 之后马上 `status`/`stop` 就看得到。
-    for _ in 0..100 {
-        if let Some(pid) = running(git)?
-            && pid != 0
-        {
-            return Ok(pid);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(spawned)
-}
-
-/// 若服务已持锁但刚在写 PID（返回 `Some(0)`），短暂等待拿到非零 PID。
-fn wait_running_pid(git: &Git, limit: Duration) -> Result<Option<u32>> {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        match running(git)? {
-            None => return Ok(None),
-            Some(pid) if pid != 0 => return Ok(Some(pid)),
-            Some(0) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Some(0) => return Ok(Some(0)),
-            Some(_) => unreachable!(),
-        }
-    }
-}
-
-/// 需要同步时看一眼本机服务在不在，不在就拉起。没配上游时什么也不做。
-pub fn ensure(git: &Git) -> Result<()> {
-    let off = std::env::var_os(NO_DAEMON_ENV).is_some_and(|v| !v.is_empty() && v != "0");
-    if off || Config::load(git)?.remote.is_none() {
-        return Ok(());
-    }
-    start(git).map(|_| ())
-}
-
-/// 停掉本机服务。停了是 `true`，本来就没在跑是 `false`。
-pub fn stop(git: &Git) -> Result<bool> {
-    if running(git)?.is_none() {
-        return Ok(false);
-    }
-    let mut last_killed = 0u32;
-    for _ in 0..250 {
-        match running(git)? {
-            None => return Ok(true),
-            Some(pid) if pid != 0 && pid != last_killed => {
-                platform::kill_pid(pid);
-                last_killed = pid;
-            }
-            Some(_) => {}
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    crate::err("busy", format!("本机服务（进程 {last_killed}）没有停下来"))
-}
 
 /// 本机中心的一条事件是否需要叫醒本机服务同步：过滤掉 `down::import` 写入的远端改动、
 /// `down::follow_main` 同步来的主干前进、以及本插件自己触发的 `queue retry` 等自回声事件。
@@ -201,17 +40,29 @@ pub(crate) fn local_event_wakes(e: &Value, me: Option<&str>, upstream_main: Opti
     }
 }
 
-/// 看着本机中心的事件，有需要往上送的新事才叫醒主循环。
-fn watch_local(git: &Git) -> Receiver<()> {
+enum LocalWake {
+    Event,
+    MachineChanged,
+}
+
+/// 看着本机中心的事件，有需要往上送的新事才叫醒主循环；每轮先核对本机中心当前的机器号，
+/// 变了就更新并立刻通知主循环重连长连接（M14）。
+fn watch_local(git: &Git) -> Receiver<LocalWake> {
     let (tx, rx) = channel();
     let run = crate::run::Runner::new(&git.common_dir);
     let data_dir = git.data_dir.clone();
     std::thread::spawn(move || {
-        let mut me = crate::local::State::open(&data_dir)
-            .ok()
-            .and_then(|s| crate::machine::resolve_machine_id(&s, &run).ok().flatten());
-        // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
         let last = run.request(&serde_json::json!({"op": "main"}));
+        let mut me = last["machine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                crate::local::State::open(&data_dir)
+                    .ok()
+                    .and_then(|s| crate::machine::resolve_machine_id(&s, &run).ok().flatten())
+            });
+        // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
         let mut at = last["last_event"].as_i64().unwrap_or_else(|| {
             crate::local::State::open(&data_dir)
                 .ok()
@@ -221,14 +72,28 @@ fn watch_local(git: &Git) -> Receiver<()> {
         loop {
             let s = at.to_string();
             let got = run.aigit(&["events", "--since", &s, "--wait", "30", "--json"]);
+            // 每轮核对本机中心最新机器号与事件尾号：本机中心重建/换号后立刻重连，不僵死在旧号上。
+            let info = run.request(&serde_json::json!({"op": "main"}));
+            if let Some(live) = info["machine"].as_str().filter(|v| !v.is_empty())
+                && me.as_deref() != Some(live)
+            {
+                let had_old = me.is_some();
+                me = Some(live.to_string());
+                if let Some(tail) = info["last_event"].as_i64()
+                    && tail < at
+                {
+                    at = tail;
+                }
+                if had_old {
+                    if tx.send(LocalWake::MachineChanged).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
             match got["next"].as_i64() {
                 Some(n) if n > at => {
                     at = n;
-                    if me.is_none() {
-                        me = crate::local::State::open(&data_dir).ok().and_then(|st| {
-                            crate::machine::resolve_machine_id(&st, &run).ok().flatten()
-                        });
-                    }
                     let events = got["events"].as_array().cloned().unwrap_or_default();
                     let has_main = events.iter().any(|e| e["kind"] == "main_advanced");
                     let upstream_main = if has_main {
@@ -239,12 +104,18 @@ fn watch_local(git: &Git) -> Receiver<()> {
                     if events
                         .iter()
                         .any(|e| local_event_wakes(e, me.as_deref(), upstream_main.as_deref()))
-                        && tx.send(()).is_err()
+                        && tx.send(LocalWake::Event).is_err()
                     {
                         return;
                     }
                 }
-                Some(_) => {}
+                Some(_) => {
+                    if let Some(tail) = info["last_event"].as_i64()
+                        && tail < at
+                    {
+                        at = 0;
+                    }
+                }
                 None => std::thread::sleep(Duration::from_secs(5)),
             }
         }
@@ -277,11 +148,11 @@ impl LiveConfig {
 }
 
 enum LoopEnd {
-    /// 配置改了或需要重读，立刻按新配置重连。
+    /// 配置或本机身份改了，立刻重连。
     Reconnect,
     /// 连不上或断线，按断网记时并退避重连。
     Offline,
-    /// 协议不匹配等错误，断开连接并退避重连，但不误算作断网。
+    /// 协议不匹配或同号等错误，断开连接并退避重连，但不误算作断网。
     Backoff,
 }
 
@@ -376,13 +247,16 @@ fn wait_next(
     machine: &Machine,
     link: &mut PipeLink,
     live: &mut LiveConfig,
-    local: &Receiver<()>,
+    local: &Receiver<LocalWake>,
 ) -> std::result::Result<WakeBy, LoopEnd> {
     let mut waited = Duration::ZERO;
     let mut last_cfg = Duration::ZERO;
     loop {
         let mut saw_local = false;
-        while local.try_recv().is_ok() {
+        while let Ok(w) = local.try_recv() {
+            if matches!(w, LocalWake::MachineChanged) {
+                return Err(LoopEnd::Reconnect);
+            }
             saw_local = true;
         }
         if saw_local {
@@ -411,7 +285,7 @@ fn connected(
     machine: &mut Machine,
     link: &mut PipeLink,
     live: &mut LiveConfig,
-    local: &Receiver<()>,
+    local: &Receiver<LocalWake>,
     clock: &dyn Clock,
     backoff: &mut Backoff,
 ) -> LoopEnd {
@@ -420,7 +294,7 @@ fn connected(
             return LoopEnd::Offline;
         }
         match machine.pass(link) {
-            Ok(_) => {
+            Ok(report) => {
                 backoff.reset();
                 let _ = machine.state.set_meta("offline_since", "");
                 // 丢掉本次 `down::scan` 已经读过的旧事件推送，保留更新的事件或信箱推送。
@@ -428,13 +302,16 @@ fn connected(
                 link.retain_pushes(|p| {
                     !(p["push"] == "events" && p["next"].as_i64().is_some_and(|n| n <= seq))
                 });
+                if report.reconnect {
+                    return LoopEnd::Reconnect;
+                }
             }
             Err(e) if e.code == "offline" => {
                 eprintln!("aigit-upstream：{}", e.message);
                 return LoopEnd::Offline;
             }
-            Err(e) if e.code == "protocol" => {
-                let _ = machine.state.alarm("protocol", &e.message, clock.unix());
+            Err(e) if e.code == "protocol" || e.code == "duplicate_machine" => {
+                let _ = machine.state.alarm(e.code, &e.message, clock.unix());
                 eprintln!("aigit-upstream：{}", e.message);
                 return LoopEnd::Backoff;
             }
@@ -481,31 +358,6 @@ pub fn offline(machine: &Machine, config: &Config, clock: &dyn Clock) -> Result<
     Ok(())
 }
 
-/// 被告诉事件时（`on-event`）：看一眼本机服务在不在。
-pub fn on_event(git: &Git) -> Result<()> {
-    ensure(git)
-}
-
-/// 前台同步一次（`aigit upstream`）：连上、送、拿，退出。
-pub fn once(git: &Git) -> Result<crate::machine::Report> {
-    let config = Config::load(git)?;
-    let mut machine = Machine::from_git(git.clone())?;
-    let mut link = match PipeLink::connect(git, &config) {
-        Ok(l) => l,
-        Err(e) => {
-            offline(&machine, &config, &crate::clock::SystemClock::default())?;
-            return Err(e);
-        }
-    };
-    let report = machine.pass(&mut link as &mut dyn Link);
-    if report.is_ok() {
-        machine.state.set_meta("offline_since", "")?;
-    } else if report.as_ref().is_err_and(|e| e.code == "offline") {
-        offline(&machine, &config, &crate::clock::SystemClock::default())?;
-    }
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,7 +367,6 @@ mod tests {
     fn local_event_wakes_filters_down_import_follow_main_and_retry() {
         let me = Some("m-alpha");
         let up = Some("aaaa1111");
-        // 本机改动、本机主干提交、本机排队/取消都应叫醒。
         assert!(local_event_wakes(
             &json!({"kind": "version", "data": {"who": {"machine_id": "m-alpha"}}}),
             me,
@@ -541,8 +392,6 @@ mod tests {
             me,
             up
         ));
-
-        // 远端导入、follow_main、本插件 retry、冲突/中间态不该自回声叫醒。
         assert!(!local_event_wakes(
             &json!({"kind": "version", "data": {"who": {"machine_id": "m-beta"}}}),
             me,

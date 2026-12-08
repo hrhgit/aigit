@@ -5,6 +5,11 @@
 //! 所以进程在哪一步被杀掉，下一次都从库里接着做，不丢；做过的事做第二遍
 //! 也一样（请求都带请求号）。
 
+mod mail;
+mod migrate;
+
+pub use mail::LocalMail;
+
 use crate::Result;
 use crate::mail::open_db;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -28,8 +33,11 @@ CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, chan
 CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
 CREATE TABLE IF NOT EXISTS imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
--- 信箱里取到过的信：跑之前记下，所以同一封只跑一次。
-CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
+-- 信箱里取到过的信：按（信箱标识, 号）防重，跑之前记下，所以同一封只跑一次。
+CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
+    state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(box_id, id));
 -- 警报。
 CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
 ";
@@ -100,69 +108,16 @@ pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
 const REQUEST_COLS: &str =
     "entry, change, version, state, server_entry, reason, reverts, rollback_to, who";
 
-fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
-    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(cols.iter().any(|c| c == col))
-}
-
-/// 旧版 `state.db` 升级加列：先只读检查，缺列时在 `BEGIN IMMEDIATE` 事务内幂等补齐；
-/// 依赖新增列的索引放在加列之后建，避免旧库打开时先报 `no such column`。
-fn migrate(db: &Connection) -> Result<()> {
-    const ADDED: [(&str, &str, &str); 7] = [
-        ("requests", "reverts", "TEXT NOT NULL DEFAULT ''"),
-        ("requests", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
-        ("requests", "who", "TEXT NOT NULL DEFAULT ''"),
-        ("superseded", "reverts", "TEXT NOT NULL DEFAULT ''"),
-        ("superseded", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
-        ("sent", "reopen_seq", "INTEGER NOT NULL DEFAULT 0"),
-        ("mail", "updated", "INTEGER NOT NULL DEFAULT 0"),
-    ];
-    let mut missing = false;
-    for (table, col, _) in ADDED {
-        if !has_column(db, table, col)? {
-            missing = true;
-            break;
-        }
-    }
-    if missing {
-        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        let mut added_mail_updated = false;
-        for (table, col, ty) in ADDED {
-            if !has_column(&tx, table, col)? {
-                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
-                if table == "mail" && col == "updated" {
-                    added_mail_updated = true;
-                }
-            }
-        }
-        if added_mail_updated {
-            tx.execute(
-                "UPDATE mail SET updated=?1 WHERE updated=0",
-                [aigit_plugin_kit::now()],
-            )?;
-        }
-        tx.commit()?;
-    }
-    db.execute(
-        "CREATE INDEX IF NOT EXISTS mail_reported_old ON mail(updated) WHERE reported = 1",
-        [],
-    )?;
-    Ok(())
-}
-
 impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
-        migrate(&db)?;
+        migrate::migrate(&db)?;
         Ok(Self { db })
     }
 
     /// 写事务一律用 `BEGIN IMMEDIATE`：先拿写锁再读，避免 `DEFERRED` 升级锁时绕过
     /// `busy_timeout` 直接报 `SQLITE_BUSY`。
-    fn write_tx(&self) -> Result<Transaction<'_>> {
+    pub(crate) fn write_tx(&self) -> Result<Transaction<'_>> {
         Ok(Transaction::new_unchecked(
             &self.db,
             TransactionBehavior::Immediate,
@@ -179,6 +134,11 @@ impl State {
             "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             [key, value],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.db.execute("DELETE FROM meta WHERE key=?1", [key])?;
         Ok(())
     }
 
@@ -423,43 +383,39 @@ impl State {
         Ok(n > 0)
     }
 
-    /// 信 `id` 是第一次取到：记下，返回 `true`。取到过：`false`。
-    pub fn take_mail(&self, id: i64) -> Result<bool> {
-        let n = self.db.execute(
-            "INSERT OR IGNORE INTO mail(id, state, updated) VALUES(?1, 'running', ?2)",
-            params![id, aigit_plugin_kit::now()],
+    /// 统一作废按服务器（或本机旧中心）记下的缓存，避免身份变化后混用旧状态。
+    pub fn invalidate_caches(
+        &self,
+        clear_local_seq: bool,
+        keep_mail_box: Option<&str>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute_batch(
+            "DELETE FROM sent;
+             DELETE FROM imported;
+             DELETE FROM down_dirty;
+             DELETE FROM superseded;
+             UPDATE requests SET server_entry = NULL;
+             UPDATE requests SET state = 'new', reason = ''
+               WHERE state IN ('sending', 'sent', 'settling', 'noop', 'canceling', 'denied');
+             DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
+             DELETE FROM alarms WHERE kind IN ('rewound', 'apart', 'main_conflict', 'merge_rules_mismatch')
+               OR kind LIKE 'server_closed:%';",
         )?;
-        Ok(n > 0)
-    }
-
-    pub fn mail_result(&self, id: i64) -> Result<Option<(String, String, bool)>> {
-        let sql = "SELECT state, result, reported FROM mail WHERE id=?1";
-        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
-        Ok(self.db.query_row(sql, [id], row).optional()?)
-    }
-
-    pub fn finish_mail(&self, id: i64, state: &str, result: &str) -> Result<()> {
-        self.db.execute(
-            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1",
-            params![id, state, result, aigit_plugin_kit::now()],
-        )?;
+        if clear_local_seq {
+            tx.execute("DELETE FROM up_dirty", [])?;
+            tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
+        }
+        match keep_mail_box {
+            Some(box_id) if !box_id.is_empty() => {
+                tx.execute("DELETE FROM mail WHERE box_id != ?1", [box_id])?;
+            }
+            _ => {
+                tx.execute("DELETE FROM mail", [])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
-    }
-
-    pub fn mail_reported(&self, id: i64) -> Result<()> {
-        self.db.execute(
-            "UPDATE mail SET reported=1, updated=?2 WHERE id=?1",
-            params![id, aigit_plugin_kit::now()],
-        )?;
-        Ok(())
-    }
-
-    /// 清理超过保留期且已经回报给服务器的信件记录，避免 `mail` 表无限增长。
-    pub fn prune_mail(&self, before: i64) -> Result<usize> {
-        Ok(self.db.execute(
-            "DELETE FROM mail WHERE reported = 1 AND updated > 0 AND updated < ?1",
-            [before],
-        )?)
     }
 
     pub fn alarm(&self, kind: &str, text: &str, since: i64) -> Result<()> {
@@ -482,17 +438,20 @@ impl State {
             > 0)
     }
 
-    /// 删掉所有一次性 `cancel_late:*` 警报行，返回实际清除的 `kind` 列表。
-    pub fn dismiss_cancel_late_all(&self) -> Result<Vec<String>> {
+    /// 删掉所有本机一次性警报（`cancel_late:*`、`server_changed`、`mailbox_reset`、`machine_changed`），
+    /// 返回实际清除的 `kind` 列表。
+    pub fn dismiss_one_shot_all(&self) -> Result<Vec<String>> {
         let tx = self.write_tx()?;
+        let filter = "kind LIKE 'cancel_late:%' OR kind IN ('server_changed', 'mailbox_reset', 'machine_changed')";
         let kinds: Vec<String> = {
-            let mut stmt = tx
-                .prepare("SELECT kind FROM alarms WHERE kind LIKE 'cancel_late:%' ORDER BY kind")?;
+            let mut stmt = tx.prepare(&format!(
+                "SELECT kind FROM alarms WHERE {filter} ORDER BY kind"
+            ))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if !kinds.is_empty() {
-            tx.execute("DELETE FROM alarms WHERE kind LIKE 'cancel_late:%'", [])?;
+            tx.execute(&format!("DELETE FROM alarms WHERE {filter}"), [])?;
         }
         tx.commit()?;
         Ok(kinds)
@@ -519,66 +478,4 @@ fn read_request(r: &rusqlite::Row) -> rusqlite::Result<Request> {
         rollback_to: r.get(7)?,
         who: r.get(8)?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 回归 #38：旧版 `state.db` 缺 `reverts`/`rollback_to`/`who` 列时，`State::open` 自动迁移且保留旧行。
-    #[test]
-    fn old_state_db_migrates_requests_and_superseded_columns() {
-        let root = std::env::temp_dir().join(format!(
-            "aigit-up-mig-{}-{}",
-            std::process::id(),
-            aigit_plugin_kit::now()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let up = root.join("upstream");
-        std::fs::create_dir_all(&up).unwrap();
-        let db = Connection::open(up.join("state.db")).unwrap();
-        db.execute_batch(
-            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE up_dirty(change TEXT PRIMARY KEY);
-             CREATE TABLE sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
-                 state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL);
-             CREATE TABLE superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
-                 version TEXT NOT NULL, server_entry INTEGER);
-             CREATE TABLE down_dirty(change TEXT PRIMARY KEY);
-             CREATE TABLE imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
-             INSERT INTO requests(entry, change, version, state, server_entry, reason, updated)
-                 VALUES(1, 'cccccccc', 'vvvvvvvv', 'sent', 9, '', 100);
-             INSERT INTO superseded(change, version, server_entry) VALUES('cccccccc', 'oldver', 8);",
-        )
-        .unwrap();
-        drop(db);
-
-        let st = State::open(&root).unwrap();
-        let old = st.request(1).unwrap().expect("旧请求行保留");
-        assert_eq!(old.state, "sent");
-        assert_eq!(old.reverts, "");
-        assert_eq!(old.rollback_to, "");
-        assert_eq!(old.who, "");
-        let sup = st.superseded().unwrap();
-        assert_eq!(sup.len(), 1);
-        assert_eq!(sup[0].reverts, "");
-        assert_eq!(sup[0].rollback_to, "");
-
-        let added = st
-            .ask(Ask {
-                entry: 2,
-                change: "cccccccc",
-                version: "vvvvvvvv",
-                reverts: "landing123",
-                rollback_to: "",
-                who: r#"{"name":"beta"}"#,
-            })
-            .unwrap();
-        assert_eq!(added.reverts, "landing123");
-        assert_eq!(added.who, r#"{"name":"beta"}"#);
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

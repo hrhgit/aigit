@@ -1,10 +1,13 @@
 //! 往下拿：服务器的主干、别的机器的改动、给本机目录的信。
 
+mod mail;
+
+pub use mail::mail;
+
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
 use crate::machine::{Machine, SERVER_SEQ};
-use crate::mail::Mail;
 use crate::up::{UPSTREAM_MAIN, fetch_main};
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
@@ -41,29 +44,83 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     Ok(true)
 }
 
-/// 新机器首次同步：不从事件 0 翻完历史所有已关闭改动，只按服务器此刻仍开着的改动
-/// （`{"op":"changes","all":false}`）记进 `down_dirty`，并把 `SERVER_SEQ` 置到 `last_event`；
-/// 之后的 `down::scan` 会补齐 `last_event` 之后的新事件。
+/// 新机器首次同步（或 `state.db` 丢失重建、换服务器后）：
+/// 1. 按服务器此刻仍开着的改动（`{"op":"changes","all":false}`）记进 `down_dirty`，跳过历史已关闭改动；
+/// 2. 同时核对本机中心里仍开着的远端改动（`dir.gone == null`）：服务器上已经不开放的补关，
+///    防止 `state.db` 丢失或换服务器后残留永久假冲突（M7/S8）；
+/// 3. 最后把 `SERVER_SEQ` 置到 `last_event`，之后的 `down::scan` 补齐新事件。
 pub fn bootstrap_open(m: &mut Machine, link: &mut dyn Link, last_event: i64) -> Result<()> {
-    if last_event <= 0 {
-        return m.state.set_meta(SERVER_SEQ, "0");
-    }
     let me = m.machine_id()?;
-    let said = link.call(json!({"op": "changes", "all": false}))?;
-    let got = crate::machine::checked(said)?;
+    let mut server_open = std::collections::HashSet::new();
     let mut dirty = vec![];
-    for c in got["changes"].as_array().into_iter().flatten() {
-        let Some(id) = c["id"].as_str() else {
-            continue;
-        };
-        let by = c["who"]["machine_id"].as_str();
-        if me.is_some() && by == me.as_deref() {
-            continue;
+    if last_event > 0 {
+        let said = link.call(json!({"op": "changes", "all": false}))?;
+        let got = crate::machine::checked(said)?;
+        for c in got["changes"].as_array().into_iter().flatten() {
+            let Some(id) = c["id"].as_str() else {
+                continue;
+            };
+            let by = c["who"]["machine_id"].as_str();
+            if me.is_some() && by == me.as_deref() {
+                continue;
+            }
+            server_open.insert(id.to_string());
+            dirty.push(id.to_string());
         }
-        dirty.push(id.to_string());
     }
+    close_stale_local_remote_changes(m, link, &server_open, &mut dirty)?;
     m.state
-        .note_dirty("down_dirty", &dirty, SERVER_SEQ, last_event)
+        .note_dirty("down_dirty", &dirty, SERVER_SEQ, last_event.max(0))
+}
+
+/// 找出本机中心里仍开着、但不在服务器开放列表里的远端改动（`dir.gone == null`）：
+/// 向服务器批量核对——已关闭或服务器上不存在的就补关，若恰好并发重开则补进 `dirty`。
+fn close_stale_local_remote_changes(
+    m: &Machine,
+    link: &mut dyn Link,
+    server_open: &std::collections::HashSet<String>,
+    dirty: &mut Vec<String>,
+) -> Result<()> {
+    let local_open = m.local(json!({"op": "changes", "all": false}))?;
+    let candidates: Vec<String> = local_open["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .filter(|id| !server_open.contains(id))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut stale_remote = vec![];
+    for chunk in candidates.chunks(batch::MAX) {
+        let shown = batch::local(m, chunk)?;
+        for (id, item) in chunk.iter().zip(&shown) {
+            if item["ok"] == true && item["dir"]["gone"].is_null() {
+                stale_remote.push(id.clone());
+            }
+        }
+    }
+    for chunk in stale_remote.chunks(batch::MAX) {
+        for (id, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
+            match answer(&shown) {
+                Ok(_) => {
+                    let state = shown["change"]["state"].as_str().unwrap_or("open");
+                    if state == "open" {
+                        dirty.push(id.clone());
+                    } else {
+                        let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
+                        m.local(json!({"op": "close", "change": id, "reason": reason}))?;
+                    }
+                }
+                Err((code, _)) if code == "not_found" => {
+                    m.local(json!({"op": "close", "change": id, "reason": "closed"}))?;
+                }
+                Err(_) => return crate::machine::checked(shown).map(|_| ()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `down::scan` 只用 `version`、`closed`、`reverted`（`opened` 与首版 `version` 同事务发出），
@@ -243,112 +300,6 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
         m.state.clean("down_dirty", change)?;
     }
     Ok(added)
-}
-
-/// 取信箱里给本机的信，在那个目录里跑，跑完回报。同一封只跑一次。
-pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
-    let Some(me) = m.machine_id()? else {
-        return Ok(0);
-    };
-    let said = link.call(json!({"op": "mail", "machine": me}))?;
-    let got = crate::machine::checked(said)?;
-    let mut count = 0;
-    let mut deferred_err = None;
-    for v in got["mail"].as_array().cloned().unwrap_or_default() {
-        let Some(mail) = Mail::from_json(&v) else {
-            continue;
-        };
-        if m.state.mail_result(mail.id)?.is_none() {
-            match check_mail_dir(&m.run, &mail) {
-                MailDir::Ready => {
-                    if m.state.take_mail(mail.id)? {
-                        let (state, result) = exec_mail(m, &mail);
-                        m.state.finish_mail(mail.id, state, &result)?;
-                        count += 1;
-                    }
-                }
-                MailDir::Gone(reason) => {
-                    if m.state.take_mail(mail.id)? {
-                        m.state.finish_mail(mail.id, "dir_gone", &reason)?;
-                        count += 1;
-                    }
-                }
-                MailDir::Retry(err) => {
-                    // 本机 `show` 瞬时失败（如锁忙）：不取信、不误报 dir_gone，留待下次同步重试。
-                    if deferred_err.is_none() {
-                        deferred_err = Some(err);
-                    }
-                    continue;
-                }
-            }
-        }
-        let (mut state, mut result, _) = m.state.mail_result(mail.id)?.unwrap_or_default();
-        if state == "running" {
-            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍，明确报成中断
-            // （`aborted`）。最多跑一次，中断的信留在服务器的警报里，由放信的插件或人来管。
-            state = "aborted".into();
-            result = "中断：本机服务在跑这封信时被停掉，不知道跑完了没有，没有再跑".into();
-            m.state.finish_mail(mail.id, &state, &result)?;
-        }
-        let req = json!({"op": "mail_done", "mail": mail.id, "state": state, "result": result});
-        let said = link.call(req)?;
-        if said["ok"] == true {
-            m.state.mail_reported(mail.id)?;
-        }
-    }
-    let _ = m
-        .state
-        .prune_mail(aigit_plugin_kit::now() - crate::local::MAIL_KEEP_SECS);
-    if let Some(err) = deferred_err {
-        return Err(err);
-    }
-    Ok(count)
-}
-
-enum MailDir {
-    Ready,
-    Gone(String),
-    Retry(crate::Error),
-}
-
-/// 查本机中心确认信写明的目录还在不在：只有 `not_found` 或目录确实没了才算 `dir_gone`，
-/// 别的瞬时错误（锁忙、拉起失败等）留待下次重试，绝不把可执行的信判死。
-fn check_mail_dir(run: &crate::run::Runner, mail: &Mail) -> MailDir {
-    let shown = run.request(&json!({"op": "show", "id": mail.change}));
-    if shown["ok"] != true {
-        if shown["error"] == "not_found" {
-            return MailDir::Gone(format!(
-                "改动 {} 不在本机，目录 {} 已经没了",
-                aigit_plugin_kit::short_id(&mail.change),
-                mail.path
-            ));
-        }
-        let err = crate::machine::checked(shown)
-            .err()
-            .unwrap_or_else(|| crate::Error::new("aigit", "查询本机改动失败"));
-        return MailDir::Retry(err);
-    }
-    let dir = &shown["dir"];
-    let here = dir["path"].as_str() == Some(mail.path.as_str()) && dir["gone"] == false;
-    if !here || !std::path::Path::new(&mail.path).is_dir() {
-        return MailDir::Gone(format!("目录 {} 已经没了", mail.path));
-    }
-    MailDir::Ready
-}
-
-/// 在已核对存在的目录里跑那条 aigit 命令。
-fn exec_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
-    let runner = m.run.at(std::path::Path::new(&mail.path));
-    let mut args = vec!["-C", mail.path.as_str()];
-    args.extend(mail.args.iter().map(String::as_str));
-    match runner.aigit_out(&args, None) {
-        Ok(out) if out.code == 0 => ("done", out.text()),
-        Ok(out) => (
-            "failed",
-            format!("退出码 {}：{}{}", out.code, out.text(), out.stderr.trim()),
-        ),
-        Err(e) => ("failed", e.message),
-    }
 }
 
 /// 服务器主干拉回来的引用，`status` 用。

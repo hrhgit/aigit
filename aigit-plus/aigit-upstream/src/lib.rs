@@ -13,6 +13,7 @@ pub mod config;
 pub mod daemon;
 pub mod dismiss;
 pub mod down;
+pub mod identity;
 pub mod install;
 pub mod land;
 pub mod link;

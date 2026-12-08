@@ -314,3 +314,39 @@ fn long_connection_eliminates_self_echo_and_sends_lightweight_pushes() {
     assert_eq!(h2 - h1, 1, "本机上传改动后不应触发服务器自回声同步");
     assert_eq!(p2 - p1, 0, "服务器不应把本机自己的 publish 事件推回来");
 }
+
+// 回归 M14：守护进程长连接期间本机中心机器号变化时，watch_local 每轮核对最新机器号、
+// 立即触发重连并用新机器号发 hello 与上传改动，不僵死在旧号上。
+#[test]
+fn daemon_reconnects_when_local_machine_id_changes() {
+    let w = World::new("daemon-machine-change");
+    let a = w.machine("alpha");
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+    assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
+    let _guard = Running(&w, a.clone());
+    wait_for("首次同步完成", Duration::from_secs(10), || {
+        status(&w, &a)["last_ok"].is_i64()
+    });
+
+    // 把本机中心的 machine_id 改成新值，再发一个改动：watch_local 必须立刻认出新号并重连同步。
+    let new_id = "abcdef0123456789abcdef0123456789";
+    let db = rusqlite::Connection::open(a.repo.join(".git/aigit/state.db")).unwrap();
+    db.execute(
+        "INSERT INTO meta(key, value) VALUES('machine', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [new_id],
+    )
+    .unwrap();
+    drop(db);
+
+    w.edit(&a, "f0.txt", 1, "after-id-change");
+    let change = w.change(&a);
+    wait_for(
+        "换号后改动应被守护进程立刻送上服务器",
+        Duration::from_secs(10),
+        || {
+            let s = w.aigit(&w.server, &["show", &change, "--json"]);
+            s.code == 0 && s.json["dir"]["machine"] == new_id
+        },
+    );
+    assert_eq!(status(&w, &a)["machine"], new_id);
+}

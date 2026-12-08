@@ -98,6 +98,8 @@ pub struct FakeLink<'a> {
     pub down: bool,
     /// 这种请求的第一个回答丢掉（送上去之后、拿到回答之前断了）。
     pub lose_answer_of: Option<String>,
+    /// 这种请求的第一次发送在到达服务器前丢掉。
+    pub drop_req_of: Option<String>,
     pub steps: usize,
 }
 
@@ -112,6 +114,7 @@ impl<'a> FakeLink<'a> {
             budget: None,
             down: false,
             lose_answer_of: None,
+            drop_req_of: None,
             steps: 0,
         }
     }
@@ -160,6 +163,11 @@ impl<'a> FakeLink<'a> {
 impl Link for FakeLink<'_> {
     fn call(&mut self, req: Value) -> LinkResult<Value> {
         self.step()?;
+        let op = req["op"].as_str().unwrap_or("").to_string();
+        if self.drop_req_of.as_deref() == Some(op.as_str()) {
+            self.drop_req_of = None;
+            return Err(LinkError::Down(format!("{op} 到达服务器前断了")));
+        }
         let mut net = self.net.borrow_mut();
         net.calls += 1;
         net.bytes_up += req.to_string().len() + 1;
@@ -194,6 +202,11 @@ impl Link for FakeLink<'_> {
         if self.lose_answer_of.as_deref() == Some(op.as_str()) {
             self.lose_answer_of = None;
             return Err(LinkError::Down(format!("{op} 送上去之后断了")));
+        }
+        let op = req["op"].as_str().unwrap_or("").to_string();
+        if self.drop_req_of.as_deref() == Some(op.as_str()) {
+            self.drop_req_of = None;
+            return Err(LinkError::Down(format!("{op} 到达服务器前断了")));
         }
         let mut net = self.net.borrow_mut();
         if lose {

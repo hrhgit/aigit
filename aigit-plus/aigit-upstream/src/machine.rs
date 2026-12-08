@@ -18,6 +18,8 @@ pub struct Machine {
     pub state: State,
     /// 本次同步时服务器的主干（`hello` 的回答）。
     pub server_main: Option<String>,
+    /// 当前服务器信箱的持久标识（`hello` 或 `mail` 的回答）。
+    pub mail_box: Option<String>,
 }
 
 /// 一次同步做了什么，给人看、测试量。
@@ -31,6 +33,8 @@ pub struct Report {
     pub main_moved: bool,
     pub mail: usize,
     pub calls: usize,
+    /// 本次同步发现本机机器号变化，常驻服务应重连长连接。
+    pub reconnect: bool,
 }
 
 impl Report {
@@ -62,6 +66,7 @@ impl Machine {
             git,
             state,
             server_main: None,
+            mail_box: None,
         })
     }
 
@@ -90,16 +95,33 @@ impl Machine {
         // 只看本机的配置，断网时也看。
         self.check_installed()?;
         let mut report = Report::default();
+        // 发 `hello` 前先核对本机中心当前的机器号（M14）：变了就更新缓存并提示重连长连接。
+        let local_info = self.run.request(&json!({"op": "main"}));
+        let (id, local_changed) = crate::identity::refresh_local(self, &local_info)?;
+        report.reconnect = local_changed;
         let first_sync = self.state.meta(SERVER_SEQ)?.is_none();
         let since = self.state.seq(SERVER_SEQ)?;
-        let id = self.machine_id()?.unwrap_or_default();
         // 新机首次同步传 `since: null`，让服务端从当前尾号起监听，不把全量历史事件推下来。
         let hello_since = if first_sync {
             Value::Null
         } else {
             json!(since)
         };
-        let hello = link.call(json!({"op": "hello", "machine": id, "since": hello_since}))?;
+        let site = crate::identity::client_site(&self.git);
+        let hello = link.call(json!({
+            "op": "hello",
+            "machine": id,
+            "since": hello_since,
+            "site": site,
+        }))?;
+        if hello["ok"] != true && hello["error"] == "duplicate_machine" {
+            let msg = hello["message"]
+                .as_str()
+                .unwrap_or("两台机器共用了同一个机器号，拒绝同步");
+            self.state
+                .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
+            return crate::err("duplicate_machine", msg);
+        }
         let hello = checked(hello)?;
         if hello["protocol"].as_i64() != Some(PROTOCOL) {
             let text = format!(
@@ -111,14 +133,14 @@ impl Machine {
             return crate::err("protocol", text);
         }
         self.state.clear_alarm("protocol")?;
+        let server_reset = crate::identity::verify_server(self, &id, &hello)?;
         self.server_main = hello["main"].as_str().map(String::from);
-        self.check_merge_rules(&hello)?;
-        // 新机首次同步只按 `changes(all=false)` 拿仍开着的改动，跳过历史所有已关闭改动；
+        self.check_merge_rules(&hello, &local_info)?;
+        // 新机首次同步或切换服务器后只按 `changes(all=false)` 拿仍开着的改动（并补关已不开放的旧远端改动）；
         // 之后若服务器事件从头来过（位置比它最后一个还大），从 0 重读。
-        if first_sync {
-            if let Some(last) = hello["last_event"].as_i64() {
-                down::bootstrap_open(self, link, last)?;
-            }
+        if first_sync || server_reset {
+            let last = hello["last_event"].as_i64().unwrap_or(0);
+            down::bootstrap_open(self, link, last)?;
         } else if hello["last_event"]
             .as_i64()
             .is_some_and(|last| last < since)
@@ -148,18 +170,12 @@ impl Machine {
 
 impl Machine {
     /// 比对本机和服务器的合并规则指纹（`merge.*` 配置和 `info/attributes`）：不一致记警报。
-    fn check_merge_rules(&self, hello: &Value) -> Result<()> {
+    fn check_merge_rules(&self, hello: &Value, local_info: &Value) -> Result<()> {
         let Some(server) = hello["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(());
         };
         self.state.set_meta(UPSTREAM_MERGE_RULES_KEY, server)?;
-        let info = self.run.request(&json!({"op": "main"}));
-        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty())
-            && self.state.meta(MACHINE_KEY)?.as_deref() != Some(id)
-        {
-            self.state.set_meta(MACHINE_KEY, id)?;
-        }
-        let Some(local) = info["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(local) = local_info["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(());
         };
         self.state.set_meta(MERGE_RULES_KEY, local)?;
@@ -216,7 +232,7 @@ pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
 
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 21] = [
+    const KNOWN: [&str; 23] = [
         "not_found",
         "not_initialized",
         "not_a_center",
@@ -238,6 +254,8 @@ fn leak(code: String) -> &'static str {
         "not_on_main",
         "empty",
         "bad_name",
+        "duplicate_machine",
+        "stale_mailbox",
     ];
     KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

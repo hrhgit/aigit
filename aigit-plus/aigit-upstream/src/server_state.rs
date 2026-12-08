@@ -16,6 +16,12 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rewound_tips(commit_sha TEXT PRIMARY KEY, dropped_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS queue_requests(entry INTEGER PRIMARY KEY, request_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS machines(
+    machine_id TEXT PRIMARY KEY,
+    site TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
 ";
 
 pub struct ServerState {
@@ -112,5 +118,41 @@ impl ServerState {
     pub fn queue_request_id(&self, entry: i64) -> Result<Option<String>> {
         let sql = "SELECT request_id FROM queue_requests WHERE entry=?1";
         Ok(self.db.query_row(sql, [entry], |r| r.get(0)).optional()?)
+    }
+
+    /// 核对或登记 `(machine_id -> site)`：同一 `machine_id` 出现在不同仓库位置（疑似拷贝了
+    /// `.git/aigit/state.db`）时返回原先登记的 `site`，供 `hello` 拒绝同步并报警。
+    pub fn check_or_record_machine(&self, machine_id: &str, site: &str) -> Result<Option<String>> {
+        let tx = self.write_tx()?;
+        let now = aigit_plugin_kit::now();
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT site FROM machines WHERE machine_id=?1",
+                [machine_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO machines(machine_id, site, first_seen, last_seen) VALUES(?1, ?2, ?3, ?3)",
+                    params![machine_id, site, now],
+                )?;
+                tx.commit()?;
+                Ok(None)
+            }
+            Some(old) if old == site => {
+                tx.execute(
+                    "UPDATE machines SET last_seen=?2 WHERE machine_id=?1",
+                    params![machine_id, now],
+                )?;
+                tx.commit()?;
+                Ok(None)
+            }
+            Some(old) => {
+                tx.commit()?;
+                Ok(Some(old))
+            }
+        }
     }
 }

@@ -113,12 +113,19 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
     let r = at(&w, &change, &["count", "interrupted"]);
     assert_eq!(r.code, 0, "{}", r.out);
     let id_aborted = r.json["mail"].as_i64().unwrap();
+    let box_id = aigit_upstream::mail::MailBox::open(&w.server.join("aigit"))
+        .unwrap()
+        .box_id()
+        .unwrap();
     let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(local_state.take_mail(id_aborted).unwrap());
+    assert!(local_state.take_mail(&box_id, id_aborted).unwrap());
 
     w.sync(&a);
     assert!(w.count_log().is_empty(), "中断的信不能再跑第二遍");
-    let (st_local, _, reported) = local_state.mail_result(id_aborted).unwrap().unwrap();
+    let (st_local, _, reported) = local_state
+        .mail_result(&box_id, id_aborted)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         st_local, "aborted",
         "本机必须如实记为 aborted，不能记成 done"

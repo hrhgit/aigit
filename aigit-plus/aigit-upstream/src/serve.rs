@@ -86,7 +86,7 @@ pub fn serve(path: &Path) -> Result<()> {
 /// 按刚处理完的请求更新连接状态：推进 `events` 游标、清理已回报的信件号，避免重复推送与自回声。
 fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
     match req["op"].as_str() {
-        Some("hello") => {
+        Some("hello") if answer["ok"] == true => {
             let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
             s.machine = req["machine"].as_str().unwrap_or("").to_string();
             let since = req["since"]

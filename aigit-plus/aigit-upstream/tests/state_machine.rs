@@ -276,24 +276,39 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
 
     // 1. 本机 state.db
     let st = State::open(&root).unwrap();
-    st.take_mail(1).unwrap();
-    st.finish_mail(1, "done", "ok").unwrap();
-    st.mail_reported(1).unwrap();
+    st.take_mail("box1", 1).unwrap();
+    st.finish_mail("box1", 1, "done", "ok").unwrap();
+    st.mail_reported("box1", 1).unwrap();
     st.db
-        .execute("UPDATE mail SET updated=?1 WHERE id=1", [old])
+        .execute(
+            "UPDATE mail SET updated=?1 WHERE box_id='box1' AND id=1",
+            [old],
+        )
         .unwrap();
-    st.take_mail(2).unwrap();
-    st.finish_mail(2, "done", "ok").unwrap();
-    st.mail_reported(2).unwrap();
-    st.take_mail(3).unwrap();
-    st.finish_mail(3, "done", "ok").unwrap();
+    st.take_mail("box1", 2).unwrap();
+    st.finish_mail("box1", 2, "done", "ok").unwrap();
+    st.mail_reported("box1", 2).unwrap();
+    st.take_mail("box1", 3).unwrap();
+    st.finish_mail("box1", 3, "done", "ok").unwrap();
     st.db
-        .execute("UPDATE mail SET updated=?1 WHERE id=3", [old])
+        .execute(
+            "UPDATE mail SET updated=?1 WHERE box_id='box1' AND id=3",
+            [old],
+        )
         .unwrap();
     assert_eq!(st.prune_mail(now - 30 * 86400).unwrap(), 1);
-    assert!(st.mail_result(1).unwrap().is_none(), "过期且已回报的应清理");
-    assert!(st.mail_result(2).unwrap().is_some(), "近期已回报的保留防重");
-    assert!(st.mail_result(3).unwrap().is_some(), "未回报的绝不清理");
+    assert!(
+        st.mail_result("box1", 1).unwrap().is_none(),
+        "过期且已回报的应清理"
+    );
+    assert!(
+        st.mail_result("box1", 2).unwrap().is_some(),
+        "近期已回报的保留防重"
+    );
+    assert!(
+        st.mail_result("box1", 3).unwrap().is_some(),
+        "未回报的绝不清理"
+    );
 
     // 2. 服务器 mail.db
     let mb = MailBox::open(&root).unwrap();

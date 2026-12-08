@@ -1,6 +1,7 @@
 //! `formal/README.md` “设计要补的”第 2、4、6、7、8、9 条定下来的做法（写在
 //! `docs/plus/upstream/gaps.md`）：每条一个确定的测试。
 
+mod identity;
 mod round3;
 
 use crate::net::Faults;

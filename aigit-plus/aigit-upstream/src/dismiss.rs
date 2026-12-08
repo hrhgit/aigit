@@ -28,9 +28,16 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
         "config" => Some("修好 aigit-upstream 配置后会自动清除"),
         "sync" => Some("下一次同步成功后会自动清除"),
         "merge_rules_mismatch" => Some("对齐本机与服务器的合并规则后会自动清除"),
+        "duplicate_machine" => Some(
+            "各自删掉重复仓库的 .git/aigit/ 并重新 git clone / aigit init 重建中心后会自动清除",
+        ),
         k if k.starts_with("send:") => Some("该改动成功送到服务器或关闭后会自动清除"),
         k if k.starts_with("server_closed:") => {
             Some("本机关掉该改动（或服务器重开并成功发送）后会自动清除")
+        }
+        k if k.starts_with("local_mail:") => Some("同步把中断状态回报给服务器后会自动清除"),
+        k if k.starts_with("mail:stale:") => {
+            Some("该信仍处于等待对方取走/回报的状态，对方同步跑完或回报异常后会自动清除")
         }
         _ => None,
     }
@@ -44,7 +51,9 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
             format!("不能清除状态型警报 {kind}：{why}"),
         );
     }
-    if kind.starts_with("cancel_late:") {
+    if kind.starts_with("cancel_late:")
+        || matches!(kind, "server_changed" | "mailbox_reset" | "machine_changed")
+    {
         let state = State::open(&git.data_dir)?;
         if state.delete_alarm(kind)? {
             return Ok(json!({"ok": true, "dismissed": [kind]}));
@@ -66,11 +75,11 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
                 ),
             );
         };
-        if state_name == "new" {
+        if state_name == "new" || state_name == "taken" {
             return crate::err(
                 "cannot_dismiss",
                 format!(
-                    "信 {id} 还是新的（还没送到本机），不能清除：等对方取走跑完，或排查对方为什么没连上"
+                    "信 {id} 还在等待本机执行或回报（{state_name}），不能清除：等对方跑完回报，或排查对方为什么没连上"
                 ),
             );
         }
@@ -109,7 +118,7 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
 /// 清除当前仓库所有可清的一次性警报（`cancel_late:*` 与异常 `mail:*`）；
 /// 状态型警报和状态为 `new` 的信保持不动。
 pub fn dismiss_all(git: &Git) -> Result<Value> {
-    let mut dismissed = State::open(&git.data_dir)?.dismiss_cancel_late_all()?;
+    let mut dismissed = State::open(&git.data_dir)?.dismiss_one_shot_all()?;
     if git.data_dir.join("upstream").join("mail.db").is_file() {
         dismissed.extend(MailBox::open(&git.data_dir)?.dismiss_all()?);
     }

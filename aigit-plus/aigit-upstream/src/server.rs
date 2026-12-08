@@ -90,12 +90,13 @@ impl Server {
     pub fn handle(&self, req: &Value) -> Value {
         let op = req["op"].as_str().unwrap_or("");
         let answer = match op {
-            "hello" => self.hello(),
+            "hello" => self.hello(req),
             "main_in" => match req["commit"].as_str() {
                 Some(c) => self.main_in(c, req["machine"].as_str().unwrap_or("")),
                 None => Ok(fail("usage", "main_in 要写 commit")),
             },
             "mail" => self.mail(req["machine"].as_str().unwrap_or("")),
+            "mail_take" => self.mail_take(req),
             "mail_done" => self.mail_done(req),
             op if FORWARDED.contains(&op) => {
                 let mut forwarded = req.clone();
@@ -120,7 +121,7 @@ impl Server {
         }
     }
 
-    fn hello(&self) -> Result<Value> {
+    fn hello(&self, req: &Value) -> Result<Value> {
         // 先让中心对齐一次（主干和 main 分支），回答的才是现在的主干和合并规则指纹。
         let info = self.run.request(&json!({"op": "main"}));
         let main = match info["main"].as_str() {
@@ -128,6 +129,41 @@ impl Server {
             None => self.main_commit()?,
         };
         let merge_rules = info["merge_rules"].clone();
+        let server_machine = info["machine"].as_str().filter(|s| !s.is_empty());
+        let client_machine = req["machine"].as_str().unwrap_or("");
+        let client_site = req["site"].as_str().unwrap_or("");
+        if !client_machine.is_empty() {
+            let short = aigit_plugin_kit::short_id(client_machine);
+            if server_machine == Some(client_machine) {
+                return Ok(fail(
+                    "duplicate_machine",
+                    format!(
+                        "本机机器号 {short} 与服务器中心相同（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
+                         请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
+                    ),
+                ));
+            }
+            if !client_site.is_empty() {
+                let st = ServerState::open(&self.git.data_dir)?;
+                if let Some(known_site) = st.check_or_record_machine(client_machine, client_site)? {
+                    let mut v = fail(
+                        "duplicate_machine",
+                        format!(
+                            "机器号 {short} 已被另一个仓库位置（{known_site}）使用，当前位置是 {client_site}：\
+                             两台机器不能共用同一个机器号（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
+                             请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
+                        ),
+                    );
+                    v["data"] = json!({
+                        "machine": client_machine,
+                        "known_site": known_site,
+                        "site": client_site,
+                    });
+                    return Ok(v);
+                }
+            }
+        }
+        let mail_box = self.mailbox()?.box_id()?;
         // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
         // 从头来过了（重建、从备份恢复），本机从头读。
         let last = info["last_event"].clone();
@@ -137,6 +173,8 @@ impl Server {
             "main": main,
             "last_event": last,
             "merge_rules": merge_rules,
+            "server_machine": server_machine,
+            "mail_box": mail_box,
         }))
     }
 
@@ -358,11 +396,33 @@ impl Server {
         Ok(Ok(run.git_ok(&args)?))
     }
 
-    /// 给 `machine` 的、还没回报的信。
+    /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回。
     fn mail(&self, machine: &str) -> Result<Value> {
-        let list = self.mailbox()?.pending(machine)?;
+        let mb = self.mailbox()?;
+        let box_id = mb.box_id()?;
+        let list = mb.pending(machine)?;
         let list: Vec<Value> = list.iter().map(|m| m.to_json()).collect();
-        Ok(json!({"ok": true, "mail": list}))
+        Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
+    }
+
+    /// 客户端在执行一封信前先向服务器原子登记 `taken` + `claim`，扛住本机 `state.db` 丢失。
+    fn mail_take(&self, req: &Value) -> Result<Value> {
+        let Some(id) = req["mail"].as_i64() else {
+            return Ok(fail("usage", "mail_take 要写 mail"));
+        };
+        let claim = req["claim"].as_str().unwrap_or("");
+        if claim.is_empty() {
+            return Ok(fail("usage", "mail_take 要写 claim"));
+        }
+        let mb = self.mailbox()?;
+        let cur_box = mb.box_id()?;
+        if let Some(asked_box) = req["mail_box"].as_str().filter(|s| !s.is_empty())
+            && asked_box != cur_box
+        {
+            return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次取信作废"));
+        }
+        let (taken, state) = mb.take(id, claim)?;
+        Ok(json!({"ok": true, "taken": taken, "state": state, "mail_box": cur_box}))
     }
 
     fn mail_done(&self, req: &Value) -> Result<Value> {
@@ -371,7 +431,14 @@ impl Server {
         };
         let state = req["state"].as_str().unwrap_or("done");
         let result = req["result"].as_str().unwrap_or("");
-        let changed = self.mailbox()?.done(id, state, result)?;
+        let mb = self.mailbox()?;
+        let cur_box = mb.box_id()?;
+        if let Some(asked_box) = req["mail_box"].as_str().filter(|s| !s.is_empty())
+            && asked_box != cur_box
+        {
+            return Ok(json!({"ok": true, "changed": false, "stale_mailbox": true}));
+        }
+        let changed = mb.done(id, state, result)?;
         Ok(json!({"ok": true, "changed": changed}))
     }
 

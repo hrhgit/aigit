@@ -73,31 +73,58 @@ pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
 /// 已完成的信保留这么久（30 天），之后在回报完成时自动清理（未完成或出错的信不删）。
 pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mail(
+const BOX_ID_KEY: &str = "box_id";
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
     path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
     result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
-    dismissed INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS mail_pending ON mail(machine, id) WHERE state = 'new';
+    dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS mail_done_old ON mail(updated) WHERE state = 'done';";
 
-/// 过渡兼容：旧版 `mail.db` 缺 `dismissed` 列时在线补齐（集中在一处）；
-/// 待所有服务器 `mail.db` 升级完或格式号升级后可删除。
-/// 依赖 `dismissed` 的部分索引放在加列之后建，避免旧库打开时先报 `no such column`。
+/// 过渡兼容：旧版 `mail.db` 缺 `dismissed`/`claim` 列、旧 `mail_pending` 索引或 `meta.box_id` 时
+/// 在线补齐（集中在一处）；确认不再兼容 2026-12-08 之前创建的旧版 `mail.db` 后可删除加列和删旧索引分支。
+/// 依赖新增列的部分索引放在加列之后建，避免旧库打开时先报 `no such column`。
 fn migrate(db: &Connection) -> Result<()> {
     let mut stmt = db.prepare("PRAGMA table_info(mail)")?;
     let cols = stmt
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    if !cols.iter().any(|c| c == "dismissed") {
+    let need_dismissed = !cols.iter().any(|c| c == "dismissed");
+    let need_claim = !cols.iter().any(|c| c == "claim");
+    let has_box: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key=?1", [BOX_ID_KEY], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if need_dismissed || need_claim || has_box.is_none() {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        if need_dismissed {
+            tx.execute(
+                "ALTER TABLE mail ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if need_claim {
+            tx.execute(
+                "ALTER TABLE mail ADD COLUMN claim TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         tx.execute(
-            "ALTER TABLE mail ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
-            [],
+            "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, lower(hex(randomblob(16))))",
+            [BOX_ID_KEY],
         )?;
         tx.commit()?;
     }
+    db.execute("DROP INDEX IF EXISTS mail_pending", [])?;
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ('new', 'taken')",
+        [],
+    )?;
     db.execute(
         "CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0",
         [],
@@ -110,6 +137,45 @@ impl MailBox {
         let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
         migrate(&db)?;
         Ok(Self { db })
+    }
+
+    /// 这个信箱的持久随机标识（重建 `mail.db` 后会换一个，客户端按 `(box_id, id)` 防重）。
+    pub fn box_id(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM meta WHERE key=?1", [BOX_ID_KEY], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// 原子把 `new` 信标为 `taken` 并记下 `claim` 口令（`synchronous=FULL` 落盘）：
+    /// - 同口令重试/重包：仍返回 `(true, "taken")`；
+    /// - 不同口令（上次取走后客户端 `state.db` 丢失）：返回 `(false, "taken")`，客户端绝不重跑；
+    /// - 已终结或不存在：返回 `(false, state)`。
+    pub fn take(&self, id: i64, claim: &str) -> Result<(bool, String)> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let found: Option<(String, String)> = tx
+            .query_row("SELECT state, claim FROM mail WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((state, old_claim)) = found else {
+            return Ok((false, String::new()));
+        };
+        let out = match state.as_str() {
+            "new" => {
+                let now = aigit_plugin_kit::now();
+                tx.execute(
+                    "UPDATE mail SET state='taken', claim=?2, updated=?3 WHERE id=?1 AND state='new'",
+                    params![id, claim, now],
+                )?;
+                (true, "taken".to_string())
+            }
+            "taken" if !old_claim.is_empty() && old_claim == claim => (true, "taken".to_string()),
+            _ => (false, state),
+        };
+        tx.commit()?;
+        Ok(out)
     }
 
     pub fn put(&self, machine: &str, change: &str, path: &str, args: &[String]) -> Result<i64> {
@@ -130,19 +196,22 @@ impl MailBox {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// 还没回报的信，给 `machine` 的。
+    /// 还没回报的信，给 `machine` 的（含 `new` 和已取走未回报的 `taken`）。
     pub fn pending(&self, machine: &str) -> Result<Vec<Mail>> {
-        self.select("WHERE machine=?1 AND state='new'", [machine])
+        self.select("WHERE machine=?1 AND state IN ('new', 'taken')", [machine])
     }
 
-    /// 还没跑完且未清除的信（`new`、`failed`、`aborted`、`dir_gone`），`status` 用。
+    /// 还没跑完且未清除的信（`new`、`taken`、`failed`、`aborted`、`dir_gone`），`status` 用。
     pub fn undone(&self) -> Result<Vec<Mail>> {
         self.select("WHERE state != 'done' AND dismissed = 0", [])
     }
 
     /// 回报了但不是好好跑完、且未清除的（`dir_gone`、`failed`、`aborted`）。
     pub fn troubles(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE state NOT IN ('new', 'done') AND dismissed = 0", [])
+        self.select(
+            "WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0",
+            [],
+        )
     }
 
     pub fn all(&self) -> Result<Vec<Mail>> {
@@ -161,11 +230,11 @@ impl MailBox {
         let Some((state, dismissed)) = found else {
             return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
         };
-        if state == "new" {
+        if state == "new" || state == "taken" {
             return crate::err(
                 "cannot_dismiss",
                 format!(
-                    "信 {id} 还是新的（还没送到本机），不能清除：等对方取走跑完，或排查对方为什么没连上"
+                    "信 {id} 还在等待本机执行或回报（{state}），不能清除：等对方跑完回报，或排查对方为什么没连上"
                 ),
             );
         }
@@ -231,7 +300,7 @@ impl MailBox {
         };
         let now = aigit_plugin_kit::now();
         let n = self.db.execute(
-            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state='new'",
+            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ('new', 'taken')",
             params![id, state, result, now],
         )?;
         if n > 0 && state == "done" {
@@ -305,12 +374,12 @@ mod tests {
         );
         let plan_pending = query_plan(
             &mb.db,
-            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail WHERE machine=?1 AND state='new' ORDER BY id",
+            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail WHERE machine=?1 AND state IN ('new', 'taken') ORDER BY id",
             ["m0"],
         );
         assert!(
-            plan_pending.contains("mail_pending"),
-            "pending 应命中部分索引 mail_pending：{plan_pending}"
+            plan_pending.contains("mail_pending_active"),
+            "pending 应命中部分索引 mail_pending_active：{plan_pending}"
         );
 
         let args = json!(["agent", "tell", "--key", "aigit-test", "--text", "fix"]).to_string();
@@ -382,6 +451,7 @@ mod tests {
         drop(db);
 
         let mb = MailBox::open(&root).unwrap();
+        assert_eq!(mb.box_id().unwrap().len(), 32, "旧库迁移应补齐持久 box_id");
         let undone = mb.undone().unwrap();
         assert_eq!(undone.len(), 2);
         assert_eq!(undone[0].dismissed, 0);

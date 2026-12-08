@@ -162,6 +162,7 @@ pub fn render(v: &Value) -> String {
 fn mail_state(state: &str) -> &str {
     match state {
         "new" => "还没送到",
+        "taken" => "已被取走，等对方回报",
         "failed" => "跑失败了",
         "aborted" => "中断了（跑的时候本机服务被停掉，没有再跑）",
         "dir_gone" => "目录没了",
