@@ -127,3 +127,19 @@ fn status_counts_each_conflict_once() {
     assert!(g["solved"].as_u64().unwrap() >= 1, "{st}");
     assert!(g["last"].as_i64().unwrap() > 0);
 }
+
+/// `--help` 只打印用法，什么都不做；git 叫的 `driver` 也一样。
+#[test]
+fn help_prints_usage_and_does_nothing() {
+    let lab = Lab::new("help", "f.txt", BASE);
+    for args in [
+        &["install", "--help"][..],
+        &["uninstall", "-h"],
+        &["driver", "--help"],
+    ] {
+        let r = lab.driver(args);
+        assert_eq!(r.code, 0, "{args:?}: {} {}", r.out, r.err);
+        assert!(r.out.contains("Usage"), "{args:?}: {}", r.out);
+    }
+    assert_eq!(config(&lab, "merge.default"), None, "没有装上");
+}

@@ -15,6 +15,7 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     };
     let writes = classify_writes(&name, args)?;
     let reads = read_paths(&name, args)?;
+    let looks = look_paths(&name, args)?;
     let command = match (name.as_str(), args) {
         ("bash" | "pwsh", Some(args)) => opt_str(args, "command")?,
         ("terminal_send", Some(args)) if opt_bool(args, "submit")? != Some(false) => {
@@ -36,6 +37,7 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         id,
         writes,
         reads,
+        looks,
         command,
         ok,
         background,
@@ -63,6 +65,18 @@ fn read_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, Strin
     }
     let found = path(args, ["file_path", "path"])?;
     Ok(found.map(|p| vec![PathBuf::from(p)]).unwrap_or_default())
+}
+
+/// The file or directory a reading or searching tool looks in: what it
+/// reads, and `glob` and `grep` (`path`).
+fn look_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
+    match (tool_name, args) {
+        ("glob" | "grep", Some(args)) => Ok(path(args, ["path", "file_path"])?
+            .map(PathBuf::from)
+            .into_iter()
+            .collect()),
+        _ => read_paths(tool_name, args),
+    }
 }
 
 fn classify_writes(tool_name: &str, args: Option<&Obj>) -> Result<Option<Vec<PathBuf>>, String> {

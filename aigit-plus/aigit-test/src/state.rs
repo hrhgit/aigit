@@ -471,11 +471,7 @@ fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
 /// Goes once no pre-JUnit `state.db` remains.
 fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     let migrations: &[(&str, &str, &str)] = &[
-        (
-            "block_state",
-            "failed_tests",
-            "TEXT NOT NULL DEFAULT '[]'",
-        ),
+        ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "report_error", "TEXT"),
         ("block_state", "report_error_since", "INTEGER"),
         ("cache", "report_error", "TEXT"),
@@ -531,10 +527,8 @@ mod tests {
     #[test]
     fn migrates_legacy_state_db_without_losing_rows() {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "aigit-test-migrate-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("aigit-test-migrate-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join(DB_FILE);
@@ -567,7 +561,10 @@ mod tests {
         drop(legacy);
 
         let db = StateDb::open(&dir).unwrap();
-        assert_eq!(db.get_meta("last_tested").unwrap().as_deref(), Some("abc123"));
+        assert_eq!(
+            db.get_meta("last_tested").unwrap().as_deref(),
+            Some("abc123")
+        );
         let blk = db.get_block("block:a").unwrap().unwrap();
         assert_eq!(blk.display_name, "a");
         assert!(blk.failed_tests.is_empty());

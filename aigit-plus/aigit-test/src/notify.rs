@@ -188,7 +188,8 @@ pub fn send_gone_note(
             Some(joined.into_bytes()),
         )
     };
-    let out = aigit::tell(&repo.common_dir, dir, &key, &args, input.as_deref()).ok_or("no_agent")?;
+    let out =
+        aigit::tell(&repo.common_dir, dir, &key, &args, input.as_deref()).ok_or("no_agent")?;
     if out.status.success() {
         return Ok(());
     }

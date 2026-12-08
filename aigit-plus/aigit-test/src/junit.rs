@@ -72,7 +72,10 @@ pub fn clean_reports(root: &Path, patterns: &[String]) {
 
 /// Locate all files matching `patterns` under `root` and parse them as JUnit XML.
 /// Returns `Err(reason)` if no files match or any matched file fails to read/parse.
-pub fn read_reports(root: &Path, patterns: &[String]) -> std::result::Result<Vec<TestCase>, String> {
+pub fn read_reports(
+    root: &Path,
+    patterns: &[String],
+) -> std::result::Result<Vec<TestCase>, String> {
     let files =
         find_reports(root, patterns).map_err(|e| format!("查找测试报告失败：{}", e.message))?;
     if files.is_empty() {
@@ -82,8 +85,8 @@ pub fn read_reports(root: &Path, patterns: &[String]) -> std::result::Result<Vec
     for rel in files {
         let content = fs::read_to_string(root.join(&rel))
             .map_err(|e| format!("读取测试报告 {rel} 失败：{e}"))?;
-        let cases = parse_xml(&content, Some(root))
-            .map_err(|e| format!("解析测试报告 {rel} 失败：{e}"))?;
+        let cases =
+            parse_xml(&content, Some(root)).map_err(|e| format!("解析测试报告 {rel} 失败：{e}"))?;
         for case in cases {
             merge_case(&mut merged, case);
         }
@@ -239,7 +242,9 @@ fn strip_dir_prefix<'a>(raw: &'a str, dir: &Path) -> Option<&'a str> {
         return None;
     }
     if let Ok(stripped) = path.strip_prefix(dir)
-        && stripped.components().all(|c| matches!(c, Component::Normal(_)))
+        && stripped
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
     {
         return stripped.to_str();
     }
@@ -607,14 +612,13 @@ fn unescape_entities(raw: &str) -> std::result::Result<String, String> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with('#') => {
-                let code = if let Some(hex) =
-                    num.strip_prefix("#x").or_else(|| num.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(hex, 16)
-                } else {
-                    num[1..].parse::<u32>()
-                }
-                .map_err(|_| format!("无效的数字实体：&{entity};"))?;
+                let code =
+                    if let Some(hex) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16)
+                    } else {
+                        num[1..].parse::<u32>()
+                    }
+                    .map_err(|_| format!("无效的数字实体：&{entity};"))?;
                 let ch =
                     char::from_u32(code).ok_or_else(|| format!("无效的字符码位：&{entity};"))?;
                 out.push(ch);
@@ -691,7 +695,8 @@ mod tests {
         let xml = "\u{feff}<testsuite name=\"empty\"></testsuite>";
         assert!(parse_xml(xml, None).unwrap().is_empty());
 
-        let xml2 = r#"<testsuite><testcase classname="a&amp;b" name="x&lt;1&gt;&#x21;"/></testsuite>"#;
+        let xml2 =
+            r#"<testsuite><testcase classname="a&amp;b" name="x&lt;1&gt;&#x21;"/></testsuite>"#;
         let cases = parse_xml(xml2, None).unwrap();
         assert_eq!(cases[0].name, "a&b::x<1>!");
     }

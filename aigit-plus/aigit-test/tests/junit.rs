@@ -399,7 +399,10 @@ fn unconfigured_report_uses_exit_code_only_and_unrun_blocks_are_not_compared() {
     // Also verify top-level `aigit-test.report` with `aigit-test.cmd`.
     let lab2 = Lab::new("junit-top-level-report");
     lab2.git(&lab2.repo(), &["config", "aigit-test.cmd", COPY_REPORT_CMD]);
-    lab2.git(&lab2.repo(), &["config", "aigit-test.report", "reports/junit.xml"]);
+    lab2.git(
+        &lab2.repo(),
+        &["config", "aigit-test.report", "reports/junit.xml"],
+    );
     let w2 = lab2.connect("w2");
     lab2.land_file(
         &w2,
@@ -447,7 +450,10 @@ fn deleting_failing_test_and_batched_landings_and_cached_revert_still_catch_test
     lab.land_keep_change(&w1, "a/report.xml", err_t2);
     let r_err = lab.test_run(false);
     assert_eq!(r_err["passed"], false, "{r_err}");
-    assert_eq!(r_err["units"][0]["failed_tests"], serde_json::json!(["s::t2"]));
+    assert_eq!(
+        r_err["units"][0]["failed_tests"],
+        serde_json::json!(["s::t2"])
+    );
 
     // Author "fixes" failure by deleting `s::t2` -> failure clears, `tests_gone` fires!
     let c_del = lab.land_keep_change(&w1, "a/report.xml", only_t1);

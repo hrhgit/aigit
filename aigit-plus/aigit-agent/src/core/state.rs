@@ -114,6 +114,9 @@ pub struct DirState {
     pub reminded: Option<String>,
     /// Alarms kept until what caused them goes away.
     pub alarms: Vec<Alarm>,
+    /// Size of the record of what was read (`readlog.rs`) after it was
+    /// last rewritten.
+    pub read_log: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

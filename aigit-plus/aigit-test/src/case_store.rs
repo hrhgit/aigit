@@ -241,7 +241,8 @@ mod tests {
 
     fn temp_db(tag: &str) -> (std::path::PathBuf, StateDb) {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("aigit-test-cases-{}-{n}-{tag}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("aigit-test-cases-{}-{n}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = StateDb::open(&dir).unwrap();
         (dir, db)

@@ -1,10 +1,13 @@
 //! `aigit agent status`: for each work directory, what waits to be handed
 //! to its agent, the alarms, and how many landing moments a conflict with
 //! main has cost it. Alarms that depend on time or on the session are
-//! worked out when asked.
+//! worked out when asked. Each directory also lists the paths its session
+//! read and its change wrote (`footprint.rs`); `--path` keeps only the
+//! directories that read or wrote the given paths.
 
 use super::config::Config;
 use super::deliver::refresh_stirred;
+use super::footprint::{self, Footprint};
 use super::place::Place;
 use super::run::now;
 use super::state::{self, DirState};
@@ -13,23 +16,31 @@ use super::words;
 use serde_json::{Value, json};
 use std::path::Path;
 
-pub fn status(cwd: &Path) -> Value {
+pub fn status(cwd: &Path, args: &[String]) -> Value {
     let Some(place) = Place::locate(cwd) else {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
+    };
+    let wanted = match footprint::wanted(&place, args) {
+        Ok(wanted) => wanted,
+        Err(e) => return failure("usage", e),
     };
     let config = Config::load(&place.root);
     let data = place.data();
     // Directories the event reader marked: work out what waits there from how
     // they are now on an in-memory copy so `status` stays read-only and leaves
     // `stirred` intact for the next hook (which also updates `state.head`).
-    let dirs: Vec<Value> = state::all(&data)
-        .into_iter()
-        .map(|mut s| {
-            if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
-                refresh_stirred(&mut s);
-            }
-            dir_json(&s, &config)
-        })
+    let mut states = state::all(&data);
+    for s in &mut states {
+        if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
+            refresh_stirred(s);
+        }
+    }
+    let prints = footprint::of_all(&place, &states);
+    let dirs: Vec<Value> = states
+        .iter()
+        .zip(&prints)
+        .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
+        .map(|(s, f)| dir_json(s, f, &config))
         .collect();
     let mut all_alarms = Vec::new();
     let mut all_held = Vec::new();
@@ -123,7 +134,7 @@ fn alarms(s: &DirState, held: &[Value], config: &Config) -> Vec<Value> {
     out
 }
 
-fn dir_json(s: &DirState, config: &Config) -> Value {
+fn dir_json(s: &DirState, print: &Footprint, config: &Config) -> Value {
     let held = held(s, config);
     let alarms = alarms(s, &held, config);
     let conflict = s
@@ -152,6 +163,10 @@ fn dir_json(s: &DirState, config: &Config) -> Value {
         "main_conflict": conflict,
         "landing": landing,
         "recovered": s.recovered,
+        "read": print.read.as_ref().ok(),
+        "read_error": print.read.as_ref().err(),
+        "wrote": print.wrote.as_ref().ok(),
+        "wrote_error": print.wrote.as_ref().err(),
     })
 }
 
@@ -165,6 +180,16 @@ pub fn text(value: &Value) -> String {
             dir["dir"].as_str().unwrap_or(""),
             dir["held"].as_array().map_or(0, Vec::len)
         ));
+        let count = |key: &str| dir[key].as_array().map_or(0, Vec::len);
+        let (read, wrote) = (count("read"), count("wrote"));
+        if read + wrote > 0 {
+            lines.push(format!("  读过 {read} 个路径，改动碰了 {wrote} 个"));
+        }
+        for key in ["read_error", "wrote_error"] {
+            if let Some(e) = dir[key].as_str() {
+                lines.push(format!("  查不到：{e}"));
+            }
+        }
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             lines.push(format!("  警报：{}", alarm["text"].as_str().unwrap_or("")));
         }

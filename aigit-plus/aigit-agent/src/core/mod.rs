@@ -12,10 +12,12 @@ mod config;
 mod conflict;
 mod deliver;
 mod events;
+mod footprint;
 mod hook;
 mod look;
 pub mod place;
 mod premise;
+mod readlog;
 mod record;
 mod run;
 pub mod state;
@@ -30,6 +32,7 @@ mod words;
 use serde_json::Value;
 
 pub use hook::decide;
+pub use tell::TELL_USAGE;
 
 /// `aigit-agent <command> …` other than `hook`: the plugin's commands as
 /// `aigit agent <command> …`, and `on-event` when aigit hands events over.
@@ -45,7 +48,7 @@ pub fn command(args: &[String]) -> Option<i32> {
         "install" => tell::install(&cwd, true),
         "uninstall" => tell::install(&cwd, false),
         "status" => {
-            let value = status::status(&cwd);
+            let value = status::status(&cwd, rest);
             if !json && value["ok"] == true {
                 println!("{}", status::text(&value));
                 return Some(0);

@@ -36,8 +36,10 @@ enum Cmd {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    // git 叫的入口不经过参数解析：文件名可能以 `-` 开头。
-    if raw.get(1).map(String::as_str) == Some("driver") {
+    // git 叫的入口不经过参数解析：文件名可能以 `-` 开头。只给一个
+    // `--help`（或 `-h`）是人在问用法，git 至少给五个参数。
+    let asks_help = matches!(&raw[2.min(raw.len())..], [one] if one == "--help" || one == "-h");
+    if raw.get(1).map(String::as_str) == Some("driver") && !asks_help {
         std::process::exit(driver::main(&raw[2..]));
     }
     let cli = Cli::parse();

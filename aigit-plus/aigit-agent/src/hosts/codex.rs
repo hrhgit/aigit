@@ -121,6 +121,7 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
         (None, None)
     };
     let reads = read_paths(&name, input);
+    let looks = look_paths(&name, input);
     let background = is_background_tool(moment, input, obj.get("tool_response"));
     let ok = match moment {
         Moment::AfterTool if !background => parse_tool_ok(obj),
@@ -131,6 +132,7 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
         id: opt_trimmed(obj, "tool_use_id")?,
         writes,
         reads,
+        looks,
         command,
         ok,
         background,
@@ -144,6 +146,27 @@ fn read_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
     if matches!(name, "read_file" | "Read")
         && let Some(obj) = input.and_then(Value::as_object)
         && let Some(s) = ["file_path", "path"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_str))
+    {
+        push_path(&mut paths, s);
+    }
+    paths
+}
+
+/// The file or directory a reading, listing or searching tool looks in:
+/// `read_file` (`file_path`), `list_dir` (`dir_path`), `grep_files` and
+/// `find_files` (`path`), and the Claude-compatible names.
+fn look_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
+    let keys: &[&str] = match name {
+        "read_file" | "Read" => &["file_path", "path"],
+        "list_dir" => &["dir_path", "path"],
+        "grep_files" | "find_files" | "Grep" | "Glob" | "LS" => &["path", "dir_path"],
+        _ => return Vec::new(),
+    };
+    let mut paths = Vec::new();
+    if let Some(obj) = input.and_then(Value::as_object)
+        && let Some(s) = keys
             .iter()
             .find_map(|key| obj.get(*key).and_then(Value::as_str))
     {

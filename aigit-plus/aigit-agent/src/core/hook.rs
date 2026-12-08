@@ -6,6 +6,7 @@ use super::deliver::{self, refresh};
 use super::look::Look;
 use super::place::{Place, is_new_place};
 use super::premise::Wait;
+use super::readlog;
 use super::record::{self, Step};
 use super::run::{Aigit, git, now};
 use super::state::{self, DirState};
@@ -184,6 +185,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .filter_map(|p| call.place.relative(p))
         .collect();
     deliver::read(state, &agent, &reads);
+    note_looks(call, state, tool);
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     state.wrote(&agent, &step.files);
     let head = step
@@ -249,6 +251,23 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     let reply = deliver::say(state, call.host, call.event, &agent, &step.files, wait);
     state.last_files = step.files;
     reply
+}
+
+/// Record what a reading or searching tool looked in, relative to the work
+/// directory; paths outside it, and the whole directory, are not recorded.
+/// A call that failed read nothing.
+fn note_looks(call: &Call, state: &mut DirState, tool: &Tool) {
+    if tool.ok == Some(false) {
+        return;
+    }
+    let looks: Vec<String> = tool
+        .looks
+        .iter()
+        .filter_map(|p| call.place.relative(p))
+        .collect();
+    if let Err(e) = readlog::record(&call.place.data(), state, &looks) {
+        eprintln!("aigit-agent: {e}");
+    }
 }
 
 /// Count a step toward signal 5, and add what it wrote to the batch.
@@ -319,6 +338,7 @@ mod tests {
             id: None,
             writes: None,
             reads: vec![],
+            looks: vec![],
             command: Some("cargo test".into()),
             ok: Some(true),
             background: true,

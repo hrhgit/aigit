@@ -102,6 +102,15 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         "Read" => file("file_path")?.unwrap_or_default(),
         _ => Vec::new(),
     };
+    // Reading and searching tools: the file or directory they look in.
+    let looks = match name.as_str() {
+        "Read" | "NotebookRead" => match file("file_path")? {
+            Some(path) => path,
+            None => file("notebook_path")?.unwrap_or_default(),
+        },
+        "Grep" | "Glob" | "LS" => file("path")?.unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let command = match listed(SHELL, &name) {
         true => field("command")?,
         false => None,
@@ -126,6 +135,7 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         id: opt_str(obj, "tool_use_id")?,
         writes,
         reads,
+        looks,
         command,
         ok,
         background,

@@ -269,7 +269,14 @@ fn unit_failed(
     let Some(last_good) = rec.last_passed_commit.clone() else {
         // Never passed: nothing to search back to.
         let (failed_tests, _) = failed_from(&outcome)?;
-        start_failing(&mut rec, "failing", main_commit, None, outcome, failed_tests);
+        start_failing(
+            &mut rec,
+            "failing",
+            main_commit,
+            None,
+            outcome,
+            failed_tests,
+        );
         return Ok(rec);
     };
     match bisect_unit(ctx, unit, &last_good, main_commit)? {

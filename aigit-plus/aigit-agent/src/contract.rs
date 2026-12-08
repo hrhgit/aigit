@@ -112,6 +112,12 @@ pub struct Tool {
     /// call does not count as having read anything.
     #[serde(default)]
     pub reads: Vec<PathBuf>,
+    /// Paths this call reads or searches, whole or in part (files, or the
+    /// directories a search or listing looks in), as the host gave them:
+    /// what `aigit agent status` lists as read. A search not given a path
+    /// names none. Only recorded, never used to say anything.
+    #[serde(default)]
+    pub looks: Vec<PathBuf>,
     /// The command line, for shell-like tools.
     pub command: Option<String>,
     /// After the call: did it succeed? `None` when the host does not say.

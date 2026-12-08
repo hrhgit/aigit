@@ -157,13 +157,8 @@ pub fn handle_passing_report(
             &diff.gone,
             &diff.skipped,
         )?;
-        let note_text = notify::format_gone_text(
-            &unit.name,
-            &culprit,
-            &diff.gone,
-            &diff.skipped,
-            &diff.added,
-        );
+        let note_text =
+            notify::format_gone_text(&unit.name, &culprit, &diff.gone, &diff.skipped, &diff.added);
         let alarm_text = notify::format_gone_alarm_text(
             &unit.name,
             &culprit,

@@ -157,6 +157,7 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         id: opt_str(call, "id")?,
         writes: classify_tool_writes(&name, args),
         reads: read_paths(&name, args),
+        looks: look_paths(&name, args),
         command,
         ok: after
             .then(|| determine_tool_ok(&name, obj, background))
@@ -178,6 +179,24 @@ fn read_paths(name: &str, args: &Obj) -> Vec<PathBuf> {
         .or_else(|| first_path_in_map(args))
         .map(|s| vec![PathBuf::from(s)])
         .unwrap_or_default()
+}
+
+/// The file or directory a reading, listing or searching tool looks in.
+fn look_paths(name: &str, args: &Obj) -> Vec<PathBuf> {
+    let keys: &[&str] = match name {
+        "read_file" | "view_file" | "view_file_outline" => &["AbsolutePath", "File"],
+        "view_code_item" => &["File", "AbsolutePath"],
+        "list_dir" => &["DirectoryPath"],
+        "find_by_name" => &["SearchDirectory"],
+        "grep_search" | "code_search" => &["SearchPath", "SearchDirectory"],
+        _ => return Vec::new(),
+    };
+    let given = keys
+        .iter()
+        .filter_map(|key| args.get(*key).and_then(Value::as_str))
+        .find(|s| !s.is_empty())
+        .or_else(|| first_path_in_map(args));
+    given.map(|s| vec![PathBuf::from(s)]).unwrap_or_default()
 }
 
 const WRITE_TOOLS: &str = "edit_file write_file write_to_file multi_edit_file

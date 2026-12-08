@@ -1,8 +1,14 @@
-use aigit_agent::{core, decide, hosts};
+use aigit_agent::{core, decide, hosts, usage};
 use std::io::Write;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Asked for help: say how to use it and do nothing else.
+    if usage::asked(&args) {
+        let command = args.first().map(String::as_str);
+        println!("{}", usage::text(command));
+        return;
+    }
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook(&args[1..])),
         Some("hosts") => {
@@ -13,9 +19,7 @@ fn main() {
         _ => match core::command(&args) {
             Some(code) => std::process::exit(code),
             None => {
-                eprintln!(
-                    "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | wake-token | install | uninstall | on-event"
-                );
+                eprintln!("{}", usage::text(None));
                 std::process::exit(2);
             }
         },
