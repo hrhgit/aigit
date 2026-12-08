@@ -300,20 +300,14 @@ fn preexisting_open_change_marks_file_not_ready() {
 #[test]
 fn rst_heading_conflict_not_misclassified_as_inserts() {
     let lab = Lab::new("rst-conflict");
-    let doc = "Intro\n=====\n\nSection\n=======\n\nold body\n";
+    // 让 `=======` 本身成为文件末尾冲突块 base 段的唯一一行并被双方改掉：
+    // 旧版固定 7 字符标记会把 `=======` 当成分隔符、把 base_len 切为 0 并误判为 tail/inserts。
+    let doc = "Intro\n=====\n\nSection\n=======\n";
     base(&lab, "docs/guide.rst", doc);
     let a = lab.connect("a");
     let b = lab.connect("b");
-    lab.publish(
-        &a,
-        "docs/guide.rst",
-        "Intro\n=====\n\nSection A\n=======\n\nbody a\n",
-    );
-    lab.publish(
-        &b,
-        "docs/guide.rst",
-        "Intro\n=====\n\nSection B\n=======\n\nbody b\n",
-    );
+    lab.publish(&a, "docs/guide.rst", "Intro\n=====\n\nSection\n-------\n");
+    lab.publish(&b, "docs/guide.rst", "Intro\n=====\n\nSection\n~~~~~~~\n");
     let st = lab.status();
     let r = row(&st, "docs/guide.rst");
     assert_eq!(r["conflicts"], 1, "{st}");

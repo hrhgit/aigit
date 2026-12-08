@@ -65,9 +65,7 @@ impl ChangeRec {
 
     /// 还有没交出去、也没撤掉的插话。
     pub fn kept_splits(&self) -> impl Iterator<Item = (&String, &Notice)> {
-        self.splits.iter().filter(|(p, n)| {
-            !n.sent && n.reason.as_deref() != Some("cleared") && self.crossed.contains_key(*p)
-        })
+        self.live_splits().filter(|(_, n)| !n.sent)
     }
 }
 

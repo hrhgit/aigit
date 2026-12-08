@@ -159,7 +159,9 @@ fn handle_enqueued(
     let crossed = if let Some(rec) = st.changes.get(change).filter(|r| r.version == version) {
         rec.crossed.clone()
     } else {
-        let base = aigit::change_version(repo, change)
+        let current = aigit::change_version(repo, change);
+        let is_latest = current.as_ref().is_some_and(|(v, _)| v == version);
+        let base = current
             .filter(|(v, _)| v == version)
             .map(|(_, b)| b)
             .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
@@ -167,7 +169,12 @@ fn handle_enqueued(
             Some(base) => {
                 let look = remind::look(repo, cfg, &base, version).unwrap_or_default();
                 let crossed = look.crossed.clone();
-                if !crossed.is_empty() || st.changes.contains_key(change) {
+                let should_update = if st.changes.contains_key(change) {
+                    is_latest
+                } else {
+                    !crossed.is_empty()
+                };
+                if should_update {
                     let rec = st.changes.entry(change.to_string()).or_default();
                     rec.closed = None;
                     rec.version = version.to_string();

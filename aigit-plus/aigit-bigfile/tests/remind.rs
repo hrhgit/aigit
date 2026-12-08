@@ -405,7 +405,7 @@ fn held_split_is_cleared_when_file_shrinks() {
     small_limits(&lab);
     let a = lab.connect("a");
     lab.publish(&a, "src/big.rs", &lines("x", 12));
-    // 用真实的 land --no-wait 发出 enqueued 事件（还未 close），让拆分提醒挂在 held 上。
+    // 用真实的 land --no-wait 发出 enqueued 事件，让拆分提醒挂在 held 上。
     lab.aigit(&a, &["--json", "land", "--no-wait"]);
     lab.deliver();
     let st = lab.status();
@@ -415,12 +415,84 @@ fn held_split_is_cleared_when_file_shrinks() {
         "应有挂起的拆分提醒：{st}"
     );
 
-    // 同一改动随后把文件缩回上限以内：挂起的拆分提醒也应被标为 cleared 并从 held 消失。
+    // 保留未落地文件防止 sync 关闭改动，再把 v1 落到主干并同步；随后把 src/big.rs 涨到 13 行
+    // （此时相对主干落入 grown 而非 crossed，rec.crossed 清空，但文件仍超限），held 必须保留。
+    lab.write(&a, "src/other.rs", "fn other() {}\n");
+    lab.aigit(&lab.repo(), &["--json", "queue", "run"]);
+    lab.aigit(&a, &["--json", "sync"]);
+    lab.publish(&a, "src/big.rs", &lines("x", 13));
+    let st = lab.status();
+    let held = st["held"].as_array().unwrap();
+    assert!(
+        held.iter().any(|h| h["key"] == SPLIT),
+        "文件仍超限时，挂起的拆分提醒不能因 crossed 清空而从 held 消失：{st}"
+    );
+
+    // 同一改动随后把文件缩回上限以内：挂起的拆分提醒应被标为 cleared 并从 held 消失。
     lab.publish(&a, "src/big.rs", &lines("x", 6));
     let st = lab.status();
     let held = st["held"].as_array().unwrap();
     assert!(
         held.iter().all(|h| h["key"] != SPLIT),
         "文件缩回上限后挂起的拆分提醒应清除：{st}"
+    );
+    let raw = std::fs::read_to_string(lab.repo().join(".git/aigit/bigfile/state.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let reasons: Vec<_> = saved["changes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|c| c["splits"]["src/big.rs"]["reason"].as_str())
+        .collect();
+    assert_eq!(
+        reasons,
+        vec!["cleared"],
+        "state.json 应标明 cleared：{saved}"
+    );
+}
+
+#[test]
+fn stale_enqueued_version_does_not_overwrite_latest_change_state() {
+    let lab = Lab::new("stale-enqueue");
+    small_limits(&lab);
+    let a = lab.connect("a");
+    // v1：把 src/big.rs 撑过上限。
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    let st_a = lab.aigit(&a, &["--json", "status"]);
+    let change = st_a["status"]["change"]["id"].as_str().unwrap().to_string();
+    let show1 = lab.aigit(&lab.repo(), &["--json", "show", &change]);
+    let v1 = show1["version"]["commit"].as_str().unwrap().to_string();
+
+    // v2：把 src/big.rs 缩回上限以内，同时新增 src/other.rs。
+    lab.write(&a, "src/other.rs", "fn ok() {}\n");
+    lab.publish(&a, "src/big.rs", &lines("x", 5));
+    let show2 = lab.aigit(&lab.repo(), &["--json", "show", &change]);
+    let v2 = show2["version"]["commit"].as_str().unwrap().to_string();
+    assert_ne!(v1, v2);
+
+    // 对旧版本 v1 发出 enqueued 事件：不能把 state.json 里已经记好的 v2 回退覆盖成 v1。
+    lab.on_event(&[serde_json::json!({
+        "seq": 999_999,
+        "time": 1_700_000_000,
+        "kind": "enqueued",
+        "change": change,
+        "data": {"version": v1, "retry": false}
+    })]);
+
+    let raw = std::fs::read_to_string(lab.repo().join(".git/aigit/bigfile/state.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let rec = &saved["changes"][&change];
+    assert_eq!(
+        rec["version"], v2,
+        "旧版 enqueued 不能把 version 覆盖回 v1：{rec}"
+    );
+    let paths = rec["paths"].as_array().unwrap();
+    assert!(
+        paths.iter().any(|p| p == "src/other.rs"),
+        "旧版 enqueued 不能抹掉 v2 的 paths：{rec}"
+    );
+    assert!(
+        rec["crossed"].as_object().unwrap().is_empty(),
+        "旧版 enqueued 不能把 crossed 回退成 v1 的超限集合：{rec}"
     );
 }

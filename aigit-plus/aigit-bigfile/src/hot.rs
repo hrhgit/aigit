@@ -288,16 +288,17 @@ mod tests {
 
     #[test]
     fn rst_underlines_do_not_break_diff3_parsing() {
-        // 超过 7 个 `=` 的 RST 标题下划线不会提前结束默认 7 字符宽度的 base 段。
-        let long_eq = format!("Title\n{}\n", hunk("Heading\n============\nold\n"));
+        // 超过 7 个 `=` 的 RST 标题下划线位于 base 首行，不会提前结束默认 7 字符宽度的 base 段。
+        let long_eq = format!("Title\n{}\n", hunk("============\nold\n"));
         let (kind, _, inserts) = classify(&long_eq, true);
         assert_eq!(kind, SAME);
-        assert!(!inserts, "base 段非空，不应误判成纯插入");
+        assert!(!inserts, "base 段首行非空，不应误判成纯插入");
 
-        // 恰好 7 个 `=` 时，safe_marker_size 挑宽度 8，classify_with_marker 不会碰撞。
-        let m = safe_marker_size(&[b"Heading\n=======\nold\n"]);
+        // 恰好 7 个 `=` 且作为文件末尾 base 段的唯一一行时，safe_marker_size 挑宽度 8，不会把 base 切空或误判成 tail。
+        let m = safe_marker_size(&[b"Section\n=======\n"]);
         assert_eq!(m, 8);
-        let merged = "<<<<<<<< a\nHeading\n=======\nours\n|||||||| b\nHeading\n=======\nbase\n========\nHeading\n=======\ntheirs\n>>>>>>>> c\n";
+        let merged =
+            "Section\n<<<<<<<< a\n-------\n|||||||| b\n=======\n========\n~~~~~~~\n>>>>>>>> c\n";
         let (kind, _, inserts) = classify_with_marker(merged, true, m);
         assert_ne!(kind, TAIL);
         assert!(!inserts, "7 个 `=` 下划线不应把 base 段切空");
