@@ -73,6 +73,17 @@ pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Sl
     ))
 }
 
+/// `source` 第一次挂时的挂载点（写时复制的层同时只挂一次，挂的就是它）。
+pub fn first_mountpoint(base: &Path, source: &Path) -> PathBuf {
+    base.join(format!("{}-{:016x}-0", name_of(source), fnv(source)))
+}
+
+/// 挂着写时复制层 `layer` 的进程收命令的地方（换下层，见 `docs/plus/cow.md`）。
+/// 只用编号、不用名字：套接字的路径有长度上限。
+pub fn control_path(base: &Path, layer: &Path) -> PathBuf {
+    base.join(format!("{:016x}.ctl", fnv(layer)))
+}
+
 /// 尝试占住单个槽位：先等该槽位可能正在进行的 `clean_stale` 结束（`.clean.lock`），
 /// 再抢 `.lock`，避免把“别的进程正在帮着清残留”误判成“活挂载占着槽位”而顺延到 `-1`。
 fn try_claim_slot(mountpoint: &Path, patience: Duration) -> Result<Option<Lock>> {

@@ -10,6 +10,10 @@
 //! 改名先校验全部前置条件再把要搬的整个复制到上层；写并落盘白名单后再在上层执行改名，
 //! 断电或并发读都不会把下层旧内容混进目标目录或让源复活。
 
+mod swap;
+
+pub use swap::{Swapped, read_record};
+
 use crate::whiteouts::Whiteouts;
 use std::fs::{DirEntry, FileTimes, Metadata};
 use std::io::{Error, ErrorKind, Result};
@@ -21,6 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TREE: &str = "tree";
 pub const WORK: &str = "work";
 pub const WHITEOUTS: &str = "whiteouts";
+/// 现在用哪个下层（绝对路径，一行）。挂上和换下层时写。
+pub const LOWER: &str = "lower";
 
 pub struct Layers {
     upper: PathBuf,
@@ -28,7 +34,10 @@ pub struct Layers {
 }
 
 struct Cow {
-    lower: PathBuf,
+    /// 换下层（`swap.rs`）时整个换掉；读它要先拿着 `op`，换它要拿着 `op` 的写锁。
+    lower: RwLock<PathBuf>,
+    /// 层目录里记着现在用哪个下层的文件（`LOWER`）。
+    record: PathBuf,
     /// 复制先写到这里，写完再改名进上层，中途断了上层不会留下半个文件。
     work: PathBuf,
     whiteouts: Whiteouts,
@@ -55,10 +64,12 @@ impl Layers {
         // 上次中途断掉留下的临时文件没用了。
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
+        swap::write_record(&layer.join(LOWER), lower)?;
         Ok(Self {
             upper,
             cow: Some(Cow {
-                lower: lower.to_path_buf(),
+                lower: RwLock::new(lower.to_path_buf()),
+                record: layer.join(LOWER),
                 work,
                 whiteouts: Whiteouts::load(&layer.join(WHITEOUTS))?,
                 op: RwLock::new(()),
@@ -85,7 +96,11 @@ impl Layers {
         if cow.whiteouts.covers(rel) {
             return None;
         }
-        let p = cow.lower.join(rel);
+        let p = cow
+            .lower
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .join(rel);
         let meta = std::fs::symlink_metadata(&p).ok()?;
         Some((p, meta))
     }

@@ -19,6 +19,7 @@
 mod cow;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod layers;
+pub mod lower;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -33,7 +34,8 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
-pub use cow::{Changes, changes};
+pub use cow::{Changes, changes, swap};
+pub use layers::Swapped;
 pub use record::{Kind, Record};
 
 use layers::Layers;
@@ -94,6 +96,17 @@ pub fn check() -> Result<()> {
 /// 命令的退出码，和被哪个信号杀掉（这个系统有信号时）。被信号杀掉时退出码是 128 加信号号。
 pub fn exit_code(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
     imp::exit_code(status)
+}
+
+/// 层目录 `layer` 记着的下层（挂上、换下层时记）；没挂过是 `None`。
+pub fn read_lower(layer: &Path) -> Result<Option<PathBuf>> {
+    layers::read_record(layer).map_err(|e| slots::io_error(layer, e))
+}
+
+/// 写时复制层 `layer`（绝对路径）挂上时的挂载点：同一个层每次挂到这里。
+pub fn cow_mountpoint(layer: &Path) -> Result<PathBuf> {
+    imp::check()?;
+    Ok(slots::first_mountpoint(&imp::base_dir()?, layer))
 }
 
 /// 卸掉被杀掉的进程留下的挂载点，返回卸了哪些。[`Mount::new`] 每次都会先做一遍。
@@ -180,7 +193,7 @@ impl Mount {
         let slot = slots::claim(&base, &source)?;
         let recorder = Arc::new(Recorder::default());
         let layers = Layers::single(&source);
-        let session = imp::mount(layers, &slot.mountpoint, recorder.clone())?;
+        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), None)?;
         Ok(Self {
             source,
             lower: None,
@@ -210,7 +223,8 @@ impl Mount {
         let slot = slots::claim_within(&base, &layer, cow::PATIENCE)?;
         let layers = Layers::cow(&lower, &layer).map_err(|e| slots::io_error(&layer, e))?;
         let recorder = Arc::new(Recorder::default());
-        let session = imp::mount(layers, &slot.mountpoint, recorder.clone())?;
+        let control = slots::control_path(&base, &layer);
+        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), Some(&control))?;
         Ok(Self {
             source: layer,
             lower: Some(lower),

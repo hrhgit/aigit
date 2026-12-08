@@ -3,7 +3,7 @@
 //! 层目录里有 `tree/`（上层的文件）、`whiteouts`（删掉的路径）、`work/`（复制时的临时文件）
 //! 和 `lock`（挂着的进程一直锁着，同一个层同时只能挂一次）。
 
-use crate::layers::{TREE, WHITEOUTS};
+use crate::layers::{Layers, Swapped, TREE, WHITEOUTS};
 use crate::record::key;
 use crate::slots::{Lock, io_error};
 use crate::whiteouts::Whiteouts;
@@ -110,4 +110,86 @@ pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, Lock)> {
         )
     })?;
     Ok((lower, layer, lock))
+}
+
+/// 在层 `layers` 上换下层（挂着的进程收到命令时，和没挂着时都走这里）。
+pub(crate) fn swap_in(
+    layers: &Layers,
+    lower: &Path,
+    old: Option<&Path>,
+    paths: &[PathBuf],
+) -> Result<Swapped> {
+    let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
+    if !lower.is_dir() {
+        return Err(Error::new("io", format!("{} 不是目录", lower.display())));
+    }
+    layers
+        .swap_lower(&lower, old, paths)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidInput => Error::new("conflict", e.to_string()),
+            _ => io_error(&lower, e),
+        })
+}
+
+/// 把层目录 `layer` 的下层换成 `lower`。`paths` 是两个下层不一样的路径（相对根），
+/// `old` 是比对用的旧下层（不给就是现在的，见 `layers/swap.rs`）。
+///
+/// 挂着时交给挂着的进程换：不卸载，只让内核丢掉这些路径的缓存。没挂着时直接换层目录
+/// 里记的下层，下次挂上用新的。返回给命令行的 JSON（`mounted` 说是哪一种）。
+pub fn swap(
+    layer: &Path,
+    lower: &Path,
+    old: Option<&Path>,
+    paths: &[PathBuf],
+) -> Result<serde_json::Value> {
+    let layer = std::fs::canonicalize(layer).map_err(|e| io_error(layer, e))?;
+    let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
+    let paths_text: Vec<String> = paths.iter().map(|p| key(p)).collect();
+    let req = serde_json::json!({
+        "op": "swap", "lower": lower.display().to_string(),
+        "old": old.map(|p| p.display().to_string()), "paths": paths_text,
+    });
+    let control = crate::imp::base_dir()
+        .ok()
+        .map(|base| crate::slots::control_path(&base, &layer));
+    // 两次：第一次问的时候没人收、去锁层目录时又有人正挂上，再问一次挂着的。
+    for _ in 0..2 {
+        if let Some(control) = &control
+            && let Some(reply) = crate::imp::control_request(control, &req)?
+        {
+            if reply["ok"] == true {
+                return Ok(reply);
+            }
+            let code = match reply["error"].as_str() {
+                Some("conflict") => "conflict",
+                Some("usage") => "usage",
+                _ => "io",
+            };
+            return Err(Error::new(
+                code,
+                reply["message"].as_str().unwrap_or("换不了下层"),
+            ));
+        }
+        let Some(_lock) = crate::slots::try_lock_within(&layer.join("lock"), PATIENCE)? else {
+            continue;
+        };
+        let current = crate::layers::read_record(&layer)
+            .map_err(|e| io_error(&layer, e))?
+            .ok_or_else(|| {
+                Error::new(
+                    "usage",
+                    format!("层目录 {} 没记着下层：先挂一次", layer.display()),
+                )
+            })?;
+        let layers = Layers::cow(&current, &layer).map_err(|e| io_error(&layer, e))?;
+        let swapped = swap_in(&layers, &lower, Some(old.unwrap_or(&current)), paths)?;
+        return Ok(serde_json::json!({
+            "ok": true, "mounted": false, "lower": lower.display().to_string(),
+            "dropped": swapped.dropped, "unwhited": swapped.unwhited,
+        }));
+    }
+    Err(Error::new(
+        "busy",
+        format!("层目录 {} 挂着，但挂着的进程不收命令", layer.display()),
+    ))
 }

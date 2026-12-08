@@ -4,8 +4,11 @@
 //! 挂载、卸载走 `fusermount3`（不要 root）。编号和路径的对应在 `../nodes.rs`，记录在
 //! `../record.rs`。
 
+mod control;
 mod fs;
 mod ops;
+
+pub use control::request as control_request;
 
 use crate::layers::Layers;
 use crate::record::Recorder;
@@ -160,6 +163,15 @@ pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
+/// 加上可执行位（照 git 检出 `100755` 的文件：谁能读谁就能执行）。
+pub fn set_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    let mode = perms.mode();
+    perms.set_mode(mode | ((mode & 0o444) >> 2));
+    std::fs::set_permissions(path, perms)
+}
+
 /// 叫停的信号：`SIGINT`、`SIGTERM`、`SIGHUP`。
 fn stop_signals() -> libc::sigset_t {
     // SAFETY: sigemptyset/sigaddset 只写这个本地的集合。
@@ -264,10 +276,21 @@ pub fn pgrp_alive(pid: u32) -> bool {
 /// 强杀信号号（`SIGKILL`）。
 pub const SIGKILL: i32 = libc::SIGKILL;
 
-pub struct Session(BackgroundSession);
+pub struct Session {
+    // 先停收命令，再卸载。
+    control: Option<control::Control>,
+    session: BackgroundSession,
+}
 
-pub fn mount(layers: Layers, mountpoint: &Path, recorder: Arc<Recorder>) -> Result<Session> {
+/// 挂上。给了 `control`（写时复制时）就在那里收换下层的命令。
+pub fn mount(
+    layers: Layers,
+    mountpoint: &Path,
+    recorder: Arc<Recorder>,
+    control: Option<&Path>,
+) -> Result<Session> {
     let fs = Fs::new(layers, recorder);
+    let (layers, nodes) = (fs.layers.clone(), fs.nodes.clone());
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("aigit-readfs".into()),
@@ -277,15 +300,20 @@ pub fn mount(layers: Layers, mountpoint: &Path, recorder: Arc<Recorder>) -> Resu
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     config.n_threads = Some(threads);
     config.clone_fd = true;
-    fuser::spawn_mount(fs, mountpoint, &config)
-        .map(Session)
-        .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))
+    let session = fuser::spawn_mount(fs, mountpoint, &config)
+        .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))?;
+    let control = match control {
+        Some(path) => Some(control::serve(path, layers, nodes, session.notifier())?),
+        None => None,
+    };
+    Ok(Session { control, session })
 }
 
 impl Session {
     /// 卸载；有进程还在用、只能懒卸载时返回 `true`。
-    pub fn unmount(self, mountpoint: &Path) -> Result<bool> {
-        match self.0.umount_and_join() {
+    pub fn unmount(mut self, mountpoint: &Path) -> Result<bool> {
+        drop(self.control.take());
+        match self.session.umount_and_join() {
             Ok(()) => Ok(false),
             Err(_) if !is_mounted(mountpoint)? => Ok(true),
             Err(_) => force_unmount(mountpoint).map(|()| true),

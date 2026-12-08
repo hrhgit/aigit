@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 pub struct Whiteouts {
+    path: PathBuf,
     set: RwLock<BTreeSet<PathBuf>>,
     journal: Mutex<File>,
 }
@@ -35,28 +36,35 @@ impl Whiteouts {
     /// 读 `path`（没有就是空的），整理后原子重写并落盘，之后往后追加。
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let set: BTreeSet<PathBuf> = Self::read(path)?.into_iter().collect();
-        let mut text = Vec::new();
-        for p in &set {
-            text.extend(escape(&imp::path_bytes(p)));
-            text.push(b'\n');
-        }
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&text)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent()
-            && let Ok(dir) = File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        let journal = OpenOptions::new().append(true).open(path)?;
+        let journal = rewrite(path, &set)?;
         Ok(Self {
+            path: path.to_path_buf(),
             set: RwLock::new(set),
             journal: Mutex::new(journal),
         })
+    }
+
+    /// 正好记着 `rel` 这一条（不看上面的目录）。
+    pub fn contains(&self, rel: &Path) -> bool {
+        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
+        set.contains(rel)
+    }
+
+    /// 去掉这几条（换下层时用：下层原来没有、新下层有了的路径，旧的白名单不该再盖住它）。
+    /// 整理后原子重写并落盘，成功后再改内存；失败时内存不变。
+    pub fn remove_many(&self, rels: &[&Path]) -> std::io::Result<()> {
+        let mut set = self.set.write().unwrap_or_else(|e| e.into_inner());
+        if !rels.iter().any(|rel| set.contains(*rel)) {
+            return Ok(());
+        }
+        let mut next = set.clone();
+        for rel in rels {
+            next.remove(*rel);
+        }
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        *journal = rewrite(&self.path, &next)?;
+        *set = next;
+        Ok(())
     }
 
     /// `rel` 或它上面的某个目录记过：下层在 `rel` 的东西看不见。
@@ -113,6 +121,28 @@ impl Whiteouts {
         }
         Ok(())
     }
+}
+
+/// 把 `set` 原子写成 `path`（先写临时文件、落盘、改名、落盘目录），返回往后追加用的句柄。
+fn rewrite(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<File> {
+    let mut text = Vec::new();
+    for p in set {
+        text.extend(escape(&imp::path_bytes(p)));
+        text.push(b'\n');
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&text)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    OpenOptions::new().append(true).open(path)
 }
 
 fn parse_into(set: &mut BTreeSet<PathBuf>, bytes: &[u8]) {
@@ -238,6 +268,7 @@ mod tests {
         // 只读打开 journal 模拟写入失败：内存集合绝不能提前插入。
         let ro = File::open(&path).unwrap();
         let w = Whiteouts {
+            path: path.clone(),
             set: RwLock::new(BTreeSet::from([PathBuf::from("good.txt")])),
             journal: Mutex::new(ro),
         };

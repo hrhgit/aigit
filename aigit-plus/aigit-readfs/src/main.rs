@@ -5,6 +5,7 @@
 //! 数，要分清就看 JSON 的 `ok`。
 
 mod cli_cow;
+mod cli_follow;
 mod cli_run;
 
 use aigit_readfs::{Error, Mount, Record};

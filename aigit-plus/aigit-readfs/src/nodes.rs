@@ -78,6 +78,11 @@ impl Nodes {
         self.lock().by_ino.get(&ino)?.path.clone()
     }
 
+    /// 内核可能认得的 `path` 的编号；没发过号时是 `None`（不发新号）。
+    pub fn known(&self, path: &Path) -> Option<u64> {
+        self.lock().by_path.get(path).copied()
+    }
+
     /// 取 `path` 对应的合成编号（没有就预分配一个，`lookups = 0`），不增加内核引用计数。
     /// 供 `readdir` 返回与 `lookup`/`getattr` 一致的 `d_ino == st_ino`。
     /// `lookups == 0` 节点受 `hint_cap` 上限约束，超出时按 LRU 淘汰最久未用的条目。

@@ -1,6 +1,6 @@
 //! `aigit-readfs cow`：写时复制的几条命令。
 
-use crate::{cli_run::run, emit, fail};
+use crate::{cli_follow, cli_run::run, emit, fail};
 use aigit_readfs::{Error, Mount, signal};
 use clap::Subcommand;
 use serde_json::json;
@@ -12,9 +12,9 @@ use std::time::Instant;
 pub enum CowCmd {
     /// 叠上层挂出来，在挂载点里跑命令，卸载，输出 JSON（带 lower 与 layer）
     Run {
-        /// 只读的下层（比如主干的检出，几个目录共用）
+        /// 只读的下层（比如主干的检出，几个目录共用；不给就用层目录记着的）
         #[arg(long, value_name = "目录")]
-        lower: PathBuf,
+        lower: Option<PathBuf>,
         /// 这个目录自己的层：上层的文件和白名单（没有就建）
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
@@ -28,7 +28,7 @@ pub enum CowCmd {
     /// 叠上层挂出来，一直挂着：先打一行 JSON（挂载点），收到 SIGINT/SIGTERM/SIGHUP 再卸载
     Mount {
         #[arg(long, value_name = "目录")]
-        lower: PathBuf,
+        lower: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
     },
@@ -37,6 +37,68 @@ pub enum CowCmd {
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
     },
+    /// 在下层库里建一个提交的下层（给了 --from 就从那一份硬链接没变的文件）
+    Lower {
+        /// 下层库：一个提交一份，`<库>/<提交号>`
+        #[arg(long, value_name = "目录")]
+        store: PathBuf,
+        #[arg(long, value_name = "提交")]
+        commit: String,
+        #[arg(long, value_name = "提交")]
+        from: Option<String>,
+        /// 仓库（默认当前目录）
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
+    },
+    /// 换下层：挂着时不卸载，只让内核丢掉改到的路径的缓存
+    Swap {
+        #[arg(long, value_name = "目录")]
+        layer: PathBuf,
+        /// 新的下层
+        #[arg(long, value_name = "目录")]
+        lower: PathBuf,
+        /// 比对用的旧下层（默认现在的）
+        #[arg(long, value_name = "目录")]
+        old: Option<PathBuf>,
+        /// 两个下层不一样的路径（相对根，可以写多次）
+        #[arg(long = "path", value_name = "路径")]
+        paths: Vec<PathBuf>,
+    },
+    /// 配成 aigit.followCommand：从标准输入读 aigit 给的 JSON，建新主干的下层换上
+    Follow {
+        #[arg(long, value_name = "目录")]
+        layer: PathBuf,
+        #[arg(long, value_name = "目录")]
+        store: PathBuf,
+    },
+    /// 把层建成仓库的一个工作树（挂载点就是工作树），配好 aigit.followCommand
+    Init {
+        #[arg(long, value_name = "目录")]
+        layer: PathBuf,
+        #[arg(long, value_name = "目录")]
+        store: PathBuf,
+        /// 从哪个提交开始（默认 aigit/main）
+        #[arg(long, value_name = "提交", default_value = "refs/aigit/main")]
+        commit: String,
+        /// 新建的分支，比如 aigit/<名字>
+        #[arg(long, value_name = "分支")]
+        branch: String,
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
+    },
+}
+
+/// 没给 `--lower` 时用层目录记着的。
+fn lower_of(lower: Option<PathBuf>, layer: &Path) -> Result<PathBuf, Error> {
+    if let Some(lower) = lower {
+        return Ok(lower);
+    }
+    aigit_readfs::read_lower(layer)?.ok_or_else(|| {
+        Error::new(
+            "usage",
+            format!("层目录 {} 没记着下层：要给 --lower", layer.display()),
+        )
+    })
 }
 
 pub fn main(cmd: CowCmd) -> i32 {
@@ -46,8 +108,47 @@ pub fn main(cmd: CowCmd) -> i32 {
             layer,
             out,
             command,
-        } => run(|_| Mount::cow(&lower, &layer), out.as_deref(), &command),
-        CowCmd::Mount { lower, layer } => mount(&lower, &layer),
+        } => run(
+            |_| Mount::cow(lower_of(lower.clone(), &layer)?, &layer),
+            out.as_deref(),
+            &command,
+        ),
+        CowCmd::Mount { lower, layer } => match lower_of(lower, &layer) {
+            Ok(lower) => mount(&lower, &layer),
+            Err(e) => fail(&e, None),
+        },
+        CowCmd::Lower {
+            store,
+            commit,
+            from,
+            repo,
+        } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            cli_follow::build(&repo, &store, &commit, from.as_deref())
+        }
+        CowCmd::Swap {
+            layer,
+            lower,
+            old,
+            paths,
+        } => cli_follow::swap(&layer, &lower, old.as_deref(), &paths),
+        CowCmd::Follow { layer, store } => cli_follow::follow(&layer, &store),
+        CowCmd::Init {
+            layer,
+            store,
+            commit,
+            branch,
+            repo,
+        } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            cli_follow::init(&cli_follow::Init {
+                repo: &repo,
+                layer: &layer,
+                store: &store,
+                commit: &commit,
+                branch: &branch,
+            })
+        }
         CowCmd::Status { layer } => match aigit_readfs::changes(&layer) {
             Ok(changes) => {
                 let mut res = json!({"ok": true, "layer": layer.display().to_string()});

@@ -52,6 +52,10 @@ pub fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+pub fn set_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub fn block_stop_signals() -> Result<()> {
     Err(unsupported())
 }
@@ -80,7 +84,20 @@ pub const SIGKILL: i32 = 9;
 
 pub struct Session;
 
-pub fn mount(_layers: Layers, _mountpoint: &Path, _recorder: Arc<Recorder>) -> Result<Session> {
+/// 问挂着层的进程：这里挂不上，所以没有人在收。
+pub fn control_request(
+    _path: &Path,
+    _req: &serde_json::Value,
+) -> Result<Option<serde_json::Value>> {
+    Ok(None)
+}
+
+pub fn mount(
+    _layers: Layers,
+    _mountpoint: &Path,
+    _recorder: Arc<Recorder>,
+    _control: Option<&Path>,
+) -> Result<Session> {
     Err(unsupported())
 }
 

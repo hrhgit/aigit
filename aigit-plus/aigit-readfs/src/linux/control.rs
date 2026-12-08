@@ -1,0 +1,167 @@
+//! 写时复制挂着的时候收命令：换下层（`docs/plus/cow.md`“跟主干”）。
+//!
+//! 挂着的进程在每个用户自己的挂载点目录里开一个 Unix 套接字（`slots::control_path`），
+//! 一个连接一问一答，各一行 JSON。换的时候拿着层的写锁换，放开锁以后才让内核丢掉
+//! `paths` 和它们上面各级目录的缓存：拿着锁去通知，内核在等的查找可能正卡在这把锁上。
+
+use crate::layers::Layers;
+use crate::nodes::{Nodes, ROOT};
+use crate::{Error, Result};
+use fuser::{INodeNo, Notifier};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// 收命令的线程。丢掉时停下、删掉套接字。
+pub struct Control {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// 开始在 `path` 上收命令。调用方拿着层目录的锁：那里原有的套接字是死掉的进程留下的。
+pub fn serve(
+    path: &Path,
+    layers: Arc<Layers>,
+    nodes: Arc<Nodes>,
+    notifier: Notifier,
+) -> Result<Control> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path).map_err(|e| crate::slots::io_error(path, e))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(conn) = conn {
+                let _ = answer(conn, &layers, &nodes, &notifier);
+            }
+        }
+    });
+    Ok(Control {
+        path: path.to_path_buf(),
+        stop,
+        thread: Some(thread),
+    })
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // 叫醒在等连接的线程。
+        let _ = UnixStream::connect(&self.path);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn answer(conn: UnixStream, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Result<()> {
+    conn.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    let mut line = String::new();
+    BufReader::new(&conn)
+        .read_line(&mut line)
+        .map_err(|e| Error::new("io", e.to_string()))?;
+    if line.trim().is_empty() {
+        return Ok(()); // 叫醒用的空连接
+    }
+    let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(req) => swap(&req, layers, nodes, notifier).unwrap_or_else(|e| e.to_json()),
+        Err(e) => Error::new("usage", format!("看不懂的命令：{e}")).to_json(),
+    };
+    (&conn)
+        .write_all(format!("{reply}\n").as_bytes())
+        .map_err(|e| Error::new("io", e.to_string()))
+}
+
+fn swap(req: &Value, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Result<Value> {
+    if req["op"] != "swap" {
+        return Err(Error::new("usage", format!("不认得的命令：{}", req["op"])));
+    }
+    let start = Instant::now();
+    let lower = PathBuf::from(req["lower"].as_str().unwrap_or_default());
+    let old = req["old"].as_str().map(PathBuf::from);
+    let paths: Vec<PathBuf> = req["paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(PathBuf::from))
+        .collect();
+    let swapped = crate::cow::swap_in(layers, &lower, old.as_deref(), &paths)?;
+    let swap_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let invalidated = invalidate(&paths, nodes, notifier);
+    Ok(json!({
+        "ok": true, "mounted": true, "lower": lower.display().to_string(),
+        "dropped": swapped.dropped, "unwhited": swapped.unwhited,
+        "invalidated": invalidated, "swap_ms": swap_ms,
+        "ms": start.elapsed().as_secs_f64() * 1000.0,
+    }))
+}
+
+/// 让内核丢掉 `paths` 和它们上面各级目录的缓存（名字、属性、页缓存）。只通知内核认得的
+/// 编号；没发过号的路径内核也没缓存。内核说不认得的（已经忘了）不算错。返回通知了几条。
+fn invalidate(paths: &[PathBuf], nodes: &Nodes, notifier: &Notifier) -> usize {
+    let mut inodes = BTreeSet::new();
+    let mut entries = BTreeSet::new();
+    for rel in paths {
+        for at in rel.ancestors().filter(|a| !a.as_os_str().is_empty()) {
+            let parent = at.parent().unwrap_or(Path::new(""));
+            let parent_ino = if parent.as_os_str().is_empty() {
+                Some(ROOT)
+            } else {
+                nodes.known(parent)
+            };
+            if let (Some(ino), Some(name)) = (parent_ino, at.file_name()) {
+                entries.insert((ino, name.to_os_string()));
+                inodes.insert(ino);
+            }
+            if let Some(ino) = nodes.known(at) {
+                inodes.insert(ino);
+            }
+        }
+    }
+    let mut told = 0;
+    for (parent, name) in &entries {
+        told += usize::from(notifier.inval_entry(INodeNo(*parent), name).is_ok());
+    }
+    for ino in inodes {
+        told += usize::from(notifier.inval_inode(INodeNo(ino), 0, 0).is_ok());
+    }
+    told
+}
+
+/// 问挂着层的进程。没有人在收（没挂着）时是 `None`。
+pub fn request(path: &Path, req: &Value) -> Result<Option<Value>> {
+    let conn = match UnixStream::connect(path) {
+        Ok(conn) => conn,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(crate::slots::io_error(path, e)),
+    };
+    let io = |e: std::io::Error| crate::slots::io_error(path, e);
+    conn.set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(io)?;
+    (&conn)
+        .write_all(format!("{req}\n").as_bytes())
+        .map_err(io)?;
+    let mut line = String::new();
+    BufReader::new(&conn).read_line(&mut line).map_err(io)?;
+    serde_json::from_str(&line)
+        .map(Some)
+        .map_err(|e| Error::new("io", format!("挂着的进程回的不是 JSON：{e}")))
+}

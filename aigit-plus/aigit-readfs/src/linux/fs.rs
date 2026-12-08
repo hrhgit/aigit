@@ -37,8 +37,8 @@ pub struct OpenFile {
 }
 
 pub struct Fs {
-    pub layers: Layers,
-    pub nodes: Nodes,
+    pub layers: Arc<Layers>,
+    pub nodes: Arc<Nodes>,
     pub files: Mutex<HashMap<u64, OpenFile>>,
     pub dirs: Mutex<HashMap<u64, Arc<Vec<DirEntry>>>>,
     pub next_fh: AtomicU64,
@@ -83,8 +83,8 @@ pub fn check_rc(rc: libc::c_int) -> Res<()> {
 impl Fs {
     pub fn new(layers: Layers, rec: Arc<Recorder>) -> Self {
         Self {
-            layers,
-            nodes: Nodes::default(),
+            layers: Arc::new(layers),
+            nodes: Arc::new(Nodes::default()),
             files: Mutex::default(),
             dirs: Mutex::default(),
             next_fh: AtomicU64::new(1),
