@@ -1,6 +1,6 @@
 //! The private index, snapshots, applying merged trees to files, and moving HEAD.
 use super::WorkDir;
-use super::paths::{files_below, test_edit};
+use super::paths::{files_below, has_markers, test_edit};
 use super::state::{Merging, STATE};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{MAIN, Store, failpoint, now};
@@ -231,6 +231,9 @@ impl WorkDir {
                 return Ok(m.main.clone());
             }
             self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
+            self.state
+                .unresolved
+                .retain(|p| has_markers(&self.root.join(p)));
             self.save()?;
         }
         let main = store

@@ -227,3 +227,93 @@ fn path_publish_transmits_non_utf8_path_bytes_and_matches_full_scan_error() {
     assert_eq!(fast_json["error"], "path");
     assert_eq!(fast_json["message"], full.json["message"]);
 }
+
+// #9-4: 工作目录内的目录软链：指向外部的拒绝（含经 `..` 穿越），指向内部的解析到真实目录走快路径，
+// 软链自身仍按软链记入索引，坏软链下的子路径拒绝。
+#[cfg(unix)]
+#[test]
+fn path_publish_handles_symlinks_inside_workdir() {
+    let lab = Lab::new("paths-inner-symlink");
+    let dir = lab.connect("a");
+    let outside = lab.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+    fs::write(lab.root.join("escape.txt"), "escape\n").unwrap();
+    fs::create_dir_all(dir.join("real")).unwrap();
+    lab.write(&dir, "real/in.txt", "one\n");
+    std::os::unix::fs::symlink(&outside, dir.join("out_link")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("in_link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("file_link")).unwrap();
+    std::os::unix::fs::symlink(lab.root.join("no_such_target"), dir.join("bad_link")).unwrap();
+    publish_tree(&lab, &dir, &[], "seed");
+
+    // 1. Path traversing an in-workdir symlink to outside must be rejected, not fall back to full scan.
+    let res = lab.run(
+        &dir,
+        &["publish", "--path", "out_link/secret.txt"],
+        &[],
+        None,
+    );
+    assert_eq!(
+        res.code, 1,
+        "must reject outside symlink target: {}",
+        res.out
+    );
+    assert_eq!(res.json["error"], "path", "{}", res.out);
+
+    // 2. `..` traversing an in-workdir symlink must resolve via real filesystem, not lexically collapse.
+    let res = lab.run(
+        &dir,
+        &["publish", "--path", "out_link/../escape.txt"],
+        &[],
+        None,
+    );
+    assert_eq!(
+        res.code, 1,
+        "must not lexically collapse out_link/..: {}",
+        res.out
+    );
+    assert_eq!(res.json["error"], "path", "{}", res.out);
+
+    // 3. Path under a dangling symlink must be rejected.
+    let res = lab.run(
+        &dir,
+        &["publish", "--path", "bad_link/child.txt"],
+        &[],
+        None,
+    );
+    assert_eq!(
+        res.code, 1,
+        "must reject path under dangling symlink: {}",
+        res.out
+    );
+    assert_eq!(res.json["error"], "path", "{}", res.out);
+
+    // 4. Path traversing an in-workdir symlink to another dir inside workdir takes fast path.
+    lab.write(&dir, "real/in.txt", "two\n");
+    let (tree, how) = publish_tree(&lab, &dir, &["in_link/in.txt".into()], "via inner link");
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:real/in.txt")]),
+        "two"
+    );
+
+    // 5. Naming a symlink itself (even one pointing outside or dangling) records the symlink on fast path.
+    fs::remove_file(dir.join("file_link")).unwrap();
+    std::os::unix::fs::symlink(outside.join("other.txt"), dir.join("file_link")).unwrap();
+    let (tree, how) = publish_tree(&lab, &dir, &["file_link".into()], "updated symlink");
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:file_link")]),
+        outside.join("other.txt").to_string_lossy()
+    );
+
+    fs::remove_file(dir.join("bad_link")).unwrap();
+    std::os::unix::fs::symlink(lab.root.join("other_missing"), dir.join("bad_link")).unwrap();
+    let (tree, how) = publish_tree(&lab, &dir, &["bad_link".into()], "updated dangling");
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:bad_link")]),
+        lab.root.join("other_missing").to_string_lossy()
+    );
+}

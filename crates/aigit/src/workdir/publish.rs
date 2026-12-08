@@ -18,6 +18,12 @@ pub(super) enum Adopt {
     Conflict(Vec<String>),
 }
 
+enum CenterState {
+    Current,
+    Lost,
+    Closed,
+}
+
 impl WorkDir {
     /// Record the files as the next version of this directory's change.
     pub(super) fn publish(
@@ -32,9 +38,15 @@ impl WorkDir {
         if !force
             && self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
-            && !self.lost_newest(store)?
         {
-            return Ok(None);
+            match self.center_state(store)? {
+                CenterState::Current => return Ok(None),
+                CenterState::Lost => {}
+                CenterState::Closed => {
+                    self.forget(store);
+                    self.save()?;
+                }
+            }
         }
         if self.state.change.is_none() {
             if store.git.tree_of(base)? == tree {
@@ -180,21 +192,27 @@ impl WorkDir {
         None
     }
 
-    /// Whether the center no longer has the newest version noted here: then
-    /// the files are recorded again, though they are as they were then.
-    fn lost_newest(&self, store: &Store) -> Result<bool> {
+    /// Whether the center still holds this directory's newest version as an
+    /// open change, has lost it (record again), or has closed it elsewhere
+    /// (forget and start a new change if files still differ from base).
+    fn center_state(&self, store: &Store) -> Result<CenterState> {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
-            return Ok(false);
+            return Ok(CenterState::Current);
         };
-        let st = match ask(store, json!({"op": "status", "change": change})) {
-            Ok(st) => st,
-            Err(e) if e.code == "not_found" => return Ok(true),
-            Err(e) => return Err(e),
-        };
-        if st["version"]["commit"].as_str() == Some(mine.as_str()) {
-            return Ok(false);
+        let st = ask(store, json!({"op": "status", "change": change}))?;
+        if st["change"].is_null() {
+            return Ok(CenterState::Lost);
         }
-        Ok(self.center_lost(store, change)?.is_some())
+        if st["change"]["state"] != "open" {
+            return Ok(CenterState::Closed);
+        }
+        if st["version"]["commit"].as_str() == Some(mine.as_str()) {
+            return Ok(CenterState::Current);
+        }
+        Ok(match self.center_lost(store, change)?.is_some() {
+            true => CenterState::Lost,
+            false => CenterState::Current,
+        })
     }
 
     /// The change goes on from what the center has (`latest`; `None`: it has

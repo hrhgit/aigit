@@ -3,51 +3,93 @@ use super::WorkDir;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-fn normalized(path: &Path) -> PathBuf {
-    let mut clean = PathBuf::new();
-    for part in path.components() {
-        match part {
+/// Resolve directory components from left to right: symlinks in existing
+/// prefixes are followed via the real filesystem (so `..` never lexically
+/// collapses across a symlink), dangling symlinks are rejected, and lexical
+/// `..` folding applies only to trailing non-existent segments.
+fn resolve_dir_parts(comps: &[Component<'_>]) -> Option<(PathBuf, Vec<OsString>)> {
+    let mut cur = PathBuf::new();
+    let mut missing: Vec<OsString> = vec![];
+    for comp in comps {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
+            Component::Normal(name) => {
+                if missing.is_empty() {
+                    let next = cur.join(name);
+                    if let Ok(canon) = fs::canonicalize(&next) {
+                        cur = canon;
+                    } else if fs::symlink_metadata(&next).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return None;
+                    } else {
+                        missing.push(name.to_os_string());
+                    }
+                } else {
+                    missing.push(name.to_os_string());
+                }
             }
-            other => clean.push(other.as_os_str()),
+            Component::ParentDir => {
+                if missing.pop().is_none() {
+                    if let Ok(canon) = fs::canonicalize(cur.join("..")) {
+                        cur = canon;
+                    } else {
+                        cur.pop();
+                    }
+                }
+            }
         }
     }
-    clean
+    Some((cur, missing))
 }
 
 /// Where a path really is: links in the directories on the way to it are
 /// followed. The last name is kept as it is written (a link is recorded as
 /// a link), and so is what is not there (a file that was removed).
-fn real(path: &Path) -> PathBuf {
-    let Some(name) = path.file_name() else {
-        return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+fn real_path(path: &Path, fold: bool) -> Option<PathBuf> {
+    let comps: Vec<Component<'_>> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    let last = comps.last()?;
+    let Component::Normal(name) = last else {
+        if let Ok(canon) = fs::canonicalize(path) {
+            return Some(canon);
+        }
+        let (cur, missing) = resolve_dir_parts(&comps)?;
+        return Some(missing.into_iter().fold(cur, |p, part| p.join(part)));
     };
-    let mut rest = vec![kept(path).unwrap_or_else(|| name.to_os_string())];
-    let mut at = path.parent();
-    while let Some(dir) = at {
-        if let Ok(found) = fs::canonicalize(dir) {
-            return rest.iter().rev().fold(found, |path, part| path.join(part));
-        }
-        match dir.file_name() {
-            Some(part) => rest.push(part.to_os_string()),
-            None => break,
-        }
-        at = dir.parent();
+    let parent_comps = &comps[..comps.len() - 1];
+    let parent_path: PathBuf = parent_comps.iter().map(|c| c.as_os_str()).collect();
+    if !parent_comps.is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(&parent_path)
+    {
+        let final_name =
+            kept(&canon_parent.join(name), fold).unwrap_or_else(|| name.to_os_string());
+        return Some(canon_parent.join(final_name));
     }
-    path.to_path_buf()
+    let (canon_parent, missing) = resolve_dir_parts(parent_comps)?;
+    if missing.is_empty() {
+        let final_name =
+            kept(&canon_parent.join(name), fold).unwrap_or_else(|| name.to_os_string());
+        Some(canon_parent.join(final_name))
+    } else {
+        let dir = missing
+            .into_iter()
+            .fold(canon_parent, |p, part| p.join(part));
+        Some(dir.join(name))
+    }
 }
 
 /// The last name of a path as the file system keeps it, where that may
-/// not be the way it is written (`platform::NAMES_FOLD`). A link is left
-/// as it is written: to ask would be to follow it. So is what is not
-/// there.
-fn kept(path: &Path) -> Option<std::ffi::OsString> {
-    if !platform::NAMES_FOLD {
+/// not be the way it is written (`fold`). A link is left as it is written:
+/// to ask would be to follow it. So is what is not there.
+fn kept(path: &Path, fold: bool) -> Option<OsString> {
+    if !fold {
         return None;
     }
     let found = fs::symlink_metadata(path).ok()?;
@@ -57,25 +99,20 @@ fn kept(path: &Path) -> Option<std::ffi::OsString> {
     Some(fs::canonicalize(path).ok()?.file_name()?.to_os_string())
 }
 
-/// A path the caller named, counted from the top of the work directory.
-/// The top is spelled the way git spells it; the caller may name the same
-/// place another way (through a link, with other capitals where those do
-/// not matter): then it is found by where it really is.
-fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
-    // Where capitals do not matter, the path is always found by where it
-    // really is: git goes by names as they are kept, and for a name written
-    // another way it does nothing and says nothing.
-    if !platform::NAMES_FOLD
-        && let Ok(found) = path.strip_prefix(root)
+/// A path the caller named, counted from the canonical top of the work
+/// directory. Parent symlinks are always resolved uniformly across platforms
+/// so an in-workdir symlink cannot escape the worktree or fall back to a
+/// full scan; a trailing symlink itself stays a symlink entry.
+fn inside(top: &Path, path: &Path, fold: bool) -> Option<PathBuf> {
+    if let Some(found) = real_path(path, fold)
+        && let Ok(rel) = found.strip_prefix(top)
     {
-        return Some(found.to_path_buf());
+        return Some(rel.to_path_buf());
     }
-    let top = fs::canonicalize(root).ok()?;
     if fs::canonicalize(path).is_ok_and(|whole| whole == top) {
         return Some(PathBuf::new());
     }
-    let found = real(path);
-    found.strip_prefix(&top).ok().map(Path::to_path_buf)
+    None
 }
 
 pub(super) fn has_markers(path: &Path) -> bool {
@@ -148,13 +185,13 @@ impl WorkDir {
         paths: &[PathBuf],
         current_dir: &Path,
     ) -> Result<Vec<(Vec<u8>, PathBuf)>> {
-        let root = normalized(&self.root);
-        let current_dir = normalized(current_dir);
+        let top = fs::canonicalize(&self.root)?;
+        let fold = platform::NAMES_FOLD || super::flag(&self.git, "core.ignoreCase", false);
         let mut found = BTreeMap::new();
         for path in paths {
             // Joined to an absolute path, the directory is dropped.
-            let absolute = normalized(&current_dir.join(path));
-            let relative = inside(&root, &absolute)
+            let joined = current_dir.join(path);
+            let relative = inside(&top, &joined, fold)
                 .ok_or_else(|| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
             let mut relative_path = PathBuf::new();
             let mut bytes = Vec::new();

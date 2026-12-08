@@ -121,6 +121,11 @@ pub(super) fn end_if_done(
         return Ok(None);
     }
     let st = ask(store, json!({"op": "status", "change": change}))?;
+    if st["change"]["state"] != "open" {
+        wd.forget(store);
+        wd.save()?;
+        return Ok(None);
+    }
     // Someone else has published a newer one (`adopt` takes it in): what
     // it has is not in the files yet.
     let newest = st["version"]["commit"].as_str();

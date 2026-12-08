@@ -81,3 +81,112 @@ fn readonly_requests_reconcile_main_updates() {
         }
     }
 }
+
+// #9-1: 改动被外部 close 后，工作目录文件未再修改时再次 publish 应另开新改动，不能卡死在 published: null。
+#[test]
+fn publish_recovers_after_external_close_without_new_edits() {
+    let lab = Lab::new("pub-ext-close");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let first = lab.ok(&w, &["publish"]);
+    let c1 = first["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first["published"].is_string(), "{first}");
+
+    // Close the change from outside without touching `w`.
+    lab.ok(&lab.repo(), &["close", &c1]);
+
+    // Running `publish` again without editing any file must open a new change.
+    let second = lab.ok(&w, &["publish"]);
+    assert!(
+        second["published"].is_string(),
+        "must publish a new change instead of getting stuck: {second}"
+    );
+    let c2 = second["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(c2, c1, "must open a fresh change: {second}");
+    assert_eq!(second["status"]["change"]["state"], "open", "{second}");
+}
+
+// #9-2: 改动已被外部关闭，或首次发布崩溃从未入库时，文件回到主干内容后不能误报 closed。
+#[test]
+fn end_if_done_does_not_misreport_closed_for_already_closed_or_missing_change() {
+    // Case A: closed from elsewhere, then files reverted to match main.
+    let lab = Lab::new("done-already-closed");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let c1 = lab.change(&w);
+    lab.ok(&lab.repo(), &["close", &c1]);
+    lab.set_line(&w, "f.txt", 2, "2");
+
+    let r = lab.ok(&w, &["publish"]);
+    assert!(
+        r["closed"].is_null(),
+        "must not misreport closing an already-closed change: {r}"
+    );
+    assert!(r["published"].is_null(), "{r}");
+    assert!(r["status"].is_null(), "local state must be forgotten: {r}");
+
+    // Case B: local state remembers a change id that never reached the center.
+    let lab = Lab::new("done-missing-change");
+    let w = lab.connect("w1");
+    let gitdir = lab.git(&w, &["rev-parse", "--absolute-git-dir"]);
+    std::fs::write(
+        std::path::Path::new(&gitdir).join("aigit-work.json"),
+        r#"{"change":"0123456789abcdef0123456789abcdef"}"#,
+    )
+    .unwrap();
+
+    let r = lab.ok(&w, &["sync"]);
+    assert!(
+        r["closed"].is_null(),
+        "must not misreport closing a nonexistent change: {r}"
+    );
+    assert!(r["status"].is_null(), "local state must be forgotten: {r}");
+}
+
+// #9-3: `base()` 因用户手动切走 HEAD 清理 `merging` 时，同步按冲突标记清理 `unresolved`，不再永久阻塞跟随。
+#[test]
+fn base_clearing_merging_also_clears_resolved_unresolved_list() {
+    let lab = Lab::new("base-clear-unres");
+    lab.no_follow();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    // Advance main once so there is an earlier ancestor M0 before M1.
+    let m0 = lab.main();
+    lab.write(&w2, "seed.txt", "seed\n");
+    lab.ok(&w2, &["land"]);
+    lab.ok(&w1, &["sync"]);
+
+    // Create a conflict on f.txt line 5 and run `aigit merge` in w1 to populate merging + unresolved.
+    lab.set_line(&w1, "f.txt", 5, "w1 five");
+    lab.set_line(&w2, "f.txt", 5, "w2 five");
+    lab.ok(&w2, &["land"]);
+    let merged = lab.ok(&w1, &["merge"]);
+    assert_eq!(merged["unresolved"], json!(["f.txt"]), "{merged}");
+
+    // User manually resets w1 back to M0 (not a descendant of merging.head), wiping conflict markers.
+    lab.git(&w1, &["reset", "-q", "--hard", &m0]);
+
+    let st = lab.ok(&w1, &["status"]);
+    assert_eq!(
+        st["unresolved"],
+        json!([]),
+        "unresolved must be cleared once markers are gone and merging is discarded: {st}"
+    );
+
+    // Re-enable follow: a new landing must now be able to spread into w1 (not stuck in midway()).
+    lab.git(&lab.repo(), &["config", "--unset", "aigit.follow"]);
+    lab.write(&w2, "after.txt", "after\n");
+    lab.ok(&w2, &["land"]);
+    lab.settle();
+    assert_eq!(
+        lab.git(&w1, &["rev-parse", "HEAD"]),
+        lab.main(),
+        "w1 must no longer be blocked from catching up"
+    );
+}
