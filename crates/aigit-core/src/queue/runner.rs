@@ -1,0 +1,311 @@
+//! The runner: one at a time, takes the first queued request, makes its
+//! candidate, asks the hook, lands it. Reading main first is how it
+//! recovers from one that died (`docs/core/merge.md`).
+use super::candidate::{self, Made, Version};
+use super::pre_land::{self, Decision};
+use super::{To, WORKED_ON, delete_cand_ref, has_work, shift, shift_all};
+use crate::error::{Error, Result};
+use crate::overdue;
+use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause, try_take};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+/// How often a candidate may be rebuilt because main moved under it.
+const MAX_ATTEMPTS: i64 = 20;
+
+/// Process the queue until it is empty. Only one runner works at a time; a
+/// second one returns at once.
+///
+/// `after` is called each time the queue has been worked through, once this
+/// runner has let go of its place: for what the caller wants done once for
+/// many landings rather than after each, and that may be slow (git and its
+/// hooks) without holding up the next landing.
+pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
+    let mut processed = 0;
+    loop {
+        let lock = store.lock_file("queue.lock")?;
+        if !try_take(&lock)? {
+            return Ok(json!({"running": true, "processed": processed}));
+        }
+        // Read main first: a runner that died after advancing main already
+        // landed its candidate, and that entry must not go back to 'queued'.
+        // Conflicts are worked out once the batch is done, outside the lock.
+        let read = store.record_main();
+        let mut owed = matches!(read, Ok((_, true)));
+        if let Err(e) = read {
+            // Never reset stuck 'asking'/'landing' entries without reading main;
+            // queued entries still run through step() -> give_up() to report the error.
+            let sql = "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('asking', 'landing'))";
+            let stuck: bool = store.db.query_row(sql, [], |r| r.get(0))?;
+            if stuck {
+                return Err(e);
+            }
+        } else {
+            // We hold the lock and main has been checked, so any entry still
+            // marked as being worked on belongs to a runner that died before
+            // advancing main. Clean up orphaned candidate refs outside the write.
+            let stuck: Vec<i64> = store.write(|db| {
+                let ids = crate::store::column::<i64>(
+                    db,
+                    "SELECT id FROM queue WHERE state IN ('asking', 'landing')",
+                    [],
+                )?;
+                shift_all(db, &ids, &["asking", "landing"], To::Queued)
+            })?;
+            for id in stuck {
+                delete_cand_ref(store, id);
+            }
+        }
+        // Requests told to wait that nobody came back for are asked again;
+        // those in line too long are said (`overdue.rs`).
+        let limits = overdue::Limits::of(store);
+        overdue::reask(store, limits)?;
+        overdue::raise(store, limits)?;
+        let before = store.meta("last_main")?;
+        let one_step = one_step_for_golden();
+        let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
+        while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
+            if let Err(e) = candidate::step(store, id) {
+                give_up(store, id, &e)?;
+            }
+            processed += 1;
+            if one_step {
+                break;
+            }
+        }
+        drop(lock);
+        // Main moved in this batch: the conflicts are worked out once, for
+        // main as it is after it, and not once for each landing with the
+        // next one waiting (the `stale` note left by each recording of main
+        // keeps them owed meanwhile).
+        let now = store.meta("last_main")?;
+        owed |= now != before;
+        if let Some(main) = now.filter(|_| owed) {
+            store.recorded(main)?;
+        }
+        after(store);
+        // Someone may have enqueued meanwhile and found the lock taken.
+        if one_step || !has_work(&store.db)? {
+            return Ok(json!({"running": false, "processed": processed}));
+        }
+    }
+}
+
+/// Test hook, for `tests/queue_golden.rs` only: with `AIGIT_TEST_ONE_STEP`
+/// set, a runner asks about one entry and stops, as the `QueueV2` model asks
+/// one per step. A limit of how many a run takes would be no use outside a
+/// replay: what is left waits for the next command to start a runner.
+fn one_step_for_golden() -> bool {
+    std::env::var_os("AIGIT_TEST_ONE_STEP").is_some()
+}
+
+pub(super) struct Entry {
+    pub(super) id: i64,
+    pub(super) change: String,
+    pub(super) version: String,
+    pub(super) message: String,
+    pub(super) attempts: i64,
+    /// How many changed files the landing's first line names (0: none).
+    pub(super) files: i64,
+}
+
+impl Entry {
+    /// Entry `id` as `sql` reads it: change, version, message, attempts, files.
+    pub(super) fn read(db: &Connection, sql: &str, id: i64) -> Result<Option<Entry>> {
+        let found = row(db, sql, [id])?;
+        Ok(
+            found.map(|(change, version, message, attempts, files)| Entry {
+                id,
+                change,
+                version,
+                message,
+                attempts,
+                files,
+            }),
+        )
+    }
+
+    /// The change its events are about: none for one that puts main back,
+    /// which is about no one change.
+    pub(super) fn said_of(&self) -> Option<&str> {
+        Some(self.change.as_str()).filter(|c| !c.is_empty())
+    }
+}
+
+pub(super) fn finish(
+    store: &Store,
+    e: &Entry,
+    state: &'static str,
+    reason: &str,
+    detail: Value,
+) -> Result<()> {
+    store.write(|db| {
+        let to = To::Ended {
+            state,
+            reason,
+            detail: &detail,
+        };
+        if shift(db, e.id, WORKED_ON, to)? {
+            let data =
+                json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
+            event(db, state, e.said_of(), data)?;
+        }
+        Ok(())
+    })
+}
+
+/// An entry that could not be processed goes back to whoever asked, with the
+/// reason. It must not stop the queue, nor leave anyone waiting for ever.
+///
+/// Except one that may be in main already: when main moved and could not be
+/// read since, the request stays `landing` and the error stops the runner.
+/// Only reading main says what became of it (`run` does that first).
+fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
+    delete_cand_ref(store, id);
+    // If it landed before things went wrong, this says so.
+    if let Err(unread) = store.record_main() {
+        let sql = "SELECT state FROM queue WHERE id=?1";
+        if one::<String>(&store.db, sql, [id])?.as_deref() == Some("landing") {
+            return Err(unread);
+        }
+    }
+    let sql = "SELECT change_id, version, '', 0, 0 FROM queue WHERE id=?1";
+    let Some(e) = Entry::read(&store.db, sql, id)? else {
+        return Ok(());
+    };
+    let mut detail = json!({"message": error.message, "code": error.code});
+    if !error.data.is_null() {
+        detail["data"] = error.data.clone(); // git's own words, when it was git
+    }
+    finish(store, &e, "rejected", "error", detail)
+}
+
+/// Make the candidate, ask the hook, land it.
+pub(super) fn try_land(
+    store: &Store,
+    e: &Entry,
+    v: &Version,
+    main: &str,
+    main_tree: &str,
+    made: Made,
+) -> Result<()> {
+    let merged = &made.merged;
+    if !merged.clean() {
+        let detail = json!({"paths": merged.conflicts, "main": main});
+        return finish(store, e, "rejected", "conflict", detail);
+    }
+    if merged.tree == main_tree && !made.always {
+        return finish(store, e, "noop", "empty", json!({"main": main}));
+    }
+    let candidate = store.git.commit_tree(
+        &merged.tree,
+        &[main],
+        &made.message,
+        &made.who.ident(),
+        now(),
+    )?;
+    let candidate_ref = format!("refs/aigit/cand/{}", e.id);
+    store.git.update_ref(&candidate_ref, &candidate, None)?;
+    test_pause("claim");
+    // Only if the entry still asks for the version this candidate was made
+    // from: asking again meanwhile puts a newer version into a waiting entry.
+    // Then it is still queued, and is taken up again with that version.
+    let claimed = store.write(|db| {
+        let sql = "SELECT version FROM queue WHERE id=?1";
+        if one::<String>(db, sql, [e.id])?.as_deref() != Some(e.version.as_str()) {
+            return Ok(false);
+        }
+        let to = To::Asking {
+            candidate: &candidate,
+            main,
+        };
+        let claimed = shift(db, e.id, &["queued"], to)?;
+        if claimed {
+            let data =
+                json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});
+            event(db, "candidate", e.said_of(), data)?;
+        }
+        Ok(claimed)
+    })?;
+    if claimed {
+        failpoint("after_candidate");
+        let trees = [main_tree, merged.tree.as_str()];
+        let (decision, by) =
+            pre_land::ask_hook(store, e, v, &made.who, main, &candidate, trees, &made.extra)?;
+        if answered(store, e, decision, &by, main, &candidate, &candidate_ref)? {
+            return Ok(()); // landed
+        }
+    }
+    store.git.delete_ref(&candidate_ref);
+    Ok(())
+}
+
+/// Do what the hook decided about `candidate`, made on `main` (`by`: the
+/// plugin that decided, "" for the file in `hooks/`). Returns whether it
+/// landed; otherwise its candidate's ref is left to the caller to remove.
+fn answered(
+    store: &Store,
+    e: &Entry,
+    decision: Decision,
+    by: &str,
+    main: &str,
+    candidate: &str,
+    candidate_ref: &str,
+) -> Result<bool> {
+    // Which plugin said so, when it was one and not the file in `hooks/`.
+    let said = |why: &str| {
+        let mut said = json!({"message": why});
+        if !by.is_empty() {
+            said["by"] = json!(by);
+        }
+        said
+    };
+    match decision {
+        Decision::Canceled => {}
+        Decision::Deny(why) => {
+            let mut detail = said(&why);
+            detail["candidate"] = json!(candidate);
+            finish(store, e, "rejected", "hook", detail)?
+        }
+        Decision::Pending(why) => store.write(|db| {
+            if shift(db, e.id, &["asking"], To::Waiting(&said(&why)))? {
+                let mut data = said(&why);
+                data["entry"] = json!(e.id);
+                data["version"] = json!(e.version);
+                event(db, "waiting", e.said_of(), data)?;
+            }
+            Ok(())
+        })?,
+        // From here on the request cannot be taken back: a cancel that
+        // comes now is told so, instead of being told "canceled" about
+        // something that is in main a moment later.
+        Decision::Allow if move_entry(store, e.id, "asking", To::Landing)? => {
+            failpoint("before_land");
+            // The answer is for this candidate on this main. If main is no
+            // longer that commit, the answer is void and we start over.
+            // Main moves and the candidate's ref goes away in one step.
+            if store
+                .git
+                .update_and_drop(MAIN, candidate, main, candidate_ref)?
+            {
+                test_pause("landed");
+                failpoint("after_land");
+                store.record_main()?; // records the landing and marks the entry
+                return Ok(true);
+            }
+            if e.attempts + 1 >= MAX_ATTEMPTS {
+                let detail = json!({"attempts": e.attempts + 1});
+                finish(store, e, "rejected", "main_moved", detail)?;
+            } else {
+                move_entry(store, e.id, "landing", To::Queued)?;
+            }
+        }
+        Decision::Allow => {}
+    }
+    Ok(false)
+}
+
+/// Move an entry from one state to another, if it is still in the first.
+fn move_entry(store: &Store, id: i64, from: &str, to: To) -> Result<bool> {
+    store.write(|db| shift(db, id, &[from], to))
+}

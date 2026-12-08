@@ -147,24 +147,14 @@ pub(crate) fn make(
     if merged.tree == main_tree && landings.is_empty() {
         return Ok(Err(("noop", "empty", detail)));
     }
-    let mut text = message.trim().to_string();
-    if text.is_empty() {
-        let subject = store.git.commit_info(&back.target)?.subject().to_string();
-        text = format!("退回到 {}：{subject}", short(&back.target));
-    }
-    let who = back.who.clone().unwrap_or_else(|| {
-        names::local_who(store, &store.git).unwrap_or_else(|_| Who::from_ident(store.git.ident()))
-    });
-    text.push_str(&format!("\n\n{TRAILER}: {}\n", back.target));
-    for landing in &landings {
-        text.push_str(&format!("Aigit-Revert: {landing}\n"));
-    }
-    names::push_trailers(
-        &mut text,
-        who.machine_id.as_deref(),
-        who.machine.as_deref(),
-        who.agent.as_deref(),
-    );
+    // The subject of the commit gone back to, only for a request that gave
+    // no message of its own.
+    let subject = match message.trim().is_empty() {
+        true => store.git.commit_info(&back.target)?.subject().to_string(),
+        false => String::new(),
+    };
+    let who = super::candidate::initiator(store, back.who.clone());
+    let text = crate::message::rollback(message, &back.target, &subject, &landings, &who);
     let extra = json!({"reverts": null, "to": back.target, "landings": landings});
     Ok(Ok(Made {
         merged,

@@ -1,5 +1,5 @@
 /-!
-# The new core's queue (`crates/aigit-core/src/queue.rs`): the model
+# The new core's queue (`crates/aigit-core/src/queue/`): the model
 
 What decides whether a queued request can wait for ever, and nothing else:
 

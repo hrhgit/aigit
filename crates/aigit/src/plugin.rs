@@ -6,7 +6,7 @@
 //! stays up: it hands the events not handed over yet to `hooks/on-event`
 //! and to every plugin named in `aigit.onEvent`.
 //!
-//! (The programs asked before a landing are the kernel's: `queue.rs`. Both
+//! (The programs asked before a landing are the kernel's: `queue/pre_land.rs`. Both
 //! kinds are found and run the same way: `hook.rs`.)
 use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};

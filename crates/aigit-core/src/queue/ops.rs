@@ -1,0 +1,183 @@
+//! What is asked of the queue: a landing, taking one back, cancelling,
+//! asking the hook again. Each is the part of a request that writes, inside
+//! its transaction (`request.rs`).
+use super::rollback;
+use super::{IN_LINE, To, UNSTARTED, add, entry_json, listed, shift};
+use crate::error::{Error, Result, err};
+use crate::names::{self, Who};
+use crate::store::{Store, event, one, row, rows};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+/// Pure-SQLite write transaction for `enqueue`.
+pub(crate) fn commit_enqueue(
+    db: &Connection,
+    change: &str,
+    version: &str,
+    message: &str,
+    files: i64,
+) -> Result<i64> {
+    let owner: Option<String> = one(
+        db,
+        "SELECT change_id FROM versions WHERE commit_sha=?1",
+        [version],
+    )?;
+    if owner.as_deref() != Some(change) {
+        return err("not_found", "这个改动没有这个版本");
+    }
+    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+    if state.as_deref() != Some("open") {
+        return err("closed", "这个改动已经关闭");
+    }
+    let sql = format!(
+        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {}
+         AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+        listed(IN_LINE)
+    );
+    let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
+    if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
+        return Ok(*id); // already asked for
+    }
+    if let Some((id, old, _)) = active
+        .iter()
+        .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
+    {
+        // Not started yet: keep the place in line, land the newer version
+        // instead. It is the same request: how often it was asked about and
+        // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
+        // or asking again and again would start the count over each time.
+        shift(db, *id, &["queued", "waiting"], To::Queued)?;
+        db.execute(
+            "UPDATE queue SET version=?2, message=?3, files=?4 WHERE id=?1",
+            params![id, version, message, files],
+        )?;
+        event(
+            db,
+            "enqueued",
+            Some(change),
+            json!({"entry": id, "version": version, "replaces": old}),
+        )?;
+        return Ok(*id);
+    }
+    let id = add(db, change, version, message, files)?;
+    event(
+        db,
+        "enqueued",
+        Some(change),
+        json!({"entry": id, "version": version}),
+    )?;
+    Ok(id)
+}
+
+/// Inside a write transaction: move entry `id` from `from` to `to`; when it
+/// moved, say `kind` with `data` of its change. Returns whether it moved.
+fn shift_in(
+    db: &Connection,
+    id: i64,
+    from: &[&str],
+    to: To,
+    kind: &str,
+    data: Value,
+) -> Result<bool> {
+    if shift(db, id, from, to)? {
+        let change: Option<String> = one(db, "SELECT change_id FROM queue WHERE id=?1", [id])?;
+        let change = change.as_deref().filter(|c| !c.is_empty());
+        event(db, kind, change, data)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
+    let to = To::Ended {
+        state: "canceled",
+        reason: "canceled",
+        detail: &Value::Null,
+    };
+    let moved = shift_in(db, id, UNSTARTED, to, "canceled", json!({"entry": id}))?;
+    let out =
+        entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
+    Ok((out, moved))
+}
+
+pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
+    let data = json!({"entry": id, "retry": true});
+    shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
+    entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
+}
+
+/// Prepared facts for a single-landing `revert`, resolved outside SQLite's write lock.
+pub(crate) struct PreparedRevert {
+    pub landing: Option<String>,
+    pub change: Option<String>,
+    pub message: String,
+    pub who_text: String,
+}
+
+pub(crate) fn prepare_revert(
+    store: &Store,
+    landing: Option<&str>,
+    change: Option<&str>,
+    message: &str,
+    who: Option<Who>,
+) -> Result<PreparedRevert> {
+    store.reconcile()?;
+    let initiator = match who {
+        Some(w) => w,
+        None => names::local_who(store, &store.git)?,
+    };
+    Ok(PreparedRevert {
+        landing: landing.map(str::to_string),
+        change: change.map(str::to_string),
+        message: message.to_string(),
+        who_text: initiator.to_json().to_string(),
+    })
+}
+
+pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> {
+    let found: Option<(String, String, String)> = match (p.landing.as_deref(), p.change.as_deref())
+    {
+        (Some(landing), _) => row(
+            db,
+            "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
+            [landing],
+        )?,
+        (None, Some(change)) => row(
+            db,
+            "SELECT main_commit, change_id, version FROM landings
+             WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
+             ORDER BY rowid DESC LIMIT 1",
+            [change],
+        )?,
+        (None, None) => return err("usage", "请求要说撤回哪一次落地：landing 或 change"),
+    };
+    let Some((landing, change, version)) = found else {
+        return err("not_found", "主干上没有这次落地");
+    };
+    let sql = "SELECT main_commit FROM reverted WHERE landing=?1";
+    if let Some(by) = one::<String>(db, sql, [&landing])? {
+        let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
+        return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
+    }
+    let sql = format!(
+        "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
+         WHERE r.landing=?1 AND q.state IN {}",
+        listed(IN_LINE)
+    );
+    let asked = one(db, &sql, [&landing])?;
+    if let Some(id) = asked {
+        return Ok(id); // already asked for
+    }
+    let id = add(db, &change, &version, &p.message, 0)?;
+    db.execute(
+        "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
+        params![id, landing, p.who_text],
+    )?;
+    event(
+        db,
+        "enqueued",
+        Some(&change),
+        json!({"entry": id, "version": version, "reverts": landing}),
+    )?;
+    Ok(id)
+}

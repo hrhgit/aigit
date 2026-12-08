@@ -17,9 +17,9 @@ pub mod platform;
 pub mod publish;
 pub mod queue;
 pub mod request;
-pub mod rollback;
 pub mod store;
 
 pub use error::{Error, Result};
 pub use git::{Git, Ident, Located};
+pub(crate) use queue::rollback;
 pub use store::Store;

@@ -91,6 +91,35 @@ pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, wh
     text
 }
 
+/// A commit that puts main back to `target` names it, and every landing it
+/// takes back. Without a message of its own it says where it goes back to:
+/// the commit's short id and `subject`.
+pub(crate) fn rollback(
+    message: &str,
+    target: &str,
+    subject: &str,
+    landings: &[String],
+    who: &Who,
+) -> String {
+    let mut text = message.trim().to_string();
+    if text.is_empty() {
+        let at = &target[..12.min(target.len())];
+        text = format!("退回到 {at}：{subject}");
+    }
+    let trailer = crate::rollback::TRAILER;
+    text.push_str(&format!("\n\n{trailer}: {target}\n"));
+    for landing in landings {
+        text.push_str(&format!("Aigit-Revert: {landing}\n"));
+    }
+    names::push_trailers(
+        &mut text,
+        who.machine_id.as_deref(),
+        who.machine.as_deref(),
+        who.agent.as_deref(),
+    );
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

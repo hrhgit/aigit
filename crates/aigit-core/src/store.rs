@@ -768,7 +768,7 @@ impl Store {
             .flat_map(|c| trailers(&c.message, "Aigit-Revert"))
             .collect();
         for c in &seen.commits {
-            // Main put back to an earlier commit (`rollback.rs`): one commit
+            // Main put back to an earlier commit (`queue/rollback.rs`): one commit
             // takes back every landing it names.
             let rollback = !trailers(&c.message, crate::rollback::TRAILER).is_empty();
             if rollback {
