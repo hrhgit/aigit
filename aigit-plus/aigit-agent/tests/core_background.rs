@@ -85,7 +85,8 @@ fn a_turn_end_that_cannot_tell_or_the_session_end_lets_go() {
 #[test]
 fn held_at_most_background_hold_seconds() {
     let scene = Scene::new("bg-limit", &["a"]);
-    scene.config("aigit-agent.backgroundHold", "1");
+    // 2s (not 1s) so crossing a Unix second boundary during startup cannot expire before `held()` runs.
+    scene.config("aigit-agent.backgroundHold", "2");
     scene.session_start("a", "sa");
     let started = Instant::now();
     background(&scene, "a", "sa", "sleep 100");
@@ -146,7 +147,8 @@ fn turn_end_with_running_background_publishes_only_and_lands_on_next_turn() {
 #[test]
 fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
     let scene = Scene::new("bg-hold-fallback", &["a"]);
-    scene.config("aigit-agent.backgroundHold", "1");
+    // 2s avoids instant expiry when `background()` straddles a Unix second boundary.
+    scene.config("aigit-agent.backgroundHold", "2");
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 2; }\n");
     background(&scene, "a", "sa", "sleep 100");
