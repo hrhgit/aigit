@@ -1,0 +1,16 @@
+[package]
+name = "aigit-web"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aigit-web"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }

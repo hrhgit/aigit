@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>aigit 总览</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="bar">
+  <h1>aigit 总览</h1>
+  <span id="repo" class="muted"></span>
+  <span class="grow"></span>
+  <span id="counts" class="counts"></span>
+  <span id="live" class="live off" title="和服务的连接">连接中…</span>
+</header>
+<div id="errors" class="errors" hidden></div>
+<main class="grid">
+  <section id="sec-who" class="card wide">
+    <h2>谁在改什么</h2>
+    <div class="body" id="who"></div>
+  </section>
+  <section id="sec-conflicts" class="card">
+    <h2>会撞的地方</h2>
+    <div class="body" id="conflicts"></div>
+  </section>
+  <section id="sec-main" class="card">
+    <h2>主干</h2>
+    <div class="body" id="main"></div>
+  </section>
+  <section id="sec-alarms" class="card">
+    <h2>报警和没送出的话</h2>
+    <div class="body" id="alarms"></div>
+  </section>
+  <section id="sec-decisions" class="card">
+    <h2>要人决定的事</h2>
+    <div class="body" id="decisions"></div>
+  </section>
+  <section id="sec-events" class="card wide">
+    <h2>刚发生的事</h2>
+    <div class="body" id="events"></div>
+  </section>
+</main>
+<footer class="muted" id="footer"></footer>
+<script src="/app.js"></script>
+</body>
+</html>
