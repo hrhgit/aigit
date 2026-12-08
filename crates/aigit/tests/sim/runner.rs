@@ -155,8 +155,11 @@ impl SimState {
             .unwrap();
         for (commit, change, tree) in rows {
             if self.recorded_set.insert(commit.clone()) {
-                self.recorded_versions
-                    .push(RecordedVersion { change, commit, tree });
+                self.recorded_versions.push(RecordedVersion {
+                    change,
+                    commit,
+                    tree,
+                });
             }
         }
     }
@@ -256,11 +259,7 @@ impl SimState {
                 .run(&p, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
             self.sync_recorded_from_db();
             self.record_main();
-            if sr.code == 0
-                && sr.json["pending"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
-            {
+            if sr.code == 0 && sr.json["pending"].as_array().is_none_or(Vec::is_empty) {
                 return i;
             }
         }
@@ -297,21 +296,7 @@ impl SimState {
         }
     }
 
-    fn run_recovery_pass(&mut self, pass: usize) -> Result<(), String> {
-        let r = self.lab.run(
-            &self.lab.repo(),
-            &["ls", "--all"],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        if r.code != 0 {
-            return Err(format!(
-                "recovery pass {pass} `ls --all` failed: {} {}",
-                r.out, r.err
-            ));
-        }
-        self.record_main();
-
+    fn drain_recovery_queue(&mut self, pass: usize) -> Result<(), String> {
         for round in 0..12 {
             let waiting: Vec<i64> = self.lab.quiet(&self.lab.repo(), &["queue", "ls"])["entries"]
                 .as_array()
@@ -357,7 +342,7 @@ impl SimState {
                 .as_array()
                 .map_or(0, Vec::len);
             if active == 0 {
-                break;
+                return Ok(());
             }
             if round == 11 {
                 return Err(format!(
@@ -365,6 +350,37 @@ impl SimState {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn run_recovery_pass(&mut self, pass: usize) -> Result<(), String> {
+        // Half the scenarios kick recovery via normal `status` (which spawns
+        // the background runner); the rest drive recovery explicitly.
+        if pass == 1 && (self.seed / 4).is_multiple_of(2) {
+            let st = self.lab.run(&self.lab.repo(), &["status"], &[], None);
+            if st.code != 0 {
+                return Err(format!(
+                    "recovery pass 1 `status` failed: {} {}",
+                    st.out, st.err
+                ));
+            }
+            self.lab.settle();
+            self.record_main();
+        }
+        let r = self.lab.run(
+            &self.lab.repo(),
+            &["ls", "--all"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        if r.code != 0 {
+            return Err(format!(
+                "recovery pass {pass} `ls --all` failed: {} {}",
+                r.out, r.err
+            ));
+        }
+        self.record_main();
+        self.drain_recovery_queue(pass)?;
         self.lab.settle();
         self.record_main();
 
@@ -405,11 +421,11 @@ impl SimState {
                     "after power-cut recovery, w{wd}:{file} lost marker {expected_marker:?}: content={content:?}"
                 ));
             }
-            let ch = self.lab.quiet(&self.workdirs[*wd].path, &["status"])["status"]["change"]
-                ["id"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
+            let ch =
+                self.lab.quiet(&self.workdirs[*wd].path, &["status"])["status"]["change"]["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
             if !ch.is_empty() {
                 let shown = self.lab.quiet(&self.lab.repo(), &["show", &ch]);
                 let newest = shown["all_versions"]
@@ -479,7 +495,11 @@ pub fn run_scenario(seed: u64) -> Result<(), String> {
 
         check_main_first_parent_monotonic(&sim.lab, &sim.main_history)?;
         check_landings_match_main(&sim.lab)?;
-        check_recorded_versions_not_lost(&sim.lab, &sim.recorded_versions, &sim.power_lost_commits)?;
+        check_recorded_versions_not_lost(
+            &sim.lab,
+            &sim.recorded_versions,
+            &sim.power_lost_commits,
+        )?;
         check_event_seqs_monotonic_unique(&sim.lab, &sim.observed_events)?;
         check_recovery_idempotent(&snap1, &snap2)?;
         check_queue_drains_when_hook_resolves(&sim.lab)?;

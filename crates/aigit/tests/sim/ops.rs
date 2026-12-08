@@ -130,7 +130,9 @@ impl SimState {
             .cloned()
             .unwrap_or_default();
         if active.is_empty() {
-            self.log(format!("step {step:02}: cancel skipped (no active entries)"));
+            self.log(format!(
+                "step {step:02}: cancel skipped (no active entries)"
+            ));
             return;
         }
         let chosen = &active[pick % active.len()];
@@ -157,7 +159,9 @@ impl SimState {
             .filter(|e| e["state"] == "waiting")
             .collect();
         if waiting.is_empty() {
-            self.log(format!("step {step:02}: retry skipped (no waiting entries)"));
+            self.log(format!(
+                "step {step:02}: retry skipped (no waiting entries)"
+            ));
             return;
         }
         let chosen = &waiting[pick % waiting.len()];
@@ -168,7 +172,10 @@ impl SimState {
             &[("AIGIT_NO_RUNNER", "1")],
             None,
         );
-        self.log(format!("step {step:02}: retry entry {id} -> code={}", r.code));
+        self.log(format!(
+            "step {step:02}: retry entry {id} -> code={}",
+            r.code
+        ));
     }
 
     fn op_revert(&mut self, step: usize, pick: usize, by_change: bool) {

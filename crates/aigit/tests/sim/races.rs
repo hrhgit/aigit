@@ -36,16 +36,16 @@ fn release_gate_until(gate: &Path, finished: impl Fn() -> bool) {
 pub fn inject_pause_race(
     sim: &mut SimState,
     race: PauseRace,
-    commit_before_merge: bool,
+    stack_fault: bool,
 ) -> Result<(), String> {
     let gate = sim.lab.root.join("sim-pause-gate");
     let _ = fs::remove_dir_all(&gate);
     fs::create_dir_all(&gate).unwrap();
     match race {
         PauseRace::ClaimReplace | PauseRace::ClaimCancel => race_claim(sim, &gate, race),
-        PauseRace::MainReadLand => race_main_read(sim, &gate),
+        PauseRace::MainReadLand => race_main_read(sim, &gate, stack_fault),
         PauseRace::RequestCheckedDup => race_request_checked(sim, &gate),
-        PauseRace::MergeWhileMainAdvances => race_merge(sim, &gate, commit_before_merge),
+        PauseRace::MergeWhileMainAdvances => race_merge(sim, &gate, stack_fault),
         PauseRace::SpreadWhileEnqueue | PauseRace::FollowWhileEnqueue => {
             race_mirror(sim, &gate, race)
         }
@@ -113,11 +113,11 @@ fn race_claim(sim: &mut SimState, gate: &Path, race: PauseRace) -> Result<(), St
     Ok(())
 }
 
-fn race_main_read(sim: &mut SimState, gate: &Path) -> Result<(), String> {
+fn race_main_read(sim: &mut SimState, gate: &Path, crash_lander: bool) -> Result<(), String> {
     sim.enqueue_clean_prep("race-main-read")?;
     let pause = format!("main_read={}", gate.display());
     let repo = sim.lab.repo();
-    let (reached, res) = std::thread::scope(|s| {
+    let (reached, lander_code, res) = std::thread::scope(|s| {
         let reader = s.spawn(|| {
             sim.lab.run(
                 &repo,
@@ -130,22 +130,28 @@ fn race_main_read(sim: &mut SimState, gate: &Path) -> Result<(), String> {
             )
         });
         let reached = wait_gate_reached(gate, || reader.is_finished());
+        let mut lander_code = 0;
         if reached {
             with_forced_allow(&sim.lab, || {
-                let _ = sim.lab.run(
-                    &repo,
-                    &["queue", "run"],
-                    &[("AIGIT_NO_RUNNER", "1")],
-                    None,
-                );
+                let envs: &[(&str, &str)] = if crash_lander {
+                    &[("AIGIT_FAILPOINT", "after_land"), ("AIGIT_NO_RUNNER", "1")]
+                } else {
+                    &[("AIGIT_NO_RUNNER", "1")]
+                };
+                lander_code = sim.lab.run(&repo, &["queue", "run"], envs, None).code;
             });
         }
         release_gate_until(gate, || reader.is_finished());
-        (reached, reader.join().unwrap())
+        (reached, lander_code, reader.join().unwrap())
     });
     sim.record_main();
     if !reached {
         return Err("pause point `main_read` never reached".to_string());
+    }
+    if crash_lander && lander_code != 86 {
+        return Err(format!(
+            "stacked after_land during MainReadLand expected exit 86, got {lander_code}"
+        ));
     }
     if res.code != 0 {
         return Err(format!(
@@ -153,7 +159,9 @@ fn race_main_read(sim: &mut SimState, gate: &Path) -> Result<(), String> {
             res.out, res.err
         ));
     }
-    sim.log("completed pause race MainReadLand".to_string());
+    sim.log(format!(
+        "completed pause race MainReadLand (crash_lander={crash_lander})"
+    ));
     Ok(())
 }
 
@@ -245,12 +253,9 @@ fn race_merge(sim: &mut SimState, gate: &Path, commit_before_merge: bool) -> Res
                 None,
             );
             with_forced_allow(&sim.lab, || {
-                let _ = sim.lab.run(
-                    &repo,
-                    &["queue", "run"],
-                    &[("AIGIT_NO_RUNNER", "1")],
-                    None,
-                );
+                let _ = sim
+                    .lab
+                    .run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None);
             });
         }
         release_gate_until(gate, || syncing.is_finished());

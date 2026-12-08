@@ -199,10 +199,7 @@ pub enum FaultPlan {
     KernelFp(KernelFailpoint),
     WorkdirFp(WorkdirFailpoint),
     Power(PowerCut),
-    Pause {
-        race: PauseRace,
-        commit_before_merge: bool,
-    },
+    Pause { race: PauseRace, stack_fault: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -330,7 +327,7 @@ fn gen_fault_plan(seed: u64, rng: &mut Rng) -> FaultPlan {
                 PauseRace::SpreadWhileEnqueue,
                 PauseRace::FollowWhileEnqueue,
             ]),
-            commit_before_merge: rng.bool(),
+            stack_fault: rng.bool(),
         },
     }
 }

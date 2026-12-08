@@ -72,10 +72,7 @@ pub fn inject_fault(sim: &mut SimState, fault: FaultPlan) -> Result<(), String> 
         FaultPlan::KernelFp(fp) => inject_kernel_fp(sim, fp),
         FaultPlan::WorkdirFp(fp) => inject_workdir_fp(sim, fp),
         FaultPlan::Power(cut) => inject_power_cut(sim, cut),
-        FaultPlan::Pause {
-            race,
-            commit_before_merge,
-        } => inject_pause_race(sim, race, commit_before_merge),
+        FaultPlan::Pause { race, stack_fault } => inject_pause_race(sim, race, stack_fault),
     }
 }
 
@@ -286,7 +283,9 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
         PowerCut::LostNewestChange => {
             let wd = sim.ensure_live_wd(0);
             let p = sim.wd_path(wd);
-            let _ = sim.lab.run(&p, &["close"], &[("AIGIT_NO_RUNNER", "1")], None);
+            let _ = sim
+                .lab
+                .run(&p, &["close"], &[("AIGIT_NO_RUNNER", "1")], None);
             let marker = format!("power-chg-{}", sim.seed);
             let file = format!("power-c-w{wd}.txt");
             sim.lab.write(&p, &file, &format!("{marker}\n"));
@@ -299,7 +298,9 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
             sim.power_lost_commits.insert(ver);
             sim.power_expected_files.push((wd, file, marker));
             sim.power_expected_changes.push((wd, change.clone()));
-            sim.log(format!("power cut: deleted newest change {change} on w{wd}"));
+            sim.log(format!(
+                "power cut: deleted newest change {change} on w{wd}"
+            ));
             Ok(())
         }
         PowerCut::CutWorkStateFile | PowerCut::RemoveWorkStateFile => {
@@ -326,7 +327,9 @@ fn inject_power_cut(sim: &mut SimState, cut: PowerCut) -> Result<(), String> {
 fn inject_stale_sqlite_main(sim: &mut SimState) -> Result<(), String> {
     sim.land_clean_prep_now("power-stale-main")?;
     let tip = sim.lab.main();
-    let parent = sim.lab.git(&sim.lab.repo(), &["rev-parse", &format!("{tip}~1")]);
+    let parent = sim
+        .lab
+        .git(&sim.lab.repo(), &["rev-parse", &format!("{tip}~1")]);
     let db = Connection::open(sim.lab.data().join("state.db")).unwrap();
     let durable: i64 = db
         .query_row(

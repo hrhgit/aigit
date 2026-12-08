@@ -18,8 +18,8 @@ mod snapshot;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_SCENARIOS: usize = 8;
-const LONG_SCENARIOS: usize = 48;
+const DEFAULT_SCENARIOS: usize = 12;
+const LONG_SCENARIOS: usize = 64;
 
 fn plan_seeds() -> Vec<u64> {
     let explicit_seed = rng::env_seed();
@@ -63,7 +63,7 @@ fn random_kernel_scenarios() {
                 match res {
                     Ok(Ok(())) => {
                         let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        if total >= 50 && finished % 50 == 0 {
+                        if total >= 50 && finished.is_multiple_of(50) {
                             eprintln!("[sim] passed {finished}/{total} scenarios");
                         }
                     }

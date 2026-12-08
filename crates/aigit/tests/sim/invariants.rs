@@ -92,10 +92,7 @@ fn parse_main_history(lab: &Lab) -> (LandingMap, RevertedMap, BTreeSet<String>) 
 }
 
 /// Invariant 1: 主干只沿第一父提交线往前走。
-pub fn check_main_first_parent_monotonic(
-    lab: &Lab,
-    main_history: &[String],
-) -> Result<(), String> {
+pub fn check_main_first_parent_monotonic(lab: &Lab, main_history: &[String]) -> Result<(), String> {
     if main_history.is_empty() {
         return Err("main_history is empty".to_string());
     }

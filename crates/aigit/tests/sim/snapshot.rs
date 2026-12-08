@@ -17,6 +17,18 @@ pub struct WorkdirSnap {
     pub conflicts: Value,
 }
 
+/// A row from SQLite `queue` table for idempotency comparison.
+pub type QueueRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
 /// Complete observable state captured after a recovery pass to check idempotency.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoverySnapshot {
@@ -26,16 +38,7 @@ pub struct RecoverySnapshot {
     pub reverted: Vec<(String, String)>,
     pub changes: Vec<(String, String, Option<String>)>,
     pub versions: Vec<(String, String, i64, String, String)>,
-    pub queue: Vec<(
-        i64,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-    )>,
+    pub queue: Vec<QueueRow>,
     pub events: Vec<(i64, String, Option<String>, String)>,
     pub workdirs: Vec<WorkdirSnap>,
 }
