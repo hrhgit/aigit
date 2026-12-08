@@ -216,7 +216,7 @@ pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
 
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 20] = [
+    const KNOWN: [&str; 21] = [
         "not_found",
         "not_initialized",
         "not_a_center",
@@ -234,6 +234,7 @@ fn leak(code: String) -> &'static str {
         "aigit",
         "offline",
         "reverted",
+        "rewound",
         "not_on_main",
         "empty",
         "bad_name",

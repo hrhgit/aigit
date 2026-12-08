@@ -102,10 +102,15 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
             .move_request(r.entry, &r.version, &r.state, "denied", None, why)?;
         return Ok(false);
     }
-    // 服务器上已经排着或落了；送过、回答丢了的，也认下它已经有的结果
-    // （请求号过了服务器保存的 7 天也一样）：不再排一次。
+    // 服务器上已经排着或落了；送过、回答丢了的，或服务器记录的请求号就是本条的
+    // （哪怕 state.db 丢掉 `sending` 回到 `new`、且请求号过了 7 天也一样）：不再排一次。
     let tried = r.state == "sending";
-    if let Some((to, entry)) = already_asked_from(server_shown.as_ref(), &r.version, tried) {
+    let id = m.machine_id()?.unwrap_or_default();
+    let req_id = format!("up/{id}/{}/{}", r.entry, r.version);
+    let expected_rid = (!id.is_empty()).then_some(req_id.as_str());
+    if let Some((to, entry)) =
+        already_asked_from(server_shown.as_ref(), &r.version, tried, expected_rid)
+    {
         m.state
             .move_request(r.entry, &r.version, &r.state, to, entry, "")?;
         return Ok(true);
@@ -115,13 +120,12 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
         m.state
             .move_request(r.entry, &r.version, "new", "sending", None, "")?;
     }
-    let id = m.machine_id()?.unwrap_or_default();
     let asked = m.run.request(&json!({"op": "entry", "entry": r.entry}));
     let req = json!({
         "op": "enqueue", "change": r.change, "version": r.version,
         "message": asked["message"].as_str().unwrap_or(""),
         "files": asked["files"].as_i64().unwrap_or(0),
-        "request_id": format!("up/{id}/{}/{}", r.entry, r.version),
+        "request_id": req_id,
     });
     finish_send(m, link, r, req, "落地")
 }
@@ -162,7 +166,10 @@ fn server_ahead_of(
 /// 转发单次撤回请求（带本机发起人 `who`）。
 fn send_revert(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<bool> {
     let tried = r.state == "sending";
-    if let Some((to, entry)) = already_asked_revert(link, r, tried)? {
+    let id = m.machine_id()?.unwrap_or_default();
+    let req_id = format!("up/rev/{id}/{}/{}", r.entry, r.reverts);
+    let expected_rid = (!id.is_empty()).then_some(req_id.as_str());
+    if let Some((to, entry)) = already_asked_revert(link, r, tried, expected_rid)? {
         m.state
             .move_request(r.entry, &r.version, &r.state, to, entry, "")?;
         return Ok(true);
@@ -171,13 +178,12 @@ fn send_revert(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<bool
         m.state
             .move_request(r.entry, &r.version, "new", "sending", None, "")?;
     }
-    let id = m.machine_id()?.unwrap_or_default();
     let asked = m.run.request(&json!({"op": "entry", "entry": r.entry}));
     let mut req = json!({
         "op": "revert",
         "landing": r.reverts,
         "message": asked["message"].as_str().unwrap_or(""),
-        "request_id": format!("up/rev/{id}/{}/{}", r.entry, r.reverts),
+        "request_id": req_id,
     });
     attach_who(&mut req, &r.who);
     finish_send(m, link, r, req, "撤回")
@@ -202,7 +208,10 @@ fn send_rollback(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<bo
             .move_request(r.entry, &r.version, &r.state, "denied", None, &why)?;
         return Ok(false);
     }
-    if let Some((to, entry)) = already_asked_rollback(link, &r.rollback_to, tried)? {
+    let id = m.machine_id()?.unwrap_or_default();
+    let req_id = format!("up/rb/{id}/{}/{}", r.entry, r.rollback_to);
+    let expected_rid = (!id.is_empty()).then_some(req_id.as_str());
+    if let Some((to, entry)) = already_asked_rollback(link, &r.rollback_to, tried, expected_rid)? {
         m.state
             .move_request(r.entry, &r.version, &r.state, to, entry, "")?;
         return Ok(true);
@@ -211,12 +220,11 @@ fn send_rollback(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<bo
         m.state
             .move_request(r.entry, &r.version, "new", "sending", None, "")?;
     }
-    let id = m.machine_id()?.unwrap_or_default();
     let mut req = json!({
         "op": "revert",
         "to": r.rollback_to,
         "message": asked["message"].as_str().unwrap_or(""),
-        "request_id": format!("up/rb/{id}/{}/{}", r.entry, r.rollback_to),
+        "request_id": req_id,
     });
     attach_who(&mut req, &r.who);
     finish_send(m, link, r, req, "退回")
@@ -255,12 +263,13 @@ fn finish_send(
     }
 }
 
-/// 从已取回的服务器 `show` 判断这一版是否已落或已排队。`tried`（送过、没收到回答）时
-/// 最后一条已结束也认下；没送过时不认以前结束的旧请求。
+/// 从已取回的服务器 `show` 判断这一版是否已落或已排队。`tried`（送过、没收到回答）
+/// 或服务器最后一条请求的 `request_id` 就是本条时，不论状态都认下；否则只认还在排的。
 fn already_asked_from(
     shown: Option<&Value>,
     version: &str,
     tried: bool,
+    expected_request_id: Option<&str>,
 ) -> Option<(&'static str, Option<i64>)> {
     let shown = shown?;
     let landed = shown["landed"].as_array().cloned().unwrap_or_default();
@@ -271,13 +280,15 @@ fn already_asked_from(
         return Some(("landed", None));
     }
     let last = last_entry_for(shown, version)?;
-    (is_active_entry(last) || tried).then(|| ("sent", last["entry"].as_i64()))
+    let same_req = expected_request_id.is_some_and(|rid| last["request_id"].as_str() == Some(rid));
+    (is_active_entry(last) || tried || same_req).then(|| ("sent", last["entry"].as_i64()))
 }
 
 fn already_asked_revert(
     link: &mut dyn Link,
     r: &Request,
     tried: bool,
+    expected_request_id: Option<&str>,
 ) -> Result<Option<(&'static str, Option<i64>)>> {
     if !r.change.is_empty()
         && let Some(shown) = show_on_server(link, &r.change)?
@@ -290,20 +301,25 @@ fn already_asked_revert(
             return Ok(Some(("landed", None)));
         }
         let last = &shown["queue"];
-        if last["reverts"] == r.reverts.as_str() && (is_active_entry(last) || tried) {
+        let same_req =
+            expected_request_id.is_some_and(|rid| last["request_id"].as_str() == Some(rid));
+        if last["reverts"] == r.reverts.as_str() && (is_active_entry(last) || tried || same_req) {
             return Ok(Some(("sent", last["entry"].as_i64())));
         }
     }
-    find_server_queue_entry(link, tried, |e| e["reverts"] == r.reverts.as_str())
-        .map(|entry| entry.map(|id| ("sent", Some(id))))
+    find_server_queue_entry(link, tried, expected_request_id, |e| {
+        e["reverts"] == r.reverts.as_str()
+    })
+    .map(|entry| entry.map(|id| ("sent", Some(id))))
 }
 
 fn already_asked_rollback(
     link: &mut dyn Link,
     target: &str,
     tried: bool,
+    expected_request_id: Option<&str>,
 ) -> Result<Option<(&'static str, Option<i64>)>> {
-    find_server_queue_entry(link, tried, |e| e["to"] == target)
+    find_server_queue_entry(link, tried, expected_request_id, |e| e["to"] == target)
         .map(|entry| entry.map(|id| ("sent", Some(id))))
 }
 
@@ -317,16 +333,23 @@ fn is_active_entry(e: &Value) -> bool {
 fn find_server_queue_entry(
     link: &mut dyn Link,
     include_finished: bool,
+    expected_request_id: Option<&str>,
     pred: impl Fn(&Value) -> bool,
 ) -> Result<Option<i64>> {
-    let said = link.call(json!({"op": "queue", "all": include_finished}))?;
+    let said = link
+        .call(json!({"op": "queue", "all": include_finished || expected_request_id.is_some()}))?;
     let got = crate::machine::checked(said)?;
     let found = got["entries"]
         .as_array()
         .into_iter()
         .flatten()
         .rev()
-        .find(|e| pred(e) && (include_finished || is_active_entry(e)))
+        .find(|e| {
+            pred(e)
+                && (include_finished
+                    || is_active_entry(e)
+                    || expected_request_id.is_some_and(|rid| e["request_id"].as_str() == Some(rid)))
+        })
         .and_then(|e| e["entry"].as_i64());
     Ok(found)
 }
@@ -404,11 +427,11 @@ fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     for item in m.state.superseded()? {
         let target = match item.server_entry {
             Some(se) => Some(se),
-            None if !item.reverts.is_empty() => {
-                find_server_queue_entry(link, true, |e| e["reverts"] == item.reverts.as_str())?
-            }
+            None if !item.reverts.is_empty() => find_server_queue_entry(link, true, None, |e| {
+                e["reverts"] == item.reverts.as_str()
+            })?,
             None if !item.rollback_to.is_empty() => {
-                find_server_queue_entry(link, true, |e| e["to"] == item.rollback_to.as_str())?
+                find_server_queue_entry(link, true, None, |e| e["to"] == item.rollback_to.as_str())?
             }
             None => show_on_server(link, &item.change)?
                 .and_then(|shown| last_entry_for(&shown, &item.version)?["entry"].as_i64()),

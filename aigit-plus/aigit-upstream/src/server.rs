@@ -7,10 +7,33 @@
 
 use crate::mail::MailBox;
 use crate::run::Runner;
+use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::Path;
+
+const REWOUND_SEQ: &str = "rewound_seq";
+const LAST_MAIN: &str = "last_main";
+
+/// `sync_rewound` 只关心 `main_advanced` 事件，排除其余全部已知高频事件。
+const EXCLUDE_NON_MAIN: [&str; 15] = [
+    "opened",
+    "version",
+    "closed",
+    "conflict_found",
+    "conflict_cleared",
+    "enqueued",
+    "candidate",
+    "waiting",
+    "landed",
+    "rejected",
+    "canceled",
+    "noop",
+    "reverted",
+    "landings_dropped",
+    "queue_alarm",
+];
 
 /// 原样转给中心的请求。只读的和本机要用到的写操作（含带 `who` 的撤回/退回主干）。
 pub const FORWARDED: [&str; 13] = [
@@ -75,11 +98,15 @@ impl Server {
             "mail" => self.mail(req["machine"].as_str().unwrap_or("")),
             "mail_done" => self.mail_done(req),
             op if FORWARDED.contains(&op) => {
-                let mut req = req.clone();
-                if let Some(o) = req.as_object_mut() {
+                let mut forwarded = req.clone();
+                if let Some(o) = forwarded.as_object_mut() {
                     o.remove("call");
                 }
-                Ok(self.run.request(&req))
+                let mut out = self.run.request(&forwarded);
+                if out["ok"] == true {
+                    self.after_forwarded(op, &forwarded, &mut out);
+                }
+                Ok(out)
             }
             _ => Ok(fail("usage", format!("服务器不认识的请求：{op}"))),
         };
@@ -113,17 +140,135 @@ impl Server {
         }))
     }
 
+    /// 转发后维护服务器侧辅助信息：入队时记下 `(entry, request_id)`，查询 `show`/`entry`/`queue`
+    /// 时补回 `request_id`（若内核未填），避免客户端 `state.db` 丢 `sending` 后重复排队。
+    fn after_forwarded(&self, op: &str, req: &Value, out: &mut Value) {
+        match op {
+            "enqueue" | "revert" => {
+                if let (Some(entry), Some(rid)) = (
+                    out["entry"].as_i64(),
+                    req["request_id"].as_str().filter(|s| !s.is_empty()),
+                ) {
+                    let _ = ServerState::open(&self.git.data_dir)
+                        .and_then(|st| st.note_queue_request(entry, rid));
+                }
+            }
+            "show" => {
+                if let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir) {
+                    attach_request_id(&st, &mut out["queue"]);
+                }
+            }
+            "entry" => {
+                if let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir) {
+                    attach_request_id(&st, out);
+                }
+            }
+            "queue" => {
+                if let Some(entries) = out["entries"].as_array_mut()
+                    && let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir)
+                {
+                    for e in entries {
+                        attach_request_id(&st, e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 扫描中心主干改写事件并核对上次记录的 `last_main`，把被 git 退回掉的旧主干 tip 记入 `server.db`。
+    fn sync_rewound(&self, main: &str) -> Result<ServerState> {
+        let st = ServerState::open(&self.git.data_dir)?;
+        let mut tips = vec![];
+        if let Some(prev) = st.meta(LAST_MAIN)?
+            && prev != main
+            && self.run.rev(&prev)?.is_some()
+            && !self.run.is_ancestor(&prev, main)?
+        {
+            tips.push(prev);
+        }
+        for _ in 0..100 {
+            let since = st.seq(REWOUND_SEQ)?;
+            let got = self.run.request(&json!({
+                "op": "events",
+                "since": since,
+                "limit": 1000,
+                "exclude": EXCLUDE_NON_MAIN,
+            }));
+            if got["ok"] != true {
+                break;
+            }
+            let events = got["events"].as_array().cloned().unwrap_or_default();
+            let next = got["next"].as_i64().unwrap_or(since);
+            for e in &events {
+                if e["kind"] == "main_advanced"
+                    && e["data"]["rewritten"] == true
+                    && let Some(from) = e["data"]["from"].as_str().filter(|s| !s.is_empty())
+                {
+                    tips.push(from.to_string());
+                }
+            }
+            st.note_rewound(&tips, Some((REWOUND_SEQ, next)))?;
+            tips.clear();
+            if events.len() < 1000 {
+                break;
+            }
+        }
+        if !tips.is_empty() {
+            st.note_rewound(&tips, None)?;
+        }
+        Ok(st)
+    }
+
+    /// 检查 `commit` 是否带着服务器曾被 git 退回掉的提交；顺带清理已经回到 `main` 上的记录。
+    fn carries_rewound(
+        &self,
+        st: &ServerState,
+        commit: &str,
+        main: &str,
+    ) -> Result<Option<String>> {
+        for tip in st.rewound_tips()? {
+            if self.run.rev(&tip)?.is_some() && self.run.is_ancestor(&tip, main)? {
+                st.drop_rewound(&tip)?;
+                continue;
+            }
+            if crate::mainline::carries_from(&self.run, commit, &tip, main)? {
+                return Ok(Some(tip));
+            }
+        }
+        Ok(None)
+    }
+
     /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。
     /// 主干包含它时什么也不做；主干在它的第一父提交线上就直接前进；不然做一个合并
-    /// 提交，第一个父提交是主干，这样第一父提交线上的落地记录不变。冲突时不动。
+    /// 提交，第一个父提交是主干，这样第一父提交线上的落地记录不变。冲突、带落地说明行
+    /// 或带着服务器曾被 git 退回掉的提交时不动。
     pub fn main_in(&self, commit: &str, machine: &str) -> Result<Value> {
         let Some(commit) = self.run.rev(commit)? else {
             return Ok(fail("not_found", format!("服务器上找不到提交 {commit}")));
         };
+        // 先让中心核对一次主干，确保刚发生的 git 退回已经记成 `main_advanced(rewritten=true)`。
+        let _ = self.run.request(&json!({"op": "main"}));
+        let initial_main = self.main_commit()?;
+        let st = self.sync_rewound(&initial_main)?;
         for _ in 0..5 {
             let main = self.main_commit()?;
             if self.run.is_ancestor(&commit, &main)? {
                 return Ok(json!({"ok": true, "main": main, "merged": false}));
+            }
+            if let Some(tip) = self.carries_rewound(&st, &commit, &main)? {
+                let short = aigit_plugin_kit::short_id;
+                let text = format!(
+                    "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
+                     要跟服务器：在检出 main 的目录里 git reset --keep refs/aigit/upstream/main\
+                     （没有目录检出 main 时 git branch -f main refs/aigit/upstream/main），下一条 aigit 命令把本机主干带过去",
+                    short(&tip),
+                    short(&main),
+                    short(&commit)
+                );
+                let mut v = fail("rewound", text);
+                v["data"] = json!({"dropped": tip, "main": main});
+                return Ok(v);
             }
             let marked = crate::mainline::landing_lines(&self.run, &main, &commit)?;
             if !marked.is_empty() {
@@ -156,6 +301,7 @@ impl Server {
             };
             let out = self.run.git(&["update-ref", MAIN_REF, &new, &main])?;
             if out.code == 0 {
+                let _ = st.set_meta(LAST_MAIN, &new);
                 // 中心认下新主干，main 分支跟上。
                 let said = self.run.request(&json!({"op": "main"}));
                 let main = said["main"].as_str().unwrap_or(&new).to_string();
@@ -234,5 +380,19 @@ impl Server {
     pub fn events(&self, since: i64) -> Value {
         self.run
             .request(&json!({"op": "events", "since": since, "limit": 1000}))
+    }
+}
+
+fn attach_request_id(st: &ServerState, entry_val: &mut Value) {
+    let Some(entry) = entry_val["entry"].as_i64() else {
+        return;
+    };
+    if !entry_val["request_id"].is_null() {
+        return;
+    }
+    if let Ok(Some(rid)) = st.queue_request_id(entry)
+        && let Some(obj) = entry_val.as_object_mut()
+    {
+        obj.insert("request_id".into(), json!(rid));
     }
 }

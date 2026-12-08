@@ -22,12 +22,38 @@ const LANDING_KEYS: [&str; 4] = [
     "Aigit-Rollback",
 ];
 
-/// 拉到服务器主干 `server` 之后：在见过的之后就记下。被退回时不动，下面
-/// `carries_dropped` 再看本机带没带着退掉的提交。
+/// `commit` 是否带着 `dropped_tip` 上已有、但当前主干 `server` 上已经没有的提交。
+/// 用 `git merge-base --all` 检查全部极大公共祖先，覆盖多父合并（criss-cross merge）情形。
+pub fn carries_from(run: &Runner, commit: &str, dropped_tip: &str, server: &str) -> Result<bool> {
+    let out = run.git(&["merge-base", "--all", commit, dropped_tip])?;
+    if out.code != 0 {
+        return Ok(false);
+    }
+    let text = out.text();
+    for base in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        if !run.is_ancestor(base, server)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 拉到服务器主干 `server` 之后更新 `SEEN_MAIN`：
+/// - 首次见、或 `server` 包含 `seen`：移到 `server`；
+/// - 服务器被退回或改写（`seen` 不在 `server` 历史里）：本机主干没带着退掉的提交时，
+///   照 `gaps.md` 第 9 条直接接受退回后的主干并移 `SEEN_MAIN`（避免二次退回失效）；
+///   本机主干还带着退掉的提交时保持 `seen` 不动，交给 `carries_dropped` 报警并拦截推送。
 pub fn note_server_main(run: &Runner, server: &str) -> Result<()> {
     match run.rev(SEEN_MAIN)? {
         Some(seen) if seen == server => Ok(()),
-        Some(seen) if !run.is_ancestor(&seen, server)? => Ok(()),
+        Some(seen) if !run.is_ancestor(&seen, server)? => {
+            if let Some(local) = run.rev(aigit_plugin_kit::git::MAIN_REF)?
+                && carries_from(run, &local, &seen, server)?
+            {
+                return Ok(());
+            }
+            run.git_ok(&["update-ref", SEEN_MAIN, server]).map(|_| ())
+        }
         _ => run.git_ok(&["update-ref", SEEN_MAIN, server]).map(|_| ()),
     }
 }
@@ -42,9 +68,7 @@ pub fn carries_dropped(run: &Runner, local: &str, server: &str) -> Result<Option
     if run.is_ancestor(&seen, server)? {
         return Ok(None);
     }
-    let out = run.git(&["merge-base", local, &seen])?;
-    let base = out.text();
-    if out.code == 0 && !base.is_empty() && !run.is_ancestor(&base, server)? {
+    if carries_from(run, local, &seen, server)? {
         return Ok(Some(seen));
     }
     run.git_ok(&["update-ref", SEEN_MAIN, server])?;

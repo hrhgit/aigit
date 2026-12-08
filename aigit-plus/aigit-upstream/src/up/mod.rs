@@ -63,6 +63,9 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
             m.server_main = v["main"].as_str().map(String::from);
             m.state.clear_alarm("main_conflict")?;
         }
+        Err((code, msg)) if code == "rewound" => {
+            m.state.alarm("rewound", &msg, aigit_plugin_kit::now())?;
+        }
         Err((code, msg)) => {
             let paths = said["data"]["paths"].clone();
             let text = format!("本机主干送不上去（{code}）：{msg} {paths}");

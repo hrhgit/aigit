@@ -249,3 +249,209 @@ fn main_conflict_clears_after_reset_to_upstream_main() {
         alarm_kinds(&sim, 0)
     );
 }
+
+fn commit_on_main(sim: &Sim, i: usize, file: &str, text: &str) -> String {
+    let repo = &sim.ms[i].repo;
+    std::fs::write(repo.join(file), text).unwrap();
+    sim.w.git(repo, &["add", file]);
+    sim.w
+        .git(repo, &["commit", "-q", "-m", &format!("git {file}")]);
+    sim.w.ok(repo, &["status"]);
+    sim.w.main_of(repo)
+}
+
+fn rewind_server(sim: &Sim, to: &str) {
+    let server = sim.w.server.clone();
+    sim.w.git(&server, &["update-ref", "refs/heads/main", to]);
+    sim.w.git(&server, &["update-ref", "refs/aigit/main", to]);
+}
+
+// Lean 第 14 条（`rewind_undone_by_code_seen` / `rewind_kept`）：服务器连续退回两次。
+// 场景 A：同步停在拉回之后、跟上之前（未带着第一次退掉的提交），`seen` 必须移到退回后的主干，
+// 不然第二次退回时认不出已跟上的提交，会送回去撤销退回。
+// 场景 B：人照第一次 `rewound` 警报 `reset` 之后再同步，`seen` 也必须跟上，拦住第二次退回。
+#[test]
+fn double_rewind_keeps_seen_updated_and_blocks_second_push() {
+    // 场景 A：对应 Counter.lean 的 `rewindRun`。
+    let mut sim = Sim::new("gap-double-rewind-a", 3, 28);
+    let s0 = sim.w.main_of(&sim.w.server);
+    let c1 = commit_on_main(&sim, 1, "m1.txt", "c1\n");
+    sim.pass(1, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&sim.w.server), c1);
+
+    // 机器 0 只拉回 `c1`（模拟在跟上之前停掉）：`seen` 记成 `c1`，本机主干仍在 `s0`。
+    {
+        let m0 = sim.machine(0);
+        let mut link = crate::net::FakeLink::new(&sim.net, &sim.server, m0.run.clone());
+        let fetched = aigit_upstream::up::fetch_main(&m0, &mut link).unwrap();
+        assert_eq!(fetched.as_deref(), Some(c1.as_str()));
+        assert_eq!(sim.w.main_of(&sim.ms[0].repo), s0);
+    }
+
+    // 服务器第一次退回到 s0；机器 0 同步（没带着 c1，直接接受 s0 并移 `seen`）。
+    rewind_server(&sim, &s0);
+    sim.pass(0, Faults::none(), None).unwrap();
+
+    // 机器 2 推上 c2；机器 0 同步并跟上 c2。
+    let c2 = commit_on_main(&sim, 2, "m2.txt", "c2\n");
+    sim.pass(2, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&sim.w.server), c2);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&sim.ms[0].repo), c2);
+
+    // 服务器第二次退回到 s0；机器 0 再同步：绝不能把 c2 送回去。
+    rewind_server(&sim, &s0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(
+        sim.w.main_of(&sim.w.server),
+        s0,
+        "连续退回两次时，第二次退掉的提交不能被送回去"
+    );
+    assert!(
+        alarm_kinds(&sim, 0).contains(&"rewound".to_string()),
+        "第二次退回应记 rewound 警报：{:?}",
+        alarm_kinds(&sim, 0)
+    );
+
+    // 场景 B：人照第一次 rewound 警报 reset 后再遇到第二次退回。
+    let mut sim = Sim::new("gap-double-rewind-b", 2, 29);
+    let s0 = sim.w.main_of(&sim.w.server);
+    request(&sim, 0, "first");
+    sim.pass(0, Faults::none(), None).unwrap();
+    sim.w.server_queue_run();
+    sim.pass(0, Faults::none(), None).unwrap();
+    rewind_server(&sim, &s0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(alarm_kinds(&sim, 0).contains(&"rewound".to_string()));
+
+    let repo0 = sim.ms[0].repo.clone();
+    let upstream = aigit_upstream::up::UPSTREAM_MAIN;
+    sim.w.git(&repo0, &["reset", "-q", "--keep", upstream]);
+    sim.w.ok(&repo0, &["status"]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(!alarm_kinds(&sim, 0).contains(&"rewound".to_string()));
+
+    request(&sim, 1, "second");
+    sim.pass(1, Faults::none(), None).unwrap();
+    sim.w.server_queue_run();
+    let l2 = sim.w.main_of(&sim.w.server);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&repo0), l2);
+
+    rewind_server(&sim, &s0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(
+        sim.w.main_of(&sim.w.server),
+        s0,
+        "reset 后第二次退回也不能被撤销"
+    );
+    assert!(alarm_kinds(&sim, 0).contains(&"rewound".to_string()));
+}
+
+// Lean 第 14 条（`rewind_undone_if_unseen`）：本机推上去的提交、回答丢了还没拉回就被服务器退回，
+// 服务器记着被退掉的 tip，下次本机再推时拒收并报 rewound，不会撤销退回。
+#[test]
+fn unseen_pushed_commit_rewound_on_server_is_not_pushed_back() {
+    let mut sim = Sim::new("gap-rewind-unseen", 1, 30);
+    let s0 = sim.w.main_of(&sim.w.server);
+    sim.pass(0, Faults::none(), None).unwrap();
+
+    let c0 = commit_on_main(&sim, 0, "unseen.txt", "c0\n");
+    {
+        let mut m = sim.machine(0);
+        let mut link = crate::net::FakeLink::new(&sim.net, &sim.server, m.run.clone());
+        link.lose_answer_of = Some("main_in".into());
+        assert!(m.pass(&mut link).is_err(), "main_in 回答应丢失");
+    }
+    assert_eq!(sim.w.main_of(&sim.w.server), c0, "服务器已收下 c0");
+    assert_eq!(
+        sim.machine(0)
+            .run
+            .rev(aigit_upstream::mainline::SEEN_MAIN)
+            .unwrap()
+            .as_deref(),
+        Some(s0.as_str()),
+        "回答丢了，本机从未见过 c0"
+    );
+
+    // 本机还没拉回，服务器就被退回到 s0。
+    rewind_server(&sim, &s0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(
+        sim.w.main_of(&sim.w.server),
+        s0,
+        "服务器应记住被退掉的提交，拒收 c0，不撤销退回"
+    );
+    assert!(
+        alarm_kinds(&sim, 0).contains(&"rewound".to_string()),
+        "被服务器以 rewound 拒收后本机应记 rewound 警报：{:?}",
+        alarm_kinds(&sim, 0)
+    );
+
+    // 本机照提示退回服务器主干后，新提交可以正常推上去。
+    let repo0 = sim.ms[0].repo.clone();
+    sim.w.git(
+        &repo0,
+        &["reset", "-q", "--keep", aigit_upstream::up::UPSTREAM_MAIN],
+    );
+    sim.w.ok(&repo0, &["status"]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(!alarm_kinds(&sim, 0).contains(&"rewound".to_string()));
+    let c1 = commit_on_main(&sim, 0, "fresh.txt", "c1\n");
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&sim.w.server), c1, "新提交照常并进主干");
+}
+
+// Lean 第 15 条（`queued_twice_after_db_loss`）：`state.db` 丢了 `sending` 写入使请求回到 `new`，
+// 服务器上那条已经被退回且请求号已过期：服务器 `show` 里最后一条的请求号就是本条请求时，
+// 不论状态都认下，绝不再排一次；之后作者再发一次新请求照常排。
+#[test]
+fn db_loss_reverting_sending_to_new_does_not_queue_twice() {
+    let mut sim = Sim::new("gap-db-loss", 1, 31);
+    sim.pass(0, Faults::none(), None).unwrap();
+    let v = request(&sim, 0, "a");
+    sim.w.deny(true);
+    {
+        let mut m = sim.machine(0);
+        let mut link = crate::net::FakeLink::new(&sim.net, &sim.server, m.run.clone());
+        link.lose_answer_of = Some("enqueue".into());
+        assert!(m.pass(&mut link).is_err(), "enqueue 回答应丢失");
+    }
+    sim.w.server_queue_run();
+
+    // 服务器 7 天请求号过期，且本机 state.db 丢掉 sending 写入回到 new。
+    let srv_db = rusqlite::Connection::open(sim.w.server.join("aigit/state.db")).unwrap();
+    srv_db.execute("DELETE FROM requests", []).unwrap();
+    let st = state(&sim, 0);
+    st.db
+        .execute("UPDATE requests SET state='new', server_entry=NULL", [])
+        .unwrap();
+
+    sim.pass(0, Faults::none(), None).unwrap();
+    sim.w.local_queue_run(&sim.ms[0]);
+    let mine: Vec<_> = server_entries(&sim)
+        .into_iter()
+        .filter(|e| e["version"] == v.as_str())
+        .collect();
+    assert_eq!(
+        mine.len(),
+        1,
+        "state.db 丢 sending 后不能再排一次：{mine:?}"
+    );
+    let local = sim.w.local_entries(&sim.ms[0]);
+    assert_eq!(local[0]["state"], "rejected", "{local:?}");
+    let reason = local[0]["detail"].to_string() + local[0]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(crate::common::DENY_TEXT),
+        "照抄服务器的原因：{reason}"
+    );
+
+    // 作者重新请求落地同一版（新的本机队列号）：应正常排队落地。
+    sim.w.deny(false);
+    sim.w.ok(&sim.ms[0].wt, &["land", "--no-wait"]);
+    sim.w.local_queue_run(&sim.ms[0]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    sim.w.server_queue_run();
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.server_landings(), vec![v], "新一次请求照常落地");
+}
