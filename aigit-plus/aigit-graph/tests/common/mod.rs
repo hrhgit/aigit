@@ -85,10 +85,8 @@ impl Lab {
     /// 创建一个只跑了 `git init`、尚未提交的空临时仓库（供自定义测试或大规模压测用）。
     pub fn bare_repo(name: &str) -> Self {
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "aigit-graph-it-{}-{n}-{name}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("aigit-graph-it-{}-{n}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::write(

@@ -64,9 +64,9 @@ fn test_4_signature_change_with_inflight_caller_sig_lands_first() {
 
     let caller_refs = g_caller.refs_of("compute");
     assert!(
-        caller_refs
-            .iter()
-            .any(|r| r.path == "src/new_caller.rs" && r.kind == RefKind::Call && r.lines == vec![4])
+        caller_refs.iter().any(|r| r.path == "src/new_caller.rs"
+            && r.kind == RefKind::Call
+            && r.lines == vec![4])
     );
     assert!(
         !caller_refs.iter().any(|r| r.path == "src/notes.rs"),
@@ -127,9 +127,9 @@ fn test_4_signature_change_with_inflight_caller_caller_lands_first() {
 
     let main_refs = g_main.refs_of("compute");
     assert!(
-        main_refs
-            .iter()
-            .any(|r| r.path == "src/new_caller.rs" && r.kind == RefKind::Call && r.lines == vec![4])
+        main_refs.iter().any(|r| r.path == "src/new_caller.rs"
+            && r.kind == RefKind::Call
+            && r.lines == vec![4])
     );
 
     // 仅改函数体不改签名时，diff_signatures 报告 0 处变化。

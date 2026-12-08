@@ -79,7 +79,10 @@ macro_rules! my_mac {
     assert!(defs.contains(&("my_mac", DefKind::Macro)));
 
     let run_def = a.defs.iter().find(|d| d.name == "run").unwrap();
-    assert_eq!(run_def.signature, "pub fn run( &self, input: &str, ) -> Score");
+    assert_eq!(
+        run_def.signature,
+        "pub fn run( &self, input: &str, ) -> Score"
+    );
 
     let runner_def = a.defs.iter().find(|d| d.name == "Runner").unwrap();
     assert_eq!(runner_def.signature, "pub struct Runner<T: Display>");
@@ -140,7 +143,10 @@ def top_helper(x: int) -> int:
     assert!(defs.contains(&("top_helper", DefKind::Fn)));
 
     let run_def = a.defs.iter().find(|d| d.name == "run").unwrap();
-    assert_eq!(run_def.signature, "def run(self, task: TaskItem) -> PlanResult:");
+    assert_eq!(
+        run_def.signature,
+        "def run(self, task: TaskItem) -> PlanResult:"
+    );
 
     assert!(has_ref(&a, "Engine", RefKind::Import));
     assert!(has_ref(&a, "make_plan", RefKind::Import));

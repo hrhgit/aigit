@@ -92,7 +92,11 @@ fn fast_import_20k(lab: &Lab, repo_dir: &Path) {
     let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
     writeln!(stdin, "commit refs/heads/main").unwrap();
     writeln!(stdin, "mark :1").unwrap();
-    writeln!(stdin, "committer tester <t@example.invalid> 1700000000 +0000").unwrap();
+    writeln!(
+        stdin,
+        "committer tester <t@example.invalid> 1700000000 +0000"
+    )
+    .unwrap();
     writeln!(stdin, "data 4\ninit").unwrap();
 
     for i in 0..FILE_COUNT {
@@ -125,7 +129,11 @@ fn fast_import_20k(lab: &Lab, repo_dir: &Path) {
 
     // 第二个提交改 5 个文件。
     writeln!(stdin, "commit refs/heads/main").unwrap();
-    writeln!(stdin, "committer tester <t@example.invalid> 1700000001 +0000").unwrap();
+    writeln!(
+        stdin,
+        "committer tester <t@example.invalid> 1700000001 +0000"
+    )
+    .unwrap();
     writeln!(stdin, "data 6\ndelta1").unwrap();
     writeln!(stdin, "from :1").unwrap();
     for i in 0..DELTA_FILES {
@@ -140,7 +148,9 @@ fn fast_import_20k(lab: &Lab, repo_dir: &Path) {
         let body = match i % 3 {
             0 => body,
             1 => format!("def fn_{i}(x: int, y: int) -> int:\n    return x + y\n"),
-            _ => format!("export function fn_{i}(x: number, y: number): number {{ return x + y; }}\n"),
+            _ => format!(
+                "export function fn_{i}(x: number, y: number): number {{ return x + y; }}\n"
+            ),
         };
         writeln!(stdin, "M 100644 inline {path}").unwrap();
         writeln!(stdin, "data {}", body.len()).unwrap();
@@ -168,7 +178,11 @@ fn fast_import_delta(lab: &Lab, repo_dir: &Path, parent: &str) {
         .expect("spawn git fast-import");
     let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
     writeln!(stdin, "commit refs/heads/main").unwrap();
-    writeln!(stdin, "committer tester <t@example.invalid> 1700000002 +0000").unwrap();
+    writeln!(
+        stdin,
+        "committer tester <t@example.invalid> 1700000002 +0000"
+    )
+    .unwrap();
     writeln!(stdin, "data 6\ndelta2").unwrap();
     writeln!(stdin, "from {parent}").unwrap();
     for i in 10..(10 + DELTA_FILES) {
@@ -183,7 +197,9 @@ fn fast_import_delta(lab: &Lab, repo_dir: &Path, parent: &str) {
             ),
             _ => (
                 format!("pkg_000/m_{i:05}.ts"),
-                format!("export function fn_{i}(x: number, z: number): number {{ return x + z; }}\n"),
+                format!(
+                    "export function fn_{i}(x: number, z: number): number {{ return x + z; }}\n"
+                ),
             ),
         };
         writeln!(stdin, "M 100644 inline {path}").unwrap();

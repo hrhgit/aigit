@@ -13,6 +13,10 @@ use tree_sitter::Parser;
 /// 单次 `git cat-file --batch` 最多一起读多少个 blob，控制峰值内存。
 const BLOB_CHUNK: usize = 2048;
 
+type BlobKey = (String, Lang);
+type AnalysisMap = HashMap<BlobKey, FileAnalysis>;
+type CacheShardResult = (Vec<(BlobKey, FileAnalysis)>, Vec<BlobKey>);
+
 /// 建图选项。
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -99,7 +103,12 @@ impl Graph {
         stats.cache_hits = delta_stats.cache_hits;
         stats.cache_misses = delta_stats.cache_misses;
         stats.parsed_blobs = delta_stats.parsed_blobs;
-        Ok(Self::from_files(new_commit, opts.parser_version, files, stats))
+        Ok(Self::from_files(
+            new_commit,
+            opts.parser_version,
+            files,
+            stats,
+        ))
     }
 
     fn from_files(
@@ -183,13 +192,7 @@ fn analyze_entries(
 
     let parsed_blobs = missed.len();
     if !missed.is_empty() {
-        parse_and_cache_misses(
-            repo,
-            &missed,
-            opts.parser_version,
-            threads,
-            &mut analyzed,
-        )?;
+        parse_and_cache_misses(repo, &missed, opts.parser_version, threads, &mut analyzed)?;
     }
 
     let mut cache_hits = 0;
@@ -248,10 +251,10 @@ fn worker_count(requested: Option<usize>) -> usize {
 
 fn load_cached(
     cache_dir: &Path,
-    keys: &[(String, Lang)],
+    keys: &[BlobKey],
     parser_version: u32,
     threads: usize,
-) -> (HashMap<(String, Lang), FileAnalysis>, Vec<(String, Lang)>) {
+) -> (AnalysisMap, Vec<BlobKey>) {
     if keys.len() < 128 || threads <= 1 {
         let mut hits = HashMap::new();
         let mut missed = Vec::new();
@@ -267,26 +270,25 @@ fn load_cached(
     }
 
     let chunk_size = keys.len().div_ceil(threads);
-    let parts: Vec<(Vec<((String, Lang), FileAnalysis)>, Vec<(String, Lang)>)> =
-        std::thread::scope(|s| {
-            let handles: Vec<_> = keys
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut local_hits = Vec::new();
-                        let mut local_miss = Vec::new();
-                        for (blob, lang) in chunk {
-                            match cache::read(cache_dir, blob, *lang, parser_version) {
-                                Some(a) => local_hits.push(((blob.clone(), *lang), a)),
-                                None => local_miss.push((blob.clone(), *lang)),
-                            }
+    let parts: Vec<CacheShardResult> = std::thread::scope(|s| {
+        let handles: Vec<_> = keys
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut local_hits = Vec::new();
+                    let mut local_miss = Vec::new();
+                    for (blob, lang) in chunk {
+                        match cache::read(cache_dir, blob, *lang, parser_version) {
+                            Some(a) => local_hits.push(((blob.clone(), *lang), a)),
+                            None => local_miss.push((blob.clone(), *lang)),
                         }
-                        (local_hits, local_miss)
-                    })
+                    }
+                    (local_hits, local_miss)
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
 
     let mut hits = HashMap::new();
     let mut missed = Vec::new();
@@ -299,10 +301,10 @@ fn load_cached(
 
 fn parse_and_cache_misses(
     repo: &Repo,
-    missed: &[(String, Lang)],
+    missed: &[BlobKey],
     parser_version: u32,
     threads: usize,
-    out: &mut HashMap<(String, Lang), FileAnalysis>,
+    out: &mut AnalysisMap,
 ) -> Result<()> {
     let cache_dir = repo.cache_dir();
     for chunk in missed.chunks(BLOB_CHUNK) {
@@ -335,32 +337,24 @@ fn parse_and_cache_misses(
             }
         } else {
             let per = items.len().div_ceil(threads);
-            let results: Vec<Result<Vec<((String, Lang), FileAnalysis)>>> =
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = items
-                        .chunks(per)
-                        .map(|slice| {
-                            s.spawn(move || {
-                                let mut parser = Parser::new();
-                                let mut local = Vec::with_capacity(slice.len());
-                                for &(blob, lang, data) in slice {
-                                    let analysis =
-                                        parse::parse_with_parser(&mut parser, lang, data);
-                                    cache::write(
-                                        cache_dir,
-                                        blob,
-                                        lang,
-                                        parser_version,
-                                        &analysis,
-                                    )?;
-                                    local.push(((blob.to_string(), lang), analysis));
-                                }
-                                Ok(local)
-                            })
+            let results: Vec<Result<Vec<(BlobKey, FileAnalysis)>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = items
+                    .chunks(per)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            let mut parser = Parser::new();
+                            let mut local = Vec::with_capacity(slice.len());
+                            for &(blob, lang, data) in slice {
+                                let analysis = parse::parse_with_parser(&mut parser, lang, data);
+                                cache::write(cache_dir, blob, lang, parser_version, &analysis)?;
+                                local.push(((blob.to_string(), lang), analysis));
+                            }
+                            Ok(local)
                         })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
             for res in results {
                 for (k, v) in res? {
                     out.insert(k, v);

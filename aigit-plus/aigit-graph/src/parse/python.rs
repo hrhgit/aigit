@@ -7,9 +7,31 @@ use tree_sitter::Node;
 const SKIP_IDENTS: &[&str] = &["self", "cls", "None", "True", "False", "super"];
 
 const BUILTIN_TYPES: &[&str] = &[
-    "int", "str", "float", "bool", "bytes", "None", "list", "dict", "set", "tuple", "frozenset",
-    "object", "type", "Any", "Optional", "Union", "Callable", "Iterable", "Iterator", "Sequence",
-    "Mapping", "List", "Dict", "Set", "Tuple",
+    "int",
+    "str",
+    "float",
+    "bool",
+    "bytes",
+    "None",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "frozenset",
+    "object",
+    "type",
+    "Any",
+    "Optional",
+    "Union",
+    "Callable",
+    "Iterable",
+    "Iterator",
+    "Sequence",
+    "Mapping",
+    "List",
+    "Dict",
+    "Set",
+    "Tuple",
 ];
 
 pub(crate) fn extract(root: Node, src: &str, out: &mut Collector) {
@@ -82,7 +104,11 @@ fn py_header_sig(src: &str, node: Node, body: Option<Node>) -> String {
 fn handle_fn(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_method: bool) {
     let body = node.child_by_field_name("body");
     if let Some(name) = node.child_by_field_name("name") {
-        let kind = if is_method { DefKind::Method } else { DefKind::Fn };
+        let kind = if is_method {
+            DefKind::Method
+        } else {
+            DefKind::Fn
+        };
         let sig = py_header_sig(src, node, body);
         out.add_def(node_text(name, src), kind, line_of(name), sig);
     }
@@ -134,10 +160,12 @@ fn handle_module_expr_stmt(node: Node, src: &str, out: &mut Collector, scope: &m
             && left.kind() == "identifier"
         {
             let name = node_text(left, src);
-            let is_const = name
-                .chars()
-                .all(|c| !c.is_alphabetic() || c.is_uppercase());
-            let kind = if is_const { DefKind::Const } else { DefKind::Var };
+            let is_const = name.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+            let kind = if is_const {
+                DefKind::Const
+            } else {
+                DefKind::Var
+            };
             let sig = line_sig(src, child.start_byte(), child.end_byte());
             out.add_def(name, kind, line_of(left), sig);
             if let Some(ty) = child.child_by_field_name("type") {
@@ -210,7 +238,9 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
             scope.pop();
             return;
         }
-        "list_comprehension" | "set_comprehension" | "dictionary_comprehension"
+        "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
         | "generator_expression" => {
             scope.push();
             let mut cursor = node.walk();
@@ -270,7 +300,9 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
         }
         "function_definition" => return handle_fn(node, src, out, scope, false),
         "class_definition" => return handle_class(node, src, out, scope),
-        "decorated_definition" => return handle_decorated(node, src, out, scope, Context::Function),
+        "decorated_definition" => {
+            return handle_decorated(node, src, out, scope, Context::Function);
+        }
         _ => {}
     }
     let mut cursor = node.walk();

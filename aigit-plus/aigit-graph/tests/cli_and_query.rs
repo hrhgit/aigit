@@ -114,8 +114,7 @@ fn cli_reports_error_as_json_for_bad_commit_and_falls_back_to_head() {
     // 坏提交号返回非 0 且输出结构化 JSON 错误，不静默吞掉。
     let bad = lab.graph_cli_raw(&lab.repo(), &["--commit", "no_such_ref_12345"]);
     assert!(!bad.status.success());
-    let err_json: Value =
-        serde_json::from_slice(&bad.stdout).expect("error output should be JSON");
+    let err_json: Value = serde_json::from_slice(&bad.stdout).expect("error output should be JSON");
     assert_eq!(err_json["ok"], false);
     assert_eq!(err_json["error"], "no_commit");
 }

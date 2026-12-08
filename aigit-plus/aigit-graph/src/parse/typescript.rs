@@ -67,13 +67,7 @@ fn walk_export_clause(node: Node, src: &str, out: &mut Collector) {
     }
 }
 
-fn walk(
-    node: Node,
-    src: &str,
-    out: &mut Collector,
-    scope: &mut Scope,
-    sig_start: Option<usize>,
-) {
+fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, sig_start: Option<usize>) {
     match node.kind() {
         "comment" | "string" | "string_fragment" | "regex" | "predefined_type" => return,
         "import_statement" => return handle_import(node, src, out),
@@ -380,14 +374,26 @@ fn handle_var_decl(
         let name = child.child_by_field_name("name");
         let ty = child.child_by_field_name("type");
         let val = child.child_by_field_name("value");
-        if top_level && let Some(n) = name && n.kind() == "identifier" {
+        if top_level
+            && let Some(n) = name
+            && n.kind() == "identifier"
+        {
             let (kind, sig) = match val {
                 Some(v) if matches!(v.kind(), "arrow_function" | "function_expression") => {
-                    let body = v.child_by_field_name("body").filter(|b| b.kind() == "statement_block");
-                    (DefKind::Fn, header_sig(src, sig_start, child.end_byte(), body))
+                    let body = v
+                        .child_by_field_name("body")
+                        .filter(|b| b.kind() == "statement_block");
+                    (
+                        DefKind::Fn,
+                        header_sig(src, sig_start, child.end_byte(), body),
+                    )
                 }
                 _ => {
-                    let k = if is_const { DefKind::Const } else { DefKind::Var };
+                    let k = if is_const {
+                        DefKind::Const
+                    } else {
+                        DefKind::Var
+                    };
                     (k, line_sig(src, sig_start, child.end_byte()))
                 }
             };

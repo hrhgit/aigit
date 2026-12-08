@@ -67,7 +67,10 @@ impl Repo {
                 if let Some(c) = self.commit("HEAD")? {
                     return Ok(c);
                 }
-                err("no_commit", "仓库里既没有主干（refs/aigit/main）也没有 HEAD")
+                err(
+                    "no_commit",
+                    "仓库里既没有主干（refs/aigit/main）也没有 HEAD",
+                )
             }
         }
     }
@@ -196,7 +199,10 @@ impl Repo {
             if let Some(mut s) = child.stderr.take() {
                 let _ = s.read_to_string(&mut stderr);
             }
-            return err("git", format!("git cat-file --batch 失败：{}", stderr.trim()));
+            return err(
+                "git",
+                format!("git cat-file --batch 失败：{}", stderr.trim()),
+            );
         }
         Ok(results)
     }

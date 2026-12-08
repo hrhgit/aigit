@@ -18,14 +18,22 @@ pub(crate) fn extract(root: Node, src: &str, out: &mut Collector) {
 
 fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_body: bool) {
     match node.kind() {
-        "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
-        | "char_literal" | "byte_string_literal" | "byte_literal" | "primitive_type"
+        "line_comment"
+        | "block_comment"
+        | "string_literal"
+        | "raw_string_literal"
+        | "char_literal"
+        | "byte_string_literal"
+        | "byte_literal"
+        | "primitive_type"
         | "lifetime" => return,
 
         "function_item" => return handle_fn(node, src, out, scope, in_type_body),
         "function_signature_item" => return handle_fn_sig(node, src, out, scope, in_type_body),
         "struct_item" => return handle_struct(node, src, out, scope),
-        "enum_item" | "union_item" | "trait_item" => return handle_type_item(node, src, out, scope),
+        "enum_item" | "union_item" | "trait_item" => {
+            return handle_type_item(node, src, out, scope);
+        }
         "type_item" => return handle_type_alias(node, src, out, scope),
         "const_item" | "static_item" => return handle_const_static(node, src, out, scope),
         "mod_item" => return handle_mod(node, src, out, scope),
@@ -164,7 +172,13 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_b
     walk_children(node, src, out, scope, in_type_body);
 }
 
-fn walk_children(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_body: bool) {
+fn walk_children(
+    node: Node,
+    src: &str,
+    out: &mut Collector,
+    scope: &mut Scope,
+    in_type_body: bool,
+) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         walk(child, src, out, scope, in_type_body);
@@ -174,7 +188,11 @@ fn walk_children(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, 
 fn handle_fn(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_method: bool) {
     let body = node.child_by_field_name("body");
     if let Some(name) = node.child_by_field_name("name") {
-        let kind = if is_method { DefKind::Method } else { DefKind::Fn };
+        let kind = if is_method {
+            DefKind::Method
+        } else {
+            DefKind::Fn
+        };
         let sig = header_sig(src, node.start_byte(), node.end_byte(), body);
         out.add_def(node_text(name, src), kind, line_of(name), sig);
     }
@@ -197,7 +215,11 @@ fn handle_fn(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_m
 
 fn handle_fn_sig(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_method: bool) {
     if let Some(name) = node.child_by_field_name("name") {
-        let kind = if is_method { DefKind::Method } else { DefKind::Fn };
+        let kind = if is_method {
+            DefKind::Method
+        } else {
+            DefKind::Fn
+        };
         let sig = header_sig(src, node.start_byte(), node.end_byte(), None);
         out.add_def(node_text(name, src), kind, line_of(name), sig);
     }
@@ -386,8 +408,13 @@ fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope: &mut Scope
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
-            | "char_literal" | "byte_string_literal" | "byte_literal" => {}
+            "line_comment"
+            | "block_comment"
+            | "string_literal"
+            | "raw_string_literal"
+            | "char_literal"
+            | "byte_string_literal"
+            | "byte_literal" => {}
             "token_tree" => walk_token_tree(child, src, out, scope),
             "identifier" => {
                 let name = node_text(child, src);

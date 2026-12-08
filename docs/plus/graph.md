@@ -1,31 +1,53 @@
 # 代码里谁引用谁（`aigit-graph`）
 
-设计，还没做。负责人 2026-12-07 定的。
+第一步（共用库 `aigit-plus/aigit-graph` 和外部命令 `aigit graph`）已实现；接进 `aigit-crosscheck`、`aigit-test` 等插件是第二步，还没做。负责人 2026-12-07 定的。
 
 好几个插件都要知道代码里谁引用谁：交叉检查要看签名改没改，先扩后收要找还在用旧接口的在途改动，测试分块要知道一块测试牵涉哪些文件，一次验证多个候选要看几个改动的影响范围相不相交，热点榜要看一个文件被多少地方引用。各算各的，同一份代码要解析好几遍，结果还可能对不上，所以做成几个插件共用的一层。
 
 ## 抽什么
 
-- 每个文件定义了哪些名字（函数、类型、常量等），每个定义的签名（定义那一行，空白规整掉）。
-- 每个文件引用了哪些名字（调用、用到的类型、导入）。
+- 每个文件定义了哪些名字（函数、方法、结构体、枚举、trait、类、接口、类型别名、常量、变量、模块、宏），带种类 `kind`、行号 `line` 和签名 `signature`（定义那一行，去掉函数/类体并把空白规整成单空格）。
+- 每个文件引用了哪些名字（`call` 调用、`type` 用到的类型、`import` 导入、`value` 表达式里的值引用），带行号列表 `lines`；注释、字符串和局部绑定不计入引用。
 - 引用按名字对上定义，不做类型推断：同名的定义都算上。有误差，所以只拿来提示和挑范围，不挡落地。
-- 语言先做 Rust、Python、TypeScript，用 tree-sitter。别的语言退回现在 `aigit-crosscheck` 的做法：按文本切名字。
-- 解析不了的文件（不认识的语法、出错太多）记成“不知道”，不记成“没有引用”。用到它的地方退回保守的做法：测试整套跑，交叉检查按文本查。
+- 语言先做 Rust（`.rs`）、Python（`.py`、`.pyi`）、TypeScript / TSX（`.ts`、`.mts`、`.cts`、`.tsx`），用 tree-sitter。别的语言退回 `aigit-crosscheck` 按文本切名字的做法。
+- 解析不了的文件（不认识的语言 `unsupported_language`、二进制或非 UTF-8 `binary`、语法错太多 `parse_error`）记成“不知道”（`status: "unknown"`，带 `reason`），不记成“没有引用”。用到它的地方退回保守的做法：测试整套跑，交叉检查按文本查。
 
 ## 怎么算、存在哪
 
-- 按文件内容缓存：键是 git 的 blob 号加解析器的版本，值是这个文件的定义和引用。同样的内容只解析一次，主干和所有在途版本共用。
+- 按文件内容缓存：键是 git 的 blob 号、语言和解析器版本号（`PARSER_VERSION`），值是这个文件的定义、引用和状态。同样的内容只解析一次，主干和所有在途版本共用。
 - 一棵树的图就是树里各文件的结果拼起来。一个改动只碰了几个文件，只解析那几个。
-- 缓存放在 `<AIGIT_DIR>/graph/`。先写临时文件再改名，谁先算出来谁写，几个插件同时算同一个文件也不冲突。
-- 缓存文件截断、读不出来、解析器版本对不上：当成没算过，重新算，不当成“这个文件什么都不引用”。
-- 不常驻：用的时候算，算过的留着。
+- 缓存放在 `<AIGIT_DIR>/graph/<blob前2位>/<blob其余>.<语言>.json`。先写同目录临时文件再改名，谁先算出来谁写，几个插件同时算同一个文件也不冲突。
+- 缓存文件截断、读不出来、blob/语言/解析器版本对不上：当成没算过，重新算并覆盖，不当成“这个文件什么都不引用”。
+- 不常驻：用的时候算，算过的留着。批量读 blob 走 `git cat-file --batch`，文件多时多线程并行读缓存与解析。
 
 ## 怎么用
 
-- **库。** 像 `aigit-plugin-kit` 那样编进要用的插件，插件仍然能单独装、单独拿掉。
-- **命令。** `aigit graph` 返回 JSON，外面的程序也能查：给一个提交和几个名字或路径，回答哪些文件定义了、引用了它们，带上签名。字段只加不改。
+- **库（`aigit-plus/aigit-graph`）。** 像 `aigit-plugin-kit` 那样编进要用的插件，插件仍然能单独装、单独拿掉。主要接口：
+  - `Repo::discover` / `Repo::from_git`：找仓库和 `<AIGIT_DIR>/graph/`。
+  - `Graph::build` / `Graph::build_with`：算一个提交的图；`Graph::update`：基于已有图按 `git diff-tree` 增量更新到新提交。
+  - `Graph::defs_of` / `Graph::refs_of`：查一个名字在哪定义、被谁引用。
+  - `Graph::file` / `Graph::unknown_files` / `Graph::query` / `Graph::query_all`：查单个或批量路径、名字和“不知道”的文件。
+  - `Graph::dependencies_of` / `Graph::dependents_of` / `Graph::transitive_dependencies` / `Graph::transitive_dependents`：文件级直接和传递依赖。
+  - `diff_signatures`：比较两张图之间名字还在但签名变了的定义。
+- **命令（`aigit graph`）。** 经 aigit 外部命令机制调用 `aigit-graph`，始终输出 JSON（字段只加不改；出错时返回 `{"ok":false,"error":"…","message":"…","data":null}` 且退出码非 0）：
 
-## 谁用
+```
+aigit graph [-C <目录>] [--commit <提交>] [--name <名字>...] [--path <路径>...] [--all]
+```
+
+不传 `--commit` 时默认查主干（`refs/aigit/main`），还没有主干时退到 `HEAD`。
+
+| 字段 | 意思 |
+|---|---|
+| `ok` | `true` |
+| `commit` | 查的完整提交号 |
+| `parser_version` | 解析器版本号 |
+| `stats` | `total_files`、`parsed_files`、`unknown_files`、`cache_hits`、`cache_misses`、`parsed_blobs` |
+| `names` | 每个 `--name` 一项：`name`、`defs`（`path`、`kind`、`line`、`signature`）、`refs`（`path`、`kind`、`lines`） |
+| `paths` | 每个 `--path`（或 `--all` 时全部路径）一项：`path`、`exists`、`blob`、`lang`、`status`（`ok` / `unknown` / `missing`）、`reason`、`defs`、`refs`、`defined_in`（引用的名字在其他文件里的定义）、`referenced_by`（本文件定义被其他文件的引用） |
+| `unknown` | 这棵树里全部标成“不知道”的文件：`path`、`blob`、`lang`、`reason` |
+
+## 谁用（第二步接入，还没做）
 
 | 用处 | 怎么用 |
 |---|---|

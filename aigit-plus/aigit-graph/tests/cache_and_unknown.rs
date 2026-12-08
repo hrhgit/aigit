@@ -39,9 +39,11 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
     let cached = lab.cache_files();
     assert_eq!(cached.len(), 7, "cache files: {cached:?}");
     assert!(
-        cached
-            .iter()
-            .all(|p| !p.file_name().unwrap().to_string_lossy().starts_with(".tmp.")),
+        cached.iter().all(|p| !p
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp.")),
         "leftover tmp files: {cached:?}"
     );
 
@@ -64,11 +66,12 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
     }
     let cached_after = lab.cache_files();
     assert_eq!(cached_after.len(), 7, "after concurrent: {cached_after:?}");
-    assert!(
-        cached_after
-            .iter()
-            .all(|p| !p.file_name().unwrap().to_string_lossy().starts_with(".tmp."))
-    );
+    assert!(cached_after.iter().all(|p| {
+        !p.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".tmp.")
+    }));
 }
 
 #[test]
@@ -136,7 +139,12 @@ fn test_2_truncated_corrupted_or_stale_version_cache_recomputes() {
     };
     let g_bumped = Graph::build_with(&repo, &commit, &bumped).unwrap();
     assert_eq!(g_bumped.stats.parsed_blobs, 6);
-    assert!(g_bumped.refs_of("compute").iter().any(|r| r.path == "src/app.rs"));
+    assert!(
+        g_bumped
+            .refs_of("compute")
+            .iter()
+            .any(|r| r.path == "src/app.rs")
+    );
 }
 
 #[test]

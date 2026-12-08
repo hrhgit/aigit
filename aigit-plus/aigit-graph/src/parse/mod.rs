@@ -69,7 +69,10 @@ pub fn parse_with_parser(parser: &mut Parser, lang: Lang, bytes: &[u8]) -> FileA
     let (defs, refs) = collector.finish();
 
     // 非空文件有语法错且一个定义和引用都没抽出来，保守标成“不知道”。
-    if (errs.error_nodes + errs.missing_nodes) > 0 && defs.is_empty() && refs.is_empty() && non_ws > 0
+    if (errs.error_nodes + errs.missing_nodes) > 0
+        && defs.is_empty()
+        && refs.is_empty()
+        && non_ws > 0
     {
         return FileAnalysis::unknown(UnknownReason::ParseError);
     }
@@ -244,7 +247,12 @@ pub(crate) fn normalize_sig(raw: &str) -> String {
 }
 
 /// 节点从开头到 `body` 开头之间的文本作为签名（去掉函数体/类体，规整空白）。
-pub(crate) fn header_sig(src: &str, start_byte: usize, end_byte: usize, body: Option<Node>) -> String {
+pub(crate) fn header_sig(
+    src: &str,
+    start_byte: usize,
+    end_byte: usize,
+    body: Option<Node>,
+) -> String {
     let stop = body.map_or(end_byte, |b| b.start_byte()).min(end_byte);
     let raw = src.get(start_byte..stop).unwrap_or("");
     let raw = raw.trim_end().trim_end_matches('{').trim_end();
