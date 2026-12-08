@@ -93,6 +93,9 @@ fn real_aigit_test_culprit_object_populates_culprit_landing_and_fixer() {
         .as_str()
         .unwrap()
         .to_string();
+    // 再多改一行未落地内容，避免落地后 `catch_up` 把改动自动关掉（#30）。
+    lab.write(&b, "keep-open.txt", "wip-2\n");
+    let _ = lab.publish(&b);
     let enq = json!({"op": "enqueue", "change": b_change, "version": b_ver, "message": "break"});
     let (ok, enq_out) = lab.try_aigit(&repo, &["request"], Some(&enq.to_string()));
     assert!(ok, "enqueue 失败：{enq_out}");
