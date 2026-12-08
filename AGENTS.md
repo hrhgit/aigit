@@ -7,6 +7,7 @@
 - `crates/aigit-core`：内核库。操作一个数据目录（`.git/aigit/`），不知道工作目录里的文件。
 - `crates/aigit`：命令行程序 `aigit`，以及工作目录这一边（记版本、并入主干）。测试在 `crates/aigit/tests`，用真实的 `aigit` 程序在临时仓库里跑场景。
 - `aigit-plus/`：安装包 aigit-plus 的插件，一个插件一个目录（现在有 `aigit-agent`）。插件不依赖内核的代码，只经命令和 JSON 和 aigit 来往（见 `docs/plugins/README.md`）；加一个插件就在这里加一个目录，并加进工作区成员。各家宿主的插件包和安装说明放在插件自己的 `hosts/<家>/` 下。`aigit-plus/aigit-plugin-kit` 是插件共用的库（找仓库、调 git 和 aigit、登记 `aigit.onEvent`、公共选项和出错格式），省得每个插件各抄一份；它不依赖内核和任何插件，只编进各插件，插件仍各自运行。
+- `formal/`：Lean 4 写的参考模型和证明（多机同步协议、新内核的队列，加上旧版留下的几份），单独用 `formal/check.sh` 检查，不进 `cargo test`，说明在 `formal/README.md`。
 - `docs/`：设计文档，分层和代码对应：`core/` 是内核，`plugins/` 是插件接口，`plus/` 是 aigit-plus。一篇讲一个主题，太长、讲了几件事就拆成一个目录，目录下的 `README.md` 讲总的。拆分、挪动文档时内容不改，验收测试的编号不变，代码和测试里引用的文档路径跟着改。
 
 ## 命令
