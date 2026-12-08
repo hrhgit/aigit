@@ -115,7 +115,7 @@ pub fn run_foreground(repo: &Repo, force_all: bool) -> Result<RunReport> {
             note: None,
         });
     }
-    let _lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
+    let lock = WorkerLock::acquire_blocking(&repo.state_dir)?;
     let Some(main) = repo.main_commit()? else {
         return err(
             "no_main",
@@ -125,5 +125,10 @@ pub fn run_foreground(repo: &Repo, force_all: bool) -> Result<RunReport> {
     let db = StateDb::open(&repo.state_dir)?;
     let res = engine::test_commit(repo, &db, &config, &main, force_all);
     let _ = db.clear_running();
+    drop(db);
+    drop(lock);
+    if matches!(untested(repo), Ok(Some(_))) {
+        let _ = spawn_worker(repo);
+    }
     res
 }

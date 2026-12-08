@@ -234,3 +234,54 @@ fn test_command_does_not_inherit_aigit_dir_or_aigit_exe() {
         "worker leaked AIGIT_DIR or AIGIT_EXE into test command: {st}"
     );
 }
+
+#[test]
+fn foreground_run_wakes_worker_for_landing_arriving_while_locked() {
+    let lab = Lab::new("fg-wakeup");
+    let gate = lab.root.join("gate");
+    let started = lab.root.join("started");
+    let c1 = lab.main();
+    let script = format!(
+        "if [ ! -f '{s}' ]; then \
+           touch '{s}'; \
+           n=0; while [ ! -f '{g}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; \
+         fi",
+        s = started.display(),
+        g = gate.display(),
+    );
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", &script]);
+    assert_eq!(lab.test_cmd(&["install"]).code, 0);
+
+    let w1 = lab.connect("w1");
+    let c2 = std::thread::scope(|s| {
+        let fg = s.spawn(|| lab.test_run(false));
+        lab.wait_until("foreground run starts testing c1", || started.exists());
+
+        // Land c2 while `run_foreground` holds `worker.lock`, and flush on-event
+        // so its wakeup runs and skips spawning `_worker` while the lock is busy.
+        let c2 = lab.land_file(&w1, "a/file.txt", "v2\n");
+        lab.aigit_ok(&lab.repo(), &["plugin", "run"]);
+
+        fs::write(&gate, "go").unwrap();
+        let report = fg.join().expect("foreground run thread");
+        assert_eq!(report["commit"], c1, "{report}");
+        assert_eq!(report["passed"], true, "{report}");
+        c2
+    });
+
+    // After releasing `worker.lock`, `run_foreground` must spawn `_worker` for c2.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if lab.test_status()["last_tested"] == c2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let st = lab.test_status();
+    assert_eq!(
+        st["last_tested"], c2,
+        "landing c2 arrived during run_foreground and was never tested: {st}"
+    );
+    assert_eq!(st["last_passed"], c2, "{st}");
+    assert_eq!(st["untested"]["count"], 0, "{st}");
+}
