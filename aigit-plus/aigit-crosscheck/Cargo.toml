@@ -16,6 +16,7 @@ regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+aigit-graph = { path = "../aigit-graph" }
 
 [dev-dependencies]
 proptest = "1"

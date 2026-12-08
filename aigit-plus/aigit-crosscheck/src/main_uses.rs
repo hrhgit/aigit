@@ -5,25 +5,39 @@
 //! 行，别处再也没有它（没跟上主干时树里根本没有那几行，跟上了主干就是还没改到那几行）。
 //! 主干上的那一行要是这个改动跟上主干后自己删了或改了，就不算还在用。
 
+//! 名字看依赖图：图知道的文件只算代码里的定义和引用，不知道的文件按文本切（见 `code`）。
+//! 主干上用它的是这个改动自己早先落地的版本时不算（一个改动分几次落地）。
+
 use crate::Result;
 use crate::aigit::OpenChange;
+use crate::code;
 use crate::diff::FileDiff;
 use crate::git::Repo;
-use crate::names::{clip, names_in, removed_names, within};
+use crate::names::{clip, removed_names};
 use crate::state::{Hit, Place};
+use aigit_graph::Graph;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// 对一个还在途的改动 `change`（它自己的改动 `diff`），看主干从它开始时的基线到现在（`main_diff`）
+/// 一个改动和它前后两棵树的图。
+pub struct Side<'a> {
+    pub change: &'a OpenChange,
+    pub base: &'a Graph,
+    pub tip: &'a Graph,
+    pub diff: &'a [FileDiff],
+}
+
+/// 对一个还在途的改动（它自己的改动 `side.diff`），看主干从它开始时的基线到现在（`main_diff`）
 /// 新写的行，给出命中。
 pub fn check(
     repo: &Repo,
     main: &str,
-    change: &OpenChange,
-    diff: &[FileDiff],
+    main_graph: &Graph,
+    side: &Side,
     main_diff: &[FileDiff],
 ) -> Result<Vec<Hit>> {
+    let (change, diff) = (side.change, side.diff);
     // 这个改动删掉、没再写的名字，各记第一次删在哪个文件、哪一行。
-    let removed_at = removed_names(diff);
+    let removed_at = removed_names(side.base, side.tip, diff);
     if removed_at.is_empty() {
         return Ok(vec![]);
     }
@@ -32,17 +46,20 @@ pub fn check(
         .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
         .collect();
     // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉的。
-    let mut main_lines: HashMap<&str, HashSet<(&str, &str)>> = HashMap::new();
-    let mut live: BTreeMap<&str, (&str, u32, &str)> = BTreeMap::new();
+    let mut main_lines: HashMap<String, HashSet<(&str, &str)>> = HashMap::new();
+    let mut live: BTreeMap<String, (&str, u32, &str, &'static str)> = BTreeMap::new();
     for f in main_diff {
-        for (line, t) in &f.added {
-            for n in names_in(t) {
-                if !removed_at.contains_key(n) {
+        for (line, t, names) in code::added_names(main_graph, f, false) {
+            for n in names {
+                if !removed_at.contains_key(&n.name) {
                     continue;
                 }
-                main_lines.entry(n).or_default().insert((&f.path, t));
-                if !removed_lines.contains(&(f.path.as_str(), t.as_str())) {
-                    live.entry(n).or_insert((&f.path, *line, t));
+                main_lines
+                    .entry(n.name.clone())
+                    .or_default()
+                    .insert((&f.path, t));
+                if !removed_lines.contains(&(f.path.as_str(), t)) {
+                    live.entry(n.name).or_insert((&f.path, line, t, n.within));
                 }
             }
         }
@@ -50,43 +67,48 @@ pub fn check(
     if live.is_empty() {
         return Ok(vec![]);
     }
-    // 最新一版的树里，名字只出现在主干新写的那些行上。
-    let names: Vec<&str> = live.keys().copied().collect();
+    // 最新一版的树的代码里，名字只出现在主干新写的那些行上。
+    let names: Vec<&str> = live.keys().map(String::as_str).collect();
     let mut elsewhere = HashSet::new();
-    for (path, text) in repo.lines_with(&change.commit, &names)? {
-        for n in names_in(&text) {
+    for cl in code::code_lines(repo, side.tip, &change.commit, &names)? {
+        for n in cl.names {
             let on_main = main_lines
-                .get(n)
-                .is_some_and(|ls| ls.contains(&(path.as_str(), text.as_str())));
-            if live.contains_key(n) && !on_main {
-                elsewhere.insert(n.to_string());
+                .get(&n)
+                .is_some_and(|ls| ls.contains(&(cl.path.as_str(), cl.text.as_str())));
+            if !on_main {
+                elsewhere.insert(n);
             }
         }
     }
     let mut hits = Vec::new();
-    for (n, (path, line, text)) in live {
-        if elsewhere.contains(n) {
+    for (n, (path, line, text, within)) in live {
+        if elsewhere.contains(&n) {
             continue;
         }
-        let who = repo.who_on_main(&change.origin, main, Some(n), Some(path))?;
-        let (file, gone_line) = removed_at[n];
+        // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
+        let Some(other) =
+            repo.who_on_main_except(&change.origin, main, Some(&n), Some(path), &change.id)?
+        else {
+            continue;
+        };
+        let gone = &removed_at[&n];
         hits.push(Hit {
             kind: "name".into(),
-            key: n.to_string(),
+            key: n.clone(),
             change: change.id.clone(),
-            other: who.and_then(|(_, c)| c),
+            other,
             other_landed: true,
             at: Place {
-                file: file.to_string(),
+                file: gone.file.clone(),
                 line: 0,
-                text: clip(gone_line),
+                text: clip(&gone.text),
             },
             other_at: Place {
                 file: path.to_string(),
                 line,
                 text: clip(text),
             },
-            within: Some(within(text, n).to_string()),
+            within: Some(within.to_string()),
             deletes: true,
             ..Hit::default()
         });

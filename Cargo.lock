@@ -60,6 +60,7 @@ dependencies = [
 name = "aigit-crosscheck"
 version = "0.1.0"
 dependencies = [
+ "aigit-graph",
  "aigit-plugin-kit",
  "clap",
  "proptest",

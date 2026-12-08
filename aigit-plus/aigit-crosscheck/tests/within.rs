@@ -1,4 +1,7 @@
 //! 名字命中的 `within` 分类、`summary.by_within` 计数与旧状态兼容。
+//!
+//! 依赖图知道的文件（`.rs`、`.py`、`.ts`）只算代码里的名字，命中都是 `code`；注释、字符串的分类只在
+//! 图不知道的文件（这里用 `.c`、`.sh`）上按文本切时用到，所以这些例子放在那样的文件里。
 
 mod common;
 use common::Lab;
@@ -19,29 +22,29 @@ fn within_classifies_all_contexts_end_to_end() {
             "fn f() {\n    old_helper();\n}\n",
             "code",
         ),
-        ("slash", "src/u_slash.rs", "// old_helper\n", "comment"),
-        ("hash", "src/u_hash.py", "# old_helper\n", "comment"),
+        ("slash", "src/u_slash.c", "// old_helper\n", "comment"),
+        ("hash", "src/u_hash.sh", "# old_helper\n", "comment"),
         (
             "attr",
-            "src/u_attr.rs",
+            "src/u_attr.c",
             "#[derive(old_helper)]\nstruct S;\n",
             "code",
         ),
         (
             "str",
-            "src/u_str.rs",
+            "src/u_str.c",
             "const S: &str = \"old_helper\";\n",
             "string",
         ),
         (
             "esc",
-            "src/u_esc.rs",
+            "src/u_esc.c",
             "const S: &str = \"say \\\"old_helper\\\"\";\n",
             "string",
         ),
         (
             "star",
-            "src/u_star.rs",
+            "src/u_star.c",
             "/*\n * old_helper\n */\n",
             "comment",
         ),
@@ -106,11 +109,11 @@ fn summary_by_within_tracks_tested_and_blamed_and_renders_text() {
     lab.publish(&c_code);
 
     let c_comment = lab.connect("c-comment");
-    lab.write(&c_comment, "src/b.rs", "// old_helper\n");
+    lab.write(&c_comment, "src/b.c", "// old_helper\n");
     lab.publish(&c_comment);
 
     let c_string = lab.connect("c-string");
-    lab.write(&c_string, "src/c.rs", "const X: &str = \"old_helper\";\n");
+    lab.write(&c_string, "src/c.c", "const X: &str = \"old_helper\";\n");
     lab.publish(&c_string);
 
     // 再加一条唯一编号命中（within 为 null），不应计入 by_within。

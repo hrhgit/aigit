@@ -60,6 +60,17 @@ impl Graph {
         Ok(Self::from_files(commit, opts.parser_version, files, stats))
     }
 
+    /// 一张什么文件都没有的图：里面的文件都算“不知道”，用它的插件退回各自的保守做法。
+    /// 给测试和不想建图的地方用。
+    pub fn empty(commit: &str) -> Self {
+        Self::from_files(
+            commit.to_string(),
+            crate::PARSER_VERSION,
+            BTreeMap::new(),
+            BuildStats::default(),
+        )
+    }
+
     /// 基于旧图增量更新到新提交：用 `git diff-tree` 只处理增删改的文件，未变文件直接复用。
     pub fn update(&self, repo: &Repo, new_commit: &str) -> Result<Self> {
         self.update_with(repo, new_commit, &BuildOptions::default())

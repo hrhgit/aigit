@@ -24,7 +24,7 @@ pub struct Place {
 /// 一条命中。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hit {
-    /// `name`（名字交叉检查）或 `unique`（唯一编号）。
+    /// `name`（名字交叉检查）、`signature`（签名版交叉检查）或 `unique`（唯一编号）。
     pub kind: String,
     /// 唯一编号的规则名；名字交叉检查是 `null`。
     pub rule: Option<String>,
@@ -48,6 +48,11 @@ pub struct Hit {
     /// 其余命中（和旧记录）是 false。
     #[serde(default)]
     pub deletes: bool,
+    /// 签名命中（`kind` 是 `signature`）里改之前、改之后的签名；别的命中（和旧记录）是 `null`。
+    #[serde(default)]
+    pub old_signature: Option<String>,
+    #[serde(default)]
+    pub new_signature: Option<String>,
     pub first_seen: i64,
     pub last_seen: i64,
     /// 上一次检查还在。

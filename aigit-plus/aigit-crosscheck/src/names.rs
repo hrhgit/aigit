@@ -1,12 +1,15 @@
 //! 名字交叉检查：一方把某个名字整个删掉了（整棵树里再也没有它），另一个改动新写的行里还在用它。
 //!
-//! 名字就是文本里的标识符：字母或下划线开头，后面跟字母、数字、下划线，至少 3 个字符。
-//! 不分语言，注释和字符串里的也算。
+//! 名字看依赖图（`aigit-graph`）：图知道的文件只算代码里的定义和引用，注释、字符串里碰巧同名的
+//! 不算；图说“不知道”的文件照旧按文本切：字母或下划线开头，后面跟字母、数字、下划线，至少 3 个
+//! 字符，注释和字符串里的也算（见 `code`）。
 
+use crate::code::{self, Name};
 use crate::diff::FileDiff;
 use crate::git::Repo;
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
+use aigit_graph::{Graph, RefKind};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -20,7 +23,7 @@ fn ident_re() -> &'static Regex {
 }
 
 /// 一行文本里的名字和它们在这一行里的字节位置。
-fn names_at(line: &str) -> impl Iterator<Item = (usize, &str)> {
+pub fn names_at(line: &str) -> impl Iterator<Item = (usize, &str)> {
     ident_re()
         .find_iter(line)
         .map(|m| (m.start(), m.as_str()))
@@ -38,21 +41,25 @@ pub struct Use {
     pub place: Place,
     /// `code`、`comment` 或 `string`。
     pub within: &'static str,
+    /// 图里的引用种类；按文本切出来的是 `None`。
+    pub kind: Option<RefKind>,
 }
 
-/// 一组改动新写的行里用到的名字，每个名字记第一次出现的地方。
-pub fn uses(files: &[FileDiff]) -> HashMap<String, Use> {
+/// 一组改动新写的行里用到的名字（引用，不算定义），每个名字记第一次出现的地方。
+/// `tip` 是改动之后那棵树的图。
+pub fn uses(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Use> {
     let mut res = HashMap::new();
     for f in files {
-        for (line, text) in &f.added {
-            for (pos, n) in names_at(text) {
-                res.entry(n.to_string()).or_insert_with(|| Use {
+        for (line, text, names) in code::added_names(tip, f, false) {
+            for Name { name, kind, within } in names {
+                res.entry(name).or_insert_with(|| Use {
                     place: Place {
                         file: f.path.clone(),
-                        line: *line,
+                        line,
                         text: clip(text),
                     },
-                    within: within_at(text, pos),
+                    within,
+                    kind,
                 });
             }
         }
@@ -83,7 +90,7 @@ pub fn within(line: &str, name: &str) -> &'static str {
 /// - 把 `#` 或 `'` 用于非注释/非字符串的写法（如 Rust 生命周期 `'a`、原始字符串 `r#"..."#`、
 ///   某些语言里的 `#` 或 `-- `）会判错。
 /// - 行首解引用 `*p = ...` 会被当成块注释中间行。
-fn within_at(line: &str, pos: usize) -> &'static str {
+pub fn within_at(line: &str, pos: usize) -> &'static str {
     if line.trim_start().starts_with('*') {
         return "comment";
     }
@@ -168,33 +175,44 @@ fn within_at(line: &str, pos: usize) -> &'static str {
     }
 }
 
-/// 一组改动删掉的行里有、加的行里没有的名字，各记第一次删在哪个文件、哪一行。
-pub fn removed_names(files: &[FileDiff]) -> HashMap<&str, (&str, &str)> {
-    let added: HashSet<&str> = files
+/// 一组改动删掉的行里有、加的行里没有的名字（定义和引用都算），各记第一次删在哪个文件、哪一行。
+/// `base`、`tip` 是改动之前、之后那两棵树的图。
+pub fn removed_names(base: &Graph, tip: &Graph, files: &[FileDiff]) -> HashMap<String, Place> {
+    let added: HashSet<String> = files
         .iter()
-        .flat_map(|f| &f.added)
-        .flat_map(|(_, t)| names_in(t))
+        .flat_map(|f| code::added_names(tip, f, true))
+        .flat_map(|(_, _, ns)| ns.into_iter().map(|n| n.name))
         .collect();
     let mut res = HashMap::new();
     for f in files {
-        for t in &f.removed {
-            for n in names_in(t).filter(|n| !added.contains(n)) {
-                res.entry(n).or_insert((f.path.as_str(), t.as_str()));
+        for (line, text, names) in code::removed_names(base, f, true) {
+            for n in names.into_iter().filter(|n| !added.contains(&n.name)) {
+                res.entry(n.name).or_insert_with(|| Place {
+                    file: f.path.clone(),
+                    line,
+                    text: text.to_string(),
+                });
             }
         }
     }
     res
 }
 
-/// 一组改动把哪些名字整个删掉了：删掉的行里有、加的行里没有、`tip` 整棵树里也没有。
+/// 一组改动把哪些名字整个删掉了：删掉的行里有、加的行里没有、`tip` 整棵树的代码里也没有。
 /// 值是删掉它的那个文件。
-pub fn gone(repo: &Repo, files: &[FileDiff], tip: &str) -> Result<HashMap<String, String>> {
-    let mut cand: HashMap<String, String> = removed_names(files)
+pub fn gone(
+    repo: &Repo,
+    base: &Graph,
+    tip: &Graph,
+    files: &[FileDiff],
+    tip_commit: &str,
+) -> Result<HashMap<String, String>> {
+    let mut cand: HashMap<String, String> = removed_names(base, tip, files)
         .into_iter()
-        .map(|(n, (path, _))| (n.to_string(), path.to_string()))
+        .map(|(n, at)| (n, at.file))
         .collect();
     let list: Vec<&str> = cand.keys().map(String::as_str).collect();
-    let present = repo.names_present(tip, &list)?;
+    let present = code::present(repo, tip, tip_commit, &list)?;
     cand.retain(|n, _| !present.contains(n));
     Ok(cand)
 }
@@ -211,8 +229,9 @@ pub struct Deleter<'a> {
 /// 用的一方。
 pub struct User<'a> {
     pub change: &'a str,
-    /// 改动开始时的基线。
+    /// 改动开始时的基线，和它的图。
     pub origin: &'a str,
+    pub origin_graph: &'a Graph,
     pub uses: &'a HashMap<String, Use>,
 }
 
@@ -232,7 +251,7 @@ pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>>
         return Ok(vec![]);
     }
     let names: Vec<&str> = pairs.iter().map(|(_, n)| *n).collect();
-    let in_base = repo.names_present(user.origin, &names)?;
+    let in_base = code::present(repo, user.origin_graph, user.origin, &names)?;
     let mut hits = Vec::new();
     for (d, n) in pairs {
         if !in_base.contains(n) {
@@ -241,8 +260,11 @@ pub fn check(repo: &Repo, user: &User, deleters: &[Deleter]) -> Result<Vec<Hit>>
         let (other, other_landed) = match (d.change, d.main_range) {
             (Some(c), _) => (Some(c.to_string()), false),
             (None, Some((from, to))) => {
-                let who = repo.who_on_main(from, to, Some(n), None)?;
-                (who.and_then(|(_, c)| c), true)
+                // 是这个改动自己早先落地的版本删的：不算别人的改动。
+                match repo.who_on_main_except(from, to, Some(n), None, user.change)? {
+                    Some(who) => (who, true),
+                    None => continue,
+                }
             }
             (None, None) => (None, true),
         };
@@ -384,12 +406,9 @@ mod tests {
     fn uses_classifies_unclipped_long_line() {
         let padding = "x".repeat(180);
         let line = format!("let _ = \"{padding}\"; // old_helper");
-        let files = vec![FileDiff {
-            path: "src/long.rs".into(),
-            added: vec![(1, line)],
-            ..Default::default()
-        }];
-        let u = uses(&files);
-        assert_eq!(u["old_helper"].within, "comment");
+        // 按文本切的名字判断位置时看的是整行，不是截短后的。
+        let pos = line.find("old_helper").unwrap();
+        assert_eq!(within_at(&line, pos), "comment");
+        assert!(clip(&line).len() < line.len());
     }
 }

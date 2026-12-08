@@ -12,12 +12,15 @@ pub struct FileDiff {
     pub added: Vec<(u32, String)>,
     /// 删掉的行。
     pub removed: Vec<String>,
+    /// 删掉的行在旧的那一边的行号，和 `removed` 一一对应。
+    pub removed_no: Vec<u32>,
 }
 
 /// 把 diff 文本拆成每个文件的改动。
 pub fn parse(text: &str) -> Vec<FileDiff> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut new_line = 0u32;
+    let mut old_line = 0u32;
     let mut in_hunk = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -44,7 +47,8 @@ pub fn parse(text: &str) -> Vec<FileDiff> {
         }
         if let Some(h) = line.strip_prefix("@@ ") {
             in_hunk = true;
-            new_line = hunk_new_start(h);
+            new_line = hunk_start(h, '+');
+            old_line = hunk_start(h, '-');
             continue;
         }
         if !in_hunk {
@@ -55,15 +59,17 @@ pub fn parse(text: &str) -> Vec<FileDiff> {
             new_line += 1;
         } else if let Some(t) = line.strip_prefix('-') {
             f.removed.push(t.to_string());
+            f.removed_no.push(old_line);
+            old_line += 1;
         }
     }
     files
 }
 
-/// `@@ -a,b +c,d @@` 里的 `c`。
-fn hunk_new_start(h: &str) -> u32 {
+/// `@@ -a,b +c,d @@` 里的 `a`（`side` 是 `-`）或 `c`（`side` 是 `+`）。
+fn hunk_start(h: &str, side: char) -> u32 {
     h.split_whitespace()
-        .find_map(|p| p.strip_prefix('+'))
+        .find_map(|p| p.strip_prefix(side))
         .and_then(|p| p.split(',').next())
         .and_then(|n| n.parse().ok())
         .unwrap_or(0)
@@ -132,6 +138,8 @@ mod tests {
             ]
         );
         assert_eq!(f[0].removed, vec!["old".to_string()]);
+        assert_eq!(f[0].removed_no, vec![3]);
+        assert_eq!(f[2].removed_no, vec![1]);
         assert!(f[1].added_file && f[1].path == "n.txt");
         assert!(f[2].deleted_file && f[2].path == "gone.txt");
     }

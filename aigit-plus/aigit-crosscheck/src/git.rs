@@ -3,7 +3,6 @@
 
 use crate::{Result, err};
 use aigit_plugin_kit::git::{Git, Out};
-use std::collections::HashSet;
 use std::io::Write;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -111,32 +110,29 @@ impl Repo {
         Ok(res)
     }
 
-    /// 这些名字里哪些在提交的整棵树里还出现（按整词比较，跳过二进制文件）。
-    pub fn names_present(&self, commit: &str, names: &[&str]) -> Result<HashSet<String>> {
-        let out = self.grep(commit, names, &["-o", "-h"])?;
-        let text = String::from_utf8_lossy(&out);
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect())
-    }
-
-    /// 提交的整棵树里含这些名字（按整词比较，跳过二进制文件）的每一行：文件和那一行。
-    pub fn lines_with(&self, commit: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
-        let out = self.grep(commit, names, &["-z"])?;
-        // 每一行是 `<提交>:<文件>\0<那一行>\n`。
+    /// 提交的整棵树里含这些名字（按整词比较，跳过二进制文件）的每一行：文件、行号和那一行。
+    pub fn lines_with(&self, commit: &str, names: &[&str]) -> Result<Vec<(String, u32, String)>> {
+        let out = self.grep(commit, names, &["-n", "-z"])?;
+        // 每一行是 `<提交>:<文件>\0<行号>\0<那一行>\n`。
         let prefix = format!("{commit}:");
         Ok(String::from_utf8_lossy(&out)
             .split('\n')
             .filter_map(|l| {
-                let (name, text) = l.split_once('\0')?;
+                let mut parts = l.splitn(3, '\0');
+                let name = parts.next()?;
+                let no: u32 = parts.next()?.parse().ok()?;
+                let text = parts.next()?;
                 let path = name.strip_prefix(&prefix).unwrap_or(name);
                 // 和读 diff 时一样不要行尾的 `\r`。
                 let text = text.strip_suffix('\r').unwrap_or(text);
-                Some((path.to_string(), text.to_string()))
+                Some((path.to_string(), no, text.to_string()))
             })
             .collect())
+    }
+
+    /// 依赖图用的仓库：和这里同一个数据目录（`<数据目录>/graph/`）。
+    pub fn graph_repo(&self) -> aigit_graph::Repo {
+        aigit_graph::Repo::from_git(self.git.clone())
     }
 
     /// `git grep -w -I -F` 在提交的整棵树里找这些名字。名字多，经一个文件交给 git。
@@ -192,6 +188,49 @@ impl Repo {
         }
         let (commit, change) = line.split_once('\x1f').unwrap_or((line, ""));
         Ok(Some((commit.to_string(), first_change(change))))
+    }
+
+    /// 和 `who_on_main` 一样，但跳过改动 `me` 自己的落地：一个改动分几次落地，早先落地的版本
+    /// 不算“别人的改动”。`from..to` 之间动过它的只有 `me` 自己时是 `Ok(None)`；
+    /// 找到别人的是 `Ok(Some(改动号))`，主干上认不出是哪次落地（没有提交或没有改动号）是 `Ok(Some(None))`。
+    pub fn who_on_main_except(
+        &self,
+        from: &str,
+        to: &str,
+        needle: Option<&str>,
+        path: Option<&str>,
+        me: &str,
+    ) -> Result<Option<Option<String>>> {
+        let range = format!("{from}..{to}");
+        let s_arg = needle.map(|n| format!("-S{n}"));
+        let mut args = vec![
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--no-patch",
+            "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
+        ];
+        if let Some(s) = &s_arg {
+            args.push(s);
+        }
+        args.push(&range);
+        if let Some(p) = path {
+            args.extend(["--", p]);
+        }
+        let out = self.run(&args)?;
+        if out.code != 0 {
+            return err("git", format!("git log 失败：{}", out.stderr.trim()));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut mine = false;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (_, change) = line.split_once('\x1f').unwrap_or((line, ""));
+            match first_change(change) {
+                Some(c) if c == me => mine = true,
+                other => return Ok(Some(other)),
+            }
+        }
+        Ok(if mine { None } else { Some(None) })
     }
 
     /// 主干第一父提交线，最新的在前，最多 `limit` 个，带落地的改动号和 `refs/notes/aigit` 的说明。

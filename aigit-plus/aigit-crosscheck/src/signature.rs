@@ -1,0 +1,259 @@
+//! 签名版交叉检查和先扩后收的发现（`docs/plus/crosscheck.md` 的“签名”）。
+//!
+//! 一方改了某个定义的签名（名字还在、定义那一行变了，`aigit_graph::diff_signatures`），另一方新写的
+//! 代码还按旧的用它（图里新写的行上有对它的引用，且它那棵树里这个定义还是旧签名）：
+//! - 用的一方在途、改的一方也在途：用的一方记一条附注；改的一方在说话时另加一句警告：还有几个在途
+//!   改动在用，先把旧的留着（`widen_note`）。
+//! - 改的一方已经落地：用的一方要办（跟上主干按新的改）。
+//! - 用的一方已经落地（主干上新写了按旧签名的调用）、改的一方还在途：改的一方要办（`deletes`）。
+//!
+//! 只看图知道的文件。名字在同一种语言里有不止一个文件定义时不报：不做类型推断，分不出用的是哪个。
+//! 导入不算“用”：签名变了，导入照样成立。
+
+use crate::Result;
+use crate::aigit::OpenChange;
+use crate::code;
+use crate::diff::FileDiff;
+use crate::git::Repo;
+use crate::names::{Use, clip};
+use crate::short_id;
+use crate::state::{Hit, Place};
+use aigit_graph::{Graph, Lang, RefKind, SignatureChange};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// 语言的大类：TS 和 TSX 互相引用，算一类。
+fn family(path: &str) -> Option<Lang> {
+    Lang::from_path(path).map(|l| match l {
+        Lang::Tsx => Lang::TypeScript,
+        l => l,
+    })
+}
+
+/// 在图 `g` 里，`sc` 说的那个定义还是旧签名，而且同一种语言里只有这一个文件定义了这个名字。
+fn still_old(g: &Graph, sc: &SignatureChange, user_path: &str) -> bool {
+    let fam = family(&sc.path);
+    if fam.is_none() || family(user_path) != fam {
+        return false;
+    }
+    let defs: Vec<_> = g
+        .defs_of(&sc.name)
+        .into_iter()
+        .filter(|d| family(&d.path) == fam)
+        .collect();
+    let files: BTreeSet<&str> = defs.iter().map(|d| d.path.as_str()).collect();
+    files.len() == 1
+        && files.contains(sc.path.as_str())
+        && defs
+            .iter()
+            .any(|d| d.kind == sc.kind && d.signature == sc.old_signature)
+}
+
+/// 算“用”的引用：图里的引用（不是按文本切的），导入除外。
+fn counts(kind: Option<RefKind>) -> bool {
+    matches!(kind, Some(k) if k != RefKind::Import)
+}
+
+/// 改了签名的一方：在途的改动，或主干（`None`，从用的一方开始时的基线到现在）。
+pub struct Changer<'a> {
+    pub change: Option<&'a OpenChange>,
+    pub sigs: &'a [SignatureChange],
+}
+
+/// 用的一方：在途的改动，它新写的行里用到的名字，和它最新一版的图。
+pub struct User<'a> {
+    pub change: &'a OpenChange,
+    pub uses: &'a HashMap<String, Use>,
+    pub tip: &'a Graph,
+}
+
+/// 对一个用的一方，查所有改了签名的一方。
+pub fn user_hits(repo: &Repo, main: &str, user: &User, changers: &[Changer]) -> Result<Vec<Hit>> {
+    let mut hits = Vec::new();
+    for ch in changers {
+        if ch.change.is_some_and(|c| c.id == user.change.id) {
+            continue;
+        }
+        for sc in ch.sigs {
+            let Some(u) = user.uses.get(&sc.name) else {
+                continue;
+            };
+            if !counts(u.kind) || !still_old(user.tip, sc, &u.place.file) {
+                continue;
+            }
+            let (other, other_landed) = match ch.change {
+                Some(c) => (Some(c.id.clone()), false),
+                None => {
+                    let me = &user.change.id;
+                    let origin = &user.change.origin;
+                    // 先按旧签名那一行找是哪次落地改的，找不到再按文件找最近动过它的那次。
+                    let mut who = repo.who_on_main_except(
+                        origin,
+                        main,
+                        Some(&sc.old_signature),
+                        Some(&sc.path),
+                        me,
+                    )?;
+                    if who == Some(None) {
+                        who = repo.who_on_main_except(origin, main, None, Some(&sc.path), me)?;
+                    }
+                    // 是这个改动自己早先落地的版本改的：不算别人的改动。
+                    let Some(who) = who else { continue };
+                    (who, true)
+                }
+            };
+            hits.push(Hit {
+                kind: "signature".into(),
+                key: sc.name.clone(),
+                change: user.change.id.clone(),
+                other,
+                other_landed,
+                at: u.place.clone(),
+                other_at: def_place(sc),
+                within: Some("code".into()),
+                old_signature: Some(sc.old_signature.clone()),
+                new_signature: Some(sc.new_signature.clone()),
+                ..Hit::default()
+            });
+        }
+    }
+    Ok(hits)
+}
+
+fn def_place(sc: &SignatureChange) -> Place {
+    Place {
+        file: sc.path.clone(),
+        line: sc.new_line,
+        text: clip(&sc.new_signature),
+    }
+}
+
+/// 改了签名的一方还在途，主干上从它开始时的基线到现在新写的行还按旧签名在用（主干里这个定义还是旧的）。
+/// 这个改动一落地主干就坏，是它要办的事。
+pub fn main_user_hits(
+    repo: &Repo,
+    main: &str,
+    main_graph: &Graph,
+    change: &OpenChange,
+    sigs: &[SignatureChange],
+    diff: &[FileDiff],
+    main_diff: &[FileDiff],
+) -> Result<Vec<Hit>> {
+    if sigs.is_empty() {
+        return Ok(vec![]);
+    }
+    let by_name: HashMap<&str, &SignatureChange> =
+        sigs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let removed_lines: HashSet<(&str, &str)> = diff
+        .iter()
+        .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
+        .collect();
+    // 每个名字取主干上第一处还在用的。
+    let mut live: BTreeMap<&str, (&str, u32, &str)> = BTreeMap::new();
+    for f in main_diff {
+        for (line, text, names) in code::added_names(main_graph, f, false) {
+            if removed_lines.contains(&(f.path.as_str(), text)) {
+                continue;
+            }
+            for n in names.iter().filter(|n| counts(n.kind)) {
+                let Some(sc) = by_name.get(n.name.as_str()) else {
+                    continue;
+                };
+                if still_old(main_graph, sc, &f.path) {
+                    live.entry(&sc.name).or_insert((&f.path, line, text));
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    for (name, (path, line, text)) in live {
+        let sc = by_name[name];
+        // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
+        let Some(other) =
+            repo.who_on_main_except(&change.origin, main, Some(name), Some(path), &change.id)?
+        else {
+            continue;
+        };
+        hits.push(Hit {
+            kind: "signature".into(),
+            key: name.to_string(),
+            change: change.id.clone(),
+            other,
+            other_landed: true,
+            at: def_place(sc),
+            other_at: Place {
+                file: path.to_string(),
+                line,
+                text: clip(text),
+            },
+            within: Some("code".into()),
+            deletes: true,
+            old_signature: Some(sc.old_signature.clone()),
+            new_signature: Some(sc.new_signature.clone()),
+            ..Hit::default()
+        });
+    }
+    Ok(hits)
+}
+
+/// 给人和 agent 看的一句话。
+pub fn describe(h: &Hit) -> String {
+    let old = h.old_signature.as_deref().unwrap_or("");
+    let new = h.new_signature.as_deref().unwrap_or("");
+    if h.deletes {
+        let who = match &h.other {
+            Some(o) => format!("已经落地的改动 {}", short_id(o)),
+            None => "主干".to_string(),
+        };
+        return format!(
+            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，{who}新写的地方还按旧的用：{}:{}；这样落地主干会坏，先把旧的留着，或者跟上主干把那里一起改掉",
+            h.key, h.at.file, h.other_at.file, h.other_at.line
+        );
+    }
+    let (who, then) = match (&h.other, h.other_landed) {
+        (Some(o), true) => (format!("改动 {} 已经落地", short_id(o)), "跟上主干按新的改"),
+        (None, _) => ("主干上".to_string(), "跟上主干按新的改"),
+        (Some(o), false) => (format!("改动 {} 还没落地", short_id(o)), "它落地后这里会坏"),
+    };
+    format!(
+        "{who}，把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的地方还按旧的用：{}:{}，{then}",
+        h.key, h.other_at.file, h.at.file, h.at.line
+    )
+}
+
+/// 先扩后收：给改了签名、还在途的改动 `change` 的警告。别的在途改动按旧签名在用的（还开着的命中），
+/// 按名字合起来说还有几个改动在用、先把旧的留着。给出话和要挂的文件（改签名的那些文件）。
+pub fn widen_note(hits: &[Hit], change: &str) -> Option<(String, Vec<String>)> {
+    let mut by_name: BTreeMap<&str, (BTreeSet<&str>, &Hit)> = BTreeMap::new();
+    for h in hits {
+        if h.active
+            && h.kind == "signature"
+            && !h.deletes
+            && !h.other_landed
+            && h.other.as_deref() == Some(change)
+        {
+            by_name
+                .entry(&h.key)
+                .or_insert_with(|| (BTreeSet::new(), h))
+                .0
+                .insert(&h.change);
+        }
+    }
+    if by_name.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mut paths = BTreeSet::new();
+    for (name, (users, h)) in by_name {
+        let list: Vec<String> = users.iter().map(|u| short_id(u).to_string()).collect();
+        lines.push(format!(
+            "这里改了 `{name}` 的签名（在 {}）：`{}` → `{}`，还有 {} 个在途改动按旧的在用（{}）。先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等它们改完再收",
+            h.other_at.file,
+            h.old_signature.as_deref().unwrap_or(""),
+            h.new_signature.as_deref().unwrap_or(""),
+            users.len(),
+            list.join("、")
+        ));
+        paths.insert(h.other_at.file.clone());
+    }
+    Some((lines.join("\n- "), paths.into_iter().collect()))
+}

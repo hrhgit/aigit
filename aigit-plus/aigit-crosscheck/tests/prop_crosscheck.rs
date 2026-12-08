@@ -1,11 +1,13 @@
 //! `aigit-crosscheck` 名字上下文分类属性测试（B20）。
 //!
-//! 依赖的公开纯计算函数：`aigit_crosscheck::names::{names_in, uses, within}`、`aigit_crosscheck::diff::FileDiff`。
+//! 依赖的公开纯计算函数：`aigit_crosscheck::names::{names_in, uses, within}`、`aigit_crosscheck::diff::FileDiff`，
+//! 和一张空的依赖图（`aigit_graph::Graph::empty`：图不知道的文件按文本切名字）。
 
 mod common;
 
 use aigit_crosscheck::diff::FileDiff;
 use aigit_crosscheck::names::{names_in, uses, within};
+use aigit_graph::Graph;
 use proptest::prelude::*;
 
 fn ident() -> impl Strategy<Value = String> {
@@ -53,13 +55,13 @@ proptest! {
         };
         prop_assert_eq!(within(&comment_line, &target), "comment");
 
-        // 4. 长行经 uses 仍保持正确分类。
+        // 4. 长行经 uses 仍保持正确分类（图里没有这个文件，按文本切）。
         let files = vec![FileDiff {
             path: "src/gen.rs".into(),
             added: vec![(1, comment_line)],
             ..Default::default()
         }];
-        let u = uses(&files);
+        let u = uses(&Graph::empty("0"), &files);
         prop_assert_eq!(u[&target].within, "comment");
 
         // 5. `#` 后紧跟 `[` 或字母是属性/预处理，不是注释；`--name` 不是 SQL 注释。

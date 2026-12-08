@@ -4,11 +4,13 @@
 
 pub mod aigit;
 pub mod check;
+pub mod code;
 pub mod diff;
 pub mod git;
 pub mod main_uses;
 pub mod names;
 pub mod report;
+pub mod signature;
 pub mod state;
 pub mod unique;
 
