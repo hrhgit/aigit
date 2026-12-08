@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+default = ["clap"]
+clap = ["dep:clap"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
-clap.workspace = true
+clap = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde_json.workspace = true

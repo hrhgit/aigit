@@ -1,7 +1,14 @@
-//! 共用代码里唯一能写操作系统专有做法的文件。
+//! 共用代码里唯一能写操作系统专有做法的文件：找 git、后台起进程、查活、停掉。
 
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+
+/// 后台进程日志超过这么大就清空重写（1 MiB）。
+const LOG_MAX: u64 = 1 << 20;
 
 /// 要跑的 git 程序。
 pub fn git_program() -> &'static Path {
@@ -16,19 +23,128 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-#[cfg(not(windows))]
+/// 在后台起 `exe args…`：比叫它的程序活得久，不占调用者的标准输入输出（Windows 上会清掉
+/// 自身标准句柄的 `HANDLE_FLAG_INHERIT`，免得管道被子进程拉着不关）。输出接在 `log` 后面。
+/// 返回新进程的 PID。
+pub fn spawn_detached(
+    exe: &Path,
+    args: &[&str],
+    cwd: &Path,
+    log: &Path,
+    envs: &[(&str, &OsStr)],
+) -> io::Result<u32> {
+    if let Some(parent) = log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
+        File::create(log)?;
+    }
+    let out = File::options().create(true).append(true).open(log)?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(out.try_clone()?)
+        .stdout(out)
+        .envs(envs.iter().copied());
+    imp::detach(&mut cmd);
+    cmd.spawn().map(|child| child.id())
+}
+
+/// 强制杀掉一个进程（Unix 发 SIGKILL，Windows 跑 `taskkill /F /PID`）。
+/// `pid == 0` 直接返回 `false`，不误伤当前进程组。
+pub fn kill_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    imp::kill_pid(pid)
+}
+
+/// 请求终止一个进程（Unix 发 SIGTERM，Windows 跑 `taskkill /T /F /PID`）。
+/// `pid == 0` 直接返回 `false`。
+pub fn terminate_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    imp::terminate_pid(pid)
+}
+
+/// 进程是否还活着（既未退出，也不是僵尸进程）。
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    imp::is_process_alive(pid)
+}
+
+fn quietly(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
 mod imp {
+    use super::quietly;
+    use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
+    use std::process::Command;
 
     pub fn git_program() -> PathBuf {
         "git".into()
+    }
+
+    pub fn detach(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    pub fn kill_pid(pid: u32) -> bool {
+        quietly("kill", &["-s", "KILL", &pid.to_string()])
+    }
+
+    pub fn terminate_pid(pid: u32) -> bool {
+        quietly("kill", &["-s", "TERM", &pid.to_string()])
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        // Linux 上读 `/proc/<pid>/stat` 顺便排除僵尸（Z）和已死（X）进程。
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat) = std::fs::read_to_string(&stat_path)
+            && let Some((_, after_comm)) = stat.rsplit_once(')')
+            && let Some(state) = after_comm.split_whitespace().next()
+        {
+            return state != "Z" && state != "X";
+        }
+        quietly("kill", &["-0", &pid.to_string()])
     }
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::on_path;
+    use super::{on_path, quietly};
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetExitCodeProcess(handle: *mut c_void, exit_code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
 
     /// Git for Windows 放在 PATH 上的 `cmd\git.exe` 只是个转手的启动器，
     /// 每次多起一个进程：找得到真的那个就直接用它。
@@ -48,5 +164,154 @@ mod imp {
             }
         }
         "git".into()
+    }
+
+    /// 不让后台进程继承我们的标准输入输出：不然等我们输出的人要一直等到它退出。
+    pub fn detach(cmd: &mut Command) {
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        let ours = [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ];
+        for handle in ours {
+            // SAFETY: 只把句柄的值交给系统，不留着它；无效的句柄调用失败，无害。
+            unsafe {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+
+    pub fn kill_pid(pid: u32) -> bool {
+        quietly("taskkill", &["/F", "/PID", &pid.to_string()])
+    }
+
+    pub fn terminate_pid(pid: u32) -> bool {
+        quietly("taskkill", &["/T", "/F", "/PID", &pid.to_string()])
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle are standard Win32 calls.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            ok && code == STILL_ACTIVE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOG_MAX, git_program, is_process_alive, kill_pid, spawn_detached, terminate_pid};
+    use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pid_zero_is_never_alive_or_killed() {
+        assert!(!is_process_alive(0));
+        assert!(!kill_pid(0));
+        assert!(!terminate_pid(0));
+        assert!(is_process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn spawn_detached_creates_log_truncates_oversized_and_lifecycle() {
+        const SLEEP_CHILD: &str = "AIGIT_KIT_DETACHED_SLEEP";
+        if let Ok(marker) = std::env::var(SLEEP_CHILD) {
+            println!("marker={marker}");
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-kit-platform-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let log = tmp.join("nested").join("daemon.log");
+
+        // 1. Spawn a short-lived detached process (git --version), verify parent dir + output.
+        let pid = spawn_detached(
+            git_program(),
+            &["--version"],
+            &std::env::temp_dir(),
+            &log,
+            &[],
+        )
+        .expect("spawn_detached git --version");
+        assert!(pid > 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("git version")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("git version")
+        );
+
+        // 2. Oversized log (> LOG_MAX) is truncated on next spawn_detached.
+        std::fs::write(&log, vec![b'x'; (LOG_MAX as usize) + 1024]).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let child_pid = spawn_detached(
+            &exe,
+            &[
+                "platform::tests::spawn_detached_creates_log_truncates_oversized_and_lifecycle",
+                "--exact",
+                "--nocapture",
+            ],
+            &tmp,
+            &log,
+            &[(SLEEP_CHILD, OsStr::new("hello-detached"))],
+        )
+        .expect("spawn_detached sleeper");
+        assert!(child_pid > 0);
+        assert!(is_process_alive(child_pid));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("marker=hello-detached")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let log_body = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            log_body.contains("marker=hello-detached"),
+            "detached child did not log marker: {log_body}"
+        );
+        assert!(
+            (log_body.len() as u64) < LOG_MAX,
+            "oversized log was not truncated: {} bytes",
+            log_body.len()
+        );
+
+        // 3. Terminate the detached process and confirm it stops being alive.
+        assert!(terminate_pid(child_pid) || kill_pid(child_pid));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && is_process_alive(child_pid) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_process_alive(child_pid),
+            "detached child {child_pid} still alive after terminate"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

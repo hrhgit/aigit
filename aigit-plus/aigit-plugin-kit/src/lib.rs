@@ -58,20 +58,24 @@ pub fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// 提交号、改动号截短给人看。
+/// 提交号、改动号截短给人看（最多前 8 个字符，按字符边界切）。
 pub fn short_id(id: &str) -> &str {
-    &id[..8.min(id.len())]
+    match id.char_indices().nth(8) {
+        Some((idx, _)) => &id[..idx],
+        None => id,
+    }
 }
 
-/// 每个插件命令都有的两个选项，用 `#[command(flatten)]` 放进命令行。
-#[derive(clap::Args)]
+/// 每个插件命令都有的两个选项；启用 `clap` 特性时可用 `#[command(flatten)]` 放进命令行。
+#[derive(Debug, Default, Clone)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct Global {
     /// 在这个目录里运行
-    #[arg(short = 'C', global = true, value_name = "目录")]
+    #[cfg_attr(feature = "clap", arg(short = 'C', global = true, value_name = "目录"))]
     pub dir: Option<PathBuf>,
 
     /// 输出 JSON
-    #[arg(long, global = true)]
+    #[cfg_attr(feature = "clap", arg(long, global = true))]
     pub json: bool,
 }
 
@@ -98,5 +102,60 @@ impl Global {
             eprintln!("{name}：{}", e.message);
         }
         std::process::exit(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Global, short_id};
+    use std::path::PathBuf;
+
+    #[test]
+    fn short_id_truncates_on_char_boundaries() {
+        assert_eq!(short_id(""), "");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id("12345678"), "12345678");
+        assert_eq!(short_id("1234567890abcdef"), "12345678");
+        assert_eq!(short_id("中文"), "中文");
+        assert_eq!(short_id("一二三四五六七八"), "一二三四五六七八");
+        assert_eq!(short_id("一二三四五六七八九十"), "一二三四五六七八");
+        assert_eq!(short_id("ab🎉cd中文efgh"), "ab🎉cd中文e");
+    }
+
+    #[test]
+    fn error_to_json_has_fixed_shape() {
+        let e = Error::new("config", "bad value");
+        assert_eq!(
+            e.to_json(),
+            serde_json::json!({"ok": false, "error": "config", "message": "bad value", "data": null})
+        );
+    }
+
+    #[test]
+    fn global_start_uses_dir_or_cwd() {
+        let explicit = Global {
+            dir: Some(PathBuf::from("/tmp/some-dir")),
+            json: true,
+        };
+        assert_eq!(explicit.start().unwrap(), PathBuf::from("/tmp/some-dir"));
+
+        let fallback = Global::default();
+        assert_eq!(fallback.start().unwrap(), std::env::current_dir().unwrap());
+    }
+
+    #[cfg(feature = "clap")]
+    #[test]
+    fn global_flattens_into_clap_parser() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            global: Global,
+        }
+
+        let cli = Cli::try_parse_from(["prog", "-C", "/work/repo", "--json"]).unwrap();
+        assert_eq!(cli.global.dir, Some(PathBuf::from("/work/repo")));
+        assert!(cli.global.json);
     }
 }

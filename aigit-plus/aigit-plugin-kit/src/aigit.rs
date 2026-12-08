@@ -14,27 +14,50 @@ pub fn exe() -> OsString {
     }
 }
 
-/// 在 `cwd` 里跑一条 aigit，`input` 写进它的标准输入。不带 `GIT_DIR`：aigit
-/// 自己从目录找仓库。没能运行是 `None`。
-pub fn run(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Output> {
+/// 在 `cwd` 里准备一条 aigit 命令，去掉全部指向别处仓库的 git 环境变量。
+pub fn command(cwd: &Path) -> Command {
+    let mut cmd = Command::new(exe());
+    cmd.current_dir(cwd);
+    for var in crate::git::LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// 跑起来等它结束；`input` 另起线程写进标准输入，避免双向管道写满死锁。没能运行是 `None`。
+pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Option<Output> {
     let stdin = if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     };
-    let mut child = Command::new(exe())
-        .args(args)
-        .current_dir(cwd)
-        .env_remove("GIT_DIR")
+    let mut child = cmd
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-        let _ = stdin.write_all(input);
+    // 另起一个线程写：输入和输出都大时，一边写一边读才不会互相等住。
+    let writer = input.map(|data| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
+    let out = child.wait_with_output().ok();
+    if let Some(w) = writer {
+        let _ = w.join();
     }
-    child.wait_with_output().ok()
+    out
+}
+
+/// 在 `cwd` 里跑一条 aigit，`input` 写进它的标准输入。去掉所有 git 仓库位置环境变量，
+/// 让 aigit 自己从目录找仓库。没能运行是 `None`。
+pub fn run(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Output> {
+    let mut cmd = command(cwd);
+    cmd.args(args);
+    output(&mut cmd, input)
 }
 
 /// 跑一条 aigit：退出码是不是 0，标准输出读成的 JSON（读不出是 `null`）。
@@ -196,5 +219,94 @@ mod tests {
         let nameless = json!({"path": "/work/a", "gone": null});
         assert_eq!(parse_change_place(&nameless), Err("dir_unknown"));
         assert_eq!(parse_change_place(&Value::Null), Err("dir_unknown"));
+    }
+
+    #[test]
+    fn command_strips_all_git_location_vars() {
+        let cmd = super::command(std::path::Path::new("."));
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k.to_string_lossy().into_owned()))
+            .collect();
+        for var in crate::git::LOCATION_VARS {
+            assert!(
+                removed.iter().any(|k| k == var),
+                "aigit::command did not strip {var}: {removed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_strips_location_vars_and_handles_large_bidirectional_stdin() {
+        const CHILD: &str = "AIGIT_KIT_AIGIT_RUN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let repo = std::path::PathBuf::from(std::env::var_os("AIGIT_KIT_TEST_REPO").unwrap());
+            // 1. All 6 LOCATION_VARS were poisoned in the child env; `aigit::run` (pointing at git)
+            //    must ignore them and discover `repo`'s own `.git`.
+            let out = super::run(
+                &repo,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                None,
+            )
+            .expect("git rev-parse via aigit::run");
+            assert!(
+                out.status.success(),
+                "rev-parse failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got = std::fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+            let expected = std::fs::canonicalize(repo.join(".git")).unwrap();
+            assert_eq!(got, expected);
+
+            // 2. Large stdin + simultaneous stdout (> 64 KiB pipe buffer) must not deadlock.
+            let payload: Vec<u8> = (0..8192)
+                .flat_map(|i| format!("line-{i:06}-0123456789abcdef\n").into_bytes())
+                .collect();
+            assert!(payload.len() > 200 * 1024);
+            let echoed = super::run(&repo, &["stripspace"], Some(&payload))
+                .expect("git stripspace via aigit::run");
+            assert!(
+                echoed.status.success(),
+                "stripspace failed: {}",
+                String::from_utf8_lossy(&echoed.stderr)
+            );
+            assert_eq!(echoed.stdout.len(), payload.len());
+            assert_eq!(echoed.stdout, payload);
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-kit-aigit-run-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = crate::git::output(crate::git::command(&repo).args(["init", "-q"]), None)
+            .expect("git init");
+        assert_eq!(init.code, 0, "git init failed: {}", init.stderr);
+
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "aigit::tests::run_strips_location_vars_and_handles_large_bidirectional_stdin",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("AIGIT_KIT_TEST_REPO", &repo)
+        .env("AIGIT_EXE", crate::platform::git_program());
+        for var in crate::git::LOCATION_VARS {
+            cmd.env(var, tmp.join(format!("poison-{var}")));
+        }
+        let out = cmd.output().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "child failed: {text}");
+        assert!(text.contains("1 passed"), "child did not run test: {text}");
     }
 }

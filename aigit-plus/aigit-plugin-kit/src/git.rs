@@ -100,26 +100,115 @@ pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Out> {
     })
 }
 
-impl Git {
-    /// 从 `start` 找仓库。数据目录优先用环境变量 `AIGIT_DIR`。`keep_env`：环境里的
-    /// `GIT_DIR` 这类照用（git 叫合并驱动时设了它，驱动运行的目录不一定在工作目录里）。
-    pub fn discover(start: &Path, keep_env: bool) -> Result<Self> {
-        let mut cmd = if keep_env {
-            let mut cmd = Command::new(platform::git_program());
-            cmd.current_dir(start);
-            cmd
-        } else {
-            command(start)
-        };
-        cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        let out = output(&mut cmd, None)?;
-        if out.code != 0 {
-            let text = format!("{} 不在 git 仓库里：{}", start.display(), out.stderr.trim());
-            return err("not_a_repo", text);
+fn discover_common_dir(dir: &Path, keep_env: bool) -> Result<PathBuf> {
+    let mut cmd = if keep_env {
+        let mut cmd = Command::new(platform::git_program());
+        cmd.current_dir(dir);
+        cmd
+    } else {
+        command(dir)
+    };
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let out = output(&mut cmd, None)?;
+    if out.code != 0 {
+        let text = format!("{} 不在 git 仓库里：{}", dir.display(), out.stderr.trim());
+        return err("not_a_repo", text);
+    }
+    Ok(PathBuf::from(out.text()))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            _ => break,
         }
-        let common_dir = PathBuf::from(out.text());
+    }
+    path.to_path_buf()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || normalize_path(a) == normalize_path(b)
+}
+
+fn path_within(child: &Path, parent: &Path) -> bool {
+    normalize_path(child).starts_with(normalize_path(parent))
+}
+
+/// `keep_env == false` 时，环境里的 `AIGIT_DIR` 只在目标就是当前/继承的仓库（或它自己就位于
+/// 目标仓库的公共目录下）时生效；`-C <别的仓库>` 不会把外面的 `AIGIT_DIR` 套过去。
+fn env_aigit_dir_applies(start: &Path, common_dir: &Path, env_dir: &Path) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    if same_path(start, &cwd) || path_within(env_dir, common_dir) {
+        return true;
+    }
+    discover_common_dir(&cwd, true).is_ok_and(|cwd_common| same_path(common_dir, &cwd_common))
+}
+
+fn config_records_from(
+    out: Out,
+    what: &str,
+    config_error: Option<&'static str>,
+) -> Result<Vec<String>> {
+    match (out.code, config_error) {
+        (0, _) => Ok(out.records()),
+        (_, Some(code)) if out.code != 1 => {
+            let text = format!("读配置 {what} 失败：{}", out.stderr.trim());
+            err(code, text)
+        }
+        _ => Ok(vec![]),
+    }
+}
+
+fn parse_config_pairs(records: Vec<String>) -> Vec<(String, String)> {
+    records
+        .into_iter()
+        .map(|rec| match rec.split_once('\n') {
+            Some((key, val)) => (key.to_string(), val.to_string()),
+            None => (rec, String::new()),
+        })
+        .collect()
+}
+
+/// 在 `cwd` 里直接跑一次 `git config --null --get-regexp <regex>`（无需先 `Git::discover`）。
+/// 返回 `(键, 值)`（按配置顺序，支持多行值）；无匹配（退出码 1）返回空表；配置错误返回 `Err`。
+pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>> {
+    let mut cmd = command(cwd);
+    cmd.args(["config", "--null", "--get-regexp", regex]);
+    let out = output(&mut cmd, None)?;
+    let records = config_records_from(out, regex, Some("config"))?;
+    Ok(parse_config_pairs(records))
+}
+
+impl Git {
+    /// 从 `start` 找仓库。`keep_env`：环境里的 `GIT_DIR` 这类照用（git 叫合并驱动时设了它，
+    /// 驱动运行的目录不一定在工作目录里）。数据目录在 `keep_env` 为真、或 `start` 指向当前
+    /// 继承的同一个仓库时优先用环境变量 `AIGIT_DIR`，否则用 `<common_dir>/aigit`。
+    pub fn discover(start: &Path, keep_env: bool) -> Result<Self> {
+        let common_dir = discover_common_dir(start, keep_env)?;
         let data_dir = match std::env::var_os("AIGIT_DIR") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
+            Some(v)
+                if !v.is_empty()
+                    && (keep_env || env_aigit_dir_applies(start, &common_dir, Path::new(&v))) =>
+            {
+                PathBuf::from(v)
+            }
             _ => common_dir.join("aigit"),
         };
         Ok(Self {
@@ -173,14 +262,7 @@ impl Git {
     /// git 配置里的一些值（`--get-all <键>` 或 `--get-regexp <式子>`），没有就是空的。
     fn config_records(&self, args: &[&str]) -> Result<Vec<String>> {
         let out = self.run(&[&["config", "--null"], args].concat())?;
-        match (out.code, self.config_error) {
-            (0, _) => Ok(out.records()),
-            (_, Some(code)) if out.code != 1 => {
-                let text = format!("读配置 {} 失败：{}", args[1], out.stderr.trim());
-                err(code, text)
-            }
-            _ => Ok(vec![]),
-        }
+        config_records_from(out, args[1], self.config_error)
     }
 
     /// 一个配置项的所有值，没有就是空的。
@@ -196,11 +278,7 @@ impl Git {
     /// 键合得上式子的配置项：键（小写）和值，按配置里的顺序。
     pub fn config_regexp(&self, regex: &str) -> Result<Vec<(String, String)>> {
         let records = self.config_records(&["--get-regexp", regex])?;
-        let pair = |rec: String| match rec.split_once('\n') {
-            Some((key, val)) => (key.to_string(), val.to_string()),
-            None => (rec, String::new()),
-        };
-        Ok(records.into_iter().map(pair).collect())
+        Ok(parse_config_pairs(records))
     }
 
     /// 一个是非的配置项，没有或认不出时是 `default`。
@@ -223,5 +301,174 @@ impl Git {
     /// 给出 `{"ok", "installed", "changed"}`：`changed` 是改没改配置。
     pub fn set_on_event(&self, name: &str, on: bool) -> Result<serde_json::Value> {
         crate::aigit::set_on_event(&self.common_dir, name, on)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Git, command, config_regexp_in, output, same_path};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-kit-git-{tag}-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let out = output(command(dir).args(["init", "-q"]), None).unwrap();
+        assert_eq!(out.code, 0, "git init failed: {}", out.stderr);
+    }
+
+    #[test]
+    fn discover_aigit_dir_scoping_rules() {
+        const CHILD: &str = "AIGIT_KIT_DISCOVER_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let repo_a = PathBuf::from(std::env::var_os("AIGIT_KIT_REPO_A").unwrap());
+            let repo_b = PathBuf::from(std::env::var_os("AIGIT_KIT_REPO_B").unwrap());
+            let custom = PathBuf::from(std::env::var_os("AIGIT_KIT_CUSTOM").unwrap());
+            match mode.as_str() {
+                "other-repo" => {
+                    // cwd is repo_a with AIGIT_DIR=custom; targeting repo_b with keep_env=false
+                    // must NOT inherit custom AIGIT_DIR.
+                    let g_b = Git::discover(&repo_b, false).unwrap();
+                    assert!(
+                        same_path(&g_b.data_dir, &repo_b.join(".git").join("aigit")),
+                        "expected repo_b default data_dir, got {}",
+                        g_b.data_dir.display()
+                    );
+                    // Targeting repo_a (same repo, including a subdir) DOES inherit AIGIT_DIR.
+                    let sub_a = repo_a.join("sub");
+                    let g_a = Git::discover(&repo_a, false).unwrap();
+                    assert!(same_path(&g_a.data_dir, &custom));
+                    let g_sub = Git::discover(&sub_a, false).unwrap();
+                    assert!(same_path(&g_sub.data_dir, &custom));
+                    // keep_env=true always honors AIGIT_DIR.
+                    let g_keep = Git::discover(&repo_b, true).unwrap();
+                    assert!(same_path(&g_keep.data_dir, &custom));
+                }
+                "outside-repo" => {
+                    // cwd is non-repo dir with AIGIT_DIR pointing to repo_a; -C repo_b must ignore it.
+                    let g_b = Git::discover(&repo_b, false).unwrap();
+                    assert!(
+                        same_path(&g_b.data_dir, &repo_b.join(".git").join("aigit")),
+                        "expected repo_b default data_dir, got {}",
+                        g_b.data_dir.display()
+                    );
+                }
+                "inside-target-common" => {
+                    // cwd is non-repo dir, but AIGIT_DIR is already inside repo_b/.git -> honor it.
+                    let g_b = Git::discover(&repo_b, false).unwrap();
+                    assert!(
+                        same_path(&g_b.data_dir, &custom),
+                        "expected custom inside repo_b/.git, got {}",
+                        g_b.data_dir.display()
+                    );
+                }
+                other => panic!("unknown child mode: {other}"),
+            }
+            return;
+        }
+
+        let root = temp_root("discover");
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        let outside = root.join("outside");
+        let custom = root.join("custom-aigit");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+        std::fs::create_dir_all(repo_a.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&custom).unwrap();
+
+        let run_child = |mode: &str, cwd: &Path, aigit_dir: &Path| {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args([
+                "git::tests::discover_aigit_dir_scoping_rules",
+                "--exact",
+                "--nocapture",
+            ])
+            .current_dir(cwd)
+            .env(CHILD, mode)
+            .env("AIGIT_KIT_REPO_A", &repo_a)
+            .env("AIGIT_KIT_REPO_B", &repo_b)
+            .env("AIGIT_KIT_CUSTOM", aigit_dir)
+            .env("AIGIT_DIR", aigit_dir);
+            for var in super::LOCATION_VARS {
+                c.env_remove(var);
+            }
+            let out = c.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "mode {mode} failed: {text}");
+            assert!(text.contains("1 passed"), "mode {mode} did not run: {text}");
+        };
+
+        run_child("other-repo", &repo_a, &custom);
+        run_child("outside-repo", &outside, &repo_a.join(".git").join("aigit"));
+        run_child(
+            "inside-target-common",
+            &outside,
+            &repo_b.join(".git").join("alt-aigit"),
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_regexp_in_preserves_multiline_values_and_reports_errors() {
+        let root = temp_root("config");
+        let repo = root.join("repo");
+        init_repo(&repo);
+
+        // No match -> empty Ok.
+        let empty = config_regexp_in(&repo, r"^aigit-test-kit\.").unwrap();
+        assert!(empty.is_empty());
+
+        // Multiline value + repeated key + valueless boolean key.
+        let cfg = repo.join(".git").join("config");
+        let mut content = std::fs::read_to_string(&cfg).unwrap();
+        content.push_str(
+            "\n[aigit-test-kit]\n\tcheck = cargo test\\n--workspace\n\tcheck = npm test\n\tflag\n",
+        );
+        std::fs::write(&cfg, &content).unwrap();
+
+        let pairs = config_regexp_in(&repo, r"^aigit-test-kit\.").unwrap();
+        assert_eq!(
+            pairs,
+            vec![
+                (
+                    "aigit-test-kit.check".to_string(),
+                    "cargo test\n--workspace".to_string(),
+                ),
+                ("aigit-test-kit.check".to_string(), "npm test".to_string()),
+                ("aigit-test-kit.flag".to_string(), String::new()),
+            ]
+        );
+
+        // Git::config_regexp matches config_regexp_in.
+        let git = Git::discover(&repo, false).unwrap();
+        assert_eq!(git.config_regexp(r"^aigit-test-kit\.").unwrap(), pairs);
+
+        // Invalid regex (exit code >= 2) returns Err with code "config".
+        let err = config_regexp_in(&repo, "[").unwrap_err();
+        assert_eq!(err.code, "config");
+
+        // Corrupt config file (exit code 128) also returns Err with code "config".
+        std::fs::write(&cfg, "[broken\n").unwrap();
+        let err = config_regexp_in(&repo, r"^aigit-test-kit\.").unwrap_err();
+        assert_eq!(err.code, "config");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
