@@ -144,7 +144,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let input: serde_json::Value = serde_json::from_str(&input)?;
             let decision = land::pre_land(&git, &input)?;
             if let Some(line) = decision.to_json() {
-                println!("{line}");
+                aigit_plugin_kit::out::line(line);
             }
             if matches!(decision, land::Decision::Pending(_))
                 && let Err(e) = daemon::ensure(&git)

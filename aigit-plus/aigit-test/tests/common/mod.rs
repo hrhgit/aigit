@@ -7,7 +7,6 @@ pub use path::test_path;
 
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -19,41 +18,24 @@ pub const MAIN: &str = "refs/aigit/main";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Locate the real `aigit` binary in the same target directory as `aigit-test`,
-/// building it once on demand if someone runs `cargo test -p aigit-test` alone.
+/// rebuilding it once per test process when sources change.
 pub fn aigit_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let test_bin = Path::new(AIGIT_TEST);
-        let dir = test_bin.parent().expect("bin dir");
-        let exe = dir.join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-p", "aigit", "--bin", "aigit"])
-                .status()
-                .expect("spawn cargo build -p aigit --bin aigit");
-            assert!(status.success(), "cargo build -p aigit --bin aigit failed");
-        }
-        assert!(exe.is_file(), "aigit binary not found at {}", exe.display());
-        exe
-    })
+    aigit_plugin_kit::testing::aigit_bin(AIGIT_TEST)
 }
 
-/// The `aigit-readfs` binary next to `aigit-test`, built on demand.
+/// The `aigit-readfs` binary next to `aigit-test`, rebuilt once per test process.
 pub fn readfs_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = Path::new(AIGIT_TEST).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit-readfs{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-p", "aigit-readfs", "--bin", "aigit-readfs"])
-                .status()
-                .expect("spawn cargo build -p aigit-readfs");
-            assert!(status.success(), "cargo build -p aigit-readfs failed");
-        }
-        exe
+        aigit_plugin_kit::testing::build_bin(Path::new(AIGIT_TEST), "aigit-readfs", "aigit-readfs")
+    })
+}
+
+/// The `aigit-agent` binary next to `aigit-test`, rebuilt once per test process.
+pub fn agent_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        aigit_plugin_kit::testing::build_bin(Path::new(AIGIT_TEST), "aigit-agent", "aigit-agent")
     })
 }
 
@@ -174,9 +156,14 @@ impl Lab {
 
     /// Run `aigit --json <args>` in `dir` and assert exit 0.
     pub fn aigit_ok(&self, dir: &Path, args: &[&str]) -> Value {
+        self.aigit_ok_env(dir, args, &[])
+    }
+
+    /// Run `aigit --json <args>` in `dir` with extra env vars and assert exit 0.
+    pub fn aigit_ok_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
         let mut full = vec!["--json"];
         full.extend_from_slice(args);
-        let r = self.aigit_raw(dir, &full, &[], None);
+        let r = self.aigit_raw(dir, &full, envs, None);
         assert_eq!(r.code, 0, "aigit {args:?} failed: {} {}", r.out, r.err);
         r.json
     }
@@ -201,12 +188,7 @@ impl Lab {
         }
         let mut child = c.spawn().unwrap();
         if let Some(text) = stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+            aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -272,12 +254,7 @@ impl Lab {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), stdin.as_bytes());
         let out = child.wait_with_output().unwrap();
         let elapsed = start.elapsed();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -321,21 +298,49 @@ impl Lab {
         self.main()
     }
 
-    /// Edit `file` in `dir`, request `--no-wait` landing, and wait until landed
-    /// (keeping `state.change` visible in `aigit dirs --json`, like `aigit-agent`).
+    /// Drive the queue with `AIGIT_NO_RUNNER=1` until `entry_id` lands.
+    /// Avoids racing a detached background runner that would make a single
+    /// `queue run` return `running: true` before the commit reaches `main`.
+    pub fn run_queue_until_landed(&self, entry_id: i64) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        self.wait_until(&format!("queue entry {entry_id} to land"), || {
+            let _ = self.aigit_ok_env(&self.repo(), &["queue", "run"], &env);
+            let ls = self.aigit_ok_env(&self.repo(), &["queue", "ls", "--all"], &env);
+            ls["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["entry"].as_i64() == Some(entry_id))
+                .is_some_and(|e| {
+                    let state = e["state"].as_str().unwrap_or("");
+                    assert!(
+                        matches!(state, "queued" | "asking" | "landing" | "landed"),
+                        "entry {entry_id} unexpected state: {e}"
+                    );
+                    state == "landed"
+                })
+        });
+    }
+
+    /// Edit `file` in `dir`, request `--no-wait` landing with `AIGIT_NO_RUNNER=1`,
+    /// and drive the queue until landed (keeping `state.change` visible in
+    /// `aigit dirs --json`, like `aigit-agent`).
     pub fn land_keep_change(&self, dir: &Path, file: &str, content: &str) -> String {
         self.write(dir, file, content);
-        let enq = self.aigit_ok(dir, &["land", "--no-wait"]);
-        let id = enq["entry"]["entry"].as_i64().unwrap();
-        self.wait_until("entry to land", || {
-            let entries = self.aigit_ok(&self.repo(), &["queue", "ls", "--all"])["entries"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            entries
-                .iter()
-                .find(|e| e["entry"] == id)
-                .is_some_and(|e| e["state"] == "landed")
+        let enq = self.aigit_ok_env(dir, &["land", "--no-wait"], &[("AIGIT_NO_RUNNER", "1")]);
+        let id = enq["entry"]["entry"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("missing entry id: {enq}"));
+        self.run_queue_until_landed(id);
+        // `AIGIT_NO_RUNNER=1` suppresses automatic `plugin::kick`, so deliver
+        // pending events here for tests that installed `aigit-test` onEvent.
+        self.wait_until("plugin events delivered", || {
+            self.aigit_ok_env(
+                &self.repo(),
+                &["plugin", "run"],
+                &[("AIGIT_NO_RUNNER", "1")],
+            )["running"]
+                == false
         });
         self.main()
     }
@@ -374,12 +379,8 @@ impl Lab {
         fs::read_to_string(self.root.join("agent.log")).unwrap_or_default()
     }
 
-    pub fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(30);
-        while !done() {
-            assert!(Instant::now() < until, "timed out waiting for: {what}");
-            std::thread::sleep(Duration::from_millis(25));
-        }
+    pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
+        aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), done);
     }
 
     /// Wait until background worker has tested `target` commit and finished running.

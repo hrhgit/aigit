@@ -375,15 +375,16 @@ fn zero_clients_skips_polling_and_refreshes_on_demand() {
     // 打开 SSE 客户端：恢复周期轮询；断开后立刻 clients==0 并停止轮询。
     let sse = Sse::open(addr, None);
     let before_sse = calls();
-    std::thread::sleep(Duration::from_millis(1600));
-    assert!(calls() > before_sse, "有 SSE 客户端时恢复周期轮询");
+    aigit_plugin_kit::testing::wait_until("有 SSE 客户端时恢复周期轮询", SOON, || {
+        calls() > before_sse
+    });
     drop(sse);
     // 等服务器检测到连接断开并清理客户端。
-    let deadline = std::time::Instant::now() + SOON;
-    while get_json(addr, "/api/health")["clients"] != 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(get_json(addr, "/api/health")["clients"], 0);
+    aigit_plugin_kit::testing::wait_until(
+        "服务器清理已断开的 SSE 客户端",
+        SOON,
+        || get_json(addr, "/api/health")["clients"] == 0,
+    );
     let after_close = calls();
     std::thread::sleep(Duration::from_millis(2200));
     assert_eq!(calls(), after_close, "所有客户端断开后应再次暂停周期轮询");

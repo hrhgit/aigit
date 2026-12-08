@@ -405,8 +405,15 @@ fn held_split_is_cleared_when_file_shrinks() {
     small_limits(&lab);
     let a = lab.connect("a");
     lab.publish(&a, "src/big.rs", &lines("x", 12));
-    // 用真实的 land --no-wait 发出 enqueued 事件，让拆分提醒挂在 held 上。
-    lab.aigit(&a, &["--json", "land", "--no-wait"]);
+    // 用真实的 land --no-wait（关闭后台 runner）发出 enqueued 事件，让拆分提醒挂在 held 上。
+    let enq = lab.aigit_env(
+        &a,
+        &["--json", "land", "--no-wait"],
+        &[("AIGIT_NO_RUNNER", "1")],
+    );
+    let entry_id = enq["entry"]["entry"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("missing entry id: {enq}"));
     lab.deliver();
     let st = lab.status();
     let held = st["held"].as_array().unwrap();
@@ -418,7 +425,7 @@ fn held_split_is_cleared_when_file_shrinks() {
     // 保留未落地文件防止 sync 关闭改动，再把 v1 落到主干并同步；随后把 src/big.rs 涨到 13 行
     // （此时相对主干落入 grown 而非 crossed，rec.crossed 清空，但文件仍超限），held 必须保留。
     lab.write(&a, "src/other.rs", "fn other() {}\n");
-    lab.aigit(&lab.repo(), &["--json", "queue", "run"]);
+    lab.run_queue_until_landed(entry_id);
     lab.aigit(&a, &["--json", "sync"]);
     lab.publish(&a, "src/big.rs", &lines("x", 13));
     let st = lab.status();

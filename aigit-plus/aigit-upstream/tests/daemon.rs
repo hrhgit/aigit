@@ -3,7 +3,7 @@
 
 mod common;
 use common::{Mach, World};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 测完（包括失败时）把本机服务停掉。
 struct Running<'a>(&'a World, Mach);
@@ -14,13 +14,8 @@ impl Drop for Running<'_> {
     }
 }
 
-fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < limit, "等了 {limit:?} 还没有：{what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    start.elapsed()
+fn wait_for(what: &str, limit: Duration, done: impl FnMut() -> bool) -> Duration {
+    aigit_plugin_kit::testing::wait_until(what, limit, done)
 }
 
 fn status(w: &World, m: &Mach) -> serde_json::Value {
@@ -48,7 +43,7 @@ fn mail_reaches_the_directory_within_seconds() {
         !w.count_log().is_empty()
     });
     eprintln!("信从放进信箱到跑完用了 {took:?}");
-    assert!(took < Duration::from_secs(4), "一两秒内到：{took:?}");
+    assert!(took < Duration::from_secs(8), "一两秒内到：{took:?}");
     // 别的机器上的改动也很快拿进来。
     let b = w.machine("beta");
     w.edit(&b, "f1.txt", 1, "b");

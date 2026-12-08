@@ -8,12 +8,10 @@
 
 mod common;
 
-use common::{AIGIT_TEST, Lab};
+use common::{Lab, agent_bin};
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
+use std::path::Path;
 
 fn norm(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -21,23 +19,6 @@ fn norm(p: &Path) -> String {
 
 fn norm_str(s: &str) -> String {
     s.replace('\\', "/")
-}
-
-fn agent_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(AIGIT_TEST).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-q", "-p", "aigit-agent"])
-                .status()
-                .expect("spawn cargo build -p aigit-agent");
-            assert!(status.success(), "cargo build -p aigit-agent failed");
-        }
-        exe
-    })
 }
 
 fn install_real_agent(lab: &Lab) {

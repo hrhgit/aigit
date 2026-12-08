@@ -8,10 +8,8 @@ pub use path::test_path;
 
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const UPSTREAM: &str = env!("CARGO_BIN_EXE_aigit-upstream");
@@ -21,22 +19,9 @@ pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 pub const DENY_TEXT: &str = "服务器上的检查不放行：测试要它不放行";
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// 和 `aigit-upstream` 在同一个目录里的 `aigit`；没有就先编一个。
+/// 和 `aigit-upstream` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(UPSTREAM).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-p", "aigit", "--bin", "aigit"])
-                .status()
-                .expect("cargo build -p aigit --bin aigit");
-            assert!(status.success(), "cargo build --bin aigit failed");
-        }
-        exe
-    })
+    aigit_plugin_kit::testing::aigit_bin(UPSTREAM)
 }
 
 /// `AIGIT_TEST_LONG` 设了：跑重度的。
@@ -218,12 +203,7 @@ impl World {
         });
         let mut child = c.spawn().unwrap();
         if let Some(text) = input {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+            aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();

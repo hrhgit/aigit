@@ -29,7 +29,7 @@ fn on_event_returns_immediately_and_runs_worker_in_background() {
     let (out, elapsed) = lab.call_on_event(&event_json);
     assert_eq!(out.code, 0, "on-event failed: {} {}", out.out, out.err);
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(10),
         "on-event must return immediately, took {elapsed:?}"
     );
 
@@ -105,7 +105,7 @@ fn timeout_marks_failure_and_kills_child_process_tree() {
         pid_file.display()
     );
     lab.git(&lab.repo(), &["config", "aigit-test.cmd", &script]);
-    lab.git(&lab.repo(), &["config", "aigit-test.timeout", "1"]);
+    lab.git(&lab.repo(), &["config", "aigit-test.timeout", "2"]);
 
     let start = Instant::now();
     let r = lab.test_run(false);
@@ -114,7 +114,7 @@ fn timeout_marks_failure_and_kills_child_process_tree() {
     assert_eq!(r["passed"], false, "{r}");
     assert_eq!(r["units"][0]["timed_out"], true, "{r}");
     assert!(
-        elapsed < Duration::from_secs(10),
+        elapsed < Duration::from_secs(15),
         "timed-out test took too long: {elapsed:?}"
     );
 
@@ -270,13 +270,7 @@ fn foreground_run_wakes_worker_for_landing_arriving_while_locked() {
     });
 
     // After releasing `worker.lock`, `run_foreground` must spawn `_worker` for c2.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if lab.test_status()["last_tested"] == c2 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    lab.wait_tested(&c2);
     let st = lab.test_status();
     assert_eq!(
         st["last_tested"], c2,

@@ -128,7 +128,10 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
     let _ = db.clear_running();
     drop(db);
     drop(lock);
-    if matches!(untested(repo), Ok(Some(_))) {
+    // Wake the background worker only if a newer landing reached main while
+    // we held the lock; never immediately re-spawn `_worker` for the exact
+    // commit whose foreground run just errored.
+    if matches!(untested(repo), Ok(Some((_, latest, _))) if latest != main) {
         let _ = spawn_worker(repo);
     }
     res

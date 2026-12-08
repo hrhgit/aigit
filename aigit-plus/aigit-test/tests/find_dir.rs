@@ -85,19 +85,22 @@ fn land_from_afar(lab: &Lab) -> String {
         "git_dir": "worktrees/w1",
         "id": "remote-id"
     });
+    let no_runner = [("AIGIT_NO_RUNNER", "1")];
     let pub_req = serde_json::json!({
         "op": "publish", "change": change, "commit": commit, "dir": far
     })
     .to_string();
-    let r = lab.aigit_raw(&lab.repo(), &["request"], &[], Some(&pub_req));
+    let r = lab.aigit_raw(&lab.repo(), &["request"], &no_runner, Some(&pub_req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let land_req =
         serde_json::json!({"op": "enqueue", "change": change, "version": commit}).to_string();
-    let r = lab.aigit_raw(&lab.repo(), &["request"], &[], Some(&land_req));
+    let r = lab.aigit_raw(&lab.repo(), &["request"], &no_runner, Some(&land_req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    // Run the queue to land the enqueued remote change.
-    let r = lab.aigit_raw(&lab.repo(), &["queue", "run"], &[], None);
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let entry_id = r.json["entry"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("missing entry id: {} {}", r.out, r.err));
+    // Run the queue without racing a detached runner and wait until landed.
+    lab.run_queue_until_landed(entry_id);
 
     let shown = lab.aigit_ok(&lab.repo(), &["show", change]);
     assert_eq!(shown["dir"]["gone"], serde_json::Value::Null, "{shown}");

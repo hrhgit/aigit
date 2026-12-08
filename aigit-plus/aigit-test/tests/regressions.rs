@@ -12,29 +12,10 @@ mod common;
 
 use aigit_test::config::Config;
 use aigit_test::git::Repo;
-use common::{AIGIT_TEST, Lab};
+use common::{Lab, agent_bin};
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
-
-fn agent_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(AIGIT_TEST).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-q", "-p", "aigit-agent"])
-                .status()
-                .expect("spawn cargo build -p aigit-agent");
-            assert!(status.success(), "cargo build -p aigit-agent failed");
-        }
-        exe
-    })
-}
 
 fn install_real_agent(lab: &Lab) {
     let dst = lab
@@ -435,6 +416,10 @@ fn checking_is_cleared_when_run_units_errors() {
         word["main"],
         m1.as_str(),
         "must stay anchored on m1: {word}"
+    );
+    assert!(
+        !lab.test_state_dir().join("worker.log").exists(),
+        "errored foreground run must not immediately spawn _worker for the same commit"
     );
 }
 

@@ -4,7 +4,6 @@
 
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,6 +110,16 @@ impl Lab {
     }
 
     pub fn run(&self, dir: &Path, args: &[&str], stdin: Option<&str>) -> Out {
+        self.run_env(dir, args, &[], stdin)
+    }
+
+    pub fn run_env(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Out {
         let mut c = self.command(aigit_bin(), dir);
         c.args(args)
             .stdout(Stdio::piped())
@@ -120,14 +129,12 @@ impl Lab {
             } else {
                 Stdio::null()
             });
+        for (k, v) in envs {
+            c.env(k, v);
+        }
         let mut child = c.spawn().unwrap();
         if let Some(text) = stdin {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+            aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -141,9 +148,41 @@ impl Lab {
 
     /// `aigit <args>`，要成功。
     pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
-        let r = self.run(dir, args, None);
+        self.aigit_env(dir, args, &[])
+    }
+
+    /// `aigit <args>`，带额外环境变量，要成功。
+    pub fn aigit_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+        let r = self.run_env(dir, args, envs, None);
         assert_eq!(r.code, 0, "aigit {args:?}: {} {}", r.out, r.err);
         r.json
+    }
+
+    /// 关闭后台队列进程（`AIGIT_NO_RUNNER=1`）并驱动队列直到指定条目落地，
+    /// 避免和后台 `queue run` 抢锁返回 `running: true` 而条目尚未落地。
+    pub fn run_queue_until_landed(&self, entry_id: i64) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        aigit_plugin_kit::testing::wait_until(
+            &format!("queue entry {entry_id} landed"),
+            Duration::from_secs(30),
+            || {
+                let _ = self.aigit_env(&self.repo(), &["--json", "queue", "run"], &env);
+                let ls = self.aigit_env(&self.repo(), &["--json", "queue", "ls", "--all"], &env);
+                ls["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["entry"].as_i64() == Some(entry_id))
+                    .is_some_and(|e| {
+                        let state = e["state"].as_str().unwrap_or("");
+                        assert!(
+                            matches!(state, "queued" | "asking" | "landing" | "landed"),
+                            "entry {entry_id} unexpected state: {e}"
+                        );
+                        state == "landed"
+                    })
+            },
+        );
     }
 
     /// `aigit bigfile <args>`，在仓库顶层。
@@ -192,8 +231,7 @@ impl Lab {
 
     /// 把欠着 `aigit-bigfile` 的事件都送完。
     pub fn deliver(&self) {
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
+        aigit_plugin_kit::testing::wait_until("事件送完", Duration::from_secs(30), || {
             self.aigit(&self.repo(), &["--json", "plugin", "run"]);
             let ls = self.aigit(&self.repo(), &["--json", "plugin", "ls"]);
             let row = ls["plugins"]
@@ -204,12 +242,8 @@ impl Lab {
                 .cloned()
                 .unwrap();
             assert!(row["failed"].is_null(), "bigfile 没接住：{row}");
-            if row["behind"] == 0 {
-                return;
-            }
-            assert!(Instant::now() < until, "事件送不完：{row}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            row["behind"] == 0
+        });
     }
 
     /// 直接叫 `aigit-bigfile on-event`，标准输入是这些事件，和 aigit 叫它时一样。
@@ -223,12 +257,7 @@ impl Lab {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), input.as_bytes());
         let out = child.wait_with_output().unwrap();
         assert!(
             out.status.success(),

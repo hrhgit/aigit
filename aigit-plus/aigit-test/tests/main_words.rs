@@ -6,33 +6,11 @@
 
 mod common;
 
-use common::{AIGIT_TEST, Lab, aigit_bin};
+use common::{Lab, agent_bin, aigit_bin};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-
-/// The real `aigit-agent`, built once next to `aigit-test` (it is another
-/// package's program): so a lone `cargo test -p aigit-test` tests the
-/// current one too.
-fn agent_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(AIGIT_TEST).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit-agent{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let status = Command::new(cargo)
-                .args(["build", "-q", "-p", "aigit-agent"])
-                .status()
-                .expect("spawn cargo build -p aigit-agent");
-            assert!(status.success(), "cargo build -p aigit-agent failed");
-        }
-        exe
-    })
-}
 
 /// A lab with the real `aigit-agent` on its PATH, `aigit-test` installed,
 /// and block `a` failing when `a/file.txt` says "bad"; its test passes only
@@ -99,9 +77,8 @@ fn turn_end(lab: &Lab, dir: &Path) -> String {
         "hook_event_name": "Stop",
         "stop_hook_active": false,
     });
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(payload.to_string().as_bytes()).unwrap();
-    drop(stdin);
+    let stdin = child.stdin.take().unwrap();
+    aigit_plugin_kit::testing::write_stdin(stdin, payload.to_string().as_bytes());
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
