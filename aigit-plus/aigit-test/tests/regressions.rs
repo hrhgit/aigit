@@ -68,10 +68,34 @@ fn tell_error_distinguishes_installed_agent_failure_from_missing_agent() {
     assert_eq!(st["held"][0]["reason"], "tell_failed", "{st}");
 }
 
+const TWO_TESTS_XML: &str = r#"<testsuite><testcase name="t1"/><testcase name="t2"/></testsuite>"#;
+const ONE_TEST_XML: &str = r#"<testsuite><testcase name="t1"/></testsuite>"#;
+
+fn advance_main_empty_for_change(lab: &Lab, workdir: &std::path::Path) {
+    lab.write(workdir, "a/scratch.txt", "wip\n");
+    let pub_out = lab.aigit_ok(workdir, &["publish"]);
+    let ch = pub_out["status"]["change"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no change id in {pub_out}"))
+        .to_string();
+    let main = lab.main();
+    let tree = lab.git(&lab.repo(), &["rev-parse", &format!("{main}^{{tree}}")]);
+    let commit = lab.git(
+        &lab.repo(),
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &main,
+            "-m",
+            &format!("empty\n\nAigit-Change: {ch}\n"),
+        ],
+    );
+    lab.git(&lab.repo(), &["update-ref", "refs/aigit/main", &commit]);
+}
+
 #[test]
-fn tests_gone_stores_undelivered_notes_in_held_and_avoids_empty_path_tell() {
-    // 1) When `aigit-agent` is absent, undelivered `tests_gone` notes are persisted in `held`
-    //    (todo=false, key=aigit-test-gone:<block>) and cleared once restored.
+fn tests_gone_holds_when_agent_missing_and_clears_on_restore() {
     let lab = Lab::new("gone-held-no-agent");
     lab.git(
         &lab.repo(),
@@ -84,12 +108,10 @@ fn tests_gone_stores_undelivered_notes_in_held_and_avoids_empty_path_tell() {
     );
 
     let w1 = lab.connect("w1");
-    let two = r#"<testsuite><testcase name="t1"/><testcase name="t2"/></testsuite>"#;
-    let one = r#"<testsuite><testcase name="t1"/></testsuite>"#;
-    lab.land_file(&w1, "a/report.xml", two);
+    lab.land_file(&w1, "a/report.xml", TWO_TESTS_XML);
     assert_eq!(lab.test_run(false)["passed"], true);
 
-    let c_gone = lab.land_keep_change(&w1, "a/report.xml", one);
+    let c_gone = lab.land_keep_change(&w1, "a/report.xml", ONE_TEST_XML);
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let st = lab.test_status();
@@ -102,7 +124,7 @@ fn tests_gone_stores_undelivered_notes_in_held_and_avoids_empty_path_tell() {
     assert!(held[0]["text"].as_str().unwrap().contains("t2"));
 
     // Restoring the test clears both the alarm and the held note.
-    lab.land_file(&w1, "a/report.xml", two);
+    lab.land_file(&w1, "a/report.xml", TWO_TESTS_XML);
     assert_eq!(lab.test_run(false)["passed"], true);
     let cleared = lab.test_status();
     assert!(
@@ -110,68 +132,41 @@ fn tests_gone_stores_undelivered_notes_in_held_and_avoids_empty_path_tell() {
         "{cleared}"
     );
     assert!(cleared["held"].as_array().unwrap().is_empty(), "{cleared}");
+}
 
-    // 2) Empty commit + JUnit without `file` attr + block `paths = a/**`:
-    //    falls back to concrete dir path `a` so real `aigit-agent` accepts it (no `no_paths` error).
-    let lab2 = Lab::new("gone-fallback-path");
-    install_real_agent(&lab2);
-    let report_src = lab2.root.join("ext-report.xml");
-    fs::write(&report_src, two).unwrap();
+#[test]
+fn tests_gone_empty_commit_uses_block_fallback_path() {
+    let lab = Lab::new("gone-fallback-path");
+    install_real_agent(&lab);
+    let report_src = lab.root.join("ext-report.xml");
+    fs::write(&report_src, TWO_TESTS_XML).unwrap();
     let ext_cmd = format!(
         "mkdir -p reports; cp '{}' reports/junit.xml",
         report_src.display()
     );
-    lab2.git(
-        &lab2.repo(),
-        &["config", "aigit-test.block.a.cmd", &ext_cmd],
-    );
-    lab2.git(
-        &lab2.repo(),
-        &["config", "aigit-test.block.a.paths", "a/**"],
-    );
-    lab2.git(
-        &lab2.repo(),
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.cmd", &ext_cmd]);
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.paths", "a/**"]);
+    lab.git(
+        &lab.repo(),
         &["config", "aigit-test.block.a.report", "reports/*.xml"],
     );
-    assert_eq!(lab2.test_run(false)["passed"], true);
+    assert_eq!(lab.test_run(false)["passed"], true);
 
-    // Register a change in w2 so `aigit show <ch>` resolves to w2, then advance main
-    // with an empty commit carrying `Aigit-Change: <ch>` (0 changed paths).
-    let w2 = lab2.connect("w2");
-    lab2.write(&w2, "a/scratch.txt", "wip\n");
-    let pub_out = lab2.aigit_ok(&w2, &["publish"]);
-    let ch = pub_out["status"]["change"]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no change id in {pub_out}"))
-        .to_string();
-    let main = lab2.main();
-    let tree = lab2.git(&lab2.repo(), &["rev-parse", &format!("{main}^{{tree}}")]);
-    let commit = lab2.git(
-        &lab2.repo(),
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            &main,
-            "-m",
-            &format!("empty\n\nAigit-Change: {ch}\n"),
-        ],
-    );
-    lab2.git(&lab2.repo(), &["update-ref", "refs/aigit/main", &commit]);
-
-    fs::write(&report_src, one).unwrap();
+    let w2 = lab.connect("w2");
+    advance_main_empty_for_change(&lab, &w2);
+    fs::write(&report_src, ONE_TEST_XML).unwrap();
     assert_eq!(
-        lab2.test_run_args(&["run", "--fresh", "--json"])["passed"],
+        lab.test_run_args(&["run", "--fresh", "--json"])["passed"],
         true
     );
-    let st2 = lab2.test_status();
+    let st = lab.test_status();
     assert!(
-        st2["held"].as_array().unwrap().is_empty(),
-        "fallback path should deliver cleanly: {st2}"
+        st["held"].as_array().unwrap().is_empty(),
+        "fallback path should deliver cleanly: {st}"
     );
 
-    let agent_st = lab2.aigit_raw(&lab2.repo(), &["agent", "status", "--json"], &[], None);
-    let w2_top = lab2.git(&w2, &["rev-parse", "--show-toplevel"]);
+    let agent_st = lab.aigit_raw(&lab.repo(), &["agent", "status", "--json"], &[], None);
+    let w2_top = lab.git(&w2, &["rev-parse", "--show-toplevel"]);
     let words: Vec<&Value> = agent_st.json["dirs"]
         .as_array()
         .unwrap()
@@ -186,56 +181,38 @@ fn tests_gone_stores_undelivered_notes_in_held_and_avoids_empty_path_tell() {
         "{:?}",
         words[0]
     );
+}
 
-    // 3) `@all` (no `unit.paths`) + empty commit + JUnit without `file`:
-    //    refuses empty-path tell upfront and holds with reason `no_paths`.
-    let lab3 = Lab::new("gone-no-paths");
-    lab3.install_mock_agent();
-    let report3 = lab3.root.join("ext-report.xml");
-    fs::write(&report3, two).unwrap();
-    let cmd3 = format!(
+#[test]
+fn tests_gone_all_empty_commit_holds_no_paths() {
+    let lab = Lab::new("gone-no-paths");
+    lab.install_mock_agent();
+    let report = lab.root.join("ext-report.xml");
+    fs::write(&report, TWO_TESTS_XML).unwrap();
+    let cmd = format!(
         "mkdir -p reports; cp '{}' reports/junit.xml",
-        report3.display()
+        report.display()
     );
-    lab3.git(&lab3.repo(), &["config", "aigit-test.cmd", &cmd3]);
-    lab3.git(
-        &lab3.repo(),
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", &cmd]);
+    lab.git(
+        &lab.repo(),
         &["config", "aigit-test.report", "reports/*.xml"],
     );
-    assert_eq!(lab3.test_run(false)["passed"], true);
+    assert_eq!(lab.test_run(false)["passed"], true);
 
-    let w3 = lab3.connect("w3");
-    lab3.write(&w3, "a/scratch.txt", "wip\n");
-    let pub3 = lab3.aigit_ok(&w3, &["publish"]);
-    let ch3 = pub3["status"]["change"]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no change id in {pub3}"))
-        .to_string();
-    let m3 = lab3.main();
-    let t3 = lab3.git(&lab3.repo(), &["rev-parse", &format!("{m3}^{{tree}}")]);
-    let ec3 = lab3.git(
-        &lab3.repo(),
-        &[
-            "commit-tree",
-            &t3,
-            "-p",
-            &m3,
-            "-m",
-            &format!("empty\n\nAigit-Change: {ch3}\n"),
-        ],
-    );
-    lab3.git(&lab3.repo(), &["update-ref", "refs/aigit/main", &ec3]);
-    fs::write(&report3, one).unwrap();
+    let w3 = lab.connect("w3");
+    advance_main_empty_for_change(&lab, &w3);
+    fs::write(&report, ONE_TEST_XML).unwrap();
     assert_eq!(
-        lab3.test_run_args(&["run", "--fresh", "--json"])["passed"],
+        lab.test_run_args(&["run", "--fresh", "--json"])["passed"],
         true
     );
-    assert!(lab3.agent_log().trim().is_empty(), "{}", lab3.agent_log());
-    let st3 = lab3.test_status();
-    assert_eq!(st3["held"].as_array().unwrap().len(), 1, "{st3}");
-    assert_eq!(st3["held"][0]["reason"], "no_paths", "{st3}");
-    assert_eq!(st3["held"][0]["todo"], false, "{st3}");
-    assert_eq!(st3["held"][0]["key"], "aigit-test-gone:all", "{st3}");
+    assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
+    let st = lab.test_status();
+    assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["held"][0]["reason"], "no_paths", "{st}");
+    assert_eq!(st["held"][0]["todo"], false, "{st}");
+    assert_eq!(st["held"][0]["key"], "aigit-test-gone:all", "{st}");
 }
 
 #[test]

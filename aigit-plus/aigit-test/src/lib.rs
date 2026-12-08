@@ -17,6 +17,7 @@ pub mod notify;
 pub mod platform;
 pub mod readset;
 pub mod regression;
+pub mod round_commit;
 pub mod runner;
 pub mod schema;
 pub mod state;

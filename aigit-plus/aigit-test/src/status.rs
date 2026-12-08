@@ -180,11 +180,23 @@ fn collect_state_items(
     config: &Config,
 ) -> Result<(Vec<FailureInfo>, Vec<HeldInfo>, Vec<AlarmInfo>)> {
     let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
-    for b in db
-        .map(StateDb::list_blocks)
-        .transpose()?
-        .unwrap_or_default()
-    {
+    let Some(db) = db else {
+        return Ok((failures, held, alarms));
+    };
+    collect_block_items(db, config, &mut failures, &mut held, &mut alarms)?;
+    alarms.extend(uncovered_alarms(db, config)?);
+    collect_gone_items(db, config, &mut held, &mut alarms)?;
+    Ok((failures, held, alarms))
+}
+
+fn collect_block_items(
+    db: &StateDb,
+    config: &Config,
+    failures: &mut Vec<FailureInfo>,
+    held: &mut Vec<HeldInfo>,
+    alarms: &mut Vec<AlarmInfo>,
+) -> Result<()> {
+    for b in db.list_blocks()? {
         if !config.has_unit_key(&b.block_key) {
             continue;
         }
@@ -254,15 +266,17 @@ fn collect_state_items(
             });
         }
     }
-    if let Some(db) = db {
-        alarms.extend(uncovered_alarms(db, config)?);
-    }
+    Ok(())
+}
+
+fn collect_gone_items(
+    db: &StateDb,
+    config: &Config,
+    held: &mut Vec<HeldInfo>,
+    alarms: &mut Vec<AlarmInfo>,
+) -> Result<()> {
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
-    for g in db
-        .map(|db| db.list_gone_alarms(gone_cutoff))
-        .transpose()?
-        .unwrap_or_default()
-    {
+    for g in db.list_gone_alarms(gone_cutoff)? {
         if !config.has_unit_key(&g.block_key) {
             continue;
         }
@@ -293,7 +307,7 @@ fn collect_state_items(
             files: Vec::new(),
         });
     }
-    Ok((failures, held, alarms))
+    Ok(())
 }
 
 /// One `uncovered` alarm per configured block with files it depends on
