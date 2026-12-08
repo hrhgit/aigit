@@ -11,7 +11,7 @@
 mod query;
 mod tree;
 
-use crate::git::{BRANCHES_ONLY, Ident, Located, Logged, is_id};
+use crate::git::{BRANCHES_ONLY, Ident, Located, is_id};
 use crate::platform::printed_path;
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::Kind;
@@ -297,60 +297,6 @@ impl Inside {
             (path, link, kind)
         };
         Some(files.into_iter().map(classify).collect())
-    }
-
-    /// The commits on the first-parent line after `from` (or from the very
-    /// first one) up to `to`, oldest first. `None` when `from` is not on
-    /// that line: what git lists then depends on more than this line.
-    pub(crate) fn log_first_parent(&self, from: Option<&str>, to: &str) -> Option<Vec<Logged>> {
-        let from = match from {
-            Some(from) => Some(self.commit(from)?),
-            None => None,
-        };
-        let mut at = self.commit(to)?;
-        let mut commits = vec![];
-        while Some(at) != from {
-            let commit = self.repo.find_commit(at).ok()?;
-            let text = commit.data.as_bstr();
-            let (head, message) = match text.find("\n\n") {
-                Some(end) => (&text[..end], &text[end + 2..]),
-                None => (text, &text[text.len()..]),
-            };
-            if message.contains(&0) {
-                return None; // git cuts the message there
-            }
-            let mut parent = None;
-            let mut author = Ident::default();
-            for line in head.lines() {
-                if line.starts_with(b"encoding ") {
-                    return None; // git turns the message into UTF-8
-                }
-                if parent.is_none()
-                    && let Some(id) = line.strip_prefix(b"parent ")
-                {
-                    parent = Some(gix::ObjectId::from_hex(id).ok()?);
-                } else if let Some(v) = line.strip_prefix(b"author ") {
-                    let v = String::from_utf8_lossy(v);
-                    if let (Some(lt), Some(gt)) = (v.find(" <"), v.rfind('>')) {
-                        author.name = v[..lt].to_string();
-                        author.email = v[lt + 2..gt].to_string();
-                    }
-                }
-            }
-            commits.push(Logged {
-                id: at.to_string(),
-                parent: parent.map(|id| id.to_string()),
-                author,
-                message: String::from_utf8_lossy(message).into_owned(),
-            });
-            match parent {
-                Some(parent) => at = parent,
-                None if from.is_some() => return None,
-                None => break,
-            }
-        }
-        commits.reverse();
-        Some(commits)
     }
 
     /// Whether configuration reads the same in every work tree. It does not

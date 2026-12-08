@@ -68,14 +68,7 @@ pub(crate) fn prepare_enqueue(
     if target == main {
         return err("empty", "主干就在这个提交上，没有要退的");
     }
-    // On the line when it is the first parent of the oldest commit after it.
-    // One that main does not have at all is told without reading main's
-    // whole history for it.
-    let on_line = store.git.is_ancestor(&target, &main)? && {
-        let line = store.git.log_first_parent(Some(&target), &main)?;
-        line.first().and_then(|c| c.parent.as_deref()) == Some(target.as_str())
-    };
-    if !on_line {
+    if !store.git.is_first_parent_ancestor(&target, &main)? {
         let at = short(&target);
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": main})));

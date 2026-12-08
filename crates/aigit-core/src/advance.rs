@@ -73,9 +73,7 @@ pub(crate) fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         let continues = if ask.landings {
             store.git.is_ancestor(&main, &commit)?
         } else {
-            let line = store.git.log_first_parent(Some(&main), &commit)?;
-            line.first()
-                .is_some_and(|c| c.parent.as_deref() == Some(main.as_str()))
+            store.git.is_first_parent_ancestor(&main, &commit)?
         };
         let new = if continues {
             commit.clone()

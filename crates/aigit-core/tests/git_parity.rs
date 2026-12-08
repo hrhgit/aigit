@@ -112,6 +112,15 @@ fn the_library_and_the_program_say_the_same() {
             assert_eq!(said(ours), said(theirs), "{pair}");
             let (ours, theirs) = (lib.is_ancestor(a, b), program.is_ancestor(a, b));
             assert_eq!(said(ours), said(theirs), "{pair}");
+            let (ours, theirs) = (
+                lib.is_first_parent_ancestor(a, b),
+                program.is_first_parent_ancestor(a, b),
+            );
+            assert_eq!(said(ours), said(theirs), "fp {pair}");
+            let (l_hit, l_log) = lib.log_first_parent_or_all(a, b).unwrap();
+            let (p_hit, p_log) = program.log_first_parent_or_all(a, b).unwrap();
+            assert_eq!(l_hit, p_hit, "or_all hit {pair}");
+            assert_eq!(logged(Ok(l_log)), logged(Ok(p_log)), "or_all log {pair}");
             let (ours, theirs) = (lib.changed(a, b), program.changed(a, b));
             assert_eq!(said(ours), said(theirs), "{pair}");
             let (ours, theirs) = (lib.added(a, b), program.added(a, b));
@@ -134,11 +143,18 @@ fn the_library_and_the_program_say_the_same() {
         }
     }
     assert!(lines > 20, "{lines}");
+    let absent = "0".repeat(40);
+    // Missing/GC'd `from` commit still resolves in one pass inside gix with zero git spawns.
+    let (l_hit, l_log) = lib.log_first_parent_or_all(&absent, &commits[0]).unwrap();
+    let (p_hit, p_log) = program
+        .log_first_parent_or_all(&absent, &commits[0])
+        .unwrap();
+    assert!(!l_hit && !p_hit);
+    assert_eq!(logged(Ok(l_log)), logged(Ok(p_log)));
     assert_eq!(lib.started(), 0, "all of this is answered inside");
     assert!(program.started() > 100);
 
     // What is not there, or is something else, or is listed by more than one line of history.
-    let absent = "0".repeat(40);
     for name in [&tree, &blob, &absent, &"refs/heads/none".to_string()] {
         assert_eq!(said(lib.rev(name)), said(program.rev(name)), "{name}");
         assert_eq!(lib.rev(name).unwrap(), None, "{name}");
@@ -152,6 +168,11 @@ fn the_library_and_the_program_say_the_same() {
             program.is_ancestor(first, name),
         );
         assert_eq!(said(ours), said(theirs), "{name}");
+        let (ours, theirs) = (
+            lib.is_first_parent_ancestor(first, name),
+            program.is_first_parent_ancestor(first, name),
+        );
+        assert_eq!(said(ours), said(theirs), "fp {name}");
     }
     assert_eq!(said(lib.tree_of(&blob)), said(program.tree_of(&blob)));
     assert_eq!(
@@ -420,6 +441,11 @@ fn histories_that_cross_meet_at_the_same_commit_either_way() {
                 assert_eq!(said(ours), said(theirs), "graph {graph}: {a} {b}");
                 let (ours, theirs) = (lib.is_ancestor(a, b), program.is_ancestor(a, b));
                 assert_eq!(said(ours), said(theirs), "graph {graph}: {a} {b}");
+                let (ours, theirs) = (
+                    lib.is_first_parent_ancestor(a, b),
+                    program.is_first_parent_ancestor(a, b),
+                );
+                assert_eq!(said(ours), said(theirs), "graph {graph} fp: {a} {b}");
             }
         }
         // How many pairs of the last four have more than one place to meet.

@@ -754,20 +754,14 @@ impl Store {
         let Some(last) = seen.last.clone().filter(|l| *l != seen.main) else {
             return Ok(seen);
         };
-        if self.git.rev(&last)?.is_some() {
-            seen.commits = self.git.log_first_parent(Some(&last), &seen.main)?;
-        }
-        // Main continues from what was seen last when that commit is the
-        // first parent of the oldest new one. Being reachable some other way
-        // (as the second parent of a merge) is not that: landings are the
-        // commits on the first-parent line, in the order they have there.
-        let continues = seen
-            .commits
-            .first()
-            .is_some_and(|c| c.parent.as_deref() == Some(last.as_str()));
+        // Main continues from what was seen last when that commit is on main's
+        // first-parent line (not reachable only as a merge's second parent):
+        // landings are the commits on the first-parent line, in that order.
+        // One pass walks until `last` (incremental) or root (full rewrite).
+        let (continues, commits) = self.git.log_first_parent_or_all(&last, &seen.main)?;
+        seen.commits = commits;
         if !continues {
             seen.rewritten = true;
-            seen.commits = self.git.log_first_parent(None, &seen.main)?;
             seen.lost = crate::dropped::find(self, &seen.commits, &seen.main)?;
             seen.carriers = crate::dropped::carriers(self, &seen.lost, &seen.main)?;
         }

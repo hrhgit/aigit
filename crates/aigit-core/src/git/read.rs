@@ -221,6 +221,42 @@ impl Git {
         Ok(answer.as_deref() == Some("yes"))
     }
 
+    /// Whether `ancestor` lies on `of`'s first-parent chain (including `ancestor == of`).
+    pub fn is_first_parent_ancestor(&self, ancestor: &str, of: &str) -> Result<bool> {
+        if ancestor == of {
+            return Ok(true);
+        }
+        let ask = || {
+            if let Some(is) = self.inside(|lib| lib.is_first_parent_ancestor(ancestor, of)) {
+                return Ok(Some(if is { "yes" } else { "no" }.to_string()));
+            }
+            if !self.is_ancestor(ancestor, of)? {
+                return Ok(Some("no".to_string()));
+            }
+            let Some(anc_id) = self.rev(ancestor)? else {
+                return Ok(Some("no".to_string()));
+            };
+            let Some(of_id) = self.rev(of)? else {
+                return Ok(Some("no".to_string()));
+            };
+            if anc_id == of_id {
+                return Ok(Some("yes".to_string()));
+            }
+            let range = format!("{anc_id}..{of_id}");
+            let out = self.run(&["rev-list", "--first-parent", "--parents", &range])?;
+            let first_parent = out
+                .lines()
+                .rev()
+                .find(|l| !l.is_empty())
+                .and_then(|l| l.split(' ').nth(1));
+            let is = first_parent == Some(anc_id.as_str());
+            Ok(Some(if is { "yes" } else { "no" }.to_string()))
+        };
+        let key = || format!("fp_ancestor {ancestor} {of}");
+        let answer = self.fact(is_id(ancestor) && is_id(of), key, ask)?;
+        Ok(answer.as_deref() == Some("yes"))
+    }
+
     /// The best common ancestor of two commits, or `None` when their
     /// histories have nothing in common.
     pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
@@ -404,6 +440,36 @@ impl Git {
             });
         }
         Ok(commits)
+    }
+
+    /// Walk `to`'s first-parent chain once. If `from` lies on it, returns
+    /// `(true, commits_after_from)`; otherwise returns `(false, all_commits_of_to)`.
+    /// Both lists are oldest first.
+    pub fn log_first_parent_or_all(&self, from: &str, to: &str) -> Result<(bool, Vec<Logged>)> {
+        if from == to {
+            return Ok((true, vec![]));
+        }
+        if let Some(found) = self.inside(|lib| lib.log_first_parent_or_all(from, to)) {
+            return Ok(found);
+        }
+        if let Some(from_id) = self.rev(from)? {
+            if from_id == to || (!is_id(to) && self.rev(to)?.as_deref() == Some(from_id.as_str())) {
+                return Ok((true, vec![]));
+            }
+            let commits = self.log_first_parent(Some(&from_id), to)?;
+            if commits
+                .first()
+                .is_some_and(|c| c.parent.as_deref() == Some(from_id.as_str()))
+            {
+                return Ok((true, commits));
+            }
+            // If `from..to` walked all the way to root, it already holds `to`'s
+            // complete first-parent history and needs no second `git log`.
+            if commits.first().is_some_and(|c| c.parent.is_none()) {
+                return Ok((false, commits));
+            }
+        }
+        Ok((false, self.log_first_parent(None, to)?))
     }
 
     /// Non-empty git notes under `notes_ref` on the first `limit` commits of

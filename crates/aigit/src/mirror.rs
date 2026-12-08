@@ -208,9 +208,7 @@ fn take_in(store: &Store, moved: &mut bool) -> Result<Option<(String, String)>> 
             // merge the other way round (the branch's own commits first),
             // going there would make those the line of main and take the
             // landings off it: a commit that has main first is put on top.
-            let news = git.log_first_parent(Some(&main), &branch)?;
-            let oldest = news.first().and_then(|c| c.parent.as_deref());
-            if oldest == Some(main.as_str()) {
+            if git.is_first_parent_ancestor(&main, &branch)? {
                 branch.clone()
             } else {
                 join(store, &git.tree_of(&branch)?, &main, &branch)?

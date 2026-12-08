@@ -94,6 +94,10 @@ proptest! {
                 said(lib.is_ancestor(&base, c))
             );
             prop_assert_eq!(
+                said(prog.is_first_parent_ancestor(&base, c)),
+                said(lib.is_first_parent_ancestor(&base, c))
+            );
+            prop_assert_eq!(
                 said(prog.merge_base(&base, c)),
                 said(lib.merge_base(&base, c))
             );
@@ -110,6 +114,16 @@ proptest! {
             logged(prog.log_first_parent(Some(&base), head)),
             logged(lib.log_first_parent(Some(&base), head))
         );
+        for c in &commits {
+            prop_assert_eq!(
+                said(prog.is_first_parent_ancestor(c, head)),
+                said(lib.is_first_parent_ancestor(c, head))
+            );
+            let (p_hit, p_log) = prog.log_first_parent_or_all(c, head).unwrap();
+            let (l_hit, l_log) = lib.log_first_parent_or_all(c, head).unwrap();
+            prop_assert_eq!(p_hit, l_hit);
+            prop_assert_eq!(logged(Ok(p_log)), logged(Ok(l_log)));
+        }
         // 确认内置库确实打开并回答了上面的对象/引用/历史问题，而不是静默退回外部 git。
         prop_assert!(
             common::answering(&lib, How::Library),
