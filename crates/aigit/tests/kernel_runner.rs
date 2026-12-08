@@ -301,7 +301,10 @@ fn recovery_reconciles_before_resetting_landing_and_clears_stale_candidate() {
     });
     assert!(reached2, "pause point claim was never reached");
     assert_eq!(row["state"], "queued");
-    assert!(row["candidate"].is_null(), "stale candidate remained: {row}");
+    assert!(
+        row["candidate"].is_null(),
+        "stale candidate remained: {row}"
+    );
     assert!(row["main_at"].is_null(), "stale main_at remained: {row}");
     assert_eq!(lab2.entry(id2)["state"], "landed");
 }
@@ -389,4 +392,3 @@ fn taken_back_marks_landing_revert_entry_as_landed() {
         "taken_back must mark landing revert entries as landed"
     );
 }
-

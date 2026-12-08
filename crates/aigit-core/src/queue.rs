@@ -281,7 +281,8 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             // marked as being worked on belongs to a runner that died before
             // advancing main.
             store.write(|db| {
-                let sql = "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
+                let sql =
+                    "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
                            WHERE state IN ('asking', 'landing')";
                 db.execute(sql, [now()])?;
                 Ok(())

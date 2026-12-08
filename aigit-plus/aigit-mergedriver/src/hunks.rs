@@ -290,6 +290,10 @@ mod tests {
         );
         let s3 = keep_conflicts(&parts, &style(true));
         assert_eq!((s3.solved, s3.left), (0, 1));
-        assert!(String::from_utf8(s3.content).unwrap().contains("||||||| O\n=======\n"));
+        assert!(
+            String::from_utf8(s3.content)
+                .unwrap()
+                .contains("||||||| O\n=======\n")
+        );
     }
 }

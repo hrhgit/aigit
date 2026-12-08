@@ -141,7 +141,10 @@ fn force_added_ignored_file_is_retained() {
     let first = lab.ok(&w, &["publish"]);
     let v1 = first["published"].as_str().unwrap();
     let v1_files = tree_files(&lab, &w, v1);
-    assert!(v1_files.contains(&"committed.log".to_string()), "{v1_files:?}");
+    assert!(
+        v1_files.contains(&"committed.log".to_string()),
+        "{v1_files:?}"
+    );
     assert!(v1_files.contains(&"forced.log".to_string()), "{v1_files:?}");
 
     // Trigger another full scan and land: both force-added files stay.
@@ -150,7 +153,10 @@ fn force_added_ignored_file_is_retained() {
     assert_eq!(second["snapshot"], "full");
     let v2 = second["published"].as_str().unwrap();
     let v2_files = tree_files(&lab, &w, v2);
-    assert!(v2_files.contains(&"committed.log".to_string()), "{v2_files:?}");
+    assert!(
+        v2_files.contains(&"committed.log".to_string()),
+        "{v2_files:?}"
+    );
     assert!(v2_files.contains(&"forced.log".to_string()), "{v2_files:?}");
 
     lab.ok(&w, &["land", "-m", "keep forced"]);
@@ -191,7 +197,10 @@ fn ignored_cleanup_only_runs_on_full_scan_with_reasonable_overhead() {
     let start = Instant::now();
     let full_gits = traced_gits(&lab, &w, "trace-full", &["publish"]);
     let elapsed = start.elapsed();
-    let ls_files_count = full_gits.iter().filter(|g| g.as_str() == "ls-files").count();
+    let ls_files_count = full_gits
+        .iter()
+        .filter(|g| g.as_str() == "ls-files")
+        .count();
     assert_eq!(ls_files_count, 1, "{full_gits:?}");
     assert!(!full_gits.iter().any(|g| g == "ls-tree"), "{full_gits:?}");
     assert!(

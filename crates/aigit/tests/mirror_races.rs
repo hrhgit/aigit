@@ -481,4 +481,3 @@ fn resetting_main_before_follow_merge_is_not_overwritten() {
         "follow must not fast-forward over a concurrent git reset"
     );
 }
-

@@ -396,5 +396,3 @@ fn config_and_config_all_surface_git_errors() {
         assert_eq!(err_all.code, "git", "{how:?}: {err_all}");
     }
 }
-
-

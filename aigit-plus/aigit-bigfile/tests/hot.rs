@@ -225,7 +225,10 @@ fn unreadable_state_starts_over() {
         "只读 status 不应创建 state.json.bad"
     );
     let st2 = lab.status();
-    assert!(st2["recovered"].is_i64(), "重复只读不应丢失 recovered：{st2}");
+    assert!(
+        st2["recovered"].is_i64(),
+        "重复只读不应丢失 recovered：{st2}"
+    );
     assert!(!dir.join("state.json.bad").exists());
 
     // 只有持 state.lock 的写路径（on-event）才隔离坏文件并落盘 recovered。
