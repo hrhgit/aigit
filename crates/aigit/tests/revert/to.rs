@@ -10,6 +10,7 @@ fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {
     lab.set_line(&w, "f.txt", n, text);
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
     r["entry"]["change"].as_str().unwrap().to_string()
 }
 
@@ -20,9 +21,7 @@ fn ask_to(lab: &Lab, to: &str) -> i64 {
 }
 
 fn run(lab: &Lab) {
-    lab.wait_until("queue run without another runner", || {
-        lab.quiet(&lab.repo(), &["queue", "run"])["running"] == false
-    });
+    lab.settle();
 }
 
 fn state(lab: &Lab, change: &str) -> Value {

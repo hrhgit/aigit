@@ -302,16 +302,16 @@ fn concurrent_rule_switch_cannot_poison_merges_cache_and_old_table_migrates() {
     );
 
     // Landing w1 then w2_change under R2 must succeed cleanly.
-    lab.ok(&w1, &["land", "--no-wait"]);
-    lab.ok(&repo, &["queue", "run"]);
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    lab.settle();
     let enq = lab.request(serde_json::json!({
         "op": "enqueue",
         "change": w2_change,
         "version": w2_commit,
     }));
     assert_eq!(enq.code, 0, "{}", enq.out);
-    lab.ok(&repo, &["queue", "run"]);
-    let shown = lab.ok(&repo, &["show", w2_change]);
+    lab.settle();
+    let shown = lab.quiet(&repo, &["show", w2_change]);
     assert_eq!(shown["queue"]["state"], "landed", "{shown}");
 
     // Old center migration: downgrade `merges` to pre-#6 layout without `rules` column and reset user_version.

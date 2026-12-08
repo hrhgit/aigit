@@ -261,9 +261,9 @@ impl Lab {
             .unwrap()
     }
 
-    /// The id of the change a work directory is working on.
+    /// The id of the change a work directory is working on (read-only; never starts a runner).
     pub fn change(&self, dir: &Path) -> String {
-        self.ok(dir, &["status"])["status"]["change"]["id"]
+        self.quiet(dir, &["status"])["status"]["change"]["id"]
             .as_str()
             .unwrap_or("")
             .to_string()
@@ -302,7 +302,7 @@ impl Lab {
     }
 
     pub fn events(&self) -> Vec<Value> {
-        self.ok(&self.repo(), &["events", "--limit", "100000"])["events"]
+        self.quiet(&self.repo(), &["events", "--limit", "100000"])["events"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -314,7 +314,7 @@ impl Lab {
     }
 
     pub fn entries(&self) -> Vec<Value> {
-        self.ok(&self.repo(), &["queue", "ls", "--all"])["entries"]
+        self.quiet(&self.repo(), &["queue", "ls", "--all"])["entries"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -358,7 +358,7 @@ impl Lab {
     /// enqueued later with `AIGIT_NO_RUNNER=1`.
     pub fn settle(&self) {
         self.wait_until("the queue to drain", || {
-            self.ok(&self.repo(), &["queue", "run"])["running"] == false
+            self.quiet(&self.repo(), &["queue", "run"])["running"] == false
         });
         assert!(
             self.wait_locks_free(
@@ -426,9 +426,9 @@ pub fn parents(lab: &Lab, commit: &str) -> Vec<String> {
     said.split(' ').map(str::to_string).collect()
 }
 
-/// How the two stand, as any command run in `dir` reports it.
+/// How the two stand, as any command run in `dir` reports it (never starts a runner).
 pub fn mirror(lab: &Lab, dir: &Path) -> Value {
-    lab.ok(dir, &["status"])["mirror"].clone()
+    lab.quiet(dir, &["status"])["mirror"].clone()
 }
 
 pub fn moves_of_main(lab: &Lab) -> Vec<Value> {

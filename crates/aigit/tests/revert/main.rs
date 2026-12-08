@@ -23,7 +23,7 @@ fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {
 }
 
 fn show(lab: &Lab, change: &str) -> Value {
-    lab.ok(&lab.repo(), &["show", change])
+    lab.quiet(&lab.repo(), &["show", change])
 }
 
 fn revert(lab: &Lab, req: Value) -> Value {
@@ -35,7 +35,7 @@ fn revert(lab: &Lab, req: Value) -> Value {
 }
 
 fn run(lab: &Lab) {
-    lab.ok(&lab.repo(), &["queue", "run"]);
+    lab.settle();
 }
 
 #[test]
@@ -334,8 +334,7 @@ fn a_revert_asked_for_before_the_directory_ends_the_change_is_kept() {
     assert_eq!(synced["closed"], "landed", "{synced}");
     let id = r["entry"].as_i64().unwrap();
     assert_eq!(lab.entry(id)["state"], "queued");
-    // Looking at the queue started a runner for it: wait for whichever works it.
-    lab.settle();
+    run(&lab);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.main_line("f.txt", 2), "2");
 }
