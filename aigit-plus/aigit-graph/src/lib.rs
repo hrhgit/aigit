@@ -10,6 +10,7 @@ pub mod graph;
 pub mod model;
 pub mod parse;
 pub mod query;
+pub mod scoped;
 
 pub use aigit_plugin_kit::{Error, Result, err};
 pub use git::Repo;
