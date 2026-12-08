@@ -148,7 +148,7 @@
 | `aigit-upstream.ssh` | `ssh` | 连服务器的命令，照 `GIT_SSH_COMMAND` |
 | `aigit-upstream.alarmAfter` | 300 | 连不上超过这么多秒记一条警报 |
 
-**测试。** `aigit-plus/aigit-upstream/tests/`，都是默认级：`flow.rs`（1、2、3、8）、`offline_main.rs`（5、6）、`mailbox.rs`（7 和 `dir_gone`、`dir_unknown`）、`daemon.rs`（11 的“一两秒内到”，重连和警报，被告诉事件时自己起来）。`sim/` 是模拟：服务器那一端（`Server::handle`）和几台机器的本机这一边（`Machine::pass`）在一个进程里，之间是假网络 `sim/net.rs`，按种子丢请求、丢回答、重复、延迟后打乱次序送到、git 推拉失败、断网、同步做到第几步时杀掉。`sim/invariants.rs` 查 Lean 模型（`formal/`）的四条：已落地只由服务器产生（本机主干都在服务器主干的历史里）、本机主干只快进、信每条最多跑一次且稳定后恰好一次、落地请求不丢不重（服务器为一个本机请求最多排一次，稳定后本机请求都有结果、和服务器对得上）。确定的 4、9、10 也在这里。随机场景默认级跑一个种子 30 步两台机器，全量级（`AIGIT_TEST_LONG=1`）12 个种子 60 步三台机器；出错时打印种子，`UPSTREAM_SIM_SEED=<种子>` 重放，`UPSTREAM_SIM_TRACE=1` 打印每一步。
+**测试。** `aigit-plus/aigit-upstream/tests/`，都是默认级：`flow.rs`（1、2、3、8）、`offline_main.rs`（5、6）、`mailbox.rs`（7 和 `dir_gone`、`dir_unknown`）、`daemon.rs`（11 的“一两秒内到”，重连和警报，被告诉事件时自己起来）、`ssh.rs`（`主机:路径` 的远端经 `aigit-upstream.ssh`，连服务器和 git 推拉都经过它）。`sim/` 是模拟：服务器那一端（`Server::handle`）和几台机器的本机这一边（`Machine::pass`）在一个进程里，之间是假网络 `sim/net.rs`，按种子丢请求、丢回答、重复、延迟后打乱次序送到、git 推拉失败、断网、同步做到第几步时杀掉。`sim/invariants.rs` 查 Lean 模型（`formal/`）的四条：已落地只由服务器产生（本机主干都在服务器主干的历史里）、本机主干只快进、信每条最多跑一次且稳定后恰好一次、落地请求不丢不重（服务器为一个本机请求最多排一次，稳定后本机请求都有结果、和服务器对得上）。确定的 4、9、10 也在这里。随机场景默认级跑一个种子 30 步两台机器，全量级（`AIGIT_TEST_LONG=1`）12 个种子 60 步三台机器；出错时打印种子，`UPSTREAM_SIM_SEED=<种子>` 重放，`UPSTREAM_SIM_TRACE=1` 打印每一步。
 
 量到的数（9，默认级是每台 4 个改动）：一次闲着的同步问 3 句，不随改动数变；三台机器各 4 个新改动时两遍同步共 54 句、上行约 6.6 KB、下行约 70–110 KB，下行大头是服务器 `show` 的回答（带着全部版本）。
 
