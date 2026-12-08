@@ -212,9 +212,31 @@ fn unreadable_state_starts_over() {
     let dir = lab.repo().join(".git/aigit/bigfile");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("state.json"), "{trunc").unwrap();
-    let st = lab.status();
-    assert!(st["recovered"].is_i64(), "{st}");
+
+    // 只读 status 不能改动磁盘，也不能让下一次读丢掉 recovered。
+    let st1 = lab.status();
+    assert!(st1["recovered"].is_i64(), "{st1}");
+    assert!(
+        dir.join("state.json").exists(),
+        "只读 status 不应移走 state.json"
+    );
+    assert!(
+        !dir.join("state.json.bad").exists(),
+        "只读 status 不应创建 state.json.bad"
+    );
+    let st2 = lab.status();
+    assert!(st2["recovered"].is_i64(), "重复只读不应丢失 recovered：{st2}");
+    assert!(!dir.join("state.json.bad").exists());
+
+    // 只有持 state.lock 的写路径（on-event）才隔离坏文件并落盘 recovered。
+    lab.on_event(&[]);
     assert!(dir.join("state.json.bad").exists());
+    assert!(dir.join("state.json").exists());
+    let st3 = lab.status();
+    assert!(
+        st3["recovered"].is_i64(),
+        "写路径落盘后 status 仍应看到 recovered：{st3}"
+    );
 }
 
 #[test]

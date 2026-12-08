@@ -132,7 +132,7 @@ impl Locked {
     }
 }
 
-/// 拿锁、读出来。
+/// 拿锁、读出来。读不出来时在持锁下挪成 `state.json.bad` 并立刻写回 `recovered`。
 pub fn lock(repo: &Repo) -> Result<Locked> {
     fs::create_dir_all(&repo.state_dir)?;
     let lock = File::options()
@@ -141,15 +141,24 @@ pub fn lock(repo: &Repo) -> Result<Locked> {
         .truncate(false)
         .open(repo.state_dir.join(LOCK))?;
     lock.lock()?;
-    Ok(Locked {
-        state: read(repo)?,
+    let (state, quarantined) = load(repo, true)?;
+    let locked = Locked {
+        state,
         repo: repo.clone(),
         _lock: lock,
-    })
+    };
+    if quarantined {
+        locked.save()?;
+    }
+    Ok(locked)
 }
 
-/// 只读：不拿锁（换上是整份的），读不出来时当成空的。
+/// 只读：不拿锁（换上是整份的），也不改动磁盘；读不出来时当成空的。
 pub fn read(repo: &Repo) -> Result<State> {
+    Ok(load(repo, false)?.0)
+}
+
+fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     let path = repo.state_dir.join(FILE);
     let fresh = |recovered| State {
         format: FORMAT,
@@ -158,14 +167,16 @@ pub fn read(repo: &Repo) -> Result<State> {
     };
     let bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh(None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh(None), false)),
         Err(e) => return Err(e.into()),
     };
     match serde_json::from_slice::<State>(&bytes) {
-        Ok(s) if s.format == FORMAT => Ok(s),
+        Ok(s) if s.format == FORMAT => Ok((s, false)),
         _ => {
-            let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
-            Ok(fresh(Some(crate::now())))
+            if quarantine {
+                let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
+            }
+            Ok((fresh(Some(crate::now())), true))
         }
     }
 }
