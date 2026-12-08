@@ -35,8 +35,8 @@ struct Inner {
     state: Arc<String>,
     clients: Vec<(u64, Sender<Msg>)>,
     next_client: u64,
-    poked: bool,
-    /// 有事件或刷新时间到了，但当时 0 个页面连着而跳过；下次有请求/连接时按需补刷一次。
+    /// 有事件敲门（`poke`）还没被拿数据线程刷掉：有页面连着时叫醒它刷，0 个页面连着时留给
+    /// 下次页面连上来或查 `/api/state` 时补刷。
     dirty: bool,
     /// 有 HTTP/SSE 请求在等一次按需刷新。
     demand: bool,
@@ -82,7 +82,6 @@ impl Hub {
                 state: Arc::new(state.to_string()),
                 clients: vec![],
                 next_client: 1,
-                poked: false,
                 dirty: false,
                 demand: false,
                 round_gen: 0,
@@ -151,17 +150,15 @@ impl Hub {
         (inner.seq, inner.clients.len())
     }
 
-    /// 有新事件了（`on-event` 敲门）：有页面连着就叫醒拿数据的线程；0 个页面连着只记脏，
+    /// 有新事件了（`on-event` 敲门）：统一记脏；有页面连着就叫醒拿数据的线程，0 个页面连着时
     /// 等有页面连上来或查 `/api/state` 时再按需刷。
     pub fn poke(&self) {
         let mut inner = self.lock();
         if inner.stopped {
             return;
         }
-        if inner.clients.is_empty() {
-            inner.dirty = true;
-        } else {
-            inner.poked = true;
+        inner.dirty = true;
+        if !inner.clients.is_empty() {
             self.wake.notify_all();
         }
     }
@@ -177,70 +174,74 @@ impl Hub {
 
     /// 拿数据的线程：一直跑到被叫停。
     pub fn run(self: &Arc<Self>, mut cache: Cache) {
-        loop {
-            let immediate = {
-                let mut inner = self.lock();
-                loop {
-                    if inner.stopped {
-                        return;
-                    }
-                    if inner.demand {
-                        break true;
-                    }
-                    if inner.poked && !inner.clients.is_empty() {
-                        break false;
-                    }
-                    if inner.clients.is_empty() {
-                        inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
-                    } else if let Some(d) = self.refresh {
-                        let (guard, timeout) = self
-                            .wake
-                            .wait_timeout(inner, d)
-                            .unwrap_or_else(|e| e.into_inner());
-                        inner = guard;
-                        if timeout.timed_out() && !inner.clients.is_empty() && !inner.stopped {
-                            break true;
-                        }
-                    } else {
-                        inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
-                    }
+        while self.wait_for_round() {
+            self.round(&mut cache);
+            self.finish_round();
+        }
+    }
+
+    fn finish_round(&self) {
+        let mut inner = self.lock();
+        inner.refreshed_at = Instant::now();
+        inner.round_gen += 1;
+        self.done.notify_all();
+    }
+
+    /// 等到该刷一轮时清掉标记并返回 `true`；服务被叫停时返回 `false`。
+    fn wait_for_round(&self) -> bool {
+        let immediate = {
+            let mut inner = self.lock();
+            loop {
+                if inner.stopped {
+                    return false;
                 }
-            };
-            if !immediate {
-                let mut inner = self.lock();
-                let deadline = Instant::now() + SETTLE;
-                while !inner.stopped && !inner.demand {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    let (guard, _) = self
+                if inner.demand {
+                    break true;
+                }
+                if inner.dirty && !inner.clients.is_empty() {
+                    break false;
+                }
+                if inner.clients.is_empty() {
+                    inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
+                } else if let Some(d) = self.refresh {
+                    let (guard, timeout) = self
                         .wake
-                        .wait_timeout(inner, left)
+                        .wait_timeout(inner, d)
                         .unwrap_or_else(|e| e.into_inner());
                     inner = guard;
-                }
-                if inner.stopped {
-                    return;
+                    if timeout.timed_out() && !inner.clients.is_empty() && !inner.stopped {
+                        break true;
+                    }
+                } else {
+                    inner = self.wake.wait(inner).unwrap_or_else(|e| e.into_inner());
                 }
             }
-            {
-                let mut inner = self.lock();
-                if inner.stopped {
-                    return;
+        };
+        if !immediate {
+            let mut inner = self.lock();
+            let deadline = Instant::now() + SETTLE;
+            while !inner.stopped && !inner.demand {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
                 }
-                inner.poked = false;
-                inner.dirty = false;
-                inner.demand = false;
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(inner, left)
+                    .unwrap_or_else(|e| e.into_inner());
+                inner = guard;
             }
-            self.round(&mut cache);
-            {
-                let mut inner = self.lock();
-                inner.refreshed_at = Instant::now();
-                inner.round_gen += 1;
-                self.done.notify_all();
+            if inner.stopped {
+                return false;
             }
         }
+        let mut inner = self.lock();
+        if inner.stopped {
+            return false;
+        }
+        inner.dirty = false;
+        inner.demand = false;
+        true
     }
 
     /// 读新事件、推出去，再重新整理总览。
@@ -280,14 +281,12 @@ impl Hub {
         inner.clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
     }
 
-    /// 一个页面连上来推送：先补上 `since` 之后的事件，再给现在的总览，然后有什么推什么。
-    pub fn stream(&self, stream: &mut TcpStream, since: Option<i64>) -> io::Result<()> {
-        self.ensure_fresh();
+    fn register_client(&self) -> Option<(ClientGuard<'_>, Receiver<Msg>, i64, Arc<String>)> {
         let (tx, rx) = channel();
-        let (client_id, seq, state) = {
+        let (id, seq, state) = {
             let mut inner = self.lock();
             if inner.stopped {
-                return Ok(());
+                return None;
             }
             let id = inner.next_client;
             inner.next_client += 1;
@@ -298,9 +297,14 @@ impl Hub {
             }
             (id, inner.seq, inner.state.clone())
         };
-        let _guard = ClientGuard {
-            hub: self,
-            id: client_id,
+        Some((ClientGuard { hub: self, id }, rx, seq, state))
+    }
+
+    /// 一个页面连上来推送：先补上 `since` 之后的事件，再给现在的总览，然后有什么推什么。
+    pub fn stream(&self, stream: &mut TcpStream, since: Option<i64>) -> io::Result<()> {
+        self.ensure_fresh();
+        let Some((_guard, rx, seq, state)) = self.register_client() else {
+            return Ok(());
         };
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
                     Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: keep-alive\r\n\r\n";
@@ -418,4 +422,100 @@ fn strip_time(v: &Value) -> Value {
         obj.remove("time");
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aigit_plugin_kit::git::Git;
+    use std::path::PathBuf;
+
+    fn test_hub(refresh: Option<Duration>) -> Arc<Hub> {
+        let source = Source {
+            cwd: PathBuf::new(),
+            git: Git {
+                common_dir: PathBuf::new(),
+                data_dir: PathBuf::new(),
+                config_error: None,
+            },
+            timeout: Duration::from_secs(1),
+            landings: 1,
+        };
+        Arc::new(Hub {
+            source,
+            refresh,
+            inner: Mutex::new(Inner {
+                seq: 0,
+                state: Arc::new("{}".to_string()),
+                clients: vec![],
+                next_client: 1,
+                dirty: false,
+                demand: false,
+                round_gen: 0,
+                refreshed_at: Instant::now(),
+                stopped: false,
+            }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+        })
+    }
+
+    /// 回归 #35：0 客户端时 `stream()` 刚过 `ensure_fresh()`、`poke()` 进来只记了脏，
+    /// 随后客户端注册进来并唤醒拿数据线程；即使 `refresh = 0`（无周期轮询）也不能永久卡住。
+    #[test]
+    fn poke_between_ensure_fresh_and_stream_register_wakes_runner() {
+        let hub = test_hub(None);
+        let (done_tx, done_rx) = channel();
+        let runner = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let ran = hub.wait_for_round();
+                let _ = done_tx.send(ran);
+            })
+        };
+        // 让拿数据线程先睡在 wait 上，再复现 ensure_fresh 返回 -> poke -> register_client 的交错。
+        std::thread::sleep(Duration::from_millis(30));
+        hub.ensure_fresh();
+        hub.poke();
+        let _client = hub.register_client().expect("client registered");
+        let woke = done_rx.recv_timeout(Duration::from_secs(2));
+        hub.stop();
+        runner.join().unwrap();
+        assert_eq!(
+            woke,
+            Ok(true),
+            "poke 之后连上来的客户端应唤醒拿数据线程刷新"
+        );
+    }
+
+    /// 有客户端时来了 `poke()`、最后一个客户端在刷新开始前断开，之后的 `ensure_fresh()`
+    /// 仍须看到未刷的变化并按需刷新。
+    #[test]
+    fn poke_before_last_client_leaves_triggers_ensure_fresh() {
+        let hub = test_hub(None);
+        {
+            let _client = hub.register_client().expect("client registered");
+            hub.poke();
+        }
+        let (done_tx, done_rx) = channel();
+        let runner = {
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                let ran = hub.wait_for_round();
+                if ran {
+                    hub.finish_round();
+                }
+                let _ = done_tx.send(ran);
+            })
+        };
+        let fresh = {
+            let hub = hub.clone();
+            std::thread::spawn(move || hub.ensure_fresh())
+        };
+        let woke = done_rx.recv_timeout(Duration::from_secs(2));
+        hub.stop();
+        runner.join().unwrap();
+        fresh.join().unwrap();
+        assert_eq!(woke, Ok(true), "客户端断开后遗留的 poke 应触发按需刷新");
+    }
 }

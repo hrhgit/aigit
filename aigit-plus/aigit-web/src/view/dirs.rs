@@ -18,6 +18,8 @@ enum MachineKey {
 pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
     let agent = ctx.plugin("agent");
     let mut local_machine: Option<String> = ctx.raw.machine.clone();
+    // 过渡兼容：旧版内核 `{"op":"main"}` 未返回 `machine` 时从本机改动的 `show.dir.machine` 反推；
+    // 确认不再兼容不返回 `main.machine` 的旧内核后可删除。
     if local_machine.is_none() {
         for show in ctx.raw.shows.values().flatten() {
             if show["dir"]["gone"].is_boolean()
