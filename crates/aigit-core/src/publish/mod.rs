@@ -90,7 +90,7 @@ pub(crate) fn prepare_publish(
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
     store.git.update_ref(&version_ref, &commit, None)?;
     let machine = store.machine_id()?;
-    let merge_rules = store.merge_rules_fingerprint()?;
+    let merge_rules = store.merge_rules_synced()?;
     Ok(PreparedPublish {
         change: change.to_string(),
         commit,

@@ -157,7 +157,7 @@ pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
 /// Everything a work directory wants to know about its change.
 pub fn status(store: &Store, change: &str) -> Result<Value> {
     let machine = store.machine_id()?;
-    let merge_rules = store.merge_rules_fingerprint()?;
+    let merge_rules = store.merge_rules_synced()?;
     status_in(&store.db, change, &machine, &merge_rules)
 }
 

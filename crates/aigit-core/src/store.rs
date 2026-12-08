@@ -101,8 +101,9 @@ CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
 CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
-  base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL,
-  conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(base, ours, theirs));
+  rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
+  tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
+  PRIMARY KEY(rules, base, ours, theirs));
 CREATE TABLE IF NOT EXISTS origins(change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
@@ -845,6 +846,8 @@ impl Store {
         }
         db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
         db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
+        trim_cache(db, "merges", MAX_CACHE_ROWS)?;
+        trim_cache(db, "diffs", MAX_CACHE_ROWS)?;
         meta_set(db, "last_main", &seen.main)?;
         mark_stale(db, "")?;
         Ok(true)
@@ -932,6 +935,23 @@ impl Store {
     pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
         Ok(self.changed(a, b)?.into_iter().map(|(p, _)| p).collect())
     }
+}
+
+/// Maximum rows kept in each recomputable cache table (`merges`, `diffs`).
+const MAX_CACHE_ROWS: i64 = 50_000;
+
+fn trim_cache(db: &Connection, table: &str, max_rows: i64) -> Result<()> {
+    let count: i64 = db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+    if count > max_rows {
+        let drop_n = count - max_rows;
+        db.execute(
+            &format!(
+                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY time ASC LIMIT ?1)"
+            ),
+            [drop_n],
+        )?;
+    }
+    Ok(())
 }
 
 /// How long SQLite's log may grow before it is folded into the database.

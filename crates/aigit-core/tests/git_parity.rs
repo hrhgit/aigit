@@ -452,10 +452,20 @@ fn merge_rules_matches_between_library_and_program() {
     );
     assert_eq!(lib.started(), 0);
 
-    // Mixed casing, dotted subsection, quoted/escaped multiline values, overrides, empty value, info/attributes.
+    // Mixed casing, dotted subsection, quoted/escaped multiline values, overrides, empty value,
+    // diff/core merge-affecting keys, info/attributes, and core.attributesFile.
+    let global_attrs = repo.root.join("global-attrs");
+    fs::write(&global_attrs, "*.bin binary\nf.txt merge=union\n").unwrap();
     let cfg = repo.dir().join(".git/config");
     let existing = fs::read_to_string(&cfg).unwrap();
-    let extra = "\n[MERGE]\n\tDefault = first\n\tconflictStyle = zdiff3\n\tverbosity =\n[merge]\n\tdefault = My.Driver\n[merge \"My.Driver\"]\n\tDriver = my-tool \"%A\" \"%O\" \"%B\"\n\tName = \"line1\\nline2\"\n";
+    let extra = format!(
+        "\n[MERGE]\n\tDefault = first\n\tconflictStyle = zdiff3\n\tverbosity =\n\
+         [merge]\n\tdefault = My.Driver\n\
+         [merge \"My.Driver\"]\n\tDriver = my-tool \"%A\" \"%O\" \"%B\"\n\tName = \"line1\\nline2\"\n\
+         [DIFF]\n\tRenames = false\n\tRenameLimit = 42\n\tAlgorithm = histogram\n\
+         [CORE]\n\tAutoCRLF = input\n\tEOL = lf\n\tAttributesFile = {}\n",
+        global_attrs.display()
+    );
     fs::write(&cfg, format!("{existing}{extra}")).unwrap();
     let attrs = repo.dir().join(".git/info/attributes");
     fs::create_dir_all(attrs.parent().unwrap()).unwrap();
@@ -472,6 +482,23 @@ fn merge_rules_matches_between_library_and_program() {
         before,
         "canonical merge rules read inside gix"
     );
+
+    // Mutating global attributes file changes merge_rules in both gix and CLI.
+    fs::write(&global_attrs, "*.bin binary\nf.txt -merge\n").unwrap();
+    lib.rest();
+    program.rest();
+    let lib_rules2 = lib.merge_rules(true).unwrap();
+    assert_ne!(lib_rules2, lib_rules);
+    assert_eq!(lib_rules2, program.merge_rules(true).unwrap());
+
+    // Empty `core.attributesFile` disables global attributes file cleanly.
+    let cur = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{cur}\n[core]\n\tattributesFile =\n")).unwrap();
+    lib.rest();
+    program.rest();
+    let lib_rules3 = lib.merge_rules(true).unwrap();
+    assert_ne!(lib_rules3, lib_rules2);
+    assert_eq!(lib_rules3, program.merge_rules(true).unwrap());
 
     // Implicit valueless key falls back to git and still matches identically.
     let cur = fs::read_to_string(&cfg).unwrap();

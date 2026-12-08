@@ -76,34 +76,29 @@ impl Git {
         Ok(Merge { tree, conflicts })
     }
 
-    /// What decides how files are merged besides the three trees: the
-    /// `merge.*` configuration (drivers, `merge.default`) and the
-    /// repository's `info/attributes`, in a single canonical format identical
-    /// across `gix` and `git` CLI. Remembered merges hold while it is the same
-    /// (`merges.rs`). `None`: the library cannot say, and `ask` is false, so
-    /// no git is started for it.
+    /// What decides how files are merged besides the three trees: `merge.*`,
+    /// `diff.renames`, `diff.renameLimit`, `diff.algorithm`, `core.autocrlf`,
+    /// `core.eol`, `core.attributesFile`, the repository's `info/attributes`,
+    /// and the active global attributes file, in a single canonical format
+    /// identical across `gix` and `git` CLI. Remembered merges hold while it
+    /// is the same (`merges.rs`). `None`: the library cannot say, and `ask` is
+    /// false, so no git is started for it.
     pub fn merge_rules(&self, ask: bool) -> Result<Option<String>> {
         if let Some(cached) = self.lib.lock().unwrap().merge_rules.get(&self.work) {
             return Ok(Some(cached.clone()));
         }
-        let entries = match self.inside(|lib| lib.config_entries("merge")) {
+        const PATTERN: &str = r"^(merge\.|diff\.(renames|renamelimit|algorithm)$|core\.(autocrlf|eol|attributesfile)$)";
+        let entries = match self.inside(|lib| lib.merge_rule_config()) {
             Some(entries) => entries,
             None if ask => {
-                let out = self.exec(
-                    &["config", "--null", "--get-regexp", r"^merge\."],
-                    &[],
-                    None,
-                )?;
+                let out = self.exec(&["config", "--null", "--get-regexp", PATTERN], &[], None)?;
                 match out.code {
                     0 => parse_null_config(&out.stdout),
                     1 => vec![],
                     _ => {
                         return err(
                             "git",
-                            format!(
-                                "git config --get-regexp ^merge\\. 失败：{}",
-                                out.stderr.trim()
-                            ),
+                            format!("git config --get-regexp 失败：{}", out.stderr.trim()),
                         );
                     }
                 }
@@ -114,6 +109,11 @@ impl Git {
         for (k, v) in entries {
             effective.insert(k, v);
         }
+        let Some(global_attrs) =
+            resolve_global_attributes(self, effective.get("core.attributesfile"), ask)?
+        else {
+            return Ok(None);
+        };
         let mut rules = String::new();
         for (k, v) in effective {
             rules.push_str(&k);
@@ -125,6 +125,12 @@ impl Git {
         }
         rules.push_str("\n--\n");
         if let Ok(bytes) = std::fs::read(self.common.join("info").join("attributes")) {
+            rules.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        rules.push_str("\n--global--\n");
+        if let Some(path) = global_attrs
+            && let Ok(bytes) = std::fs::read(path)
+        {
             rules.push_str(&String::from_utf8_lossy(&bytes));
         }
         self.lib
@@ -171,6 +177,73 @@ impl Git {
         };
         let parents: Vec<&str> = parent.into_iter().collect();
         self.commit_tree(tree, &parents, "aigit merge input\n", &who, 1_000_000_000)
+    }
+}
+
+/// Resolve the active global attributes file path the same way git does:
+/// `core.attributesFile` (with `~` expansion; empty string disables it), or
+/// `$XDG_CONFIG_HOME/git/attributes`, or `$HOME/.config/git/attributes`.
+/// Outer `None` means `~user/` needs `git config --path` and `ask` is false.
+fn resolve_global_attributes(
+    git: &Git,
+    configured: Option<&Option<String>>,
+    ask: bool,
+) -> Result<Option<Option<std::path::PathBuf>>> {
+    match configured {
+        Some(Some(raw)) => {
+            if raw.is_empty() {
+                return Ok(Some(None));
+            }
+            match crate::platform::expand_tilde(raw) {
+                crate::platform::TildePath::Home(expanded) => Ok(Some(expanded)),
+                crate::platform::TildePath::Plain => {
+                    let path = std::path::PathBuf::from(raw);
+                    if path.is_absolute() {
+                        Ok(Some(Some(path)))
+                    } else {
+                        Ok(Some(Some(
+                            git.work.as_deref().unwrap_or(&git.common).join(path),
+                        )))
+                    }
+                }
+                crate::platform::TildePath::OtherUser => {
+                    if !ask {
+                        return Ok(None);
+                    }
+                    let out = git.exec(
+                        &["config", "--path", "--get", "core.attributesFile"],
+                        &[],
+                        None,
+                    )?;
+                    match out.code {
+                        0 => {
+                            let s = out.stdout.trim_end_matches(['\n', '\r']);
+                            Ok(Some((!s.is_empty()).then(|| std::path::PathBuf::from(s))))
+                        }
+                        1 => Ok(Some(None)),
+                        _ => err(
+                            "git",
+                            format!(
+                                "git config --path core.attributesFile 失败：{}",
+                                out.stderr.trim()
+                            ),
+                        ),
+                    }
+                }
+            }
+        }
+        Some(None) => Ok(Some(None)),
+        None => {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return Ok(Some(Some(
+                    std::path::PathBuf::from(xdg).join("git").join("attributes"),
+                )));
+            }
+            Ok(Some(
+                crate::platform::home_dir()
+                    .map(|h| h.join(".config").join("git").join("attributes")),
+            ))
+        }
     }
 }
 

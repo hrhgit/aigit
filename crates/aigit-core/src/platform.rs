@@ -23,6 +23,41 @@ pub fn username() -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
+/// The user's home directory as git resolves `~` and default XDG config files.
+pub fn home_dir() -> Option<PathBuf> {
+    imp::home_dir()
+}
+
+/// Outcome of expanding a git pathname that may start with `~`.
+pub enum TildePath {
+    /// Does not start with `~`.
+    Plain,
+    /// Starts with `~` or `~/` (expanded with `home_dir()`, or `None` if unset).
+    Home(Option<PathBuf>),
+    /// Starts with `~user/...`, which needs git's own pathname expansion.
+    OtherUser,
+}
+
+/// Expand a leading `~` or `~/` (and `~\` on Windows) against `home_dir()`.
+pub fn expand_tilde(raw: &str) -> TildePath {
+    if !raw.starts_with('~') {
+        return TildePath::Plain;
+    }
+    if raw == "~" {
+        return TildePath::Home(home_dir());
+    }
+    let after = &raw[1..];
+    let rest = after
+        .strip_prefix('/')
+        .or_else(|| cfg!(windows).then(|| after.strip_prefix('\\')).flatten());
+    match rest {
+        Some(rest) => {
+            TildePath::Home(home_dir().map(|h| if rest.is_empty() { h } else { h.join(rest) }))
+        }
+        None => TildePath::OtherUser,
+    }
+}
+
 /// This machine's hostname, if the operating system gives a usable one.
 pub fn hostname() -> Option<String> {
     imp::hostname()
@@ -176,6 +211,11 @@ mod imp {
     }
     pub fn git_program() -> std::path::PathBuf {
         "git".into()
+    }
+    pub fn home_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
     }
     pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
         Ok(path.as_bytes().to_vec())
@@ -349,6 +389,13 @@ mod imp {
             return String::from_utf16(&buf[..size as usize]).ok();
         }
         std::env::var("COMPUTERNAME").ok()
+    }
+    pub fn home_dir() -> Option<PathBuf> {
+        ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .find(|v| !v.is_empty())
+            .map(PathBuf::from)
     }
 }
 

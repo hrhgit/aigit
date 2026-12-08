@@ -424,6 +424,30 @@ impl Inside {
         Some(entries)
     }
 
+    /// Config entries that govern `git merge-tree` results (`merge.*`,
+    /// `diff.renames`, `diff.renameLimit`, `diff.algorithm`, `core.autocrlf`,
+    /// `core.eol`, `core.attributesFile`), matching `git config --null --get-regexp`.
+    pub(crate) fn merge_rule_config(&self) -> Option<Vec<(String, Option<String>)>> {
+        let mut entries = self.config_entries("merge")?;
+        for (k, v) in self.config_entries("diff")? {
+            if matches!(
+                k.as_str(),
+                "diff.renames" | "diff.renamelimit" | "diff.algorithm"
+            ) {
+                entries.push((k, v));
+            }
+        }
+        for (k, v) in self.config_entries("core")? {
+            if matches!(
+                k.as_str(),
+                "core.autocrlf" | "core.eol" | "core.attributesfile"
+            ) {
+                entries.push((k, v));
+            }
+        }
+        Some(entries)
+    }
+
     /// Whether the repository has no work tree of its own (`core.bare`).
     /// `None`: not known from here.
     pub(crate) fn bare(&self) -> Option<bool> {

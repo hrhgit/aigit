@@ -24,6 +24,13 @@ enum Step {
         col: &'static str,
         decl: &'static str,
     },
+    /// Rebuild a recomputable cache table when an older center lacks `col`
+    /// (e.g. changing its PRIMARY KEY, which SQLite `ALTER TABLE` cannot do).
+    RebuildCache {
+        table: &'static str,
+        col: &'static str,
+        ddl: &'static str,
+    },
 }
 
 const fn col(table: &'static str, col: &'static str, decl: &'static str) -> Step {
@@ -53,6 +60,18 @@ const STEPS: &[Step] = &[
     // 2026-12-10: `queue.request_id`, the request that put an entry in line
     // (`docs/core/merge.md`, "排队和落地").
     col("queue", "request_id", "TEXT"),
+    // 2026-12-08: `merges.rules` in PRIMARY KEY so concurrent merge-rule
+    // switches cannot poison cached merges across rules (#6).
+    Step::RebuildCache {
+        table: "merges",
+        col: "rules",
+        ddl: "DROP TABLE IF EXISTS merges;
+              CREATE TABLE merges(
+                rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
+                tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
+                PRIMARY KEY(rules, base, ours, theirs));
+              CREATE INDEX IF NOT EXISTS merges_time ON merges(time);",
+    },
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -60,6 +79,12 @@ fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
         match step {
             Step::Column { table, col, decl } => {
                 for part in ["col", *table, *col, *decl] {
+                    h = fnv_more(h, part.as_bytes());
+                    h = fnv_more(h, b"\0");
+                }
+            }
+            Step::RebuildCache { table, col, ddl } => {
+                for part in ["rebuild", *table, *col, *ddl] {
                     h = fnv_more(h, part.as_bytes());
                     h = fnv_more(h, b"\0");
                 }
@@ -74,11 +99,14 @@ pub(crate) fn hash_steps(h: u64) -> u64 {
     hash_slice(h, STEPS)
 }
 
+fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
+    Ok(db.query_row(&sql, [col], |r| r.get(0))?)
+}
+
 /// Add `col` to `table` unless it has it.
 fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
-    let has: bool = db.query_row(&sql, [col], |r| r.get(0))?;
-    if !has {
+    if !has_column(db, table, col)? {
         db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
     }
     Ok(())
@@ -91,6 +119,11 @@ pub(crate) fn columns(db: &Connection) -> Result<()> {
     for step in STEPS {
         match step {
             Step::Column { table, col, decl } => ensure_column(&tx, table, col, decl)?,
+            Step::RebuildCache { table, col, ddl } => {
+                if !has_column(&tx, table, col)? {
+                    tx.execute_batch(ddl)?;
+                }
+            }
         }
     }
     tx.commit()?;
@@ -117,6 +150,9 @@ mod tests {
                 Step::Column { table, col, decl } => {
                     extended.push(Step::Column { table, col, decl })
                 }
+                Step::RebuildCache { table, col, ddl } => {
+                    extended.push(Step::RebuildCache { table, col, ddl })
+                }
             }
         }
         extended.push(col("meta", "extra", "TEXT"));
@@ -129,7 +165,11 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         for step in STEPS {
-            let Step::Column { table, col, .. } = step;
+            let (table, col) = match step {
+                Step::Column { table, col, .. } | Step::RebuildCache { table, col, .. } => {
+                    (*table, *col)
+                }
+            };
             let sql =
                 format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
             let has: bool = db.query_row(&sql, [col], |r| r.get(0)).unwrap();
@@ -199,5 +239,26 @@ mod tests {
             res_plan.contains("SEARCH changes") && !res_plan.contains("SCAN changes"),
             "{res_plan}"
         );
+    }
+
+    #[test]
+    fn legacy_merges_without_rules_column_rebuilds_cleanly() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "DROP TABLE merges;
+             CREATE TABLE merges(
+               base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
+               tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
+               PRIMARY KEY(base, ours, theirs));
+             INSERT INTO merges VALUES('b','o','t','x','[]',1);",
+        )
+        .unwrap();
+        columns(&db).unwrap();
+        assert!(has_column(&db, "merges", "rules").unwrap());
+        let left: i64 = db
+            .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }
