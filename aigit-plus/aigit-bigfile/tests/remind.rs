@@ -305,3 +305,73 @@ fn remote_machine_dir_is_not_told_locally() {
     assert_eq!(held[0]["reason"], "no_dir", "{st}");
     assert_eq!(held[0]["dir"], serde_json::Value::Null, "{st}");
 }
+
+#[test]
+fn older_base_edit_does_not_clear_split_until_main_drops() {
+    let lab = Lab::new("older-base-split");
+    lab.mock_agent();
+    // 初始主干上 src/big.rs 有 950 行（默认上限 1000 行）。
+    let base_content = lines("line", 950);
+    lab.write(&lab.repo(), "src/big.rs", &base_content);
+    lab.git(&lab.repo(), &["add", "src/big.rs"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "seed 950 lines"]);
+    lab.aigit(&lab.repo(), &["--json", "status"]);
+    lab.deliver();
+    let seed_main = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    // B 在 950 行的基线上先改了 src/big.rs（开头加一行变成 951 行），
+    // 所以 A 落地时 B 会停在 950 行的旧基线上。
+    let b_content = format!("top 0\n{base_content}");
+    lab.write(&b, "src/big.rs", &b_content);
+
+    // A 把文件从 950 行撑到 1050 行并落地，收到拆分 --todo。
+    let a_content = format!("{base_content}{}", lines("extra", 100));
+    lab.publish(&a, "src/big.rs", &a_content);
+    lab.land(&a);
+    let splits = lab.tells(SPLIT);
+    assert_eq!(splits.len(), 1, "A 应收到拆分任务：{splits:?}");
+    assert!(splits[0].contains(&"--todo".to_string()), "{splits:?}");
+
+    // 确认 B 仍在 950 行的旧基线上，发布 951 行：A 的拆分任务不能被撤掉。
+    assert_eq!(
+        lab.git(&b, &["rev-parse", "HEAD"]),
+        seed_main,
+        "B 应停在 950 行的旧基线上"
+    );
+    lab.aigit(&b, &["--json", "publish"]);
+    lab.deliver();
+    let splits = lab.tells(SPLIT);
+    assert_eq!(
+        splits.len(),
+        1,
+        "旧基线上的 951 行发布不应撤掉 A 的拆分任务：{splits:?}"
+    );
+
+    // B 的 951 行改动落地合上主干后，主干是 1051 行，A 的拆分任务仍应保留。
+    lab.land(&b);
+    let splits = lab.tells(SPLIT);
+    assert_eq!(
+        splits.len(),
+        1,
+        "主干仍是 1051 行，A 的拆分任务仍应保留：{splits:?}"
+    );
+
+    // 主干降到 1000 行以内（这里通过外部 git 提交触发 main_advanced）：此时才撤掉 A 的拆分任务。
+    lab.write(&lab.repo(), "src/big.rs", &lines("line", 900));
+    lab.git(&lab.repo(), &["add", "src/big.rs"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "shrink on main"]);
+    lab.aigit(&lab.repo(), &["--json", "status"]);
+    lab.deliver();
+    let splits = lab.tells(SPLIT);
+    assert_eq!(
+        splits.len(),
+        2,
+        "主干降回上限以内后应撤掉拆分任务：{splits:?}"
+    );
+    assert!(
+        splits[1].contains(&"--clear".to_string()),
+        "应发 --clear：{splits:?}"
+    );
+}

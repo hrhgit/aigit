@@ -49,7 +49,15 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 rec.paths = look.paths.clone();
                 rec.crossed = look.crossed.clone();
                 let paths = look.paths.clone();
-                remind::split_done_elsewhere(repo, &cfg, &mut st.changes, &change, version, &paths);
+                remind::split_done_elsewhere(
+                    repo,
+                    &cfg,
+                    &mut st.changes,
+                    &change,
+                    base,
+                    version,
+                    &paths,
+                );
                 latest.insert(change, look);
                 hot::count_busy(st, &paths, day);
             }
@@ -75,6 +83,30 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                     crossed_at(repo, &cfg, st.changes.get(&change), version).unwrap_or_default();
                 if let Some(rec) = st.changes.get_mut(&change) {
                     remind::split_on_land(repo, &change, rec, &crossed);
+                }
+            }
+            "landed" => {
+                if let Some(main) = data["main"].as_str() {
+                    remind::split_done_on_main(
+                        repo,
+                        &cfg,
+                        &mut st.changes,
+                        Some(change.as_str()),
+                        None,
+                        main,
+                    );
+                }
+            }
+            "main_advanced" => {
+                if let Some(main) = data["to"].as_str() {
+                    remind::split_done_on_main(
+                        repo,
+                        &cfg,
+                        &mut st.changes,
+                        None,
+                        data["from"].as_str(),
+                        main,
+                    );
                 }
             }
             "closed" => {

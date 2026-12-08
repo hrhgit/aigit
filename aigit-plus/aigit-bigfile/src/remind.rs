@@ -176,12 +176,15 @@ fn clear_split(repo: &Repo, rec: &mut ChangeRec, path: &str) {
     }
 }
 
-/// 别的改动（包括已经关掉的）为撑过上限插的话：这一版把那个文件降到上限以内了，就撤掉。
+/// 别的改动（包括已经关掉的）为撑过上限插的话：这一版相对它自己的基线把那个文件
+/// 从超限降到上限以内了，就撤掉。
+#[allow(clippy::too_many_arguments)]
 pub fn split_done_elsewhere(
     repo: &Repo,
     cfg: &Config,
     recs: &mut BTreeMap<String, ChangeRec>,
     change: &str,
+    base: &str,
     version: &str,
     paths: &BTreeSet<String>,
 ) {
@@ -189,7 +192,44 @@ pub fn split_done_elsewhere(
         let done: Vec<String> = rec
             .live_splits()
             .filter(|(p, _)| paths.contains(*p))
-            .filter(|(p, _)| !still_over(repo, cfg, version, p))
+            .filter(|(p, _)| was_over(repo, cfg, base, p) && !still_over(repo, cfg, version, p))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in done {
+            clear_split(repo, rec, &path);
+        }
+    }
+}
+
+/// 主干推进到 `main`（`landed` 或 `main_advanced`）：主干上不再超限的文件，撤掉拆分任务。
+/// 还没关掉的改动（可能还在排队、尚未落地）只在主干从超限降到上限以内时撤掉。
+pub fn split_done_on_main(
+    repo: &Repo,
+    cfg: &Config,
+    recs: &mut BTreeMap<String, ChangeRec>,
+    landed_change: Option<&str>,
+    prev: Option<&str>,
+    main: &str,
+) {
+    if !recs.values().any(|r| r.live_splits().next().is_some()) {
+        return;
+    }
+    let parent;
+    let prev = match prev {
+        Some(p) => Some(p),
+        None => {
+            parent = repo.commit(&format!("{main}^1")).ok().flatten();
+            parent.as_deref()
+        }
+    };
+    for (id, rec) in recs.iter_mut() {
+        let can_clear_direct = rec.closed.is_some() || landed_change == Some(id.as_str());
+        let done: Vec<String> = rec
+            .live_splits()
+            .filter(|(p, _)| !still_over(repo, cfg, main, p))
+            .filter(|(p, _)| {
+                can_clear_direct || prev.is_some_and(|from| was_over(repo, cfg, from, p))
+            })
             .map(|(p, _)| p.clone())
             .collect();
         for path in done {
@@ -204,6 +244,14 @@ fn still_over(repo: &Repo, cfg: &Config, version: &str, path: &str) -> bool {
         Ok(Some(n)) => cfg.limits(path).max > 0 && n > cfg.limits(path).max,
         Ok(None) => false,
         Err(_) => true,
+    }
+}
+
+/// 这一版里这个文件明确过了必须拆的上限吗。没有或读不出来当成没过，不乱撤。
+fn was_over(repo: &Repo, cfg: &Config, commit: &str, path: &str) -> bool {
+    match crate::status::lines_on(repo, cfg, commit, path) {
+        Ok(Some(n)) => cfg.limits(path).max > 0 && n > cfg.limits(path).max,
+        Ok(None) | Err(_) => false,
     }
 }
 

@@ -38,7 +38,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 
 都经 `aigit -C <目录> agent tell` 送，用 `--path` 挂在说到的文件上，什么时候说照 `agent/README.md` 的“送话”。一个改动只留一条（键 `aigit-bigfile`），是知道就行的附注：多半是它刚改的那一下撑大的，下一次工具调用时就说，晚了就等它再改到这些文件；要说的文件变多时原地更新，说的事都不成立了（降到上限以内、不再比基线长、或者这个改动不再改它们）就撤掉，改动关掉时也撤掉。撑过上限的文件，收尾时还超，再请它收尾前拆开，这是要它办的事（`--todo`），每个文件只说这一次（键 `aigit-bigfile:split:<路径>`，`--path` 挂在那个文件上）；“别再往里加”只是附注。没装 `aigit-agent` 时，这些话留在 `aigit bigfile status` 里。这些话不带 `--version`、`--main`，也不说 `--checking`（见 `agent/premise.md` 的“谁带前提”）：每收到一版都马上重算，不成立就撤、变了就换，没有要等很久的重查；带上前提反而要它每一版都重说一遍。
 
-**“收尾时”认请求落地。** 插件看不到回合结束，事件里没有。`aigit-agent` 在回合结束、提交、验证通过这些收尾的时机请求落地，所以插件收到 `enqueued`（带 `version`，不是重试）时，看那一版里撑过上限的文件还超没超，超的就请它拆。它这时多半在干别的，这句话挂在那个文件上：它再改到这个文件时说，一直没改到就在这一轮做完时交。这句话在改动全部落地关掉之后也留着：文件进了主干还超，正该由刚写它的 agent 拆；之后哪一版（谁的都算）把这个文件降到上限以内，就撤掉。
+**“收尾时”认请求落地。** 插件看不到回合结束，事件里没有。`aigit-agent` 在回合结束、提交、验证通过这些收尾的时机请求落地，所以插件收到 `enqueued`（带 `version`，不是重试）时，看那一版里撑过上限的文件还超没超，超的就请它拆。它这时多半在干别的，这句话挂在那个文件上：它再改到这个文件时说，一直没改到就在这一轮做完时交。这句话在改动全部落地关掉之后也留着：文件进了主干还超，正该由刚写它的 agent 拆；之后主干上这个文件降到上限以内（`landed` 或 `main_advanced` 时查主干），或者有新版本相对它自己的基线把文件从超限降到上限以内，就撤掉。
 
 **找工作目录**用 `aigit show <改动> --json` 的 `dir`；目录没了（`gone`）、在别的机器上或不知道，话留在 `status` 里。
 
@@ -81,7 +81,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | `aigit bigfile install` / `uninstall` | 登记、撤掉 `aigit.onEvent` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
 | `aigit bigfile status` | 热点榜和没交出去的话 |
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
-| `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`closed`，别的跳过 |
+| `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |
 
 都可以加 `--json`。`status --json` 的字段：`installed`、`main`、`days`、`limits`、`conflicts`（撞上共几次）、`inserts`（其中两边都只插了几行的）、`files`、`held`（没交出去的话：`change`、`dir`、`key`、`todo`、`paths`、`text`、`reason` 是 `no_dir` 或 `no_agent`、`since`）、`recovered`。`files` 每项：`path`、`lines`（主干上没有是 `null`）、`doc`、`over`（`warn`、`max` 或 `null`）、`warn`、`max`、`busy`、`conflicts`、`with_main`、`inserts`、`kind`（`tail`、`same`、`scattered` 或 `null`）、`advice`、`regions`、`ready`、`touching`（正在改它的改动）。`task --json` 另有 `outline`（`line`、`text`）和 `require`。
 
