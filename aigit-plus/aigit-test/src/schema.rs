@@ -245,6 +245,12 @@ mod tests {
         legacy
             .execute_batch(
                 "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE running (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     pid INTEGER NOT NULL, commit_sha TEXT NOT NULL,
+                     phase TEXT NOT NULL, block_name TEXT NOT NULL,
+                     started_at INTEGER NOT NULL
+                 );
                  CREATE TABLE block_state (
                      block_key TEXT PRIMARY KEY, display_name TEXT NOT NULL,
                      last_passed_commit TEXT, last_tested_commit TEXT, state TEXT NOT NULL,
@@ -271,13 +277,22 @@ mod tests {
                      added_tests TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
                      held_text TEXT
                  );
+                 CREATE TABLE read_sets (
+                     block_key TEXT NOT NULL, path TEXT NOT NULL,
+                     missing INTEGER NOT NULL, first_seen INTEGER NOT NULL,
+                     PRIMARY KEY (block_key, path)
+                 ) WITHOUT ROWID;
                  INSERT INTO meta(key, value) VALUES('last_tested', 'c0');
+                 INSERT INTO running(id, pid, commit_sha, phase, block_name, started_at)
+                     VALUES(1, 42, 'c0', 'testing', 'a', 100);
                  INSERT INTO block_state(block_key, display_name, last_passed_commit, state, updated_at)
                      VALUES('block:a', 'a', 'c0', 'ok', 100);
                  INSERT INTO block_state(block_key, display_name, last_passed_commit, state, updated_at)
                      VALUES('block:b', 'b', 'c0', 'ok', 100);
                  INSERT INTO test_cases(block_key, test_name, status, file, updated_at)
-                     VALUES('block:a', 's::t1', 'pass', NULL, 100);",
+                     VALUES('block:a', 's::t1', 'pass', NULL, 100);
+                 INSERT INTO read_sets(block_key, path, missing, first_seen)
+                     VALUES('block:a', 'a/lib.rs', 0, 100);",
             )
             .unwrap();
     }
@@ -292,12 +307,19 @@ mod tests {
         let db = StateDb::open_if_exists(&dir).unwrap().unwrap();
         assert!(db.list_gone_alarms(0).unwrap().is_empty());
 
-        // `block:a` had `test_cases` -> `cases_commit` backfilled from `last_passed_commit`.
+        // `block:a` had `test_cases` and `read_sets` -> both backfilled; `told_mail_id` defaults to `None`.
         let a = db.get_block("block:a").unwrap().unwrap();
         assert_eq!(a.cases_commit.as_deref(), Some("c0"));
-        // `block:b` had no `test_cases` -> `cases_commit` stays `None`.
+        assert_eq!(a.read_set_at, Some(100));
+        assert_eq!(a.told_mail_id, None);
+        // `block:b` had neither -> both stay `None`.
         let b = db.get_block("block:b").unwrap().unwrap();
         assert_eq!(b.cases_commit, None);
+        assert_eq!(b.read_set_at, None);
+        // Legacy `running` table gained `target_commit` and `child_pgid`.
+        let running = db.get_running().unwrap().unwrap();
+        assert_eq!(running.pid, 42);
+        assert_eq!(running.child_pgid, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -27,8 +27,8 @@
 - **第二步自动选块与缓存键（`autoBlocks = true`）。**
   - **选块**：每块依赖集 = 手写的 `paths` ∪ 记下的读集（`seen` 与 `missing`）∪ 改动前后两张依赖图上走得到的包内依赖（`graphCheck = true` 时）。未配 `paths` 的命名块也按自动依赖集参与选块。
   - **安全退回全跑**：任意命名块还没有通过时记下的读集（冷启动，含未装 `aigit-readfs` 或关了 `readSet`），或者改动碰到 `aigit-graph` 标为 `unknown` 的文件（`unsupported_language`、`binary`、`parse_error`，`graphCheck = true` 时），或者改动落在全局文件 / 不属于任何块依赖集的文件上，或者主干历史被改写：安全退回全跑（冷启动时依次跑全部命名块以建立各块读集）。
-  - **缓存键**：非整树模式下纳入自动依赖集内所有存在文件的模式、对象号与路径，并显式编码每个 `missing` 路径此刻存在还是不存在（`present` / `absent`）；缓存版本号升至 `v3/<版本>`，不复用旧键。
-  - **定期干净重跑**：读集只增不减会越积越大。打开 `autoBlocks` 且 `readSet` 可用时，距上次刷新达到 `aigit-test.readSetRefreshDays` 天（默认 `7`，写 `0` 关闭）或累计增量测试达到 `aigit-test.readSetRefreshRuns` 轮（默认 `50`，写 `0` 关闭）时，下一轮自动先清理测试目录里的未跟踪构建缓存（`git clean -fdx`）、置环境变量 `AIGIT_TEST_CLEAN=1`，绕过结果缓存全量重跑全部命名块，通过的块用当次新读集替换旧读集。
+  - **缓存键**：非整树模式下纳入自动依赖集内所有存在文件的模式、对象号与路径，并把自动依赖集里此刻不存在的路径单独编入缓存键（含读时不存在的文件，以后出现或再次删除都会准确失效或复用缓存）；缓存版本号升至 `v3/<版本>`，不复用旧键。
+  - **定期干净重跑**：读集只增不减会越积越大。打开 `autoBlocks`、`readSet` 可用且当前无已知失败块时，距上次刷新达到 `aigit-test.readSetRefreshDays` 天（默认 `7`，写 `0` 关闭）或累计增量测试达到 `aigit-test.readSetRefreshRuns` 轮（默认 `50`，写 `0` 关闭）时，下一轮自动先清理测试目录里的未跟踪构建缓存（`git clean -fdx`）、置环境变量 `AIGIT_TEST_CLEAN=1`，绕过结果缓存全量重跑全部命名块，通过的块用当次新读集替换旧读集（全部通过后重置计时与计数）。
 - **开销与构建目录外置。** 经挂载跑本仓库的 `cargo test`：2026-12-07 在本仓库量的（WSL2，同时有五个 agent 在编译，负载 25–56，数会抖）：构建缓存热着时整套 `cargo test` 直接跑 169 秒，经挂载 371 秒，慢了约 2.2 倍（前一轮两边都在同一处失败停下，132 对 272 秒，也是约 2 倍）；改一个文件再 `cargo build --tests` 1.8 秒对 8.9 秒。慢在构建目录 `target/` 也在测试目录里、经过挂载：测试程序和编译产物的每次读写都绕一圈用户态。**开启读集时应把构建产物目录放到挂载点外**（例如 Rust 在测试命令里设 `CARGO_TARGET_DIR=<AIGIT_DIR>/test/target`，其他语言同理；见 `readfs.md` 与 `performance/readfs.md`），源码仍经挂载正常记入读集，编译产物不再走 FUSE，耗时与直接跑基本一致；外置缓存若也要随定期干净重跑一并清理，可在命令里按 `AIGIT_TEST_CLEAN=1` 判断（如 `test -n "$AIGIT_TEST_CLEAN" && cargo clean`）。想完全省去挂载开销，把 `aigit-test.readSet` 设成 `false`。原始数据和脚本不进仓库。
 
 ## 减轻测试量
