@@ -365,9 +365,13 @@ fn busy_dsh_session_does_not_connect() {
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Unsettled turn end (active background job).
-    let cont = dsh_stop(&scene, "a", "session-busy", 1, false, wake);
-    assert_eq!(cont["action"], "continue", "{cont}");
+    // 2. Unsettled turn end (active background job): must NOT hijack with
+    //    `continue` (arch #14) and must NOT mark idle.
+    assert_eq!(
+        dsh_stop(&scene, "a", "session-busy", 1, false, wake),
+        Value::Null
+    );
+    assert!(scene.agent_status("a")["idle"].is_null());
     tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
     assert_eq!(
         dsh_stop(&scene, "a", "session-busy", 1, false, wake),
