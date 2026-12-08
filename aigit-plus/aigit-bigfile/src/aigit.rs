@@ -11,7 +11,7 @@ pub fn split_key(path: &str) -> String {
     format!("{KEY}:split:{path}")
 }
 
-/// 改动的工作目录：中心记着这个改动是从哪个目录交上来的。目录没了、或者不知道，是 `None`。
+/// 改动的工作目录：中心记着这个改动是从哪个目录交上来的。目录没了、在别的机器上或者不知道，是 `None`。
 pub fn dir_of(repo: &Repo, change: &str) -> Option<String> {
     aigit::change_dir(&repo.common_dir, change).ok()
 }

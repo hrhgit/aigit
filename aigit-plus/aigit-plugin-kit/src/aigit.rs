@@ -44,19 +44,24 @@ pub fn json(cwd: &Path, args: &[&str]) -> Option<(bool, Value)> {
     Some((out.status.success(), json))
 }
 
+fn parse_change_dir(dir: &Value) -> Result<String, &'static str> {
+    match (dir["path"].as_str(), dir["gone"].as_bool()) {
+        (Some(path), Some(false)) => Ok(path.to_string()),
+        (_, Some(true)) => Err("dir_gone"),
+        (Some(_), None) => Err("dir_remote"),
+        (None, _) => Err("dir_unknown"),
+    }
+}
+
 /// 改动的工作目录：中心记着改动是从哪个目录交上来的，改动关了也记着。
-/// `Err` 说为什么没有：`dir_gone`（目录没了）或 `dir_unknown`（交的时候没带
-/// 目录，或者 `aigit show` 没成）。
+/// `Err` 说为什么没有：`dir_gone`（目录没了）、`dir_remote`（目录在别的机器上，
+/// `dir.gone` 是 `null`）或 `dir_unknown`（交的时候没带目录，或者 `aigit show` 没成）。
 pub fn change_dir(cwd: &Path, change: &str) -> Result<String, &'static str> {
     let shown = json(cwd, &["show", change, "--json"]).filter(|(ok, _)| *ok);
     let dir = shown
         .as_ref()
         .map_or(&Value::Null, |(_, shown)| &shown["dir"]);
-    match (dir["path"].as_str(), dir["gone"].as_bool()) {
-        (_, Some(true)) => Err("dir_gone"),
-        (Some(path), _) => Ok(path.to_string()),
-        (None, _) => Err("dir_unknown"),
-    }
+    parse_change_dir(dir)
 }
 
 /// `aigit -C <dir> agent tell --key <key> <args…>`：经 aigit-agent 把话交给 `dir`
@@ -70,4 +75,32 @@ pub fn tell(
 ) -> Option<Output> {
     let head = ["-C", dir, "agent", "tell", "--key", key];
     run(cwd, &[&head[..], args].concat(), input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_change_dir;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn change_dir_handles_local_gone_remote_and_missing() {
+        let local = json!({"machine": "m1", "path": "/work/a", "gone": false});
+        assert_eq!(parse_change_dir(&local), Ok("/work/a".to_string()));
+
+        let gone = json!({"machine": "m1", "path": "/work/a", "gone": true});
+        assert_eq!(parse_change_dir(&gone), Err("dir_gone"));
+
+        let remote = json!({"machine": "m2", "path": "/work/a", "gone": null});
+        assert_eq!(parse_change_dir(&remote), Err("dir_remote"));
+
+        let remote_omitted = json!({"machine": "m2", "path": "/work/a"});
+        assert_eq!(parse_change_dir(&remote_omitted), Err("dir_remote"));
+
+        assert_eq!(parse_change_dir(&Value::Null), Err("dir_unknown"));
+        assert_eq!(parse_change_dir(&json!({})), Err("dir_unknown"));
+        assert_eq!(
+            parse_change_dir(&json!({"path": null, "gone": false})),
+            Err("dir_unknown")
+        );
+    }
 }

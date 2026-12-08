@@ -266,3 +266,42 @@ fn without_aigit_agent_words_stay_in_status() {
     assert_eq!(held[0]["paths"], serde_json::json!(["src/big.rs"]));
     assert!(lab.bigfile(&["status"]).out.contains("没交出去的话"));
 }
+
+#[test]
+fn remote_machine_dir_is_not_told_locally() {
+    let lab = Lab::new("remote-dir");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    let main = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+    lab.write(&a, "src/big.rs", &lines("x", 12));
+    lab.git(&a, &["add", "-A"]);
+    let tree = lab.git(&a, &["write-tree"]);
+    let change = "0123456789abcdef0123456789abcdef";
+    let msg = format!("from afar\n\nAigit-Change: {change}\n");
+    let commit = lab.git(&a, &["commit-tree", &tree, "-p", &main, "-m", &msg]);
+    let far = serde_json::json!({
+        "machine": "other-machine",
+        "path": a.to_str().unwrap(),
+        "git_dir": "worktrees/a",
+        "id": "remote-id"
+    });
+    let req = serde_json::json!({
+        "op": "publish", "change": change, "commit": commit, "dir": far
+    })
+    .to_string();
+    let r = lab.run(&lab.repo(), &["request"], Some(&req));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    lab.deliver();
+
+    assert!(
+        lab.tells(KEY).is_empty(),
+        "远端目录不应往本机 agent 交话：{:?}",
+        lab.tells(KEY)
+    );
+    let st = lab.status();
+    let held = st["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{st}");
+    assert_eq!(held[0]["reason"], "no_dir", "{st}");
+    assert_eq!(held[0]["dir"], serde_json::Value::Null, "{st}");
+}
