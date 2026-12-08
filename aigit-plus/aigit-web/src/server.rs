@@ -9,6 +9,7 @@ use crate::fetch::Source;
 use crate::http;
 use crate::hub::Hub;
 use crate::routes::{self, ConnGuard};
+use crate::watch::Watcher;
 use crate::{Error, Result, err, platform};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -159,13 +160,19 @@ pub fn workdir(git: &Git, _start: &Path) -> PathBuf {
     git.common_dir.clone()
 }
 
-/// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。顺带登记 `aigit.onEvent`。
-pub fn start(git: &Git, start: &Path) -> Result<Value> {
-    let paths = Paths::new(git);
-    let installed = git.on_event(crate::NAME)?;
-    if !installed {
-        git.set_on_event(crate::NAME, true)?;
+/// 过渡兼容：旧版 `aigit-web` 会在 `start` 时登记 `aigit.onEvent` 并经 `on-event`/`/api/poke` 通知；
+/// 改用 `aigit events --wait` 后在 `start`/`stop` 时自动撤掉旧登记，避免停服后继续空跑。
+/// 确认不再有旧版仓库残留 `aigit.onEvent = web` 配置后可删除。
+fn cleanup_legacy_on_event(git: &Git) {
+    if git.on_event(crate::NAME).unwrap_or(false) {
+        let _ = git.set_on_event(crate::NAME, false);
     }
+}
+
+/// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。
+pub fn start(git: &Git, start: &Path) -> Result<Value> {
+    cleanup_legacy_on_event(git);
+    let paths = Paths::new(git);
     if paths.running()?
         && let Some(info) = wait_ready(&paths, WAIT)?
     {
@@ -244,6 +251,7 @@ fn code(v: &Value) -> &'static str {
 
 /// `aigit web stop`：请服务自己退出，不理（或仍在启动窗口）就杀掉。
 pub fn stop(git: &Git) -> Result<Value> {
+    cleanup_legacy_on_event(git);
     let paths = Paths::new(git);
     if !paths.running()? {
         let _ = paths.clean_stale_info();
@@ -297,9 +305,8 @@ pub fn stop(git: &Git) -> Result<Value> {
 /// `alarms` 和 `held`（这个插件不替人传话，`held` 总是空的）。
 pub fn status(git: &Git) -> Result<Value> {
     let paths = Paths::new(git);
-    let installed = git.on_event(crate::NAME)?;
     let mut out = json!({
-        "ok": true, "installed": installed, "running": false, "starting": false,
+        "ok": true, "installed": true, "running": false, "starting": false,
         "url": null, "pid": null, "started": null, "seq": null, "clients": null,
         "alarms": [], "held": [],
     });
@@ -340,22 +347,6 @@ pub fn status(git: &Git) -> Result<Value> {
         }
     }
     Ok(out)
-}
-
-/// `aigit-web on-event`：有服务在跑就敲一下门，让它去读新事件。没在跑什么也不做：
-/// 事件存在中心里，服务起来时、页面重连时会补上。
-pub fn poke(git: &Git) -> Result<()> {
-    let paths = Paths::new(git);
-    if !paths.running()? {
-        return Ok(());
-    }
-    let info = paths.info().unwrap_or(Value::Null);
-    let token = info["token"].as_str().unwrap_or("");
-    if let Some(addr) = addr_of(&info) {
-        let headers = [("X-Aigit-Web-Token", token)];
-        http::call(addr, "POST", "/api/poke", &headers, Duration::from_secs(2))?;
-    }
-    Ok(())
 }
 
 /// 服务本身。拿到锁、听好端口、整理出第一份总览之后才写 `server.json`。
@@ -399,6 +390,12 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     );
     let runner = hub.clone();
     let hub_thread = std::thread::spawn(move || runner.run(cache));
+    let watcher = Watcher::new();
+    let watch_thread = {
+        let watcher = watcher.clone();
+        let hub = hub.clone();
+        std::thread::spawn(move || watcher.run(&hub))
+    };
     let open = Arc::new(AtomicUsize::new(0));
     let shutdown = Arc::new(AtomicBool::new(false));
     for stream in listener.incoming() {
@@ -426,7 +423,9 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
             }
         });
     }
+    watcher.stop();
     hub.stop();
+    let _ = watch_thread.join();
     let _ = hub_thread.join();
     let _ = std::fs::remove_file(&paths.info);
     drop(listener);

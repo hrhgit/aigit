@@ -240,3 +240,51 @@ fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
         .find(|d| d["change"] == change.as_str());
     assert_eq!(gone_dir.unwrap()["gone"], true, "{after}");
 }
+
+/// #25：`start`/`stop` 自动清理旧版遗留的 `aigit.onEvent = web`，且 `stop` 立刻终止
+/// `aigit events --wait 30` 而不是干等 30 秒，停服后也不再空跑任何事件钩子。
+#[test]
+fn start_and_stop_unbind_legacy_on_event_and_stop_exits_promptly() {
+    let lab = Lab::new("events-wait");
+    lab.aigit(&lab.repo(), &["plugin", "add", "web", "--on-event"]);
+    let before = lab.aigit(&lab.repo(), &["plugin", "ls"]);
+    assert!(
+        before["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "web"),
+        "前置应已登记旧版 web onEvent：{before}"
+    );
+
+    let _addr = lab.start();
+    let after_start = lab.aigit(&lab.repo(), &["plugin", "ls"]);
+    assert!(
+        after_start["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "web"),
+        "start 应自动清理旧版 web onEvent：{after_start}"
+    );
+
+    // 模拟停服前存在旧版登记，stop 既清理旧登记又迅速退出（不等 30 秒 wait）。
+    lab.aigit(&lab.repo(), &["plugin", "add", "web", "--on-event"]);
+    let t0 = Instant::now();
+    let stopped = lab.web(&["stop"]);
+    let elapsed = t0.elapsed();
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stop 不应等待 events --wait 30 超时，实际耗时 {elapsed:?}"
+    );
+    let after_stop = lab.aigit(&lab.repo(), &["plugin", "ls"]);
+    assert!(
+        after_stop["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "web"),
+        "stop 应清理旧版 web onEvent：{after_stop}"
+    );
+}

@@ -17,7 +17,7 @@ use crate::http::{self, Request};
 /// 口令放在哪个请求头里。
 pub const TOKEN_HEADER: &str = "x-aigit-web-token";
 
-/// 仅需口令保护的本机管理接口（`POST /api/poke`、`POST /api/stop`）：
+/// 仅需口令保护的本机管理接口（`POST /api/stop`）：
 /// 查本机 `Host`、若带浏览器来源头则必须同源，并用常量时间核对 `X-Aigit-Web-Token`。
 pub fn check_token(req: &Request, token: &str) -> Result<(), (&'static str, String)> {
     let host = req.header("host");

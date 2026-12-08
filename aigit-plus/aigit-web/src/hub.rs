@@ -1,7 +1,7 @@
 //! 服务的中间：记着看到第几个事件、现在的总览，把变化推给连着的页面。
 //!
-//! 一个线程负责拿数据：被叫醒（`on-event` 敲门）或到了 `aigit-web.refresh` 秒，就按序号
-//! 读新事件、一个个推出去，再重新整理总览，变了就推。页面用 SSE 连着：事件带 `id`（aigit
+//! 一个线程负责拿数据：被事件监听线程（`aigit events --wait`）叫醒或到了 `aigit-web.refresh` 秒，
+//! 就按序号读新事件、一个个推出去，再重新整理总览，变了就推。页面用 SSE 连着：事件带 `id`（aigit
 //! 的事件序号），断线重连时浏览器带上最后一个，服务从中心补上中间的事件，不丢不重；
 //! 服务重启过也一样，因为事件存在中心里，不在服务里。
 
@@ -116,6 +116,7 @@ impl Hub {
 
     /// 如果 0 客户端期间跳过了事件或超过了刷新间隔，先按需刷一遍，再给调用者看。
     fn ensure_fresh(&self) {
+        let mut checked_unseen = false;
         let mut inner = self.lock();
         loop {
             if inner.stopped {
@@ -127,6 +128,17 @@ impl Hub {
                         .refresh
                         .is_some_and(|d| inner.refreshed_at.elapsed() >= d));
             if !stale {
+                if !checked_unseen && inner.clients.is_empty() {
+                    checked_unseen = true;
+                    let seq = inner.seq;
+                    drop(inner);
+                    let unseen = has_unseen_events(&self.source, seq);
+                    inner = self.lock();
+                    if unseen {
+                        inner.dirty = true;
+                        continue;
+                    }
+                }
                 return;
             }
             let target = inner.round_gen + 1;
@@ -416,6 +428,24 @@ fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, O
             return (out, None);
         }
     }
+}
+
+/// 快速查一次中心有没有序号大于 `since` 的新事件（供 0 客户端按需刷新兜底，避免等 `events --wait` 轮询间隔）。
+fn has_unseen_events(source: &Source, since: i64) -> bool {
+    if source.cwd.as_os_str().is_empty() {
+        return false;
+    }
+    let s = since.to_string();
+    let Ok(page) = aigit_json(
+        &source.cwd,
+        &["events", "--since", &s, "--limit", "1"],
+        source.timeout,
+    ) else {
+        return false;
+    };
+    page["events"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
 }
 
 /// 比较两份总览时不看生成的时间。

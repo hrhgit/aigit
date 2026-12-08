@@ -103,10 +103,14 @@ fn an_event_is_pushed_to_the_page_without_polling() {
     lab.git(&lab.repo(), &["config", "aigit-web.refresh", "0"]); // 只靠事件
     let a = lab.connect("a");
     let addr = lab.start();
-    assert_eq!(
-        lab.web(&["status"])["installed"],
-        true,
-        "start 顺带登记 aigit.onEvent"
+    let plugins = lab.aigit(&lab.repo(), &["plugin", "ls"]);
+    assert!(
+        plugins["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "web"),
+        "start 不应再登记 aigit.onEvent：{plugins}"
     );
     let mut sse = Sse::open(addr, None);
     let (_, hello) = sse.until(SOON, |p| p.event == "hello");
@@ -274,19 +278,29 @@ fn page_token(addr: std::net::SocketAddr) -> String {
     rest[..rest.find('"').unwrap()].to_string()
 }
 
-/// `POST /api/poke` 需要口令且防跨站来源（CSRF）。
+/// `POST /api/poke` 已移除；`POST /api/stop` 需要口令且防跨站来源（CSRF）。
 #[test]
-fn poke_requires_token_and_blocks_cross_origin() {
-    let lab = Lab::new("poke-csrf");
+fn stop_requires_token_and_blocks_cross_origin_and_poke_is_removed() {
+    let lab = Lab::new("stop-csrf");
     let addr = lab.start();
     let token = page_token(addr);
 
-    let (code, body) = aigit_web::http::call(addr, "POST", "/api/poke", &[], SOON).unwrap();
-    assert_eq!(code, 403, "无口令拒绝：{body}");
     let (code, body) = aigit_web::http::call(
         addr,
         "POST",
         "/api/poke",
+        &[("X-Aigit-Web-Token", &token)],
+        SOON,
+    )
+    .unwrap();
+    assert_eq!(code, 404, "/api/poke 应已移除：{body}");
+
+    let (code, body) = aigit_web::http::call(addr, "POST", "/api/stop", &[], SOON).unwrap();
+    assert_eq!(code, 403, "无口令拒绝：{body}");
+    let (code, body) = aigit_web::http::call(
+        addr,
+        "POST",
+        "/api/stop",
         &[("X-Aigit-Web-Token", "wrong")],
         SOON,
     )
@@ -295,7 +309,7 @@ fn poke_requires_token_and_blocks_cross_origin() {
     let (code, body) = aigit_web::http::call(
         addr,
         "POST",
-        "/api/poke",
+        "/api/stop",
         &[
             ("Origin", "http://evil.example"),
             ("X-Aigit-Web-Token", &token),
@@ -307,7 +321,7 @@ fn poke_requires_token_and_blocks_cross_origin() {
     let (code, body) = aigit_web::http::call(
         addr,
         "POST",
-        "/api/poke",
+        "/api/stop",
         &[
             ("Sec-Fetch-Site", "cross-site"),
             ("X-Aigit-Web-Token", &token),
@@ -319,7 +333,7 @@ fn poke_requires_token_and_blocks_cross_origin() {
     let (code, body) = aigit_web::http::call(
         addr,
         "POST",
-        "/api/poke",
+        "/api/stop",
         &[("X-Aigit-Web-Token", &token)],
         SOON,
     )
@@ -412,12 +426,10 @@ fn started_from_removable_worktree_survives_worktree_removal() {
     );
     assert!(!wt.exists());
 
-    // 再建一个 worktree 发版并同步敲门，服务不报 ENOENT 且按需刷新看到改动。
+    // 再建一个 worktree 发版，服务不报 ENOENT 且按需刷新看到改动。
     let b = lab.connect("survivor");
     lab.write(&b, "f.txt", "alive\n");
     lab.publish(&b);
-    let (ok, out) = lab.try_aigit(&lab.repo(), &["web", "on-event"], Some(""));
-    assert!(ok, "on-event 失败：{out}");
     let state = get_json(addr, "/api/state");
     assert_eq!(state["ok"], true, "{state}");
     assert_eq!(

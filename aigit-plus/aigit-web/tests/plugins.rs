@@ -5,6 +5,23 @@ mod common;
 use common::{Lab, get_json};
 use serde_json::{Value, json};
 
+fn wait_landed(lab: &Lab, entry_id: i64) -> Value {
+    let repo = lab.repo();
+    let entry_req = json!({"op": "entry", "entry": entry_id}).to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let (_, entry) = lab.try_aigit(&repo, &["request"], Some(&entry_req));
+        let st = entry["state"].as_str().unwrap_or("");
+        if !matches!(st, "queued" | "asking" | "landing") || std::time::Instant::now() >= deadline {
+            return entry;
+        }
+        if st == "queued" {
+            let _ = lab.aigit(&repo, &["queue", "run"]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// 真实 `aigit-test` 报出带对象 `culprit` 的失败时，`aigit-web` 正确识别归因落地、
 /// 开放改动的 `fixer`（不误报 `tests_failing` 决策），以及关闭改动后的 `tests_failing` 决策。
 #[test]
@@ -80,9 +97,7 @@ fn real_aigit_test_culprit_object_populates_culprit_landing_and_fixer() {
     let (ok, enq_out) = lab.try_aigit(&repo, &["request"], Some(&enq.to_string()));
     assert!(ok, "enqueue 失败：{enq_out}");
     let _ = lab.aigit(&repo, &["queue", "run"]);
-    let entry_id = enq_out["entry"].as_i64().unwrap();
-    let entry_req = json!({"op": "entry", "entry": entry_id});
-    let (_, entry) = lab.try_aigit(&repo, &["request"], Some(&entry_req.to_string()));
+    let entry = wait_landed(&lab, enq_out["entry"].as_i64().unwrap());
     assert_eq!(entry["state"], "landed", "b 应落地成功：{entry}");
     let culprit2 = lab.git(&repo, &["rev-parse", "refs/aigit/main"]);
     let (ok, run_fail2) = lab.try_aigit(&repo, &["test", "run"], None);

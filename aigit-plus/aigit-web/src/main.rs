@@ -5,7 +5,6 @@ use aigit_plugin_kit::git::Git;
 use aigit_web::{Result, server};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
-use std::io::Read;
 
 #[derive(Parser)]
 #[command(
@@ -23,19 +22,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 在后台起服务（每个仓库一个），并登记到 aigit.onEvent
+    /// 在后台起服务（每个仓库一个）
     Start,
     /// 停掉服务
     Stop,
     /// 服务在不在跑、地址、连着几个页面
     Status,
-    /// 登记到 aigit.onEvent：有事件时告诉在跑的服务
-    Install,
-    /// 从 aigit.onEvent 撤掉登记
-    Uninstall,
-    /// 由 aigit 调用：有新事件，告诉在跑的服务
-    #[command(name = "on-event")]
-    OnEvent,
     /// 内部命令：服务本身
     #[command(name = "_serve", hide = true)]
     Serve {
@@ -47,7 +39,7 @@ enum Cmd {
 fn main() {
     let mut cli = Cli::parse();
     // 后台跑的命令出错只写到标准错误，没人读它的标准输出。
-    cli.global.json &= !matches!(cli.cmd, Cmd::OnEvent | Cmd::Serve { .. });
+    cli.global.json &= !matches!(cli.cmd, Cmd::Serve { .. });
     if let Err(e) = dispatch(&cli) {
         cli.global.fail("aigit-web", &e, 1);
     }
@@ -78,21 +70,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
             let text = status_text(&r);
             (r, text)
         }
-        Cmd::Install | Cmd::Uninstall => {
-            let install = matches!(cli.cmd, Cmd::Install);
-            let r = git.set_on_event(aigit_web::NAME, install)?;
-            let text = match (install, r["changed"] == true) {
-                (true, false) => "aigit-web：已经登记在 aigit.onEvent",
-                (true, true) => "aigit-web：已登记到 aigit.onEvent，有事件时会告诉在跑的服务",
-                (false, _) => "aigit-web：已从 aigit.onEvent 撤掉登记",
-            };
-            (r, text.to_string())
-        }
-        Cmd::OnEvent => {
-            let mut input = Vec::new();
-            std::io::stdin().read_to_end(&mut input)?;
-            return server::poke(&git);
-        }
         Cmd::Serve { nonce } => return server::serve(&git, &start, nonce),
     };
     cli.global.say(said, text);
@@ -121,9 +98,6 @@ fn status_text(r: &Value) -> String {
         }
     } else {
         lines.push("aigit-web：没在跑（aigit web start 起一个）".to_string());
-    }
-    if r["installed"] != true {
-        lines.push("  没登记在 aigit.onEvent（aigit web install）".to_string());
     }
     for a in r["alarms"].as_array().into_iter().flatten() {
         lines.push(format!("  [警报] {}", s(&a["text"])));

@@ -101,16 +101,6 @@ pub(crate) fn handle(
             stream.set_write_timeout(Some(Duration::from_secs(60)))?;
             hub.stream(&mut stream, since(&req))
         }
-        ("POST", "/api/poke") => match guard::check_token(&req, token) {
-            Ok(()) => {
-                hub.poke();
-                http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")
-            }
-            Err((error, message)) => {
-                let body = json!({"ok": false, "error": error, "message": message});
-                http::respond(&mut stream, 403, json_type, body.to_string().as_bytes())
-            }
-        },
         ("POST", "/api/stop") => match guard::check_token(&req, token) {
             Ok(()) => {
                 http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
@@ -128,7 +118,7 @@ pub(crate) fn handle(
         (
             _,
             "/" | "/app.css" | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream"
-            | "/api/poke" | "/api/do",
+            | "/api/do",
         ) => http::respond(
             &mut stream,
             405,

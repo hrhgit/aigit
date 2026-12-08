@@ -8,7 +8,7 @@
 
 - 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核，也不属于 `aigit-upstream`：单机也能用；接了上游，本机中心里已经有别的机器的版本，同一个页面就看得到所有机器。
 - 哪台机器都能跑。几个人共用一个服务器时，跑在服务器上，大家看同一个页面。
-- 只经命令和 JSON 拿数据：`aigit ls`、`aigit show`、`aigit dirs`、`aigit queue ls`、`aigit agent status --json`、各插件的 `status --json`（统一的 `alarms`、`held` 字段，见 `../ideas.md` 的“统一的报警出口”），主干和它上面的说明直接读 git。有事件就推给页面（登记在 `aigit.onEvent`），页面不轮询。
+- 只经命令和 JSON 拿数据：`aigit ls`、`aigit show`、`aigit dirs`、`aigit queue ls`、`aigit agent status --json`、各插件的 `status --json`（统一的 `alarms`、`held` 字段，见 `../ideas.md` 的“统一的报警出口”），主干和它上面的说明直接读 git。服务后台跑 `aigit events --wait` 监听新事件并推给页面（不登记 `aigit.onEvent`），页面不轮询。
 - 页面和脚本编进程序里，`cargo build` 就能出，不引入另一套前端构建工具。
 
 ## 怎么打开
@@ -51,12 +51,11 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。顺带登记 `aigit.onEvent`。已经在跑就只给出地址（`started: false`） |
-| `aigit web stop` | 带着口令请服务自己退出，5 秒不退就杀掉 |
-| `aigit web status` | 在不在跑、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务在跑却问不通时有一条 `unreachable`）和 `held`（总是空的） |
-| `aigit web install`、`uninstall` | 只登记、撤掉 `aigit.onEvent` |
+| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。若仓库留有旧版登记的 `aigit.onEvent = web`，顺手撤掉 |
+| `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉；同时撤掉旧版遗留的 `aigit.onEvent = web` |
+| `aigit web status` | 在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 
-每个仓库一个服务，照 `upstream/README.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。地址、进程号、口令写在 `web/server.json`，日志在 `web/server.log`。服务没在跑时 `on-event` 什么也不做，不替人起服务：总览是看的时候才要。
+每个仓库一个服务，照 `upstream/README.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），整理完第一份总览再写成 `"state": "ready"` 和地址、口令；`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
 
 服务锚定在稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库）里跑命令，不绑在可删除的附属工作目录上。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
 
@@ -70,9 +69,9 @@
 
 ### 拿数据和推送
 
-- 一个线程负责拿数据：有页面连着时，`on-event` 敲门（`POST /api/poke`）或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次。
+- 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程；停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次（同时核对一次最新事件序号，不等监听轮询间隔）。
 - 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
-- 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里版本数、冲突数、落地数都没变、也没有新事件提到它时用上次的，不重跑。
+- 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里字段未变、本地目录列表未变化、未超过 60 秒且无新事件提到它（且读事件未出错）时用上次的，不重跑。补查旧落地的缓存也有上限（256 条）。
 - 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`、`upstream` 里 PATH 上有程序的，几个一起问。PATH 上没有、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
 - 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
@@ -84,8 +83,7 @@
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`gap` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
-| `POST /api/poke` | 叫服务去读新事件（`on-event` 用）；要带 `server.json` 里的口令并防跨站来源 |
-| `POST /api/stop` | 优雅退出（停掉拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
+| `POST /api/stop` | 优雅退出（停掉监听线程和拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |
 
 `/api/state` 的字段固定，只加不改：
@@ -134,7 +132,7 @@
 2. 必须带 `Origin`，而且就是 `http://` 加上 `Host`。浏览器发 POST 一定带它；`ssh -L` 转发时两边一起变，照样对得上。
 3. 带了 `Sec-Fetch-Site` 的要是 `same-origin`。
 4. `Content-Type: application/json`，加口令头 `X-Aigit-Web-Token`：别的网站发这样的请求要先预检，服务不答应预检。
-5. 口令对得上。服务每次起来新生成一个（操作系统给的 128 位随机数），写进 `server.json`，放进发给页面的 HTML 的 `<meta>`。别的网站读不到这个页面，也就拿不到。`poke` 和 `stop` 用的也是它。
+5. 口令对得上。服务每次起来新生成一个（操作系统给的 128 位随机数），写进 `server.json`，放进发给页面的 HTML 的 `<meta>`。别的网站读不到这个页面，也就拿不到。`stop` 用的也是它。
 
 所有回答都带 `X-Frame-Options: DENY` 和 `frame-ancestors 'none'`，别的网页不能把总览嵌进去骗人点按钮。用 curl 动手要自己带上 `Origin` 和 `server.json` 里的口令：能读这个文件的人本来就有全部权限。
 
