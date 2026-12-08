@@ -59,6 +59,14 @@ pub struct Word {
     /// template with those files (replacing `{files}`) instead of saying
     /// the whole `text`.
     pub per_file: Option<String>,
+    /// Optional template used instead of `per_file` when a `said_on_read` word
+    /// is triggered by reading a file rather than modifying it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_file_read: Option<String>,
+    /// Subset of `due` files that were queued by a read tool rather than a
+    /// write tool (used on hosts that cannot reply after a tool, e.g. agy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub due_read: Vec<String>,
     /// The version the words were worked out from (`tell --version`), and
     /// its tree: while the directory's files have changed since and the
     /// teller has not said them again for the new version, they wait (see
@@ -123,6 +131,7 @@ impl Word {
     pub fn finish(&mut self, at: u64) {
         self.told = self.paths.clone();
         self.due.clear();
+        self.due_read.clear();
         self.due_tree = None;
         self.said.get_or_insert(at);
     }
@@ -170,6 +179,7 @@ impl DirState {
                 && o.todo == word.todo
                 && o.paths == word.paths
                 && o.per_file == word.per_file
+                && o.per_file_read == word.per_file_read
             {
                 // The same words for another version or main: they still hold.
                 let moved = o.version != word.version || o.main != word.main;
@@ -186,6 +196,7 @@ impl DirState {
             word.since = o.since;
             word.told = keep_in(&o.told, &word.paths);
             word.due = keep_in(&o.due, &word.paths);
+            word.due_read = keep_in(&o.due_read, &word.paths);
             if !word.due.is_empty() {
                 word.due_tree = o.due_tree.clone();
             }
@@ -246,6 +257,28 @@ impl DirState {
             _ => return,
         };
         self.agents.insert(id.clone(), parent);
+    }
+
+    /// Record that the current session read or wrote `files` while `HEAD` was
+    /// `head`, so later catch-ups know which files were already in context.
+    pub fn note_seen(&mut self, head: &str, files: &[String]) {
+        if head.is_empty() {
+            return;
+        }
+        for file in files {
+            if !self.seen.contains_key(file) && self.seen.len() >= MAX_WRITERS {
+                let victim = self
+                    .seen
+                    .keys()
+                    .find(|k| !self.batch.contains(k) && !files.contains(k))
+                    .or_else(|| self.seen.keys().next())
+                    .cloned();
+                if let Some(victim) = victim {
+                    self.seen.remove(&victim);
+                }
+            }
+            self.seen.insert(file.clone(), head.to_string());
+        }
     }
 
     /// `agent` changed `files`.
@@ -360,6 +393,7 @@ impl DirState {
         let at = now();
         self.words.retain_mut(|w| w.todo || drop_note(w, at));
         self.last_files.clear();
+        self.seen.clear();
     }
 
     /// A new session: what was half said in the last one counts as not
@@ -369,8 +403,11 @@ impl DirState {
             w.said = None;
             w.told.clear();
             w.due.clear();
+            w.due_read.clear();
         }
+        self.withdraw(CORE, super::caught_up::CAUGHT_UP);
         self.last_files.clear();
+        self.seen.clear();
     }
 }
 

@@ -12,6 +12,8 @@ pub struct Place {
     pub root: PathBuf,
     /// The directory the hook said the session is in.
     pub cwd: PathBuf,
+    /// The worktree's own git directory (`.git` or `.git/worktrees/<name>`).
+    pub gitdir: PathBuf,
     /// The repository's git common directory.
     pub common: PathBuf,
     /// The center's data directory (`AIGIT_DIR` if set, else `<common>/aigit`).
@@ -25,8 +27,8 @@ impl Place {
         if !cwd.is_dir() {
             return None;
         }
-        let (root, common) = match find(cwd) {
-            Found::Here(root, common) => (root, common),
+        let (root, gitdir, common) = match find(cwd) {
+            Found::Here(root, gitdir, common) => (root, gitdir, common),
             Found::Nothing => return None,
             Found::AskGit => {
                 let out = git(
@@ -35,18 +37,24 @@ impl Place {
                         "rev-parse",
                         "--path-format=absolute",
                         "--show-toplevel",
+                        "--git-dir",
                         "--git-common-dir",
                     ],
                 )
                 .ok()?;
                 let mut lines = out.lines();
-                (PathBuf::from(lines.next()?), PathBuf::from(lines.next()?))
+                (
+                    PathBuf::from(lines.next()?),
+                    PathBuf::from(lines.next()?),
+                    PathBuf::from(lines.next()?),
+                )
             }
         };
         let data_dir = resolve_data(&common)?;
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
+            gitdir,
             common,
             data_dir,
         })
@@ -68,12 +76,14 @@ impl Place {
             &[
                 "rev-parse",
                 "--path-format=absolute",
+                "--git-dir",
                 "--git-common-dir",
                 "--is-inside-git-dir",
             ],
         )
         .ok()?;
         let mut lines = out.lines();
+        let gitdir = PathBuf::from(lines.next()?);
         let common = PathBuf::from(lines.next()?);
         if lines.next()? != "true" {
             return None;
@@ -86,6 +96,7 @@ impl Place {
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
+            gitdir,
             common,
             data_dir,
         })
@@ -94,6 +105,12 @@ impl Place {
     /// The center's data directory (`AIGIT_DIR` or `.git/aigit`).
     pub fn data(&self) -> PathBuf {
         self.data_dir.clone()
+    }
+
+    /// Read this work directory's `HEAD` commit directly from `.git` without
+    /// spawning `git`. Returns `None` on unborn branches or non-files backends.
+    pub fn head_fast(&self) -> Option<String> {
+        resolve_ref(&self.gitdir, &self.common, "HEAD", 8)
     }
 
     /// An absolute form of a path the host gave (absolute, or relative to
@@ -132,8 +149,8 @@ impl Place {
 
 /// What looking for the repository without git found.
 enum Found {
-    /// The work directory's top level and the git common directory.
-    Here(PathBuf, PathBuf),
+    /// The work directory's top level, its git directory, and the git common directory.
+    Here(PathBuf, PathBuf, PathBuf),
     /// No repository around: git finds none either.
     Nothing,
     /// Something git decides better: settings that move the repository, a
@@ -206,7 +223,46 @@ fn here(dir: &Path, gitdir: &Path) -> Option<Found> {
     if moved {
         return None;
     }
-    Some(Found::Here(dir.to_path_buf(), common))
+    let gitdir = gitdir.canonicalize().ok()?;
+    let gitdir = platform::git_printed_path(&gitdir)?;
+    Some(Found::Here(dir.to_path_buf(), gitdir, common))
+}
+
+/// Resolve a git ref (`HEAD` or `refs/...`) to a full hex object id without
+/// starting `git`. Checks worktree-local loose refs, common loose refs, and
+/// `packed-refs`.
+fn resolve_ref(gitdir: &Path, common: &Path, name: &str, depth: u8) -> Option<String> {
+    if depth == 0 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(gitdir.join(name))
+        .or_else(|_| std::fs::read_to_string(common.join(name)))
+        .ok();
+    if let Some(raw) = raw {
+        let trimmed = raw.trim();
+        if let Some(target) = trimmed.strip_prefix("ref:") {
+            return resolve_ref(gitdir, common, target.trim(), depth - 1);
+        }
+        return is_oid(trimmed).then(|| trimmed.to_string());
+    }
+    let packed = std::fs::read_to_string(common.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(oid), Some(refname)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if refname == name && is_oid(oid) {
+            return Some(oid.to_string());
+        }
+    }
+    None
+}
+
+fn is_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Resolve the aigit data directory without probing kernel-internal SQLite files:
@@ -404,5 +460,57 @@ mod tests {
         assert!(!is_new_place(&both, "tests/b.py"));
         assert!(is_new_place(&both, "lib/b.py"));
         assert!(is_new_place(&both, "pkg/README.md"));
+    }
+
+    #[test]
+    fn head_fast_resolves_loose_detached_and_packed_refs() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "aigit-agent-headfast-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let common = root.join(".git");
+        let wt_git = common.join("worktrees/w1");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(&wt_git).unwrap();
+
+        let oid1 = "1111111111111111111111111111111111111111";
+        let oid2 = "2222222222222222222222222222222222222222";
+        let oid3 = "3333333333333333333333333333333333333333";
+
+        // 1. Loose branch ref in common dir, pointed to by worktree HEAD.
+        fs::create_dir_all(common.join("refs/heads/aigit")).unwrap();
+        fs::write(common.join("refs/heads/aigit/w1"), format!("{oid1}\n")).unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/aigit/w1\n").unwrap();
+        assert_eq!(
+            resolve_ref(&wt_git, &common, "HEAD", 8).as_deref(),
+            Some(oid1)
+        );
+
+        // 2. Packed ref fallback when loose ref file is absent.
+        fs::remove_file(common.join("refs/heads/aigit/w1")).unwrap();
+        fs::write(
+            common.join("packed-refs"),
+            format!("# pack-refs with: peeled\n{oid2} refs/heads/aigit/w1\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_ref(&wt_git, &common, "HEAD", 8).as_deref(),
+            Some(oid2)
+        );
+
+        // 3. Detached HEAD.
+        fs::write(wt_git.join("HEAD"), format!("{oid3}\n")).unwrap();
+        assert_eq!(
+            resolve_ref(&wt_git, &common, "HEAD", 8).as_deref(),
+            Some(oid3)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

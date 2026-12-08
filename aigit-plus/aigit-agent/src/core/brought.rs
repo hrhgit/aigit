@@ -6,29 +6,28 @@
 //! already in what it held and changes nothing.
 
 use super::place::Place;
-use super::record::diff;
 use super::run::{git, git_code};
 use std::collections::BTreeMap;
 
 /// The most stretches of lines named for one file.
 const MAX_STRETCHES: usize = 4;
 
-/// The files main changed between `start` and `base` whose content in the
-/// directory changed, each with where (`第 3 行、第 10–12 行`, for
-/// Markdown also under which headings; empty when that cannot be said).
+/// The files among `main_files` (changed by main between `start` and `base`)
+/// whose content in the directory changed, each with where (`第 3 行、第 10–12 行`,
+/// for Markdown also under which headings; empty when that cannot be said).
 /// `before`: the version the directory held, `None` when it held main at
 /// `start`. Files the merge cannot tell apart from the agent's own work
 /// (git would stop at a conflict in them) are left out: a file of its own
 /// changed further after landing is the usual one, and main did not change
 /// it under the agent's hands (the directory follows main only when it
 /// does not change the agent's own files).
-pub fn brought(
+pub fn brought_for(
     place: &Place,
     start: &str,
     before: Option<&str>,
     base: &str,
+    main_files: &[String],
 ) -> BTreeMap<String, String> {
-    let main_files = diff(place, start, base);
     if main_files.is_empty() {
         return BTreeMap::new();
     }

@@ -69,6 +69,7 @@ pub fn fill_at(template: &str, paths: &[String], spots: &BTreeMap<String, String
 
 pub const CAUGHT_UP_TEMPLATE: &str =
     "{files} 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
+pub const CAUGHT_UP_READ_TEMPLATE: &str = "你读过的 {files} 刚被主干的新内容改过，内容已经变了。";
 
 pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
     fill_at(CAUGHT_UP_TEMPLATE, paths, spots)

@@ -94,6 +94,11 @@ pub struct DirState {
     /// Who last changed each file: `""` the main agent, else a subagent.
     /// Words hung on files belong to whoever changed them.
     pub writers: BTreeMap<String, String>,
+    /// Files the current session has read or written, mapped to the work
+    /// directory's `HEAD` commit at that moment. Main catching up only tells
+    /// the agent about files it had already seen before the new main came in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<String, String>,
     /// The direct superior of each subagent seen (`""`: the main agent).
     /// A subagent whose superior the host did not tell is not listed.
     pub agents: BTreeMap<String, String>,
@@ -127,6 +132,10 @@ pub struct DirState {
     /// Size of the record of what was read (`readlog.rs`) after it was
     /// last rewritten.
     pub read_log: u64,
+    /// Highest kernel event sequence number already applied to this directory
+    /// by `on-event` (so retried event batches stay idempotent).
+    #[serde(default)]
+    pub event_seq: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

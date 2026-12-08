@@ -18,6 +18,12 @@ fn conflicted() -> Scene {
     scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert_eq!(scene.on_main("f.txt").unwrap(), "one\ntwo-a\nthree\n");
+    scene.settle();
+    wait_for("b conflict computed", || {
+        scene.status("b")["status"]["conflicts"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["with"].is_null()))
+    });
     scene
 }
 
@@ -173,6 +179,7 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
         false
     );
     scene.session_start("b", "sb");
+    scene.read_file("b", "sb", "g.txt");
     scene.edit("a", "sa", "g.txt", "new g\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_for("main brought into b", || {

@@ -235,9 +235,22 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .as_ref()
         .and_then(|look| record::head_of(&call.place, look));
     let mut look = step.look.clone();
-    // A tool that only reads asks aigit only when events marked the
-    // directory.
-    if look.is_none() && state.stirred.is_some() {
+    // A tool that only reads asks aigit when events marked the directory, or
+    // when HEAD moved since a file it is reading was previously seen (so
+    // re-reading a changed file still notifies even without `on-event`).
+    let fast_head = if head.is_some() {
+        None
+    } else {
+        call.place.head_fast()
+    };
+    let cur_head = head.as_deref().or(fast_head.as_deref());
+    let reread_after_move = look.is_none()
+        && cur_head.is_some_and(|h| {
+            reads
+                .iter()
+                .any(|p| state.seen.get(p).is_some_and(|old| old != h))
+        });
+    if look.is_none() && (state.stirred.is_some() || reread_after_move) {
         look = call.aigit.status().ok().map(|v| Look::from(&v));
     }
     if let Some(look) = &look {
@@ -293,6 +306,22 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     let wait = confirm_wait(call, state);
     let (changed, read) = (&step.files, &reads);
     let reply = deliver::say_read(state, call.host, call.event, &agent, changed, read, wait);
+    // Record what this step read or wrote AFTER `refresh` and `say_read`, so
+    // files first read after a catch-up record the new HEAD and never trigger
+    // a false "changed since you read it" note later.
+    let seen_head = look
+        .as_ref()
+        .and_then(|l| l.head.as_deref())
+        .or(fast_head.as_deref())
+        .or(state.head.as_deref())
+        .map(str::to_string)
+        .or_else(|| {
+            (!reads.is_empty() || !step.files.is_empty()).then(|| record::head(&call.place))?
+        });
+    if let Some(h) = seen_head.as_deref() {
+        state.note_seen(h, &reads);
+        state.note_seen(h, &step.files);
+    }
     state.last_files = step.files;
     reply
 }

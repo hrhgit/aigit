@@ -50,6 +50,7 @@ fn own_landing_changed_further_and_brought_back_is_not_told() {
     // with b's, after a changed the same lines again.
     scene.config("aigit.follow", "false");
     scene.session_start("a", "sa");
+    scene.read_file("a", "sa", "g.txt");
     scene.edit("a", "sa", "f.txt", "one-a\ntwo\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert_eq!(scene.on_main("f.txt").unwrap(), "one-a\ntwo\nthree\n");
@@ -95,17 +96,18 @@ fn another_change_in_the_same_file_is_told_with_its_lines_and_heading() {
 fn reading_a_file_main_changed_tells_where() {
     let scene = Scene::new("lines-read", &["a", "b"]);
     scene.session_start("b", "sb");
+    // b reads f.txt before a's landing arrives.
+    assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
     scene.edit("a", "sa", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
-    // Without events (`aigit agent install`) a reading tool does not look:
-    // the start of a turn does.
-    scene.prompt("b", "sb");
+    // Re-reading f.txt tells where main changed it, with the read-only wording.
     let said = Scene::said(&scene.read_file("b", "sb", "f.txt"));
     assert!(
-        said.contains("`f.txt`（第 4–5 行） 刚被主干的新内容改过"),
+        said.contains("你读过的 `f.txt`（第 4–5 行） 刚被主干的新内容改过，内容已经变了。"),
         "{said}"
     );
+    assert!(!said.contains("核对你这次的修改"), "{said}");
     // Told once: neither a second read nor a change says it again.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "x\n")).is_empty());

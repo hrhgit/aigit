@@ -1,24 +1,26 @@
-//! Main brought into the directory: a note hung on the files whose content
-//! in the directory changed, said when the agent changes one of them, and
-//! not for those it reads again after the merge.
+//! Main brought into the directory: a note hung on files the current session
+//! had already read or written before the new main arrived, whose content in
+//! the directory then changed; said when the agent changes one of them or
+//! reads it again.
 
-use super::brought::brought;
+use super::brought::brought_for;
 use super::look::Look;
 use super::place::Place;
+use super::record::diff;
 use super::run::git;
 use super::state::DirState;
 use super::word::{CORE, Word};
 use super::words;
+use std::collections::{BTreeMap, HashMap};
 
-const CAUGHT_UP: &str = "caught-up";
+pub const CAUGHT_UP: &str = "caught-up";
 
-/// Only files whose content in the directory changed, and only what in
-/// them is not the agent's own (`brought.rs`): main catching up with what
-/// the directory already held (its own landing brought back, perhaps
-/// changed further since) is not said. With no version recorded, the
-/// directory held main as it was. Stretches not yet said all go into one
-/// note: files left from the last one, and the new (where in a file is
-/// the newest stretch's, when both have it).
+/// Only files the agent had already seen before this main arrived and whose
+/// content in the directory changed (excluding the agent's own work via
+/// `brought.rs`): files that already had main's new content when the agent
+/// first read them are never reported. Stretches not yet said all go into one
+/// note: files left from the last one, and the new (where in a file is the
+/// newest stretch's, when both have it).
 pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
         state.caught_told = None;
@@ -31,6 +33,23 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     if start == base {
         return;
     }
+    if state.seen.is_empty() {
+        state.caught_told = Some((from, base));
+        return;
+    }
+    let candidates: Vec<String> = diff(place, &start, &base)
+        .into_iter()
+        .filter(|p| state.seen.contains_key(p))
+        .collect();
+    if candidates.is_empty() {
+        state.caught_told = Some((from, base));
+        return;
+    }
+    let groups = group_by_start(place, state, &start, &base, candidates);
+    if groups.is_empty() {
+        state.caught_told = Some((from, base));
+        return;
+    }
     // A version git no longer has: compared with main as it was.
     let before = state.recorded.clone().filter(|v| {
         git(
@@ -39,7 +58,16 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
         )
         .is_ok()
     });
-    let mut spots = brought(place, &start, before.as_deref(), &base);
+    let mut spots = BTreeMap::new();
+    for (eff_start, paths) in groups {
+        let group_before = before.as_deref().filter(|v| {
+            eff_start == start
+                || git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok()
+        });
+        for (path, spot) in brought_for(place, &eff_start, group_before, &base, &paths) {
+            spots.insert(path, spot);
+        }
+    }
     state.caught_told = Some((from, base));
     if spots.is_empty() {
         return;
@@ -56,6 +84,57 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     let mut word = Word::new(CORE, CAUGHT_UP, false, files, text);
     word.said_on_read = true;
     word.per_file = Some(words::CAUGHT_UP_TEMPLATE.into());
+    word.per_file_read = Some(words::CAUGHT_UP_READ_TEMPLATE.into());
     word.spots = spots;
     state.put(word, false);
+}
+
+/// Group seen candidate files by the earliest relevant main commit after the
+/// agent last saw each file; files seen at or after `base` are omitted.
+fn group_by_start(
+    place: &Place,
+    state: &DirState,
+    start: &str,
+    base: &str,
+    candidates: Vec<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut base_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut newer_cache: HashMap<String, bool> = HashMap::new();
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in candidates {
+        let Some(seen_head) = state.seen.get(&path) else {
+            continue;
+        };
+        if seen_head == base {
+            continue;
+        }
+        let seen_base = if seen_head == start {
+            Some(start.to_string())
+        } else {
+            base_cache
+                .entry(seen_head.clone())
+                .or_insert_with(|| git(&place.root, &["merge-base", seen_head, base]).ok())
+                .clone()
+        };
+        let Some(seen_base) = seen_base else {
+            continue;
+        };
+        if seen_base == base {
+            continue;
+        }
+        let eff_start = if seen_base == start {
+            start.to_string()
+        } else {
+            let newer = *newer_cache.entry(seen_base.clone()).or_insert_with(|| {
+                git(
+                    &place.root,
+                    &["merge-base", "--is-ancestor", start, &seen_base],
+                )
+                .is_ok()
+            });
+            if newer { seen_base } else { start.to_string() }
+        };
+        groups.entry(eff_start).or_default().push(path);
+    }
+    groups
 }

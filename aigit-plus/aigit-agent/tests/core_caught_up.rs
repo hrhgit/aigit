@@ -18,7 +18,8 @@ fn brought(scene: &Scene, dir: &str, file: &str, text: &str) {
     });
 }
 
-const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过";
+const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
+const TOLD_READ: &str = "你读过的 `g.txt`（第 1 行） 刚被主干的新内容改过，内容已经变了。";
 
 #[test]
 fn own_landing_brought_back_is_not_told() {
@@ -43,6 +44,8 @@ fn own_landing_brought_back_is_not_told() {
 fn another_landing_brought_in_is_said_when_its_file_is_changed() {
     let scene = Scene::new("caught-other", &["a", "b"]);
     scene.session_start("b", "sb");
+    // b read g.txt before a's landing arrived; b also has work in another file.
+    scene.read_file("b", "sb", "g.txt");
     // b has work of its own in another file, not landed: changing f.txt
     // below lands that older version, and g.txt must still not count as a
     // conflict with main (docs/core/merge.md, "基础").
@@ -70,6 +73,7 @@ fn another_landing_brought_in_is_said_when_its_file_is_changed() {
 fn own_and_another_landing_brought_in_together_name_only_the_other() {
     let scene = Scene::new("caught-both", &["a", "b"]);
     scene.session_start("b", "sb");
+    scene.read_file("b", "sb", "g.txt");
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
@@ -89,17 +93,15 @@ fn own_and_another_landing_brought_in_together_name_only_the_other() {
 fn a_file_read_again_after_main_came_in_is_told_in_that_read() {
     let scene = Scene::new("caught-read", &["a", "b"]);
     scene.session_start("b", "sb");
+    // Agent reads g.txt BEFORE main's new content lands.
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "from a\n");
-    // Something looks at the directory first, then the agent reads the file:
-    // told in that read, once.
-    scene.prompt("b", "sb");
+    // Reading it again tells the agent with the read-only wording, once.
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
-    assert!(
-        said.contains("`g.txt`（第 1 行） 刚被主干的新内容改过"),
-        "{said}"
-    );
+    assert!(said.contains(TOLD_READ), "{said}");
+    assert!(!said.contains("核对你这次的修改"), "{said}");
     assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nread first\n"));
     assert!(said.is_empty(), "{said}");
@@ -107,24 +109,70 @@ fn a_file_read_again_after_main_came_in_is_told_in_that_read() {
 }
 
 #[test]
+fn first_read_after_main_landed_before_work_is_not_told() {
+    // 建目录 → 主干落地改 f、g → agent 才第一次读 → 不该有这条（无论有无 SessionStart）。
+    let scene = Scene::new("caught-preexisting", &["a", "b", "c"]);
+    scene.edit("a", "sa", "f.txt", "one\ntwo-from-a\nthree\n");
+    scene.edit("a", "sa", "g.txt", "g-from-a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "f.txt", "one\ntwo-from-a\nthree\n");
+    brought(&scene, "c", "g.txt", "g-from-a\n");
+
+    // b starts a session after main already caught up, then reads & edits f.txt.
+    scene.session_start("b", "sb");
+    let said = Scene::said(&scene.read_file("b", "sb", "f.txt"));
+    assert!(said.is_empty(), "{said}");
+    let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-from-a\nthree-b\n"));
+    assert!(said.is_empty(), "{said}");
+
+    // c never ran SessionStart: its very first hook is reading g.txt, then editing g.txt.
+    let said = Scene::said(&scene.read_file("c", "sc", "g.txt"));
+    assert!(said.is_empty(), "{said}");
+    let said = Scene::said(&scene.edit("c", "sc", "g.txt", "g-from-a\nc\n"));
+    assert!(said.is_empty(), "{said}");
+}
+
+#[test]
+fn read_after_m1_then_unrelated_m2_does_not_falsely_report_first_file() {
+    let scene = Scene::new("caught-later-unrelated", &["a", "b"]);
+    // M1 changes f.txt and merges into b BEFORE b ever reads f.txt.
+    scene.edit("a", "sa", "f.txt", "one\nm1\nthree\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "f.txt", "one\nm1\nthree\n");
+
+    // b's first read of f.txt (without SessionStart or on-event) sees M1.
+    assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
+
+    // M2 changes unrelated g.txt and merges into b.
+    scene.edit("a", "sa", "g.txt", "m2\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "m2\n");
+
+    // f.txt has NOT changed since b read it at M1: neither reading nor editing it warns.
+    assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
+    assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\nm1\nthree-b\n")).is_empty());
+}
+
+#[test]
 fn several_files_brought_in_are_told_at_the_first_change_of_each() {
     let scene = Scene::new("caught-many", &["a", "b"]);
     scene.session_start("b", "sb");
+    scene.read_file("b", "sb", "g.txt");
+    scene.read_file("b", "sb", "src/lib.rs");
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "new g\n");
     brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n"));
-    assert!(
-        said.contains("`g.txt`（第 1 行） 刚被主干的新内容改过"),
-        "{said}"
-    );
+    assert!(said.contains(TOLD), "{said}");
     assert!(!said.contains("src/lib.rs"), "{said}");
     assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb2\n")).is_empty());
     let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 4; }\n"));
     assert!(
-        said.contains("`src/lib.rs`（第 1 行） 刚被主干的新内容改过"),
+        said.contains(
+            "`src/lib.rs`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"
+        ),
         "{said}"
     );
     assert!(!said.contains("g.txt"), "{said}");
@@ -135,6 +183,8 @@ fn several_files_brought_in_are_told_at_the_first_change_of_each() {
 fn reading_one_of_several_brought_in_files_clears_only_that_file() {
     let scene = Scene::new("caught-many-read", &["a", "b"]);
     scene.session_start("b", "sb");
+    scene.read_file("b", "sb", "g.txt");
+    scene.read_file("b", "sb", "src/lib.rs");
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
@@ -142,14 +192,16 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
     brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     scene.prompt("b", "sb");
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
-    assert!(said.contains("`g.txt`"), "{said}");
+    assert!(said.contains(TOLD_READ), "{said}");
     assert!(!said.contains("src/lib.rs"), "{said}");
     // g.txt was told when read: editing it says nothing.
     assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n")).is_empty());
     // src/lib.rs was not read: editing it names only src/lib.rs.
     let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 4; }\n"));
     assert!(
-        said.contains("`src/lib.rs`（第 1 行） 刚被主干的新内容改过"),
+        said.contains(
+            "`src/lib.rs`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"
+        ),
         "{said}"
     );
     assert!(!said.contains("g.txt"), "{said}");
@@ -159,6 +211,9 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
 #[test]
 fn due_file_from_silent_host_names_only_that_file() {
     let scene = Scene::new("caught-due", &["a", "b"]);
+    scene.read_file("b", "cb", "f.txt");
+    scene.read_file("b", "cb", "g.txt");
+    scene.read_file("b", "cb", "src/lib.rs");
     scene.edit("a", "sa", "f.txt", "new f\n");
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
