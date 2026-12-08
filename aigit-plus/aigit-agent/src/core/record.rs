@@ -81,7 +81,11 @@ fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -
         return Vec::new();
     }
     let mut files = diff(place, before, after);
-    if let (Some(old), Some(new)) = (state.base.as_deref(), look.base.as_deref())
+    // By the bases of the two versions (an older state file knows only the
+    // directory's base then).
+    let old = state.version_base.as_deref().or(state.base.as_deref());
+    let new = look.version_base.as_deref().or(look.base.as_deref());
+    if let (Some(old), Some(new)) = (old, new)
         && old != new
     {
         let from_main = diff(place, old, new);
@@ -148,6 +152,7 @@ pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
     state.version = look.version.clone();
     state.version_seq = look.version_seq;
     state.version_tree = look.version_tree.clone();
+    state.version_base = look.version_base.clone();
     if look.version.is_some() {
         state.recorded = look.version.clone();
     }

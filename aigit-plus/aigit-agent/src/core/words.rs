@@ -5,6 +5,7 @@
 //! quoted material.
 
 use super::word::Word;
+use std::collections::BTreeMap;
 
 /// The most files named in one sentence.
 const MAX_FILES: usize = 12;
@@ -48,16 +49,29 @@ pub fn peer(paths: &[String]) -> String {
 /// phrased for the files touched at delivery time.
 pub const FILES: &str = "{files}";
 
-/// Fill a per-file template (`{files}`) with `paths`.
-pub fn fill(template: &str, paths: &[String]) -> String {
-    template.replace(FILES, &files(paths))
+/// Fill a per-file template (`{files}`) with `paths`, each followed by
+/// where in it (`spots`), when known.
+pub fn fill_at(template: &str, paths: &[String], spots: &BTreeMap<String, String>) -> String {
+    let named: Vec<String> = paths
+        .iter()
+        .take(MAX_FILES)
+        .map(|p| match spots.get(p).filter(|s| !s.is_empty()) {
+            Some(spot) => format!("`{p}`（{spot}）"),
+            None => format!("`{p}`"),
+        })
+        .collect();
+    let mut text = named.join("、");
+    if paths.len() > MAX_FILES {
+        text.push_str(&format!("、另外 {} 个文件", paths.len() - MAX_FILES));
+    }
+    template.replace(FILES, &text)
 }
 
 pub const CAUGHT_UP_TEMPLATE: &str =
     "{files} 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
 
-pub fn caught_up(paths: &[String]) -> String {
-    fill(CAUGHT_UP_TEMPLATE, paths)
+pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
+    fill_at(CAUGHT_UP_TEMPLATE, paths, spots)
 }
 
 /// Main was put back with git, and this directory still has what was

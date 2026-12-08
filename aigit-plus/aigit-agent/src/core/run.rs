@@ -105,18 +105,35 @@ impl Aigit {
 
 /// `git -C <dir> <args…>`; the standard output, trimmed at the end.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = git_output(dir, args)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// The same, for commands whose exit code 1 says something (`merge-tree`
+/// found conflicts): the exit code and the standard output.
+pub fn git_code(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    let out = git_output(dir, args)?;
+    match out.status.code() {
+        Some(code @ (0 | 1)) => {
+            let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+            Ok((code, text))
+        }
+        _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+    }
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("没能运行 git：{e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        .map_err(|e| format!("没能运行 git：{e}"))
 }
 
 /// Seconds since the epoch.

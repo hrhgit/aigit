@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub fn status(cwd: &Path, args: &[String]) -> Value {
-    let Some(place) = Place::locate(cwd) else {
+    let Some(place) = Place::locate_repo(cwd) else {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
     };
     let wanted = match footprint::wanted(&place, args) {

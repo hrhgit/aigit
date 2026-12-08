@@ -13,6 +13,7 @@ use super::state::DirState;
 use super::words;
 use crate::contract::HookEvent;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Who a word comes from: the core itself, or another plugin via `tell`.
 pub const CORE: &str = "aigit-agent";
@@ -40,7 +41,7 @@ pub struct Word {
     pub owner: Option<String>,
     pub text: String,
     pub since: u64,
-    /// Files it has been said at (or, for `read_clears`, read since).
+    /// Files it has been said at.
     pub told: Vec<String>,
     /// Files to take as changed at the next moment that can carry words:
     /// changed one step before the word was hung, or changed at a moment
@@ -51,8 +52,9 @@ pub struct Word {
     /// Kept once done, until withdrawn: so the same words are not said
     /// again (`tell`), or not worked out again (another change's conflict).
     pub keep: bool,
-    /// Reading one of its files with a read tool counts as being told.
-    pub read_clears: bool,
+    /// Said also when the agent reads one of its files again with a read
+    /// tool, not only when it changes one.
+    pub said_on_read: bool,
     /// When set, saying this word at a subset of its files renders this
     /// template with those files (replacing `{files}`) instead of saying
     /// the whole `text`.
@@ -79,6 +81,10 @@ pub struct Word {
     /// --checking`): they wait until it confirms or takes them back, at
     /// most `aigit-agent.checkWait` seconds from then (see `premise.rs`).
     pub checking: Option<u64>,
+    /// Where in each file what the word is about is, for words said per
+    /// file (`第 3 行、第 10–12 行`): named after the file when it is said.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spots: BTreeMap<String, String>,
 }
 
 impl Word {
@@ -99,7 +105,7 @@ impl Word {
     /// `per_file` for just those files if set, otherwise the whole `text`.
     pub fn text_for(&self, paths: &[String]) -> String {
         match &self.per_file {
-            Some(template) if !paths.is_empty() => words::fill(template, paths),
+            Some(template) if !paths.is_empty() => words::fill_at(template, paths, &self.spots),
             _ => self.text.clone(),
         }
     }

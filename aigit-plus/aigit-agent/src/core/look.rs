@@ -11,6 +11,8 @@ pub struct Look {
     pub version: Option<String>,
     pub version_seq: i64,
     pub version_tree: Option<String>,
+    /// The main commit that version is based on.
+    pub version_base: Option<String>,
     /// The version this command recorded; `None` when nothing changed.
     pub published: Option<String>,
     pub base: Option<String>,
@@ -60,6 +62,7 @@ impl Look {
             look.version = text(&status["version"]["commit"]);
             look.version_seq = status["version"]["seq"].as_i64().unwrap_or(0);
             look.version_tree = text(&status["version"]["tree"]);
+            look.version_base = text(&status["version"]["base"]);
         }
         for conflict in status["conflicts"].as_array().into_iter().flatten() {
             let paths = strings(&conflict["paths"]);

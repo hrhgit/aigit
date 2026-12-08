@@ -68,31 +68,6 @@ pub fn compose<'a>(words: impl IntoIterator<Item = (&'a Word, &'a [String])>) ->
     message
 }
 
-/// `agent` read `files` whole with a read tool: words that ask it to read
-/// them again (main brought them in) count as told for those files.
-pub fn read(state: &mut DirState, agent: &str, files: &[String]) {
-    if files.is_empty() {
-        return;
-    }
-    for i in 0..state.words.len() {
-        let w = &state.words[i];
-        if !w.read_clears || w.done() || !state.hears(agent, w.owner.as_deref()) {
-            continue;
-        }
-        let w = &mut state.words[i];
-        for f in files {
-            if w.paths.contains(f) && !w.told.contains(f) {
-                w.told.push(f.clone());
-                w.due.retain(|p| p != f);
-            }
-        }
-        if w.due.is_empty() {
-            w.due_tree = None;
-        }
-    }
-    state.tidy();
-}
-
 /// At a moment that can carry words (after a tool, before a model call, at
 /// the start of a turn): the words `agent` hears whose files `changed`
 /// touched, and those due. When the host cannot carry words at this
@@ -104,6 +79,21 @@ pub fn say(
     event: &HookEvent,
     agent: &str,
     changed: &[String],
+    wait: Wait,
+) -> Reply {
+    say_read(state, host, event, agent, changed, &[], wait)
+}
+
+/// The same, after a call that also read `read` whole: words said when
+/// their file is read again (`said_on_read`: main changed it) count those
+/// files as touched.
+pub fn say_read(
+    state: &mut DirState,
+    host: &dyn Host,
+    event: &HookEvent,
+    agent: &str,
+    changed: &[String],
+    read: &[String],
     wait: Wait,
 ) -> Reply {
     let carry = host.can_reply(
@@ -122,7 +112,8 @@ pub fn say(
         let hit: Vec<String> = w
             .paths
             .iter()
-            .filter(|p| changed.contains(p) && !w.told.contains(p))
+            .filter(|p| changed.contains(p) || (w.said_on_read && read.contains(p)))
+            .filter(|p| !w.told.contains(p))
             .cloned()
             .collect();
         if hit.is_empty() && w.due.is_empty() {
@@ -305,7 +296,7 @@ mod tests {
             "k",
             false,
             paths.clone(),
-            super::super::words::fill(template, &paths),
+            super::super::words::fill_at(template, &paths, &Default::default()),
         );
         w.per_file = Some(template.into());
         s.put(w, false);
@@ -350,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_word_keeps_full_text_and_read_clears_due() {
+    fn word_said_on_read_is_said_when_its_file_is_read() {
         let mut s = DirState::fresh("/w");
         let mut whole = Word::new(
             CORE,
@@ -359,34 +350,30 @@ mod tests {
             vec!["a.rs".into(), "b.rs".into()],
             "整条：`a.rs`、`b.rs`".into(),
         );
-        whole.read_clears = true;
+        whole.said_on_read = true;
         s.put(whole, false);
+        let mut other = Word::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
+        other.keep = false;
+        s.put(other, false);
 
-        let silent = StubHost { can_carry: false };
         let loud = StubHost { can_carry: true };
-        say(
-            &mut s,
-            &silent,
-            &event(),
-            MAIN,
-            &["a.rs".into()],
-            Wait::default(),
-        );
-        // Reading a.rs while it is due clears it so the next step does not say it.
-        read(&mut s, MAIN, &["a.rs".into()]);
-        assert_eq!(
-            say(&mut s, &loud, &event(), MAIN, &[], Wait::default()),
-            Reply::Nothing
-        );
-        // Touching b.rs says the whole text as usual.
-        let got = text(say(
+        let read = ["a.rs".to_string()];
+        // Reading a.rs says the word said on read, not the other one.
+        let got = text(say_read(
             &mut s,
             &loud,
             &event(),
             MAIN,
-            &["b.rs".into()],
+            &[],
+            &read,
             Wait::default(),
         ));
         assert_eq!(got, "（aigit 附注）整条：`a.rs`、`b.rs`");
+        // Read again: said already.
+        let got = say_read(&mut s, &loud, &event(), MAIN, &[], &read, Wait::default());
+        assert_eq!(got, Reply::Nothing);
+        // Changing a.rs says the other one.
+        let got = text(say(&mut s, &loud, &event(), MAIN, &read, Wait::default()));
+        assert_eq!(got, "（aigit 附注）别的");
     }
 }

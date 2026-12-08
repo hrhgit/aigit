@@ -24,7 +24,7 @@ pub fn token_cmd(cwd: &Path, args: &[String]) -> Value {
     if args.iter().any(|a| a != "--json") {
         return failure("usage", "用法：aigit agent wake-token [--json]");
     }
-    let Some(place) = Place::locate(cwd) else {
+    let Some(place) = Place::locate_repo(cwd) else {
         return failure("not_aigit", "这里不是用着 aigit 的仓库");
     };
     match ensure_token(&place.data()) {

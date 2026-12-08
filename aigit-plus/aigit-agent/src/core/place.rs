@@ -50,6 +50,43 @@ impl Place {
         })
     }
 
+    /// The same for commands about the whole repository (`status`,
+    /// `wake-token`, `install`): also inside the git directory, where aigit
+    /// runs `on-event` and git runs its hooks. There the work directory is
+    /// the main work tree, or the git directory itself in a bare repository.
+    pub fn locate_repo(cwd: &Path) -> Option<Place> {
+        if let Some(place) = Place::locate(cwd) {
+            return Some(place);
+        }
+        if !cwd.is_dir() {
+            return None;
+        }
+        let out = git(
+            cwd,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--is-inside-git-dir",
+            ],
+        )
+        .ok()?;
+        let mut lines = out.lines();
+        let common = PathBuf::from(lines.next()?);
+        if lines.next()? != "true" || !common.join("aigit").join("state.db").is_file() {
+            return None;
+        }
+        let main_tree = common
+            .parent()
+            .filter(|top| common.file_name().is_some_and(|n| n == ".git") && top.is_dir());
+        let root = main_tree.map_or_else(|| common.clone(), Path::to_path_buf);
+        Some(Place {
+            root,
+            cwd: cwd.to_path_buf(),
+            common,
+        })
+    }
+
     /// The center's data directory (`.git/aigit`).
     pub fn data(&self) -> PathBuf {
         self.common.join("aigit")

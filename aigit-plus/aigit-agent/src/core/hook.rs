@@ -16,6 +16,7 @@ use super::word::agent_of;
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
 use crate::hosts;
+use std::path::PathBuf;
 
 /// One hook call in one work directory.
 pub struct Call<'a> {
@@ -32,7 +33,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         return Reply::Nothing;
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let Some(place) = cwd.and_then(|cwd| Place::locate(&cwd)) else {
+    let Some(place) = where_called(event, cwd) else {
         return Reply::Nothing;
     };
     let mut call = Call {
@@ -63,6 +64,42 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     }
     reply
 }
+
+/// The work directory a call is about: the one holding the files it names
+/// (a subagent may write in another directory by absolute path); the
+/// session's directory for calls that name none (shell commands), or
+/// whose files are in no directory of a repository using aigit.
+fn where_called(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Place> {
+    let named = event.tool.iter().flat_map(|t| {
+        let writes = t.writes.iter().flatten();
+        writes.chain(&t.reads).chain(&t.looks)
+    });
+    let mut tried = Vec::new();
+    for path in named.take(MAX_LOCATED) {
+        let abs = match (&cwd, path.is_absolute()) {
+            (_, true) => path.clone(),
+            (Some(cwd), false) => cwd.join(path),
+            (None, false) => continue,
+        };
+        let Some(dir) = abs.ancestors().find(|d| d.is_dir()) else {
+            continue;
+        };
+        if tried.iter().any(|t: &PathBuf| t == dir) {
+            continue;
+        }
+        tried.push(dir.to_path_buf());
+        if let Some(mut place) = Place::locate(dir) {
+            // Relative paths stay relative to where the session is.
+            place.cwd = cwd.clone().unwrap_or_else(|| dir.to_path_buf());
+            return Some(place);
+        }
+    }
+    cwd.and_then(|cwd| Place::locate(&cwd))
+}
+
+/// The most paths of one call looked at to find its work directory: a
+/// search may name many, and all of them are mostly in one directory.
+const MAX_LOCATED: usize = 8;
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions:
 /// host name plus the session id already known for this directory.
@@ -178,13 +215,13 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     // starts a git.
     let config = std::cell::OnceCell::new();
     let config = || config.get_or_init(|| Config::load(&call.place.root));
-    // Read before anything new is hung: only words from before count it.
+    // A call that failed read nothing.
     let reads: Vec<String> = tool
         .reads
         .iter()
+        .filter(|_| tool.ok != Some(false))
         .filter_map(|p| call.place.relative(p))
         .collect();
-    deliver::read(state, &agent, &reads);
     note_looks(call, state, tool);
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     state.wrote(&agent, &step.files);
@@ -248,7 +285,8 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         );
     }
     let wait = confirm_wait(call, state);
-    let reply = deliver::say(state, call.host, call.event, &agent, &step.files, wait);
+    let (changed, read) = (&step.files, &reads);
+    let reply = deliver::say_read(state, call.host, call.event, &agent, changed, read, wait);
     state.last_files = step.files;
     reply
 }

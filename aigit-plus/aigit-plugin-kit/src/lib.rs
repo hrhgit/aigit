@@ -6,6 +6,7 @@
 
 pub mod aigit;
 pub mod git;
+pub mod out;
 pub mod platform;
 
 use serde_json::{Value, json};
@@ -83,16 +84,16 @@ impl Global {
     /// 按 `--json` 打印两样里的一样。
     pub fn say(&self, json: impl Display, text: impl Display) {
         if self.json {
-            println!("{json}");
+            out::line(json);
         } else {
-            println!("{text}");
+            out::line(text);
         }
     }
 
     /// 出错了：要 JSON 的打印 JSON，不然把那句话写到标准错误，以 `code` 退出。
     pub fn fail(&self, name: &str, e: &Error, code: i32) -> ! {
         if self.json {
-            println!("{}", e.to_json());
+            out::line(e.to_json());
         } else {
             eprintln!("{name}：{}", e.message);
         }

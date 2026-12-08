@@ -49,6 +49,11 @@ pub struct DirState {
     /// The tree of that version: what the files held. Words told for a
     /// version are checked against it (`DirState::behind`).
     pub version_tree: Option<String>,
+    /// The main commit that version is based on. What a command changed is
+    /// told from what main brought in between two versions by their own
+    /// bases: the directory's base may have moved on before the next
+    /// version is recorded (main brought in, seen at the start of a turn).
+    pub version_base: Option<String>,
     /// The newest main commit seen: as aigit said it at the last look
     /// (`main` in `publish` and `status`), as `tell --main` read it, or
     /// read again after landing at the end of a turn. Words told for an

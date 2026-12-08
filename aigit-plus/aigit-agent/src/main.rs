@@ -1,4 +1,5 @@
 use aigit_agent::{core, decide, hosts, usage};
+use aigit_plugin_kit::out::line;
 use std::io::Write;
 
 fn main() {
@@ -6,14 +7,14 @@ fn main() {
     // Asked for help: say how to use it and do nothing else.
     if usage::asked(&args) {
         let command = args.first().map(String::as_str);
-        println!("{}", usage::text(command));
+        line(usage::text(command));
         return;
     }
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook(&args[1..])),
         Some("hosts") => {
             for host in hosts::all() {
-                println!("{}", host.name());
+                line(host.name());
             }
         }
         _ => match core::command(&args) {

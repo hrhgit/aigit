@@ -7,6 +7,7 @@
 //!
 //! The design is in docs/plus/agent/README.md.
 
+mod brought;
 mod caught_up;
 mod config;
 mod conflict;
@@ -29,6 +30,7 @@ mod wake;
 pub mod word;
 mod words;
 
+use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
 pub use hook::decide;
@@ -50,7 +52,7 @@ pub fn command(args: &[String]) -> Option<i32> {
         "status" => {
             let value = status::status(&cwd, rest);
             if !json && value["ok"] == true {
-                println!("{}", status::text(&value));
+                line(status::text(&value));
                 return Some(0);
             }
             value
@@ -58,7 +60,7 @@ pub fn command(args: &[String]) -> Option<i32> {
         "wake-token" => {
             let value = wake::token_cmd(&cwd, rest);
             if !json && value["ok"] == true {
-                println!("{}", value["token"].as_str().unwrap_or(""));
+                line(value["token"].as_str().unwrap_or(""));
                 return Some(0);
             }
             value
@@ -69,6 +71,6 @@ pub fn command(args: &[String]) -> Option<i32> {
 }
 
 fn print(value: &Value) -> i32 {
-    println!("{value}");
+    line(value);
     if value["ok"] == true { 0 } else { 1 }
 }
