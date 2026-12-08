@@ -66,12 +66,35 @@ pub fn bootstrap_open(m: &mut Machine, link: &mut dyn Link, last_event: i64) -> 
         .note_dirty("down_dirty", &dirty, SERVER_SEQ, last_event)
 }
 
+/// `down::scan` 只用 `version`、`closed`、`reverted`（`opened` 与首版 `version` 同事务发出），
+/// 其余高频事件由内核在 SQL 里排除，减少同步下行载荷。
+const DOWN_EXCLUDE: [&str; 13] = [
+    "opened",
+    "conflict_found",
+    "conflict_cleared",
+    "main_advanced",
+    "landed",
+    "landings_dropped",
+    "enqueued",
+    "candidate",
+    "waiting",
+    "rejected",
+    "canceled",
+    "noop",
+    "queue_alarm",
+];
+
 /// 读服务器的事件：别的机器的改动有了新版本、关了或被撤回重开，记下来等着拿。
 pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     let me = m.machine_id()?;
     for _ in 0..100 {
         let since = m.state.seq(SERVER_SEQ)?;
-        let said = link.call(json!({"op": "events", "since": since, "limit": 1000}))?;
+        let said = link.call(json!({
+            "op": "events",
+            "since": since,
+            "limit": 1000,
+            "exclude": DOWN_EXCLUDE,
+        }))?;
         let got = crate::machine::checked(said)?;
         let events = got["events"].as_array().cloned().unwrap_or_default();
         let next = got["next"].as_i64().unwrap_or(since);

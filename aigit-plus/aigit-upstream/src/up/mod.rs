@@ -76,13 +76,35 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     Ok(())
 }
 
+/// `up::scan` 只用 `version`、`closed`、`reverted` 和 `waiting`（补记断电漏写的请求），
+/// 其余高频事件由内核在 SQL 里排除。
+const UP_EXCLUDE: [&str; 12] = [
+    "opened",
+    "conflict_found",
+    "conflict_cleared",
+    "main_advanced",
+    "landed",
+    "landings_dropped",
+    "enqueued",
+    "candidate",
+    "rejected",
+    "canceled",
+    "noop",
+    "queue_alarm",
+];
+
 /// 读本机中心的新事件：有新版本、关掉了、被撤回重开的改动记下来等着送；
 /// 顺带补回 `state.db` 漏记的本机 `waiting` 请求。
 pub fn scan(m: &mut Machine) -> Result<()> {
     let me = m.machine_id()?;
     loop {
         let since = m.state.seq(LOCAL_SEQ)?;
-        let got = m.local(json!({"op": "events", "since": since, "limit": 1000}))?;
+        let got = m.local(json!({
+            "op": "events",
+            "since": since,
+            "limit": 1000,
+            "exclude": UP_EXCLUDE,
+        }))?;
         let events = got["events"].as_array().cloned().unwrap_or_default();
         let next = got["next"].as_i64().unwrap_or(since);
         let mut dirty = vec![];

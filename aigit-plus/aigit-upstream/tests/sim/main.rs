@@ -439,3 +439,86 @@ fn down_dirty_survives_busy_latest_and_show() {
     let shown = sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]);
     assert_eq!(shown.code, 0, "重试后应成功拿进远端改动：{}", shown.out);
 }
+
+// 回归 #47 阶段 1：down::scan 传 exclude 排除 conflict_found/opened 等高频无关事件，
+// 服务器返回里不含被排除的事件，但游标仍推进到尾部且远端改动正常导入。
+#[test]
+fn down_scan_excludes_unused_high_frequency_events() {
+    struct SpyLink<'a> {
+        inner: net::FakeLink<'a>,
+        excluded_in_req: bool,
+        returned_kinds: Vec<String>,
+    }
+    impl aigit_upstream::link::Link for SpyLink<'_> {
+        fn call(
+            &mut self,
+            req: serde_json::Value,
+        ) -> aigit_upstream::link::LinkResult<serde_json::Value> {
+            let is_events = req["op"] == "events";
+            if is_events
+                && let Some(ex) = req["exclude"].as_array()
+                && ex.iter().any(|v| v == "conflict_found")
+                && ex.iter().any(|v| v == "opened")
+            {
+                self.excluded_in_req = true;
+            }
+            let ans = self.inner.call(req)?;
+            if is_events {
+                for e in ans["events"].as_array().into_iter().flatten() {
+                    if let Some(k) = e["kind"].as_str() {
+                        self.returned_kinds.push(k.to_string());
+                    }
+                }
+            }
+            Ok(ans)
+        }
+        fn pushes(&mut self) -> Vec<serde_json::Value> {
+            self.inner.pushes()
+        }
+        fn push(&mut self, refspecs: &[String]) -> aigit_upstream::link::LinkResult<()> {
+            self.inner.push(refspecs)
+        }
+        fn fetch(&mut self, refspecs: &[String]) -> aigit_upstream::link::LinkResult<()> {
+            self.inner.fetch(refspecs)
+        }
+    }
+
+    let mut sim = Sim::new("exclude-events", 3, 91);
+    sim.pass(0, Faults::none(), None).unwrap();
+    // 让 beta 和 gamma 改同一行，在服务器上制造 opened + version + conflict_found 事件。
+    sim.w.edit(&sim.ms[1], "f0.txt", 1, "beta-line");
+    sim.w.edit(&sim.ms[2], "f0.txt", 1, "gamma-line");
+    let cb = sim.w.change(&sim.ms[1]);
+    let cg = sim.w.change(&sim.ms[2]);
+    sim.pass(1, Faults::none(), None).unwrap();
+    sim.pass(2, Faults::none(), None).unwrap();
+
+    let mut m0 = sim.machine(0);
+    let mut spy = SpyLink {
+        inner: net::FakeLink::new(&sim.net, &sim.server, m0.run.clone()),
+        excluded_in_req: false,
+        returned_kinds: vec![],
+    };
+    m0.pass(&mut spy).unwrap();
+    assert!(spy.excluded_in_req, "down::scan 必须携带 exclude 参数");
+    assert!(
+        !spy.returned_kinds
+            .iter()
+            .any(|k| k == "conflict_found" || k == "opened"),
+        "返回事件里不应出现被排除的 conflict_found/opened：{:?}",
+        spy.returned_kinds
+    );
+    assert!(
+        spy.returned_kinds.iter().any(|k| k == "version"),
+        "应保留 version 事件：{:?}",
+        spy.returned_kinds
+    );
+    assert_eq!(
+        sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]).code,
+        0
+    );
+    assert_eq!(
+        sim.w.aigit(&sim.ms[0].repo, &["show", &cg, "--json"]).code,
+        0
+    );
+}
