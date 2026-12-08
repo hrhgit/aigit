@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::fs::{self, File, TryLockError};
@@ -513,7 +514,7 @@ fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags(path, rw).or_else(|_| Connection::open_with_flags(path, ro))?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 500;")?;
+    conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")?;
     let required = [
         ("meta", "key"),
         ("running", "target_commit"),
@@ -533,17 +534,30 @@ fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
+/// Stable 31-bit fingerprint of the current SQLite schema (`PRAGMA user_version`).
+fn schema_mark() -> i64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for part in [SCHEMA, crate::readset::SCHEMA, crate::coverage::SCHEMA] {
+        for &b in part.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    (h & 0x7fff_ffff) as i64
+}
+
 fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
-    )?;
-    conn.execute_batch(SCHEMA)?;
-    conn.execute_batch(crate::readset::SCHEMA)?;
-    conn.execute_batch(crate::coverage::SCHEMA)?;
-    crate::case_store::migrate_columns(&conn)?;
+    conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL;")?;
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if mark != schema_mark() {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 64;")?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::readset::SCHEMA)?;
+        conn.execute_batch(crate::coverage::SCHEMA)?;
+        crate::case_store::migrate_columns(&conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {};", schema_mark()))?;
+    }
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";
     let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
