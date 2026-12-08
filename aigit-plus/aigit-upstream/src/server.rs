@@ -41,6 +41,21 @@ pub const FORWARDED: [&str; 13] = [
     "queue", "changes", "status",
 ];
 
+/// 会改写服务器状态的操作：旧会话（代数低于该机器最新 `hello`）的这类请求一律拒绝。
+pub(crate) fn is_write_op(op: &str) -> bool {
+    matches!(
+        op,
+        "main_in"
+            | "mail_take"
+            | "mail_done"
+            | "publish"
+            | "close"
+            | "enqueue"
+            | "revert"
+            | "cancel"
+    )
+}
+
 pub struct Server {
     pub run: Runner,
     pub git: Git,
@@ -89,6 +104,13 @@ impl Server {
     /// 处理一个请求。出了错也给一个回答（`ok` 是 `false`），不断开连接。
     pub fn handle(&self, req: &Value) -> Value {
         let op = req["op"].as_str().unwrap_or("");
+        if is_write_op(op) {
+            match self.check_session(req) {
+                Ok(Some(rejected)) => return rejected,
+                Ok(None) => {}
+                Err(e) => return e.to_json(),
+            }
+        }
         let answer = match op {
             "hello" => self.hello(req),
             "main_in" => match req["commit"].as_str() {
@@ -106,16 +128,42 @@ impl Server {
                 let mut forwarded = req.clone();
                 if let Some(o) = forwarded.as_object_mut() {
                     o.remove("call");
+                    o.remove("session");
+                    o.remove("session_machine");
                 }
-                let mut out = self.run.request(&forwarded);
-                if out["ok"] == true {
-                    self.after_forwarded(op, &forwarded, &mut out);
-                }
-                Ok(out)
+                Ok(self.run.request(&forwarded))
             }
             _ => Ok(fail("usage", format!("服务器不认识的请求：{op}"))),
         };
         answer.unwrap_or_else(|e| e.to_json())
+    }
+
+    /// 核对写请求携带的会话代数：若低于该机器最新 `hello` 推进到的代数，拒绝旧连接晚到的写。
+    fn check_session(&self, req: &Value) -> Result<Option<Value>> {
+        let Some(epoch) = req["session"].as_i64() else {
+            return Ok(None);
+        };
+        let machine = req["session_machine"]
+            .as_str()
+            .or_else(|| req["machine"].as_str())
+            .unwrap_or("");
+        if machine.is_empty() {
+            return Ok(None);
+        }
+        let Some(st) = ServerState::open_existing(&self.git.data_dir)? else {
+            return Ok(None);
+        };
+        if let Some(cur) = st.current_session(machine)?
+            && epoch < cur
+        {
+            let mut v = fail(
+                "stale_session",
+                format!("会话已过期（当前代数 {cur}，收到 {epoch}），旧连接的写请求已拒绝"),
+            );
+            v["data"] = json!({"session": epoch, "current": cur, "machine": machine});
+            return Ok(Some(v));
+        }
+        Ok(None)
     }
 
     fn main_commit(&self) -> Result<String> {
@@ -136,6 +184,7 @@ impl Server {
         let server_machine = info["machine"].as_str().filter(|s| !s.is_empty());
         let client_machine = req["machine"].as_str().unwrap_or("");
         let client_site = req["site"].as_str().unwrap_or("");
+        let mut session = None;
         if !client_machine.is_empty() {
             let short = aigit_plugin_kit::short_id(client_machine);
             if server_machine == Some(client_machine) {
@@ -147,25 +196,26 @@ impl Server {
                     ),
                 ));
             }
-            if !client_site.is_empty() {
-                let st = ServerState::open(&self.git.data_dir)?;
-                if let Some(known_site) = st.check_or_record_machine(client_machine, client_site)? {
-                    let mut v = fail(
-                        "duplicate_machine",
-                        format!(
-                            "机器号 {short} 已被另一个仓库位置（{known_site}）使用，当前位置是 {client_site}：\
-                             两台机器不能共用同一个机器号（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
-                             请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
-                        ),
-                    );
-                    v["data"] = json!({
-                        "machine": client_machine,
-                        "known_site": known_site,
-                        "site": client_site,
-                    });
-                    return Ok(v);
-                }
+            let st = ServerState::open(&self.git.data_dir)?;
+            if !client_site.is_empty()
+                && let Some(known_site) = st.check_or_record_machine(client_machine, client_site)?
+            {
+                let mut v = fail(
+                    "duplicate_machine",
+                    format!(
+                        "机器号 {short} 已被另一个仓库位置（{known_site}）使用，当前位置是 {client_site}：\
+                         两台机器不能共用同一个机器号（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
+                         请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
+                    ),
+                );
+                v["data"] = json!({
+                    "machine": client_machine,
+                    "known_site": known_site,
+                    "site": client_site,
+                });
+                return Ok(v);
             }
+            session = Some(st.next_session(client_machine)?);
         }
         let mail_box = self.mailbox()?.box_id()?;
         // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
@@ -179,43 +229,8 @@ impl Server {
             "merge_rules": merge_rules,
             "server_machine": server_machine,
             "mail_box": mail_box,
+            "session": session,
         }))
-    }
-
-    /// 转发后维护服务器侧辅助信息：入队时记下 `(entry, request_id)`，查询 `show`/`entry`/`queue`
-    /// 时补回 `request_id`（若内核未填），避免客户端 `state.db` 丢 `sending` 后重复排队。
-    fn after_forwarded(&self, op: &str, req: &Value, out: &mut Value) {
-        match op {
-            "enqueue" | "revert" => {
-                if let (Some(entry), Some(rid)) = (
-                    out["entry"].as_i64(),
-                    req["request_id"].as_str().filter(|s| !s.is_empty()),
-                ) {
-                    let _ = ServerState::open(&self.git.data_dir)
-                        .and_then(|st| st.note_queue_request(entry, rid));
-                }
-            }
-            "show" => {
-                if let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir) {
-                    attach_request_id(&st, &mut out["queue"]);
-                }
-            }
-            "entry" => {
-                if let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir) {
-                    attach_request_id(&st, out);
-                }
-            }
-            "queue" => {
-                if let Some(entries) = out["entries"].as_array_mut()
-                    && let Ok(Some(st)) = ServerState::open_existing(&self.git.data_dir)
-                {
-                    for e in entries {
-                        attach_request_id(&st, e);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 
     /// 扫描中心主干改写事件并核对上次记录的 `last_main`，把被 git 退回掉的旧主干 tip 记入 `server.db`。
@@ -411,19 +426,5 @@ impl Server {
     pub fn events(&self, since: i64) -> Value {
         self.run
             .request(&json!({"op": "events", "since": since, "limit": 1000}))
-    }
-}
-
-fn attach_request_id(st: &ServerState, entry_val: &mut Value) {
-    let Some(entry) = entry_val["entry"].as_i64() else {
-        return;
-    };
-    if !entry_val["request_id"].is_null() {
-        return;
-    }
-    if let Ok(Some(rid)) = st.queue_request_id(entry)
-        && let Some(obj) = entry_val.as_object_mut()
-    {
-        obj.insert("request_id".into(), json!(rid));
     }
 }

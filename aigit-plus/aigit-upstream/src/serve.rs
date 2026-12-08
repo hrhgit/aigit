@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 这条连接是谁的、从哪个事件读起。`hello` 时定。
+/// 这条连接是谁的、属于第几代会话、从哪个事件读起。`hello` 时定。
 #[derive(Default)]
 struct Session {
     machine: String,
+    epoch: Option<i64>,
     since: Option<i64>,
     told_mail: HashSet<i64>,
 }
@@ -58,7 +59,7 @@ pub fn serve(path: &Path) -> Result<()> {
             if line.trim().is_empty() {
                 continue;
             }
-            let req: Value = match serde_json::from_str(&line) {
+            let mut req: Value = match serde_json::from_str(&line) {
                 Ok(v) => v,
                 Err(e) => {
                     let v = json!({"ok": false, "error": "usage", "message": format!("不是 JSON：{e}"), "re": null});
@@ -66,6 +67,7 @@ pub fn serve(path: &Path) -> Result<()> {
                     continue;
                 }
             };
+            attach_session(&session, &mut req);
             let mut answer = server.handle(&req);
             update_session(&session, &req, &answer);
             answer["re"] = req["call"].clone();
@@ -83,12 +85,31 @@ pub fn serve(path: &Path) -> Result<()> {
     res
 }
 
+/// 按本条连接在 `hello` 时获得的会话代数给写请求盖章：旧 `serve` 连接上的写不会绕过代数校验。
+fn attach_session(session: &Mutex<Session>, req: &mut Value) {
+    let op = req["op"].as_str().unwrap_or("");
+    if !crate::server::is_write_op(op) {
+        return;
+    }
+    let (machine, epoch) = {
+        let s = session.lock().unwrap_or_else(|e| e.into_inner());
+        (s.machine.clone(), s.epoch)
+    };
+    if let (Some(epoch), Some(obj)) = (epoch, req.as_object_mut())
+        && !machine.is_empty()
+    {
+        obj.insert("session".into(), json!(epoch));
+        obj.insert("session_machine".into(), json!(machine));
+    }
+}
+
 /// 按刚处理完的请求更新连接状态：推进 `events` 游标、清理已回报的信件号，避免重复推送与自回声。
 fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
     match req["op"].as_str() {
         Some("hello") if answer["ok"] == true => {
             let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
             s.machine = req["machine"].as_str().unwrap_or("").to_string();
+            s.epoch = answer["session"].as_i64();
             let since = req["since"]
                 .as_i64()
                 .or_else(|| answer["last_event"].as_i64())
@@ -346,14 +367,19 @@ mod tests {
         update_session(
             &session,
             &json!({"op": "hello", "machine": "m1", "since": null}),
-            &json!({"ok": true, "last_event": 42}),
+            &json!({"ok": true, "last_event": 42, "session": 3}),
         );
         {
             let mut s = session.lock().unwrap();
             assert_eq!(s.machine, "m1");
+            assert_eq!(s.epoch, Some(3));
             assert_eq!(s.since, Some(42));
             s.told_mail.insert(7);
         }
+        let mut write_req = json!({"op": "enqueue", "change": "c1", "version": "v1"});
+        attach_session(&session, &mut write_req);
+        assert_eq!(write_req["session"], 3);
+        assert_eq!(write_req["session_machine"], "m1");
         update_session(
             &session,
             &json!({"op": "events", "since": 42, "limit": 1000}),

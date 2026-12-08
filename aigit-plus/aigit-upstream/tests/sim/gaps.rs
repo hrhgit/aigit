@@ -4,6 +4,8 @@
 mod base;
 mod identity;
 mod round3;
+mod round4;
+mod round4_extra;
 
 use crate::net::Faults;
 use crate::world::Sim;

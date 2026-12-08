@@ -134,6 +134,19 @@ impl Machine {
         }
         self.state.clear_alarm("protocol")?;
         let server_reset = crate::identity::verify_server(self, &id, &hello)?;
+        let session_epoch = hello["session"].as_i64();
+        let mut session_link;
+        let link: &mut dyn Link = match session_epoch {
+            Some(epoch) if !id.is_empty() => {
+                session_link = SessionLink {
+                    inner: link,
+                    machine: id.clone(),
+                    epoch,
+                };
+                &mut session_link
+            }
+            _ => link,
+        };
         self.server_main = hello["main"].as_str().map(String::from);
         self.check_merge_rules(&hello, &local_info)?;
         // 新机首次同步或切换服务器后只按 `changes(all=false)` 拿仍开着的改动（并补关已不开放的旧远端改动）；
@@ -230,9 +243,46 @@ pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
     )
 }
 
+/// 给本次同步期间发出的所有写请求附带 `hello` 返回的会话代数，
+/// 防止断线后旧连接或延迟消息晚到改写服务器状态（M11）。
+struct SessionLink<'a> {
+    inner: &'a mut dyn Link,
+    machine: String,
+    epoch: i64,
+}
+
+impl Link for SessionLink<'_> {
+    fn call(&mut self, mut req: Value) -> crate::link::LinkResult<Value> {
+        let op = req["op"].as_str().unwrap_or("");
+        if crate::server::is_write_op(op)
+            && let Some(obj) = req.as_object_mut()
+        {
+            obj.insert("session".into(), json!(self.epoch));
+            obj.insert("session_machine".into(), json!(self.machine));
+        }
+        self.inner.call(req)
+    }
+
+    fn pushes(&mut self) -> Vec<Value> {
+        self.inner.pushes()
+    }
+
+    fn push(&mut self, refspecs: &[String]) -> crate::link::LinkResult<()> {
+        self.inner.push(refspecs)
+    }
+
+    fn fetch(&mut self, refspecs: &[String]) -> crate::link::LinkResult<()> {
+        self.inner.fetch(refspecs)
+    }
+
+    fn fault(&mut self, at: &str) -> crate::link::LinkResult<()> {
+        self.inner.fault(at)
+    }
+}
+
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 23] = [
+    const KNOWN: [&str; 26] = [
         "not_found",
         "not_initialized",
         "not_a_center",
@@ -256,6 +306,9 @@ fn leak(code: String) -> &'static str {
         "bad_name",
         "duplicate_machine",
         "stale_mailbox",
+        "main_moved",
+        "replaced",
+        "stale_session",
     ];
     KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

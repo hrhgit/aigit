@@ -18,12 +18,14 @@ fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
 /// 先只读检查，缺列或 `mail` 表仍是单列主键时在 `BEGIN IMMEDIATE` 事务内幂等补齐；
 /// 依赖新增列的索引放在迁移之后建，避免旧库打开时先报 `no such column`。
 pub(super) fn migrate(db: &Connection) -> Result<()> {
-    const ADDED: [(&str, &str, &str); 7] = [
+    const ADDED: [(&str, &str, &str); 9] = [
         ("requests", "reverts", "TEXT NOT NULL DEFAULT ''"),
         ("requests", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
         ("requests", "who", "TEXT NOT NULL DEFAULT ''"),
         ("superseded", "reverts", "TEXT NOT NULL DEFAULT ''"),
         ("superseded", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
+        ("superseded", "local_entry", "INTEGER NOT NULL DEFAULT 0"),
+        ("superseded", "created", "INTEGER NOT NULL DEFAULT 0"),
         ("sent", "reopen_seq", "INTEGER NOT NULL DEFAULT 0"),
         ("mail", "updated", "INTEGER NOT NULL DEFAULT 0"),
     ];
@@ -133,6 +135,8 @@ mod tests {
         assert_eq!(sup.len(), 1);
         assert_eq!(sup[0].reverts, "");
         assert_eq!(sup[0].rollback_to, "");
+        assert_eq!(sup[0].local_entry, 0);
+        assert_eq!(sup[0].created, 0);
 
         // 旧 mail 行迁到 box_id='' 下，新信箱 box_id='box2' 的 #1 绝不撞号。
         assert_eq!(

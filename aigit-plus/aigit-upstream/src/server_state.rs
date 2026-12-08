@@ -1,11 +1,11 @@
 //! 服务器端插件状态：数据目录的 `upstream/server.db`。
 //!
-//! 存两件服务器本机内核不持久化的辅助信息：
+//! 存三件服务器本机内核不持久化的辅助信息：
 //! - `rewound_tips`：服务器主干被 git 退回/改写时丢掉的旧主干 tip，用于拦住从未拉回过
 //!   该提交的机器把它经 `main_in` 送回去（Lean `rewind_undone_if_unseen`）。
-//! - `queue_requests`：服务器队列记录号与原始 `request_id` 的对应关系，让 `show`/`queue`
-//!   带上 `request_id`，本机 `state.db` 丢掉 `sending` 写入时也能认出自己发过的请求
-//!   （Lean `queued_twice_after_db_loss`），不依赖内核 7 天请求号缓存。
+//! - `machines`：每台客户端机器首次出现的仓库位置指纹，用于发现跨机拷贝 `.git/aigit/state.db`
+//!   导致的同号冲突。
+//! - `sessions`：每台客户端机器单调递增的会话代数，新 `hello` 推进代数后拒绝旧会话晚到的写请求。
 
 use crate::Result;
 use crate::mail::open_db;
@@ -15,12 +15,15 @@ use std::path::{Path, PathBuf};
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rewound_tips(commit_sha TEXT PRIMARY KEY, dropped_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS queue_requests(entry INTEGER PRIMARY KEY, request_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS machines(
     machine_id TEXT PRIMARY KEY,
     site TEXT NOT NULL,
     first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    machine_id TEXT PRIMARY KEY,
+    epoch INTEGER NOT NULL
 );
 ";
 
@@ -106,18 +109,33 @@ impl ServerState {
         Ok(())
     }
 
-    pub fn note_queue_request(&self, entry: i64, request_id: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO queue_requests(entry, request_id) VALUES(?1, ?2)
-             ON CONFLICT(entry) DO UPDATE SET request_id=excluded.request_id",
-            params![entry, request_id],
+    /// 为 `machine_id` 推进单调会话代数并返回新代数（每次成功 `hello` 调用）。
+    pub fn next_session(&self, machine_id: &str) -> Result<i64> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO sessions(machine_id, epoch) VALUES(?1, 1)
+             ON CONFLICT(machine_id) DO UPDATE SET epoch = epoch + 1",
+            [machine_id],
         )?;
-        Ok(())
+        let epoch: i64 = tx.query_row(
+            "SELECT epoch FROM sessions WHERE machine_id=?1",
+            [machine_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(epoch)
     }
 
-    pub fn queue_request_id(&self, entry: i64) -> Result<Option<String>> {
-        let sql = "SELECT request_id FROM queue_requests WHERE entry=?1";
-        Ok(self.db.query_row(sql, [entry], |r| r.get(0)).optional()?)
+    /// 查询 `machine_id` 当前最新的会话代数。
+    pub fn current_session(&self, machine_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT epoch FROM sessions WHERE machine_id=?1",
+                [machine_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// 核对或登记 `(machine_id -> site)`：同一 `machine_id` 出现在不同仓库位置（疑似拷贝了

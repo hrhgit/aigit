@@ -25,10 +25,11 @@ CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
     state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
     reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '', who TEXT NOT NULL DEFAULT '');
--- 被本机原位换掉、要到服务器上取消的旧排队请求。
+-- 被本机原位换掉或送出未获答复后取消、要到服务器上取消的旧排队请求。
 CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
     version TEXT NOT NULL, server_entry INTEGER,
-    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '');
+    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '',
+    local_entry INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
 -- 别的机器的改动有了新的版本或关了，要拿进本机中心。
 CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
@@ -55,7 +56,8 @@ pub struct Request {
     /// 发起撤回/退回时的三段名字 JSON（空字符串表示未记）。
     pub who: String,
     /// `new` 还没送上去，`sending` 送过、还没收到回答（服务器上可能已经排着），
-    /// `sent` 在服务器上排着，`settling` 服务器已落、等本机退回请求收尾，`landed` 服务器落了，
+    /// `sent` 在服务器上排着，`settling` 服务器已落、等本机跟上主干或收尾，`landed` 服务器落了，
+    /// `noop` 服务器判定没有改动，`canceling` 服务器取消了、等本机取消，
     /// `denied` 服务器没落（`reason` 是它的原因），`told` 已经照抄给本机，`canceled` 已取消。
     pub state: String,
     pub server_entry: Option<i64>,
@@ -91,11 +93,13 @@ pub struct Ask<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Superseded {
     pub id: i64,
+    pub local_entry: i64,
     pub change: String,
     pub version: String,
     pub reverts: String,
     pub rollback_to: String,
     pub server_entry: Option<i64>,
+    pub created: i64,
 }
 
 pub struct State {
@@ -279,12 +283,23 @@ impl State {
                 || r.rollback_to != ask.rollback_to
         });
         if fresh {
+            let now = aigit_plugin_kit::now();
+            // 从没送出过（`new`）的请求被原位换掉时不写 `superseded`（M9 第 3 点）。
             if let Some(old) = &old
-                && matches!(old.state.as_str(), "new" | "sending" | "sent")
+                && matches!(old.state.as_str(), "sending" | "sent")
             {
                 tx.execute(
-                    "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to) VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![old.change, old.version, old.server_entry, old.reverts, old.rollback_to],
+                    "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to, local_entry, created)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        old.change,
+                        old.version,
+                        old.server_entry,
+                        old.reverts,
+                        old.rollback_to,
+                        old.entry,
+                        now,
+                    ],
                 )?;
             }
             tx.execute(
@@ -297,7 +312,7 @@ impl State {
                     ask.entry,
                     ask.change,
                     ask.version,
-                    aigit_plugin_kit::now(),
+                    now,
                     ask.reverts,
                     ask.rollback_to,
                     ask.who,
@@ -329,6 +344,7 @@ impl State {
 
     pub fn note_superseded(
         &self,
+        local_entry: i64,
         change: &str,
         version: &str,
         reverts: &str,
@@ -336,15 +352,25 @@ impl State {
         server_entry: Option<i64>,
     ) -> Result<()> {
         self.db.execute(
-            "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![change, version, server_entry, reverts, rollback_to],
+            "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to, local_entry, created)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                change,
+                version,
+                server_entry,
+                reverts,
+                rollback_to,
+                local_entry,
+                aigit_plugin_kit::now(),
+            ],
         )?;
         Ok(())
     }
 
     pub fn superseded(&self) -> Result<Vec<Superseded>> {
         let mut stmt = self.db.prepare(
-            "SELECT id, change, version, server_entry, reverts, rollback_to FROM superseded ORDER BY id",
+            "SELECT id, change, version, server_entry, reverts, rollback_to, local_entry, created
+             FROM superseded ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(Superseded {
@@ -354,6 +380,8 @@ impl State {
                 server_entry: r.get(3)?,
                 reverts: r.get(4)?,
                 rollback_to: r.get(5)?,
+                local_entry: r.get(6)?,
+                created: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
