@@ -2,7 +2,7 @@
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
 use super::place::Place;
-use super::run::{MAIN_REF, git, now};
+use super::run::{Aigit, MAIN_REF, git, now};
 use super::state;
 use super::wake;
 use super::word::{TELL, Word};
@@ -348,21 +348,20 @@ const NAME: &str = "agent";
 /// `uninstall`: stop. Hooks in the hosts are installed with each host's
 /// own plugin commands, not here.
 pub fn install(dir: &Path, on: bool) -> Value {
-    if git(dir, &["rev-parse", "--git-dir"]).is_err() {
-        return failure("not_a_repo", "这里不是 git 仓库");
-    }
-    let listed = git(dir, &["config", "--get-all", "aigit.onEvent"])
-        .unwrap_or_default()
-        .lines()
-        .any(|l| l.trim() == NAME);
-    let only = format!("^{NAME}$");
-    let changed = match (on, listed) {
-        (true, false) => git(dir, &["config", "--add", "aigit.onEvent", NAME]).map(|_| true),
-        (false, true) => git(dir, &["config", "--unset-all", "aigit.onEvent", &only]).map(|_| true),
-        _ => Ok(false),
+    let args: &[&str] = if on {
+        &["plugin", "add", NAME, "--on-event"]
+    } else {
+        &["plugin", "remove", NAME, "--on-event"]
     };
-    match changed {
-        Ok(changed) => json!({"ok": true, "installed": on, "changed": changed}),
-        Err(e) => failure("config", e),
+    match Aigit::new(dir).json(args) {
+        Ok(v) => json!({
+            "ok": true,
+            "installed": v["installed"].as_bool().unwrap_or(on),
+            "changed": v["changed"].as_bool().unwrap_or(false),
+        }),
+        Err(e) => match e.split_once(": ") {
+            Some((code, msg)) => failure(code, msg),
+            None => failure("aigit", e),
+        },
     }
 }
