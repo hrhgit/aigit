@@ -254,7 +254,7 @@ fn land(call: &Call, state: &mut DirState, look: &Look, version: &str, signal: &
         words::land_message(&name, &state.batch)
     };
     let landing = timing::land(state, place, aigit, look, version, signal, &message);
-    if landing != Landing::Nothing {
+    if matches!(landing, Landing::Asked(_)) {
         state.batch.clear();
     }
     landing

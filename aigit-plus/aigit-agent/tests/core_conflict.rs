@@ -143,7 +143,10 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
     // `a` lands g.txt too: now two files.
     scene.edit("a", "sa", "g.txt", "g-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n"));
+    // Edit another doc file in the same place (moving to `src/lib.rs` would
+    // trigger a `new_place` landing moment now that `Landing::Blocked` keeps
+    // `state.batch`).
+    let said = Scene::said(&scene.edit("b", "sb", "h.txt", "h-b\n"));
     assert!(said.is_empty(), "not on these files: {said}");
     let status = scene.agent_status("b");
     assert_eq!(status["main_conflict"]["count"], 0, "{status}");
@@ -190,4 +193,40 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
         .output()
         .unwrap();
     assert!(left.stdout.is_empty());
+}
+
+#[test]
+fn blocked_landing_keeps_batch_so_later_signals_and_conflict_alarm_keep_working() {
+    let scene = conflicted();
+    scene.config("aigit-agent.idleSteps", "2");
+    // Refresh b's view so it observes the conflict with main.
+    scene.prompt("b", "sb");
+    assert_eq!(scene.state("b")["batch"], serde_json::json!(["f.txt"]));
+
+    // First idle landing is blocked by conflict with main; batch must stay intact.
+    scene.read("b", "sb");
+    scene.read("b", "sb");
+    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 1);
+    assert_eq!(
+        scene.state("b")["batch"],
+        serde_json::json!(["f.txt"]),
+        "Landing::Blocked must not clear state.batch"
+    );
+
+    // Subsequent idle signals keep firing because state.batch is still non-empty,
+    // incrementing the conflict counter up to the alarm threshold (3).
+    scene.read("b", "sb");
+    scene.read("b", "sb");
+    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 2);
+    assert!(alarm_kinds(&scene, "b").is_empty());
+
+    // Moving to a new place (doc -> code) also triggers Signal 4 (`new_place`)
+    // because `state.batch` was kept, reaching the alarm threshold (3).
+    scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 99; }\n");
+    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 3);
+    assert_eq!(alarm_kinds(&scene, "b"), ["conflict"]);
+    assert_eq!(
+        scene.state("b")["batch"],
+        serde_json::json!(["f.txt", "src/lib.rs"])
+    );
 }
