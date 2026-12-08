@@ -6,7 +6,7 @@
 //! 冲突块就返回 1，交回作者。结果都写进 `%A`。
 
 use crate::git::{self, Repo};
-use crate::hunks::{self, ConflictStyle, Style};
+use crate::hunks::{self, ConflictStyle, EofNewlines, Style};
 use crate::record::{self, Record};
 use crate::tool::{self, Args};
 use crate::{NAME, Result};
@@ -175,12 +175,28 @@ fn merge(a: &Args) -> Result<bool> {
     // 基础文件为空（如 add/add 冲突）或整个结果没有上下文正文时，不走内置插入规则，
     // 避免把两份独立新建的文件静默拼在一起。
     let has_context = parts.iter().any(|p| matches!(p, hunks::Part::Text(_)));
+    let eof = EofNewlines::from_inputs(&ours_text, &theirs_text);
     let solved = if !base_text.is_empty() && has_context {
-        hunks::solve(&parts, &style)
+        hunks::solve_with_eof(&parts, &style, eof)
     } else {
-        hunks::keep_conflicts(&parts, &style)
+        hunks::keep_conflicts_with_eof(&parts, &style, eof)
     };
-    fs::write(ours, &solved.content)?;
+    let output = if solved.solved == 0 && cfg.conflict_style == ConflictStyle::Zdiff3 {
+        // 没有内置规则解掉的块时，直接委托原生 git merge-file --zdiff3，确保末尾换行等语义完全一致。
+        let (_, native) = git::merge_file(
+            &cwd,
+            ours,
+            base,
+            theirs,
+            a.marker,
+            ConflictStyle::Zdiff3,
+            merge_labels,
+        )?;
+        native
+    } else {
+        solved.content
+    };
+    fs::write(ours, &output)?;
     rec.solved = solved.solved;
     rec.left = solved.left;
     if solved.left == 0 {

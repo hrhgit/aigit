@@ -32,6 +32,27 @@ pub struct Style {
     pub labels: [String; 3],
 }
 
+/// 输入文件末尾的换行状态，用来识别 `git merge-file --diff3` 为缺少末尾换行的
+/// 最后一行临时补上的换行符，让 `zdiff3` 裁剪与原生 `git merge-file --zdiff3` 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EofNewlines {
+    pub ours_has_nl: bool,
+    pub theirs_has_nl: bool,
+    pub ours_ends_cr: bool,
+    pub theirs_ends_cr: bool,
+}
+
+impl EofNewlines {
+    pub fn from_inputs(ours: &[u8], theirs: &[u8]) -> Self {
+        Self {
+            ours_has_nl: ours.ends_with(b"\n"),
+            theirs_has_nl: theirs.ends_with(b"\n"),
+            ours_ends_cr: ours.ends_with(b"\r"),
+            theirs_ends_cr: theirs.ends_with(b"\r"),
+        }
+    }
+}
+
 /// 用内置规则解的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Solved {
@@ -151,15 +172,25 @@ fn marker_of(line: &[u8], marker: usize) -> Option<u8> {
 /// 解掉两边都是纯插入的冲突块：一样的只留一份，不一样的对方（合进来的那一边）在前、
 /// 我方在后。别的冲突块照 `style` 写回去。
 pub fn solve(parts: &[Part], style: &Style) -> Solved {
-    render(parts, style, true)
+    render(parts, style, true, None)
+}
+
+/// 同 [`solve`]，并携带原始输入的末尾换行状态以精确处理末尾块的 `zdiff3` 裁剪。
+pub fn solve_with_eof(parts: &[Part], style: &Style, eof: EofNewlines) -> Solved {
+    render(parts, style, true, Some(eof))
 }
 
 /// 不走内置插入规则，把所有冲突块照 `style` 原样留着标记写回去（基础文件为空或没有上下文时用）。
 pub fn keep_conflicts(parts: &[Part], style: &Style) -> Solved {
-    render(parts, style, false)
+    render(parts, style, false, None)
 }
 
-fn render(parts: &[Part], style: &Style, solve_inserts: bool) -> Solved {
+/// 同 [`keep_conflicts`]，并携带原始输入的末尾换行状态以精确处理末尾块的 `zdiff3` 裁剪。
+pub fn keep_conflicts_with_eof(parts: &[Part], style: &Style, eof: EofNewlines) -> Solved {
+    render(parts, style, false, Some(eof))
+}
+
+fn render(parts: &[Part], style: &Style, solve_inserts: bool, eof: Option<EofNewlines>) -> Solved {
     let eol: &[u8] = if parts.iter().any(has_crlf) {
         b"\r\n"
     } else {
@@ -167,7 +198,7 @@ fn render(parts: &[Part], style: &Style, solve_inserts: bool) -> Solved {
     };
     let mut content = vec![];
     let (mut solved, mut left) = (0, 0);
-    for part in parts {
+    for (idx, part) in parts.iter().enumerate() {
         match part {
             Part::Text(t) => content.extend_from_slice(t),
             Part::Hunk { ours, base, theirs } if solve_inserts && base.is_empty() => {
@@ -183,7 +214,8 @@ fn render(parts: &[Part], style: &Style, solve_inserts: bool) -> Solved {
             }
             Part::Hunk { ours, base, theirs } => {
                 left += 1;
-                write_hunk(&mut content, ours, base, theirs, style, eol);
+                let hunk_eof = (idx + 1 == parts.len()).then_some(eof).flatten();
+                write_hunk(&mut content, ours, base, theirs, style, eol, hunk_eof);
             }
         }
     }
@@ -201,9 +233,10 @@ fn write_hunk(
     theirs: &[u8],
     style: &Style,
     eol: &[u8],
+    eof: Option<EofNewlines>,
 ) {
     let (prefix, ours, theirs, suffix) = if style.conflict_style == ConflictStyle::Zdiff3 {
-        trim_zdiff3(ours, theirs)
+        trim_zdiff3(ours, theirs, eof)
     } else {
         (&b""[..], ours, theirs, &b""[..])
     };
@@ -231,22 +264,50 @@ fn write_hunk(
     content.extend_from_slice(suffix);
 }
 
+fn strip_synthetic_eol(line: &[u8], has_nl: bool, ends_cr: bool) -> &[u8] {
+    if has_nl {
+        return line;
+    }
+    if !ends_cr && let Some(stripped) = line.strip_suffix(b"\r\n") {
+        return stripped;
+    }
+    line.strip_suffix(b"\n").unwrap_or(line)
+}
+
 /// `zdiff3`：把 `ours` 和 `theirs` 开头、结尾相同的整行移出冲突块（`base` 留在块里），
-/// 和 `git merge-file --zdiff3` 一致。
-fn trim_zdiff3<'a>(ours: &'a [u8], theirs: &'a [u8]) -> (&'a [u8], &'a [u8], &'a [u8], &'a [u8]) {
+/// 和 `git merge-file --zdiff3` 一致；绝不把两侧同时裁空，并在文件末尾块还原临时补上的换行符。
+fn trim_zdiff3<'a>(
+    ours: &'a [u8],
+    theirs: &'a [u8],
+    eof: Option<EofNewlines>,
+) -> (&'a [u8], &'a [u8], &'a [u8], &'a [u8]) {
     let o_lines: Vec<&[u8]> = ours.split_inclusive(|b| *b == b'\n').collect();
     let t_lines: Vec<&[u8]> = theirs.split_inclusive(|b| *b == b'\n').collect();
+    let mut o_cmp = o_lines.clone();
+    let mut t_cmp = t_lines.clone();
+    if let Some(eof) = eof {
+        if let Some(last) = o_cmp.last_mut() {
+            *last = strip_synthetic_eol(last, eof.ours_has_nl, eof.ours_ends_cr);
+        }
+        if let Some(last) = t_cmp.last_mut() {
+            *last = strip_synthetic_eol(last, eof.theirs_has_nl, eof.theirs_ends_cr);
+        }
+    }
     let mut pre = 0;
-    while pre < o_lines.len()
-        && pre < t_lines.len()
-        && o_lines[pre] == t_lines[pre]
-        && o_lines[pre].ends_with(b"\n")
+    while pre < o_cmp.len()
+        && pre < t_cmp.len()
+        && o_cmp[pre] == t_cmp[pre]
+        && o_cmp[pre].ends_with(b"\n")
     {
         pre += 1;
     }
+    // 防止把两侧同时裁空（例如无 eof 信息时的纯末尾换行冲突，ours == theirs）。
+    if pre == o_cmp.len() && pre == t_cmp.len() && pre > 0 {
+        pre -= 1;
+    }
     let pre_bytes: usize = o_lines[..pre].iter().map(|l| l.len()).sum();
-    let o_rest = &o_lines[pre..];
-    let t_rest = &t_lines[pre..];
+    let o_rest = &o_cmp[pre..];
+    let t_rest = &t_cmp[pre..];
     let mut suf = 0;
     while suf < o_rest.len()
         && suf < t_rest.len()
@@ -254,12 +315,22 @@ fn trim_zdiff3<'a>(ours: &'a [u8], theirs: &'a [u8]) -> (&'a [u8], &'a [u8], &'a
     {
         suf += 1;
     }
-    let suf_bytes: usize = o_rest[o_rest.len() - suf..].iter().map(|l| l.len()).sum();
+    if suf == o_rest.len() && suf == t_rest.len() && suf > 0 {
+        suf -= 1;
+    }
+    let o_suf_raw: usize = o_lines[o_lines.len() - suf..].iter().map(|l| l.len()).sum();
+    let t_suf_raw: usize = t_lines[t_lines.len() - suf..].iter().map(|l| l.len()).sum();
+    let mut suffix = &ours[ours.len() - o_suf_raw..];
+    if suf > 0
+        && let Some(eof) = eof
+    {
+        suffix = strip_synthetic_eol(suffix, eof.ours_has_nl, eof.ours_ends_cr);
+    }
     (
         &ours[..pre_bytes],
-        &ours[pre_bytes..ours.len() - suf_bytes],
-        &theirs[pre_bytes..theirs.len() - suf_bytes],
-        &ours[ours.len() - suf_bytes..],
+        &ours[pre_bytes..ours.len() - o_suf_raw],
+        &theirs[pre_bytes..theirs.len() - t_suf_raw],
+        suffix,
     )
 }
 
@@ -370,6 +441,19 @@ mod tests {
         assert_eq!(
             String::from_utf8(s.content).unwrap(),
             "top\npre\n<<<<<<< A\nours\n||||||| O\nold1\nold2\n=======\ntheirs\n>>>>>>> B\nsuf\nend\n"
+        );
+    }
+
+    #[test]
+    fn zdiff3_never_empties_both_sides_on_identical_hunk() {
+        // 无 eof 信息时，ours == theirs（例如 git --diff3 补了换行后的末尾换行冲突）
+        // 也不得把两侧同时裁成空。
+        let merged = format!("a\n{}", hunk("foo\n", "old\n", "foo\n"));
+        let parts = parse(merged.as_bytes(), M).unwrap();
+        let s = solve(&parts, &style(ConflictStyle::Zdiff3));
+        assert_eq!(
+            String::from_utf8(s.content).unwrap(),
+            "a\n<<<<<<< A\nfoo\n||||||| O\nold\n=======\nfoo\n>>>>>>> B\n"
         );
     }
 

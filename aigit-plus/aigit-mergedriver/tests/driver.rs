@@ -213,3 +213,146 @@ fn preserves_zdiff3_conflict_style_on_unresolved_hunks() {
         "top\npre\n<<<<<<< OURS\nours\n||||||| BASE\nold1\nold2\n=======\ntheirs\n>>>>>>> THEIRS\nsuf\nend\n"
     );
 }
+
+#[test]
+fn zdiff3_trailing_newline_conflicts_match_native_git_merge_file() {
+    let lab = Lab::new("zdiff3-eof", "f.txt", "a\nold\n");
+    lab.install();
+    lab.config("merge.conflictStyle", "zdiff3");
+    let repo = lab.repo();
+
+    let dir = lab.root.join("eof");
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. 无内置可解块：各种末尾换行冲突必须与原生 git merge-file --zdiff3 逐字节一致。
+    let cases = [
+        ("pure-eof-nl", "a\nold\n", "a\nfoo\n", "a\nfoo"),
+        ("add-add-eof-nl", "", "foo\n", "foo"),
+        (
+            "common-suf-one-nl",
+            "top\nold",
+            "top\npre\nours\nsuf\n",
+            "top\npre\ntheirs\nsuf",
+        ),
+        (
+            "common-suf-no-nl",
+            "top\nold",
+            "top\npre\nours\nsuf",
+            "top\npre\ntheirs\nsuf",
+        ),
+        (
+            "same-content-with-prefix-one-nl",
+            "top\nold\n",
+            "top\npre\nsuf\n",
+            "top\npre\nsuf",
+        ),
+    ];
+    for (tag, base, ours, theirs) in cases {
+        let (o, a, b) = (
+            dir.join(format!("{tag}-o")),
+            dir.join(format!("{tag}-a")),
+            dir.join(format!("{tag}-b")),
+        );
+        fs::write(&o, base).unwrap();
+        fs::write(&a, ours).unwrap();
+        fs::write(&b, theirs).unwrap();
+
+        let native = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "merge-file",
+                "-p",
+                "--zdiff3",
+                "--marker-size=7",
+                "-L",
+                "OURS",
+                "-L",
+                "BASE",
+                "-L",
+                "THEIRS",
+                "--",
+            ])
+            .arg(&a)
+            .arg(&o)
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert_eq!(native.status.code(), Some(1), "{tag}");
+
+        let out = Command::new(DRIVER)
+            .current_dir(&repo)
+            .args(["driver"])
+            .arg(&o)
+            .arg(&a)
+            .arg(&b)
+            .args(["7", "f.txt", "BASE", "OURS", "THEIRS"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{tag}");
+        assert_eq!(
+            fs::read(&a).unwrap(),
+            native.stdout,
+            "case {tag} must match native git merge-file --zdiff3 byte-for-byte"
+        );
+    }
+}
+
+#[test]
+fn zdiff3_mixed_hunk_trailing_newline_conflicts_stay_accurate() {
+    let lab = Lab::new("zdiff3-eof-mixed", "f.txt", "h1\nh2\na\nold\n");
+    lab.install();
+    lab.config("merge.conflictStyle", "zdiff3");
+    let repo = lab.repo();
+
+    let dir = lab.root.join("eof-mixed");
+    fs::create_dir_all(&dir).unwrap();
+
+    // 混合文件（前一块纯插入由内置规则解掉，末尾块是末尾换行冲突）：
+    // 内置规则解掉前一块，末尾块仍与原生 git merge-file --zdiff3 一致，不输出双空标记也不误抽后缀。
+    let mixed_cases = [
+        (
+            "mixed-pure-eof-nl",
+            "h1\nh2\na\nold\n",
+            "h1\nins-a\nh2\na\nfoo\n",
+            "h1\nins-b\nh2\na\nfoo",
+            "h1\nins-b\nins-a\nh2\na\n<<<<<<< OURS\nfoo\n||||||| BASE\nold\n=======\nfoo\n>>>>>>> THEIRS\n",
+        ),
+        (
+            "mixed-common-suf-one-nl",
+            "h1\nh2\ntop\nold",
+            "h1\nins-a\nh2\ntop\npre\nours\nsuf\n",
+            "h1\nins-b\nh2\ntop\npre\ntheirs\nsuf",
+            "h1\nins-b\nins-a\nh2\ntop\npre\n<<<<<<< OURS\nours\nsuf\n||||||| BASE\nold\n=======\ntheirs\nsuf\n>>>>>>> THEIRS\n",
+        ),
+        (
+            "mixed-common-suf-no-nl",
+            "h1\nh2\ntop\nold",
+            "h1\nins-a\nh2\ntop\npre\nours\nsuf",
+            "h1\nins-b\nh2\ntop\npre\ntheirs\nsuf",
+            "h1\nins-b\nins-a\nh2\ntop\npre\n<<<<<<< OURS\nours\n||||||| BASE\nold\n=======\ntheirs\n>>>>>>> THEIRS\nsuf",
+        ),
+    ];
+    for (tag, base, ours, theirs, expected) in mixed_cases {
+        let (o, a, b) = (
+            dir.join(format!("{tag}-o")),
+            dir.join(format!("{tag}-a")),
+            dir.join(format!("{tag}-b")),
+        );
+        fs::write(&o, base).unwrap();
+        fs::write(&a, ours).unwrap();
+        fs::write(&b, theirs).unwrap();
+        let out = Command::new(DRIVER)
+            .current_dir(&repo)
+            .args(["driver"])
+            .arg(&o)
+            .arg(&a)
+            .arg(&b)
+            .args(["7", "f.txt", "BASE", "OURS", "THEIRS"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{tag}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), expected, "{tag}");
+    }
+}
