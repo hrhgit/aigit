@@ -1,4 +1,4 @@
-//! `docs/plus/upstream.md` 的“要测的情况”7 和信箱的规则：服务器上的插件用
+//! `docs/plus/upstream/README.md` 的“要测的情况”7 和信箱的规则：服务器上的插件用
 //! `aigit upstream at` 给别的机器上的目录放一条 aigit 命令；那台机器在那个目录里
 //! 跑，同一封取两次只跑一次；目录没了是 `dir_gone`；没记着目录是 `dir_unknown`。
 

@@ -1,5 +1,5 @@
 //! 多机同步的模拟：服务器那一端和几台机器在同一个进程里，之间是一张假网络
-//! （`net.rs`）。`docs/plus/upstream.md` “要测的情况”4、9、10 的确定测试，以及
+//! （`net.rs`）。`docs/plus/upstream/README.md` “要测的情况”4、9、10 的确定测试，以及
 //! 随机组合的场景（`scenario.rs`）。出错时打印种子，`UPSTREAM_SIM_SEED=<种子>`
 //! 重放同一个场景。
 

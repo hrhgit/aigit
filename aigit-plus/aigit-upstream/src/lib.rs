@@ -1,4 +1,4 @@
-//! aigit-upstream：几台机器共用一个主干（设计见 `docs/plus/upstream.md`）。
+//! aigit-upstream：几台机器共用一个主干（设计见 `docs/plus/upstream/README.md`）。
 //!
 //! 服务器上是一个普通的 aigit 中心；每台机器上的本机服务在本机中心和它之间
 //! 搬东西。和 aigit 只经命令和 JSON 来往，不依赖内核的代码。

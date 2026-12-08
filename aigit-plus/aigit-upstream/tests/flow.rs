@@ -1,4 +1,4 @@
-//! `docs/plus/upstream.md` 的“要测的情况”1、2、3、8：冲突两边都看得见、两台
+//! `docs/plus/upstream/README.md` 的“要测的情况”1、2、3、8：冲突两边都看得见、两台
 //! 同时落地、服务器不放行、对面的名字。每台机器用一次性的 `aigit upstream` 同步。
 
 mod common;

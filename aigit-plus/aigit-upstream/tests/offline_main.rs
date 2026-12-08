@@ -1,4 +1,4 @@
-//! `docs/plus/upstream.md` 的“要测的情况”5、6：断网时本机照常、联网后送上去落地；
+//! `docs/plus/upstream/README.md` 的“要测的情况”5、6：断网时本机照常、联网后送上去落地；
 //! 本机 `main` 分支上用 git 做的提交送到服务器并进主干，本机主干从不往回走。
 
 mod common;

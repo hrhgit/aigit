@@ -56,7 +56,7 @@
 | `aigit web status` | 在不在跑、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务在跑却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 | `aigit web install`、`uninstall` | 只登记、撤掉 `aigit.onEvent` |
 
-每个仓库一个服务，照 `upstream.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。地址、进程号、口令写在 `web/server.json`，日志在 `web/server.log`。服务没在跑时 `on-event` 什么也不做，不替人起服务：总览是看的时候才要。
+每个仓库一个服务，照 `upstream/README.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。地址、进程号、口令写在 `web/server.json`，日志在 `web/server.log`。服务没在跑时 `on-event` 什么也不做，不替人起服务：总览是看的时候才要。
 
 服务锚定在稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库）里跑命令，不绑在可删除的附属工作目录上。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
 

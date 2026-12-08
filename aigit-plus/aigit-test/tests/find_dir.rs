@@ -129,7 +129,7 @@ fn remote_machine_dir_is_held_as_dir_remote() {
 /// With `aigit-upstream` installed, the words for a directory on another
 /// machine go through its mailbox (`aigit upstream at <change> -- agent tell
 /// …`), the files as `--path`; so do `--checking`, the confirmation and
-/// `--clear` after (`docs/plus/upstream.md`, the mailbox).
+/// `--clear` after (`docs/plus/upstream/README.md`, the mailbox).
 #[test]
 fn remote_machine_dir_is_told_through_the_mailbox() {
     let lab = Lab::new("find-dir-mailbox");
