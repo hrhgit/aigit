@@ -144,7 +144,12 @@ fn wait_confirmed(call: &Call, mut locked: Locked, wait: Wait) -> Option<Locked>
         }
         let state = &mut locked.state;
         let pending = state.unsaid_todos(mains);
-        if !pending.into_iter().any(|i| state.unconfirmed(i, wait, at)) {
+        // Visit every pending todo without short-circuiting so each initializes
+        // its `stale_since` timer before `hand_over`.
+        if !pending
+            .into_iter()
+            .fold(false, |any, i| state.unconfirmed(i, wait, at) | any)
+        {
             return Some(locked);
         }
         let nap = || std::thread::sleep(Duration::from_millis(100));

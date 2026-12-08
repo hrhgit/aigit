@@ -212,6 +212,35 @@ fn a_todo_being_checked_again_waits_past_the_confirmation_wait() {
 }
 
 #[test]
+fn a_checking_todo_does_not_starve_a_second_unconfirmed_todo_at_turn_end() {
+    let (scene, m1) = scene_with_todo("main-two-todos");
+    scene.config("aigit-agent.confirmWait", "1");
+    scene.config("aigit-agent.checkWait", "60");
+    let second = "aigit-test：另一条未确认待办，请修。";
+    tell(
+        &scene,
+        &["--key", "t2", "--todo", "--text", second, "--main", &m1],
+    );
+    advance_main(&scene, "h.txt");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    // First todo stays in `--checking`, while the second only waits for confirmWait.
+    tell(&scene, &["--key", "t", "--checking"]);
+
+    let answer = scene.stop("a", "s1", None, false);
+    assert_eq!(
+        answer["decision"], "block",
+        "second unconfirmed todo must be handed over once confirmWait elapses: {answer}"
+    );
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains(second), "{reason}");
+    assert!(reason.contains(STALE_MAIN), "{reason}");
+    assert!(!reason.contains(TODO), "checking todo stays held: {reason}");
+    let remaining = held(&scene);
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0]["key"], "t");
+}
+
+#[test]
 fn a_check_that_never_finishes_ends_at_its_limit() {
     let (scene, _) = scene_with_todo("main-checking-limit");
     scene.config("aigit-agent.confirmWait", "1");
