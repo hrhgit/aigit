@@ -131,7 +131,7 @@ impl Link for PipeLink {
     fn call(&mut self, mut req: Value) -> LinkResult<Value> {
         let id = self.next;
         self.next += 1;
-        req["id"] = json!(id);
+        req["call"] = json!(id);
         writeln!(self.stdin, "{req}")
             .and_then(|_| self.stdin.flush())
             .map_err(|e| LinkError::Down(e.to_string()))?;

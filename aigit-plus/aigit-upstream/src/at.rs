@@ -10,10 +10,14 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub fn at(git: &Git, change: &str, args: &[String]) -> Result<Value> {
+    at_with(&Runner::new(&git.common_dir), &git.data_dir, change, args)
+}
+
+/// 同 `at`，用给的 `run` 跑 aigit（`data_dir` 是服务器的数据目录，信箱在那里）。
+pub fn at_with(run: &Runner, data_dir: &Path, change: &str, args: &[String]) -> Result<Value> {
     if args.is_empty() {
         return crate::err("usage", "要写在那个目录里运行的 aigit 参数：at <改动> -- <参数…>");
     }
-    let run = Runner::new(&git.common_dir);
     let shown = run.request(&json!({"op": "show", "id": change}));
     let shown = crate::machine::checked(shown)?;
     let change = shown["change"]["id"].as_str().unwrap_or(change).to_string();
@@ -27,13 +31,13 @@ pub fn at(git: &Git, change: &str, args: &[String]) -> Result<Value> {
         Some(false) => {
             let mut full = vec!["-C", path];
             full.extend(args.iter().map(String::as_str));
-            let out = Runner::new(Path::new(path)).aigit_out(&full, None)?;
+            let out = run.at(Path::new(path)).aigit_out(&full, None)?;
             Ok(json!({"ok": out.code == 0, "ran": true, "machine": machine, "dir": path,
                 "code": out.code, "output": out.text()}))
         }
         Some(true) => crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了")),
         None => {
-            let id = MailBox::open(&git.data_dir)?.put(machine, &change, path, args)?;
+            let id = MailBox::open(data_dir)?.put(machine, &change, path, args)?;
             Ok(json!({"ok": true, "ran": false, "mail": id, "machine": machine, "dir": path}))
         }
     }

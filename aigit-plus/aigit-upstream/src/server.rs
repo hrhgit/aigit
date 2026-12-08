@@ -60,7 +60,7 @@ impl Server {
             op if FORWARDED.contains(&op) => {
                 let mut req = req.clone();
                 if let Some(o) = req.as_object_mut() {
-                    o.remove("id");
+                    o.remove("call");
                 }
                 Ok(self.run.request(&req))
             }

@@ -4,7 +4,6 @@ use crate::Result;
 use crate::link::{Link, answer};
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::mail::Mail;
-use crate::run::Runner;
 use crate::up::{UPSTREAM_MAIN, fetch_main};
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
@@ -184,7 +183,7 @@ fn run_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
     if !here || !std::path::Path::new(&mail.path).is_dir() {
         return ("dir_gone", format!("目录 {} 已经没了", mail.path));
     }
-    let runner = Runner::new(std::path::Path::new(&mail.path));
+    let runner = m.run.at(std::path::Path::new(&mail.path));
     let mut args = vec!["-C", mail.path.as_str()];
     args.extend(mail.args.iter().map(String::as_str));
     match runner.aigit_out(&args, None) {

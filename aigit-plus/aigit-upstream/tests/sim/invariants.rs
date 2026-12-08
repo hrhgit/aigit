@@ -1,0 +1,107 @@
+//! 不变式：Lean 模型（`formal/`）里证的那四条，在真代码上查。
+//!
+//! 1. 已落地只由推进主干的中心（服务器）产生：本机主干上的提交都在服务器主干上。
+//! 2. 本机主干只快进。
+//! 3. 信箱里的信每条最多执行一次；稳定之后恰好一次。
+//! 4. 落地请求断线重连后不丢、不重：服务器上不会为同一个本机请求排两次，
+//!    稳定之后每个本机请求都有了结果，服务器落了的本机也认作落了。
+
+use crate::world::Sim;
+use aigit_upstream::run::Runner;
+use std::collections::HashMap;
+
+/// 2. `old` 在 `new` 的历史里。
+pub fn only_forward(run: &Runner, old: &str, new: &str) -> bool {
+    old == new || run.is_ancestor(old, new).unwrap_or(false)
+}
+
+/// 1. 每台机器的本机主干都在服务器主干的历史里（模拟里没人在 main 分支上用 git 提交）。
+pub fn landed_only_on_server(sim: &Sim) -> Result<(), String> {
+    let server = sim.w.main_of(&sim.w.server);
+    for m in &sim.ms {
+        let local = sim.w.main_of(&m.repo);
+        // 本机主干的提交拉到服务器那边比，服务器上没有就是本机自己落的。
+        let run = crate::world::runner(&sim.w, &m.repo);
+        let known = run.rev(&server).ok().flatten().is_some();
+        if known && !run.is_ancestor(&local, &server).unwrap_or(false) {
+            return Err(format!("{} 的本机主干 {local} 不在服务器主干 {server} 的历史里", m.name));
+        }
+    }
+    Ok(())
+}
+
+/// 每封信跑了几次。
+fn mail_runs(sim: &Sim) -> HashMap<String, usize> {
+    let mut runs = HashMap::new();
+    for line in sim.w.count_log() {
+        let tag = line.split(' ').next().unwrap_or("").to_string();
+        *runs.entry(tag).or_insert(0) += 1;
+    }
+    runs
+}
+
+/// 3. 每条最多一次。
+pub fn mail_at_most_once(sim: &Sim) -> Result<(), String> {
+    match mail_runs(sim).into_iter().find(|(_, n)| *n > 1) {
+        Some((tag, n)) => Err(format!("信 {tag} 跑了 {n} 次")),
+        None => Ok(()),
+    }
+}
+
+/// 4 的一半：同一版不会在服务器主干上落两次。
+pub fn no_double_landing(sim: &Sim) -> Result<(), String> {
+    let mut seen = HashMap::new();
+    for v in sim.w.server_landings() {
+        *seen.entry(v).or_insert(0) += 1;
+    }
+    match seen.into_iter().find(|(_, n)| *n > 1) {
+        Some((v, n)) => Err(format!("版本 {v} 在服务器主干上落了 {n} 次")),
+        None => Ok(()),
+    }
+}
+
+/// 稳定之后：主干一致；每封信恰好一次；每个本机请求都有结果，和服务器的对得上；
+/// 服务器上为一个本机请求最多排一次。
+pub fn settled(sim: &Sim) -> Result<(), String> {
+    let server = sim.w.main_of(&sim.w.server);
+    for m in &sim.ms {
+        let local = sim.w.main_of(&m.repo);
+        if local != server {
+            return Err(format!("稳定之后 {} 的主干 {local} 不是服务器的 {server}", m.name));
+        }
+    }
+    let runs = mail_runs(sim);
+    for tag in &sim.mail {
+        if runs.get(tag) != Some(&1) {
+            return Err(format!("稳定之后信 {tag} 跑了 {:?} 次", runs.get(tag)));
+        }
+    }
+    let landed: Vec<String> = sim.w.server_landings();
+    let q = sim.w.ok(&sim.w.server, &["queue", "ls", "--all"]);
+    let server_entries = q["entries"].as_array().cloned().unwrap_or_default();
+    for m in &sim.ms {
+        let mut asked: HashMap<(String, String), usize> = HashMap::new();
+        for e in sim.w.local_entries(m) {
+            let state = e["state"].as_str().unwrap_or("");
+            let version = e["version"].as_str().unwrap_or("").to_string();
+            let change = e["change"].as_str().unwrap_or("").to_string();
+            if matches!(state, "queued" | "asking" | "landing" | "waiting") {
+                return Err(format!("稳定之后 {} 的请求 {} 还在 {state}", m.name, e["entry"]));
+            }
+            if state == "landed" && !landed.contains(&version) {
+                return Err(format!("{} 认作落了的 {version} 不在服务器主干上", m.name));
+            }
+            *asked.entry((change, version)).or_insert(0) += 1;
+        }
+        for ((change, version), n) in asked {
+            let on_server = server_entries
+                .iter()
+                .filter(|e| e["change"] == change.as_str() && e["version"] == version.as_str())
+                .count();
+            if on_server > n {
+                return Err(format!("{version} 本机请求了 {n} 次，服务器上排了 {on_server} 次"));
+            }
+        }
+    }
+    Ok(())
+}

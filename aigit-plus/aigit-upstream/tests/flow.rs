@@ -1,0 +1,103 @@
+//! `docs/plus/upstream.md` 的“要测的情况”1、2、3、8：冲突两边都看得见、两台
+//! 同时落地、服务器不放行、对面的名字。每台机器用一次性的 `aigit upstream` 同步。
+
+mod common;
+use common::{DENY_TEXT, Mach, World};
+use serde_json::Value;
+
+fn conflicts(w: &World, m: &Mach) -> Vec<Value> {
+    let s = w.ok(&m.wt, &["status"]);
+    s["status"]["conflicts"].as_array().cloned().unwrap_or_default()
+}
+
+// 1、8. 两台机器改同一处：同步之后两边都发现冲突，冲突里是对面的三段名字。
+#[test]
+fn two_machines_see_each_others_conflict_with_names() {
+    let w = World::new("conflict");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    w.edit(&a, "f0.txt", 3, "from alpha");
+    w.edit(&b, "f0.txt", 3, "from beta");
+    w.sync(&a);
+    w.sync(&b);
+    w.sync(&a);
+    let (ca, cb) = (w.change(&a), w.change(&b));
+    for (m, mine, theirs, name) in [(&a, &ca, &cb, "beta"), (&b, &cb, &ca, "alpha")] {
+        let found = conflicts(&w, m);
+        let with = found.iter().find(|c| c["with"] == theirs.as_str());
+        let with = with.unwrap_or_else(|| panic!("{} 没看到和 {theirs} 的冲突：{found:?}", m.name));
+        assert_eq!(with["who"]["machine"], name, "{with}");
+        // 对面的改动在本机 show 里，名字三段齐全，目录在别的机器上。
+        let shown = w.ok(&m.repo, &["show", theirs]);
+        let who = &shown["version"]["who"];
+        assert_eq!(who["name"], name, "{shown}");
+        assert_eq!(who["machine"], name, "{shown}");
+        assert!(who["machine_id"].is_string(), "{shown}");
+        assert!(shown["dir"]["gone"].is_null(), "{shown}");
+        let _ = mine;
+    }
+}
+
+/// 请求落地：本机的落地前程序回答还要等。
+fn land(w: &World, m: &Mach) {
+    w.ok(&m.wt, &["land", "--no-wait"]);
+    w.local_queue_run(m);
+}
+
+fn local_states(w: &World, m: &Mach) -> Vec<String> {
+    let list = w.local_entries(m);
+    list.iter().map(|e| e["state"].as_str().unwrap_or("").to_string()).collect()
+}
+
+// 2. 两台同时请求落地：服务器排成一条直线，每个请求恰好落一次；两边拉回主干后
+// 都认出自己的落地，本机不多出提交。
+#[test]
+fn two_machines_land_at_once_each_exactly_once() {
+    let w = World::new("land2");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let va = w.edit(&a, "f0.txt", 1, "a")["published"].as_str().unwrap().to_string();
+    let vb = w.edit(&b, "f1.txt", 1, "b")["published"].as_str().unwrap().to_string();
+    land(&w, &a);
+    land(&w, &b);
+    assert_eq!(local_states(&w, &a), ["waiting"], "本机不落地");
+    let before = w.main_of(&a.repo);
+    w.sync(&a);
+    w.sync(&b);
+    w.server_queue_run();
+    w.sync(&a);
+    w.sync(&b);
+    let landings = w.server_landings();
+    assert_eq!(landings.iter().filter(|v| **v == va).count(), 1, "{landings:?}");
+    assert_eq!(landings.iter().filter(|v| **v == vb).count(), 1, "{landings:?}");
+    let server = w.main_of(&w.server);
+    for m in [&a, &b] {
+        assert_eq!(w.main_of(&m.repo), server, "{} 的主干跟上服务器", m.name);
+        assert_eq!(local_states(&w, m), ["landed"], "{} 认出自己的落地", m.name);
+    }
+    // 本机主干只是快进到服务器的，没有本机自己做的提交。
+    let n = w.git(&a.repo, &["rev-list", "--count", &format!("{before}..{server}")]);
+    assert_eq!(n, "2");
+}
+
+// 3. 服务器上的 hook 不放行：本机的请求退回，原因照抄服务器的。
+#[test]
+fn server_hook_denies_and_local_copies_the_reason() {
+    let w = World::new("deny");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "a");
+    land(&w, &a);
+    w.deny(true);
+    w.sync(&a);
+    w.server_queue_run();
+    w.sync(&a);
+    w.local_queue_run(&a);
+    let entries = w.local_entries(&a);
+    assert_eq!(entries[0]["state"], "rejected", "{entries:?}");
+    let msg = entries[0]["detail"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains(DENY_TEXT), "{entries:?}");
+    assert_eq!(w.server_landings().len(), 0);
+    // 没再说一遍：再同步一次，本机这条不变。
+    w.sync(&a);
+    assert_eq!(w.local_entries(&a)[0]["state"], "rejected");
+}

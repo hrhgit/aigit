@@ -11,13 +11,24 @@ use std::process::Command;
 pub struct Runner {
     pub cwd: PathBuf,
     pub envs: Vec<(String, String)>,
+    /// 要跑的 aigit；`None` 是 `AIGIT_EXE` 或 PATH 上的那个。
+    pub exe: Option<std::ffi::OsString>,
 }
 
 impl Runner {
+    /// 同样的设置，换一个目录。
+    pub fn at(&self, cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            ..self.clone()
+        }
+    }
+
     pub fn new(cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_path_buf(),
             envs: vec![],
+            exe: None,
         }
     }
 
@@ -30,7 +41,8 @@ impl Runner {
 
     /// 一条 aigit，`input` 写进标准输入。
     pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
-        let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
+        let exe = self.exe.clone().unwrap_or_else(aigit_plugin_kit::aigit::exe);
+        let mut cmd = Command::new(exe);
         cmd.args(args).current_dir(&self.cwd);
         for var in git::LOCATION_VARS {
             cmd.env_remove(var);

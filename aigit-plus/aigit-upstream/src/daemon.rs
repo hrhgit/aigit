@@ -130,6 +130,9 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
     let mut backoff = Backoff::default();
     let mut machine = Machine::from_git(git.clone())?;
     loop {
+        if !git.data_dir.is_dir() {
+            return Ok(()); // 仓库没了
+        }
         let config = Config::load(git)?;
         if config.remote.is_none() {
             return Ok(()); // 上游拿掉了
@@ -157,6 +160,9 @@ fn connected(
     backoff: &mut Backoff,
 ) -> bool {
     loop {
+        if !machine.git.data_dir.is_dir() {
+            return false;
+        }
         match machine.pass(link) {
             Ok(_) => {
                 backoff.reset();
@@ -186,7 +192,7 @@ fn connected(
                 Err(_) => return false,
             }
             waited += Duration::from_millis(100);
-            if waited >= Duration::from_secs(30) {
+            if waited >= Duration::from_secs(30) || !machine.git.data_dir.is_dir() {
                 break;
             }
         }

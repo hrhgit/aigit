@@ -56,7 +56,7 @@ pub fn serve(path: &Path) -> Result<()> {
             s.told_mail.clear();
         }
         let mut answer = server.handle(&req);
-        answer["re"] = req["id"].clone();
+        answer["re"] = req["call"].clone();
         write_line(&out, &answer);
     }
     Ok(())
@@ -76,7 +76,7 @@ fn watch(server: &Server, out: &Mutex<std::io::Stdout>, session: &Mutex<Session>
         let since_text = since.to_string();
         let got = server
             .run
-            .aigit(&["events", "--since", &since_text, "--wait", "2", "--json"]);
+            .aigit(&["events", "--since", &since_text, "--wait", "1", "--json"]);
         let events = got["events"].as_array().cloned().unwrap_or_default();
         if !events.is_empty() {
             let next = got["next"].as_i64().unwrap_or(since);

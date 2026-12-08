@@ -76,6 +76,14 @@ impl Machine {
 
     /// 一次同步：连上、往上送、往下拿。
     pub fn pass(&mut self, link: &mut dyn Link) -> Result<Report> {
+        // 一次只有一个同步在做（本机服务和前台的 `aigit upstream` 可能同时来）。
+        let lock_path = self.git.data_dir.join("upstream").join("pass.lock");
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        lock.lock()?;
         let mut report = Report::default();
         let since = self.state.seq(SERVER_SEQ)?;
         let id = self.machine_id()?.unwrap_or_default();
