@@ -13,7 +13,7 @@ use super::timing::{self, Landing};
 use super::turn;
 use super::word::agent_of;
 use super::words;
-use crate::contract::{HookEvent, Host, Moment, Reply};
+use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
 
 /// One hook call in one work directory.
 pub struct Call<'a> {
@@ -183,12 +183,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     // Signals 2, 3, 5 land the version of this moment; only from a version
     // this step recorded. One landing moment per step at most is counted.
     let recorded = step.look.as_ref().filter(|_| !blocked);
-    let checked = |look: &Look| {
-        let command = tool.command.as_deref();
-        tool.ok == Some(true)
-            && look.published.is_none()
-            && command.is_some_and(|c| timing::is_check(c, &config().checks))
-    };
+    let checked = |look: &Look| is_checked(tool, look, || &config().checks);
     let signal =
         if recorded.is_some_and(|l| record::committed(state, &call.place, l, head.as_deref())) {
             Some("commit")
@@ -263,4 +258,38 @@ fn land(call: &Call, state: &mut DirState, look: &Look, version: &str, signal: &
         state.batch.clear();
     }
     landing
+}
+
+/// Whether `tool` is a foreground verification command that succeeded without
+/// changing files. `checks` is read only when the command itself is checked.
+fn is_checked<'a>(tool: &Tool, look: &Look, checks: impl FnOnce() -> &'a [String]) -> bool {
+    !tool.background
+        && tool.ok == Some(true)
+        && look.published.is_none()
+        && tool
+            .command
+            .as_deref()
+            .is_some_and(|c| timing::is_check(c, checks()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_tool_never_triggers_signal_3_even_when_ok() {
+        let look = Look::default();
+        let mut tool = Tool {
+            name: "Bash".into(),
+            id: None,
+            writes: None,
+            reads: vec![],
+            command: Some("cargo test".into()),
+            ok: Some(true),
+            background: true,
+        };
+        assert!(!is_checked(&tool, &look, || &[]));
+        tool.background = false;
+        assert!(is_checked(&tool, &look, || &[]));
+    }
 }

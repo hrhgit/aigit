@@ -101,11 +101,11 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
         (None, None)
     };
     let reads = read_paths(&name, input);
+    let background = is_background_tool(moment, input, obj.get("tool_response"));
     let ok = match moment {
-        Moment::AfterTool => parse_tool_ok(obj),
+        Moment::AfterTool if !background => parse_tool_ok(obj),
         _ => None,
     };
-    let background = is_background_tool(moment, input, obj.get("tool_response"));
     Ok(Tool {
         name,
         id: opt_trimmed(obj, "tool_use_id")?,
@@ -208,19 +208,22 @@ fn push_path(paths: &mut Vec<PathBuf>, raw: &str) {
 }
 
 fn parse_tool_ok(obj: &Obj) -> Option<bool> {
+    let response = obj.get("tool_response").and_then(Value::as_object);
+    if let Some(response) = response {
+        if response.get("interrupted").and_then(Value::as_bool) == Some(true) {
+            return Some(false);
+        }
+        if let Some(code) = exit_code(response) {
+            return Some(code == 0);
+        }
+    }
     if let Some(ok) = obj.get("success").and_then(Value::as_bool) {
         return Some(ok);
     }
     if let Some(is_err) = obj.get("is_error").and_then(Value::as_bool) {
         return Some(!is_err);
     }
-    let response = obj.get("tool_response")?.as_object()?;
-    if response.get("interrupted").and_then(Value::as_bool) == Some(true) {
-        return Some(false);
-    }
-    if let Some(code) = exit_code(response) {
-        return Some(code == 0);
-    }
+    let response = response?;
     if let Some(is_err) = any_bool(response, &["is_error", "isError"]) {
         return Some(!is_err);
     }

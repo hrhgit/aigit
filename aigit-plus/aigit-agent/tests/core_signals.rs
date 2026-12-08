@@ -110,6 +110,49 @@ fn passing_check_lands_the_unchanged_version() {
 }
 
 #[test]
+fn background_or_nonzero_codex_check_does_not_trigger_signal_3() {
+    let scene = Scene::new("codex-bg-check", &["a"]);
+    let dir = scene.dir("a");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 61; }\n");
+
+    // Codex exec_command backgrounded while top-level success=true must NOT land.
+    let bg_exec = serde_json::json!({
+        "session_id": "s1",
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "exec_command",
+        "tool_input": { "cmd": "cargo test" },
+        "success": true,
+        "tool_response": { "process_id": 4242, "output": "running..." }
+    });
+    let out = scene.host_hook("codex", "PostToolUse", &bg_exec);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        scene.queue().is_empty(),
+        "background check must not trigger landing: {:?}",
+        scene.queue()
+    );
+
+    // Codex Bash with top-level is_error=false but exit_code=1 must NOT land.
+    let failed_check = serde_json::json!({
+        "session_id": "s1",
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "is_error": false,
+        "tool_response": { "exit_code": 1, "stdout": "test failed" }
+    });
+    let out = scene.host_hook("codex", "PostToolUse", &failed_check);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        scene.queue().is_empty(),
+        "failed check must not trigger landing: {:?}",
+        scene.queue()
+    );
+}
+
+#[test]
 fn check_that_changed_files_or_unknown_command_does_not_land() {
     let scene = Scene::new("check-changed", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 7; }\n");

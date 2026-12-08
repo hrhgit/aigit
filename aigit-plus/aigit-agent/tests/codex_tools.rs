@@ -310,3 +310,91 @@ fn parse_post_tool_use_ok_and_background_variants() {
     let ev = host.parse(None, &bg_task_payload).unwrap().unwrap();
     assert!(ev.tool.unwrap().background);
 }
+
+#[test]
+fn parse_post_tool_use_background_clears_ok_and_response_precedes_top_level() {
+    let host = Codex;
+
+    // 顶层 success=true 但 exec_command 转入后台（无 exit_code 且带 process_id）-> ok 必须为 None
+    let bg_with_success = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "exec_command",
+        "tool_input": { "cmd": "cargo test" },
+        "success": true,
+        "tool_response": { "process_id": 4242, "output": "running..." }
+    });
+    let tool = host
+        .parse(None, &bg_with_success)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(tool.background);
+    assert_eq!(tool.ok, None);
+
+    // 顶层 success=true 但 run_in_background=true -> ok 必须为 None
+    let run_bg_with_success = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test", "run_in_background": true },
+        "success": true,
+        "tool_response": { "status": "completed" }
+    });
+    let tool = host
+        .parse(None, &run_bg_with_success)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(tool.background);
+    assert_eq!(tool.ok, None);
+
+    // 顶层 is_error=false 但 tool_response.exit_code=1 -> 必须优先按 exit_code 判失败
+    let exit_nonzero_over_is_error = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "is_error": false,
+        "tool_response": { "exit_code": 1, "stdout": "FAILED" }
+    });
+    let tool = host
+        .parse(None, &exit_nonzero_over_is_error)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert!(!tool.background);
+    assert_eq!(tool.ok, Some(false));
+
+    // 顶层 success=true 但 metadata.exit_code=101 -> Some(false)
+    let meta_exit_over_success = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "success": true,
+        "tool_response": { "metadata": { "exit_code": 101 } }
+    });
+    let tool = host
+        .parse(None, &meta_exit_over_success)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(false));
+
+    // 顶层 success=true 但 tool_response.interrupted=true -> Some(false)
+    let interrupted_over_success = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test" },
+        "success": true,
+        "tool_response": { "interrupted": true }
+    });
+    let tool = host
+        .parse(None, &interrupted_over_success)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(false));
+}

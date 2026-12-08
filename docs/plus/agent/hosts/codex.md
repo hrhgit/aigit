@@ -86,9 +86,11 @@
   - 其他未识别工具（包括 `mcp__*`、`write_stdin`）：返回 `None`。
 - **`tool.command`**：仅在 shell 类工具上提取，支持 `tool_input.command`（字符串或 `["bash", "-lc", "..."]` 数组）和 `tool_input.cmd`（`exec_command`）。`apply_patch` 即使补丁放在 `tool_input.command` 里，也不填 `tool.command`。
 - **`tool.ok`**（仅 `PostToolUse` 填写，`PreToolUse` 一律 `None`）：
-  - 优先看顶层布尔 `success` / `is_error`；
-  - 其次看对象型 `tool_response` 中的 `interrupted == true`（`Some(false)`）、`exit_code` 或 `metadata.exit_code`（`== 0`）、`is_error`/`isError`、`success`/`ok`、`status`（`completed`/`success`/`ok` vs `failed`/`error`/`denied`/`cancelled`/`canceled`）；
-  - 当 `tool_response` 只是纯字符串或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
+  - 已标后台（`tool.background == true`）时一律填 `None`；
+  - 否则优先看对象型 `tool_response` 中的 `interrupted == true`（`Some(false)`）和 `exit_code` / `metadata.exit_code`（`== 0`）；
+  - 其次看顶层布尔 `success` / `is_error`；
+  - 再看对象型 `tool_response` 中的 `is_error`/`isError`、`success`/`ok`、`status`（`completed`/`success`/`ok` vs `failed`/`error`/`denied`/`cancelled`/`canceled`）；
+  - 当 `tool_response` 只是纯字符串且没有顶层状态，或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
 - **`tool.background`**：若 `tool_input.run_in_background == true` 或 `tool_input.background == true`，或在 `PostToolUse` 的对象型 `tool_response` 中出现 `background == true`、`running == true`、非空 `backgroundTaskId` / `background_task_id`，或有 `process_id` 且无 `exit_code`（`exec_command` 保持存活的后台 PTY），则为 `true`，否则 `false`。
 - **`turn_end.continued`**：读取 `Stop` 载荷的 `stop_hook_active`（布尔，缺失默认为 `false`，类型不对报错）。
 - **`turn_end.settled`**：`Interrupt`、载荷明确报告错误 / 打断、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空 `background_tasks` 或正数 `active_jobs` / `active_subagents` 时为 `Some(false)`。若载荷提供空 `background_tasks`、`fully_idle: true` / `fullyIdle: true` 或 `has_background_tasks: false` / `has_background_work: false`，且没有相反证据，则为 `Some(true)`。标准 Codex `Stop` schema 不含这些空闲字段，普通 `Stop` 为 `None`。同一回合 `PostToolUse` 的 `tool.background` 可供核心与后续完成事件配对。
