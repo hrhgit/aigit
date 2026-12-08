@@ -74,6 +74,13 @@ pub struct Summary {
 }
 
 #[derive(Debug, Serialize)]
+pub struct AlarmView {
+    pub kind: String,
+    pub text: String,
+    pub since: i64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Status {
     pub ok: bool,
     pub installed: bool,
@@ -84,6 +91,8 @@ pub struct Status {
     pub recovered: bool,
     pub rules: Vec<String>,
     pub problems: Vec<String>,
+    pub alarms: Vec<AlarmView>,
+    pub held: Vec<serde_json::Value>,
     pub summary: Summary,
     pub hits: Vec<HitView>,
 }
@@ -128,6 +137,16 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         .map(|c| c.commit.clone())
         .collect();
     let (rules, _) = crate::unique::load_rules(repo)?;
+    let alarm_since = st.checked_at.unwrap_or_else(crate::now);
+    let alarms = st
+        .problems
+        .iter()
+        .map(|p| AlarmView {
+            kind: "config".to_string(),
+            text: p.clone(),
+            since: alarm_since,
+        })
+        .collect();
     Ok(Status {
         ok: true,
         installed: repo.on_event(crate::NAME)?,
@@ -137,6 +156,8 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         recovered: st.recovered,
         rules: rules.into_iter().map(|r| r.name).collect(),
         problems: st.problems,
+        alarms,
+        held: vec![],
         summary: s,
         hits,
     })
