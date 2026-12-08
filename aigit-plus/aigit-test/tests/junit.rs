@@ -418,3 +418,88 @@ fn unconfigured_report_uses_exit_code_only_and_unrun_blocks_are_not_compared() {
     assert_eq!(st2["alarms"][0]["block"], "all");
     assert_eq!(st2["alarms"][0]["gone_tests"], serde_json::json!(["t2"]));
 }
+
+#[test]
+fn deleting_failing_test_and_batched_landings_and_cached_revert_still_catch_tests_gone() {
+    // 1) Breaking a test and then "fixing" by deleting it still triggers `tests_gone`.
+    let lab = Lab::new("junit-delete-failing");
+    lab.install_mock_agent();
+    setup_block_a_junit(&lab);
+
+    let w1 = lab.connect("w1");
+    let both = r#"<testsuite>
+  <testcase classname="s" name="t1"/>
+  <testcase classname="s" name="t2"/>
+</testsuite>"#;
+    let err_t2 = r#"<testsuite>
+  <testcase classname="s" name="t1"/>
+  <testcase classname="s" name="t2"><error type="Panic">boom</error></testcase>
+</testsuite>"#;
+    let only_t1 = r#"<testsuite>
+  <testcase classname="s" name="t1"/>
+</testsuite>"#;
+
+    lab.write(&w1, "a/exit.txt", "0\n");
+    lab.land_file(&w1, "a/report.xml", both);
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    // Note: command exits 0, yet JUnit <error> still marks the run as failed!
+    lab.land_keep_change(&w1, "a/report.xml", err_t2);
+    let r_err = lab.test_run(false);
+    assert_eq!(r_err["passed"], false, "{r_err}");
+    assert_eq!(r_err["units"][0]["failed_tests"], serde_json::json!(["s::t2"]));
+
+    // Author "fixes" failure by deleting `s::t2` -> failure clears, `tests_gone` fires!
+    let c_del = lab.land_keep_change(&w1, "a/report.xml", only_t1);
+    let r_del = lab.test_run(false);
+    assert_eq!(r_del["passed"], true, "{r_del}");
+    let st = lab.test_status();
+    assert!(st["failures"].as_array().unwrap().is_empty(), "{st}");
+    assert_eq!(st["alarms"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["alarms"][0]["kind"], "tests_gone");
+    assert_eq!(st["alarms"][0]["culprit_commit"], c_del);
+    assert_eq!(st["alarms"][0]["gone_tests"], serde_json::json!(["s::t2"]));
+
+    // 2) Batched landings: w1 deletes `s::t1`, w2 edits unrelated file in `a/`.
+    //    `tests_gone` must attribute culprit to w1's commit, not w2's!
+    let lab2 = Lab::new("junit-batch-culprit");
+    lab2.install_mock_agent();
+    setup_block_a_junit(&lab2);
+    let wa = lab2.connect("wa");
+    let wb = lab2.connect("wb");
+    lab2.land_file(&wa, "a/report.xml", both);
+    assert_eq!(lab2.test_run(false)["passed"], true);
+
+    let c1 = lab2.land_keep_change(&wa, "a/report.xml", only_t1);
+    let _c2 = lab2.land_keep_change(&wb, "a/other.txt", "unrelated\n");
+    assert_eq!(lab2.test_run(false)["passed"], true);
+
+    let st2 = lab2.test_status();
+    assert_eq!(st2["alarms"][0]["kind"], "tests_gone", "{st2}");
+    assert_eq!(st2["alarms"][0]["culprit_commit"], c1, "{st2}");
+    let log2 = norm_str(&lab2.agent_log());
+    assert!(log2.contains(&format!("cwd={}", norm(&wa))), "{log2}");
+    assert!(!log2.contains(&format!("cwd={}", norm(&wb))), "{log2}");
+
+    // 3) Cached revert: C0 has [t1, t2], C1 adds t3, C2 reverts back to C0 (cache hit!)
+    //    -> `s::t3` disappearing is STILL detected via cached test cases!
+    let lab3 = Lab::new("junit-cached-revert");
+    setup_block_a_junit(&lab3);
+    let wc = lab3.connect("wc");
+    let three = r#"<testsuite>
+  <testcase classname="s" name="t1"/>
+  <testcase classname="s" name="t2"/>
+  <testcase classname="s" name="t3"/>
+</testsuite>"#;
+    lab3.land_file(&wc, "a/report.xml", both);
+    assert_eq!(lab3.test_run(false)["passed"], true);
+    lab3.land_file(&wc, "a/report.xml", three);
+    assert_eq!(lab3.test_run(false)["passed"], true);
+    lab3.land_file(&wc, "a/report.xml", both);
+    let r_cached = lab3.test_run(false);
+    assert_eq!(r_cached["passed"], true, "{r_cached}");
+    assert_eq!(r_cached["units"][0]["cached"], true, "{r_cached}");
+    let st3 = lab3.test_status();
+    assert_eq!(st3["alarms"][0]["kind"], "tests_gone", "{st3}");
+    assert_eq!(st3["alarms"][0]["gone_tests"], serde_json::json!(["s::t3"]));
+}
