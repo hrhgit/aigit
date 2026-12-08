@@ -494,3 +494,115 @@ fn status_says_conflicts_as_they_are_now() {
     let said = lab.text(&w2, &["status"]);
     assert!(!said.contains("冲突"), "{said}");
 }
+
+// 单个改动 publish 刷新冲突时，不为其文件毫不相干的其他改动重算 onto_main 的 merge-tree；
+// 当已有冲突的改动转而与主干冲突，或经 catch_up 批量补算多个 stale 改动时，冲突增删仍准确。
+#[test]
+fn scoped_publish_skips_unrelated_merges_and_catch_up_batches_stale() {
+    let mut lab = Lab::new("conflict-lazy");
+    lab.env.push(("AIGIT_NO_RUNNER".into(), "1".into()));
+    let mut dirs = vec![];
+    for i in 0..5 {
+        let w = lab.connect(&format!("w{i}"));
+        lab.write(&w, &format!("u{i}.txt"), &format!("v1-{i}\n"));
+        lab.quiet(&w, &["publish"]);
+        dirs.push(w);
+    }
+    // Advance main with an unrelated file (without spreading to workdirs) so every open change
+    // is behind main and would require a git merge-tree for onto_main when merges cache is cold.
+    lab.write(&lab.repo(), "main_only.txt", "m\n");
+    lab.git(&lab.repo(), &["add", "main_only.txt"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "main move"]);
+    lab.ok(&lab.repo(), &["ls"]);
+
+    // Clear merges cache, then publish a new version of w0 touching only u0.txt.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM merges", []).unwrap();
+    drop(db);
+    lab.write(&dirs[0], "u0.txt", "v2-0\n");
+    let trace = lab.root.join("trace-scoped");
+    std::fs::create_dir_all(&trace).unwrap();
+    let r = lab.run(
+        &dirs[0],
+        &["publish", "--path", "u0.txt"],
+        &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let mut merge_trees = 0;
+    for file in std::fs::read_dir(&trace).unwrap() {
+        let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        for line in text.lines() {
+            let ev: Value = serde_json::from_str(line).unwrap();
+            let hit = ev["argv"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("merge-tree")));
+            if ev["event"] == "start" && hit {
+                merge_trees += 1;
+            }
+        }
+    }
+    assert_eq!(
+        merge_trees, 1,
+        "scoped publish must only merge3 its own onto_main, not unrelated changes"
+    );
+
+    // Pair conflict -> one side starts conflicting with main -> old pair conflict is cleared.
+    let (wa, wb) = (lab.connect("wa"), lab.connect("wb"));
+    lab.set_line(&wa, "f.txt", 2, "from-a");
+    lab.set_line(&wb, "f.txt", 2, "from-b");
+    lab.quiet(&wa, &["publish"]);
+    let st = lab.quiet(&wb, &["publish"]);
+    assert_eq!(
+        st["status"]["conflicts"].as_array().unwrap().len(),
+        1,
+        "{st}"
+    );
+    // Main edits f.txt line 5; wa edits line 5 too (conflicts with main), clearing (wa, wb).
+    lab.set_line(&lab.repo(), "f.txt", 5, "from-main");
+    lab.git(&lab.repo(), &["commit", "-qam", "main line 5"]);
+    lab.ok(&lab.repo(), &["ls"]);
+    lab.set_line(&wa, "f.txt", 5, "wa-line-5");
+    let st_a = lab.quiet(&wa, &["publish"]);
+    let ca = lab.change(&wa);
+    let cb = lab.change(&wb);
+    let a_conflicts = st_a["status"]["conflicts"].as_array().unwrap();
+    assert_eq!(a_conflicts.len(), 1, "{st_a}");
+    assert!(
+        a_conflicts[0]["with"].is_null(),
+        "only main conflict remains: {st_a}"
+    );
+    let shown_b = lab.ok(&lab.repo(), &["show", &cb]);
+    assert!(
+        shown_b["conflicts"].as_array().unwrap().is_empty(),
+        "stale pair conflict must be cleared for wb too: {shown_b}"
+    );
+    assert_eq!(lab.count("conflict_cleared", Some(&ca)), 1);
+    assert_eq!(lab.count("conflict_cleared", Some(&cb)), 1);
+
+    // Batched catch_up across multiple distinct stale changes.
+    let (wc, wd) = (lab.connect("wc"), lab.connect("wd"));
+    lab.set_line(&wc, "f.txt", 8, "from-c");
+    lab.set_line(&wd, "f.txt", 8, "from-d");
+    for w in [&wc, &wd] {
+        let died = lab.run(
+            w,
+            &["publish"],
+            &[
+                ("AIGIT_FAILPOINT", "after_version"),
+                ("AIGIT_NO_RUNNER", "1"),
+            ],
+            None,
+        );
+        assert_eq!(died.code, 86);
+    }
+    let cc = lab.change(&wc);
+    let cd = lab.change(&wd);
+    let shown_c = lab.ok(&lab.repo(), &["show", &cc]);
+    assert_eq!(shown_c["conflicts"][0]["with"], cd.as_str(), "{shown_c}");
+    let stale_left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stale_left, 0);
+}
