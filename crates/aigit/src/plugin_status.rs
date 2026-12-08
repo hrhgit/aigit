@@ -54,9 +54,12 @@ fn legacy(store: &Store) -> Result<Vec<hook::Program>> {
             hook::locate(&store.git, &name)
         } else {
             let shown = name.escape_debug();
-            Err(format!(
-                "插件名 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
-            ))
+            Err(hook::Missing {
+                kind: hook::InfraKind::BadConfig,
+                message: format!(
+                    "插件名 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
+                ),
+            })
         };
         hook::Program { name, path }
     };
@@ -116,7 +119,7 @@ fn query_one(
     let name = program.name.as_str();
     let mut cmd = match program.command(POINT, hook::Called::Status, at) {
         Ok(cmd) => cmd,
-        Err(why) => return fail_entry(name, why),
+        Err(why) => return fail_entry(name, why.message),
     };
     if !name.is_empty() {
         cmd.arg("--json");

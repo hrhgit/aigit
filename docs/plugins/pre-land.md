@@ -50,6 +50,7 @@
 - 被问的时候 aigit 拿着队列的锁在等你。这时运行等结果的 `aigit land` 会被直接拒绝（错误码 `nested`）；`aigit land --no-wait` 可以。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
 - 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
+- **区分环境/协议故障和正常拒绝。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限或 JSON 回答不符合协议导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或 `{"decision":"deny"}`）不带 `infra`。下游插件（如 `aigit-agent`）可直接按 `detail.infra` 识别这类故障，不必匹配中文报错文案。
 
 ## 取消之前问拿着请求的插件
 

@@ -22,12 +22,50 @@ const FIRST_LOOK: Duration = Duration::from_millis(1);
 /// How often it is asked whether the answer is still wanted.
 const STOP_EVERY: Duration = Duration::from_millis(200);
 
+/// Structured category of an infrastructure or protocol failure running a
+/// hook/plugin (as opposed to a normal hook decision such as test failure).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InfraKind {
+    /// Hook file or plugin binary could not be found.
+    NotFound,
+    /// Invalid plugin name or unreadable plugin configuration.
+    BadConfig,
+    /// OS failed to start the hook process.
+    Spawn,
+    /// Hook exceeded its time limit and was terminated.
+    Timeout,
+    /// Hook exceeded `OUTPUT_MAX` and was terminated.
+    Flood,
+    /// Hook returned an invalid JSON `decision`/`paths` or non-zero exit with `allow`/`pending`.
+    BadAnswer,
+}
+
+impl InfraKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InfraKind::NotFound => "not_found",
+            InfraKind::BadConfig => "bad_config",
+            InfraKind::Spawn => "spawn",
+            InfraKind::Timeout => "timeout",
+            InfraKind::Flood => "flood",
+            InfraKind::BadAnswer => "bad_answer",
+        }
+    }
+}
+
+/// Why a hook or plugin program could not be located or prepared.
+#[derive(Clone, Debug)]
+pub struct Missing {
+    pub kind: InfraKind,
+    pub message: String,
+}
+
 /// One program to run at a point.
 pub struct Program {
     /// "" for the file in `hooks/`; else the plugin's name, for `aigit-<name>`.
     pub name: String,
     /// Where it is, or why it cannot be run.
-    pub path: std::result::Result<PathBuf, String>,
+    pub path: std::result::Result<PathBuf, Missing>,
 }
 
 /// A plugin's name is one plain word: it becomes part of the name of a
@@ -66,7 +104,7 @@ pub fn program_key(name: &str) -> String {
 /// that hands events over and `aigit status` alike (like git's
 /// `core.hooksPath`, the repository says where, not the caller). One
 /// written down that is gone is said so, not looked for elsewhere.
-pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, String> {
+pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, Missing> {
     let program = format!("aigit-{name}");
     let key = program_key(name);
     match git.config(&key) {
@@ -75,16 +113,23 @@ pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, String> {
             if path.is_file() {
                 Ok(path)
             } else {
-                Err(format!(
-                    "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
-                    path.display()
-                ))
+                Err(Missing {
+                    kind: InfraKind::NotFound,
+                    message: format!(
+                        "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
+                        path.display()
+                    ),
+                })
             }
         }
-        Ok(None) => {
-            platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}"))
-        }
-        Err(e) => Err(format!("读不出配置 {key}：{}", e.message)),
+        Ok(None) => platform::find_program(&program).ok_or_else(|| Missing {
+            kind: InfraKind::NotFound,
+            message: format!("没有找到程序 {program}"),
+        }),
+        Err(e) => Err(Missing {
+            kind: InfraKind::BadConfig,
+            message: format!("读不出配置 {key}：{}", e.message),
+        }),
     }
 }
 
@@ -92,15 +137,23 @@ pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, String> {
 pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
     let locate = |name: String| {
         let path = if name.is_empty() {
-            platform::find_hook(&store.dir.join("hooks"), point)
-                .ok_or_else(|| format!("hooks/{point} 不见了"))
+            platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
+                kind: InfraKind::NotFound,
+                message: format!("hooks/{point} 不见了"),
+            })
         } else if !plain(&name) {
             let shown = name.escape_debug();
-            Err(format!(
-                "配置 {key} 里的名字 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
-            ))
+            Err(Missing {
+                kind: InfraKind::BadConfig,
+                message: format!(
+                    "配置 {key} 里的名字 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
+                ),
+            })
         } else {
-            locate(&store.git, &name).map_err(|why| format!("{why}（配置 {key} 里登记了 {name}）"))
+            locate(&store.git, &name).map_err(|mut why| {
+                why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
+                why
+            })
         };
         Program { name, path }
     };
@@ -126,8 +179,8 @@ impl Program {
         point: &str,
         called: Called,
         at: &Places,
-    ) -> std::result::Result<Command, String> {
-        let path = self.path.as_ref().map_err(String::clone)?;
+    ) -> std::result::Result<Command, Missing> {
+        let path = self.path.as_ref().map_err(Missing::clone)?;
         let mut cmd = platform::hook_command(path);
         if !self.name.is_empty() {
             cmd.arg(point);

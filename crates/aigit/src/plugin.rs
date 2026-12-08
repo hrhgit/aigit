@@ -138,7 +138,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         // It holds nothing of ours and may run any command of ours
         // (`hook::Called::OnEvent`).
         let why = match program.command(POINT, hook::Called::OnEvent, &places) {
-            Err(why) => Some(why),
+            Err(why) => Some(why.message),
             Ok(mut cmd) => {
                 cmd.current_dir(&store.git.common);
                 store.git.rest(); // it may run for a while
@@ -296,7 +296,7 @@ pub fn list(store: &Store) -> Result<Value> {
             let mut row = json!({
                 "point": point, "name": program.name, "program": program.shown(point),
                 "path": program.path.as_ref().ok().map(|path| path.to_string_lossy().into_owned()),
-                "problem": program.path.as_ref().err(),
+                "problem": program.path.as_ref().err().map(|m| m.message.as_str()),
             });
             if point == POINT {
                 let at = seen(store, &program.name)?;

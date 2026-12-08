@@ -17,7 +17,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `version` | 改动发了新的一版 | `version` 这一版的提交，`base` 基线，`tree` 版本的树，`seq` 第几版 |
 | `conflict_found` | 改动和主干或另一个改动撞上了，或撞上的文件变了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
 | `conflict_cleared` | 撞上的地方没有了 | `with` 同上，`paths` 是空数组 |
-| `branch_apart` | 对齐时发现分支和主干有冲突或没有共同祖先。同一分支在同一提交上遇到同一种问题时只通知一次 | `name` 分支名，`at` 分支的提交，`main` 主干的提交，`kind` 是 `conflict` 或 `unrelated`，`paths` 是冲突文件（`unrelated` 时为空数组） |
+| `branch_apart` | 对齐时发现分支和主干有冲突、没有共同祖先，或 git 拒绝把分支往前带。同一分支在同一提交上遇到同一种问题时只通知一次 | `name` 分支名，`at` 分支的提交，`main` 主干的提交，`kind` 是 `conflict`、`unrelated` 或 `blocked`，`paths` 是冲突文件（非冲突时为空数组），`blocked` 时另有 `why` 说明原因 |
 | `enqueued` | 请求新入队、替换旧版本，或重试停在一边的请求 | `entry` 队列里的号。新入队和替换时有 `version` 和 `request_id`（排上它的请求的号，没带是 `null`），替换时另有 `replaces`（旧版本的提交）：这条记录从此是新请求的了。重试时有 `retry: true`；内核自己兜底重问时（`aigit.reaskAfter`）另有 `reask: true`。请求撤回时另有 `reverts`，被撤回的落地提交。请求把主干退回到某个提交时 `change` 是 `null`，`version` 是空的，另有 `to`（退回到哪个提交）和 `upto`（请求时的主干） |
 | `candidate` | 候选做好了 | `entry`，`version`，`candidate`，`main` |
 | `waiting` | 有程序说还要等 | `entry`，`version`，`message`。由登记的插件回答时有 `by`（插件名）；它说了哪些文件时有 `paths`，要先问它才能取消时有 `ask_cancel: true` |

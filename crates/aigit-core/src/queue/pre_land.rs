@@ -28,6 +28,9 @@ pub(crate) struct Said {
     pub why: String,
     pub paths: Option<Vec<String>>,
     pub ask_cancel: bool,
+    /// Present when refusal was caused by hook infrastructure/protocol failure
+    /// rather than the hook's own decision (`docs/plugins/pre-land.md`).
+    pub infra: Option<hook::InfraKind>,
 }
 
 impl Said {
@@ -38,9 +41,17 @@ impl Said {
         }
     }
 
+    pub(crate) fn infra(kind: hook::InfraKind, why: impl Into<String>) -> Said {
+        Said {
+            why: why.into(),
+            infra: Some(kind),
+            ..Said::default()
+        }
+    }
+
     /// As it is kept with the request and said in its events: `message`,
     /// `by` (the plugin, when it was one and not the file in `hooks/`),
-    /// `paths` and `ask_cancel` when there are.
+    /// `paths`, `ask_cancel`, and `infra`/`kind` when there are.
     pub(crate) fn detail(&self, by: &str) -> Value {
         let mut said = json!({"message": self.why});
         if !by.is_empty() {
@@ -51,6 +62,10 @@ impl Said {
         }
         if self.ask_cancel {
             said["ask_cancel"] = json!(true);
+        }
+        if let Some(kind) = self.infra {
+            said["infra"] = json!(true);
+            said["kind"] = json!(kind.as_str());
         }
         said
     }
@@ -158,9 +173,11 @@ fn answer(
     stop: &dyn Fn() -> Result<bool>,
 ) -> Result<Decision> {
     let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
+    let infra_deny =
+        |kind: hook::InfraKind, why: String| Ok(Decision::Deny(Said::infra(kind, why)));
     let mut cmd = match program.command(POINT, hook::Called::PreLand, &hook::Places::of(store)) {
         Ok(cmd) => cmd,
-        Err(why) => return deny(why),
+        Err(why) => return infra_deny(why.kind, why.message),
     };
     cmd.current_dir(&store.dir);
     let limit = store.config_secs("aigit.hookTimeout", 3600);
@@ -171,17 +188,23 @@ fn answer(
             stdout,
             stderr,
         } => (status, stdout, stderr),
-        hook::Ran::NoStart(err) => return deny(format!("hook 无法启动：{err}")),
-        hook::Ran::Timeout => return deny("hook 超时".to_string()),
+        hook::Ran::NoStart(err) => {
+            return infra_deny(hook::InfraKind::Spawn, format!("hook 无法启动：{err}"));
+        }
+        hook::Ran::Timeout => return infra_deny(hook::InfraKind::Timeout, "hook 超时".to_string()),
         hook::Ran::Flood => {
             let max = hook::OUTPUT_MAX >> 20;
-            return deny(format!("hook 的输出超过 {max} MB，已终止"));
+            return infra_deny(
+                hook::InfraKind::Flood,
+                format!("hook 的输出超过 {max} MB，已终止"),
+            );
         }
         hook::Ran::Stopped => return Ok(Decision::Canceled),
     };
     // An answer in JSON says what it decides. One that says something else
     // than the three answers is not taken for any of them: it is refused,
     // and so is "allow" or "pending" from a program that failed.
+    let mut bad_answer = false;
     if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(decision) = reply.get("decision")
     {
@@ -195,13 +218,14 @@ fn answer(
             ),
             Some(other) => {
                 let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
-                return deny(text);
+                return infra_deny(hook::InfraKind::BadAnswer, text);
             }
         };
         let said = Said {
             why: reply["reason"].as_str().unwrap_or("").to_string(),
             paths,
             ask_cancel: reply["ask_cancel"] == true,
+            infra: None,
         };
         match decision.as_str() {
             Some("allow") if status.success() => return Ok(Decision::Allow),
@@ -213,12 +237,14 @@ fn answer(
                 };
                 return Ok(Decision::Deny(said));
             }
-            Some("allow" | "pending") => {} // failed: refused below, with what it said
+            Some("allow" | "pending") => {
+                bad_answer = true; // failed after saying allow/pending: refused below as bad_answer
+            }
             _ => {
                 let text = format!(
                     "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
                 );
-                return deny(text);
+                return infra_deny(hook::InfraKind::BadAnswer, text);
             }
         }
     }
@@ -231,5 +257,10 @@ fn answer(
     if why.is_empty() {
         why = format!("hook 不放行（{status}）");
     }
-    deny(hook::tail(&why, 4000))
+    let why = hook::tail(&why, 4000);
+    if bad_answer {
+        infra_deny(hook::InfraKind::BadAnswer, why)
+    } else {
+        deny(why)
+    }
 }

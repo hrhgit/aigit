@@ -829,7 +829,7 @@ fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
     }
     // Inside a repository, where its registration says (`hook::locate`).
     let found = match Store::common_dir(dir) {
-        Ok(common) => hook::locate(&Git::new(&common), &name),
+        Ok(common) => hook::locate(&Git::new(&common), &name).map_err(|m| m.message),
         Err(_) => platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}")),
     };
     let path = match found {
