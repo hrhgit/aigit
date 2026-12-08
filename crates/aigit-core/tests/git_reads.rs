@@ -290,3 +290,157 @@ fn added_is_what_the_second_tree_has_and_the_first_has_not() {
         assert_eq!(git.added(&one, &one).unwrap(), [""; 0], "{how:?}");
     }
 }
+
+// #9 & #12: tree_paths_present 在子目录、含非 UTF-8 后代的目录以及缺失子树对象时与 gix 行为一致。
+#[test]
+fn tree_paths_present_subdir_non_utf8_and_missing_subtree_parity() {
+    let repo = Repo::new("tree-paths-edge");
+    fs::create_dir_all(repo.dir().join("dir/sub")).unwrap();
+    fs::write(repo.dir().join("dir/sub/a.txt"), "a\n").unwrap();
+    fs::write(repo.dir().join("top.txt"), "t\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "seed"]);
+
+    // Build a synthetic tree containing a non-UTF-8 sibling `dir/sub/bad\xff.txt`
+    // using raw `git mktree -z` (portable, touches no OS filename encoding).
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    let blob = program
+        .exec_input(&["hash-object", "-w", "--stdin"], &[], Some(b"x\n"))
+        .unwrap();
+    assert_eq!(blob.code, 0);
+    let blob = blob.stdout.trim();
+    let sub_in = [
+        format!("100644 blob {blob}\ta.txt\0").into_bytes(),
+        [
+            format!("100644 blob {blob}\tbad").into_bytes(),
+            vec![0xff],
+            b".txt\0".to_vec(),
+        ]
+        .concat(),
+    ]
+    .concat();
+    let sub_tree = program
+        .exec_input(&["mktree", "-z"], &[], Some(&sub_in))
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let dir_tree = program
+        .exec_input(
+            &["mktree", "-z"],
+            &[],
+            Some(format!("040000 tree {sub_tree}\tsub\0").as_bytes()),
+        )
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let root_tree = program
+        .exec_input(
+            &["mktree", "-z"],
+            &[],
+            Some(format!("040000 tree {dir_tree}\tdir\0100644 blob {blob}\ttop.txt\0").as_bytes()),
+        )
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let commit = repo.git(&["commit-tree", &root_tree, "-m", "non-utf8"]);
+
+    // 1. Subdir `self.work` + dir path + non-UTF-8 descendant: both library and program agree.
+    let subdir = repo.dir().join("dir");
+    let ask_both = ["dir", "dir/sub", "dir/sub/a.txt", "top.txt", "missing.txt"];
+    let prog_sub = program
+        .at(&subdir)
+        .tree_paths_present(&commit, &ask_both)
+        .unwrap();
+    assert_eq!(
+        prog_sub.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["dir/sub/a.txt", "top.txt"]
+    );
+    let prog_dir_only = program
+        .at(&subdir)
+        .tree_paths_present(&commit, &["dir"])
+        .unwrap();
+    assert!(
+        prog_dir_only.is_empty(),
+        "dir entry must not match: {prog_dir_only:?}"
+    );
+    if !library_is_off() {
+        let lib_sub = lib
+            .at(&subdir)
+            .tree_paths_present(&commit, &ask_both)
+            .unwrap();
+        assert_eq!(lib_sub, prog_sub);
+        assert!(
+            lib.at(&subdir)
+                .tree_paths_present(&commit, &["dir"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // 2. Missing subtree object: gix must return None and fall back to git (error), not silently
+    // report the file as absent.
+    let sub_obj = repo
+        .dir()
+        .join(".git/objects")
+        .join(&sub_tree[..2])
+        .join(&sub_tree[2..]);
+    fs::remove_file(&sub_obj).unwrap();
+    assert!(
+        program
+            .tree_paths_present(&commit, &["dir/sub/a.txt"])
+            .is_err(),
+        "git ls-tree must fail on missing subtree object"
+    );
+    if !library_is_off() {
+        lib.rest();
+        let before = lib.started();
+        assert!(
+            lib.tree_paths_present(&commit, &["dir/sub/a.txt"]).is_err(),
+            "Inside::tree_contains must fall back to git on object error"
+        );
+        assert!(lib.started() > before, "fallback must invoke git");
+    }
+}
+
+// #39: merge_rules 按工作目录缓存，直到 rest() 才重读，避免反复启动 git config。
+#[test]
+fn merge_rules_is_cached_per_work_dir_until_rest() {
+    let repo = Repo::new("merge-rules-cache");
+    repo.commit("one");
+    let program = repo.open(How::Program);
+    let before = program.started();
+    let r1 = program.merge_rules(true).unwrap();
+    let after_first = program.started();
+    assert_eq!(after_first, before + 1, "first CLI lookup starts one git");
+    let r2 = program.merge_rules(true).unwrap();
+    assert_eq!(r1, r2);
+    assert_eq!(program.started(), after_first, "second lookup hits cache");
+
+    // Mutating git config is picked up after rest().
+    repo.git(&["config", "merge.default", "union"]);
+    program.rest();
+    let r3 = program.merge_rules(true).unwrap();
+    assert_ne!(r3, r1);
+    assert_eq!(program.started(), after_first + 1);
+
+    // Worktree-scoped config (extensions.worktreeConfig) caches separately per `self.work`.
+    repo.git(&["config", "extensions.worktreeConfig", "true"]);
+    let wt = repo.dir().parent().unwrap().join("wt-cfg");
+    repo.git(&["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
+    let wt_git = program.at(&wt);
+    let wt_cfg = wt_git.run(&["config", "--worktree", "merge.default", "ours"]);
+    assert!(wt_cfg.is_ok(), "{wt_cfg:?}");
+    let lib = repo.open(How::Library);
+    let b0 = lib.started();
+    let main_rules = lib.at(&repo.dir()).merge_rules(true).unwrap();
+    let wt_rules = lib.at(&wt).merge_rules(true).unwrap();
+    assert_ne!(main_rules, wt_rules);
+    let b1 = lib.started();
+    assert_eq!(lib.at(&repo.dir()).merge_rules(true).unwrap(), main_rules);
+    assert_eq!(lib.at(&wt).merge_rules(true).unwrap(), wt_rules);
+    assert_eq!(lib.started(), b1, "worktree rules hit per-work cache");
+    assert!(b1 > b0, "worktreeConfig bypassed gix once per worktree");
+}

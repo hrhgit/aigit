@@ -374,7 +374,7 @@ impl Inside {
         let tree = tree_obj.into_tree();
         let mut found = BTreeSet::new();
         for &path in paths {
-            if let Ok(Some(entry)) = tree.lookup_entry_by_path(path)
+            if let Some(entry) = tree.lookup_entry_by_path(path).ok()?
                 && !entry.mode().is_tree()
             {
                 found.insert(path.to_string());

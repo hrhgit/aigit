@@ -131,6 +131,12 @@ impl Who {
                 Some(raw.to_string())
             }
         };
+        if machine.is_some() != machine_id.is_some() {
+            return err(
+                "bad_name",
+                "请求的 who.machine 和 who.machine_id 要同时提供或同时省略",
+            );
+        }
         let agent = match opt_str("agent")? {
             Some("") | None => None,
             Some(raw) => {
@@ -554,5 +560,23 @@ mod tests {
         assert_eq!(who.machine.as_deref(), Some("my laptop"));
         assert_eq!(who.agent.as_deref(), Some("claude/5f3a9999"));
         assert_eq!(who.display(), "alice@my laptop/claude#5f3a");
+    }
+
+    #[test]
+    fn from_request_rejects_half_filled_machine() {
+        let only_name = json!({"name": "alice", "email": "a@b", "machine": "laptop"});
+        assert_eq!(Who::from_request(&only_name).unwrap_err().code, "bad_name");
+        let only_id = json!({"name": "alice", "email": "a@b", "machine_id": "7f3c9a01"});
+        assert_eq!(Who::from_request(&only_id).unwrap_err().code, "bad_name");
+        let blank_name = json!({"name": "alice", "machine": "   ", "machine_id": "7f3c9a01"});
+        assert_eq!(Who::from_request(&blank_name).unwrap_err().code, "bad_name");
+        let both = json!({"name": "alice", "machine": "laptop", "machine_id": "7f3c9a01"});
+        let ok = Who::from_request(&both).unwrap().unwrap();
+        assert_eq!(ok.machine.as_deref(), Some("laptop"));
+        assert_eq!(ok.machine_id.as_deref(), Some("7f3c9a01"));
+        let neither = json!({"name": "alice"});
+        let ok = Who::from_request(&neither).unwrap().unwrap();
+        assert_eq!(ok.machine, None);
+        assert_eq!(ok.machine_id, None);
     }
 }

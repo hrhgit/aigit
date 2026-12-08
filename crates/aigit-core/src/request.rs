@@ -5,7 +5,7 @@
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::names::Who;
-use crate::store::{MAIN, Store, failpoint, now, row, test_pause};
+use crate::store::{MAIN, Store, failpoint, now, one, row, test_pause};
 use crate::{publish, queue, rollback};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -69,7 +69,11 @@ fn lookup_request(db: &Connection, id: &str, digest: &str, cutoff: i64) -> Resul
 enum Post {
     None,
     DeleteCandRefs(Vec<i64>),
-    RefreshPublish { change: String, added: bool },
+    RefreshPublish {
+        change: String,
+        commit: String,
+        added: bool,
+    },
 }
 
 enum PreparedWrite {
@@ -110,6 +114,7 @@ impl PreparedWrite {
                     out,
                     Post::RefreshPublish {
                         change: prep.change.clone(),
+                        commit: prep.commit.clone(),
                         added,
                     },
                 ))
@@ -238,23 +243,47 @@ fn finish_post(
             }
             Ok(response)
         }
-        Post::RefreshPublish { change, added } => {
+        Post::RefreshPublish {
+            change,
+            commit,
+            added,
+        } => {
             if !publish::after_publish(store, &change, added) {
                 return Ok(response);
             }
-            let mut refreshed = publish::status(store, &change)?;
-            refreshed["added"] = json!(true);
+            test_pause("publish_after_refresh");
+            let mut updated = response;
+            let fill = |db: &Connection, resp: &mut Value| -> Result<bool> {
+                let state = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [&change])?;
+                let latest = conflict::latest(db, &change)?;
+                if state.as_deref() != Some("open") || !latest.is_some_and(|l| l.version == commit)
+                {
+                    return Ok(false);
+                }
+                resp["conflicts"] = json!(conflict::of_change(db, &change)?);
+                Ok(true)
+            };
             if let Some(id) = request_id {
-                let text = refreshed.to_string();
-                let _ = store.write(|db| {
-                    db.execute(
-                        "UPDATE requests SET response=?2 WHERE id=?1",
-                        params![id, text],
-                    )?;
-                    Ok(())
-                });
+                let mut candidate = updated.clone();
+                if store
+                    .write(|db| {
+                        if !fill(db, &mut candidate)? {
+                            return Ok(false);
+                        }
+                        db.execute(
+                            "UPDATE requests SET response=?2 WHERE id=?1",
+                            params![id, candidate.to_string()],
+                        )?;
+                        Ok(true)
+                    })
+                    .unwrap_or(false)
+                {
+                    updated = candidate;
+                }
+            } else {
+                let _ = fill(&store.db, &mut updated);
             }
-            Ok(refreshed)
+            Ok(updated)
         }
     }
 }

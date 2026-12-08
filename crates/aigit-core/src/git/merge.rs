@@ -83,6 +83,9 @@ impl Git {
     /// (`merges.rs`). `None`: the library cannot say, and `ask` is false, so
     /// no git is started for it.
     pub fn merge_rules(&self, ask: bool) -> Result<Option<String>> {
+        if let Some(cached) = self.lib.lock().unwrap().merge_rules.get(&self.work) {
+            return Ok(Some(cached.clone()));
+        }
         let entries = match self.inside(|lib| lib.config_entries("merge")) {
             Some(entries) => entries,
             None if ask => {
@@ -124,6 +127,11 @@ impl Git {
         if let Ok(bytes) = std::fs::read(self.common.join("info").join("attributes")) {
             rules.push_str(&String::from_utf8_lossy(&bytes));
         }
+        self.lib
+            .lock()
+            .unwrap()
+            .merge_rules
+            .insert(self.work.clone(), rules.clone());
         Ok(Some(rules))
     }
 

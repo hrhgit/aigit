@@ -526,6 +526,14 @@ fn revert_and_rollback_requests_honor_optional_who() {
     }));
     assert_eq!(bad_agent.code, 1);
     assert_eq!(bad_agent.json["error"], "bad_name", "{}", bad_agent.out);
+    for half in [
+        json!({"name": "a", "email": "a@b", "machine": "laptop"}),
+        json!({"name": "a", "email": "a@b", "machine_id": "1111222233334444"}),
+    ] {
+        let bad = lab.request(json!({"op": "revert", "landing": landing1, "who": half}));
+        assert_eq!(bad.code, 1, "{}", bad.out);
+        assert_eq!(bad.json["error"], "bad_name", "{}", bad.out);
+    }
 
     // Single revert with remote `who`.
     let r1 = lab.request(json!({

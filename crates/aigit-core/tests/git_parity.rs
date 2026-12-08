@@ -528,47 +528,63 @@ fn tree_paths_present_matches_between_library_and_program() {
     assert_eq!(lib.started(), 0, "answered inside gix");
 }
 
-// Inside::head 每次刷新 packed-refs（含同一秒内重写和删除 packed-refs 的情形）。
+// #9: head_in 覆盖 head_read 与 Inside::head（带 config.worktree）两条路径，
+// 每次刷新 packed-refs（含同一秒内重写，以及不写松散引用直接删除 packed-refs 的缓存清理）。
 #[test]
 fn head_in_sees_same_second_packed_refs_updates_and_deletions() {
     if library_is_off() {
         return;
     }
-    let repo = Repo::new("head-packed");
-    let one = repo.commit("one");
-    let two = repo.commit("two");
-    let gitdir = repo.dir().join(".git");
-    let lib = repo.open(How::Library);
+    for with_worktree_cfg in [false, true] {
+        let name = if with_worktree_cfg {
+            "head-packed-inside"
+        } else {
+            "head-packed-fast"
+        };
+        let repo = Repo::new(name);
+        let one = repo.commit("one");
+        let two = repo.commit("two");
+        let gitdir = repo.dir().join(".git");
+        if with_worktree_cfg {
+            // Forces Git::head_read to return None so Git::head_in exercises Inside::head.
+            fs::write(gitdir.join("config.worktree"), "").unwrap();
+        }
+        let lib = repo.open(How::Library);
 
-    // Pack refs so main lives only in packed-refs.
-    repo.git(&["pack-refs", "--all", "--prune"]);
-    let packed = gitdir.join("packed-refs");
-    assert!(packed.is_file());
-    assert_eq!(
-        lib.head_in(&gitdir),
-        Some((two.clone(), Some("refs/heads/main".to_string())))
-    );
+        // Pack refs so main lives only in packed-refs (no loose ref).
+        repo.git(&["pack-refs", "--all", "--prune"]);
+        let packed = gitdir.join("packed-refs");
+        assert!(packed.is_file());
+        assert!(!gitdir.join("refs/heads/main").exists());
+        assert_eq!(
+            lib.head_in(&gitdir),
+            Some((two.clone(), Some("refs/heads/main".to_string()))),
+            "{name}"
+        );
 
-    // Rewrite packed-refs in-place with the exact same mtime pointing main back to `one`.
-    let mtime = fs::metadata(&packed).unwrap().modified().unwrap();
-    let content = fs::read_to_string(&packed).unwrap().replace(&two, &one);
-    fs::write(&packed, content).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&packed)
-        .unwrap()
-        .set_modified(mtime)
-        .unwrap();
-    assert_eq!(
-        lib.head_in(&gitdir),
-        Some((one.clone(), Some("refs/heads/main".to_string())))
-    );
+        // Rewrite packed-refs in-place with the exact same mtime pointing main back to `one`.
+        let mtime = fs::metadata(&packed).unwrap().modified().unwrap();
+        let content = fs::read_to_string(&packed).unwrap().replace(&two, &one);
+        fs::write(&packed, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&packed)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            lib.head_in(&gitdir),
+            Some((one.clone(), Some("refs/heads/main".to_string()))),
+            "{name}"
+        );
 
-    // Restore loose ref to `two` and delete packed-refs: head_in drops stale packed cache.
-    fs::write(gitdir.join("refs/heads/main"), format!("{two}\n")).unwrap();
-    fs::remove_file(&packed).unwrap();
-    assert_eq!(
-        lib.head_in(&gitdir),
-        Some((two, Some("refs/heads/main".to_string())))
-    );
+        // Delete packed-refs WITHOUT creating a loose ref: stale packed cache must be dropped.
+        fs::remove_file(&packed).unwrap();
+        assert_eq!(
+            lib.head_in(&gitdir),
+            None,
+            "{name}: stale packed-refs cache survived deletion"
+        );
+        assert_eq!(lib.started(), 0, "{name}: answered inside gix");
+    }
 }

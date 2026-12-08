@@ -62,6 +62,8 @@ struct Lib {
     /// The shared git directory `locate` opened on the way, until it is
     /// asked for (`shared`).
     opened: Option<(PathBuf, Inside)>,
+    /// Canonical `merge_rules` keyed by `self.work`, cleared on `rest()`.
+    merge_rules: HashMap<Option<PathBuf>, String>,
 }
 
 /// Where a repository is: the three places as git prints them.
@@ -83,6 +85,7 @@ impl Lib {
         self.trees.clear();
         self.found.clear();
         self.opened = None;
+        self.merge_rules.clear();
     }
 }
 

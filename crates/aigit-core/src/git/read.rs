@@ -93,7 +93,7 @@ impl Git {
         {
             return Ok(found);
         }
-        let wanted: BTreeSet<&str> = paths.iter().copied().collect();
+        let wanted: BTreeSet<&[u8]> = paths.iter().map(|p| p.as_bytes()).collect();
         let mut found = BTreeSet::new();
         let mut i = 0;
         while i < paths.len() {
@@ -107,21 +107,28 @@ impl Git {
             let mut args = vec![
                 "--literal-pathspecs",
                 "ls-tree",
-                "-r",
+                "--full-tree",
                 "-z",
-                "--name-only",
                 rev,
                 "--",
             ];
             args.extend_from_slice(&paths[start..i]);
-            let out = self.exec(&args, &[], None)?;
+            let out = self.exec_bytes(&args, &[], None)?;
             if out.code != 0 {
                 return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
             }
-            names(&out)?;
-            for p in out.stdout.split('\0').filter(|p| !p.is_empty()) {
-                if wanted.contains(p) {
-                    found.insert(p.to_string());
+            for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                    continue;
+                };
+                if entry[..tab].starts_with(b"040000 ") {
+                    continue;
+                }
+                let path = &entry[tab + 1..];
+                if wanted.contains(path)
+                    && let Ok(text) = std::str::from_utf8(path)
+                {
+                    found.insert(text.to_string());
                 }
             }
         }

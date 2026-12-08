@@ -456,3 +456,92 @@ fn main_and_status_expose_machine_and_merge_rules_before_first_publish() {
     assert_eq!(req_st["machine"], machine.as_str(), "{req_st}");
     assert_eq!(req_st["merge_rules"], rules2.as_str(), "{req_st}");
 }
+
+// #7: Phase 3 finish_post 不重读整个 status：并发发布了新版本或关闭改动时，原 request_id
+// 应答和缓存都保持提交时的版本与状态，只在本版本仍是最新且改动仍开放时回填 conflicts。
+#[test]
+fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_updates() {
+    let lab = Lab::new("pub-finish-race");
+    let main = lab.main();
+
+    // Case 1: concurrent v2 on the same change while v1 is paused before finish_post backfill.
+    let c1 = "11112222333344445555666677778888";
+    let v1 = helper_version(&lab, c1, &main, &main, "a.txt", "v1\n");
+    let v2 = helper_version(&lab, c1, &main, &main, "a.txt", "v2\n");
+    let gate1 = lab.root.join("finish-gate-1");
+    std::fs::create_dir_all(&gate1).unwrap();
+    let pause1 = format!("publish_after_refresh={}", gate1.display());
+    let req1 = json!({"op": "publish", "change": c1, "commit": v1, "request_id": "pub-v1"});
+
+    let res1 = std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause1.as_str()),
+                ],
+                Some(&req1.to_string()),
+            )
+        });
+        lab.wait_until("v1 paused in finish_post", || {
+            gate1.join("reached").exists() || t1.is_finished()
+        });
+        assert!(gate1.join("reached").exists());
+
+        let r2 = lab.request(json!({"op": "publish", "change": c1, "commit": v2}));
+        assert_eq!(r2.code, 0, "{}", r2.out);
+        assert_eq!(r2.json["versions"], 2);
+
+        std::fs::write(gate1.join("go"), "").unwrap();
+        t1.join().unwrap()
+    });
+    assert_eq!(res1.code, 0, "{} {}", res1.out, res1.err);
+    assert_eq!(res1.json["version"]["commit"], v1.as_str(), "{}", res1.out);
+    assert_eq!(res1.json["versions"], 1, "{}", res1.out);
+    assert_eq!(res1.json["added"], true, "{}", res1.out);
+    assert_eq!(lab.request(req1).json, res1.json);
+
+    // Case 2: concurrent close on the same change while v1 is paused before finish_post backfill.
+    let c2 = "88887777666655554444333322221111";
+    let v2_1 = helper_version(&lab, c2, &main, &main, "b.txt", "b1\n");
+    let gate2 = lab.root.join("finish-gate-2");
+    std::fs::create_dir_all(&gate2).unwrap();
+    let pause2 = format!("publish_after_refresh={}", gate2.display());
+    let req2 = json!({"op": "publish", "change": c2, "commit": v2_1, "request_id": "pub-close"});
+
+    let res2 = std::thread::scope(|s| {
+        let t2 = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause2.as_str()),
+                ],
+                Some(&req2.to_string()),
+            )
+        });
+        lab.wait_until("c2 paused in finish_post", || {
+            gate2.join("reached").exists() || t2.is_finished()
+        });
+        assert!(gate2.join("reached").exists());
+
+        let closed = lab.request(json!({"op": "close", "change": c2, "reason": "done"}));
+        assert_eq!(closed.code, 0, "{}", closed.out);
+
+        std::fs::write(gate2.join("go"), "").unwrap();
+        t2.join().unwrap()
+    });
+    assert_eq!(res2.code, 0, "{} {}", res2.out, res2.err);
+    assert_eq!(res2.json["change"]["state"], "open", "{}", res2.out);
+    assert_eq!(
+        res2.json["version"]["commit"],
+        v2_1.as_str(),
+        "{}",
+        res2.out
+    );
+    assert_eq!(res2.json["added"], true, "{}", res2.out);
+    assert_eq!(lab.request(req2).json, res2.json);
+}
