@@ -385,3 +385,56 @@ fn s4_upstream_reset_updates_main_and_seen_atomically() {
         Some(s0.as_str())
     );
 }
+
+// M9 第 2 点：经 `down/mail.rs` 的测试故障点真实覆盖“取信后执行前崩溃”和“执行后落盘前崩溃”
+// 两个窗口：`before_exec` 跑 0 次、`after_exec` 跑 1 次，两者均报 `aborted` 且出现在服务器警报，
+// 稳定后通过 `invariants::settled` 校验。
+#[test]
+fn m9_mail_crash_fault_points_abort_at_most_once_and_settle() {
+    let mut sim = Sim::new("m9-mail-fault", 1, 46);
+    sim.w.edit(&sim.ms[0], "f0.txt", 1, "a");
+    sim.pass(0, Faults::none(), None).unwrap();
+    let ca = sim.w.change(&sim.ms[0]);
+    let data = sim.server.git.data_dir.clone();
+
+    let srv_run = sim.server.run.clone();
+    let put = |tag: &str| -> i64 {
+        let v =
+            aigit_upstream::at::at_with(&srv_run, &data, &ca, &["count".into(), tag.to_string()])
+                .unwrap();
+        v["mail"].as_i64().unwrap()
+    };
+
+    // 1. 故障点 mail_before_exec：已记 running，还没执行命令就被杀 -> 0 次执行，aborted 进警报。
+    let id1 = put("before-exec");
+    sim.mail.push((id1, "before-exec".into()));
+    {
+        let mut m0 = sim.machine(0);
+        let mut link = FakeLink::new(&sim.net, &sim.server, m0.run.clone());
+        link.crash_at = Some("mail_before_exec".into());
+        assert!(m0.pass(&mut link).is_err());
+    }
+    assert!(sim.w.count_log().is_empty(), "执行前崩溃应跑 0 次");
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(sim.w.count_log().is_empty(), "重连后绝不补跑第二遍");
+
+    // 2. 故障点 mail_after_exec：已执行完命令，finish_mail 落盘前被杀 -> 1 次执行，aborted 进警报。
+    let id2 = put("after-exec");
+    sim.mail.push((id2, "after-exec".into()));
+    {
+        let mut m0 = sim.machine(0);
+        let mut link = FakeLink::new(&sim.net, &sim.server, m0.run.clone());
+        link.crash_at = Some("mail_after_exec".into());
+        assert!(m0.pass(&mut link).is_err());
+    }
+    assert_eq!(sim.w.count_log().len(), 1, "执行后崩溃应已跑 1 次");
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.count_log().len(), 1, "重连后绝不再跑第二遍");
+
+    // 3. 正常未中断的一封信 -> 跑 1 次，done。
+    let id3 = put("normal-ok");
+    sim.mail.push((id3, "normal-ok".into()));
+
+    // stabilize() 会运行 invariants::settled 严格核对 3 封信的状态、执行次数与服务器警报。
+    sim.stabilize();
+}

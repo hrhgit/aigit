@@ -1,8 +1,8 @@
-//! 不变式：Lean 模型（`formal/`）里证的那四条，在真代码上查。
+//! 不变式：Lean 模型（`formal/`）里证的几组核心性质，在真代码上查。
 //!
 //! 1. 已落地只由推进主干的中心（服务器）产生：本机主干上的提交都在服务器主干上。
 //! 2. 本机主干只快进。
-//! 3. 信箱里的信每条最多执行一次；稳定之后恰好一次。
+//! 3. 信箱里的信每条最多执行一次；稳定之后没中断的信跑一次，`aborted` 的最多一次且在服务器警报里。
 //! 4. 落地请求断线重连后不丢、不重：服务器上不会为同一个本机请求排两次，
 //!    稳定之后每个本机请求都有了结果，服务器落了的本机也认作落了。
 
@@ -63,8 +63,8 @@ pub fn no_double_landing(sim: &Sim) -> Result<(), String> {
     }
 }
 
-/// 稳定之后：主干一致；每封信恰好一次；每个本机请求都有结果，和服务器的对得上；
-/// 服务器上为一个本机请求最多排一次。
+/// 稳定之后：主干一致；没中断的信跑一次，`aborted` 的最多一次且在服务器警报里；
+/// 每个本机请求都有结果，和服务器的对得上；服务器上为一个本机请求最多排一次。
 pub fn settled(sim: &Sim) -> Result<(), String> {
     let server = sim.w.main_of(&sim.w.server);
     for m in &sim.ms {
@@ -76,10 +76,43 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
             ));
         }
     }
-    let runs = mail_runs(sim);
-    for tag in &sim.mail {
-        if runs.get(tag) != Some(&1) {
-            return Err(format!("稳定之后信 {tag} 跑了 {:?} 次", runs.get(tag)));
+    if !sim.mail.is_empty() {
+        let runs = mail_runs(sim);
+        let mb =
+            aigit_upstream::mail::MailBox::open(&sim.server.git.data_dir).map_err(|e| e.message)?;
+        let srv_status = sim
+            .w
+            .aigit(&sim.w.server, &["upstream", "status", "--json"])
+            .json;
+        let srv_alarms = srv_status["alarms"].as_array().cloned().unwrap_or_default();
+        for (id, tag) in &sim.mail {
+            let n = runs.get(tag).copied().unwrap_or(0);
+            let state = mb.get(*id).map_err(|e| e.message)?;
+            match state.as_deref() {
+                Some("aborted") => {
+                    if n > 1 {
+                        return Err(format!("稳定之后中断的信 {tag}（#{id}）跑了 {n} 次"));
+                    }
+                    let in_alarm = srv_alarms
+                        .iter()
+                        .any(|a| a["mail"] == *id && a["state"] == "aborted");
+                    if !in_alarm {
+                        return Err(format!(
+                            "稳定之后中断的信 {tag}（#{id}）没出现在服务器警报里：{srv_alarms:?}"
+                        ));
+                    }
+                }
+                Some("done") => {
+                    if n != 1 {
+                        return Err(format!("稳定之后没中断的信 {tag}（#{id}）跑了 {n} 次"));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "稳定之后信 {tag}（#{id}）状态异常：{other:?}（跑了 {n} 次）"
+                    ));
+                }
+            }
         }
     }
     let landed: Vec<String> = sim.w.server_landings();

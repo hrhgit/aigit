@@ -8,13 +8,13 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 1. 信箱只跑一次
 
-**定了：** 最多一次。本机取到一封信，先在 `state.db` 记下再跑；跑到一半本机服务被杀，下次不再跑，回报成中断：状态 `aborted`，说明“中断：本机服务在跑这封信时被停掉，不知道跑完了没有，没有再跑”。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
+**定了：** 最多一次。本机核对目录存在后，先在本机 `state.db` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再把本机记成 `running` 落盘后执行；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
 
-**为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。
+**为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，本机按 `(box_id, id)` 防重，服务器重建信箱或换服务器不会吞新信。
 
-**中断的信谁来管：** 它留在服务器 `aigit upstream status` 的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`），`aigit-web` 也看得到。放信的插件（比如 `aigit-test`）下次还要说同一件事时会再放一封；人看到警报，可以自己在那个目录里补跑。
+**中断与滞留的信谁来管：** 本机还没回报给服务器的 `running`/`aborted` 会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（和 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`。`aigit-upstream` 本身不自动重跑中断的信：放信的插件要自己按服务器 `aigit upstream status --json` 判断要不要重发（`aigit-test` 已改为下次测试确认前核对信件状态，若前封未 `done` 会重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
 
-**风险：** 模型里“稳定后恰好一次”只在跑信中途没被杀时成立。中断的信现在没人自动补。
+**风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
 ## 2. 请求号只留 7 天
 
@@ -51,7 +51,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 6. 事件读到哪记在哪
 
-**定了：** 读到本机、服务器的第几个事件，记在 `state.db`，记下要做的事和移位置在同一个事务里。它只是个记号：往下拿的东西（主干、别的机器的版本、信、请求的结果）都从服务器现在的状态重新拿，事件只说“该去看哪个改动了”。位置丢了就从头读，结果一样，只是慢。`hello` 的回答带上服务器最后一个事件的序号 `last_event`；本机记的位置比它还大（服务器重建、从备份恢复，事件从头来过），就从 0 读起。
+**定了：** 读到本机、服务器的第几个事件，记在 `state.db`，记下要做的事和移位置在同一个事务里。它只是个记号：往下拿的东西（主干、别的机器的版本、信、请求的结果）都从服务器现在的状态重新拿，事件只说“该去看哪个改动了”。`state.db` 丢失重建后首次同步走 `bootstrap_open`：拉服务器仍开着的改动，同时核对本机中心里还开着的远端改动并把服务器已关闭的补关，不留假冲突。`hello` 带着服务器机器号 `server_machine`、信箱标识 `mail_box` 和 `last_event`：服务器标识变了就报 `server_changed` 并作废按旧服务器记的全部缓存重算；仅信箱标识变了就报 `mailbox_reset` 并按新信箱防重；位置比 `last_event` 还大时从 0 重读。
 
 **为什么：** 放在内存里，每次本机服务起来都要从头读一遍服务器的全部事件；放在盘上，平时只读新的。
 
@@ -80,7 +80,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 ## 9. 服务器主干被 git 退回
 
 **定了：** 报警并停下。两道防线：
-- 本机记着见过的服务器主干（`refs/aigit/upstream/seen`）。每次拉回服务器主干时：若服务器主干不在 `seen` 后面、而本机主干还带着服务器上已经没有的、见过的提交，本机主干不送也不跟，记警报 `rewound`；若本机主干没带着退掉的提交（还没拉到、或人已经 `reset`），直接接受退回后的主干并把 `seen` 移过去，免得连续退回两次时认不出第二次退掉的提交（对应 `formal/README.md` 第 14 条）。人在本机检出 `main` 的目录里 `git reset --keep refs/aigit/upstream/main`（没有目录检出 `main` 时 `git branch -f main refs/aigit/upstream/main`），下一条 aigit 命令把本机主干带过去，之后接着同步。
+- 本机记着见过的服务器主干（`refs/aigit/upstream/seen`），`main_in` 成功后立刻把 `UPSTREAM_MAIN` 和 `SEEN_MAIN` 落盘，不等到 `follow_main`。每次拉回服务器主干覆盖 `UPSTREAM_MAIN` 之前，用 `{SEEN_MAIN, 旧 UPSTREAM_MAIN}` 共同以 `git merge-base --all`（覆盖 criss-cross 多父合并）核对本机主干是否带着被退掉的提交：带着就停下记 `rewound` 警报（把带退掉提交的那个 tip 留在 `SEEN_MAIN`）；都不带着时直接接受退回后的主干并把 `SEEN_MAIN` 移过去，防止连续退回两次或手工 `git reset` 到下次同步间又退回一次时漏检（对应 `formal/README.md` 第 14 条）。人直接运行 `aigit upstream reset` 一次把本机 `main` 分支、本机主干和 `SEEN_MAIN` 对齐到 `refs/aigit/upstream/main` 并清警报，之后接着同步。
 - 服务器也在 `upstream/server.db` 记着历次被 git 退回掉的旧主干 tip（由 `main_advanced(rewritten=true)` 和上次 `main_in` 位置维护）：即使某台机器把提交推上去、回答丢了、还没拉回就被服务器退回（本机从未见过），下次 `main_in` 再送回去时服务器同样拒收并回答 `rewound`，本机记 `rewound` 警报。
 
 **为什么：** 不这样，本机会把带着的那些提交当成“本机 `main` 分支上的提交”送回去，服务器主干在它们的第一父提交线上，直接前进，退回就被悄悄撤销了。

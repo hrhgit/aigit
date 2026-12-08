@@ -13,7 +13,7 @@
 ## 形状
 
 - **服务器上一个普通的 aigit 中心，就是上游。** 一个仓库（可以是裸仓库，见验收 93）加上 aigit。它收所有机器的版本，算冲突，排队，落地前问 hook，推进主干。主干只在这里推进，“已落地”只由它产生（`../../core/README.md` 的四条照旧）。落地之后的测试（`aigit-test`）也装在这里，测一遍就够。
-- **每台机器上的本机中心照旧。** 本机的工作目录只和它打交道；`aigit-agent`、`aigit-crosscheck` 这些插件不为多机改。
+- **每台机器上的本机中心照旧。** 本机的工作目录只和它打交道；`aigit-agent`、`aigit-crosscheck` 这些插件不为多机改。**不要跨机或跨目录拷贝 `.git/aigit/`**（每台机器应各自 `git clone` 并运行 `aigit init` 生成独立机器号）；如果两台机器共用了同一个机器号，同步时会被认出并报 `duplicate_machine` 警报、拒绝同步，需要删掉重复仓库的 `.git/aigit/` 重建中心。
 - **`aigit-upstream` 装在每台机器上，是一个常驻服务，在两个中心之间搬东西。** 它是插件，不进内核：内核照旧不常驻，用的是现有的四种来往（`../../plugins/README.md`），加上 git 自己的推送和拉取。服务器那边的入口是 `aigit-upstream serve`，经 ssh 叫起。
 
 为什么不只放一个普通的 git 远端（比如一个 GitHub 仓库）、让各台机器自己去抢着推主干：那样落地前的检查和测试只能在各人自己的机器上跑，漏装一台就绕过去了。几个人共用一个主干，要有一个地方统一排队、统一检查。
@@ -50,7 +50,7 @@
 **给本机目录的话（信箱）。** 服务器上的插件要对别的机器上的目录说话，比如 `aigit-test` 的“请修”，现在会因为目录在别的机器上留在 `held` 里（`dir_remote`）。`aigit-upstream` 给每台机器一个信箱：
 
 - 服务器上的插件用 `aigit upstream at <改动号> -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a -- agent tell --key aigit-test --todo --text …`：这个改动的目录在哪台机器，就把这条命令放进那台机器的信箱。改动没记着目录，报 `dir_unknown`，不放。
-- 那台机器的本机服务收到后，在那个目录里运行 `aigit -C <目录> <参数…>`，跑完告诉服务器删掉。每封有编号，重复取到的只跑一次。目录已经没了，回报 `dir_gone`，留在服务器的 `aigit upstream status` 里。
+- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`，跑完回报服务器。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。
 - 只能放 aigit 的命令，不能放任意程序。
 - `aigit-test` 遇到目录在别的机器上时改用这条，之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
 
@@ -101,10 +101,10 @@
 
 ## 这一版还没做的
 
-- 经信箱的确认（`agent tell --main`）拿不到那边的回答：`aigit-test` 把信放进信箱就算确认了，那边的话已经没了时不会重说。
+- 经信箱的确认拿不到远端命令的即时回答：`aigit-upstream` 不自动重跑中断的信；`aigit-test` 已改为下次确认前查服务器 `aigit upstream status --json`，若前封信未 `done` 会重发完整请修，但在主干没有新一轮测试触发前仍需人看警报处理。
 - “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
-- 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人照警报处理（`gaps.md` 第 8、9 条）。
+- 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
 - 本机取消一个已经送上去的请求，内核先在本机说“已取消”，之后才转给服务器；服务器已经在落时取消不了，只能报警（`gaps.md` 第 4 条）。要本机等服务器答复再说，内核得在取消时也问插件。
 - 本机不落地靠的是 `aigit.preLand` 的最后一个是 `aigit-upstream`；没配好时本机中心照样落地，只报警、服务器不收这样的落地（`gaps.md` 第 7 条）。更硬的保证要内核有一个“这个中心不推进主干”的开关。
 - 服务器 `main_in` 并入本机 `main` 分支的提交和本机 `follow_main` 仍直接调 `git merge-tree`/`git update-ref` 再补 `{"op":"main"}`，等内核补齐通用主干推进接口后改走内核；`serve` 转发请求仍每句起一次 `aigit request`；内核已有 `aigit request --stream`（`aigit-plugin-kit` 的 `center::Stream`），`serve` 还没改用。

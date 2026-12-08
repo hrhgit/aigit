@@ -205,16 +205,22 @@ fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
             ])
             .unwrap();
         }
-        for st in ["new", "failed", "aborted"] {
-            ins.execute(rusqlite::params![
-                "m0",
-                "b".repeat(32),
-                "/work/wt",
-                &args,
-                st,
-                "sample"
-            ])
+        let now = aigit_plugin_kit::now();
+        let mut ins_undone = tx
+            .prepare("INSERT INTO mail(machine, change, path, args, state, result, created, updated) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)")
             .unwrap();
+        for st in ["new", "failed", "aborted"] {
+            ins_undone
+                .execute(rusqlite::params![
+                    "m0",
+                    "b".repeat(32),
+                    "/work/wt",
+                    &args,
+                    st,
+                    "sample",
+                    now
+                ])
+                .unwrap();
         }
     }
     tx.commit().unwrap();
@@ -253,5 +259,121 @@ fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
     assert!(
         median < std::time::Duration::from_millis(500),
         "有 {done_count} 条已完成信时 status 中位耗时不应随历史线性膨胀：{median:?}"
+    );
+}
+
+// 回归 M15：
+// 1. 本机 `aigit upstream status` 暴露本机 `state.db` 中尚未回报的 `running`/`aborted` 信；
+// 2. 服务器 `aigit upstream status` 对停在 `new`（或 `taken`）超过 `alarmAfter` 的信报滞留警报。
+#[test]
+fn m15_local_unreported_mail_and_server_stale_mail_surface_in_status() {
+    let w = World::new("m15-mail-alarms");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "a");
+    w.sync(&a);
+    let ca = w.change(&a);
+
+    // 1. 服务器放一封新信，刚放进去时（默认 alarmAfter=300s）不应报滞留警报。
+    let r = at(&w, &ca, &["count", "stale-check"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let id = r.json["mail"].as_i64().unwrap();
+    let srv_fresh = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        !srv_fresh["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("mail:stale:{id}")),
+        "刚放进信箱的新信不应立刻报滞留：{srv_fresh}"
+    );
+
+    // 把服务器 alarmAfter 设为 60 并把该信的 created 回调 600 秒：服务器必须报 mail:stale:<id>。
+    w.git(&w.server, &["config", "aigit-upstream.alarmAfter", "60"]);
+    let old = aigit_plugin_kit::now() - 600;
+    let srv_conn = rusqlite::Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
+    srv_conn
+        .execute(
+            "UPDATE mail SET created=?1 WHERE id=?2",
+            rusqlite::params![old, id],
+        )
+        .unwrap();
+    drop(srv_conn);
+
+    let srv_stale = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        srv_stale["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("mail:stale:{id}") && x["mail"] == id),
+        "超过 alarmAfter 仍为 new 的信必须报 mail:stale:{id}：{srv_stale}"
+    );
+    let d_stale = w.aigit(
+        &w.server,
+        &["upstream", "dismiss", &format!("mail:stale:{id}"), "--json"],
+    );
+    assert_ne!(d_stale.code, 0);
+    assert_eq!(d_stale.json["error"], "cannot_dismiss", "{}", d_stale.out);
+
+    // 2. 本机模拟跑信中途崩溃（state='running', reported=0）：同步回报前本机 status 必须可见。
+    let box_id = aigit_upstream::mail::MailBox::open(&w.server.join("aigit"))
+        .unwrap()
+        .box_id()
+        .unwrap();
+    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    assert!(local_state.take_mail(&box_id, id).unwrap());
+    let local_running = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        local_running["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("local_mail:running:{id}") && x["state"] == "running"),
+        "本机未回报的 running 信必须出现在本机 status.alarms：{local_running}"
+    );
+
+    // 模拟本机已标为 aborted 但尚未回报服务器（reported=0）：本机 status 应报 local_mail:aborted:<id>。
+    local_state
+        .finish_mail(&box_id, id, "aborted", "中断测试")
+        .unwrap();
+    let local_aborted = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        local_aborted["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("local_mail:aborted:{id}") && x["state"] == "aborted"),
+        "本机未回报的 aborted 信必须出现在本机 status.alarms：{local_aborted}"
+    );
+
+    // 同步回报成功后：本机 local_mail:* 消失，服务器从 mail:stale 变为 mail:aborted。
+    w.sync(&a);
+    let local_after = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        !local_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("local_mail:"))),
+        "回报成功后本机 local_mail:* 应消失：{local_after}"
+    );
+    let srv_after = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        srv_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("mail:aborted:{id}")),
+        "服务器应转为 mail:aborted:{id}：{srv_after}"
+    );
+    assert!(
+        !srv_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == format!("mail:stale:{id}")),
+        "回报后不应再报 mail:stale:{id}：{srv_after}"
     );
 }

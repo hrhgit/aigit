@@ -18,8 +18,8 @@ pub struct Sim {
     pub down: Vec<bool>,
     /// 每台机器上次看到的本机主干（查“只快进”）。
     pub mains: Vec<String>,
-    /// 放进信箱的信，各自的记号。
-    pub mail: Vec<String>,
+    /// 放进信箱的信，各自的 `(信件号, 记号)`。
+    pub mail: Vec<(i64, String)>,
     /// 做过的每一步，出错时打印。
     pub trace: Vec<String>,
 }

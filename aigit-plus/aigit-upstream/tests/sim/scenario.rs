@@ -120,8 +120,10 @@ fn apply(sim: &mut Sim, op: Op, step: usize) {
                 "  at {change} -> {:?}",
                 r.as_ref().map(|v| v["mail"].clone()).map_err(|e| e.code)
             ));
-            if r.is_ok_and(|v| v["mail"].is_i64()) {
-                sim.mail.push(tag);
+            if let Ok(v) = r
+                && let Some(id) = v["mail"].as_i64()
+            {
+                sim.mail.push((id, tag));
             }
         }
         Op::DenyToggle => {

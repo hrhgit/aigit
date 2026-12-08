@@ -35,8 +35,37 @@ pub fn collect(git: &Git) -> Result<Value> {
                 "server_entry": r.server_entry, "reason": r.reason})
         })
         .collect();
+    for m in state.unreported_trouble_mail()? {
+        let text = if m.state == "running" {
+            format!(
+                "本机信件 {} 停在执行中（running，尚未回报服务器）：本机服务可能曾被中断，下次同步将回报 aborted 而不重跑",
+                m.id
+            )
+        } else {
+            format!(
+                "本机信件 {} 已中断（aborted，尚未回报服务器）：{}",
+                m.id, m.result
+            )
+        };
+        alarms.push(json!({
+            "kind": format!("local_mail:{}:{}", m.state, m.id),
+            "text": text,
+            "since": m.updated,
+            "mail": m.id,
+            "state": m.state,
+        }));
+    }
     let mail = if git.data_dir.join("upstream").join("mail.db").is_file() {
         let list = MailBox::open(&git.data_dir)?.undone()?;
+        let has_waiting = list
+            .iter()
+            .any(|m| matches!(m.state.as_str(), "new" | "taken"));
+        let alarm_after = if has_waiting {
+            stale_mail_after_secs(git)
+        } else {
+            300
+        };
+        let now = aigit_plugin_kit::now();
         for m in &list {
             if matches!(m.state.as_str(), "failed" | "aborted" | "dir_gone") {
                 let text = format!(
@@ -55,6 +84,41 @@ pub fn collect(git: &Git) -> Result<Value> {
                     "mail": m.id,
                     "change": m.change,
                     "state": m.state,
+                }));
+            } else if matches!(m.state.as_str(), "new" | "taken")
+                && m.created > 0
+                && now.saturating_sub(m.created) >= alarm_after
+            {
+                let waited = now.saturating_sub(m.created);
+                let text = if m.state == "new" {
+                    format!(
+                        "信 {}（给机器 {}，改动 {}，目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
+                        m.id,
+                        aigit_plugin_kit::short_id(&m.machine),
+                        aigit_plugin_kit::short_id(&m.change),
+                        m.path,
+                        waited
+                    )
+                } else {
+                    format!(
+                        "信 {}（给机器 {}，改动 {}，目录 {}）被取走后停了 {} 秒还没回报：对方可能崩溃后未重连",
+                        m.id,
+                        aigit_plugin_kit::short_id(&m.machine),
+                        aigit_plugin_kit::short_id(&m.change),
+                        m.path,
+                        waited
+                    )
+                };
+                alarms.push(json!({
+                    "kind": format!("mail:stale:{}", m.id),
+                    "text": text,
+                    "since": m.created,
+                    "dir": m.path,
+                    "mail": m.id,
+                    "change": m.change,
+                    "machine": m.machine,
+                    "state": m.state,
+                    "waited": waited,
                 }));
             }
         }
@@ -156,6 +220,16 @@ pub fn render(v: &Value) -> String {
         ));
     }
     out.join("\n")
+}
+
+/// 服务器信箱滞留警报阈值（秒）：读取 `aigit-upstream.alarmAfter`，默认 300 秒；配置异常时回退默认。
+fn stale_mail_after_secs(git: &Git) -> i64 {
+    git.config("aigit-upstream.alarmAfter")
+        .ok()
+        .flatten()
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .filter(|v| *v >= 0.0)
+        .map_or(300, |v| v as i64)
 }
 
 /// 信的状态给人看的说法。

@@ -175,6 +175,14 @@ fn s8_switching_server_alarms_and_invalidates_per_server_caches() {
     let log = sim.w.count_log();
     assert_eq!(log.len(), 2, "server2 的信 #1 必须执行：{log:?}");
     assert!(log[1].starts_with("srv2-mail "), "{log:?}");
+
+    // 一次性警报 `server_changed` 可用 `aigit upstream dismiss` 清除。
+    let d = sim.w.aigit(
+        &sim.ms[0].repo,
+        &["upstream", "dismiss", "server_changed", "--json"],
+    );
+    assert_eq!(d.code, 0, "{} {}", d.out, d.err);
+    assert!(!alarm_kinds(&sim, 0).contains(&"server_changed".to_string()));
 }
 
 // M14-A：本机中心的机器号变化后，`Machine::pass` 发 `hello` 前必须核对最新机器号并更新缓存、

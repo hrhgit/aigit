@@ -45,6 +45,12 @@ pub trait Link {
 
     /// 从服务器拉：`refspecs` 照 `git fetch` 写。
     fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()>;
+
+    /// 测试用故障点：模拟在非 RPC 窗口（如取信后执行前、执行后落盘前）进程被杀。
+    /// 真实连接默认不做任何事。
+    fn fault(&mut self, _at: &str) -> LinkResult<()> {
+        Ok(())
+    }
 }
 
 /// 请求的回答是不是 `{"ok":true,…}`；不是的话给出错误码和那句话。

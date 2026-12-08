@@ -100,6 +100,8 @@ pub struct FakeLink<'a> {
     pub lose_answer_of: Option<String>,
     /// 这种请求的第一次发送在到达服务器前丢掉。
     pub drop_req_of: Option<String>,
+    /// 命中该测试故障点名称时立刻模拟崩溃（如 `"mail_before_exec"` / `"mail_after_exec"`）。
+    pub crash_at: Option<String>,
     pub steps: usize,
 }
 
@@ -115,6 +117,7 @@ impl<'a> FakeLink<'a> {
             down: false,
             lose_answer_of: None,
             drop_req_of: None,
+            crash_at: None,
             steps: 0,
         }
     }
@@ -227,5 +230,13 @@ impl Link for FakeLink<'_> {
 
     fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
         self.git("fetch", refspecs)
+    }
+
+    fn fault(&mut self, at: &str) -> LinkResult<()> {
+        if self.crash_at.as_deref() == Some(at) {
+            self.crash_at = None;
+            return Err(LinkError::Down(format!("本机服务在 {at} 被杀了")));
+        }
+        self.step()
     }
 }

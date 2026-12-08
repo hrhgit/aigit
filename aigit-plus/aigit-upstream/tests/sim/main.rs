@@ -105,9 +105,9 @@ fn killed_mid_sync_loses_and_repeats_nothing() {
             &data,
             &change,
             &["count".into(), tag.clone()],
-        ) && v["mail"].is_i64()
+        ) && let Some(id) = v["mail"].as_i64()
         {
-            sim.mail.push(tag);
+            sim.mail.push((id, tag));
         }
         let _ = sim.pass(0, Faults::none(), Some(round * stride));
         sim.check();

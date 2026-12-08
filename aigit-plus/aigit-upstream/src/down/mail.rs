@@ -141,7 +141,9 @@ fn handle_one_mail(
     }
 
     m.state.mark_mail_running(box_id, mail.id)?;
+    link.fault("mail_before_exec")?;
     let (state, result) = exec_mail(m, mail);
+    link.fault("mail_after_exec")?;
     m.state.finish_mail(box_id, mail.id, state, &result)?;
     report_mail_done(m, link, box_id, mail.id, state, &result)?;
     Ok(MailStep::Ran)
