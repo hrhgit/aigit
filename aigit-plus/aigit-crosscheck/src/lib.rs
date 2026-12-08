@@ -9,6 +9,7 @@ pub mod diff;
 pub mod git;
 pub mod main_uses;
 pub mod names;
+pub mod pkgmap;
 pub mod report;
 pub mod resolve;
 pub mod signature;

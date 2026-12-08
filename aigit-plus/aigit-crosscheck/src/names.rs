@@ -315,9 +315,36 @@ pub fn gone(
     files: &[FileDiff],
     tip_commit: &str,
 ) -> Result<HashMap<String, GoneName>> {
+    gone_filtered(repo, base, tip, files, tip_commit, None)
+}
+
+/// 同 `gone`，但只检查落在 `wanted` 里的候选名字；无交集时直接跳过整树 `git grep`。
+pub fn gone_in(
+    repo: &Repo,
+    base: &Graph,
+    tip: &Graph,
+    files: &[FileDiff],
+    tip_commit: &str,
+    wanted: &HashSet<&str>,
+) -> Result<HashMap<String, GoneName>> {
+    if wanted.is_empty() {
+        return Ok(HashMap::new());
+    }
+    gone_filtered(repo, base, tip, files, tip_commit, Some(wanted))
+}
+
+fn gone_filtered(
+    repo: &Repo,
+    base: &Graph,
+    tip: &Graph,
+    files: &[FileDiff],
+    tip_commit: &str,
+    wanted: Option<&HashSet<&str>>,
+) -> Result<HashMap<String, GoneName>> {
     let touched: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let mut cand: HashMap<String, GoneName> = removed_names(base, tip, files)
         .into_iter()
+        .filter(|(n, _)| wanted.is_none_or(|w| w.contains(n.as_str())))
         .map(|(n, at)| {
             let defs = deleted_defs_in(base, &touched, &n);
             (
@@ -329,6 +356,9 @@ pub fn gone(
             )
         })
         .collect();
+    if cand.is_empty() {
+        return Ok(cand);
+    }
     let list: Vec<&str> = cand.keys().map(String::as_str).collect();
     let present = code::present(repo, tip, tip_commit, &list)?;
     cand.retain(|n, _| !present.contains(n));

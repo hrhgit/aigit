@@ -7,8 +7,9 @@ use crate::git::Repo;
 use crate::resolve::PackageMap;
 use crate::state::{self, Hit};
 use crate::{Result, main_uses, names, signature, tell, unique};
-use aigit_graph::{Graph, SignatureChange, diff_signatures};
+use aigit_graph::{Graph, Lang, RefKind, SignatureChange, diff_signatures};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -32,14 +33,18 @@ pub struct CheckReport {
 pub fn run(repo: &Repo) -> Result<CheckReport> {
     let _lock = state::lock(repo)?;
     let (mut st, quarantined) = state::load(repo, true)?;
-    let has_main = repo.main_commit()?.is_some();
-    let changes = if has_main {
+    let initial_main = repo.main_commit()?;
+    let changes = if initial_main.is_some() {
         aigit::open_changes(repo)?
     } else {
         vec![]
     };
     // 列出改动之后再读一次主干，避免并发落地使某个改动的起点新于 `main`。
-    let main = if has_main { repo.main_commit()? } else { None };
+    let main = if changes.is_empty() {
+        initial_main
+    } else {
+        repo.main_commit()?
+    };
     let (found, problems) = match &main {
         Some(m) => find(repo, m, &changes)?,
         None => (vec![], vec![]),
@@ -101,138 +106,242 @@ fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Ve
     Ok((hits, problems))
 }
 
-/// 一个在途改动的三棵树的图：基线、最新一版、开始时的基线。
-struct Graphs {
-    base: Rc<Graph>,
-    tip: Rc<Graph>,
-    origin: Rc<Graph>,
+/// 一个改动的 diff 形态摘要：用于跳过不必要的基线/最新一版/起点建图与 diff。
+#[derive(Clone, Copy)]
+struct DiffShape {
+    has_graph_files: bool,
+    has_added: bool,
+    has_removed: bool,
+    may_change_sig: bool,
 }
 
-/// 名字和签名两种交叉检查，都看依赖图。
-fn name_hits(
+impl DiffShape {
+    fn of(files: &[FileDiff]) -> Self {
+        let mut s = Self {
+            has_graph_files: false,
+            has_added: false,
+            has_removed: false,
+            may_change_sig: false,
+        };
+        for f in files {
+            let known_lang = Lang::from_path(&f.path).is_some();
+            s.has_graph_files |= known_lang;
+            s.has_added |= !f.added.is_empty();
+            s.has_removed |= !f.removed.is_empty();
+            s.may_change_sig |= known_lang && !f.added_file && !f.deleted_file;
+        }
+        s
+    }
+}
+
+/// 名字和签名交叉检查的按需上下文：图、主干 diff 和 `PackageMap` 都在真正用到时才算。
+struct CheckEnv<'a> {
+    repo: &'a Repo,
+    main: &'a str,
+    main_graph: Rc<Graph>,
+    trees: &'a mut Trees,
+    pkgs: OnceCell<PackageMap>,
+    main_diffs: HashMap<String, Vec<FileDiff>>,
+}
+
+impl<'a> CheckEnv<'a> {
+    fn new(repo: &'a Repo, main: &'a str, trees: &'a mut Trees) -> Result<Self> {
+        let main_graph = trees.get(main)?;
+        Ok(Self {
+            repo,
+            main,
+            main_graph,
+            trees,
+            pkgs: OnceCell::new(),
+            main_diffs: HashMap::new(),
+        })
+    }
+
+    fn pkgs(&self) -> &PackageMap {
+        self.pkgs
+            .get_or_init(|| PackageMap::build(self.repo, self.main, &self.main_graph))
+    }
+
+    fn main_diff(&mut self, origin: &str) -> Result<&[FileDiff]> {
+        if !self.main_diffs.contains_key(origin) {
+            let parsed = diff::parse(&self.repo.diff(origin, self.main)?);
+            self.main_diffs.insert(origin.to_string(), parsed);
+        }
+        Ok(self.main_diffs[origin].as_slice())
+    }
+
+    fn base_graph(&mut self, c: &OpenChange) -> Result<Rc<Graph>> {
+        self.trees.get(&c.base)
+    }
+
+    /// 改动没碰任何图支持语言的文件时，最新一版与基线在图上等价，复用基线图即可。
+    fn tip_graph(&mut self, c: &OpenChange, shape: DiffShape) -> Result<Rc<Graph>> {
+        if !shape.has_graph_files {
+            return self.trees.get(&c.base);
+        }
+        self.trees.get_from(&c.commit, &c.base)
+    }
+
+    fn origin_graph(&mut self, c: &OpenChange) -> Result<Rc<Graph>> {
+        self.trees.get_from(&c.origin, &c.base)
+    }
+}
+
+/// 名字和签名两种交叉检查，都看依赖图；各改动的基线/最新一版/起点图与主干 diff 均按需构建。
+pub fn name_hits(
     repo: &Repo,
     main: &str,
     trees: &mut Trees,
     changes: &[OpenChange],
     diffs: &[Vec<FileDiff>],
 ) -> Result<Vec<Hit>> {
-    let main_graph = trees.get(main)?;
-    let pkgs = PackageMap::build(repo, main, &main_graph);
-    let graphs: Vec<Graphs> = changes
-        .iter()
-        .map(|c| {
-            Ok(Graphs {
-                base: trees.get(&c.base)?,
-                tip: trees.get(&c.commit)?,
-                origin: trees.get(&c.origin)?,
-            })
-        })
-        .collect::<Result<_>>()?;
-    // 主干从每个改动开始时的基线到现在的改动，同一个基线只算一次。
-    let mut main_diffs: HashMap<&str, Vec<FileDiff>> = HashMap::new();
-    for c in changes {
-        if c.origin != main && !main_diffs.contains_key(c.origin.as_str()) {
-            main_diffs.insert(&c.origin, diff::parse(&repo.diff(&c.origin, main)?));
-        }
-    }
-    // 每个在途改动改了签名的定义。
-    let sigs: Vec<Vec<SignatureChange>> = graphs
-        .iter()
-        .map(|g| diff_signatures(&g.base, &g.tip))
-        .collect();
-    let mut hits = collect_main_user_hits(
-        repo,
-        &pkgs,
-        main,
-        &main_graph,
-        changes,
-        &graphs,
-        diffs,
-        &main_diffs,
-        &sigs,
-    )?;
-    let uses: Vec<_> = diffs
-        .iter()
-        .zip(&graphs)
-        .map(|(d, g)| names::uses_all(&g.tip, d))
-        .collect();
-    if uses.iter().all(HashMap::is_empty) {
+    let mut env = CheckEnv::new(repo, main, trees)?;
+    let shapes: Vec<DiffShape> = diffs.iter().map(|d| DiffShape::of(d)).collect();
+    let uses = collect_uses(&mut env, changes, diffs, &shapes)?;
+    let user_count = uses.iter().filter(|u| !u.is_empty()).count();
+    let sigs = collect_sigs(&mut env, changes, &shapes, &uses, user_count)?;
+
+    let mut hits = collect_main_user_hits(&mut env, changes, diffs, &shapes, &sigs)?;
+    if user_count == 0 {
         return Ok(hits);
     }
     hits.extend(collect_in_flight_user_hits(
-        repo,
-        &pkgs,
-        main,
-        &main_graph,
-        trees,
-        changes,
-        &graphs,
-        diffs,
-        &main_diffs,
-        &sigs,
-        &uses,
+        &mut env, changes, diffs, &shapes, &sigs, &uses, user_count,
     )?);
     Ok(hits)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_main_user_hits(
-    repo: &Repo,
-    pkgs: &PackageMap,
-    main: &str,
-    main_graph: &Graph,
+fn other_has_uses(user_count: usize, self_uses: &HashMap<String, Vec<names::Use>>) -> bool {
+    user_count > usize::from(!self_uses.is_empty())
+}
+
+fn collect_uses(
+    env: &mut CheckEnv<'_>,
     changes: &[OpenChange],
-    graphs: &[Graphs],
     diffs: &[Vec<FileDiff>],
-    main_diffs: &HashMap<&str, Vec<FileDiff>>,
+    shapes: &[DiffShape],
+) -> Result<Vec<HashMap<String, Vec<names::Use>>>> {
+    let mut uses = Vec::with_capacity(changes.len());
+    for ((c, d), &shape) in changes.iter().zip(diffs).zip(shapes) {
+        if !shape.has_added {
+            uses.push(HashMap::new());
+            continue;
+        }
+        if !shape.has_graph_files {
+            // 非图文件全部走文本切分，直接借主干图（不触发基线/最新一版建图）。
+            uses.push(names::uses_all(&env.main_graph, d));
+            continue;
+        }
+        // 滞后改动若后续也需要 base 图，先建 base 再由 base 增量算 tip，避免从主干重复 diff。
+        if c.base != env.main
+            && (shape.has_removed
+                || (shape.may_change_sig && (c.origin != env.main || changes.len() > 1)))
+        {
+            env.base_graph(c)?;
+        }
+        let tip = env.tip_graph(c, shape)?;
+        uses.push(names::uses_all(&tip, d));
+    }
+    Ok(uses)
+}
+
+fn collect_sigs(
+    env: &mut CheckEnv<'_>,
+    changes: &[OpenChange],
+    shapes: &[DiffShape],
+    uses: &[HashMap<String, Vec<names::Use>>],
+    user_count: usize,
+) -> Result<Vec<Vec<SignatureChange>>> {
+    let mut sigs = Vec::with_capacity(changes.len());
+    for ((c, &shape), u) in changes.iter().zip(shapes).zip(uses) {
+        if !shape.may_change_sig || (c.origin == env.main && !other_has_uses(user_count, u)) {
+            sigs.push(Vec::new());
+            continue;
+        }
+        let base = env.base_graph(c)?;
+        let tip = env.tip_graph(c, shape)?;
+        sigs.push(diff_signatures(&base, &tip));
+    }
+    Ok(sigs)
+}
+
+fn collect_main_user_hits(
+    env: &mut CheckEnv<'_>,
+    changes: &[OpenChange],
+    diffs: &[Vec<FileDiff>],
+    shapes: &[DiffShape],
     sigs: &[Vec<SignatureChange>],
 ) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
     for (i, c) in changes.iter().enumerate() {
-        let Some(md) = main_diffs.get(c.origin.as_str()) else {
+        if c.origin == env.main {
             continue;
+        }
+        let shape = shapes[i];
+        let has_removed_names = if !shape.has_removed {
+            false
+        } else if shape.has_graph_files {
+            let base = env.base_graph(c)?;
+            let tip = env.tip_graph(c, shape)?;
+            !names::removed_names(&base, &tip, &diffs[i]).is_empty()
+        } else {
+            !names::removed_names(&env.main_graph, &env.main_graph, &diffs[i]).is_empty()
         };
-        let side = main_uses::Side {
-            change: c,
-            base: &graphs[i].base,
-            tip: &graphs[i].tip,
-            diff: &diffs[i],
+        if !has_removed_names && sigs[i].is_empty() {
+            continue;
+        }
+        let (base, tip) = if has_removed_names {
+            (Some(env.base_graph(c)?), Some(env.tip_graph(c, shape)?))
+        } else {
+            (None, None)
         };
-        hits.extend(main_uses::check(repo, pkgs, main, main_graph, &side, md)?);
-        hits.extend(signature::main_user_hits(
-            repo, pkgs, main, main_graph, c, &sigs[i], &diffs[i], md,
-        )?);
+        let md = env.main_diff(&c.origin)?.to_vec();
+        let main_graph = env.main_graph.clone();
+        let pkgs = env.pkgs();
+        if let (Some(base), Some(tip)) = (base, tip) {
+            let side = main_uses::Side {
+                change: c,
+                base: &base,
+                tip: &tip,
+                diff: &diffs[i],
+            };
+            hits.extend(main_uses::check(
+                env.repo,
+                pkgs,
+                env.main,
+                &main_graph,
+                &side,
+                &md,
+            )?);
+        }
+        if !sigs[i].is_empty() {
+            hits.extend(signature::main_user_hits(
+                env.repo,
+                pkgs,
+                env.main,
+                &main_graph,
+                c,
+                &sigs[i],
+                &diffs[i],
+                &md,
+            )?);
+        }
     }
     Ok(hits)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_in_flight_user_hits(
-    repo: &Repo,
-    pkgs: &PackageMap,
-    main: &str,
-    main_graph: &Graph,
-    trees: &mut Trees,
+    env: &mut CheckEnv<'_>,
     changes: &[OpenChange],
-    graphs: &[Graphs],
     diffs: &[Vec<FileDiff>],
-    main_diffs: &HashMap<&str, Vec<FileDiff>>,
+    shapes: &[DiffShape],
     sigs: &[Vec<SignatureChange>],
     uses: &[HashMap<String, Vec<names::Use>>],
+    user_count: usize,
 ) -> Result<Vec<Hit>> {
-    let gone: Vec<_> = changes
-        .iter()
-        .zip(diffs)
-        .zip(graphs)
-        .map(|((c, d), g)| names::gone(repo, &g.base, &g.tip, d, &c.commit))
-        .collect::<Result<_>>()?;
-    let mut main_gone: HashMap<&str, HashMap<String, names::GoneName>> = HashMap::new();
-    let mut main_sigs: HashMap<&str, Vec<SignatureChange>> = HashMap::new();
-    for (origin, d) in main_diffs {
-        let og = trees.get(origin)?;
-        main_gone.insert(origin, names::gone(repo, &og, main_graph, d, main)?);
-        main_sigs.insert(origin, diff_signatures(&og, main_graph));
-    }
+    let gone = collect_in_flight_gone(env, changes, diffs, shapes, uses, user_count)?;
+    let (main_gone, main_sigs) = collect_main_deletions_and_sigs(env, changes, uses)?;
     let empty = HashMap::new();
     let mut hits = Vec::new();
     for (i, u) in changes.iter().enumerate() {
@@ -241,7 +350,7 @@ fn collect_in_flight_user_hits(
         }
         let mut deleters = vec![names::Deleter {
             change: None,
-            main_range: Some((&u.origin, main)),
+            main_range: Some((&u.origin, env.main)),
             gone: main_gone.get(u.origin.as_str()).unwrap_or(&empty),
         }];
         let mut changers = vec![signature::Changer {
@@ -261,21 +370,146 @@ fn collect_in_flight_user_hits(
                 });
             }
         }
-        let user = names::User {
-            change: &u.id,
-            origin: &u.origin,
-            origin_graph: &graphs[i].origin,
-            uses: &uses[i],
-        };
-        hits.extend(names::check(repo, pkgs, &user, &deleters)?);
-        let user = signature::User {
-            change: u,
-            uses: &uses[i],
-            tip: &graphs[i].tip,
-        };
-        hits.extend(signature::user_hits(repo, pkgs, main, &user, &changers)?);
+        let has_name_cand = deleters
+            .iter()
+            .any(|d| d.gone.keys().any(|k| uses[i].contains_key(k)));
+        if has_name_cand {
+            let origin_graph = env.origin_graph(u)?;
+            let pkgs = env.pkgs();
+            let user = names::User {
+                change: &u.id,
+                origin: &u.origin,
+                origin_graph: &origin_graph,
+                uses: &uses[i],
+            };
+            hits.extend(names::check(env.repo, pkgs, &user, &deleters)?);
+        }
+        let has_sig_cand = changers
+            .iter()
+            .any(|ch| ch.sigs.iter().any(|sc| uses[i].contains_key(&sc.name)));
+        if has_sig_cand {
+            let tip = env.tip_graph(u, shapes[i])?;
+            let pkgs = env.pkgs();
+            let user = signature::User {
+                change: u,
+                uses: &uses[i],
+                tip: &tip,
+            };
+            hits.extend(signature::user_hits(
+                env.repo, pkgs, env.main, &user, &changers,
+            )?);
+        }
     }
     Ok(hits)
+}
+
+fn collect_in_flight_gone(
+    env: &mut CheckEnv<'_>,
+    changes: &[OpenChange],
+    diffs: &[Vec<FileDiff>],
+    shapes: &[DiffShape],
+    uses: &[HashMap<String, Vec<names::Use>>],
+    user_count: usize,
+) -> Result<Vec<HashMap<String, names::GoneName>>> {
+    let mut out = Vec::with_capacity(changes.len());
+    for (j, c) in changes.iter().enumerate() {
+        if !shapes[j].has_removed || !other_has_uses(user_count, &uses[j]) {
+            out.push(HashMap::new());
+            continue;
+        }
+        let wanted: HashSet<&str> = uses
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != j)
+            .flat_map(|(_, u)| u.keys().map(String::as_str))
+            .collect();
+        let base = env.base_graph(c)?;
+        let tip = env.tip_graph(c, shapes[j])?;
+        out.push(names::gone_in(
+            env.repo, &base, &tip, &diffs[j], &c.commit, &wanted,
+        )?);
+    }
+    Ok(out)
+}
+
+type MainOriginData = (
+    HashMap<String, HashMap<String, names::GoneName>>,
+    HashMap<String, Vec<SignatureChange>>,
+);
+
+/// 只对确有在途改动作为使用方的非主干 `origin`，按需计算主干删除的名字与签名变化。
+fn collect_main_deletions_and_sigs(
+    env: &mut CheckEnv<'_>,
+    changes: &[OpenChange],
+    uses: &[HashMap<String, Vec<names::Use>>],
+) -> Result<MainOriginData> {
+    let mut by_origin: HashMap<&str, (&str, Vec<usize>)> = HashMap::new();
+    for (i, c) in changes.iter().enumerate() {
+        if uses[i].is_empty() || c.origin == env.main {
+            continue;
+        }
+        by_origin
+            .entry(c.origin.as_str())
+            .or_insert_with(|| (c.base.as_str(), Vec::new()))
+            .1
+            .push(i);
+    }
+    let main_graph = env.main_graph.clone();
+    let mut main_gone = HashMap::new();
+    let mut main_sigs = HashMap::new();
+    for (origin, (near_base, idxs)) in by_origin {
+        let mut missing_on_main: HashSet<&str> = HashSet::new();
+        let mut has_sig_candidate = false;
+        for &i in &idxs {
+            for (name, list) in &uses[i] {
+                let has_defs = !main_graph.defs_of(name).is_empty();
+                let has_refs = !main_graph.refs_of(name).is_empty();
+                if !has_defs && !has_refs {
+                    missing_on_main.insert(name.as_str());
+                }
+                if !has_sig_candidate
+                    && has_defs
+                    && list
+                        .iter()
+                        .any(|u| matches!(u.kind, Some(k) if k != RefKind::Import))
+                {
+                    has_sig_candidate = true;
+                }
+            }
+        }
+        let mut origin_graph: Option<Rc<Graph>> = None;
+        if !missing_on_main.is_empty() {
+            let md = env.main_diff(origin)?.to_vec();
+            if removed_mentions_any(&md, &missing_on_main) {
+                let og = env.trees.get_from(origin, near_base)?;
+                let g =
+                    names::gone_in(env.repo, &og, &main_graph, &md, env.main, &missing_on_main)?;
+                if !g.is_empty() {
+                    main_gone.insert(origin.to_string(), g);
+                }
+                origin_graph = Some(og);
+            }
+        }
+        if has_sig_candidate {
+            let og = match origin_graph {
+                Some(g) => g,
+                None => env.trees.get_from(origin, near_base)?,
+            };
+            let s = diff_signatures(&og, &main_graph);
+            if !s.is_empty() {
+                main_sigs.insert(origin.to_string(), s);
+            }
+        }
+    }
+    Ok((main_gone, main_sigs))
+}
+
+fn removed_mentions_any(files: &[FileDiff], wanted: &HashSet<&str>) -> bool {
+    files.iter().any(|f| {
+        f.removed
+            .iter()
+            .any(|line| wanted.iter().any(|n| line.contains(n)))
+    })
 }
 
 /// 给人和 agent 看的一句话。

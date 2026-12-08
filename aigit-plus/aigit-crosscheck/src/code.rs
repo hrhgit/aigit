@@ -39,6 +39,22 @@ impl Trees {
         self.graphs.insert(commit.to_string(), g.clone());
         Ok(g)
     }
+
+    /// 一个提交的图；未命中缓存时优先基于已缓存的就近提交 `near` 增量算，避免滞后改动重复从主干 diff。
+    pub fn get_from(&mut self, commit: &str, near: &str) -> Result<Rc<Graph>> {
+        if let Some(g) = self.graphs.get(commit) {
+            return Ok(g.clone());
+        }
+        let base = self.graphs.get(near).unwrap_or(&self.main);
+        let g = Rc::new(base.update(&self.repo, commit)?);
+        self.graphs.insert(commit.to_string(), g.clone());
+        Ok(g)
+    }
+
+    /// 这次检查实际建过几张图（含主干）。
+    pub fn built_count(&self) -> usize {
+        self.graphs.len()
+    }
 }
 
 /// 图知道的文件（解析成了）；不在树里或“不知道”的是 `None`。

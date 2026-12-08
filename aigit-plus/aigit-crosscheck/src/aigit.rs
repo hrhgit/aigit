@@ -48,7 +48,7 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
     let ls = run_json(repo, &["ls"])?;
     let mut res = Vec::new();
     for c in ls["changes"].as_array().into_iter().flatten() {
-        if c["state"] != "open" {
+        if c["state"] != "open" || c["versions"].as_u64() == Some(0) {
             continue;
         }
         let Some(id) = c["id"].as_str() else { continue };
