@@ -108,7 +108,7 @@ fn telemetry_log_write_failure_warns_and_keeps_clean_exit_code() {
     let ok = lab.bin().join("tool-ok-log-fail");
     fs::write(&ok, "#!/bin/sh\nprintf 'from tool\\n' > \"$2\"\n").unwrap();
     Command::new("chmod").arg("+x").arg(&ok).status().unwrap();
-    lab.config("aigit-mergedriver.tool", "tool-ok-log-fail %O %A %B");
+    lab.config("merge.aigit-mergedriver.tool", "tool-ok-log-fail %O %A %B");
 
     let (code, merged, stderr) = run_driver("a\nb\n", "a\nfrom a\nb\n", "a\nfrom b\nb\n");
     assert_eq!(code, Some(0), "工具合并后日志失败不应改变退出码：{stderr}");
@@ -116,7 +116,10 @@ fn telemetry_log_write_failure_warns_and_keeps_clean_exit_code() {
     assert!(!stderr.trim().is_empty(), "日志失败应往 stderr 发警告");
 
     // 3. 真正未解冲突：写日志失败仍退出 1 且保留冲突标记，并往 stderr 发警告。
-    lab.git(&repo, &["config", "--unset", "aigit-mergedriver.tool"]);
+    lab.git(
+        &repo,
+        &["config", "--unset", "merge.aigit-mergedriver.tool"],
+    );
     let (code, merged, stderr) = run_driver("a\n0\nb\n", "a\n1\nb\n", "a\n2\nb\n");
     assert_eq!(code, Some(1), "真冲突应退出 1：{stderr}");
     assert!(merged.contains("<<<<<<<"), "{merged}");
@@ -161,7 +164,7 @@ fn conflict_with_39_equals_banner_runs_tool_and_builtin_rule() {
         .arg(&tool_path)
         .status()
         .unwrap();
-    lab2.config("aigit-mergedriver.tool", "banner-tool %O %A %B");
+    lab2.config("merge.aigit-mergedriver.tool", "banner-tool %O %A %B");
 
     let a2 = lab2.connect("a");
     let b2 = lab2.connect("b");

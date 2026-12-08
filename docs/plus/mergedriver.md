@@ -58,8 +58,10 @@ git 对两边都改了的文件都叫驱动，不管合不合得上。驱动先�
 ## 外部工具
 
 ```
-git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y'
+git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y'
 ```
+
+为兼容旧仓库，未配 `merge.aigit-mergedriver.tool` 时仍回退读取旧键 `aigit-mergedriver.tool`（不在 `merge.*` 下，不进内核合并规则指纹；既有仓库迁移完毕后移除）。
 
 一行命令，按空白分成参数（带空格的路径或参数可用单引号、双引号或 `\ ` 括起/转义），不经过 shell（各个系统一样）；`%O %A %B %L %P %S %X %Y` 照 git 的合并驱动换掉，`%%` 是一个 `%`。工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 是合好了。它的标准输出和标准错误驱动收下不往外传：内核的合并把 `git merge-tree` 的标准输出当结果读，驱动多说一行就读错了（工具失败时说的话记进记录）。工具没有时间限制，和 git 叫驱动一样；Mergiraf 自己有超时（`-t`，到时间退回按行合并）。
 
@@ -107,7 +109,7 @@ git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s 
 
 | 配置 | 默认 | 管什么 |
 |---|---|---|
-| `aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上 |
+| `merge.aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上（兼容旧键 `aigit-mergedriver.tool`） |
 | `merge.conflictStyle` | git 的默认 | 交回作者的冲突块风格：`diff3` 写基础段，`zdiff3` 还将两边共同的前缀/后缀行移出冲突标记 |
 | `merge.default`、`merge.aigit-mergedriver.*` | `install` 写 | 见“怎么接上” |
 
@@ -117,7 +119,7 @@ git config aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s 
 
 ## 要内核知道的
 
-**内核记着合过的结果，按三棵树和合并规则认**（`core/merge.md`）。`install`、`uninstall` 改的是 `merge.*`，下一条命令就扔掉记下的合并、重算冲突，装上立刻生效。改 `aigit-mergedriver.tool` 不在合并规则里，已经记下的合并照旧用，只影响以后新算的；要马上按新工具重算，`uninstall` 再 `install` 一次。内核用 `git --attr-source` 要 git 2.43 起，更旧的 git 只看 `info/attributes`，主干 `.gitattributes` 里写的 `merge` 属性不算。
+**内核记着合过的结果，按三棵树和合并规则认**（`core/merge.md`）。`install`、`uninstall` 以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核用 `git --attr-source` 要 git 2.43 起，更旧的 git 只看 `info/attributes`，主干 `.gitattributes` 里写的 `merge` 属性不算。
 
 ## 以后
 

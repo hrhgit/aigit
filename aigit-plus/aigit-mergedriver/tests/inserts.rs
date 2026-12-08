@@ -205,7 +205,7 @@ fn add_add_still_tries_configured_tool_and_keeps_conflict_if_tool_fails() {
         .arg(&bad)
         .status()
         .unwrap();
-    lab.config("aigit-mergedriver.tool", "tool-fail-add-add %O %A %B");
+    lab.config("merge.aigit-mergedriver.tool", "tool-fail-add-add %O %A %B");
 
     let r = lab.git_try(&repo, &["merge-tree", "--write-tree", "side-a", "side-b"]);
     assert_ne!(r.code, 0, "工具失败后 add/add 仍应冲突：{}", r.out);
@@ -225,7 +225,7 @@ fn add_add_still_tries_configured_tool_and_keeps_conflict_if_tool_fails() {
         .arg(&ok)
         .status()
         .unwrap();
-    lab.config("aigit-mergedriver.tool", "tool-ok-add-add %O %A %B");
+    lab.config("merge.aigit-mergedriver.tool", "tool-ok-add-add %O %A %B");
 
     let r = lab.git_try(&repo, &["merge-tree", "--write-tree", "side-a", "side-b"]);
     assert_eq!(r.code, 0, "外部工具成功合并应返回 0：{} {}", r.out, r.err);

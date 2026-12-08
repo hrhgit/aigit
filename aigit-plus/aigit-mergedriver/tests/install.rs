@@ -215,3 +215,29 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
         assert_eq!(out.status.code(), Some(141), "{args:?}");
     }
 }
+
+#[test]
+fn uninstall_preserves_merge_tool_config() {
+    let lab = Lab::new("uninstall-keeps-tool", "f.txt", BASE);
+    lab.install();
+    lab.config("merge.aigit-mergedriver.tool", "mergiraf merge %O %A %B");
+
+    let r = lab.driver(&["uninstall", "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["changed"], true);
+    assert_eq!(config(&lab, "merge.default"), None);
+    assert_eq!(config(&lab, "merge.aigit-mergedriver.driver"), None);
+    assert_eq!(config(&lab, "merge.aigit-mergedriver.name"), None);
+    assert_eq!(
+        config(&lab, "merge.aigit-mergedriver.tool").as_deref(),
+        Some("mergiraf merge %O %A %B"),
+        "卸载驱动不得误删用户配置的 merge.aigit-mergedriver.tool"
+    );
+    // 再卸一遍没有可改项，仍保留 tool。
+    let r2 = lab.driver(&["uninstall", "--json"]);
+    assert_eq!(r2.json["changed"], false);
+    assert_eq!(
+        config(&lab, "merge.aigit-mergedriver.tool").as_deref(),
+        Some("mergiraf merge %O %A %B")
+    );
+}

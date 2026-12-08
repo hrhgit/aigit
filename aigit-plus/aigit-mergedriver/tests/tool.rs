@@ -47,7 +47,7 @@ fn tool_first_when_it_merges() {
             log.display()
         ),
     );
-    lab.config("aigit-mergedriver.tool", "tool-ok %O %A %B %P");
+    lab.config("merge.aigit-mergedriver.tool", "tool-ok %O %A %B %P");
     assert_eq!(race(&lab), "from the tool");
     let calls = tool_calls(&lab);
     assert!(!calls.is_empty());
@@ -69,7 +69,7 @@ fn builtin_when_the_tool_fails() {
         "tool-bad",
         "printf 'half done\\n' > \"$1\"\necho 'cannot merge' >&2\nexit 1",
     );
-    lab.config("aigit-mergedriver.tool", "tool-bad %A");
+    lab.config("merge.aigit-mergedriver.tool", "tool-bad %A");
     assert_eq!(race(&lab), "a\nfrom a\nfrom b\nb");
     let st = lab.status();
     assert_eq!(st["by_tool"], 0, "{st}");
@@ -83,7 +83,10 @@ fn builtin_when_the_tool_fails() {
 fn builtin_and_an_alarm_when_the_tool_is_missing() {
     let lab = Lab::new("tool-missing", "f.txt", BASE);
     lab.install();
-    lab.config("aigit-mergedriver.tool", "no-such-merge-tool %O %A %B");
+    lab.config(
+        "merge.aigit-mergedriver.tool",
+        "no-such-merge-tool %O %A %B",
+    );
     assert_eq!(race(&lab), "a\nfrom a\nfrom b\nb");
     let st = lab.status();
     assert_eq!(st["by_inserts"], 1, "{st}");
@@ -125,7 +128,7 @@ fn tool_with_spaces_in_path_and_args_runs_cleanly() {
         .unwrap();
 
     lab.config(
-        "aigit-mergedriver.tool",
+        "merge.aigit-mergedriver.tool",
         &format!("'{}' 'hello world' %O %A %B", tool_path.display()),
     );
     assert_eq!(race(&lab), "merged with spaces");
@@ -161,7 +164,7 @@ fn real_mergiraf_and_the_builtin_rule_together() {
     lab.git(&lab.repo(), &["commit", "-q", "-m", "rs"]);
     lab.install();
     lab.config(
-        "aigit-mergedriver.tool",
+        "merge.aigit-mergedriver.tool",
         "mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y",
     );
     let a = lab.connect("a");
@@ -209,7 +212,7 @@ fn mergiraf_fails_on_python_functions_and_the_builtin_rule_solves_them() {
     let lab = Lab::new("mergiraf-py", "commands.py", REG);
     lab.install();
     lab.config(
-        "aigit-mergedriver.tool",
+        "merge.aigit-mergedriver.tool",
         "mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y",
     );
     let a = lab.connect("a");
@@ -238,4 +241,84 @@ fn mergiraf_fails_on_python_functions_and_the_builtin_rule_solves_them() {
         log.contains("\"name\":\"mergiraf\",\"result\":\"failed\""),
         "{log}"
     );
+}
+
+#[test]
+fn tool_config_change_invalidates_kernel_merge_cache_and_updates_merge_rules() {
+    let lab = Lab::new("tool-cache-inval", "f.txt", "a\nold\nb\n");
+    lab.install();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    // 两边改同一行：内置规则解不了，内核把冲突结果记进 merges 缓存。
+    lab.publish(&a, "f.txt", "a\nfrom a\nb\n");
+    lab.publish(&b, "f.txt", "a\nfrom b\nb\n");
+    assert_eq!(lab.conflicts(&b), ["f.txt"]);
+    let rules_before = lab.aigit(&b, &["--json", "status"])["merge_rules"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 配置 merge.aigit-mergedriver.tool：进入 merge.* 指纹，内核自动失效旧合并缓存。
+    script(&lab, "tool-solve", "printf 'a\\nfrom tool\\nb\\n' > \"$2\"");
+    lab.config("merge.aigit-mergedriver.tool", "tool-solve %O %A %B");
+    let rules_after = lab.aigit(&b, &["--json", "status"])["merge_rules"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        rules_before, rules_after,
+        "修改 merge.aigit-mergedriver.tool 必须改变内核 merge_rules 指纹"
+    );
+
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        lab.publish(&b, "notes.txt", "touch\n");
+    }
+    assert!(
+        lab.conflicts(&b).is_empty(),
+        "不重装也不重发，内核应按新工具重算冲突"
+    );
+    lab.land(&a);
+    lab.land(&b);
+    assert_eq!(lab.on_main("f.txt"), "a\nfrom tool\nb");
+}
+
+#[test]
+fn legacy_tool_key_fallback_and_new_key_precedence() {
+    let lab = Lab::new("tool-legacy", "f.txt", BASE);
+    lab.install();
+    script(&lab, "tool-legacy", "printf 'from legacy\\n' > \"$2\"");
+    script(&lab, "tool-new", "printf 'from new\\n' > \"$2\"");
+
+    // 1. 只配旧键 aigit-mergedriver.tool：过渡回退照常生效。
+    lab.config("aigit-mergedriver.tool", "tool-legacy %O %A %B");
+    assert_eq!(lab.status()["tool"], "tool-legacy %O %A %B");
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(&a, "f.txt", "a\nfrom a\nb\n");
+    lab.publish(&b, "f.txt", "a\nfrom b\nb\n");
+    lab.land(&a);
+    lab.land(&b);
+    assert_eq!(lab.on_main("f.txt"), "from legacy");
+
+    // 2. 同时存在新旧两键：merge.aigit-mergedriver.tool 优先。
+    lab.config("merge.aigit-mergedriver.tool", "tool-new %O %A %B");
+    assert_eq!(lab.status()["tool"], "tool-new %O %A %B");
+    let c = lab.connect("c");
+    let d = lab.connect("d");
+    lab.publish(&c, "f.txt", "from legacy\nfrom c\n");
+    lab.publish(&d, "f.txt", "from legacy\nfrom d\n");
+    lab.land(&c);
+    lab.land(&d);
+    assert_eq!(lab.on_main("f.txt"), "from new");
+
+    // 3. 新键显式设为空串时视为禁用工具，不再回退旧键。
+    lab.config("merge.aigit-mergedriver.tool", "");
+    assert_eq!(lab.status()["tool"], serde_json::Value::Null);
+    let e = lab.connect("e");
+    let f = lab.connect("f");
+    lab.publish(&e, "f.txt", "from new\nfrom e\n");
+    lab.publish(&f, "f.txt", "from new\nfrom f\n");
+    lab.land(&e);
+    lab.land(&f);
+    assert_eq!(lab.on_main("f.txt"), "from new\nfrom e\nfrom f");
 }
