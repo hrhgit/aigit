@@ -4,7 +4,7 @@
 //! 这里记成 `done`（跑成了）、`failed`（跑失败）、`aborted`（跑时被停掉）或 `dir_gone`（目录没了）。
 
 use crate::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -23,6 +23,7 @@ pub struct Mail {
     pub state: String,
     pub result: String,
     pub created: i64,
+    pub dismissed: i64,
 }
 
 impl Mail {
@@ -30,6 +31,7 @@ impl Mail {
         json!({
             "id": self.id, "machine": self.machine, "change": self.change, "dir": self.path,
             "args": self.args, "state": self.state, "result": self.result, "created": self.created,
+            "dismissed": (self.dismissed != 0).then_some(self.dismissed),
         })
     }
 
@@ -47,6 +49,7 @@ impl Mail {
             state: v["state"].as_str().unwrap_or("new").to_string(),
             result: v["result"].as_str().unwrap_or("").to_string(),
             created: v["created"].as_i64().unwrap_or(0),
+            dismissed: v["dismissed"].as_i64().unwrap_or(0),
         })
     }
 }
@@ -68,14 +71,39 @@ pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
     path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
-    result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS mail_undone ON mail(id) WHERE state != 'done';
+    result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
+    dismissed INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS mail_pending ON mail(machine, id) WHERE state = 'new';
 CREATE INDEX IF NOT EXISTS mail_done_old ON mail(updated) WHERE state = 'done';";
+
+/// 过渡兼容：旧版 `mail.db` 缺 `dismissed` 列时在线补齐（集中在一处）；
+/// 待所有服务器 `mail.db` 升级完或格式号升级后可删除。
+/// 依赖 `dismissed` 的部分索引放在加列之后建，避免旧库打开时先报 `no such column`。
+fn migrate(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare("PRAGMA table_info(mail)")?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "dismissed") {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "ALTER TABLE mail ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0",
+        [],
+    )?;
+    Ok(())
+}
 
 impl MailBox {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
+        migrate(&db)?;
         Ok(Self { db })
     }
 
@@ -90,7 +118,7 @@ impl MailBox {
 
     fn select(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Mail>> {
         let sql = format!(
-            "SELECT id, machine, change, path, args, state, result, created FROM mail {filter} ORDER BY id"
+            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail {filter} ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(params, read_mail)?;
@@ -102,18 +130,92 @@ impl MailBox {
         self.select("WHERE machine=?1 AND state='new'", [machine])
     }
 
-    /// 还没跑完的信（`new`、`failed`、`aborted`、`dir_gone`），`status` 用。
+    /// 还没跑完且未清除的信（`new`、`failed`、`aborted`、`dir_gone`），`status` 用。
     pub fn undone(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE state != 'done'", [])
+        self.select("WHERE state != 'done' AND dismissed = 0", [])
     }
 
-    /// 回报了但不是好好跑完的（`dir_gone`、`failed`、`aborted`）。
+    /// 回报了但不是好好跑完、且未清除的（`dir_gone`、`failed`、`aborted`）。
     pub fn troubles(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE state NOT IN ('new', 'done')", [])
+        self.select("WHERE state NOT IN ('new', 'done') AND dismissed = 0", [])
     }
 
     pub fn all(&self) -> Result<Vec<Mail>> {
         self.select("", [])
+    }
+
+    /// 把一封异常信（`failed`、`aborted`、`dir_gone`）记为已清，保留行作审计记录。
+    /// 仍是 `new` 或已 `done` 时显式拒绝。
+    pub fn dismiss(&self, id: i64, expected_state: &str) -> Result<String> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let found: Option<(String, i64)> = tx
+            .query_row("SELECT state, dismissed FROM mail WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((state, dismissed)) = found else {
+            return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
+        };
+        if state == "new" {
+            return crate::err(
+                "cannot_dismiss",
+                format!(
+                    "信 {id} 还是新的（还没送到本机），不能清除：等对方取走跑完，或排查对方为什么没连上"
+                ),
+            );
+        }
+        if state == "done" {
+            return crate::err(
+                "cannot_dismiss",
+                format!("信 {id} 已经正常跑完，不是警报，无需清除"),
+            );
+        }
+        if state != expected_state {
+            return crate::err(
+                "not_found",
+                format!(
+                    "信 {id} 当前状态是 {state}，不是 {expected_state}；请用 mail:{state}:{id}"
+                ),
+            );
+        }
+        if dismissed != 0 {
+            return crate::err(
+                "not_found",
+                format!("信 {id}（mail:{state}:{id}）的警报已经清除过了"),
+            );
+        }
+        let now = aigit_plugin_kit::now().max(1);
+        tx.execute(
+            "UPDATE mail SET dismissed=?2 WHERE id=?1 AND dismissed=0",
+            params![id, now],
+        )?;
+        tx.commit()?;
+        Ok(format!("mail:{state}:{id}"))
+    }
+
+    /// 把所有尚未清除的异常信（`failed`、`aborted`、`dir_gone`）记为已清，保留审计记录；
+    /// `new` 的信不动。
+    pub fn dismiss_all(&self) -> Result<Vec<String>> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let items: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, state FROM mail WHERE state IN ('failed', 'aborted', 'dir_gone') AND dismissed = 0 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !items.is_empty() {
+            let now = aigit_plugin_kit::now().max(1);
+            tx.execute(
+                "UPDATE mail SET dismissed=?1 WHERE state IN ('failed', 'aborted', 'dir_gone') AND dismissed = 0",
+                [now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(items
+            .into_iter()
+            .map(|(id, state)| format!("mail:{state}:{id}"))
+            .collect())
     }
 
     /// 那台机器回报了：记下结果。已经回报过的不改（重复的回报）。
@@ -158,6 +260,7 @@ fn read_mail(r: &rusqlite::Row) -> rusqlite::Result<Mail> {
         state: r.get(5)?,
         result: r.get(6)?,
         created: r.get(7)?,
+        dismissed: r.get(8)?,
     })
 }
 
@@ -168,6 +271,7 @@ mod tests {
     fn mem_mailbox() -> MailBox {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
+        migrate(&db).unwrap();
         MailBox { db }
     }
 
@@ -181,22 +285,22 @@ mod tests {
         rows.join(" | ")
     }
 
-    /// 回归 #54：`undone()` 和 `pending()` 走部分索引，不随历史 `done` 信件数全表扫描。
+    /// 回归 #54/#70：`undone()` 和 `pending()` 走部分索引，不随历史 `done`/已清除信件数全表扫描。
     #[test]
     fn undone_and_pending_use_partial_indexes_over_many_done_mails() {
         let mb = mem_mailbox();
         let plan_undone = query_plan(
             &mb.db,
-            "SELECT id, machine, change, path, args, state, result, created FROM mail WHERE state != 'done' ORDER BY id",
+            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail WHERE state != 'done' AND dismissed = 0 ORDER BY id",
             [],
         );
         assert!(
-            plan_undone.contains("mail_undone"),
-            "undone 应命中部分索引 mail_undone：{plan_undone}"
+            plan_undone.contains("mail_undone_active"),
+            "undone 应命中部分索引 mail_undone_active：{plan_undone}"
         );
         let plan_pending = query_plan(
             &mb.db,
-            "SELECT id, machine, change, path, args, state, result, created FROM mail WHERE machine=?1 AND state='new' ORDER BY id",
+            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail WHERE machine=?1 AND state='new' ORDER BY id",
             ["m0"],
         );
         assert!(
@@ -236,10 +340,51 @@ mod tests {
             undone.iter().map(|m| m.state.as_str()).collect::<Vec<_>>(),
             vec!["new", "failed", "aborted"]
         );
+        let failed_id = undone[1].id;
+        mb.dismiss(failed_id, "failed").unwrap();
+        assert_eq!(mb.undone().unwrap().len(), 2, "已清除的信跳过 undone");
         assert_eq!(mb.pending("m0").unwrap().len(), 1);
         assert!(
             dt_undone < std::time::Duration::from_millis(200),
             "5000 条已完成信下 undone() 不应全表扫描：{dt_undone:?}"
         );
+    }
+
+    /// 回归 #70：旧版 `mail.db` 缺少 `dismissed` 列时，`MailBox::open` 在线迁移并保留旧记录。
+    #[test]
+    fn old_mail_db_migrates_dismissed_column() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-mail-mig-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let up = root.join("upstream");
+        std::fs::create_dir_all(&up).unwrap();
+        let db = Connection::open(up.join("mail.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE mail(
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
+                 path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+                 result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+             CREATE INDEX mail_undone ON mail(id) WHERE state != 'done';
+             INSERT INTO mail(machine, change, path, args, state, result, created, updated)
+                 VALUES('m1', 'cccccccc', '/wt', '[\"status\"]', 'failed', 'boom', 100, 101);
+             INSERT INTO mail(machine, change, path, args, state, result, created, updated)
+                 VALUES('m1', 'dddddddd', '/wt', '[\"status\"]', 'new', '', 102, 102);",
+        )
+        .unwrap();
+        drop(db);
+
+        let mb = MailBox::open(&root).unwrap();
+        let undone = mb.undone().unwrap();
+        assert_eq!(undone.len(), 2);
+        assert_eq!(undone[0].dismissed, 0);
+        assert_eq!(mb.dismiss(1, "failed").unwrap(), "mail:failed:1");
+        assert_eq!(mb.undone().unwrap().len(), 1);
+        let all = mb.all().unwrap();
+        assert_eq!(all.len(), 2, "审计记录必须保留");
+        assert!(all[0].dismissed > 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

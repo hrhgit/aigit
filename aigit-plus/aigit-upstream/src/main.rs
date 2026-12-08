@@ -2,7 +2,7 @@
 
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Global, Result};
-use aigit_upstream::{at, daemon, install, land, serve, status};
+use aigit_upstream::{at, daemon, dismiss, install, land, serve, status};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
@@ -34,6 +34,15 @@ enum Cmd {
     Stop,
     /// 看本机服务、两边主干、警报、在等的请求和信箱
     Status,
+    /// 清除一次性警报（cancel_late:* 或 mail:<failed|aborted|dir_gone>:<号>）
+    Dismiss {
+        /// 警报类型（取自 status --json 的 alarms[].kind）
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        kind: Option<String>,
+        /// 清除所有可清的一次性警报
+        #[arg(long)]
+        all: bool,
+    },
     /// 在服务器上：给改动所在的目录放一条 aigit 命令
     At {
         /// 改动号（可以只写前几位）
@@ -126,6 +135,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Some(Cmd::Status) => {
             let v = status::collect(&git)?;
             g.say(&v, status::render(&v));
+        }
+        Some(Cmd::Dismiss { kind, all }) => {
+            let v = if *all {
+                dismiss::dismiss_all(&git)?
+            } else {
+                dismiss::dismiss_one(&git, kind.as_deref().unwrap_or(""))?
+            };
+            g.say(&v, dismiss::render(&v));
         }
         Some(Cmd::At { change, args }) => {
             let v = at::at(&git, change, args)?;

@@ -11,6 +11,7 @@ pub mod batch;
 pub mod clock;
 pub mod config;
 pub mod daemon;
+pub mod dismiss;
 pub mod down;
 pub mod install;
 pub mod land;

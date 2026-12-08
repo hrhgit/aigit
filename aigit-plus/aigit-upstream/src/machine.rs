@@ -134,6 +134,7 @@ impl Machine {
         report.enqueued += up::send_requests(self, link)?;
         report.main_moved |= down::follow_main(self, link)?;
         report.results += up::check_requests(self, link)?;
+        crate::dismiss::clear_reverted_cancel_late(self)?;
         down::scan(self, link)?;
         report.imported += down::import(self, link)?;
         report.mail += down::mail(self, link)?;

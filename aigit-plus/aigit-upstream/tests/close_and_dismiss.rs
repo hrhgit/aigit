@@ -135,3 +135,240 @@ fn server_closing_local_change_follows_or_alarms() {
         "服务器关改动并取消队列后，本机应同步取消并跟着关"
     );
 }
+
+// #70：aigit upstream dismiss <kind>|--all 清除一次性警报（cancel_late:* 与异常 mail:*），
+// 保留服务器 mail.db 审计记录；显式拒绝状态型警报与状态为 new 的信。
+#[test]
+fn dismiss_clears_one_shot_alarms_and_refuses_state_or_new_mail() {
+    let w = World::new("dismiss-alarms");
+    let a = w.machine("alpha");
+
+    // 1. 制造本机 cancel_late:* 警报（落地后取消）。
+    w.edit(&a, "f0.txt", 1, "late-1");
+    land(&w, &a);
+    w.sync(&a);
+    w.server_queue_run();
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.sync(&a);
+
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    let late_kind = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|x| x["kind"].as_str().filter(|k| k.starts_with("cancel_late:")))
+        .expect("应有 cancel_late 警报")
+        .to_string();
+
+    // 顺手再制造一个状态型警报（not_installed）验证 dismiss 拒绝清状态型警报，--all 也保留它。
+    w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
+    w.sync(&a);
+    for state_kind in [
+        "offline",
+        "not_installed",
+        "rewound",
+        "main_conflict",
+        "apart",
+        "protocol",
+        "send:deadbeef",
+        "server_closed:deadbeef",
+    ] {
+        let r = w.aigit(&a.repo, &["upstream", "dismiss", state_kind, "--json"]);
+        assert_ne!(r.code, 0, "状态型警报 {state_kind} 必须拒绝：{:?}", r.out);
+        assert_eq!(r.json["ok"], false, "{}", r.out);
+        assert_eq!(r.json["error"], "cannot_dismiss", "{}", r.out);
+        assert!(
+            !r.json["message"].as_str().unwrap_or("").is_empty(),
+            "应说明原因：{}",
+            r.out
+        );
+    }
+
+    // 单个清除 cancel_late:* 成功，status 不再显示它，not_installed 仍在。
+    let r = w.aigit(&a.repo, &["upstream", "dismiss", &late_kind, "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true);
+    assert_eq!(r.json["dismissed"], serde_json::json!([late_kind]));
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    let kinds: Vec<&str> = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["kind"].as_str())
+        .collect();
+    assert!(!kinds.contains(&late_kind.as_str()), "{st}");
+    assert!(kinds.contains(&"not_installed"), "{st}");
+
+    // 再清同一条报 not_found。
+    let again = w.aigit(&a.repo, &["upstream", "dismiss", &late_kind, "--json"]);
+    assert_ne!(again.code, 0);
+    assert_eq!(again.json["error"], "not_found");
+
+    // 恢复 preLand，准备测服务器信箱警报。
+    assert_eq!(w.aigit(&a.repo, &["upstream", "install"]).code, 0);
+    w.sync(&a);
+
+    // 2. 制造服务器 mail:aborted、mail:failed、mail:dir_gone 和一封仍是 new 的信。
+    w.edit(&a, "f1.txt", 1, "for-mail");
+    let ca = w.change(&a);
+    let wt2 = w.root.join("alpha-w2");
+    w.ok(&a.repo, &["connect", wt2.to_str().unwrap()]);
+    let a2 = Mach {
+        wt: wt2.clone(),
+        ..a.clone()
+    };
+    w.edit(&a2, "f2.txt", 1, "for-dir-gone");
+    let ca2 = w.change(&a2);
+    w.sync(&a);
+
+    let put = |cid: &str, args: &[&str]| -> i64 {
+        let mut full = vec!["upstream", "at", cid, "--json", "--"];
+        full.extend_from_slice(args);
+        let r = w.aigit(&w.server, &full);
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        r.json["mail"].as_i64().unwrap()
+    };
+    let id_aborted = put(&ca, &["count", "aborted"]);
+    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    assert!(local_state.take_mail(id_aborted).unwrap());
+    let id_failed = put(&ca, &["no-such-subcmd"]);
+    let id_gone = put(&ca2, &["count", "gone"]);
+    w.git(
+        &a.repo,
+        &["worktree", "remove", "--force", wt2.to_str().unwrap()],
+    );
+    w.sync(&a);
+
+    // 再放一封还没取走的 new 信。
+    let id_new = put(&ca, &["count", "still-new"]);
+
+    // 拒绝清除 new 的信（不论写成 mail:new:<id> 还是猜错状态 mail:failed:<id_new>）。
+    for bad in [
+        format!("mail:new:{id_new}"),
+        format!("mail:failed:{id_new}"),
+    ] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", &bad, "--json"]);
+        assert_ne!(r.code, 0, "新信 {bad} 必须拒绝：{}", r.out);
+        assert_eq!(r.json["error"], "cannot_dismiss", "{}", r.out);
+    }
+
+    // 单个清除 mail:aborted:<id_aborted>。
+    let aborted_kind = format!("mail:aborted:{id_aborted}");
+    let r = w.aigit(&w.server, &["upstream", "dismiss", &aborted_kind, "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["dismissed"], serde_json::json!([aborted_kind]));
+
+    // status 跳过已清的 aborted，保留 failed、dir_gone 与 new。
+    let srv = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    let alarm_kinds: Vec<&str> = srv["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["kind"].as_str())
+        .collect();
+    assert!(!alarm_kinds.contains(&aborted_kind.as_str()), "{srv}");
+    assert!(
+        alarm_kinds.contains(&format!("mail:failed:{id_failed}").as_str()),
+        "{srv}"
+    );
+    assert!(
+        alarm_kinds.contains(&format!("mail:dir_gone:{id_gone}").as_str()),
+        "{srv}"
+    );
+    let mail_ids: Vec<i64> = srv["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert!(!mail_ids.contains(&id_aborted), "{srv}");
+    assert!(mail_ids.contains(&id_failed), "{srv}");
+    assert!(mail_ids.contains(&id_gone), "{srv}");
+    assert!(mail_ids.contains(&id_new), "{srv}");
+
+    // 再用 --all 清掉剩下的 failed 与 dir_gone；new 信不受影响。
+    let r = w.aigit(&w.server, &["upstream", "dismiss", "--all", "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        r.json["dismissed"],
+        serde_json::json!([
+            format!("mail:failed:{id_failed}"),
+            format!("mail:dir_gone:{id_gone}"),
+        ])
+    );
+    let srv = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert_eq!(srv["alarms"], serde_json::json!([]), "{srv}");
+    let mail_ids: Vec<i64> = srv["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(mail_ids, vec![id_new], "new 信仍保留：{srv}");
+
+    // 审计记录必须留在 mail.db 里（状态原样保留且 dismissed > 0）。
+    let mb = aigit_upstream::mail::MailBox::open(&w.server.join("aigit")).unwrap();
+    let all = mb.all().unwrap();
+    for (id, want_state) in [
+        (id_aborted, "aborted"),
+        (id_failed, "failed"),
+        (id_gone, "dir_gone"),
+    ] {
+        let rec = all.iter().find(|m| m.id == id).expect("保留审计");
+        assert_eq!(rec.state, want_state);
+        assert!(rec.dismissed > 0);
+    }
+    let rec_new = all.iter().find(|m| m.id == id_new).expect("保留 new 信");
+    assert_eq!(rec_new.state, "new");
+    assert_eq!(rec_new.dismissed, 0);
+}
+
+// #70：主干上已经 revert 掉的改动，cancel_late:* 在同步时自动清。
+#[test]
+fn reverted_landing_auto_clears_cancel_late_alarm_on_sync() {
+    let w = World::new("cancel-late-revert");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "oops");
+    land(&w, &a);
+    w.sync(&a);
+    w.server_queue_run();
+    let landing = w.main_of(&w.server);
+
+    // 本机晚了一步取消 -> 记 cancel_late:<改动>@<版本>。
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("cancel_late:")))),
+        "取消晚了应记 cancel_late：{st}"
+    );
+
+    // 还没 revert 前再同步一次，警报保持不消。
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("cancel_late:")))),
+        "未 revert 时 cancel_late 应保留：{st}"
+    );
+
+    // 服务器上 revert 掉这次落地 -> 本机同步后自动清掉 cancel_late。
+    w.ok(&w.server, &["revert", &landing, "--no-wait"]);
+    w.server_queue_run();
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(
+        st["alarms"],
+        serde_json::json!([]),
+        "主干上已 revert 掉的改动，同步时应自动清掉 cancel_late：{st}"
+    );
+}

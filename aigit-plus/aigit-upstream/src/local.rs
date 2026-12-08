@@ -471,9 +471,31 @@ impl State {
     }
 
     pub fn clear_alarm(&self, kind: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM alarms WHERE kind=?1", [kind])?;
+        self.delete_alarm(kind)?;
         Ok(())
+    }
+
+    pub fn delete_alarm(&self, kind: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM alarms WHERE kind=?1", [kind])?
+            > 0)
+    }
+
+    /// 删掉所有一次性 `cancel_late:*` 警报行，返回实际清除的 `kind` 列表。
+    pub fn dismiss_cancel_late_all(&self) -> Result<Vec<String>> {
+        let tx = self.write_tx()?;
+        let kinds: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT kind FROM alarms WHERE kind LIKE 'cancel_late:%' ORDER BY kind")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !kinds.is_empty() {
+            tx.execute("DELETE FROM alarms WHERE kind LIKE 'cancel_late:%'", [])?;
+        }
+        tx.commit()?;
+        Ok(kinds)
     }
 
     pub fn alarms(&self) -> Result<Vec<(String, String, i64)>> {
