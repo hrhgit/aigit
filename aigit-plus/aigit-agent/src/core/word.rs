@@ -29,8 +29,6 @@ pub const TELL: &str = "tell";
 pub const MAIN: &str = "";
 /// A subagent the host gave no id for.
 pub const UNNAMED: &str = "?";
-/// The most files whose writers are remembered.
-const MAX_WRITERS: usize = 4096;
 
 /// Premise tracking for words tied to a version (`tell --version`), main
 /// commit (`tell --main`), or active teller re-check (`tell --checking`).
@@ -296,10 +294,20 @@ impl DirState {
         if word.owner.is_none() {
             word.owner = self.owner_of(&word.paths);
         }
-        // Changed by the step just before: said at the next one.
+        // Changed by the step just before by this word's owner (or any agent if
+        // unowned): said at the next step (M-19).
+        let last_files: Vec<&String> = match word.owner.as_deref() {
+            Some(owner) => self
+                .session
+                .last_files
+                .get(owner)
+                .map(|v| v.iter().collect())
+                .unwrap_or_default(),
+            None => self.session.last_files.values().flatten().collect(),
+        };
         let mut added_due = false;
         for p in &word.paths {
-            if self.session.last_files.iter().any(|f| path_matches(f, p))
+            if last_files.iter().any(|f| path_matches(f, p))
                 && !word.told.contains(p)
                 && !word.due.contains(p)
             {
@@ -341,187 +349,6 @@ impl DirState {
     pub fn tidy(&mut self) {
         self.inbox.words.retain(|w| w.keep || !w.done());
     }
-
-    /// A subagent seen: remember its superior when the host tells it.
-    pub fn learn(&mut self, event: &HookEvent) {
-        let Some(sub) = &event.subagent else {
-            return;
-        };
-        let Some(id) = &sub.id else {
-            return;
-        };
-        let parent = match (&sub.parent, sub.parent_is_root) {
-            (_, true) => MAIN.to_string(),
-            (Some(parent), false) if parent != id => parent.clone(),
-            _ => return,
-        };
-        self.session.agents.insert(id.clone(), parent);
-    }
-
-    /// Record that the current session read or wrote `files` while `HEAD` was
-    /// `head`, so later catch-ups know which files were already in context.
-    pub fn note_seen(&mut self, head: &str, files: &[String]) {
-        if head.is_empty() {
-            return;
-        }
-        for file in files {
-            if !self.session.seen.contains_key(file) && self.session.seen.len() >= MAX_WRITERS {
-                let victim = self
-                    .session
-                    .seen
-                    .keys()
-                    .find(|k| !self.landing.batch.contains(k) && !files.contains(k))
-                    .or_else(|| self.session.seen.keys().next())
-                    .cloned();
-                if let Some(victim) = victim {
-                    self.session.seen.remove(&victim);
-                }
-            }
-            self.session.seen.insert(file.clone(), head.to_string());
-        }
-    }
-
-    /// `agent` changed `files`.
-    pub fn wrote(&mut self, agent: &str, files: &[String]) {
-        for file in files {
-            if !self.session.writers.contains_key(file) && self.session.writers.len() >= MAX_WRITERS
-            {
-                let victim = self
-                    .session
-                    .writers
-                    .keys()
-                    .find(|k| !self.landing.batch.contains(k) && !files.contains(k))
-                    .or_else(|| self.session.writers.keys().next())
-                    .cloned();
-                if let Some(victim) = victim {
-                    self.session.writers.remove(&victim);
-                }
-            }
-            self.session.writers.insert(file.clone(), agent.to_string());
-        }
-    }
-
-    /// Whose a word on `paths` is: whoever changed them (exact file or any
-    /// file under a directory prefix); several agents: the nearest one above
-    /// all of them; nobody: not decided yet.
-    pub fn owner_of(&self, paths: &[String]) -> Option<String> {
-        let mut owners: Vec<&String> = Vec::new();
-        for p in paths {
-            if let Some(w) = self.session.writers.get(p) {
-                owners.push(w);
-            }
-            let prefix = format!("{p}/");
-            for (k, w) in self.session.writers.range(prefix.clone()..) {
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                owners.push(w);
-            }
-        }
-        owners.sort();
-        owners.dedup();
-        let first = owners.first()?;
-        let common = self
-            .chain(first)
-            .into_iter()
-            .find(|a| owners.iter().all(|o| self.chain(o).contains(a)));
-        Some(common.unwrap_or_else(|| MAIN.into()))
-    }
-
-    /// An agent and those above it, nearest first, ending with the main
-    /// agent. Above a subagent whose superior is unknown, only the main
-    /// agent is known.
-    pub fn chain(&self, agent: &str) -> Vec<String> {
-        let mut out = vec![agent.to_string()];
-        let mut at = agent;
-        while at != MAIN && out.len() <= 32 {
-            at = self.session.agents.get(at).map_or(MAIN, String::as_str);
-            if out.iter().any(|a| a == at) {
-                break;
-            }
-            out.push(at.to_string());
-        }
-        if !out.iter().any(|a| a == MAIN) {
-            out.push(MAIN.into());
-        }
-        out
-    }
-
-    /// `agent` is told words owned by `owner`: its own, those of agents
-    /// below it, and words nobody owns yet.
-    pub fn hears(&self, agent: &str, owner: Option<&str>) -> bool {
-        match owner {
-            None => true,
-            Some(owner) => owner == agent || self.chain(owner).iter().any(|a| a == agent),
-        }
-    }
-
-    /// A subagent is over. Its todos go to `heir` (its superior), its notes
-    /// are dropped, the files it changed count as the heir's.
-    pub fn end_agent(&mut self, agent: &str, heir: &str) {
-        let at = now();
-        self.inbox.words.retain_mut(|w| {
-            if w.owner.as_deref() != Some(agent) {
-                return true;
-            }
-            if w.todo {
-                w.owner = Some(heir.to_string());
-                return true;
-            }
-            drop_note(w, at)
-        });
-        for writer in self.session.writers.values_mut() {
-            if writer == agent {
-                *writer = heir.to_string();
-            }
-        }
-        self.session.agents.remove(agent);
-        self.session.deferred_notes.retain(|n| n.agent != agent);
-        for parent in self.session.agents.values_mut() {
-            if parent == agent {
-                *parent = heir.to_string();
-            }
-        }
-    }
-
-    /// Every subagent is over: all of them hand over to the main agent.
-    pub fn end_subagents(&mut self) {
-        let mut subs: Vec<String> = self
-            .inbox
-            .words
-            .iter()
-            .filter_map(|w| w.owner.clone())
-            .chain(self.session.writers.values().cloned())
-            .chain(self.session.agents.keys().cloned())
-            .filter(|a| a != MAIN)
-            .collect();
-        subs.sort();
-        subs.dedup();
-        for sub in subs {
-            self.end_agent(&sub, MAIN);
-        }
-    }
-
-    /// The session is over: notes are dropped, nobody will read them; todos
-    /// stay for the next session, as the main agent's.
-    pub fn close_session(&mut self) {
-        let at = now();
-        self.end_subagents();
-        self.inbox.words.retain_mut(|w| w.todo || drop_note(w, at));
-        self.clear_due();
-        self.session.clear_on_end(at);
-    }
-
-    /// Clear any leftover `due` / `due_tree` marks across all words and any
-    /// deferred one-shot notes (used when a turn or session finishes so old
-    /// turn-step triggers do not leak).
-    pub fn clear_due(&mut self) {
-        for w in &mut self.inbox.words {
-            w.due.clear();
-            w.set_due_tree(None);
-        }
-        self.session.deferred_notes.clear();
-    }
 }
 
 /// Drop a note: the core's is forgotten; another plugin's is kept as said,
@@ -538,57 +365,4 @@ pub(super) fn drop_note(word: &mut Word, at: u64) -> bool {
 
 fn keep_in(list: &[String], paths: &[String]) -> Vec<String> {
     list.iter().filter(|p| paths.contains(p)).cloned().collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state() -> DirState {
-        let mut s = DirState::fresh("/w");
-        s.session.agents.insert("a".into(), MAIN.into());
-        s.session.agents.insert("b".into(), "a".into());
-        s.session.agents.insert("c".into(), "a".into());
-        s
-    }
-
-    #[test]
-    fn owners_and_who_hears() {
-        let mut s = state();
-        s.wrote("b", &["x".into()]);
-        s.wrote("c", &["y".into()]);
-        assert_eq!(s.owner_of(&["x".into()]).as_deref(), Some("b"));
-        assert_eq!(s.owner_of(&["x".into(), "y".into()]).as_deref(), Some("a"));
-        assert_eq!(s.owner_of(&["z".into()]), None);
-        assert!(s.hears("b", Some("b")));
-        assert!(s.hears("a", Some("b")));
-        assert!(s.hears(MAIN, Some("b")));
-        assert!(!s.hears("c", Some("b")));
-        assert!(!s.hears("b", Some(MAIN)));
-        // Superior unknown: only the main agent is above it.
-        assert_eq!(s.chain("u"), vec!["u".to_string(), MAIN.to_string()]);
-    }
-
-    #[test]
-    fn a_subagent_ending_hands_todos_up_and_drops_notes() {
-        let mut s = state();
-        s.wrote("b", &["x".into()]);
-        s.put(
-            Word::new(CORE, "t", true, vec!["x".into()], "do".into()),
-            false,
-        );
-        s.put(
-            Word::new(CORE, "n", false, vec!["x".into()], "see".into()),
-            false,
-        );
-        s.put(
-            Word::new(TELL, "m", false, vec!["x".into()], "see".into()),
-            false,
-        );
-        s.end_agent("b", "a");
-        assert_eq!(s.word(CORE, "t").unwrap().owner.as_deref(), Some("a"));
-        assert!(s.word(CORE, "n").is_none());
-        assert!(s.word(TELL, "m").unwrap().done());
-        assert_eq!(s.session.writers["x"], "a");
-    }
 }

@@ -28,7 +28,7 @@ pub use super::store::{
 };
 
 /// The format of the files. A file of another format is read as lost.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,15 +118,17 @@ pub struct Session {
     /// Who last changed each file in this session: `""` main agent, else subagent.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub writers: BTreeMap<String, String>,
-    /// Files the current session read or wrote, mapped to `HEAD` at that moment.
+    /// Files each agent read or wrote, mapped to `HEAD` at that moment
+    /// (`agent -> (path -> head)`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub seen: BTreeMap<String, String>,
+    pub seen: BTreeMap<String, BTreeMap<String, String>>,
     /// The direct superior of each subagent seen (`""`: the main agent).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, String>,
-    /// Files the last tool call changed (for one-step-late delivery).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub last_files: Vec<String>,
+    /// Files each agent's last tool call changed (for one-step-late delivery,
+    /// keyed by agent id so concurrent subagents do not overwrite each other).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_files: BTreeMap<String, Vec<String>>,
     /// One-shot core notes deferred for hosts that cannot reply after a tool.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deferred_notes: Vec<DeferredNote>,
@@ -413,6 +415,6 @@ impl DirState {
             w.waking_until = None;
         }
         self.clear_due();
-        self.withdraw(CORE, super::caught_up::CAUGHT_UP);
+        super::caught_up::withdraw_all(self);
     }
 }

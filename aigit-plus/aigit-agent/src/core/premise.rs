@@ -72,11 +72,13 @@ impl DirState {
     /// Word `i` waits for its teller now: it is behind and less than
     /// `confirm` seconds have passed since it was first due while waiting
     /// (noted now if it was not), or its teller said it is checking it
-    /// again less than `check` seconds ago.
+    /// again less than `check` seconds ago. When neither behind nor checking,
+    /// any earlier `stale_since` mark is cleared (M-09).
     pub fn unconfirmed(&mut self, i: usize, wait: Wait, at: u64) -> bool {
         let behind = self.behind(&self.inbox.words[i]);
         let checking = self.inbox.words[i].checking();
         if !behind && checking.is_none() {
+            self.clear_stale(i);
             return false;
         }
         let p = self.inbox.words[i].premise_mut();
@@ -88,6 +90,13 @@ impl DirState {
         };
         let check = checking.map_or(0, |c| c.saturating_add(wait.check));
         at < confirm.max(check)
+    }
+
+    /// Clear `stale_since` on word `i` when its premise is no longer behind or checking.
+    pub fn clear_stale(&mut self, i: usize) {
+        if let Some(p) = &mut self.inbox.words[i].premise {
+            p.stale_since = None;
+        }
     }
 
     /// The teller says the words under `key` still hold for this version

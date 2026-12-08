@@ -173,10 +173,26 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     })
 }
 
-/// The file a reading tool reads whole. Outlines, code items and searches
-/// do not count as having read the file.
+/// The file a reading tool reads whole. Outlines, code items, searches, and
+/// partial-range reads (`StartLine`/`EndLine`/`ByteOffset`) do not count as
+/// having read the file whole (S-12).
 fn read_paths(name: &str, args: &Obj) -> Vec<PathBuf> {
     if !matches!(name, "read_file" | "view_file") {
+        return Vec::new();
+    }
+    if super::has_range_arg(
+        args,
+        &[
+            "StartLine",
+            "EndLine",
+            "ByteOffset",
+            "start_line",
+            "end_line",
+            "byte_offset",
+            "offset",
+            "limit",
+        ],
+    ) {
         return Vec::new();
     }
     let given = args.get("AbsolutePath").and_then(Value::as_str);

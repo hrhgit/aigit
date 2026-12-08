@@ -1,7 +1,8 @@
-//! Main brought into the directory: a note hung on files the current session
+//! Main brought into the directory: a per-agent note hung on files that agent
 //! had already read or written before the new main arrived, whose content in
-//! the directory then changed; said when the agent edits one of them without
-//! re-reading it first, and cleared silently when the agent reads the file.
+//! the directory then changed; said when that agent edits one of them without
+//! re-reading it first, and cleared silently when that agent reads the file
+//! whole (S-04, S-13).
 
 use super::brought::brought_for;
 use super::look::Look;
@@ -9,21 +10,44 @@ use super::place::Place;
 use super::record::diff;
 use super::run::git;
 use super::state::DirState;
-use super::word::{CORE, PerFile, Word};
+use super::word::{CORE, MAIN, PerFile, Word};
 use super::words;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const CAUGHT_UP: &str = "caught-up";
+const SUB_PREFIX: &str = "caught-up:";
 
-/// Only files the agent had already seen before this main arrived and whose
-/// content in the directory changed (excluding the agent's own work via
+/// Word key for `agent`'s caught-up note (`"caught-up"` for main,
+/// `"caught-up:<agent>"` for a subagent).
+pub fn key_for(agent: &str) -> String {
+    if agent == MAIN {
+        CAUGHT_UP.to_string()
+    } else {
+        format!("{SUB_PREFIX}{agent}")
+    }
+}
+
+/// Whether `key` is a caught-up note key (main or any subagent).
+pub fn is_key(key: &str) -> bool {
+    key == CAUGHT_UP || key.starts_with(SUB_PREFIX)
+}
+
+/// Withdraw all caught-up notes (main and subagents).
+pub fn withdraw_all(state: &mut DirState) {
+    state
+        .inbox
+        .words
+        .retain(|w| !(w.from == CORE && is_key(&w.key)));
+}
+
+/// Only files an agent had already seen before this main arrived and whose
+/// content in the directory changed (excluding the directory's own work via
 /// `brought.rs`): files that already had main's new content when the agent
-/// first read them are never reported. Stretches not yet said all go into one
-/// note: files left from the last one, and the new (where in a file is the
-/// newest stretch's, when both have it).
+/// first read them are never reported. Stretches not yet said for that agent
+/// merge into one note while preserving previously queued `due` files (S-13).
 pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     if state.session.ended.is_some() {
-        state.withdraw(CORE, CAUGHT_UP);
+        withdraw_all(state);
         return;
     }
     // Skip computing new caught-up notes while the session is idle with no
@@ -44,24 +68,132 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     if start == base {
         return;
     }
-    if state.session.seen.is_empty() {
+    if state.session.seen.values().all(BTreeMap::is_empty) {
         state.repo.caught_told = Some((from, base));
         return;
     }
-    let candidates: Vec<String> = diff(place, &start, &base)
-        .into_iter()
-        .filter(|p| state.session.seen.contains_key(p))
-        .collect();
-    if candidates.is_empty() {
+    let changed = diff(place, &start, &base);
+    if changed.is_empty() {
         state.repo.caught_told = Some((from, base));
         return;
     }
-    let groups = group_by_start(place, state, &start, &base, candidates);
-    if groups.is_empty() {
+    let groups = collect_agent_groups(place, state, &start, &base, &changed);
+    if groups.shared.is_empty() {
         state.repo.caught_told = Some((from, base));
         return;
     }
-    // A version git no longer has: compared with main as it was.
+    let computed = compute_spots(place, state, &base, groups.shared);
+    state.repo.caught_told = Some((from, base));
+    for (agent, pairs) in groups.per_agent {
+        let mut spots = BTreeMap::new();
+        for (eff_start, path) in pairs {
+            if let Some(spot) = computed.get(&(eff_start, path.clone())) {
+                spots.insert(path, spot.clone());
+            }
+        }
+        if !spots.is_empty() {
+            upsert_agent_caught_up(state, &agent, spots);
+        }
+    }
+}
+
+struct AgentGroups {
+    per_agent: BTreeMap<String, Vec<(String, String)>>,
+    shared: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// For each agent whose `seen` overlaps `changed`, resolve each path's
+/// effective start commit (`eff_start`), sharing git merge-base caches across
+/// all agents and deduplicating `(eff_start, path)` work into `shared`.
+fn collect_agent_groups(
+    place: &Place,
+    state: &DirState,
+    start: &str,
+    base: &str,
+    changed: &[String],
+) -> AgentGroups {
+    let mut base_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut newer_cache: HashMap<String, bool> = HashMap::new();
+    let mut per_agent: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (agent, seen_map) in &state.session.seen {
+        if seen_map.is_empty() {
+            continue;
+        }
+        for path in changed {
+            let Some(seen_head) = seen_map.get(path) else {
+                continue;
+            };
+            let Some(eff_start) = resolve_eff_start(
+                place,
+                start,
+                base,
+                seen_head,
+                &mut base_cache,
+                &mut newer_cache,
+            ) else {
+                continue;
+            };
+            shared
+                .entry(eff_start.clone())
+                .or_default()
+                .insert(path.clone());
+            per_agent
+                .entry(agent.clone())
+                .or_default()
+                .push((eff_start, path.clone()));
+        }
+    }
+    AgentGroups { per_agent, shared }
+}
+
+/// Resolve the earliest main commit after `seen_head` still relevant to
+/// `start..base`; returns `None` when `seen_head` is already at/after `base`.
+fn resolve_eff_start(
+    place: &Place,
+    start: &str,
+    base: &str,
+    seen_head: &str,
+    base_cache: &mut HashMap<String, Option<String>>,
+    newer_cache: &mut HashMap<String, bool>,
+) -> Option<String> {
+    if seen_head == base {
+        return None;
+    }
+    let seen_base = if seen_head == start {
+        Some(start.to_string())
+    } else {
+        base_cache
+            .entry(seen_head.to_string())
+            .or_insert_with(|| git(&place.root, &["merge-base", seen_head, base]).ok())
+            .clone()
+    }?;
+    if seen_base == base {
+        return None;
+    }
+    if seen_base == start {
+        return Some(start.to_string());
+    }
+    let newer = *newer_cache.entry(seen_base.clone()).or_insert_with(|| {
+        git(
+            &place.root,
+            &["merge-base", "--is-ancestor", start, &seen_base],
+        )
+        .is_ok()
+    });
+    Some(if newer { seen_base } else { start.to_string() })
+}
+
+/// Compute changed-line spots per `(eff_start, path)`. Always verifies
+/// `merge-base --is-ancestor <eff_start> <before>` for EVERY group (S-04) so a
+/// stale `state.repo.recorded` from an earlier main never triggers false
+/// `merge-tree` conflicts.
+fn compute_spots(
+    place: &Place,
+    state: &DirState,
+    base: &str,
+    shared_groups: BTreeMap<String, BTreeSet<String>>,
+) -> HashMap<(String, String), String> {
     let before = state.repo.recorded.clone().filter(|v| {
         git(
             &place.root,
@@ -69,88 +201,65 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
         )
         .is_ok()
     });
-    let mut spots = BTreeMap::new();
-    for (eff_start, paths) in groups {
-        let group_before = before.as_deref().filter(|v| {
-            eff_start == start
-                || git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok()
-        });
-        for (path, spot) in brought_for(place, &eff_start, group_before, &base, &paths) {
-            spots.insert(path, spot);
+    let mut computed = HashMap::new();
+    for (eff_start, path_set) in shared_groups {
+        let paths: Vec<String> = path_set.into_iter().collect();
+        let group_before = before
+            .as_deref()
+            .filter(|v| git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok());
+        for (path, spot) in brought_for(place, &eff_start, group_before, base, &paths) {
+            computed.insert((eff_start.clone(), path), spot);
         }
     }
-    state.repo.caught_told = Some((from, base));
-    if spots.is_empty() {
-        return;
-    }
-    if let Some(old) = state.word(CORE, CAUGHT_UP) {
+    computed
+}
+
+/// Merge new caught-up spots into `agent`'s caught-up word, preserving any
+/// unsaid paths, their queued `due` marks, and `since` from an earlier stretch.
+fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap<String, String>) {
+    let key = key_for(agent);
+    let mut old_due = Vec::new();
+    let mut old_since = None;
+    if let Some(old) = state.word(CORE, &key) {
         let old_spots = old.per_file.as_ref().map(|pf| &pf.spots);
+        let mut kept_old = false;
         for p in old.paths.iter().filter(|p| !old.told.contains(p)) {
+            kept_old = true;
             let spot = old_spots
                 .and_then(|m| m.get(p))
                 .cloned()
                 .unwrap_or_default();
             spots.entry(p.clone()).or_insert(spot);
         }
+        if kept_old {
+            old_since = Some(old.since);
+        }
+        for p in &old.due {
+            if !old.told.contains(p) && spots.contains_key(p) {
+                old_due.push(p.clone());
+            }
+        }
     }
     let files: Vec<String> = spots.keys().cloned().collect();
-    state.withdraw(CORE, CAUGHT_UP);
+    state.withdraw(CORE, &key);
     let text = words::caught_up(&files, &spots);
-    let mut word = Word::new(CORE, CAUGHT_UP, false, files, text);
+    let mut word = Word::new(CORE, &key, false, files, text);
+    word.owner = Some(agent.to_string());
     word.read_clears = true;
     word.per_file = Some(PerFile {
         template: words::CAUGHT_UP_TEMPLATE.into(),
         spots,
     });
     state.put(word, false);
-}
-
-/// Group seen candidate files by the earliest relevant main commit after the
-/// agent last saw each file; files seen at or after `base` are omitted.
-fn group_by_start(
-    place: &Place,
-    state: &DirState,
-    start: &str,
-    base: &str,
-    candidates: Vec<String>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut base_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut newer_cache: HashMap<String, bool> = HashMap::new();
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for path in candidates {
-        let Some(seen_head) = state.session.seen.get(&path) else {
-            continue;
-        };
-        if seen_head == base {
-            continue;
+    if let Some(i) = state.find(CORE, &key) {
+        let w = &mut state.inbox.words[i];
+        if let Some(since) = old_since {
+            w.since = since;
         }
-        let seen_base = if seen_head == start {
-            Some(start.to_string())
-        } else {
-            base_cache
-                .entry(seen_head.clone())
-                .or_insert_with(|| git(&place.root, &["merge-base", seen_head, base]).ok())
-                .clone()
-        };
-        let Some(seen_base) = seen_base else {
-            continue;
-        };
-        if seen_base == base {
-            continue;
+        for p in old_due {
+            if !w.due.contains(&p) {
+                w.due.push(p);
+            }
         }
-        let eff_start = if seen_base == start {
-            start.to_string()
-        } else {
-            let newer = *newer_cache.entry(seen_base.clone()).or_insert_with(|| {
-                git(
-                    &place.root,
-                    &["merge-base", "--is-ancestor", start, &seen_base],
-                )
-                .is_ok()
-            });
-            if newer { seen_base } else { start.to_string() }
-        };
-        groups.entry(eff_start).or_default().push(path);
     }
-    groups
 }

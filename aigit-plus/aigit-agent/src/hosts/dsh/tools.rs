@@ -49,9 +49,9 @@ fn path(args: &Obj, keys: [&str; 2]) -> Result<Option<String>, String> {
     Ok(opt_str(args, keys[0])?.or(opt_str(args, keys[1])?))
 }
 
-/// The file a reading tool reads: `read`, and `str_replace_editor` with
-/// `command: view`. Other tools read nothing here.
-fn read_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
+/// The file a reading tool targets: `read`, and `str_replace_editor` with
+/// `command: view` (used by `look_paths`, including partial-range reads).
+fn read_target_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
     let Some(args) = args else {
         return Ok(Vec::new());
     };
@@ -67,15 +67,36 @@ fn read_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, Strin
     Ok(found.map(|p| vec![PathBuf::from(p)]).unwrap_or_default())
 }
 
+/// The file a reading tool reads whole; partial-range reads (`offset`/`limit`/
+/// `pages`/`view_range`) stay in `look_paths` only (S-12).
+fn read_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
+    if args.is_some_and(|a| {
+        super::super::has_range_arg(
+            a,
+            &[
+                "offset",
+                "limit",
+                "pages",
+                "view_range",
+                "start_line",
+                "end_line",
+            ],
+        )
+    }) {
+        return Ok(Vec::new());
+    }
+    read_target_paths(tool_name, args)
+}
+
 /// The file or directory a reading or searching tool looks in: what it
-/// reads, and `glob` and `grep` (`path`).
+/// reads (including partial ranges), and `glob` and `grep` (`path`).
 fn look_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
     match (tool_name, args) {
         ("glob" | "grep", Some(args)) => Ok(path(args, ["path", "file_path"])?
             .map(PathBuf::from)
             .into_iter()
             .collect()),
-        _ => read_paths(tool_name, args),
+        _ => read_target_paths(tool_name, args),
     }
 }
 

@@ -64,7 +64,7 @@ pub fn compose<'a>(
 }
 
 pub(super) fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
-    if word.stale_since().is_none() {
+    if word.stale_since().is_none() || !state.awaits(word) {
         return "";
     }
     words::maybe_stale(word, state.behind_files(word), state.behind_main(word))
@@ -74,21 +74,22 @@ pub(super) fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
 /// the start of a turn): the words `agent` hears whose files `changed`
 /// touched, and those due. When the host cannot carry words at this
 /// moment, or a word waits for its teller to confirm it (see `premise.rs`),
-/// the touched files wait as due.
+/// the touched files wait as due. `wait` is evaluated lazily only when a
+/// word actually awaits confirmation (M-08).
 pub fn say(
     state: &mut DirState,
     host: &dyn Host,
     event: &HookEvent,
     agent: &str,
     changed: &[String],
-    wait: Wait,
+    wait: impl FnMut() -> Wait,
 ) -> Reply {
     say_read(state, host, event, agent, changed, &[], wait)
 }
 
 /// The same, after a call that also read `read` whole: words with
-/// `read_clears` (`caught-up`) silently clear files the agent just read
-/// (since it now has the latest content), warning only when edited without
+/// `read_clears` (`caught-up`) silently clear files the owning agent just read
+/// whole (since it now has the latest content), warning only when edited without
 /// re-reading first.
 pub fn say_read(
     state: &mut DirState,
@@ -97,7 +98,7 @@ pub fn say_read(
     agent: &str,
     changed: &[String],
     read: &[String],
-    wait: Wait,
+    mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     let carry = host.can_reply(
         event,
@@ -109,7 +110,14 @@ pub fn say_read(
     let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     for i in 0..state.inbox.words.len() {
         let w = &state.inbox.words[i];
-        if w.done() || w.is_waking(at) || !state.hears(agent, w.owner.as_deref()) {
+        // `read_clears` words (`caught-up`) belong strictly to their owning agent
+        // so neither superiors nor subagents clear or steal each other's notes (S-13).
+        let audible = if w.read_clears && w.owner.is_some() {
+            w.owner.as_deref() == Some(agent)
+        } else {
+            state.hears(agent, w.owner.as_deref())
+        };
+        if w.done() || w.is_waking(at) || !audible {
             continue;
         }
         let hit_changed: Vec<String> = w
@@ -134,7 +142,14 @@ pub fn say_read(
                 state.inbox.words[i].set_due_tree(tree);
             }
         }
-        let held = state.unconfirmed(i, wait, at);
+        // Load `Wait` lazily AFTER updating `due_tree` (M-08), and clear any
+        // leftover `stale_since` if files/main returned to match premise (M-09).
+        let held = if state.awaits(&state.inbox.words[i]) {
+            state.unconfirmed(i, wait(), at)
+        } else {
+            state.clear_stale(i);
+            false
+        };
         let suffix = stale_suffix(state, &state.inbox.words[i]);
         let w = &mut state.inbox.words[i];
         w.owner.get_or_insert_with(|| agent.to_string());
@@ -173,7 +188,7 @@ pub fn say_visitor(
     host: &dyn Host,
     event: &HookEvent,
     changed: &[String],
-    wait: Wait,
+    mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     if changed.is_empty()
         || !host.can_reply(
@@ -188,7 +203,11 @@ pub fn say_visitor(
     let at = now();
     let mut matched: Vec<(&Word, Vec<String>, &'static str)> = Vec::new();
     for w in &state.inbox.words {
-        if w.done() || w.read_clears || w.is_waking(at) || state.is_unconfirmed(w, wait, at) {
+        if w.done()
+            || w.read_clears
+            || w.is_waking(at)
+            || (state.awaits(w) && state.is_unconfirmed(w, wait(), at))
+        {
             continue;
         }
         let hit: Vec<String> = w
@@ -420,7 +439,7 @@ mod tests {
                 &event(),
                 MAIN,
                 &["a.rs".into()],
-                Wait::default()
+                Wait::default
             ),
             Reply::Nothing
         );
@@ -433,7 +452,7 @@ mod tests {
             &event(),
             MAIN,
             &["c.rs".into()],
-            Wait::default(),
+            Wait::default,
         ));
         assert_eq!(got, "（aigit 附注）`a.rs`、`c.rs` 变了");
 
@@ -444,7 +463,7 @@ mod tests {
             &event(),
             MAIN,
             &["b.rs".into()],
-            Wait::default(),
+            Wait::default,
         ));
         assert_eq!(got, "（aigit 附注）`b.rs` 变了");
         assert!(s.word(CORE, "k").is_none());
@@ -474,11 +493,11 @@ mod tests {
         let read_a = ["a.rs".to_string()];
         // Reading a.rs silently clears a.rs from caught-up without saying anything.
         assert_eq!(
-            say_read(&mut s, &loud, &event(), MAIN, &[], &read_a, Wait::default()),
+            say_read(&mut s, &loud, &event(), MAIN, &[], &read_a, Wait::default),
             Reply::Nothing
         );
         // Editing a.rs afterwards says only the unrelated word, not caught-up.
-        let got = text(say(&mut s, &loud, &event(), MAIN, &read_a, Wait::default()));
+        let got = text(say(&mut s, &loud, &event(), MAIN, &read_a, Wait::default));
         assert_eq!(got, "（aigit 附注）别的");
         // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the word.
         let got = text(say(
@@ -487,7 +506,7 @@ mod tests {
             &event(),
             MAIN,
             &["b.rs".into()],
-            Wait::default(),
+            Wait::default,
         ));
         assert!(
             got.contains("`b.rs` 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"),
@@ -517,7 +536,7 @@ mod tests {
                 &event(),
                 MAIN,
                 &["ab/x.rs".into()],
-                Wait::default()
+                Wait::default
             ),
             Reply::Nothing
         );
@@ -528,7 +547,7 @@ mod tests {
             &event(),
             MAIN,
             &["a/sub/x.rs".into()],
-            Wait::default(),
+            Wait::default,
         ));
         assert_eq!(got, "（aigit 转交）aigit-test：a 目录下有回归");
         // Told once: another file under `a/` does not repeat it.
@@ -539,7 +558,7 @@ mod tests {
                 &event(),
                 MAIN,
                 &["a/other.rs".into()],
-                Wait::default()
+                Wait::default
             ),
             Reply::Nothing
         );

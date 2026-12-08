@@ -163,7 +163,7 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
     let st = scene.state("a");
     assert_eq!(st["landing"]["batch"], json!(["g.txt"]), "{st}");
     assert_eq!(st["session"]["writers"]["g.txt"], json!(""), "{st}");
-    assert_eq!(st["session"]["last_files"], json!(["g.txt"]), "{st}");
+    assert_eq!(st["session"]["last_files"][""], json!(["g.txt"]), "{st}");
 
     // Moving to a new place afterwards (Doc `g.txt` -> Code `src/new_mod.rs`) must trigger
     // Signal 4 and land the shell edit without landing `src/new_mod.rs`.

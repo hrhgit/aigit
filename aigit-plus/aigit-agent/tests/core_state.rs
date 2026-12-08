@@ -88,7 +88,7 @@ fn two_directories_and_two_sessions_at_once() {
 fn a_cut_short_state_file_is_recognized_and_started_again() {
     let scene = Scene::new("torn", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    fs::write(scene.state_file("a"), "{\"format\":4,\"dir\":").unwrap();
+    fs::write(scene.state_file("a"), "{\"format\":5,\"dir\":").unwrap();
     // Works on, and says it started again.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     assert_eq!(scene.state("a")["recovered"], true);
@@ -112,7 +112,7 @@ fn an_older_format_state_file_is_recovered_cleanly() {
     .unwrap();
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     let st = scene.state("a");
-    assert_eq!(st["format"], 4, "{st}");
+    assert_eq!(st["format"], 5, "{st}");
     assert_eq!(st["recovered"], true, "{st}");
     let answer = scene.stop("a", "s1", Some(0), false);
     assert!(answer.is_null(), "{answer}");

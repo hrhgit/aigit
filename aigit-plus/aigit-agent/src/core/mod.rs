@@ -7,6 +7,7 @@
 //!
 //! The design is in docs/plus/agent/README.md.
 
+mod agents;
 mod brought;
 mod caught_up;
 mod config;

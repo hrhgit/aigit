@@ -63,6 +63,22 @@ fn any_bool(obj: &Obj, keys: &[&str]) -> Option<bool> {
         .find_map(|k| obj.get(*k).and_then(Value::as_bool))
 }
 
+/// Whether any of `keys` in `obj` carries a non-zero / non-empty partial-read
+/// parameter (`offset`, `limit`, `pages`, `StartLine`, `EndLine`, `ByteOffset`,
+/// `view_range`, etc.) so partial reads are excluded from `Tool::reads` (S-12).
+pub(super) fn has_range_arg(obj: &Obj, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        obj.get(*k).is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64() != Some(0.0),
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => !m.is_empty(),
+        })
+    })
+}
+
 /// A hook name as the payload carries it: trimmed, never empty.
 fn hook_field<'a>(field: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, String> {
     match field {

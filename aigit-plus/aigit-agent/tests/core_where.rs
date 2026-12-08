@@ -33,7 +33,10 @@ fn a_file_written_in_another_work_directory_is_recorded_there() {
         "Edit",
         json!({"file_path": "f.txt"}),
     ));
-    assert_eq!(scene.state("a")["session"]["last_files"], json!(["f.txt"]));
+    assert_eq!(
+        scene.state("a")["session"]["last_files"][""],
+        json!(["f.txt"])
+    );
 }
 
 #[test]

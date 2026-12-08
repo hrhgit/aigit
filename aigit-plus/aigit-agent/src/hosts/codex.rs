@@ -140,11 +140,24 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
 }
 
 /// The file a reading tool reads whole. Only tools whose purpose is reading
-/// one file count; listing and searching tools read nothing here.
+/// one file count; listing, searching, and partial-range reads do not (S-12).
 fn read_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if matches!(name, "read_file" | "Read")
         && let Some(obj) = input.and_then(Value::as_object)
+        && !super::has_range_arg(
+            obj,
+            &[
+                "offset",
+                "limit",
+                "pages",
+                "start_line",
+                "end_line",
+                "view_range",
+                "indentation",
+            ],
+        )
+        && obj.get("mode").and_then(Value::as_str) != Some("indentation")
         && let Some(s) = ["file_path", "path"]
             .iter()
             .find_map(|key| obj.get(*key).and_then(Value::as_str))

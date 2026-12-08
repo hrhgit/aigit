@@ -153,8 +153,10 @@ fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
         conflict::peers(state, &call.aigit, look, &step.files);
         record::observe(state, look, record::head_of(&call.place, look));
     }
-    let wait = confirm_wait(call, state);
-    let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, wait);
+    let wait_cache = std::cell::OnceCell::new();
+    let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, || {
+        *wait_cache.get_or_init(|| Config::load(&call.place.root).wait)
+    });
     if let Some(warn) = main_checkout_warning(call, tool) {
         reply = deliver::attach_note_only(call.host, call.event, reply, warn);
     }
@@ -236,8 +238,11 @@ fn due(call: &Call, state: &mut DirState) -> Reply {
     if call.event.moment == Moment::TurnStart {
         look_now(call, state);
     }
-    let (agent, wait) = (agent_of(call.event), confirm_wait(call, state));
-    deliver::say(state, call.host, call.event, &agent, &[], wait)
+    let agent = agent_of(call.event);
+    let wait_cache = std::cell::OnceCell::new();
+    deliver::say(state, call.host, call.event, &agent, &[], || {
+        *wait_cache.get_or_init(|| Config::load(&call.place.root).wait)
+    })
 }
 
 /// How long words wait for their teller (`aigit-agent.confirmWait`,
@@ -267,11 +272,13 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     // starts a git.
     let config = std::cell::OnceCell::new();
     let config = || config.get_or_init(|| Config::load(&call.place.root));
-    // A call that failed read nothing.
+    // Only a reading call confirmed to have succeeded counts as having read
+    // the file whole (S-12: e.g. Codex returns `tool.ok == None` on plain-string
+    // read errors).
     let reads: Vec<String> = tool
         .reads
         .iter()
-        .filter(|_| tool.ok != Some(false))
+        .filter(|_| tool.ok == Some(true))
         .filter_map(|p| call.place.relative(p))
         .collect();
     note_looks(call, state, tool);
@@ -282,7 +289,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .as_ref()
         .and_then(|look| record::head_of(&call.place, look));
     let (mut look, fast_head) =
-        resolve_after_tool_look(call, state, &step, &reads, head.as_deref());
+        resolve_after_tool_look(call, state, &agent, &step, &reads, head.as_deref());
     maybe_land_after_tool(call, state, tool, &step, head.as_deref(), &mut look, config);
     if let Some(look) = &look {
         record::observe(
@@ -291,7 +298,6 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
             head.or_else(|| record::head_of(&call.place, look)),
         );
     }
-    let wait = confirm_wait(call, state);
     let mut reply = deliver::say_read(
         state,
         call.host,
@@ -299,7 +305,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         &agent,
         &step.files,
         &reads,
-        wait,
+        || config().wait,
     );
     if let Some(warn) = main_checkout_warning(call, tool) {
         reply = deliver::attach_or_defer_note(state, call.host, call.event, &agent, reply, warn);
@@ -307,12 +313,13 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     record_seen(
         call,
         state,
+        &agent,
         look.as_ref(),
         fast_head.as_deref(),
         &reads,
         &step.files,
     );
-    state.session.last_files = step.files;
+    state.set_last_files(&agent, step.files);
     reply
 }
 
@@ -371,6 +378,7 @@ fn maybe_land_after_tool<'a>(
 fn resolve_after_tool_look(
     call: &Call,
     state: &mut DirState,
+    agent: &str,
     step: &record::Step,
     reads: &[String],
     head: Option<&str>,
@@ -384,9 +392,11 @@ fn resolve_after_tool_look(
     let cur_head = head.or(fast_head.as_deref());
     let reread_after_move = look.is_none()
         && cur_head.is_some_and(|h| {
-            reads
-                .iter()
-                .any(|p| state.session.seen.get(p).is_some_and(|old| old != h))
+            state.session.seen.get(agent).is_some_and(|seen| {
+                reads
+                    .iter()
+                    .any(|p| seen.get(p).is_some_and(|old| old != h))
+            })
         });
     if look.is_none() && (state.inbox.stirred.is_some() || reread_after_move) {
         look = call.aigit.status().ok().map(|v| Look::from(&v));
@@ -440,6 +450,7 @@ fn landing_signal<'a>(
 fn record_seen(
     call: &Call,
     state: &mut DirState,
+    agent: &str,
     look: Option<&Look>,
     fast_head: Option<&str>,
     reads: &[String],
@@ -455,8 +466,8 @@ fn record_seen(
         .map(str::to_string)
         .or_else(|| record::head(&call.place));
     if let Some(h) = seen_head.as_deref() {
-        state.note_seen(h, reads);
-        state.note_seen(h, files);
+        state.note_seen(agent, h, reads);
+        state.note_seen(agent, h, files);
     }
 }
 

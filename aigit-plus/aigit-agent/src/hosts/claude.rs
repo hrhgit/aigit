@@ -97,9 +97,12 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         _ if listed(READ_ONLY, &name) => Some(Vec::new()),
         _ => None,
     };
-    // `Read` is the one built-in tool whose purpose is reading a whole file.
+    // `Read` is the one built-in tool whose purpose is reading a whole file;
+    // partial-range reads (`offset`/`limit`/`pages`) stay in `looks` only (S-12).
+    let partial_read =
+        input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
     let reads = match name.as_str() {
-        "Read" => file("file_path")?.unwrap_or_default(),
+        "Read" if !partial_read => file("file_path")?.unwrap_or_default(),
         _ => Vec::new(),
     };
     // Reading and searching tools: the file or directory they look in.

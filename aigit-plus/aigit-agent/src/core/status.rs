@@ -5,7 +5,7 @@
 //! read and its change wrote (`footprint.rs`); `--path` keeps only the
 //! directories that read or wrote the given paths.
 
-use super::caught_up::CAUGHT_UP;
+use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::place::Place;
@@ -85,7 +85,7 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
         .inbox
         .words
         .iter()
-        .any(|w| !w.done() && w.from == CORE && w.key == CAUGHT_UP);
+        .any(|w| !w.done() && w.from == CORE && caught_up::is_key(&w.key));
     let t = now();
     let no_active_work =
         !s.has_unlanded_work() && s.landing.requests.is_empty() && s.repo.main_conflict.is_none();
@@ -103,7 +103,9 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
     s.inbox
         .words
         .iter()
-        .filter(|w| !w.done() && !(dormant_caught_up && w.from == CORE && w.key == CAUGHT_UP))
+        .filter(|w| {
+            !w.done() && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
+        })
         .map(|w| {
             let reason = if s.is_unconfirmed(w, wait, t) {
                 "unconfirmed"
