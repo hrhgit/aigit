@@ -23,7 +23,7 @@
 
 处理不了的事变成警报挂着，不停在等谁的地方。多机同步也是插件 `aigit-upstream`，见 `upstream/README.md`（第一版已做）。
 
-**警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json` 顶层统一给出 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（还没交给 agent 的话，没有这个概念的插件给空数组）。`aigit status` 并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒）：`--json` 汇总在 `plugins` 里，给人看的输出末尾列出有警报的插件和条数（没有警报就不多说），插件找不到、超时或输出不是 JSON 时显式报错不静默跳过。落地后测试的结果另外写成主干提交上的 git notes，`aigit status` 的 `main_note` 里看得到。
+**警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json` 顶层统一给出 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（还没交给 agent 的话，没有这个概念的插件给空数组）。`aigit status` 并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒）：`--json` 汇总在 `plugins` 里，给人看的输出末尾在“警报：”下直接列出每个插件最多 3 条警报的首行，多的报剩余条数（没有警报就不多说），插件找不到、超时或输出不是 JSON 时显式报错不静默跳过。落地后测试的结果另外写成主干提交上的 git notes，`aigit status` 的 `main_note` 里看得到。
 
 ## 不做的
 
