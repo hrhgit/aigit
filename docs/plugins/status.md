@@ -1,0 +1,32 @@
+# 状态与查看
+
+## 写给 `status` 看的话
+
+查主干的插件（比如落地之后跑慢测试的）把结果写成主干提交上的 git notes，大家共用一个 notes 引用 `refs/notes/aigit`：
+
+```
+git notes --ref=aigit append -m "tests: pass" <主干上的提交>
+```
+
+用 `append` 而不是 `add`，几个插件写同一个提交时不会互相盖掉。`aigit status` 沿主干的第一父提交往回最多看 50 个，显示最新的一条有说明的（`main_note`：`commit` 哪个提交，`behind` 主干比它多走了几个提交，`text` 说明全文，`latest` 每个来源最后说的那一段；没有时是 `null`）。内核不读这些说明，它们只给人和 agent 看。
+
+同一个提交上的说明是往后追加的：重测了、结果变了，就再 `append` 一段，前面的不改。`append` 在段和段之间空一行；每段第一行冒号前面的是来源（`tests: pass` 的来源是 `tests`）。`latest` 按来源各取最后一段（`source`、`text`），按说的先后排；给人看的 `status` 只说这些段的第一行，旧的不再显示。所以每段第一行用 `来源: 结果` 开头，同一个插件每次用同一个来源。
+
+## 看插件的情况
+
+```
+$ aigit plugin ls
+落地前问 aigit-log
+有事件时告诉 aigit-log
+有事件时告诉 aigit-tell
+```
+
+加 `--json` 能看到每个程序找到的位置（`path`），找不到的原因（`problem`），被告诉事件的程序还有多少个事件没送到（`behind`），上次为什么没接住（`failed`：从哪个序号起、什么时候、连着几次、它说了什么）。
+
+`aigit plugin run` 现在就把欠着的事件送一遍。后台送事件的程序说的话在数据目录的 `plugin.log` 里。
+
+拿掉一个插件：
+
+```sh
+aigit plugin remove <名字>
+```
