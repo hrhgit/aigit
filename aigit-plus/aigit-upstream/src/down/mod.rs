@@ -33,15 +33,19 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
         m.state.alarm("apart", &text, aigit_plugin_kit::now())?;
         return Ok(false);
     }
-    // 带着读到的旧位置：这中间本机主干被动过就不移，下次再看。
-    let out = m.run.git(&["update-ref", MAIN_REF, &server, &local])?;
-    if out.code != 0 {
-        return Ok(false);
+    // 内核的 `advance`：带着读到的本机主干（这中间被退回过就不移），`landings: true` 把
+    // 服务器的主干原样接过来，服务器的落地照认（只认本机中心里有的版本，后到的版本记进来
+    // 时补认），排着的请求记成已落地。
+    let said = m.run.request(&json!({
+        "op": "advance", "commit": server, "base": local, "landings": true,
+    }));
+    if said["ok"] != true {
+        return Ok(false); // 主干在动、被退回：这次不移，下次再看
     }
     m.state.clear_alarm("apart")?;
-    // 本机中心认下新主干：记下落地，排着的请求记成已落地，main 分支跟上。
+    // main 分支跟上。
     m.local(json!({"op": "main"}))?;
-    Ok(true)
+    Ok(said["advanced"] == true)
 }
 
 /// 新机器首次同步（或 `state.db` 丢失重建、换服务器后）：

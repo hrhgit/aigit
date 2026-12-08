@@ -3,24 +3,14 @@
 //! - 服务器主干被 git 退回或改写之后，本机不把退掉的提交当成“本机 `main` 分支上
 //!   的提交”再送回去：本机记着见过的服务器主干（只往前移），本机主干还带着
 //!   服务器上已经没有的、见过的提交时，报警 `rewound`，不送也不跟。
-//! - 落地只由服务器的队列产生：并进服务器主干的提交不能带落地的说明行
-//!   （`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）。带着的
-//!   一律不收：本机中心自己落了地（`aigit.preLand` 没配好）、或者有人在 git 提交里
-//!   手写了这几行，都会这样。
+//! - 落地只由服务器的队列产生：并进服务器主干的提交不能带落地的说明行。这一道
+//!   是内核的 `advance` 查的（`docs/core/main-branch.md`），服务器的 `main_in` 用它。
 
 use crate::Result;
 use crate::run::Runner;
 
 /// 见过的服务器主干，只往前移。
 pub const SEEN_MAIN: &str = "refs/aigit/upstream/seen";
-
-/// 内核认作落地、撤回、退回的说明行。
-const LANDING_KEYS: [&str; 4] = [
-    "Aigit-Change",
-    "Aigit-Version",
-    "Aigit-Revert",
-    "Aigit-Rollback",
-];
 
 /// `commit` 是否带着 `dropped_tip` 上已有、但当前主干 `server` 上已经没有的提交。
 /// 用 `git merge-base --all` 检查全部极大公共祖先，覆盖多父合并（criss-cross merge）情形。
@@ -87,64 +77,10 @@ pub fn carries_dropped(run: &Runner, local: &str, server: &str) -> Result<Option
     Ok(None)
 }
 
-/// `commit` 里不在 `main` 上、带着落地说明行的提交（提交号）。
-///
-/// 照内核 `crates/aigit-core/src/git/mod.rs::trailers` 的口径读原始提交说明（`%B`）的
-/// 最后一段，不依赖 `git %(trailers)` 的启发式（单段说明或混有普通文字的末段会被
-/// `%(trailers)` 略过，但内核仍会认作落地）。
-pub fn landing_lines(run: &Runner, main: &str, commit: &str) -> Result<Vec<String>> {
-    let range = format!("{main}..{commit}");
-    let out = run.git(&["log", "-z", "--format=%H%n%B", &range])?;
-    let out = out.checked(|| format!("git log -z --format=%H%n%B {range}"))?;
-    let mut found = vec![];
-    for record in out.records() {
-        let Some((id, body)) = record.split_once('\n') else {
-            continue;
-        };
-        if has_landing_trailer(body) {
-            found.push(id.trim().to_string());
-        }
-    }
-    Ok(found)
-}
-
-/// 提交说明最后一段里有没有内核认作落地、撤回、退回的说明行。
-pub(crate) fn has_landing_trailer(message: &str) -> bool {
-    let lines: Vec<&str> = message.trim_end().lines().collect();
-    let start = lines
-        .iter()
-        .rposition(|l| l.trim().is_empty())
-        .map_or(0, |blank| blank + 1);
-    lines[start..].iter().any(|line| {
-        line.split_once(':').is_some_and(|(key, _)| {
-            LANDING_KEYS
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(key.trim()))
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{SEEN_MAIN, carries_dropped, has_landing_trailer};
+    use super::{SEEN_MAIN, carries_dropped};
     use crate::run::Runner;
-
-    #[test]
-    fn landing_trailer_catches_single_and_mixed_paragraphs() {
-        assert!(has_landing_trailer(
-            "single paragraph\nAigit-Change: 0123456789abcdef\nAigit-Version: 0123456789abcdef"
-        ));
-        assert!(has_landing_trailer(
-            "subject\n\nline 1\nline 2\nline 3\nline 4\nAigit-Revert: 0123456789abcdef\n"
-        ));
-        assert!(has_landing_trailer(
-            "subject\n\naigit-rollback: 0123456789abcdef"
-        ));
-        assert!(!has_landing_trailer(
-            "subject\n\nAigit-Version: quoted above\n\nnormal last paragraph\n"
-        ));
-        assert!(!has_landing_trailer("normal commit message\n"));
-    }
 
     // M10：criss-cross 合并图有两个极大共同祖先 X、Y；无论服务器退掉哪一个（server=Y 或 server=X），
     // `carries_dropped` 用 `git merge-base --all` 都必须识别出带着被退掉的提交，不能漏判。

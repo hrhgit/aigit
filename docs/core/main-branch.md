@@ -122,7 +122,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `commit` | 要并进来的提交，要已经在这个仓库里 |
 | `base` | 可选。调用方以为的主干。中心的主干已经不在它后面（中间被 git 退回过）就报 `rewound`（`data` 里有 `base`、`main`），什么也不动：不然退掉的提交会被悄悄送回来 |
 | `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
-| `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列。跟着一个会落地的中心走时写 `true`；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
+| `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列。跟着一个会落地的中心走时写 `true`：它的主干原样接过来，主干只要是 `commit` 的祖先就前进（那边的第一父提交线才算数）；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
 回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。

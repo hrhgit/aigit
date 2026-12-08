@@ -216,6 +216,42 @@ pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::R
     crate::err(code, msg)
 }
 
+/// 占着工作目录 `dir` 一阵（`aigit -C <dir> hold --key <key> --for <秒>`）：这期间主干的
+/// 新内容不自动并进来，到时自动放开；`secs` 是 `None` 时放开这个 key 的占用
+/// （`--release`）。后台命令、构建、测试在用目录时用它，不用自己起进程占锁。回答有
+/// `held`、`holds`（每项 `key`、`until`、`left`）。
+pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
+    let secs = secs.map(|secs| secs.to_string());
+    let mut args = vec!["hold", "--key", key];
+    match &secs {
+        Some(secs) => args.extend(["--for", secs.as_str()]),
+        None => args.push("--release"),
+    }
+    args.push("--json");
+    match json(dir, &args) {
+        Some((true, value)) => Ok(value),
+        Some((false, value)) => {
+            let message = value["message"].as_str().unwrap_or("aigit hold 没有成功");
+            crate::err("aigit", message.to_string())
+        }
+        None => crate::err("aigit", "没能运行 aigit hold"),
+    }
+}
+
+/// `pre-land` 的回答（`docs/plugins/pre-land.md`）：`decision` 是 `allow`、`deny` 或
+/// `pending`；`paths` 是这个回答说的文件（空的不写）；`ask_cancel` 说请求拿到了别处、
+/// 取消之前要先问这个插件（只对 `pending` 有用，它会以 `stage: "cancel"` 再被问）。
+pub fn pre_land_answer(decision: &str, reason: &str, paths: &[&str], ask_cancel: bool) -> Value {
+    let mut said = serde_json::json!({"decision": decision, "reason": reason});
+    if !paths.is_empty() {
+        said["paths"] = serde_json::json!(paths);
+    }
+    if ask_cancel {
+        said["ask_cancel"] = Value::Bool(true);
+    }
+    said
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Place, classify_tell_output, parse_change_dir, parse_change_place};

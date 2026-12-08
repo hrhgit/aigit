@@ -154,6 +154,21 @@ enum Cmd {
     },
     /// 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动
     Dirs,
+    /// 占着这个目录一阵：这期间主干的新内容不自动并进来（后台命令、构建、测试在用它时）
+    Hold {
+        /// 谁占着（几个可以同时占，各放各的）
+        #[arg(long, default_value = "default")]
+        key: String,
+        /// 占这么多秒，到时自动放开（默认 600）
+        #[arg(long = "for", value_name = "秒")]
+        secs: Option<u64>,
+        /// 放开这个 key 的占用
+        #[arg(long, conflicts_with = "secs")]
+        release: bool,
+        /// 只看谁占着，不占
+        #[arg(long, conflicts_with_all = ["secs", "release"])]
+        list: bool,
+    },
     /// 插件：落地前要问的程序、有事件时要告诉的程序
     Plugin {
         #[command(subcommand)]
@@ -554,6 +569,23 @@ fn run(
             let mut wd = WorkDir::open(store, &dir).ok();
             let r = workdir::close(store, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
+            out(r, text)
+        }
+        Cmd::Hold {
+            key,
+            secs,
+            release,
+            list,
+        } => {
+            let store = center()?;
+            let secs = (!list && !release).then(|| secs.unwrap_or(workdir::hold::DEFAULT_SECS));
+            let ask = workdir::hold::Ask {
+                key: &key,
+                secs,
+                release,
+            };
+            let r = workdir::hold::hold(store, &dir, &ask)?;
+            let text = workdir::hold::text(&r);
             out(r, text)
         }
         Cmd::Abandon => {

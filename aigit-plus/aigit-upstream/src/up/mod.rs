@@ -56,7 +56,9 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     m.state.clear_alarm("rewound")?;
     let id = m.machine_id()?.unwrap_or_else(|| "unknown".into());
     link.push(&[format!("+{local}:refs/aigit/upstream/in/{id}")])?;
-    let said = link.call(json!({"op": "main_in", "commit": local, "machine": id}))?;
+    // 带着看到的服务器主干：中间被退回过，服务器不收（`advance` 的 `base`）。
+    let said =
+        link.call(json!({"op": "main_in", "commit": local, "machine": id, "base": server}))?;
     match answer(&said) {
         Ok(v) => {
             if let Some(new_main) = v["main"].as_str().map(String::from) {

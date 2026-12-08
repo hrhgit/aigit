@@ -180,3 +180,4 @@
 178. `advance` 带 `base`：中心的主干已经不在它后面（中间被 git 退回过）报 `rewound`，不动；主干在它后面又走了几步，照常并。
 179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算落地：手写的算外来提交（`main_advanced.external`），没有 `landed`，排着的请求不动；那一版后来记进中心时才记成落地、说 `landed`。
 180. `aigit.landHere` 是 `false` 的中心不推进主干：hook 都放行的请求也停在一边等、说明为什么，`{"op":"main"}` 的 `lands` 是 `false`；用 `advance`（`landings: true`）跟上落了这一版的主干时记成已落地。
+181. `aigit hold --key <k> --for <秒>` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以同时占、各放各的；`--release` 放开、到时自动放开之后照常并进来。`--list` 只看不占。

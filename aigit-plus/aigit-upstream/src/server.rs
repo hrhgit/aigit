@@ -92,7 +92,11 @@ impl Server {
         let answer = match op {
             "hello" => self.hello(req),
             "main_in" => match req["commit"].as_str() {
-                Some(c) => self.main_in(c, req["machine"].as_str().unwrap_or("")),
+                Some(c) => self.main_in(
+                    c,
+                    req["machine"].as_str().unwrap_or(""),
+                    req["base"].as_str(),
+                ),
                 None => Ok(fail("usage", "main_in 要写 commit")),
             },
             "mail" => self.mail(req["machine"].as_str().unwrap_or("")),
@@ -277,123 +281,84 @@ impl Server {
         Ok(None)
     }
 
-    /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。
-    /// 主干包含它时什么也不做；主干在它的第一父提交线上就直接前进；不然做一个合并
-    /// 提交，第一个父提交是主干，这样第一父提交线上的落地记录不变。冲突、带落地说明行
-    /// 或带着服务器曾被 git 退回掉的提交时不动。
-    pub fn main_in(&self, commit: &str, machine: &str) -> Result<Value> {
+    /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。并的规则是内核的
+    /// `advance`（`docs/core/main-branch.md`）：带着本机看到的服务器主干 `base`，服务器主干
+    /// 中间被退回过就不收；主干在它的第一父提交线上就直接前进，不然做一个第一父提交是主干的
+    /// 合并提交；冲突、带落地说明行时不动。这里只多查一样内核不知道的：带着服务器曾被 git
+    /// 退回掉的提交（`rewound_tips`）时不收。
+    pub fn main_in(&self, commit: &str, machine: &str, base: Option<&str>) -> Result<Value> {
         let Some(commit) = self.run.rev(commit)? else {
             return Ok(fail("not_found", format!("服务器上找不到提交 {commit}")));
         };
         // 先让中心核对一次主干，确保刚发生的 git 退回已经记成 `main_advanced(rewritten=true)`。
         let _ = self.run.request(&json!({"op": "main"}));
-        let initial_main = self.main_commit()?;
-        let st = self.sync_rewound(&initial_main)?;
-        for _ in 0..5 {
-            let main = self.main_commit()?;
-            if self.run.is_ancestor(&commit, &main)? {
-                return Ok(json!({"ok": true, "main": main, "merged": false}));
-            }
-            if let Some(tip) = self.carries_rewound(&st, &commit, &main)? {
-                let short = aigit_plugin_kit::short_id;
-                let text = format!(
-                    "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
-                     要跟服务器：在本机运行 aigit upstream reset",
-                    short(&tip),
-                    short(&main),
-                    short(&commit)
-                );
-                let mut v = fail("rewound", text);
-                v["data"] = json!({"dropped": tip, "main": main});
-                return Ok(v);
-            }
-            let marked = crate::mainline::landing_lines(&self.run, &main, &commit)?;
-            if !marked.is_empty() {
-                let short: Vec<&str> = marked
-                    .iter()
-                    .map(|c| aigit_plugin_kit::short_id(c))
+        let main = self.main_commit()?;
+        let st = self.sync_rewound(&main)?;
+        let short = aigit_plugin_kit::short_id;
+        if !self.run.is_ancestor(&commit, &main)?
+            && let Some(tip) = self.carries_rewound(&st, &commit, &main)?
+        {
+            let text = format!(
+                "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
+                 要跟服务器：在本机运行 aigit upstream reset",
+                short(&tip),
+                short(&main),
+                short(&commit)
+            );
+            let mut v = fail("rewound", text);
+            v["data"] = json!({"dropped": tip, "main": main});
+            return Ok(v);
+        }
+        let author = self
+            .run
+            .git_ok(&["log", "-1", "--format=%an%x00%ae", &commit])?;
+        let (name, email) = author.split_once('\0').unwrap_or(("aigit-upstream", ""));
+        let mut req = json!({
+            "op": "advance", "commit": commit, "merge": true,
+            "message": format!("aigit-upstream: 并入机器 {machine} 的 main 分支上的提交"),
+            "who": {"name": name, "email": email},
+        });
+        if let Some(base) = base {
+            req["base"] = json!(base);
+        }
+        let said = self.run.request(&req);
+        if said["ok"] == true {
+            let new = said["main"].as_str().unwrap_or(&main).to_string();
+            let _ = st.set_meta(LAST_MAIN, &new);
+            // `main` 分支跟上。
+            let _ = self.run.request(&json!({"op": "main"}));
+            let merged = said["advanced"] == true;
+            return Ok(json!({"ok": true, "main": new, "merged": merged}));
+        }
+        let data = &said["data"];
+        let text = match said["error"].as_str().unwrap_or("") {
+            "rewound" => format!(
+                "本机看到的服务器主干 {} 已经被退回掉了（现在是 {}），不收，免得把退掉的提交送回去。\
+                 要跟服务器：在本机运行 aigit upstream reset",
+                short(base.unwrap_or("")),
+                short(data["main"].as_str().unwrap_or(""))
+            ),
+            "landing_outside" => {
+                let marked: Vec<&str> = data["commits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.as_str().map(short))
                     .collect();
-                let text = format!(
+                format!(
                     "本机 main 分支上的提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version 等），落地只能经服务器的队列，不收。\
                      本机中心自己落了地时先 aigit upstream install，再把本机 main 退到服务器的主干、重新请求落地；\
                      手写的说明行改掉提交说明再提交",
-                    short.join("、")
-                );
-                let mut v = fail("landing_outside", text);
-                v["data"] = json!({"commits": marked, "main": main});
-                return Ok(v);
+                    marked.join("、")
+                )
             }
-            let new = if self.run.is_first_parent_ancestor(&main, &commit)? {
-                commit.clone()
-            } else {
-                match self.merge_commit(&main, &commit, machine)? {
-                    Ok(m) => m,
-                    Err(paths) => {
-                        let text = "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge 服务器的主干、解决后提交";
-                        let mut v = fail("conflict", text);
-                        v["data"] = json!({"paths": paths, "main": main});
-                        return Ok(v);
-                    }
-                }
-            };
-            let out = self.run.git(&["update-ref", MAIN_REF, &new, &main])?;
-            if out.code == 0 {
-                let _ = st.set_meta(LAST_MAIN, &new);
-                // 中心认下新主干，main 分支跟上。
-                let said = self.run.request(&json!({"op": "main"}));
-                let main = said["main"].as_str().unwrap_or(&new).to_string();
-                return Ok(json!({"ok": true, "main": main, "merged": true}));
-            }
-        }
-        Ok(fail("busy", "主干一直在动，下次再并"))
-    }
-
-    /// 合并 `main` 和 `other` 的提交；冲突时给出冲突的文件。
-    fn merge_commit(
-        &self,
-        main: &str,
-        other: &str,
-        machine: &str,
-    ) -> Result<std::result::Result<String, Vec<String>>> {
-        let out = self
-            .run
-            .git(&["merge-tree", "--write-tree", "--name-only", main, other])?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut lines = text.lines();
-        let tree = lines.next().unwrap_or("").to_string();
-        match out.code {
-            0 => {}
-            1 => {
-                let paths = lines.take_while(|l| !l.is_empty()).map(String::from);
-                return Ok(Err(paths.collect()));
-            }
-            _ => return crate::err("git", format!("git merge-tree 失败：{}", out.stderr.trim())),
-        }
-        let who = self
-            .run
-            .git_ok(&["log", "-1", "--format=%an%x00%ae", other])?;
-        let (name, email) = who.split_once('\0').unwrap_or(("aigit-upstream", ""));
-        let message = format!("aigit-upstream: 并入机器 {machine} 的 main 分支上的提交");
-        let mut run = self.run.clone();
-        for (k, v) in [
-            ("GIT_AUTHOR_NAME", name),
-            ("GIT_AUTHOR_EMAIL", email),
-            ("GIT_COMMITTER_NAME", name),
-            ("GIT_COMMITTER_EMAIL", email),
-        ] {
-            run.envs.push((k.to_string(), v.to_string()));
-        }
-        let args = [
-            "commit-tree",
-            &tree,
-            "-p",
-            main,
-            "-p",
-            other,
-            "-m",
-            &message,
-        ];
-        Ok(Ok(run.git_ok(&args)?))
+            "conflict" => "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge 服务器的主干、解决后提交".to_string(),
+            "main_moved" => return Ok(fail("busy", "主干一直在动，下次再并")),
+            _ => return Ok(said),
+        };
+        let mut v = fail(said["error"].as_str().unwrap_or(""), text);
+        v["data"] = data.clone();
+        Ok(v)
     }
 
     /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回。

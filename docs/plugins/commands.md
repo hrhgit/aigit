@@ -34,10 +34,11 @@
 | `aigit request`，`{"op":"enqueue",…,"files":3}` | 请求落地，落地提交第一行列出这次落地让主干变了的文件，最多 3 个 |
 | `aigit request`，`{"op":"enqueue",…,"request_id":"…"}` | 请求落地。一个改动只有一条在排的请求：比在排的或已经落了的版本旧，报 `replaced`（`data` 里是更新的那一版 `version`，和排着的请求号 `by` 或那次落地 `landed`）。带的请求号存进排队记录，回答、`aigit queue --json`、`show` 的 `queue` 里的 `request_id` 就是它，没带的是 `null`；撤回和退回也一样 |
 | `aigit request`，`{"op":"advance","commit":…,"base":…,"merge":…,"landings":…}` | 把别处用 git 做的提交并进主干：带调用方看到的主干 `base`，主干被退回过就报 `rewound`；要合并写 `merge: true`；带落地说明行的报 `landing_outside`，跟着会落地的中心走时写 `landings: true`（见 `docs/core/main-branch.md`）。不要自己 `git update-ref refs/aigit/main` |
+| `aigit -C <目录> hold --key <名字> --for <秒> --json` | 占着这个目录一阵：这期间主干的新内容不自动并进来，到时自动放开；`--release` 提前放开，`--list` 看谁在占。回答有 `dir`、`held`、`holds`（每项 `key`、`until`、`left`）。后台在用目录时用它，不用自己起进程拿锁（见 `docs/core/workdir.md`） |
 | `aigit request`，`{"op":"revert","to":…,"upto":…}` | 把主干退回到 `to`。带了 `upto`（你看到的主干）而中心的主干已经不是它，报 `main_moved`（`data` 里有 `upto`、`main`），什么也不排 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |
 | `aigit request --stream` | 一行一个请求、一行一个回答，读到标准输入结束才退出。要连着问很多句时只起一个 aigit |
 
 运行 aigit 时用环境变量 `AIGIT_EXE` 里的那个程序：它就是叫起你的那个 aigit，不依赖 PATH 上有没有、是不是同一个版本。
 
-用 Rust 写的插件可以直接用 `aigit-plugin-kit` 的 `center`：`request`、`latest_open`、`last_event`、`events`、`queue_wait`，和开着的 `Stream`；登记用 `aigit::set_points`。
+用 Rust 写的插件可以直接用 `aigit-plugin-kit` 的 `center`：`request`、`answer`（失败时把错误码、`message`、`data` 原样交回，`Refused`）、`advance`、`latest_open`、`last_event`、`events`、`queue_wait`，和开着的 `Stream`；登记用 `aigit::set_points`，占目录用 `aigit::hold`，`pre-land` 的回答用 `aigit::pre_land_answer` 拼。

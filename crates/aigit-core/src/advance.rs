@@ -10,7 +10,9 @@
 //!   was put back since: the commits would bring back what was taken out,
 //!   so it is refused (`rewound`), and nothing moves.
 //! - Main moves forward along its first-parent line: to the commit itself
-//!   when main is its first-parent ancestor; else, asked to (`merge`), to a
+//!   when main is its first-parent ancestor (following a center that lands,
+//!   `landings: true`: any ancestor, its main is taken as it is); else,
+//!   asked to (`merge`), to a
 //!   merge commit whose first parent is main, made by the one merge rule
 //!   (`merges.rs`). So the landings on the first-parent line stay as they
 //!   are. A conflict is refused with the files (`conflict`).
@@ -66,10 +68,15 @@ pub(crate) fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         if !ask.landings {
             outside_only(store, &main, &commit)?;
         }
-        let line = store.git.log_first_parent(Some(&main), &commit)?;
-        let continues = line
-            .first()
-            .is_some_and(|c| c.parent.as_deref() == Some(main.as_str()));
+        // Following a center that lands, its main is taken as it is: its
+        // first-parent line is the one that counts.
+        let continues = if ask.landings {
+            store.git.is_ancestor(&main, &commit)?
+        } else {
+            let line = store.git.log_first_parent(Some(&main), &commit)?;
+            line.first()
+                .is_some_and(|c| c.parent.as_deref() == Some(main.as_str()))
+        };
         let new = if continues {
             commit.clone()
         } else if ask.merge {

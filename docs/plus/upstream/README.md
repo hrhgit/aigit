@@ -105,9 +105,9 @@
 - “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
 - 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
-- 本机取消一个已经送上去的请求，内核先在本机说“已取消”，之后才转给服务器；服务器已经在落时取消不了，只能报警（`gaps.md` 第 4 条）。要本机等服务器答复再说，内核得在取消时也问插件。
-- 本机不落地靠的是 `aigit.preLand` 的最后一个是 `aigit-upstream`；没配好时本机中心照样落地，只报警、服务器不收这样的落地（`gaps.md` 第 7 条）。更硬的保证要内核有一个“这个中心不推进主干”的开关。
-- 服务器 `main_in` 并入本机 `main` 分支的提交和本机 `follow_main` 仍直接调 `git merge-tree`/`git update-ref` 再补 `{"op":"main"}`，等内核补齐通用主干推进接口后改走内核；`serve` 转发请求仍每句起一次 `aigit request`；内核已有 `aigit request --stream`（`aigit-plugin-kit` 的 `center::Stream`），`serve` 还没改用。
+- 本机取消一个已经送上去的请求，内核先在本机说“已取消”，之后才转给服务器；服务器已经在落时取消不了，只能报警（`gaps.md` 第 4 条）。内核已经能在取消时先问插件（`pre-land` 的回答带 `ask_cancel`，见 `docs/plugins/pre-land.md`），这里还没改用。
+- 本机不落地靠的是 `aigit.preLand` 的最后一个是 `aigit-upstream`；没配好时本机中心照样落地，只报警、服务器不收这样的落地（`gaps.md` 第 7 条）。内核已经有“这个中心不推进主干”的开关（`aigit.landHere false`，见 `docs/core/main-branch.md`），`aigit upstream install` 还没设它。
+- `serve` 转发请求仍每句起一次 `aigit request`；内核已有 `aigit request --stream`（`aigit-plugin-kit` 的 `center::Stream`），`serve` 还没改用。
 
 ## 现在不做的
 

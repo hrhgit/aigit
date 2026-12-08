@@ -20,8 +20,76 @@ fn code(said: &Value) -> &'static str {
         Some("rejected") => "rejected",
         Some("canceled") => "canceled",
         Some("git") => "git",
+        Some("plugin_not_found") => "plugin_not_found",
+        Some("cancel_refused") => "cancel_refused",
+        Some("cancel_pending") => "cancel_pending",
         _ => "aigit",
     }
+}
+
+/// 中心不照办时的回答：错误码、给人看的话和 `data`，原样给出，调用方按错误码分开处理
+/// （`answer`）。
+#[derive(Debug, Clone)]
+pub struct Refused {
+    pub code: String,
+    pub message: String,
+    pub data: Value,
+}
+
+/// 在 `cwd` 里发一个请求：照办了是 `Ok(Ok(回答))`；中心不照办（`ok: false`）是
+/// `Ok(Err(Refused))`，错误码和 `data` 都在；连 aigit 都没跑成、回答不是 JSON 才是 `Err`。
+/// 要按错误码分开处理的请求（`advance` 的 `rewound`、`conflict`，取消的
+/// `cancel_pending`）用它，不用 `request`。
+pub fn answer(cwd: &Path, req: &Value) -> Result<std::result::Result<Value, Refused>> {
+    let input = req.to_string();
+    let Some(out) = crate::aigit::run(cwd, &["request"], Some(input.as_bytes())) else {
+        return crate::err("aigit", "没能运行 aigit request");
+    };
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if said["ok"] == Value::Bool(false) && said["error"].is_string() {
+        return Ok(Err(Refused {
+            code: said["error"].as_str().unwrap_or("").to_string(),
+            message: said["message"].as_str().unwrap_or("").to_string(),
+            data: said["data"].clone(),
+        }));
+    }
+    checked(said, "aigit request", &out.stderr).map(Ok)
+}
+
+/// 把别处用 git 做的提交并进主干（`{"op":"advance"}`，见 `docs/core/main-branch.md`）。
+#[derive(Debug, Clone, Default)]
+pub struct Advance<'a> {
+    /// 要并进来的提交，要已经在这个仓库里。
+    pub commit: &'a str,
+    /// 调用方看到的主干：中心的主干已经不在它后面（被退回过）就不并，错误码 `rewound`。
+    pub base: Option<&'a str>,
+    /// 分开了做合并提交（第一个父提交是主干）；不写时分开了报 `not_fast_forward`。
+    pub merge: bool,
+    /// 跟着一个会落地的中心走：新来的提交可以带落地说明行。不写时带了报 `landing_outside`。
+    pub landings: bool,
+    /// 合并提交的说明。
+    pub message: Option<&'a str>,
+    /// 请求号：重发取回同一个回答。
+    pub request_id: Option<&'a str>,
+}
+
+/// 发 `advance`。回答有 `main`、`from`、`advanced`、`merged`；不并时的错误码有
+/// `rewound`、`not_fast_forward`、`conflict`（`data.paths`）、`landing_outside`
+/// （`data.commits`）、`unrelated`、`main_moved`。
+pub fn advance(cwd: &Path, ask: &Advance) -> Result<std::result::Result<Value, Refused>> {
+    let mut req = json!({
+        "op": "advance", "commit": ask.commit, "merge": ask.merge, "landings": ask.landings,
+    });
+    for (key, value) in [
+        ("base", ask.base),
+        ("message", ask.message),
+        ("request_id", ask.request_id),
+    ] {
+        if let Some(value) = value {
+            req[key] = json!(value);
+        }
+    }
+    answer(cwd, &req)
 }
 
 /// 一个回答：`ok` 不是 false 的原样给出，是 false 的变成错误（带它的 `message`）。

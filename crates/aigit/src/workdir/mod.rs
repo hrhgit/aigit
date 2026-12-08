@@ -4,6 +4,7 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
+pub mod hold;
 mod index;
 mod origin;
 mod paths;
@@ -201,8 +202,9 @@ impl WorkDir {
         Ok(WorkDir::held(store, root, gitdir, lock))
     }
 
-    /// The same, unless a command is at work in that directory: one is
-    /// running there, or one waits there for its landing (`pause`). Then `None`.
+    /// The same, unless someone is at work in that directory: a command is
+    /// running there, one waits there for its landing (`pause`), or a hold
+    /// has not run out (`aigit hold`). Then `None`.
     pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
         let (root, gitdir) = WorkDir::find(store, start)?;
         let lock = lock_at(&gitdir.join(LOCK))?;
@@ -214,6 +216,10 @@ impl WorkDir {
         if let Ok(waiting) = File::open(gitdir.join(WAIT))
             && !try_take(&waiting)?
         {
+            return Ok(None);
+        }
+        // Someone at work here who is not a command of ours (`hold.rs`).
+        if hold::held(&gitdir) {
             return Ok(None);
         }
         Ok(Some(WorkDir::held(store, root, gitdir, lock)))

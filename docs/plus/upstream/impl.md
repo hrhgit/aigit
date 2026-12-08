@@ -5,7 +5,7 @@
 | `op` | 做什么 |
 |---|---|
 | `hello` | 连上。带 `machine`（本机中心的机器号）、`since`（读到服务器的第几个事件；新机首次同步传 `null`）和 `site`（`<主机名>:<仓库路径>`，用于发现拷贝 `.git/aigit/state.db` 的两机同号）。若与服务器同号或同一 `machine` 已被另一 `site` 占用，拒绝并报 `duplicate_machine`。回答 `protocol`（现在是 1）、服务器当前主干 `main`、合并规则指纹 `merge_rules`、`last_event`、服务器机器号 `server_machine` 和信箱标识 `mail_box` |
-| `main_in` | 本机主干有服务器没有的提交（先推到服务器的 `refs/aigit/upstream/in/<机器号>`）：先核对并记住服务器被 git 退回掉的旧主干 tip（存在 `upstream/server.db`），若新来的提交带着被退掉的提交（用 `git merge-base --all` 核对全部极大公共祖先）一律不动、回答 `rewound`。服务器主干在它的第一父提交线上就直接前进；不然做一个合并提交，第一个父提交是服务器主干（第一父提交线上的落地记录不变），带着读到的旧位置移动主干，再让中心认下、`main` 分支跟上。冲突时不动，回答 `conflict` 和冲突的文件。新来的提交按原始提交说明（`%B`）最后一段检查，有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的一律不动，回答 `landing_outside` 和这些提交（`gaps.md` 第 7、8、9 条） |
+| `main_in` | 本机主干有服务器没有的提交（先推到服务器的 `refs/aigit/upstream/in/<机器号>`）：先核对并记住服务器被 git 退回掉的旧主干 tip（存在 `upstream/server.db`），若新来的提交带着被退掉的提交（用 `git merge-base --all` 核对全部极大公共祖先）一律不动、回答 `rewound`。然后交给服务器中心的 `advance`（`merge: true`，`base` 是本机见过的服务器主干，作者记成送来的那台机器）：服务器主干在它的第一父提交线上就直接前进，不然做第一父提交是服务器主干的合并提交；冲突时不动，回答 `conflict` 和冲突的文件；带落地说明行的回答 `landing_outside` 和这些提交；`base` 之后服务器主干被退回过回答 `rewound`；主干一直在动回答 `busy`（`gaps.md` 第 7、8、9 条）。本机 `follow_main` 也走本机中心的 `advance`（`landings: true`，`base` 是本机主干） |
 | `mail` | 给 `machine` 的、还没回报的信（`new` 与 `taken`），附带 `mail_box` 标识 |
 | `mail_take` | 执行信前先向服务器原子把 `new` 标为 `taken` 并记随机 `claim` 口令（校验 `mail_box`）：同口令重试放行、不同口令返回 `taken: false`（扛住客户端 `state.db` 丢失不重跑） |
 | `mail_done` | 回报一封信（校验 `mail_box`）：`state` 是 `done`、`failed`、`aborted` 或 `dir_gone`，`result` 是输出 |

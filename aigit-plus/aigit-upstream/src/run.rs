@@ -108,22 +108,6 @@ impl Runner {
             _ => crate::err("git", format!("git merge-base 失败：{}", out.stderr.trim())),
         }
     }
-
-    /// `a` 在不在 `b` 的第一父提交线上（`a` 是 `b` 也算）。
-    pub fn is_first_parent_ancestor(&self, a: &str, b: &str) -> Result<bool> {
-        if a == b {
-            return Ok(true);
-        }
-        let range = format!("{a}..{b}");
-        let out = self.git(&["rev-list", "--first-parent", "--parents", &range])?;
-        if out.code != 0 {
-            return crate::err("git", format!("git rev-list 失败：{}", out.stderr.trim()));
-        }
-        Ok(out
-            .text()
-            .lines()
-            .any(|line| line.split_whitespace().nth(1) == Some(a)))
-    }
 }
 
 /// aigit 的输出读成 JSON；读不出来时说出它的标准错误。
