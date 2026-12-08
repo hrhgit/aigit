@@ -68,7 +68,9 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    hold::ensure(&call.place.data(), &locked.state);
+    let needs_hold = locked.state.session.background.is_some();
+    drop(locked);
+    hold::ensure(&call.place, needs_hold);
     reply
 }
 
@@ -93,7 +95,8 @@ fn before_tool_background(host: &dyn Host, event: &HookEvent) {
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    hold::ensure(&place.data(), &locked.state);
+    drop(locked);
+    hold::ensure(&place, true);
 }
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions:
@@ -185,6 +188,9 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// also looks at the directory (a commit made between turns is not the
 /// agent's).
 fn due(call: &Call, state: &mut DirState) -> Reply {
+    if call.event.subagent.is_none() {
+        state.session.clear_provisional_background();
+    }
     if call.event.moment == Moment::BeforeModel && call.event.subagent.is_none() {
         state.landing.model_step = state.landing.model_step.saturating_add(1);
     }
@@ -213,8 +219,10 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         return Reply::Nothing;
     };
     let agent = agent_of(call.event);
-    if tool.background {
+    if tool.background && tool.ok != Some(false) {
         state.session.mark_background_confirmed(now());
+    } else {
+        state.session.clear_provisional_background();
     }
     // Read only when a rule needs it: most steps need none, and reading
     // starts a git.
@@ -236,12 +244,14 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .and_then(|look| record::head_of(&call.place, look));
     let (mut look, fast_head) =
         resolve_after_tool_look(call, state, &step, &reads, head.as_deref());
-    // Signal 4: written into a new place. Land the version from before, except
-    // when this batch is still being written inside the same model step
-    // (`PreInvocation` / `BeforeModel` parallel multi-file edit).
+    let bg_active = hold::background_active(&call.place.data(), state);
+    // Signal 4: written into a new place. Paused while background work is
+    // active (S-09), and when this batch is still being written inside the same
+    // model step (`PreInvocation` / `BeforeModel` parallel multi-file edit).
     let same_model_step =
         state.landing.model_step > 0 && state.landing.model_step == state.landing.batch_step;
-    let new_place = !same_model_step
+    let new_place = !bg_active
+        && !same_model_step
         && step
             .writes
             .iter()
@@ -254,9 +264,20 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         blocked = land(call, state, look, before, "new_place", None) == Landing::Blocked;
     }
     count_step(state, &step);
-    let (signal, commit_subject) =
-        landing_signal(call, state, tool, &step, head.as_deref(), blocked, config);
+    let (signal, commit_subject) = landing_signal(
+        call,
+        state,
+        tool,
+        &step,
+        head.as_deref(),
+        blocked,
+        bg_active,
+        config,
+    );
     if let Some(signal) = signal {
+        if signal == "idle" {
+            state.landing.idle_steps = 0;
+        }
         if look.is_none() {
             look = call.aigit.status().ok().map(|v| Look::from(&v));
             if let Some(fresh) = &look {
@@ -335,6 +356,7 @@ fn resolve_after_tool_look(
 
 /// Signals 2, 3, 5 land the version of this moment; only from a version
 /// this step recorded. One landing moment per step at most is counted.
+#[allow(clippy::too_many_arguments)]
 fn landing_signal<'a>(
     call: &Call,
     state: &DirState,
@@ -342,6 +364,7 @@ fn landing_signal<'a>(
     step: &Step,
     head: Option<&str>,
     blocked: bool,
+    bg_active: bool,
     config: impl Fn() -> &'a Config,
 ) -> (Option<&'static str>, Option<String>) {
     let recorded = step.look.as_ref().filter(|_| !blocked);
@@ -353,6 +376,7 @@ fn landing_signal<'a>(
     } else if recorded.is_some_and(checked) {
         Some("check")
     } else if !blocked
+        && !bg_active
         && !state.landing.batch.is_empty()
         // `idleSteps` is at least 1: no step idle yet needs no settings.
         && state.landing.idle_steps > 0

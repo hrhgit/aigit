@@ -81,13 +81,20 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
     if !s.inbox.words.iter().any(|w| !w.done()) {
         return Vec::new();
     }
-    let dormant_caught_up = s.session.ended.is_some()
-        || (s.session.idle.is_some()
-            && !s.has_unlanded_work()
-            && s.landing.batch.is_empty()
-            && s.landing.requests.is_empty()
-            && s.repo.main_conflict.is_none());
+    let has_caught_up = s
+        .inbox
+        .words
+        .iter()
+        .any(|w| !w.done() && w.from == CORE && w.key == CAUGHT_UP);
     let t = now();
+    let no_active_work =
+        !s.has_unlanded_work() && s.landing.requests.is_empty() && s.repo.main_conflict.is_none();
+    let dormant_caught_up = has_caught_up
+        && (s.session.ended.is_some()
+            || !Path::new(&s.dir).is_dir()
+            || (no_active_work
+                && (s.session.idle.is_some()
+                    || t.saturating_sub(s.session.last_hook) >= config().alarm_after)));
     let wait = if s.inbox.words.iter().any(|w| s.awaits(w)) {
         config().wait
     } else {
@@ -130,7 +137,7 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
         .collect();
     let unfinished = held.iter().any(|p| p["todo"] == true)
-        || !s.landing.batch.is_empty()
+        || s.has_unlanded_work()
         || !s.landing.requests.is_empty()
         || s.repo.main_conflict.is_some();
     if let Some(ended) = s.session.ended

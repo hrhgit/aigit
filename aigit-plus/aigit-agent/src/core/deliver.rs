@@ -10,11 +10,12 @@
 use super::caught_up::caught_up;
 use super::conflict;
 use super::look::Look;
+use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
+use super::record;
 use super::run::{Aigit, now};
 use super::state::DirState;
-use super::timing;
 use super::word::{TELL, Word, path_matches};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
@@ -25,9 +26,10 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) 
     if look.main.is_some() {
         state.repo.main = look.main.clone();
     }
+    outcome::results(state, aigit, Some(look));
+    record::switch(state, look);
     conflict::track_main(state, look);
     caught_up(state, place, look);
-    timing::results(state, aigit, Some(look));
     state.inbox.stirred = None;
 }
 

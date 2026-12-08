@@ -43,11 +43,19 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -
     }
     let Ok(out) = aigit.publish(paths.as_deref().unwrap_or(&[])) else {
         // In the middle of a git merge and the like: nothing recorded now.
-        step.touched = paths.is_none() || !step.writes.is_empty();
+        if tool.ok != Some(false) {
+            step.touched = paths.is_none() || !step.writes.is_empty();
+        }
         return step;
     };
     let look = Look::from(&out);
     step.before = before(state, &look);
+    if tool.ok == Some(false) && paths.is_some() && look.published.is_none() {
+        // A file-writing tool that failed without changing disk wrote nothing (S-10).
+        step.writes.clear();
+        step.look = Some(look);
+        return step;
+    }
     step.files = match paths {
         Some(_) => step.writes.clone(),
         None => changed(state, place, &look, step.before.as_deref()),
@@ -191,15 +199,12 @@ fn is_catch_up_merge(parents: &str, subject: &str) -> bool {
 }
 
 /// The directory works on another change now (the old one landed or was
-/// closed): what was written for the old one is not waiting any more.
+/// closed): clear every field scoped to the previous change via `close_change`.
 pub fn switch(state: &mut DirState, look: &Look) {
     if look.change != state.repo.change {
-        state.landing.batch.clear();
-        state.landing.batch_step = 0;
-        state.landing.idle_steps = 0;
-        state.landing.last_rejected = None;
-        state.landing.landed_version = None;
-        state.clear_alarm("land_env");
+        if state.repo.change.is_some() {
+            state.close_change();
+        }
         state.repo.change = look.change.clone();
     }
 }

@@ -7,12 +7,12 @@
 
 use super::conflict;
 use super::look::strings;
+use super::outcome::{self, EntryOutcome};
 use super::run::{Aigit, git, now};
 use super::state::{self, DirState};
-use super::timing;
 use super::word::{CORE, Word};
 use super::{wake, words};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ pub fn on_event() -> i32 {
     // `stirred` or emit permanent phantom `waiting` alarms.
     prune_missing(&data);
 
-    let (targets, change_dirs) = resolve_targets(&data, &cwd, &events);
+    let (targets, change_dirs, current_open) = resolve_targets(&data, &cwd, &events);
     let mut wake_dirs = Vec::new();
     for dir in targets {
         if !Path::new(&dir).is_dir() {
@@ -64,7 +64,13 @@ pub fn on_event() -> i32 {
         };
         locked.state.inbox.stirred.get_or_insert(now());
         locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);
-        apply_events(&mut locked.state, &dir, &events, &change_dirs);
+        apply_events(
+            &mut locked.state,
+            &dir,
+            &events,
+            &change_dirs,
+            &current_open,
+        );
         if wake::may_wake(&locked.state) {
             wake_dirs.push(dir);
         }
@@ -86,6 +92,7 @@ fn apply_events(
     dir: &str,
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
+    current_open: &HashMap<String, Option<String>>,
 ) {
     let mut max_seq = state.inbox.event_seq;
     for ev in events {
@@ -96,7 +103,7 @@ fn apply_events(
         if seq > max_seq {
             max_seq = seq;
         }
-        apply_one(state, dir, ev, change_dirs);
+        apply_one(state, dir, ev, change_dirs, current_open);
     }
     state.inbox.event_seq = max_seq;
 }
@@ -106,6 +113,7 @@ fn apply_one(
     dir: &str,
     ev: &Value,
     change_dirs: &HashMap<String, BTreeSet<String>>,
+    current_open: &HashMap<String, Option<String>>,
 ) {
     let kind = ev["kind"].as_str().unwrap_or("");
     let change = ev["change"].as_str();
@@ -128,39 +136,54 @@ fn apply_one(
                 state.repo.main = Some(main.to_string());
             }
             if mine {
-                if let Some(id) = entry {
-                    state.landing.handled_entry = state.landing.handled_entry.max(id);
-                }
-                apply_landed(state, change, data["version"].as_str());
+                outcome::apply_entry_outcome(
+                    state,
+                    entry,
+                    EntryOutcome::Landed {
+                        version: data["version"].as_str(),
+                    },
+                    |_| Vec::new(),
+                    false,
+                );
             }
         }
         "noop" if mine => {
-            if let Some(id) = entry {
-                state.landing.handled_entry = state.landing.handled_entry.max(id);
-                state.landing.requests.retain(|r| r.entry != id);
-                state.withdraw(CORE, &timing::queue_alarm_key(id));
-            }
+            outcome::apply_entry_outcome(
+                state,
+                entry,
+                EntryOutcome::Noop {
+                    version: data["version"].as_str(),
+                },
+                |_| Vec::new(),
+                false,
+            );
         }
         "rejected" | "canceled" if mine => {
-            if let Some(id) = entry {
-                state.landing.handled_entry = state.landing.handled_entry.max(id);
-                state.withdraw(CORE, &timing::queue_alarm_key(id));
-                if let Some(pos) = state.landing.requests.iter().position(|r| r.entry == id) {
-                    let req = state.landing.requests.remove(pos);
-                    let reason_code = data["reason"].as_str().unwrap_or("");
-                    let reason_text = timing::why(data);
-                    let entry_main = data["detail"]["main"].as_str();
-                    timing::handle_terminal_failure(
-                        state,
-                        &req,
-                        kind,
-                        reason_code,
-                        &reason_text,
-                        entry_main,
-                        false,
-                    );
+            let version = data["version"].as_str();
+            let reason_code = data["reason"].as_str().unwrap_or("");
+            let why_text = outcome::why(data);
+            let entry_main = data["detail"]["main"].as_str();
+            let res = if kind == "rejected" {
+                EntryOutcome::Rejected {
+                    version,
+                    reason_code,
+                    why_text: &why_text,
+                    main_commit: entry_main,
                 }
-            }
+            } else {
+                EntryOutcome::Canceled {
+                    version,
+                    reason_code,
+                    why_text: &why_text,
+                }
+            };
+            outcome::apply_entry_outcome(
+                state,
+                entry,
+                res,
+                |ver| version_files(Path::new(dir), ver),
+                false,
+            );
         }
         "conflict_found" if mine && data["with"].is_null() => {
             if state.repo.change.is_none() || state.repo.change.as_deref() == change {
@@ -173,7 +196,11 @@ fn apply_one(
             }
         }
         "closed" => {
-            if change.is_some() && state.repo.change.as_deref() == change {
+            let same_change = change.is_some() && state.repo.change.as_deref() == change;
+            let dir_clean = mine
+                && (state.repo.change.is_none()
+                    || current_open.get(dir).is_some_and(Option::is_none));
+            if same_change || dir_clean {
                 state.close_change();
             }
         }
@@ -193,28 +220,6 @@ fn apply_one(
             }
         }
         _ => {}
-    }
-}
-
-fn apply_landed(state: &mut DirState, change: Option<&str>, version: Option<&str>) {
-    let mut matched = Vec::new();
-    if let Some(ver) = version {
-        state.landing.requests.retain(|r| {
-            if r.version == ver {
-                matched.push(r.entry);
-                false
-            } else {
-                true
-            }
-        });
-    }
-    timing::clear_landing_failures(state);
-    if !matched.is_empty() {
-        for id in matched {
-            state.withdraw(CORE, &timing::queue_alarm_key(id));
-        }
-    } else if change.is_some() && state.repo.change.as_deref() == change {
-        timing::withdraw_queue_alarms(state);
     }
 }
 
@@ -243,7 +248,7 @@ fn apply_queue_alarm(state: &mut DirState, dir: &str, change: &str, entry: i64, 
         .map(|r| r.files.clone())
         .unwrap_or_else(|| version_files(Path::new(dir), version));
     let text = words::queue_alarm(change, entry, waited, qstate, ahead, by, message);
-    let word = Word::new(CORE, &timing::queue_alarm_key(entry), true, paths, text);
+    let word = Word::new(CORE, &outcome::queue_alarm_key(entry), true, paths, text);
     state.put(word, false);
 }
 
@@ -344,13 +349,19 @@ fn prune_missing(data: &Path) {
     }
 }
 
-/// Resolve which existing directories the batch concerns, and map each
-/// referenced change id to its known work directory(s).
+/// Resolve which existing directories the batch concerns, map each referenced
+/// change id to its known work directory(s), and record each directory's
+/// currently open change when `aigit dirs` was queried.
+#[allow(clippy::type_complexity)]
 fn resolve_targets(
     data: &Path,
     cwd: &Path,
     events: &[Value],
-) -> (Vec<String>, HashMap<String, BTreeSet<String>>) {
+) -> (
+    Vec<String>,
+    HashMap<String, BTreeSet<String>>,
+    HashMap<String, Option<String>>,
+) {
     let known: Vec<DirState> = state::all(data)
         .into_iter()
         .filter(|s| Path::new(&s.dir).is_dir())
@@ -362,6 +373,7 @@ fn resolve_targets(
         .collect();
     let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
+    let mut current_open: HashMap<String, Option<String>> = HashMap::new();
     for s in &known {
         if let Some(c) = &s.repo.change {
             change_dirs
@@ -400,31 +412,37 @@ fn resolve_targets(
         }
     }
 
-    // A change no state file has seen yet: ask aigit once which directory it is in.
-    if changes.iter().any(|c| !change_dirs.contains_key(c))
-        && let Ok(out) = Aigit::new(cwd).json(&["dirs"])
-    {
-        for d in out["dirs"].as_array().into_iter().flatten() {
-            let (Some(dir), Some(change)) = (d["dir"].as_str(), d["change"].as_str()) else {
-                continue;
-            };
-            if !changes.contains(change) {
-                continue;
+    // Any change no state file has seen yet: ask aigit once for open dirs, then
+    // batch-resolve any already-closed changes via `latest` (with `show` fallback).
+    if changes.iter().any(|c| !change_dirs.contains_key(c)) {
+        let aigit = Aigit::new(cwd);
+        if let Ok(out) = aigit.json(&["dirs"]) {
+            for d in out["dirs"].as_array().into_iter().flatten() {
+                let Some(dir) = d["dir"].as_str() else {
+                    continue;
+                };
+                let Some(target_dir) = match_known_dir(dir, &known_dirs, &known_real) else {
+                    continue;
+                };
+                let open_change = d["change"].as_str().map(str::to_string);
+                if let Some(c) = open_change.as_deref()
+                    && changes.contains(c)
+                {
+                    change_dirs
+                        .entry(c.to_string())
+                        .or_default()
+                        .insert(target_dir.clone());
+                }
+                current_open.insert(target_dir, open_change);
             }
-            let matched = if known_dirs.contains(dir) {
-                Some(dir.to_string())
-            } else {
-                Path::new(dir)
-                    .canonicalize()
-                    .ok()
-                    .and_then(|real| known_real.get(&real).cloned())
-            };
-            if let Some(target_dir) = matched {
-                change_dirs
-                    .entry(change.to_string())
-                    .or_default()
-                    .insert(target_dir);
-            }
+        }
+        let missing: Vec<&str> = changes
+            .iter()
+            .filter(|c| !change_dirs.contains_key(*c))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            resolve_closed_changes(&aigit, &missing, &known_dirs, &known_real, &mut change_dirs);
         }
     }
 
@@ -444,5 +462,70 @@ fn resolve_targets(
         }
         out
     };
-    (targets.into_iter().collect(), change_dirs)
+    (targets.into_iter().collect(), change_dirs, current_open)
+}
+
+fn match_known_dir(
+    dir: &str,
+    known_dirs: &BTreeSet<&str>,
+    known_real: &HashMap<PathBuf, String>,
+) -> Option<String> {
+    if known_dirs.contains(dir) {
+        Some(dir.to_string())
+    } else {
+        Path::new(dir)
+            .canonicalize()
+            .ok()
+            .and_then(|real| known_real.get(&real).cloned())
+    }
+}
+
+fn origin_path(dir_val: &Value) -> Option<&str> {
+    dir_val["path"]
+        .as_str()
+        .or_else(|| dir_val["dir"].as_str())
+        .or_else(|| dir_val.as_str())
+}
+
+fn resolve_closed_changes(
+    aigit: &Aigit,
+    missing: &[&str],
+    known_dirs: &BTreeSet<&str>,
+    known_real: &HashMap<PathBuf, String>,
+    change_dirs: &mut HashMap<String, BTreeSet<String>>,
+) {
+    match aigit.request(&json!({"op": "latest", "ids": missing})) {
+        Ok(out) => {
+            for item in out["changes"].as_array().into_iter().flatten() {
+                if item["ok"] != true {
+                    continue;
+                }
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                if let Some(path) = origin_path(&item["dir"])
+                    && let Some(target_dir) = match_known_dir(path, known_dirs, known_real)
+                {
+                    change_dirs
+                        .entry(id.to_string())
+                        .or_default()
+                        .insert(target_dir);
+                }
+            }
+        }
+        Err(e) if e.starts_with("usage:") => {
+            for id in missing {
+                if let Ok(out) = aigit.json(&["show", id])
+                    && let Some(path) = origin_path(&out["dir"])
+                    && let Some(target_dir) = match_known_dir(path, known_dirs, known_real)
+                {
+                    change_dirs
+                        .entry((*id).to_string())
+                        .or_default()
+                        .insert(target_dir);
+                }
+            }
+        }
+        Err(_) => {}
+    }
 }
