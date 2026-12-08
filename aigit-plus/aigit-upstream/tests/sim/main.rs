@@ -120,6 +120,62 @@ fn killed_mid_sync_loses_and_repeats_nothing() {
     sim.stabilize();
 }
 
+// 9. 一批改动的最新一版一次问（`latest`）：拿别的机器的改动时，服务器只被问一次
+// `latest`，不按改动一个一个 `show`；送本机改动时本机也一样。落地请求的说明和
+// `files` 照本机那条送上去，服务器上的落地提交列出改了的文件。
+#[test]
+fn a_sync_asks_for_a_batch_at_once() {
+    let mut sim = Sim::new("batch", 2, 5);
+    for k in 0..3 {
+        let dir = sim.w.root.join(format!("alpha-b{k}"));
+        sim.w
+            .ok(&sim.ms[0].repo, &["connect", dir.to_str().unwrap()]);
+        let m = common::Mach {
+            wt: dir,
+            ..sim.ms[0].clone()
+        };
+        sim.w.edit(&m, &format!("f{k}.txt"), 2, &format!("b{k}"));
+    }
+    sim.pass(0, Faults::none(), None).unwrap();
+    let ops = |sim: &Sim| std::mem::take(&mut sim.net.borrow_mut().ops);
+    let up = ops(&sim);
+    assert_eq!(up.iter().filter(|o| *o == "publish").count(), 3, "{up:?}");
+    assert!(!up.iter().any(|o| o == "show"), "{up:?}");
+    sim.pass(1, Faults::none(), None).unwrap();
+    let down = ops(&sim);
+    assert_eq!(
+        down.iter().filter(|o| *o == "latest").count(),
+        1,
+        "{down:?}"
+    );
+    assert!(!down.iter().any(|o| o == "show"), "{down:?}");
+    let imported = sim.w.ok(&sim.ms[1].repo, &["ls"]);
+    assert_eq!(
+        imported["changes"].as_array().unwrap().len(),
+        3,
+        "{imported}"
+    );
+
+    // A landing asked with a message and `files`.
+    let m = sim.ms[0].clone();
+    let v = sim.w.edit(&m, "f3.txt", 2, "landed")["published"].clone();
+    let change = sim.w.change(&m);
+    let req = serde_json::json!({"op": "enqueue", "change": change, "version": v,
+        "message": "alpha", "files": 3});
+    let r = sim.w.aigit_in(&m.wt, &["request"], Some(&req.to_string()));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    sim.w.local_queue_run(&m);
+    sim.pass(0, Faults::none(), None).unwrap();
+    sim.w.server_queue_run();
+    let subject = sim.w.git(
+        &sim.w.server,
+        &["log", "-1", "--format=%s", "refs/aigit/main"],
+    );
+    assert_eq!(subject, "alpha：f3.txt");
+    sim.pass(0, Faults::none(), None).unwrap();
+    sim.check();
+}
+
 // 9. 量一次同步的时间、送和拿的数据量随改动数怎么长。闲着时的一次同步不随
 // 改动数变多；有活时大致跟着改了的改动数走。
 #[test]

@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// 原样转给中心的请求。只读的和本机要用到的写操作；撤回、退回主干这一版不经这里。
-pub const FORWARDED: [&str; 11] = [
-    "publish", "close", "enqueue", "cancel", "entry", "show", "events", "main", "queue", "changes",
-    "status",
+pub const FORWARDED: [&str; 12] = [
+    "publish", "close", "enqueue", "cancel", "entry", "show", "latest", "events", "main", "queue",
+    "changes", "status",
 ];
 
 pub struct Server {

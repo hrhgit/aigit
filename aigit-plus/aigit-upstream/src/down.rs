@@ -1,6 +1,7 @@
 //! 往下拿：服务器的主干、别的机器的改动、给本机目录的信。
 
 use crate::Result;
+use crate::batch;
 use crate::link::{Link, answer};
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::mail::Mail;
@@ -71,47 +72,67 @@ pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     Ok(())
 }
 
-/// 拿进别的机器的改动：最新的一版在本机中心 `publish`，关了的也关掉。
+/// 拿进别的机器的改动：最新的一版在本机中心 `publish`，关了的也关掉。一批
+/// 改动的最新一版只问服务器一次（`latest`），要拿的版本一次拉下来。
 pub fn import(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     let mut count = 0;
-    for change in m.state.dirty("down_dirty")? {
-        let said = link.call(json!({"op": "show", "id": change}))?;
-        let shown = match answer(&said) {
-            Ok(v) => v.clone(),
-            Err(_) => {
-                m.state.clean("down_dirty", &change)?;
+    let me = m.machine_id()?;
+    let dirty = m.state.dirty("down_dirty")?;
+    for chunk in dirty.chunks(batch::MAX) {
+        let mut todo = vec![];
+        for (change, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
+            let theirs = shown["dir"]["machine"]
+                .as_str()
+                .or(shown["version"]["who"]["machine_id"].as_str());
+            if answer(&shown).is_err() || (me.is_some() && theirs == me.as_deref()) {
+                m.state.clean("down_dirty", change)?;
                 continue;
             }
-        };
-        let me = m.machine_id()?;
-        let theirs = shown["dir"]["machine"]
-            .as_str()
-            .or(shown["version"]["who"]["machine_id"].as_str());
-        if me.is_some() && theirs == me.as_deref() {
-            m.state.clean("down_dirty", &change)?;
-            continue;
+            todo.push((change, shown));
         }
-        if import_one(m, link, &change, &shown)? {
-            count += 1;
+        let mut refspecs = vec![];
+        for (change, shown) in &todo {
+            if let Some(v) = to_take(m, change, shown)? {
+                refspecs.push(format!("+refs/aigit/v/{change}/{v}:{}", taken_ref(change)));
+            }
+        }
+        if !refspecs.is_empty() {
+            link.fetch(&refspecs)?;
+        }
+        for (change, shown) in &todo {
+            if import_one(m, change, shown)? {
+                count += 1;
+            }
         }
     }
     Ok(count)
 }
 
-/// 拿进一个改动。拿进来了新版本是 `true`；本机主干还没到它的基线时留着下次再拿。
-fn import_one(m: &mut Machine, link: &mut dyn Link, change: &str, shown: &Value) -> Result<bool> {
+/// 拉下来的版本先放在这里，本机中心 `publish` 之后删掉。
+fn taken_ref(change: &str) -> String {
+    format!("refs/aigit/upstream/v/{change}")
+}
+
+/// 要拿的那一版：比上次拿到的新时。
+fn to_take(m: &Machine, change: &str, shown: &Value) -> Result<Option<String>> {
+    let (had_version, had_seq, _) = m.state.imported(change)?.unwrap_or_default();
+    let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
+    Ok(shown["version"]["commit"]
+        .as_str()
+        .filter(|v| *v != had_version && seq > had_seq)
+        .map(str::to_string))
+}
+
+/// 拿进一个改动（要拿的那一版已经拉下来了）。拿进来了新版本是 `true`；本机
+/// 主干还没到它的基线时留着下次再拿。
+fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
     let had = m.state.imported(change)?;
-    let (had_version, had_seq, had_closed) = had.clone().unwrap_or((String::new(), 0, false));
+    let had_closed = had.as_ref().is_some_and(|h| h.2);
     let mut added = false;
-    let latest = shown["version"]["commit"].as_str();
     let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
     let mut done = true;
-    if let Some(v) = latest
-        && v != had_version
-        && seq > had_seq
-    {
-        let tmp = format!("refs/aigit/upstream/v/{change}");
-        link.fetch(&[format!("+refs/aigit/v/{change}/{v}:{tmp}")])?;
+    if let Some(v) = to_take(m, change, shown)? {
+        let (v, tmp) = (v.as_str(), taken_ref(change));
         let mut req = json!({"op": "publish", "change": change, "commit": v,
             "request_id": format!("down/{v}")});
         if !shown["dir"].is_null() {

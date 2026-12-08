@@ -67,6 +67,8 @@ pub struct Net {
     pub bytes_up: usize,
     pub bytes_down: usize,
     pub log: Vec<String>,
+    /// 每个送到服务器的请求是哪种操作，按先后。
+    pub ops: Vec<String>,
 }
 
 impl Net {
@@ -79,6 +81,7 @@ impl Net {
             bytes_up: 0,
             bytes_down: 0,
             log: vec![],
+            ops: vec![],
         }
     }
 }
@@ -160,6 +163,7 @@ impl Link for FakeLink<'_> {
         let mut net = self.net.borrow_mut();
         net.calls += 1;
         net.bytes_up += req.to_string().len() + 1;
+        net.ops.push(req["op"].as_str().unwrap_or("").to_string());
         let f = net.faults;
         // 早先延迟了的请求，这时候到了（打乱了次序）。
         if !net.late.is_empty() && net.rng.chance(300) {

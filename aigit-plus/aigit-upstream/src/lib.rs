@@ -7,6 +7,7 @@
 //! 测试在一个进程里放服务器那一端和几台机器，之间是一张假网络。
 
 pub mod at;
+pub mod batch;
 pub mod clock;
 pub mod config;
 pub mod daemon;

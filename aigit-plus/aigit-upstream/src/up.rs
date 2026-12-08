@@ -1,6 +1,7 @@
 //! 往上送：本机 `main` 分支上的提交、本机改动最新的一版和关掉、落地请求。
 
 use crate::Result;
+use crate::batch;
 use crate::link::{Link, answer};
 use crate::machine::{LOCAL_SEQ, MACHINE_KEY, Machine, Report};
 use aigit_plugin_kit::git::MAIN_REF;
@@ -79,14 +80,29 @@ pub fn scan(m: &mut Machine) -> Result<()> {
     }
 }
 
-/// 送一个本机改动：最新的一版，关了就也关掉。返回送了几个版本。
+/// 要送上去的那一版（最新的一版，和上次送的不一样时）。
+fn to_send(m: &Machine, change: &str, shown: &Value) -> Result<Option<String>> {
+    let (was, _) = m.state.sent(change)?.unwrap_or_default();
+    Ok(shown["version"]["commit"]
+        .as_str()
+        .filter(|latest| *latest != was && shown["dir"]["gone"].is_boolean())
+        .map(str::to_string))
+}
+
+fn version_ref(change: &str, version: &str) -> String {
+    format!("{version}:refs/aigit/v/{change}/{version}")
+}
+
+/// 送一个本机改动：最新的一版，关了就也关掉。返回送了几个版本。`shown` 是
+/// 本机中心 `latest` 给它的那一项；`pushed`：那一版已经推上去了。
 pub fn send_change(
     m: &mut Machine,
     link: &mut dyn Link,
     change: &str,
+    shown: &Value,
+    pushed: bool,
     report: &mut Report,
 ) -> Result<usize> {
-    let shown = m.run.request(&json!({"op": "show", "id": change}));
     if shown["ok"] != true {
         if shown["error"] == "not_found" {
             m.state.clean("up_dirty", change)?;
@@ -111,7 +127,9 @@ pub fn send_change(
     if let Some(latest) = shown["version"]["commit"].as_str()
         && was != latest
     {
-        link.push(&[format!("{latest}:refs/aigit/v/{change}/{latest}")])?;
+        if !pushed {
+            link.push(&[version_ref(change, latest)])?;
+        }
         for _ in 0..2 {
             let mut req = json!({
                 "op": "publish", "change": change, "commit": latest, "dir": dir,
@@ -130,7 +148,9 @@ pub fn send_change(
                 // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
                 Err((code, _)) if code == "stale" => {
                     let theirs = said["data"]["latest"].as_str().unwrap_or("").to_string();
-                    let ours = shown["all_versions"]
+                    // 少见：`latest` 不带全部版本，这时再问一次本机的 `show`。
+                    let all = m.local(json!({"op": "show", "id": change}))?;
+                    let ours = all["all_versions"]
                         .as_array()
                         .is_some_and(|all| all.iter().any(|v| v["commit"] == json!(theirs)));
                     if !ours || theirs == was {
@@ -167,17 +187,31 @@ fn report_error<T>(said: &Value) -> Result<T> {
     crate::machine::checked(said.clone()).map(|_| unreachable!("checked an error"))
 }
 
-/// 送所有记下的本机改动。一个改动送不上（服务器不收）不挡别的，记一条警报。
+/// 送所有记下的本机改动。一批改动的最新一版只问本机中心一次，要送的版本
+/// 一次推上去。一个改动送不上（服务器不收）不挡别的，记一条警报。
 pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -> Result<usize> {
     let mut count = 0;
-    for change in m.state.dirty("up_dirty")? {
-        match send_change(m, link, &change, report) {
-            Ok(n) => count += n,
-            Err(e) if e.code == "offline" => return Err(e),
-            Err(e) => {
-                let text = format!("改动 {change} 送不上去：{}", e.message);
-                m.state
-                    .alarm(&format!("send:{change}"), &text, aigit_plugin_kit::now())?;
+    let dirty = m.state.dirty("up_dirty")?;
+    for chunk in dirty.chunks(batch::MAX) {
+        let shown = batch::local(m, chunk)?;
+        let mut refspecs = vec![];
+        for (change, item) in chunk.iter().zip(&shown) {
+            if let Some(version) = to_send(m, change, item)? {
+                refspecs.push(version_ref(change, &version));
+            }
+        }
+        if !refspecs.is_empty() {
+            link.push(&refspecs)?;
+        }
+        for (change, item) in chunk.iter().zip(&shown) {
+            match send_change(m, link, change, item, true, report) {
+                Ok(n) => count += n,
+                Err(e) if e.code == "offline" => return Err(e),
+                Err(e) => {
+                    let text = format!("改动 {change} 送不上去：{}", e.message);
+                    m.state
+                        .alarm(&format!("send:{change}"), &text, aigit_plugin_kit::now())?;
+                }
             }
         }
     }
@@ -197,7 +231,8 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
                 LOCAL_SEQ,
                 m.state.seq(LOCAL_SEQ)?,
             )?;
-            send_change(m, link, &r.change, &mut report)?;
+            let shown = batch::local(m, std::slice::from_ref(&r.change))?;
+            send_change(m, link, &r.change, &shown[0], false, &mut report)?;
         }
         if m.state.sent(&r.change)?.map(|s| s.0).as_deref() != Some(r.version.as_str()) {
             let why =
@@ -215,8 +250,12 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
             continue;
         }
         let id = m.machine_id()?.unwrap_or_default();
+        // 说明和要不要列文件照本机那条请求，落地提交在服务器上做。
+        let asked = m.run.request(&json!({"op": "entry", "entry": r.entry}));
         let req = json!({
             "op": "enqueue", "change": r.change, "version": r.version,
+            "message": asked["message"].as_str().unwrap_or(""),
+            "files": asked["files"].as_i64().unwrap_or(0),
             "request_id": format!("up/{id}/{}/{}", r.entry, r.version),
         });
         let said = link.call(req)?;
