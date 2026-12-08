@@ -268,25 +268,18 @@ fn answered(
     candidate: &str,
     candidate_ref: &str,
 ) -> Result<bool> {
-    // Which plugin said so, when it was one and not the file in `hooks/`.
-    let said = |why: &str| {
-        let mut said = json!({"message": why});
-        if !by.is_empty() {
-            said["by"] = json!(by);
-        }
-        said
-    };
     match decision {
         Decision::Canceled => {}
-        Decision::Deny(why) => {
-            let mut detail = said(&why);
+        Decision::Deny(said) => {
+            let mut detail = said.detail(by);
             detail["candidate"] = json!(candidate);
             finish(store, e, "rejected", "hook", detail)?
         }
         // It waits, unless a newer version of its change is in line by now.
-        Decision::Pending(why) => store.write(|db| {
-            if back_in_line(db, e.id, &["asking"], To::Waiting(&said(&why)))? {
-                let mut data = said(&why);
+        Decision::Pending(said) => store.write(|db| {
+            let detail = said.detail(by);
+            if back_in_line(db, e.id, &["asking"], To::Waiting(&detail))? {
+                let mut data = detail.clone();
                 data["entry"] = json!(e.id);
                 data["version"] = json!(e.version);
                 event(db, "waiting", e.said_of(), data)?;

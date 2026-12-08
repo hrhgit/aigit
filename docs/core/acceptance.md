@@ -173,3 +173,6 @@
 171. 撤掉插件再登记：从再登记起的事件交给它，中间的不补，上次没接住的等待也不留；只在本仓库以外的配置里登记着时，`plugin remove` 回答 `installed: true`、`still` 列出还在的点。
 172. 被告诉事件、落地前被问、被问情况的程序拿到 `AIGIT_DIR`，拿不到调用者的 `GIT_COMMON_DIR`、`GIT_PREFIX` 等指路的变量；只有被问情况的带 `AIGIT_IN_PLUGIN_STATUS`；`aigit <名字>` 不带 `AIGIT_DIR`。被杀的程序在数据目录 `tmp/` 里留下的临时文件，由下一个拿同一把锁的清掉。
 173. `aigit <名字>` 找不到 `aigit-<名字>`：报 `plugin_not_found`，`data` 里有 `program`。
+174. `pre-land` 的回答带 `paths`：不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里；`paths` 不是文件名列表时按不放行。
+175. 插件答还要等时带 `ask_cancel: true`：取消这个请求之前先问它（`stage: "cancel"`）。它不放行报 `cancel_refused`、它还要等报 `cancel_pending`，请求都照旧等着；放行才取消。没带 `ask_cancel`、插件已从 `aigit.preLand` 撤掉时不问。
+176. 关掉改动取消它排着的请求，走同一条路：先问拿着请求的插件，不放行时不关、改动还开着；关掉的回答等落盘之后才交出去。

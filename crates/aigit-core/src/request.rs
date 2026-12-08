@@ -106,10 +106,12 @@ enum PreparedWrite {
 impl PreparedWrite {
     fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post)> {
         let answer = self.commit_in(db)?;
-        // What the queue answers is on the disk before it is told.
+        // What the queue answers is on the disk before it is told. Closing
+        // a change cancels its requests: the same.
         if matches!(
             self,
-            PreparedWrite::Enqueue { .. }
+            PreparedWrite::Close { .. }
+                | PreparedWrite::Enqueue { .. }
                 | PreparedWrite::Rollback(_)
                 | PreparedWrite::Revert(_)
                 | PreparedWrite::Cancel { .. }
@@ -429,13 +431,16 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
             text("title"),
             origin(req)?,
         )?))),
-        "close" => Ok(PreparedWrite::Close {
-            change: need("change")?.to_string(),
-            reason: text("reason").unwrap_or("closed").to_string(),
-            unless_queued: flag("unless_queued"),
-            machine: store.machine_id()?,
-            merge_rules: store.merge_rules_fingerprint()?,
-        }),
+        "close" => {
+            let change = need("change")?;
+            // Its requests are canceled the one way requests are: the plugin
+            // that holds one is asked first (`queue/cancel.rs`). One that
+            // closes only when nothing is in line cancels nothing.
+            if !flag("unless_queued") {
+                queue::ask_holders(store, &queue::unstarted_of(&store.db, change)?)?;
+            }
+            close(store, req, change)
+        }
         "enqueue" => {
             let change = need("change")?.to_string();
             let version = need("version")?.to_string();
@@ -478,7 +483,11 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
                 text("request_id"),
             )?))
         }
-        "cancel" => Ok(PreparedWrite::Cancel { id: entry()? }),
+        "cancel" => {
+            let id = entry()?;
+            queue::ask_holders(store, &[id])?;
+            Ok(PreparedWrite::Cancel { id })
+        }
         "retry" => Ok(PreparedWrite::Retry { id: entry()? }),
         "merge" => Ok(PreparedWrite::Merge(merge(
             store,
@@ -488,6 +497,17 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
         )?)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
+}
+
+fn close(store: &Store, req: &Value, change: &str) -> Result<PreparedWrite> {
+    let text = |k: &str| req.get(k).and_then(Value::as_str);
+    Ok(PreparedWrite::Close {
+        change: change.to_string(),
+        reason: text("reason").unwrap_or("closed").to_string(),
+        unless_queued: req.get("unless_queued").and_then(Value::as_bool) == Some(true),
+        machine: store.machine_id()?,
+        merge_rules: store.merge_rules_fingerprint()?,
+    })
 }
 
 fn opt_who(req: &Value) -> Result<Option<Who>> {

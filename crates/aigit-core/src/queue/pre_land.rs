@@ -19,10 +19,47 @@ pub const POINT: &str = "pre-land";
 
 pub const KEY: &str = "aigit.preLand";
 
-pub(super) enum Decision {
+/// What a program said with its answer: why (its words, under its name),
+/// the files it is about (`paths`, when it named any), and, when it said to
+/// wait, whether it holds the request somewhere else and must be asked
+/// before it is canceled (`ask_cancel`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Said {
+    pub why: String,
+    pub paths: Option<Vec<String>>,
+    pub ask_cancel: bool,
+}
+
+impl Said {
+    fn new(why: impl Into<String>) -> Said {
+        Said {
+            why: why.into(),
+            ..Said::default()
+        }
+    }
+
+    /// As it is kept with the request and said in its events: `message`,
+    /// `by` (the plugin, when it was one and not the file in `hooks/`),
+    /// `paths` and `ask_cancel` when there are.
+    pub(crate) fn detail(&self, by: &str) -> Value {
+        let mut said = json!({"message": self.why});
+        if !by.is_empty() {
+            said["by"] = json!(by);
+        }
+        if let Some(paths) = &self.paths {
+            said["paths"] = json!(paths);
+        }
+        if self.ask_cancel {
+            said["ask_cancel"] = json!(true);
+        }
+        said
+    }
+}
+
+pub(crate) enum Decision {
     Allow,
-    Deny(String),
-    Pending(String),
+    Deny(Said),
+    Pending(Said),
     Canceled,
 }
 
@@ -70,38 +107,65 @@ pub(super) fn ask_hook(
     for program in &asked {
         // What a plugin says is passed on under its name; the file in
         // `hooks/` speaks for itself, as it did when it was the only one.
-        let named = |why: String| match (program.name.is_empty(), why.is_empty()) {
-            (true, _) => why,
-            (false, true) => program.shown(POINT),
-            (false, false) => format!("{}：{why}", program.shown(POINT)),
+        // Canceled meanwhile: nobody wants the answer any more.
+        let stop = || {
+            let sql = "SELECT state FROM queue WHERE id=?1";
+            let state: Option<String> = one(&store.db, sql, [e.id])?;
+            Ok(state.as_deref() != Some("asking"))
         };
-        let decision = match ask_one(store, e, program, &input)? {
+        let scratch = format!("hook-{}", e.id);
+        let decision = match ask_one(store, program, &input, &scratch, &stop)? {
             Decision::Allow => continue,
-            Decision::Deny(why) => Decision::Deny(named(why)),
-            Decision::Pending(why) => Decision::Pending(named(why)),
-            Decision::Canceled => Decision::Canceled,
+            other => other,
         };
         return Ok((decision, program.name.clone()));
     }
     Ok((Decision::Allow, String::new()))
 }
 
-/// Ask one program. `input` is what it reads.
-fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Result<Decision> {
+/// Ask one program at the point `pre-land`. `input` is what it reads;
+/// `scratch` names its files in `tmp/`; `stop` says when the answer is no
+/// longer wanted. What it says is passed on under its name; the file in
+/// `hooks/` speaks for itself, as it did when it was the only one.
+pub(super) fn ask_one(
+    store: &Store,
+    program: &hook::Program,
+    input: &str,
+    scratch: &str,
+    stop: &dyn Fn() -> Result<bool>,
+) -> Result<Decision> {
+    let named = |mut said: Said| {
+        said.why = match (program.name.is_empty(), said.why.is_empty()) {
+            (true, _) => said.why,
+            (false, true) => program.shown(POINT),
+            (false, false) => format!("{}：{}", program.shown(POINT), said.why),
+        };
+        said
+    };
+    Ok(match answer(store, program, input, scratch, stop)? {
+        Decision::Deny(said) => Decision::Deny(named(said)),
+        Decision::Pending(said) => Decision::Pending(named(said)),
+        other => other,
+    })
+}
+
+/// What one program answers, read as `docs/plugins/pre-land.md` says.
+fn answer(
+    store: &Store,
+    program: &hook::Program,
+    input: &str,
+    scratch: &str,
+    stop: &dyn Fn() -> Result<bool>,
+) -> Result<Decision> {
+    let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
     let mut cmd = match program.command(POINT, hook::Called::PreLand, &hook::Places::of(store)) {
         Ok(cmd) => cmd,
-        Err(why) => return Ok(Decision::Deny(why)),
+        Err(why) => return deny(why),
     };
     cmd.current_dir(&store.dir);
     let limit = store.config_secs("aigit.hookTimeout", 3600);
-    let scratch = hook::scratch(&store.dir, &format!("hook-{}", e.id))?;
-    // Canceled meanwhile: nobody wants the answer any more.
-    let stop = || {
-        let state: Option<String> = one(&store.db, "SELECT state FROM queue WHERE id=?1", [e.id])?;
-        Ok(state.as_deref() != Some("asking"))
-    };
-    let deny = |why: String| Ok(Decision::Deny(why));
-    let (status, stdout, stderr) = match hook::run(cmd, &scratch, input, limit, &stop)? {
+    let scratch = hook::scratch(&store.dir, scratch)?;
+    let (status, stdout, stderr) = match hook::run(cmd, &scratch, input, limit, stop)? {
         hook::Ran::Exited {
             status,
             stdout,
@@ -121,11 +185,34 @@ fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Re
     if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim())
         && let Some(decision) = reply.get("decision")
     {
-        let why = reply["reason"].as_str().unwrap_or("").to_string();
+        let paths = match reply.get("paths") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(list)) if list.iter().all(Value::is_string) => Some(
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect(),
+            ),
+            Some(other) => {
+                let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
+                return deny(text);
+            }
+        };
+        let said = Said {
+            why: reply["reason"].as_str().unwrap_or("").to_string(),
+            paths,
+            ask_cancel: reply["ask_cancel"] == true,
+        };
         match decision.as_str() {
             Some("allow") if status.success() => return Ok(Decision::Allow),
-            Some("pending") if status.success() => return Ok(Decision::Pending(why)),
-            Some("deny") => return deny(why),
+            Some("pending") if status.success() => return Ok(Decision::Pending(said)),
+            Some("deny") => {
+                let said = Said {
+                    ask_cancel: false,
+                    ..said
+                };
+                return Ok(Decision::Deny(said));
+            }
             Some("allow" | "pending") => {} // failed: refused below, with what it said
             _ => {
                 let text = format!(

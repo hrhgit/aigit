@@ -7,12 +7,14 @@
 //! taking one back, cancelling, asking again (`ops.rs`); how a request moves
 //! from state to state (`state.rs`); the runner (`runner.rs`); what each kind
 //! of request makes on main (`candidate.rs`, `rollback.rs`); asking the
-//! programs at `pre-land` (`pre_land.rs`).
+//! programs at `pre-land` (`pre_land.rs`), and the one that holds a request
+//! before it is canceled (`cancel.rs`).
 use crate::error::{Error, Result};
 use crate::store::{Store, now, one, parsed};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod cancel;
 mod candidate;
 mod ops;
 mod order;
@@ -21,6 +23,7 @@ pub mod rollback;
 mod runner;
 mod state;
 
+pub(crate) use cancel::ask_holders;
 pub(crate) use candidate::Made;
 pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
@@ -135,4 +138,15 @@ pub fn has_work(db: &Connection) -> Result<bool> {
         listed(WORKED_ON)
     );
     Ok(db.query_row(&sql, [], |r| r.get(0))?)
+}
+
+/// A change's requests to land that a cancel would end now (`UNSTARTED`):
+/// what closing it cancels.
+pub(crate) fn unstarted_of(db: &Connection, change: &str) -> Result<Vec<i64>> {
+    let sql = format!(
+        "SELECT id FROM queue WHERE change_id=?1 AND state IN {}
+         AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+        listed(UNSTARTED)
+    );
+    crate::store::column(db, &sql, [change])
 }
