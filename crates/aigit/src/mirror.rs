@@ -397,8 +397,14 @@ fn follow(store: &Store, main: &str, branch: &str, after_batch: bool) -> Result<
         "-q",
         main,
     ];
-    let out = wd.git.exec(&ask, &[("GIT_REFLOG_ACTION", "aigit")], None)?;
-    if out.code == 0 {
+    // A directory whose files a program writes (`aigit.followCommand`) is
+    // not written by git either: only the way of `catch_up` below.
+    let by_program = wd.follow_command()?.is_some();
+    let out = match by_program {
+        true => None,
+        false => Some(wd.git.exec(&ask, &[("GIT_REFLOG_ACTION", "aigit")], None)?),
+    };
+    if out.as_ref().is_some_and(|out| out.code == 0) {
         if branch_at(store)?.as_deref() != Some(main) {
             return Ok(Followed::Later);
         }
@@ -422,7 +428,10 @@ fn follow(store: &Store, main: &str, branch: &str, after_batch: bool) -> Result<
     {
         return Ok(Followed::Yes(now_at));
     }
-    let said: String = out.stderr.trim().chars().take(600).collect();
+    let said: String = match &out {
+        Some(out) => out.stderr.trim().chars().take(600).collect(),
+        None => format!("这个目录的文件由 {} 写，那里没能并上", workdir::FOLLOW_KEY),
+    };
     let why = format!(
         "git 没有让检出它的目录 {shown} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{said}"
     );

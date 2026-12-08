@@ -1,4 +1,5 @@
 //! Catching idle work directories up with main, and reporting work-directory state.
+use super::follow::Following;
 use super::state::LastLanded;
 use super::sync::end_if_done;
 use super::{Outcome, WorkDir, ask, data_version, has_stale_for, strings, text};
@@ -27,6 +28,11 @@ pub(crate) fn catch_up_in_branch_lock(store: &Store, wd: &mut WorkDir) -> Result
 }
 
 fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Result<bool> {
+    // A program asked to bring main in last time, by a command that did not
+    // live to look whether it did.
+    if wd.settle_follow(store, note_main_branch)? {
+        return Ok(true);
+    }
     // Half way through something: for a command run here to finish.
     if wd.midway().is_some() {
         return Ok(false);
@@ -40,30 +46,7 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
         return Ok(false);
     };
     if main_now == base {
-        // Even when HEAD is already at main (e.g. `mirror::follow` fast-forwarded
-        // a clean main checkout ahead of `spread`), close an open change whose
-        // files already match main and that is not actively queued (#30 / #10).
-        if let Some(change) = wd.state.change.clone() {
-            let st = ask(store, json!({"op": "status", "change": change}))?;
-            let waiting = ["queued", "asking", "landing"];
-            if !waiting.iter().any(|state| st["queue"]["state"] == *state) {
-                let had_trust = wd.state.index_tree.is_some();
-                let head = wd.head()?;
-                let tree = wd.snapshot()?;
-                if let Some(ended) = end_if_done(store, wd, &tree, &main_now, true, Some(&st))? {
-                    if ended.reason == "landed" {
-                        wd.state.last_landed = Some(LastLanded {
-                            change: ended.change,
-                            title: ended.title,
-                            main: ended.landed_main.unwrap_or(main_now),
-                        });
-                        wd.save()?;
-                    }
-                } else if had_trust && wd.state.last_base.as_deref() == Some(main_now.as_str()) {
-                    wd.remember_index_snapshot(&tree, &head, &main_now)?;
-                }
-            }
-        }
+        close_at_main(store, wd, &main_now)?;
         return Ok(false);
     }
     // Its landing is waiting in the queue. The command that asked for it
@@ -91,30 +74,91 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
     if written.iter().any(|path| own.contains(path)) {
         return Ok(false);
     }
+    // Written by a program from outside (`follow.rs`): the same decision,
+    // another hand.
+    if let Some(line) = wd.follow_command()? {
+        let head = wd.head()?;
+        let run = Following {
+            main,
+            base,
+            head,
+            from: tree,
+            to: merged,
+        };
+        return wd.follow_by(store, &line, run, note_main_branch);
+    }
     match wd.apply(&tree, &merged) {
         // A file was touched just now, or one git does not track is in the way.
         Err(e) if e.code == "changed" => return Ok(false),
         other => other?,
     }
     wd.merging_in(main.clone())?;
-    wd.state.caught_up_from.get_or_insert(base);
-    wd.save()?;
-    test_pause("catch_up_before_finalize");
-    wd.finalize_with(store, &merged, note_main_branch)?;
-    if wd.state.merging.is_none()
-        && wd.state.unresolved.is_empty()
-        && wd.base(store).ok().as_deref() == Some(main.as_str())
-        && let Some(ended) = end_if_done(store, wd, &merged, &main, true, None)?
-        && ended.reason == "landed"
-    {
-        wd.state.last_landed = Some(LastLanded {
-            change: ended.change,
-            title: ended.title,
-            main: ended.landed_main.unwrap_or(main),
-        });
-        wd.save()?;
-    }
+    wd.taken_in(store, &merged, &main, &base, note_main_branch)?;
     Ok(true)
+}
+
+/// Already at main (e.g. `mirror::follow` fast-forwarded a clean main
+/// checkout ahead of `spread`): close an open change whose files already
+/// match main and that is not actively queued (#30 / #10).
+fn close_at_main(store: &Store, wd: &mut WorkDir, main_now: &str) -> Result<()> {
+    let Some(change) = wd.state.change.clone() else {
+        return Ok(());
+    };
+    let st = ask(store, json!({"op": "status", "change": change}))?;
+    let waiting = ["queued", "asking", "landing"];
+    if waiting.iter().any(|state| st["queue"]["state"] == *state) {
+        return Ok(());
+    }
+    let had_trust = wd.state.index_tree.is_some();
+    let head = wd.head()?;
+    let tree = wd.snapshot()?;
+    if let Some(ended) = end_if_done(store, wd, &tree, main_now, true, Some(&st))? {
+        if ended.reason == "landed" {
+            wd.state.last_landed = Some(LastLanded {
+                change: ended.change,
+                title: ended.title,
+                main: ended.landed_main.unwrap_or_else(|| main_now.to_string()),
+            });
+            wd.save()?;
+        }
+    } else if had_trust && wd.state.last_base.as_deref() == Some(main_now) {
+        wd.remember_index_snapshot(&tree, &head, main_now)?;
+    }
+    Ok(())
+}
+
+impl WorkDir {
+    /// The files hold `merged`, main `main` brought into what was based on
+    /// `base`, and `merging` says so: HEAD and git's index follow, the
+    /// catch-up is noted for the next report, and a change whose landing is
+    /// all in main ends.
+    pub(super) fn taken_in(
+        &mut self,
+        store: &Store,
+        merged: &str,
+        main: &str,
+        base: &str,
+        note_main_branch: bool,
+    ) -> Result<()> {
+        self.state.caught_up_from.get_or_insert(base.to_string());
+        self.save()?;
+        test_pause("catch_up_before_finalize");
+        self.finalize_with(store, merged, note_main_branch)?;
+        if self.state.merging.is_none()
+            && self.state.unresolved.is_empty()
+            && self.base(store).ok().as_deref() == Some(main)
+            && let Some(ended) = end_if_done(store, self, merged, main, true, None)?
+            && ended.reason == "landed"
+        {
+            self.state.last_landed = Some(LastLanded {
+                change: ended.change,
+                title: ended.title,
+                main: ended.landed_main.unwrap_or_else(|| main.to_string()),
+            });
+            self.save()?;
+        }
+        Ok(())
+    }
 }
 
 /// What the directory and its change look like now, for `aigit status`.
@@ -235,6 +279,9 @@ pub(super) fn report_with(
             "behind": base != main,
             "merged": out.merged,
             "caught_up_from": caught_up_from,
+            // A program asked to bring this main in (`aigit.followCommand`)
+            // that nobody has yet looked at the files after.
+            "following": wd.state.following.as_ref().map(|f| f.main.clone()),
             "published": out.published,
             "pending": out.pending,
             "unresolved": wd.state.unresolved,

@@ -4,6 +4,7 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
+mod follow;
 pub mod hold;
 mod index;
 mod origin;
@@ -14,6 +15,7 @@ mod runner;
 mod state;
 mod sync;
 
+pub use follow::KEY as FOLLOW_KEY;
 pub use publish::publish_only;
 pub(crate) use report::catch_up_in_branch_lock;
 pub use report::{catch_up, report_status};
@@ -386,6 +388,11 @@ impl WorkDir {
     pub fn midway(&self) -> Option<String> {
         if let Some(what) = git_busy(&self.gitdir) {
             return Some(format!(" git 的 {what} 还没做完"));
+        }
+        if self.state.following.is_some() {
+            return Some(
+                "跟主干做到一半（aigit.followCommand），在那里运行 aigit sync 把它做完".to_string(),
+            );
         }
         if self.state.merging.is_some() || !self.state.unresolved.is_empty() {
             return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());

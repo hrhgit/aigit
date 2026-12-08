@@ -22,6 +22,7 @@ pub(super) struct ClosedChange {
 /// (`aigit merge`); without, a conflict changes nothing.
 pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
     wd.check_idle()?;
+    wd.settle_follow(store, true)?;
     wd.check_resolved()?;
     wd.enlist()?;
     let mut out = Outcome::default();
@@ -352,6 +353,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
 /// taken back.
 pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.check_idle()?;
+    wd.settle_follow(store, true)?;
     let main = store.reconcile()?;
     let tree = wd.snapshot()?;
     let main_tree = store.git.tree_of(&main)?;

@@ -290,6 +290,12 @@ pub(crate) fn work_text(r: &Value) -> String {
             "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {from}）。"
         ));
     }
+    if r["following"].is_string() {
+        let to = short(&r["following"]);
+        lines.push(format!(
+            "aigit.followCommand 被叫去把主干 {to} 并进这个目录，还没核对它做没做完：下一条 sync 或 publish 核对。"
+        ));
+    }
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if !unresolved.is_empty() {
         lines.push(format!(

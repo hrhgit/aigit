@@ -31,6 +31,10 @@ pub struct State {
     pub index_base: Option<String>,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
+    /// A program from outside was asked to bring main in
+    /// (`aigit.followCommand`), and nobody has looked yet whether it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub following: Option<super::follow::Following>,
     /// Files that were left with conflict markers.
     pub unresolved: Vec<String>,
     /// Events up to here have been shown.

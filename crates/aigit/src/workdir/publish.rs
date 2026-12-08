@@ -380,6 +380,7 @@ pub fn publish_only(
     current_dir: &Path,
 ) -> Result<Value> {
     wd.check_idle()?;
+    wd.settle_follow(store, true)?;
     wd.check_resolved()?;
     let main = store.reconcile()?;
     let base = wd.base(store)?;
