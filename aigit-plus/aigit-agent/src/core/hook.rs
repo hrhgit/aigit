@@ -252,34 +252,35 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         && let (Some(before), Some(look)) = (step.before.as_deref(), look.as_ref())
         && !state.batch.is_empty()
     {
-        blocked = land(call, state, look, before, "new_place") == Landing::Blocked;
+        blocked = land(call, state, look, before, "new_place", None) == Landing::Blocked;
     }
     count_step(state, &step);
     // Signals 2, 3, 5 land the version of this moment; only from a version
     // this step recorded. One landing moment per step at most is counted.
     let recorded = step.look.as_ref().filter(|_| !blocked);
     let checked = |look: &Look| is_checked(tool, look, || &config().checks);
-    let signal =
-        if recorded.is_some_and(|l| record::committed(state, &call.place, l, head.as_deref())) {
-            Some("commit")
-        } else if recorded.is_some_and(checked) {
-            Some("check")
-        } else if !blocked
-            && !state.batch.is_empty()
-            // `idleSteps` is at least 1: no step idle yet needs no settings.
-            && state.idle_steps > 0
-            && state.idle_steps >= config().idle_steps
-        {
-            Some("idle")
-        } else {
-            None
-        };
+    let commit_subject =
+        recorded.and_then(|l| record::committed_subject(state, &call.place, l, head.as_deref()));
+    let signal = if commit_subject.is_some() {
+        Some("commit")
+    } else if recorded.is_some_and(checked) {
+        Some("check")
+    } else if !blocked
+        && !state.batch.is_empty()
+        // `idleSteps` is at least 1: no step idle yet needs no settings.
+        && state.idle_steps > 0
+        && state.idle_steps >= config().idle_steps
+    {
+        Some("idle")
+    } else {
+        None
+    };
     if let Some(signal) = signal {
         if look.is_none() {
             look = call.aigit.status().ok().map(|v| Look::from(&v));
         }
         if let Some(look) = look.as_ref().filter(|l| l.version.is_some()) {
-            land_now(call, state, look, signal);
+            land_with_subject(call, state, look, signal, commit_subject.as_deref());
         }
     }
     if let Some(look) = &look {
@@ -329,10 +330,20 @@ fn count_step(state: &mut DirState, step: &Step) {
 
 /// Ask to land the version of this moment.
 pub fn land_now(call: &Call, state: &mut DirState, look: &Look, signal: &str) -> Landing {
+    land_with_subject(call, state, look, signal, None)
+}
+
+fn land_with_subject(
+    call: &Call,
+    state: &mut DirState,
+    look: &Look,
+    signal: &str,
+    subject: Option<&str>,
+) -> Landing {
     let Some(version) = look.version.clone() else {
         return Landing::Nothing;
     };
-    let landing = land(call, state, look, &version, signal);
+    let landing = land(call, state, look, &version, signal, subject);
     if landing != Landing::Nothing {
         state.idle_steps = 0;
     }
@@ -343,10 +354,20 @@ pub fn land_now(call: &Call, state: &mut DirState, look: &Look, signal: &str) ->
 /// A landing asked for by a commit says the commit's subject; any other
 /// says the work directory's name, and aigit adds the files it changes on
 /// main when it lands (`files` of the request, see `timing::land`).
-fn land(call: &Call, state: &mut DirState, look: &Look, version: &str, signal: &str) -> Landing {
+fn land(
+    call: &Call,
+    state: &mut DirState,
+    look: &Look,
+    version: &str,
+    signal: &str,
+    subject: Option<&str>,
+) -> Landing {
     let (place, aigit) = (&call.place, &call.aigit);
     let message = if signal == "commit" {
-        git(&place.root, &["log", "-1", "--format=%s"]).unwrap_or_default()
+        match subject {
+            Some(s) => s.to_string(),
+            None => git(&place.root, &["log", "-1", "--format=%s"]).unwrap_or_default(),
+        }
     } else {
         let name = place.root.file_name().unwrap_or_default().to_string_lossy();
         name.to_string()

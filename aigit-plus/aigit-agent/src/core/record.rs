@@ -134,17 +134,56 @@ pub fn clean(place: &Place) -> bool {
     git(&place.root, &["status", "--porcelain"]).is_ok_and(|out| out.trim().is_empty())
 }
 
-/// The agent made a commit in this step and left nothing uncommitted. HEAD
-/// moving because aigit brought main in does not count.
-pub fn committed(state: &DirState, place: &Place, look: &Look, head: Option<&str>) -> bool {
+/// The subject of the newest commit made by this directory since `state.head`
+/// (ignoring commits from main and aigit's own catch-up merges), when HEAD
+/// moved and nothing is left uncommitted.
+pub fn committed_subject(
+    state: &DirState,
+    place: &Place,
+    look: &Look,
+    head: Option<&str>,
+) -> Option<String> {
     let (Some(old), Some(new)) = (state.head.as_deref(), head) else {
-        return false;
+        return None;
     };
     if old == new {
-        return false;
+        return None;
     }
-    let brought = look.caught_up_from.is_some() && look.base != state.base;
-    !brought && clean(place)
+    let subject = own_commit_subject(place, old, new, look.base.as_deref())?;
+    clean(place).then_some(subject)
+}
+
+/// Find the subject of the newest commit reachable from `new` that is not
+/// reachable from `old` or `base`, skipping aigit's catch-up merge commits.
+fn own_commit_subject(place: &Place, old: &str, new: &str, base: Option<&str>) -> Option<String> {
+    let mut args = vec!["log", "--format=%P%x1f%s", new, "--not", old];
+    if let Some(base) = base {
+        args.push(base);
+    }
+    let out = git(&place.root, &args).ok()?;
+    for line in out.lines() {
+        let Some((parents, subject)) = line.split_once('\x1f') else {
+            continue;
+        };
+        if !is_catch_up_merge(parents, subject) {
+            return Some(subject.to_string());
+        }
+    }
+    None
+}
+
+/// Whether a commit is a catch-up merge created by aigit (`finalize`):
+/// two parents `[head, main]` and subject `aigit: 并入主干 <main-prefix>`.
+fn is_catch_up_merge(parents: &str, subject: &str) -> bool {
+    let mut ps = parents.split_whitespace();
+    let (Some(_p1), Some(p2), None) = (ps.next(), ps.next(), ps.next()) else {
+        return false;
+    };
+    let Some(rest) = subject.strip_prefix("aigit: 并入主干 ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    !rest.is_empty() && p2.starts_with(rest)
 }
 
 /// The directory works on another change now (the old one landed or was
@@ -170,5 +209,30 @@ pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
     state.base = look.base.clone();
     if head.is_some() {
         state.head = head;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_catch_up_merge;
+
+    #[test]
+    fn catch_up_merge_matches_only_aigit_two_parent_merges() {
+        assert!(is_catch_up_merge(
+            "1111111111111111 222222222222abcd",
+            "aigit: 并入主干 222222222222"
+        ));
+        assert!(!is_catch_up_merge(
+            "1111111111111111 222222222222abcd",
+            "Merge branch 'aigit/main' into aigit/a"
+        ));
+        assert!(!is_catch_up_merge(
+            "222222222222abcd",
+            "aigit: 并入主干 222222222222"
+        ));
+        assert!(!is_catch_up_merge(
+            "1111111111111111 333333333333abcd",
+            "aigit: 并入主干 222222222222"
+        ));
     }
 }
