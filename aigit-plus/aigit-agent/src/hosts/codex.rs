@@ -312,15 +312,16 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
         let mut keys = keys.split_whitespace();
         keys.any(|key| obj.get(key).and_then(Value::as_bool) == Some(value))
     };
-    let error = match obj.get("error") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::String(text)) => !text.trim().is_empty(),
-        Some(_) => true,
-    };
+    let error = obj.get("error").is_some_and(super::has_non_empty_value);
     let failed = event_name == "Interrupt"
         || any("interrupted aborted is_error", true)
         || error
-        || any("success", false);
+        || any("success", false)
+        || obj
+            .get("stop_reason")
+            .or_else(|| obj.get("reason"))
+            .and_then(Value::as_str)
+            .is_some_and(super::is_failed_stop_reason);
     let tasks = obj.get("background_tasks").and_then(Value::as_array);
     let mut counts = ["active_jobs", "active_subagents"].iter();
     let active = any("fully_idle fullyIdle", false)
@@ -333,17 +334,26 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
     let idle = any("fully_idle fullyIdle", true)
         || any("has_background_tasks has_background_work", false)
         || tasks.is_some_and(Vec::is_empty);
+    let background = if active {
+        Some(true)
+    } else if idle {
+        Some(false)
+    } else {
+        None
+    };
     // Codex's standard Stop payload has no activity inventory. A prior tool
     // event can still provide background evidence to the core via Tool.
-    let settled = if failed || active {
+    let settled = if failed || background == Some(true) {
         Some(false)
-    } else if event_name == "Stop" && idle {
+    } else if event_name == "Stop" && background == Some(false) {
         Some(true)
     } else {
         None
     };
     Ok(TurnEnd {
         settled,
+        background,
+        failed,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
     })

@@ -178,17 +178,21 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
         }
         Some(_) => return Err("stop_reason must be a string or JSON object".into()),
     };
-    let has_error = obj.get("error").is_some_and(value_is_non_empty);
-    let known_not_settled = reason_settled == Some(false)
-        || aborted == Some(true)
-        || has_bg == Some(true)
+    let has_error = obj.get("error").is_some_and(super::has_non_empty_value);
+    let bg_active = has_bg == Some(true)
         || active_jobs.is_some_and(|count| count > 0)
-        || active_subagents.is_some_and(|count| count > 0)
-        || has_error;
-    let settled = if known_not_settled {
+        || active_subagents.is_some_and(|count| count > 0);
+    let background = if bg_active {
+        Some(true)
+    } else if active_jobs == Some(0) && active_subagents == Some(0) {
         Some(false)
-    } else if reason_settled == Some(true) && active_jobs == Some(0) && active_subagents == Some(0)
-    {
+    } else {
+        None
+    };
+    let failed = reason_settled == Some(false) || aborted == Some(true) || has_error;
+    let settled = if failed || background == Some(true) {
+        Some(false)
+    } else if reason_settled == Some(true) && background == Some(false) {
         Some(true)
     } else {
         None
@@ -203,28 +207,19 @@ fn parse_turn_end(obj: &Obj, hook_name: &str) -> Result<TurnEnd, String> {
     };
     Ok(TurnEnd {
         settled,
+        background,
+        failed,
         can_continue,
         continued,
     })
 }
 
 fn stop_reason_settled(reason: &str) -> Option<bool> {
-    match reason {
-        "completed" => Some(true),
-        "aborted" | "error" | "blocked" | "max-tokens" | "interrupted" | "forked" | "refusal" => {
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-fn value_is_non_empty(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::String(value) => !value.trim().is_empty(),
-        Value::Array(values) => !values.is_empty(),
-        Value::Object(values) => !values.is_empty(),
-        Value::Number(_) => true,
+    if reason == "completed" {
+        Some(true)
+    } else if super::is_failed_stop_reason(reason) {
+        Some(false)
+    } else {
+        None
     }
 }

@@ -180,6 +180,39 @@ fn parse_apply_patch_paths(patch: &str) -> Option<Vec<PathBuf>> {
     (!paths.is_empty() || empty).then_some(paths)
 }
 
+/// Whether `value` carries a non-empty error or failure indicator.
+fn has_non_empty_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Number(_) => true,
+    }
+}
+
+/// Whether a host's stop reason string indicates an error, limit, or interruption.
+fn is_failed_stop_reason(reason: &str) -> bool {
+    let r = reason.trim().to_ascii_lowercase();
+    matches!(
+        r.as_str(),
+        "aborted"
+            | "error"
+            | "blocked"
+            | "max-tokens"
+            | "max_tokens"
+            | "interrupted"
+            | "forked"
+            | "refusal"
+            | "rate_limit"
+            | "rate-limit"
+            | "quota"
+            | "quota_exceeded"
+            | "model_context_window_exceeded"
+    )
+}
+
 /// Whether `name` is one of the whitespace-separated names in `list`.
 fn listed(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|n| n == name)

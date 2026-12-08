@@ -5,6 +5,7 @@
 use super::config::Config;
 use super::conflict;
 use super::deliver::{hand_over, refresh};
+use super::hold;
 use super::hook::{Call, confirm_wait, land_now};
 use super::look::Look;
 use super::premise::Wait;
@@ -56,13 +57,29 @@ fn subagent_end(call: &Call, state: &mut DirState) -> Reply {
 /// the todos that were never said (a landing that failed, a conflict with
 /// main still there), unless the turn was already kept going once.
 fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
-    let settled = call.event.turn_end.as_ref().and_then(|t| t.settled);
+    let turn_end = call.event.turn_end.as_ref();
+    let settled = turn_end.and_then(|t| t.settled);
+    let failed = turn_end.is_some_and(|t| t.failed);
+    let host_bg = turn_end.and_then(|t| t.background);
+    // When the host explicitly reports whether background work is still running,
+    // trust it (so a finished command does not stay blocked by a `hold` that is
+    // waiting on this turn end to exit). When the host cannot tell, go by
+    // whether `hold` is still alive.
+    let bg_running = match host_bg {
+        Some(running) => running,
+        None => hold::held(&call.place.data(), &locked.state.dir),
+    };
     let mut asked = None;
     if let Ok(out) = call.aigit.publish(&[]) {
         let look = Look::from(&out);
         refresh(&mut locked.state, &call.place, &call.aigit, &look);
-        // Unknown (`None`) is not taken as an end: the other signals cover it.
-        if settled == Some(true) && look.version.is_some() {
+        if bg_running {
+            if look.version.is_some() {
+                eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
+            }
+        } else if !failed && settled == Some(true) && look.version.is_some() {
+            // Release any holder from earlier in the turn before waiting on landing.
+            locked.state.background = None;
             asked = match land_now(call, &mut locked.state, &look, "turn_end") {
                 Landing::Asked(entry) => Some(entry),
                 // Asked for earlier in the turn and not finished: wait for that.
@@ -88,28 +105,37 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     }
     let state = &mut locked.state;
     // Nothing runs any more: every subagent is over.
-    if settled == Some(true) {
+    if settled == Some(true) && !bg_running && !failed {
         state.end_subagents();
     }
-    // What was left running in the background is over, unless the host
-    // says work still runs (when it cannot tell, the turn's end is the end).
-    if settled != Some(false) {
+    // Clear `background` unless the host explicitly says work still runs, or
+    // the turn failed without telling us whether background work stopped.
+    if host_bg == Some(false) || (host_bg.is_none() && settled != Some(false)) {
         state.background = None;
     }
     state.last_files.clear();
     conflict::at_turn_end(state);
-    let wait = confirm_wait(call, state);
-    if wait != Wait::default() {
-        locked = match wait_confirmed(call, locked, wait) {
-            Some(locked) => locked,
-            None => return Reply::Nothing,
-        };
-    }
-    let reply = hand_over(&mut locked.state, call.host, call.event, mains, wait);
+    let reply = if failed {
+        Reply::Nothing
+    } else {
+        let wait = confirm_wait(call, state);
+        if wait != Wait::default() {
+            locked = match wait_confirmed(call, locked, wait) {
+                Some(locked) => locked,
+                None => return Reply::Nothing,
+            };
+        }
+        hand_over(&mut locked.state, call.host, call.event, mains, wait)
+    };
     // Idle for waking (docs/plus/agent/wake.md): the host did not say the turn
     // went wrong or left work running. When it could not say either way, the
     // idle is unsure and only hosts whose wake checks idleness ring on it.
-    if settled != Some(false) && reply == Reply::Nothing && locked.state.session_ended.is_none() {
+    if settled != Some(false)
+        && !bg_running
+        && !failed
+        && reply == Reply::Nothing
+        && locked.state.session_ended.is_none()
+    {
         locked.state.idle = Some(now());
         locked.state.idle_unsure = settled.is_none();
     } else {

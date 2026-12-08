@@ -144,16 +144,27 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
 
 fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
     let continued = opt_bool(obj, "stop_hook_active")?.unwrap_or(false);
-    let background_tasks = match obj.get("background_tasks") {
-        Some(Value::Array(tasks)) => Some(tasks.is_empty()),
+    let background = match obj.get("background_tasks") {
+        Some(Value::Array(tasks)) => Some(!tasks.is_empty()),
         None | Some(Value::Null) => None,
         Some(_) => return Err("background_tasks must be an array".into()),
     };
+    let failed = event_name == "StopFailure"
+        || obj.get("error").is_some_and(super::has_non_empty_value)
+        || super::any_bool(obj, &["is_error", "interrupted", "aborted"]) == Some(true)
+        || obj
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .is_some_and(super::is_failed_stop_reason);
+    let settled = if failed || background == Some(true) {
+        Some(false)
+    } else {
+        background.map(|running| !running)
+    };
     Ok(TurnEnd {
-        settled: match event_name {
-            "StopFailure" => Some(false),
-            _ => background_tasks,
-        },
+        settled,
+        background,
+        failed,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
     })

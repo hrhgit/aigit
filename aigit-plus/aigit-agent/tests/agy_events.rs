@@ -151,6 +151,8 @@ fn parse_stop_settled_and_continued() {
         ev_bg.turn_end,
         Some(TurnEnd {
             settled: Some(false),
+            background: Some(true),
+            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -174,6 +176,8 @@ fn parse_stop_settled_and_continued() {
         ev_idle.turn_end,
         Some(TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -194,6 +198,8 @@ fn parse_stop_settled_and_continued() {
         ev_cont.turn_end,
         Some(TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: true,
         })

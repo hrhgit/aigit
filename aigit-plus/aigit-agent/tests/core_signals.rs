@@ -292,3 +292,78 @@ fn landings_not_from_a_commit_say_the_directory_and_its_files() {
     assert_eq!(scene.on_main("g.txt").unwrap(), "unseen\n");
     assert_eq!(main_subject(&scene), "a：g.txt");
 }
+
+#[test]
+fn commit_right_after_main_catch_up_still_counts_as_commit() {
+    let scene = Scene::new("commit-after-catchup", &["a", "b"]);
+    let a = scene.dir("a");
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 21; }\n");
+
+    // b lands g.txt; a automatically catches up in the background, advancing a's HEAD
+    // and leaving `caught_up_from` pending for a's next publish.
+    scene.edit("b", "sb", "g.txt", "from b\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    common::wait_for("main came into a", || {
+        fs::read_to_string(a.join("g.txt")).unwrap() == "from b\n"
+    });
+
+    // Agent in a commits its own change right after main caught up.
+    scene.git(&a, &["add", "src/lib.rs"]);
+    scene.git(&a, &["commit", "-qm", "commit after catchup"]);
+    scene.bash("a", "sa", "git commit -m 'commit after catchup'");
+    scene.settle();
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 21; }\n");
+    assert_eq!(main_subject(&scene), "commit after catchup");
+}
+
+#[test]
+fn commit_followed_by_main_catch_up_still_counts_as_commit() {
+    let scene = Scene::new("commit-before-catchup", &["a", "b"]);
+    let a = scene.dir("a");
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 22; }\n");
+
+    // Agent in a commits first, and before the hook runs, b lands g.txt and a catches up
+    // with a merge commit (`aigit: 并入主干 ...`) on top of a's commit.
+    scene.git(&a, &["add", "src/lib.rs"]);
+    scene.git(&a, &["commit", "-qm", "commit before catchup"]);
+    scene.edit("b", "sb", "g.txt", "from b2\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    common::wait_for("main came into a", || {
+        fs::read_to_string(a.join("g.txt")).unwrap() == "from b2\n"
+    });
+
+    scene.bash("a", "sa", "git commit -m 'commit before catchup'");
+    scene.settle();
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 22; }\n");
+    assert_eq!(main_subject(&scene), "commit before catchup");
+}
+
+#[test]
+fn pure_catch_up_with_prior_local_commit_does_not_count_as_commit() {
+    let scene = Scene::new("catchup-only", &["a", "b"]);
+    let a = scene.dir("a");
+    scene.session_start("a", "sa");
+    // Local commit with dirty sibling file so it did not land at commit time.
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 23; }\n");
+    scene.git(&a, &["commit", "-qam", "wip local"]);
+    scene.write("a", "tmp.txt", "dirty\n");
+    scene.bash("a", "sa", "git commit -am 'wip local'");
+    fs::remove_file(a.join("tmp.txt")).unwrap();
+
+    // b lands g.txt; a catches up with a merge commit (`aigit: 并入主干 ...`), no new commit by a.
+    scene.edit("b", "sb", "g.txt", "from b3\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    common::wait_for("main came into a", || {
+        fs::read_to_string(a.join("g.txt")).unwrap() == "from b3\n"
+    });
+    let entries_before = scene.queue().len();
+    scene.bash("a", "sa", "ls");
+    assert_eq!(
+        scene.queue().len(),
+        entries_before,
+        "catch-up merge alone must not trigger commit landing"
+    );
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+}

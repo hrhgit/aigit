@@ -38,6 +38,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             tool: None,
             turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
                 settled: Some(false),
+                background: Some(true),
+                failed: false,
                 can_continue: true,
                 continued: false,
             }),
@@ -66,6 +68,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         tool: None,
         turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: false,
         }),

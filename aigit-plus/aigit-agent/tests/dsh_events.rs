@@ -369,6 +369,8 @@ fn parse_turn_end_settled_and_continued_variants() {
         settled.turn_end.unwrap(),
         aigit_agent::contract::TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: false,
         }

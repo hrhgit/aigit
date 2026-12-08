@@ -42,6 +42,8 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             tool: None,
             turn_end: (moment == Moment::TurnEnd).then_some(aigit_agent::contract::TurnEnd {
                 settled: Some(false),
+                background: Some(true),
+                failed: false,
                 can_continue: true,
                 continued: false,
             }),

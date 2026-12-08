@@ -113,3 +113,89 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
     let said = Scene::said(&scene.stop("a", "s1", None, false));
     assert_eq!(said, "aigit 转交：aigit-test：主干坏了");
 }
+
+#[test]
+fn failed_turn_end_publishes_only_without_landing_or_continuing() {
+    let scene = Scene::new("turn-failed", &["a"]);
+    let dir = scene.dir("a");
+    scene.session_start("a", "s1");
+    scene.agent(
+        &dir,
+        &["tell", "--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
+    );
+    scene.write("a", "src/lib.rs", "pub fn x() { 42; }\n");
+
+    // 1. Claude StopFailure (quota / API error): publishes, does not land, does not continue.
+    let mut stop_failure = common::base(&dir, "s1", "StopFailure");
+    stop_failure["error"] = serde_json::json!("rate_limit_exceeded");
+    let out = scene.hook_raw(&stop_failure);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
+    let v1 = scene.version("a");
+    assert_eq!(
+        scene.git(&scene.repo, &["show", &format!("{v1}:src/lib.rs")]),
+        "pub fn x() { 42; }"
+    );
+    assert!(scene.queue().is_empty());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+
+    // 2. Claude Stop with error/rate_limit even when background_tasks is []: does not land.
+    scene.write("a", "src/lib.rs", "pub fn x() { 43; }\n");
+    let mut claude_err = common::base(&dir, "s1", "Stop");
+    claude_err["background_tasks"] = serde_json::json!([]);
+    claude_err["stop_reason"] = serde_json::json!("rate_limit");
+    let out = scene.hook_raw(&claude_err);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    assert!(scene.queue().is_empty());
+
+    // 3. agy Stop with non-empty error (quota limit) even with fullyIdle=true:
+    //    publishes, does not land, and does not force-continue the errored turn.
+    scene.write("a", "src/lib.rs", "pub fn x() { 44; }\n");
+    let agy_err = serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "s1",
+        "rootConversationId": "s1",
+        "cwd": dir,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "error": "quota exceeded",
+        "continuationActive": false
+    });
+    let out = scene.host_hook("agy", "Stop", &agy_err);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!({})
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
+    let v3 = scene.version("a");
+    assert_eq!(
+        scene.git(&scene.repo, &["show", &format!("{v3}:src/lib.rs")]),
+        "pub fn x() { 44; }"
+    );
+    assert!(scene.queue().is_empty());
+
+    // 4. Codex Interrupt and dsh error stop: publish only, do not land.
+    let codex_int = serde_json::json!({
+        "hook_event_name": "Interrupt",
+        "session_id": "s1",
+        "cwd": dir,
+        "background_tasks": []
+    });
+    let out = scene.host_hook("codex", "Interrupt", &codex_int);
+    assert!(out.status.success(), "{out:?}");
+    let dsh_err = serde_json::json!({
+        "hook": "agent/turn-stopping",
+        "session_id": "s1",
+        "cwd": dir,
+        "stop_reason": "max-tokens",
+        "active_jobs": 0,
+        "active_subagents": 0
+    });
+    let out = scene.host_hook("dsh", "agent/turn-stopping", &dsh_err);
+    assert!(out.status.success(), "{out:?}");
+    assert!(scene.queue().is_empty());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+}

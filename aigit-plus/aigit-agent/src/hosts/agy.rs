@@ -297,12 +297,7 @@ fn determine_tool_ok(name: &str, obj: &Obj, background: bool) -> Option<bool> {
 }
 
 fn has_non_empty_error(obj: &Obj) -> bool {
-    match obj.get("error") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Bool(b)) => *b,
-        Some(_) => true,
-    }
+    obj.get("error").is_some_and(super::has_non_empty_value)
 }
 
 /// Lines in a `run_command` string result before the `Command output:` body.
@@ -355,16 +350,19 @@ fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {
         Some(_) => return Err("terminationReason must be a string".into()),
     };
     let fully_idle = opt_bool(obj, "fullyIdle")?;
-    let settled =
-        if normal_reason == Some(false) || fully_idle == Some(false) || has_non_empty_error(obj) {
-            Some(false)
-        } else if normal_reason == Some(true) && fully_idle == Some(true) {
-            Some(true)
-        } else {
-            None
-        };
+    let failed = normal_reason == Some(false) || has_non_empty_error(obj);
+    let background = fully_idle.map(|idle| !idle);
+    let settled = if failed || background == Some(true) {
+        Some(false)
+    } else if normal_reason == Some(true) && background == Some(false) {
+        Some(true)
+    } else {
+        None
+    };
     Ok(TurnEnd {
         settled,
+        background,
+        failed,
         can_continue: true,
         continued,
     })

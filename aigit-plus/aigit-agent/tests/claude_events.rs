@@ -110,6 +110,8 @@ fn parse_stop_variants() {
         active_bg.turn_end,
         Some(TurnEnd {
             settled: Some(false),
+            background: Some(true),
+            failed: false,
             can_continue: true,
             continued: true,
         })
@@ -142,6 +144,8 @@ fn parse_stop_variants() {
         settled.turn_end,
         Some(TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -163,6 +167,8 @@ fn parse_stop_variants() {
         legacy.turn_end,
         Some(TurnEnd {
             settled: None,
+            background: None,
+            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -211,6 +217,8 @@ fn parse_unrelated_hooks_return_none() {
         stop_failure.turn_end,
         Some(TurnEnd {
             settled: Some(false),
+            background: None,
+            failed: true,
             can_continue: false,
             continued: false,
         })

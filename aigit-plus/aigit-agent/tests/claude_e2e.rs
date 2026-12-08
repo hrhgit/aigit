@@ -194,6 +194,8 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         logged[2].turn_end,
         Some(TurnEnd {
             settled: Some(true),
+            background: Some(false),
+            failed: false,
             can_continue: true,
             continued: false,
         })

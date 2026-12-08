@@ -134,6 +134,16 @@ pub struct TurnEnd {
     /// active background work. `None` means the host lacks enough information.
     /// Serde represents these states as JSON `true`, `false`, and `null`.
     pub settled: Option<bool>,
+    /// Whether the host reports background work still running at turn end:
+    /// `Some(true)` = background tasks/jobs/subagents are still running;
+    /// `Some(false)` = host confirms none remain; `None` = host did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+    /// Whether the turn stopped due to an error, interruption, or limit
+    /// (e.g. Claude `StopFailure`, agy `Stop` with `error` or non-normal
+    /// `terminationReason`, Codex `Interrupt`, dsh error/abort).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     /// The specific hook can keep this turn active by returning Continue.
     /// Some hosts report failed or post-hoc endings at the same moment.
     #[serde(default)]
@@ -293,6 +303,8 @@ mod tests {
         ] {
             let turn_end = TurnEnd {
                 settled,
+                background: None,
+                failed: false,
                 can_continue: false,
                 continued: false,
             };

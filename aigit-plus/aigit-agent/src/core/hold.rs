@@ -61,7 +61,7 @@ fn open(path: &Path) -> std::io::Result<File> {
 }
 
 /// Whether a holder is at work for `dir`.
-fn held(data: &Path, dir: &str) -> bool {
+pub fn held(data: &Path, dir: &str) -> bool {
     let Ok(file) = open(&holder_lock(data, dir)) else {
         return false;
     };

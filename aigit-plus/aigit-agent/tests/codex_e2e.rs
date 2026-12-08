@@ -213,6 +213,8 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         events[1].turn_end,
         Some(TurnEnd {
             settled: None,
+            background: None,
+            failed: false,
             can_continue: true,
             continued: false,
         })

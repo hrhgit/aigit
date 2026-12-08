@@ -102,3 +102,131 @@ fn a_foreground_command_holds_nothing() {
     assert!(scene.state("a")["background"].is_null());
     assert!(!held(&scene, "a"));
 }
+
+#[test]
+fn turn_end_with_running_background_publishes_only_and_lands_on_next_turn() {
+    let scene = Scene::new("bg-no-land", &["a"]);
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
+    background(&scene, "a", "sa", "cargo bench");
+    // Uncommitted write that only TurnEnd's publish will see.
+    scene.write("a", "g.txt", "wip during bench\n");
+
+    let mut stop_busy = common::base(&scene.dir("a"), "sa", "Stop");
+    stop_busy["stop_hook_active"] = json!(false);
+    stop_busy["background_tasks"] = json!([{"id": "bg1"}]);
+    let out = scene.hook_raw(&stop_busy);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("后台命令还在跑，这一版先不落地"),
+        "expected notice on stderr, got: {err}"
+    );
+    // Version was published, but nothing was landed and hold stays active.
+    let v = scene.version("a");
+    let shown = scene.git(&scene.repo, &["show", &format!("{v}:g.txt")]);
+    assert_eq!(shown, "wip during bench");
+    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+    assert_eq!(scene.on_main("g.txt").unwrap(), "g\n");
+    assert!(held(&scene, "a"));
+
+    // Next turn after background command completes: lands normally and lets hold go.
+    let mut stop_done = common::base(&scene.dir("a"), "sa", "Stop");
+    stop_done["stop_hook_active"] = json!(false);
+    stop_done["background_tasks"] = json!([]);
+    let out = scene.hook_raw(&stop_done);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("后台命令还在跑"), "{err}");
+    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
+    wait_for("let go after next turn lands", || !held(&scene, "a"));
+}
+
+#[test]
+fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
+    let scene = Scene::new("bg-hold-fallback", &["a"]);
+    scene.config("aigit-agent.backgroundHold", "1");
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 2; }\n");
+    background(&scene, "a", "sa", "sleep 100");
+    assert!(held(&scene, "a"));
+
+    // Host does not report background_tasks: `hold` is alive -> notice emitted, no landing.
+    let mut stop_unknown = common::base(&scene.dir("a"), "sa", "Stop");
+    stop_unknown["stop_hook_active"] = json!(false);
+    let out = scene.hook_raw(&stop_unknown);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("后台命令还在跑，这一版先不落地"), "{err}");
+    assert!(scene.queue().is_empty());
+    wait_for("hold releases after unknown turn end", || !held(&scene, "a"));
+
+    // Restart background command and let `backgroundHold` expire on its own:
+    // expiring does NOT land by itself; the next settled turn end lands.
+    background(&scene, "a", "sa", "sleep 100");
+    assert!(held(&scene, "a"));
+    wait_for("hold expires after limit", || !held(&scene, "a"));
+    assert!(scene.queue().is_empty(), "timeout must not land on its own");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+
+    let mut stop_settled = common::base(&scene.dir("a"), "sa", "Stop");
+    stop_settled["stop_hook_active"] = json!(false);
+    stop_settled["background_tasks"] = json!([]);
+    let out = scene.hook_raw(&stop_settled);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"),
+        "{out:?}"
+    );
+    assert_eq!(
+        scene.on_main("src/lib.rs").unwrap(),
+        "pub fn x() { 2; }\n"
+    );
+}
+
+#[test]
+fn agy_background_turn_end_skips_landing_until_fully_idle() {
+    let scene = Scene::new("bg-agy", &["a"]);
+    let dir = scene.dir("a");
+    scene.edit("a", "conv-1", "src/lib.rs", "pub fn x() { 9; }\n");
+    let stop_waiting = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "rootConversationId": "conv-1",
+        "cwd": dir,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": false,
+        "error": "",
+        "continuationActive": false
+    });
+    let out = scene.host_hook("agy", "Stop", &stop_waiting);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        json!({})
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑，这一版先不落地"),
+        "{out:?}"
+    );
+    assert!(scene.queue().is_empty());
+
+    let stop_idle = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "rootConversationId": "conv-1",
+        "cwd": dir,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "error": "",
+        "continuationActive": false
+    });
+    let out = scene.host_hook("agy", "Stop", &stop_idle);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"),
+        "{out:?}"
+    );
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
+}

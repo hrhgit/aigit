@@ -126,6 +126,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         ev.turn_end,
         Some(TurnEnd {
             settled: None,
+            background: None,
+            failed: false,
             can_continue: true,
             continued: false,
         })
@@ -144,6 +146,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         ev.turn_end,
         Some(TurnEnd {
             settled: None,
+            background: None,
+            failed: false,
             can_continue: true,
             continued: true,
         })
@@ -160,6 +164,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         ev.turn_end,
         Some(TurnEnd {
             settled: Some(false),
+            background: None,
+            failed: true,
             can_continue: true,
             continued: false,
         })
