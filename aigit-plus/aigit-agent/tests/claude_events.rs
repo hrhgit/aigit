@@ -179,7 +179,6 @@ fn parse_unrelated_hooks_return_none() {
         "SubagentStart",
         "PreCompact",
         "PostCompact",
-        "PostToolBatch",
         "Notification",
         "PermissionRequest",
         "PermissionDenied",
@@ -233,6 +232,18 @@ fn parse_unrelated_hooks_return_none() {
         .unwrap()
         .unwrap();
     assert_eq!(session_end.moment, Moment::SessionEnd);
+
+    // S-08: PostToolBatch maps to BeforeModel to separate parallel tool batches.
+    let batch_end = Claude
+        .parse(
+            Some("PostToolBatch"),
+            &json!({"hook_event_name": "PostToolBatch", "session_id": "s-batch", "cwd": "/work/demo"}),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(batch_end.moment, Moment::BeforeModel);
+    assert_eq!(batch_end.session.as_deref(), Some("s-batch"));
+    assert!(!Claude.can_reply(&batch_end, &Reply::Context { text: "hi".into() }));
 }
 
 #[test]

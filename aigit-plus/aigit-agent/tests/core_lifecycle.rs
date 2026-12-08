@@ -140,7 +140,8 @@ fn s07_mid_turn_rejection_restores_batch_for_later_signals() {
     scene.config("aigit-agent.idleSteps", "2");
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 7; }\n");
-    scene.bash("a", "sa", "cargo check");
+    scene.read("a", "sa");
+    scene.read("a", "sa");
     scene.settle();
     scene.prompt("a", "sa");
     assert_eq!(scene.queue().len(), 1);
@@ -172,9 +173,10 @@ fn l03_closed_event_clears_pending_requests() {
     let scene = Scene::new("l03-closed-requests", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.pre_land("echo '{\"decision\":\"pending\",\"reason\":\"wait\"}'");
+    scene.config("aigit-agent.idleSteps", "1");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 30; }\n");
-    scene.bash("a", "s1", "cargo check");
+    scene.read("a", "s1");
     scene.settle();
     assert!(
         !scene.agent_status("a")["landing"]

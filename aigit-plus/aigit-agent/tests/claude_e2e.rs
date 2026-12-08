@@ -224,6 +224,7 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
         "PreToolUse",
         "PostToolUse",
         "PostToolUseFailure",
+        "PostToolBatch",
         "Stop",
         "StopFailure",
         "SessionEnd",

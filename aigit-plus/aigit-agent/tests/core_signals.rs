@@ -105,8 +105,12 @@ fn passing_check_lands_the_unchanged_version() {
     scene.hook(&failed);
     assert!(scene.queue().is_empty());
     let said = Scene::said(&scene.bash("a", "s1", "cd . && cargo test --workspace"));
+    assert!(said.is_empty(), "recording check says nothing: {said}");
+    // Passing check records verification without racing fmt/commit mid-turn (#97/#103).
+    assert!(scene.queue().is_empty(), "check waits until turn end");
+    // At TurnEnd (even when settled is unknown), Signal 3 lands the verified version.
+    assert!(scene.stop("a", "s1", None, false).is_null());
     assert_eq!(newest(&scene).expect("asked").0, version);
-    assert!(said.is_empty(), "asking to land says nothing: {said}");
 }
 
 #[test]
@@ -162,11 +166,15 @@ fn check_that_changed_files_or_unknown_command_does_not_land() {
     // The status of a pipe is the last command's.
     scene.bash("a", "s1", "cargo test 2>&1 | tail -3");
     scene.bash("a", "s1", "./run-checks");
+    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(scene.queue().is_empty());
-    // Configured as a check: it is one.
+    // Configured as a check: it marks verified and lands at turn end.
     scene.config("aigit-agent.check", "./run-checks");
     scene.bash("a", "s1", "./run-checks --fast");
-    assert_eq!(newest(&scene).expect("asked").0, scene.version("a"));
+    assert!(scene.queue().is_empty(), "no premature mid-turn landing");
+    let version = scene.version("a");
+    assert!(scene.stop("a", "s1", None, false).is_null());
+    assert_eq!(newest(&scene).expect("asked").0, version);
 }
 
 #[test]
@@ -444,6 +452,8 @@ fn agy_parallel_multi_file_edit_in_one_invocation_does_not_land_prematurely() {
     );
 
     // Next PreInvocation (inv=10): agent runs cargo fmt + cargo test (passing check).
+    // Signal 3 marks verified without racing an upcoming `git commit` (#97/#103),
+    // and lands when the turn ends (even if settled is unknown).
     pre_inv(10);
     let ver_before_check = scene.version("a");
     agy(
@@ -463,8 +473,24 @@ fn agy_parallel_multi_file_edit_in_one_invocation_does_not_land_prematurely() {
             "error": "",
         }),
     );
+    assert!(
+        scene.queue().is_empty(),
+        "check does not race commit mid-turn"
+    );
+    agy(
+        "Stop",
+        serde_json::json!({
+            "hookEventName": "Stop",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": dir,
+            "terminationReason": "NO_TOOL_CALL",
+            "error": "",
+            "continuationActive": false,
+        }),
+    );
     assert_eq!(
-        newest(&scene).expect("passing check lands").0,
+        newest(&scene).expect("passing check lands at turn end").0,
         ver_before_check
     );
     scene.settle();

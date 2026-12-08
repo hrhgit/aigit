@@ -15,56 +15,11 @@ use super::word::CORE;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+pub use super::check_cmd::{is_check, is_check_lazy};
 pub use super::outcome::{
     LAND_ENV, LAND_FAILED, QUEUE_ALARM_PREFIX, clear_landing_failures, fail_word,
     handle_terminal_failure, is_env_fault, queue_alarm_key, why, withdraw_queue_alarms,
 };
-
-/// Command-line prefixes that verify: build, test, type check.
-const CHECKS: &str = "
-    cargo test, cargo check, cargo build, cargo clippy, cargo nextest, pytest,
-    python -m pytest, python3 -m pytest, tox, npm test, npm run test, npm run build,
-    npm run typecheck, npm run check, yarn test, yarn build, pnpm test, pnpm build, bun test,
-    tsc, npx tsc, jest, npx jest, vitest, npx vitest, go test, go build, go vet, make test,
-    make check, mvn test, mvn verify, gradle test, ./gradlew test, ./gradlew build,
-    dotnet test, dotnet build, mypy, pyright, ctest";
-
-/// Words that may come before the command itself.
-fn is_wrapper(word: &str) -> bool {
-    matches!(word, "env" | "time" | "nice" | "command" | "exec")
-        || (word.contains('=') && !word.starts_with('-') && !word.starts_with('='))
-}
-
-/// Does this command line verify, with its exit status telling whether the
-/// verification passed? Only the part whose status is the command's
-/// (after the last `;` or line break) counts; `||` or a pipe after the
-/// check makes the status someone else's.
-pub fn is_check(command: &str, extra: &[String]) -> bool {
-    let tail = command
-        .rsplit(['\n', ';'])
-        .find(|part| !part.trim().is_empty())
-        .unwrap_or("");
-    if tail.contains("||") {
-        return false;
-    }
-    tail.split("&&").any(|segment| {
-        if segment.contains('|') {
-            return false;
-        }
-        let mut words: Vec<&str> = segment.split_whitespace().collect();
-        while words.first().is_some_and(|w| is_wrapper(w)) {
-            words.remove(0);
-        }
-        if words.first() == Some(&"timeout") {
-            words.drain(..2.min(words.len()));
-        }
-        let starts = |prefix: &str| {
-            let p: Vec<&str> = prefix.split_whitespace().collect();
-            !p.is_empty() && words.len() >= p.len() && words[..p.len()] == p[..]
-        };
-        CHECKS.split(',').any(&starts) || extra.iter().any(|c| starts(c))
-    })
-}
 
 /// What asking to land came to.
 #[derive(Debug, PartialEq)]
@@ -82,6 +37,10 @@ pub enum Landing {
 const LANDED_FILES: i64 = 3;
 
 /// Ask to land `version` of the directory's change, for `signal`.
+/// When `use_files_summary` is true, asks aigit to append the changed-file
+/// summary (`files: 3`) to `message`; otherwise `message` is used verbatim
+/// (a commit subject written by the agent).
+#[allow(clippy::too_many_arguments)]
 pub fn land(
     state: &mut DirState,
     place: &Place,
@@ -90,6 +49,7 @@ pub fn land(
     version: &str,
     signal: &str,
     message: &str,
+    use_files_summary: bool,
 ) -> Landing {
     let Some(change) = look.change.as_deref() else {
         return Landing::Nothing;
@@ -115,13 +75,18 @@ pub fn land(
     }
     if same_as_main(place, look, version) {
         state.landing.landed_version = Some(version.to_string());
+        state.landing.clear_batch();
+        state.landing.checked_version = None;
+        state.landing.idle_steps = 0;
+        if let Some(head) = look.head.as_deref().or(state.repo.head.as_deref()) {
+            state.landing.landed_head = Some(head.to_string());
+        }
+        outcome::clear_landing_failures(state);
         return Landing::Nothing;
     }
     let mut req =
         json!({"op": "enqueue", "change": change, "version": version, "message": message});
-    // A landing not asked for by a commit names the files it changes on
-    // main; aigit counts them as it makes the candidate (`files`).
-    if signal != "commit" {
+    if use_files_summary {
         req["files"] = json!(LANDED_FILES);
     }
     let Ok(entry) = aigit.request(&req) else {
@@ -137,6 +102,7 @@ pub fn land(
         signal: signal.to_string(),
         at: now(),
         files: state.landing.batch.clone(),
+        head: look.head.clone().or_else(|| state.repo.head.clone()),
     });
     state.landing.idle_steps = 0;
     Landing::Asked(id)
@@ -317,8 +283,44 @@ pub fn results_with_mode(
     if reconcile_queue_from_look(state, aigit, look, from_turn_end).env_fault && from_turn_end {
         printed_env_fault = true;
     }
+    reconcile_landed_from_look(state, look);
     clear_finished_queue_alarms(state, aigit, look);
     printed_env_fault
+}
+
+/// If `status.landed` shows that the current version or a newer unreverted
+/// version of this change has already landed on main, clear any stale
+/// rejection word/alarm from an earlier version (#112) even if `status.queue`
+/// was superseded by a later queued request or `on-event` lagged.
+fn reconcile_landed_from_look(state: &mut DirState, look: Option<&Look>) {
+    let Some(look) = look else {
+        return;
+    };
+    let Some(newest_landed) = look.landed.last() else {
+        return;
+    };
+    let current_is_landed = look
+        .version
+        .as_deref()
+        .is_some_and(|v| look.landed.iter().any(|l| l == v));
+    let newer_than_seen = state.landing.landed_version.as_deref() != Some(newest_landed.as_str())
+        && state
+            .landing
+            .last_rejected
+            .as_ref()
+            .is_none_or(|rej| rej.version != *newest_landed);
+    if current_is_landed || newer_than_seen {
+        state.landing.landed_version = Some(newest_landed.clone());
+        if current_is_landed {
+            state.landing.clear_batch();
+            state.landing.checked_version = None;
+            state.landing.idle_steps = 0;
+            if let Some(head) = look.head.as_deref().or(state.repo.head.as_deref()) {
+                state.landing.landed_head = Some(head.to_string());
+            }
+        }
+        outcome::clear_landing_failures(state);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

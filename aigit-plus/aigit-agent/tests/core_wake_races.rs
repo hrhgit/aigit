@@ -203,8 +203,8 @@ fn recovered_state_reconciles_rejected_queue_entry() {
 
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    // Enqueue mid-turn via Signal 3 (does not wait for result), then wait for rejection.
-    scene.bash("a", "s1", "cargo check");
+    // Enqueue mid-turn via Signal 4 (new_place, does not wait), then wait for rejection.
+    scene.edit("a", "s1", "docs/note.md", "# note\n");
     scene.settle();
 
     // Simulate power cut corrupting the state file so `state.requests` is lost.

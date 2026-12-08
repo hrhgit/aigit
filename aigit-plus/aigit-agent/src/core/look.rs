@@ -28,6 +28,8 @@ pub struct Look {
     pub peers: Vec<(String, Vec<String>)>,
     /// The change's newest landing request: entry, state, version.
     pub queue: Option<(i64, String, String)>,
+    /// Unreverted versions of this change already recorded as landed on main.
+    pub landed: Vec<String>,
 }
 
 /// A string field of a JSON value, when it is one.
@@ -77,6 +79,14 @@ impl Look {
         if let (Some(entry), Some(state)) = (queue["entry"].as_i64(), queue["state"].as_str()) {
             let version = queue["version"].as_str().unwrap_or("").to_string();
             look.queue = Some((entry, state.to_string(), version));
+        }
+        for item in status["landed"].as_array().into_iter().flatten() {
+            if item["reverted"].is_null()
+                && let Some(ver) = item["version"].as_str()
+                && !ver.is_empty()
+            {
+                look.landed.push(ver.to_string());
+            }
         }
         look
     }

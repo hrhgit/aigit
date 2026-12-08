@@ -247,10 +247,23 @@ pub struct LandingTrack {
     /// Files written since landing was last asked for (Signal 4/5 and `Request.files`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<String>,
-    /// Monotonic counter incremented on each main-agent `BeforeModel`.
+    /// Monotonic counter incremented on each main-agent `TurnStart` / `BeforeModel`.
     pub model_step: u64,
-    /// `model_step` when `batch` last received a non-test write.
+    /// Per-subagent `TurnStart` / `BeforeModel` step counters (isolated from main agent).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub subagent_steps: BTreeMap<String, u64>,
+    /// `model_step` (for `batch_agent`) when `batch` last received a non-test write.
     pub batch_step: u64,
+    /// Agent that made the last non-test write into `batch` (`""` = main agent).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub batch_agent: String,
+    /// Whether this session has seen any `BeforeModel` boundary (per-batch separation).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_before_model: bool,
+    /// Version that passed a foreground verification command with no later edits
+    /// (Signal 3 lands it at `TurnEnd` instead of racing `git commit` mid-turn).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_version: Option<String>,
     /// Steps in a row that touched none of `batch`.
     pub idle_steps: u32,
     /// Landings asked for whose result has not been dealt with.
@@ -262,8 +275,56 @@ pub struct LandingTrack {
     /// Latest version of the current change already confirmed as landed or noop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub landed_version: Option<String>,
+    /// Workdir `HEAD` at the latest confirmed landing of this change, so later
+    /// uncommitted edits never reuse an already-landed branch commit subject.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landed_head: Option<String>,
     /// Highest landing queue entry already handled as terminal for this directory.
     pub handled_entry: i64,
+}
+
+impl LandingTrack {
+    /// Current model step counter for `agent` (`""` = main agent).
+    pub fn step_of(&self, agent: &str) -> u64 {
+        if agent.is_empty() {
+            self.model_step
+        } else {
+            self.subagent_steps.get(agent).copied().unwrap_or(0)
+        }
+    }
+
+    /// Increment the model step counter for `agent` at `TurnStart` or `BeforeModel`.
+    pub fn bump_step(&mut self, agent: &str, is_before_model: bool) {
+        if is_before_model {
+            self.has_before_model = true;
+        }
+        if agent.is_empty() {
+            self.model_step = self.model_step.saturating_add(1);
+        } else {
+            let entry = self.subagent_steps.entry(agent.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Whether `agent` is still inside the same model step that last wrote to `batch`.
+    pub fn same_model_step(&self, agent: &str) -> bool {
+        let cur = self.step_of(agent);
+        cur > 0 && cur == self.batch_step && self.batch_agent == agent
+    }
+
+    /// Record that `agent` made a non-test write into `batch` at its current step.
+    pub fn record_batch_step(&mut self, agent: &str) {
+        self.batch_step = self.step_of(agent);
+        self.batch_agent.clear();
+        self.batch_agent.push_str(agent);
+    }
+
+    /// Clear batched files and step metadata after enqueueing or settling.
+    pub fn clear_batch(&mut self) {
+        self.batch.clear();
+        self.batch_step = 0;
+        self.batch_agent.clear();
+    }
 }
 
 /// Pending words, alarms, event cursor, and wake coordination.
@@ -298,6 +359,10 @@ pub struct Request {
     pub at: u64,
     /// The batch of files this landing carries: a failure is hung on them.
     pub files: Vec<String>,
+    /// Workdir `HEAD` when this request was enqueued (recorded in `landed_head`
+    /// once the request settles so its branch commit subject is not reused later).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -384,12 +449,15 @@ impl DirState {
         self.repo.version_tree = None;
         self.repo.version_base = None;
         self.repo.main_conflict = None;
-        self.landing.batch.clear();
-        self.landing.batch_step = 0;
+        self.landing.clear_batch();
+        self.landing.checked_version = None;
         self.landing.idle_steps = 0;
         self.landing.requests.clear();
         self.landing.last_rejected = None;
         self.landing.landed_version = None;
+        // Keep `landed_head`: a catch-up merge commit created after closing
+        // this change still has the already-landed local commit as its first
+        // parent, so retaining `landed_head` prevents reusing its subject later.
         self.clear_alarm("conflict");
         self.clear_alarm("land_env");
         self.withdraw(CORE, conflict::FIRST);
@@ -409,6 +477,8 @@ impl DirState {
             self.close_session();
         }
         self.session.reset_for(new_id);
+        self.landing.subagent_steps.clear();
+        self.landing.has_before_model = false;
         for w in self.inbox.words.iter_mut().filter(|w| w.todo && !w.done()) {
             w.said = None;
             w.told.clear();

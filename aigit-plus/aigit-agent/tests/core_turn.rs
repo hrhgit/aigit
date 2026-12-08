@@ -68,7 +68,8 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     scene.pre_land("echo 'lint: trailing space'; exit 1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
     let started = Instant::now();
-    scene.bash("a", "s1", "cargo check");
+    // Moving to a new place (Signal 4) lands the prior batch mid-turn without waiting.
+    scene.edit("a", "s1", "docs/note.md", "# note\n");
     assert!(started.elapsed().as_secs() < 5);
     scene.settle();
     // Not said when the agent only reads, nor when it changes another file.
@@ -83,7 +84,7 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     assert_eq!(held[0]["todo"], true, "{held}");
     let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 33; }\n"));
     assert!(said.starts_with("aigit："), "a todo: {said}");
-    assert!(said.contains("刚才通过检查的修改没能进主干"), "{said}");
+    assert!(said.contains("前面的修改没能进主干"), "{said}");
     assert!(said.contains("lint: trailing space"), "{said}");
     // Said once.
     let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 34; }\n"));
@@ -220,8 +221,8 @@ fn unknown_settled_turn_end_still_waits_for_earlier_enqueued_landing() {
     scene.pre_land("sleep 0.2; echo 'lint failed'; exit 1");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
-    // Enqueue mid-turn via Signal 3 (does not wait).
-    scene.bash("a", "s1", "cargo check");
+    // Enqueue mid-turn via Signal 4 (new_place, does not wait).
+    scene.edit("a", "s1", "docs/note.md", "# note\n");
     // Stop with `background_tasks` omitted (`settled == None`): must still wait
     // for the in-flight request and hand over the rejection.
     let answer = scene.stop("a", "s1", None, false);

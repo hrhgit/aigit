@@ -157,9 +157,10 @@ fn finish_turn(call: &Call, mut locked: Locked, standalone_agent: Option<String>
     } else {
         !bg_running && !failed && settled == Some(true)
     };
+    let allow_check = !bg_running && !failed && settled.is_none();
 
     let (mut asked, publish_ok) =
-        publish_and_land_at_turn_end(call, &mut locked.state, bg_running, can_land);
+        publish_and_land_at_turn_end(call, &mut locked.state, bg_running, can_land, allow_check);
     if !turn_unfinished && asked.is_none() {
         asked = locked.state.landing.requests.last().map(|r| r.entry);
     }
@@ -310,6 +311,7 @@ fn publish_and_land_at_turn_end(
     state: &mut DirState,
     bg_running: bool,
     can_land: bool,
+    allow_check: bool,
 ) -> (Option<i64>, bool) {
     let out = match call.aigit.publish(&[]) {
         Ok(out) => out,
@@ -321,14 +323,25 @@ fn publish_and_land_at_turn_end(
     let look = Look::from(&out);
     refresh(state, &call.place, &call.aigit, &look);
     let mut asked = None;
+    let version_checked = look.version.is_some()
+        && state.landing.checked_version.as_deref() == look.version.as_deref();
+    let signal = if can_land {
+        Some("turn_end")
+    } else if allow_check && version_checked {
+        Some("check")
+    } else {
+        None
+    };
     if bg_running {
         if look.version.is_some() {
             eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
         }
-    } else if can_land && look.version.is_some() {
+    } else if let Some(signal) = signal
+        && look.version.is_some()
+    {
         // Release any holder from earlier in the turn before waiting on landing.
         state.session.background = None;
-        asked = match land_now(call, state, &look, "turn_end") {
+        asked = match land_now(call, state, &look, signal) {
             Landing::Asked(entry) => Some(entry),
             // Asked for earlier in the turn and not finished: wait for that.
             Landing::Nothing => state.landing.requests.last().map(|r| r.entry),

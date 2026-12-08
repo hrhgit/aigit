@@ -185,17 +185,26 @@ fn apply_settled_outcome(
     }
     if let Some(ver) = ver {
         if state.repo.version.as_deref() == Some(ver.as_str()) {
-            state.landing.batch.clear();
-            state.landing.batch_step = 0;
+            state.landing.clear_batch();
             state.landing.idle_steps = 0;
+        }
+        if state.landing.checked_version.as_deref() == Some(ver.as_str()) {
+            state.landing.checked_version = None;
         }
         state.landing.landed_version = Some(ver);
     }
-    if is_landed {
-        clear_landing_failures(state);
-        if state.landing.requests.is_empty() {
-            withdraw_queue_alarms(state);
-        }
+    if let Some(head) = req
+        .as_ref()
+        .and_then(|r| r.head.clone())
+        .or_else(|| state.repo.head.clone())
+    {
+        state.landing.landed_head = Some(head);
+    }
+    // Both `landed` and `noop` prove the work is already on main: clear any
+    // stale rejection todo/alarm from an earlier version (#112).
+    clear_landing_failures(state);
+    if is_landed && state.landing.requests.is_empty() {
+        withdraw_queue_alarms(state);
     }
     OutcomeApplied {
         handled: true,
@@ -262,6 +271,7 @@ fn take_or_recover_request(
                 signal: String::new(),
                 at: now(),
                 files,
+                head: None,
             }
         }
     }

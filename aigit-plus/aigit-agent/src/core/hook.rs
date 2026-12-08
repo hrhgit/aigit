@@ -5,6 +5,7 @@ use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold;
 use super::look::Look;
+use super::outcome::{LAND_ENV, LAND_FAILED};
 use super::place::{self, Place, is_new_place};
 use super::premise::Wait;
 use super::readlog;
@@ -14,7 +15,7 @@ use super::state::{self, DirState};
 use super::timing::{self, Landing};
 use super::turn;
 use super::where_dir::{Target, main_checkout_warning, resolve_target};
-use super::word::agent_of;
+use super::word::{CORE, agent_of};
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
 
@@ -233,21 +234,36 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// Start of a turn, or before a model call: nothing new is said; only words
 /// left due at a moment the host could not carry them. The start of a turn
 /// also looks at the directory (a commit made between turns is not the
-/// agent's).
+/// agent's). Both `TurnStart` and `BeforeModel` advance the agent's
+/// `model_step` so parallel multi-file edits inside one model step never split
+/// prematurely via Signal 4 (S-08).
 fn due(call: &Call, state: &mut DirState) -> Reply {
+    let agent = agent_of(call.event);
     if call.event.subagent.is_none() {
         state.session.clear_provisional_background();
     }
-    if call.event.moment == Moment::BeforeModel && call.event.subagent.is_none() {
-        state.landing.model_step = state.landing.model_step.saturating_add(1);
+    if matches!(call.event.moment, Moment::TurnStart | Moment::BeforeModel) {
+        state
+            .landing
+            .bump_step(&agent, call.event.moment == Moment::BeforeModel);
     }
     if call.event.moment == Moment::TurnStart {
         look_now(call, state);
+    } else if call.event.moment == Moment::BeforeModel && has_due_landing_failure(state) {
+        // Re-check against the center before emitting a deferred landing
+        // failure (e.g. agy `PreInvocation`) so an already-landed newer
+        // version clears the stale rejection first (#112).
+        look_now(call, state);
     }
-    let agent = agent_of(call.event);
     let wait_cache = std::cell::OnceCell::new();
     deliver::say(state, call.host, call.event, &agent, &[], || {
         *wait_cache.get_or_init(|| Config::load(&call.place.root).wait)
+    })
+}
+
+fn has_due_landing_failure(state: &DirState) -> bool {
+    state.inbox.words.iter().any(|w| {
+        w.from == CORE && matches!(w.key.as_str(), LAND_FAILED | LAND_ENV) && !w.due.is_empty()
     })
 }
 
@@ -296,13 +312,27 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .and_then(|look| record::head_of(&call.place, look));
     let (mut look, fast_head) =
         resolve_after_tool_look(call, state, &agent, &step, &reads, head.as_deref());
-    maybe_land_after_tool(call, state, tool, &step, head.as_deref(), &mut look, config);
+    maybe_land_after_tool(
+        call,
+        state,
+        &agent,
+        tool,
+        &step,
+        head.as_deref(),
+        &mut look,
+        config,
+    );
     if let Some(look) = &look {
         record::observe(
             state,
             look,
             head.or_else(|| record::head_of(&call.place, look)),
         );
+    } else if state.repo.head.is_none()
+        && let Some(h) = &fast_head
+    {
+        // Initialize HEAD with zero subprocesses on the first read-only hook (M-17).
+        state.repo.head = Some(h.clone());
     }
     let mut reply = deliver::say_read(
         state,
@@ -329,11 +359,14 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     reply
 }
 
-/// Evaluate mid-turn landing signals (4: new_place, 2: commit, 3: check, 5: idle)
-/// and enqueue landing when triggered.
+/// Evaluate mid-turn landing signals (4: new_place, 2: commit, 5: idle) and
+/// record verified versions for Signal 3 (`check`, which lands at `TurnEnd`
+/// rather than racing `cargo fmt` / `git commit` mid-turn, #97/#103).
+#[allow(clippy::too_many_arguments)]
 fn maybe_land_after_tool<'a>(
     call: &Call,
     state: &mut DirState,
+    agent: &str,
     tool: &Tool,
     step: &Step,
     head: Option<&str>,
@@ -342,16 +375,18 @@ fn maybe_land_after_tool<'a>(
 ) {
     let bg_active = hold::background_active(&call.place.data(), state);
     // Signal 4: written into a new place. Paused while background work is
-    // active (S-09), and when this batch is still being written inside the same
-    // model step (`PreInvocation` / `BeforeModel` parallel multi-file edit).
-    let same_model_step =
-        state.landing.model_step > 0 && state.landing.model_step == state.landing.batch_step;
-    let new_place = !bg_active
-        && !same_model_step
-        && step
-            .writes
-            .iter()
-            .any(|w| is_new_place(&state.landing.batch, w));
+    // active (S-09), while still inside the same model step (S-08), or when a
+    // single multi-file tool also edits the current batch (all non-test writes
+    // must land in a new place, S-08).
+    let same_model_step = state.landing.same_model_step(agent);
+    let mut non_test_writes = step
+        .writes
+        .iter()
+        .filter(|w| place::kind(w) != place::Kind::Test)
+        .peekable();
+    let all_new_place = non_test_writes.peek().is_some()
+        && non_test_writes.all(|w| is_new_place(&state.landing.batch, w));
+    let new_place = !bg_active && !same_model_step && all_new_place;
     let mut blocked = false;
     if new_place
         && let (Some(before), Some(cur_look)) = (step.before.as_deref(), look.as_ref())
@@ -359,7 +394,18 @@ fn maybe_land_after_tool<'a>(
     {
         blocked = land(call, state, cur_look, before, "new_place", None) == Landing::Blocked;
     }
-    count_step(state, step);
+    count_step(state, agent, step);
+    // Track Signal 3 verification without landing mid-turn (#97/#103):
+    // concurrent Edit + check inside the same `BeforeModel` batch is not
+    // trusted to have tested the newly written version (M-18).
+    let concurrent_write = state.landing.has_before_model && state.landing.same_model_step(agent);
+    if let Some(cur_look) = step.look.as_ref().filter(|_| !blocked) {
+        if !concurrent_write && is_checked(tool, step, cur_look, || &config().checks) {
+            state.landing.checked_version = cur_look.version.clone();
+        } else if step.touched || !step.files.is_empty() {
+            state.landing.checked_version = None;
+        }
+    }
     let (signal, commit_subject) =
         landing_signal(call, state, tool, step, head, blocked, bg_active, config);
     if let Some(signal) = signal {
@@ -373,8 +419,12 @@ fn maybe_land_after_tool<'a>(
                 record::switch(state, fresh);
             }
         }
-        if let Some(cur_look) = look.as_ref().filter(|l| l.version.is_some()) {
-            land_with_subject(call, state, cur_look, signal, commit_subject.as_deref());
+        if let Some(cur_look) = look.as_ref() {
+            if cur_look.version.is_some() {
+                land_with_subject(call, state, cur_look, signal, commit_subject.as_deref());
+            } else if signal == "idle" {
+                state.landing.clear_batch();
+            }
         }
     }
 }
@@ -415,8 +465,8 @@ fn resolve_after_tool_look(
     (look, fast_head)
 }
 
-/// Signals 2, 3, 5 land the version of this moment; only from a version
-/// this step recorded. One landing moment per step at most is counted.
+/// Signals 2 (`commit`) and 5 (`idle`) land the version of this moment mid-turn.
+/// Signal 3 (`check`) records `checked_version` and lands at `TurnEnd` (#97/#103).
 #[allow(clippy::too_many_arguments)]
 fn landing_signal<'a>(
     call: &Call,
@@ -429,13 +479,11 @@ fn landing_signal<'a>(
     config: impl Fn() -> &'a Config,
 ) -> (Option<&'static str>, Option<String>) {
     let recorded = step.look.as_ref().filter(|_| !blocked);
-    let checked = |look: &Look| is_checked(tool, look, || &config().checks);
-    let commit_subject =
-        recorded.and_then(|l| record::committed_subject(state, &call.place, l, head));
+    let commit_subject = recorded.and_then(|l| {
+        record::committed_subject(state, &call.place, l, head, tool.writes.is_none())
+    });
     let signal = if commit_subject.is_some() {
         Some("commit")
-    } else if recorded.is_some_and(checked) {
-        Some("check")
     } else if !blocked
         && !bg_active
         && !state.landing.batch.is_empty()
@@ -494,19 +542,24 @@ fn note_looks(call: &Call, state: &mut DirState, tool: &Tool) {
     }
 }
 
-/// Count a step toward signal 5, and add what it wrote to the batch.
-fn count_step(state: &mut DirState, step: &Step) {
+/// Count a step toward signal 5, and add what it wrote to the batch (unless
+/// `publish` just confirmed there is no open change to land).
+fn count_step(state: &mut DirState, agent: &str, step: &Step) {
     if step.touched || !step.files.is_empty() {
         state.landing.idle_steps = 0;
     } else {
         state.landing.idle_steps += 1;
+    }
+    if step.look.as_ref().is_some_and(|l| l.change.is_none()) {
+        state.landing.clear_batch();
+        return;
     }
     for file in &step.files {
         if !state.landing.batch.contains(file) {
             state.landing.batch.push(file.clone());
         }
         if place::kind(file) != place::Kind::Test {
-            state.landing.batch_step = state.landing.model_step;
+            state.landing.record_batch_step(agent);
         }
     }
 }
@@ -534,9 +587,10 @@ fn land_with_subject(
 }
 
 /// Ask to land `version` for `signal`; what was batched is then on its way.
-/// A landing asked for by a commit says the commit's subject; any other
-/// says the work directory's name, and aigit adds the files it changes on
-/// main when it lands (`files` of the request, see `timing::land`).
+/// Unified landing message (#97): uses the commit subject when asked by a
+/// commit, else reuses the newest unlanded local commit subject on the branch
+/// (skipping aigit catch-up merges) if one exists, else falls back to the work
+/// directory's name with aigit's changed-file summary (`files: 3`).
 fn land(
     call: &Call,
     state: &mut DirState,
@@ -546,33 +600,54 @@ fn land(
     subject: Option<&str>,
 ) -> Landing {
     let (place, aigit) = (&call.place, &call.aigit);
-    let message = if signal == "commit" {
-        match subject {
+    let (message, use_files_summary) = if signal == "commit" {
+        let msg = match subject {
             Some(s) => s.to_string(),
             None => git(&place.root, &["log", "-1", "--format=%s"]).unwrap_or_default(),
-        }
+        };
+        (msg, false)
+    } else if let Some(branch_msg) = record::unlanded_branch_subject(state, place, look) {
+        (branch_msg, false)
     } else {
         let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-        name.to_string()
+        (name.to_string(), true)
     };
-    let landing = timing::land(state, place, aigit, look, version, signal, &message);
+    let landing = timing::land(
+        state,
+        place,
+        aigit,
+        look,
+        version,
+        signal,
+        &message,
+        use_files_summary,
+    );
     if matches!(landing, Landing::Asked(_)) {
-        state.landing.batch.clear();
-        state.landing.batch_step = 0;
+        state.landing.clear_batch();
+        if state.landing.checked_version.as_deref() == Some(version) {
+            state.landing.checked_version = None;
+        }
     }
     landing
 }
 
 /// Whether `tool` is a foreground verification command that succeeded without
-/// changing files. `checks` is read only when the command itself is checked.
-fn is_checked<'a>(tool: &Tool, look: &Look, checks: impl FnOnce() -> &'a [String]) -> bool {
+/// changing user files (allowing base-only `catch_up` versions, M-06).
+/// Extra `checks` config is read lazily only when built-in `CHECKS` do not match (M-21).
+fn is_checked<'a>(
+    tool: &Tool,
+    step: &Step,
+    look: &Look,
+    checks: impl FnOnce() -> &'a [String],
+) -> bool {
     !tool.background
         && tool.ok == Some(true)
-        && look.published.is_none()
+        && look.version.is_some()
+        && (look.published.is_none() || step.catch_up_only)
         && tool
             .command
             .as_deref()
-            .is_some_and(|c| timing::is_check(c, checks()))
+            .is_some_and(|c| timing::is_check_lazy(c, checks))
 }
 
 #[cfg(test)]
@@ -581,7 +656,11 @@ mod tests {
 
     #[test]
     fn background_tool_never_triggers_signal_3_even_when_ok() {
-        let look = Look::default();
+        let look = Look {
+            version: Some("v1".into()),
+            ..Look::default()
+        };
+        let step = Step::default();
         let mut tool = Tool {
             name: "Bash".into(),
             id: None,
@@ -592,8 +671,8 @@ mod tests {
             ok: Some(true),
             background: true,
         };
-        assert!(!is_checked(&tool, &look, || &[]));
+        assert!(!is_checked(&tool, &step, &look, || &[]));
         tool.background = false;
-        assert!(is_checked(&tool, &look, || &[]));
+        assert!(is_checked(&tool, &step, &look, || &[]));
     }
 }

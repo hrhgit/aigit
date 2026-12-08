@@ -23,6 +23,9 @@ pub struct Step {
     pub files: Vec<String>,
     /// The call changed something, even if not which files.
     pub touched: bool,
+    /// `publish` recorded a new version solely because main caught up into the
+    /// directory (base advanced while user files were unchanged, M-06).
+    pub catch_up_only: bool,
 }
 
 /// Record the version after `tool` and work out what it changed.
@@ -56,11 +59,26 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -
         step.look = Some(look);
         return step;
     }
+    let base_moved = {
+        let old = state
+            .repo
+            .version_base
+            .as_deref()
+            .or(state.repo.base.as_deref());
+        let new = look.version_base.as_deref().or(look.base.as_deref());
+        matches!((old, new), (Some(o), Some(n)) if o != n)
+    };
     step.files = match paths {
         Some(_) => step.writes.clone(),
         None => changed(state, place, &look, step.before.as_deref()),
     };
-    step.touched = !step.files.is_empty() || (paths.is_none() && look.published.is_some());
+    step.catch_up_only = paths.is_none()
+        && look.published.is_some()
+        && step.before.is_some()
+        && base_moved
+        && step.files.is_empty();
+    step.touched = !step.files.is_empty()
+        || (paths.is_none() && look.published.is_some() && !step.catch_up_only);
     step.look = Some(look);
     step
 }
@@ -148,28 +166,63 @@ pub fn clean(place: &Place) -> bool {
 
 /// The subject of the newest commit made by this directory since `state.head`
 /// (ignoring commits from main and aigit's own catch-up merges), when HEAD
-/// moved and nothing is left uncommitted.
+/// moved and nothing is left uncommitted. When `state.head` is `None` (first
+/// `AfterTool` after fresh/recovered state, M-17) and a shell-like tool ran,
+/// falls back to `look.base` as the comparison baseline.
 pub fn committed_subject(
     state: &DirState,
     place: &Place,
     look: &Look,
     head: Option<&str>,
+    may_have_committed: bool,
 ) -> Option<String> {
-    let (Some(old), Some(new)) = (state.repo.head.as_deref(), head) else {
-        return None;
+    let new = head?;
+    let old = match state.repo.head.as_deref() {
+        Some(old) => old,
+        None if may_have_committed && look.version.is_some() => look.base.as_deref()?,
+        None => return None,
     };
     if old == new {
         return None;
     }
-    let subject = own_commit_subject(place, old, new, look.base.as_deref())?;
+    let subject = own_commit_subject(place, new, &[old], look.base.as_deref())?;
     clean(place).then_some(subject)
 }
 
+/// Subject of the newest unlanded local commit made on this directory's branch
+/// (between `base`/`landed_head` and `HEAD`, skipping aigit catch-up merges),
+/// used by non-commit landing signals (#97) so agent-written commit messages are
+/// preserved instead of falling back to `dir：files`. Runs zero `git` commands
+/// when `HEAD == base` or `HEAD == landed_head`.
+pub fn unlanded_branch_subject(state: &DirState, place: &Place, look: &Look) -> Option<String> {
+    let head = look.head.as_deref().or(state.repo.head.as_deref())?;
+    let base = look.base.as_deref().or(state.repo.base.as_deref())?;
+    if head == base || state.landing.landed_head.as_deref() == Some(head) {
+        return None;
+    }
+    let mut stop = vec![base];
+    if let Some(lh) = state.landing.landed_head.as_deref()
+        && !lh.is_empty()
+        && lh != base
+    {
+        stop.push(lh);
+    }
+    own_commit_subject(place, head, &stop, Some(base)).filter(|s| !s.trim().is_empty())
+}
+
 /// Find the subject of the newest commit reachable from `new` that is not
-/// reachable from `old` or `base`, skipping aigit's catch-up merge commits.
-fn own_commit_subject(place: &Place, old: &str, new: &str, base: Option<&str>) -> Option<String> {
-    let mut args = vec!["log", "--format=%P%x1f%s", new, "--not", old];
-    if let Some(base) = base {
+/// reachable from `exclude` or `base`, skipping aigit's catch-up merge commits.
+pub fn own_commit_subject(
+    place: &Place,
+    new: &str,
+    exclude: &[&str],
+    base: Option<&str>,
+) -> Option<String> {
+    let mut args = vec!["log", "--format=%P%x1f%s", new, "--not"];
+    args.extend_from_slice(exclude);
+    if let Some(base) = base
+        && !exclude.contains(&base)
+    {
         args.push(base);
     }
     let out = git(&place.root, &args).ok()?;

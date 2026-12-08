@@ -52,6 +52,16 @@
         ]
       }
     ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook claude PostToolBatch"
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {"hooks": [{"type": "command", "command": "aigit-agent hook claude SubagentStop"}]}
     ],

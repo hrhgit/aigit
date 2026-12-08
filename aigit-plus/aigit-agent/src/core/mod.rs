@@ -10,6 +10,7 @@
 mod agents;
 mod brought;
 mod caught_up;
+mod check_cmd;
 mod config;
 mod conflict;
 mod deliver;

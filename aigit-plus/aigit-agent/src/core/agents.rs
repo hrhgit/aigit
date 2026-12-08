@@ -160,6 +160,7 @@ impl DirState {
         self.session.seen.remove(agent);
         self.session.last_files.remove(agent);
         self.session.deferred_notes.retain(|n| n.agent != agent);
+        self.landing.subagent_steps.remove(agent);
         for parent in self.session.agents.values_mut() {
             if parent == agent {
                 *parent = heir.to_string();
@@ -199,6 +200,7 @@ impl DirState {
             .chain(self.session.seen.keys().cloned())
             .chain(self.session.last_files.keys().cloned())
             .chain(self.session.deferred_notes.iter().map(|n| n.agent.clone()))
+            .chain(self.landing.subagent_steps.keys().cloned())
             .filter(|a| a != MAIN && a != keep)
             .collect();
         subs.sort();

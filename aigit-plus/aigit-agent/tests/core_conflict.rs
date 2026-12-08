@@ -81,10 +81,12 @@ fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     assert!(alarm_kinds(&scene, "b").is_empty());
     // Said: changing the file does not say it again.
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n")).is_empty());
-    // Landing moments 2 and 3 (the second turn end was itself kept going).
+    // Landing moments 2 and 3 (the second turn end was itself kept going;
+    // the third is a verified check hitting TurnEnd with unknown settled).
     assert!(scene.stop("b", "sb", Some(0), true).is_null());
     assert!(alarm_kinds(&scene, "b").is_empty());
     assert!(Scene::said(&scene.bash("b", "sb", "cargo test")).is_empty());
+    assert!(scene.stop("b", "sb", None, true).is_null());
     let status = scene.agent_status("b");
     assert_eq!(status["blocked"], 3, "{status}");
     assert_eq!(status["main_conflict"]["count"], 3, "{status}");

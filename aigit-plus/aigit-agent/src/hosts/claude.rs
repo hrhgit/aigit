@@ -25,6 +25,7 @@ impl Host for Claude {
         let (moment, phase) = match event_name {
             "SessionStart" => (Moment::SessionStart, None),
             "UserPromptSubmit" => (Moment::TurnStart, None),
+            "PostToolBatch" => (Moment::BeforeModel, None),
             "PreToolUse" => (Moment::BeforeTool, Some(None)),
             "PostToolUse" => (Moment::AfterTool, Some(Some(false))),
             "PostToolUseFailure" => (Moment::AfterTool, Some(Some(true))),
