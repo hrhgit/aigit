@@ -5,29 +5,15 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DRIVER: &str = env!("CARGO_BIN_EXE_aigit-mergedriver");
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// 和 `aigit-mergedriver` 同一个构建目录里的 `aigit`；单独跑这个包的测试时先编出来。
+/// 和 `aigit-mergedriver` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let dir = Path::new(DRIVER).parent().expect("bin dir");
-        let exe = dir.join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
-        if !exe.is_file() {
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-            let ok = Command::new(cargo)
-                .args(["build", "-p", "aigit", "--bin", "aigit"])
-                .status()
-                .expect("cargo build");
-            assert!(ok.success(), "cargo build -p aigit --bin aigit failed");
-        }
-        exe
-    })
+    aigit_plugin_kit::testing::aigit_bin(DRIVER)
 }
 
 pub struct Out {

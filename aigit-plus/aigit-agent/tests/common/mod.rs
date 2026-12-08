@@ -15,7 +15,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,23 +24,10 @@ pub fn bin_dir() -> PathBuf {
     agent.parent().expect("bin dir").to_path_buf()
 }
 
-/// `aigit` is another package's program: build it once if it is not there.
+/// `aigit` is another package's program: let cargo rebuild it if its sources changed,
+/// at most once per test process.
 fn ensure_aigit() {
-    static BUILD: Once = Once::new();
-    BUILD.call_once(|| {
-        let exe = bin_dir().join(format!("aigit{}", std::env::consts::EXE_SUFFIX));
-        let fresh = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
-        let agent = PathBuf::from(env!("CARGO_BIN_EXE_aigit-agent"));
-        if exe.is_file() && fresh(&exe) >= fresh(&agent).map(|t| t - Duration::from_secs(3600)) {
-            return;
-        }
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = Command::new(cargo)
-            .args(["build", "-q", "-p", "aigit"])
-            .status()
-            .expect("build aigit");
-        assert!(status.success(), "cargo build -p aigit failed");
-    });
+    aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-agent"));
 }
 
 pub struct Scene {

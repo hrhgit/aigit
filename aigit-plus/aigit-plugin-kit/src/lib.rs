@@ -8,6 +8,7 @@ pub mod aigit;
 pub mod git;
 pub mod out;
 pub mod platform;
+pub mod testing;
 
 use serde_json::{Value, json};
 use std::fmt::Display;
