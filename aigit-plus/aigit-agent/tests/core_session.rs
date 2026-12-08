@@ -217,3 +217,116 @@ fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
         "{main_msg}"
     );
 }
+
+/// Arch #15:
+/// 1. Switching sessions without `SessionEnd` (e.g. agy) closes the old session
+///    and drops its notes instead of leaking them into the new session.
+/// 2. Leftover `due` marks from a previous finished turn do not leak into the
+///    next turn.
+/// 3. A subagent `SessionStart` is ignored and never overwrites `reminded` or
+///    clears the main session's `last_files`.
+#[test]
+fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start() {
+    let scene = Scene::new("arch15-session", &["a"]);
+    let dir = scene.dir("a");
+
+    // 1. Subagent SessionStart must not touch main session's `reminded` or `last_files`.
+    let sub_start = serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "sub-1",
+        "rootConversationId": "main-1",
+        "cwd": dir
+    });
+    let out = scene.host_hook("agy", "SessionStart", &sub_start);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        serde_json::json!({})
+    );
+    // Main session still gets its own reminder afterwards.
+    let main_start = serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "main-1",
+        "rootConversationId": "main-1",
+        "cwd": dir
+    });
+    let out = scene.host_hook("agy", "SessionStart", &main_start);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("git commit"),
+        "main session must still receive reminder after subagent SessionStart"
+    );
+
+    // 2. Hang a note in `main-1` on agy, trigger it (queues `due` because agy
+    //    cannot reply on PostToolUse), then finish the turn cleanly.
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "n-due",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：旧回合的附注",
+        ],
+    );
+    let path = scene.write("a", "g.txt", "g2\n");
+    let post = serde_json::json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "main-1",
+        "rootConversationId": "main-1",
+        "cwd": dir,
+        "toolCall": {"id": "t1", "name": "write_file", "args": {"Path": path}}
+    });
+    assert!(
+        scene
+            .host_hook("agy", "PostToolUse", &post)
+            .status
+            .success()
+    );
+    let stop = serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": "main-1",
+        "rootConversationId": "main-1",
+        "cwd": dir,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "error": "",
+        "continuationActive": false
+    });
+    assert!(scene.host_hook("agy", "Stop", &stop).status.success());
+    // Next turn's PreInvocation must NOT leak the old turn's leftover `due` note.
+    let pre = serde_json::json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "main-1",
+        "rootConversationId": "main-1",
+        "cwd": dir,
+        "invocationNum": 1
+    });
+    let out = scene.host_hook("agy", "PreInvocation", &pre);
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("旧回合的附注"),
+        "leftover due note must be cleared on finished turn end: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 3. Switch directly to a brand-new conversation `main-2` without `SessionEnd`:
+    //    old session's notes must be dropped.
+    let start2 = serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "main-2",
+        "rootConversationId": "main-2",
+        "cwd": dir
+    });
+    assert!(
+        scene
+            .host_hook("agy", "SessionStart", &start2)
+            .status
+            .success()
+    );
+    assert!(
+        held(&scene.agent_status("a")).is_empty(),
+        "switching sessions without SessionEnd must drop old notes: {}",
+        scene.agent_status("a")
+    );
+}

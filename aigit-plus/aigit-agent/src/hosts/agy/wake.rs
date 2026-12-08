@@ -7,11 +7,11 @@
 //! token the user passed via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
 use crate::platform;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAX_LOGS: usize = 50;
@@ -21,17 +21,61 @@ const MAX_ERROR_BODY: usize = 512;
 const PORT_MARKER: &str = "Language server listening on random port at ";
 const ENDPOINT: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
 
+/// Derive agy's `<app_data_dir>` from `artifactDirectoryPath` or
+/// `transcriptPath` in a hook payload (parent of the `brain` directory), so
+/// non-default app data directories (IDE / desktop / custom CLI) locate their
+/// own `log/` folder when waking.
+pub(super) fn wake_address(raw: &Value) -> Option<String> {
+    let obj = raw.as_object()?;
+    for key in ["artifactDirectoryPath", "transcriptPath"] {
+        if let Some(path) = obj.get(key).and_then(Value::as_str)
+            && let Some(app_dir) = app_data_dir_from_path(Path::new(path))
+        {
+            return Some(app_dir.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, Component::Normal(name) if name == "brain") {
+            return (!prefix.as_os_str().is_empty()).then_some(prefix);
+        }
+        prefix.push(comp.as_os_str());
+    }
+    None
+}
+
 /// Wake an idle agy session by posting `text` to its local HTTP server.
-pub(super) fn wake(session: &str, token: Option<&str>, text: &str) -> Result<(), String> {
+pub(super) fn wake(
+    session: &str,
+    address: Option<&str>,
+    token: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
     let token = token.ok_or_else(|| NO_TOKEN_WHY.to_string())?;
     if token.contains(['\r', '\n']) {
         return Err("叫醒口令格式不对".into());
     }
+    let (log_dir, cli_only) = resolve_log_dir(address)?;
+    let port = find_port_in_dir_filtered(&log_dir, session, cli_only)?;
+    post_message(port, session, token, text)
+}
+
+fn resolve_log_dir(address: Option<&str>) -> Result<(PathBuf, bool), String> {
+    if let Some(app_dir) = address.map(str::trim).filter(|s| !s.is_empty()) {
+        let app_dir = PathBuf::from(app_dir);
+        let cli_only = app_dir.file_name().is_some_and(|n| n == "antigravity-cli");
+        return Ok((app_dir.join("log"), cli_only));
+    }
     let home =
         platform::home_dir().ok_or_else(|| "找不到用户主目录，没法读 agy 日志".to_string())?;
-    let log_dir = home.join(".gemini").join("antigravity-cli").join("log");
-    let port = find_port_in_dir(&log_dir, session)?;
-    post_message(port, session, token, text)
+    Ok((
+        home.join(".gemini").join("antigravity-cli").join("log"),
+        true,
+    ))
 }
 
 /// Extract the HTTP listening port from a single agy log's text.
@@ -65,7 +109,12 @@ pub(crate) fn parse_http_port(log_content: &str) -> Option<u16> {
 
 /// Find the HTTP port for `session` by scanning at most `MAX_LOGS` newest
 /// `cli-*.log` files in `log_dir` (newest modification time first).
+#[cfg(test)]
 pub(crate) fn find_port_in_dir(log_dir: &Path, session: &str) -> Result<u16, String> {
+    find_port_in_dir_filtered(log_dir, session, true)
+}
+
+fn find_port_in_dir_filtered(log_dir: &Path, session: &str, cli_only: bool) -> Result<u16, String> {
     if session.is_empty() {
         return Err("缺少会话号".into());
     }
@@ -74,7 +123,7 @@ pub(crate) fn find_port_in_dir(log_dir: &Path, session: &str) -> Result<u16, Str
     let mut logs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("cli-") || !name.ends_with(".log") {
+        if !name.ends_with(".log") || (cli_only && !name.starts_with("cli-")) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -270,5 +319,26 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
 
         assert!(find_port_in_dir(&dir, "sess-1").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_address_derives_app_data_dir_from_brain_paths() {
+        let from_artifact = wake_address(&json!({
+            "artifactDirectoryPath": "/home/u/.gemini/antigravity-ide/brain/conv-1"
+        }));
+        assert_eq!(
+            from_artifact.as_deref(),
+            Some("/home/u/.gemini/antigravity-ide")
+        );
+
+        let from_transcript = wake_address(&json!({
+            "transcriptPath": "/home/u/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl"
+        }));
+        assert_eq!(
+            from_transcript.as_deref(),
+            Some("/home/u/.gemini/antigravity")
+        );
+
+        assert_eq!(wake_address(&json!({"cwd": "/tmp/work"})), None);
     }
 }

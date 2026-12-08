@@ -15,7 +15,14 @@ use crate::contract::HookEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Who a word comes from: the core itself, or another plugin via `tell`.
+/// Whether concrete file `file` matches a word's target path `target`:
+/// either the exact file or a file beneath directory prefix `target`.
+pub fn path_matches(file: &str, target: &str) -> bool {
+    file == target
+        || file
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 pub const CORE: &str = "aigit-agent";
 pub const TELL: &str = "tell";
 /// The main agent, as an owner or as the agent behind a call.
@@ -52,21 +59,15 @@ pub struct Word {
     /// Kept once done, until withdrawn: so the same words are not said
     /// again (`tell`), or not worked out again (another change's conflict).
     pub keep: bool,
-    /// Said also when the agent reads one of its files again with a read
-    /// tool, not only when it changes one.
-    pub said_on_read: bool,
+    /// Reading one of its files silently clears that file from this word
+    /// without saying anything (e.g. `caught-up`: the agent just read the
+    /// latest content, so no warning is needed unless it edits without reading).
+    #[serde(default, alias = "said_on_read")]
+    pub read_clears: bool,
     /// When set, saying this word at a subset of its files renders this
     /// template with those files (replacing `{files}`) instead of saying
     /// the whole `text`.
     pub per_file: Option<String>,
-    /// Optional template used instead of `per_file` when a `said_on_read` word
-    /// is triggered by reading a file rather than modifying it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub per_file_read: Option<String>,
-    /// Subset of `due` files that were queued by a read tool rather than a
-    /// write tool (used on hosts that cannot reply after a tool, e.g. agy).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub due_read: Vec<String>,
     /// The version the words were worked out from (`tell --version`), and
     /// its tree: while the directory's files have changed since and the
     /// teller has not said them again for the new version, they wait (see
@@ -131,7 +132,6 @@ impl Word {
     pub fn finish(&mut self, at: u64) {
         self.told = self.paths.clone();
         self.due.clear();
-        self.due_read.clear();
         self.due_tree = None;
         self.said.get_or_insert(at);
     }
@@ -179,7 +179,7 @@ impl DirState {
                 && o.todo == word.todo
                 && o.paths == word.paths
                 && o.per_file == word.per_file
-                && o.per_file_read == word.per_file_read
+                && o.read_clears == word.read_clears
             {
                 // The same words for another version or main: they still hold.
                 let moved = o.version != word.version || o.main != word.main;
@@ -196,7 +196,6 @@ impl DirState {
             word.since = o.since;
             word.told = keep_in(&o.told, &word.paths);
             word.due = keep_in(&o.due, &word.paths);
-            word.due_read = keep_in(&o.due_read, &word.paths);
             if !word.due.is_empty() {
                 word.due_tree = o.due_tree.clone();
             }
@@ -208,7 +207,10 @@ impl DirState {
         }
         // Changed by the step just before: said at the next one.
         for p in &word.paths {
-            if self.last_files.contains(p) && !word.told.contains(p) && !word.due.contains(p) {
+            if self.last_files.iter().any(|f| path_matches(f, p))
+                && !word.told.contains(p)
+                && !word.due.contains(p)
+            {
                 word.due.push(p.clone());
                 word.due_tree = self.version_tree.clone();
             }
@@ -299,10 +301,23 @@ impl DirState {
         }
     }
 
-    /// Whose a word on `paths` is: whoever changed them; several agents:
-    /// the nearest one above all of them; nobody: not decided yet.
+    /// Whose a word on `paths` is: whoever changed them (exact file or any
+    /// file under a directory prefix); several agents: the nearest one above
+    /// all of them; nobody: not decided yet.
     pub fn owner_of(&self, paths: &[String]) -> Option<String> {
-        let mut owners: Vec<&String> = paths.iter().filter_map(|p| self.writers.get(p)).collect();
+        let mut owners: Vec<&String> = Vec::new();
+        for p in paths {
+            if let Some(w) = self.writers.get(p) {
+                owners.push(w);
+            }
+            let prefix = format!("{p}/");
+            for (k, w) in self.writers.range(prefix.clone()..) {
+                if !k.starts_with(&prefix) {
+                    break;
+                }
+                owners.push(w);
+            }
+        }
         owners.sort();
         owners.dedup();
         let first = owners.first()?;
@@ -392,19 +407,33 @@ impl DirState {
         self.end_subagents();
         let at = now();
         self.words.retain_mut(|w| w.todo || drop_note(w, at));
+        self.clear_due();
         self.last_files.clear();
         self.seen.clear();
     }
 
-    /// A new session: what was half said in the last one counts as not
-    /// said; it is said again by the same rules.
-    pub fn new_session(&mut self) {
+    /// Clear any leftover `due` / `due_tree` marks across all words (used when
+    /// a turn or session finishes so old turn-step triggers do not leak).
+    pub fn clear_due(&mut self) {
+        for w in &mut self.words {
+            w.due.clear();
+            w.due_tree = None;
+        }
+    }
+
+    /// A new session: on hosts without `SessionEnd` (e.g. agy), first close
+    /// the unclosed prior session so its notes and subagents do not leak into
+    /// the new one. What was half said in the last one counts as not said; it
+    /// is said again by the same rules.
+    pub fn new_session(&mut self, had_session: bool) {
+        if had_session && self.session_ended.is_none() {
+            self.close_session();
+        }
         for w in self.words.iter_mut().filter(|w| w.todo && !w.done()) {
             w.said = None;
             w.told.clear();
-            w.due.clear();
-            w.due_read.clear();
         }
+        self.clear_due();
         self.withdraw(CORE, super::caught_up::CAUGHT_UP);
         self.last_files.clear();
         self.seen.clear();

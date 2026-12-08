@@ -126,25 +126,82 @@ impl Place {
     /// The path relative to the work directory, with `/` between parts.
     /// `None` for paths outside it (or inside `.git`).
     pub fn relative(&self, path: &Path) -> Option<String> {
-        let abs = lexical(&self.absolute(path));
-        let rel = abs
-            .strip_prefix(&self.root)
-            .ok()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                let root = self.root.canonicalize().ok()?;
-                let real = real_path(&abs)?;
-                real.strip_prefix(&root).ok().map(Path::to_path_buf)
-            })?;
-        let parts: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        if parts.is_empty() || parts[0] == ".git" {
-            return None;
-        }
-        Some(parts.join("/"))
+        relative_to(&self.root, &self.absolute(path))
     }
+
+    /// Locate the worktree that currently has the repository's `aigit.main`
+    /// branch checked out, returning `(worktree_root, branch_name)`.
+    pub fn main_checkout(&self) -> Option<(PathBuf, String)> {
+        main_checkout_of(&self.root)
+    }
+}
+
+/// The path relative to `root` (with `/` separators), excluding `.git` itself
+/// and paths outside `root`.
+pub fn relative_to(root: &Path, abs_path: &Path) -> Option<String> {
+    let abs = lexical(abs_path);
+    let root_lex = lexical(root);
+    let rel = abs
+        .strip_prefix(&root_lex)
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let real_root = root.canonicalize().ok()?;
+            let real = real_path(&abs)?;
+            real.strip_prefix(&real_root).ok().map(Path::to_path_buf)
+        })?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() || parts[0] == ".git" {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether `abs_path` is inside (or equal to) `dir` (lexically or after
+/// resolving symlinks).
+pub fn is_within(abs_path: &Path, dir: &Path) -> bool {
+    let abs = lexical(abs_path);
+    let dir_lex = lexical(dir);
+    if abs.starts_with(&dir_lex) {
+        return true;
+    }
+    let (Ok(real_dir), Some(real_abs)) = (dir.canonicalize(), real_path(&abs)) else {
+        return false;
+    };
+    real_abs.starts_with(&real_dir)
+}
+
+/// Find the worktree checked out on `aigit.main` (default `main`) for the
+/// repository containing `repo_dir`.
+pub fn main_checkout_of(repo_dir: &Path) -> Option<(PathBuf, String)> {
+    let branch = git(repo_dir, &["config", "--get", "aigit.main"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string());
+    let wanted = format!("refs/heads/{branch}");
+    let listed = git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    for group in listed.split("\0\0") {
+        let mut wt: Option<&str> = None;
+        let mut head_branch: Option<&str> = None;
+        let mut bare = false;
+        for line in group.split('\0') {
+            if let Some(p) = line.strip_prefix("worktree ") {
+                wt = Some(p);
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                head_branch = Some(b);
+            } else if line == "bare" {
+                bare = true;
+            }
+        }
+        if !bare && head_branch == Some(wanted.as_str()) {
+            return wt.map(|p| (PathBuf::from(p), branch));
+        }
+    }
+    None
 }
 
 /// What looking for the repository without git found.

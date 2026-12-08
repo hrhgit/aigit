@@ -35,13 +35,21 @@ impl DirState {
     /// changes nothing the words were about.
     ///
     /// Main: the newest main seen is another commit than the words'.
-    pub fn behind(&self, word: &Word) -> bool {
-        let files = word.version_tree.is_some()
+    /// Whether the word's version premise is behind the directory's current files.
+    pub fn behind_files(&self, word: &Word) -> bool {
+        word.version_tree.is_some()
             && self.version_tree.is_some()
             && word.version_tree != self.version_tree
-            && word.version_tree != word.due_tree;
-        let main = word.main.is_some() && self.main.is_some() && word.main != self.main;
-        files || main
+            && word.version_tree != word.due_tree
+    }
+
+    /// Whether the word's main premise is behind the newest main seen.
+    pub fn behind_main(&self, word: &Word) -> bool {
+        word.main.is_some() && self.main.is_some() && word.main != self.main
+    }
+
+    pub fn behind(&self, word: &Word) -> bool {
+        self.behind_files(word) || self.behind_main(word)
     }
 
     /// The word, not done yet, may have to wait for its teller.

@@ -5,7 +5,7 @@ use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold;
 use super::look::Look;
-use super::place::{Place, is_new_place};
+use super::place::{self, Place, is_new_place};
 use super::premise::Wait;
 use super::readlog;
 use super::record::{self, Step};
@@ -13,7 +13,7 @@ use super::run::{Aigit, git, now};
 use super::state::{self, DirState};
 use super::timing::{self, Landing};
 use super::turn;
-use super::word::agent_of;
+use super::word::{CORE, Word, agent_of};
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
 use std::path::PathBuf;
@@ -90,6 +90,18 @@ fn where_called(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Place> {
         }
         tried.push(dir.to_path_buf());
         if let Some(mut place) = Place::locate(dir) {
+            // Do not hijack a session's worktree onto the main checkout when an
+            // agent writes outside its own `cwd` into `aigit.main`: stay on the
+            // session's directory so `after_tool` can warn without polluting
+            // main checkout state.
+            if let Some(cwd_dir) = &cwd
+                && !place::is_within(cwd_dir, &place.root)
+                && place
+                    .main_checkout()
+                    .is_some_and(|(main_root, _)| place::is_within(&place.root, &main_root))
+            {
+                continue;
+            }
             // Relative paths stay relative to where the session is.
             place.cwd = cwd.clone().unwrap_or_else(|| dir.to_path_buf());
             return Some(place);
@@ -144,8 +156,9 @@ fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
         return;
     }
     if event.session.is_some() && event.session != state.session {
+        let had_session = state.session.is_some();
         state.session = event.session.clone();
-        state.new_session();
+        state.new_session(had_session);
         state.wake_to = None;
     }
     if let Some(to) = host.wake_address(event) {
@@ -167,6 +180,9 @@ pub fn look_now(call: &Call, state: &mut DirState) -> Option<Look> {
 /// Start of a session: only the reminder to commit (once a session). What
 /// is held is said by the usual rules once the agent is at work.
 fn session_start(call: &Call, state: &mut DirState) -> Reply {
+    if call.event.subagent.is_some() {
+        return Reply::Nothing;
+    }
     look_now(call, state);
     state.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
@@ -273,6 +289,10 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     if let Some(signal) = signal {
         if look.is_none() {
             look = call.aigit.status().ok().map(|v| Look::from(&v));
+            if let Some(fresh) = &look {
+                refresh(state, &call.place, &call.aigit, fresh);
+                record::switch(state, fresh);
+            }
         }
         if let Some(look) = look.as_ref().filter(|l| l.version.is_some()) {
             land_with_subject(call, state, look, signal, commit_subject.as_deref());
@@ -286,7 +306,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         );
     }
     let wait = confirm_wait(call, state);
-    let reply = deliver::say_read(
+    let mut reply = deliver::say_read(
         state,
         call.host,
         call.event,
@@ -295,6 +315,9 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         &reads,
         wait,
     );
+    if let Some(warn) = main_checkout_warning(call, tool) {
+        reply = attach_main_checkout_warning(call, state, &agent, reply, warn);
+    }
     record_seen(
         call,
         state,
@@ -304,6 +327,82 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         &step.files,
     );
     state.last_files = step.files;
+    reply
+}
+
+const MAIN_CHECKOUT_WARN_KEY: &str = "main-checkout-write";
+
+/// When a tool wrote to target(s) outside `event.cwd` that land inside the
+/// repository's `aigit.main` checkout, return a warning message. Zero extra
+/// git commands when all write targets stay inside `event.cwd`.
+fn main_checkout_warning(call: &Call, tool: &Tool) -> Option<String> {
+    let cwd = call.event.cwd.as_deref()?;
+    let writes = tool.writes.as_deref()?;
+    let outside: Vec<PathBuf> = writes
+        .iter()
+        .map(|p| call.place.absolute(p))
+        .filter(|abs| !place::is_within(abs, cwd))
+        .collect();
+    if outside.is_empty() {
+        return None;
+    }
+    let (main_root, branch) = call.place.main_checkout()?;
+    if place::is_within(cwd, &main_root) {
+        return None;
+    }
+    let mut hit: Vec<String> = outside
+        .iter()
+        .filter_map(|abs| place::relative_to(&main_root, abs))
+        .collect();
+    if hit.is_empty() {
+        return None;
+    }
+    hit.sort();
+    hit.dedup();
+    Some(words::wrote_main_checkout(
+        &main_root.to_string_lossy(),
+        &branch,
+        &hit,
+    ))
+}
+
+fn attach_main_checkout_warning(
+    call: &Call,
+    state: &mut DirState,
+    agent: &str,
+    reply: Reply,
+    warn: String,
+) -> Reply {
+    let formatted = format!("（aigit 附注）{warn}");
+    let can_carry = call.host.can_reply(
+        call.event,
+        &Reply::Context {
+            text: String::new(),
+        },
+    );
+    if can_carry {
+        return match reply {
+            Reply::Nothing => Reply::Context { text: formatted },
+            Reply::Context { mut text } => {
+                text.push('\n');
+                text.push_str(&formatted);
+                Reply::Context { text }
+            }
+            other => other,
+        };
+    }
+    // Hosts that cannot reply on AfterTool (e.g. agy) carry it on the next
+    // BeforeModel / TurnStart via a one-shot due note.
+    let mut word = Word::new(
+        CORE,
+        MAIN_CHECKOUT_WARN_KEY,
+        false,
+        vec![MAIN_CHECKOUT_WARN_KEY.into()],
+        warn,
+    );
+    word.owner = Some(agent.to_string());
+    word.due.push(MAIN_CHECKOUT_WARN_KEY.into());
+    state.put(word, false);
     reply
 }
 

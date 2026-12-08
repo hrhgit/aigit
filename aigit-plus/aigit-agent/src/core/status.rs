@@ -5,12 +5,14 @@
 //! read and its change wrote (`footprint.rs`); `--path` keeps only the
 //! directories that read or wrote the given paths.
 
+use super::caught_up::CAUGHT_UP;
 use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::place::Place;
 use super::run::now;
 use super::state::{self, DirState};
 use super::tell::failure;
+use super::word::CORE;
 use super::words;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -79,6 +81,11 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
     if !s.words.iter().any(|w| !w.done()) {
         return Vec::new();
     }
+    let dormant_caught_up = s.session_ended.is_some()
+        || (s.idle.is_some()
+            && s.batch.is_empty()
+            && s.requests.is_empty()
+            && s.main_conflict.is_none());
     let t = now();
     let wait = if s.words.iter().any(|w| s.awaits(w)) {
         config().wait
@@ -88,7 +95,10 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
     // Asking notes when a wait starts: on a copy, nothing is written.
     let mut probe = s.clone();
     (0..s.words.len())
-        .filter(|&i| !s.words[i].done())
+        .filter(|&i| {
+            let w = &s.words[i];
+            !w.done() && !(dormant_caught_up && w.from == CORE && w.key == CAUGHT_UP)
+        })
         .map(|i| {
             let w = &s.words[i];
             let unconfirmed = probe.unconfirmed(i, wait, t);

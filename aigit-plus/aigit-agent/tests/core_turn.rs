@@ -95,6 +95,10 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
     let scene = Scene::new("session", &["a"]);
     let said = Scene::said(&scene.session_start("a", "s1"));
     assert!(said.contains("git commit"), "{said}");
+    assert!(
+        said.contains("提交会自动进主干（`aigit/main`）"),
+        "followups #10 reminder missing: {said}"
+    );
     // Once per session.
     assert!(Scene::said(&scene.session_start("a", "s1")).is_empty());
     scene.agent(
@@ -205,4 +209,26 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     assert!(out.status.success(), "{out:?}");
     assert!(scene.queue().is_empty());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+}
+
+/// Arch #14: even when `settled` is unknown (`None`), a finished turn end still
+/// waits for a landing already enqueued earlier in the turn and hands over its
+/// rejection as `Continue`.
+#[test]
+fn unknown_settled_turn_end_still_waits_for_earlier_enqueued_landing() {
+    let scene = Scene::new("turn-wait-unknown-settled", &["a"]);
+    scene.pre_land("sleep 0.2; echo 'lint failed'; exit 1");
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
+    // Enqueue mid-turn via Signal 3 (does not wait).
+    scene.bash("a", "s1", "cargo check");
+    // Stop with `background_tasks` omitted (`settled == None`): must still wait
+    // for the in-flight request and hand over the rejection.
+    let answer = scene.stop("a", "s1", None, false);
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let reason = answer["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("没能进主干") && reason.contains("lint failed"),
+        "{reason}"
+    );
 }

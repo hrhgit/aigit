@@ -19,7 +19,6 @@ fn brought(scene: &Scene, dir: &str, file: &str, text: &str) {
 }
 
 const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
-const TOLD_READ: &str = "你读过的 `g.txt`（第 1 行） 刚被主干的新内容改过，内容已经变了。";
 
 #[test]
 fn own_landing_brought_back_is_not_told() {
@@ -90,7 +89,7 @@ fn own_and_another_landing_brought_in_together_name_only_the_other() {
 }
 
 #[test]
-fn a_file_read_again_after_main_came_in_is_told_in_that_read() {
+fn a_file_read_again_after_main_came_in_clears_note_silently() {
     let scene = Scene::new("caught-read", &["a", "b"]);
     scene.session_start("b", "sb");
     // Agent reads g.txt BEFORE main's new content lands.
@@ -98,11 +97,14 @@ fn a_file_read_again_after_main_came_in_is_told_in_that_read() {
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "from a\n");
-    // Reading it again tells the agent with the read-only wording, once.
+    // Reading it again sees the newest content and silently clears the caught-up note.
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
-    assert!(said.contains(TOLD_READ), "{said}");
-    assert!(!said.contains("核对你这次的修改"), "{said}");
-    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
+    assert!(
+        said.is_empty(),
+        "read must clear caught-up silently: {said}"
+    );
+    assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
+    // Editing after re-reading says nothing either.
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nread first\n"));
     assert!(said.is_empty(), "{said}");
     assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
@@ -191,10 +193,10 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
     brought(&scene, "b", "g.txt", "new g\n");
     brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     scene.prompt("b", "sb");
+    // Reading g.txt silently clears only g.txt; src/lib.rs remains held.
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
-    assert!(said.contains(TOLD_READ), "{said}");
-    assert!(!said.contains("src/lib.rs"), "{said}");
-    // g.txt was told when read: editing it says nothing.
+    assert!(said.is_empty(), "read must clear silently: {said}");
+    // g.txt was cleared when read: editing it says nothing.
     assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n")).is_empty());
     // src/lib.rs was not read: editing it names only src/lib.rs.
     let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 4; }\n"));
@@ -295,4 +297,29 @@ fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_sign
         "ls after stirred read must not trigger commit landing: {:?}",
         scene.queue()
     );
+}
+
+#[test]
+fn ended_or_finished_idle_dir_does_not_show_caught_up_in_status() {
+    let scene = Scene::new("caught-ended-status", &["a", "b"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("b", "sb");
+    scene.read_file("b", "sb", "g.txt");
+    // b finishes its turn with no open change -> idle.
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    assert!(scene.agent_status("b")["idle"].is_u64());
+
+    // a lands g.txt; b catches up and `on-event` runs while b is idle with no active change.
+    scene.edit("a", "sa", "g.txt", "from a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "from a\n");
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+
+    // While b stays finished/idle with no active change, status shows no caught-up note.
+    assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
+
+    // If the same session resumes a new turn, editing g.txt without re-reading still warns.
+    assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nb edit\n"));
+    assert!(said.contains(TOLD), "{said}");
 }

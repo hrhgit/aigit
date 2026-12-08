@@ -93,22 +93,26 @@ fn another_change_in_the_same_file_is_told_with_its_lines_and_heading() {
 }
 
 #[test]
-fn reading_a_file_main_changed_tells_where() {
+fn reading_a_file_main_changed_clears_it_silently_while_direct_edit_tells_where() {
     let scene = Scene::new("lines-read", &["a", "b"]);
     scene.session_start("b", "sb");
-    // b reads f.txt before a's landing arrives.
+    // b reads f.txt and g.txt before a's landing arrives.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
     scene.edit("a", "sa", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
+    scene.edit("a", "sa", "g.txt", "g\nmore\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
-    // Re-reading f.txt tells where main changed it, with the read-only wording.
-    let said = Scene::said(&scene.read_file("b", "sb", "f.txt"));
-    assert!(
-        said.contains("你读过的 `f.txt`（第 4–5 行） 刚被主干的新内容改过，内容已经变了。"),
-        "{said}"
-    );
-    assert!(!said.contains("核对你这次的修改"), "{said}");
-    // Told once: neither a second read nor a change says it again.
+    brought(&scene, "b", "g.txt", "g\nmore\n");
+    // Re-reading f.txt silently clears it: neither read nor subsequent edit warns.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "x\n")).is_empty());
+    // Editing g.txt without re-reading warns with exact changed lines.
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "g\nmore\nb\n"));
+    assert!(
+        said.contains(
+            "`g.txt`（第 2 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"
+        ),
+        "{said}"
+    );
 }

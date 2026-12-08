@@ -69,6 +69,14 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
         Some(running) => running,
         None => hold::held(&call.place.data(), &locked.state.dir),
     };
+    let turn_unfinished = failed || bg_running || settled == Some(false);
+    // When the host reports background work is still running (e.g. agy's
+    // `Stop(fullyIdle: false)` after a command auto-backgrounded without
+    // firing `PostToolUse`), ensure `hold` protects the worktree from catch-up
+    // merges while the background command finishes.
+    if host_bg == Some(true) {
+        locked.state.background.get_or_insert(now());
+    }
     let mut asked = None;
     if let Ok(out) = call.aigit.publish(&[]) {
         let look = Look::from(&out);
@@ -93,6 +101,11 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
             record::head_of(&call.place, &look),
         );
     }
+    // Even when `settled` is unknown (`None`) or `look.version` is absent, wait
+    // for any landing already enqueued earlier in this finished turn.
+    if !turn_unfinished && asked.is_none() {
+        asked = locked.state.requests.last().map(|r| r.entry);
+    }
     if let Some(entry) = asked {
         let limit = || Config::load(&call.place.root).turn_end_wait;
         let wait = || timing::wait(&call.aigit, entry, limit());
@@ -113,11 +126,14 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     if host_bg == Some(false) || (host_bg.is_none() && settled != Some(false)) {
         state.background = None;
     }
-    state.last_files.clear();
-    conflict::at_turn_end(state);
-    let reply = if failed {
+    if !turn_unfinished {
+        state.last_files.clear();
+        state.clear_due();
+    }
+    let reply = if turn_unfinished {
         Reply::Nothing
     } else {
+        conflict::at_turn_end(state);
         let wait = confirm_wait(call, state);
         if wait != Wait::default() {
             locked = match wait_confirmed(call, locked, wait) {
@@ -130,12 +146,7 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     // Idle for waking (docs/plus/agent/wake.md): the host did not say the turn
     // went wrong or left work running. When it could not say either way, the
     // idle is unsure and only hosts whose wake checks idleness ring on it.
-    if settled != Some(false)
-        && !bg_running
-        && !failed
-        && reply == Reply::Nothing
-        && locked.state.session_ended.is_none()
-    {
+    if !turn_unfinished && reply == Reply::Nothing && locked.state.session_ended.is_none() {
         locked.state.idle = Some(now());
         locked.state.idle_unsure = settled.is_none();
     } else {
@@ -143,6 +154,7 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
         locked.state.idle_unsure = false;
     }
     let _ = locked.save(false);
+    hold::ensure(&call.place.data(), &locked.state);
     reply
 }
 

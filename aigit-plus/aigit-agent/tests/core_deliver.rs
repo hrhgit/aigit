@@ -140,3 +140,45 @@ fn a_host_that_cannot_answer_after_a_tool_says_it_before_the_next_model_call() {
     let out = scene.host_hook("agy", "PreInvocation", &pre);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("注意 g"));
 }
+
+/// Review #19: a word hung on a directory prefix (e.g. `aigit-test` fallback
+/// `--path src`) is delivered when a file inside that directory is changed,
+/// including one step late, and does not match sibling prefixes like `src2/`.
+#[test]
+fn directory_prefix_path_delivers_on_descendant_file_and_one_step_late() {
+    let scene = Scene::new("dir-prefix", &["a"]);
+    scene.session_start("a", "s1");
+    tell(
+        &scene,
+        &[
+            "--key",
+            "dir-note",
+            "--path",
+            "src",
+            "--text",
+            "aigit-test：src 目录回归",
+        ],
+    );
+    // Sibling prefix `src2/x.rs` does not match `src`.
+    assert!(Scene::said(&scene.edit("a", "s1", "src2/x.rs", "fn x() {}\n")).is_empty());
+    // Editing `src/lib.rs` matches `src`.
+    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n"));
+    assert_eq!(said, "（aigit 转交）aigit-test：src 目录回归");
+    // Told once: editing another file under `src/` does not repeat it.
+    assert!(Scene::said(&scene.edit("a", "s1", "src/more.rs", "pub fn m() {}\n")).is_empty());
+
+    // One-step-late delivery also matches directory prefix against `last_files`.
+    tell(
+        &scene,
+        &[
+            "--key",
+            "dir-late",
+            "--path",
+            "src",
+            "--text",
+            "aigit-test：晚一步的 src 提醒",
+        ],
+    );
+    let late = Scene::said(&scene.read("a", "s1"));
+    assert_eq!(late, "（aigit 转交）aigit-test：晚一步的 src 提醒");
+}

@@ -527,3 +527,22 @@ fn parse_post_tool_use_failure() {
     assert_eq!(t.ok, Some(false));
     assert!(!t.background);
 }
+
+#[test]
+fn notebook_read_is_read_only_and_records_looks() {
+    let event = Claude
+        .parse(
+            Some("PostToolUse"),
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "NotebookRead",
+                "tool_input": {"notebook_path": "/work/demo/a.ipynb"},
+                "tool_response": {"cells": []}
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    let t = event.tool.unwrap();
+    assert_eq!(t.writes, Some(vec![]));
+    assert_eq!(t.looks, vec![Path::new("/work/demo/a.ipynb")]);
+}

@@ -1,7 +1,7 @@
 //! Main brought into the directory: a note hung on files the current session
 //! had already read or written before the new main arrived, whose content in
-//! the directory then changed; said when the agent changes one of them or
-//! reads it again.
+//! the directory then changed; said when the agent edits one of them without
+//! re-reading it first, and cleared silently when the agent reads the file.
 
 use super::brought::brought_for;
 use super::look::Look;
@@ -22,6 +22,17 @@ pub const CAUGHT_UP: &str = "caught-up";
 /// note: files left from the last one, and the new (where in a file is the
 /// newest stretch's, when both have it).
 pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
+    if state.session_ended.is_some() {
+        state.withdraw(CORE, CAUGHT_UP);
+        return;
+    }
+    // Skip computing new caught-up notes while the session is idle with no
+    // open change (e.g. finished worktrees on hosts without SessionEnd). Keep
+    // `caught_told` untouched so a resumed turn in the same session still sees
+    // what changed in files it previously read.
+    if state.idle.is_some() && look.change.is_none() {
+        return;
+    }
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
         state.caught_told = None;
         return;
@@ -82,9 +93,8 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     state.withdraw(CORE, CAUGHT_UP);
     let text = words::caught_up(&files, &spots);
     let mut word = Word::new(CORE, CAUGHT_UP, false, files, text);
-    word.said_on_read = true;
+    word.read_clears = true;
     word.per_file = Some(words::CAUGHT_UP_TEMPLATE.into());
-    word.per_file_read = Some(words::CAUGHT_UP_READ_TEMPLATE.into());
     word.spots = spots;
     state.put(word, false);
 }

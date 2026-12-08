@@ -15,7 +15,7 @@ use super::premise::Wait;
 use super::run::{Aigit, now};
 use super::state::DirState;
 use super::timing;
-use super::word::{TELL, Word};
+use super::word::{TELL, Word, path_matches};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
 use std::path::Path;
@@ -43,51 +43,26 @@ pub fn fetch_stirred(dir: &Path) -> Option<(Place, Aigit, Look)> {
 }
 
 /// One message from several words: todos first, then notes, each marked
-/// with who says it. Each word is paired with the changed files and read-only
-/// files that triggered it this time (both empty when handed over as a whole).
+/// with who says it. Each word is paired with the changed targets that
+/// triggered it this time (empty when handed over as a whole) and its
+/// stale-premise suffix (empty when confirmed or not stale).
 pub fn compose<'a>(
-    words: impl IntoIterator<Item = (&'a Word, &'a [String], &'a [String])>,
+    words: impl IntoIterator<Item = (&'a Word, &'a [String], &'static str)>,
 ) -> Message {
     let mut message = Message::default();
-    for (word, changed, read) in words {
-        let suffix = word
-            .stale_since
-            .map(|_| words::maybe_stale(word))
-            .unwrap_or("");
-        if let Some(read_template) = &word.per_file_read
-            && (!changed.is_empty() || !read.is_empty())
-        {
-            if !changed.is_empty() {
-                let mut text = word.text_for(changed);
-                text.push_str(suffix);
-                message.add(word.todo, word.from == TELL, &text);
-            }
-            if !read.is_empty() {
-                let mut text = words::fill_at(read_template, read, &word.spots);
-                text.push_str(suffix);
-                message.add(word.todo, word.from == TELL, &text);
-            }
-            continue;
-        }
-        let combined;
-        let files = if read.is_empty() {
-            changed
-        } else if changed.is_empty() {
-            read
-        } else {
-            let mut all = Vec::with_capacity(changed.len() + read.len());
-            all.extend_from_slice(changed);
-            all.extend_from_slice(read);
-            all.sort();
-            all.dedup();
-            combined = all;
-            &combined
-        };
-        let mut text = word.text_for(files);
+    for (word, changed, suffix) in words {
+        let mut text = word.text_for(changed);
         text.push_str(suffix);
         message.add(word.todo, word.from == TELL, &text);
     }
     message
+}
+
+fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
+    if word.stale_since.is_none() {
+        return "";
+    }
+    words::maybe_stale(word, state.behind_files(word), state.behind_main(word))
 }
 
 /// At a moment that can carry words (after a tool, before a model call, at
@@ -106,9 +81,10 @@ pub fn say(
     say_read(state, host, event, agent, changed, &[], wait)
 }
 
-/// The same, after a call that also read `read` whole: words said when
-/// their file is read again (`said_on_read`: main changed it) count those
-/// files as touched.
+/// The same, after a call that also read `read` whole: words with
+/// `read_clears` (`caught-up`) silently clear files the agent just read
+/// (since it now has the latest content), warning only when edited without
+/// re-reading first.
 pub fn say_read(
     state: &mut DirState,
     host: &dyn Host,
@@ -125,7 +101,7 @@ pub fn say_read(
         },
     );
     let at = now();
-    let mut said: Vec<(usize, Vec<String>, Vec<String>)> = Vec::new();
+    let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     for i in 0..state.words.len() {
         let w = &state.words[i];
         if w.done() || !state.hears(agent, w.owner.as_deref()) {
@@ -134,42 +110,56 @@ pub fn say_read(
         let hit_changed: Vec<String> = w
             .paths
             .iter()
-            .filter(|p| changed.contains(p) && !w.told.contains(p))
+            .filter(|target| {
+                changed.iter().any(|f| path_matches(f, target)) && !w.told.contains(target)
+            })
             .cloned()
             .collect();
-        let hit_read: Vec<String> = if w.said_on_read {
-            w.paths
+        // Reading a file with `read_clears` (caught-up) silently clears it.
+        if w.read_clears && !read.is_empty() {
+            let cleared: Vec<String> = w
+                .paths
                 .iter()
-                .filter(|p| read.contains(p) && !changed.contains(p) && !w.told.contains(p))
+                .filter(|target| {
+                    read.iter().any(|f| path_matches(f, target))
+                        && !changed.iter().any(|f| path_matches(f, target))
+                        && !w.told.contains(target)
+                })
                 .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if hit_changed.is_empty() && hit_read.is_empty() && w.due.is_empty() {
+                .collect();
+            if !cleared.is_empty() {
+                let w = &mut state.words[i];
+                for p in cleared {
+                    w.told.push(p.clone());
+                    w.due.retain(|d| d != &p);
+                }
+            }
+        }
+        if hit_changed.is_empty() && state.words[i].due.is_empty() {
             continue;
         }
-        if !hit_changed.is_empty() || !hit_read.is_empty() {
+        if !hit_changed.is_empty() {
             // Triggered by this step: what it recorded is what must be confirmed.
             state.words[i].due_tree = state.version_tree.clone();
         }
         let held = state.unconfirmed(i, wait, at);
+        let suffix = stale_suffix(state, &state.words[i]);
         let w = &mut state.words[i];
         w.owner.get_or_insert_with(|| agent.to_string());
         if !carry || held {
-            queue_due(w, hit_changed, hit_read);
+            queue_due(w, hit_changed);
             continue;
         }
-        let (mentioned_changed, mentioned_read) = take_due(w, hit_changed, hit_read);
-        if mentioned_changed.is_empty() && mentioned_read.is_empty() {
+        let mentioned = take_due(w, hit_changed);
+        if mentioned.is_empty() {
             continue;
         }
         w.said.get_or_insert(at);
-        said.push((i, mentioned_changed, mentioned_read));
+        said.push((i, mentioned, suffix));
     }
     let message = compose(
         said.iter()
-            .map(|(i, changed, read)| (&state.words[*i], changed.as_slice(), read.as_slice())),
+            .map(|(i, files, suffix)| (&state.words[*i], files.as_slice(), *suffix)),
     );
     state.tidy();
     if message.is_empty() {
@@ -180,58 +170,26 @@ pub fn say_read(
     }
 }
 
-fn queue_due(w: &mut Word, hit_changed: Vec<String>, hit_read: Vec<String>) {
+fn queue_due(w: &mut Word, hit_changed: Vec<String>) {
     for p in hit_changed {
         if !w.due.contains(&p) {
-            w.due.push(p.clone());
-        }
-        w.due_read.retain(|r| r != &p);
-    }
-    for p in hit_read {
-        if !w.due.contains(&p) {
-            w.due.push(p.clone());
-            if !w.due_read.contains(&p) {
-                w.due_read.push(p);
-            }
+            w.due.push(p);
         }
     }
 }
 
-fn take_due(
-    w: &mut Word,
-    hit_changed: Vec<String>,
-    hit_read: Vec<String>,
-) -> (Vec<String>, Vec<String>) {
+fn take_due(w: &mut Word, hit_changed: Vec<String>) -> Vec<String> {
     let due = std::mem::take(&mut w.due);
-    let due_read = std::mem::take(&mut w.due_read);
     w.due_tree = None;
-    let mut mentioned_changed = Vec::new();
-    let mut mentioned_read = Vec::new();
-    for p in hit_changed {
+    let mut mentioned = Vec::new();
+    for p in hit_changed.into_iter().chain(due) {
         if !w.told.contains(&p) {
             w.told.push(p.clone());
-            mentioned_changed.push(p);
+            mentioned.push(p);
         }
     }
-    for p in due {
-        if !w.told.contains(&p) {
-            w.told.push(p.clone());
-            if due_read.contains(&p) {
-                mentioned_read.push(p);
-            } else {
-                mentioned_changed.push(p);
-            }
-        }
-    }
-    for p in hit_read {
-        if !w.told.contains(&p) {
-            w.told.push(p.clone());
-            mentioned_read.push(p);
-        }
-    }
-    mentioned_changed.sort();
-    mentioned_read.sort();
-    (mentioned_changed, mentioned_read)
+    mentioned.sort();
+    mentioned
 }
 
 /// Pick the unsaid todos owned by `mine` that are not waiting for their
@@ -251,11 +209,13 @@ pub fn pick_todos(
     if picked.is_empty() {
         return None;
     }
-    let text = compose(
-        picked
-            .iter()
-            .map(|&i| (&state.words[i], [].as_slice(), [].as_slice())),
-    )
+    let text = compose(picked.iter().map(|&i| {
+        (
+            &state.words[i],
+            [].as_slice(),
+            stale_suffix(state, &state.words[i]),
+        )
+    }))
     .text();
     Some((picked, text))
 }
@@ -458,44 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn word_said_on_read_is_said_when_its_file_is_read() {
-        let mut s = DirState::fresh("/w");
-        let mut whole = Word::new(
-            CORE,
-            "w",
-            false,
-            vec!["a.rs".into(), "b.rs".into()],
-            "整条：`a.rs`、`b.rs`".into(),
-        );
-        whole.said_on_read = true;
-        s.put(whole, false);
-        let mut other = Word::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
-        other.keep = false;
-        s.put(other, false);
-
-        let loud = StubHost { can_carry: true };
-        let read = ["a.rs".to_string()];
-        // Reading a.rs says the word said on read, not the other one.
-        let got = text(say_read(
-            &mut s,
-            &loud,
-            &event(),
-            MAIN,
-            &[],
-            &read,
-            Wait::default(),
-        ));
-        assert_eq!(got, "（aigit 附注）整条：`a.rs`、`b.rs`");
-        // Read again: said already.
-        let got = say_read(&mut s, &loud, &event(), MAIN, &[], &read, Wait::default());
-        assert_eq!(got, Reply::Nothing);
-        // Changing a.rs says the other one.
-        let got = text(say(&mut s, &loud, &event(), MAIN, &read, Wait::default()));
-        assert_eq!(got, "（aigit 附注）别的");
-    }
-
-    #[test]
-    fn per_file_read_uses_read_template_on_read_and_edit_template_on_change_even_when_due() {
+    fn word_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         let mut s = DirState::fresh("/w");
         let paths = vec!["a.rs".into(), "b.rs".into()];
         let mut w = Word::new(
@@ -505,52 +428,109 @@ mod tests {
             paths.clone(),
             words::caught_up(&paths, &Default::default()),
         );
-        w.said_on_read = true;
+        w.read_clears = true;
         w.per_file = Some(words::CAUGHT_UP_TEMPLATE.into());
-        w.per_file_read = Some(words::CAUGHT_UP_READ_TEMPLATE.into());
         s.put(w, false);
-
-        // Silent host queues a.rs on read, then b.rs on change.
-        let silent = StubHost { can_carry: false };
-        assert_eq!(
-            say_read(
-                &mut s,
-                &silent,
-                &event(),
-                MAIN,
-                &[],
-                &["a.rs".into()],
-                Wait::default()
-            ),
-            Reply::Nothing
-        );
-        assert_eq!(
-            say_read(
-                &mut s,
-                &silent,
-                &event(),
-                MAIN,
-                &["b.rs".into()],
-                &[],
-                Wait::default()
-            ),
-            Reply::Nothing
-        );
+        let other = Word::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
+        s.put(other, false);
 
         let loud = StubHost { can_carry: true };
-        let got = text(say(&mut s, &loud, &event(), MAIN, &[], Wait::default()));
+        let read_a = ["a.rs".to_string()];
+        // Reading a.rs silently clears a.rs from caught-up without saying anything.
+        assert_eq!(
+            say_read(&mut s, &loud, &event(), MAIN, &[], &read_a, Wait::default()),
+            Reply::Nothing
+        );
+        // Editing a.rs afterwards says only the unrelated word, not caught-up.
+        let got = text(say(&mut s, &loud, &event(), MAIN, &read_a, Wait::default()));
+        assert_eq!(got, "（aigit 附注）别的");
+        // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the word.
+        let got = text(say(
+            &mut s,
+            &loud,
+            &event(),
+            MAIN,
+            &["b.rs".into()],
+            Wait::default(),
+        ));
         assert!(
             got.contains("`b.rs` 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。"),
             "{got}"
         );
-        assert!(
-            got.contains("你读过的 `a.rs` 刚被主干的新内容改过，内容已经变了。"),
-            "{got}"
-        );
-        assert!(
-            !got.contains("`a.rs` 刚被主干的新内容改过，请重新读一下"),
-            "{got}"
-        );
         assert!(s.word(CORE, "caught-up").is_none());
+    }
+
+    #[test]
+    fn directory_prefix_word_matches_files_under_directory_not_siblings() {
+        let mut s = DirState::fresh("/w");
+        let w = Word::new(
+            TELL,
+            "tests",
+            false,
+            vec!["a".into()],
+            "aigit-test：a 目录下有回归".into(),
+        );
+        s.put(w, false);
+
+        let loud = StubHost { can_carry: true };
+        // Sibling prefix `ab/x.rs` must NOT match `a`.
+        assert_eq!(
+            say(
+                &mut s,
+                &loud,
+                &event(),
+                MAIN,
+                &["ab/x.rs".into()],
+                Wait::default()
+            ),
+            Reply::Nothing
+        );
+        // File inside `a/` matches and marks `"a"` told.
+        let got = text(say(
+            &mut s,
+            &loud,
+            &event(),
+            MAIN,
+            &["a/sub/x.rs".into()],
+            Wait::default(),
+        ));
+        assert_eq!(got, "（aigit 转交）aigit-test：a 目录下有回归");
+        // Told once: another file under `a/` does not repeat it.
+        assert_eq!(
+            say(
+                &mut s,
+                &loud,
+                &event(),
+                MAIN,
+                &["a/other.rs".into()],
+                Wait::default()
+            ),
+            Reply::Nothing
+        );
+    }
+
+    #[test]
+    fn maybe_stale_distinguishes_files_main_and_both_premises() {
+        let mut s = DirState::fresh("/w");
+        s.version_tree = Some("t1".into());
+        s.main = Some("m1".into());
+        let mut w = Word::new(TELL, "k", true, vec![], "请修".into());
+        w.version = Some("v1".into());
+        w.version_tree = Some("t1".into());
+        w.main = Some("m1".into());
+        w.stale_since = Some(10);
+        s.words.push(w);
+
+        // Only main moved on: must say main moved, not files.
+        s.main = Some("m2".into());
+        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE_MAIN);
+
+        // Both files and main moved on: must mention both.
+        s.version_tree = Some("t2".into());
+        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE_BOTH);
+
+        // Only files moved on: must say files moved.
+        s.main = Some("m1".into());
+        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE);
     }
 }

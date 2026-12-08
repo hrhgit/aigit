@@ -25,7 +25,7 @@ pub fn files(paths: &[String]) -> String {
 
 const MERGE: &str = "请先提交手上的修改，再运行 `git merge aigit/main` 把冲突解掉。";
 
-pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次。";
+pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次，提交会自动进主干（`aigit/main`）。";
 
 pub fn main_conflict(paths: &[String]) -> String {
     format!("主干有新内容，和你改的 {} 冲突。{MERGE}", files(paths))
@@ -69,10 +69,17 @@ pub fn fill_at(template: &str, paths: &[String], spots: &BTreeMap<String, String
 
 pub const CAUGHT_UP_TEMPLATE: &str =
     "{files} 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
-pub const CAUGHT_UP_READ_TEMPLATE: &str = "你读过的 {files} 刚被主干的新内容改过，内容已经变了。";
 
 pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
     fill_at(CAUGHT_UP_TEMPLATE, paths, spots)
+}
+
+/// Warning when a tool writes outside the session's `cwd` into the main checkout.
+pub fn wrote_main_checkout(main_dir: &str, branch: &str, paths: &[String]) -> String {
+    format!(
+        "这次写入的 {} 不在当前工作目录里，改到了主检出（`{main_dir}`，分支 `{branch}`），可能挡住主干同步。请确认是否改错了目录。",
+        files(paths)
+    )
 }
 
 /// Main was put back with git, and this directory still has what was
@@ -157,15 +164,25 @@ pub fn queue_alarm(
 pub const MAYBE_STALE: &str = "（这句话是按你前面某一步的文件说的，之后文件又变了，说这话的插件还没重新核对，可能已经过时。）";
 /// The same, for words about main, which has moved on since.
 pub const MAYBE_STALE_MAIN: &str = "（这句话是按主干先前的样子说的，之后主干又有了新的提交，说这话的插件还没核对完，可能已经过时。）";
+/// The same, when both the directory's files and main moved on.
+pub const MAYBE_STALE_BOTH: &str = "（这句话是按你前面某一步的文件和主干先前的样子说的，之后文件和主干都变了，说这话的插件还没重新核对，可能已经过时。）";
 /// The same, for words their teller started checking again.
 pub const MAYBE_STALE_CHECKING: &str =
     "（说这话的插件在重新核对这句话，还没核对完，可能已经过时。）";
 
 /// What to add to a word said after waiting in vain for its teller: the
-/// check it never finished, else what the word was worked out from.
-pub fn maybe_stale(word: &Word) -> &'static str {
+/// check it never finished, else which premise(s) moved on.
+pub fn maybe_stale(word: &Word, behind_files: bool, behind_main: bool) -> &'static str {
     if word.checking.is_some() {
         MAYBE_STALE_CHECKING
+    } else if behind_files && behind_main {
+        MAYBE_STALE_BOTH
+    } else if behind_files {
+        MAYBE_STALE
+    } else if behind_main {
+        MAYBE_STALE_MAIN
+    } else if word.version.is_some() && word.main.is_some() {
+        MAYBE_STALE_BOTH
     } else if word.version.is_some() {
         MAYBE_STALE
     } else {

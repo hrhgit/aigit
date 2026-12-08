@@ -173,7 +173,7 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
 const SHELL: &str = "Bash PowerShell Monitor";
 
 const READ_ONLY: &str = "
-    Read Glob Grep LS WebFetch WebSearch LSP AskUserQuestion TodoRead TodoWrite
+    Read NotebookRead Glob Grep LS WebFetch WebSearch LSP AskUserQuestion TodoRead TodoWrite
     TaskCreate TaskGet TaskList TaskUpdate TaskStop TaskOutput EnterPlanMode ExitPlanMode
     ToolSearch WaitForMcpServers ListMcpResourcesTool ReadMcpResourceTool ListAgents
     SendMessage CronCreate CronDelete CronList ScheduleWakeup PushNotification

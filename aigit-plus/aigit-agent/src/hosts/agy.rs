@@ -97,8 +97,12 @@ impl Host for Agy {
         true
     }
 
+    fn wake_address(&self, event: &HookEvent) -> Option<String> {
+        wake::wake_address(&event.raw)
+    }
+
     fn wake(&self, call: &WakeCall) -> Result<(), String> {
-        wake::wake(call.session, call.token, call.text)
+        wake::wake(call.session, call.address, call.token, call.text)
     }
 }
 

@@ -164,6 +164,13 @@ fn apply_one(
         }
         "closed" => {
             if change.is_some() && state.change.as_deref() == change {
+                state.change = None;
+                state.version = None;
+                state.version_seq = 0;
+                state.version_tree = None;
+                state.version_base = None;
+                state.batch.clear();
+                state.idle_steps = 0;
                 conflict::track_main_paths(state, Vec::new());
                 timing::withdraw_queue_alarms(state);
             }

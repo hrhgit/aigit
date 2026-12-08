@@ -3,7 +3,7 @@ export interface AigitDshConfig {
     executable?: string;
     /** Timeout in milliseconds for ordinary hooks; defaults to 10000. */
     timeoutMs?: number;
-    /** Timeout in milliseconds for `turn-end` (which may wait for landing); defaults to 30000. */
+    /** Timeout in milliseconds for `turn-end` (which may wait for landing); defaults to 60000. */
     turnEndTimeoutMs?: number;
 }
 export interface DshUserMessage {

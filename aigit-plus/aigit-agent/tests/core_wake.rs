@@ -95,14 +95,10 @@ fn busy_session_is_not_woken() {
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Stop with fullyIdle: false (waiting on background work).
-    assert_eq!(
-        agy_stop(&scene, "a", "sess-busy", false, false),
-        json!({
-            "decision": "continue",
-            "reason": "aigit 转交：aigit-test：忙时来了"
-        })
-    );
+    // 2. Stop with fullyIdle: false (waiting on background work): must NOT
+    //    hijack the turn with `continue` (arch #14) and must NOT mark idle.
+    assert_eq!(agy_stop(&scene, "a", "sess-busy", false, false), json!({}));
+    assert!(scene.agent_status("a")["idle"].is_null());
     tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
     assert_eq!(agy_stop(&scene, "a", "sess-busy", false, false), json!({}));
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -484,4 +480,53 @@ fn unsure_idle_does_not_ring_a_host_that_would_cut_in() {
     let st = scene.agent_status("a");
     assert!(st["woken"].is_null(), "{st}");
     assert_eq!(st["held"].as_array().map(Vec::len), Some(1), "{st}");
+}
+
+/// Arch #27-1: agy derives `<app_data_dir>` from `artifactDirectoryPath` into
+/// `wake_to`, so non-default app data dirs (IDE / custom CLI) find their logs.
+#[test]
+fn agy_wake_uses_app_data_dir_from_artifact_directory_path() {
+    let scene = Scene::new("wake-agy-appdir", &["a"]);
+    let (code, token) = wake_token_raw(&scene, &scene.repo, &[]);
+    assert_eq!(code, 0);
+    let fake = FakeAgy::start(&token);
+
+    let custom_app = scene.root.join("custom-agy-ide");
+    let custom_log = custom_app.join("log");
+    fs::create_dir_all(&custom_log).unwrap();
+    fs::write(
+        custom_log.join("ide-server.log"),
+        format!(
+            "server.go:1427] Language server listening on random port at {} for HTTP\n\
+             cascadeId: sess-ide-1\n",
+            fake.port
+        ),
+    )
+    .unwrap();
+
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "sess-ide-1",
+            "cwd": scene.dir("a"),
+            "artifactDirectoryPath": custom_app.join("brain/sess-ide-1")
+        }),
+    );
+    assert_eq!(agy_stop(&scene, "a", "sess-ide-1", true, false), json!({}));
+
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "ide-k", "--todo", "--text", "aigit-test：IDE 叫醒"],
+    );
+    assert_eq!(code, 0, "{told}");
+    let reqs = fake.take();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "expected wake via custom app_data_dir: {reqs:?}"
+    );
+    assert_eq!(reqs[0].body["cascadeId"], "sess-ide-1");
 }
