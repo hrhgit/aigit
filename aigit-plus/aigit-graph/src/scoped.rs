@@ -58,16 +58,16 @@ impl Graph {
             };
             let pkg = Self::package_of(&packages, &cur);
             for r in &cur_fg.refs {
-                let Some(locs) = self.defs_by_name.get(&r.name) else {
+                let Some(locs) = self.index.defs(&r.name) else {
                     continue;
                 };
-                for (p, _) in locs.iter() {
-                    if !seen.contains(p)
-                        && self.files[p].lang_family() == Some(fam)
-                        && Self::package_of(&packages, p) == pkg
+                for (p, _) in locs {
+                    if !seen.contains(p.as_ref())
+                        && self.files[p.as_ref()].lang_family() == Some(fam)
+                        && Self::package_of(&packages, p.as_ref()) == pkg
                     {
-                        seen.insert(p.clone());
-                        queue.push_back(p.clone());
+                        seen.insert(p.to_string());
+                        queue.push_back(p.to_string());
                     }
                 }
             }

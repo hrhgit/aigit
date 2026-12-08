@@ -238,6 +238,84 @@ fn resolve_commit_and_tree_and_fast_oid_update_validate_inputs() {
 }
 
 #[test]
+fn chained_updates_overlay_matches_fresh_build_across_edit_delete_and_broken_file() {
+    let lab = Lab::new("layered-update");
+    let c0 = lab.git(&lab.repo(), &["rev-parse", common::MAIN]);
+
+    // 提交 1：新增 src/extra.rs（引用 compute）并修改 src/app.rs。
+    let w1 = lab.connect("s1");
+    lab.write(
+        &w1,
+        "src/extra.rs",
+        "use crate::api::compute;\npub fn extra_only() -> i32 { compute(3) }\n",
+    );
+    let c1 = lab.land(&w1);
+
+    // 提交 2：删除 src/app.rs，并把 src/extra.rs 改坏成 parse_error。
+    let w2 = lab.connect("s2");
+    std::fs::remove_file(w2.join("src/app.rs")).unwrap();
+    lab.write(&w2, "src/extra.rs", "pub fn broken( {{{ >>> )))\n");
+    let c2 = lab.land(&w2);
+
+    // 提交 3：修复 src/extra.rs 并删除 compute 定义。
+    let w3 = lab.connect("s3");
+    lab.write(&w3, "src/extra.rs", "pub fn brand_new() -> i32 { 9 }\n");
+    lab.write(
+        &w3,
+        "src/api.rs",
+        "pub struct Config { pub retries: usize }\n",
+    );
+    let c3 = lab.land(&w3);
+
+    let repo = lab.graph_repo();
+    let g0 = Graph::build(&repo, &c0).unwrap();
+    // 链式 update（原图 g0 保持不变，每步叠在基底上不复制整张倒排表）。
+    let g1 = g0.update(&repo, &c1).unwrap();
+    let g2 = g1.update(&repo, &c2).unwrap();
+    let g3 = g2.update(&repo, &c3).unwrap();
+
+    // 原图 g0 不受后续 update 污染。
+    assert!(g0.has_def("compute"));
+    assert!(g0.has_ref("compute"));
+    assert!(!g0.has_def("extra_only"));
+
+    let syms = [
+        "compute",
+        "Config",
+        "run",
+        "extra_only",
+        "brand_new",
+        "calc",
+    ];
+    for (commit, inc) in [(&c1, &g1), (&c2, &g2), (&c3, &g3)] {
+        let fresh = Graph::build(&repo, commit).unwrap();
+        assert_eq!(inc.files, fresh.files, "files mismatch at {commit}");
+        for s in syms {
+            assert_eq!(inc.has_def(s), fresh.has_def(s), "has_def {s} at {commit}");
+            assert_eq!(inc.has_ref(s), fresh.has_ref(s), "has_ref {s} at {commit}");
+            assert_eq!(inc.defs_of(s), fresh.defs_of(s), "defs_of {s} at {commit}");
+            assert_eq!(inc.refs_of(s), fresh.refs_of(s), "refs_of {s} at {commit}");
+        }
+        assert_eq!(
+            inc.dependencies_of("src/extra.rs"),
+            fresh.dependencies_of("src/extra.rs")
+        );
+        assert_eq!(
+            inc.dependents_of("src/api.rs"),
+            fresh.dependents_of("src/api.rs")
+        );
+    }
+
+    // 反向从 g3 回到 c0，结果也与 g0 一致。
+    let g_back = g3.update(&repo, &c0).unwrap();
+    assert_eq!(g_back.files, g0.files);
+    for s in syms {
+        assert_eq!(g_back.defs_of(s), g0.defs_of(s));
+        assert_eq!(g_back.refs_of(s), g0.refs_of(s));
+    }
+}
+
+#[test]
 fn output_into_closed_pipe_exits_quietly_with_141() {
     let lab = Lab::new("closed-pipe");
     let (reader, writer) = std::io::pipe().unwrap();

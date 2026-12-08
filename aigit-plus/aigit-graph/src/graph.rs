@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::cache;
 use crate::git::{Repo, TreeEntry, is_full_oid};
+use crate::index::LayeredIndex;
 use crate::model::{BuildStats, FileGraph, Lang, normalize_path};
 use crate::parse::{self, FileAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,17 +37,14 @@ impl Default for BuildOptions {
     }
 }
 
-type IndexMap = HashMap<String, Arc<Vec<(String, usize)>>>;
-
-/// 一个提交上的完整依赖图（含按名字建好的写时复制倒排索引）。
+/// 一个提交上的完整依赖图（含写时复制分层倒排索引：`update` 不复制基底倒排表）。
 #[derive(Debug, Clone)]
 pub struct Graph {
     pub commit: String,
     pub parser_version: u32,
     pub files: BTreeMap<String, Arc<FileGraph>>,
     pub stats: BuildStats,
-    pub(crate) defs_by_name: IndexMap,
-    pub(crate) refs_by_name: IndexMap,
+    pub(crate) index: LayeredIndex,
 }
 
 impl Graph {
@@ -164,51 +162,24 @@ impl Graph {
 
         let mut parsed_files = self.stats.parsed_files;
         let mut unknown_files = self.stats.unknown_files;
-        let mut dirty_defs: HashSet<String> = HashSet::new();
-        let mut dirty_refs: HashSet<String> = HashSet::new();
 
         for path in &removed_paths {
             if let Some(old_fg) = self.files.remove(path) {
                 adjust_counts(&old_fg, false, &mut parsed_files, &mut unknown_files);
-                remove_from_index(
-                    &old_fg,
-                    path,
-                    &mut self.defs_by_name,
-                    &mut self.refs_by_name,
-                );
+                self.index.apply_change(path, Some(old_fg), None);
             }
         }
         for (path, fg) in updated {
-            if let Some(old_fg) = self.files.remove(&path) {
-                adjust_counts(&old_fg, false, &mut parsed_files, &mut unknown_files);
-                remove_from_index(
-                    &old_fg,
-                    &path,
-                    &mut self.defs_by_name,
-                    &mut self.refs_by_name,
-                );
+            let old_fg = self.files.remove(&path);
+            if let Some(ref old) = old_fg {
+                adjust_counts(old, false, &mut parsed_files, &mut unknown_files);
             }
             adjust_counts(&fg, true, &mut parsed_files, &mut unknown_files);
-            insert_into_index(
-                &fg,
-                &path,
-                &mut self.defs_by_name,
-                &mut self.refs_by_name,
-                &mut dirty_defs,
-                &mut dirty_refs,
-            );
+            self.index
+                .apply_change(&path, old_fg, Some(Arc::clone(&fg)));
             self.files.insert(path, fg);
         }
-        for name in dirty_defs {
-            if let Some(arc) = self.defs_by_name.get_mut(&name) {
-                Arc::make_mut(arc).sort();
-            }
-        }
-        for name in dirty_refs {
-            if let Some(arc) = self.refs_by_name.get_mut(&name) {
-                Arc::make_mut(arc).sort();
-            }
-        }
+        self.index.maybe_compact(&self.files);
 
         self.commit = new_commit;
         self.stats = BuildStats {
@@ -228,40 +199,13 @@ impl Graph {
         files: BTreeMap<String, Arc<FileGraph>>,
         stats: BuildStats,
     ) -> Self {
-        let mut raw_defs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        let mut raw_refs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        for (path, fg) in &files {
-            if !fg.is_ok() {
-                continue;
-            }
-            for (idx, d) in fg.defs.iter().enumerate() {
-                raw_defs
-                    .entry(d.name.clone())
-                    .or_default()
-                    .push((path.clone(), idx));
-            }
-            for (idx, r) in fg.refs.iter().enumerate() {
-                raw_refs
-                    .entry(r.name.clone())
-                    .or_default()
-                    .push((path.clone(), idx));
-            }
-        }
-        let defs_by_name = raw_defs
-            .into_iter()
-            .map(|(k, v)| (k, Arc::new(v)))
-            .collect();
-        let refs_by_name = raw_refs
-            .into_iter()
-            .map(|(k, v)| (k, Arc::new(v)))
-            .collect();
+        let index = LayeredIndex::from_files(&files);
         Self {
             commit,
             parser_version,
             files,
             stats,
-            defs_by_name,
-            refs_by_name,
+            index,
         }
     }
 
@@ -290,70 +234,6 @@ fn adjust_counts(fg: &FileGraph, add: bool, parsed_files: &mut usize, unknown_fi
         *slot += 1;
     } else {
         *slot = slot.saturating_sub(1);
-    }
-}
-
-fn remove_from_index(
-    fg: &FileGraph,
-    path: &str,
-    defs_by_name: &mut IndexMap,
-    refs_by_name: &mut IndexMap,
-) {
-    if !fg.is_ok() {
-        return;
-    }
-    let def_names: HashSet<&str> = fg.defs.iter().map(|d| d.name.as_str()).collect();
-    for name in def_names {
-        let empty = if let Some(arc) = defs_by_name.get_mut(name) {
-            let v = Arc::make_mut(arc);
-            v.retain(|(p, _)| p != path);
-            v.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            defs_by_name.remove(name);
-        }
-    }
-    let ref_names: HashSet<&str> = fg.refs.iter().map(|r| r.name.as_str()).collect();
-    for name in ref_names {
-        let empty = if let Some(arc) = refs_by_name.get_mut(name) {
-            let v = Arc::make_mut(arc);
-            v.retain(|(p, _)| p != path);
-            v.is_empty()
-        } else {
-            false
-        };
-        if empty {
-            refs_by_name.remove(name);
-        }
-    }
-}
-
-fn insert_into_index(
-    fg: &FileGraph,
-    path: &str,
-    defs_by_name: &mut IndexMap,
-    refs_by_name: &mut IndexMap,
-    dirty_defs: &mut HashSet<String>,
-    dirty_refs: &mut HashSet<String>,
-) {
-    if !fg.is_ok() {
-        return;
-    }
-    for (idx, d) in fg.defs.iter().enumerate() {
-        let arc = defs_by_name
-            .entry(d.name.clone())
-            .or_insert_with(|| Arc::new(Vec::new()));
-        Arc::make_mut(arc).push((path.to_string(), idx));
-        dirty_defs.insert(d.name.clone());
-    }
-    for (idx, r) in fg.refs.iter().enumerate() {
-        let arc = refs_by_name
-            .entry(r.name.clone())
-            .or_insert_with(|| Arc::new(Vec::new()));
-        Arc::make_mut(arc).push((path.to_string(), idx));
-        dirty_refs.insert(r.name.clone());
     }
 }
 

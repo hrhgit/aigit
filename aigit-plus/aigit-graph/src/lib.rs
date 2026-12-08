@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod git;
 pub mod graph;
+mod index;
 pub mod model;
 pub mod parse;
 pub mod query;
