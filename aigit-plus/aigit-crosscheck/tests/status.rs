@@ -335,3 +335,148 @@ fn dash_c_works_even_when_git_dir_env_is_set() {
         "-C 应指向目标仓库而不是 GIT_DIR：{chk}"
     );
 }
+
+#[test]
+fn tests_gone_and_flaky_are_not_counted_as_blamed() {
+    let lab = Lab::new("status-tests-gone-filter");
+    let (a_landing, b_landing) = break_main(&lab);
+    lab.git(
+        &lab.repo(),
+        &[
+            "notes",
+            "--ref=aigit",
+            "append",
+            "-m",
+            "tests: pass",
+            &b_landing,
+        ],
+    );
+    let mock = serde_json::json!({
+        "ok": true,
+        "failures": [{
+            "block": "unit",
+            "state": "flaky",
+            "culprit": {"commit": a_landing}
+        }],
+        "alarms": [{
+            "kind": "tests_gone",
+            "text": "tests gone",
+            "since": 100,
+            "culprit_commit": b_landing
+        }]
+    })
+    .to_string();
+    lab.install_mock_test(&mock);
+    let st = lab.status();
+    let h = &st["hits"][0];
+    assert_eq!(h["tests"], "pass", "{st}");
+    assert_eq!(
+        h["blamed"], false,
+        "tests_gone 告警与 flaky 失败不能误算成失败归因：{st}"
+    );
+    assert_eq!(st["summary"]["blamed"], 0, "{st}");
+    assert_eq!(st["summary"]["blamed_landings"], 0, "{st}");
+    assert!(
+        st["summary"]["missed"].as_array().unwrap().is_empty(),
+        "{st}"
+    );
+
+    // 而 kind == "failing" 的告警应当计入归因。
+    let mock_failing = serde_json::json!({
+        "ok": true,
+        "failures": [],
+        "alarms": [{
+            "kind": "failing",
+            "text": "still failing",
+            "since": 100,
+            "culprit_commit": b_landing
+        }]
+    })
+    .to_string();
+    lab.install_mock_test(&mock_failing);
+    let st = lab.status();
+    assert_eq!(st["hits"][0]["blamed"], true, "{st}");
+    assert_eq!(st["summary"]["blamed_landings"], 1, "{st}");
+}
+
+#[test]
+fn doc_and_comment_mentions_do_not_hide_real_code_use() {
+    let lab = Lab::new("status-doc-priority");
+    lab.install_mock_agent();
+    let del = lab.connect("del");
+    let b = lab.connect("b");
+    let c = lab.connect("c");
+
+    lab.write(&del, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&del);
+    // docs/ 字典序在 src/ 之前，不能遮蔽 src/extra.rs 里的真实代码调用。
+    lab.write(&b, "docs/guide.md", "Mentions old_helper in docs.\n");
+    lab.write(&b, "src/extra.rs", "fn extra() {\n    old_helper();\n}\n");
+    let cb = lab.publish(&b);
+    // 非图文件里第 1 行是注释、第 2 行是真实代码调用，注释不能遮蔽代码行。
+    lab.write(&c, "src/app.c", "// calls old_helper\nold_helper();\n");
+    let cc = lab.publish(&c);
+    lab.land(&del);
+
+    lab.check();
+    let hits = lab.active();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let hb = hits.iter().find(|h| h["change"] == cb.as_str()).unwrap();
+    assert_eq!(hb["at"]["file"], "src/extra.rs", "{hb}");
+    assert_eq!(hb["within"], "code", "{hb}");
+    let hc = hits.iter().find(|h| h["change"] == cc.as_str()).unwrap();
+    assert_eq!(hc["at"]["file"], "src/app.c", "{hc}");
+    assert_eq!(hc["at"]["line"], 2, "{hc}");
+    assert_eq!(hc["within"], "code", "{hc}");
+
+    let log = lab.agent_log();
+    assert!(
+        log.contains(&format!(
+            "cwd={} args=tell --key aigit-crosscheck --todo --path src/extra.rs",
+            b.display()
+        )),
+        "文档提及不能吞掉真实代码调用的 --todo：{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "cwd={} args=tell --key aigit-crosscheck --todo --path src/app.c",
+            c.display()
+        )),
+        "前置注释不能吞掉后续代码行的 --todo：{log}"
+    );
+}
+
+#[test]
+fn clear_told_retries_after_transient_agent_failure() {
+    let lab = Lab::new("status-clear-retry");
+    lab.install_mock_agent();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.write(&a, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&a);
+    lab.write(&b, "src/extra.rs", "fn extra() {\n    old_helper();\n}\n");
+    lab.publish(&b);
+    lab.check();
+    assert!(lab.agent_log().contains("--text"));
+
+    // 关掉开关且 aigit-agent 临时失败：不应丢失待撤回目录。
+    lab.git(&lab.repo(), &["config", "aigit-crosscheck.tell", "false"]);
+    lab.install_always_failing_mock_agent();
+    let before_fail = lab.agent_log();
+    lab.check();
+    let fail_delta = &lab.agent_log()[before_fail.len()..];
+    assert!(fail_delta.contains("--clear"), "{fail_delta}");
+
+    // 恢复 aigit-agent 后下一次检查必须重试 --clear，成功后不再重复调。
+    lab.install_mock_agent();
+    let before_retry = lab.agent_log();
+    lab.check();
+    let retry_delta = &lab.agent_log()[before_retry.len()..];
+    assert!(
+        retry_delta.contains("--clear"),
+        "临时失败后应保留待撤回目录并在下次重试：{retry_delta}"
+    );
+    let after_retry = lab.agent_log();
+    lab.check();
+    assert_eq!(lab.agent_log(), after_retry, "撤回成功后不应再重复调用");
+}

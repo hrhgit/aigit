@@ -269,6 +269,21 @@ impl Lab {
         let _ = Command::new("chmod").arg("+x").arg(&path).status();
     }
 
+    /// 假的 `aigit-agent`：所有调用都失败并记日志（模拟临时故障）。
+    pub fn install_always_failing_mock_agent(&self) {
+        let log = self.root.join("agent.log");
+        let path = self.root.join("bin").join("aigit-agent");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+    }
+
     /// 假的 `aigit-test`：返回指定的 `status --json` 内容。
     pub fn install_mock_test(&self, json_body: &str) {
         let path = self.root.join("bin").join("aigit-test");

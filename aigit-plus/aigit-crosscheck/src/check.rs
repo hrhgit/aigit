@@ -232,7 +232,7 @@ pub fn describe(h: &Hit) -> String {
 }
 
 /// 哪些路径是纯文档/散文，不拿名字交叉检查去打断 agent。
-fn is_doc_path(path: &str) -> bool {
+pub(crate) fn is_doc_path(path: &str) -> bool {
     let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -259,11 +259,16 @@ pub fn should_tell(h: &Hit) -> bool {
     !is_doc_path(use_file)
 }
 
-/// 关闭 `aigit-crosscheck.tell` 时，撤掉先前发过且还在的提醒并清空 `st.told`。
+/// 关闭 `aigit-crosscheck.tell` 时，撤掉先前发过且还在的提醒；
+/// 单次 `--clear` 失败且目录仍存在时保留在 `st.told` 里，留待下次重试。
 fn clear_told(repo: &Repo, st: &mut State) {
+    let mut keep = Vec::new();
     for dir in st.told.drain(..) {
-        aigit::tell(repo, &dir, None);
+        if !aigit::tell(repo, &dir, None) && Path::new(&dir).exists() && !keep.contains(&dir) {
+            keep.push(dir);
+        }
     }
+    st.told = keep;
 }
 
 /// 开关打开时：每个有可提醒命中的目录说一遍（另一方已经落地就是要办的事，否则附注），

@@ -107,12 +107,16 @@ pub fn test_blamed_commits(repo: &Repo) -> Vec<String> {
     }
     let mut commits = Vec::new();
     for f in v["failures"].as_array().into_iter().flatten() {
-        if let Some(c) = f["culprit"]["commit"].as_str() {
+        if f["state"].as_str() == Some("failing")
+            && let Some(c) = f["culprit"]["commit"].as_str()
+        {
             commits.push(c.to_string());
         }
     }
     for a in v["alarms"].as_array().into_iter().flatten() {
-        if let Some(c) = a["culprit_commit"].as_str() {
+        if a["kind"].as_str() == Some("failing")
+            && let Some(c) = a["culprit_commit"].as_str()
+        {
             commits.push(c.to_string());
         }
     }

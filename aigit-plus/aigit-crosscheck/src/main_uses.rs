@@ -13,7 +13,7 @@ use crate::aigit::OpenChange;
 use crate::code;
 use crate::diff::FileDiff;
 use crate::git::Repo;
-use crate::names::{clip, removed_names};
+use crate::names::{clip, removed_names, use_rank};
 use crate::state::{Hit, Place};
 use aigit_graph::Graph;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,7 +47,7 @@ pub fn check(
         .collect();
     // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉的。
     let mut main_lines: HashMap<String, HashSet<(&str, &str)>> = HashMap::new();
-    let mut live: BTreeMap<String, (&str, u32, &str, &'static str)> = BTreeMap::new();
+    let mut live: BTreeMap<String, (u8, &str, u32, &str, &'static str)> = BTreeMap::new();
     for f in main_diff {
         for (line, t, names) in code::added_names(main_graph, f, false) {
             for n in names {
@@ -59,7 +59,11 @@ pub fn check(
                     .or_default()
                     .insert((&f.path, t));
                 if !removed_lines.contains(&(f.path.as_str(), t)) {
-                    live.entry(n.name).or_insert((&f.path, line, t, n.within));
+                    let rank = use_rank(&f.path, n.within, n.kind);
+                    let replace = live.get(&n.name).is_none_or(|cur| rank > cur.0);
+                    if replace {
+                        live.insert(n.name, (rank, &f.path, line, t, n.within));
+                    }
                 }
             }
         }
@@ -81,7 +85,7 @@ pub fn check(
         }
     }
     let mut hits = Vec::new();
-    for (n, (path, line, text, within)) in live {
+    for (n, (_, path, line, text, within)) in live {
         if elsewhere.contains(&n) {
             continue;
         }

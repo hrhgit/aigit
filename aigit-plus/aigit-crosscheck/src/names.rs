@@ -45,26 +45,48 @@ pub struct Use {
     pub kind: Option<RefKind>,
 }
 
-/// 一组改动新写的行里用到的名字（引用，不算定义），每个名字记第一次出现的地方。
+/// 一处名字出现的优先级：非导入的图引用 > 图导入 > 非文档代码行 > 非文档注释/字符串 > 文档路径。
+/// 保证文档、注释或字符串里的早先提及不会遮蔽同一改动（或主干）里真实的代码调用。
+pub(crate) fn use_rank(path: &str, within: &str, kind: Option<RefKind>) -> u8 {
+    match kind {
+        Some(RefKind::Import) => 3,
+        Some(_) => 4,
+        None if crate::check::is_doc_path(path) => 0,
+        None if within == "code" => 2,
+        None => 1,
+    }
+}
+
+/// 一组改动新写的行里用到的名字（引用，不算定义），每个名字留优先级最高的那一处（同级留首次）。
 /// `tip` 是改动之后那棵树的图。
 pub fn uses(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Use> {
-    let mut res = HashMap::new();
+    let mut res: HashMap<String, (u8, Use)> = HashMap::new();
     for f in files {
         for (line, text, names) in code::added_names(tip, f, false) {
             for Name { name, kind, within } in names {
-                res.entry(name).or_insert_with(|| Use {
-                    place: Place {
-                        file: f.path.clone(),
-                        line,
-                        text: clip(text),
-                    },
-                    within,
-                    kind,
-                });
+                let rank = use_rank(&f.path, within, kind);
+                let replace = res.get(&name).is_none_or(|(old, _)| rank > *old);
+                if replace {
+                    res.insert(
+                        name,
+                        (
+                            rank,
+                            Use {
+                                place: Place {
+                                    file: f.path.clone(),
+                                    line,
+                                    text: clip(text),
+                                },
+                                within,
+                                kind,
+                            },
+                        ),
+                    );
+                }
             }
         }
     }
-    res
+    res.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
 
 /// 判断 `line` 里第一次出现的名字 `name` 是在 `code`、`comment` 还是 `string` 里。

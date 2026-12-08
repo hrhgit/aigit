@@ -307,3 +307,52 @@ fn by_path_unique_blames_creator_not_later_editor() {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0]["other"], ca.as_str(), "应归因到创建者 a：{hits:?}");
 }
+
+#[test]
+fn line_unique_collision_not_hidden_by_own_later_edit_in_same_file() {
+    let lab = Lab::new("uniq-line-self-later");
+    errors_rule(&lab);
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    // b 先发布一版固定 origin 在 a 落地之前。
+    lab.write(&b, "notes.txt", "wip\n");
+    let cb = lab.publish(&b);
+
+    // a 在 errors.txt 里加了 E300 并落地。
+    lab.write(
+        &a,
+        "errors.txt",
+        "E100 not found\nE200 denied\nE300 from a\n",
+    );
+    let ca = lab.publish(&a);
+    lab.land(&a);
+
+    // b 跟上主干后在 errors.txt 里加一条注释提到 E300（不匹配规则 ^(E\d+) ，但会改变 git log -SE300 计数），
+    // 并落地但不关改动；随后同一改动 b 再往 errors.txt 净增一条 E300：
+    // 必须跳过 b 自己的那次提交，继续在 b.origin..main 里找到 a 的落地。
+    lab.aigit(&b, &["sync"]);
+    lab.write(
+        &b,
+        "errors.txt",
+        "E100 not found\nE200 denied\nE300 from a\n# note E300\n",
+    );
+    assert_eq!(lab.publish(&b), cb, "b 应仍是同一个改动");
+    lab.land_keep_open(&b);
+
+    lab.write(
+        &b,
+        "errors.txt",
+        "E100 not found\nE200 denied\nE300 from a\n# note E300\nE300 from b\n",
+    );
+    assert_eq!(lab.publish(&b), cb, "b 应仍是同一个改动");
+    lab.check();
+    let hits = lab.active();
+    assert_eq!(
+        hits.len(),
+        1,
+        "b 自己后来动过同文件里的 E300 计数不应隐藏与 a 的重号：{hits:?}"
+    );
+    assert_eq!(hits[0]["key"], "E300", "{hits:?}");
+    assert_eq!(hits[0]["change"], cb.as_str(), "{hits:?}");
+    assert_eq!(hits[0]["other"], ca.as_str(), "{hits:?}");
+}

@@ -164,17 +164,6 @@ impl Repo {
         grep_output(out)
     }
 
-    /// `from..to` 之间主干上最近一次动过 `needle`（或路径 `path`）的提交，和它的改动号。
-    pub fn who_on_main(
-        &self,
-        from: &str,
-        to: &str,
-        needle: Option<&str>,
-        path: Option<&str>,
-    ) -> Result<Option<(String, Option<String>)>> {
-        self.who_on_main_filtered(from, to, needle, path, None)
-    }
-
     /// `from..to` 之间主干上新增路径 `path` 的提交和它的改动号（`--diff-filter=A`）。
     pub fn who_added_on_main(
         &self,

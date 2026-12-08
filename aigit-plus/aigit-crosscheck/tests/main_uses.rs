@@ -167,3 +167,34 @@ fn status_blames_the_deleters_landing() {
     );
     assert_eq!(st["summary"]["by_within"]["code"]["blamed"], 1, "{st}");
 }
+
+#[test]
+fn main_doc_mention_does_not_hide_main_code_use() {
+    let lab = Lab::new("mainuse-doc-priority");
+    lab.install_mock_agent();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.write(&a, "src/lib.rs", "pub fn keep_me() {}\n");
+    let ca = lab.publish(&a);
+    // 主干同时新增 docs/api.md（字典序在前）和 src/caller.rs，文档不能遮蔽代码调用。
+    lab.write(&b, "docs/api.md", "See old_helper.\n");
+    lab.write(&b, "src/caller.rs", "fn caller() {\n    old_helper();\n}\n");
+    let cb = lab.publish(&b);
+    lab.land(&b);
+
+    lab.check();
+    let hits = lab.active();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["change"], ca.as_str(), "{hits:?}");
+    assert_eq!(hits[0]["other"], cb.as_str(), "{hits:?}");
+    assert_eq!(hits[0]["other_at"]["file"], "src/caller.rs", "{hits:?}");
+    assert_eq!(hits[0]["within"], "code", "{hits:?}");
+    let log = lab.agent_log();
+    assert!(
+        log.contains(&format!(
+            "cwd={} args=tell --key aigit-crosscheck --todo --path src/lib.rs",
+            a.display()
+        )),
+        "主干文档提及不能吞掉删名方的 --todo：{log}"
+    );
+}
