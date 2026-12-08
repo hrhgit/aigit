@@ -244,51 +244,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .and_then(|look| record::head_of(&call.place, look));
     let (mut look, fast_head) =
         resolve_after_tool_look(call, state, &step, &reads, head.as_deref());
-    let bg_active = hold::background_active(&call.place.data(), state);
-    // Signal 4: written into a new place. Paused while background work is
-    // active (S-09), and when this batch is still being written inside the same
-    // model step (`PreInvocation` / `BeforeModel` parallel multi-file edit).
-    let same_model_step =
-        state.landing.model_step > 0 && state.landing.model_step == state.landing.batch_step;
-    let new_place = !bg_active
-        && !same_model_step
-        && step
-            .writes
-            .iter()
-            .any(|w| is_new_place(&state.landing.batch, w));
-    let mut blocked = false;
-    if new_place
-        && let (Some(before), Some(look)) = (step.before.as_deref(), look.as_ref())
-        && !state.landing.batch.is_empty()
-    {
-        blocked = land(call, state, look, before, "new_place", None) == Landing::Blocked;
-    }
-    count_step(state, &step);
-    let (signal, commit_subject) = landing_signal(
-        call,
-        state,
-        tool,
-        &step,
-        head.as_deref(),
-        blocked,
-        bg_active,
-        config,
-    );
-    if let Some(signal) = signal {
-        if signal == "idle" {
-            state.landing.idle_steps = 0;
-        }
-        if look.is_none() {
-            look = call.aigit.status().ok().map(|v| Look::from(&v));
-            if let Some(fresh) = &look {
-                refresh(state, &call.place, &call.aigit, fresh);
-                record::switch(state, fresh);
-            }
-        }
-        if let Some(look) = look.as_ref().filter(|l| l.version.is_some()) {
-            land_with_subject(call, state, look, signal, commit_subject.as_deref());
-        }
-    }
+    maybe_land_after_tool(call, state, tool, &step, head.as_deref(), &mut look, config);
     if let Some(look) = &look {
         record::observe(
             state,
@@ -319,6 +275,56 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     );
     state.session.last_files = step.files;
     reply
+}
+
+/// Evaluate mid-turn landing signals (4: new_place, 2: commit, 3: check, 5: idle)
+/// and enqueue landing when triggered.
+fn maybe_land_after_tool<'a>(
+    call: &Call,
+    state: &mut DirState,
+    tool: &Tool,
+    step: &Step,
+    head: Option<&str>,
+    look: &mut Option<Look>,
+    config: impl Fn() -> &'a Config,
+) {
+    let bg_active = hold::background_active(&call.place.data(), state);
+    // Signal 4: written into a new place. Paused while background work is
+    // active (S-09), and when this batch is still being written inside the same
+    // model step (`PreInvocation` / `BeforeModel` parallel multi-file edit).
+    let same_model_step =
+        state.landing.model_step > 0 && state.landing.model_step == state.landing.batch_step;
+    let new_place = !bg_active
+        && !same_model_step
+        && step
+            .writes
+            .iter()
+            .any(|w| is_new_place(&state.landing.batch, w));
+    let mut blocked = false;
+    if new_place
+        && let (Some(before), Some(cur_look)) = (step.before.as_deref(), look.as_ref())
+        && !state.landing.batch.is_empty()
+    {
+        blocked = land(call, state, cur_look, before, "new_place", None) == Landing::Blocked;
+    }
+    count_step(state, step);
+    let (signal, commit_subject) =
+        landing_signal(call, state, tool, step, head, blocked, bg_active, config);
+    if let Some(signal) = signal {
+        if signal == "idle" {
+            state.landing.idle_steps = 0;
+        }
+        if look.is_none() {
+            *look = call.aigit.status().ok().map(|v| Look::from(&v));
+            if let Some(fresh) = look.as_ref() {
+                refresh(state, &call.place, &call.aigit, fresh);
+                record::switch(state, fresh);
+            }
+        }
+        if let Some(cur_look) = look.as_ref().filter(|l| l.version.is_some()) {
+            land_with_subject(call, state, cur_look, signal, commit_subject.as_deref());
+        }
+    }
 }
 
 /// Fetch `Look` for a read-only tool when events marked the directory or HEAD

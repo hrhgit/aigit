@@ -379,4 +379,23 @@ impl DirState {
         self.withdraw(CORE, outcome::LAND_ENV);
         outcome::withdraw_queue_alarms(self);
     }
+
+    /// Switch to a new session: close any unclosed prior session so its notes,
+    /// background lease, writers, and subagents never leak into the new one.
+    /// Unfinished todos from the last session count as unsaid and are delivered
+    /// again by the usual rules.
+    pub fn switch_session(&mut self, new_id: String) {
+        let had_session = self.session.id.is_some();
+        if had_session && self.session.ended.is_none() {
+            self.close_session();
+        }
+        self.session.reset_for(new_id);
+        for w in self.inbox.words.iter_mut().filter(|w| w.todo && !w.done()) {
+            w.said = None;
+            w.told.clear();
+            w.waking_until = None;
+        }
+        self.clear_due();
+        self.withdraw(CORE, super::caught_up::CAUGHT_UP);
+    }
 }

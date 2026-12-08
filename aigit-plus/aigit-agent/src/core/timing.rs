@@ -7,17 +7,17 @@
 
 use super::conflict;
 use super::look::Look;
-use super::outcome;
+use super::outcome::{self, EntryOutcome, OutcomeApplied};
 use super::place::Place;
 use super::run::{Aigit, MAIN_REF, git, now};
 use super::state::{DirState, Request};
+use super::word::CORE;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
 pub use super::outcome::{
     LAND_ENV, LAND_FAILED, QUEUE_ALARM_PREFIX, clear_landing_failures, fail_word,
-    handle_terminal_failure, is_env_fault, queue_alarm_key, results, results_with_mode, why,
-    withdraw_queue_alarms,
+    handle_terminal_failure, is_env_fault, queue_alarm_key, why, withdraw_queue_alarms,
 };
 
 /// Command-line prefixes that verify: build, test, type check.
@@ -258,6 +258,194 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
             .is_ok_and(outcome::entry_done)
         {
             return;
+        }
+    }
+}
+
+/// Deal with finished landings. Landed: nothing is said, and an earlier
+/// failure is taken back. Not landed: classified into actionable rejection
+/// vs environment fault via `outcome::apply_entry_outcome`. Any queue alarm
+/// for a finished entry is withdrawn.
+pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
+    let _ = results_with_mode(state, aigit, look, false);
+}
+
+/// Same as [`results`], with `from_turn_end` indicating this check ran at the
+/// end of a turn right after `wait`. Returns `true` if a `land_env` notice was
+/// printed directly on stderr during this check.
+pub fn results_with_mode(
+    state: &mut DirState,
+    aigit: &Aigit,
+    look: Option<&Look>,
+    from_turn_end: bool,
+) -> bool {
+    let entries: Vec<(i64, String)> = state
+        .landing
+        .requests
+        .iter()
+        .map(|r| (r.entry, r.version.clone()))
+        .collect();
+    let mut printed_env_fault = false;
+    for (entry_id, version) in &entries {
+        let known = look
+            .and_then(|l| l.queue.as_ref())
+            .filter(|(entry, _, _)| entry == entry_id)
+            .map(|(_, st, _)| st.clone());
+        let (st, reason_code, reason_text, entry_main) = match known {
+            Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
+                (st, String::new(), String::new(), None)
+            }
+            _ => fetch_entry_outcome(aigit, *entry_id),
+        };
+        let main_ref = entry_main
+            .as_deref()
+            .or_else(|| look.and_then(|l| l.main.as_deref()));
+        let applied = apply_fetched_outcome(
+            state,
+            *entry_id,
+            &st,
+            Some(version.as_str()),
+            &reason_code,
+            &reason_text,
+            main_ref,
+            from_turn_end,
+        );
+        if from_turn_end && applied.env_fault {
+            printed_env_fault = true;
+        }
+    }
+    if reconcile_queue_from_look(state, aigit, look, from_turn_end).env_fault && from_turn_end {
+        printed_env_fault = true;
+    }
+    clear_finished_queue_alarms(state, aigit, look);
+    printed_env_fault
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_fetched_outcome(
+    state: &mut DirState,
+    entry_id: i64,
+    st: &str,
+    version: Option<&str>,
+    reason_code: &str,
+    reason_text: &str,
+    main_ref: Option<&str>,
+    from_turn_end: bool,
+) -> OutcomeApplied {
+    let entry_outcome = match st {
+        "landed" => EntryOutcome::Landed { version },
+        "noop" => EntryOutcome::Noop { version },
+        "rejected" => EntryOutcome::Rejected {
+            version,
+            reason_code,
+            why_text: reason_text,
+            main_commit: main_ref,
+        },
+        "canceled" => EntryOutcome::Canceled {
+            version,
+            reason_code,
+            why_text: reason_text,
+        },
+        _ => return OutcomeApplied::default(),
+    };
+    outcome::apply_entry_outcome(
+        state,
+        Some(entry_id),
+        entry_outcome,
+        |_| Vec::new(),
+        from_turn_end,
+    )
+}
+
+fn fetch_entry_outcome(aigit: &Aigit, entry: i64) -> (String, String, String, Option<String>) {
+    match aigit.request(&json!({"op": "entry", "entry": entry})) {
+        Ok(e) => (
+            e["state"].as_str().unwrap_or("").to_string(),
+            e["reason"].as_str().unwrap_or("").to_string(),
+            outcome::why(&e),
+            e["detail"]["main"].as_str().map(str::to_string),
+        ),
+        Err(e) if e.starts_with("not_found") => {
+            ("canceled".into(), String::new(), String::new(), None)
+        }
+        Err(_) => (String::new(), String::new(), String::new(), None),
+    }
+}
+
+/// Reconcile a terminal queue entry reported by the kernel even if
+/// `state.requests` lost it (e.g. after a power cut or recovery).
+fn reconcile_queue_from_look(
+    state: &mut DirState,
+    aigit: &Aigit,
+    look: Option<&Look>,
+    from_turn_end: bool,
+) -> OutcomeApplied {
+    let Some((entry, st, version)) = look.and_then(|l| l.queue.as_ref()) else {
+        return OutcomeApplied::default();
+    };
+    if *entry <= state.landing.handled_entry {
+        return OutcomeApplied::default();
+    }
+    match st.as_str() {
+        "landed" | "noop" => apply_fetched_outcome(
+            state,
+            *entry,
+            st,
+            Some(version.as_str()),
+            "",
+            "",
+            None,
+            from_turn_end,
+        ),
+        "rejected" | "canceled" => {
+            let (_, reason_code, reason_text, entry_main) = fetch_entry_outcome(aigit, *entry);
+            let main_ref = entry_main
+                .as_deref()
+                .or_else(|| look.and_then(|l| l.main.as_deref()));
+            apply_fetched_outcome(
+                state,
+                *entry,
+                st,
+                Some(version.as_str()),
+                &reason_code,
+                &reason_text,
+                main_ref,
+                from_turn_end,
+            )
+        }
+        _ => OutcomeApplied::default(),
+    }
+}
+
+/// Withdraw any `queue-alarm:<entry>` word whose entry is no longer in
+/// `state.requests` (e.g., enqueued outside hooks) and has reached a terminal
+/// state.
+fn clear_finished_queue_alarms(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
+    let extras: Vec<(String, i64)> = state
+        .inbox
+        .words
+        .iter()
+        .filter(|w| w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX))
+        .filter_map(|w| {
+            let id = w
+                .key
+                .strip_prefix(QUEUE_ALARM_PREFIX)?
+                .parse::<i64>()
+                .ok()?;
+            (!state.landing.requests.iter().any(|r| r.entry == id)).then(|| (w.key.clone(), id))
+        })
+        .collect();
+    for (key, id) in extras {
+        let done = match look.and_then(|l| l.queue.as_ref()) {
+            Some((entry, st, _)) if *entry == id => outcome::entry_done(&json!({"state": st})),
+            _ => match aigit.request(&json!({"op": "entry", "entry": id})) {
+                Ok(e) => outcome::entry_done(&e),
+                Err(e) if e.starts_with("not_found") => true,
+                Err(_) => false,
+            },
+        };
+        if done {
+            state.withdraw(CORE, &key);
         }
     }
 }

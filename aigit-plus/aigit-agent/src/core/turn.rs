@@ -154,7 +154,7 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
             }
         };
         let printed_env_fault =
-            outcome::results_with_mode(&mut locked.state, &call.aigit, None, true);
+            timing::results_with_mode(&mut locked.state, &call.aigit, None, true);
         main_after_landing(call, &mut locked.state);
         report_raced_land_env(
             &mut locked.state,
