@@ -38,7 +38,8 @@ pub struct Request {
     pub entry: i64,
     pub change: String,
     pub version: String,
-    /// `new` 还没送上去，`sent` 在服务器上排着，`landed` 服务器落了，
+    /// `new` 还没送上去，`sending` 送过、还没收到回答（服务器上可能已经排着），
+    /// `sent` 在服务器上排着，`landed` 服务器落了，
     /// `denied` 服务器没落（`reason` 是它的原因），`told` 已经照抄给本机。
     pub state: String,
     pub server_entry: Option<i64>,
@@ -180,7 +181,7 @@ impl State {
             .is_none_or(|r| r.version != version || r.change != change);
         if fresh {
             if let Some(old) = &old
-                && matches!(old.state.as_str(), "new" | "sent")
+                && matches!(old.state.as_str(), "new" | "sending" | "sent")
             {
                 tx.execute(
                     "INSERT INTO superseded(change, version, server_entry) VALUES(?1, ?2, ?3)",

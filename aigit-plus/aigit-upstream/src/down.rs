@@ -191,9 +191,10 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         }
         let (mut state, mut result, _) = m.state.mail_result(mail.id)?.unwrap_or_default();
         if state == "running" {
-            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍，如实记作 aborted。
+            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍，明确报成中断
+            // （`aborted`）。最多跑一次，中断的信留在服务器的警报里，由放信的插件或人来管。
             state = "aborted".into();
-            result = "本机服务在跑这封信时被停掉，没有再跑".into();
+            result = "中断：本机服务在跑这封信时被停掉，不知道跑完了没有，没有再跑".into();
             m.state.finish_mail(mail.id, &state, &result)?;
         }
         let req = json!({"op": "mail_done", "mail": mail.id, "state": state, "result": result});

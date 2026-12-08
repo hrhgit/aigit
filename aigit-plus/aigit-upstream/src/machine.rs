@@ -95,6 +95,8 @@ impl Machine {
             .write(true)
             .open(lock_path)?;
         lock.lock()?;
+        // 只看本机的配置，断网时也看。
+        self.check_installed()?;
         let mut report = Report::default();
         let since = self.state.seq(SERVER_SEQ)?;
         let id = self.machine_id()?.unwrap_or_default();
@@ -111,6 +113,14 @@ impl Machine {
         }
         self.state.clear_alarm("protocol")?;
         self.server_main = hello["main"].as_str().map(String::from);
+        // 读事件的位置只是个记号：往下拿的东西都从服务器现在的状态重新拿。服务器
+        // 的事件从头来过了（位置比它最后一个还大），就从头读。
+        if hello["last_event"]
+            .as_i64()
+            .is_some_and(|last| last < since)
+        {
+            self.state.set_meta(SERVER_SEQ, "0")?;
+        }
         // 推下来的只当成“该去看看了”，下面照样按序号去读。
         link.pushes();
         up::main(self, link)?;
@@ -122,7 +132,6 @@ impl Machine {
         report.imported += down::import(self, link)?;
         report.results += up::check_requests(self, link)?;
         report.mail += down::mail(self, link)?;
-        self.check_installed()?;
         self.state.clear_alarm("offline")?;
         self.state.clear_alarm("sync")?;
         self.state

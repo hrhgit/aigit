@@ -5,6 +5,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod gaps;
 mod invariants;
 mod net;
 mod scenario;
@@ -63,8 +64,8 @@ fn answer_lost_after_enqueue_queues_once() {
     assert_eq!(server_entries_for(&sim, &v), 1, "送上去了");
     // 同一个请求晚到一次。
     let st = aigit_upstream::local::State::open(&m.git.data_dir).unwrap();
-    let req = st.requests(&["new"]).unwrap();
-    assert_eq!(req.len(), 1, "本机还当它没送上去");
+    let req = st.requests(&["sending"]).unwrap();
+    assert_eq!(req.len(), 1, "本机记着送过、没收到回答");
     let id = m.machine_id().unwrap().unwrap();
     sim.net.borrow_mut().late.push(serde_json::json!({
         "op": "enqueue", "change": req[0].change, "version": v,

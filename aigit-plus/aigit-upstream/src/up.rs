@@ -4,6 +4,7 @@ use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
 use crate::machine::{LOCAL_SEQ, MACHINE_KEY, Machine, Report};
+use crate::mainline;
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
 
@@ -16,7 +17,11 @@ pub fn fetch_main(m: &Machine, link: &mut dyn Link) -> Result<Option<String>> {
     if m.server_main.is_none() || have != m.server_main {
         link.fetch(&[format!("+{MAIN_REF}:{UPSTREAM_MAIN}")])?;
     }
-    m.run.rev(UPSTREAM_MAIN)
+    let server = m.run.rev(UPSTREAM_MAIN)?;
+    if let Some(server) = &server {
+        mainline::note_server_main(&m.run, server)?;
+    }
+    Ok(server)
 }
 
 /// 本机主干有服务器没有的提交（本机 `main` 分支上用 git 做的）：推上去并进服务器的主干。
@@ -28,8 +33,23 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         return Ok(());
     };
     if m.run.is_ancestor(&local, &server)? {
+        m.state.clear_alarm("rewound")?;
         return Ok(());
     }
+    // 服务器主干被 git 退回了，本机主干还带着退掉的提交：不送回去，等人处理。
+    if let Some(seen) = mainline::carries_dropped(&m.run, &local, &server)? {
+        let short = aigit_plugin_kit::short_id;
+        let text = format!(
+            "服务器主干从 {} 退回到了 {}，本机主干 {} 还带着退掉的提交：本机主干先不送也不跟。\
+             要跟服务器：在检出 main 的目录里 git reset --keep {UPSTREAM_MAIN}（没有目录检出 main 时 \
+             git branch -f main {UPSTREAM_MAIN}），下一条 aigit 命令把本机主干带过去",
+            short(&seen),
+            short(&server),
+            short(&local)
+        );
+        return m.state.alarm("rewound", &text, aigit_plugin_kit::now());
+    }
+    m.state.clear_alarm("rewound")?;
     let id = m.machine_id()?.unwrap_or_else(|| "unknown".into());
     link.push(&[format!("+{local}:refs/aigit/upstream/in/{id}")])?;
     let said = link.call(json!({"op": "main_in", "commit": local, "machine": id}))?;
@@ -230,7 +250,7 @@ pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -
 pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     forward_cancels(m, link)?;
     let mut count = 0;
-    for r in m.state.requests(&["new"])? {
+    for r in m.state.requests(&["new", "sending"])? {
         let mut report = Report::default();
         let sent = m.state.sent(&r.change)?.map(|s| s.0);
         if sent.as_deref() != Some(r.version.as_str()) {
@@ -247,16 +267,23 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
             let why =
                 "要落地的这一版不是送到服务器上的最新一版（之后又记了新的版本），请再请求落地一次";
             m.state
-                .move_request(r.entry, &r.version, "new", "denied", None, why)?;
+                .move_request(r.entry, &r.version, &r.state, "denied", None, why)?;
             continue;
         }
-        // 服务器上已经排着或落了（回答丢了、请求号过期了）：认下，不再排一次。
-        if let Some(found) = already_asked(link, &r.change, &r.version)? {
+        // 服务器上已经排着或落了；送过、回答丢了的，也认下它已经有的结果
+        // （请求号过了服务器保存的 7 天也一样）：不再排一次。
+        let tried = r.state == "sending";
+        if let Some(found) = already_asked(link, &r.change, &r.version, tried)? {
             let (to, entry) = found;
             m.state
-                .move_request(r.entry, &r.version, "new", to, entry, "")?;
+                .move_request(r.entry, &r.version, &r.state, to, entry, "")?;
             count += 1;
             continue;
+        }
+        // 先记下“送过了”，再送：回答丢了，下次凭它认下服务器上的那一条。
+        if !tried {
+            m.state
+                .move_request(r.entry, &r.version, "new", "sending", None, "")?;
         }
         let id = m.machine_id()?.unwrap_or_default();
         // 说明和要不要列文件照本机那条请求，落地提交在服务器上做。
@@ -272,78 +299,105 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
             Ok(v) => {
                 let entry = v["entry"].as_i64();
                 m.state
-                    .move_request(r.entry, &r.version, "new", "sent", entry, "")?;
+                    .move_request(r.entry, &r.version, "sending", "sent", entry, "")?;
                 count += 1;
             }
             Err((code, msg)) => {
                 let why = format!("服务器不收这个落地请求（{code}）：{msg}");
                 m.state
-                    .move_request(r.entry, &r.version, "new", "denied", None, &why)?;
+                    .move_request(r.entry, &r.version, "sending", "denied", None, &why)?;
             }
         }
     }
     Ok(count)
 }
 
-/// 服务器上这一版是不是已经在排（`sent` 和它的号）或已经落了（`landed`）。
+/// 服务器上这一版的请求：已经落了（`landed`），或者服务器上这个改动最后一条
+/// 请求就是这一版、还在排（`sent` 和它的号）。`tried`（送过、没收到回答）时
+/// 那一条已经有了结果也认下（`sent`，结果下面照常查）；没送过时，结束了的旧
+/// 请求是以前那次的，不认。只问一次 `show`，不随队列长短变。
 fn already_asked(
     link: &mut dyn Link,
     change: &str,
     version: &str,
+    tried: bool,
 ) -> Result<Option<(&'static str, Option<i64>)>> {
-    let said = link.call(json!({"op": "queue"}))?;
-    let q = crate::machine::checked(said)?;
-    let entries = q["entries"].as_array().cloned().unwrap_or_default();
-    let mine =
-        |e: &&Value| e["change"] == change && e["version"] == version && e["reverts"].is_null();
-    if let Some(e) = entries.iter().find(mine) {
-        return Ok(Some(("sent", e["entry"].as_i64())));
-    }
-    let said = link.call(json!({"op": "show", "id": change}))?;
-    let landed = answer(&said)
-        .ok()
-        .and_then(|v| v["landed"].as_array().cloned())
-        .unwrap_or_default();
-    let done = landed
+    let Some(shown) = show_on_server(link, change)? else {
+        return Ok(None);
+    };
+    let landed = shown["landed"].as_array().cloned().unwrap_or_default();
+    if landed
         .iter()
-        .any(|l| l["version"] == version && l["reverted"].is_null());
-    Ok(done.then_some(("landed", None)))
+        .any(|l| l["version"] == version && l["reverted"].is_null())
+    {
+        return Ok(Some(("landed", None)));
+    }
+    let Some(last) = last_entry_for(&shown, version) else {
+        return Ok(None);
+    };
+    let waiting = matches!(
+        last["state"].as_str(),
+        Some("queued" | "asking" | "landing" | "waiting")
+    );
+    Ok((waiting || tried).then(|| ("sent", last["entry"].as_i64())))
 }
 
-/// 本机原位换掉的旧版本：把服务器上还在排的旧请求取消，免得旧版还能落地。
-fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
-    let items = m.state.superseded()?;
-    if items.is_empty() {
-        return Ok(());
+/// 服务器上的 `show`；服务器上还没有这个改动时是 `None`。
+fn show_on_server(link: &mut dyn Link, change: &str) -> Result<Option<Value>> {
+    let said = link.call(json!({"op": "show", "id": change}))?;
+    match answer(&said) {
+        Ok(_) => Ok(Some(said)),
+        Err((code, _)) if code == "not_found" => Ok(None),
+        Err(_) => report_error(&said),
     }
-    let mut queue_cache: Option<Vec<Value>> = None;
-    for item in items {
+}
+
+/// 服务器上这个改动最后一条请求，是这一版的落地请求（不是撤回、退回）时。
+/// 一个改动在服务器上同时最多排着一条，所以排着的一定是最后一条。
+fn last_entry_for<'a>(shown: &'a Value, version: &str) -> Option<&'a Value> {
+    let last = &shown["queue"];
+    let mine = last["version"] == version && last["reverts"].is_null() && last["to"].is_null();
+    mine.then_some(last)
+}
+
+/// 在服务器上取消排队号 `entry`（改动 `change` 的 `version` 那一版）。取消晚了
+/// （服务器已经在落、或者落了）：以服务器的主干为准，记一条警报
+/// `cancel_late:<改动>@<版本>`，不当成取消了。
+fn cancel_on_server(
+    m: &Machine,
+    link: &mut dyn Link,
+    entry: i64,
+    change: &str,
+    version: &str,
+) -> Result<()> {
+    let req = json!({"op": "cancel", "entry": entry, "request_id": format!("up/cancel/{entry}")});
+    let said = link.call(req)?;
+    match answer(&said) {
+        Ok(v) if matches!(v["state"].as_str(), Some("landing" | "landed")) => {
+            let short = aigit_plugin_kit::short_id;
+            let (c, v) = (short(change), short(version));
+            let text = format!(
+                "本机取消了改动 {c} 这一版 {v} 的落地请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准，要撤回请在服务器上 aigit revert"
+            );
+            let kind = format!("cancel_late:{c}@{v}");
+            m.state.alarm(&kind, &text, aigit_plugin_kit::now())
+        }
+        Ok(_) => Ok(()),
+        Err(_) if said["error"] == "not_found" => Ok(()),
+        Err(_) => report_error(&said),
+    }
+}
+
+/// 本机原位换掉的旧版本、送过但不知道号的取消：到服务器上找到号再取消，免得旧版还能落地。
+fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    for item in m.state.superseded()? {
         let target = match item.server_entry {
             Some(se) => Some(se),
-            None => {
-                if queue_cache.is_none() {
-                    let said = link.call(json!({"op": "queue"}))?;
-                    let q = crate::machine::checked(said)?;
-                    queue_cache = Some(q["entries"].as_array().cloned().unwrap_or_default());
-                }
-                queue_cache.as_ref().and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|e| {
-                            e["change"] == item.change.as_str()
-                                && e["version"] == item.version.as_str()
-                                && e["reverts"].is_null()
-                        })
-                        .and_then(|e| e["entry"].as_i64())
-                })
-            }
+            None => show_on_server(link, &item.change)?
+                .and_then(|shown| last_entry_for(&shown, &item.version)?["entry"].as_i64()),
         };
         if let Some(se) = target {
-            let req = json!({"op": "cancel", "entry": se, "request_id": format!("up/cancel/{se}")});
-            let said = link.call(req)?;
-            if answer(&said).is_err() && said["error"] != "not_found" {
-                return report_error(&said);
-            }
+            cancel_on_server(m, link, se, &item.change, &item.version)?;
         }
         m.state.clear_superseded(item.id)?;
     }
@@ -352,7 +406,7 @@ fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
 
 /// 本机取消或原位换掉版本的请求：已经送上去的，服务器上也取消。
 fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
-    for r in m.state.requests(&["new", "sent"])? {
+    for r in m.state.requests(&["new", "sending", "sent"])? {
         let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
         if local["ok"] != true {
             continue;
@@ -364,15 +418,13 @@ fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         if !canceled && !replaced {
             continue;
         }
-        if let Some(entry) = r.server_entry.filter(|_| r.state == "sent") {
-            let req =
-                json!({"op": "cancel", "entry": entry, "request_id": format!("up/cancel/{entry}")});
-            let said = link.call(req)?;
-            if answer(&said).is_err() && said["error"] != "not_found" {
-                return report_error(&said);
+        match r.server_entry.filter(|_| r.state == "sent") {
+            Some(entry) => cancel_on_server(m, link, entry, &r.change, &r.version)?,
+            // 送过、没收到回答：服务器上可能排着，下面找到号再取消。
+            None if r.state == "sending" || replaced => {
+                m.state.note_superseded(&r.change, &r.version, None)?
             }
-        } else if replaced {
-            m.state.note_superseded(&r.change, &r.version, None)?;
+            None => {}
         }
         let why = if replaced {
             "本机换了新版本"

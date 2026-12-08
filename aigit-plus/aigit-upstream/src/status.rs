@@ -19,7 +19,7 @@ pub fn collect(git: &Git) -> Result<Value> {
         .map(|(kind, text, since)| json!({"kind": kind, "text": text, "since": since}))
         .collect();
     let requests: Vec<Value> = state
-        .requests(&["new", "sent", "denied"])?
+        .requests(&["new", "sending", "sent", "denied"])?
         .into_iter()
         .map(|r| {
             json!({"entry": r.entry, "change": r.change, "version": r.version, "state": r.state,
@@ -104,6 +104,7 @@ pub fn render(v: &Value) -> String {
     for r in v["requests"].as_array().into_iter().flatten() {
         let state = match r["state"].as_str() {
             Some("new") => "还没送上去",
+            Some("sending") => "送过、还没收到服务器的回答",
             Some("sent") => "在服务器上排队",
             _ => "服务器没落，等本机退回",
         };
@@ -117,9 +118,20 @@ pub fn render(v: &Value) -> String {
                 .as_str()
                 .map_or("-", aigit_plugin_kit::short_id),
             m["dir"].as_str().unwrap_or(""),
-            m["state"].as_str().unwrap_or(""),
+            mail_state(m["state"].as_str().unwrap_or("")),
             m["result"].as_str().unwrap_or("")
         ));
     }
     out.join("\n")
+}
+
+/// 信的状态给人看的说法。
+fn mail_state(state: &str) -> &str {
+    match state {
+        "new" => "还没送到",
+        "failed" => "跑失败了",
+        "aborted" => "中断了（跑的时候本机服务被停掉，没有再跑）",
+        "dir_gone" => "目录没了",
+        other => other,
+    }
 }

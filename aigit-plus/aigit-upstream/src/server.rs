@@ -88,7 +88,10 @@ impl Server {
             Some(m) => m,
             None => self.main_commit()?,
         };
-        Ok(json!({"ok": true, "protocol": PROTOCOL, "main": main}))
+        // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
+        // 从头来过了（重建、从备份恢复），本机从头读。
+        let last = self.run.aigit(&["plugin", "ls", "--json"])["last_event"].clone();
+        Ok(json!({"ok": true, "protocol": PROTOCOL, "main": main, "last_event": last}))
     }
 
     /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。
@@ -102,6 +105,22 @@ impl Server {
             let main = self.main_commit()?;
             if self.run.is_ancestor(&commit, &main)? {
                 return Ok(json!({"ok": true, "main": main, "merged": false}));
+            }
+            let marked = crate::mainline::landing_lines(&self.run, &main, &commit)?;
+            if !marked.is_empty() {
+                let short: Vec<&str> = marked
+                    .iter()
+                    .map(|c| aigit_plugin_kit::short_id(c))
+                    .collect();
+                let text = format!(
+                    "本机 main 分支上的提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version 等），落地只能经服务器的队列，不收。\
+                     本机中心自己落了地时先 aigit upstream install，再把本机 main 退到服务器的主干、重新请求落地；\
+                     手写的说明行改掉提交说明再提交",
+                    short.join("、")
+                );
+                let mut v = fail("landing_outside", text);
+                v["data"] = json!({"commits": marked, "main": main});
+                return Ok(v);
             }
             let new = if self.run.is_first_parent_ancestor(&main, &commit)? {
                 commit.clone()
