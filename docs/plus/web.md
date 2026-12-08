@@ -66,6 +66,9 @@
 | `aigit-web.listen` | `127.0.0.1:7171` | 听的地址，只能是本机；写 `0` 端口由系统挑（测试用） |
 | `aigit-web.refresh` | `10` | 没有事件时隔多少秒重看一次；`0` 只靠事件 |
 | `aigit-web.landings` | `15` | 最近的落地列几次 |
+| `aigit-web.path` | 空（多值） | 额外的插件搜索目录（须为绝对路径），每次拉取总览或动手前从 git 配置读取并拼到子进程 `PATH` 最前 |
+
+后台服务继承 `aigit web start` 那一刻的 `PATH`。服务启动后再把插件装进启动时 `PATH` 里没有的目录，可以 `git config --add aigit-web.path <目录>`（立即生效、不用重启，绝不从 HTTP 请求或事件里收 `PATH`），或者重启服务（`aigit web stop && aigit web start`）。`aigit-web.path` 写了相对路径或非法路径时显式报 `config` 错。
 
 ### 拿数据和推送
 
@@ -121,7 +124,7 @@
 - 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
 - 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿问一次 `entry`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。
 - 挂话只挂本机 `aigit dirs` 列出的目录，别的机器上的目录显式拒绝。每句话一个新键，不顶掉之前挂的。没装 `aigit-agent` 时命令失败，原因照样给页面。
-- 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的请求最后的样子）、`pending`、`error`、`message`。落了、主干已有、hook 说要等算成；退回是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
+- 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的请求最后的样子）、`pending`、`error`、`message`。落了、主干已有、hook 说要等算成；退回是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的；若报错提到“没有找到程序”，附带一句提示配 `aigit-web.path` 或重启服务。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
 - 做完马上叫拿数据的线程重看一遍，不等事件。
 
 ### 怎么防别的网页
