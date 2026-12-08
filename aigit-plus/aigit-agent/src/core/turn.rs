@@ -77,30 +77,8 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     if host_bg == Some(true) {
         locked.state.background.get_or_insert(now());
     }
-    let mut asked = None;
-    if let Ok(out) = call.aigit.publish(&[]) {
-        let look = Look::from(&out);
-        refresh(&mut locked.state, &call.place, &call.aigit, &look);
-        if bg_running {
-            if look.version.is_some() {
-                eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
-            }
-        } else if !failed && settled == Some(true) && look.version.is_some() {
-            // Release any holder from earlier in the turn before waiting on landing.
-            locked.state.background = None;
-            asked = match land_now(call, &mut locked.state, &look, "turn_end") {
-                Landing::Asked(entry) => Some(entry),
-                // Asked for earlier in the turn and not finished: wait for that.
-                Landing::Nothing => locked.state.requests.last().map(|r| r.entry),
-                Landing::Blocked => None,
-            };
-        }
-        record::observe(
-            &mut locked.state,
-            &look,
-            record::head_of(&call.place, &look),
-        );
-    }
+    let mut asked =
+        publish_and_land_at_turn_end(call, &mut locked.state, bg_running, failed, settled);
     // Even when `settled` is unknown (`None`) or `look.version` is absent, wait
     // for any landing already enqueued earlier in this finished turn.
     if !turn_unfinished && asked.is_none() {
@@ -156,6 +134,38 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     let _ = locked.save(false);
     hold::ensure(&call.place.data(), &locked.state);
     reply
+}
+
+/// Publish the directory at turn end and, when settled without errors or
+/// running background work, request landing. Returns the queue entry to wait
+/// on if one is active.
+fn publish_and_land_at_turn_end(
+    call: &Call,
+    state: &mut DirState,
+    bg_running: bool,
+    failed: bool,
+    settled: Option<bool>,
+) -> Option<i64> {
+    let out = call.aigit.publish(&[]).ok()?;
+    let look = Look::from(&out);
+    refresh(state, &call.place, &call.aigit, &look);
+    let mut asked = None;
+    if bg_running {
+        if look.version.is_some() {
+            eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
+        }
+    } else if !failed && settled == Some(true) && look.version.is_some() {
+        // Release any holder from earlier in the turn before waiting on landing.
+        state.background = None;
+        asked = match land_now(call, state, &look, "turn_end") {
+            Landing::Asked(entry) => Some(entry),
+            // Asked for earlier in the turn and not finished: wait for that.
+            Landing::Nothing => state.requests.last().map(|r| r.entry),
+            Landing::Blocked => None,
+        };
+    }
+    record::observe(state, &look, record::head_of(&call.place, &look));
+    asked
 }
 
 /// The landing this turn end waited for may have moved main: words told

@@ -231,30 +231,8 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         .look
         .as_ref()
         .and_then(|look| record::head_of(&call.place, look));
-    let mut look = step.look.clone();
-    // A tool that only reads asks aigit when events marked the directory, or
-    // when HEAD moved since a file it is reading was previously seen (so
-    // re-reading a changed file still notifies even without `on-event`).
-    let fast_head = if head.is_some() {
-        None
-    } else {
-        call.place.head_fast()
-    };
-    let cur_head = head.as_deref().or(fast_head.as_deref());
-    let reread_after_move = look.is_none()
-        && cur_head.is_some_and(|h| {
-            reads
-                .iter()
-                .any(|p| state.seen.get(p).is_some_and(|old| old != h))
-        });
-    if look.is_none() && (state.stirred.is_some() || reread_after_move) {
-        look = call.aigit.status().ok().map(|v| Look::from(&v));
-    }
-    if let Some(look) = &look {
-        refresh(state, &call.place, &call.aigit, look);
-        conflict::peers(state, &call.aigit, look, &step.files);
-        record::switch(state, look);
-    }
+    let (mut look, fast_head) =
+        resolve_after_tool_look(call, state, &step, &reads, head.as_deref());
     // Signal 4: written into a new place. Land the version from before, except
     // when this batch is still being written inside the same model step
     // (`PreInvocation` / `BeforeModel` parallel multi-file edit).
@@ -312,6 +290,39 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     );
     state.last_files = step.files;
     reply
+}
+
+/// Fetch `Look` for a read-only tool when events marked the directory or HEAD
+/// moved since a read file was last seen, then refresh words and peers.
+fn resolve_after_tool_look(
+    call: &Call,
+    state: &mut DirState,
+    step: &record::Step,
+    reads: &[String],
+    head: Option<&str>,
+) -> (Option<Look>, Option<String>) {
+    let mut look = step.look.clone();
+    let fast_head = if head.is_some() {
+        None
+    } else {
+        call.place.head_fast()
+    };
+    let cur_head = head.or(fast_head.as_deref());
+    let reread_after_move = look.is_none()
+        && cur_head.is_some_and(|h| {
+            reads
+                .iter()
+                .any(|p| state.seen.get(p).is_some_and(|old| old != h))
+        });
+    if look.is_none() && (state.stirred.is_some() || reread_after_move) {
+        look = call.aigit.status().ok().map(|v| Look::from(&v));
+    }
+    if let Some(look) = &look {
+        refresh(state, &call.place, &call.aigit, look);
+        conflict::peers(state, &call.aigit, look, &step.files);
+        record::switch(state, look);
+    }
+    (look, fast_head)
 }
 
 /// Signals 2, 3, 5 land the version of this moment; only from a version

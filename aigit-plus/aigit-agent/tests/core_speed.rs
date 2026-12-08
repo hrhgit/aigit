@@ -8,14 +8,14 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// Run the Claude hook with `payload`, tracing git; the git commands (the
-/// word after git's own options) started meanwhile, by the hook or by the
-/// aigit it ran.
-fn gits_of(scene: &Scene, name: &str, payload: &Value) -> Vec<String> {
+/// Run the Claude `hook_name` hook with `payload`, tracing git; returns the
+/// git commands (the word after git's own options) started meanwhile, by the
+/// hook or by the aigit it ran.
+fn gits_of_hook(scene: &Scene, name: &str, hook_name: &str, payload: &Value) -> Vec<String> {
     let trace = scene.dir(name);
     fs::create_dir_all(&trace).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", "PostToolUse"])
+    cmd.args(["hook", "claude", hook_name])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -65,10 +65,42 @@ fn a_hook_starts_no_git_of_its_own() {
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     let path = scene.write("a", "src/lib.rs", "pub fn x() { 2; }\n");
     let edit = post_tool(&scene.dir("a"), "s1", "Edit", json!({"file_path": path}));
-    assert_eq!(gits_of(&scene, "trace-edit", &edit), ["add"]);
+    assert_eq!(
+        gits_of_hook(&scene, "trace-edit", "PostToolUse", &edit),
+        ["add"]
+    );
     // A tool that only reads: at most the settings, for the idle-steps rule.
     let path = scene.dir("a").join("f.txt");
     let read = post_tool(&scene.dir("a"), "s1", "Read", json!({"file_path": path}));
-    let gits = gits_of(&scene, "trace-read", &read);
+    let gits = gits_of_hook(&scene, "trace-read", "PostToolUse", &read);
     assert!(gits.iter().all(|git| git == "config"), "{gits:?}");
+}
+
+// 普通 PreToolUse（非后台工具）走原始字节快速短路：不解析 JSON、不碰锁、不起 git/aigit。
+#[test]
+fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
+    let scene = Scene::new("speed-pre", &["a"]);
+    let path = scene.dir("a").join("src/lib.rs");
+    let pre_edit = json!({
+        "session_id": "s1",
+        "cwd": scene.dir("a"),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": path},
+    });
+    assert!(
+        gits_of_hook(&scene, "trace-pre-edit", "PreToolUse", &pre_edit).is_empty(),
+        "ordinary PreToolUse Edit must not start git"
+    );
+    let pre_bash = json!({
+        "session_id": "s1",
+        "cwd": scene.dir("a"),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo test"},
+    });
+    assert!(
+        gits_of_hook(&scene, "trace-pre-bash", "PreToolUse", &pre_bash).is_empty(),
+        "ordinary foreground PreToolUse Bash must not start git"
+    );
 }
