@@ -1,5 +1,5 @@
 //! What the commits the queue puts on main say.
-use crate::names::{self, Who};
+use crate::names::Who;
 use serde_json::Value;
 
 /// A request that lands a version: what it says, and about whom.
@@ -40,12 +40,7 @@ pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
         "\n\nAigit-Change: {}\nAigit-Version: {}\n",
         l.change, l.version
     ));
-    names::push_trailers(
-        &mut text,
-        l.who.machine_id.as_deref(),
-        l.who.machine.as_deref(),
-        l.who.agent.as_deref(),
-    );
+    l.who.push_trailers(&mut text);
     for (k, val) in l.labels.as_object().into_iter().flatten() {
         text.push_str(&format!(
             "Aigit-Label: {k}={}\n",
@@ -82,12 +77,7 @@ pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, wh
         text = format!("撤回：{what}");
     }
     text.push_str(&format!("\n\nAigit-Revert: {landing}\n"));
-    names::push_trailers(
-        &mut text,
-        who.machine_id.as_deref(),
-        who.machine.as_deref(),
-        who.agent.as_deref(),
-    );
+    who.push_trailers(&mut text);
     text
 }
 
@@ -111,12 +101,7 @@ pub(crate) fn rollback(
     for landing in landings {
         text.push_str(&format!("Aigit-Revert: {landing}\n"));
     }
-    names::push_trailers(
-        &mut text,
-        who.machine_id.as_deref(),
-        who.machine.as_deref(),
-        who.agent.as_deref(),
-    );
+    who.push_trailers(&mut text);
     text
 }
 

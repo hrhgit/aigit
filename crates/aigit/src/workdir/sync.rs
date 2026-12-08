@@ -228,15 +228,28 @@ pub fn wait_for(store: &Store, id: i64) -> Result<Value> {
 
 pub fn rejection(entry: &Value) -> String {
     let detail = &entry["detail"];
+    let is_undo = matches!(entry["kind"].as_str(), Some("revert" | "rollback"))
+        || entry["to"].is_string()
+        || entry["reverts"].is_string()
+        || detail["to"].is_string();
+    let what = if is_undo {
+        "撤回请求"
+    } else {
+        "落地请求"
+    };
     match entry["reason"].as_str().unwrap_or("") {
+        "conflict" if is_undo => {
+            "撤回请求被退回：后来的落地改过同一处，反过来并不上。主干没动".to_string()
+        }
         "conflict" => "落地请求被退回：和主干冲突。运行 aigit merge 解决后再落地".to_string(),
-        "hook" => format!("落地请求被退回：hook 不放行。{}", text(&detail["message"])),
-        "main_moved" => "落地请求被退回：主干一直在变，试了多次都没赶上".to_string(),
+        "missing" => format!("{what}被退回：主干上已经没有它说的那个提交了"),
+        "hook" => format!("{what}被退回：hook 不放行。{}", text(&detail["message"])),
+        "main_moved" => format!("{what}被退回：主干一直在变，试了多次都没赶上"),
         "error" => format!(
-            "落地请求被退回：处理时出错（{}）。可以再试一次",
+            "{what}被退回：处理时出错（{}）。可以再试一次",
             text(&detail["message"])
         ),
-        other => format!("落地请求被退回：{other}"),
+        other => format!("{what}被退回：{other}"),
     }
 }
 

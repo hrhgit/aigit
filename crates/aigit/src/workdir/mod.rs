@@ -57,9 +57,7 @@ impl Describe {
         };
         for label in labels {
             // Kept as written. It becomes one line of a commit message, so it has to be one line.
-            let pair = label.split_once('=').map(|(k, v)| (k.trim(), v.trim()));
-            let Some((k, v)) = pair.filter(|(k, _)| !k.is_empty() && !label.contains(['\n', '\r']))
-            else {
+            let Some((k, v)) = aigit_core::publish::parse_label(label) else {
                 let shown = label.escape_debug();
                 return err("usage", format!("标签要写成一行 键=值，键不能空：{shown}"));
             };

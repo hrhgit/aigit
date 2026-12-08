@@ -82,7 +82,7 @@ pub fn queue_wait(
             return Ok((json!({"entry": found, "timed_out": true}), 3));
         }
         if kicked.elapsed() > Duration::from_secs(2) {
-            workdir::kick_runner(&store.git.common, Some(store), false);
+            workdir::kick_runner(store, false);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < Duration::from_secs(2) {

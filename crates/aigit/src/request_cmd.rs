@@ -75,7 +75,7 @@ pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>) -> Result<()> {
             let store = center()?;
             let r = answer(store, &req);
             if r.is_ok() && queues(&req) {
-                workdir::kick_runner(&store.git.common, Some(store), false);
+                workdir::kick_runner(store, false);
             }
             // What it left for the plugins told of events goes to them now.
             if !request::reads(req["op"].as_str().unwrap_or("")) {

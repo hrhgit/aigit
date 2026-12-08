@@ -286,9 +286,10 @@ fn a_command_exit_with_nothing_due_writes_nothing() {
     assert_eq!(data_version(&look), before, "said twice");
 }
 
-// 旧中心升级（含仅按 SCHEMA 文本算出的 user_version）：缺 queue.alarmed 时打开或外置插件退出都能补列并正常推进队列。
+// 旧中心升级（含仅按 SCHEMA 文本算出的 user_version）：缺 queue.alarmed 时外置插件退出不私自开库，
+// 正常打开中心的命令补列并拉起处理程序推进队列。
 #[test]
-fn old_center_without_alarmed_upgrades_on_open_and_external_exit() {
+fn old_center_without_alarmed_upgrades_on_open() {
     let lab = Lab::new("migrate-alarmed");
     let (_w, _, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
@@ -314,13 +315,27 @@ fn old_center_without_alarmed_upgrades_on_open_and_external_exit() {
     .unwrap();
     drop(conn);
 
-    // An external plugin command uses `overdue::look_at` on exit without having opened `Store`:
-    // it must fall back to `Store::open` (migrating `queue.alarmed`) and still kick the runner.
+    // An external plugin command does not open the center or touch SQLite on exit (#12).
     lab.plugin("noop", "exit 0");
     let out = lab.run(&lab.repo(), &["noop"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    let conn = db(&lab);
+    let has_alarmed_after_ext: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='alarmed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    assert!(
+        !has_alarmed_after_ext,
+        "external plugin exit must not open or migrate state.db"
+    );
 
-    // Verify the `alarmed` column was migrated immediately during `noop`'s exit path.
+    // A command that opens the center migrates `queue.alarmed` and kicks the runner.
+    let out = lab.run(&lab.repo(), &["ls"], &[], None);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     let conn = db(&lab);
     let has_alarmed: bool = conn
         .query_row(
@@ -330,7 +345,7 @@ fn old_center_without_alarmed_upgrades_on_open_and_external_exit() {
         )
         .unwrap();
     drop(conn);
-    assert!(has_alarmed, "queue.alarmed must be migrated");
+    assert!(has_alarmed, "queue.alarmed must be migrated on open");
 
     lab.wait_until("migrated runner to land queued entry", || {
         lab.entry(id)["state"] == "landed"

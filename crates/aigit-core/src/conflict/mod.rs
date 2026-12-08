@@ -7,8 +7,7 @@ pub(crate) mod filter;
 mod refresh;
 pub(crate) mod text;
 
-pub use refresh::{catch_up, refresh};
-#[doc(hidden)]
+pub(crate) use refresh::{catch_up, refresh};
 pub use text::disjoint_text_edits;
 
 use crate::error::Result;
@@ -19,7 +18,7 @@ use serde_json::{Value, json};
 
 /// What a merge needs to know about one version.
 #[derive(Clone, Debug)]
-pub struct Latest {
+pub(crate) struct Latest {
     pub change: String,
     pub version: String,
     pub seq: i64,
@@ -44,13 +43,13 @@ impl TryFrom<&Row<'_>> for Latest {
 }
 
 /// The newest version of one change.
-pub fn latest(db: &Connection, change: &str) -> Result<Option<Latest>> {
+pub(crate) fn latest(db: &Connection, change: &str) -> Result<Option<Latest>> {
     let sql = format!("{LATEST} WHERE v.change_id=?1 ORDER BY v.seq DESC LIMIT 1");
     row(db, &sql, [change])
 }
 
 /// The newest version of every open change.
-pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
+pub(crate) fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
     let sql = format!(
         "{LATEST} JOIN changes c ON c.id=v.change_id WHERE c.state='open'
          AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id) ORDER BY v.change_id"
@@ -66,7 +65,7 @@ pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
 /// it: what is new in this version is its difference from what already
 /// landed. A landing that was taken back out of main is not in it any more,
 /// and does not count.
-pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
+pub(crate) fn effective_base(store: &Store, v: &Latest) -> Result<String> {
     // Landings are the commits on main's first-parent line, recorded in the
     // order they have there. A base that is a landing itself is placed by
     // that order, without asking git. Both rows come from one statement, so
@@ -105,7 +104,7 @@ pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
 }
 
 /// Merge one version onto a tree (usually the tree of main).
-pub fn merge_onto(store: &Store, v: &Latest, onto_tree: &str) -> Result<Merge> {
+pub(crate) fn merge_onto(store: &Store, v: &Latest, onto_tree: &str) -> Result<Merge> {
     let base_tree = effective_base(store, v)?;
     store.merge3(&base_tree, &v.tree, onto_tree)
 }
@@ -140,7 +139,7 @@ pub(super) fn announce(
 }
 
 /// Drop conflicts that involve a change which is no longer open.
-pub fn purge(db: &Connection) -> Result<()> {
+pub(crate) fn purge(db: &Connection) -> Result<()> {
     let open = "(SELECT id FROM changes WHERE state='open')";
     let sql =
         format!("SELECT a, b FROM conflicts WHERE a NOT IN {open} OR (b<>'' AND b NOT IN {open})");
@@ -152,7 +151,7 @@ pub fn purge(db: &Connection) -> Result<()> {
 }
 
 /// Current conflicts of one change, for display.
-pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
+pub(crate) fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
     let sql = "SELECT CASE WHEN x.a=?1 THEN x.b ELSE x.a END, x.paths, x.since,
                       c.title, c.name, v.name, v.email, v.machine, v.machine_id, v.agent
                FROM conflicts x
@@ -183,13 +182,18 @@ pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
         } else {
             let who = name.as_ref().map(|fallback| {
                 crate::names::who_or_name((v_name, v_email, v_mach, v_mid, v_agent), fallback)
-                    .to_json()
             });
+            let shown_name = who
+                .as_ref()
+                .map(|w| w.name.clone())
+                .or(name)
+                .unwrap_or_default();
+            let who_json = who.map(|w| w.to_json());
             // `who` is the other change's author, as it has always been
             // here; `with_who` is the same, under the name events give it.
             out.push(json!({
-                "with": other, "title": title.unwrap_or_default(), "name": name.unwrap_or_default(),
-                "who": who.clone(), "with_who": who, "paths": paths, "since": since,
+                "with": other, "title": title.unwrap_or_default(), "name": shown_name,
+                "who": who_json.clone(), "with_who": who_json, "paths": paths, "since": since,
             }));
         }
     }

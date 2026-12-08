@@ -70,11 +70,14 @@ pub(crate) fn entry_line(e: &Value) -> String {
     if e["state"] == "canceled" && e["reason"] == "replaced" {
         state = "被同一个改动更新的一版顶替了";
     }
-    if e["to"].is_string() {
-        return format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"]));
-    }
-    let (change, version) = (short(&e["change"]), short(&e["version"]));
-    let mut line = format!("第 {n} 号  改动 {change}  版本 {version}  {state}");
+    let mut line = if e["to"].is_string() {
+        format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"]))
+    } else if e["reverts"].is_string() {
+        format!("第 {n} 号  撤回落地 {}  {state}", short(&e["reverts"]))
+    } else {
+        let (change, version) = (short(&e["change"]), short(&e["version"]));
+        format!("第 {n} 号  改动 {change}  版本 {version}  {state}")
+    };
     let why = s(&e["detail"]["message"]);
     if !why.is_empty() {
         line.push_str(&format!("：{why}"));

@@ -145,4 +145,4 @@ hook 回答三种之一：
 
 hook 只在 aigit 落地时问。`main` 分支上用 git 做的提交直接进主干，不问它，见 `main-branch.md`。
 
-**在 hook 里运行 aigit。** hook 运行的时候，处理程序拿着队列的锁等它。hook 里要是运行等落地结果的 `aigit land`，它等的正是这个处理程序，两边会一直等到 hook 超时（默认一小时）。所以这样的 `land` 直接拒绝，错误码 `nested`。加 `--no-wait` 的可以用：请求排在后面，这个 hook 结束之后处理。aigit 给 hook 带上环境变量 `AIGIT_HOOK`，`land` 凭它认出自己在 hook 里；hook 放到后台、等它自己结束之后才运行的程序，要去掉这个变量。
+**在 hook 里运行 aigit。** hook 运行的时候，处理程序拿着队列的锁等它。hook 里要是运行等结果的 `aigit land` 或 `aigit revert`，它等的正是这个处理程序，两边会一直等到 hook 超时（默认一小时）。所以这样的 `land` 和 `revert` 在打开中心之前就直接拒绝，错误码 `nested`。加 `--no-wait` 的可以用：请求排在后面，这个 hook 结束之后处理。aigit 给 hook 带上环境变量 `AIGIT_HOOK`，命令凭它认出自己在 hook 里；hook 放到后台、等它自己结束之后才运行的程序，要去掉这个变量。

@@ -3,7 +3,7 @@
 //! It does four things: record versions with their base, detect conflicts,
 //! queue and atomically land candidates, and ask a hook before landing.
 mod advance;
-pub mod conflict;
+mod conflict;
 pub mod dropped;
 pub mod error;
 pub mod git;
@@ -21,6 +21,8 @@ pub mod queue;
 pub mod request;
 pub mod store;
 
+#[doc(hidden)]
+pub use conflict::disjoint_text_edits;
 pub use error::{Error, Result};
 pub use git::{Git, Ident, Located};
 pub(crate) use queue::rollback;

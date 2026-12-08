@@ -43,8 +43,10 @@ pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<Vers
 
 pub(super) fn change_from_row(r: &Row<'_>, who: Value) -> rusqlite::Result<Value> {
     // `opened_seq` is filled in by `with_opened`.
+    let stored_name: String = r.get(2)?;
+    let name = who["name"].as_str().unwrap_or(&stored_name);
     Ok(json!({
-        "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+        "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": name,
         "state": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?,
         "closed": r.get::<_, Option<i64>>(5)?, "close_reason": r.get::<_, Option<String>>(6)?,
         "who": who,
@@ -86,14 +88,6 @@ pub fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     Ok(found)
 }
 
-pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
-    let sql = format!("SELECT {VERSION_COLS} FROM versions WHERE commit_sha=?1");
-    Ok(db
-        .prepare_cached(&sql)?
-        .query_row([sha], |r| Ok(version_from_row(r, 0)?.json))
-        .optional()?)
-}
-
 fn change_json_with_who(
     db: &Connection,
     id: &str,
@@ -116,22 +110,6 @@ fn change_json_with_who(
             change_from_row(r, who)
         })
         .optional()?)
-}
-
-pub fn change_json(db: &Connection, id: &str) -> Result<Option<Value>> {
-    let sql =
-        "SELECT id, title, name, state, created, closed, close_reason FROM changes WHERE id=?1";
-    let found = db
-        .prepare_cached(sql)?
-        .query_row([id], |r| change_from_row(r, Value::Null))
-        .optional()?;
-    let Some(mut value) = found else {
-        return Ok(None);
-    };
-    value["who"] = crate::names::change_who(db, id)?
-        .map(|w| w.to_json())
-        .unwrap_or(Value::Null);
-    Ok(Some(with_opened(db, value)?))
 }
 
 /// Find a change by its id or a unique prefix of it.
@@ -260,9 +238,11 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
     for (id, title, name, state, created, versions, landed, conflicts, vn, ve, vm, vmid, va) in
         rows::<Change>(&store.db, &sql, [])?
     {
-        let who = who_or_name((vn, ve, vm, vmid, va), &name).to_json();
+        let who = who_or_name((vn, ve, vm, vmid, va), &name);
+        let shown_name = who.name.clone();
         found.push(json!({
-            "id": id, "title": title, "name": name, "who": who, "state": state, "created": created,
+            "id": id, "title": title, "name": shown_name, "who": who.to_json(),
+            "state": state, "created": created,
             "versions": versions, "landed": landed, "conflicts": conflicts,
         }));
     }

@@ -86,12 +86,7 @@ impl WorkDir {
         if let Some(previous) = &self.state.last_version {
             message.push_str(&format!("Aigit-Previous: {previous}\n"));
         }
-        names::push_trailers(
-            &mut message,
-            Some(&stamp.machine_id),
-            Some(&stamp.machine),
-            stamp.agent.as_deref(),
-        );
+        stamp.push_trailers(&mut message);
         for (k, v) in &self.state.labels {
             message.push_str(&format!("Aigit-Label: {k}={v}\n"));
         }

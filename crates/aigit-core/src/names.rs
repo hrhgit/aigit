@@ -156,6 +156,28 @@ impl Who {
     pub fn display(&self) -> String {
         format_parts(&self.name, self.machine.as_deref(), self.agent.as_deref())
     }
+
+    /// Append `Aigit-Machine` and `Aigit-Agent` trailer lines for this identity.
+    pub fn push_trailers(&self, text: &mut String) {
+        push_trailers(
+            text,
+            self.machine_id.as_deref(),
+            self.machine.as_deref(),
+            self.agent.as_deref(),
+        );
+    }
+}
+
+impl Stamp {
+    /// Append `Aigit-Machine` and `Aigit-Agent` trailer lines for this stamp.
+    pub fn push_trailers(&self, text: &mut String) {
+        push_trailers(
+            text,
+            Some(&self.machine_id),
+            Some(&self.machine),
+            self.agent.as_deref(),
+        );
+    }
 }
 
 /// Validate `AIGIT_AGENT` / `Aigit-Agent`: `<vendor>/<session>`, no line
@@ -405,14 +427,14 @@ fn from_row((name, email, machine, machine_id, agent): WhoRow) -> Who {
 }
 
 /// The `Who` of one recorded version.
-pub fn version_who(db: &Connection, sha: &str) -> Result<Option<Who>> {
+pub(crate) fn version_who(db: &Connection, sha: &str) -> Result<Option<Who>> {
     let sql = "SELECT name, email, machine, machine_id, agent FROM versions WHERE commit_sha=?1";
     Ok(row::<WhoRow>(db, sql, [sha])?.map(from_row))
 }
 
 /// The `Who` of a change: its latest version's `Who`, falling back to
 /// `changes.name` when no version row is present.
-pub fn change_who(db: &Connection, change: &str) -> Result<Option<Who>> {
+pub(crate) fn change_who(db: &Connection, change: &str) -> Result<Option<Who>> {
     let sql = "SELECT name, email, machine, machine_id, agent FROM versions
                WHERE change_id=?1 ORDER BY seq DESC LIMIT 1";
     if let Some(r) = row::<WhoRow>(db, sql, [change])? {
@@ -461,7 +483,7 @@ pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
 /// only for `landings` rows written before 2026-12-08 (when `name..agent`
 /// columns were added to `landings`). Remove together with `migrate.rs` when
 /// `FORMAT` (`store.rs`) is next raised.
-pub fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
+pub(crate) fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
     let sql = "SELECT COALESCE(l.name, v.name), COALESCE(l.email, v.email),
                       COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),
                       COALESCE(l.agent, v.agent)

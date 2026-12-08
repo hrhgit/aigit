@@ -3,8 +3,8 @@
 //! "撤回一次落地" and "退回到某个提交"), waited for the way `land` waits.
 use crate::text::{s, short, waiting_text};
 use crate::workdir::{ask, not_landed, rejection, spawn_runner, wait_for};
+use aigit_core::Store;
 use aigit_core::error::{Result, err};
-use aigit_core::{Store, queue};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -17,11 +17,6 @@ pub fn run(
     message: &str,
     wait: bool,
 ) -> Result<(Value, i32)> {
-    if wait && std::env::var_os(queue::IN_HOOK).is_some() {
-        let text =
-            "这条 aigit revert 是从 pre-land hook 里运行的，等不到结果。在 hook 里加 --no-wait";
-        return err("nested", text);
-    }
     // Names are read where the command is run: `HEAD~2` there is what one means.
     let git = store.git.at(dir);
     let said = |mut req: Value| {
@@ -41,14 +36,22 @@ pub fn run(
         }
         // A landing commit, or else a change (its id or the start of it).
         (Some(what), None) => {
-            let landing = git.rev(what)?;
-            match landing.map(|l| said(json!({"op": "revert", "landing": l}))) {
-                Some(Err(e)) if e.code != "not_found" => return Err(e),
-                Some(Ok(answer)) => answer,
-                _ => {
-                    let shown = ask(store, json!({"op": "show", "id": what}))?;
-                    said(json!({"op": "revert", "change": shown["change"]["id"]}))?
+            if let Some(l) = git.rev(what)? {
+                match said(json!({"op": "revert", "landing": l})) {
+                    Ok(answer) => answer,
+                    Err(e) if e.code == "not_found" => {
+                        match ask(store, json!({"op": "show", "id": what})) {
+                            Ok(shown) => {
+                                said(json!({"op": "revert", "change": shown["change"]["id"]}))?
+                            }
+                            Err(_) => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
+            } else {
+                let shown = ask(store, json!({"op": "show", "id": what}))?;
+                said(json!({"op": "revert", "change": shown["change"]["id"]}))?
             }
         }
         _ => {
@@ -66,13 +69,7 @@ pub fn run(
     match s(&entry["state"]) {
         "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
         _ => {
-            let why = match s(&entry["reason"]) {
-                "conflict" => {
-                    "撤回请求被退回：后来的落地改过同一处，反过来并不上。主干没动".to_string()
-                }
-                "missing" => "撤回请求被退回：主干上已经没有它说的那个提交了".to_string(),
-                _ => rejection(&entry).replacen("落地请求", "撤回请求", 1),
-            };
+            let why = rejection(&entry);
             not_landed(entry, "请求", why)
         }
     }

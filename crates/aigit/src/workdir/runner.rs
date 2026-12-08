@@ -114,59 +114,29 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
 /// At command exit, resume work left queued or interrupted by a dead runner,
 /// or main not yet taken to the work directories; ask again the requests
 /// told to wait that nobody came back for, and say those in line too long
-/// (`overdue.rs`). Reuse the command's connection when it opened the center.
+/// (`overdue.rs`). Reuses the command's open center connection.
 ///
 /// An empty queue costs one query and nothing else: the configuration is
 /// read only when something waits or is in line, the database written only
 /// when an alarm is due.
-pub fn kick_runner(common: &Path, store: Option<&Store>, spread: bool) {
-    let data_dir = common.join("aigit");
-    let opened;
-    let (store, look) = match store {
-        Some(store) => (Some(store), overdue::look(&store.db)),
-        None => match overdue::look_at(&data_dir) {
-            Ok(look) => (None, Ok(look)),
-            // Read-only `look_at` can fail on an older un-migrated DB (e.g.
-            // missing `queue.alarmed`): open once via `Store::open` to migrate.
-            Err(_) if data_dir.join("state.db").is_file() => match Store::open(common) {
-                Ok(s) => {
-                    opened = s;
-                    let look = overdue::look(&opened.db);
-                    (Some(&opened), look)
-                }
-                Err(e) => (None, Err(e)),
-            },
-            Err(e) => (None, Err(e)),
-        },
-    };
-    let look = look.unwrap_or_default();
-    let reask = look.maybe_due() && overdue_now(common, store, look);
+pub fn kick_runner(store: &Store, spread: bool) {
+    let look = overdue::look(&store.db).unwrap_or_default();
+    let reask = look.maybe_due() && overdue_now(store, look);
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
     // A runner that died after it moved main owes the work directories main.
-    let owed = || store.is_some_and(crate::mirror::spread_owed) && !runner_alive(&data_dir);
+    let owed = || crate::mirror::spread_owed(store) && !runner_alive(&store.dir);
     if !spread && !look.work && !reask && !owed() {
         return;
     }
-    spawn_runner(common, &data_dir);
+    spawn_runner(&store.git.common, &store.dir);
 }
 
 /// Say the requests in line too long, now, without waiting for a runner
 /// (one may be held up by a hook for long). Returns whether a request told
 /// to wait is due to be asked again: that is for a runner.
-fn overdue_now(common: &Path, store: Option<&Store>, look: overdue::Look) -> bool {
-    let opened;
-    let store = match store {
-        Some(store) => store,
-        None => match Store::open(common) {
-            Ok(store) => {
-                opened = store;
-                &opened
-            }
-            Err(_) => return false,
-        },
-    };
+fn overdue_now(store: &Store, look: overdue::Look) -> bool {
     let limits = overdue::Limits::of(store);
     let at = now();
     if look.alarm_due(limits, at)

@@ -100,8 +100,7 @@ enum PreparedWrite {
     Retry {
         id: i64,
     },
-    /// Done while preparing (`merge` reads, `advance` moves main itself):
-    /// only the answer is left to keep.
+    /// Done while preparing (`advance` moves main itself): only the answer is left to keep.
     Ready(Value),
 }
 
@@ -337,28 +336,49 @@ fn digest(req: &Value) -> Result<String> {
         .map_err(|error| Error::new("digest", error.to_string()))
 }
 
-/// Read-only commands do not save answers. Their results may naturally change
-/// between calls, and callers do not need them to be replayed.
+/// Only write operations record idempotent answers under `request_id`.
+/// Read-only and unknown operations skip the `requests` table.
 fn needs_answer_record(op: &str) -> bool {
-    !reads(op)
+    matches!(
+        op,
+        "publish" | "close" | "enqueue" | "revert" | "cancel" | "retry" | "advance"
+    )
 }
 
 /// Whether `op` only reads: it changes nothing and leaves no events.
 pub fn reads(op: &str) -> bool {
     matches!(
         op,
-        "status" | "show" | "latest" | "events" | "queue" | "entry" | "main" | "changes"
+        "status" | "show" | "latest" | "events" | "queue" | "entry" | "main" | "changes" | "merge"
     )
 }
 
+struct Args<'a>(&'a Value);
+
+impl<'a> Args<'a> {
+    fn missing(k: &str) -> Error {
+        Error::new("usage", format!("请求缺少字段 {k}"))
+    }
+    fn text(&self, k: &str) -> Option<&'a str> {
+        self.0.get(k).and_then(Value::as_str)
+    }
+    fn need(&self, k: &str) -> Result<&'a str> {
+        self.text(k).ok_or_else(|| Self::missing(k))
+    }
+    fn int(&self, k: &str) -> Option<i64> {
+        self.0.get(k).and_then(Value::as_i64)
+    }
+    fn entry(&self) -> Result<i64> {
+        self.int("entry").ok_or_else(|| Self::missing("entry"))
+    }
+    fn flag(&self, k: &str) -> bool {
+        self.0.get(k).and_then(Value::as_bool).unwrap_or(false)
+    }
+}
+
 fn execute_read(store: &Store, req: &Value) -> Result<Value> {
-    let missing = |k: &str| Error::new("usage", format!("请求缺少字段 {k}"));
-    let text = |k: &str| req.get(k).and_then(Value::as_str);
-    let need = |k: &str| text(k).ok_or_else(|| missing(k));
-    let int = |k: &str| req.get(k).and_then(Value::as_i64);
-    let entry = || int("entry").ok_or_else(|| missing("entry"));
-    let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let op = need("op")?;
+    let a = Args(req);
+    let op = a.need("op")?;
 
     match op {
         "main" => {
@@ -379,15 +399,15 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
         }
         "status" => {
             store.reconcile()?;
-            publish::status(store, need("change")?)
+            publish::status(store, a.need("change")?)
         }
         "changes" => {
             store.reconcile()?;
-            publish::changes(store, flag("all"))
+            publish::changes(store, a.flag("all"))
         }
         "show" => {
             store.reconcile()?;
-            publish::show(store, need("id")?)
+            publish::show(store, a.need("id")?)
         }
         "latest" => {
             store.reconcile()?;
@@ -400,54 +420,50 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
             publish::events(
                 store,
-                int("since").unwrap_or(0),
-                text("change"),
-                int("limit").unwrap_or(1000),
-                flag("on_disk"),
+                a.int("since").unwrap_or(0),
+                a.text("change"),
+                a.int("limit").unwrap_or(1000),
+                a.flag("on_disk"),
                 publish::Kinds {
                     only: &only,
                     skip: &skip,
                 },
             )
         }
-        "queue" => queue::list(store, flag("all")),
-        "entry" => queue::entry(store, entry()?),
+        "queue" => queue::list(store, a.flag("all")),
+        "entry" => queue::entry(store, a.entry()?),
+        "merge" => merge(store, a.text("change"), a.need("tree")?, a.need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
 
 fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
-    let missing = |k: &str| Error::new("usage", format!("请求缺少字段 {k}"));
-    let text = |k: &str| req.get(k).and_then(Value::as_str);
-    let need = |k: &str| text(k).ok_or_else(|| missing(k));
-    let int = |k: &str| req.get(k).and_then(Value::as_i64);
-    let entry = || int("entry").ok_or_else(|| missing("entry"));
-    let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let op = need("op")?;
+    let a = Args(req);
+    let op = a.need("op")?;
 
     match op {
         "publish" => Ok(PreparedWrite::Publish(Box::new(publish::prepare_publish(
             store,
-            need("change")?,
-            need("commit")?,
-            text("previous"),
-            text("title"),
+            a.need("change")?,
+            a.need("commit")?,
+            a.text("previous"),
+            a.text("title"),
             origin(req)?,
         )?))),
         "close" => {
-            let change = need("change")?;
+            let change = a.need("change")?;
             // Its requests are canceled the one way requests are: the plugin
             // that holds one is asked first (`queue/cancel.rs`). One that
             // closes only when nothing is in line cancels nothing.
-            if !flag("unless_queued") {
+            if !a.flag("unless_queued") {
                 queue::ask_holders(store, &queue::unstarted_of(&store.db, change)?)?;
             }
             close(store, req, change)
         }
         "enqueue" => {
-            let change = need("change")?.to_string();
-            let version = need("version")?.to_string();
-            let message = text("message").unwrap_or("").to_string();
+            let change = a.need("change")?.to_string();
+            let version = a.need("version")?.to_string();
+            let message = a.text("message").unwrap_or("").to_string();
             let files = files(req)?;
             store.reconcile()?;
             Ok(PreparedWrite::Enqueue {
@@ -455,21 +471,23 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
                 version,
                 message,
                 files,
-                request_id: text("request_id").map(str::to_string),
+                request_id: a.text("request_id").map(str::to_string),
             })
         }
         // Main put back to a commit: one request for everything after it.
         "revert" if req.get("to").is_some_and(|to| !to.is_null()) => {
-            let to = text("to").ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
+            let to = a
+                .text("to")
+                .ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
             let upto = match req.get("upto") {
                 None | Some(Value::Null) => None,
-                Some(_) => Some(text("upto").ok_or_else(|| missing("upto"))?),
+                Some(_) => Some(a.need("upto")?),
             };
             let ask = rollback::RollbackAsk {
                 upto,
-                message: text("message").unwrap_or(""),
+                message: a.text("message").unwrap_or(""),
                 who: opt_who(req)?,
-                request_id: text("request_id"),
+                request_id: a.text("request_id"),
             };
             Ok(PreparedWrite::Rollback(rollback::prepare_enqueue(
                 store, to, ask,
@@ -479,37 +497,31 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
             let who = opt_who(req)?;
             Ok(PreparedWrite::Revert(queue::prepare_revert(
                 store,
-                text("landing"),
-                text("change"),
-                text("message").unwrap_or(""),
+                a.text("landing"),
+                a.text("change"),
+                a.text("message").unwrap_or(""),
                 who,
-                text("request_id"),
+                a.text("request_id"),
             )?))
         }
         "cancel" => {
-            let id = entry()?;
+            let id = a.entry()?;
             queue::ask_holders(store, &[id])?;
             Ok(PreparedWrite::Cancel { id })
         }
-        "retry" => Ok(PreparedWrite::Retry { id: entry()? }),
+        "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {
             let who = opt_who(req)?;
             let ask = crate::advance::Ask {
-                commit: need("commit")?,
-                base: text("base"),
-                merge: flag("merge"),
-                landings: flag("landings"),
-                message: text("message"),
+                commit: a.need("commit")?,
+                base: a.text("base"),
+                merge: a.flag("merge"),
+                landings: a.flag("landings"),
+                message: a.text("message"),
                 who,
             };
             Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
         }
-        "merge" => Ok(PreparedWrite::Ready(merge(
-            store,
-            text("change"),
-            need("tree")?,
-            need("base")?,
-        )?)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }

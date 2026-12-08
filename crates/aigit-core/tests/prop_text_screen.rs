@@ -4,7 +4,7 @@
 
 mod common;
 
-use aigit_core::conflict::disjoint_text_edits;
+use aigit_core::disjoint_text_edits;
 use common::Repo;
 use proptest::prelude::*;
 use std::process::{Command, Stdio};

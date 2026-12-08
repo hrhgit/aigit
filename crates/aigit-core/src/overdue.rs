@@ -8,9 +8,8 @@
 use crate::error::Result;
 use crate::queue;
 use crate::store::{Store, event, now, parsed, rows};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::path::Path;
 
 /// Not asked again for so long after a program said to wait (seconds).
 pub const REASK_KEY: &str = "aigit.reaskAfter";
@@ -88,15 +87,6 @@ pub fn look(db: &Connection) -> Result<Look> {
             unsaid_since: r.get(2)?,
         })
     })?)
-}
-
-/// The same from a command that has not opened the center: the database
-/// only, read-only, no git.
-pub fn look_at(data_dir: &Path) -> Result<Look> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
-    let db = Connection::open_with_flags(data_dir.join("state.db"), flags)?;
-    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
-    look(&db)
 }
 
 /// Put back in line, to be asked again from the first program, every

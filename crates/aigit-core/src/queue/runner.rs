@@ -170,8 +170,10 @@ pub(super) fn finish(
             detail: &detail,
         };
         if shift(db, e.id, WORKED_ON, to)? {
-            let data =
-                json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
+            let data = json!({
+                "entry": e.id, "kind": e.kind.as_str(), "version": e.version,
+                "reason": reason, "detail": detail,
+            });
             event(db, state, e.said_of(), data)?;
         }
         Ok(())

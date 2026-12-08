@@ -1,9 +1,8 @@
 //! Duty 1: record the versions of a change and what each is based on.
 mod latest;
 mod query;
-pub use latest::{LATEST_MAX, LatestAsk, latest};
-pub(crate) use query::status_in;
-pub use query::{change_json, changes, conflicts_of, resolve, show, status, version_json};
+pub(crate) use latest::{LatestAsk, latest};
+pub(crate) use query::{changes, conflicts_of, show, status, status_in};
 
 use crate::conflict;
 use crate::error::{Error, Result, err};
@@ -15,12 +14,24 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 /// Change ids are lowercase hex, so they are safe inside ref names.
-pub fn check_id(id: &str) -> Result<()> {
+pub(crate) fn check_id(id: &str) -> Result<()> {
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     if !(8..=64).contains(&id.len()) || !id.bytes().all(hex) {
         return err("invalid", format!("改动号不合法：{id}"));
     }
     Ok(())
+}
+
+/// Parse one `key=value` label line (shared by `Aigit-Label` trailers and
+/// CLI `--label`): must be single-line without NUL, contain `=`, and have a
+/// non-empty trimmed key.
+pub fn parse_label(raw: &str) -> Option<(&str, &str)> {
+    if raw.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let (k, v) = raw.split_once('=')?;
+    let (k, v) = (k.trim(), v.trim());
+    (!k.is_empty()).then_some((k, v))
 }
 
 /// Validated git-side facts for `publish`, prepared outside any SQLite write lock.
@@ -82,9 +93,16 @@ pub(crate) fn prepare_publish(
     let who = crate::names::from_commit_strict(&info.author, &info.message)?;
     let mut labels = Map::new();
     for label in info.trailers("Aigit-Label") {
-        if let Some((k, v)) = label.split_once('=') {
-            labels.insert(k.trim().to_string(), json!(v.trim()));
-        }
+        let Some((k, v)) = parse_label(&label) else {
+            return err(
+                "invalid",
+                format!(
+                    "Aigit-Label 要写成一行 键=值，键不能空：{}",
+                    label.escape_debug()
+                ),
+            );
+        };
+        labels.insert(k.to_string(), json!(v));
     }
     // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
@@ -138,7 +156,15 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
         }
         Some("open") => {
             if let Some(t) = p.title.as_deref().filter(|t| !t.is_empty()) {
-                db.execute("UPDATE changes SET title=?2 WHERE id=?1", [change, t])?;
+                db.execute(
+                    "UPDATE changes SET title=?2, name=?3 WHERE id=?1",
+                    [change, t, p.author_name.as_str()],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE changes SET name=?2 WHERE id=?1",
+                    [change, p.author_name.as_str()],
+                )?;
             }
         }
         Some(_) => return err("closed", "这个改动已经关闭，不能再发布版本"),
@@ -269,28 +295,6 @@ pub(crate) fn after_replay(
         cached = candidate;
     }
     Ok(cached)
-}
-
-/// Record `commit` as the next version of `change`.
-///
-/// The commit must have exactly one parent, the base, and the base must be
-/// in the history of main. With `previous`, the change's newest version must
-/// be exactly that one (an empty string means: no version yet). Publishing
-/// the same commit again returns the first answer.
-pub fn publish(
-    store: &Store,
-    change: &str,
-    commit: &str,
-    previous: Option<&str>,
-    title: Option<&str>,
-    dir: Option<&Value>,
-) -> Result<Value> {
-    let prep = prepare_publish(store, change, commit, previous, title, dir)?;
-    let added = store.write(|db| commit_publish(db, &prep))?;
-    after_publish(store, change, added);
-    let mut out = status(store, change)?;
-    out["added"] = json!(added);
-    Ok(out)
 }
 
 /// Where `change` was last published from, as the publisher said (`dir`

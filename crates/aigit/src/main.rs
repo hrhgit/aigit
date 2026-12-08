@@ -16,7 +16,7 @@ mod workdir;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store, git, hook, overdue, platform, queue};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
 use std::ffi::OsString;
@@ -256,12 +256,48 @@ fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
     out(value, text)
 }
 
+fn has_json_flag<'a>(args: impl IntoIterator<Item = &'a std::ffi::OsStr>) -> bool {
+    args.into_iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+}
+
+fn guard_in_hook(name: &str, no_wait: bool) -> Result<()> {
+    if !no_wait && std::env::var_os(queue::IN_HOOK).is_some() {
+        let text = format!(
+            "这条 aigit {name} 是从 pre-land hook 里运行的。它要等队列处理它的请求，而处理队列的程序正在等这个 hook 跑完，等不到。在 hook 里用 aigit {name} --no-wait：请求排在后面，hook 结束之后处理。放到后台、hook 结束后才运行的程序，去掉环境变量 {}",
+            queue::IN_HOOK
+        );
+        return err("nested", text);
+    }
+    Ok(())
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                e.exit();
+            }
+            let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+            if has_json_flag(raw.iter().map(OsString::as_os_str)) {
+                say(&Error::new("usage", e.to_string().trim_end())
+                    .to_json()
+                    .to_string());
+                std::process::exit(1);
+            }
+            e.exit();
+        }
+    };
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
     // A stream says its answers itself, a line each.
     let is_external = matches!(cli.cmd, Cmd::External(_) | Cmd::Request { stream: true });
-    let as_json = cli.json || requesting;
+    let ext_json = matches!(
+        &cli.cmd,
+        Cmd::External(args) if has_json_flag(args.iter().skip(1).map(OsString::as_os_str))
+    );
+    let as_json = cli.json || requesting || ext_json;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
     let is_hook = matches!(cli.cmd, Cmd::MainHook { .. });
     // The command that hands events over does not start another of itself.
@@ -271,10 +307,9 @@ fn main() {
             cmd: PluginCmd::Run
         }
     );
-    let common = OnceCell::new();
     let spread = Cell::new(false);
     let opened = OnceCell::new();
-    let result = run(cli, &common, &spread, &opened);
+    let result = run(cli, &spread, &opened);
     let code = match result {
         Ok(o) => {
             if !is_external {
@@ -316,9 +351,9 @@ fn main() {
     // Before the plugins are kicked: an alarm said here is theirs too.
     if !queue_run
         && !is_hook
-        && let Some(common) = common.get()
+        && let Some(store) = opened.get()
     {
-        workdir::kick_runner(common, opened.get(), spread.get());
+        workdir::kick_runner(store, spread.get());
     }
     // Whatever this command left behind for the plugins that are told of
     // events is handed to them by a program of its own. Nobody waits for it.
@@ -351,12 +386,7 @@ fn apply_describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
     wd.apply_describe(workdir::Describe::parse(d.title.as_deref(), &d.labels)?)
 }
 
-fn run(
-    cli: Cli,
-    common: &OnceCell<PathBuf>,
-    spread: &Cell<bool>,
-    opened: &OnceCell<Store>,
-) -> Result<Out> {
+fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     // The git post-commit hook exits quietly when invoked inside a git that
     // aigit itself started, and never fails the already-finished commit.
     if let Cmd::MainHook { moved } = cli.cmd {
@@ -398,7 +428,6 @@ fn run(
     let center = || -> Result<&Store> {
         let _ = opened.set(Store::discover(&dir)?);
         let store = opened.get().expect("opened the center");
-        let _ = common.set(store.git.common.clone());
         // Whoever was named since the last command is told of events from
         // here on: of what this command does first too.
         if let Err(e) = plugin::notice(store) {
@@ -427,7 +456,6 @@ fn run(
             };
             let _ = opened.set(Store::init(&found, &dir, main.as_deref())?);
             let store = opened.get().expect("initialized the center");
-            let _ = common.set(found);
             mirror::align(store, false, spread)?;
             let hook = mainhook::install(store, &dir)?;
             let data = store.dir.to_string_lossy().into_owned();
@@ -489,13 +517,7 @@ fn run(
             no_wait,
             describe: d,
         } => {
-            if !no_wait && std::env::var_os(queue::IN_HOOK).is_some() {
-                let text = format!(
-                    "这条 aigit land 是从 pre-land hook 里运行的。它要等队列处理它的请求，而处理队列的程序正在等这个 hook 跑完，等不到。在 hook 里用 aigit land --no-wait：请求排在后面，hook 结束之后处理。放到后台、hook 结束后才运行的程序，去掉环境变量 {}",
-                    queue::IN_HOOK
-                );
-                return err("nested", text);
-            }
+            guard_in_hook("land", no_wait)?;
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let force = apply_describe(&mut wd, &d)?;
@@ -516,6 +538,7 @@ fn run(
             message,
             no_wait,
         } => {
+            guard_in_hook("revert", no_wait)?;
             let store = center()?;
             let (value, code) = revert::run(
                 store,
@@ -632,14 +655,12 @@ fn run(
         }
         Cmd::Ls { all } => {
             let store = center()?;
-            store.reconcile()?;
             let r = ask(store, json!({"op": "changes", "all": all}))?;
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
             let store = center()?;
-            store.reconcile()?;
             let mut r = ask(store, json!({"op": "show", "id": id}))?;
             workdir::tell_gone(store, &mut r);
             told(r, show_text)
@@ -684,6 +705,7 @@ fn run(
                         }
                     };
                     let mut r = queue::run(store, &after)?;
+                    r["brought"] = json!([]);
                     // With the queue worked through and let go of, main goes
                     // to the work directories nobody is at work in.
                     if r["running"] == false {
@@ -782,15 +804,9 @@ fn run(
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {
-            if std::env::var_os("AIGIT_NO_RUNNER").is_none()
-                && let Ok(found) = Store::common_dir(&dir)
-            {
-                let _ = common.set(found);
-            }
             // `aigit --json <name> …` is `aigit <name> --json …`: the plugin
             // is told, not this command (it says nothing of its own).
-            let mut given = args.iter().skip(1).take_while(|a| *a != "--");
-            if cli.json && !given.any(|a| a == "--json") {
+            if cli.json && !has_json_flag(args.iter().skip(1).map(OsString::as_os_str)) {
                 args.insert(1.min(args.len()), "--json".into());
             }
             external(&dir, &args)
