@@ -119,9 +119,39 @@ fn addr_of(info: &Value) -> Option<SocketAddr> {
     info["addr"].as_str()?.parse().ok()
 }
 
+fn info_pid(info: &Value) -> Option<u32> {
+    info["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0)
+}
+
+/// `server.json` 里的 PID 是否还活着；崩溃遗留的旧文件里是死 PID，不能当成当前持锁服务。
+fn is_live_info(info: &Value) -> bool {
+    info_pid(info).is_some_and(platform::is_process_alive)
+}
+
 /// `server.json` 是否已经就绪（而非启动窗口期写下的 `"starting"` 占位）。
 fn is_ready(info: &Value) -> bool {
     info["state"] != "starting" && info["url"].is_string() && addr_of(info).is_some()
+}
+
+/// `server.json` 所指的服务是否真在 `/api/health` 上以同一 PID 应答（防旧 PID 被复用）。
+fn health_matches(info: &Value) -> bool {
+    let Some(addr) = addr_of(info) else {
+        return false;
+    };
+    let Some(pid) = info_pid(info) else {
+        return false;
+    };
+    let Ok((200, body)) = http::call(addr, "GET", "/api/health", &[], Duration::from_secs(2))
+    else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|h| h["pid"].as_u64())
+        == Some(u64::from(pid))
 }
 
 /// 等正在启动中的服务就绪；若期间它退出了返回 `Ok(None)`，超时报错。
@@ -131,7 +161,10 @@ fn wait_ready(paths: &Paths, within: Duration) -> Result<Option<Value>> {
         if !paths.running()? {
             return Ok(None);
         }
-        if let Some(info) = paths.info().filter(is_ready) {
+        if let Some(info) = paths
+            .info()
+            .filter(|i| is_ready(i) && is_live_info(i) && health_matches(i))
+        {
             return Ok(Some(info));
         }
         if Instant::now() >= deadline {
@@ -267,15 +300,18 @@ pub fn stop(git: &Git) -> Result<Value> {
         }
         Ok(false)
     };
-    // 若服务刚拿锁还没写完 `server.json` 或处于 `"starting"`，稍等一下它就绪或写出真实 PID。
+    // 若服务刚拿锁还没覆写旧 `server.json` 或处于 `"starting"`，稍等一下它就绪或写出真实 PID。
     let wait_info = Instant::now() + Duration::from_millis(500);
     while paths.running()?
-        && paths.info().as_ref().is_none_or(|i| !is_ready(i))
+        && paths
+            .info()
+            .as_ref()
+            .is_none_or(|i| !is_live_info(i) || !is_ready(i))
         && Instant::now() < wait_info
     {
         std::thread::sleep(Duration::from_millis(25));
     }
-    let info = paths.info().unwrap_or(Value::Null);
+    let info = paths.info().filter(is_live_info).unwrap_or(Value::Null);
     let mut graceful = false;
     if is_ready(&info)
         && let Some(addr) = addr_of(&info)
@@ -289,12 +325,22 @@ pub fn stop(git: &Git) -> Result<Value> {
     }
     let mut killed = false;
     if !graceful {
-        let latest = paths.info().unwrap_or(info);
-        if let Some(pid) = latest["pid"].as_u64().filter(|&p| p > 0) {
-            killed = platform::kill_pid(pid as u32);
+        // 若仍在占锁后写 `"starting"` 的短暂间隙，等到写出真实活 PID 再杀，绝不误杀旧 PID。
+        let wait_pid = Instant::now() + Duration::from_secs(3);
+        while paths.running()?
+            && paths.info().as_ref().is_none_or(|i| !is_live_info(i))
+            && Instant::now() < wait_pid
+        {
+            std::thread::sleep(Duration::from_millis(25));
         }
-        if !gone(Duration::from_secs(3))? {
-            return err("stuck", format!("服务（进程 {}）停不下来", latest["pid"]));
+        if paths.running()? {
+            let latest = paths.info().filter(is_live_info).unwrap_or(info);
+            if let Some(pid) = info_pid(&latest) {
+                killed = platform::kill_pid(pid);
+            }
+            if !gone(Duration::from_secs(3))? {
+                return err("stuck", format!("服务（进程 {}）停不下来", latest["pid"]));
+            }
         }
     }
     let _ = paths.clean_stale_info();
@@ -313,8 +359,19 @@ pub fn status(git: &Git) -> Result<Value> {
     if !paths.running()? {
         return Ok(out);
     }
+    // 新服务刚拿锁、尚未把崩溃残留的旧 `server.json` 覆写成 `"starting"` 时，稍等其落盘。
+    let wait_live = Instant::now() + Duration::from_millis(500);
+    while paths.running()?
+        && paths.info().as_ref().is_none_or(|i| !is_live_info(i))
+        && Instant::now() < wait_live
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !paths.running()? {
+        return Ok(out);
+    }
     out["running"] = json!(true);
-    let info = paths.info();
+    let info = paths.info().filter(is_live_info);
     if info.as_ref().is_none_or(|i| !is_ready(i)) {
         out["starting"] = json!(true);
         if let Some(i) = &info {

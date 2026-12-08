@@ -170,6 +170,81 @@ fn concurrent_start_during_restart_window_returns_new_ready_url() {
     let _ = child.wait();
 }
 
+/// 确定性覆盖 `try_lock()` 之后、`write_json("starting")` 完成之前的极窄空档：
+/// 即使 `server.lock` 已被新进程占住而旧 `server.json` 尚未被覆写，
+/// `status` 不得报旧 PID 的假 `unreachable` 警报，`start` 也不得直接返回旧 PID/死地址。
+#[test]
+fn start_and_status_ignore_stale_server_json_before_starting_is_written() {
+    let lab = Lab::new("pre-starting-window");
+    let web_dir = lab.repo().join(".git").join("aigit").join("web");
+    fs::create_dir_all(&web_dir).unwrap();
+    let stale_pid: u64 = 999_999_998;
+    let stale = json!({
+        "nonce": "stale-nonce",
+        "pid": stale_pid,
+        "addr": "127.0.0.1:1",
+        "url": "http://127.0.0.1:1/",
+        "token": "dead-token",
+        "started": 1,
+    });
+    fs::write(web_dir.join("server.json"), stale.to_string()).unwrap();
+
+    // 模拟 `_serve` 刚拿到 `server.lock`、尚未完成 `write_json("starting")` 的空档。
+    let lock_file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(web_dir.join("server.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let st = lab.web(&["status"]);
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["starting"], true, "{st}");
+    assert_eq!(st["pid"], Value::Null, "不应暴露旧 PID：{st}");
+    assert_eq!(
+        st["alarms"],
+        json!([]),
+        "不应报旧 PID 的假 unreachable：{st}"
+    );
+
+    // `start` 进入 `wait_ready` 时锁仍被占且 `server.json` 仍是旧文件，必须等待而不是返回 999999998。
+    let root = lab.root.clone();
+    let handle = std::thread::spawn(move || {
+        let out = Command::new(common::WEB)
+            .current_dir(root.join("repo"))
+            .env("HOME", &root)
+            .env("GIT_CONFIG_GLOBAL", root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("AIGIT_EXE", common::aigit_bin())
+            .args(["--json", "-C", root.join("repo").to_str().unwrap(), "start"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "start failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    drop(lock_file);
+
+    let started = handle.join().unwrap();
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["running"], true, "{started}");
+    assert_ne!(started["pid"], json!(stale_pid), "{started}");
+    assert_ne!(started["url"], "http://127.0.0.1:1/", "{started}");
+    let addr: std::net::SocketAddr = started["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    assert_eq!(get_json(addr, "/api/health")["pid"], started["pid"]);
+}
+
 /// #24：开放改动的工作目录被删后，`ls` 字段没变、也没有新事件，但刷新后 `Cache.shows`
 /// 不能永久停留在 `gone: false`，必须识别出 `dir_gone` 决策卡。
 #[test]
