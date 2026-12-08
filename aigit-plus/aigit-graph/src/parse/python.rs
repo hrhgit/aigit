@@ -226,7 +226,7 @@ fn walk_string_interpolations(node: Node, src: &str, out: &mut Collector, scope:
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "interpolation" => {
+            "interpolation" | "format_expression" => {
                 if let Some(expr) = child.child_by_field_name("expression") {
                     walk(expr, src, out, scope);
                 }

@@ -402,3 +402,95 @@ fn large_file_with_few_isolated_errors_stays_ok() {
     assert_eq!(a.status, FileStatus::Ok, "{:?}", a.reason);
     assert!(a.defs.iter().any(|d| d.name == "valid_fn_0"));
 }
+
+#[test]
+fn rust_macro_repetition_extracts_body_refs() {
+    let code = r#"
+macro_rules! dispatch {
+    ($($x:expr),*) => {
+        $( handle_item($x, REP_CONST); )*
+        outside_call();
+    };
+}
+"#;
+    let a = parse_bytes(Lang::Rust, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    assert!(has_any_ref(&a, "handle_item"), "{:?}", a.refs);
+    assert!(has_any_ref(&a, "REP_CONST"), "{:?}", a.refs);
+    assert!(has_any_ref(&a, "outside_call"), "{:?}", a.refs);
+    assert!(!has_any_ref(&a, "expr"), "{:?}", a.refs);
+}
+
+#[test]
+fn python_fstring_dynamic_format_specifier_extracts_refs() {
+    let code = r#"
+def fmt(val):
+    return f"{val:>{WIDTH}.{PREC}f} {debug_fn(val)=}"
+"#;
+    let a = parse_bytes(Lang::Python, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    assert!(has_ref(&a, "WIDTH", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "PREC", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "debug_fn", RefKind::Call), "{:?}", a.refs);
+    assert!(!has_any_ref(&a, "val"), "{:?}", a.refs);
+}
+
+#[test]
+fn typescript_class_fields_decorators_readonly_arrow_and_computed_destructuring() {
+    let code = r#"
+export const { [COMP_KEY]: destVal = defaultFn() } = srcObj;
+export const doubleVal = (n: number): number => n * 2;
+export const objLit = { [OBJ_KEY]: objVal };
+
+export class Service {
+    @Inject(TokenArg)
+    readonly logger: Logger;
+
+    [SYM_KEY] = makeVal();
+    items: readonly string[] = [];
+    label: string = "a readonly mode";
+    readonly readonly: number = 1;
+    onClick = (ev: ClickEvent): void => handleClick(ev, utils);
+}
+"#;
+    let a = parse_bytes(Lang::TypeScript, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+
+    let find_def = |name: &str| {
+        a.defs
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("missing def {name}: {:?}", a.defs))
+    };
+
+    // #51: computed property name in destructuring & object literal
+    assert_eq!(find_def("destVal").kind, DefKind::Const);
+    assert!(has_ref(&a, "COMP_KEY", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "defaultFn", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "OBJ_KEY", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "objVal", RefKind::Value), "{:?}", a.refs);
+
+    // #32(a): decorator refs, decorator signature skip, computed class field key
+    assert!(has_ref(&a, "Inject", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "TokenArg", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "SYM_KEY", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "makeVal", RefKind::Call), "{:?}", a.refs);
+    let logger = find_def("logger");
+    assert_eq!(logger.kind, DefKind::Const);
+    assert_eq!(logger.signature, "readonly logger: Logger");
+
+    // #32(b): AST-based readonly detection
+    assert_eq!(find_def("items").kind, DefKind::Var);
+    assert_eq!(find_def("label").kind, DefKind::Var);
+    assert_eq!(find_def("readonly").kind, DefKind::Const);
+
+    // #32(c): expression-body arrow signatures exclude body
+    assert_eq!(
+        find_def("onClick").signature,
+        "onClick = (ev: ClickEvent): void =>"
+    );
+    assert_eq!(
+        find_def("doubleVal").signature,
+        "export const doubleVal = (n: number): number =>"
+    );
+}
