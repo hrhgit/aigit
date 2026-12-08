@@ -14,3 +14,7 @@ path = "src/main.rs"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+
+[dev-dependencies]
+proptest = "1"

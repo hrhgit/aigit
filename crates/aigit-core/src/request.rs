@@ -4,9 +4,9 @@
 //! center on another machine is all a remote transport has to do.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
-use crate::store::{MAIN, Store, ensure_request_digest, failpoint, now, test_pause};
+use crate::store::{MAIN, Store, ensure_request_digest, failpoint, now, row, test_pause};
 use crate::{publish, queue, rollback};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 /// Which way of writing requests this center reads: every one from 1 up to
@@ -26,13 +26,11 @@ fn protocol(req: &Value) -> Result<i64> {
     };
     if !(1..=PROTOCOL).contains(&written) {
         let said = &req["protocol"];
-        return Err(Error::new(
-            "protocol",
-            format!(
-                "这个请求是按第 {said} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
-            ),
-        )
-        .with(json!({"protocol": said, "oldest": 1, "newest": PROTOCOL})));
+        let text = format!(
+            "这个请求是按第 {said} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
+        );
+        let data = json!({"protocol": said, "oldest": 1, "newest": PROTOCOL});
+        return Err(Error::new("protocol", text).with(data));
     }
     Ok(written)
 }
@@ -42,10 +40,8 @@ fn protocol(req: &Value) -> Result<i64> {
 /// Refused here, it has done nothing, not even what a command does first.
 pub fn check(req: &Value) -> Result<()> {
     protocol(req)?;
-    if req
-        .get("request_id")
-        .is_some_and(|id| !id.is_string() && !id.is_null())
-    {
+    let id = req.get("request_id");
+    if id.is_some_and(|id| !id.is_string() && !id.is_null()) {
         return err("usage", "请求的 request_id 要是字符串");
     }
     Ok(())
@@ -60,26 +56,16 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
         ensure_request_digest(&store.db)?;
         let answer = |db: &Connection| {
             db.execute("DELETE FROM requests WHERE time < ?1", [now() - 7 * 86400])?;
-            let seen: Option<(String, String)> = db
-                .query_row(
-                    "SELECT digest, response FROM requests WHERE id=?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            if let Some((previous, response)) = seen {
+            let sql = "SELECT digest, response FROM requests WHERE id=?1";
+            if let Some((previous, response)) = row::<(String, String)>(db, sql, [id])? {
                 // Old rows have no original content to compare against.
                 if previous.is_empty() {
-                    return Err(Error::new(
-                        "request_unknown",
-                        format!("旧记录没有保存请求号 {id} 的内容，无法核对"),
-                    ));
+                    let text = format!("旧记录没有保存请求号 {id} 的内容，无法核对");
+                    return err("request_unknown", text);
                 }
                 if previous != digest {
-                    return Err(Error::new(
-                        "request_reused",
-                        format!("请求号 {id} 已用于内容不同的请求"),
-                    ));
+                    let text = format!("请求号 {id} 已用于内容不同的请求");
+                    return err("request_reused", text);
                 }
                 return Ok(serde_json::from_str(&response)?);
             }
@@ -132,9 +118,11 @@ fn needs_answer_record(op: &str) -> bool {
 }
 
 fn execute(store: &Store, req: &Value) -> Result<Value> {
+    let missing = |k: &str| Error::new("usage", format!("请求缺少字段 {k}"));
     let text = |k: &str| req.get(k).and_then(Value::as_str);
-    let need = |k: &str| text(k).ok_or_else(|| Error::new("usage", format!("请求缺少字段 {k}")));
+    let need = |k: &str| text(k).ok_or_else(|| missing(k));
     let int = |k: &str| req.get(k).and_then(Value::as_i64);
+    let entry = || int("entry").ok_or_else(|| missing("entry"));
     let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
     let op = need("op")?;
 
@@ -165,6 +153,7 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             int("since").unwrap_or(0),
             text("change"),
             int("limit").unwrap_or(1000),
+            flag("on_disk"),
         ),
         "enqueue" => queue::enqueue(
             store,
@@ -184,20 +173,10 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             text("change"),
             text("message").unwrap_or(""),
         ),
-        "cancel" => queue::cancel(
-            store,
-            int("entry").ok_or_else(|| Error::new("usage", "请求缺少字段 entry"))?,
-        ),
-        "retry" => queue::retry(
-            store,
-            int("entry").ok_or_else(|| Error::new("usage", "请求缺少字段 entry"))?,
-        ),
+        "cancel" => queue::cancel(store, entry()?),
+        "retry" => queue::retry(store, entry()?),
         "queue" => queue::list(store, flag("all")),
-        "entry" => {
-            let id = int("entry").ok_or_else(|| Error::new("usage", "请求缺少字段 entry"))?;
-            queue::entry_json(&store.db, id)?
-                .ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
-        }
+        "entry" => queue::entry(store, entry()?),
         "merge" => merge(store, text("change"), need("tree")?, need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
     }

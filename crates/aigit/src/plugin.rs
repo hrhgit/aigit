@@ -8,12 +8,14 @@
 //!
 //! (The programs asked before a landing are the kernel's: `queue.rs`. Both
 //! kinds are found and run the same way: `hook.rs`.)
+use crate::text::{lines_or, s};
+use crate::workdir::{lock_at, try_take};
 use aigit_core::error::Result;
 use aigit_core::store::{meta_new, meta_set, now, test_pause};
 use aigit_core::{Store, git, hook, platform, publish, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -115,15 +117,12 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         return Ok(Told::All(0)); // named while this command ran: the next one notices it
     };
     let failed = failure(store, name);
-    if failed
-        .as_ref()
-        .is_some_and(|failed| now() < retry_at(store, failed))
-    {
+    if failed.as_ref().is_some_and(|f| now() < retry_at(store, f)) {
         return Ok(Told::Later);
     }
     let mut told = 0;
     loop {
-        let batch = publish::events(store, at, None, BATCH)?;
+        let batch = publish::events(store, at, None, BATCH, false)?;
         let events = batch["events"].as_array().cloned().unwrap_or_default();
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
             return Ok(Told::All(told));
@@ -144,11 +143,8 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
                     cmd.env_remove(key);
                 }
                 let limit = store.config_secs("aigit.eventTimeout", 60);
-                let part = if name.is_empty() {
-                    "hook"
-                } else {
-                    name.as_str()
-                };
+                let part = Some(name.as_str()).filter(|n| !n.is_empty());
+                let part = part.unwrap_or("hook");
                 let scratch = store.dir.join(format!("event-{part}"));
                 store.git.rest(); // it may run for a while
                 match hook::run(cmd, &scratch, &input, limit, &|| Ok(false))? {
@@ -188,9 +184,8 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
                 told += events.len();
             }
             Some(why) => {
-                let tries = failed
-                    .as_ref()
-                    .map_or(0, |f| f["tries"].as_i64().unwrap_or(0));
+                let tries = failed.as_ref().and_then(|f| f["tries"].as_i64());
+                let tries = tries.unwrap_or(0);
                 let record = json!({"seq": first, "time": now(), "tries": tries + 1, "why": why});
                 store.write(|db| meta_set(db, &note, &record.to_string()))?;
                 return Ok(Told::Failed(told));
@@ -205,15 +200,9 @@ pub fn run(store: &Store) -> Result<Value> {
     let mut told = Map::new();
     let mut skip = BTreeSet::new();
     loop {
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(store.dir.join(LOCK))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(json!({"running": true, "told": told})),
-            Err(TryLockError::Error(e)) => return Err(e.into()),
+        let lock = lock_at(&store.dir.join(LOCK))?;
+        if !try_take(&lock)? {
+            return Ok(json!({"running": true, "told": told}));
         }
         for program in hook::programs(store, POINT, KEY)? {
             if skip.contains(&program.name) {
@@ -258,17 +247,10 @@ pub fn kick() {
     if !pending(&store, &BTreeSet::new()).unwrap_or(false) {
         return;
     }
-    {
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(store.dir.join(LOCK));
-        let taken = |lock: &File| matches!(lock.try_lock(), Err(TryLockError::WouldBlock));
-        if lock.as_ref().is_ok_and(taken) {
-            return;
-        }
-        // Let go here, before the one we start asks for it.
+    // Let go at once, before the one we start asks for it.
+    let taken = |lock: File| matches!(try_take(&lock), Ok(false));
+    if lock_at(&store.dir.join(LOCK)).is_ok_and(taken) {
+        return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -304,15 +286,13 @@ pub fn list(store: &Store) -> Result<Value> {
 }
 
 pub fn list_text(listed: &Value) -> String {
-    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let mut lines = vec![];
-    for row in listed["plugins"].as_array().into_iter().flatten() {
+    let line = |row: &Value| {
         let what = if row["point"] == POINT {
             "有事件时告诉"
         } else {
             "落地前问"
         };
-        let mut line = format!("{what} {}", text(&row["program"]));
+        let mut line = format!("{what} {}", s(&row["program"]));
         if let Some(problem) = row["problem"].as_str() {
             line.push_str(&format!("：{problem}"));
         }
@@ -323,12 +303,9 @@ pub fn list_text(listed: &Value) -> String {
             let why = hook::tail(why.lines().last().unwrap_or(""), 200);
             line.push_str(&format!("，上次没送成：{why}"));
         }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        return "没有登记的程序".to_string();
-    }
-    lines.join("\n")
+        line
+    };
+    lines_or(&listed["plugins"], line, "没有登记的程序")
 }
 
 #[cfg(test)]

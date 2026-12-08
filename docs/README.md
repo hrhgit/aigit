@@ -4,6 +4,8 @@
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`。怎么装、怎么卸的说明跟着插件包放，不在这里。
 
+想过、值得做、但还没排进计划的事，记在 `ideas.md`。
+
 ## 内核：`core/`
 
 | 篇 | 讲什么 |
@@ -18,6 +20,7 @@
 | `platforms.md` | 能在各种系统上用 |
 | `performance.md` | 速度 |
 | `acceptance.md` | 必须处理的情况（验收测试，测试里按编号引用） |
+| `testing.md` | 测试分级、运行方式和编写约定 |
 | `not-doing.md` | 现在不做的 |
 
 ## 插件接口：`plugins/`
@@ -33,7 +36,9 @@
 |---|---|
 | `README.md` | 一圈怎么转、警报、不做的、先后 |
 | `agent/README.md` | `aigit-agent`：接各家 agent |
+| `agent/premise.md` | 话看的是哪一版：`--version`、`--main` 和 `--checking`，前提变了先等说话的插件确认 |
 | `agent/hosts/` | 四家的调研；`README.md` 是四家能力对照表和还剩下的事 |
 | `test.md` | `aigit-test`：落地之后测试 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
-| `early-conflict.md` | `aigit-early`（名字暂定）：提前发现不碰同一个文件的冲突，先只记录 |
+| `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
+| `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |

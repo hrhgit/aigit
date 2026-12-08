@@ -1,0 +1,397 @@
+//! Guards keeping main from being spread into busy, edited, conflicting, or
+//! blocked work directories (docs/core/workdir.md;
+//! docs/core/acceptance.md #54, #55, #57, #82).
+mod common;
+
+use common::{Lab, landed, strings};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn head(lab: &Lab, dir: &Path) -> String {
+    lab.git(dir, &["rev-parse", "HEAD"])
+}
+
+fn land(lab: &Lab, dir: &Path) {
+    assert!(landed(&lab.ok(dir, &["land"])));
+    lab.settle();
+}
+
+fn versions(lab: &Lab, dir: &Path) -> Value {
+    lab.quiet(dir, &["status"])["status"]["versions"].clone()
+}
+
+fn brought(run: &Value) -> Vec<String> {
+    let name = |dir: String| dir.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+    strings(&run["brought"]).into_iter().map(name).collect()
+}
+
+// 54. 主干改到的文件里，有这个目录自己也改了的（哪怕改的是另一处、sync 能合上）：
+//     整个目录不动，别的文件也不更新。留给它自己 sync。
+#[test]
+fn a_file_changed_here_too_keeps_the_whole_directory_back() {
+    let lab = Lab::new("s-own");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    lab.set_line(&w2, "f.txt", 9, "nine here");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.write(&w1, "new.txt", "new\n");
+    land(&lab, &w1);
+    assert_eq!(head(&lab, &w2), start);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "2");
+    assert!(!w2.join("new.txt").exists(), "all of main or none of it");
+    assert_eq!(lab.status(&w2), " M f.txt");
+    let st = lab.ok(&w2, &["status"]);
+    assert_eq!(st["behind"], true, "{st}");
+    assert_eq!(st["caught_up_from"], Value::Null, "{st}");
+
+    let r = lab.ok(&w2, &["sync"]);
+    assert_eq!(r["merged"], true, "{r}");
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(lab.line(&w2, "f.txt", 9), "nine here");
+    assert_eq!(lab.read(&w2, "new.txt"), "new\n");
+}
+
+// 54. 主干删掉了这个目录改过的文件：合不到一起，不动。
+#[test]
+fn what_conflicts_with_main_is_left_to_whoever_works_there() {
+    let lab = Lab::new("s-conflict");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    lab.write(&w2, "g.txt", "changed here\n");
+    fs::remove_file(w1.join("g.txt")).unwrap();
+    lab.write(&w1, "new.txt", "new\n");
+    land(&lab, &w1);
+    assert_eq!(head(&lab, &w2), start);
+    assert!(!w2.join("new.txt").exists());
+    assert_eq!(lab.read(&w2, "g.txt"), "changed here\n");
+    assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["g.txt"]);
+}
+
+// 55. 那里正有命令在跑：等它一会儿，还没跑完这次就不动它。主干下次再动时跟上，中间不反复去试。
+#[test]
+fn a_directory_is_not_moved_under_a_command_running_in_it() {
+    let lab = Lab::new("s-busy");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("report={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &w2,
+                &["status"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the command to be in the directory", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point report was never reached"
+        );
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let waited = Instant::now();
+        let run = lab.ok(&repo, &["queue", "run"]);
+        assert_eq!(brought(&run), ["w1"], "{run}");
+        assert!(
+            waited.elapsed() >= Duration::from_secs(2),
+            "it was waited for"
+        );
+        assert_eq!(head(&lab, &w2), start);
+        assert_eq!(lab.line(&w2, "f.txt", 2), "2");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = looking.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+    let again = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(
+        brought(&again),
+        [""; 0],
+        "not tried again for the same main"
+    );
+    assert_eq!(lab.ok(&w2, &["status"])["behind"], true);
+    lab.set_line(&w1, "f.txt", 3, "three");
+    land(&lab, &w1);
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.line(&w2, "f.txt", 3), "three");
+}
+
+// 55. 那里的命令很快就跑完了：等到它跑完，照样并进去。
+#[test]
+fn a_command_that_ends_soon_is_waited_for() {
+    let lab = Lab::new("s-wait");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("report={}", gate.display());
+    std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &w2,
+                &["status"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the command to be in the directory", || {
+            gate.join("reached").exists() || looking.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point report was never reached"
+        );
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let running = s.spawn(|| lab.ok(&repo, &["queue", "run"]));
+        lab.wait_until("the runner to come to the directories", || {
+            let lock = fs::File::open(lab.data().join("spread.lock"));
+            lock.is_ok_and(|lock| lock.try_lock().is_err()) || running.is_finished()
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!running.is_finished(), "it is waiting for w2");
+        fs::write(gate.join("go"), "").unwrap();
+        assert_eq!(looking.join().unwrap().code, 0);
+        let run = running.join().unwrap();
+        assert_eq!(brought(&run), ["w1", "w2"], "{run}");
+    });
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+}
+
+// 55. git 的操作做到一半（没做完的 merge），或者冲突标记还没解：不动。做完之后，主干下次再动时跟上。
+#[test]
+fn a_directory_half_way_through_something_is_left_alone() {
+    let lab = Lab::new("s-midway");
+    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+    lab.write(&w2, "side.txt", "side\n");
+    lab.git(&w2, &["add", "-A"]);
+    lab.git(&w2, &["commit", "-q", "-m", "side"]);
+    lab.git(&w2, &["branch", "side"]);
+    lab.git(&w2, &["reset", "-q", "--hard", "HEAD~1"]);
+    lab.git(&w2, &["merge", "-q", "--no-commit", "--no-ff", "side"]);
+    lab.set_line(&w3, "f.txt", 5, "five here");
+    lab.set_line(&w1, "f.txt", 5, "five landed");
+    land(&lab, &w1);
+    assert_eq!(strings(&lab.ok(&w3, &["merge"])["unresolved"]), ["f.txt"]);
+    let (at2, at3) = (head(&lab, &w2), head(&lab, &w3));
+
+    lab.write(&w1, "new.txt", "new\n");
+    land(&lab, &w1);
+    for (w, at) in [(&w2, &at2), (&w3, &at3)] {
+        assert_eq!(&head(&lab, w), at);
+        assert!(!w.join("new.txt").exists());
+    }
+    assert!(lab.read(&w3, "f.txt").contains("<<<<<<<"));
+
+    lab.git(&w2, &["merge", "--abort"]);
+    lab.set_line(&w3, "f.txt", 5, "five settled");
+    lab.ok(&w3, &["sync"]);
+    lab.write(&w1, "more.txt", "more\n");
+    land(&lab, &w1);
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.read(&w2, "more.txt"), "more\n");
+    assert_eq!(lab.read(&w3, "more.txt"), "more\n");
+    assert_eq!(lab.line(&w3, "f.txt", 5), "five settled");
+}
+
+// 55. 这个目录自己的落地请求还在队列里等：不动它，等落地的那条命令（或者下一条）自己并。
+#[test]
+fn a_directory_whose_landing_is_waiting_is_left_alone() {
+    let lab = Lab::new("s-queued");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread={}", gate.display());
+    let based = std::thread::scope(|s| {
+        let running = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("the runner to come to the directories", || {
+            gate.join("reached").exists() || running.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point spread was never reached"
+        );
+        lab.write(&w2, "mine.txt", "mine\n");
+        lab.quiet(&w2, &["land", "--no-wait"]);
+        let based = (head(&lab, &w2), versions(&lab, &w2));
+        lab.write(&repo, "outside.txt", "by hand\n");
+        lab.git(&repo, &["add", "-A"]);
+        lab.git(&repo, &["commit", "-q", "-m", "by hand"]);
+        lab.quiet(&repo, &["status"]);
+        assert_eq!(lab.main(), lab.branch_main());
+        assert_ne!(lab.main(), based.0);
+        fs::write(gate.join("go"), "").unwrap();
+        let r = running.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        assert_eq!(brought(&r.json), ["w1"], "{}", r.out);
+        based
+    });
+    let (at, recorded) = based;
+    assert_eq!(head(&lab, &w2), at, "left alone while its landing waits");
+    assert!(!w2.join("outside.txt").exists());
+    assert_eq!(versions(&lab, &w2), recorded);
+    let run = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(brought(&run), ["w1", "w2"], "{run}");
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.read(&w2, "outside.txt"), "by hand\n");
+    assert_eq!(versions(&lab, &w2), recorded, "nothing was recorded for it");
+}
+
+// 55. 等落地的那条命令刚被告知落地了、还没接着往下做：这个目录算有命令在用，不动它，由那条命令自己并。
+#[test]
+fn a_directory_whose_command_waits_for_its_landing_is_left_to_it() {
+    let lab = Lab::new("s-waiting");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    let gate = lab.root.join("gate");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("landed={}", gate.display());
+    lab.write(&w2, "mine.txt", "mine\n");
+    std::thread::scope(|s| {
+        let landing = s.spawn(|| {
+            let envs = [
+                ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ("AIGIT_NO_RUNNER", "1"),
+            ];
+            lab.run(&w2, &["land"], &envs, None)
+        });
+        lab.wait_until("its request to be in the queue", || {
+            !lab.quiet(&repo, &["queue", "ls", "--all"])["entries"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+                || landing.is_finished()
+        });
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let run = lab.ok(&repo, &["queue", "run"]);
+        assert_eq!(run["processed"], 2, "{run}");
+        assert_eq!(brought(&run), ["w1"], "{run}");
+        assert!(gate.join("reached").exists(), "it was told, and waits");
+        assert_eq!(head(&lab, &w2), start);
+        assert_eq!(lab.line(&w2, "f.txt", 2), "2");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = landing.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        assert_eq!(r.json["work"]["merged"], true, "{}", r.out);
+        assert_eq!(r.json["work"]["caught_up_from"], Value::Null, "{}", r.out);
+        assert_eq!(r.json["work"]["closed"], "landed", "{}", r.out);
+    });
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(lab.status(&w2), "");
+}
+
+// 57. 这个目录里有个被 git 忽略的文件，正好在主干新增文件的位置上：不盖它，整个目录不动。
+//     在这里运行 sync 会说是哪个文件；挪走之后，主干下次再动时跟上。
+#[test]
+fn an_ignored_file_in_the_way_keeps_the_directory_back() {
+    let lab = Lab::new("s-ignored");
+    let repo = lab.repo();
+    lab.write(&repo, ".gitignore", "local.txt\n");
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    lab.write(&w2, "local.txt", "kept here only\n");
+    lab.write(&w1, "local.txt", "landed\n");
+    lab.write(&w1, "new.txt", "new\n");
+    lab.git(&w1, &["add", "-f", "local.txt"]);
+    land(&lab, &w1);
+    assert_eq!(lab.on_main("local.txt"), "landed");
+    assert_eq!(head(&lab, &w2), start);
+    assert_eq!(lab.read(&w2, "local.txt"), "kept here only\n");
+    assert!(!w2.join("new.txt").exists(), "all of main or none of it");
+    let r = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
+    assert_eq!(strings(&r.json["data"]["ignored"]), ["local.txt"]);
+
+    fs::rename(w2.join("local.txt"), lab.root.join("aside.txt")).unwrap();
+    lab.write(&w1, "more.txt", "more\n");
+    land(&lab, &w1);
+    assert_eq!(head(&lab, &w2), lab.main());
+    assert_eq!(lab.read(&w2, "local.txt"), "landed\n");
+    assert_eq!(lab.read(&w2, "more.txt"), "more\n");
+}
+
+// 82. 挡在路上的文件名字不是 UTF-8（没法按名字向 git 问它是不是被忽略的）：算挡路，
+//     不盖它，整个目录不动。旁边有没有别的文件、别的文件是不是被忽略的，都一样。
+#[cfg(unix)]
+fn odd_name_in_the_way(name: &str, ignore: &[u8], beside: Option<(&str, bool)>, told: usize) {
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new(name);
+    let repo = lab.repo();
+    fs::write(repo.join(".gitignore"), ignore).unwrap();
+    fs::create_dir_all(repo.join("foo")).unwrap();
+    if let Some((beside, true)) = beside {
+        lab.write(&repo, beside, "beside\n");
+    }
+    lab.git(&repo, &["add", "-A"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore"]);
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    fs::create_dir_all(w2.join("foo")).unwrap();
+    let odd = w2.join("foo").join(std::ffi::OsStr::from_bytes(b"\xff"));
+    fs::write(&odd, "kept here only\n").unwrap();
+    if let Some((beside, false)) = beside {
+        lab.write(&w2, beside, "beside\n");
+    }
+    let _ = fs::remove_dir_all(w1.join("foo"));
+    lab.write(&w1, "foo", "a file now\n");
+    land(&lab, &w1);
+    assert_eq!(lab.on_main("foo"), "a file now");
+    assert_eq!(head(&lab, &w2), start);
+    assert_eq!(fs::read_to_string(&odd).unwrap(), "kept here only\n");
+    let r = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
+    let said = strings(&r.json["data"]["ignored"]);
+    assert_eq!(said.len(), told, "{}", r.out);
+    assert!(
+        said.iter().any(|path| path.starts_with("foo/\u{fffd}")),
+        "{}",
+        r.out
+    );
+    assert_eq!(fs::read_to_string(&odd).unwrap(), "kept here only\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_in_the_way_whose_name_is_not_text_is_not_written_over() {
+    odd_name_in_the_way("s-odd", b"foo/\xff\n", None, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn nor_is_it_beside_a_file_git_ignores() {
+    let ignore = b"foo/\xff\n*.log\n";
+    odd_name_in_the_way("s-odd-ignored", ignore, Some(("foo/kept.log", false)), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn nor_is_it_beside_a_file_everyone_has() {
+    odd_name_in_the_way(
+        "s-odd-tracked",
+        b"foo/\xff\n",
+        Some(("foo/plain.txt", true)),
+        1,
+    );
+}

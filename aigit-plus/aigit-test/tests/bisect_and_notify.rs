@@ -84,12 +84,18 @@ fn bisect_finds_middle_culprit_and_only_runs_broken_block() {
         "bisect must only run broken block a:\n{ran_lines}"
     );
 
-    // Verify `aigit agent tell` was called with w3's dir, key `aigit-test`, `--interrupt`, and output.
+    // Verify `aigit -C <dir> agent tell` was called in w3's dir, with key `aigit-test`,
+    // `--todo`, `--paths-from -`, changed paths on stdin, and failure output.
     let agent_log = norm_str(&lab.agent_log());
-    assert!(agent_log.contains("tell"), "{agent_log}");
-    assert!(agent_log.contains(&norm(&w3)), "{agent_log}");
-    assert!(agent_log.contains("--key aigit-test"), "{agent_log}");
-    assert!(agent_log.contains("--interrupt"), "{agent_log}");
+    assert!(
+        agent_log.contains(&format!("cwd={}", norm(&w3))),
+        "{agent_log}"
+    );
+    assert!(
+        agent_log.contains("args=tell --key aigit-test --todo --paths-from - --text"),
+        "{agent_log}"
+    );
+    assert!(agent_log.contains("stdin=a/file.txt,"), "{agent_log}");
     assert!(agent_log.contains("block a failed"), "{agent_log}");
 }
 
@@ -177,7 +183,15 @@ fn bisect_includes_external_git_commits_on_first_parent_line() {
     let st = lab.test_status();
     assert_eq!(st["failures"][0]["culprit"]["commit"], ext_commit, "{st}");
     assert_eq!(st["failures"][0]["culprit"]["external"], true, "{st}");
-    assert_eq!(st["messages"][0]["reason"], "external_commit", "{st}");
+    assert_eq!(st["held"][0]["reason"], "external_commit", "{st}");
+    assert_eq!(st["held"][0]["key"], "aigit-test", "{st}");
+    assert_eq!(st["held"][0]["todo"], true, "{st}");
+    assert_eq!(
+        st["held"][0]["paths"],
+        serde_json::json!(["a/file.txt"]),
+        "{st}"
+    );
+    assert!(st["held"][0]["since"].as_i64().unwrap_or(0) > 0, "{st}");
 }
 
 #[test]
@@ -204,7 +218,7 @@ fn flaky_test_detected_on_confirmation_and_blames_nobody() {
     let st = lab.test_status();
     assert_eq!(st["failures"][0]["state"], "flaky", "{st}");
     assert!(st["failures"][0]["culprit"].is_null(), "{st}");
-    assert!(st["alerts"].as_array().unwrap().is_empty(), "{st}");
+    assert!(st["alarms"].as_array().unwrap().is_empty(), "{st}");
     assert!(lab.agent_log().is_empty(), "flaky must not tell agent");
 
     let text = lab.test_cmd(&["status"]);
@@ -218,9 +232,10 @@ fn flaky_test_detected_on_confirmation_and_blames_nobody() {
 }
 
 #[test]
-fn alert_after_three_subsequent_failures_and_clear_on_fix() {
-    let lab = Lab::new("alert-and-clear");
+fn alarm_after_configured_subsequent_failures_and_clear_on_fix() {
+    let lab = Lab::new("alarm-and-clear");
     lab.install_mock_agent();
+    lab.git(&lab.repo(), &["config", "aigit-test.alarmAfter", "2"]);
     lab.git(
         &lab.repo(),
         &[
@@ -242,31 +257,45 @@ fn alert_after_three_subsequent_failures_and_clear_on_fix() {
 
     let st0 = lab.test_status();
     assert!(
-        st0["alerts"].as_array().unwrap().is_empty(),
-        "no alert on first failure: {st0}"
+        st0["alarms"].as_array().unwrap().is_empty(),
+        "no alarm on first failure: {st0}"
     );
     assert_eq!(st0["failures"][0]["culprit"]["commit"], culprit);
-    assert!(lab.agent_log().contains("--interrupt"));
+    assert!(lab.agent_log().contains("--todo"));
+    assert!(lab.agent_log().contains("--paths-from -"));
 
-    // 3 subsequent main tests where block `a` stays broken (mix of unrelated b/ and failed fix on a/).
+    // 2 subsequent main tests (matching aigit-test.alarmAfter=2) where block `a` stays broken.
     let w2 = lab.connect("w2");
     lab.land_file(&w2, "b/file.txt", "b1\n");
     lab.test_run(false);
-    assert!(lab.test_status()["alerts"].as_array().unwrap().is_empty());
-
-    lab.land_file(&w2, "b/file.txt", "b2\n");
-    lab.test_run(false);
-    assert!(lab.test_status()["alerts"].as_array().unwrap().is_empty());
+    assert!(lab.test_status()["alarms"].as_array().unwrap().is_empty());
 
     lab.land_file(&w1, "a/file.txt", "still bad\n");
     lab.test_run(false);
-    let alerted = lab.test_status();
-    assert_eq!(alerted["alerts"].as_array().unwrap().len(), 1, "{alerted}");
-    assert_eq!(alerted["alerts"][0]["block"], "a");
-    assert_eq!(alerted["alerts"][0]["subsequent_failures"], 3);
+    let alarmed = lab.test_status();
+    assert_eq!(alarmed["alarms"].as_array().unwrap().len(), 1, "{alarmed}");
+    assert_eq!(alarmed["alarms"][0]["kind"], "failing");
+    assert_eq!(alarmed["alarms"][0]["block"], "a");
+    assert_eq!(alarmed["alarms"][0]["subsequent_failures"], 2);
+    assert!(
+        alarmed["alarms"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("仍未修好"),
+        "{alarmed}"
+    );
+    let first_since = alarmed["alarms"][0]["since"].as_i64().unwrap();
+    assert!(first_since > 0, "{alarmed}");
     assert!(lab.test_cmd(&["status"]).out.contains("警报"));
 
-    // Fix block `a` -> failure, alert, and tell all cleared!
+    // One more failure keeps the original `since` timestamp.
+    lab.land_file(&w2, "b/file.txt", "b2\n");
+    lab.test_run(false);
+    let alarmed2 = lab.test_status();
+    assert_eq!(alarmed2["alarms"][0]["subsequent_failures"], 3);
+    assert_eq!(alarmed2["alarms"][0]["since"], first_since);
+
+    // Fix block `a` -> failure, alarm, and tell all cleared!
     let fixed_commit = lab.land_file(&w1, "a/file.txt", "good now\n");
     assert_eq!(lab.test_run(false)["passed"], true);
 
@@ -276,22 +305,19 @@ fn alert_after_three_subsequent_failures_and_clear_on_fix() {
         "{cleared}"
     );
     assert!(
-        cleared["alerts"].as_array().unwrap().is_empty(),
+        cleared["alarms"].as_array().unwrap().is_empty(),
         "{cleared}"
     );
-    assert!(
-        cleared["messages"].as_array().unwrap().is_empty(),
-        "{cleared}"
-    );
+    assert!(cleared["held"].as_array().unwrap().is_empty(), "{cleared}");
     assert_eq!(cleared["last_passed"], fixed_commit);
 
     let log = norm_str(&lab.agent_log());
     assert!(
         log.contains(&format!(
-            "tell --dir {} --key aigit-test --clear",
+            "cwd={} args=tell --key aigit-test --clear",
             norm(&w1)
         )),
-        "expected --clear in agent log:\n{log}"
+        "expected --clear via -C in agent log:\n{log}"
     );
 }
 
@@ -314,22 +340,34 @@ fn missing_agent_and_gone_dir_keep_message_in_status() {
     assert_eq!(lab.test_run(false)["passed"], false);
 
     let st = lab.test_status();
-    assert_eq!(st["messages"].as_array().unwrap().len(), 1, "{st}");
-    assert_eq!(st["messages"][0]["reason"], "no_agent", "{st}");
-    assert_eq!(st["messages"][0]["commit"], c1, "{st}");
+    assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["held"][0]["reason"], "no_agent", "{st}");
+    assert_eq!(st["held"][0]["commit"], c1, "{st}");
+    assert_eq!(st["held"][0]["key"], "aigit-test", "{st}");
+    assert_eq!(st["held"][0]["todo"], true, "{st}");
+    assert_eq!(
+        st["held"][0]["paths"],
+        serde_json::json!(["a/file.txt"]),
+        "{st}"
+    );
+    assert!(st["held"][0]["since"].as_i64().unwrap_or(0) > 0, "{st}");
     assert!(
-        st["messages"][0]["text"]
+        st["held"][0]["text"]
             .as_str()
             .unwrap()
             .contains("bad content"),
         "{st}"
     );
-    assert!(lab.test_cmd(&["status"]).out.contains("待转告的话"));
+    assert!(
+        lab.test_cmd(&["status"])
+            .out
+            .contains("还没交到 agent 手里的话")
+    );
 
     // Fix it -> kept message disappears from status.
     lab.land_file(&w1, "a/file.txt", "ok\n");
     assert_eq!(lab.test_run(false)["passed"], true);
-    assert!(lab.test_status()["messages"].as_array().unwrap().is_empty());
+    assert!(lab.test_status()["held"].as_array().unwrap().is_empty());
 
     // Now test removed workdir even when `aigit-agent` IS installed.
     lab.install_mock_agent();
@@ -342,8 +380,8 @@ fn missing_agent_and_gone_dir_keep_message_in_status() {
 
     assert_eq!(lab.test_run(false)["passed"], false);
     let st2 = lab.test_status();
-    assert_eq!(st2["messages"].as_array().unwrap().len(), 1, "{st2}");
-    assert_eq!(st2["messages"][0]["reason"], "dir_gone", "{st2}");
-    assert_eq!(st2["messages"][0]["commit"], c2, "{st2}");
+    assert_eq!(st2["held"].as_array().unwrap().len(), 1, "{st2}");
+    assert_eq!(st2["held"][0]["reason"], "dir_gone", "{st2}");
+    assert_eq!(st2["held"][0]["commit"], c2, "{st2}");
     assert!(lab.agent_log().is_empty());
 }

@@ -1,31 +1,31 @@
 //! Human-readable formatting for `aigit` command outputs.
-use crate::workdir;
+use crate::workdir::{self, items};
 use serde_json::Value;
 
-pub(crate) fn dirs_text(listed: &Value) -> String {
-    let rows = listed["dirs"].as_array().into_iter().flatten();
-    let lines: Vec<String> = rows
-        .map(|row| {
-            let doing = match row["change"].as_str() {
-                Some(_) => format!("改动 {} {}", short(&row["change"]), s(&row["title"])),
-                None => "没有进行中的改动".to_string(),
-            };
-            format!(
-                "{}  {}  {}",
-                s(&row["dir"]),
-                s(&row["branch"]),
-                doing.trim_end()
-            )
-        })
-        .collect();
+/// One line for each item of the array `v`, or `none` when there are none.
+pub(crate) fn lines_or(v: &Value, line: impl Fn(&Value) -> String, none: &str) -> String {
+    let lines: Vec<String> = items(v).map(line).collect();
     if lines.is_empty() {
-        return "没有用着 aigit 的工作目录".to_string();
+        none.to_string()
+    } else {
+        lines.join("\n")
     }
-    lines.join("\n")
+}
+
+pub(crate) fn dirs_text(listed: &Value) -> String {
+    let line = |row: &Value| {
+        let doing = match row["change"].as_str() {
+            Some(_) => format!("改动 {} {}", short(&row["change"]), s(&row["title"])),
+            None => "没有进行中的改动".to_string(),
+        };
+        let (dir, branch) = (s(&row["dir"]), s(&row["branch"]));
+        format!("{dir}  {branch}  {}", doing.trim_end())
+    };
+    lines_or(&listed["dirs"], line, "没有用着 aigit 的工作目录")
 }
 
 pub(crate) fn short(v: &Value) -> String {
-    v.as_str().unwrap_or("").chars().take(8).collect()
+    s(v).chars().take(8).collect()
 }
 
 pub(crate) fn s(v: &Value) -> &str {
@@ -33,23 +33,17 @@ pub(crate) fn s(v: &Value) -> &str {
 }
 
 fn paths(v: &Value) -> String {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(s)
-        .collect::<Vec<_>>()
-        .join("、")
+    items(v).map(s).collect::<Vec<_>>().join("、")
 }
 
 fn conflict_line(c: &Value) -> String {
     if c["with"].is_null() {
         format!("和主干冲突：{}", paths(&c["paths"]))
     } else {
+        let (title, name) = (s(&c["title"]), s(&c["name"]));
         format!(
-            "和改动 {} “{}”（{}）冲突：{}",
+            "和改动 {} “{title}”（{name}）冲突：{}",
             short(&c["with"]),
-            s(&c["title"]),
-            s(&c["name"]),
             paths(&c["paths"])
         )
     }
@@ -70,21 +64,12 @@ fn entry_state(state: &str) -> &str {
 }
 
 pub(crate) fn entry_line(e: &Value) -> String {
+    let (n, state) = (&e["entry"], entry_state(s(&e["state"])));
     if e["to"].is_string() {
-        return format!(
-            "第 {} 号  把主干退回到 {}  {}",
-            e["entry"],
-            short(&e["to"]),
-            entry_state(s(&e["state"]))
-        );
+        return format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"]));
     }
-    let mut line = format!(
-        "第 {} 号  改动 {}  版本 {}  {}",
-        e["entry"],
-        short(&e["change"]),
-        short(&e["version"]),
-        entry_state(s(&e["state"]))
-    );
+    let (change, version) = (short(&e["change"]), short(&e["version"]));
+    let mut line = format!("第 {n} 号  改动 {change}  版本 {version}  {state}");
     let why = s(&e["detail"]["message"]);
     if !why.is_empty() {
         line.push_str(&format!("：{why}"));
@@ -93,13 +78,8 @@ pub(crate) fn entry_line(e: &Value) -> String {
 }
 
 pub(crate) fn change_line(c: &Value) -> String {
-    let mut line = format!(
-        "{}  {} 版  {}  {}",
-        short(&c["id"]),
-        c["versions"],
-        s(&c["name"]),
-        s(&c["title"])
-    );
+    let (id, name, title) = (short(&c["id"]), s(&c["name"]), s(&c["title"]));
+    let mut line = format!("{id}  {} 版  {name}  {title}", c["versions"]);
     if c["state"] != "open" {
         line.push_str("  [已关闭]");
     }
@@ -111,50 +91,37 @@ pub(crate) fn change_line(c: &Value) -> String {
 
 pub(crate) fn event_line(e: &Value) -> String {
     let d = &e["data"];
+    let (n, sh) = (&d["entry"], |key: &str| short(&d[key]));
     let what = match s(&e["kind"]) {
         "opened" => format!("新改动 “{}”（{}）", s(&d["title"]), s(&d["name"])),
-        "version" => format!("第 {} 版 {}", d["seq"], short(&d["version"])),
+        "version" => format!("第 {} 版 {}", d["seq"], sh("version")),
         "conflict_found" if d["with"].is_null() => format!("和主干冲突：{}", paths(&d["paths"])),
-        "conflict_found" => format!("和改动 {} 冲突：{}", short(&d["with"]), paths(&d["paths"])),
+        "conflict_found" => format!("和改动 {} 冲突：{}", sh("with"), paths(&d["paths"])),
         "conflict_cleared" if d["with"].is_null() => "和主干的冲突没有了".to_string(),
-        "conflict_cleared" => format!("和改动 {} 的冲突没有了", short(&d["with"])),
-        "enqueued" if !d["to"].is_null() => format!(
-            "请求把主干退回到 {}（第 {} 号）",
-            short(&d["to"]),
-            d["entry"]
-        ),
+        "conflict_cleared" => format!("和改动 {} 的冲突没有了", sh("with")),
+        "enqueued" if !d["to"].is_null() => format!("请求把主干退回到 {}（第 {n} 号）", sh("to")),
         "enqueued" if !d["reverts"].is_null() => {
-            format!(
-                "请求撤回落地 {}（第 {} 号）",
-                short(&d["reverts"]),
-                d["entry"]
-            )
+            format!("请求撤回落地 {}（第 {n} 号）", sh("reverts"))
         }
-        "enqueued" => format!(
-            "请求落地版本 {}（第 {} 号）",
-            short(&d["version"]),
-            d["entry"]
-        ),
-        "candidate" => format!("第 {} 号生成了候选 {}", d["entry"], short(&d["candidate"])),
-        "landed" => format!(
-            "版本 {} 已落地，主干是 {}",
-            short(&d["version"]),
-            short(&d["main"])
-        ),
-        "reverted" => format!(
-            "落地 {} 已撤回，主干是 {}{}",
-            short(&d["landing"]),
-            short(&d["main"]),
-            if d["reopened"] == true {
+        "enqueued" => format!("请求落地版本 {}（第 {n} 号）", sh("version")),
+        "candidate" => format!("第 {n} 号生成了候选 {}", sh("candidate")),
+        "landed" => format!("版本 {} 已落地，主干是 {}", sh("version"), sh("main")),
+        "reverted" => {
+            let again = if d["reopened"] == true {
                 "；改动重新打开"
             } else {
                 ""
-            }
-        ),
-        "rejected" => format!("第 {} 号：{}", d["entry"], workdir::rejection(d)),
-        "waiting" => format!("第 {} 号：hook 说还要等。{}", d["entry"], s(&d["message"])),
-        "noop" => format!("第 {} 号：内容已经在主干里", d["entry"]),
-        "canceled" => format!("第 {} 号已取消", d["entry"]),
+            };
+            format!(
+                "落地 {} 已撤回，主干是 {}{again}",
+                sh("landing"),
+                sh("main")
+            )
+        }
+        "rejected" => format!("第 {n} 号：{}", workdir::rejection(d)),
+        "waiting" => format!("第 {n} 号：hook 说还要等。{}", s(&d["message"])),
+        "noop" => format!("第 {n} 号：内容已经在主干里"),
+        "canceled" => format!("第 {n} 号已取消"),
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
         "landings_dropped" => {
             let n = d["landings"].as_array().map_or(0, Vec::len);
@@ -163,18 +130,15 @@ pub(crate) fn event_line(e: &Value) -> String {
                 "主干被 git 退回，丢下了 {n} 次落地；{k} 个进行中的改动并过这些内容，下次落地会带回主干"
             )
         }
-        "main_advanced" if d["rewritten"] == true => {
-            format!("主干被改写，现在在 {}", short(&d["to"]))
-        }
-        "main_advanced" => format!("主干前进到 {}", short(&d["to"])),
+        "main_advanced" if d["rewritten"] == true => format!("主干被改写，现在在 {}", sh("to")),
+        "main_advanced" => format!("主干前进到 {}", sh("to")),
         "branch_apart" if d["kind"] == "unrelated" => {
             format!("分支 {} 和主干没有共同的历史，没有并入主干", s(&d["name"]))
         }
-        "branch_apart" => format!(
-            "分支 {} 上的新提交和主干冲突，没有并入主干：{}",
-            s(&d["name"]),
-            paths(&d["paths"])
-        ),
+        "branch_apart" => {
+            let (name, paths) = (s(&d["name"]), paths(&d["paths"]));
+            format!("分支 {name} 上的新提交和主干冲突，没有并入主干：{paths}")
+        }
         other => other.to_string(),
     };
     let change = short(&e["change"]);
@@ -187,42 +151,32 @@ pub(crate) fn event_line(e: &Value) -> String {
 
 /// What stands between the branch `main` and main, when something does.
 fn mirror_line(m: &Value) -> Option<String> {
-    let name = s(&m["branch"]);
-    match s(&m["state"]) {
-        "conflict" => Some(format!(
-            "分支 {name} 上的新提交和主干有冲突，没有并入主干：{}。在检出 {name} 的目录里运行 git merge aigit/main，解决后提交，两边就对齐了。",
-            paths(&m["paths"])
-        )),
-        "bad_ref" => Some(format!("分支 {name} 没有和主干对齐：{}", s(&m["why"]))),
-        "unrelated" => Some(format!(
-            "分支 {name} 和主干没有共同的历史，aigit 不会让它们对齐。"
-        )),
-        "behind" if !s(&m["why"]).is_empty() => {
-            Some(format!("分支 {name} 还没跟上主干：{}", s(&m["why"])))
-        }
-        "apart" if !s(&m["why"]).is_empty() => {
-            Some(format!("分支 {name} 和主干不在一条线上：{}", s(&m["why"])))
-        }
-        _ => None,
-    }
+    let (name, why, paths) = (s(&m["branch"]), s(&m["why"]), paths(&m["paths"]));
+    Some(match s(&m["state"]) {
+        "conflict" => format!(
+            "分支 {name} 上的新提交和主干有冲突，没有并入主干：{paths}。在检出 {name} 的目录里运行 git merge aigit/main，解决后提交，两边就对齐了。"
+        ),
+        "bad_ref" => format!("分支 {name} 没有和主干对齐：{why}"),
+        "unrelated" => format!("分支 {name} 和主干没有共同的历史，aigit 不会让它们对齐。"),
+        "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
+        "apart" if !why.is_empty() => format!("分支 {name} 和主干不在一条线上：{why}"),
+        _ => return None,
+    })
 }
 
 /// Landings main was put back from that this directory still has.
 fn carried_line(carried: &Value) -> Option<String> {
     let list = carried.as_array().filter(|l| !l.is_empty())?;
-    let mut files: Vec<&str> = list
+    let files = list
         .iter()
-        .flat_map(|c| c["paths"].as_array().into_iter().flatten())
-        .filter_map(Value::as_str)
-        .collect();
+        .flat_map(|c| items(&c["paths"]).filter_map(Value::as_str));
+    let mut files: Vec<&str> = files.collect();
     files.sort_unstable();
     files.dedup();
     let commits: Vec<String> = list.iter().map(|c| short(&c["landing"])).collect();
+    let (n, files, commits) = (list.len(), files.join("、"), commits.join(" "));
     Some(format!(
-        "这个目录带着主干上已经被退掉的 {} 次落地的内容（{}），下次落地会把它们带回主干。不要的话，在这里 git revert --no-edit {} 把它们去掉再落地；要留着就不用管。",
-        list.len(),
-        files.join("、"),
-        commits.join(" ")
+        "这个目录带着主干上已经被退掉的 {n} 次落地的内容（{files}），下次落地会把它们带回主干。不要的话，在这里 git revert --no-edit {commits} 把它们去掉再落地；要留着就不用管。"
     ))
 }
 
@@ -232,13 +186,8 @@ pub(crate) fn work_text(r: &Value) -> String {
     if st.is_null() {
         lines.push("这个目录没有进行中的改动。".to_string());
     } else {
-        let c = &st["change"];
-        lines.push(format!(
-            "改动 {} “{}”，共 {} 版",
-            short(&c["id"]),
-            s(&c["title"]),
-            st["versions"]
-        ));
+        let (id, title) = (short(&st["change"]["id"]), s(&st["change"]["title"]));
+        lines.push(format!("改动 {id} “{title}”，共 {} 版", st["versions"]));
     }
     if r["published"].is_string() {
         lines.push(format!("已记下新版本 {}。", short(&r["published"])));
@@ -247,13 +196,12 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push("已把新内容并进文件。".to_string());
     }
     if r["caught_up_from"].is_string() {
+        let from = short(&r["caught_up_from"]);
         lines.push(format!(
-            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {}）。",
-            short(&r["caught_up_from"])
+            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {from}）。"
         ));
     }
-    let pending = paths(&r["pending"]);
-    let unresolved = paths(&r["unresolved"]);
+    let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if !unresolved.is_empty() {
         lines.push(format!(
             "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
@@ -271,21 +219,16 @@ pub(crate) fn work_text(r: &Value) -> String {
     }
     let note = &r["main_note"];
     if let Some(text) = note["text"].as_str() {
+        let commit = short(&note["commit"]);
         let at = match note["behind"].as_u64() {
-            Some(0) => format!("主干 {} 上", short(&note["commit"])),
-            _ => format!(
-                "主干往回第 {} 个提交 {} 上",
-                note["behind"],
-                short(&note["commit"])
-            ),
+            Some(0) => format!("主干 {commit} 上"),
+            _ => format!("主干往回第 {} 个提交 {commit} 上", note["behind"]),
         };
         lines.push(format!("{at}有说明：{}", text.lines().next().unwrap_or("")));
     } else if let Some(e) = note["error"].as_str() {
         lines.push(format!("没能读主干上的说明：{e}"));
     }
-    for c in st["conflicts"].as_array().into_iter().flatten() {
-        lines.push(conflict_line(c));
-    }
+    lines.extend(items(&st["conflicts"]).map(conflict_line));
     let q = &st["queue"];
     if matches!(s(&q["state"]), "queued" | "asking" | "landing" | "waiting") {
         lines.push(format!("落地请求：{}", entry_line(q)));
@@ -295,10 +238,7 @@ pub(crate) fn work_text(r: &Value) -> String {
         "empty" => lines.push("这个目录已经和主干一样，改动已关闭。".to_string()),
         _ => {}
     }
-    let news: Vec<String> = r["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let news: Vec<String> = items(&r["events"])
         .filter(|e| {
             !matches!(
                 s(&e["kind"]),
@@ -323,16 +263,13 @@ pub(crate) fn work_text(r: &Value) -> String {
 pub(crate) fn land_text(v: &Value) -> String {
     let e = &v["entry"];
     match s(&e["state"]) {
-        "landed" if v["work"].is_null() => format!(
-            "已落地。但这个目录还没跟上主干：{}\n处理后运行 aigit sync",
-            s(&v["work_error"]["message"])
-        ),
+        "landed" if v["work"].is_null() => {
+            let why = s(&v["work_error"]["message"]);
+            format!("已落地。但这个目录还没跟上主干：{why}\n处理后运行 aigit sync")
+        }
         "landed" => {
-            let mut text = format!(
-                "已落地，主干现在是 {}。\n{}",
-                short(&v["work"]["main"]),
-                work_text(&v["work"])
-            );
+            let main = short(&v["work"]["main"]);
+            let mut text = format!("已落地，主干现在是 {main}。\n{}", work_text(&v["work"]));
             if let Some(line) = mirror_line(&v["mirror"]) {
                 text.push('\n');
                 text.push_str(&line);
@@ -340,45 +277,38 @@ pub(crate) fn land_text(v: &Value) -> String {
             text
         }
         "noop" => "这些内容已经在主干里，没有新的要落地。".to_string(),
-        "waiting" => format!(
-            "hook 说还要等：{}\n等的事办完后运行 aigit queue retry {}",
-            s(&e["detail"]["message"]),
-            e["entry"]
-        ),
+        "waiting" => waiting_text(e),
         _ => format!("已排队，第 {} 号。", e["entry"]),
     }
 }
 
+/// A queue entry the hook said to wait for, and what to do about it.
+pub(crate) fn waiting_text(e: &Value) -> String {
+    let why = s(&e["detail"]["message"]);
+    format!(
+        "hook 说还要等：{why}\n等的事办完后运行 aigit queue retry {}",
+        e["entry"]
+    )
+}
+
 pub(crate) fn show_text(r: &Value) -> String {
     let c = &r["change"];
-    let mut lines = vec![format!(
-        "改动 {}  “{}”  {}  {}",
-        s(&c["id"]),
-        s(&c["title"]),
-        s(&c["name"]),
-        if c["state"] == "open" {
-            "进行中"
-        } else {
-            "已关闭"
-        }
-    )];
-    for v in r["all_versions"].as_array().into_iter().flatten() {
-        let landed = r["landed"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|l| l["version"] == v["commit"]);
+    let (id, title, name) = (s(&c["id"]), s(&c["title"]), s(&c["name"]));
+    let state = if c["state"] == "open" {
+        "进行中"
+    } else {
+        "已关闭"
+    };
+    let mut lines = vec![format!("改动 {id}  “{title}”  {name}  {state}")];
+    for v in items(&r["all_versions"]) {
+        let landed = items(&r["landed"]).any(|l| l["version"] == v["commit"]);
+        let landed = if landed { "  [已落地]" } else { "" };
+        let (commit, base, name) = (s(&v["commit"]), short(&v["base"]), s(&v["name"]));
         lines.push(format!(
-            "  第 {} 版  {}  基线 {}  {}{}",
-            v["seq"],
-            s(&v["commit"]),
-            short(&v["base"]),
-            s(&v["name"]),
-            if landed { "  [已落地]" } else { "" }
+            "  第 {} 版  {commit}  基线 {base}  {name}{landed}",
+            v["seq"]
         ));
     }
-    for conflict in r["conflicts"].as_array().into_iter().flatten() {
-        lines.push(conflict_line(conflict));
-    }
+    lines.extend(items(&r["conflicts"]).map(conflict_line));
     lines.join("\n")
 }

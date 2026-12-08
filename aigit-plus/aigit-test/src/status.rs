@@ -2,12 +2,14 @@
 
 use crate::Result;
 use crate::config::Config;
+use crate::engine::describe_problem;
 use crate::git::{Repo, short_id};
-use crate::state::{BlockRecord, RunningInfo, StateDb, is_worker_locked};
+use crate::notify::TELL_KEY;
+use crate::state::{RunningInfo, StateDb, is_worker_locked};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PendingInfo {
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UntestedInfo {
     pub count: usize,
     pub commits: Vec<String>,
 }
@@ -34,21 +36,27 @@ pub struct FailureInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct MessageInfo {
+pub struct HeldInfo {
+    pub dir: Option<String>,
+    pub key: String,
+    pub todo: bool,
+    pub paths: Vec<String>,
+    pub text: String,
+    pub reason: String,
+    pub since: i64,
     pub block: String,
     pub commit: Option<String>,
     pub change: Option<String>,
-    pub dir: Option<String>,
-    pub reason: String,
-    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct AlertInfo {
+pub struct AlarmInfo {
+    pub kind: String,
+    pub text: String,
+    pub since: i64,
     pub block: String,
     pub subsequent_failures: u32,
     pub culprit_commit: Option<String>,
-    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,10 +69,10 @@ pub struct StatusReport {
     pub last_tested: Option<String>,
     pub last_passed: Option<String>,
     pub running: Option<RunningInfo>,
-    pub pending: PendingInfo,
+    pub untested: UntestedInfo,
     pub failures: Vec<FailureInfo>,
-    pub messages: Vec<MessageInfo>,
-    pub alerts: Vec<AlertInfo>,
+    pub held: Vec<HeldInfo>,
+    pub alarms: Vec<AlarmInfo>,
     pub notice: Option<String>,
 }
 
@@ -72,91 +80,52 @@ pub struct StatusReport {
 pub fn collect(repo: &Repo) -> Result<StatusReport> {
     let config = Config::load(repo)?;
     let configured = config.is_configured();
-    let installed = Config::is_installed(repo)?;
     let main = repo.main_commit()?;
     let db = StateDb::open_if_exists(&repo.state_dir)?;
+    let meta = |key| db.as_ref().map(|db| db.get_meta(key)).transpose();
+    let (last_tested, last_passed) = (
+        meta("last_tested")?.flatten(),
+        meta("last_passed")?.flatten(),
+    );
 
-    let last_tested = match &db {
-        Some(db) => db.get_meta("last_tested")?,
-        None => None,
-    };
-    let last_passed = match &db {
-        Some(db) => db.get_meta("last_passed")?,
-        None => None,
-    };
-
-    let locked = is_worker_locked(&repo.state_dir);
-    let running = if locked {
-        match &db {
-            Some(db) => db.get_running()?,
-            None => None,
-        }
-        .or_else(|| {
+    // Locked before the worker has said what it runs: it is starting.
+    let running = if is_worker_locked(&repo.state_dir) {
+        let said = db.as_ref().map(StateDb::get_running).transpose()?.flatten();
+        said.or_else(|| {
             Some(RunningInfo {
                 pid: 0,
                 commit: main.clone().unwrap_or_default(),
                 phase: "starting".to_string(),
                 block: String::new(),
-                started_at: crate::platform::now_secs(),
+                started_at: crate::now(),
             })
         })
     } else {
         None
     };
 
-    let pending = if configured {
-        compute_pending(
-            repo,
-            main.as_deref(),
-            last_tested.as_deref(),
-            running.as_ref(),
-        )?
-    } else {
-        PendingInfo {
-            count: 0,
-            commits: vec![],
+    // Not yet tested: what came after the commit under test, or else the
+    // one tested last; all of main's newest when that is not on its line.
+    let mut untested = UntestedInfo::default();
+    if configured && let Some(main) = &main {
+        let anchor = running
+            .as_ref()
+            .map(|r| r.commit.as_str())
+            .or(last_tested.as_deref());
+        untested.commits = match anchor {
+            Some(from) => repo.first_parent_chain(from, main)?,
+            None => None,
         }
-    };
+        .unwrap_or_else(|| vec![main.clone()]);
+        untested.count = untested.commits.len();
+    }
 
-    let blocks: Vec<BlockRecord> = match &db {
-        Some(db) => db.list_blocks()?,
-        None => vec![],
-    };
-    let (failures, messages, alerts) = collect_block_issues(blocks);
-
-    let notice = if !configured {
-        Some("没有配测试命令".to_string())
-    } else if main.is_none() {
-        Some("主干 refs/aigit/main 尚未初始化".to_string())
-    } else {
-        None
-    };
-
-    Ok(StatusReport {
-        ok: true,
-        configured,
-        installed,
-        mode: config.mode.as_str().to_string(),
-        main,
-        last_tested,
-        last_passed,
-        running,
-        pending,
-        failures,
-        messages,
-        alerts,
-        notice,
-    })
-}
-
-fn collect_block_issues(
-    blocks: Vec<BlockRecord>,
-) -> (Vec<FailureInfo>, Vec<MessageInfo>, Vec<AlertInfo>) {
-    let mut failures = Vec::new();
-    let mut messages = Vec::new();
-    let mut alerts = Vec::new();
-
-    for b in blocks {
+    let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
+    for b in db
+        .map(|db| db.list_blocks())
+        .transpose()?
+        .unwrap_or_default()
+    {
         if b.state == "failing" || b.state == "flaky" {
             let culprit = b.culprit_commit.as_ref().map(|c| CulpritInfo {
                 commit: c.clone(),
@@ -176,144 +145,130 @@ fn collect_block_issues(
                 updated_at: b.updated_at,
             });
         }
-        if let Some(text) = b.pending_message {
-            messages.push(MessageInfo {
+        if let Some(text) = b.held_text {
+            held.push(HeldInfo {
+                dir: b.culprit_dir.clone(),
+                key: TELL_KEY.to_string(),
+                todo: true,
+                paths: b.held_paths,
+                text,
+                reason: b.held_reason.unwrap_or_else(|| "unknown".to_string()),
+                since: b.held_since.unwrap_or(b.updated_at),
                 block: b.display_name.clone(),
                 commit: b.culprit_commit.clone(),
                 change: b.culprit_change.clone(),
-                dir: b.culprit_dir.clone(),
-                reason: b.pending_reason.unwrap_or_else(|| "unknown".to_string()),
-                text,
             });
         }
-        if let Some(message) = b.alert_message {
-            alerts.push(AlertInfo {
-                block: b.display_name.clone(),
+        if let Some(text) = b.alarm_text {
+            alarms.push(AlarmInfo {
+                kind: "failing".to_string(),
+                text,
+                since: b.alarm_since.unwrap_or(b.updated_at),
+                block: b.display_name,
                 subsequent_failures: b.subsequent_failures,
-                culprit_commit: b.culprit_commit.clone(),
-                message,
+                culprit_commit: b.culprit_commit,
             });
         }
     }
-    (failures, messages, alerts)
-}
 
-fn compute_pending(
-    repo: &Repo,
-    main: Option<&str>,
-    last_tested: Option<&str>,
-    running: Option<&RunningInfo>,
-) -> Result<PendingInfo> {
-    let Some(main) = main else {
-        return Ok(PendingInfo {
-            count: 0,
-            commits: vec![],
-        });
+    let notice = if !configured {
+        Some("没有配测试命令".to_string())
+    } else if main.is_none() {
+        Some("主干 refs/aigit/main 尚未初始化".to_string())
+    } else {
+        None
     };
-    let anchor = running.map(|r| r.commit.as_str()).or(last_tested);
-    let commits = match anchor {
-        None => vec![main.to_string()],
-        Some(from) if from == main => vec![],
-        Some(from) => match repo.first_parent_chain(from, main)? {
-            Some(list) => list,
-            None => vec![main.to_string()],
-        },
-    };
-    Ok(PendingInfo {
-        count: commits.len(),
-        commits,
+
+    Ok(StatusReport {
+        ok: true,
+        configured,
+        installed: repo.on_event(crate::NAME)?,
+        mode: config.mode.as_str().to_string(),
+        main,
+        last_tested,
+        last_passed,
+        running,
+        untested,
+        failures,
+        held,
+        alarms,
+        notice,
     })
 }
 
 /// Render human-readable Chinese status text.
 pub fn render_text(s: &StatusReport) -> String {
-    let mut lines = Vec::new();
     let inst = if s.installed {
         "已登记"
     } else {
         "未登记"
     };
-    lines.push(format!("aigit-test（模式：{}，onEvent：{}）", s.mode, inst));
+    let mut lines = vec![format!("aigit-test（模式：{}，onEvent：{}）", s.mode, inst)];
     if let Some(notice) = &s.notice {
         lines.push(format!("提示：{notice}"));
     }
-    let fmt_opt = |v: &Option<String>| v.as_deref().map(short_id).unwrap_or("无").to_string();
+    let short = |v: &Option<String>| v.as_deref().map_or("无", short_id).to_string();
     lines.push(format!(
         "主干：{}  上次测过：{}  上次通过：{}",
-        fmt_opt(&s.main),
-        fmt_opt(&s.last_tested),
-        fmt_opt(&s.last_passed)
+        short(&s.main),
+        short(&s.last_tested),
+        short(&s.last_passed)
     ));
-
-    if let Some(r) = &s.running {
-        lines.push(format!(
+    lines.push(match &s.running {
+        Some(r) => format!(
             "正在运行：{} 块 {}（提交 {}，pid {}）",
             r.phase,
             r.block,
             short_id(&r.commit),
             r.pid
-        ));
-    } else {
-        lines.push("正在运行：无".to_string());
-    }
-
-    if s.pending.count == 0 {
-        lines.push("攒着没测的落地：0".to_string());
-    } else {
+        ),
+        None => "正在运行：无".to_string(),
+    });
+    let mut untested = format!("攒着没测的落地：{}", s.untested.count);
+    if s.untested.count > 0 {
         let preview: Vec<&str> = s
-            .pending
+            .untested
             .commits
             .iter()
             .take(5)
             .map(|c| short_id(c))
             .collect();
-        lines.push(format!(
-            "攒着没测的落地：{}（{}）",
-            s.pending.count,
-            preview.join(", ")
-        ));
+        untested.push_str(&format!("（{}）", preview.join(", ")));
     }
+    lines.push(untested);
 
     if !s.failures.is_empty() {
         lines.push("已知的失败：".to_string());
-        for f in &s.failures {
-            if f.state == "flaky" {
-                lines.push(format!("  - {}：时好时坏（不怪任何落地）", f.block));
-            } else {
-                let mut row = format!("  - {}：失败", f.block);
-                if f.timed_out {
-                    row.push_str("（超时）");
-                }
-                if let Some(c) = &f.culprit {
-                    row.push_str(&format!("，源自 {}", short_id(&c.commit)));
-                    if let Some(ch) = &c.change {
-                        row.push_str(&format!("，改动 {}", short_id(ch)));
-                    }
-                    if let Some(dir) = &c.dir {
-                        row.push_str(&format!("，目录 {dir}"));
-                    }
-                }
-                if f.subsequent_failures > 0 {
-                    row.push_str(&format!("，之后又测了 {} 次仍失败", f.subsequent_failures));
-                }
-                lines.push(row);
-            }
-        }
     }
-
-    if !s.messages.is_empty() {
-        lines.push("待转告的话（未能送达 agent）：".to_string());
-        for m in &s.messages {
-            lines.push(format!("  - [{} / {}] {}", m.block, m.reason, m.text));
+    for f in &s.failures {
+        let culprit = f.culprit.as_ref();
+        let commit = culprit.map(|c| c.commit.as_str());
+        let mut row = format!(
+            "  - {}",
+            describe_problem(&f.block, &f.state, f.timed_out, commit)
+        );
+        if let Some(ch) = culprit.and_then(|c| c.change.as_deref()) {
+            row.push_str(&format!("，改动 {}", short_id(ch)));
         }
+        if let Some(dir) = culprit.and_then(|c| c.dir.as_deref()) {
+            row.push_str(&format!("，目录 {dir}"));
+        }
+        if f.subsequent_failures > 0 {
+            row.push_str(&format!("，之后又测了 {} 次仍失败", f.subsequent_failures));
+        }
+        lines.push(row);
     }
-
-    if !s.alerts.is_empty() {
+    if !s.held.is_empty() {
+        lines.push("还没交到 agent 手里的话：".to_string());
+    }
+    for m in &s.held {
+        lines.push(format!("  - [{} / {}] {}", m.block, m.reason, m.text));
+    }
+    if !s.alarms.is_empty() {
         lines.push("警报：".to_string());
-        for a in &s.alerts {
-            lines.push(format!("  - {}", a.message));
-        }
     }
-
+    for a in &s.alarms {
+        lines.push(format!("  - {}", a.text));
+    }
     lines.join("\n")
 }

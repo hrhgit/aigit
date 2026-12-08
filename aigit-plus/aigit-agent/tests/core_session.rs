@@ -1,6 +1,7 @@
 //! The end of a session (docs/plus/agent/README.md, "送话" and "一直不解决
-//! 就报警"): notes are dropped, nobody would read them; interrupts wait for
-//! the next session, with an alarm meanwhile.
+//! 就报警"): notes are dropped, nobody would read them; todos wait for
+//! the next session, with an alarm meanwhile, and are handed over at the end
+//! of a turn there, not at its start.
 
 mod common;
 
@@ -8,10 +9,9 @@ use common::{Scene, wait_for};
 use serde_json::Value;
 
 fn tell(scene: &Scene, dir: &str, args: &[&str]) -> Value {
-    let dir = scene.dir(dir);
-    let mut all = vec!["tell", "--dir", dir.to_str().unwrap()];
+    let mut all = vec!["tell"];
     all.extend_from_slice(args);
-    scene.agent(&scene.repo, &all)
+    scene.agent(&scene.dir(dir), &all)
 }
 
 fn alarm_kinds(status: &Value) -> Vec<String> {
@@ -23,8 +23,8 @@ fn alarm_kinds(status: &Value) -> Vec<String> {
         .collect()
 }
 
-fn pending(status: &Value) -> Vec<Value> {
-    status["pending"].as_array().unwrap().clone()
+fn held(status: &Value) -> Vec<Value> {
+    status["held"].as_array().unwrap().clone()
 }
 
 #[test]
@@ -39,18 +39,25 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
     tell(
         &scene,
         "a",
-        &["--key", "k", "--text", "aigit-bigfile：知道就行"],
+        &[
+            "--key",
+            "k",
+            "--path",
+            "src/lib.rs",
+            "--text",
+            "aigit-bigfile：知道就行",
+        ],
     );
     // The turn ends, the commit lands; the notes cannot be said there.
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
-    // "Landed", the plugin's note, and maybe "main brought in": all notes.
-    let before = pending(&scene.agent_status("a"));
-    assert!(before.len() >= 2, "{before:?}");
-    assert!(before.iter().all(|p| p["interrupt"] == false), "{before:?}");
+    // The plugin's note waits for a change of its file. Landing says nothing.
+    let before = held(&scene.agent_status("a"));
+    assert!(!before.is_empty(), "{before:?}");
+    assert!(before.iter().all(|p| p["todo"] == false), "{before:?}");
     scene.session_end("a", "s1");
     let status = scene.agent_status("a");
-    assert!(pending(&status).is_empty(), "{status}");
+    assert!(held(&status).is_empty(), "{status}");
     assert!(alarm_kinds(&status).is_empty(), "{status}");
     // The next session hears only the reminder.
     let said = Scene::said(&scene.session_start("a", "s2"));
@@ -60,37 +67,49 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
 }
 
 #[test]
-fn session_ended_with_an_interrupt_alarms_and_hands_it_over_next_session() {
-    let scene = Scene::new("end-interrupt", &["a"]);
+fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session() {
+    let scene = Scene::new("end-todo", &["a"]);
     scene.session_start("a", "s1");
+    tell(
+        &scene,
+        "a",
+        &["--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
+    );
     tell(
         &scene,
         "a",
         &[
             "--key",
-            "t",
-            "--interrupt",
+            "n",
+            "--path",
+            "f.txt",
             "--text",
-            "aigit-test：主干坏了",
+            "aigit-bigfile：知道就行",
         ],
-    );
-    tell(
-        &scene,
-        "a",
-        &["--key", "n", "--text", "aigit-bigfile：知道就行"],
     );
     scene.session_end("a", "s1");
     let status = scene.agent_status("a");
     assert_eq!(alarm_kinds(&status), ["session_ended"], "{status}");
     let text = status["alarms"][0]["text"].as_str().unwrap();
-    assert!(text.contains("打断"), "{text}");
-    let left = pending(&status);
+    assert!(text.contains("要它办的事"), "{text}");
+    let left = held(&status);
     assert_eq!(left.len(), 1, "{status}");
-    assert_eq!(left[0]["interrupt"], true);
+    assert_eq!(left[0]["todo"], true);
+    // The new session starts with the reminder only.
     let said = Scene::said(&scene.session_start("a", "s2"));
-    assert!(said.contains("aigit 转交：aigit-test：主干坏了"), "{said}");
-    assert!(!said.contains("知道就行"), "{said}");
+    assert!(said.contains("git commit"), "{said}");
+    assert!(
+        !said.contains("主干坏了") && !said.contains("知道就行"),
+        "{said}"
+    );
     assert!(alarm_kinds(&scene.agent_status("a")).is_empty());
+    // Not touched in the turn: handed over at its end.
+    let answer = scene.stop("a", "s2", None, false);
+    assert_eq!(
+        Scene::said(&answer),
+        "aigit 转交：aigit-test：主干坏了",
+        "{answer}"
+    );
 }
 
 #[test]
@@ -106,7 +125,14 @@ fn notes_after_the_session_ended_are_not_kept() {
     let told = tell(
         &scene,
         "a",
-        &["--key", "n", "--text", "aigit-bigfile：知道就行"],
+        &[
+            "--key",
+            "n",
+            "--path",
+            "f.txt",
+            "--text",
+            "aigit-bigfile：知道就行",
+        ],
     );
     assert_eq!(told["waiting"], false, "{told}");
     // The landing's result comes in through the event reader: "landed" is
@@ -115,34 +141,44 @@ fn notes_after_the_session_ended_are_not_kept() {
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("a marked", || scene.state("a")["stirred"].is_u64());
     let status = scene.agent_status("a");
-    assert!(pending(&status).is_empty(), "{status}");
+    assert!(held(&status).is_empty(), "{status}");
     assert!(status["landing"].as_array().unwrap().is_empty(), "{status}");
     assert!(alarm_kinds(&status).is_empty(), "{status}");
-    // An interrupt is kept.
+    // A todo is kept.
     let told = tell(
         &scene,
         "a",
-        &[
-            "--key",
-            "t",
-            "--interrupt",
-            "--text",
-            "aigit-test：主干坏了",
-        ],
+        &["--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
     );
     assert_eq!(told["waiting"], true, "{told}");
-    // A new session: handed over, and notes are kept again.
+    // A new session: only the reminder at its start, and notes are kept again.
     let said = Scene::said(&scene.session_start("a", "s2"));
-    assert!(said.contains("aigit-test：主干坏了"), "{said}");
+    assert!(said.contains("git commit"), "{said}");
     assert!(
-        !said.contains("进了主干") && !said.contains("知道就行"),
+        !said.contains("主干坏了") && !said.contains("知道就行"),
         "{said}"
     );
     let told = tell(
         &scene,
         "a",
-        &["--key", "m", "--text", "aigit-bigfile：又一条"],
+        &[
+            "--key",
+            "m",
+            "--path",
+            "f.txt",
+            "--text",
+            "aigit-bigfile：又一条",
+        ],
     );
     assert_eq!(told["waiting"], true, "{told}");
-    assert!(Scene::said(&scene.read("a", "s2")).contains("又一条"));
+    let said = Scene::said(&scene.edit("a", "s2", "f.txt", "changed\n"));
+    assert!(
+        said.contains("又一条") && !said.contains("主干坏了"),
+        "{said}"
+    );
+    let answer = scene.stop("a", "s2", None, false);
+    assert!(
+        Scene::said(&answer).contains("aigit-test：主干坏了"),
+        "{answer}"
+    );
 }

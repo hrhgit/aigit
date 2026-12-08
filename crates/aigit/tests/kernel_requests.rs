@@ -69,20 +69,25 @@ fn request_id_reuse_with_different_content_is_rejected() {
             .contains("reuse-me")
     );
 
-    // A read does not save an answer under its request id.
+    // A read does not save an answer under its request id: reusing that id for
+    // another request succeeds instead of reporting request_reused.
     let read = lab.request(json!({
         "op": "queue", "all": true, "request_id": "read-only"
     }));
     assert_eq!(read.code, 0, "{}", read.out);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let saved: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM requests WHERE id='read-only'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(saved, 0);
+    let reuse = lab.request(json!({
+        "op": "enqueue", "change": entry["change"], "version": version,
+        "message": "after read", "request_id": "read-only"
+    }));
+    assert_eq!(reuse.code, 0, "{}", reuse.out);
+    assert_ne!(reuse.json["error"], "request_reused");
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
 }
 
 #[test]
@@ -94,11 +99,8 @@ fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
         CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);",
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO requests VALUES('old', '{}', ?1)",
-        [aigit_core::store::now()],
-    )
-    .unwrap();
+    db.execute("INSERT INTO requests VALUES('old', '{}', ?1)", [unix_now()])
+        .unwrap();
     drop(db);
     let refused = lab.request(json!({"op": "cancel", "entry": 1, "request_id": "old"}));
     assert_eq!(refused.json["error"], "request_unknown", "{}", refused.out);
@@ -123,14 +125,17 @@ fn requests_with_same_id_serialize_before_the_operation() {
             lab.run(
                 &lab.repo(),
                 &["request"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
                 Some(&first.to_string()),
             )
         });
         let until = Instant::now() + Duration::from_secs(30);
         while !gate.join("reached").exists() {
             assert!(
-                Instant::now() < until,
+                !first_run.is_finished() && Instant::now() < until,
                 "timed out waiting for the first request"
             );
             std::thread::sleep(Duration::from_millis(10));
@@ -242,7 +247,7 @@ fn request_answers_older_than_seven_days_are_replaced() {
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
     db.execute(
         "UPDATE requests SET time=?1 WHERE id='expires'",
-        [aigit_core::store::now() - 7 * 86400 - 1],
+        [unix_now() - 7 * 86400 - 1],
     )
     .unwrap();
     drop(db);
@@ -253,16 +258,14 @@ fn request_answers_older_than_seven_days_are_replaced() {
     }));
     assert_eq!(replay.code, 0, "{}", replay.out);
     assert_ne!(replay.json["error"], "request_reused");
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let (time, digest): (i64, String) = db
-        .query_row(
-            "SELECT time, digest FROM requests WHERE id='expires'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert!(time >= aigit_core::store::now() - 1);
-    assert_eq!(digest.len(), 40);
+    // The refreshed record now carries a digest, so reusing the same id with
+    // different content is rejected.
+    let conflict = lab.request(json!({
+        "op": "enqueue", "change": entry["change"], "version": version,
+        "message": "other", "request_id": "expires"
+    }));
+    assert_ne!(conflict.code, 0, "{}", conflict.out);
+    assert_eq!(conflict.json["error"], "request_reused", "{}", conflict.out);
 }
 
 #[test]

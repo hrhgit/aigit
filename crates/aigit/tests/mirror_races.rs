@@ -219,13 +219,7 @@ fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
         said.display()
     );
     let hook = repo.join(".git/hooks/post-merge");
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_exec(&hook, &script);
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.quiet(&w1, &["land", "--no-wait"]);
     let r = lab.run(&repo, &["queue", "run"], &[], None);
@@ -273,6 +267,10 @@ fn a_branch_brought_forward_meanwhile_is_not_taken_for_one_put_back() {
         lab.wait_until("the command to have begun to look", || {
             gate.join("reached").exists() || looking.is_finished()
         });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point look was never reached"
+        );
         let running = s.spawn(|| lab.run(&repo, &["queue", "run"], &[], None));
         lab.wait_until("the landing", || {
             lab.main() != start || running.is_finished()
@@ -308,13 +306,7 @@ fn a_slow_hook_on_the_branch_does_not_hold_up_landings() {
         go.display()
     );
     let hook = repo.join(".git/hooks/post-merge");
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::write_exec(&hook, &script);
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     let first = lab.main();
@@ -361,6 +353,10 @@ fn a_command_leaves_the_branch_alone_while_the_runner_brings_it_along() {
         lab.wait_until("the runner to be about to note the branch", || {
             gate.join("reached").exists() || running.is_finished()
         });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point seen was never reached"
+        );
         let landed = lab.main();
         assert_ne!(landed, first);
         lab.git(&repo, &["update-ref", MAIN, &first, &landed]);

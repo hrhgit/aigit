@@ -1,14 +1,11 @@
 //! `aigit-bigfile`：大文件和热点文件。
 
 use aigit_bigfile::git::Repo;
-use aigit_bigfile::{Result, config::Config, events, rules, status, task};
+use aigit_bigfile::{NAME, Result, config::Config, events, rules, status, task};
+use aigit_plugin_kit::Global;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
-use std::path::PathBuf;
-
-/// 本插件在 `aigit.onEvent` 里的名字。
-const NAME: &str = "bigfile";
 
 #[derive(Parser)]
 #[command(
@@ -17,13 +14,8 @@ const NAME: &str = "bigfile";
     about = "大文件和热点文件：给规范、提醒 agent、列热点、出拆分任务"
 )]
 struct Cli {
-    /// 在这个目录里运行
-    #[arg(short = 'C', global = true, value_name = "目录")]
-    dir: Option<PathBuf>,
-
-    /// 输出 JSON
-    #[arg(long, global = true)]
-    json: bool,
+    #[command(flatten)]
+    global: Global,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -51,81 +43,44 @@ enum Cmd {
 
 fn main() {
     let cli = Cli::parse();
-    let as_json = cli.json;
-    match dispatch(cli) {
-        Ok(()) => {}
-        Err(e) => {
-            if as_json {
-                println!("{}", e.to_json());
-            } else {
-                eprintln!("aigit-bigfile：{}", e.message);
-            }
-            std::process::exit(1);
-        }
+    if let Err(e) = dispatch(&cli) {
+        cli.global.fail("aigit-bigfile", &e, 1);
     }
 }
 
-fn dispatch(cli: Cli) -> Result<()> {
-    let start = match &cli.dir {
-        Some(d) => d.clone(),
-        None => std::env::current_dir()?,
-    };
-    let repo = Repo::discover(&start)?;
-    match cli.cmd {
+fn dispatch(cli: &Cli) -> Result<()> {
+    let repo = Repo::discover(&cli.global.start()?)?;
+    // 每条命令给出 JSON 和给人看的文字，按 `--json` 打印其中一个。
+    let (json, text) = match &cli.cmd {
         Cmd::Rules => {
             let text = rules::text(&Config::load(&repo)?);
-            if cli.json {
-                println!("{}", json!({"ok": true, "text": text}));
-            } else {
-                println!("{text}");
-            }
+            (json!({"ok": true, "text": text}), text)
         }
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
-            let listed = status::installed(&repo)?;
-            let changed = on != listed;
-            if changed && on {
-                repo.ok(&["config", "--add", "aigit.onEvent", NAME])?;
-            } else if changed {
-                repo.ok(&[
-                    "config",
-                    "--unset-all",
-                    "aigit.onEvent",
-                    &format!("^{NAME}$"),
-                ])?;
-            }
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({"ok": true, "installed": on, "changed": changed})
-                );
-            } else if on {
-                println!("aigit-bigfile：已登记到 aigit.onEvent，agent 把文件撑过上限时会提醒它");
+            let text = if on {
+                "aigit-bigfile：已登记到 aigit.onEvent，agent 把文件撑过上限时会提醒它"
             } else {
-                println!("aigit-bigfile：已从 aigit.onEvent 撤掉登记");
-            }
+                "aigit-bigfile：已从 aigit.onEvent 撤掉登记"
+            };
+            (repo.set_on_event(NAME, on)?, text.to_string())
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;
-            if cli.json {
-                println!("{report}");
-            } else {
-                println!("{}", status::render(&report));
-            }
+            let text = status::render(&report);
+            (report, text)
         }
         Cmd::Task { path } => {
-            let t = task::collect(&repo, &path)?;
-            if cli.json {
-                println!("{t}");
-            } else {
-                println!("{}", task::render(&t));
-            }
+            let t = task::collect(&repo, path)?;
+            let text = task::render(&t);
+            (t, text)
         }
         Cmd::OnEvent => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
-            events::handle(&repo, &input)?;
+            return events::handle(&repo, &input);
         }
-    }
+    };
+    cli.global.say(json, text);
     Ok(())
 }

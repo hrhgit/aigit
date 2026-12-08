@@ -1,0 +1,18 @@
+//! aigit-crosscheck：提前发现不碰同一个文件的冲突。
+//!
+//! 只经 `aigit` / `git` 命令和 JSON 和 aigit 来往。设计见 `docs/plus/crosscheck-conflict.md`。
+
+pub mod aigit;
+pub mod check;
+pub mod diff;
+pub mod git;
+pub mod main_uses;
+pub mod names;
+pub mod report;
+pub mod state;
+pub mod unique;
+
+pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
+
+/// 本插件在 `aigit.onEvent` 里的名字。
+pub const NAME: &str = "crosscheck";

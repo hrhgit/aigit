@@ -72,10 +72,9 @@ fn commit_with_clean_directory_lands_that_commit() {
         &["log", "-1", "--format=%s", "refs/aigit/main"],
     );
     assert_eq!(subject, "make x four");
-    // The next hook says it got there, as a note.
-    let said = Scene::said(&scene.read("a", "s1"));
-    assert!(said.contains("刚才的提交已经进了主干"), "{said}");
-    assert!(!said.contains("改动") && !said.contains("版本") && !said.contains("队列"));
+    // Getting there is not news: nothing is said, nothing waits.
+    assert!(Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 44; }\n")).is_empty());
+    assert_eq!(scene.agent_status("a")["held"], serde_json::json!([]));
 }
 
 #[test]
@@ -107,7 +106,7 @@ fn passing_check_lands_the_unchanged_version() {
     assert!(scene.queue().is_empty());
     let said = Scene::said(&scene.bash("a", "s1", "cd . && cargo test --workspace"));
     assert_eq!(newest(&scene).expect("asked").0, version);
-    assert!(said.contains("刚才通过检查的修改"), "{said}");
+    assert!(said.is_empty(), "asking to land says nothing: {said}");
 }
 
 #[test]

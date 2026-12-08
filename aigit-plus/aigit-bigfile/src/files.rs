@@ -1,7 +1,8 @@
 //! 哪些文件跳过，数行，过没过线。
 
 use crate::config::{Config, Limits};
-use crate::glob;
+use crate::git::Repo;
+use crate::{Result, glob};
 
 /// 锁文件：工具生成、不该手改的那种。
 const LOCK_NAMES: [&str; 5] = [
@@ -30,6 +31,15 @@ pub fn count_lines(data: &[u8]) -> Option<u64> {
     let newlines = data.iter().filter(|&&b| b == b'\n').count() as u64;
     let partial = u64::from(data.last().is_some_and(|&b| b != b'\n'));
     Some(newlines + partial)
+}
+
+/// 成批读对象、数行，按顺序给回；读不到或二进制的是 `None`。
+pub fn line_counts(repo: &Repo, oids: &[String]) -> Result<Vec<Option<u64>>> {
+    let blobs = repo.blobs(oids)?;
+    Ok(blobs
+        .iter()
+        .map(|b| b.as_deref().and_then(count_lines))
+        .collect())
 }
 
 /// 过了哪条线。

@@ -1,8 +1,10 @@
 //! What the agent is told. Only git and code: no aigit commands to run, and
-//! none of the words "改动", "版本", "队列". An interrupt starts by saying
+//! none of the words "改动", "版本", "队列". A todo starts by saying
 //! it is aigit speaking and holds only facts and requests from these
 //! templates; anything quoted from elsewhere goes into a note marked as
 //! quoted material.
+
+use super::word::Word;
 
 /// The most files named in one sentence.
 const MAX_FILES: usize = 12;
@@ -22,9 +24,7 @@ pub fn files(paths: &[String]) -> String {
 
 const MERGE: &str = "请先提交手上的修改，再运行 `git merge aigit/main` 把冲突解掉。";
 
-pub fn session_start() -> String {
-    "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次。".into()
-}
+pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次。";
 
 pub fn main_conflict(paths: &[String]) -> String {
     format!("主干有新内容，和你改的 {} 冲突。{MERGE}", files(paths))
@@ -37,13 +37,6 @@ pub fn main_conflict_again(paths: &[String]) -> String {
     )
 }
 
-pub fn deny(paths: &[String]) -> String {
-    format!(
-        "aigit：{} 正和主干的新内容冲突，现在改它，冲突只会更难解。{MERGE}这条只说一次，接着做你的事；再改一次就放行。",
-        files(paths)
-    )
-}
-
 pub fn peer(paths: &[String]) -> String {
     format!(
         "另一个工作目录也在改 {}，它还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。",
@@ -51,11 +44,20 @@ pub fn peer(paths: &[String]) -> String {
     )
 }
 
+/// Placeholder replaced with the formatted list of files when a word is
+/// phrased for the files touched at delivery time.
+pub const FILES: &str = "{files}";
+
+/// Fill a per-file template (`{files}`) with `paths`.
+pub fn fill(template: &str, paths: &[String]) -> String {
+    template.replace(FILES, &files(paths))
+}
+
+pub const CAUGHT_UP_TEMPLATE: &str =
+    "{files} 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
+
 pub fn caught_up(paths: &[String]) -> String {
-    format!(
-        "主干刚并进你的目录，{} 变了，改之前请重新读一下。",
-        files(paths)
-    )
+    fill(CAUGHT_UP_TEMPLATE, paths)
 }
 
 /// Main was put back with git, and this directory still has what was
@@ -77,14 +79,6 @@ fn by(signal: &str) -> &'static str {
         "turn_end" => "上一轮的修改",
         _ => "前面的修改",
     }
-}
-
-pub fn landed(signal: &str) -> String {
-    format!("{}已经进了主干（`aigit/main`）。", by(signal))
-}
-
-pub fn landing(signal: &str) -> String {
-    format!("{}正在合进主干。", by(signal))
 }
 
 pub fn not_landed(signal: &str) -> String {
@@ -113,6 +107,27 @@ pub fn land_message(dir: &str, files: &[String]) -> String {
     }
 }
 
+/// Added to words said for files that changed again after they were
+/// worked out, when whoever said them did not look again in time.
+pub const MAYBE_STALE: &str = "（这句话是按你前面某一步的文件说的，之后文件又变了，说这话的插件还没重新核对，可能已经过时。）";
+/// The same, for words about main, which has moved on since.
+pub const MAYBE_STALE_MAIN: &str = "（这句话是按主干先前的样子说的，之后主干又有了新的提交，说这话的插件还没核对完，可能已经过时。）";
+/// The same, for words their teller started checking again.
+pub const MAYBE_STALE_CHECKING: &str =
+    "（说这话的插件在重新核对这句话，还没核对完，可能已经过时。）";
+
+/// What to add to a word said after waiting in vain for its teller: the
+/// check it never finished, else what the word was worked out from.
+pub fn maybe_stale(word: &Word) -> &'static str {
+    if word.checking.is_some() {
+        MAYBE_STALE_CHECKING
+    } else if word.version.is_some() {
+        MAYBE_STALE
+    } else {
+        MAYBE_STALE_MAIN
+    }
+}
+
 /// Words from elsewhere (a reason given by another program), as material.
 pub fn quoted(text: &str) -> String {
     let text: String = text.chars().take(2000).collect();
@@ -126,12 +141,11 @@ pub fn alarm_conflict(paths: &[String], count: u32) -> String {
     )
 }
 
-pub fn alarm_session_ended() -> String {
-    "会话已经结束，还有没进主干的修改或没交给它的打断".into()
-}
+pub const ALARM_SESSION_ENDED: &str =
+    "会话已经结束，还有没进主干的修改、和主干的冲突或没说出去的要它办的事";
 
 pub fn alarm_waiting(secs: u64) -> String {
-    format!("有话等了 {} 分钟还没能交给 agent", secs / 60)
+    format!("有要它办的事等了 {} 分钟还没能交给 agent", secs / 60)
 }
 
 /// Things to say at one moment, merged into one message. Each line is
@@ -139,39 +153,32 @@ pub fn alarm_waiting(secs: u64) -> String {
 /// another plugin, and notes.
 #[derive(Clone, Debug, Default)]
 pub struct Message {
-    /// Requests: something the agent has to stop and do.
-    pub interrupts: Vec<String>,
+    /// Todos: something the agent has to do.
+    pub todos: Vec<String>,
     /// Things to know.
     pub notes: Vec<String>,
 }
 
 impl Message {
     pub fn is_empty(&self) -> bool {
-        self.interrupts.is_empty() && self.notes.is_empty()
+        self.todos.is_empty() && self.notes.is_empty()
     }
 
-    /// aigit's own request.
-    pub fn interrupt(&mut self, text: &str) {
-        self.interrupts.push(format!("aigit：{text}"));
+    /// Add a line: a request (`todo`) or a note, aigit's own or one another
+    /// plugin asked aigit to pass on (`relayed`).
+    pub fn add(&mut self, todo: bool, relayed: bool, text: &str) {
+        match (todo, relayed) {
+            (true, false) => self.todos.push(format!("aigit：{text}")),
+            (true, true) => self.todos.push(format!("aigit 转交：{text}")),
+            (false, false) => self.notes.push(format!("（aigit 附注）{text}")),
+            (false, true) => self.notes.push(format!("（aigit 转交）{text}")),
+        }
     }
 
-    /// A request another plugin asked aigit to pass on.
-    pub fn relay_interrupt(&mut self, text: &str) {
-        self.interrupts.push(format!("aigit 转交：{text}"));
-    }
-
-    pub fn note(&mut self, text: &str) {
-        self.notes.push(format!("（aigit 附注）{text}"));
-    }
-
-    pub fn relay_note(&mut self, text: &str) {
-        self.notes.push(format!("（aigit 转交）{text}"));
-    }
-
-    /// Interrupts first, then notes.
+    /// Todos first, then notes.
     pub fn text(&self) -> String {
         let lines: Vec<&str> = self
-            .interrupts
+            .todos
             .iter()
             .chain(&self.notes)
             .map(String::as_str)

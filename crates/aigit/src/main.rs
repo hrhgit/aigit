@@ -20,7 +20,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use text::{
-    change_line, dirs_text, entry_line, event_line, land_text, s, short, show_text, work_text,
+    change_line, dirs_text, entry_line, event_line, land_text, lines_or, s, short, show_text,
+    work_text,
 };
 use workdir::{Outcome, WorkDir, ask};
 
@@ -193,6 +194,12 @@ fn out(value: Value, text: impl Into<String>) -> Result<Out> {
         text: text.into(),
         code: 0,
     })
+}
+
+/// An answer, with the words for people made from it.
+fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
+    let text = words(&value);
+    out(value, text)
 }
 
 fn main() {
@@ -383,13 +390,13 @@ fn run(
             let branch = &store.main_branch;
             let mut text =
                 format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
-            if let Some(note) = &hook.note {
+            if let Some(note) = hook["why"].as_str() {
                 text.push('\n');
                 text.push_str(note);
             }
             // `main` is the branch, as it always was; `ref` is where main is kept.
             out(
-                json!({"main": branch, "ref": MAIN, "dir": data, "main_hook": hook.to_json()}),
+                json!({"main": branch, "ref": MAIN, "dir": data, "main_hook": hook}),
                 text,
             )
         }
@@ -414,10 +421,8 @@ fn run(
             let branch = format!("aigit/{name}");
             let main = store.reconcile()?;
             let target = path.to_string_lossy().into_owned();
-            store
-                .git
-                .at(&dir)
-                .run(&["worktree", "add", "-q", "-b", &branch, &target, &main])?;
+            let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
+            store.git.at(&dir).run(&add)?;
             let target = store.git.at(&path).run(&["rev-parse", "--show-toplevel"])?;
             // A work directory of ours from the start: main is brought into it
             // as it moves.
@@ -433,8 +438,7 @@ fn run(
             let force = describe(&mut wd, &d)?;
             let mut r = workdir::sync(store, &mut wd, markers, force)?;
             r["mirror"] = mirror::state(store)?;
-            let text = work_text(&r);
-            out(r, text)
+            told(r, work_text)
         }
         Cmd::Land {
             message,
@@ -492,8 +496,7 @@ fn run(
             let main = r["main"].as_str().map(str::to_string);
             r["main_note"] = notes::on_main(store, main.as_deref())
                 .unwrap_or_else(|e| json!({"error": e.message}));
-            let text = work_text(&r);
-            out(r, text)
+            told(r, work_text)
         }
         Cmd::New { title } => {
             let store = center()?;
@@ -526,8 +529,7 @@ fn run(
             let force = describe(&mut wd, &d)?;
             let mut r = workdir::publish_only(store, &mut wd, force, &paths, &dir)?;
             r["mirror"] = mirror::state(store)?;
-            let text = work_text(&r);
-            out(r, text)
+            told(r, work_text)
         }
         Cmd::Events {
             since,
@@ -554,17 +556,7 @@ fn run(
             let store = center()?;
             store.reconcile()?;
             let r = ask(store, json!({"op": "changes", "all": all}))?;
-            let lines: Vec<String> = r["changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(change_line)
-                .collect();
-            let text = if lines.is_empty() {
-                "没有进行中的改动".to_string()
-            } else {
-                lines.join("\n")
-            };
+            let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
@@ -572,25 +564,14 @@ fn run(
             store.reconcile()?;
             let mut r = ask(store, json!({"op": "show", "id": id}))?;
             workdir::tell_gone(store, &mut r);
-            let text = show_text(&r);
-            out(r, text)
+            told(r, show_text)
         }
         Cmd::Queue { cmd } => {
             let store = center()?;
             match cmd {
                 QueueCmd::Ls { all } => {
                     let r = ask(store, json!({"op": "queue", "all": all}))?;
-                    let lines: Vec<String> = r["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(entry_line)
-                        .collect();
-                    let text = if lines.is_empty() {
-                        "队列是空的".to_string()
-                    } else {
-                        lines.join("\n")
-                    };
+                    let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
                 }
                 QueueCmd::Run => {
@@ -637,8 +618,7 @@ fn run(
                 }
                 QueueCmd::Retry { entry } => {
                     let r = ask(store, json!({"op": "retry", "entry": entry}))?;
-                    let text = entry_line(&r);
-                    out(r, text)
+                    told(r, entry_line)
                 }
                 QueueCmd::Cancel { entry } => {
                     let value = ask(store, json!({"op": "cancel", "entry": entry}))?;
@@ -654,28 +634,22 @@ fn run(
         Cmd::Dirs => {
             let store = center()?;
             let r = mirror::dirs(store)?;
-            let text = dirs_text(&r);
-            out(r, text)
+            told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => {
             let store = center()?;
             match cmd {
                 PluginCmd::Ls => {
                     let r = plugin::list(store)?;
-                    let text = plugin::list_text(&r);
-                    out(r, text)
+                    told(r, plugin::list_text)
                 }
                 PluginCmd::Run => {
                     let r = plugin::run(store)?;
                     let text = if r["running"] == true {
                         "已经有一个程序在送事件".to_string()
                     } else {
-                        let told = r["told"].as_object();
-                        let sum: u64 = told
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|(_, n)| n.as_u64())
-                            .sum();
+                        let told = r["told"].as_object().into_iter().flatten();
+                        let sum: u64 = told.filter_map(|(_, n)| n.as_u64()).sum();
                         format!("交出了 {sum} 个事件")
                     };
                     out(r, text)

@@ -1,5 +1,4 @@
 //! Catching idle work directories up with main, and reporting work-directory state.
-use super::state::Merging;
 use super::{Outcome, WorkDir, ask, strings, text};
 use aigit_core::error::Result;
 use aigit_core::store::{MAIN, Store, test_pause};
@@ -57,10 +56,7 @@ pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
         Err(e) if e.code == "changed" => return Ok(false),
         other => other?,
     }
-    wd.state.merging = Some(Merging {
-        main,
-        head: wd.head()?,
-    });
+    wd.merging_in(main)?;
     wd.state.caught_up_from.get_or_insert(base);
     wd.save()?;
     wd.finalize(store, &merged)?;
@@ -87,9 +83,11 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
     }
     if let Some(change) = &change {
         status = ask(store, json!({"op": "status", "change": change}))?;
+        // A report that does not read (`publish`) waits on nothing: it shows
+        // the events already on the disk, and the reading one the rest.
         let ev = ask(
             store,
-            json!({"op": "events", "since": wd.state.cursor, "change": change, "limit": 200}),
+            json!({"op": "events", "since": wd.state.cursor, "change": change, "limit": 200, "on_disk": !read}),
         )?;
         events = ev["events"].as_array().cloned().unwrap_or_default();
         events.retain(|e| e["kind"] != "main_advanced");
@@ -104,7 +102,8 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
     // Landings main was put back from with git that this directory took in
     // (HEAD, or a main it is part way through taking in): its next landing
     // brings them back.
-    let mut heads = vec![wd.head()?];
+    let head = wd.head()?;
+    let mut heads = vec![head.clone()];
     heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
     let carried = aigit_core::dropped::carried(store, &heads, &main)?;
     Ok(json!({
@@ -112,6 +111,8 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "branch": wd.branch()?,
         "main": main,
         "base": base,
+        // The commit HEAD is at: a plugin reads it here instead of asking git.
+        "head": head,
         "behind": base != main,
         "merged": out.merged,
         "caught_up_from": caught_up_from,

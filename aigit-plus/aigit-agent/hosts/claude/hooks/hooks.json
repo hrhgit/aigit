@@ -52,6 +52,9 @@
         ]
       }
     ],
+    "SubagentStop": [
+      {"hooks": [{"type": "command", "command": "aigit-agent hook claude SubagentStop"}]}
+    ],
     "Stop": [
       {
         "hooks": [

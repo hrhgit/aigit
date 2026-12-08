@@ -38,7 +38,7 @@ fn only_the_later_change_hears_of_a_conflict_between_two_unlanded_ones() {
     assert!(said.contains("另一个工作目录也在改 `f.txt`"), "{said}");
     assert!(
         said.starts_with("（aigit 附注）"),
-        "a note, not an interrupt: {said}"
+        "a note, not a todo: {said}"
     );
     no_kernel_words(&said);
     // The one that started first is not told, even when it writes the file.
@@ -47,47 +47,55 @@ fn only_the_later_change_hears_of_a_conflict_between_two_unlanded_ones() {
     // Said once.
     let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n"));
     assert!(!said.contains("另一个工作目录"), "{said}");
-    // Not an interrupt: the end of the turn does not keep it going for this.
+    // A note: the end of the turn does not keep it going for this.
     assert!(scene.stop("b", "sb", None, false).is_null());
 }
 
 #[test]
-fn conflict_with_main_interrupts_blocks_landing_counts_and_alarms() {
+fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     let scene = conflicted();
-    let said = Scene::said(&scene.read("b", "sb"));
-    // The read itself records nothing; the next write (in the same place,
-    // so not a landing moment) sees the conflict.
-    assert!(said.is_empty(), "{said}");
-    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "g-b\n"));
+    // Nothing is refused or said before a tool runs.
+    assert!(scene.pre_edit("b", "sb", "f.txt").is_null());
+    // Reading, or changing another file, does not say it.
+    assert!(Scene::said(&scene.read("b", "sb")).is_empty());
+    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b\n")).is_empty());
+    let entries = scene.queue().len();
+    // Landing moment 1: the turn ends. No landing; the conflict, never
+    // said, keeps the turn going.
+    let answer = scene.stop("b", "sb", Some(0), false);
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let said = Scene::said(&answer);
     assert!(
         said.starts_with("aigit：主干有新内容，和你改的 `f.txt` 冲突"),
         "{said}"
     );
     assert!(said.contains("git merge aigit/main"), "{said}");
     no_kernel_words(&said);
-    let entries = scene.queue().len();
-    // Landing moment 1: the turn ends. No landing; reminded.
-    let answer = scene.stop("b", "sb", Some(0), false);
-    assert_eq!(answer["decision"], "block", "{answer}");
-    assert!(Scene::said(&answer).contains("还和主干冲突"), "{answer}");
     assert_eq!(scene.queue().len(), entries, "not asked to land");
     assert!(alarm_kinds(&scene, "b").is_empty());
+    // Said: changing the file does not say it again.
+    assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n")).is_empty());
     // Landing moments 2 and 3 (the second turn end was itself kept going).
     assert!(scene.stop("b", "sb", Some(0), true).is_null());
     assert!(alarm_kinds(&scene, "b").is_empty());
-    scene.bash("b", "sb", "cargo test");
+    assert!(Scene::said(&scene.bash("b", "sb", "cargo test")).is_empty());
     let status = scene.agent_status("b");
     assert_eq!(status["blocked"], 3, "{status}");
     assert_eq!(status["main_conflict"]["count"], 3, "{status}");
     assert_eq!(alarm_kinds(&scene, "b"), ["conflict"]);
     assert_eq!(scene.queue().len(), entries, "never asked to land");
-    // Still there at the next moment: reminded, not alarmed twice.
-    scene.stop("b", "sb", Some(0), false);
+    // Still there at the end of the next turn: kept going once more with a
+    // reminder, not alarmed twice.
+    let answer = scene.stop("b", "sb", Some(0), false);
+    assert_eq!(answer["decision"], "block", "{answer}");
+    assert!(Scene::said(&answer).contains("还和主干冲突"), "{answer}");
     assert_eq!(alarm_kinds(&scene, "b"), ["conflict"]);
     // Solved with git: merge main, fix, commit.
     let b = scene.dir("b");
     scene.git(&b, &["commit", "-qam", "b's work"]);
-    let merge = std::process::Command::new("git")
+    let mut merge_cmd = std::process::Command::new("git");
+    scene.env(&mut merge_cmd);
+    let merge = merge_cmd
         .arg("-C")
         .arg(&b)
         .args(["merge", "-q", "aigit/main"])
@@ -98,11 +106,31 @@ fn conflict_with_main_interrupts_blocks_landing_counts_and_alarms() {
     scene.git(&b, &["commit", "-qam", "merge main"]);
     scene.bash("b", "sb", "git commit -am 'merge main'");
     assert!(alarm_kinds(&scene, "b").is_empty(), "the alarm goes away");
+    assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
     scene.settle();
     assert_eq!(scene.on_main("f.txt").unwrap(), "one\ntwo-a-and-b\nthree\n");
     let status = scene.agent_status("b");
     assert!(status["main_conflict"].is_null());
     assert_eq!(status["blocked"], 4, "the count of the directory stays");
+}
+
+#[test]
+fn a_conflict_file_changed_is_told_there_once_per_file() {
+    let scene = conflicted();
+    let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n"));
+    assert!(
+        said.starts_with("aigit：主干有新内容，和你改的 `f.txt` 冲突"),
+        "{said}"
+    );
+    assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b3\nthree\n")).is_empty());
+    // Still there at the end of the turn: kept going once with a reminder,
+    // not the first words again.
+    let said = Scene::said(&scene.stop("b", "sb", None, false));
+    assert!(
+        said.starts_with("aigit：你改的 `f.txt` 还和主干冲突"),
+        "{said}"
+    );
+    assert!(scene.stop("b", "sb", None, true).is_null());
 }
 
 #[test]
@@ -116,61 +144,20 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
     scene.edit("a", "sa", "g.txt", "g-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n"));
-    assert!(said.contains("`f.txt`、`g.txt` 冲突"), "{said}");
+    assert!(said.is_empty(), "not on these files: {said}");
     let status = scene.agent_status("b");
     assert_eq!(status["main_conflict"]["count"], 0, "{status}");
     assert_eq!(
         status["main_conflict"]["paths"],
         serde_json::json!(["f.txt", "g.txt"])
     );
-}
-
-#[test]
-fn editing_a_file_in_conflict_with_main_is_refused_once() {
-    let scene = conflicted();
-    let answer = scene.pre_edit("b", "sb", "f.txt");
-    let specific = &answer["hookSpecificOutput"];
-    assert_eq!(specific["permissionDecision"], "deny", "{answer}");
-    let reason = specific["permissionDecisionReason"].as_str().unwrap();
-    assert!(reason.starts_with("aigit：`f.txt`"), "{reason}");
-    assert!(
-        reason.contains("这条只说一次，接着做你的事；再改一次就放行"),
-        "{reason}"
-    );
-    no_kernel_words(reason);
-    // The second time it goes through.
-    let again = scene.pre_edit("b", "sb", "f.txt");
-    assert_ne!(
-        again["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{again}"
-    );
-    // Other files are not refused.
-    let other = scene.pre_edit("b", "sb", "g.txt");
-    assert_ne!(
-        other["hookSpecificOutput"]["permissionDecision"], "deny",
-        "{other}"
-    );
-}
-
-#[test]
-fn main_brought_into_the_directory_is_told_with_the_files() {
-    let scene = Scene::new("caught-up", &["a", "b"]);
-    scene.session_start("b", "sb");
-    scene.edit("a", "sa", "g.txt", "new g\n");
-    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
-    assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("main brought into b", || {
-        scene.status("b")["caught_up_from"].is_string()
-    });
-    let said = Scene::said(&scene.pre_edit("b", "sb", "f.txt"));
-    assert!(said.contains("主干刚并进你的目录"), "{said}");
-    assert!(
-        said.contains("`g.txt`") && said.contains("`src/lib.rs`"),
-        "{said}"
-    );
-    assert!(said.contains("改之前请重新读一下"), "{said}");
-    // Once.
-    assert!(!Scene::said(&scene.pre_edit("b", "sb", "f.txt")).contains("主干刚并进"));
+    // Said anew, at each file the first time it is changed.
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "g-b2\n"));
+    assert!(said.contains("`f.txt`、`g.txt` 冲突"), "{said}");
+    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b3\n")).is_empty());
+    let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b4\nthree\n"));
+    assert!(said.contains("`f.txt`、`g.txt` 冲突"), "{said}");
+    assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b5\nthree\n")).is_empty());
 }
 
 #[test]
@@ -188,12 +175,15 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("b marked", || scene.state("b")["stirred"].is_u64());
     // A tool that writes nothing: the mark makes the hook look.
-    let said = Scene::said(&scene.pre_read("b", "sb"));
-    assert!(said.contains("`g.txt`"), "{said}");
+    assert!(Scene::said(&scene.read("b", "sb")).is_empty());
     assert!(scene.state("b")["stirred"].is_null());
+    let held = &scene.agent_status("b")["held"];
+    assert_eq!(held[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
     let removed = scene.agent(&scene.repo, &["uninstall"]);
     assert_eq!(removed["changed"], true, "{removed}");
-    let left = std::process::Command::new("git")
+    let mut left_cmd = std::process::Command::new("git");
+    scene.env(&mut left_cmd);
+    let left = left_cmd
         .arg("-C")
         .arg(&scene.repo)
         .args(["config", "--get-all", "aigit.onEvent"])

@@ -8,6 +8,7 @@ pub mod error;
 pub mod git;
 pub mod hook;
 mod inside;
+mod merges;
 pub mod platform;
 pub mod publish;
 pub mod queue;

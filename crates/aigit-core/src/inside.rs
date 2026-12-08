@@ -7,7 +7,7 @@
 //! error, a name that is not there, anything unusual) is `None` here, and the
 //! caller starts a git for it as before. Files in the work tree, the index
 //! and merges are never touched from here.
-use crate::git::{Ident, Located, Logged, is_id};
+use crate::git::{BRANCHES_ONLY, Ident, Located, Logged, is_id};
 use crate::platform::printed_path;
 use gix::bstr::{BString, ByteSlice};
 use gix::objs::Kind;
@@ -38,6 +38,10 @@ const ODD_ENVIRONMENT: [&str; 9] = [
 /// More of them, which change where git looks for a repository.
 const ODD_SEARCH: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
 
+fn any_set(keys: &[&str]) -> bool {
+    keys.iter().any(|k| std::env::var_os(k).is_some())
+}
+
 /// Whether git reads the section too: it is from one of git's own files, or
 /// from what the environment adds to them (`GIT_CONFIG_COUNT`). The library
 /// keeps more in the same place: settings of its own, made from other
@@ -53,11 +57,10 @@ fn of_git(section: &gix::config::file::Metadata) -> bool {
 /// Where the repository around the directory `start` is: what
 /// `git rev-parse --show-toplevel --absolute-git-dir --git-common-dir` says
 /// there. `None`: git is asked (also when there is no repository).
-pub(crate) fn locate(start: &Path) -> Option<Located> {
+pub(crate) fn locate(start: &Path) -> Option<(Located, Inside)> {
     use gix::discover::repository::Path as Found;
     use gix::discover::upwards::{Options, TrustPolicy};
-    let mut odd = ODD_ENVIRONMENT.iter().chain(&ODD_SEARCH);
-    if odd.any(|k| std::env::var_os(k).is_some()) {
+    if any_set(&ODD_ENVIRONMENT) || any_set(&ODD_SEARCH) {
         return None;
     }
     let start = std::fs::canonicalize(start).ok()?;
@@ -110,20 +113,18 @@ pub(crate) fn locate(start: &Path) -> Option<Located> {
         }
         None => None,
     };
-    Some(Located {
+    let at = Located {
         top,
         gitdir: printed_path(&gitdir)?,
         common: printed_path(&common)?,
-    })
+    };
+    Some((at, lib))
 }
 
 impl Inside {
     /// Open the git directory `dir` (the shared one, or a work tree's own).
     pub(crate) fn open(dir: &Path) -> Option<Inside> {
-        if ODD_ENVIRONMENT
-            .iter()
-            .any(|k| std::env::var_os(k).is_some())
-        {
+        if any_set(&ODD_ENVIRONMENT) {
             return None;
         }
         // Not the variables that point a git somewhere else (the work tree,
@@ -133,7 +134,7 @@ impl Inside {
             .open_path_as_is(true)
             // A repository that belongs to someone else: git decides (safe.directory).
             .bail_if_untrusted(true)
-            // What is recorded is what the objects say (see `Git::command_in`).
+            // What is recorded is what the objects say (see `Git::command`).
             .config_overrides(["core.useReplaceRefs=false"]);
         let mut repo = gix::open_opts(dir, options).ok()?;
         let set = |key: &str| repo.config_snapshot().string(key);
@@ -149,41 +150,34 @@ impl Inside {
         Some(Inside { repo })
     }
 
-    /// The object `name` means: an id, or a full ref name.
-    fn find(&self, name: &str) -> Option<gix::Object<'_>> {
+    /// The `kind` of object `name` leads to: `name` is an id, or a full ref name.
+    fn find(&self, name: &str, kind: Kind) -> Option<gix::Object<'_>> {
         let id = if is_id(name) {
             gix::ObjectId::from_hex(name.as_bytes()).ok()?
         } else {
-            // The list of packed refs is read again every time. The library
-            // would keep the one it has for as long as the file's time stamp
-            // stays the same, and two changes can fall on one time stamp.
-            if self.repo.refs.packed_refs_path().exists() {
-                self.repo.refs.force_refresh_packed_buffer().ok()?;
-            }
+            self.fresh()?;
             let mut named = self.repo.try_find_reference(name).ok()??;
             if named.name().as_bstr() != name {
                 return None; // found under another name by git's guessing rules
             }
             named.peel_to_id().ok()?.detach()
         };
-        self.repo.try_find_object(id).ok()?
+        self.repo.try_find_object(id).ok()??.peel_to_kind(kind).ok()
     }
 
     /// `name^{commit}`: the id of the commit that `name` leads to.
     pub(crate) fn commit_id(&self, name: &str) -> Option<String> {
-        let found = self.find(name)?.peel_to_kind(Kind::Commit).ok()?;
-        Some(found.id.to_string())
+        Some(self.find(name, Kind::Commit)?.id.to_string())
     }
 
     /// `name^{tree}`: the id of the tree that `name` leads to.
     pub(crate) fn tree_id(&self, name: &str) -> Option<String> {
-        let found = self.find(name)?.peel_to_kind(Kind::Tree).ok()?;
-        Some(found.id.to_string())
+        Some(self.find(name, Kind::Tree)?.id.to_string())
     }
 
     /// The commit `name` leads to, as git stores it.
     pub(crate) fn commit_text(&self, name: &str) -> Option<String> {
-        let found = self.find(name)?.peel_to_kind(Kind::Commit).ok()?;
+        let found = self.find(name, Kind::Commit)?;
         Some(String::from_utf8_lossy(&found.data).into_owned())
     }
 
@@ -212,12 +206,17 @@ impl Inside {
 
     /// The id, if it is the full id of a commit.
     fn commit(&self, id: &str) -> Option<gix::ObjectId> {
+        self.object(id, Kind::Commit)
+    }
+
+    /// The id, if it is the full id of an object of this kind.
+    fn object(&self, id: &str, kind: Kind) -> Option<gix::ObjectId> {
         if !is_id(id) {
             return None;
         }
         let id = gix::ObjectId::from_hex(id.as_bytes()).ok()?;
         let header = self.repo.try_find_header(id).ok()??;
-        (header.kind() == Kind::Commit).then_some(id)
+        (header.kind() == kind).then_some(id)
     }
 
     pub(crate) fn is_ancestor(&self, ancestor: &str, of: &str) -> Option<bool> {
@@ -238,8 +237,8 @@ impl Inside {
     pub(crate) fn changed(&self, a: &str, b: &str) -> Option<Vec<(Vec<u8>, bool, bool)>> {
         use gix::diff::tree::recorder::Change::*;
         let hash = self.repo.object_hash();
-        let old = self.find(a)?.peel_to_kind(Kind::Tree).ok()?;
-        let new = self.find(b)?.peel_to_kind(Kind::Tree).ok()?;
+        let old = self.find(a, Kind::Tree)?;
+        let new = self.find(b, Kind::Tree)?;
         let mut seen = gix::diff::tree::Recorder::default();
         gix::diff::tree(
             gix::objs::TreeRefIter::from_bytes(&old.data, hash),
@@ -279,12 +278,8 @@ impl Inside {
             file.0 |= link;
             file.1 &= came;
         }
-        Some(
-            files
-                .into_iter()
-                .map(|(path, (link, came))| (path, link, came))
-                .collect(),
-        )
+        let flat = |(path, (link, came))| (path, link, came);
+        Some(files.into_iter().map(flat).collect())
     }
 
     /// The commits on the first-parent line after `from` (or from the very
@@ -362,6 +357,23 @@ impl Inside {
         )
     }
 
+    /// Every section named `name` (with any subsection), as git's own
+    /// configuration files write them, in the order git reads them. `None`:
+    /// what is set depends on where it is asked.
+    pub(crate) fn config_sections(&self, name: &str) -> Option<String> {
+        if !self.one_configuration() {
+            return None;
+        }
+        let config = self.repo.config_snapshot();
+        let mut text = String::new();
+        if let Some(sections) = config.plumbing().sections_by_name_and_filter(name, of_git) {
+            for section in sections {
+                text.push_str(&section.to_bstring().to_str_lossy());
+            }
+        }
+        Some(text)
+    }
+
     /// Whether the repository has no work tree of its own (`core.bare`).
     /// `None`: not known from here.
     pub(crate) fn bare(&self) -> Option<bool> {
@@ -371,7 +383,9 @@ impl Inside {
         self.repo.config_snapshot().boolean("core.bare")
     }
 
-    /// The list of packed refs as it is on disk now (see `find`).
+    /// The list of packed refs as it is on disk now: it is read again every
+    /// time. The library would keep the one it has for as long as the file's
+    /// time stamp stays the same, and two changes can fall on one time stamp.
     fn fresh(&self) -> Option<()> {
         if self.repo.refs.packed_refs_path().exists() {
             self.repo.refs.force_refresh_packed_buffer().ok()?;
@@ -391,14 +405,21 @@ impl Inside {
 
     /// Whether git would run nothing of the repository's own when a ref
     /// moves. It runs the `reference-transaction` hook; the library does not.
+    /// A hook that says it only looks at branches (`git::BRANCHES_ONLY`)
+    /// does nothing for a ref of ours: as good as none.
     fn no_hook(&self) -> bool {
         let hooks = self.repo.common_dir().join("hooks");
-        let there = |name: &str| hooks.join(name).symlink_metadata().is_ok();
+        let none = |name: &str| match std::fs::read(hooks.join(name)) {
+            Ok(bytes) => bytes
+                .lines()
+                .any(|line| line.trim_end() == BRANCHES_ONLY.as_bytes()),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
         // Hooks kept somewhere else are not looked for: git moves the refs.
         self.config("core.hooksPath")
             .is_some_and(|set| set.is_empty())
-            && !there("reference-transaction")
-            && !there("reference-transaction.exe")
+            && none("reference-transaction")
+            && none("reference-transaction.exe")
     }
 
     /// The commit HEAD is at and the full name of the branch it is on
@@ -433,14 +454,6 @@ impl Inside {
         if !self.config("i18n.commitEncoding")?.is_empty() {
             return None;
         }
-        let id = |text: &str, kind: Kind| {
-            if !is_id(text) {
-                return None;
-            }
-            let id = gix::ObjectId::from_hex(text.as_bytes()).ok()?;
-            let header = self.repo.try_find_header(id).ok()??;
-            (header.kind() == kind).then_some(id)
-        };
         let signature = gix::actor::Signature {
             name: who.name.as_str().into(),
             email: who.email.as_str().into(),
@@ -450,7 +463,7 @@ impl Inside {
             },
         };
         let mut commit = gix::objs::Commit {
-            tree: id(tree, Kind::Tree)?,
+            tree: self.object(tree, Kind::Tree)?,
             parents: Default::default(),
             author: signature.clone(),
             committer: signature,
@@ -459,7 +472,7 @@ impl Inside {
             extra_headers: vec![],
         };
         for parent in parents {
-            commit.parents.push(id(parent, Kind::Commit)?);
+            commit.parents.push(self.commit(parent)?);
         }
         Some(self.repo.write_object(&commit).ok()?.to_string())
     }
@@ -485,6 +498,10 @@ impl Inside {
             name: FullName::try_from(name).ok()?,
             deref: false,
         };
-        self.repo.edit_reference(edit).ok().map(|_| ())
+        // No committer: under `usual_histories` git keeps no log for a ref
+        // of ours, so none is asked for (working one out reads the time zone
+        // files). A ref that has a log all the same fails here, and git moves it.
+        self.repo.edit_references_as(Some(edit), None).ok()?;
+        Some(())
     }
 }

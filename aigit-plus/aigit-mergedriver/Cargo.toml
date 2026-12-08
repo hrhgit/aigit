@@ -1,0 +1,19 @@
+[package]
+name = "aigit-mergedriver"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aigit-mergedriver"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+
+[dev-dependencies]
+proptest = "1"

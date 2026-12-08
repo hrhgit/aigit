@@ -131,3 +131,29 @@ pub fn logged(answer: aigit_core::Result<Vec<aigit_core::git::Logged>>) -> Strin
 pub fn text(path: &Path) -> String {
     path.to_str().unwrap().to_string()
 }
+
+/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`,
+/// modeled on git's `GIT_TEST_LONG`).
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "no"
+    })
+}
+
+/// Proptest configuration scaled by test tier: uses `default_cases` normally,
+/// `long_cases` when `AIGIT_TEST_LONG=1`, and honors explicit `PROPTEST_CASES`.
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
+}

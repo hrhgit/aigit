@@ -141,20 +141,19 @@ pub(super) fn files_below(
 }
 
 impl WorkDir {
+    /// The paths named, each once, as git spells them from the top of the
+    /// work directory (`.` for the top itself), with the path that is.
     pub(super) fn pathspecs(
         &self,
         paths: &[PathBuf],
         current_dir: &Path,
-    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    ) -> Result<Vec<(Vec<u8>, PathBuf)>> {
         let root = normalized(&self.root);
         let current_dir = normalized(current_dir);
         let mut found = BTreeMap::new();
         for path in paths {
-            let absolute = if path.is_absolute() {
-                normalized(path)
-            } else {
-                normalized(&current_dir.join(path))
-            };
+            // Joined to an absolute path, the directory is dropped.
+            let absolute = normalized(&current_dir.join(path));
             let relative = inside(&root, &absolute)
                 .ok_or_else(|| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
             let mut relative_path = PathBuf::new();
@@ -166,7 +165,7 @@ impl WorkDir {
                 if !bytes.is_empty() {
                     bytes.push(b'/');
                 }
-                let encoded = aigit_core::platform::path_bytes(name).map_err(|_| {
+                let encoded = platform::path_bytes(name).map_err(|_| {
                     Error::new("path", format!("路径不能转换成 git 路径：{path:?}"))
                 })?;
                 if encoded.contains(&0) {
@@ -181,18 +180,6 @@ impl WorkDir {
             }
             found.entry(bytes).or_insert(relative_path);
         }
-        Ok(found
-            .into_iter()
-            .map(|(bytes, path)| (path, bytes))
-            .collect())
-    }
-
-    pub(super) fn write_pathspecs(paths: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
-        let mut input = Vec::new();
-        for path in paths {
-            input.extend(path);
-            input.push(0);
-        }
-        input
+        Ok(found.into_iter().collect())
     }
 }

@@ -327,11 +327,7 @@ fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Fo
 
 /// The branch's lock: waited for, or (`wait` false) only if it is free.
 pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(store.dir.join(LOCK))?;
+    let lock = workdir::lock_at(&store.dir.join(LOCK))?;
     if wait {
         lock.lock()?;
     } else if lock.try_lock().is_err() {
@@ -400,9 +396,7 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
 /// set to something that says no. What git did to the branch is taken into
 /// main either way.
 fn follows(store: &Store) -> bool {
-    let set = store.git.config("aigit.follow").ok().flatten();
-    let set = set.unwrap_or_default().to_ascii_lowercase();
-    !matches!(set.as_str(), "false" | "no" | "off" | "0")
+    workdir::flag(&store.git, "aigit.follow", true)
 }
 
 /// Make the two level, as far as that can be done by a program. Run when a
@@ -509,42 +503,31 @@ pub fn spread(store: &Store) -> Result<Vec<String>> {
     if !follows(store) || due()?.is_none() {
         return Ok(vec![]);
     }
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(store.dir.join(SPREAD_LOCK))?;
-    lock.lock()?;
+    let _lock = workdir::lock_file(&store.dir.join(SPREAD_LOCK))?;
     let Some(main) = due()? else {
         return Ok(vec![]);
     };
     test_pause("spread");
     let mut brought = vec![];
-    let mut busy = vec![];
-    for (dir, _) in worktrees(store)? {
-        let Ok(dir) = usable_dir(&dir) else {
-            continue;
-        };
-        if !WorkDir::is_ours(store, &dir) {
-            continue;
+    let mut busy: Vec<PathBuf> = worktrees(store)?
+        .into_iter()
+        .filter_map(|(dir, _)| usable_dir(&dir).ok())
+        .filter(|dir| WorkDir::is_ours(store, dir))
+        .collect();
+    // All of them once; then, for `PATIENCE`, those a command was running in.
+    let mut until = None;
+    while !busy.is_empty() && until.is_none_or(|until| Instant::now() < until) {
+        if until.is_some() {
+            std::thread::sleep(Duration::from_millis(20));
         }
-        match carry(store, &dir) {
-            Some(true) => brought.push(dir.to_string_lossy().into_owned()),
-            Some(false) => {}
-            None => busy.push(dir),
-        }
-    }
-    let until = Instant::now() + PATIENCE;
-    while !busy.is_empty() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-        busy.retain(|dir| match carry(store, dir) {
-            Some(true) => {
+        busy.retain(|dir| {
+            let carried = carry(store, dir);
+            if carried == Some(true) {
                 brought.push(dir.to_string_lossy().into_owned());
-                false
             }
-            Some(false) => false,
-            None => true,
+            carried.is_none()
         });
+        until.get_or_insert_with(|| Instant::now() + PATIENCE);
     }
     store.write(|db| meta_set(db, SPREAD, &main))?;
     Ok(brought)

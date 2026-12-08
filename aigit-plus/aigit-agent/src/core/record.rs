@@ -4,7 +4,7 @@
 
 use super::look::Look;
 use super::place::Place;
-use super::run::{Aigit, git, git_lines};
+use super::run::{Aigit, git};
 use super::state::DirState;
 use crate::contract::Tool;
 use std::path::PathBuf;
@@ -108,9 +108,15 @@ pub fn head(place: &Place) -> Option<String> {
     git(&place.root, &["rev-parse", "--verify", "-q", "HEAD"]).ok()
 }
 
+/// HEAD of the work directory as aigit saw it when it said `look`, just
+/// now; git is asked when aigit did not say.
+pub fn head_of(place: &Place, look: &Look) -> Option<String> {
+    look.head.clone().or_else(|| head(place))
+}
+
 /// No modified, staged or untracked files (ignored ones do not count).
 pub fn clean(place: &Place) -> bool {
-    git_lines(&place.root, &["status", "--porcelain"]).is_ok_and(|l| l.is_empty())
+    git(&place.root, &["status", "--porcelain"]).is_ok_and(|out| out.trim().is_empty())
 }
 
 /// The agent made a commit in this step and left nothing uncommitted. HEAD
@@ -141,6 +147,7 @@ pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
     switch(state, look);
     state.version = look.version.clone();
     state.version_seq = look.version_seq;
+    state.version_tree = look.version_tree.clone();
     if look.version.is_some() {
         state.recorded = look.version.clone();
     }

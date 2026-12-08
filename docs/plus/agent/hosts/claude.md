@@ -1,5 +1,14 @@
 # Claude Code 适配记录
 
+## 子 agent
+
+1. **实测 2.1.335**：`Agent` 自己的前后 hook 属于调用方。子 agent 的 `PreToolUse`、`PostToolUse` 带同一个 `agent_id`，与 `SubagentStart/Stop` 相同；主调用无此字段。
+2. **实测**：三级共用 `session_id`。直接上级不在工具载荷里。根 transcript 去掉 `.jsonl`，其下 `subagents/agent-<id>.meta.json` 在工具调用时可读。`spawnDepth:1` 是主 agent 派的；深度 2 的 `parentAgentId` 是中间那一级。读不到不能按一级算。
+3. **实测**：对第一次 `SubagentStop` 回 `{"decision":"block","reason":"写 continued.txt"}`，原 id 再次调工具；第二次停止带 `stop_hook_active:true`。
+4. **实测**：只对子 `PostToolUse` 回 `additionalContext`。子 agent 在自己的报告里提到了这段话；看见不等于会照办。
+5. **实测**：后台子 agent 写文件前，主 agent 已触发 `Stop`；子 agent 结束后主 agent 又收到 `UserPromptSubmit`。`settled` 看 `background_tasks`，非空为假，缺失为未知，不看 `stop_hook_active`。
+6. **实测**：默认同目录；`isolation:worktree` 时子工具和 `SubagentStop.cwd` 都是 `.claude/worktrees/agent-<id>`，主 agent 的 hook 仍在原仓库。
+
 本记录对应 `aigit-plus/aigit-agent/src/hosts/claude.rs` 与 `aigit-plus/aigit-agent/hosts/claude/`。主要依据 Claude Code 官方文档（`code.claude.com/docs/en/`，含 `hooks`、`tools-reference`、`cross-session-messaging`、`channels`、`channels-reference`、`plugins/*`、`desktop`、`desktop-wsl`、`vs-code`、`jetbrains`、`worktrees`、`agent-sdk/typescript`），结合本机安装的 `claude 2.1.335` 离线命令实测，以及旧版适配代码 `/dev/shm/aigit-agent/ref/crates/aigit-client/src/adapters/`（`hosts/claude.rs`、`spec.rs`、`tests/`）核对整理。
 
 ---
@@ -57,7 +66,7 @@
 | `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
 | `BeforeModel` | 未映射 | 不接 `PostToolBatch`（见下方“未接说明”），`can_reply` 除 `Nothing` 外全 `false` |
-| `BeforeTool` | `PreToolUse` | 改文件前拦一次，或附上下文 |
+| `BeforeTool` | `PreToolUse` | 核心在这个时刻不说话、不拦，直接放行；适配器能带回 `additionalContext` |
 | `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
 | `TurnEnd` | `Stop` 与 `StopFailure` | `Stop` 可续行；`StopFailure` 只观测，不可续行 |
 
@@ -65,19 +74,19 @@
 
 ### `can_reply` 与 `render` 能力表
 
-| `Moment` | `Reply::Nothing` | `Reply::Deny` | `Reply::Context` | `Reply::Continue` |
-|---|---|---|---|---|
-| `SessionStart` | 可（静默） | 不可 | 可（`SessionStart` `additionalContext`） | 不可 |
-| `SessionEnd` | 可（静默） | 不可 | 不可 | 不可 |
-| `TurnStart` | 可（静默） | 不可 | 可（`UserPromptSubmit` `additionalContext`） | 不可 |
-| `BeforeModel` | 可（静默） | 不可 | 不可 | 不可 |
-| `BeforeTool` | 可（静默） | 可（`PreToolUse` `permissionDecision: "deny"`） | 可（`PreToolUse` `additionalContext`） | 不可 |
-| `AfterTool` | 可（静默） | 不可 | 可（`PostToolUse` / `PostToolUseFailure` `additionalContext`） | 不可 |
-| `TurnEnd` | 可（静默） | 不可 | 不可 | 可（`{"decision":"block","reason":...}`） |
+| `Moment` | `Reply::Nothing` | `Reply::Context` | `Reply::Continue` |
+|---|---|---|---|
+| `SessionStart` | 可（静默） | 可（`SessionStart` `additionalContext`） | 不可 |
+| `SessionEnd` | 可（静默） | 不可 | 不可 |
+| `TurnStart` | 可（静默） | 可（`UserPromptSubmit` `additionalContext`） | 不可 |
+| `BeforeModel` | 可（静默） | 不可 | 不可 |
+| `BeforeTool` | 可（静默） | 可（`PreToolUse` `additionalContext`） | 不可 |
+| `AfterTool` | 可（静默） | 可（`PostToolUse` / `PostToolUseFailure` `additionalContext`） | 不可 |
+| `TurnEnd` | 可（静默） | 不可 | 可（`{"decision":"block","reason":...}`） |
 
 补充说明：
 - 所有可带回的回复均以退出码 `0` 输出单行 JSON 到 stdout，stderr 为空；带不回的组合和 `Reply::Nothing` 一律 `Output::quiet()`。
-- `UserPromptSubmit` 的 `decision: "block"` 是拒绝用户 prompt 且 `reason` 只给人看不给模型，不符合 `Reply::Deny`（“工具前拦一次，agent 读 reason”），因此 `TurnStart` 不支持 `Deny`。
+- 不用 `PreToolUse` 的 `permissionDecision: "deny"`，也不用 `UserPromptSubmit` 的 `decision: "block"`：aigit 不拦 agent 的工具调用和用户的 prompt。
 - `Stop` 虽然新版允许 `hookSpecificOutput.additionalContext`，但那同样会强制续行而不是被动附注，因此 `TurnEnd` 对 `Reply::Context` 返回 `false`，只用 `Reply::Continue` 表达续行，并输出通用性最好的 `{"decision":"block","reason":...}`。
 
 ### 关键字段的判断规则

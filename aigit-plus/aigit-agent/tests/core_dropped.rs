@@ -1,6 +1,6 @@
 //! Main put back with git while a directory had taken in what was dropped
 //! (docs/plus/agent/README.md, "主干被 git 退回"): the session there is
-//! left a note, not interrupted.
+//! left a note on the dropped files, not given a todo.
 
 mod common;
 
@@ -22,28 +22,33 @@ fn a_directory_that_took_in_what_was_dropped_is_left_a_note() {
     });
     // b goes on with work of its own, on a main that has a's landing.
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n");
-    Scene::said(&scene.pre_read("b", "sb"));
+    scene.read("b", "sb");
     scene.settle();
     scene.git(&scene.repo, &["reset", "-q", "--hard", &before]);
     scene.aigit(&scene.repo, &["ls"]);
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("b told", || {
-        let pending = scene.agent_status("b")["pending"].clone();
-        pending
-            .as_array()
+        let held = scene.agent_status("b")["held"].clone();
+        held.as_array()
             .into_iter()
             .flatten()
             .any(|p| p["text"].as_str().unwrap_or("").contains("被退掉的内容"))
     });
-    let said = Scene::said(&scene.pre_read("b", "sb"));
+    // Not said until the agent changes a file it is about.
+    assert!(Scene::said(&scene.read("b", "sb")).is_empty());
+    let said = Scene::said(&scene.edit(
+        "b",
+        "sb",
+        "g.txt",
+        "from a
+and b
+",
+    ));
     assert!(
         said.contains("（aigit 附注）主干被人用 git 退回去了"),
         "{said}"
     );
     assert!(said.contains("`g.txt`"), "{said}");
     assert!(said.contains("git revert --no-edit"), "{said}");
-    assert!(
-        !said.contains("aigit："),
-        "a note, not an interruption: {said}"
-    );
+    assert!(!said.contains("aigit："), "a note, not a todo: {said}");
 }

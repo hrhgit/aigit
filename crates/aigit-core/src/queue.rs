@@ -7,10 +7,11 @@ use crate::error::{Error, Result, err};
 use crate::git::{Ident, Merge};
 use crate::hook;
 use crate::rollback;
-use crate::store::{MAIN, Store, event, failpoint, now, test_pause};
+use crate::store::{
+    MAIN, Store, event, failpoint, now, one, parsed, row, rows, test_pause, try_take,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::fs::{File, TryLockError};
 use std::path::Path;
 
 /// Set for the pre-land hook, and so for whatever it starts. A command of
@@ -25,10 +26,6 @@ pub const KEY: &str = "aigit.preLand";
 /// How often a candidate may be rebuilt because main moved under it.
 const MAX_ATTEMPTS: i64 = 20;
 
-fn parse(text: String) -> Value {
-    serde_json::from_str(&text).unwrap_or(Value::Null)
-}
-
 pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
     Ok(db
         .query_row(
@@ -42,7 +39,7 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
                 Ok(json!({
                     "entry": r.get::<_, i64>(0)?, "change": r.get::<_, String>(1)?, "version": r.get::<_, String>(2)?,
                     "message": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?,
-                    "detail": parse(r.get(6)?), "candidate": r.get::<_, Option<String>>(7)?,
+                    "detail": parsed(r.get(6)?), "candidate": r.get::<_, Option<String>>(7)?,
                     "main_at": r.get::<_, Option<String>>(8)?, "attempts": r.get::<_, i64>(9)?,
                     "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
                     "reverts": r.get::<_, Option<String>>(12)?,
@@ -53,27 +50,47 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
         .optional()?)
 }
 
+/// An entry asked about by its number.
+pub fn entry(store: &Store, id: i64) -> Result<Value> {
+    let missing = || Error::new("not_found", format!("没有排队记录 {id}"));
+    entry_json(&store.db, id)?.ok_or_else(missing)
+}
+
+/// An entry just written.
+pub(crate) fn written(store: &Store, id: i64) -> Result<Value> {
+    entry_json(&store.db, id)?.ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))
+}
+
 /// The most recent queue entry of a change, in whatever state.
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
-    let id: Option<i64> = db
-        .query_row(
-            "SELECT MAX(id) FROM queue WHERE change_id=?1",
-            [change],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    match id {
+    let sql = "SELECT MAX(id) FROM queue WHERE change_id=?1";
+    match one::<Option<i64>>(db, sql, [change])?.flatten() {
         Some(id) => entry_json(db, id),
         None => Ok(None),
     }
 }
 
-fn entry_state(db: &Connection, id: i64) -> Result<String> {
-    Ok(db
-        .query_row("SELECT state FROM queue WHERE id=?1", [id], |r| r.get(0))
-        .optional()?
-        .unwrap_or_default())
+/// Inside a write: a new entry at the end of the line. Its number is made
+/// durable before anyone is told it (`Store::durable_entry`).
+pub(crate) fn add(
+    store: &Store,
+    db: &Connection,
+    change: &str,
+    version: &str,
+    message: &str,
+) -> Result<i64> {
+    db.execute(
+        "INSERT INTO queue(change_id, version, message, state, enqueued, updated) VALUES(?1, ?2, ?3, 'queued', ?4, ?4)",
+        params![change, version, message, now()],
+    )?;
+    let id = db.last_insert_rowid();
+    store.durable_entry(id)?;
+    Ok(id)
+}
+
+/// The title of a change; empty for one not known.
+pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
+    Ok(one(db, "SELECT title FROM changes WHERE id=?1", [change])?.unwrap_or_default())
 }
 
 /// Ask for one exact version to be landed. Publishing newer versions later
@@ -81,21 +98,20 @@ fn entry_state(db: &Connection, id: i64) -> Result<String> {
 pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Result<Value> {
     store.reconcile()?;
     let id = store.write(|db| {
-        let owner: Option<String> =
-            db.query_row("SELECT change_id FROM versions WHERE commit_sha=?1", [version], |r| r.get(0)).optional()?;
+        let owner: Option<String> = one(db, "SELECT change_id FROM versions WHERE commit_sha=?1", [version])?;
         if owner.as_deref() != Some(change) {
             return err("not_found", "这个改动没有这个版本");
         }
-        let state: Option<String> = db.query_row("SELECT state FROM changes WHERE id=?1", [change], |r| r.get(0)).optional()?;
+        let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
         if state.as_deref() != Some("open") {
             return err("closed", "这个改动已经关闭");
         }
-        let mut stmt = db.prepare(
+        let active: Vec<(i64, String, String)> = rows(
+            db,
             "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'landing', 'waiting')
              AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+            [change],
         )?;
-        let active: Vec<(i64, String, String)> =
-            stmt.query_map([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
             return Ok(*id); // already asked for
         }
@@ -108,46 +124,39 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
             event(db, "enqueued", Some(change), json!({"entry": id, "version": version, "replaces": old}))?;
             return Ok(*id);
         }
-        db.execute(
-            "INSERT INTO queue(change_id, version, message, state, enqueued, updated) VALUES(?1, ?2, ?3, 'queued', ?4, ?4)",
-            params![change, version, message, now()],
-        )?;
-        let id = db.last_insert_rowid();
-        store.durable_entry(id)?;
+        let id = add(store, db, change, version, message)?;
         event(db, "enqueued", Some(change), json!({"entry": id, "version": version}))?;
         Ok(id)
     })?;
-    entry_json(&store.db, id)?.ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))
+    written(store, id)
+}
+
+/// Move entry `id` by `sql` (which is given the id and the time); when it
+/// moved, say `kind` with `data` of its change.
+fn shift(store: &Store, id: i64, sql: &str, kind: &str, data: Value) -> Result<Value> {
+    store.write(|db| {
+        if db.execute(sql, params![id, now()])? > 0 {
+            let change: Option<String> = one(db, "SELECT change_id FROM queue WHERE id=?1", [id])?;
+            event(db, kind, change.as_deref(), data)?;
+        }
+        Ok(())
+    })?;
+    entry(store, id)
 }
 
 /// Take a request back. Possible until its landing begins; after that the
 /// entry is returned as it is, and its state says what became of it.
 pub fn cancel(store: &Store, id: i64) -> Result<Value> {
-    store.write(|db| {
-        let n = db.execute(
-            "UPDATE queue SET state='canceled', reason='canceled', updated=?2 WHERE id=?1 AND state IN ('queued', 'asking', 'waiting')",
-            params![id, now()],
-        )?;
-        if n > 0 {
-            let change: String = db.query_row("SELECT change_id FROM queue WHERE id=?1", [id], |r| r.get(0))?;
-            event(db, "canceled", Some(&change), json!({"entry": id}))?;
-        }
-        Ok(())
-    })?;
-    entry_json(&store.db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
+    let sql = "UPDATE queue SET state='canceled', reason='canceled', updated=?2 WHERE id=?1 AND state IN ('queued', 'asking', 'waiting')";
+    shift(store, id, sql, "canceled", json!({"entry": id}))
 }
 
 /// Ask the hook again for an entry it told to wait.
 pub fn retry(store: &Store, id: i64) -> Result<Value> {
-    store.write(|db| {
-        let n = db.execute("UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'", params![id, now()])?;
-        if n > 0 {
-            let change: String = db.query_row("SELECT change_id FROM queue WHERE id=?1", [id], |r| r.get(0))?;
-            event(db, "enqueued", Some(&change), json!({"entry": id, "retry": true}))?;
-        }
-        Ok(())
-    })?;
-    entry_json(&store.db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
+    let sql =
+        "UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'";
+    let data = json!({"entry": id, "retry": true});
+    shift(store, id, sql, "enqueued", data)
 }
 
 /// Ask for a landing to be taken back out of main: a new commit on main that
@@ -165,91 +174,71 @@ pub fn revert(
 ) -> Result<Value> {
     store.reconcile()?;
     let id = store.write(|db| {
-        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
         let found: Option<(String, String, String)> = match (landing, change) {
-            (Some(landing), _) => db
-                .query_row("SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1", [landing], row)
-                .optional()?,
-            (None, Some(change)) => db
-                .query_row(
-                    "SELECT main_commit, change_id, version FROM landings
-                     WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
-                     ORDER BY rowid DESC LIMIT 1",
-                    [change],
-                    row,
-                )
-                .optional()?,
+            (Some(landing), _) => row(
+                db,
+                "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
+                [landing],
+            )?,
+            (None, Some(change)) => row(
+                db,
+                "SELECT main_commit, change_id, version FROM landings
+                 WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
+                 ORDER BY rowid DESC LIMIT 1",
+                [change],
+            )?,
             (None, None) => return err("usage", "请求要说撤回哪一次落地：landing 或 change"),
         };
         let Some((landing, change, version)) = found else {
             return err("not_found", "主干上没有这次落地");
         };
-        let by: Option<String> = db
-            .query_row("SELECT main_commit FROM reverted WHERE landing=?1", [&landing], |r| r.get(0))
-            .optional()?;
-        if let Some(by) = by {
-            let text = format!("这次落地已经被 {} 撤回了", &by[..12.min(by.len())]);
+        let sql = "SELECT main_commit FROM reverted WHERE landing=?1";
+        if let Some(by) = one::<String>(db, sql, [&landing])? {
+            let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
             return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
         }
-        let asked: Option<i64> = db
-            .query_row(
-                "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
-                 WHERE r.landing=?1 AND q.state IN ('queued', 'asking', 'landing', 'waiting')",
-                [&landing],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let asked = one(
+            db,
+            "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
+             WHERE r.landing=?1 AND q.state IN ('queued', 'asking', 'landing', 'waiting')",
+            [&landing],
+        )?;
         if let Some(id) = asked {
             return Ok(id); // already asked for
         }
+        let id = add(store, db, &change, &version, message)?;
         db.execute(
-            "INSERT INTO queue(change_id, version, message, state, enqueued, updated) VALUES(?1, ?2, ?3, 'queued', ?4, ?4)",
-            params![change, version, message, now()],
+            "INSERT INTO reverts(entry, landing) VALUES(?1, ?2)",
+            params![id, landing],
         )?;
-        let id = db.last_insert_rowid();
-        store.durable_entry(id)?;
-        db.execute("INSERT INTO reverts(entry, landing) VALUES(?1, ?2)", params![id, landing])?;
-        event(db, "enqueued", Some(&change), json!({"entry": id, "version": version, "reverts": landing}))?;
+        event(
+            db,
+            "enqueued",
+            Some(&change),
+            json!({"entry": id, "version": version, "reverts": landing}),
+        )?;
         Ok(id)
     })?;
-    entry_json(&store.db, id)?.ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))
+    written(store, id)
 }
 
 pub fn list(store: &Store, all: bool) -> Result<Value> {
-    let filter = if all {
-        ""
-    } else {
-        "WHERE state IN ('queued', 'asking', 'landing', 'waiting')"
+    let filter = match all {
+        true => "",
+        false => "WHERE state IN ('queued', 'asking', 'landing', 'waiting')",
     };
-    let mut stmt = store
-        .db
-        .prepare(&format!("SELECT id FROM queue {filter} ORDER BY id"))?;
-    let ids: Vec<i64> = stmt
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = format!("SELECT id FROM queue {filter} ORDER BY id");
     let mut entries = vec![];
-    for id in ids {
+    for id in crate::store::column(&store.db, &sql, [])? {
         entries.extend(entry_json(&store.db, id)?);
     }
     Ok(json!({"entries": entries}))
 }
 
-fn next_queued(db: &Connection) -> Result<Option<i64>> {
-    Ok(db
-        .query_row("SELECT MIN(id) FROM queue WHERE state='queued'", [], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .flatten())
-}
-
 /// Is there work for a runner?
 pub fn has_work(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('queued', 'asking', 'landing'))",
-        [],
-        |r| r.get(0),
-    )?)
+    let sql = "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('queued', 'asking', 'landing'))";
+    Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
 /// Check for queue work from the CLI's command-exit path without opening git.
@@ -269,30 +258,22 @@ pub fn runner_needed(data_dir: &Path) -> Result<bool> {
 pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
     let mut processed = 0;
     loop {
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(store.dir.join("queue.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Ok(json!({"running": true, "processed": processed}));
-            }
-            Err(TryLockError::Error(e)) => return Err(e.into()),
+        let lock = store.lock_file("queue.lock")?;
+        if !try_take(&lock)? {
+            return Ok(json!({"running": true, "processed": processed}));
         }
         // We hold the lock, so an entry still marked as being worked on belongs to a
         // runner that died. If it got as far as landing, reading main below says so.
         store.write(|db| {
-            db.execute(
-                "UPDATE queue SET state='queued', updated=?1 WHERE state IN ('asking', 'landing')",
-                [now()],
-            )?;
+            let sql =
+                "UPDATE queue SET state='queued', updated=?1 WHERE state IN ('asking', 'landing')";
+            db.execute(sql, [now()])?;
             Ok(())
         })?;
         // If this fails, every step fails the same way and tells whoever asked.
         let _ = store.reconcile();
-        while let Some(id) = next_queued(&store.db)? {
+        let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
+        while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = step(store, id) {
                 give_up(store, id, &e)?;
             }
@@ -315,10 +296,24 @@ struct Entry {
     attempts: i64,
 }
 
-/// The change an entry's events are about: none for one that puts main
-/// back, which is about no one change.
-fn said_of(e: &Entry) -> Option<&str> {
-    Some(e.change.as_str()).filter(|c| !c.is_empty())
+impl Entry {
+    /// Entry `id` as `sql` reads it: change, version, message, attempts.
+    fn read(db: &Connection, sql: &str, id: i64) -> Result<Option<Entry>> {
+        let found = row(db, sql, [id])?;
+        Ok(found.map(|(change, version, message, attempts)| Entry {
+            id,
+            change,
+            version,
+            message,
+            attempts,
+        }))
+    }
+
+    /// The change its events are about: none for one that puts main back,
+    /// which is about no one change.
+    fn said_of(&self) -> Option<&str> {
+        Some(self.change.as_str()).filter(|c| !c.is_empty())
+    }
 }
 
 struct Version {
@@ -326,6 +321,26 @@ struct Version {
     who: Ident,
     title: String,
     labels: Value,
+}
+
+impl Version {
+    /// For a request that lands no version that was published (one that
+    /// takes something back): only its base is known, and it is aigit's.
+    fn bare(store: &Store, e: &Entry, base: String) -> Version {
+        let (change, version) = (e.change.clone(), e.version.clone());
+        Version {
+            latest: Latest {
+                change,
+                version,
+                seq: 0,
+                tree: String::new(),
+                base,
+            },
+            who: store.git.ident(),
+            title: String::new(),
+            labels: Value::Null,
+        }
+    }
 }
 
 fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) -> Result<()> {
@@ -336,7 +351,7 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
         )?;
         if n > 0 {
             let data = json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
-            event(db, state, said_of(e), data)?;
+            event(db, state, e.said_of(), data)?;
         }
         Ok(())
     })
@@ -347,23 +362,9 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
 fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
     store.git.delete_ref(&format!("refs/aigit/cand/{id}"));
     let _ = store.reconcile(); // if it landed before things went wrong, this says so
-    let row: Option<(String, String)> = store
-        .db
-        .query_row(
-            "SELECT change_id, version FROM queue WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((change, version)) = row else {
+    let sql = "SELECT change_id, version, '', 0 FROM queue WHERE id=?1";
+    let Some(e) = Entry::read(&store.db, sql, id)? else {
         return Ok(());
-    };
-    let e = Entry {
-        id,
-        change,
-        version,
-        message: String::new(),
-        attempts: 0,
     };
     let mut detail = json!({"message": error.message, "code": error.code});
     if !error.data.is_null() {
@@ -375,143 +376,88 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
 fn step(store: &Store, id: i64) -> Result<()> {
     let main = store.reconcile()?;
     let db = &store.db;
-    let entry = db
-        .query_row("SELECT change_id, version, message, attempts FROM queue WHERE id=?1 AND state='queued'", [id], |r| {
-            Ok(Entry { id, change: r.get(0)?, version: r.get(1)?, message: r.get(2)?, attempts: r.get(3)? })
-        })
-        .optional()?;
-    let Some(e) = entry else { return Ok(()) }; // landed or canceled meanwhile
-    if let Some(back) = rollback::of(db, id)? {
-        return step_rollback(store, &e, back, &main);
-    }
-    let reverts: Option<String> = db
-        .query_row("SELECT landing FROM reverts WHERE entry=?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let version = db
-        .query_row(
-            "SELECT seq, tree, base, name, email, title, labels FROM versions WHERE commit_sha=?1",
-            [&e.version],
-            |r| {
-                Ok(Version {
-                    latest: Latest {
-                        change: e.change.clone(),
-                        version: e.version.clone(),
-                        seq: r.get(0)?,
-                        tree: r.get(1)?,
-                        base: r.get(2)?,
-                    },
-                    who: Ident {
-                        name: r.get(3)?,
-                        email: r.get(4)?,
-                    },
-                    title: r.get(5)?,
-                    labels: parse(r.get(6)?),
-                })
-            },
-        )
-        .optional()?;
-    let v = match (version, &reverts) {
-        (Some(v), _) => v,
-        (None, None) => return finish(store, &e, "rejected", "missing", Value::Null),
-        // Taking a landing back needs main's history only: the version it
-        // came from may not be known here (a center put back from a copy).
-        (None, Some(landing)) => Version {
-            latest: Latest {
-                change: e.change.clone(),
-                version: e.version.clone(),
-                seq: 0,
-                tree: String::new(),
-                base: store
-                    .git
-                    .commit_info(landing)?
-                    .parents
-                    .first()
-                    .cloned()
-                    .unwrap_or_default(),
-            },
-            who: store.git.ident(),
-            title: String::new(),
-            labels: Value::Null,
-        },
+    let sql =
+        "SELECT change_id, version, message, attempts FROM queue WHERE id=?1 AND state='queued'";
+    let Some(e) = Entry::read(db, sql, id)? else {
+        return Ok(()); // landed or canceled meanwhile
     };
     let main_tree = store.git.tree_of(&main)?;
-    let made = match &reverts {
-        None => Made {
+    if let Some(back) = rollback::of(db, id)? {
+        // Put main back to a commit (`rollback.rs`): its candidate is made
+        // there; the rest goes as for any other.
+        let made = match rollback::make(store, &e.message, &back, &main, &main_tree)? {
+            Ok(made) => made,
+            Err((state, reason, detail)) => return finish(store, &e, state, reason, detail),
+        };
+        // About no one change and no version: the hook is told what it puts back.
+        let v = Version::bare(store, &e, back.upto);
+        return try_land(store, &e, &v, &main, &main_tree, made);
+    }
+    let reverts: Option<String> = one(db, "SELECT landing FROM reverts WHERE entry=?1", [id])?;
+    let sql =
+        "SELECT seq, tree, base, name, email, title, labels FROM versions WHERE commit_sha=?1";
+    let version =
+        row(db, sql, [&e.version])?.map(|(seq, tree, base, name, email, title, labels)| {
+            let (change, version) = (e.change.clone(), e.version.clone());
+            Version {
+                latest: Latest {
+                    change,
+                    version,
+                    seq,
+                    tree,
+                    base,
+                },
+                who: Ident { name, email },
+                title,
+                labels: parsed(labels),
+            }
+        });
+    let Some(landing) = reverts else {
+        let Some(v) = version else {
+            return finish(store, &e, "rejected", "missing", Value::Null);
+        };
+        let made = Made {
             merged: conflict::merge_onto(store, &v.latest, &main_tree)?,
             message: landing_message(&e, &v),
             who: v.who.clone(),
             extra: json!({"reverts": null}),
             always: false,
-        },
-        Some(landing) => {
-            // Main's history says what is in effect. A landing that is no
-            // longer on it, or that was taken back already, leaves nothing to undo.
-            let undone: Option<bool> = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1",
-                    [landing],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let detail = json!({"main": main, "reverts": landing});
-            match undone {
-                None => return finish(store, &e, "rejected", "missing", detail),
-                Some(true) => return finish(store, &e, "noop", "empty", detail),
-                Some(false) => {}
-            }
-            let landed = store.git.commit_info(landing)?;
-            let before = match landed.parents.first() {
-                Some(parent) => store.git.tree_of(parent)?,
-                // The first commit of main: before it there was nothing.
-                None => store.git.run_env(&["mktree"], &[], Some(""))?,
-            };
-            let title: String = db
-                .query_row("SELECT title FROM changes WHERE id=?1", [&e.change], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .unwrap_or_default();
-            // What the landing did, the other way round, onto main as it is now.
-            Made {
-                merged: store.merge3(&landed.tree, &before, &main_tree)?,
-                message: revert_message(&e, &title, landing),
-                who: store.git.ident(),
-                extra: json!({"reverts": landing}),
-                // A landing whose changes are out of main already (undone by
-                // hand) is still taken back by a commit that says so, if one
-                // with no changes: main's history is what says that the
-                // change is open again.
-                always: true,
-            }
+        };
+        return try_land(store, &e, &v, &main, &main_tree, made);
+    };
+    // Taking a landing back needs main's history only: the version it came
+    // from may not be known here (a center put back from a copy).
+    let v = match version {
+        Some(v) => v,
+        None => {
+            let parents = store.git.commit_info(&landing)?.parents;
+            Version::bare(store, &e, parents.first().cloned().unwrap_or_default())
         }
     };
-    try_land(store, &e, &v, &main, &main_tree, made)
-}
-
-/// A request to put main back to a commit (`rollback.rs`): its candidate is
-/// made there; the rest goes as for any other.
-fn step_rollback(store: &Store, e: &Entry, back: rollback::Back, main: &str) -> Result<()> {
-    let main_tree = store.git.tree_of(main)?;
-    let made = match rollback::make(store, &e.message, &back, main, &main_tree)? {
-        Ok(made) => made,
-        Err((state, reason, detail)) => return finish(store, e, state, reason, detail),
-    };
-    // It is about no one change and no version: the hook is told what it puts back.
-    let v = Version {
-        latest: Latest {
-            change: String::new(),
-            version: String::new(),
-            seq: 0,
-            tree: String::new(),
-            base: back.upto,
-        },
+    // Main's history says what is in effect. A landing that is no longer on
+    // it, or that was taken back already, leaves nothing to undo.
+    let sql =
+        "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1";
+    let detail = json!({"main": main, "reverts": landing});
+    match one(db, sql, [&landing])? {
+        None => return finish(store, &e, "rejected", "missing", detail),
+        Some(true) => return finish(store, &e, "noop", "empty", detail),
+        Some(false) => {}
+    }
+    let landed = store.git.commit_info(&landing)?;
+    let before = crate::dropped::before(store, &landed.parents)?;
+    // What the landing did, the other way round, onto main as it is now.
+    let made = Made {
+        merged: store.merge3(&landed.tree, &before, &main_tree)?,
+        message: revert_message(&e, &title(db, &e.change)?, &landing),
         who: store.git.ident(),
-        title: String::new(),
-        labels: Value::Null,
+        extra: json!({"reverts": landing}),
+        // A landing whose changes are out of main already (undone by hand)
+        // is still taken back by a commit that says so, if one with no
+        // changes: main's history is what says that the change is open again.
+        always: true,
     };
-    try_land(store, e, &v, main, &main_tree, made)
+    try_land(store, &e, &v, &main, &main_tree, made)
 }
 
 /// What a request comes to on main as it is now: the content and message
@@ -534,29 +480,18 @@ fn try_land(
     main_tree: &str,
     made: Made,
 ) -> Result<()> {
-    let Made {
-        merged,
-        message,
-        who,
-        extra,
-        always,
-    } = made;
-    let main = main.to_string();
+    let merged = &made.merged;
     if !merged.clean() {
-        return finish(
-            store,
-            e,
-            "rejected",
-            "conflict",
-            json!({"paths": merged.conflicts, "main": main}),
-        );
+        let detail = json!({"paths": merged.conflicts, "main": main});
+        return finish(store, e, "rejected", "conflict", detail);
     }
-    if merged.tree == main_tree && !always {
+    if merged.tree == main_tree && !made.always {
         return finish(store, e, "noop", "empty", json!({"main": main}));
     }
-    let candidate = store
-        .git
-        .commit_tree(&merged.tree, &[&main], &message, &who, now())?;
+    let candidate =
+        store
+            .git
+            .commit_tree(&merged.tree, &[main], &made.message, &made.who, now())?;
     let candidate_ref = format!("refs/aigit/cand/{}", e.id);
     store.git.update_ref(&candidate_ref, &candidate, None)?;
     test_pause("claim");
@@ -571,14 +506,14 @@ fn try_land(
         )?;
         if n > 0 {
             let data = json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});
-            event(db, "candidate", said_of(e), data)?;
+            event(db, "candidate", e.said_of(), data)?;
         }
         Ok(n > 0)
     })?;
     if claimed {
         failpoint("after_candidate");
         let trees = [main_tree, merged.tree.as_str()];
-        let (decision, by) = ask_hook(store, e, v, &main, &candidate, trees, &extra)?;
+        let (decision, by) = ask_hook(store, e, v, main, &candidate, trees, &made.extra)?;
         // Which plugin said so, when it was one and not the file in `hooks/`.
         let said = |why: &str| {
             let mut said = json!({"message": why});
@@ -603,49 +538,43 @@ fn try_land(
                     let mut data = said(&why);
                     data["entry"] = json!(e.id);
                     data["version"] = json!(e.version);
-                    event(db, "waiting", said_of(e), data)?;
+                    event(db, "waiting", e.said_of(), data)?;
                 }
                 Ok(())
             })?,
-            Decision::Allow => {
-                // From here on the request cannot be taken back: a cancel that comes
-                // now is told so, instead of being told "canceled" about something
-                // that is in main a moment later.
-                let begun = store.write(|db| {
-                    let n = db.execute(
-                        "UPDATE queue SET state='landing', updated=?2 WHERE id=?1 AND state='asking'",
-                        params![e.id, now()],
-                    )?;
-                    Ok(n > 0)
-                })?;
-                if begun {
-                    failpoint("before_land");
-                    // The answer is for this candidate on this main. If main is no
-                    // longer that commit, the answer is void and we start over.
-                    // Main moves and the candidate's ref goes away in one step.
-                    let landed =
-                        store
-                            .git
-                            .update_and_drop(MAIN, &candidate, &main, &candidate_ref)?;
-                    if landed {
-                        failpoint("after_land");
-                        store.reconcile()?; // records the landing and marks the entry
-                        return Ok(());
-                    }
-                    if !landed && e.attempts + 1 >= MAX_ATTEMPTS {
-                        finish(store, e, "rejected", "main_moved", json!({"attempts": e.attempts + 1}))?;
-                    } else if !landed {
-                        store.write(|db| {
-                            db.execute("UPDATE queue SET state='queued', updated=?2 WHERE id=?1 AND state='landing'", params![e.id, now()])?;
-                            Ok(())
-                        })?;
-                    }
+            // From here on the request cannot be taken back: a cancel that
+            // comes now is told so, instead of being told "canceled" about
+            // something that is in main a moment later.
+            Decision::Allow if move_entry(store, e.id, "asking", "landing")? => {
+                failpoint("before_land");
+                // The answer is for this candidate on this main. If main is no
+                // longer that commit, the answer is void and we start over.
+                // Main moves and the candidate's ref goes away in one step.
+                if store.git.update_and_drop(MAIN, &candidate, main, &candidate_ref)? {
+                    failpoint("after_land");
+                    store.reconcile()?; // records the landing and marks the entry
+                    return Ok(());
+                }
+                if e.attempts + 1 >= MAX_ATTEMPTS {
+                    let detail = json!({"attempts": e.attempts + 1});
+                    finish(store, e, "rejected", "main_moved", detail)?;
+                } else {
+                    move_entry(store, e.id, "landing", "queued")?;
                 }
             }
+            Decision::Allow => {}
         }
     }
     store.git.delete_ref(&candidate_ref);
     Ok(())
+}
+
+/// Move an entry from one state to another, if it is still in the first.
+fn move_entry(store: &Store, id: i64, from: &str, to: &str) -> Result<bool> {
+    store.write(|db| {
+        let sql = "UPDATE queue SET state=?3, updated=?4 WHERE id=?1 AND state=?2";
+        Ok(db.execute(sql, params![id, from, to, now()])? > 0)
+    })
 }
 
 /// What the author wrote goes in as written. The kernel's own lines follow
@@ -662,13 +591,11 @@ fn landing_message(e: &Entry, v: &Version) -> String {
         "\n\nAigit-Change: {}\nAigit-Version: {}\n",
         e.change, e.version
     ));
-    if let Some(labels) = v.labels.as_object() {
-        for (k, val) in labels {
-            text.push_str(&format!(
-                "Aigit-Label: {k}={}\n",
-                val.as_str().unwrap_or("")
-            ));
-        }
+    for (k, val) in v.labels.as_object().into_iter().flatten() {
+        text.push_str(&format!(
+            "Aigit-Label: {k}={}\n",
+            val.as_str().unwrap_or("")
+        ));
     }
     text
 }
@@ -721,16 +648,9 @@ fn ask_hook(
     let [main_tree, tree] = trees;
     let paths = store.changed_paths(main_tree, tree)?;
     store.git.rest(); // a hook may run for a long time
-    let title: String = store
-        .db
-        .query_row("SELECT title FROM changes WHERE id=?1", [&e.change], |r| {
-            r.get(0)
-        })
-        .optional()?
-        .unwrap_or_default();
     let mut input = json!({
         "stage": "land", "entry": e.id, "attempt": e.attempts + 1,
-        "change": {"id": e.change, "title": title, "name": v.who.name, "labels": v.labels},
+        "change": {"id": e.change, "title": title(&store.db, &e.change)?, "name": v.who.name, "labels": v.labels},
         "version": e.version, "base": v.latest.base, "main": main,
         "candidate": candidate, "tree": tree, "paths": paths,
     });
@@ -773,30 +693,30 @@ fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Re
     let limit = store.config_secs("aigit.hookTimeout", 3600);
     let scratch = store.dir.join(format!("hook-{}", e.id));
     // Canceled meanwhile: nobody wants the answer any more.
-    let stop = || Ok(entry_state(&store.db, e.id)? != "asking");
+    let stop = || {
+        let state: Option<String> = one(&store.db, "SELECT state FROM queue WHERE id=?1", [e.id])?;
+        Ok(state.as_deref() != Some("asking"))
+    };
+    let deny = |why: String| Ok(Decision::Deny(why));
     let (status, stdout, stderr) = match hook::run(cmd, &scratch, input, limit, &stop)? {
         hook::Ran::Exited {
             status,
             stdout,
             stderr,
         } => (status, stdout, stderr),
-        hook::Ran::NoStart(err) => return Ok(Decision::Deny(format!("hook 无法启动：{err}"))),
-        hook::Ran::Timeout => return Ok(Decision::Deny("hook 超时".to_string())),
+        hook::Ran::NoStart(err) => return deny(format!("hook 无法启动：{err}")),
+        hook::Ran::Timeout => return deny("hook 超时".to_string()),
         hook::Ran::Flood => {
             let max = hook::OUTPUT_MAX >> 20;
-            return Ok(Decision::Deny(format!("hook 的输出超过 {max} MB，已终止")));
+            return deny(format!("hook 的输出超过 {max} MB，已终止"));
         }
         hook::Ran::Stopped => return Ok(Decision::Canceled),
     };
-    if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(stdout.trim()) {
-        let why = reply
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        match reply.get("decision").and_then(Value::as_str) {
+    if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim()) {
+        let why = reply["reason"].as_str().unwrap_or("").to_string();
+        match reply["decision"].as_str() {
             Some("allow") if status.success() => return Ok(Decision::Allow),
-            Some("deny") => return Ok(Decision::Deny(why)),
+            Some("deny") => return deny(why),
             Some("pending") => return Ok(Decision::Pending(why)),
             _ => {}
         }
@@ -810,5 +730,5 @@ fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Re
     if why.is_empty() {
         why = format!("hook 不放行（{status}）");
     }
-    Ok(Decision::Deny(hook::tail(&why, 4000)))
+    deny(hook::tail(&why, 4000))
 }

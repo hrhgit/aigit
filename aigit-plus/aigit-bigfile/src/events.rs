@@ -5,8 +5,9 @@
 
 use crate::config::Config;
 use crate::git::Repo;
+use crate::remind::{self, Look};
 use crate::state::{self, ChangeRec};
-use crate::{Result, hot, remind};
+use crate::{Result, hot};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
     let cfg = Config::load(repo)?;
     let mut locked = state::lock(repo)?;
     let st = &mut locked.state;
-    let mut latest: BTreeMap<String, crate::remind::Look> = BTreeMap::new();
+    let mut latest: BTreeMap<String, Look> = BTreeMap::new();
     let mut today = 0;
     for line in input.lines() {
         let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
@@ -53,14 +54,8 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 hot::count_busy(st, &paths, day);
             }
             "conflict_found" => {
-                let paths: Vec<String> = data["paths"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|p| p.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let paths = data["paths"].as_array().into_iter().flatten();
+                let paths: Vec<String> = paths.filter_map(|p| Some(p.as_str()?.into())).collect();
                 hot::conflict_found(repo, &cfg, st, &change, data["with"].as_str(), &paths, day);
             }
             "conflict_cleared" => {
@@ -75,13 +70,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                     continue;
                 };
                 // 先按这一批里更早的版本把夹带那一条更新好，再插话。
-                flush_one(
-                    repo,
-                    &cfg,
-                    st.changes.get_mut(&change),
-                    &change,
-                    &mut latest,
-                );
+                flush(repo, &cfg, &mut st.changes, &change, &mut latest);
                 let crossed =
                     crossed_at(repo, &cfg, st.changes.get(&change), version).unwrap_or_default();
                 if let Some(rec) = st.changes.get_mut(&change) {
@@ -89,13 +78,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 }
             }
             "closed" => {
-                flush_one(
-                    repo,
-                    &cfg,
-                    st.changes.get_mut(&change),
-                    &change,
-                    &mut latest,
-                );
+                flush(repo, &cfg, &mut st.changes, &change, &mut latest);
                 if let Some(rec) = st.changes.get_mut(&change) {
                     remind::closed(repo, rec);
                     rec.notice = None;
@@ -114,13 +97,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
     }
     let changes: Vec<String> = latest.keys().cloned().collect();
     for change in changes {
-        flush_one(
-            repo,
-            &cfg,
-            st.changes.get_mut(&change),
-            &change,
-            &mut latest,
-        );
+        flush(repo, &cfg, &mut st.changes, &change, &mut latest);
     }
     if today > 0 {
         st.prune(today, KEEP_DAYS.max(cfg.days as i64));
@@ -129,14 +106,14 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
 }
 
 /// 按这个改动在这一批里最新的一版更新夹带的那一条。
-fn flush_one(
+fn flush(
     repo: &Repo,
     cfg: &Config,
-    rec: Option<&mut ChangeRec>,
+    changes: &mut BTreeMap<String, ChangeRec>,
     change: &str,
-    latest: &mut BTreeMap<String, crate::remind::Look>,
+    latest: &mut BTreeMap<String, Look>,
 ) {
-    if let (Some(rec), Some(look)) = (rec, latest.remove(change)) {
+    if let (Some(rec), Some(look)) = (changes.get_mut(change), latest.remove(change)) {
         remind::update(repo, cfg, change, rec, &look);
     }
 }
@@ -164,11 +141,8 @@ fn forget_closed(st: &mut crate::state::State) {
         .iter()
         .filter_map(|(id, c)| c.closed.map(|t| (t, id.clone())))
         .collect();
-    if closed.len() <= state::KEEP_CLOSED {
-        return;
-    }
     closed.sort();
-    let extra = closed.len() - state::KEEP_CLOSED;
+    let extra = closed.len().saturating_sub(state::KEEP_CLOSED);
     for (_, id) in closed.into_iter().take(extra) {
         st.changes.remove(&id);
     }

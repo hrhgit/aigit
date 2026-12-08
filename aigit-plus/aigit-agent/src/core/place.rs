@@ -22,19 +22,24 @@ impl Place {
         if !cwd.is_dir() {
             return None;
         }
-        let out = git(
-            cwd,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ],
-        )
-        .ok()?;
-        let mut lines = out.lines();
-        let root = PathBuf::from(lines.next()?);
-        let common = PathBuf::from(lines.next()?);
+        let (root, common) = match find(cwd) {
+            Found::Here(root, common) => (root, common),
+            Found::Nothing => return None,
+            Found::AskGit => {
+                let out = git(
+                    cwd,
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--show-toplevel",
+                        "--git-common-dir",
+                    ],
+                )
+                .ok()?;
+                let mut lines = out.lines();
+                (PathBuf::from(lines.next()?), PathBuf::from(lines.next()?))
+            }
+        };
         if !common.join("aigit").join("state.db").is_file() {
             return None;
         }
@@ -82,6 +87,85 @@ impl Place {
         }
         Some(parts.join("/"))
     }
+}
+
+/// What looking for the repository without git found.
+enum Found {
+    /// The work directory's top level and the git common directory.
+    Here(PathBuf, PathBuf),
+    /// No repository around: git finds none either.
+    Nothing,
+    /// Something git decides better: settings that move the repository, a
+    /// bare one, an odd `.git`.
+    AskGit,
+}
+
+/// The repository around `cwd`, found as `git rev-parse --show-toplevel
+/// --git-common-dir` finds it in the usual cases, without starting a git:
+/// a hook runs at every step, and a git costs more than the rest of it.
+fn find(cwd: &Path) -> Found {
+    const MOVES: &str = "GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_CEILING_DIRECTORIES
+        GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT";
+    if MOVES
+        .split_whitespace()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return Found::AskGit;
+    }
+    let Ok(start) = cwd.canonicalize() else {
+        return Found::AskGit;
+    };
+    // A form git does not print (`\\?\` on Windows).
+    if start.to_string_lossy().starts_with(r"\\") {
+        return Found::AskGit;
+    }
+    for dir in start.ancestors() {
+        let dot = dir.join(".git");
+        let gitdir = match dot.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => dot,
+            Ok(meta) if meta.is_file() => {
+                let Ok(text) = std::fs::read_to_string(&dot) else {
+                    return Found::AskGit;
+                };
+                match text.strip_prefix("gitdir: ") {
+                    Some(path) => dir.join(path.trim_end_matches(['\n', '\r'])),
+                    None => return Found::AskGit,
+                }
+            }
+            Ok(_) => return Found::AskGit,
+            // Inside a git directory, or in a bare repository.
+            Err(_) if dir.join("HEAD").is_file() && dir.join("objects").is_dir() => {
+                return Found::AskGit;
+            }
+            Err(_) => continue,
+        };
+        return here(dir, &gitdir).unwrap_or(Found::AskGit);
+    }
+    Found::Nothing
+}
+
+/// The repository with the work tree `dir` and the git directory `gitdir`.
+/// `None`: not one to answer for without git.
+fn here(dir: &Path, gitdir: &Path) -> Option<Found> {
+    if !gitdir.join("HEAD").is_file() || gitdir.join("config.worktree").exists() {
+        return None;
+    }
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(text) => gitdir.join(text.trim_end_matches(['\n', '\r'])),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.to_path_buf(),
+        Err(_) => return None,
+    };
+    let common = common.canonicalize().ok()?;
+    // The work tree set to be somewhere else (`core.worktree`).
+    let config = std::fs::read_to_string(common.join("config")).ok()?;
+    let moved = config.lines().any(|line| {
+        let key = line.split('=').next().unwrap_or("").trim();
+        key.eq_ignore_ascii_case("worktree")
+    });
+    if moved {
+        return None;
+    }
+    Some(Found::Here(dir.to_path_buf(), common))
 }
 
 /// `.` and `..` taken out without touching the disk.

@@ -1,0 +1,142 @@
+//! git 叫的那个入口：`aigit-mergedriver driver %O %A %B %L %P [%S %X %Y]`。
+//!
+//! git 对两边都改了的文件叫驱动，不管合不合得上。所以先照 git 平常那样按行合：合得上
+//! 就是它，什么都不记。有冲突时，配置了外部工具先交给它；它没合好、找不到或没配，用内置
+//! 规则：基础那一段为空、两边各插了几行的冲突块两边都留，别的冲突块照原样留着。还有
+//! 冲突块就返回 1，交回作者。结果都写进 `%A`。
+
+use crate::git::{self, Repo};
+use crate::hunks::{self, Style};
+use crate::record::{self, Record};
+use crate::tool::{self, Args};
+use crate::{NAME, Result};
+use std::fs;
+use std::path::Path;
+
+/// 配置：外部工具的命令；冲突块写不写基础那一段。
+#[derive(Debug, Default)]
+struct Config {
+    tool: Option<String>,
+    diff3: bool,
+}
+
+fn config(repo: Option<&Repo>) -> Config {
+    let Some(repo) = repo else {
+        return Config::default();
+    };
+    let pattern = format!("^({NAME}\\.tool|merge\\.conflictstyle)$");
+    let mut c = Config::default();
+    for (k, v) in repo.config_regexp(&pattern).unwrap_or_default() {
+        if k == "merge.conflictstyle" {
+            c.diff3 = matches!(v.trim(), "diff3" | "zdiff3");
+        } else {
+            let v = v.trim();
+            c.tool = (!v.is_empty()).then(|| v.to_string());
+        }
+    }
+    c
+}
+
+/// 读参数，合并，返回给 git 的退出码。
+pub fn main(raw: &[String]) -> i32 {
+    let Some(args) = parse_args(raw) else {
+        eprintln!("{NAME} driver：参数应当是 %O %A %B %L %P [%S %X %Y]，收到 {raw:?}");
+        return 2;
+    };
+    match merge(&args) {
+        Ok(clean) => i32::from(!clean),
+        Err(e) => {
+            eprintln!("{NAME} driver：{}：{}", args.path, e.message);
+            1
+        }
+    }
+}
+
+fn parse_args(raw: &[String]) -> Option<Args> {
+    if raw.len() < 5 {
+        return None;
+    }
+    let label = |i: usize, default: &str| {
+        raw.get(i)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    };
+    Some(Args {
+        base: raw[0].clone(),
+        ours: raw[1].clone(),
+        theirs: raw[2].clone(),
+        marker: raw[3].parse().ok().filter(|n| *n > 0).unwrap_or(7),
+        path: raw[4].clone(),
+        labels: [label(5, "base"), label(6, "ours"), label(7, "theirs")],
+    })
+}
+
+/// 合一个文件。合好了是 `true`。
+fn merge(a: &Args) -> Result<bool> {
+    let cwd = std::env::current_dir()?;
+    let (base, ours, theirs) = (Path::new(&a.base), Path::new(&a.ours), Path::new(&a.theirs));
+    let (base_text, ours_text, theirs_text) = (fs::read(base)?, fs::read(ours)?, fs::read(theirs)?);
+    // 记下的一行。只在要记时才按内容算键：合得上的文件什么都不记。
+    let new_record = || Record {
+        path: a.path.clone(),
+        key: record::key(&a.path, &base_text, &ours_text, &theirs_text),
+        ..Record::default()
+    };
+    if [&base_text, &ours_text, &theirs_text]
+        .iter()
+        .any(|t| t.contains(&0))
+    {
+        // 二进制文件和 git 一样不合：留着我方，算冲突。
+        if let Ok(repo) = Repo::discover(&cwd, true) {
+            let rec = Record {
+                binary: true,
+                ..new_record()
+            };
+            record::append(&repo, &rec)?;
+        }
+        return Ok(false);
+    }
+    // 解析用的标记比 git 给的长得多，文件里本来有的标记不会被认成冲突块。
+    let wide = a.marker + 32;
+    let merged = git::merge_file(&cwd, ours, base, theirs, wide)?;
+    let Some(parts) = hunks::parse(&merged, wide) else {
+        // 标记对不上时不解，照 git 平常的样子留下冲突标记。
+        fs::write(ours, git::merge_file(&cwd, ours, base, theirs, a.marker)?)?;
+        return Ok(false);
+    };
+    if !parts.iter().any(|p| matches!(p, hunks::Part::Hunk { .. })) {
+        fs::write(ours, &merged)?;
+        return Ok(true);
+    }
+    let repo = Repo::discover(&cwd, true).ok();
+    let log = |rec: &Record| repo.as_ref().map_or(Ok(()), |r| record::append(r, rec));
+    let cfg = config(repo.as_ref());
+    let mut rec = new_record();
+    if let Some(template) = &cfg.tool {
+        let (result, said) = tool::run(template, a, &cwd);
+        rec.tool = Some((tool::name(template), result, said));
+        if result == "merged" {
+            rec.by = Some("tool");
+            log(&rec)?;
+            return Ok(true);
+        }
+        // 工具可能在 `%A` 里留了半截结果：放回原样，再用内置规则。
+        fs::write(ours, &ours_text)?;
+    }
+    let [base_label, ours_label, theirs_label] = a.labels.clone();
+    let style = Style {
+        marker: a.marker,
+        diff3: cfg.diff3,
+        labels: [ours_label, base_label, theirs_label],
+    };
+    let solved = hunks::solve(&parts, &style);
+    fs::write(ours, &solved.content)?;
+    rec.solved = solved.solved;
+    rec.left = solved.left;
+    if solved.left == 0 {
+        rec.by = Some("inserts");
+    }
+    log(&rec)?;
+    Ok(solved.left == 0)
+}

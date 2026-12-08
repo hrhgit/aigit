@@ -1,27 +1,24 @@
 //! The only file in aigit-test allowed to use OS-specific interfaces.
 //!
-//! Covers: git/sh discovery, detached background process spawning,
+//! Covers: sh discovery, detached background process spawning,
 //! process-group management and process-tree termination on timeout,
-//! process liveness checks, and git alternates path formatting.
+//! process liveness checks, and git alternates path formatting. (Which
+//! git to run is the shared `aigit_plugin_kit::platform`'s.)
 
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+// `own_group`: put a child in a process group of its own, so that its whole
+// tree can be killed (`kill_tree`). `kill_pid`: kill one process (tests and
+// cleanup). `is_process_alive`: neither gone nor a zombie. `alternates_path`:
+// an absolute path as `.git/objects/info/alternates` takes it.
+pub use imp::{alternates_path, is_process_alive, kill_pid, own_group};
 
 /// Truncate background worker log once it exceeds this size (1 MiB).
 const LOG_MAX: u64 = 1 << 20;
-
-/// Current Unix timestamp in seconds.
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// Default job count: half of available CPU parallelism, at least 1.
 pub fn default_jobs() -> usize {
@@ -31,15 +28,11 @@ pub fn default_jobs() -> usize {
         .max(1)
 }
 
-/// The git executable to invoke.
-pub fn git_program() -> &'static Path {
-    static GIT: OnceLock<PathBuf> = OnceLock::new();
-    GIT.get_or_init(imp::git_program)
-}
-
 /// Build a command that executes `script` via `sh -c` (or git's `sh.exe -c` on Windows).
 pub fn shell_command(script: &str) -> Command {
-    imp::shell_command(script)
+    let mut cmd = Command::new(imp::shell());
+    cmd.args(["-c", script]);
+    cmd
 }
 
 /// Start `exe args...` detached so it outlives the caller and holds none of
@@ -58,23 +51,15 @@ pub fn spawn_detached(
         let _ = File::create(log);
     }
     let out = File::options().create(true).append(true).open(log)?;
-    let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .stderr(out.try_clone()?)
         .stdout(out)
-        .stderr(err);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
+        .envs(envs.iter().copied());
     imp::detach(&mut cmd);
     cmd.spawn().map(|_| ())
-}
-
-/// Place a child into its own process group so its entire process tree can be killed.
-pub fn own_group(cmd: &mut Command) {
-    imp::own_group(cmd);
 }
 
 /// Terminate a child started with `own_group`, along with all its descendants.
@@ -84,35 +69,26 @@ pub fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Kill a standalone process by PID (used mainly in tests and cleanup).
-pub fn kill_pid(pid: u32) {
-    imp::kill_pid(pid);
-}
-
-/// Check whether a process with `pid` is still alive (not dead or zombie).
-pub fn is_process_alive(pid: u32) -> bool {
-    imp::is_process_alive(pid)
-}
-
-/// Format an absolute path for writing into `.git/objects/info/alternates`.
-pub fn alternates_path(path: &Path) -> String {
-    imp::alternates_path(path)
+/// Run `program args…` with nothing in or out; whether it succeeded.
+fn quietly(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(unix)]
 mod imp {
+    use super::quietly;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    pub fn git_program() -> PathBuf {
-        "git".into()
-    }
-
-    pub fn shell_command(script: &str) -> Command {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", script]);
-        cmd
+    pub fn shell() -> PathBuf {
+        "sh".into()
     }
 
     pub fn detach(cmd: &mut Command) {
@@ -124,21 +100,11 @@ mod imp {
     }
 
     pub fn kill_group(pid: u32) {
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        quietly("kill", &["-s", "KILL", "--", &format!("-{pid}")]);
     }
 
     pub fn kill_pid(pid: u32) {
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        quietly("kill", &["-s", "KILL", &pid.to_string()]);
     }
 
     pub fn is_process_alive(pid: u32) -> bool {
@@ -153,13 +119,7 @@ mod imp {
         {
             return state != "Z" && state != "X";
         }
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        quietly("kill", &["-0", &pid.to_string()])
     }
 
     pub fn alternates_path(path: &Path) -> String {
@@ -169,11 +129,13 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use super::quietly;
+    use aigit_plugin_kit::platform::on_path;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -189,32 +151,8 @@ mod imp {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    fn on_path(name: &str) -> Option<PathBuf> {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
-    }
-
-    pub fn git_program() -> PathBuf {
-        if let Some(launcher) = on_path("git.exe")
-            && let Some(dir) = launcher.parent()
-            && dir
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("cmd"))
-            && let Some(root) = dir.parent()
-        {
-            for arch in ["mingw64", "clangarm64", "mingw32"] {
-                let real = root.join(arch).join("bin").join("git.exe");
-                if real.is_file() {
-                    return real;
-                }
-            }
-        }
-        "git".into()
-    }
-
     /// Find the `sh.exe` shipped with Git for Windows.
-    fn git_shell() -> PathBuf {
+    pub fn shell() -> PathBuf {
         if let Some(sh) = on_path("sh.exe") {
             return sh;
         }
@@ -229,12 +167,6 @@ mod imp {
             }
         }
         "sh".into()
-    }
-
-    pub fn shell_command(script: &str) -> Command {
-        let mut cmd = Command::new(git_shell());
-        cmd.args(["-c", script]);
-        cmd
     }
 
     pub fn detach(cmd: &mut Command) {
@@ -257,21 +189,11 @@ mod imp {
     }
 
     pub fn kill_group(pid: u32) {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        quietly("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
     }
 
     pub fn kill_pid(pid: u32) {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        quietly("taskkill", &["/F", "/PID", &pid.to_string()]);
     }
 
     pub fn is_process_alive(pid: u32) -> bool {

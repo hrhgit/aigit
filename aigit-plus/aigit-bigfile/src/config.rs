@@ -3,8 +3,6 @@
 use crate::Result;
 use crate::git::Repo;
 
-pub const DEFAULT_DOCS: [&str; 3] = ["*.md", "*.rst", "*.adoc"];
-
 /// 一类文件的两条线。0 表示关掉那一条。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -22,54 +20,44 @@ pub struct Config {
 }
 
 impl Default for Config {
+    /// 什么都没配时的样子。
     fn default() -> Self {
-        Self {
-            code: Limits {
-                warn: 600,
-                max: 1000,
-            },
-            doc: Limits {
-                warn: 200,
-                max: 300,
-            },
-            docs: DEFAULT_DOCS.iter().map(|s| s.to_string()).collect(),
-            exclude: vec![],
-            days: 14,
-        }
+        Self::read(|_| Ok(vec![])).expect("不读配置就不会出错")
     }
 }
 
 impl Config {
     pub fn load(repo: &Repo) -> Result<Self> {
-        let d = Self::default();
+        Self::read(|key| repo.config_all(&format!("aigit-bigfile.{key}")))
+    }
+
+    /// 按 `get` 给的配置值（一项可以写几次）算出配置，没配的用默认值。
+    fn read(get: impl Fn(&str) -> Result<Vec<String>>) -> Result<Self> {
         let number = |key: &str, default: u64| -> Result<u64> {
-            Ok(repo
-                .config_all(&format!("aigit-bigfile.{key}"))?
-                .last()
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(default))
+            let last = get(key)?.last().and_then(|v| v.trim().parse().ok());
+            Ok(last.unwrap_or(default))
         };
         let list = |key: &str| -> Result<Vec<String>> {
-            Ok(repo
-                .config_all(&format!("aigit-bigfile.{key}"))?
-                .into_iter()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .collect())
+            let all = get(key)?.into_iter().map(|v| v.trim().to_string());
+            Ok(all.filter(|v| !v.is_empty()).collect())
         };
         let docs = list("docs")?;
         Ok(Self {
             code: Limits {
-                warn: number("warnLines", d.code.warn)?,
-                max: number("maxLines", d.code.max)?,
+                warn: number("warnLines", 600)?,
+                max: number("maxLines", 1000)?,
             },
             doc: Limits {
-                warn: number("docWarnLines", d.doc.warn)?,
-                max: number("docMaxLines", d.doc.max)?,
+                warn: number("docWarnLines", 200)?,
+                max: number("docMaxLines", 300)?,
             },
-            docs: if docs.is_empty() { d.docs } else { docs },
+            docs: if docs.is_empty() {
+                ["*.md", "*.rst", "*.adoc"].map(String::from).into()
+            } else {
+                docs
+            },
             exclude: list("exclude")?,
-            days: number("days", d.days)?.max(1),
+            days: number("days", 14)?.max(1),
         })
     }
 
@@ -84,6 +72,11 @@ impl Config {
         } else {
             self.code
         }
+    }
+
+    /// 热点看的最近几天里最早的一天（Unix 时间除以 86400）。
+    pub fn since_day(&self) -> i64 {
+        crate::now() / 86_400 - self.days as i64 + 1
     }
 
     /// 最低的一条开着的线；比它短的文件不用数。没有开着的线就是 `None`。

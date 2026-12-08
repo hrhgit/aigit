@@ -3,10 +3,10 @@
 
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, TreeEntry};
-use crate::hash::Sha256;
+use crate::hash::{push_field, sha256_hex};
 use crate::runner::{self, RunOutcome};
-use crate::state::{CacheEntry, RunningInfo, StateDb};
-use crate::{Result, glob, platform};
+use crate::state::{RunningInfo, StateDb};
+use crate::{Result, glob};
 use std::collections::HashMap;
 
 pub struct EvalCtx<'a> {
@@ -30,32 +30,32 @@ pub enum BisectResult {
 
 impl<'a> EvalCtx<'a> {
     pub fn new(repo: &'a Repo, db: &'a StateDb, config: &'a Config) -> Self {
+        let (root_trees, ls_trees) = (HashMap::new(), HashMap::new());
         Self {
             repo,
             db,
             config,
-            root_trees: HashMap::new(),
-            ls_trees: HashMap::new(),
+            root_trees,
+            ls_trees,
         }
     }
 
+    /// What the outcome of `unit` on `commit` depends on: its command and
+    /// either the whole tree or the files its paths and the globals match.
     pub fn cache_key(&mut self, unit: &TestUnit, commit: &str) -> Result<String> {
-        let mut h = Sha256::new();
-        h.update_field("v1");
-        h.update_field(&unit.key);
-        h.update_field(&unit.cmd);
+        let mut buf = Vec::new();
+        for field in ["v1", &unit.key, &unit.cmd] {
+            push_field(&mut buf, field);
+        }
         if unit.whole_tree {
-            h.update_field("whole");
-            let tree = if let Some(t) = self.root_trees.get(commit) {
-                t.clone()
-            } else {
-                let t = self.repo.tree_of(commit)?;
-                self.root_trees.insert(commit.to_string(), t.clone());
-                t
-            };
-            h.update_field(&tree);
+            push_field(&mut buf, "whole");
+            if !self.root_trees.contains_key(commit) {
+                let tree = self.repo.tree_of(commit)?;
+                self.root_trees.insert(commit.to_string(), tree);
+            }
+            push_field(&mut buf, &self.root_trees[commit]);
         } else {
-            h.update_field("part");
+            push_field(&mut buf, "part");
             if !self.ls_trees.contains_key(commit) {
                 let entries = self.repo.ls_tree(commit)?;
                 self.ls_trees.insert(commit.to_string(), entries);
@@ -64,13 +64,19 @@ impl<'a> EvalCtx<'a> {
                 if glob::matches_any(&unit.paths, &e.path)
                     || glob::matches_any(&self.config.globals, &e.path)
                 {
-                    h.update_field(&e.mode);
-                    h.update_field(&e.oid);
-                    h.update_field(&e.path);
+                    for field in [&e.mode, &e.oid, &e.path] {
+                        push_field(&mut buf, field);
+                    }
                 }
             }
         }
-        Ok(h.finish_hex())
+        Ok(sha256_hex(&buf))
+    }
+
+    /// Remember `outcome` under `key`, with the timeout it ran under.
+    fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
+        self.db
+            .put_cache(key, &unit.key, outcome, self.config.timeout_secs)
     }
 
     pub fn eval(
@@ -81,16 +87,13 @@ impl<'a> EvalCtx<'a> {
         use_cache: bool,
     ) -> Result<EvalResult> {
         let cache_key = self.cache_key(unit, commit)?;
+        // A time-out under a shorter limit than now says nothing.
         if use_cache
-            && let Some(hit) = self.db.get_cache(&cache_key)?
-            && !(hit.timed_out && hit.timeout_secs < self.config.timeout_secs)
+            && let Some((outcome, timeout)) = self.db.get_cache(&cache_key)?
+            && !(outcome.timed_out && timeout < self.config.timeout_secs)
         {
             return Ok(EvalResult {
-                outcome: RunOutcome {
-                    passed: hit.passed,
-                    timed_out: hit.timed_out,
-                    output_tail: hit.output_tail,
-                },
+                outcome,
                 cached: true,
             });
         }
@@ -100,9 +103,8 @@ impl<'a> EvalCtx<'a> {
             commit: commit.to_string(),
             phase: phase.to_string(),
             block: unit.name.clone(),
-            started_at: platform::now_secs(),
+            started_at: crate::now(),
         })?;
-
         self.repo.checkout_into(&self.config.dir, commit)?;
         let outcome = runner::execute_command(
             &unit.cmd,
@@ -113,21 +115,9 @@ impl<'a> EvalCtx<'a> {
             self.config.jobs,
             self.config.timeout_secs,
         )?;
-
         if use_cache {
-            self.db.put_cache(
-                &cache_key,
-                &unit.key,
-                &CacheEntry {
-                    passed: outcome.passed,
-                    timed_out: outcome.timed_out,
-                    timeout_secs: self.config.timeout_secs,
-                    output_tail: outcome.output_tail.clone(),
-                    tested_at: platform::now_secs(),
-                },
-            )?;
+            self.remember(&cache_key, unit, &outcome)?;
         }
-
         Ok(EvalResult {
             outcome,
             cached: false,
@@ -144,100 +134,52 @@ pub fn bisect_unit(
     last_good: &str,
     bad_commit: &str,
 ) -> Result<BisectResult> {
-    let Some(after) = ctx.repo.first_parent_chain(last_good, bad_commit)? else {
+    let after = ctx.repo.first_parent_chain(last_good, bad_commit)?;
+    let Some(after) = after.filter(|after| !after.is_empty()) else {
         return Ok(BisectResult::HistoryRewritten);
     };
-    if after.is_empty() {
-        return Ok(BisectResult::HistoryRewritten);
-    }
-    let mut chain = Vec::with_capacity(after.len() + 1);
-    chain.push(last_good.to_string());
-    chain.extend(after);
-
-    let (good, bad) = narrow_boundary(ctx, unit, &chain)?;
-    confirm_boundary(ctx, unit, &good, &bad)
-}
-
-fn narrow_boundary(
-    ctx: &mut EvalCtx<'_>,
-    unit: &TestUnit,
-    chain: &[String],
-) -> Result<(String, String)> {
-    let mut lo = 0usize;
-    let mut hi = chain.len() - 1;
+    let chain: Vec<String> = std::iter::once(last_good.to_string())
+        .chain(after)
+        .collect();
+    let (mut lo, mut hi) = (0, chain.len() - 1);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        let res = ctx.eval(unit, &chain[mid], "bisecting", true)?;
-        if res.outcome.passed {
+        if ctx
+            .eval(unit, &chain[mid], "bisecting", true)?
+            .outcome
+            .passed
+        {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Ok((chain[lo].clone(), chain[hi].clone()))
-}
 
-fn confirm_boundary(
-    ctx: &mut EvalCtx<'_>,
-    unit: &TestUnit,
-    good: &str,
-    bad: &str,
-) -> Result<BisectResult> {
-    let good_key = ctx.cache_key(unit, good)?;
-    let bad_key = ctx.cache_key(unit, bad)?;
-
-    // Confirm good side twice (fresh, bypassing cache).
-    let mut good_outcome = None;
-    for _ in 0..2 {
-        let res = ctx.eval(unit, good, "confirming", false)?;
-        if !res.outcome.passed {
-            let _ = ctx.db.delete_cache(&good_key);
-            let _ = ctx.db.delete_cache(&bad_key);
-            return Ok(BisectResult::Flaky);
+    // Each side twice more, fresh: one run that disagrees makes it flaky,
+    // and neither side's cached outcome is to be trusted any more.
+    let sides = [(&chain[lo], true), (&chain[hi], false)];
+    let keys = [
+        ctx.cache_key(unit, sides[0].0)?,
+        ctx.cache_key(unit, sides[1].0)?,
+    ];
+    let mut seen = Vec::new();
+    for (commit, passes) in sides {
+        for _ in 0..2 {
+            let outcome = ctx.eval(unit, commit, "confirming", false)?.outcome;
+            if outcome.passed != passes {
+                for key in &keys {
+                    let _ = ctx.db.delete_cache(key);
+                }
+                return Ok(BisectResult::Flaky);
+            }
+            seen.push(outcome);
         }
-        good_outcome = Some(res.outcome);
     }
-
-    // Confirm bad side twice (fresh, bypassing cache).
-    let mut bad_outcome = None;
-    for _ in 0..2 {
-        let res = ctx.eval(unit, bad, "confirming", false)?;
-        if res.outcome.passed {
-            let _ = ctx.db.delete_cache(&good_key);
-            let _ = ctx.db.delete_cache(&bad_key);
-            return Ok(BisectResult::Flaky);
-        }
-        bad_outcome = Some(res.outcome);
-    }
-
-    if let Some(go) = good_outcome {
-        let _ = ctx.db.put_cache(
-            &good_key,
-            &unit.key,
-            &CacheEntry {
-                passed: true,
-                timed_out: false,
-                timeout_secs: ctx.config.timeout_secs,
-                output_tail: go.output_tail,
-                tested_at: platform::now_secs(),
-            },
-        );
-    }
-    let bo = bad_outcome.expect("two confirmation runs produced an outcome");
-    let _ = ctx.db.put_cache(
-        &bad_key,
-        &unit.key,
-        &CacheEntry {
-            passed: false,
-            timed_out: bo.timed_out,
-            timeout_secs: ctx.config.timeout_secs,
-            output_tail: bo.output_tail.clone(),
-            tested_at: platform::now_secs(),
-        },
-    );
-
+    let _ = ctx.remember(&keys[0], unit, &seen[1]);
+    let _ = ctx.remember(&keys[1], unit, &seen[3]);
+    let outcome = seen.swap_remove(3);
     Ok(BisectResult::Culprit {
-        commit: bad.to_string(),
-        outcome: bo,
+        commit: chain[hi].clone(),
+        outcome,
     })
 }

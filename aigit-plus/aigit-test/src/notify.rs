@@ -1,77 +1,11 @@
-//! Interactions with `aigit` CLI (`aigit show --json`, `aigit agent tell`).
+//! Interactions with `aigit` CLI (`aigit agent tell`).
 
 use crate::git::{Repo, short_id};
+use aigit_plugin_kit::aigit;
 use serde_json::Value;
-use std::ffi::OsString;
-use std::process::{Command, Stdio};
+use std::process::Output;
 
 pub const TELL_KEY: &str = "aigit-test";
-
-#[derive(Debug, Clone)]
-pub enum TellOutcome {
-    /// Delivered to `aigit agent tell` for this directory.
-    Delivered(String),
-    /// Could not deliver; caller should keep `text` in `aigit test status`.
-    Kept {
-        dir: Option<String>,
-        reason: &'static str,
-        text: String,
-    },
-}
-
-/// Resolve the `aigit` executable from `AIGIT_EXE`, falling back to `aigit` on PATH.
-pub fn aigit_exe() -> OsString {
-    match std::env::var_os("AIGIT_EXE") {
-        Some(v) if !v.is_empty() => v,
-        _ => OsString::from("aigit"),
-    }
-}
-
-/// Where the agent of a change is, from `aigit show <change> --json`: the
-/// center keeps the directory a change was published from after the change
-/// is closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChangeDir {
-    /// The directory to tell. Kept if `gone` cannot be told (another machine).
-    Here(String),
-    /// The directory is gone.
-    Gone(Option<String>),
-    /// Nothing says where (the change was sent without a directory, or
-    /// `aigit show` failed).
-    Unknown,
-}
-
-/// Find the work directory of `change_id` with `aigit show <change> --json`.
-pub fn find_dir_for_change(repo: &Repo, change_id: &str) -> ChangeDir {
-    let out = Command::new(aigit_exe())
-        .args(["show", change_id, "--json"])
-        .current_dir(&repo.common_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let Ok(out) = out else {
-        return ChangeDir::Unknown;
-    };
-    if !out.status.success() {
-        return ChangeDir::Unknown;
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return ChangeDir::Unknown;
-    };
-    dir_of_shown(&val)
-}
-
-/// The directory in `aigit show --json`'s answer.
-pub fn dir_of_shown(shown: &Value) -> ChangeDir {
-    let dir = &shown["dir"];
-    let path = dir["path"].as_str().map(str::to_string);
-    match (path, dir["gone"].as_bool()) {
-        (path, Some(true)) => ChangeDir::Gone(path),
-        (Some(path), _) => ChangeDir::Here(path),
-        (None, _) => ChangeDir::Unknown,
-    }
-}
 
 /// Format the failure message for one broken block.
 pub fn format_failure_text(
@@ -82,13 +16,12 @@ pub fn format_failure_text(
     output_tail: &str,
 ) -> String {
     let short = short_id(culprit_commit);
-    let mut text = if timed_out {
-        format!(
-            "aigit-test：这次落地（{short}）让 {block_name} 的测试超时了（超过 {timeout_secs} 秒），请修。"
-        )
+    let how = if timed_out {
+        format!("超时了（超过 {timeout_secs} 秒）")
     } else {
-        format!("aigit-test：这次落地（{short}）让 {block_name} 的测试失败了，请修。")
+        "失败了".to_string()
     };
+    let mut text = format!("aigit-test：这次落地（{short}）让 {block_name} 的测试{how}，请修。");
     let tail = output_tail.trim();
     if !tail.is_empty() {
         text.push_str("\n\n失败输出：\n");
@@ -97,69 +30,78 @@ pub fn format_failure_text(
     text
 }
 
-/// Attempt to tell the agent in `dir` about the failure via `aigit agent tell`.
-pub fn send_tell(repo: &Repo, dir: &str, text: &str) -> TellOutcome {
-    let result = Command::new(aigit_exe())
-        .args([
-            "agent",
-            "tell",
-            "--dir",
-            dir,
-            "--key",
-            TELL_KEY,
-            "--interrupt",
-            "--text",
-            text,
-        ])
-        .current_dir(&repo.common_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+/// Run `aigit -C <dir> agent tell --key aigit-test <args…>`, with `input`
+/// (if any) on its stdin. `None`: it could not be started.
+fn tell(repo: &Repo, dir: &str, args: &[&str], input: Option<String>) -> Option<Output> {
+    let input = input.as_ref().map(String::as_bytes);
+    aigit::tell(&repo.common_dir, dir, TELL_KEY, args, input)
+}
 
-    match result {
-        Ok(out) if out.status.success() => TellOutcome::Delivered(dir.to_string()),
-        Ok(out) => {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stderr),
-                String::from_utf8_lossy(&out.stdout)
-            );
-            let reason = if combined.contains("aigit-agent")
-                || combined.contains("不认识的命令")
-                || combined.contains("usage")
-            {
-                "no_agent"
-            } else {
-                "tell_failed"
-            };
-            TellOutcome::Kept {
-                dir: Some(dir.to_string()),
-                reason,
-                text: text.to_string(),
-            }
-        }
-        Err(_) => TellOutcome::Kept {
-            dir: Some(dir.to_string()),
-            reason: "no_agent",
-            text: text.to_string(),
-        },
+/// Attempt to tell the agent in `dir` about the failure via `aigit -C <dir>
+/// agent tell`. `main`: the main commit the failure was seen on; the words
+/// hold only while main is there (`--main`, see `docs/plus/agent/`).
+/// `Err`: why the words could not be delivered, to keep them in `aigit test status`.
+pub fn send_tell(
+    repo: &Repo,
+    dir: &str,
+    text: &str,
+    paths: &[String],
+    main: &str,
+) -> Result<(), &'static str> {
+    let args = [
+        "--todo",
+        "--paths-from",
+        "-",
+        "--text",
+        text,
+        "--main",
+        main,
+    ];
+    let input = paths.iter().map(|p| format!("{p}\n")).collect();
+    let out = tell(repo, dir, &args, Some(input)).ok_or("no_agent")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = [&out.stderr[..], b"\n", &out.stdout[..]].concat();
+    let said = String::from_utf8_lossy(&said);
+    if ["aigit-agent", "不认识的命令", "usage"]
+        .iter()
+        .any(|w| said.contains(w))
+    {
+        Err("no_agent")
+    } else {
+        Err("tell_failed")
     }
 }
 
 /// Clear a previously delivered `aigit-test` message on `dir`, or replace it with
-/// remaining failures if other blocks blamed on `dir` are still failing.
-pub fn clear_or_update_tell(repo: &Repo, dir: &str, remaining_texts: &[String]) {
+/// remaining failures (seen on `main`) if other blocks blamed on `dir` are still failing.
+pub fn clear_or_update_tell(
+    repo: &Repo,
+    dir: &str,
+    remaining_texts: &[String],
+    remaining_paths: &[String],
+    main: &str,
+) {
     if remaining_texts.is_empty() {
-        let _ = Command::new(aigit_exe())
-            .args(["agent", "tell", "--dir", dir, "--key", TELL_KEY, "--clear"])
-            .current_dir(&repo.common_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        tell(repo, dir, &["--clear"], None);
     } else {
         let joined = remaining_texts.join("\n\n---\n\n");
-        let _ = send_tell(repo, dir, &joined);
+        let _ = send_tell(repo, dir, &joined, remaining_paths, main);
     }
+}
+
+/// Main moved on and is being tested: what was told to `dir` may no longer
+/// hold, so the agent waits for the result (`tell --checking`).
+pub fn mark_checking(repo: &Repo, dir: &str) {
+    tell(repo, dir, &["--checking"], None);
+}
+
+/// The failures told to `dir` still hold on `main` (`tell --main` with no
+/// text: the words stay as they were). Whether the agent had them to
+/// confirm; when not (lost, or no `aigit-agent`), the caller tells again.
+pub fn confirm_tell(repo: &Repo, dir: &str, main: &str) -> bool {
+    tell(repo, dir, &["--main", main], None).is_some_and(|out| {
+        serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|v| v["confirmed"] == true)
+    })
 }

@@ -1,5 +1,6 @@
 //! `aigit revert --to`: main put back to a commit by one commit of its own
-//! (docs/core/merge.md, "退回到某个提交").
+//! (docs/core/merge.md, "退回到某个提交";
+//! docs/core/acceptance.md #140-#142, #144).
 use crate::common::Lab;
 use serde_json::{Value, json};
 

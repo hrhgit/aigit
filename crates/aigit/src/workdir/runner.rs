@@ -1,11 +1,11 @@
 //! Closing changes of gone work directories, and starting/tracking the queue runner.
-use super::ask;
 use super::state::{DIR_ID, OWNED, owner};
+use super::{ask, lock_at, try_take};
 use aigit_core::error::Result;
 use aigit_core::store::Store;
 use aigit_core::{platform, queue};
 use serde_json::{Value, json};
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::path::Path;
 
 /// Close the changes of this machine's work directories that are gone: git no
@@ -40,10 +40,7 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
         if ended["change"]["close_reason"] == "gone" {
             closed.push(change.to_string());
         }
-        store.write(|db| {
-            db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
-            Ok(())
-        })?;
+        super::drop_meta(store, &key)?;
     }
     Ok(closed)
 }
@@ -73,11 +70,7 @@ const RUNNER_LOCK: &str = "runner.lock";
 
 /// Said by a runner when it starts, for as long as it keeps the file.
 pub fn runner_lives(data_dir: &Path) -> Result<File> {
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(data_dir.join(RUNNER_LOCK))?;
+    let lock = lock_at(&data_dir.join(RUNNER_LOCK))?;
     lock.lock_shared()?;
     Ok(lock)
 }
@@ -85,12 +78,7 @@ pub fn runner_lives(data_dir: &Path) -> Result<File> {
 /// Whether some runner lives. Cannot tell: taken for yes, and nothing is
 /// started on that account.
 fn runner_alive(data_dir: &Path) -> bool {
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(data_dir.join(RUNNER_LOCK));
-    lock.map_or(true, |lock| lock.try_lock().is_err())
+    lock_at(&data_dir.join(RUNNER_LOCK)).map_or(true, |lock| lock.try_lock().is_err())
 }
 
 /// Start the program that works through the queue, unless one is running.
@@ -98,18 +86,7 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return; // tests drive the queue themselves
     }
-    let ready = || -> Result<bool> {
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(data_dir.join("queue.lock"))?;
-        match lock.try_lock() {
-            Ok(()) => Ok(true),
-            Err(TryLockError::WouldBlock) => Ok(false),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
-    };
+    let ready = || try_take(&lock_at(&data_dir.join("queue.lock"))?);
     match ready() {
         Ok(true) => {}
         Ok(false) => return,

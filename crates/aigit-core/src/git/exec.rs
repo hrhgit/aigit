@@ -3,7 +3,6 @@ use super::{Git, NESTED};
 use crate::error::{Error, Result, err};
 use crate::platform;
 use std::io::Write;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
@@ -34,12 +33,8 @@ pub(super) fn unreadable_name<T>() -> Result<T> {
 
 impl Git {
     pub fn command(&self) -> Command {
-        self.command_in(self.work.as_deref())
-    }
-
-    fn command_in(&self, work: Option<&Path>) -> Command {
         let mut c = Command::new(platform::git_program());
-        match work {
+        match &self.work {
             Some(w) => c.arg("-C").arg(w),
             None => c.arg("--git-dir").arg(&self.common),
         };

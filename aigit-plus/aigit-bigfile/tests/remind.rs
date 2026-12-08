@@ -23,10 +23,19 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let calls = lab.tells(KEY);
     assert_eq!(calls.len(), 1, "{calls:?}");
     let call = &calls[0];
-    assert_eq!(&call[..2], ["tell", "--dir"]);
+    assert_eq!(&call[..3], ["tell", "--key", KEY]);
     assert!(
-        !call.contains(&"--interrupt".to_string()),
-        "夹带，不插话：{call:?}"
+        !call.contains(&"--todo".to_string()),
+        "附注，不加 --todo：{call:?}"
+    );
+    assert!(
+        call.windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        "附注要挂在文件上：{call:?}"
+    );
+    assert_eq!(
+        lab.agent_cwds().last().map(String::as_str),
+        Some(a.to_str().unwrap()),
+        "经 -C 切到工作目录"
     );
     let text = text_of(call).unwrap();
     assert!(text.starts_with("aigit-bigfile："), "{text}");
@@ -40,10 +49,16 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     lab.publish(&a, "src/other.rs", "fn other() {}\n");
     assert_eq!(lab.tells(KEY).len(), 1);
 
-    // 又一个文件撑过：原地更新，两个都说。
+    // 又一个文件撑过：原地更新，两个都说，两个都挂 --path。
     lab.publish(&a, "src/more.rs", &lines("m", 11));
     let calls = lab.tells(KEY);
     assert_eq!(calls.len(), 2);
+    assert!(
+        calls[1].windows(2).any(|w| w == ["--path", "src/big.rs"])
+            && calls[1].windows(2).any(|w| w == ["--path", "src/more.rs"]),
+        "{:?}",
+        calls[1]
+    );
     let text = text_of(&calls[1]).unwrap();
     assert!(
         text.contains("src/big.rs") && text.contains("`src/more.rs`：现在 11 行"),
@@ -85,7 +100,11 @@ fn already_over_and_growing_asks_not_to_add() {
         "{text}"
     );
     assert!(text.contains("请别再往里加"), "{text}");
-    assert!(!last.contains(&"--interrupt".to_string()));
+    assert!(!last.contains(&"--todo".to_string()));
+    assert!(
+        last.windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        "{last:?}"
+    );
     // 不催它拆：请求落地时也不插话。
     let before = lab.tells("aigit-bigfile:split:src/big.rs").len();
     // 变短了（还超，但不比基线长）：撤掉。
@@ -118,7 +137,12 @@ fn landing_interrupts_once_per_file() {
     lab.land(&a);
     let splits = lab.tells(SPLIT);
     assert_eq!(splits.len(), 1, "{splits:?}");
-    assert!(splits[0].contains(&"--interrupt".to_string()));
+    assert!(splits[0].contains(&"--todo".to_string()));
+    assert!(
+        splits[0].windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        "{:?}",
+        splits[0]
+    );
     let text = text_of(&splits[0]).unwrap();
     assert!(
         text.contains("`src/big.rs` 现在 12 行，过了上限 10 行"),
@@ -155,6 +179,25 @@ fn split_interrupt_is_taken_back_when_file_is_split() {
     // 改动全部落地关掉了；之后把文件拆开、降到上限以内：插的话撤掉。
     lab.write(&a, "src/big2.rs", &lines("y", 6));
     lab.publish(&a, "src/big.rs", &lines("x", 6));
+    let calls = lab.tells(SPLIT);
+    assert!(
+        calls.last().unwrap().contains(&"--clear".to_string()),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn split_interrupt_is_taken_back_when_file_is_deleted() {
+    let lab = Lab::new("split-deleted");
+    lab.mock_agent();
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    lab.land(&a);
+    assert_eq!(lab.tells(SPLIT).len(), 1);
+    std::fs::remove_file(a.join("src/big.rs")).unwrap();
+    lab.aigit(&a, &["publish"]);
+    lab.deliver();
     let calls = lab.tells(SPLIT);
     assert!(
         calls.last().unwrap().contains(&"--clear".to_string()),
@@ -207,17 +250,19 @@ fn without_aigit_agent_words_stay_in_status() {
     let a = lab.connect("a");
     lab.publish(&a, "src/big.rs", &lines("x", 12));
     let st = lab.status();
-    let notices = st["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1, "{st}");
-    assert_eq!(notices[0]["key"], KEY);
-    assert_eq!(notices[0]["reason"], "no_agent");
-    assert_eq!(notices[0]["interrupt"], false);
-    assert!(notices[0]["text"].as_str().unwrap().contains("src/big.rs"));
+    let held = st["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{st}");
+    assert_eq!(held[0]["key"], KEY);
+    assert_eq!(held[0]["reason"], "no_agent");
+    assert_eq!(held[0]["todo"], false);
+    assert_eq!(held[0]["paths"], serde_json::json!(["src/big.rs"]));
+    assert!(held[0]["text"].as_str().unwrap().contains("src/big.rs"));
     lab.land(&a);
     let st = lab.status();
-    let notices = st["notices"].as_array().unwrap();
-    assert_eq!(notices.len(), 1, "{st}");
-    assert_eq!(notices[0]["key"], SPLIT);
-    assert_eq!(notices[0]["interrupt"], true);
+    let held = st["held"].as_array().unwrap();
+    assert_eq!(held.len(), 1, "{st}");
+    assert_eq!(held[0]["key"], SPLIT);
+    assert_eq!(held[0]["todo"], true);
+    assert_eq!(held[0]["paths"], serde_json::json!(["src/big.rs"]));
     assert!(lab.bigfile(&["status"]).out.contains("没交出去的话"));
 }

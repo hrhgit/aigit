@@ -13,6 +13,7 @@ use std::path::Path;
 #[test]
 fn own_commits_are_kept() {
     let lab = Lab::new("commits");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "committed");
     lab.git(&w1, &["commit", "-q", "-am", "own commit"]);
@@ -123,9 +124,16 @@ fn abandoning_keeps_a_backup() {
 #[test]
 fn abandoning_ends_at_main_as_it_is_now() {
     let lab = Lab::new("abandon-behind");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.write(&w1, "new.txt", "new\n");
     assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_ne!(
+        lab.git(&w2, &["rev-parse", "HEAD"]),
+        lab.main(),
+        "w2 must actually be behind main before abandon"
+    );
     lab.write(&w2, "mine.txt", "mine\n");
     lab.set_line(&w2, "f.txt", 3, "three");
 
@@ -227,6 +235,7 @@ fn a_queued_request_can_be_canceled() {
 #[test]
 fn snapshots_follow_gitignore_and_see_deletions() {
     let lab = Lab::new("snapshot");
+    lab.no_follow();
     let w = lab.connect("w1");
     lab.write(&w, ".gitignore", "*.log\nbuild/\n");
     lab.write(&w, "debug.log", "noise\n");
@@ -259,19 +268,25 @@ fn snapshots_follow_gitignore_and_see_deletions() {
 #[test]
 fn same_second_same_size_edits_are_seen() {
     let lab = Lab::new("racy");
-    // Start early in a second, so that checkout and edit fall into the same one.
-    let into = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_millis()
-    };
-    while into() > 250 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     let w = lab.connect("w1");
+    let file = w.join("f.txt");
+    let gitdir = w.join(lab.git(&w, &["rev-parse", "--git-dir"]));
+    // Keep f.txt's mtime identical to the index entry's mtime (deterministic racy-git).
+    let orig_mtime = fs::metadata(&file).unwrap().modified().unwrap();
     lab.set_line(&w, "f.txt", 2, "a");
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(gitdir.join("index"))
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    common::next_second();
     let first = lab.ok(&w, &["sync"]);
     let v1 = first["published"]
         .as_str()
@@ -285,13 +300,23 @@ fn same_second_same_size_edits_are_seen() {
     );
 
     // The same again, this time right after a snapshot was taken.
-    while into() > 250 {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
     lab.set_line(&w, "f.txt", 2, "b");
     lab.ok(&w, &["sync"]);
+    let snap_mtime = fs::metadata(&file).unwrap().modified().unwrap();
     lab.set_line(&w, "f.txt", 2, "c");
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(snap_mtime)
+        .unwrap();
+    if let Ok(idx) = fs::File::options()
+        .write(true)
+        .open(gitdir.join("aigit-index"))
+    {
+        let _ = idx.set_modified(snap_mtime);
+    }
+    common::next_second();
     let third = lab.ok(&w, &["sync"]);
     let v3 = third["published"]
         .as_str()

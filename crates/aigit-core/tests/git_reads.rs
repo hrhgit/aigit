@@ -273,6 +273,9 @@ fn added_is_what_the_second_tree_has_and_the_first_has_not() {
     repo.git(&["commit", "-q", "-m", "two"]);
     let two = repo.git(&["rev-parse", "HEAD"]);
     for how in BOTH {
+        if library_is_off() && how == How::Library {
+            continue;
+        }
         let git = repo.open(how);
         assert_eq!(
             git.added(&one, &two).unwrap(),

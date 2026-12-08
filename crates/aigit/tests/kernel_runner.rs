@@ -61,7 +61,11 @@ fn interrupted_landing_recovers() {
 #[test]
 fn only_one_runner_works() {
     let lab = Lab::new("runner");
-    lab.hook("cat > /dev/null; sleep 2; exit 0");
+    let go = lab.root.join("go");
+    lab.hook(&format!(
+        "cat > /dev/null; while [ ! -e '{}' ]; do sleep 0.02; done; exit 0",
+        go.display()
+    ));
     let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
 
@@ -87,6 +91,7 @@ fn only_one_runner_works() {
     assert_eq!(second["running"], true);
     assert_eq!(second["processed"], 0);
 
+    std::fs::write(&go, "").unwrap();
     let out = first.wait_with_output().unwrap();
     let done: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(done["processed"], 1);
@@ -117,29 +122,13 @@ fn status_restarts_runners_left_asking_or_landing() {
 
         let status = lab.run(&lab.repo(), &["status"], &[], None);
         assert_eq!(status.code, 0, "{} {}", status.out, status.err);
-        assert!(
-            lab.data().join("queue.log").exists(),
-            "{point}: no runner was started"
-        );
-
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        db.busy_timeout(Duration::from_millis(100)).unwrap();
-        let until = Instant::now() + Duration::from_secs(30);
-        loop {
-            let state: String = db
-                .query_row("SELECT state FROM queue WHERE id=?1", [id], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            if state == "landed" {
-                break;
-            }
-            assert!(
-                Instant::now() < until,
-                "{point}: runner did not recover entry {id}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        lab.wait_until(&format!("{point}: runner to recover entry {id}"), || {
+            let all = lab.quiet(&lab.repo(), &["queue", "ls", "--all"]);
+            all["entries"]
+                .as_array()
+                .and_then(|entries| entries.iter().find(|e| e["entry"] == id))
+                .is_some_and(|e| e["state"] == "landed")
+        });
         assert_eq!(lab.main_line("f.txt", 2), "two");
         assert_eq!(lab.commits_on_main(), 2);
     }

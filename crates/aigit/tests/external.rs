@@ -18,4 +18,7 @@ fn json_before_the_plugin_name_is_handed_to_it() {
     assert_eq!(both.trim(), "--json|status|");
     let none = lab.text(&lab.repo(), &["args", "status"]);
     assert_eq!(none.trim(), "status|");
+    // `--json` after `--` is a literal argument to the plugin, not a global flag.
+    let after_dd = lab.text(&lab.repo(), &["--json", "args", "status", "--", "--json"]);
+    assert_eq!(after_dd.trim(), "--json|status|--|--json|");
 }

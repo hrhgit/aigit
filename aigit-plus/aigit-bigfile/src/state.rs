@@ -71,7 +71,9 @@ impl ChangeRec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     pub text: String,
-    pub interrupt: bool,
+    pub todo: bool,
+    #[serde(default)]
+    pub paths: Vec<String>,
     /// 交给了 `aigit agent tell`。
     pub sent: bool,
     /// 没交出去的原因：`no_dir`（找不到工作目录）、`no_agent`（没装 aigit-agent 或它出错）。
@@ -149,25 +151,21 @@ pub fn lock(repo: &Repo) -> Result<Locked> {
 /// 只读：不拿锁（换上是整份的），读不出来时当成空的。
 pub fn read(repo: &Repo) -> Result<State> {
     let path = repo.state_dir.join(FILE);
+    let fresh = |recovered| State {
+        format: FORMAT,
+        recovered,
+        ..State::default()
+    };
     let bytes = match fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(State {
-                format: FORMAT,
-                ..State::default()
-            });
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh(None)),
         Err(e) => return Err(e.into()),
     };
     match serde_json::from_slice::<State>(&bytes) {
         Ok(s) if s.format == FORMAT => Ok(s),
         _ => {
             let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
-            Ok(State {
-                format: FORMAT,
-                recovered: Some(crate::now()),
-                ..State::default()
-            })
+            Ok(fresh(Some(crate::now())))
         }
     }
 }

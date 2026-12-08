@@ -16,6 +16,7 @@
 //! `DirState::version_seq`).
 
 use super::run::now;
+use super::word::Word;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The format of the files. A file of another format is read as lost.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 3;
 
 /// How long to wait for another process holding a directory's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -45,6 +46,14 @@ pub struct DirState {
     /// that lost its last writes never has an old version landed.
     pub version: Option<String>,
     pub version_seq: i64,
+    /// The tree of that version: what the files held. Words told for a
+    /// version are checked against it (`DirState::behind`).
+    pub version_tree: Option<String>,
+    /// The newest main commit seen: as aigit said it at the last look
+    /// (`main` in `publish` and `status`), as `tell --main` read it, or
+    /// read again after landing at the end of a turn. Words told for an
+    /// older main are checked against it (`DirState::behind`).
+    pub main: Option<String>,
     /// HEAD and the base (common ancestor with main) after the last step.
     pub head: Option<String>,
     pub base: Option<String>,
@@ -59,26 +68,28 @@ pub struct DirState {
     /// Landing moments that passed without landing because of a conflict
     /// with main, ever.
     pub blocked: u64,
-    /// Conflicts with other open changes already mentioned: `with` and paths.
-    pub peers_told: Vec<PeerTold>,
     /// The change that started first, of this one and another: cached
     /// order of start (the `seq` of the change's `opened` event).
     pub opened: BTreeMap<String, i64>,
     /// Main brought into this directory: up to which main commit the agent
     /// has been told (`caught_up_from`, base).
     pub caught_told: Option<(String, String)>,
-    /// Where the stretch of main not yet handed over starts, and what the
-    /// directory held before it (a version; `None`: main as it was).
-    pub caught_start: Option<String>,
-    pub caught_before: Option<String>,
     /// The newest version recorded here, of whatever change: what the
     /// files held then. Kept when the change closes; what main brought in
     /// is compared with it.
     pub recorded: Option<String>,
-    /// Messages from other plugins (`aigit agent tell`), by key.
-    pub notes: BTreeMap<String, Note>,
-    /// What the core has to say and has not said yet.
-    pub said: Vec<Said>,
+    /// Everything to be said: the core's own words and those other plugins
+    /// pass on (`aigit agent tell`), in one kind of record (see `word.rs`).
+    pub words: Vec<Word>,
+    /// Who last changed each file: `""` the main agent, else a subagent.
+    /// Words hung on files belong to whoever changed them.
+    pub writers: BTreeMap<String, String>,
+    /// The direct superior of each subagent seen (`""`: the main agent).
+    /// A subagent whose superior the host did not tell is not listed.
+    pub agents: BTreeMap<String, String>,
+    /// Files the last tool call changed: words hung on them later are said
+    /// at the next tool call (one step late).
+    pub last_files: Vec<String>,
     /// The session last seen working here, and whether it has ended.
     pub session: Option<String>,
     pub session_ended: Option<u64>,
@@ -101,6 +112,8 @@ pub struct Request {
     /// Which signal asked: turn_end, commit, check, new_place, idle.
     pub signal: String,
     pub at: u64,
+    /// The batch of files this landing carries: a failure is hung on them.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -109,36 +122,6 @@ pub struct MainConflict {
     pub paths: Vec<String>,
     /// Landing moments this conflict has blocked.
     pub count: u32,
-    /// Files whose editing was refused once.
-    pub denied: Vec<String>,
-    pub since: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerTold {
-    pub with: String,
-    pub paths: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Note {
-    pub text: String,
-    pub interrupt: bool,
-    pub since: u64,
-    /// When it was handed to the agent; `None` while it waits.
-    pub delivered: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Said {
-    /// What it is about, so that a newer one replaces it.
-    pub key: String,
-    pub text: String,
-    /// A request to act on, rather than a note to read.
-    pub interrupt: bool,
     pub since: u64,
 }
 
@@ -173,51 +156,6 @@ impl DirState {
     pub fn clear_alarm(&mut self, kind: &str) {
         self.alarms.retain(|a| a.kind != kind);
     }
-
-    /// Something to say that replaces what was waiting under the same key.
-    /// Once the session has ended, notes are not kept (see `drop_notes`).
-    pub fn say(&mut self, key: &str, interrupt: bool, text: String) {
-        if self.session_ended.is_some() && !interrupt {
-            self.unsay(key);
-            return;
-        }
-        let since = self
-            .said
-            .iter()
-            .find(|s| s.key == key)
-            .map_or_else(now, |s| s.since);
-        self.said.retain(|s| s.key != key);
-        self.said.push(Said {
-            key: key.into(),
-            text,
-            interrupt,
-            since,
-        });
-    }
-
-    pub fn unsay(&mut self, key: &str) {
-        self.said.retain(|s| s.key != key);
-    }
-
-    /// The session ended: notes waiting to be said are dropped, nobody will
-    /// read them. The core's own are taken out, as when handed over; those
-    /// from other plugins are marked handed over, so `tell` answers
-    /// `waiting: false` and the same words are not said again until
-    /// `--clear`. Interrupts wait for the next session.
-    pub fn drop_notes(&mut self) {
-        self.said.retain(|s| s.interrupt);
-        let at = now();
-        for note in self.notes.values_mut() {
-            if note.delivered.is_none() && !note.interrupt {
-                note.delivered = Some(at);
-            }
-        }
-    }
-
-    /// Messages from other plugins that have not been handed over.
-    pub fn waiting_notes(&self) -> impl Iterator<Item = (&String, &Note)> {
-        self.notes.iter().filter(|(_, n)| n.delivered.is_none())
-    }
 }
 
 /// The plugin's own directory inside the center's data directory.
@@ -247,6 +185,16 @@ impl Locked {
     /// about to be told as done to someone outside.
     pub fn save(&self, durable: bool) -> Result<(), String> {
         write_atomic(&self.path, &self.state, durable)
+    }
+
+    /// Let go of the lock while `meanwhile` runs (what is held written back
+    /// first), then take it again and read the state as others left it.
+    pub fn pause(self, data: &Path, meanwhile: impl FnOnce()) -> Result<Locked, String> {
+        let _ = self.save(false);
+        let dir = self.state.dir.clone();
+        drop(self);
+        meanwhile();
+        lock(data, &dir)
     }
 }
 

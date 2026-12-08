@@ -1,5 +1,6 @@
 //! Main put back with git, and a directory that had taken in what was
-//! dropped (docs/core/main-branch.md, "退回主干").
+//! dropped (docs/core/main-branch.md, "退回主干";
+//! docs/core/acceptance.md #139, #143).
 use crate::common::Lab;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -180,20 +181,14 @@ fn a_hook_that_was_there_still_gets_every_call() {
     );
     let seen = lab.root.join("seen.txt");
     let hook = repo.join(".git/hooks/reference-transaction");
-    std::fs::write(
+    crate::common::write_exec(
         &hook,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$1\" >> '{}'\ncat >> '{}'\n",
             seen.display(),
             seen.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     lab.write(&repo, "f.txt", "1\n");
     lab.git(&repo, &["add", "-A"]);
     lab.git(&repo, &["commit", "-q", "-m", "init"]);
@@ -210,5 +205,39 @@ fn a_hook_that_was_there_still_gets_every_call() {
     assert!(got.contains("committed"), "{got}");
     assert!(got.contains("refs/heads/main"), "{got}");
     // Run again: not installed twice.
+    assert_eq!(lab.ok(&repo, &["init"])["main_hook"]["moved"], "existing");
+}
+
+#[test]
+fn init_writes_an_older_hook_of_ours_again() {
+    let lab = Lab::empty("dropped-upgrade");
+    let repo = lab.repo();
+    lab.git(
+        &lab.root,
+        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    );
+    lab.write(&repo, "f.txt", "1\n");
+    lab.git(&repo, &["add", "-A"]);
+    lab.git(&repo, &["commit", "-q", "-m", "init"]);
+    lab.ok(&repo, &["init"]);
+    // What an aigit from before the line about branches wrote.
+    let hook = repo.join(".git/hooks/reference-transaction");
+    let now = std::fs::read_to_string(&hook).unwrap();
+    let old: String = now
+        .lines()
+        .filter(|line| !line.contains("only refs/heads/"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(old, now);
+    std::fs::write(&hook, &old).unwrap();
+    let r = lab.ok(&repo, &["init"]);
+    assert_eq!(r["main_hook"]["moved"], "upgraded", "{r}");
+    assert_eq!(r["main_hook"]["state"], "existing", "{r}");
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), now);
+    assert!(
+        !repo
+            .join(".git/hooks/reference-transaction.aigit-orig")
+            .exists()
+    );
     assert_eq!(lab.ok(&repo, &["init"])["main_hook"]["moved"], "existing");
 }

@@ -6,7 +6,7 @@
 use crate::conflict;
 use crate::error::Result;
 use crate::git::Logged;
-use crate::store::{Store, event, now};
+use crate::store::{Store, event, now, parsed, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -19,8 +19,9 @@ pub(crate) struct Lost {
     paths: Vec<String>,
 }
 
-/// The tree a commit was made on: its first parent's, or nothing at all.
-fn before(store: &Store, parents: &[String]) -> Result<String> {
+/// The tree a commit was made on: its first parent's, or (the first commit
+/// of main) nothing at all.
+pub(crate) fn before(store: &Store, parents: &[String]) -> Result<String> {
     match parents.first() {
         Some(parent) => store.git.tree_of(parent),
         None => store.git.run_env(&["mktree"], &[], Some("")),
@@ -33,24 +34,18 @@ fn before(store: &Store, parents: &[String]) -> Result<String> {
 /// is still in main's content, and is not lost.
 pub(crate) fn find(store: &Store, commits: &[Logged], main: &str) -> Result<Vec<Lost>> {
     let on: HashSet<&str> = commits.iter().map(|c| c.id.as_str()).collect();
-    let mut stmt = store.db.prepare(
-        "SELECT main_commit, change_id, version FROM landings
-         WHERE main_commit NOT IN (SELECT landing FROM reverted) ORDER BY rowid",
-    )?;
-    let rows: Vec<(String, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT main_commit, change_id, version FROM landings
+               WHERE main_commit NOT IN (SELECT landing FROM reverted) ORDER BY rowid";
     let mut lost = vec![];
-    for (landing, change, version) in rows {
+    for (landing, change, version) in rows::<(String, String, String)>(&store.db, sql, [])? {
         if on.contains(landing.as_str()) || store.git.is_ancestor(&landing, main).unwrap_or(true) {
             continue;
         }
         let Ok(info) = store.git.commit_info(&landing) else {
             continue; // gone from the repository: nothing of it to bring back
         };
-        let paths = store
-            .git
-            .changed_paths(&before(store, &info.parents)?, &info.tree)?;
+        let before = before(store, &info.parents)?;
+        let paths = store.git.changed_paths(&before, &info.tree)?;
         lost.push(Lost {
             landing,
             change,
@@ -101,17 +96,11 @@ pub(crate) fn record(
     }
     let mut landings = vec![];
     for l in lost {
+        let paths = json!(l.paths).to_string();
         db.execute(
             "INSERT OR REPLACE INTO dropped(landing, change_id, version, paths, main, created)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                l.landing,
-                l.change,
-                l.version,
-                json!(l.paths).to_string(),
-                main,
-                now()
-            ],
+            params![l.landing, l.change, l.version, paths, main, now()],
         )?;
         landings.push(json!({
             "landing": l.landing, "change": l.change, "version": l.version, "paths": l.paths,
@@ -137,26 +126,18 @@ fn has(store: &Store, after: &str, before: &str, tree: &str) -> Result<bool> {
 /// (by the same commit, or its content by another). With main never put
 /// back, this is one look at the database.
 pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>> {
-    let mut stmt = store
-        .db
-        .prepare("SELECT landing, change_id, paths FROM dropped ORDER BY created, landing")?;
-    let rows: Vec<(String, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT landing, change_id, paths FROM dropped ORDER BY created, landing";
+    let rows: Vec<(String, String, String)> = rows(&store.db, sql, [])?;
     let mut out = vec![];
     if rows.is_empty() {
         return Ok(out);
     }
     let main_tree = store.git.tree_of(main)?;
     for (landing, change, paths) in rows {
-        let mut holder = None;
-        for head in heads {
-            if store.git.is_ancestor(&landing, head).unwrap_or(false) {
-                holder = Some(head);
-                break;
-            }
-        }
-        let Some(head) = holder else { continue };
+        let holds = |head: &&String| store.git.is_ancestor(&landing, head).unwrap_or(false);
+        let Some(head) = heads.iter().find(holds) else {
+            continue;
+        };
         if store.git.is_ancestor(&landing, main).unwrap_or(true) {
             continue;
         }
@@ -167,8 +148,7 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         {
             continue;
         }
-        let paths: Value = serde_json::from_str(&paths).unwrap_or(Value::Null);
-        out.push(json!({"landing": landing, "change": change, "paths": paths}));
+        out.push(json!({"landing": landing, "change": change, "paths": parsed(paths)}));
     }
     Ok(out)
 }

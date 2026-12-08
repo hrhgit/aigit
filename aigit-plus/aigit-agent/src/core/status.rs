@@ -44,24 +44,51 @@ pub fn status(cwd: &Path) -> Value {
     json!({"ok": true, "dirs": dirs})
 }
 
-fn pending(s: &DirState) -> Vec<Value> {
-    let said = s.said.iter().map(|m| {
-        json!({"key": m.key, "interrupt": m.interrupt, "text": m.text, "since": m.since, "from": "aigit-agent"})
-    });
-    let notes = s.waiting_notes().map(|(key, n)| {
-        json!({"key": key, "interrupt": n.interrupt, "text": n.text, "since": n.since, "from": "tell"})
-    });
-    said.chain(notes).collect()
+/// Words not done yet, the core's and other plugins', with whose they are
+/// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
+/// `reason` is `unconfirmed` while words wait for their teller (told for
+/// an older version or main, or being checked again; see `premise.rs`),
+/// else `waiting`.
+fn held(s: &DirState, config: &Config) -> Vec<Value> {
+    let (t, wait) = (now(), config.wait);
+    // Asking notes when a wait starts: on a copy, nothing is written.
+    let mut probe = s.clone();
+    (0..s.words.len())
+        .filter(|&i| !s.words[i].done())
+        .map(|i| {
+            let w = &s.words[i];
+            let unconfirmed = probe.unconfirmed(i, wait, t);
+            let reason = if unconfirmed {
+                "unconfirmed"
+            } else {
+                "waiting"
+            };
+            json!({
+                "dir": s.dir,
+                "key": w.key,
+                "todo": w.todo,
+                "paths": w.paths,
+                "text": w.text,
+                "reason": reason,
+                "since": w.since,
+                "from": w.from,
+                "owner": w.owner,
+                "version": w.version,
+                "main": w.main,
+                "checking": w.checking,
+            })
+        })
+        .collect()
 }
 
 /// Alarms kept in the state, and those that hold now.
-fn alarms(s: &DirState, pending: &[Value], config: &Config) -> Vec<Value> {
+fn alarms(s: &DirState, held: &[Value], config: &Config) -> Vec<Value> {
     let mut out: Vec<Value> = s
         .alarms
         .iter()
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
         .collect();
-    let unfinished = pending.iter().any(|p| p["interrupt"] == true)
+    let unfinished = held.iter().any(|p| p["todo"] == true)
         || !s.batch.is_empty()
         || !s.requests.is_empty()
         || s.main_conflict.is_some();
@@ -69,11 +96,14 @@ fn alarms(s: &DirState, pending: &[Value], config: &Config) -> Vec<Value> {
         && unfinished
     {
         out.push(
-            json!({"kind": "session_ended", "text": words::alarm_session_ended(), "since": ended}),
+            json!({"kind": "session_ended", "text": words::ALARM_SESSION_ENDED, "since": ended}),
         );
     }
-    let oldest = pending
+    // Notes wait for the agent to come near their files, however long:
+    // only todos count.
+    let oldest = held
         .iter()
+        .filter(|p| p["todo"] == true)
         .filter_map(|p| p["since"].as_u64())
         .chain(s.stirred)
         .min();
@@ -89,8 +119,8 @@ fn alarms(s: &DirState, pending: &[Value], config: &Config) -> Vec<Value> {
 }
 
 fn dir_json(s: &DirState, config: &Config) -> Value {
-    let pending = pending(s);
-    let alarms = alarms(s, &pending, config);
+    let held = held(s, config);
+    let alarms = alarms(s, &held, config);
     let conflict = s
         .main_conflict
         .as_ref()
@@ -105,7 +135,7 @@ fn dir_json(s: &DirState, config: &Config) -> Value {
         "session": s.session,
         "session_ended": s.session_ended,
         "last_hook": s.last_hook,
-        "pending": pending,
+        "held": held,
         "alarms": alarms,
         "blocked": s.blocked,
         "main_conflict": conflict,
@@ -122,18 +152,32 @@ pub fn text(value: &Value) -> String {
         lines.push(format!(
             "{}：{} 条话没送，因和主干冲突没能落地 {blocked} 次",
             dir["dir"].as_str().unwrap_or(""),
-            dir["pending"].as_array().map_or(0, Vec::len)
+            dir["held"].as_array().map_or(0, Vec::len)
         ));
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             lines.push(format!("  警报：{}", alarm["text"].as_str().unwrap_or("")));
         }
-        for p in dir["pending"].as_array().into_iter().flatten() {
-            let how = if p["interrupt"] == true {
-                "插话"
+        for p in dir["held"].as_array().into_iter().flatten() {
+            let mut how = if p["todo"] == true {
+                "要办".to_string()
             } else {
-                "夹带"
+                "附注".to_string()
             };
-            lines.push(format!("  {how}：{}", p["text"].as_str().unwrap_or("")));
+            if p["reason"] == "unconfirmed" {
+                how.push_str("，等说话的插件核对");
+            }
+            let paths: Vec<&str> = p["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let msg = p["text"].as_str().unwrap_or("");
+            if paths.is_empty() {
+                lines.push(format!("  {how}：{msg}"));
+            } else {
+                lines.push(format!("  {how}（{}）：{msg}", paths.join("、")));
+            }
         }
     }
     if lines.is_empty() {

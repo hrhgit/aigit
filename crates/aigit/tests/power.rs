@@ -4,7 +4,7 @@
 //! taken for something it is not.
 mod common;
 
-use common::Lab;
+use common::{Lab, helper_version};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -158,47 +158,6 @@ fn event_numbers_are_on_the_disk_before_they_are_handed_out() {
     let r = lab.request(json!({"op": "events", "since": 0}));
     assert_eq!(r.json["next"], newest, "{}", r.out);
     assert_eq!(durable(&lab), Some(newest.to_string()));
-}
-
-/// A version made by someone other than the author: `file` with `content`,
-/// on the files of `on`, on top of `base`.
-fn helper_version(
-    lab: &Lab,
-    change: &str,
-    on: &str,
-    base: &str,
-    file: &str,
-    content: &str,
-) -> String {
-    use std::process::Stdio;
-    let repo = lab.repo();
-    let index = lab.root.join("helper-index");
-    let git = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = std::process::Command::new("git");
-        c.current_dir(&repo)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index)
-            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
-        c.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = c.spawn().unwrap();
-        use std::io::Write;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.unwrap_or("").as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "git {args:?}");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    git(&["read-tree", on], None);
-    let blob = git(&["hash-object", "-w", "--stdin"], Some(content));
-    let entry = format!("100644,{blob},{file}");
-    git(&["update-index", "--add", "--cacheinfo", &entry], None);
-    let tree = git(&["write-tree"], None);
-    let message = format!("helper\n\nAigit-Change: {change}\n");
-    git(&["commit-tree", &tree, "-p", base], Some(&message))
 }
 
 // 中心丢了这个目录最近记的一版，之后帮手在中心还有的那一版上又发了一版：作者 sync 时把帮手改的

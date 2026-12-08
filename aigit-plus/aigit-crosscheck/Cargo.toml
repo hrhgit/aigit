@@ -1,0 +1,21 @@
+[package]
+name = "aigit-crosscheck"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "aigit-crosscheck"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+
+[dev-dependencies]
+proptest = "1"

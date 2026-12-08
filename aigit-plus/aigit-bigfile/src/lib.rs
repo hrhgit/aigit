@@ -16,58 +16,18 @@ pub mod state;
 pub mod status;
 pub mod task;
 
-use serde_json::{Value, json};
-use std::fmt;
+pub use aigit_plugin_kit::{Error, Result, err, now};
+use serde_json::Value;
 
-/// 出错时给人和程序看的东西。
-#[derive(Debug)]
-pub struct Error {
-    pub code: &'static str,
-    pub message: String,
+/// 本插件在 `aigit.onEvent` 里的名字。
+pub const NAME: &str = "bigfile";
+
+/// JSON 里的一段文字，没有是空的。
+pub fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({"ok": false, "error": self.code, "message": self.message, "data": null})
-    }
-}
-
-pub fn err<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
-    Err(Error::new(code, message))
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Self::new("io", e.to_string())
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Self::new("json", e.to_string())
-    }
-}
-
-/// 当前的 Unix 时间（秒）。
-pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+/// JSON 里的一张单子，没有是空的。
+pub fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
 }

@@ -2,7 +2,7 @@
 
 use crate::aigit;
 use crate::config::Config;
-use crate::files::{count_lines, is_regular, skipped_path};
+use crate::files::{is_regular, line_counts, skipped_path};
 use crate::git::Repo;
 use crate::state::{ChangeRec, Notice};
 use crate::{Result, now};
@@ -19,47 +19,36 @@ pub struct Look {
     pub grown: BTreeMap<String, (u64, u64, u64)>,
 }
 
-const ZERO: &str = "0000000000000000000000000000000000000000";
-
+/// 全是 0 的对象号：这一边没有这个文件。
 fn absent(oid: &str) -> bool {
-    oid.chars().all(|c| c == '0') || oid == ZERO
+    oid.chars().all(|c| c == '0')
 }
 
 /// 比较 `base` 和 `version`。只读改过、又可能过线的文件。
 pub fn look(repo: &Repo, cfg: &Config, base: &str, version: &str) -> Result<Look> {
     let mut out = Look::default();
-    let changes = repo.diff(base, version)?;
     let mut candidates = Vec::new();
-    for c in changes {
+    for c in repo.diff(base, version)? {
         out.paths.insert(c.path.clone());
         let max = cfg.limits(&c.path).max;
-        if max == 0 || absent(&c.new_oid) || !is_regular(&c.new_mode) || skipped_path(cfg, &c.path)
+        if max > 0 && !absent(&c.new_oid) && is_regular(&c.new_mode) && !skipped_path(cfg, &c.path)
         {
-            continue;
-        }
-        candidates.push((c, max));
-    }
-    let new_oids: Vec<String> = candidates.iter().map(|(c, _)| c.new_oid.clone()).collect();
-    let new_blobs = repo.blobs(&new_oids)?;
-    let mut over = Vec::new();
-    for ((c, max), blob) in candidates.into_iter().zip(new_blobs) {
-        if let Some(lines) = blob.as_deref().and_then(count_lines)
-            && lines > max
-        {
-            over.push((c, max, lines));
+            candidates.push((c, max));
         }
     }
+    let oids: Vec<String> = candidates.iter().map(|(c, _)| c.new_oid.clone()).collect();
+    let over: Vec<_> = candidates
+        .into_iter()
+        .zip(line_counts(repo, &oids)?)
+        .filter_map(|((c, max), n)| n.filter(|&n| n > max).map(|n| (c, max, n)))
+        .collect();
     let old_oids: Vec<String> = over
         .iter()
         .filter(|(c, _, _)| !absent(&c.old_oid) && is_regular(&c.old_mode))
         .map(|(c, _, _)| c.old_oid.clone())
         .collect();
-    let old_blobs = repo.blobs(&old_oids)?;
-    let old: BTreeMap<&String, Option<u64>> = old_oids
-        .iter()
-        .zip(old_blobs)
-        .map(|(o, b)| (o, b.as_deref().and_then(count_lines)))
-        .collect();
+    let old: BTreeMap<&String, Option<u64>> =
+        old_oids.iter().zip(line_counts(repo, &old_oids)?).collect();
     for (c, max, lines) in over {
         let before = old.get(&c.old_oid).copied().flatten().unwrap_or(0);
         if before <= max {
@@ -100,34 +89,52 @@ pub fn notice_text(look: &Look) -> String {
     parts.join("\n\n")
 }
 
-/// 为撑过上限的一个文件插的话。
+/// 附注那一条说到的文件（排序去重）。
+pub fn notice_paths(look: &Look) -> Vec<String> {
+    look.crossed
+        .keys()
+        .chain(look.grown.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// 为撑过上限的一个文件要它办的话。
 pub fn split_text(path: &str, lines: u64, max: u64) -> String {
     format!(
         "aigit-bigfile：`{path}` 现在 {lines} 行，过了上限 {max} 行，是这次的修改撑过去的。请在收尾前按事情把它拆成几个文件（{SPLIT_HOW}）。"
     )
 }
 
-fn notice(repo: &Repo, dir: Option<&str>, key: &str, interrupt: bool, text: String) -> Notice {
+fn notice(
+    repo: &Repo,
+    dir: Option<&str>,
+    key: &str,
+    todo: bool,
+    paths: Vec<String>,
+    text: String,
+) -> Notice {
     let (sent, reason) = match dir {
         None => (false, Some("no_dir".to_string())),
-        Some(dir) => match aigit::tell(repo, dir, key, interrupt, &text) {
-            Ok(()) => (true, None),
-            Err(_) => (false, Some("no_agent".to_string())),
-        },
+        Some(dir) if aigit::tell(repo, dir, key, todo, &paths, &text) => (true, None),
+        Some(_) => (false, Some("no_agent".to_string())),
     };
     Notice {
         text,
-        interrupt,
+        todo,
+        paths,
         sent,
         reason,
         since: now(),
     }
 }
 
-/// 按最新的一版更新夹带的那一条：换了话就交，没话了就撤。
-/// 为撑过上限插过话的文件，这一版里降到上限以内（或者没了），插的话也撤掉。
+/// 按最新的一版更新附注那一条：换了话或换了文件就交，没话了就撤。
+/// 为撑过上限交过拆分任务的文件，这一版里降到上限以内（或者没了），那条也撤掉。
 pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look: &Look) {
     let text = notice_text(look);
+    let paths = notice_paths(look);
     let gone_splits: Vec<String> = rec
         .splits
         .iter()
@@ -135,7 +142,10 @@ pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look
         .filter(|(p, _)| !still_over(repo, cfg, &rec.version, p))
         .map(|(p, _)| p.clone())
         .collect();
-    let same = rec.notice.as_ref().map(|n| n.text.as_str()) == Some(text.as_str())
+    let same = rec
+        .notice
+        .as_ref()
+        .is_some_and(|n| n.text == text && n.paths == paths)
         || (rec.notice.is_none() && text.is_empty());
     if same && gone_splits.is_empty() {
         return;
@@ -143,26 +153,26 @@ pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look
     if rec.dir.is_none() || !text.is_empty() {
         rec.dir = aigit::dir_of(repo, change).or(rec.dir.take());
     }
-    if !same {
-        if text.is_empty() {
-            if let (Some(dir), Some(n)) = (rec.dir.as_deref(), &rec.notice)
-                && n.sent
-            {
-                aigit::clear(repo, dir, aigit::KEY);
-            }
-            rec.notice = None;
-        } else {
-            rec.notice = Some(notice(repo, rec.dir.as_deref(), aigit::KEY, false, text));
-        }
+    if !same && text.is_empty() {
+        closed(repo, rec);
+        rec.notice = None;
+    } else if !same {
+        let dir = rec.dir.as_deref();
+        rec.notice = Some(notice(repo, dir, aigit::KEY, false, paths, text));
     }
     for path in gone_splits {
-        if let Some(dir) = rec.dir.as_deref() {
-            aigit::clear(repo, dir, &aigit::split_key(&path));
+        clear_split(repo, rec, &path);
+    }
+}
+
+/// 撤掉为撑过上限插的话：交出去过的撤回来，记下撤了。
+fn clear_split(repo: &Repo, rec: &mut ChangeRec, path: &str) {
+    if let Some(n) = rec.splits.get_mut(path) {
+        if let (Some(dir), true) = (rec.dir.as_deref(), n.sent) {
+            aigit::clear(repo, dir, &aigit::split_key(path));
         }
-        if let Some(n) = rec.splits.get_mut(&path) {
-            n.sent = false;
-            n.reason = Some("cleared".to_string());
-        }
+        n.sent = false;
+        n.reason = Some("cleared".to_string());
     }
 }
 
@@ -183,12 +193,7 @@ pub fn split_done_elsewhere(
             .map(|(p, _)| p.clone())
             .collect();
         for path in done {
-            if let (Some(dir), true) = (rec.dir.as_deref(), rec.splits[&path].sent) {
-                aigit::clear(repo, dir, &aigit::split_key(&path));
-            }
-            let n = rec.splits.get_mut(&path).expect("有");
-            n.sent = false;
-            n.reason = Some("cleared".to_string());
+            clear_split(repo, rec, &path);
         }
     }
 }
@@ -210,23 +215,16 @@ pub fn split_on_land(
     rec: &mut ChangeRec,
     crossed: &BTreeMap<String, (u64, u64)>,
 ) {
-    let fresh: Vec<_> = crossed
-        .iter()
-        .filter(|(p, _)| !rec.splits.contains_key(*p))
-        .collect();
+    let fresh = crossed.iter().filter(|(p, _)| !rec.splits.contains_key(*p));
+    let fresh: Vec<_> = fresh.collect();
     if fresh.is_empty() {
         return;
     }
     rec.dir = aigit::dir_of(repo, change).or(rec.dir.take());
     for (path, (lines, max)) in fresh {
         let text = split_text(path, *lines, *max);
-        let n = notice(
-            repo,
-            rec.dir.as_deref(),
-            &aigit::split_key(path),
-            true,
-            text,
-        );
+        let (dir, key) = (rec.dir.as_deref(), aigit::split_key(path));
+        let n = notice(repo, dir, &key, true, vec![path.clone()], text);
         rec.splits.insert(path.clone(), n);
     }
 }

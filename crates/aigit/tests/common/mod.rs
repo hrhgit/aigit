@@ -433,6 +433,59 @@ pub fn queued(lab: &Lab, name: &str, line: usize, text: &str) -> (PathBuf, Strin
     (w, change, entry)
 }
 
+/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`,
+/// modeled on git's `GIT_TEST_LONG`).
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "no"
+    })
+}
+
+/// Proptest configuration scaled by test tier: uses `default_cases` normally,
+/// `long_cases` when `AIGIT_TEST_LONG=1`, and honors explicit `PROPTEST_CASES`.
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
+}
+
+/// Wait until the wall-clock Unix second advances past `since` (or now if None).
+pub fn next_second() {
+    let now_sec = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let start = now_sec();
+    while now_sec() == start {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Write an executable script file (sets mode 0o755 on Unix).
+pub fn write_exec(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// A version made by someone other than the author: `edit` changes the files of `on`.
 pub fn helper_version(
     lab: &Lab,

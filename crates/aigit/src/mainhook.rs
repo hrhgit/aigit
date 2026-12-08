@@ -5,7 +5,7 @@
 //! merge, preserving author, committer, timestamps and message), updates the index
 //! and working tree while keeping uncommitted edits intact, and atomically moves
 //! the branch from the original commit to the new one.
-use crate::workdir::WorkDir;
+use crate::workdir::{self, WorkDir};
 use crate::{backhook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{MAIN, Store, test_pause};
@@ -19,53 +19,22 @@ const HOOK_NAME: &str = "post-commit";
 const ORIG_NAME: &str = "post-commit.aigit-orig";
 const MARKER: &str = "# aigit-main-hook";
 
-/// Outcome of installing the shared git `post-commit` hook during `aigit init`.
-pub struct Install {
-    pub state: &'static str,
-    pub hooks_path: Option<String>,
-    pub orig: Option<String>,
-    pub note: Option<String>,
-    /// The `reference-transaction` hook beside it (`backhook.rs`).
-    pub moved: Option<&'static str>,
-}
-
-impl Install {
-    pub fn to_json(&self) -> Value {
-        let mut val = json!({"state": self.state});
-        if let Some(path) = &self.hooks_path {
-            val["hooks_path"] = json!(path);
-        }
-        if let Some(orig) = &self.orig {
-            val["orig"] = json!(orig);
-        }
-        if let Some(note) = &self.note {
-            val["why"] = json!(note);
-        }
-        if let Some(moved) = self.moved {
-            val["moved"] = json!(moved);
-        }
-        val
-    }
-}
-
-fn hooks_path(store: &Store, dir: &Path) -> Result<Option<String>> {
-    store.git.at(dir).config("core.hooksPath")
-}
-
-/// Report for `aigit status` when `core.hooksPath` prevents installing our hook.
-pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
-    let Some(path) = hooks_path(store, dir)? else {
+/// When `core.hooksPath` keeps our hooks out: the path, and why that matters.
+fn hooks_elsewhere(store: &Store, dir: &Path) -> Result<Option<(String, String)>> {
+    let Some(path) = store.git.at(dir).config("core.hooksPath")? else {
         return Ok(None);
     };
     let branch = &store.main_branch;
     let why = format!(
         "仓库设置了 core.hooksPath（{path}），钩子目录在别处，aigit 不改动那里的文件；在 {branch} 分支上的 git 提交会在下一条 aigit 命令时对齐"
     );
-    Ok(Some(json!({
-        "state": "skipped",
-        "hooks_path": path,
-        "why": why,
-    })))
+    Ok(Some((path, why)))
+}
+
+/// Report for `aigit status` when `core.hooksPath` prevents installing our hook.
+pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
+    let found = hooks_elsewhere(store, dir)?;
+    Ok(found.map(|(path, why)| json!({"state": "skipped", "hooks_path": path, "why": why})))
 }
 
 fn has_marker(bytes: &[u8], marker: &str) -> bool {
@@ -74,17 +43,14 @@ fn has_marker(bytes: &[u8], marker: &str) -> bool {
         .any(|window| window == marker.as_bytes())
 }
 
+/// `orig_name`, or `orig_name.<n>` for the first n that is not taken.
 fn pick_backup_name(hooks_dir: &Path, orig_name: &str) -> String {
-    if fs::symlink_metadata(hooks_dir.join(orig_name)).is_err() {
-        return orig_name.to_string();
-    }
-    for n in 1u64.. {
-        let candidate = format!("{orig_name}.{n}");
-        if fs::symlink_metadata(hooks_dir.join(&candidate)).is_err() {
-            return candidate;
-        }
-    }
-    unreachable!("infinite counter")
+    let name = |n: u64| match n {
+        0 => orig_name.to_string(),
+        n => format!("{orig_name}.{n}"),
+    };
+    let free = |name: &String| fs::symlink_metadata(hooks_dir.join(name)).is_err();
+    (0..).map(name).find(free).expect("infinite counter")
 }
 
 pub(crate) fn sh_quote(text: &str) -> String {
@@ -145,41 +111,27 @@ fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
 }
 
 /// Install the shared `post-commit` hook in `<git-common-dir>/hooks`, and
-/// the `reference-transaction` hook beside it (`backhook.rs`).
+/// the `reference-transaction` hook beside it (`backhook.rs`, `moved`).
 ///
-/// Skips repositories with `core.hooksPath` configured. Preserves an existing
-/// non-aigit hook by renaming it alongside ours and calling it first. Safe
-/// to call repeatedly: an already-installed hook is left alone.
-pub fn install(store: &Store, dir: &Path) -> Result<Install> {
-    if let Some(path) = hooks_path(store, dir)? {
-        let branch = &store.main_branch;
-        let note = format!(
-            "未安装 post-commit 钩子：仓库设置了 core.hooksPath（{path}），钩子目录在别处，aigit 不改动那里的文件；在 {branch} 分支上的 git 提交会在下一条 aigit 命令时对齐。"
-        );
-        return Ok(Install {
-            state: "skipped",
-            hooks_path: Some(path),
-            orig: None,
-            note: Some(note),
-            moved: None,
-        });
+/// Skips repositories with `core.hooksPath` configured (`why` says so).
+/// Preserves an existing non-aigit hook by renaming it alongside ours
+/// (`orig`) and calling it first. Safe to call repeatedly: an
+/// already-installed hook is left alone, unless it is ours alone and this
+/// aigit writes it differently (state `upgraded`).
+pub fn install(store: &Store, dir: &Path) -> Result<Value> {
+    if let Some((path, why)) = hooks_elsewhere(store, dir)? {
+        let why = format!("未安装 post-commit 钩子：{why}。");
+        return Ok(json!({"state": "skipped", "hooks_path": path, "why": why}));
     }
     let _turn = mirror::branch_lock(store, true)?;
     let (state, orig) = install_one(store, HOOK_NAME, ORIG_NAME, MARKER, build_script)?;
-    let (moved, _) = install_one(
-        store,
-        backhook::HOOK_NAME,
-        backhook::ORIG_NAME,
-        backhook::MARKER,
-        backhook::build_script,
-    )?;
-    Ok(Install {
-        state,
-        hooks_path: None,
-        orig,
-        note: None,
-        moved: Some(moved),
-    })
+    let (b_name, b_orig, b_marker) = (backhook::HOOK_NAME, backhook::ORIG_NAME, backhook::MARKER);
+    let (moved, _) = install_one(store, b_name, b_orig, b_marker, backhook::build_script)?;
+    let mut said = json!({"state": state, "moved": moved});
+    if let Some(orig) = orig {
+        said["orig"] = json!(orig);
+    }
+    Ok(said)
 }
 
 type Build = fn(Option<&str>, Option<&str>) -> String;
@@ -194,105 +146,98 @@ fn install_one(
 ) -> Result<(&'static str, Option<String>)> {
     let hooks_dir = store.git.common.join("hooks");
     let hook_path = hooks_dir.join(name);
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|path| platform::shell_path(&path));
+    let mut upgraded = false;
     let orig = match fs::symlink_metadata(&hook_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
         Ok(meta) => {
             if meta.is_dir() {
-                return err(
-                    "hook",
-                    format!("{} 是一个目录，没法安装 {name} 钩子", hook_path.display()),
-                );
+                let text = format!("{} 是一个目录，没法安装 {name} 钩子", hook_path.display());
+                return err("hook", text);
             }
-            if let Ok(bytes) = fs::read(&hook_path)
-                && has_marker(&bytes, marker)
-            {
-                return Ok(("existing", None));
+            match fs::read(&hook_path) {
+                // Ours, and alone: written again when this aigit would
+                // write it differently, so a repository set up by an older
+                // one gets what is new. One that calls a hook from before
+                // is left as it is: which one it calls is in it.
+                Ok(bytes) if has_marker(&bytes, marker) => {
+                    let now = platform::shell_script(&build(exe.as_deref(), None));
+                    if chained(&bytes) || bytes == now.as_bytes() {
+                        return Ok(("existing", None));
+                    }
+                    upgraded = true;
+                    None
+                }
+                _ => Some(pick_backup_name(&hooks_dir, orig_name)),
             }
-            Some(pick_backup_name(&hooks_dir, orig_name))
         }
     };
     fs::create_dir_all(&hooks_dir)?;
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| platform::shell_path(&path));
     let body = build(exe.as_deref(), orig.as_deref());
     let tmp = hooks_dir.join(format!("{name}.aigit-tmp.{}", std::process::id()));
     platform::write_shell_script(&tmp, &body)?;
-    if let Some(orig_name) = &orig {
-        let orig_path = hooks_dir.join(orig_name);
-        if let Err(e) = fs::rename(&hook_path, &orig_path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        if let Err(e) = fs::rename(&tmp, &hook_path) {
-            let _ = fs::rename(&orig_path, &hook_path);
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    } else if let Err(e) = fs::rename(&tmp, &hook_path) {
+    // The one that was there steps aside first, and comes back if ours
+    // cannot take its place.
+    let orig_path = orig.as_ref().map(|name| hooks_dir.join(name));
+    let aside = orig_path
+        .as_ref()
+        .map_or(Ok(()), |o| fs::rename(&hook_path, o));
+    let placed = aside.and_then(|()| {
+        fs::rename(&tmp, &hook_path).inspect_err(|_| {
+            if let Some(o) = &orig_path {
+                let _ = fs::rename(o, &hook_path);
+            }
+        })
+    });
+    if let Err(e) = placed {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    Ok(("installed", orig))
+    Ok((if upgraded { "upgraded" } else { "installed" }, orig))
+}
+
+/// Whether a hook of ours hands each call to one that was there before
+/// (`find_orig`).
+fn chained(bytes: &[u8]) -> bool {
+    has_marker(bytes, "orig=\"$hook_dir/\"")
 }
 
 pub(crate) fn enabled(git: &Git) -> bool {
-    let set = git.config("aigit.mainHook").ok().flatten();
-    let set = set.unwrap_or_default().to_ascii_lowercase();
-    !matches!(set.as_str(), "false" | "no" | "off" | "0")
+    workdir::flag(git, "aigit.mainHook", true)
 }
 
-fn gpgsign_enabled(git: &Git) -> bool {
-    let set = git.config("commit.gpgsign").ok().flatten();
-    let set = set.unwrap_or_default().to_ascii_lowercase();
-    matches!(set.as_str(), "true" | "yes" | "on" | "1")
-}
-
+/// What git is half way through in `gitdir`, a pending sequencer included.
 fn git_busy(gitdir: &Path) -> Option<&'static str> {
-    [
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("BISECT_LOG", "bisect"),
-        ("sequencer", "sequencer"),
-    ]
-    .into_iter()
-    .find(|(file, _)| gitdir.join(file).exists())
-    .map(|(_, what)| what)
+    let sequencer = || gitdir.join("sequencer").exists().then_some("sequencer");
+    workdir::git_busy(gitdir).or_else(sequencer)
 }
 
-struct Actor {
-    name: String,
-    email: String,
-    date: String,
-}
-
+/// A commit as git keeps it, to be made again on another parent.
 struct RawCommit {
-    author: Actor,
-    committer: Actor,
+    /// `GIT_AUTHOR_*` and `GIT_COMMITTER_*`: name, email and date.
+    who: Vec<(String, String)>,
     encoding: Option<String>,
     signed: bool,
     message: String,
 }
 
-fn parse_actor(value: &str) -> Option<Actor> {
+/// `Name <email> date`, as the three variables git reads it back from.
+fn parse_actor(role: &str, value: &str) -> Option<[(String, String); 3]> {
     let lt = value.find(" <")?;
     let gt = value.rfind('>')?;
-    if gt < lt + 2 {
+    let date = value.get(gt + 1..)?.trim();
+    if gt < lt + 2 || date.is_empty() {
         return None;
     }
-    let date = value[gt + 1..].trim();
-    if date.is_empty() {
-        return None;
-    }
-    Some(Actor {
-        name: value[..lt].to_string(),
-        email: value[lt + 2..gt].to_string(),
-        date: date.to_string(),
-    })
+    let var = |part: &str, value: &str| (format!("GIT_{role}_{part}"), value.to_string());
+    Some([
+        var("NAME", &value[..lt]),
+        var("EMAIL", &value[lt + 2..gt]),
+        var("DATE", date),
+    ])
 }
 
 fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
@@ -303,54 +248,44 @@ fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
     if !out.text {
         return Ok(None);
     }
-    let (header, message) = out
-        .stdout
-        .split_once("\n\n")
-        .unwrap_or((out.stdout.as_str(), ""));
-    let mut author = None;
-    let mut committer = None;
-    let mut encoding = None;
-    let mut signed = false;
+    let (header, message) = out.stdout.split_once("\n\n").unwrap_or((&out.stdout, ""));
+    let (mut author, mut committer) = (None, None);
+    let mut raw = RawCommit {
+        who: vec![],
+        encoding: None,
+        signed: false,
+        message: message.to_string(),
+    };
     for line in header.lines() {
         if let Some(v) = line.strip_prefix("author ") {
-            author = parse_actor(v);
+            author = parse_actor("AUTHOR", v);
         } else if let Some(v) = line.strip_prefix("committer ") {
-            committer = parse_actor(v);
+            committer = parse_actor("COMMITTER", v);
         } else if let Some(v) = line.strip_prefix("encoding ") {
-            encoding = Some(v.trim().to_string());
+            raw.encoding = Some(v.trim().to_string());
         } else if line.starts_with("gpgsig ") || line.starts_with("gpgsig-sha256 ") {
-            signed = true;
+            raw.signed = true;
         }
     }
     let (Some(author), Some(committer)) = (author, committer) else {
         return Ok(None);
     };
-    Ok(Some(RawCommit {
-        author,
-        committer,
-        encoding,
-        signed,
-        message: message.to_string(),
-    }))
+    raw.who = author.into_iter().chain(committer).collect();
+    Ok(Some(raw))
 }
 
 fn create_commit(git: &Git, tree: &str, parent: &str, raw: &RawCommit) -> Result<String> {
-    let mut args = vec![];
-    let enc_arg;
-    if let Some(enc) = &raw.encoding {
-        enc_arg = format!("i18n.commitEncoding={enc}");
-        args.push("-c");
-        args.push(enc_arg.as_str());
-    }
+    let encoding = raw
+        .encoding
+        .as_ref()
+        .map(|e| format!("i18n.commitEncoding={e}"));
+    let mut args: Vec<&str> = encoding.iter().flat_map(|e| ["-c", e.as_str()]).collect();
     args.extend(["commit-tree", tree, "-p", parent]);
-    let envs = [
-        ("GIT_AUTHOR_NAME", raw.author.name.as_str()),
-        ("GIT_AUTHOR_EMAIL", raw.author.email.as_str()),
-        ("GIT_AUTHOR_DATE", raw.author.date.as_str()),
-        ("GIT_COMMITTER_NAME", raw.committer.name.as_str()),
-        ("GIT_COMMITTER_EMAIL", raw.committer.email.as_str()),
-        ("GIT_COMMITTER_DATE", raw.committer.date.as_str()),
-    ];
+    let envs: Vec<(&str, &str)> = raw
+        .who
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     git.run_env(&args, &envs, Some(&raw.message))
 }
 
@@ -415,20 +350,18 @@ fn replay(
         let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
         let ignored = wd.ignored_in_the_way(&head_tree, &merged.tree, &real_index)?;
         if !ignored.is_empty() {
+            let list = ignored.join("、");
             eprintln!(
-                "aigit: 有被 git 忽略的文件挡着主干的新文件（{}），这次提交暂不接到主干后面。",
-                ignored.join("、")
+                "aigit: 有被 git 忽略的文件挡着主干的新文件（{list}），这次提交暂不接到主干后面。"
             );
             return Ok(json!({"action": "blocked", "ignored": ignored}));
         }
     }
     let new_commit = create_commit(&wd.git, &merged.tree, main, &raw)?;
+    let read_tree =
+        |from: &str, to: &str| wd.git.exec(&["read-tree", "-m", "-u", from, to], &[], None);
     if updated_tree {
-        let out = wd.git.exec(
-            &["read-tree", "-m", "-u", &head_tree, &merged.tree],
-            &[],
-            None,
-        )?;
+        let out = read_tree(&head_tree, &merged.tree)?;
         if out.code != 0 {
             eprintln!(
                 "aigit: 有未提交的修改挡着要更新的文件，这次提交暂不接到主干后面，将在下次 aigit 命令时并入主干。"
@@ -437,49 +370,32 @@ fn replay(
         }
     }
     test_pause("main_hook_move");
-    let moved = wd.git.exec(
-        &[
-            "update-ref",
-            "--no-deref",
-            "-m",
-            "aigit: main-hook",
-            wanted_branch,
-            &new_commit,
-            head,
-        ],
-        &[],
-        None,
-    )?;
+    let note = "aigit: main-hook";
+    let ask = [
+        "update-ref",
+        "--no-deref",
+        "-m",
+        note,
+        wanted_branch,
+        &new_commit,
+        head,
+    ];
+    let moved = wd.git.exec(&ask, &[], None)?;
     if moved.code != 0 {
         if updated_tree {
-            let _ = wd.git.exec(
-                &["read-tree", "-m", "-u", &merged.tree, &head_tree],
-                &[],
-                None,
-            );
+            let _ = read_tree(&merged.tree, &head_tree);
         }
+        let name = &store.main_branch;
         if store.git.ref_commit(wanted_branch)?.as_deref() != Some(head) {
-            eprintln!(
-                "aigit: 分支 {} 在中途被别的程序移动了，这次提交没有接到主干后面。",
-                store.main_branch
-            );
+            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
             return Ok(json!({"action": "skip", "reason": "branch_moved"}));
         }
         return err(
             "git",
-            format!(
-                "移动分支 {} 失败：{}",
-                store.main_branch,
-                moved.stderr.trim()
-            ),
+            format!("移动分支 {name} 失败：{}", moved.stderr.trim()),
         );
     }
-    Ok(json!({
-        "action": "rebased",
-        "from": head,
-        "to": new_commit,
-        "main": main,
-    }))
+    Ok(json!({"action": "rebased", "from": head, "to": new_commit, "main": main}))
 }
 
 fn try_run(dir: &Path) -> Result<Value> {
@@ -489,7 +405,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     if !enabled(&git) {
         return Ok(json!({"action": "skip", "reason": "disabled"}));
     }
-    if gpgsign_enabled(&git) {
+    if workdir::flag(&git, "commit.gpgsign", false) {
         return Ok(json!({"action": "skip", "reason": "gpgsign"}));
     }
     if let Some(what) = git_busy(&gitdir) {

@@ -32,7 +32,9 @@ impl Git {
         // command runs in say: the same three trees give the same result
         // wherever they are merged, and that result is remembered.
         let attrs = format!("--attr-source={theirs}");
-        let told = version(self)? >= (2, 40);
+        // `git --attr-source` came with 2.41, and `merge-tree` crashed with
+        // it until 2.43.
+        let told = version(self)? >= (2, 43);
         let mut args: Vec<&str> = if told { vec![attrs.as_str()] } else { vec![] };
         args.extend(common);
         let mb;
@@ -50,7 +52,7 @@ impl Git {
         let out = if told {
             self.exec(&args, &[], None)?
         } else {
-            // Git before 2.40 cannot be told where to read them. Run inside
+            // Git before 2.43 cannot be told where to read them. Run inside
             // the git directory it has no work tree, so it reads none but
             // info/attributes, which is the same from wherever it is run.
             self.at(&self.common).exec(&args, &[], None)?
@@ -73,6 +75,27 @@ impl Git {
         Ok(Merge { tree, conflicts })
     }
 
+    /// What decides how files are merged besides the three trees: the
+    /// `merge.*` configuration (drivers, `merge.default`) and the
+    /// repository's `info/attributes`, as text. Remembered merges hold while
+    /// it is the same (`merges.rs`). `None`: the library cannot say, and
+    /// `ask` is false, so no git is started for it.
+    pub fn merge_rules(&self, ask: bool) -> Result<Option<String>> {
+        let mut rules = match self.inside(|lib| lib.config_sections("merge")) {
+            Some(text) => text,
+            None if ask => {
+                let out = self.exec(&["config", "--get-regexp", r"^merge\."], &[], None)?;
+                out.stdout
+            }
+            None => return Ok(None),
+        };
+        rules.push_str("\n--\n");
+        if let Ok(bytes) = std::fs::read(self.common.join("info").join("attributes")) {
+            rules.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        Ok(Some(rules))
+    }
+
     fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
         let who = Ident {
             name: "aigit".into(),
@@ -86,8 +109,8 @@ impl Git {
 /// The version of the git program, as (major, minor). Two things are done
 /// another way for an older git, in this file, and go when the newer git
 /// can be asked for everywhere (`merge3`): before 2.45, `merge-tree
-/// --merge-base` does not take plain trees; before 2.40, there is no
-/// `--attr-source`.
+/// --merge-base` does not take plain trees; before 2.43, there is no
+/// `--attr-source` that `merge-tree` can use.
 fn version(git: &Git) -> Result<(u32, u32)> {
     static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
     if let Some(v) = VERSION.get() {

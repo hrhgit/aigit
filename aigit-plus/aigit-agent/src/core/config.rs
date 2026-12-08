@@ -1,6 +1,7 @@
 //! The plugin's settings, in git's configuration under `aigit-agent.*`.
 //! Every one has a default; nothing has to be set.
 
+use super::premise::Wait;
 use super::run::git;
 use std::path::Path;
 use std::time::Duration;
@@ -19,6 +20,12 @@ pub struct Config {
     /// How long something may wait to be said before it is an alarm
     /// (`aigit-agent.alarmAfter`, seconds, default 1800).
     pub alarm_after: u64,
+    /// How long words told for an older version wait for their teller to
+    /// say them again for the newest one (`aigit-agent.confirmWait`,
+    /// seconds, default 10), and how long they wait while their teller says
+    /// it is checking them again (`aigit-agent.checkWait`, seconds, default
+    /// 1800).
+    pub wait: Wait,
 }
 
 impl Default for Config {
@@ -28,43 +35,48 @@ impl Default for Config {
             turn_end_wait: Duration::from_secs(20),
             idle_steps: 10,
             alarm_after: 1800,
+            wait: Wait {
+                confirm: 10,
+                check: 1800,
+            },
         }
     }
 }
 
 impl Config {
-    /// Read with one `git config` run in `dir`.
+    /// Read with one `git config` run in `dir`. A value that does not read
+    /// leaves the setting as it was.
     pub fn load(dir: &Path) -> Config {
-        let mut config = Config::default();
+        let mut c = Config::default();
         let out = git(dir, &["config", "--get-regexp", r"^aigit-agent\."]).unwrap_or_default();
         for line in out.lines() {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             let value = value.trim();
+            let secs = value.parse::<u64>().ok();
             match key.to_ascii_lowercase().as_str() {
-                "aigit-agent.check" if !value.is_empty() => config.checks.push(value.into()),
+                "aigit-agent.check" if !value.is_empty() => c.checks.push(value.into()),
                 "aigit-agent.turnendwait" => {
                     if let Ok(secs) = value.parse::<f64>()
                         && secs.is_finite()
                         && secs >= 0.0
                     {
-                        config.turn_end_wait = Duration::from_secs_f64(secs.min(600.0));
+                        c.turn_end_wait = Duration::from_secs_f64(secs.min(600.0));
                     }
                 }
                 "aigit-agent.idlesteps" => {
-                    if let Ok(n) = value.parse::<u32>()
-                        && n > 0
-                    {
-                        config.idle_steps = n;
-                    }
+                    let n = value.parse::<u32>().ok().filter(|&n| n > 0);
+                    c.idle_steps = n.unwrap_or(c.idle_steps);
                 }
-                "aigit-agent.alarmafter" => {
-                    if let Ok(n) = value.parse::<u64>() {
-                        config.alarm_after = n;
-                    }
+                "aigit-agent.alarmafter" => c.alarm_after = secs.unwrap_or(c.alarm_after),
+                "aigit-agent.confirmwait" => {
+                    c.wait.confirm = secs.map_or(c.wait.confirm, |n| n.min(600));
+                }
+                "aigit-agent.checkwait" => {
+                    c.wait.check = secs.map_or(c.wait.check, |n| n.min(86400));
                 }
                 _ => {}
             }
         }
-        config
+        c
     }
 }

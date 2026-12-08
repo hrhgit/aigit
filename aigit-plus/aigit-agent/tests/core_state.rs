@@ -18,16 +18,8 @@ fn many_processes_write_one_directory_state_at_once() {
                 let key = format!("k{i}");
                 let text = format!("message {i}");
                 let out = scene.agent(
-                    &scene.repo,
-                    &[
-                        "tell",
-                        "--dir",
-                        dir.to_str().unwrap(),
-                        "--key",
-                        &key,
-                        "--text",
-                        &text,
-                    ],
+                    dir,
+                    &["tell", "--key", &key, "--path", "f.txt", "--text", &text],
                 );
                 assert_eq!(out["ok"], true, "{out}");
             });
@@ -40,8 +32,20 @@ fn many_processes_write_one_directory_state_at_once() {
             });
         }
     });
-    let state = scene.state("a");
-    assert_eq!(state["notes"].as_object().unwrap().len(), 12, "{state}");
+    let held = scene.agent_status("a")["held"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(held.len(), 12, "{held:?}");
+    for i in 0..12 {
+        let key = format!("k{i}");
+        let want = format!("message {i}");
+        let entry = held.iter().find(|w| w["key"] == key.as_str());
+        assert!(
+            entry.is_some_and(|w| w["text"] == want.as_str()),
+            "missing or corrupted {key}: {held:?}"
+        );
+    }
     assert!(
         !scene
             .data()
@@ -80,7 +84,7 @@ fn two_directories_and_two_sessions_at_once() {
 fn a_cut_short_state_file_is_recognized_and_started_again() {
     let scene = Scene::new("torn", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    fs::write(scene.state_file("a"), "{\"format\":1,\"dir\":").unwrap();
+    fs::write(scene.state_file("a"), "{\"format\":3,\"dir\":").unwrap();
     // Works on, and says it started again.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     assert_eq!(scene.state("a")["recovered"], true);
@@ -110,18 +114,55 @@ fn a_state_file_missing_its_last_writes_never_lands_an_old_version() {
 
 #[test]
 fn outside_a_repository_with_aigit_nothing_happens() {
-    let scene = Scene::new("outside", &[]);
-    let plain = scene.root.join("plain");
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("aigit-agent-outside-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let plain = root.join("plain");
+    fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&plain).unwrap();
-    scene.git(&plain, &["init", "-q"]);
+    let init = Command::new("git")
+        .current_dir(&plain)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+
     let payload = common::post_tool(
         &plain,
         "s1",
         "Bash",
         serde_json::json!({"command": "cargo test"}),
     );
-    let out = scene.hook_raw(&payload);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit-agent"))
+        .args(["hook", "claude", "PostToolUse"])
+        .env("PATH", common::test_path([common::bin_dir()]))
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("AIGIT_EXE")
+        .env_remove("AIGIT_DIR")
+        .env_remove("AIGIT_AGENT_REPLY")
+        .env_remove("AIGIT_AGENT_LOG")
+        .env_remove("GIT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
     assert!(!plain.join(".git/aigit").exists());
+    let _ = fs::remove_dir_all(&root);
 }

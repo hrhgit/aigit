@@ -1,5 +1,18 @@
 # `dsh`（DeepSeek Harness）适配记录
 
+## 子 agent
+
+以下为 **0.2.2-rc.1 已安装源码**。headless 实测停在 `MISSING_CREDENTIAL`，没有真实子会话样本。
+
+1. 本地子 agent 经过 `tools/pre-execute` 和 `tools/post-execute`。看 `exec.agent.session`，`header.origin === 'subagent'` 才是子 agent。`session.id` 跨工具稳定；`runId` 只标记一次运行。
+2. `dsh-subagent` 的 `childSessionMeta` 写 `parentSession` 和 `delegationDepth`。前者是直接上级的 session id，不是根 id；深度 1 是主 agent 派的。
+3. `dsh-agent-loop` 在 `agent/turn-stopping` 后检查输入，bridge 可对该子 agent `steer`。异常的 `turn/end` 和父侧 `subagent/end` 均是事后通知，不可原地续行。外部 provider 不一定有本地子 agent 或工具 hook。
+4. bridge 在子工具结果的 `additionalContexts` 后追加，归执行工具的 agent，不调用上级的 `inject`。
+5. 主 agent 与后台子任务可独立停止。停止原因正常且活动子 agent、作业数都为零才算 settled；查询失败为未知。`notifySettlement` 默认给闲置父 agent 发 followup，忙时 steer；`delivery:caller` 不另发通知。
+6. `dsh-tool-subagent` 的 `cwd` 参数可单独指定初始目录，缺省继承。bridge 按子 session 查 `workingDirectory`，退回该 session 的目录，不拿主 agent 的目录冒充。
+
+桥接（`hosts/dsh/src/`）仅在 `session.header.origin === 'subagent'` 时附带 `subagent`（`id`、`kind`，`delegationDepth === 1` 时只带 `parent_is_root: true`，其余有 `parentSession` 时带 `parent`，查不到则都不带）；本地子 agent 的 `agent/turn-stopping` 作为子 agent 结束转发并在收到 `Continue` 时对该子 agent `steer`，异常 `turn/end` 与未重复的父侧 `subagent/end` 仅做事后通知、不续行。
+
 本文档面向后续编写 `aigit-plus/aigit-agent/src/decide.rs` 与维护 `dsh` 适配的开发者，记录 `dsh 0.2.2-rc.1`（本机 `/usr/local/bin/dsh` → `/usr/local/node/lib/node_modules/@deepseek-ai/dsh`）的生命周期机制、桥接协议、约定映射与遗留问题。
 
 ---
@@ -39,7 +52,6 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 
 `aigit-agent` 退出码为 `0`，在 `stdout` 输出：
 - `Reply::Nothing` 或当前时刻带不回的回答：空输出（`Output::quiet()`）。
-- `Reply::Deny { reason }`：`{"action":"deny","reason":"..."}`。
 - `Reply::Context { text }`：`{"action":"context","text":"..."}`。
 - `Reply::Continue { reason }`：`{"action":"continue","reason":"..."}`。
 
@@ -57,14 +69,14 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 | `SessionEnd` | `session-end` | `session/disposed` | `Nothing` | 只记录结束/释放事件，不支持回话 |
 | `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
-| `BeforeTool` | `before-tool` | `tools/pre-execute` | `Nothing`、`Deny`、`Context` | `Deny` 返回 `{ kind: 'deny', reason }` 拦截执行；`Context` 调 `exec.agent.inject(msg)` 后放行 |
+| `BeforeTool` | `before-tool` | `tools/pre-execute` | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
 | `AfterTool` | `after-tool` | `tools/post-execute` | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
 | `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 只能观察 |
 
 **带不回的组合说明**：
-- `Deny` 只在 `BeforeTool` 为 `true`，其余时刻工具未运行或已运行完，均为 `false`。
+- 没有拦截工具调用的回复：桥接在 `tools/pre-execute` 里总是放行。
 - `Continue` 只在带 `turn_end.can_continue` 的正常 `agent/turn-stopping` 为 `true`。异常结束的 `turn/end` 同样映射 `TurnEnd`，但 `can_continue` 为 `false`。
-- `Context` 在 `TurnEnd` 设为 `false`：回合结束时若不需要叫醒 agent 接着干活（那该用 `Continue`），往已收尾的空闲会话 `inbox.nextStep` 塞静态文本会放到用户很久以后的下一轮才被读到，届时冲突与主干状态可能早已变化；返回 `false` 让核心把待说的话留到下一次 `TurnStart` 再按最新状态生成，语义更准。
+- `Context` 在 `TurnEnd` 设为 `false`：回合结束时若不需要叫醒 agent 接着干活（那该用 `Continue`），往已收尾的空闲会话 `inbox.nextStep` 塞静态文本会放到用户很久以后的下一轮才被读到，届时冲突与主干状态可能早已变化；返回 `false`：附注本来就不在回合结束时说，只在它改到有关的文件时说（见 `../README.md` 的“送话”）。
 
 ### 2. `settled`、`continued` 与工具字段的判断规则
 

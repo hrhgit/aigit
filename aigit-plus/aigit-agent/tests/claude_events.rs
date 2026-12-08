@@ -174,7 +174,6 @@ fn parse_unrelated_hooks_return_none() {
     // 按官方文档 code.claude.com/docs/en/hooks#hook-lifecycle
     for name in [
         "SubagentStart",
-        "SubagentStop",
         "PreCompact",
         "PostCompact",
         "PostToolBatch",

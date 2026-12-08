@@ -114,11 +114,7 @@ pub(super) fn owner(note: &str) -> (String, Option<String>) {
 /// first, as for any number told. 0 if that cannot be done.
 fn cursor_now(store: &Store) -> i64 {
     let cursor = aigit_core::publish::last_event(store).unwrap_or(0);
-    if store.durable_to(cursor).is_ok() {
-        cursor
-    } else {
-        0
-    }
+    store.durable_to(cursor).map_or(0, |_| cursor)
 }
 
 impl WorkDir {
@@ -169,15 +165,10 @@ impl WorkDir {
         let path = self.gitdir.join(STATE);
         let kept = self.gitdir.join(format!("{STATE}.bad"));
         let _ = fs::rename(&path, &kept);
-        self.state = State {
-            cursor: cursor_now(store),
-            ..State::default()
-        };
-        eprintln!(
-            "aigit: 读不了 {}（{why}），原文件改名留在 {}",
-            path.display(),
-            kept.display()
-        );
+        self.state = State::default();
+        self.state.cursor = cursor_now(store);
+        let (path, kept) = (path.display(), kept.display());
+        eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
         let _ = self.save();
     }
 
@@ -205,10 +196,7 @@ impl WorkDir {
                 open.push(change);
                 continue;
             }
-            let _ = store.write(|db| {
-                db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
-                Ok(())
-            });
+            let _ = super::drop_meta(store, &key);
         }
         // Two of them cannot both be this directory's: left for a person.
         let [change] = open.as_slice() else {
@@ -237,10 +225,7 @@ impl WorkDir {
             let mine = dir_id(&self.gitdir);
             let noted = store.meta(&key).ok().flatten();
             if mine.is_some() && noted.is_some_and(|note| owner(&note).1 == mine) {
-                let _ = store.write(|db| {
-                    db.execute("DELETE FROM meta WHERE key=?1", [&key])?;
-                    Ok(())
-                });
+                let _ = super::drop_meta(store, &key);
             }
         }
         self.state.change = None;

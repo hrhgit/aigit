@@ -3,15 +3,12 @@
 
 use serde_json::Value;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The aigit program: `AIGIT_EXE` when aigit started us, else `aigit` on PATH.
-pub fn aigit_exe() -> OsString {
-    std::env::var_os("AIGIT_EXE")
-        .filter(|exe| !exe.is_empty())
-        .unwrap_or_else(|| OsString::from("aigit"))
-}
+/// Main, as a ref every work directory of the repository sees.
+pub const MAIN_REF: &str = "refs/aigit/main";
 
 /// aigit commands run in one work directory.
 #[derive(Clone, Debug)]
@@ -21,37 +18,74 @@ pub struct Aigit {
 }
 
 impl Aigit {
+    /// The aigit program: `AIGIT_EXE` when aigit started us, else `aigit`
+    /// on PATH.
     pub fn new(dir: &Path) -> Aigit {
+        let exe = std::env::var_os("AIGIT_EXE").filter(|exe| !exe.is_empty());
         Aigit {
-            exe: aigit_exe(),
+            exe: exe.unwrap_or_else(|| OsString::from("aigit")),
             dir: dir.to_path_buf(),
         }
     }
 
-    /// `aigit -C <dir> <args…> --json`. `Err` carries aigit's error code and
-    /// message (or why it could not run).
-    pub fn json(&self, args: &[&str]) -> Result<Value, String> {
+    /// `aigit -C <dir> <args…>`, answering in JSON. `Err` carries aigit's
+    /// error code and message (or why it could not run).
+    fn run(
+        &self,
+        args: &[&str],
+        paths: &[PathBuf],
+        input: Option<&Value>,
+    ) -> Result<Value, String> {
         let mut cmd = Command::new(&self.exe);
-        cmd.arg("-C").arg(&self.dir).args(args).arg("--json");
-        answer(cmd, None)
+        cmd.arg("-C").arg(&self.dir).args(args);
+        for path in paths {
+            cmd.arg("--path").arg(path);
+        }
+        if input.is_none() {
+            cmd.arg("--json");
+        }
+        cmd.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("没能运行 aigit：{e}"))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            let _ = stdin.write_all(input.to_string().as_bytes());
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("aigit 没有正常结束：{e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            format!("aigit 的输出不是 JSON：{}", err.trim())
+        })?;
+        if value["ok"] == Value::Bool(true) {
+            return Ok(value);
+        }
+        let code = value["error"].as_str().unwrap_or("error");
+        Err(format!(
+            "{code}: {}",
+            value["message"].as_str().unwrap_or("")
+        ))
+    }
+
+    /// `aigit -C <dir> <args…> --json`.
+    pub fn json(&self, args: &[&str]) -> Result<Value, String> {
+        self.run(args, &[], None)
     }
 
     /// `aigit request`: one kernel operation as JSON.
     pub fn request(&self, req: &Value) -> Result<Value, String> {
-        let mut cmd = Command::new(&self.exe);
-        cmd.arg("-C").arg(&self.dir).arg("request");
-        answer(cmd, Some(req.to_string()))
+        self.run(&["request"], &[], Some(req))
     }
 
     /// Record the directory's current version. `paths` empty: a full scan.
     pub fn publish(&self, paths: &[PathBuf]) -> Result<Value, String> {
-        let mut cmd = Command::new(&self.exe);
-        cmd.arg("-C").arg(&self.dir).arg("publish");
-        for path in paths {
-            cmd.arg("--path").arg(path);
-        }
-        cmd.arg("--json");
-        answer(cmd, None)
+        self.run(&["publish"], paths, None)
     }
 
     pub fn status(&self) -> Result<Value, String> {
@@ -59,41 +93,7 @@ impl Aigit {
     }
 }
 
-fn answer(mut cmd: Command, input: Option<String>) -> Result<Value, String> {
-    cmd.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("没能运行 aigit：{e}"))?;
-    if let Some(text) = input
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        use std::io::Write;
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("aigit 没有正常结束：{e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
-        let err = String::from_utf8_lossy(&out.stderr);
-        format!("aigit 的输出不是 JSON：{}", err.trim())
-    })?;
-    if value["ok"] == Value::Bool(true) {
-        Ok(value)
-    } else {
-        Err(format!(
-            "{}: {}",
-            value["error"].as_str().unwrap_or("error"),
-            value["message"].as_str().unwrap_or("")
-        ))
-    }
-}
-
-/// `git -C <dir> <args…>`; the trimmed standard output.
+/// `git -C <dir> <args…>`; the standard output, trimmed at the end.
 pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .arg("-C")
@@ -109,24 +109,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Lines of `git` output, empty lines dropped.
-pub fn git_lines(dir: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    Ok(git(dir, args)?
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
-}
-
 /// Seconds since the epoch.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// A string field of a JSON value, when it is one.
-pub fn text(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_string)
 }

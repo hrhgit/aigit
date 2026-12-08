@@ -8,55 +8,24 @@
 use super::conflict;
 use super::look::Look;
 use super::place::Place;
-use super::run::{Aigit, git, now};
+use super::run::{Aigit, MAIN_REF, git, now};
 use super::state::{DirState, Request};
+use super::word::{CORE, Word};
 use super::words;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+/// The key of the todo on a landing that did not land.
+const LAND_FAILED: &str = "land-failed";
+
 /// Command-line prefixes that verify: build, test, type check.
-const CHECKS: &[&str] = &[
-    "cargo test",
-    "cargo check",
-    "cargo build",
-    "cargo clippy",
-    "cargo nextest",
-    "pytest",
-    "python -m pytest",
-    "python3 -m pytest",
-    "tox",
-    "npm test",
-    "npm run test",
-    "npm run build",
-    "npm run typecheck",
-    "npm run check",
-    "yarn test",
-    "yarn build",
-    "pnpm test",
-    "pnpm build",
-    "bun test",
-    "tsc",
-    "npx tsc",
-    "jest",
-    "npx jest",
-    "vitest",
-    "npx vitest",
-    "go test",
-    "go build",
-    "go vet",
-    "make test",
-    "make check",
-    "mvn test",
-    "mvn verify",
-    "gradle test",
-    "./gradlew test",
-    "./gradlew build",
-    "dotnet test",
-    "dotnet build",
-    "mypy",
-    "pyright",
-    "ctest",
-];
+const CHECKS: &str = "
+    cargo test, cargo check, cargo build, cargo clippy, cargo nextest, pytest,
+    python -m pytest, python3 -m pytest, tox, npm test, npm run test, npm run build,
+    npm run typecheck, npm run check, yarn test, yarn build, pnpm test, pnpm build, bun test,
+    tsc, npx tsc, jest, npx jest, vitest, npx vitest, go test, go build, go vet, make test,
+    make check, mvn test, mvn verify, gradle test, ./gradlew test, ./gradlew build,
+    dotnet test, dotnet build, mypy, pyright, ctest";
 
 /// Words that may come before the command itself.
 fn is_wrapper(word: &str) -> bool {
@@ -91,14 +60,14 @@ pub fn is_check(command: &str, extra: &[String]) -> bool {
             let p: Vec<&str> = prefix.split_whitespace().collect();
             !p.is_empty() && words.len() >= p.len() && words[..p.len()] == p[..]
         };
-        CHECKS.iter().any(|c| starts(c)) || extra.iter().any(|c| starts(c))
+        CHECKS.split(',').any(&starts) || extra.iter().any(|c| starts(c))
     })
 }
 
 /// What asking to land came to.
 #[derive(Debug, PartialEq)]
 pub enum Landing {
-    /// In conflict with main: not asked; reminded and counted.
+    /// In conflict with main: not asked; counted.
     Blocked,
     /// Nothing to land, or this version was asked for already.
     Nothing,
@@ -142,52 +111,31 @@ pub fn land(
         version: version.to_string(),
         signal: signal.to_string(),
         at: now(),
+        files: state.batch.clone(),
     });
-    if matches!(signal, "commit" | "check") {
-        state.say(&format!("land:{id}"), false, words::landing(signal));
-    }
     state.idle_steps = 0;
     Landing::Asked(id)
 }
 
 /// The version holds exactly what main holds: nothing to land.
 fn same_as_main(place: &Place, look: &Look, version: &str) -> bool {
-    let main = look.main.as_deref().unwrap_or("refs/aigit/main");
-    let trees = git(
-        &place.root,
-        &[
-            "rev-parse",
-            &format!("{version}^{{tree}}"),
-            &format!("{main}^{{tree}}"),
-        ],
-    );
-    match trees {
-        Ok(out) => {
-            let trees: Vec<&str> = out.lines().collect();
-            trees.len() == 2 && trees[0] == trees[1]
-        }
-        Err(_) => false,
-    }
+    let main = look.main.as_deref().unwrap_or(MAIN_REF);
+    let (ours, main) = (format!("{version}^{{tree}}"), format!("{main}^{{tree}}"));
+    git(&place.root, &["rev-parse", &ours, &main]).is_ok_and(|out| {
+        let trees: Vec<&str> = out.lines().collect();
+        trees.len() == 2 && trees[0] == trees[1]
+    })
 }
 
-/// A landing's state is final.
-pub fn is_final(state: &str) -> bool {
-    matches!(state, "landed" | "rejected" | "noop" | "canceled")
-}
-
-/// Wait up to `limit` for a landing to finish. Its final state and reason,
-/// or `None` if it did not finish in time.
-pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<(String, String)> {
+/// Wait up to `limit` for a landing to finish.
+pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
     let until = Instant::now() + limit;
     loop {
-        if let Ok(e) = aigit.request(&json!({"op": "entry", "entry": entry})) {
-            let state = e["state"].as_str().unwrap_or("");
-            if is_final(state) {
-                return Some((state.to_string(), why(&e)));
-            }
-        }
-        if Instant::now() >= until {
-            return None;
+        let found = aigit.request(&json!({"op": "entry", "entry": entry}));
+        let state = found.as_ref().ok().and_then(|e| e["state"].as_str());
+        let done = matches!(state, Some("landed" | "rejected" | "noop" | "canceled"));
+        if done || Instant::now() >= until {
+            return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -206,9 +154,9 @@ fn why(entry: &serde_json::Value) -> String {
     }
 }
 
-/// Turn finished landings into things to say: landed (a note, except at
-/// the end of a turn, where nobody would read it), not landed (an
-/// interrupt, with the reason as quoted material).
+/// Deal with finished landings. Landed: nothing is said, and an earlier
+/// failure is taken back. Not landed: a todo hung on the files the landing
+/// carried, with the reason as quoted material.
 pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
     let requests = std::mem::take(&mut state.requests);
     for request in requests {
@@ -224,13 +172,12 @@ pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
                 Err(_) => (String::new(), String::new()),
             },
         };
-        let key = format!("land:{}", request.entry);
         match st.as_str() {
-            "landed" if request.signal == "turn_end" => state.unsay(&key),
-            "landed" => state.say(&key, false, words::landed(&request.signal)),
-            "noop" => state.unsay(&key),
+            "landed" => {
+                state.withdraw(CORE, LAND_FAILED);
+            }
+            "noop" => {}
             "rejected" | "canceled" => {
-                state.unsay(&key);
                 if reason.is_empty() {
                     reason = st.clone();
                 }
@@ -239,7 +186,8 @@ pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
                     words::not_landed(&request.signal),
                     words::quoted(&reason)
                 );
-                state.say("land-failed", true, text);
+                let word = Word::new(CORE, LAND_FAILED, true, request.files.clone(), text);
+                state.put(word, false);
             }
             _ => state.requests.push(request),
         }

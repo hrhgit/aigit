@@ -16,7 +16,7 @@ fn on_event_returns_immediately_and_runs_worker_in_background() {
     let started = lab.root.join("started");
     // Slow test script waits until `gate` appears (with safety cap so it never hangs forever).
     let script = format!(
-        "touch '{s}'; n=0; while [ ! -f '{g}' ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done",
+        "touch '{s}'; n=0; while [ ! -f '{g}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done",
         s = started.display(),
         g = gate.display()
     );
@@ -56,7 +56,7 @@ fn batching_landings_arriving_while_testing() {
         "echo \"$AIGIT_TEST_COMMIT\" >> '{t}'; \
          if [ ! -f '{s}' ]; then \
            touch '{s}'; \
-           n=0; while [ ! -f '{g}' ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; \
+           n=0; while [ ! -f '{g}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; \
          fi",
         t = tested_log.display(),
         s = started.display(),
@@ -77,10 +77,10 @@ fn batching_landings_arriving_while_testing() {
     let c2 = lab.land_file(&w2, "b/file.txt", "v2\n");
     let c3 = lab.land_file(&w3, "other.txt", "v3\n");
 
-    // Status shows c1 running and [c2, c3] pending.
+    // Status shows c1 running and [c2, c3] untested.
     let mid_st = lab.test_status();
     assert_eq!(mid_st["running"]["commit"], c1, "{mid_st}");
-    assert_eq!(mid_st["pending"]["count"], 2, "{mid_st}");
+    assert_eq!(mid_st["untested"]["count"], 2, "{mid_st}");
 
     // Unblock worker -> finishes c1, then batches c2+c3 and tests c3 directly!
     fs::write(&gate, "go").unwrap();
@@ -146,7 +146,7 @@ fn dead_worker_lock_is_detected_and_taken_over() {
     let child_pid_file = lab.root.join("sleep.pid");
     // First run stalls so we can kill the worker mid-run.
     let script = format!(
-        "if [ ! -f '{s}' ]; then touch '{s}'; sleep 60 & echo $! > '{p}'; wait; fi",
+        "if [ ! -f '{s}' ]; then sleep 60 & echo $! > '{p}'; touch '{s}'; wait; fi",
         s = started.display(),
         p = child_pid_file.display()
     );

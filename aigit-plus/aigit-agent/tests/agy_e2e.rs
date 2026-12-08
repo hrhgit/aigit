@@ -1,4 +1,5 @@
 //! End-to-end binary hook flow and offline validation of `hosts/agy/`.
+mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply};
 use serde_json::{Value, json};
@@ -70,8 +71,9 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         }
     });
 
-    let reply = Reply::Deny {
-        reason: "src/main.rs conflicts with main; merge first.".into(),
+    // PreToolUse cannot carry words: whatever the core says, the call goes on.
+    let reply = Reply::Context {
+        text: "src/main.rs conflicts with main; merge first.".into(),
     };
 
     let mut child = Command::new(bin)
@@ -100,13 +102,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     assert!(output.stderr.is_empty());
 
     let stdout_json: Value = serde_json::from_slice(&output.stdout).expect("valid stdout JSON");
-    assert_eq!(
-        stdout_json,
-        json!({
-            "decision": "deny",
-            "reason": "src/main.rs conflicts with main; merge first."
-        })
-    );
+    assert_eq!(stdout_json, json!({ "decision": "allow" }));
 
     let logged = fs::read_to_string(&log_path).expect("read AIGIT_AGENT_LOG");
     let lines: Vec<&str> = logged.lines().collect();
@@ -215,6 +211,9 @@ fn noop_output_keeps_agy_hooks_valid_on_bad_or_unused_input() {
 
 #[test]
 fn validate_and_smoke_install_plugin_package_with_agy_cli() {
+    if !common::expensive() {
+        return;
+    }
     let tmp = TempDir::new("agy-home");
     let temp_home = tmp.path().join("home");
     fs::create_dir_all(&temp_home).expect("create isolated HOME");

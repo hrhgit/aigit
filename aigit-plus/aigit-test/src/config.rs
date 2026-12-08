@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
-pub const DEFAULT_ALERT_AFTER: u32 = 3;
+pub const DEFAULT_ALARM_AFTER: u32 = 3;
 
 /// `aigit-test.mode`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub struct Config {
     pub timeout_secs: u64,
     pub jobs: usize,
     pub dir: PathBuf,
-    pub alert_after: u32,
+    pub alarm_after: u32,
 }
 
 /// A testable unit: either the whole-repo command (`aigit-test.cmd`) or a named block.
@@ -62,70 +62,88 @@ pub struct TestUnit {
     pub paths: Vec<String>,
 }
 
-/// Selection outcome for a single main commit.
-#[derive(Debug, Clone)]
-pub struct Plan {
-    pub units: Vec<TestUnit>,
-    pub full_run: bool,
-    pub reason: String,
+impl BlockConfig {
+    /// The block as a unit. A block without paths depends on everything.
+    fn unit(&self, whole_tree: bool) -> TestUnit {
+        TestUnit {
+            key: block_key(&self.name),
+            name: self.name.clone(),
+            cmd: self.cmd.clone(),
+            whole_tree: whole_tree || self.paths.is_empty(),
+            paths: self.paths.clone(),
+        }
+    }
 }
 
 impl Config {
     /// Load `aigit-test.*` configuration strictly from git config (never from checked-out files).
     pub fn load(repo: &Repo) -> Result<Self> {
-        let entries = repo.config_regexp(r"^aigit-test\.")?;
-        let mut mode = Mode::Part;
-        let mut cmd: Option<String> = None;
-        let mut globals: Vec<String> = Vec::new();
-        let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
-        let mut jobs = platform::default_jobs();
-        let mut dir = repo.state_dir.join("work");
-        let mut alert_after = DEFAULT_ALERT_AFTER;
-
-        let mut block_cmds: BTreeMap<String, String> = BTreeMap::new();
+        let mut config = Config {
+            mode: Mode::Part,
+            cmd: None,
+            blocks: BTreeMap::new(),
+            globals: Vec::new(),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            jobs: platform::default_jobs(),
+            dir: repo.state_dir.join("work"),
+            alarm_after: DEFAULT_ALARM_AFTER,
+        };
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-        for (raw_key, raw_val) in entries {
-            let val = raw_val.trim();
-            if let Some(rest) = raw_key.strip_prefix("aigit-test.block.") {
-                parse_block_entry(rest, val, &mut block_cmds, &mut block_paths)?;
+        for (key, val) in repo.config_regexp(r"^aigit-test\.")? {
+            let val = val.trim();
+            if let Some(rest) = key.strip_prefix("aigit-test.block.") {
+                let Some((name, field @ ("cmd" | "paths"))) = rest.rsplit_once('.') else {
+                    continue;
+                };
+                if name.is_empty() {
+                    return err("config", "配置错误：块名不能为空");
+                }
+                let (name, val) = (name.to_string(), val.to_string());
+                if val.is_empty() {
+                    continue;
+                }
+                if field == "cmd" {
+                    let block = BlockConfig {
+                        name: name.clone(),
+                        cmd: val,
+                        paths: vec![],
+                    };
+                    config.blocks.insert(name, block);
+                } else {
+                    block_paths.entry(name).or_default().push(val);
+                }
                 continue;
             }
-            match raw_key.to_ascii_lowercase().as_str() {
-                "aigit-test.mode" => mode = parse_mode(val)?,
-                "aigit-test.cmd" => cmd = (!val.is_empty()).then(|| val.to_string()),
-                "aigit-test.global" if !val.is_empty() => globals.push(val.to_string()),
-                "aigit-test.timeout" => {
-                    timeout_secs = parse_positive_u64("aigit-test.timeout", val)?
-                }
-                "aigit-test.jobs" => jobs = parse_positive_u64("aigit-test.jobs", val)? as usize,
-                "aigit-test.dir" if !val.is_empty() => {
-                    let p = PathBuf::from(val);
-                    dir = if p.is_absolute() {
-                        p
-                    } else {
-                        repo.repo_root.join(p)
-                    };
-                }
-                "aigit-test.alertafter" => {
-                    alert_after = parse_positive_u64("aigit-test.alertAfter", val)? as u32;
+            let positive = |key: &str| match val.parse::<u64>() {
+                Ok(v) if v > 0 => Ok(v),
+                _ => err(
+                    "config",
+                    format!("配置错误：{key} 必须是正整数（当前：{val:?}）"),
+                ),
+            };
+            match key.to_ascii_lowercase().as_str() {
+                "aigit-test.mode" => config.mode = parse_mode(val)?,
+                "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
+                "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),
+                "aigit-test.timeout" => config.timeout_secs = positive("aigit-test.timeout")?,
+                "aigit-test.jobs" => config.jobs = positive("aigit-test.jobs")? as usize,
+                "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
+                "aigit-test.alarmafter" => {
+                    config.alarm_after = positive("aigit-test.alarmAfter")? as u32;
                 }
                 _ => {}
             }
         }
-
-        let blocks = build_blocks(block_cmds, block_paths)?;
-
-        Ok(Self {
-            mode,
-            cmd,
-            blocks,
-            globals,
-            timeout_secs,
-            jobs,
-            dir,
-            alert_after,
-        })
+        for (name, paths) in block_paths {
+            let Some(block) = config.blocks.get_mut(&name) else {
+                return err(
+                    "config",
+                    format!("配置错误：块 {name} 配了 paths，但没有配 aigit-test.block.{name}.cmd"),
+                );
+            };
+            block.paths = paths;
+        }
+        Ok(config)
     }
 
     /// True if either `aigit-test.cmd` or at least one block command is configured.
@@ -133,174 +151,58 @@ impl Config {
         self.cmd.is_some() || !self.blocks.is_empty()
     }
 
-    /// Check whether `test` is currently registered in `aigit.onEvent`.
-    pub fn is_installed(repo: &Repo) -> Result<bool> {
-        let names = repo.config_get_all("aigit.onEvent")?;
-        Ok(names.iter().any(|n| n == "test"))
+    /// Whether landings get tested in the background: configured and not `mode=off`.
+    pub fn is_active(&self) -> bool {
+        self.mode != Mode::Off && self.is_configured()
     }
 
-    /// Build the full-suite execution plan: `aigit-test.cmd` if set, otherwise all blocks.
-    pub fn full_plan(&self, reason: impl Into<String>, force_whole_tree: bool) -> Plan {
-        let units = if let Some(cmd) = &self.cmd {
-            vec![TestUnit {
-                key: "@all".to_string(),
-                name: "all".to_string(),
-                cmd: cmd.clone(),
-                whole_tree: true,
-                paths: vec![],
-            }]
-        } else {
-            self.blocks
-                .values()
-                .map(|b| TestUnit {
-                    key: block_key(&b.name),
-                    name: b.name.clone(),
-                    cmd: b.cmd.clone(),
-                    whole_tree: force_whole_tree || b.paths.is_empty(),
-                    paths: b.paths.clone(),
-                })
-                .collect()
+    /// The full suite: `aigit-test.cmd` if set, otherwise all blocks.
+    fn full(&self, whole_tree: bool) -> Vec<TestUnit> {
+        let Some(cmd) = &self.cmd else {
+            return self.blocks.values().map(|b| b.unit(whole_tree)).collect();
         };
-        Plan {
-            units,
-            full_run: true,
-            reason: reason.into(),
-        }
+        vec![TestUnit {
+            key: "@all".to_string(),
+            name: "all".to_string(),
+            cmd: cmd.clone(),
+            whole_tree: true,
+            paths: vec![],
+        }]
     }
 
-    /// Decide which units to run for `main_commit`, given optional `changed_paths`
-    /// since `last_tested` (`None` when never tested before or history was rewritten).
-    pub fn select_plan(&self, force_all: bool, changed_paths: Option<&[String]>) -> Plan {
-        if force_all {
-            return self.full_plan("--all", true);
+    /// Decide which units to run for a main commit, given the paths changed
+    /// since the last one tested (`None` when never tested before or history
+    /// was rewritten). Units are keyed on the whole tree whenever a path is
+    /// not covered by the blocks' own paths.
+    pub fn select(&self, force_all: bool, changed_paths: Option<&[String]>) -> Vec<TestUnit> {
+        if force_all || self.blocks.is_empty() {
+            return self.full(true);
         }
-        if self.mode == Mode::All {
-            return self.full_plan("mode=all", false);
-        }
-        if self.blocks.is_empty() {
-            return self.full_plan("no-blocks", true);
-        }
-        let Some(paths) = changed_paths else {
-            return self.full_plan("initial-or-rewritten", false);
+        let Some(paths) = changed_paths.filter(|_| self.mode != Mode::All) else {
+            return self.full(false); // mode=all, or first run / rewritten
         };
-        if paths.is_empty() {
-            return Plan {
-                units: vec![],
-                full_run: false,
-                reason: "no-changes".to_string(),
-            };
-        }
-
-        let mut hit_blocks = BTreeMap::new();
+        let mut hit = BTreeMap::new();
         for path in paths {
             if glob::matches_any(&self.globals, path) {
-                return self.full_plan(format!("global:{path}"), false);
+                return self.full(false);
             }
-            let mut matched_any = false;
+            let mut matched = false;
             for (name, block) in &self.blocks {
                 if glob::matches_any(&block.paths, path) {
-                    matched_any = true;
-                    hit_blocks.insert(name.clone(), block);
+                    matched = true;
+                    hit.insert(name, block);
                 }
             }
-            if !matched_any {
-                return self.full_plan(format!("unmatched:{path}"), true);
+            if !matched {
+                return self.full(true);
             }
         }
-
-        let units = hit_blocks
-            .into_values()
-            .map(|b| TestUnit {
-                key: block_key(&b.name),
-                name: b.name.clone(),
-                cmd: b.cmd.clone(),
-                whole_tree: b.paths.is_empty(),
-                paths: b.paths.clone(),
-            })
-            .collect();
-        Plan {
-            units,
-            full_run: false,
-            reason: "part".to_string(),
-        }
-    }
-
-    /// Look up the `TestUnit` for an existing `block_key` (used during bisect).
-    pub fn unit_by_key(&self, key: &str, whole_tree: bool) -> Option<TestUnit> {
-        if key == "@all" {
-            let cmd = self.cmd.as_ref()?;
-            return Some(TestUnit {
-                key: "@all".to_string(),
-                name: "all".to_string(),
-                cmd: cmd.clone(),
-                whole_tree: true,
-                paths: vec![],
-            });
-        }
-        let name = key.strip_prefix("block:")?;
-        let block = self.blocks.get(name)?;
-        Some(TestUnit {
-            key: key.to_string(),
-            name: block.name.clone(),
-            cmd: block.cmd.clone(),
-            whole_tree: whole_tree || block.paths.is_empty(),
-            paths: block.paths.clone(),
-        })
+        hit.into_values().map(|b| b.unit(false)).collect()
     }
 }
 
 pub fn block_key(name: &str) -> String {
     format!("block:{name}")
-}
-
-fn parse_block_entry(
-    rest: &str,
-    val: &str,
-    block_cmds: &mut BTreeMap<String, String>,
-    block_paths: &mut BTreeMap<String, Vec<String>>,
-) -> Result<()> {
-    if let Some(name) = rest.strip_suffix(".cmd") {
-        validate_block_name(name)?;
-        if !val.is_empty() {
-            block_cmds.insert(name.to_string(), val.to_string());
-        }
-    } else if let Some(name) = rest.strip_suffix(".paths") {
-        validate_block_name(name)?;
-        if !val.is_empty() {
-            block_paths
-                .entry(name.to_string())
-                .or_default()
-                .push(val.to_string());
-        }
-    }
-    Ok(())
-}
-
-fn build_blocks(
-    block_cmds: BTreeMap<String, String>,
-    mut block_paths: BTreeMap<String, Vec<String>>,
-) -> Result<BTreeMap<String, BlockConfig>> {
-    for name in block_paths.keys() {
-        if !block_cmds.contains_key(name) {
-            return err(
-                "config",
-                format!("配置错误：块 {name} 配了 paths，但没有配 aigit-test.block.{name}.cmd"),
-            );
-        }
-    }
-    let mut blocks = BTreeMap::new();
-    for (name, cmd) in block_cmds {
-        let paths = block_paths.remove(&name).unwrap_or_default();
-        blocks.insert(name.clone(), BlockConfig { name, cmd, paths });
-    }
-    Ok(blocks)
-}
-
-fn validate_block_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        return err("config", "配置错误：块名不能为空");
-    }
-    Ok(())
 }
 
 fn parse_mode(raw: &str) -> Result<Mode> {
@@ -311,16 +213,6 @@ fn parse_mode(raw: &str) -> Result<Mode> {
         other => err(
             "config",
             format!("配置错误：aigit-test.mode 不能是 {other:?}（只支持 off、part、all）"),
-        ),
-    }
-}
-
-fn parse_positive_u64(key: &str, raw: &str) -> Result<u64> {
-    match raw.parse::<u64>() {
-        Ok(v) if v > 0 => Ok(v),
-        _ => err(
-            "config",
-            format!("配置错误：{key} 必须是正整数（当前：{raw:?}）"),
         ),
     }
 }

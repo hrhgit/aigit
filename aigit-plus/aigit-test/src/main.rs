@@ -1,12 +1,11 @@
 //! CLI entry point for `aigit-test`.
 
-use aigit_test::config::Config;
 use aigit_test::engine::RunReport;
 use aigit_test::git::{Repo, short_id};
 use aigit_test::{Result, status, worker};
 use clap::{Parser, Subcommand};
-use serde_json::json;
-use std::path::PathBuf;
+
+use aigit_plugin_kit::Global;
 
 #[derive(Parser)]
 #[command(
@@ -15,13 +14,8 @@ use std::path::PathBuf;
     about = "落地之后在主干上跑测试，坏了二分找出是哪次落地"
 )]
 struct Cli {
-    /// 在这个目录里运行
-    #[arg(short = 'C', global = true, value_name = "目录")]
-    dir: Option<PathBuf>,
-
-    /// 输出 JSON
-    #[arg(long, global = true)]
-    json: bool,
+    #[command(flatten)]
+    global: Global,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -50,87 +44,50 @@ enum Cmd {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let as_json = cli.json;
-    let is_bg = matches!(cli.cmd, Cmd::OnEvent | Cmd::Worker);
-    let is_run = matches!(cli.cmd, Cmd::Run { .. });
-
-    let res = dispatch(cli);
-    match res {
+    let mut cli = Cli::parse();
+    // 后台跑的命令出错只写到标准错误，没人读它的标准输出。
+    cli.global.json &= !matches!(cli.cmd, Cmd::OnEvent | Cmd::Worker);
+    match dispatch(&cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            if as_json && !is_bg {
-                println!("{}", e.to_json());
-            } else {
-                eprintln!("aigit-test: {}", e.message);
-            }
             // `run` 出错就是没测成，和测试失败分开。
-            std::process::exit(if is_run { EXIT_NOT_TESTED } else { 1 });
+            let is_run = matches!(cli.cmd, Cmd::Run { .. });
+            cli.global
+                .fail("aigit-test", &e, if is_run { EXIT_NOT_TESTED } else { 1 });
         }
     }
 }
 
-fn dispatch(cli: Cli) -> Result<i32> {
-    let start = match &cli.dir {
-        Some(d) => d.clone(),
-        None => std::env::current_dir()?,
-    };
-    let repo = Repo::discover(&start)?;
+fn dispatch(cli: &Cli) -> Result<i32> {
+    let repo = Repo::discover(&cli.global.start()?)?;
 
-    match cli.cmd {
-        Cmd::Install => {
-            let already = Config::is_installed(&repo)?;
-            if !already {
-                repo.config_add("aigit.onEvent", "test")?;
-            }
-            if cli.json {
-                println!(
-                    "{}",
-                    json!({"ok": true, "installed": true, "already": already})
-                );
-            } else if already {
-                println!("aigit-test：已经登记在 aigit.onEvent");
-            } else {
-                println!("aigit-test：已登记到 aigit.onEvent，落地后会在后台自动测试主干");
-            }
-            Ok(0)
-        }
-        Cmd::Uninstall => {
-            repo.config_unset_all("aigit.onEvent", "^test$")?;
-            if cli.json {
-                println!("{}", json!({"ok": true, "installed": false}));
-            } else {
-                println!("aigit-test：已从 aigit.onEvent 撤掉登记");
-            }
-            Ok(0)
+    // What to say: as JSON, as text, and the exit code.
+    let (said, text, code) = match &cli.cmd {
+        Cmd::Install | Cmd::Uninstall => {
+            let install = matches!(cli.cmd, Cmd::Install);
+            let said = repo.set_on_event(aigit_test::NAME, install)?;
+            let text = match (install, said["changed"] == true) {
+                (true, false) => "aigit-test：已经登记在 aigit.onEvent",
+                (true, true) => "aigit-test：已登记到 aigit.onEvent，落地后会在后台自动测试主干",
+                (false, _) => "aigit-test：已从 aigit.onEvent 撤掉登记",
+            };
+            (said.to_string(), text.to_string(), 0)
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;
-            if cli.json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                println!("{}", status::render_text(&report));
-            }
-            Ok(0)
+            let text = status::render_text(&report);
+            (serde_json::to_string(&report)?, text, 0)
         }
         Cmd::Run { all } => {
-            let report = worker::run_foreground(&repo, all)?;
-            if cli.json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                println!("{}", render_run_text(&report));
-            }
-            Ok(run_exit_code(&report))
+            let report = worker::run_foreground(&repo, *all)?;
+            let (text, code) = (render_run_text(&report), run_exit_code(&report));
+            (serde_json::to_string(&report)?, text, code)
         }
-        Cmd::OnEvent => {
-            worker::handle_on_event(&repo)?;
-            Ok(0)
-        }
-        Cmd::Worker => {
-            worker::run_worker(&repo)?;
-            Ok(0)
-        }
-    }
+        Cmd::OnEvent => return worker::handle_on_event(&repo).map(|()| 0),
+        Cmd::Worker => return worker::run_worker(&repo).map(|()| 0),
+    };
+    cli.global.say(said, text);
+    Ok(code)
 }
 
 /// `aigit test run`：测试失败时的退出码。

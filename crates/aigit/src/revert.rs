@@ -1,9 +1,9 @@
 //! `aigit revert`: take a landing back, or put main back to a commit, for
 //! people. Both are the kernel's `revert` request (docs/core/merge.md,
 //! "撤回一次落地" and "退回到某个提交"), waited for the way `land` waits.
-use crate::text::{s, short};
-use crate::workdir::{ask, rejection, spawn_runner, wait_for};
-use aigit_core::error::{Error, Result, err};
+use crate::text::{s, short, waiting_text};
+use crate::workdir::{ask, not_landed, rejection, spawn_runner, wait_for};
+use aigit_core::error::{Result, err};
 use aigit_core::{Store, queue};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -40,14 +40,10 @@ pub fn run(
         // A landing commit, or else a change (its id or the start of it).
         (Some(what), None) => {
             let landing = git.rev(what)?;
-            let tried = landing.map(|l| said(json!({"op": "revert", "landing": l})));
-            match tried {
-                Some(Err(e)) if e.code == "not_found" => {
-                    let shown = ask(store, json!({"op": "show", "id": what}))?;
-                    said(json!({"op": "revert", "change": shown["change"]["id"]}))?
-                }
-                Some(answer) => answer?,
-                None => {
+            match landing.map(|l| said(json!({"op": "revert", "landing": l}))) {
+                Some(Err(e)) if e.code != "not_found" => return Err(e),
+                Some(Ok(answer)) => answer,
+                _ => {
                     let shown = ask(store, json!({"op": "show", "id": what}))?;
                     said(json!({"op": "revert", "change": shown["change"]["id"]}))?
                 }
@@ -67,18 +63,15 @@ pub fn run(
     let main = store.git.ref_commit(aigit_core::store::MAIN)?;
     match s(&entry["state"]) {
         "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
-        "waiting" => Ok((json!({"entry": entry}), 2)),
-        "canceled" => Err(Error::new("canceled", "这次请求被取消了").with(json!({"entry": entry}))),
         _ => {
-            let paths = entry["detail"]["paths"].clone();
-            let text = match s(&entry["reason"]) {
+            let why = match s(&entry["reason"]) {
                 "conflict" => {
                     "撤回请求被退回：后来的落地改过同一处，反过来并不上。主干没动".to_string()
                 }
                 "missing" => "撤回请求被退回：主干上已经没有它说的那个提交了".to_string(),
                 _ => rejection(&entry).replacen("落地请求", "撤回请求", 1),
             };
-            Err(Error::new("rejected", text).with(json!({"entry": entry, "paths": paths})))
+            not_landed(entry, "请求", why)
         }
     }
 }
@@ -93,11 +86,7 @@ pub fn text(v: &Value) -> String {
     match s(&e["state"]) {
         "landed" => format!("已{what}，主干现在是 {}。", short(&v["main"])),
         "noop" => "主干里已经没有要退的内容。".to_string(),
-        "waiting" => format!(
-            "hook 说还要等：{}\n等的事办完后运行 aigit queue retry {}",
-            s(&e["detail"]["message"]),
-            e["entry"]
-        ),
+        "waiting" => waiting_text(e),
         _ => format!("已排队，第 {} 号：{what}。", e["entry"]),
     }
 }

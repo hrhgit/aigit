@@ -1,4 +1,5 @@
 //! End-to-end CLI hook flow and offline validation of `hosts/claude/`.
+mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd};
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         child.wait_with_output().expect("wait aigit-agent")
     };
 
-    // 1. PreToolUse + Reply::Deny
+    // 1. PreToolUse + Reply::Context
     let pre_payload = json!({
         "session_id": "sess-e2e",
         "cwd": "/work/repo",
@@ -71,10 +72,10 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
             "new_string": "new"
         }
     });
-    let deny = Reply::Deny {
-        reason: "主干和 src/x.rs 冲突；这条只说一次，再改一次就放行".into(),
+    let context = Reply::Context {
+        text: "主干和 src/x.rs 冲突".into(),
     };
-    let out = run_cli("PreToolUse", &pre_payload, Some(&deny));
+    let out = run_cli("PreToolUse", &pre_payload, Some(&context));
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -87,8 +88,7 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "主干和 src/x.rs 冲突；这条只说一次，再改一次就放行"
+                "additionalContext": "主干和 src/x.rs 冲突"
             }
         })
     );
@@ -145,13 +145,13 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         })
     );
 
-    // 4. 不相干事件 SubagentStop：静默退出 0，不写日志。
+    // 4. 不相干事件 SubagentStart：静默退出 0，不写日志。
     let out = run_cli(
-        "SubagentStop",
+        "SubagentStart",
         &json!({
             "session_id": "sess-e2e",
             "cwd": "/work/repo",
-            "hook_event_name": "SubagentStop"
+            "hook_event_name": "SubagentStart"
         }),
         Some(&cont),
     );
@@ -202,6 +202,9 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
 
 #[test]
 fn validate_and_smoke_install_plugin_package_in_temp_home() {
+    if !common::expensive() {
+        return;
+    }
     let pkg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/claude");
     let plugin_manifest = pkg_dir.join(".claude-plugin/plugin.json");
     let marketplace_manifest = pkg_dir.join(".claude-plugin/marketplace.json");

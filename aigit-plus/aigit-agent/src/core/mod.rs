@@ -1,11 +1,13 @@
 //! The core of aigit-agent: the same for every host. It records versions
-//! after tool calls, asks for landing at the five landing moments, tells
-//! the agent about conflicts and landings, and hands over what other
-//! plugins ask it to say. It talks to aigit only through aigit's commands
+//! after tool calls, asks for landing at the five landing moments, and
+//! says to the agent, when it changes the files they hang on, what it has
+//! to know about conflicts, main and landings, and what other plugins ask
+//! it to say. It talks to aigit only through aigit's commands
 //! and their JSON; host differences stay in `hosts/` and `contract.rs`.
 //!
 //! The design is in docs/plus/agent/README.md.
 
+mod caught_up;
 mod config;
 mod conflict;
 mod deliver;
@@ -13,12 +15,15 @@ mod events;
 mod hook;
 mod look;
 pub mod place;
+mod premise;
 mod record;
 mod run;
 pub mod state;
 mod status;
 mod tell;
 pub mod timing;
+mod turn;
+pub mod word;
 mod words;
 
 use serde_json::Value;
@@ -35,7 +40,7 @@ pub fn command(args: &[String]) -> Option<i32> {
     let json = rest.iter().any(|a| a == "--json");
     let value = match name {
         "on-event" => return Some(events::on_event()),
-        "tell" => tell::tell(rest),
+        "tell" => tell::tell(&cwd, rest).unwrap_or_else(|refused| refused),
         "install" => tell::install(&cwd, true),
         "uninstall" => tell::install(&cwd, false),
         "status" => {

@@ -30,6 +30,7 @@ fn show_gives_the_directory_of_a_closed_change() {
     let w1 = lab.connect("w1");
     lab.write(&w1, "f.txt", "one\n");
     assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
     let change = landed_change(&lab);
 
     let shown = lab.ok(&lab.repo(), &["show", &change]);
@@ -53,6 +54,7 @@ fn show_gives_the_directory_of_a_closed_change() {
     // A second change from the same directory has its own record; the first keeps its.
     lab.write(&w1, "g.txt", "two\n");
     assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
     let second = landed_change(&lab);
     assert_ne!(second, change);
     let shown2 = lab.ok(&lab.repo(), &["show", &second]);
@@ -73,6 +75,7 @@ fn a_directory_deleted_by_hand_is_gone() {
     let w1 = lab.connect("w1");
     lab.write(&w1, "f.txt", "one\n");
     assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
     let change = landed_change(&lab);
     fs::remove_dir_all(&w1).unwrap();
     let shown = lab.ok(&lab.repo(), &["show", &change]);

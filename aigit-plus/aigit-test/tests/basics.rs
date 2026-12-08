@@ -12,7 +12,7 @@ fn unconfigured_reports_no_command_and_does_not_run() {
     let st = lab.test_status();
     assert_eq!(st["configured"], false, "{st}");
     assert_eq!(st["notice"], "没有配测试命令", "{st}");
-    assert_eq!(st["pending"]["count"], 0, "{st}");
+    assert_eq!(st["untested"]["count"], 0, "{st}");
 
     let txt = lab.test_cmd(&["status"]);
     assert_eq!(txt.code, 0);
@@ -30,12 +30,19 @@ fn unconfigured_reports_no_command_and_does_not_run() {
 #[test]
 fn install_uninstall_mode_off_and_jobs_env() {
     let lab = Lab::new("install-mode-jobs");
-    let r = lab.test_cmd(&["install"]);
+    let r = lab.test_cmd(&["install", "--json"]);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], true, "{}", r.out);
+    assert_eq!(r.json["changed"], true, "{}", r.out);
+    assert!(r.json.get("already").is_none(), "{}", r.out);
     assert_eq!(lab.test_status()["installed"], true);
 
-    // Idempotent second install does not duplicate `aigit.onEvent`.
-    assert_eq!(lab.test_cmd(&["install"]).code, 0);
+    // Idempotent second install does not duplicate `aigit.onEvent` and reports changed=false.
+    let r2 = lab.test_cmd(&["install", "--json"]);
+    assert_eq!(r2.code, 0);
+    assert_eq!(r2.json["installed"], true, "{}", r2.out);
+    assert_eq!(r2.json["changed"], false, "{}", r2.out);
     let entries = lab.git(&lab.repo(), &["config", "--get-all", "aigit.onEvent"]);
     assert_eq!(entries.lines().filter(|l| *l == "test").count(), 1);
 
@@ -62,8 +69,15 @@ fn install_uninstall_mode_off_and_jobs_env() {
     assert_eq!(forced["passed"], true, "{forced}");
     assert_eq!(fs::read_to_string(&jobs_out).unwrap().trim(), "3");
 
-    // Uninstall removes `test` from `aigit.onEvent`.
-    assert_eq!(lab.test_cmd(&["uninstall"]).code, 0);
+    // Uninstall removes `test` from `aigit.onEvent` and reports changed.
+    let u1 = lab.test_cmd(&["uninstall", "--json"]);
+    assert_eq!(u1.code, 0);
+    assert_eq!(u1.json["installed"], false, "{}", u1.out);
+    assert_eq!(u1.json["changed"], true, "{}", u1.out);
+    let u2 = lab.test_cmd(&["uninstall", "--json"]);
+    assert_eq!(u2.code, 0);
+    assert_eq!(u2.json["installed"], false, "{}", u2.out);
+    assert_eq!(u2.json["changed"], false, "{}", u2.out);
     assert_eq!(lab.test_status()["installed"], false);
     let (_, after) = lab.git_code(&lab.repo(), &["config", "--get-all", "aigit.onEvent"]);
     assert!(!after.lines().any(|l| l == "test"), "{after}");

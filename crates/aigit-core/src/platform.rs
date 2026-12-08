@@ -112,8 +112,13 @@ pub fn shell_path(path: &Path) -> Option<String> {
 /// Write a POSIX shell script (`#!/bin/sh`) and mark it executable where the
 /// system distinguishes executable files.
 pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
-    std::fs::write(path, format!("#!/bin/sh\n{body}"))?;
+    std::fs::write(path, shell_script(body))?;
     imp::make_executable(path)
+}
+
+/// A shell script as `write_shell_script` writes it.
+pub fn shell_script(body: &str) -> String {
+    format!("#!/bin/sh\n{body}")
 }
 
 /// Whether a file is found under a name written with other capitals than

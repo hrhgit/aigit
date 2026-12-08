@@ -11,9 +11,6 @@ use std::path::PathBuf;
 #[test]
 fn can_reply_and_render_cover_all_moments_and_replies() {
     let host = Agy;
-    let deny = Reply::Deny {
-        reason: "src/x.rs conflicts with main".into(),
-    };
     let context = Reply::Context {
         text: "Main branch merged into your workspace.".into(),
     };
@@ -47,11 +44,6 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             raw: json!({}),
         };
         assert!(host.can_reply(&event, &Reply::Nothing));
-        assert_eq!(
-            host.can_reply(&event, &deny),
-            moment == Moment::BeforeTool,
-            "Deny at {moment:?}"
-        );
         assert_eq!(
             host.can_reply(&event, &context),
             matches!(moment, Moment::SessionStart | Moment::BeforeModel),
@@ -100,7 +92,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
 
         // 无话可说或不支持的 Reply 输出无操作 JSON `{}`
-        for unsupported in [&Reply::Nothing, &deny, &cont] {
+        for unsupported in [&Reply::Nothing, &cont] {
             let noop = host.render(&make_event(moment), unsupported);
             assert_eq!(noop.code, 0);
             assert_eq!(
@@ -110,19 +102,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         }
     }
 
-    // 2. BeforeTool (PreToolUse)：拦一次输出 decision=deny，放行输出 decision=allow（不触发人工确认框）
+    // 2. BeforeTool (PreToolUse)：始终放行，输出 decision=allow（不触发人工确认框）
     // （按 docs/hooks.md "PreToolUse" 输出协议）
-    let out_deny = host.render(&make_event(Moment::BeforeTool), &deny);
-    assert_eq!(out_deny.code, 0);
-    assert!(out_deny.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_str::<Value>(&out_deny.stdout).unwrap(),
-        json!({
-            "decision": "deny",
-            "reason": "src/x.rs conflicts with main"
-        })
-    );
-
     for non_blocking in [&Reply::Nothing, &context, &cont] {
         let out_allow = host.render(&make_event(Moment::BeforeTool), non_blocking);
         assert_eq!(out_allow.code, 0);
@@ -134,7 +115,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     }
 
     // 3. AfterTool (PostToolUse)：带不回 Context，始终回 `{}`（按 docs/hooks.md "PostToolUse"）
-    for reply in [&Reply::Nothing, &context, &deny, &cont] {
+    for reply in [&Reply::Nothing, &context, &cont] {
         let out_after = host.render(&make_event(Moment::AfterTool), reply);
         assert_eq!(out_after.code, 0);
         assert_eq!(
@@ -156,7 +137,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         })
     );
 
-    for non_cont in [&Reply::Nothing, &context, &deny] {
+    for non_cont in [&Reply::Nothing, &context] {
         let out_stop = host.render(&make_event(Moment::TurnEnd), non_cont);
         assert_eq!(out_stop.code, 0);
         assert_eq!(

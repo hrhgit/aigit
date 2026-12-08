@@ -2,13 +2,12 @@
 //!
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, err};
 use crate::git::Merge;
-use crate::store::{Store, event, meta_get, now};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::store::{Store, column, event, meta_get, now, one, row, rows};
+use rusqlite::{Connection, Row, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs::File;
 use std::time::{Duration, Instant};
 
 /// What a merge needs to know about one version.
@@ -23,20 +22,24 @@ pub struct Latest {
 
 const LATEST: &str = "SELECT v.change_id, v.commit_sha, v.seq, v.tree, v.base FROM versions v";
 
-fn latest_row(r: &rusqlite::Row) -> rusqlite::Result<Latest> {
-    Ok(Latest {
-        change: r.get(0)?,
-        version: r.get(1)?,
-        seq: r.get(2)?,
-        tree: r.get(3)?,
-        base: r.get(4)?,
-    })
+impl TryFrom<&Row<'_>> for Latest {
+    type Error = rusqlite::Error;
+    fn try_from(r: &Row) -> rusqlite::Result<Latest> {
+        let (change, version, seq, tree, base) = r.try_into()?;
+        Ok(Latest {
+            change,
+            version,
+            seq,
+            tree,
+            base,
+        })
+    }
 }
 
 /// The newest version of one change.
 pub fn latest(db: &Connection, change: &str) -> Result<Option<Latest>> {
     let sql = format!("{LATEST} WHERE v.change_id=?1 ORDER BY v.seq DESC LIMIT 1");
-    Ok(db.query_row(&sql, [change], latest_row).optional()?)
+    row(db, &sql, [change])
 }
 
 /// The newest version of every open change.
@@ -45,47 +48,53 @@ pub fn latest_open(db: &Connection) -> Result<Vec<Latest>> {
         "{LATEST} JOIN changes c ON c.id=v.change_id WHERE c.state='open'
          AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=v.change_id) ORDER BY v.change_id"
     );
-    let mut stmt = db.prepare(&sql)?;
-    let rows = stmt
-        .query_map([], latest_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    rows(db, &sql, [])
 }
 
 /// The base tree to merge a version from.
 ///
 /// Normally the tree of its base commit. But when an earlier version of the
 /// same change has landed and this version's base does not contain that
-/// landing yet, the landed version's tree is the right base: what is new in
-/// this version is its difference from what already landed. A landing that
-/// was taken back out of main is not in it any more, and does not count.
+/// landing yet, the base is this version's base with the landed version on
+/// it: what is new in this version is its difference from what already
+/// landed. A landing that was taken back out of main is not in it any more,
+/// and does not count.
 pub fn effective_base(store: &Store, v: &Latest) -> Result<String> {
     // Landings are the commits on main's first-parent line, recorded in the
     // order they have there. A base that is a landing itself is placed by
     // that order, without asking git. Both rows come from one statement, so
     // they are of one reading of main.
-    let landed: Option<(String, String, i64, Option<i64>)> = store
-        .db
-        .query_row(
-            "SELECT l.main_commit, lv.tree, l.rowid, (SELECT rowid FROM landings WHERE main_commit=?3)
-             FROM landings l JOIN versions lv ON lv.commit_sha=l.version
-             WHERE l.change_id=?1 AND lv.seq<=?2
-               AND l.main_commit NOT IN (SELECT landing FROM reverted)
-             ORDER BY l.rowid DESC LIMIT 1",
-            params![v.change, v.seq, v.base],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    if let Some((main_commit, landed_tree, row, base_row)) = landed {
-        let contained = match base_row {
-            Some(base_row) => row <= base_row,
-            None => store.git.is_ancestor(&main_commit, &v.base)?,
-        };
-        if !contained {
-            return Ok(landed_tree);
-        }
+    let landed: Option<(String, String, String, i64, Option<i64>)> = row(
+        &store.db,
+        "SELECT l.main_commit, lv.tree, lv.base, l.rowid,
+                (SELECT rowid FROM landings WHERE main_commit=?3)
+         FROM landings l JOIN versions lv ON lv.commit_sha=l.version
+         WHERE l.change_id=?1 AND lv.seq<=?2
+           AND l.main_commit NOT IN (SELECT landing FROM reverted)
+         ORDER BY l.rowid DESC LIMIT 1",
+        params![v.change, v.seq, v.base],
+    )?;
+    let Some((main_commit, landed_tree, landed_base, row, base_row)) = landed else {
+        return store.git.tree_of(&v.base);
+    };
+    let contained = match base_row {
+        Some(base_row) => row <= base_row,
+        None => store.git.is_ancestor(&main_commit, &v.base)?,
+    };
+    if contained {
+        return store.git.tree_of(&v.base);
     }
-    store.git.tree_of(&v.base)
+    if landed_base == v.base {
+        return Ok(landed_tree);
+    }
+    // Based elsewhere (the directory caught up with main after the landed
+    // version was made, say): what landed, moved onto this version's base,
+    // by the same merge as everything else. Merges are remembered, so this
+    // is worked out once. If it does not go, the landing is not counted.
+    let base_tree = store.git.tree_of(&v.base)?;
+    let landed_from = store.git.tree_of(&landed_base)?;
+    let moved = store.merge3(&landed_from, &landed_tree, &base_tree)?;
+    Ok(if moved.clean() { moved.tree } else { base_tree })
 }
 
 /// Merge one version onto a tree (usually the tree of main).
@@ -118,7 +127,7 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
     // One at a time: the next finds the merges of the one before already
     // worked out, where two at once would each work them all out. It is
     // advice, so nobody waits long for it: after a while, go ahead regardless.
-    let lock = refresh_lock(store)?;
+    let lock = store.lock_file("refresh.lock")?;
     let until = Instant::now() + Duration::from_secs(2);
     while lock.try_lock().is_err() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(2));
@@ -126,17 +135,9 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
     refresh_locked(store, scope)
 }
 
-fn refresh_lock(store: &Store) -> Result<File> {
-    Ok(File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(store.dir.join("refresh.lock"))?)
-}
-
 fn refresh_locked(store: &Store, scope: Option<&str>) -> Result<()> {
     if std::env::var("AIGIT_TEST_ERRORPOINT").is_ok_and(|point| point == "conflict_refresh") {
-        return Err(Error::new("test_refresh", "测试用冲突重算错误"));
+        return err("test_refresh", "测试用冲突重算错误");
     }
     let owed: i64 = store
         .db
@@ -210,13 +211,8 @@ fn refresh_locked(store: &Store, scope: Option<&str>) -> Result<()> {
         for f in &found {
             apply(db, f)?;
         }
-        match scope {
-            None => db.execute("DELETE FROM stale WHERE id<=?1", [owed])?,
-            Some(change) => db.execute(
-                "DELETE FROM stale WHERE id<=?1 AND change_id=?2",
-                params![owed, change],
-            )?,
-        };
+        let done = "DELETE FROM stale WHERE id<=?1 AND (?2 IS NULL OR change_id=?2)";
+        db.execute(done, params![owed, scope])?;
         purge(db)
     })
 }
@@ -225,21 +221,18 @@ fn refresh_locked(store: &Store, scope: Option<&str>) -> Result<()> {
 /// before doing them, or is about to. Advice only, so a failure here is not
 /// the caller's failure; the note stays and the next command tries again.
 pub fn catch_up(store: &Store) {
-    let owed = || -> Result<Vec<String>> {
-        let mut stmt = store.db.prepare("SELECT DISTINCT change_id FROM stale")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    };
-    let Ok(owed) = owed() else { return };
+    // Merge rules changed since the conflicts were worked out: they are
+    // owed again (`merges.rs`).
+    let _ = store.same_rules(false);
+    let owed = column::<String>(&store.db, "SELECT DISTINCT change_id FROM stale", []);
+    let Ok(owed) = owed else { return };
     if owed.is_empty() {
         return;
     }
     // Someone is refreshing right now, so they are alive. What they do not
     // cover keeps its note, and the next command looks again.
-    let Ok(lock) = refresh_lock(store) else {
-        return;
-    };
-    if lock.try_lock().is_err() {
+    let lock = store.lock_file("refresh.lock");
+    if !lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
         return;
     }
     if owed.iter().any(String::is_empty) {
@@ -252,15 +245,9 @@ pub fn catch_up(store: &Store) {
 }
 
 fn still_latest(db: &Connection, change: &str, version: &str) -> Result<bool> {
-    let open: Option<String> = db
-        .query_row("SELECT state FROM changes WHERE id=?1", [change], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    Ok(
-        open.as_deref() == Some("open")
-            && latest(db, change)?.is_some_and(|l| l.version == version),
-    )
+    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+    let latest = || Ok::<_, Error>(latest(db, change)?.is_some_and(|l| l.version == version));
+    Ok(state.as_deref() == Some("open") && latest()?)
 }
 
 fn apply(db: &Connection, f: &Found) -> Result<()> {
@@ -269,13 +256,11 @@ fn apply(db: &Connection, f: &Found) -> Result<()> {
     {
         return Ok(()); // computed from a version that has been replaced since
     }
-    let old: Option<String> = db
-        .query_row(
-            "SELECT paths FROM conflicts WHERE a=?1 AND b=?2",
-            [&f.a, &f.b],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let old: Option<String> = one(
+        db,
+        "SELECT paths FROM conflicts WHERE a=?1 AND b=?2",
+        [&f.a, &f.b],
+    )?;
     let paths = serde_json::to_string(&f.paths)?;
     match (old, f.paths.is_empty()) {
         (None, true) => {}
@@ -306,12 +291,7 @@ fn apply(db: &Connection, f: &Found) -> Result<()> {
 /// One event per change involved, so each author's event stream is complete.
 fn announce(db: &Connection, kind: &str, a: &str, b: &str, paths: &[String]) -> Result<()> {
     if b.is_empty() {
-        event(
-            db,
-            kind,
-            Some(a),
-            json!({"with": Value::Null, "paths": paths}),
-        )?;
+        event(db, kind, Some(a), json!({"with": null, "paths": paths}))?;
     } else {
         event(db, kind, Some(a), json!({"with": b, "paths": paths}))?;
         event(db, kind, Some(b), json!({"with": a, "paths": paths}))?;
@@ -324,11 +304,7 @@ pub fn purge(db: &Connection) -> Result<()> {
     let open = "(SELECT id FROM changes WHERE state='open')";
     let sql =
         format!("SELECT a, b FROM conflicts WHERE a NOT IN {open} OR (b<>'' AND b NOT IN {open})");
-    let stale: Vec<(String, String)> = db
-        .prepare(&sql)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (a, b) in stale {
+    for (a, b) in rows::<(String, String)>(db, &sql, [])? {
         db.execute("DELETE FROM conflicts WHERE a=?1 AND b=?2", [&a, &b])?;
         announce(db, "conflict_cleared", &a, &b, &[])?;
     }
@@ -337,26 +313,15 @@ pub fn purge(db: &Connection) -> Result<()> {
 
 /// Current conflicts of one change, for display.
 pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare(
-        "SELECT CASE WHEN a=?1 THEN b ELSE a END, paths, since FROM conflicts WHERE a=?1 OR b=?1 ORDER BY since",
-    )?;
-    let rows: Vec<(String, String, i64)> = stmt
-        .query_map([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT CASE WHEN a=?1 THEN b ELSE a END, paths, since FROM conflicts WHERE a=?1 OR b=?1 ORDER BY since";
     let mut out = vec![];
-    for (other, paths, since) in rows {
+    for (other, paths, since) in rows::<(String, String, i64)>(db, sql, [change])? {
         let paths: Value = serde_json::from_str(&paths)?;
         if other.is_empty() {
-            out.push(json!({"with": Value::Null, "paths": paths, "since": since}));
+            out.push(json!({"with": null, "paths": paths, "since": since}));
         } else {
-            let who: Option<(String, String)> = db
-                .query_row(
-                    "SELECT title, name FROM changes WHERE id=?1",
-                    [&other],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (title, name) = who.unwrap_or_default();
+            let who = "SELECT title, name FROM changes WHERE id=?1";
+            let (title, name): (String, String) = row(db, who, [&other])?.unwrap_or_default();
             out.push(json!({"with": other, "title": title, "name": name, "paths": paths, "since": since}));
         }
     }
@@ -369,16 +334,14 @@ pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
 fn overlap(a: &[String], b: &[String]) -> bool {
     let set_a: HashSet<&str> = a.iter().map(String::as_str).collect();
     let set_b: HashSet<&str> = b.iter().map(String::as_str).collect();
-    let parents = |p: &str| -> Vec<String> {
-        p.match_indices('/')
-            .map(|(i, _)| p[..i].to_string())
-            .collect()
-    };
-    b.iter().any(|p| {
-        set_a.contains(p.as_str()) || parents(p).iter().any(|d| set_a.contains(d.as_str()))
-    }) || a
-        .iter()
-        .any(|p| parents(p).iter().any(|d| set_b.contains(d.as_str())))
+    b.iter().any(|p| and_up(p).any(|d| set_a.contains(d)))
+        || a.iter().any(|p| and_up(p).any(|d| set_b.contains(d)))
+}
+
+/// The directories a path is in, then the path itself.
+fn and_up(path: &str) -> impl Iterator<Item = &str> {
+    let dirs = path.match_indices('/').map(|(i, _)| &path[..i]);
+    dirs.chain([path])
 }
 
 #[cfg(test)]

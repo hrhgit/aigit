@@ -1,5 +1,14 @@
 # Antigravity（`agy`）适配记录
 
+## 子 agent
+
+1. **实测**：固定 1.5.22 的项目 hook 收到 `write_file` 前后两条，`conversationId` 是同一个子 id，与 `rootConversationId` 不同。主调用两者相等。不要假定所有旧安装都有根 id：1.5.23 的官方更新记录说修复过漏传。
+2. **实测 1.5.25**：孙会话的根 id 仍是主 agent，工具载荷没有直接上级。其 `artifactDirectoryPath/.system_generated/messages` 下派发消息的 `recipient` 是子 id，`sourceMetadata.tool.toolCall.name` 为 `invoke_subagent`，`sourceMetadata.tool.conversationId` 是派发方。普通 `send_message` 的发送方不是上级关系。
+3. **实测 1.5.25**：子会话 `Stop` 回 `decision:continue` 和 `reason` 后，原子 id 写了 `continued.txt`。`fullyIdle:false` 是等待中的停顿，不当作子 agent 结束。
+4. **官方文档、适配器源码**：`PostToolUse` 只有 `overwriteResult`，不是附加文字，当前不返回 `Context`；`PreInvocation.injectSteps` 是另一时刻。
+5. **实测**：子 agent 尚在工作时主 `Stop.fullyIdle:false`，收到子消息后主会话再 `PreInvocation`，最后一次可为 `fullyIdle:true`。结束还是要结合原因和错误判断。
+6. **实测**：主、子和孙工具的 `cwd` 都指向同一临时仓库。**没查清**：能否显式选独立工作目录。
+
 本文档记录 `aigit-agent` 对 Google Antigravity（命令行 `agy`、桌面端 Antigravity App / 2.0、Antigravity IDE 及各编辑器扩展）的调研结果与实现说明。本机实测 `agy --version` 为 **`1.5.25`**（任务背景提示为 `1.5.22`，下面对 `1.5.21`–`1.5.25` 之间的协议变化均做了标注和兼容）。
 
 参考来源：
@@ -54,15 +63,15 @@
 
 ### `can_reply` 与 `render` 矩阵
 
-| 时刻 | `Reply::Nothing` | `Reply::Deny` | `Reply::Context` | `Reply::Continue` |
-|---|---|---|---|---|
-| `SessionStart` | `true` → `{}` | `false` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
-| `SessionEnd`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` | `false` → `{}` |
-| `TurnStart`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` | `false` → `{}` |
-| `BeforeModel`（`PreInvocation`） | `true` → `{}` | `false` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
-| `BeforeTool`（`PreToolUse`） | `true` → `{"decision":"allow"}` | `true` → `{"decision":"deny","reason":reason}` | `false` → `{"decision":"allow"}` | `false` → `{"decision":"allow"}` |
-| `AfterTool`（`PostToolUse`） | `true` → `{}` | `false` → `{}` | **`false`** → `{}`（由核心留到下次 `PreInvocation` 送） | `false` → `{}` |
-| `TurnEnd`（`Stop`） | `true` → `{}` | `false` → `{}` | `false` → `{}` | `true` → `{"decision":"continue","reason":reason}` |
+| 时刻 | `Reply::Nothing` | `Reply::Context` | `Reply::Continue` |
+|---|---|---|---|
+| `SessionStart` | `true` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
+| `SessionEnd`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` |
+| `TurnStart`（原生不产生） | `true` → `{}` | `false` → `{}` | `false` → `{}` |
+| `BeforeModel`（`PreInvocation`） | `true` → `{}` | `true` → `{"injectSteps":[{"systemMessage":{"systemMessage":text}}]}` | `false` → `{}` |
+| `BeforeTool`（`PreToolUse`） | `true` → `{"decision":"allow"}` | `false` → `{"decision":"allow"}` | `false` → `{"decision":"allow"}` |
+| `AfterTool`（`PostToolUse`） | `true` → `{}` | **`false`** → `{}`（由核心留到下次 `PreInvocation` 送） | `false` → `{}` |
+| `TurnEnd`（`Stop`） | `true` → `{}` | `false` → `{}` | `true` → `{"decision":"continue","reason":reason}` |
 
 所有输出的退出码均为 `0`，`stderr` 为空。
 

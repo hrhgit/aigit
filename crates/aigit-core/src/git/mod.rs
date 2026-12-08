@@ -24,6 +24,12 @@ use std::sync::{Arc, Mutex};
 /// move. It refuses instead (`main.rs`).
 pub const NESTED: &str = "AIGIT_NESTED";
 
+/// A line of a `reference-transaction` hook saying that it does nothing
+/// unless a branch (`refs/heads/…`) moves: the one aigit puts there when
+/// there was none before. With it, refs of ours are made in the process and
+/// the hook is not run for them (see `docs/core/platforms.md`).
+pub const BRANCHES_ONLY: &str = "# aigit: only refs/heads/ moves are looked at";
+
 #[derive(Clone, Debug)]
 pub struct Git {
     /// The shared git directory: objects and refs.
@@ -51,6 +57,11 @@ struct Lib {
     shared: Option<Option<Inside>>,
     /// The git directories of work trees, for their HEAD.
     trees: HashMap<PathBuf, Option<Inside>>,
+    /// Where the directories asked about are (`locate`).
+    found: HashMap<PathBuf, Option<Located>>,
+    /// The shared git directory `locate` opened on the way, until it is
+    /// asked for (`shared`).
+    opened: Option<(PathBuf, Inside)>,
 }
 
 /// Where a repository is: the three places as git prints them.
@@ -70,6 +81,8 @@ impl Lib {
     fn close(&mut self) {
         self.shared = None;
         self.trees.clear();
+        self.found.clear();
+        self.opened = None;
     }
 }
 
@@ -91,13 +104,13 @@ fn shared(name: &str) -> bool {
     plain && (is_id(name) || refs.iter().any(|r| name.starts_with(r)))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ident {
     pub name: String,
     pub email: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CommitInfo {
     pub sha: String,
     pub tree: String,
@@ -175,9 +188,14 @@ impl Git {
 
     /// The same repository, with commands run inside the work tree `work`.
     pub fn at(&self, work: &Path) -> Git {
+        self.sharing(self.common.clone(), Some(work.to_path_buf()))
+    }
+
+    /// Another handle that shares what this one knows and has open.
+    fn sharing(&self, common: PathBuf, work: Option<PathBuf>) -> Git {
         Git {
-            common: self.common.clone(),
-            work: Some(work.to_path_buf()),
+            common,
+            work,
             facts: self.facts.clone(),
             lib: self.lib.clone(),
             started: self.started.clone(),
@@ -191,11 +209,16 @@ impl Git {
             return None;
         }
         let mut lib = self.lib.lock().unwrap();
+        let lib = &mut *lib;
         if lib.off {
             return None;
         }
-        let opened = lib.shared.get_or_insert_with(|| Inside::open(&self.common));
-        ask(opened.as_ref()?)
+        if lib.shared.is_none() {
+            let found = lib.opened.take().filter(|(dir, _)| *dir == self.common);
+            let found = found.map(|(_, inside)| inside);
+            lib.shared = Some(found.or_else(|| Inside::open(&self.common)));
+        }
+        ask(lib.shared.as_ref()?.as_ref()?)
     }
 
     /// Whether the library answers in this repository.
@@ -207,7 +230,34 @@ impl Git {
     /// the commit, and the full name of the branch it is on (`None` when it
     /// is on no branch). The outer `None`: not answered here, ask git.
     pub fn head_in(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
-        self.tree(gitdir, Inside::head)
+        self.head_read(gitdir)
+            .or_else(|| self.tree(gitdir, Inside::head))
+    }
+
+    /// `head_in` from the HEAD file, with the commit asked of the shared
+    /// repository: opening the library a second time for the work tree costs
+    /// more than the question. Only for a HEAD on a branch or on a commit, in
+    /// a work tree with no config of its own; the rest is asked of the work tree.
+    fn head_read(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
+        if gitdir.as_os_str().is_empty() || gitdir.join("config.worktree").exists() {
+            return None;
+        }
+        let file = gitdir.join("HEAD");
+        // A HEAD kept as a link (`core.preferSymlinkRefs`) reads as a commit.
+        if !file.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(file).ok()?;
+        let text = text.trim_end();
+        match text.strip_prefix("ref: ") {
+            Some(name) if name.starts_with("refs/heads/") => {
+                let commit = self.inside(|lib| lib.ref_commit(name))?;
+                Some((commit, Some(name.to_string())))
+            }
+            Some(_) => None,
+            None if is_id(text) => Some((self.inside(|lib| lib.commit_id(text))?, None)),
+            None => None,
+        }
     }
 
     /// Put a question to the library about the work tree with the git
@@ -230,19 +280,47 @@ impl Git {
     /// Where the repository around this handle's directory is, found without
     /// starting a git. `None`: not found this way; `git rev-parse` says
     /// where it is, or that there is none.
+    /// Asked once per directory.
     pub fn locate(&self) -> Option<Located> {
-        if self.lib.lock().unwrap().off {
+        let work = self.work.as_deref()?;
+        let mut lib = self.lib.lock().unwrap();
+        if lib.off {
             return None;
         }
-        inside::locate(self.work.as_deref()?)
+        if let Some(known) = lib.found.get(work) {
+            return known.clone();
+        }
+        let found = inside::locate(work);
+        let located = found.as_ref().map(|(at, _)| at.clone());
+        if let Some((at, inside)) = found
+            && lib.shared.is_none()
+            && lib.opened.is_none()
+        {
+            lib.opened = Some((PathBuf::from(&at.common), inside));
+        }
+        lib.found.insert(work.to_path_buf(), located.clone());
+        located
     }
 
-    /// Ask once what cannot change. `None` (it does not exist) is not remembered.
+    /// The handle for the repository whose shared git directory `common`
+    /// was found with this one (`locate`): what the library opened and
+    /// found on the way is kept.
+    pub fn found_at(&self, common: &Path) -> Git {
+        self.sharing(common.to_path_buf(), None)
+    }
+
+    /// Ask once what cannot change: when `keep` (it is asked of full ids
+    /// only), the answer is remembered. `None` (it does not exist) is not.
     fn fact(
         &self,
-        key: String,
+        keep: bool,
+        key: impl FnOnce() -> String,
         ask: impl FnOnce() -> Result<Option<String>>,
     ) -> Result<Option<String>> {
+        if !keep {
+            return ask();
+        }
+        let key = key();
         if let Some(known) = self.facts.lock().unwrap().get(&key) {
             return Ok(Some(known.clone()));
         }

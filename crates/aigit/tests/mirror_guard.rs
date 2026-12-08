@@ -1,7 +1,7 @@
 //! Guards and special branch states when aligning the branch `main` with main:
 //! unchecked-out branch, rebase/merge midway, unrelated history, rewound main,
 //! ignored files in the way, switching `aigit.main`, gone worktree, symbolic ref
-//! (docs/core/main-branch.md; docs/core/acceptance.md #42, #43, #45, #48, #57, #59, #60, #61, #83, #113).
+//! (docs/core/main-branch.md; docs/core/acceptance.md #42, #43, #45, #48, #50, #57, #59, #60, #61, #83, #113).
 mod common;
 
 use common::{Lab, MAIN, landed, mirror, strings};
@@ -312,4 +312,27 @@ fn a_branch_that_points_elsewhere_is_said_to_be_one() {
     lab.settle();
     assert_eq!(lab.main_line("f.txt", 2), "two");
     assert_eq!(lab.git(&repo, &["rev-parse", "other"]), other);
+}
+
+// 50. 对齐不了（比如主干引用被锁）：命令照常做完，只在标准错误里说明。
+#[test]
+fn align_failure_warns_on_stderr_and_command_succeeds() {
+    let lab = Lab::new("m-align-err");
+    let repo = lab.repo();
+    lab.write(&repo, "g.txt", "on branch\n");
+    lab.git(&repo, &["commit", "-q", "-am", "on branch"]);
+    let lock = repo.join(".git/refs/aigit/main.lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+    let r = lab.run(&repo, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(r.code, 0, "command still succeeds: {} {}", r.out, r.err);
+    assert!(
+        r.err.contains("没能对齐分支"),
+        "expected alignment warning on stderr, got: {}",
+        r.err
+    );
+    fs::remove_file(&lock).unwrap();
+    let r = lab.run(&repo, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(lab.main(), lab.branch_main());
 }

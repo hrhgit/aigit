@@ -158,6 +158,15 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 `aigit --json <名字> 参数…` 也交给你 `--json`，放在最前面：你收到的是 `--json 参数…`，和别人写 `aigit <名字> --json 参数…` 一样。
 
+## 插件的约定
+
+不同插件对同一件事用同样的命令和字段名，调用方不用按插件分情况：
+
+- **在哪个目录跑**：用 `aigit -C <工作目录> <插件> …`，内核会先切到那个目录再运行插件，插件不用自己再收 `--dir`。
+- **`install` / `uninstall`**：加 `--json` 都输出 `{"ok":true,"installed":<bool>,"changed":<bool>}`。
+- **`status --json`**：有警报时放进 `alarms`，每项至少有 `kind`、`text`、`since`（Unix 秒）；有还没交到 agent 手里的话时放进 `held`，每项至少有 `dir`、`key`、`todo`、`paths`、`text`、`reason`、`since`；`reason` 是 `waiting`（等时机），`aigit-agent` 还会给 `unconfirmed`（话看的版本或主干旧了、或者说话的插件在重新核对，等它确认）。插件可以再加自己的字段。
+- **把话交给 agent**：统一运行 `aigit -C <工作目录> agent tell …`，不各自去接宿主（用法见 `../plus/agent/README.md`）。话是看了某样东西的某一版才得出的，就写明前提：看的是目录的某一版（比如查的是改动最新的一版）带 `--version <版本提交>`，看的是主干的某个提交（比如测的那个主干）带 `--main <主干提交>`。那样东西有了新的一版时先不说，等你确认：同一个键带着新的前提再说一次，或者不带 `--text`、只给新的 `--version` / `--main`；不成立了就 `--clear` 撤掉。重新核对要很久（比如跑测试）时先说 `--checking`，话一直等到你确认或撤掉，最多等 `aigit-agent.checkWait`。一直不来确认，过一会儿照常说并注明可能过时。说的事和这两样都无关，不带。规则见 `../plus/agent/premise.md`。
+
 ## 自己去查、去做
 
 插件要知道什么、要做什么，都是运行 aigit 的命令。所有命令加 `--json` 之后输出一个 JSON：
@@ -171,7 +180,7 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 |---|---|
 | `aigit dirs --json` | 每个工作目录和它正在做的改动 |
 | `aigit -C <目录> publish --json` | 记下这个目录现在的版本，不动任何文件。知道改了哪些文件时加 `--path <文件>`（可以写多个）：aigit 只看这些，不读整个目录。agent 的“改完文件”hook、监视文件的程序用这个；没说到的改动留到下一次不带 `--path` 的 `publish` 或者 `sync`、`land` |
-| `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况 |
+| `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况。和 `publish` 一样带着这个目录的 HEAD 在哪个提交（`head`）、文件基于主干的哪个提交（`base`），用不着再起一个 git 去问 |
 | `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节，包括它是从哪个目录交上来的（`dir`） |
 | `aigit events --since <序号> --wait <秒> --json` | 自己按序号读事件，没有新事件时最多等这么久 |
 | `aigit queue ls --json` | 队列 |

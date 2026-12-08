@@ -1,7 +1,6 @@
 //! What `aigit publish --json` and `aigit status --json` say about a work
 //! directory, in the few fields the core uses.
 
-use super::run::text;
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,6 +15,9 @@ pub struct Look {
     pub published: Option<String>,
     pub base: Option<String>,
     pub main: Option<String>,
+    /// The commit HEAD is at (`head`). An older aigit does not say it;
+    /// then git is asked (`record::head_of`).
+    pub head: Option<String>,
     /// Main was brought into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,
     /// Files in conflict with main.
@@ -26,7 +28,13 @@ pub struct Look {
     pub queue: Option<(i64, String, String)>,
 }
 
-fn strings(value: &Value) -> Vec<String> {
+/// A string field of a JSON value, when it is one.
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+/// The strings of a JSON array; anything else is left out.
+pub fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
         .into_iter()
@@ -44,6 +52,7 @@ impl Look {
             published: text(&value["published"]),
             base: text(&value["base"]),
             main: text(&value["main"]),
+            head: text(&value["head"]),
             caught_up_from: text(&value["caught_up_from"]),
             ..Look::default()
         };

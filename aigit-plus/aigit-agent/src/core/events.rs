@@ -3,32 +3,21 @@
 //! there (or `aigit agent status`) asks aigit how things are now. Marking
 //! is written to the disk before the batch is acknowledged.
 
+use super::look::strings;
 use super::run::{Aigit, now};
+use super::word::{CORE, Word};
 use super::{state, words};
-
-/// The key of the note on landings main was put back from.
-const DROPPED: &str = "dropped";
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-fn wanted(kind: &str) -> bool {
-    matches!(
-        kind,
-        "conflict_found"
-            | "conflict_cleared"
-            | "landed"
-            | "rejected"
-            | "noop"
-            | "canceled"
-            | "waiting"
-            | "reverted"
-            | "closed"
-            | "main_advanced"
-            | "landings_dropped"
-    )
-}
+/// The key of the note on landings main was put back from.
+const DROPPED: &str = "dropped";
+
+/// The kinds of event that may change what an agent is to be told.
+const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled waiting
+    reverted closed main_advanced landings_dropped";
 
 /// Read the events on standard input; the exit code says whether they
 /// were taken care of.
@@ -40,7 +29,11 @@ pub fn on_event() -> i32 {
     let events: Vec<Value> = input
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
-        .filter(|e: &Value| e["kind"].as_str().is_some_and(wanted))
+        .filter(|e: &Value| {
+            e["kind"]
+                .as_str()
+                .is_some_and(|k| WANTED.split_whitespace().any(|w| w == k))
+        })
         .collect();
     if events.is_empty() {
         return 0;
@@ -65,13 +58,9 @@ pub fn on_event() -> i32 {
         }
     }
     let dropped = events.iter().filter(|e| e["kind"] == "landings_dropped");
-    for carrier in dropped.flat_map(|e| {
-        e["data"]["carriers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    }) {
-        if tell_dropped(&data, &cwd, &carrier).is_err() {
+    let carriers = dropped.flat_map(|e| e["data"]["carriers"].as_array().into_iter().flatten());
+    for carrier in carriers {
+        if tell_dropped(&data, &cwd, carrier).is_err() {
             return 1;
         }
     }
@@ -79,23 +68,24 @@ pub fn on_event() -> i32 {
 }
 
 /// Main was put back with git and the directory of a change took in what
-/// was dropped: a note, not an interruption, on what it carries and what
-/// to do if it does not want it.
+/// was dropped: a note hung on the files dropped, on what it carries and
+/// what to do if it does not want it.
 fn tell_dropped(data: &Path, cwd: &Path, carrier: &Value) -> Result<(), String> {
     let Some(change) = carrier["change"].as_str() else {
         return Ok(());
-    };
-    let strings = |v: &Value| -> Vec<String> {
-        let all = v.as_array().into_iter().flatten();
-        all.filter_map(|s| s.as_str().map(str::to_string)).collect()
     };
     let (paths, commits) = (strings(&carrier["paths"]), strings(&carrier["landings"]));
     let one = BTreeSet::from([change.to_string()]);
     for dir in concerned(data, cwd, false, &one) {
         let mut locked = state::lock(data, &dir)?;
+        if paths.is_empty() {
+            // A note needs files to hang on: none named, nothing to say.
+            continue;
+        }
+        let text = words::dropped(&paths, &commits);
         locked
             .state
-            .say(DROPPED, false, words::dropped(&paths, &commits));
+            .put(Word::new(CORE, DROPPED, false, paths.clone(), text), false);
         locked.save(true)?;
     }
     Ok(())

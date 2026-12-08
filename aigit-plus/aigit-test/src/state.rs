@@ -1,9 +1,10 @@
 //! Persistent plugin state stored in `<AIGIT_DIR>/test/state.db` (SQLite WAL)
 //! plus the exclusive worker file lock `<AIGIT_DIR>/test/worker.lock`.
 
-use crate::{Result, platform};
+use crate::Result;
+use crate::runner::RunOutcome;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 
@@ -41,9 +42,12 @@ CREATE TABLE IF NOT EXISTS block_state (
     subsequent_failures INTEGER NOT NULL DEFAULT 0,
     timed_out INTEGER NOT NULL DEFAULT 0,
     output_tail TEXT NOT NULL DEFAULT '',
-    alert_message TEXT,
-    pending_message TEXT,
-    pending_reason TEXT,
+    alarm_text TEXT,
+    alarm_since INTEGER,
+    held_text TEXT,
+    held_reason TEXT,
+    held_paths TEXT NOT NULL DEFAULT '[]',
+    held_since INTEGER,
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cache (
@@ -61,6 +65,12 @@ CREATE INDEX IF NOT EXISTS cache_time ON cache(tested_at);
 DROP TABLE IF EXISTS change_dirs;
 ";
 
+/// The columns of `block_state`, in the order `row_to_block` reads them.
+const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_tested_commit, \
+    state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
+    culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
+    alarm_since, held_text, held_reason, held_paths, held_since, updated_at";
+
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
 pub struct WorkerLock {
@@ -68,14 +78,19 @@ pub struct WorkerLock {
 }
 
 impl WorkerLock {
-    /// Attempt to acquire the worker lock without blocking. Returns `None` if already held.
-    pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
+    fn file(state_dir: &Path) -> Result<File> {
         fs::create_dir_all(state_dir)?;
-        let file = File::options()
+        let path = state_dir.join(LOCK_FILE);
+        Ok(File::options()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(state_dir.join(LOCK_FILE))?;
+            .open(path)?)
+    }
+
+    /// Attempt to acquire the worker lock without blocking. Returns `None` if already held.
+    pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
+        let file = Self::file(state_dir)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -85,12 +100,7 @@ impl WorkerLock {
 
     /// Block until the worker lock is acquired.
     pub fn acquire_blocking(state_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(state_dir)?;
-        let file = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(state_dir.join(LOCK_FILE))?;
+        let file = Self::file(state_dir)?;
         file.lock()?;
         Ok(Self { _file: file })
     }
@@ -98,14 +108,13 @@ impl WorkerLock {
 
 /// Returns `true` iff a live OS process currently holds `worker.lock`.
 pub fn is_worker_locked(state_dir: &Path) -> bool {
-    let path = state_dir.join(LOCK_FILE);
-    let Ok(file) = File::options().write(true).open(path) else {
+    let Ok(file) = File::options().write(true).open(state_dir.join(LOCK_FILE)) else {
         return false;
     };
     matches!(file.try_lock(), Err(TryLockError::WouldBlock))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RunningInfo {
     pub pid: u32,
     pub commit: String,
@@ -114,7 +123,8 @@ pub struct RunningInfo {
     pub started_at: i64,
 }
 
-#[derive(Debug, Clone)]
+/// What is known of one block, as `block_state` keeps it.
+#[derive(Debug, Clone, Default)]
 pub struct BlockRecord {
     pub block_key: String,
     pub display_name: String,
@@ -132,45 +142,45 @@ pub struct BlockRecord {
     pub subsequent_failures: u32,
     pub timed_out: bool,
     pub output_tail: String,
-    pub alert_message: Option<String>,
-    pub pending_message: Option<String>,
-    pub pending_reason: Option<String>,
+    pub alarm_text: Option<String>,
+    pub alarm_since: Option<i64>,
+    pub held_text: Option<String>,
+    pub held_reason: Option<String>,
+    pub held_paths: Vec<String>,
+    pub held_since: Option<i64>,
     pub updated_at: i64,
 }
 
 impl BlockRecord {
     pub fn new_ok(block_key: String, display_name: String) -> Self {
+        let state = "ok".to_string();
+        let updated_at = crate::now();
         Self {
             block_key,
             display_name,
-            last_passed_commit: None,
-            last_tested_commit: None,
-            state: "ok".to_string(),
-            first_failed_commit: None,
-            last_good_commit: None,
-            culprit_commit: None,
-            culprit_change: None,
-            culprit_dir: None,
-            culprit_external: false,
-            told_dir: None,
-            subsequent_failures: 0,
-            timed_out: false,
-            output_tail: String::new(),
-            alert_message: None,
-            pending_message: None,
-            pending_reason: None,
-            updated_at: platform::now_secs(),
+            state,
+            updated_at,
+            ..Self::default()
         }
     }
-}
 
-#[derive(Debug, Clone)]
-pub struct CacheEntry {
-    pub passed: bool,
-    pub timed_out: bool,
-    pub timeout_secs: u64,
-    pub output_tail: String,
-    pub tested_at: i64,
+    /// Nothing is kept for `aigit test status` any more.
+    pub fn clear_held(&mut self) {
+        self.held_text = None;
+        self.held_reason = None;
+        self.held_paths.clear();
+        self.held_since = None;
+    }
+
+    /// The same block in `state`, with nothing kept of an earlier failure:
+    /// only which commits were tested and passed last stays.
+    pub fn restart(&self, state: &str) -> Self {
+        let mut fresh = Self::new_ok(self.block_key.clone(), self.display_name.clone());
+        fresh.state = state.to_string();
+        fresh.last_passed_commit = self.last_passed_commit.clone();
+        fresh.last_tested_commit = self.last_tested_commit.clone();
+        fresh
+    }
 }
 
 pub struct StateDb {
@@ -182,78 +192,54 @@ impl StateDb {
     pub fn open(state_dir: &Path) -> Result<Self> {
         fs::create_dir_all(state_dir)?;
         let db_path = state_dir.join(DB_FILE);
-        match open_and_init(&db_path) {
-            Ok(conn) => Ok(Self { conn }),
+        let conn = match open_and_init(&db_path) {
             Err(e) if is_corruption(&e) => {
                 quarantine_corrupt_db(&db_path, &e.to_string());
-                let conn = open_and_init(&db_path)?;
-                Ok(Self { conn })
+                open_and_init(&db_path)?
             }
-            Err(e) => Err(e.into()),
-        }
+            opened => opened?,
+        };
+        Ok(Self { conn })
     }
 
     /// Open `state.db` if it already exists, returning `None` when no state exists yet.
     pub fn open_if_exists(state_dir: &Path) -> Result<Option<Self>> {
-        let db_path = state_dir.join(DB_FILE);
-        if !db_path.is_file() {
+        if !state_dir.join(DB_FILE).is_file() {
             return Ok(None);
         }
         Ok(Some(Self::open(state_dir)?))
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-            .optional()?)
+        let sql = "SELECT value FROM meta WHERE key=?1";
+        Ok(self.conn.query_row(sql, [key], |r| r.get(0)).optional()?)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta(key, value) VALUES(?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [key, value],
-        )?;
+        let sql = "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)";
+        self.conn.execute(sql, [key, value])?;
         Ok(())
     }
 
     pub fn get_running(&self) -> Result<Option<RunningInfo>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT pid, commit_sha, phase, block_name, started_at FROM running WHERE id=1",
-                [],
-                |r| {
-                    Ok(RunningInfo {
-                        pid: r.get::<_, i64>(0)? as u32,
-                        commit: r.get(1)?,
-                        phase: r.get(2)?,
-                        block: r.get(3)?,
-                        started_at: r.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
+        let sql = "SELECT pid, commit_sha, phase, block_name, started_at FROM running WHERE id=1";
+        let read = |r: &rusqlite::Row<'_>| {
+            Ok(RunningInfo {
+                pid: r.get::<_, i64>(0)? as u32,
+                commit: r.get(1)?,
+                phase: r.get(2)?,
+                block: r.get(3)?,
+                started_at: r.get(4)?,
+            })
+        };
+        Ok(self.conn.query_row(sql, [], read).optional()?)
     }
 
-    pub fn set_running(&self, info: &RunningInfo) -> Result<()> {
+    pub fn set_running(&self, i: &RunningInfo) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO running(id, pid, commit_sha, phase, block_name, started_at)
-             VALUES(1, ?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET
-               pid=excluded.pid,
-               commit_sha=excluded.commit_sha,
-               phase=excluded.phase,
-               block_name=excluded.block_name,
-               started_at=excluded.started_at",
-            params![
-                info.pid as i64,
-                info.commit,
-                info.phase,
-                info.block,
-                info.started_at
-            ],
+            "INSERT OR REPLACE INTO running(id, pid, commit_sha, phase, block_name, started_at)
+             VALUES(1, ?1, ?2, ?3, ?4, ?5)",
+            params![i.pid as i64, i.commit, i.phase, i.block, i.started_at],
         )?;
         Ok(())
     }
@@ -264,59 +250,29 @@ impl StateDb {
     }
 
     pub fn get_block(&self, block_key: &str) -> Result<Option<BlockRecord>> {
+        let sql = format!("SELECT {BLOCK_COLUMNS} FROM block_state WHERE block_key=?1");
         Ok(self
             .conn
-            .query_row(
-                "SELECT block_key, display_name, last_passed_commit, last_tested_commit, state,
-                        first_failed_commit, last_good_commit, culprit_commit, culprit_change,
-                        culprit_dir, culprit_external, told_dir, subsequent_failures, timed_out,
-                        output_tail, alert_message, pending_message, pending_reason, updated_at
-                 FROM block_state WHERE block_key=?1",
-                [block_key],
-                row_to_block,
-            )
+            .query_row(&sql, [block_key], row_to_block)
             .optional()?)
     }
 
     pub fn list_blocks(&self) -> Result<Vec<BlockRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT block_key, display_name, last_passed_commit, last_tested_commit, state,
-                    first_failed_commit, last_good_commit, culprit_commit, culprit_change,
-                    culprit_dir, culprit_external, told_dir, subsequent_failures, timed_out,
-                    output_tail, alert_message, pending_message, pending_reason, updated_at
-             FROM block_state ORDER BY display_name, block_key",
-        )?;
+        let sql =
+            format!("SELECT {BLOCK_COLUMNS} FROM block_state ORDER BY display_name, block_key");
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_block)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn upsert_block(&self, b: &BlockRecord) -> Result<()> {
+        let marks = (1..=22)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("INSERT OR REPLACE INTO block_state({BLOCK_COLUMNS}) VALUES({marks})");
         self.conn.execute(
-            "INSERT INTO block_state(
-                block_key, display_name, last_passed_commit, last_tested_commit, state,
-                first_failed_commit, last_good_commit, culprit_commit, culprit_change,
-                culprit_dir, culprit_external, told_dir, subsequent_failures, timed_out,
-                output_tail, alert_message, pending_message, pending_reason, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-             ON CONFLICT(block_key) DO UPDATE SET
-                display_name=excluded.display_name,
-                last_passed_commit=excluded.last_passed_commit,
-                last_tested_commit=excluded.last_tested_commit,
-                state=excluded.state,
-                first_failed_commit=excluded.first_failed_commit,
-                last_good_commit=excluded.last_good_commit,
-                culprit_commit=excluded.culprit_commit,
-                culprit_change=excluded.culprit_change,
-                culprit_dir=excluded.culprit_dir,
-                culprit_external=excluded.culprit_external,
-                told_dir=excluded.told_dir,
-                subsequent_failures=excluded.subsequent_failures,
-                timed_out=excluded.timed_out,
-                output_tail=excluded.output_tail,
-                alert_message=excluded.alert_message,
-                pending_message=excluded.pending_message,
-                pending_reason=excluded.pending_reason,
-                updated_at=excluded.updated_at",
+            &sql,
             params![
                 b.block_key,
                 b.display_name,
@@ -333,57 +289,56 @@ impl StateDb {
                 b.subsequent_failures as i64,
                 i64::from(b.timed_out),
                 b.output_tail,
-                b.alert_message,
-                b.pending_message,
-                b.pending_reason,
+                b.alarm_text,
+                b.alarm_since,
+                b.held_text,
+                b.held_reason,
+                serde_json::to_string(&b.held_paths)?,
+                b.held_since,
                 b.updated_at,
             ],
         )?;
         Ok(())
     }
 
-    pub fn get_cache(&self, cache_key: &str) -> Result<Option<CacheEntry>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT passed, timed_out, timeout_secs, output_tail, tested_at
-                 FROM cache WHERE cache_key=?1",
-                [cache_key],
-                |r| {
-                    Ok(CacheEntry {
-                        passed: r.get::<_, i64>(0)? != 0,
-                        timed_out: r.get::<_, i64>(1)? != 0,
-                        timeout_secs: r.get::<_, i64>(2)? as u64,
-                        output_tail: r.get(3)?,
-                        tested_at: r.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
+    /// A remembered outcome, and the timeout it ran under.
+    pub fn get_cache(&self, cache_key: &str) -> Result<Option<(RunOutcome, u64)>> {
+        let sql =
+            "SELECT passed, timed_out, output_tail, timeout_secs FROM cache WHERE cache_key=?1";
+        let read = |r: &rusqlite::Row<'_>| {
+            let outcome = RunOutcome {
+                passed: r.get::<_, i64>(0)? != 0,
+                timed_out: r.get::<_, i64>(1)? != 0,
+                output_tail: r.get(2)?,
+            };
+            Ok((outcome, r.get::<_, i64>(3)? as u64))
+        };
+        Ok(self.conn.query_row(sql, [cache_key], read).optional()?)
     }
 
-    pub fn put_cache(&self, cache_key: &str, block_key: &str, entry: &CacheEntry) -> Result<()> {
+    /// Remember `outcome` of `block_key` run under `timeout_secs`, and forget
+    /// outcomes that are too old to be worth keeping.
+    pub fn put_cache(
+        &self,
+        cache_key: &str,
+        block_key: &str,
+        outcome: &RunOutcome,
+        timeout_secs: u64,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO cache(cache_key, block_key, passed, timed_out, timeout_secs, output_tail, tested_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(cache_key) DO UPDATE SET
-                block_key=excluded.block_key,
-                passed=excluded.passed,
-                timed_out=excluded.timed_out,
-                timeout_secs=excluded.timeout_secs,
-                output_tail=excluded.output_tail,
-                tested_at=excluded.tested_at",
+            "INSERT OR REPLACE INTO cache(cache_key, block_key, passed, timed_out, timeout_secs, output_tail, tested_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 cache_key,
                 block_key,
-                i64::from(entry.passed),
-                i64::from(entry.timed_out),
-                entry.timeout_secs as i64,
-                entry.output_tail,
-                entry.tested_at,
+                i64::from(outcome.passed),
+                i64::from(outcome.timed_out),
+                timeout_secs as i64,
+                outcome.output_tail,
+                crate::now(),
             ],
         )?;
-        let cutoff = platform::now_secs() - CACHE_TTL_SECS;
+        let cutoff = crate::now() - CACHE_TTL_SECS;
         let _ = self
             .conn
             .execute("DELETE FROM cache WHERE tested_at < ?1", [cutoff]);
@@ -398,6 +353,7 @@ impl StateDb {
 }
 
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
+    let raw_paths: String = r.get(19)?;
     Ok(BlockRecord {
         block_key: r.get(0)?,
         display_name: r.get(1)?,
@@ -414,10 +370,13 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         subsequent_failures: r.get::<_, i64>(12)?.max(0) as u32,
         timed_out: r.get::<_, i64>(13)? != 0,
         output_tail: r.get(14)?,
-        alert_message: r.get(15)?,
-        pending_message: r.get(16)?,
-        pending_reason: r.get(17)?,
-        updated_at: r.get(18)?,
+        alarm_text: r.get(15)?,
+        alarm_since: r.get(16)?,
+        held_text: r.get(17)?,
+        held_reason: r.get(18)?,
+        held_paths: serde_json::from_str(&raw_paths).unwrap_or_default(),
+        held_since: r.get(20)?,
+        updated_at: r.get(21)?,
     })
 }
 
@@ -430,11 +389,8 @@ fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
     )?;
     conn.execute_batch(SCHEMA)?;
     // Touch a table so corruption in the header/schema is caught on open.
-    let _: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key='last_tested'", [], |r| {
-            r.get(0)
-        })
-        .optional()?;
+    let sql = "SELECT value FROM meta WHERE key='last_tested'";
+    let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
     Ok(conn)
 }
 

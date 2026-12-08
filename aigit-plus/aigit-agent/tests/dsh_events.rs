@@ -1,6 +1,6 @@
 //! Lifecycle, pre-step, turn-end, unrelated, and validation parse tests for the dsh host adapter.
 
-use aigit_agent::contract::{Host, Moment, Reply};
+use aigit_agent::contract::{Host, Moment, Reply, Subagent, SubagentMoment};
 use aigit_agent::hosts::dsh::Dsh;
 use serde_json::json;
 use std::path::Path;
@@ -102,10 +102,178 @@ fn parse_session_end_and_subagent_identity() {
         .unwrap();
     assert_eq!(
         child_tool.subagent,
-        Some(aigit_agent::contract::Subagent {
+        Some(Subagent {
             id: Some("child-session".into()),
             kind: Some("reviewer".into()),
+            parent: None,
+            parent_is_root: false,
+            moment: None,
         })
+    );
+}
+
+#[test]
+fn parse_subagent_lineage_and_end_variants() {
+    // 1) Depth-1 subagent tool event: parent_is_root=true, parent omitted (even if present in payload).
+    let depth1_tool = Dsh
+        .parse(
+            Some("before-tool"),
+            &json!({
+                "hook": "before-tool",
+                "dsh_event": "tools/pre-execute",
+                "session_id": "child-d1",
+                "tool_name": "edit",
+                "tool_input": {"file_path": "src/lib.rs"},
+                "subagent": {
+                    "id": "child-d1",
+                    "kind": "reviewer",
+                    "parent_is_root": true
+                }
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        depth1_tool.subagent,
+        Some(Subagent {
+            id: Some("child-d1".into()),
+            kind: Some("reviewer".into()),
+            parent: None,
+            parent_is_root: true,
+            moment: None,
+        })
+    );
+    assert!(!depth1_tool.is_subagent_end());
+
+    // 2) Depth-2 subagent tool event: direct parent subagent id, parent_is_root=false.
+    let depth2_tool = Dsh
+        .parse(
+            Some("after-tool"),
+            &json!({
+                "hook": "after-tool",
+                "dsh_event": "tools/post-execute",
+                "session_id": "child-d2",
+                "tool_name": "write",
+                "tool_input": {"file_path": "src/a.rs"},
+                "tool_result": {"is_error": false},
+                "subagent": {
+                    "id": "child-d2",
+                    "kind": "worker",
+                    "parent": "child-d1"
+                }
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        depth2_tool.subagent,
+        Some(Subagent {
+            id: Some("child-d2".into()),
+            kind: Some("worker".into()),
+            parent: Some("child-d1".into()),
+            parent_is_root: false,
+            moment: None,
+        })
+    );
+
+    // 3) Local subagent agent/turn-stopping -> SubagentMoment::End, can_continue=true.
+    let stopping = Dsh
+        .parse(
+            Some("turn-end"),
+            &json!({
+                "hook": "turn-end",
+                "dsh_event": "agent/turn-stopping",
+                "session_id": "child-d1",
+                "stop_reason": "completed",
+                "active_jobs": 0,
+                "active_subagents": 0,
+                "continued": false,
+                "subagent": {
+                    "id": "child-d1",
+                    "kind": "reviewer",
+                    "parent_is_root": true
+                }
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopping.moment, Moment::TurnEnd);
+    assert!(stopping.is_subagent_end());
+    assert_eq!(
+        stopping.subagent,
+        Some(Subagent {
+            id: Some("child-d1".into()),
+            kind: Some("reviewer".into()),
+            parent: None,
+            parent_is_root: true,
+            moment: Some(SubagentMoment::End),
+        })
+    );
+    let stopping_end = stopping.turn_end.as_ref().unwrap();
+    assert_eq!(stopping_end.settled, Some(true));
+    assert!(stopping_end.can_continue);
+    assert!(Dsh.can_reply(
+        &stopping,
+        &Reply::Continue {
+            reason: "再跑一轮".into(),
+        }
+    ));
+
+    // 4) Abnormal turn/end and parent-side subagent/end -> SubagentMoment::End, can_continue=false.
+    for (dsh_event, stop_reason) in [
+        (
+            "turn/end",
+            json!({"kind": "aborted", "reason": {"kind": "user"}}),
+        ),
+        ("subagent/end", json!("refusal")),
+    ] {
+        let post_hoc = Dsh
+            .parse(
+                Some("turn-end"),
+                &json!({
+                    "hook": "turn-end",
+                    "dsh_event": dsh_event,
+                    "session_id": "child-d2",
+                    "stop_reason": stop_reason,
+                    "active_jobs": null,
+                    "active_subagents": null,
+                    "continued": false,
+                    "subagent": {
+                        "id": "child-d2",
+                        "parent": "child-d1"
+                    }
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(post_hoc.moment, Moment::TurnEnd);
+        assert!(post_hoc.is_subagent_end());
+        assert_eq!(
+            post_hoc.subagent.as_ref().unwrap().moment,
+            Some(SubagentMoment::End)
+        );
+        let turn_end = post_hoc.turn_end.as_ref().unwrap();
+        assert_eq!(turn_end.settled, Some(false));
+        assert!(!turn_end.can_continue);
+        assert!(!Dsh.can_reply(
+            &post_hoc,
+            &Reply::Continue {
+                reason: "事后不能续行".into(),
+            }
+        ));
+    }
+
+    // 5) Subagent end without id is rejected.
+    assert!(
+        Dsh.parse(
+            Some("turn-end"),
+            &json!({
+                "hook": "turn-end",
+                "dsh_event": "agent/turn-stopping",
+                "subagent": {"parent_is_root": true}
+            }),
+        )
+        .is_err()
     );
 }
 

@@ -1,4 +1,5 @@
-//! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地").
+//! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地";
+//! docs/core/acceptance.md #94-#100, #119-#121).
 #[path = "../common/mod.rs"]
 mod common;
 mod dropped;
@@ -17,6 +18,7 @@ fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {
     };
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
     change
 }
 
@@ -224,7 +226,7 @@ fn an_interrupted_revert_is_recorded_once() {
         let crashed = lab.run(
             &lab.repo(),
             &["queue", "run"],
-            &[("AIGIT_FAILPOINT", point)],
+            &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
             None,
         );
         assert_eq!(crashed.code, 86, "{point}");

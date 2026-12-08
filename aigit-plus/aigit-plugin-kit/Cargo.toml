@@ -1,0 +1,12 @@
+[package]
+name = "aigit-plugin-kit"
+version.workspace = true
+edition.workspace = true
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+clap.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde_json.workspace = true

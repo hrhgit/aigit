@@ -1,0 +1,197 @@
+//! 外部工具：配了先交给它；它失败、找不到时退回内置规则。用假的工具脚本。
+
+mod common;
+use common::Lab;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+const BASE: &str = "a\nb\n";
+
+/// 在 PATH 上放一个 sh 脚本。
+fn script(lab: &Lab, name: &str, body: &str) {
+    let path = lab.bin().join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+}
+
+/// 两个目录在同一处各插一行，a 先落地，b 再落地。返回主干上的文件。
+fn race(lab: &Lab) -> String {
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(&a, "f.txt", "a\nfrom a\nb\n");
+    lab.publish(&b, "f.txt", "a\nfrom b\nb\n");
+    lab.land(&a);
+    lab.land(&b);
+    lab.on_main("f.txt")
+}
+
+fn tool_calls(lab: &Lab) -> Vec<String> {
+    fs::read_to_string(lab.root.join("tool.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn tool_first_when_it_merges() {
+    let lab = Lab::new("tool-ok", "f.txt", BASE);
+    lab.install();
+    let log = lab.root.join("tool.log");
+    script(
+        &lab,
+        "tool-ok",
+        &format!(
+            "echo \"$@\" >> '{}'\nprintf 'from the tool\\n' > \"$2\"",
+            log.display()
+        ),
+    );
+    lab.config("aigit-mergedriver.tool", "tool-ok %O %A %B %P");
+    assert_eq!(race(&lab), "from the tool");
+    let calls = tool_calls(&lab);
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|c| c.ends_with(" f.txt")), "{calls:?}");
+    let st = lab.status();
+    assert_eq!(st["by_tool"], 1, "{st}");
+    assert_eq!(st["by_inserts"], 0, "{st}");
+    assert_eq!(st["tool"], "tool-ok %O %A %B %P");
+    assert_eq!(st["alarms"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn builtin_when_the_tool_fails() {
+    let lab = Lab::new("tool-bad", "f.txt", BASE);
+    lab.install();
+    // 失败之前往 %A 里写了半截：驱动要放回原样再用内置规则。
+    script(
+        &lab,
+        "tool-bad",
+        "printf 'half done\\n' > \"$1\"\necho 'cannot merge' >&2\nexit 1",
+    );
+    lab.config("aigit-mergedriver.tool", "tool-bad %A");
+    assert_eq!(race(&lab), "a\nfrom a\nfrom b\nb");
+    let st = lab.status();
+    assert_eq!(st["by_tool"], 0, "{st}");
+    assert_eq!(st["by_inserts"], 1, "{st}");
+    let log = fs::read_to_string(lab.repo().join(".git/aigit/mergedriver/log.jsonl")).unwrap();
+    assert!(log.contains("\"result\":\"failed\""), "{log}");
+    assert!(log.contains("cannot merge"), "{log}");
+}
+
+#[test]
+fn builtin_and_an_alarm_when_the_tool_is_missing() {
+    let lab = Lab::new("tool-missing", "f.txt", BASE);
+    lab.install();
+    lab.config("aigit-mergedriver.tool", "no-such-merge-tool %O %A %B");
+    assert_eq!(race(&lab), "a\nfrom a\nfrom b\nb");
+    let st = lab.status();
+    assert_eq!(st["by_inserts"], 1, "{st}");
+    let alarms = st["alarms"].as_array().unwrap();
+    assert_eq!(alarms.len(), 1, "{st}");
+    assert_eq!(alarms[0]["kind"], "tool_missing");
+    assert!(alarms[0]["since"].as_i64().unwrap() > 0);
+    assert!(lab.driver(&["status"]).out.contains("警报"));
+}
+
+/// 真的 Mergiraf：PATH 上没有就跳过。
+fn mergiraf() -> bool {
+    let found = Command::new("mergiraf").arg("--version").output();
+    if !matches!(&found, Ok(o) if o.status.success()) {
+        eprintln!("跳过：PATH 上没有 mergiraf");
+        return false;
+    }
+    true
+}
+
+const REG: &str = "COMMANDS = {\n    \"add\": cmd_add,\n    \"list\": cmd_list,\n}\n\n\ndef cmd_list(args):\n    return 0\n";
+
+#[test]
+fn real_mergiraf_and_the_builtin_rule_together() {
+    if !mergiraf() {
+        return;
+    }
+    let lab = Lab::new("mergiraf", "commands.py", REG);
+    lab.write(&lab.repo(), "lib.rs", "fn a() {}\n");
+    lab.git(&lab.repo(), &["add", "-A"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "rs"]);
+    lab.install();
+    lab.config(
+        "aigit-mergedriver.tool",
+        "mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y",
+    );
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    // commands.py：a 改了一条登记，b 紧挨着它加了一条。基础那一段不为空，内置规则解不了，
+    // Mergiraf 认得出是字典里的两项。
+    lab.write(
+        &a,
+        "commands.py",
+        &REG.replace("\"list\": cmd_list", "\"list\": cmd_ls"),
+    );
+    lab.write(
+        &b,
+        "commands.py",
+        &REG.replace(
+            "    \"list\": cmd_list,\n",
+            "    \"list\": cmd_list,\n    \"show\": cmd_show,\n",
+        ),
+    );
+    // lib.rs：两边在末尾各加一个函数。两边都解得了，先交给 Mergiraf。
+    lab.write(&a, "lib.rs", "fn a() {}\nfn x() {}\n");
+    lab.write(&b, "lib.rs", "fn a() {}\nfn y() {}\n");
+    lab.aigit(&a, &["--json", "publish"]);
+    lab.aigit(&b, &["--json", "publish"]);
+    lab.land(&a);
+    assert!(lab.conflicts(&b).is_empty(), "{:?}", lab.conflicts(&b));
+    lab.land(&b);
+    let main = lab.on_main("commands.py");
+    assert!(
+        main.contains("\"list\": cmd_ls,\n    \"show\": cmd_show,"),
+        "{main}"
+    );
+    // Mergiraf 自己定顺序：我方（后落地的 b）在前，和内置规则相反。
+    assert_eq!(lab.on_main("lib.rs"), "fn a() {}\nfn y() {}\nfn x() {}");
+    let st = lab.status();
+    assert_eq!(st["by_tool"], 2, "{st}");
+    assert_eq!(st["left"], 0, "{st}");
+}
+
+#[test]
+fn mergiraf_fails_on_python_functions_and_the_builtin_rule_solves_them() {
+    if !mergiraf() {
+        return;
+    }
+    let lab = Lab::new("mergiraf-py", "commands.py", REG);
+    lab.install();
+    lab.config(
+        "aigit-mergedriver.tool",
+        "mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y",
+    );
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(
+        &a,
+        "commands.py",
+        &format!("{REG}\n\ndef cmd_done(args):\n    return 1\n"),
+    );
+    lab.publish(
+        &b,
+        "commands.py",
+        &format!("{REG}\n\ndef cmd_show(args):\n    return 2\n"),
+    );
+    lab.land(&a);
+    lab.land(&b);
+    let main = lab.on_main("commands.py");
+    let done = main.find("def cmd_done").unwrap();
+    let show = main.find("def cmd_show").unwrap();
+    assert!(done < show, "{main}");
+    let st = lab.status();
+    assert_eq!(st["by_inserts"], 1, "{st}");
+    let log = fs::read_to_string(Path::new(&lab.repo()).join(".git/aigit/mergedriver/log.jsonl"))
+        .unwrap();
+    assert!(
+        log.contains("\"name\":\"mergiraf\",\"result\":\"failed\""),
+        "{log}"
+    );
+}

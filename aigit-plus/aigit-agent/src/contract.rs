@@ -66,6 +66,11 @@ impl HookEvent {
             .then(|| self.raw.get("source")?.as_str())
             .flatten()
     }
+
+    pub fn is_subagent_end(&self) -> bool {
+        self.moment == Moment::TurnEnd
+            && self.subagent.as_ref().and_then(|actor| actor.moment) == Some(SubagentMoment::End)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +79,20 @@ pub struct Subagent {
     pub id: Option<String>,
     /// The host's role or agent type, when available.
     pub kind: Option<String>,
+    /// None means unknown, not necessarily the root agent.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// True only when the host identifies the direct parent as the root.
+    #[serde(default)]
+    pub parent_is_root: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<SubagentMoment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentMoment {
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,6 +106,12 @@ pub struct Tool {
     /// `None` when the adapter cannot tell (shell commands, tools it does
     /// not know). `Some(vec![])` for a tool known not to write files.
     pub writes: Option<Vec<PathBuf>>,
+    /// Files this call reads whole, as the host gave them, for tools whose
+    /// purpose is reading one file (Claude's `Read` and the like). Empty
+    /// when the call reads no file or the adapter cannot tell which: such a
+    /// call does not count as having read anything.
+    #[serde(default)]
+    pub reads: Vec<PathBuf>,
     /// The command line, for shell-like tools.
     pub command: Option<String>,
     /// After the call: did it succeed? `None` when the host does not say.
@@ -118,8 +143,6 @@ pub struct TurnEnd {
 pub enum Reply {
     /// Say nothing; the host goes on as usual.
     Nothing,
-    /// Before a tool: do not run it this time. The agent reads `reason`.
-    Deny { reason: String },
     /// Text the agent reads now: next to a tool's result, or at the start
     /// of a session, a turn or a model call.
     Context { text: String },
@@ -128,7 +151,7 @@ pub enum Reply {
 }
 
 /// What the adapter prints and the exit code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
     pub stdout: String,
     pub stderr: String,
@@ -138,10 +161,14 @@ pub struct Output {
 impl Output {
     /// Nothing on stdout, exit 0: the host goes on as usual.
     pub fn quiet() -> Output {
+        Output::default()
+    }
+
+    /// One line of JSON on stdout, exit 0.
+    pub fn json(value: &Value) -> Output {
         Output {
-            stdout: String::new(),
-            stderr: String::new(),
-            code: 0,
+            stdout: format!("{value}\n"),
+            ..Output::default()
         }
     }
 }
@@ -156,9 +183,31 @@ pub trait Host {
     /// `Ok(None)`: a hook this adapter does not use.
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String>;
 
+    /// The moments whose hook can carry `Reply::Context`.
+    fn context_at(&self) -> &'static [Moment];
+
     /// Can this particular hook call carry this reply? When it cannot, the
-    /// core keeps the message for a later moment.
-    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool;
+    /// core keeps the message for a later moment. `Continue` only at a
+    /// turn end the host lets go on.
+    fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
+        match reply {
+            Reply::Nothing => true,
+            Reply::Context { .. } => self.context_at().contains(&event.moment),
+            Reply::Continue { .. } => {
+                event.moment == Moment::TurnEnd
+                    && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
+            }
+        }
+    }
+
+    /// The JSON to print for a reply this call can carry; `None`: what is
+    /// printed when there is nothing to say (`quiet`).
+    fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value>;
+
+    /// What this call prints when there is nothing to say.
+    fn quiet(&self, _event: &HookEvent) -> Output {
+        Output::quiet()
+    }
 
     /// Host-specific no-op output for malformed or unused hook calls.
     /// Hosts that accept empty output can use the default implementation.
@@ -167,7 +216,15 @@ pub trait Host {
     }
 
     /// What to print, and the exit code, for `reply` to `event`.
-    fn render(&self, event: &HookEvent, reply: &Reply) -> Output;
+    fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
+        let body = self
+            .can_reply(event, reply)
+            .then(|| self.body(event, reply));
+        match body.flatten() {
+            Some(body) => Output::json(&body),
+            None => self.quiet(event),
+        }
+    }
 }
 
 #[cfg(test)]

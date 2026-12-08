@@ -2,25 +2,17 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::queue;
-use crate::store::{Store, event, failpoint, mark_stale, now};
+use crate::store::{Store, column, event, failpoint, mark_stale, now, one, parsed, rows};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
 /// Change ids are lowercase hex, so they are safe inside ref names.
 pub fn check_id(id: &str) -> Result<()> {
-    let ok = (8..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if ok {
-        Ok(())
-    } else {
-        err("invalid", format!("改动号不合法：{id}"))
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    if !(8..=64).contains(&id.len()) || !id.bytes().all(hex) {
+        return err("invalid", format!("改动号不合法：{id}"));
     }
-}
-
-fn parse(text: String) -> Value {
-    serde_json::from_str(&text).unwrap_or(Value::Null)
+    Ok(())
 }
 
 pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
@@ -32,7 +24,7 @@ pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
                 Ok(json!({
                     "commit": r.get::<_, String>(0)?, "change": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?,
                     "tree": r.get::<_, String>(3)?, "base": r.get::<_, String>(4)?, "name": r.get::<_, String>(5)?,
-                    "title": r.get::<_, String>(6)?, "labels": parse(r.get(7)?), "created": r.get::<_, i64>(8)?,
+                    "title": r.get::<_, String>(6)?, "labels": parsed(r.get(7)?), "created": r.get::<_, i64>(8)?,
                 }))
             },
         )
@@ -57,12 +49,10 @@ pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
         return err("invalid", format!("改动号不合法：{prefix}"));
     }
     let pattern = format!("{}%", prefix.to_ascii_lowercase());
-    let mut stmt = db.prepare("SELECT id FROM changes WHERE id LIKE ?1 LIMIT 2")?;
-    let ids: Vec<String> = stmt
-        .query_map([pattern], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT id FROM changes WHERE id LIKE ?1 LIMIT 2";
+    let mut ids = column::<String>(db, sql, [pattern])?;
     match ids.len() {
-        1 => Ok(ids.into_iter().next().unwrap()),
+        1 => Ok(ids.remove(0)),
         0 => err("not_found", format!("没有改动 {prefix}")),
         _ => err("ambiguous", format!("{prefix} 对应不止一个改动，多写几位")),
     }
@@ -77,23 +67,14 @@ pub fn status(store: &Store, change: &str) -> Result<Value> {
         Some(l) => version_json(db, &l.version)?,
         None => None,
     };
-    let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM versions WHERE change_id=?1",
-        [change],
-        |r| r.get(0),
-    )?;
-    let mut stmt = db.prepare(
-        "SELECT l.version, l.main_commit, r.main_commit FROM landings l
-         LEFT JOIN reverted r ON r.landing=l.main_commit WHERE l.change_id=?1 ORDER BY l.rowid",
-    )?;
-    let landed: Vec<Value> = stmt
-        .query_map([change], |r| {
-            Ok(json!({
-                "version": r.get::<_, String>(0)?, "main": r.get::<_, String>(1)?,
-                "reverted": r.get::<_, Option<String>>(2)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT COUNT(*) FROM versions WHERE change_id=?1";
+    let count: Option<i64> = one(db, sql, [change])?;
+    let sql = "SELECT l.version, l.main_commit, r.main_commit FROM landings l
+         LEFT JOIN reverted r ON r.landing=l.main_commit WHERE l.change_id=?1 ORDER BY l.rowid";
+    let mut landed = vec![];
+    for (version, at, reverted) in rows::<(String, String, Option<String>)>(db, sql, [change])? {
+        landed.push(json!({"version": version, "main": at, "reverted": reverted}));
+    }
     Ok(json!({
         "change": change_json(db, change)?,
         "version": version,
@@ -136,17 +117,11 @@ pub fn publish(
             .map_err(|e| e.with(json!({"base": base, "main": main})));
     }
     // Submodule pointers are not carried: a version may not add, move or drop one.
-    let links: Vec<String> = store
-        .changed(&store.git.tree_of(&base)?, &info.tree)?
-        .into_iter()
-        .filter_map(|(path, link)| link.then_some(path))
-        .collect();
+    let changed = store.changed(&store.git.tree_of(&base)?, &info.tree)?;
+    let links: Vec<String> = changed.into_iter().filter(|f| f.1).map(|f| f.0).collect();
     if !links.is_empty() {
-        let e = Error::new(
-            "submodule",
-            "这个版本改了子模块（或内嵌仓库）的指向，aigit 现在不带这种改动。如果只是这个目录的子模块没跟上主干，运行 git submodule update 后再试；要改指向，用 git 提交之后把主干移到那个提交上（git update-ref refs/aigit/main <提交>）",
-        );
-        return Err(e.with(json!({"paths": links})));
+        let text = "这个版本改了子模块（或内嵌仓库）的指向，aigit 现在不带这种改动。如果只是这个目录的子模块没跟上主干，运行 git submodule update 后再试；要改指向，用 git 提交之后把主干移到那个提交上（git update-ref refs/aigit/main <提交>）";
+        return Err(Error::new("submodule", text).with(json!({"paths": links})));
     }
     if info.trailers("Aigit-Change").last().map(String::as_str) != Some(change) {
         return err(
@@ -161,21 +136,19 @@ pub fn publish(
         }
     }
     // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
-    store
-        .git
-        .update_ref(&format!("refs/aigit/v/{change}/{commit}"), &commit, None)?;
+    let version_ref = format!("refs/aigit/v/{change}/{commit}");
+    store.git.update_ref(&version_ref, &commit, None)?;
     let subject = info.subject().to_string();
     let added = store.write(|db| {
-        if let Some(owner) =
-            db.query_row("SELECT change_id FROM versions WHERE commit_sha=?1", [&commit], |r| r.get::<_, String>(0)).optional()?
-        {
+        let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
+        if let Some(owner) = one::<String>(db, sql, [&commit])? {
             if owner != change {
                 return err("invalid", "这个提交已经是另一个改动的版本");
             }
             note_origin(db, change, dir)?;
             return Ok(false);
         }
-        let state: Option<String> = db.query_row("SELECT state FROM changes WHERE id=?1", [change], |r| r.get(0)).optional()?;
+        let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
         match state.as_deref() {
             None => {
                 db.execute(
@@ -239,17 +212,11 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
 /// is asked for, which is then left to what comes of it.
 pub fn close(store: &Store, change: &str, reason: &str, unless_queued: bool) -> Result<Value> {
     store.write(|db| {
-        if unless_queued {
-            let asked: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue WHERE change_id=?1
-                 AND state IN ('queued', 'asking', 'landing', 'waiting')
-                 AND id NOT IN (SELECT entry FROM reverts))",
-                [change],
-                |r| r.get(0),
-            )?;
-            if asked {
-                return Ok(());
-            }
+        let asked = "SELECT 1 FROM queue WHERE change_id=?1
+                     AND state IN ('queued', 'asking', 'landing', 'waiting')
+                     AND id NOT IN (SELECT entry FROM reverts)";
+        if unless_queued && one::<i64>(db, asked, [change])?.is_some() {
+            return Ok(());
         }
         let n = db.execute(
             "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",
@@ -280,43 +247,34 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
                 (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id OR x.b=c.id)
          FROM changes c {filter} ORDER BY c.created, c.id"
     );
-    let mut stmt = store.db.prepare(&sql)?;
-    let rows: Vec<Value> = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
-                "state": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?, "versions": r.get::<_, i64>(5)?,
-                "landed": r.get::<_, i64>(6)?, "conflicts": r.get::<_, i64>(7)?,
-            }))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(json!({"changes": rows}))
+    type Change = (String, String, String, String, i64, i64, i64, i64);
+    let mut found = vec![];
+    let all = rows::<Change>(&store.db, &sql, [])?;
+    for (id, title, name, state, created, versions, landed, conflicts) in all {
+        found.push(json!({
+            "id": id, "title": title, "name": name, "state": state, "created": created,
+            "versions": versions, "landed": landed, "conflicts": conflicts,
+        }));
+    }
+    Ok(json!({"changes": found}))
 }
 
 /// One change with all its versions.
 pub fn show(store: &Store, id: &str) -> Result<Value> {
     let change = resolve(&store.db, id)?;
-    let mut stmt = store
-        .db
-        .prepare("SELECT commit_sha FROM versions WHERE change_id=?1 ORDER BY seq")?;
-    let shas: Vec<String> = stmt
-        .query_map([&change], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let sql = "SELECT commit_sha FROM versions WHERE change_id=?1 ORDER BY seq";
     let mut versions = vec![];
-    for sha in shas {
+    for sha in column::<String>(&store.db, sql, [&change])? {
         versions.extend(version_json(&store.db, &sha)?);
     }
-    let dir: Option<String> = store
-        .db
-        .query_row(
-            "SELECT dir FROM origins WHERE change_id=?1",
-            [&change],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let dir = one(
+        &store.db,
+        "SELECT dir FROM origins WHERE change_id=?1",
+        [&change],
+    )?;
     let mut out = status(store, &change)?;
     out["all_versions"] = json!(versions);
-    out["dir"] = dir.map(parse).unwrap_or(Value::Null);
+    out["dir"] = dir.map(parsed).unwrap_or(Value::Null);
     Ok(out)
 }
 
@@ -329,23 +287,32 @@ pub fn last_event(store: &Store) -> Result<i64> {
 
 /// Events after `since`, in order. With `change`: that change's events plus
 /// the ones that concern everybody (main advancing). On the disk before they
-/// are handed out (`Store::durable_to`).
-pub fn events(store: &Store, since: i64, change: Option<&str>, limit: i64) -> Result<Value> {
-    let mut stmt = store.db.prepare(
-        "SELECT seq, time, kind, change_id, data FROM events
-         WHERE seq>?1 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL) ORDER BY seq LIMIT ?3",
-    )?;
-    let rows: Vec<Value> = stmt
-        .query_map(params![since, change, limit.clamp(1, 100_000)], |r| {
-            Ok(json!({
-                "seq": r.get::<_, i64>(0)?, "time": r.get::<_, i64>(1)?, "kind": r.get::<_, String>(2)?,
-                "change": r.get::<_, Option<String>>(3)?, "data": parse(r.get(4)?),
-            }))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let next = rows.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
-    if !rows.is_empty() {
+/// are handed out (`Store::durable_to`). `on_disk`: only those already on
+/// the disk, and nothing is waited for; the rest come with a later read.
+pub fn events(
+    store: &Store,
+    since: i64,
+    change: Option<&str>,
+    limit: i64,
+    on_disk: bool,
+) -> Result<Value> {
+    let upto = match on_disk {
+        true => store.durable_events()?,
+        false => i64::MAX,
+    };
+    let sql = "SELECT seq, time, kind, change_id, data FROM events
+         WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
+         ORDER BY seq LIMIT ?3";
+    let asked = params![since, change, limit.clamp(1, 100_000), upto];
+    type Event = (i64, i64, String, Option<String>, String);
+    let mut list = vec![];
+    for (seq, time, kind, change, data) in rows::<Event>(&store.db, sql, asked)? {
+        let data = parsed(data);
+        list.push(json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": data}));
+    }
+    let next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
+    if !list.is_empty() && !on_disk {
         store.durable_to(next)?;
     }
-    Ok(json!({"events": rows, "next": next}))
+    Ok(json!({"events": list, "next": next}))
 }

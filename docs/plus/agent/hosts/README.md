@@ -28,7 +28,7 @@
 
 ## 时刻与回话能力
 
-`N` 表示 `Reply::Nothing`，`D` 表示 `Reply::Deny`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。
+`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，不拿锁、不查 aigit；适配器仍按下表认 `C`，插件包也还登记这个 hook，只是现在用不上。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|
@@ -36,7 +36,7 @@
 | `SessionEnd` | N | N | 无原生 hook，若被调用则 N | N |
 | `TurnStart` | N、C | N、C | 无原生 hook，若被调用则 N | N、C |
 | `BeforeModel` | N | N，未登记 `PreModelRequest` | N、C | N、C |
-| `BeforeTool` | N、D、C | N、D、C | N、D | N、D、C |
+| `BeforeTool` | N、C | N、C | N | N、C |
 | `AfterTool` | N、C | N、C | N | N、C |
 | `TurnEnd` | Stop 为 N、K；StopFailure 为 N | Stop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 为 N |
 
@@ -74,9 +74,19 @@
 ## 还剩下的事
 
 1. **未知的回合结束状态不当作结束**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心只把 `settled: true` 当作回合真的结束；`null` 和 `false` 都不触发这个落地信号，靠提交、验证通过、转去写新地方、连着 10 步没碰这四个信号落地（见 `../README.md`）。没有把 Codex 的后台工具启动事件与后续完成事件配对来推断结束；真跑 Codex 时看这四个信号够不够，不够再做。
-2. **旧版 agy 的后台任务和子会话识别**：agy 1.5.23 之前的 PostToolUse 缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
-3. **真实会话与图形前端验证**：按任务约束本轮没有启动模型会话。Codex PreToolUse 上下文回复、各 GUI 的 `PATH`、桌面端 hook 信任和子 agent 实际载荷仍需目标环境验证。
+2. **旧版 agy 的后台任务和子会话识别**：部分旧安装的 PostToolUse 可能缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
+3. **验证范围**：下表的实测均为临时 git 仓库中的 CLI 会话，不含 GUI。dsh headless 在请求模型前报缺凭据，不能把桥接测试当成真实子会话。
+
 4. **闲置会话的外部唤醒**：Claude 跨会话消息体协议未公开，agy 没有本机入口，dsh Web / Desktop 需要进程内令牌。Codex `queue --resume` 尚未接入核心，且可能与活动 TUI 的线程锁冲突。
 5. **部分工具结果只能保留未知值**：Codex 纯文本 PostToolUse、agy 旧版退出状态、dsh 持久 shell 与交互式 PTY 无法总是给出 `tool.ok`。这些情况继续返回 `None`，由核心依据工作区快照和后续事件判断。
 6. **dsh 会话释放事件语义**：`session/disposed` 可能伴随回滚或移除。当前映射到 `SessionEnd` 用于观察，核心不应仅凭它认定用户主动结束会话。
 7. **dsh PTC 直接文件操作与补丁部分提交**：`run_code` 内直接调用 Node `fs` 的路径不可静态预知，`apply_patch` 中途失败也可能部分写盘。当前由后续工作区快照校准。
+
+## 子 agent 对照
+
+| 宿主 | 认出子 agent | 认出上级 | 子 agent 结束的 hook | 能让它接着做 | 工具结果里的话进谁的上下文 |
+|---|---|---|---|---|---|
+| Claude | `agent_id`（实测） | 旁文件 `parentAgentId`（实测） | `SubagentStop`（实测） | `decision:block`（实测） | 调工具的子 agent（实测） |
+| Codex | `agent_id`（实测） | 子 transcript 首行 `parent_thread_id`；临时会话可缺（实测、源码） | `SubagentStop`（实测） | `decision:block`（实测） | 调工具的子 agent（实测） |
+| agy | `conversationId != rootConversationId`（实测） | 派发消息的 `sourceMetadata.tool.conversationId`（实测） | 子会话的 `Stop`，排除等待后台的中间停顿（实测） | `decision:continue`（实测） | 原生只能替换结果；适配器不追加（官方文档、源码） |
+| dsh | `origin:subagent` 和子 session id（源码） | `header.parentSession`（源码） | 本地 `agent/turn-stopping` 或事后 `turn/end`；外部 `subagent/end`（源码） | 只在本地停止前 `steer`（源码） | 执行工具的 agent（源码） |

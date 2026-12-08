@@ -3,8 +3,12 @@
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Logged, Merge, is_id, trailers};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::git::{Git, Logged, is_id, trailers};
+use rusqlite::config::DbConfig;
+use rusqlite::types::FromSql;
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -22,6 +26,9 @@ pub struct Store {
     /// The highest queue number handed out by the write under way, to be
     /// made durable once it has committed (`durable_entry`).
     entry_pending: Cell<i64>,
+    /// Whether this process has checked that the merges remembered were
+    /// made under the merge rules there are now (`merges.rs`).
+    pub(crate) rules_checked: Cell<bool>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -84,25 +91,69 @@ CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
+/// What `SCHEMA` is, in the 31 bits SQLite keeps for it (`user_version`).
+fn schema_mark() -> i64 {
+    (fnv(SCHEMA.as_bytes()) & 0x7fff_ffff) as i64
+}
+
+/// FNV-1a: a stable hash, the same in every build.
+pub(crate) fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 pub(crate) fn ensure_request_digest(db: &Connection) -> Result<()> {
     let has_digest = |db: &Connection| -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='digest')",
-            [],
-            |r| r.get(0),
-        )?)
+        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='digest')";
+        Ok(db.query_row(sql, [], |r| r.get(0))?)
     };
     if !has_digest(db)? {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         if !has_digest(&tx)? {
-            tx.execute(
-                "ALTER TABLE requests ADD COLUMN digest TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
+            let sql = "ALTER TABLE requests ADD COLUMN digest TEXT NOT NULL DEFAULT ''";
+            tx.execute(sql, [])?;
         }
         tx.commit()?;
     }
     Ok(())
+}
+
+/// A column of JSON text, as the value it writes (`null` when it is none).
+pub(crate) fn parsed(text: String) -> Value {
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
+/// A row read as a tuple of its columns (`(A,)` for one).
+pub trait Tuple: for<'r> TryFrom<&'r Row<'r>, Error = rusqlite::Error> {}
+impl<T> Tuple for T where T: for<'r> TryFrom<&'r Row<'r>, Error = rusqlite::Error> {}
+
+/// The first row `sql` gives, if it gives one.
+pub fn row<T: Tuple>(db: &Connection, sql: &str, p: impl Params) -> Result<Option<T>> {
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(p, |r| T::try_from(r))
+        .optional()?)
+}
+
+/// The first column of the first row `sql` gives, if it gives one.
+pub fn one<T: FromSql>(db: &Connection, sql: &str, p: impl Params) -> Result<Option<T>> {
+    Ok(row::<(T,)>(db, sql, p)?.map(|(v,)| v))
+}
+
+/// Every row `sql` gives.
+pub fn rows<T: Tuple>(db: &Connection, sql: &str, p: impl Params) -> Result<Vec<T>> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let rows = stmt.query_map(p, |r| T::try_from(r))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The first column of every row `sql` gives.
+pub fn column<T: FromSql>(db: &Connection, sql: &str, p: impl Params) -> Result<Vec<T>> {
+    Ok(rows::<(T,)>(db, sql, p)?
+        .into_iter()
+        .map(|(v,)| v)
+        .collect())
 }
 
 pub fn now() -> i64 {
@@ -122,26 +173,19 @@ pub fn event(db: &Connection, kind: &str, change: Option<&str>, data: Value) -> 
 }
 
 pub fn meta_get(db: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(db
-        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-        .optional()?)
+    one(db, "SELECT value FROM meta WHERE key=?1", [key])
 }
 
 pub fn meta_set(db: &Connection, key: &str, value: &str) -> Result<()> {
-    db.execute(
-        "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2",
-        [key, value],
-    )?;
+    let sql = "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2";
+    db.prepare_cached(sql)?.execute([key, value])?;
     Ok(())
 }
 
 /// Set a value where there is none yet. Says whether it did.
 pub fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> {
-    let added = db.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, ?2)",
-        [key, value],
-    )?;
-    Ok(added > 0)
+    let sql = "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, ?2)";
+    Ok(db.execute(sql, [key, value])? > 0)
 }
 
 /// Inside `record`: `commit` on main takes `landing` back out. `false`: what
@@ -156,20 +200,11 @@ fn taken_back(
     landing: &str,
     undone: &HashSet<String>,
 ) -> Result<bool> {
-    let row: Option<(String, String)> = db
-        .query_row(
-            "SELECT change_id, version FROM landings WHERE main_commit=?1",
-            [landing],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((change, version)) = row else {
+    let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
+    let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
         return Ok(false);
     };
-    db.execute(
-        "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
-        params![now(), commit],
-    )?;
+    landed_candidate(db, commit)?;
     let added = db.execute(
         "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
         params![landing, commit, now()],
@@ -197,6 +232,16 @@ fn taken_back(
     Ok(true)
 }
 
+/// The entry whose candidate `commit` is has landed, whatever its state
+/// says: it may have been canceled a moment too late.
+fn landed_candidate(db: &Connection, commit: &str) -> Result<()> {
+    db.execute(
+        "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
+        params![now(), commit],
+    )?;
+    Ok(())
+}
+
 /// Inside a write transaction that makes the recorded conflicts out of date:
 /// note that they have to be worked out again, for one change or (with an
 /// empty id) for all. The note stays until that has been done, so a process
@@ -212,15 +257,26 @@ pub fn mark_stale(db: &Connection, change: &str) -> Result<()> {
 pub fn usable_dir(text: &str) -> Result<PathBuf> {
     let path = PathBuf::from(text);
     if text.contains('\n') || (text.contains('\u{FFFD}') && !path.is_dir()) {
-        return err(
-            "path",
-            format!(
-                "aigit 现在不支持这样的路径（带换行，或者不是 UTF-8）：{}",
-                text.escape_debug()
-            ),
-        );
+        let shown = text.escape_debug();
+        let text = format!("aigit 现在不支持这样的路径（带换行，或者不是 UTF-8）：{shown}");
+        return err("path", text);
     }
     Ok(path)
+}
+
+/// A file to take a lock on, made if missing; not taken yet.
+pub fn lock_at(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.create(true).write(true).truncate(false).open(path)
+}
+
+/// Take a lock if it is free. `false`: someone else holds it.
+pub fn try_take(lock: &std::fs::File) -> Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// Test hook: exit abruptly at a named point when `AIGIT_FAILPOINT` names it.
@@ -253,6 +309,7 @@ pub fn test_pause(point: &str) {
 }
 
 /// Main as it is, next to what was recorded of it.
+#[derive(Default)]
 struct Seen {
     main: String,
     /// The main that was recorded last.
@@ -296,7 +353,10 @@ fn start_main(git: &Git, branch: &str) -> Result<String> {
 impl Store {
     /// The shared git directory of the repository that contains `start`.
     pub fn common_dir(start: &Path) -> Result<PathBuf> {
-        let git = Git::around(start);
+        Store::common_of(&Git::around(start), start)
+    }
+
+    fn common_of(git: &Git, start: &Path) -> Result<PathBuf> {
         if let Some(found) = git.locate() {
             return usable_dir(&found.common);
         }
@@ -363,60 +423,62 @@ impl Store {
         std::fs::create_dir_all(dir.join("hooks"))?;
         let db = connect(&dir)?;
         db.execute_batch(SCHEMA)?;
-        if meta_get(&db, "format")?.is_none() {
-            meta_set(&db, "format", FORMAT)?;
-        }
-        let store = Store {
-            git,
-            dir,
-            db,
-            refresh_errors: RefCell::new(Vec::new()),
-            dropped: RefCell::new(Vec::new()),
-            entry_pending: Cell::new(0),
-            main_branch: branch,
-        };
+        meta_new(&db, "format", FORMAT)?;
+        let store = Store::with(git, dir, db, branch);
         store.reconcile()?; // main starts here, where the branch is
         Ok(store)
     }
 
+    fn with(git: Git, dir: PathBuf, db: Connection, main_branch: String) -> Store {
+        Store {
+            git,
+            dir,
+            db,
+            refresh_errors: RefCell::default(),
+            dropped: RefCell::default(),
+            entry_pending: Cell::default(),
+            rules_checked: Cell::default(),
+            main_branch,
+        }
+    }
+
     pub fn open(common: &Path) -> Result<Store> {
-        let dir = common.join("aigit");
+        Store::open_with(Git::new(common))
+    }
+
+    fn open_with(git: Git) -> Result<Store> {
+        let dir = git.common.join("aigit");
         if !dir.join("state.db").is_file() {
             return err(
                 "not_initialized",
                 "这个仓库还没有 aigit 中心，先运行 aigit init",
             );
         }
-        let git = Git::new(common);
         let db = connect(&dir)?;
-        match meta_get(&db, "format")?.as_deref() {
-            Some(FORMAT) => {}
-            other => {
-                return err(
-                    "format",
-                    format!("数据目录的格式是 {other:?}，这个程序只认 {FORMAT}"),
-                );
-            }
+        let format = meta_get(&db, "format")?;
+        if format.as_deref() != Some(FORMAT) {
+            let text = format!("数据目录的格式是 {format:?}，这个程序只认 {FORMAT}");
+            return err("format", text);
         }
         // A table that only remembers answers may be newer than this center.
-        db.execute_batch(SCHEMA)?;
-        let main_branch = git
-            .config("aigit.main")?
-            .unwrap_or_else(|| "main".to_string());
-        Ok(Store {
-            git,
-            dir,
-            db,
-            refresh_errors: RefCell::new(Vec::new()),
-            dropped: RefCell::new(Vec::new()),
-            entry_pending: Cell::new(0),
-            main_branch,
-        })
+        // Looked at only when the center was last brought up to another
+        // `SCHEMA` than this one: reading all of it is most of an open.
+        let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if mark != schema_mark() {
+            db.execute_batch(SCHEMA)?;
+            db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
+        }
+        let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());
+        Ok(Store::with(git, dir, db, main_branch))
     }
 
     /// Open the center of the repository that contains `start`.
+    /// What was found and opened on the way is kept for the work tree's
+    /// questions (`Git::found_at`).
     pub fn discover(start: &Path) -> Result<Store> {
-        Store::open(&Store::common_dir(start)?)
+        let around = Git::around(start);
+        let common = Store::common_of(&around, start)?;
+        Store::open_with(around.found_at(&common))
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -425,11 +487,8 @@ impl Store {
 
     /// Every value whose key starts with `prefix`, with its key.
     pub fn metas(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.db.prepare(
-            "SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
-        )?;
-        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key";
+        rows(&self.db, sql, [prefix])
     }
 
     /// Make sure the events up to `seq` survive a power cut. Commits are not
@@ -439,6 +498,17 @@ impl Store {
     /// and whoever kept count would pass those by. One wait covers many.
     pub fn durable_to(&self, seq: i64) -> Result<()> {
         self.durable("events_durable", seq)
+    }
+
+    /// The events up to this sequence number are on the disk.
+    pub fn durable_events(&self) -> Result<i64> {
+        self.durable_at("events_durable")
+    }
+
+    fn durable_at(&self, key: &str) -> Result<i64> {
+        Ok(meta_get(&self.db, key)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
     /// The same for a queue number, which leaves the center in the answer
@@ -455,11 +525,7 @@ impl Store {
 
     /// Everything written up to now is on the disk, and `key` says up to `seq`.
     fn durable(&self, key: &str, seq: i64) -> Result<()> {
-        if seq <= 0 {
-            return Ok(());
-        }
-        let done = meta_get(&self.db, key)?.and_then(|v| v.parse::<i64>().ok());
-        if done.is_some_and(|done| done >= seq) {
+        if seq <= 0 || self.durable_at(key)? >= seq {
             return Ok(());
         }
         // The level of waiting is the connection's, taken at commit: an
@@ -501,6 +567,11 @@ impl Store {
         result
     }
 
+    /// A file in the data directory to take a lock on (`File::try_lock`).
+    pub(crate) fn lock_file(&self, name: &str) -> Result<std::fs::File> {
+        Ok(lock_at(&self.dir.join(name))?)
+    }
+
     pub fn new_id(&self) -> Result<String> {
         Ok(self
             .db
@@ -508,14 +579,8 @@ impl Store {
     }
 
     pub fn config_secs(&self, key: &str, default: u64) -> Duration {
-        let secs = self
-            .git
-            .config(key)
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default);
-        Duration::from_secs(secs)
+        let set = self.git.config(key).ok().flatten();
+        Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(default))
     }
 
     /// Bring the database in line with main. This is the only recovery path:
@@ -576,10 +641,7 @@ impl Store {
         let mut seen = Seen {
             main,
             last,
-            rewritten: false,
-            commits: vec![],
-            lost: vec![],
-            carriers: vec![],
+            ..Seen::default()
         };
         let Some(last) = seen.last.clone().filter(|l| *l != seen.main) else {
             return Ok(seen);
@@ -611,17 +673,15 @@ impl Store {
             return Ok(false);
         }
         let mut external = 0;
-        let mut known = HashSet::new(); // landings already announced
+        let mut known: HashSet<(String, String)> = HashSet::new(); // landings already announced
         let mut undone = HashSet::new(); // and landings taken back
         if seen.rewritten {
-            let mut stmt = db.prepare("SELECT change_id, version FROM landings")?;
-            known = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
-            let mut stmt = db.prepare("SELECT landing FROM reverted")?;
-            undone = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            known = rows(db, "SELECT change_id, version FROM landings", [])?
+                .into_iter()
+                .collect();
+            undone = column(db, "SELECT landing FROM reverted", [])?
+                .into_iter()
+                .collect();
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
         }
@@ -638,10 +698,7 @@ impl Store {
             // takes back every landing it names.
             let rollback = !trailers(&c.message, crate::rollback::TRAILER).is_empty();
             if rollback {
-                db.execute(
-                    "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
-                    params![now(), c.id],
-                )?;
+                landed_candidate(db, &c.id)?;
             }
             let reverts = trailers(&c.message, "Aigit-Revert");
             if rollback || !reverts.is_empty() {
@@ -667,12 +724,7 @@ impl Store {
             if added > 0 {
                 // Back in main: no longer one it was put back from.
                 db.execute("DELETE FROM dropped WHERE landing=?1", [&c.id])?;
-                // The entry whose candidate this commit is has landed, whatever its
-                // state says: it may have been canceled a moment too late.
-                db.execute(
-                    "UPDATE queue SET state='landed', updated=?1 WHERE state<>'landed' AND candidate=?2",
-                    params![now(), c.id],
-                )?;
+                landed_candidate(db, &c.id)?;
                 // So has one asking for the same version, landed some other way.
                 if !taken.contains(&c.id) {
                     db.execute(
@@ -683,21 +735,14 @@ impl Store {
                     )?;
                 }
                 if !known.contains(&(change.clone(), version.clone())) {
-                    event(
-                        db,
-                        "landed",
-                        Some(&change),
-                        json!({"version": version, "main": c.id}),
-                    )?;
+                    let data = json!({"version": version, "main": c.id});
+                    event(db, "landed", Some(&change), data)?;
                 }
             }
         }
         if seen.last.is_some() {
-            let external = if seen.rewritten {
-                Value::Null
-            } else {
-                json!(external)
-            };
+            // Not counted when main was read anew.
+            let external = (!seen.rewritten).then_some(external);
             let data = json!({"from": seen.last, "to": seen.main, "external": external, "rewritten": seen.rewritten});
             event(db, "main_advanced", None, data)?;
         }
@@ -739,42 +784,6 @@ impl Store {
         self.dropped.take()
     }
 
-    /// The kernel's single merge, remembered: the same three trees always give the same answer.
-    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        if base == ours || ours == theirs {
-            return Ok(Merge {
-                tree: theirs.to_string(),
-                conflicts: vec![],
-            });
-        }
-        if base == theirs {
-            return Ok(Merge {
-                tree: ours.to_string(),
-                conflicts: vec![],
-            });
-        }
-        let known: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3",
-                [base, ours, theirs],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((tree, conflicts)) = known {
-            return Ok(Merge {
-                tree,
-                conflicts: serde_json::from_str(&conflicts)?,
-            });
-        }
-        let merged = self.git.merge3(base, ours, theirs)?;
-        self.db.execute(
-            "INSERT OR IGNORE INTO merges(base, ours, theirs, tree, conflicts, time) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()],
-        )?;
-        Ok(merged)
-    }
-
     /// What differs between two trees, remembered like merges are: each
     /// path, and whether it is a submodule pointer on either side. Every
     /// conflict check wants this for every open change.
@@ -782,40 +791,23 @@ impl Store {
         if a == b || !(is_id(a) && is_id(b)) {
             return self.git.changed(a, b);
         }
-        let known: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT paths, links FROM diffs WHERE a=?1 AND b=?2",
-                [a, b],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((paths, links)) = known {
+        let sql = "SELECT paths, links FROM diffs WHERE a=?1 AND b=?2";
+        if let Some((paths, links)) = row::<(String, String)>(&self.db, sql, [a, b])? {
             let paths: Vec<String> = serde_json::from_str(&paths)?;
             let links: HashSet<String> = serde_json::from_str(&links)?;
-            return Ok(paths
-                .into_iter()
-                .map(|p| {
-                    let link = links.contains(&p);
-                    (p, link)
-                })
-                .collect());
+            let marked = |p: String| {
+                let link = links.contains(&p);
+                (p, link)
+            };
+            return Ok(paths.into_iter().map(marked).collect());
         }
         let found = self.git.changed(a, b)?;
         let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
-        let links: Vec<&str> = found
-            .iter()
-            .filter_map(|(p, link)| link.then_some(p.as_str()))
-            .collect();
+        let links: Vec<&str> = found.iter().filter(|f| f.1).map(|f| f.0.as_str()).collect();
+        let (paths, links) = (json!(paths).to_string(), json!(links).to_string());
         self.db.execute(
             "INSERT OR IGNORE INTO diffs(a, b, paths, links, time) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![
-                a,
-                b,
-                serde_json::to_string(&paths)?,
-                serde_json::to_string(&links)?,
-                now()
-            ],
+            params![a, b, paths, links, now()],
         )?;
         Ok(found)
     }
@@ -826,10 +818,23 @@ impl Store {
     }
 }
 
+/// How long SQLite's log may grow before it is folded into the database.
+/// A command writes a few pages; a fold waits on the disk twice.
+const LOG_PAGES: u32 = 64;
+
 fn connect(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("state.db"))?;
     db.busy_timeout(Duration::from_secs(60))?;
+    // A command asks the same few questions many times over.
+    db.set_prepared_statement_cache_capacity(64);
     let _: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     db.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    // Every command is a process of its own. The last one out would fold
+    // the log into the database and remove it (three waits on the disk), and
+    // the next one in would make the log again (two more). The log stays,
+    // and is folded in once it holds `LOG_PAGES` pages. Kept short: the
+    // first one in reads all of it to know what is in it.
+    db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    db.execute_batch(&format!("PRAGMA wal_autocheckpoint={LOG_PAGES};"))?;
     Ok(db)
 }

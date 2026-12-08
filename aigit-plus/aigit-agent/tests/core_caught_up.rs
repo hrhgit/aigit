@@ -1,6 +1,7 @@
 //! Main brought into a work directory (docs/plus/agent/README.md, "主干会
-//! 并进正在干活的目录"): the agent is told only of files whose content in
-//! the directory changed, not of its own work coming back from main.
+//! 并进正在干活的目录"): a note hung on the files whose content in the
+//! directory changed, not on its own work coming back from main; said when
+//! the agent changes one of them, not if it read it again first.
 
 mod common;
 
@@ -17,6 +18,8 @@ fn brought(scene: &Scene, dir: &str, file: &str, text: &str) {
     });
 }
 
+const TOLD: &str = "`g.txt` 刚被主干的新内容改过";
+
 #[test]
 fn own_landing_brought_back_is_not_told() {
     let scene = Scene::new("caught-own", &["a"]);
@@ -27,27 +30,40 @@ fn own_landing_brought_back_is_not_told() {
     wait_for("main brought back into a", || {
         scene.status("a")["caught_up_from"].is_string()
     });
-    let said = Scene::said(&scene.prompt("a", "sa"));
-    assert!(!said.contains("主干刚并进"), "{said}");
+    assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     assert!(
         scene.state("a")["caught_told"].is_array(),
         "it was looked at"
     );
-    assert!(Scene::said(&scene.pre_edit("a", "sa", "f.txt")).is_empty());
+    let said = Scene::said(&scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 11; }\n"));
+    assert!(said.is_empty(), "{said}");
 }
 
 #[test]
-fn another_landing_brought_in_names_only_its_file() {
+fn another_landing_brought_in_is_said_when_its_file_is_changed() {
     let scene = Scene::new("caught-other", &["a", "b"]);
     scene.session_start("b", "sb");
-    // b has work of its own in another file, not landed.
+    // b has work of its own in another file, not landed: changing f.txt
+    // below lands that older version, and g.txt must still not count as a
+    // conflict with main (docs/core/merge.md, "基础").
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "from a\n");
-    let said = Scene::said(&scene.prompt("b", "sb"));
-    assert!(said.contains("主干刚并进你的目录，`g.txt` 变了"), "{said}");
-    assert!(!said.contains("src/lib.rs"), "{said}");
+    // Not at the start of a turn, not at a change elsewhere.
+    assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
+    let said = Scene::said(&scene.edit("b", "sb", "f.txt", "b\n"));
+    assert!(said.is_empty(), "{said}");
+    let held = &scene.agent_status("b")["held"];
+    assert_eq!(held[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
+    // Changing it: said in that result, once.
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nand b\n"));
+    assert!(said.starts_with("（aigit 附注）"), "{said}");
+    assert!(said.contains(TOLD), "{said}");
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nand b again\n"));
+    assert!(said.is_empty(), "{said}");
+    // A note never comes at the end of a turn.
+    assert!(scene.stop("b", "sb", None, false).is_null());
 }
 
 #[test]
@@ -61,7 +77,96 @@ fn own_and_another_landing_brought_in_together_name_only_the_other() {
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     // No hook in b in between: both come in as one stretch.
     brought(&scene, "b", "g.txt", "from a\n");
-    let said = Scene::said(&scene.prompt("b", "sb"));
-    assert!(said.contains("主干刚并进你的目录，`g.txt` 变了"), "{said}");
+    scene.prompt("b", "sb");
+    let held = &scene.agent_status("b")["held"];
+    assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(held[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nb\n"));
+    assert!(said.contains(TOLD), "{said}");
+}
+
+#[test]
+fn a_file_read_again_after_main_came_in_is_not_told() {
+    let scene = Scene::new("caught-read", &["a", "b"]);
+    scene.session_start("b", "sb");
+    scene.edit("a", "sa", "g.txt", "from a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "from a\n");
+    // Something looks at the directory first, then the agent reads the file.
+    scene.prompt("b", "sb");
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nread first\n"));
+    assert!(said.is_empty(), "{said}");
+    assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
+}
+
+#[test]
+fn several_files_brought_in_are_told_at_the_first_change_of_each() {
+    let scene = Scene::new("caught-many", &["a", "b"]);
+    scene.session_start("b", "sb");
+    scene.edit("a", "sa", "g.txt", "new g\n");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "new g\n");
+    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n"));
+    assert!(said.contains("`g.txt` 刚被主干的新内容改过"), "{said}");
     assert!(!said.contains("src/lib.rs"), "{said}");
+    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb2\n")).is_empty());
+    let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 4; }\n"));
+    assert!(said.contains("`src/lib.rs` 刚被主干的新内容改过"), "{said}");
+    assert!(!said.contains("g.txt"), "{said}");
+    assert!(Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 5; }\n")).is_empty());
+}
+
+#[test]
+fn reading_one_of_several_brought_in_files_clears_only_that_file() {
+    let scene = Scene::new("caught-many-read", &["a", "b"]);
+    scene.session_start("b", "sb");
+    scene.edit("a", "sa", "g.txt", "new g\n");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "new g\n");
+    scene.prompt("b", "sb");
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
+    // g.txt was read after main came in: editing it says nothing.
+    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n")).is_empty());
+    // src/lib.rs was not read: editing it names only src/lib.rs.
+    let said = Scene::said(&scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 4; }\n"));
+    assert!(said.contains("`src/lib.rs` 刚被主干的新内容改过"), "{said}");
+    assert!(!said.contains("g.txt"), "{said}");
+    assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));
+}
+
+#[test]
+fn due_file_from_silent_host_names_only_that_file() {
+    let scene = Scene::new("caught-due", &["a", "b"]);
+    scene.edit("a", "sa", "f.txt", "new f\n");
+    scene.edit("a", "sa", "g.txt", "new g\n");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "new g\n");
+    // On a host that cannot reply after a tool (agy), editing g.txt queues it
+    // as due; the next PreInvocation names only g.txt, leaving f.txt and
+    // src/lib.rs held for later.
+    let dir = scene.dir("b");
+    let path = scene.write("b", "g.txt", "new g\nb\n");
+    let base = serde_json::json!({"cwd": dir, "conversationId": "cb", "workspacePaths": [dir]});
+    let mut post = base.clone();
+    post["hookEventName"] = serde_json::json!("PostToolUse");
+    post["toolCall"] =
+        serde_json::json!({"id": "t1", "name": "write_file", "args": {"Path": path}});
+    let out = scene.host_hook("agy", "PostToolUse", &post);
+    assert!(out.status.success(), "{out:?}");
+    let mut pre = base.clone();
+    pre["hookEventName"] = serde_json::json!("PreInvocation");
+    let out = scene.host_hook("agy", "PreInvocation", &pre);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("`g.txt` 刚被主干的新内容改过"), "{text}");
+    assert!(!text.contains("f.txt"), "{text}");
+    assert!(!text.contains("src/lib.rs"), "{text}");
+    // Untouched files remain held and are named when later changed.
+    let said = Scene::said(&scene.edit("b", "cb", "src/lib.rs", "pub fn x() { 4; }\n"));
+    assert!(said.contains("`src/lib.rs` 刚被主干的新内容改过"), "{said}");
+    assert!(!said.contains("f.txt"), "{said}");
+    assert!(!said.contains("g.txt"), "{said}");
 }

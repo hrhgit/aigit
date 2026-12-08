@@ -1,7 +1,6 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
 use super::index::INDEX;
 use super::report::report;
-use super::state::Merging;
 use super::{Outcome, WorkDir, ask, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
@@ -67,10 +66,7 @@ impl WorkDir {
                 && info.tree == tree
                 && info.parents.first().map(String::as_str) == Some(base)
             {
-                self.state.last_version = Some(latest.to_string());
-                self.state.last_tree = Some(tree.to_string());
-                self.state.last_base = Some(base.to_string());
-                self.save()?;
+                self.note_last(latest, tree, base)?;
                 return Ok(None);
             }
             if e.code == "stale"
@@ -96,11 +92,21 @@ impl WorkDir {
             }
             return Err(e);
         }
-        self.state.last_version = Some(commit.clone());
+        self.note_last(&commit, tree, base)?;
+        Ok(Some(commit))
+    }
+
+    /// Note `version`, made of `tree` on `base`, as the last one recorded here.
+    fn note_last(&mut self, version: &str, tree: &str, base: &str) -> Result<()> {
+        self.state.last_version = Some(version.to_string());
         self.state.last_tree = Some(tree.to_string());
         self.state.last_base = Some(base.to_string());
-        self.save()?;
-        Ok(Some(commit))
+        self.save()
+    }
+
+    /// The same for a version as the center shows it (`commit`, `tree`, `base`).
+    fn note_shown(&mut self, v: &Value) -> Result<()> {
+        self.note_last(&text(&v["commit"]), &text(&v["tree"]), &text(&v["base"]))
     }
 
     /// A change of ours with no version of ours noted: a publish that was
@@ -119,12 +125,8 @@ impl WorkDir {
             Err(e) => return Err(e),
         };
         let first = &shown["all_versions"][0];
-        if let (Some(commit), true) = (first["commit"].as_str(), shown["change"]["state"] == "open")
-        {
-            self.state.last_version = Some(commit.to_string());
-            self.state.last_tree = Some(text(&first["tree"]));
-            self.state.last_base = Some(text(&first["base"]));
-            self.save()?;
+        if first["commit"].is_string() && shown["change"]["state"] == "open" {
+            self.note_shown(first)?;
         }
         Ok(())
     }
@@ -242,12 +244,7 @@ impl WorkDir {
                 }
                 // Someone else's is on top of what it kept of ours: taken
                 // in like any other, from what it kept.
-                Some(kept) => {
-                    self.state.last_version = Some(text(&kept["commit"]));
-                    self.state.last_tree = Some(text(&kept["tree"]));
-                    self.state.last_base = Some(text(&kept["base"]));
-                    self.save()?;
-                }
+                Some(kept) => self.note_shown(&kept)?,
                 None => {
                     let e = Error::new(
                         "stale",
@@ -279,16 +276,10 @@ impl WorkDir {
         }
         self.apply(tree, &merged.tree)?;
         if !store.git.is_ancestor(&their_base, base)? {
-            self.state.merging = Some(Merging {
-                main: their_base.clone(),
-                head: self.head()?,
-            });
+            self.merging_in(their_base)?;
         }
         self.state.unresolved = merged.conflicts;
-        self.state.last_version = Some(commit.to_string());
-        self.state.last_tree = Some(their_tree);
-        self.state.last_base = Some(their_base);
-        self.save()?;
+        self.note_shown(latest)?;
         Ok(Adopt::Done(merged.tree))
     }
 }

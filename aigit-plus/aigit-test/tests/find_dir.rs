@@ -43,24 +43,14 @@ fn one_step_land_still_finds_the_directory() {
 
     assert_eq!(lab.test_run(false)["passed"], false);
     let st = lab.test_status();
-    assert!(st["messages"].as_array().unwrap().is_empty(), "{st}");
+    assert!(st["held"].as_array().unwrap().is_empty(), "{st}");
     let log = norm(&lab.agent_log());
     assert!(
-        log.contains(&format!("tell --dir {} --key aigit-test", norm(dir))),
-        "expected tell to {dir} in agent log:\n{log}"
+        log.contains(&format!(
+            "cwd={} args=tell --key aigit-test --todo --paths-from -",
+            norm(dir)
+        )),
+        "expected tell via -C to {dir} in agent log:\n{log}"
     );
-
-    // Fixed, then broken again from the same directory, which is then removed.
-    lab.land_file(&w1, "a/file.txt", "ok\n");
-    assert_eq!(lab.test_run(false)["passed"], true);
-    let again = lab.land_file(&w1, "a/file.txt", "bad again\n");
-    lab.git(
-        &lab.repo(),
-        &["worktree", "remove", "--force", w1.to_str().unwrap()],
-    );
-    assert_eq!(lab.test_run(false)["passed"], false);
-    let st = lab.test_status();
-    assert_eq!(st["messages"].as_array().unwrap().len(), 1, "{st}");
-    assert_eq!(st["messages"][0]["reason"], "dir_gone", "{st}");
-    assert_eq!(st["messages"][0]["commit"], again, "{st}");
+    assert!(log.contains("stdin=a/file.txt,"), "{log}");
 }

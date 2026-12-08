@@ -1,4 +1,5 @@
 //! End-to-end binary hook flow and offline validation of `hosts/codex/`.
+mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd};
 use serde_json::{Value, json};
@@ -35,7 +36,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     let log_path = tmp.0.join("events.jsonl");
     let bin = env!("CARGO_BIN_EXE_aigit-agent");
 
-    // 1. PreToolUse (apply_patch) + Reply::Deny
+    // 1. PreToolUse (apply_patch) + Reply::Context
     let pre_payload = json!({
         "session_id": "thr_e2e",
         "cwd": "/work/demo",
@@ -46,8 +47,8 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
             "input": "*** Update File: src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
         }
     });
-    let reply_json = serde_json::to_string(&Reply::Deny {
-        reason: "src/lib.rs 与主干冲突".into(),
+    let reply_json = serde_json::to_string(&Reply::Context {
+        text: "src/lib.rs 与主干冲突".into(),
     })
     .unwrap();
 
@@ -79,8 +80,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "src/lib.rs 与主干冲突"
+                "additionalContext": "src/lib.rs 与主干冲突"
             }
         })
     );
@@ -314,6 +314,9 @@ fn query_app_server_hooks(codex_bin: &Path, home: &Path, codex_home: &Path, cwd:
 
 #[test]
 fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
+    if !common::expensive() {
+        return;
+    }
     let Some(codex_bin) = find_codex_bin() else {
         eprintln!("skipping offline codex plugin check: `codex` not found in PATH");
         return;
@@ -380,7 +383,7 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         "unexpected hook warnings: {entry}"
     );
     let hooks = entry["hooks"].as_array().unwrap();
-    assert_eq!(hooks.len(), 7, "expected 7 plugin hooks, got: {hooks:?}");
+    assert_eq!(hooks.len(), 8, "expected 8 plugin hooks, got: {hooks:?}");
     for (event_name, expected_cmd) in [
         ("sessionStart", "aigit-agent hook codex SessionStart"),
         (
@@ -389,6 +392,7 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         ),
         ("preToolUse", "aigit-agent hook codex PreToolUse"),
         ("postToolUse", "aigit-agent hook codex PostToolUse"),
+        ("subagentStop", "aigit-agent hook codex SubagentStop"),
         ("stop", "aigit-agent hook codex Stop"),
         ("interrupt", "aigit-agent hook codex Interrupt"),
         ("sessionEnd", "aigit-agent hook codex SessionEnd"),

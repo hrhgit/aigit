@@ -1,7 +1,8 @@
 //! Execute a single test command in the persistent test directory with timeout,
 //! process-tree termination, `AIGIT_TEST_JOBS`, and bounded tail capture.
 
-use crate::{Result, TestError, platform};
+use crate::{Error, Result, platform};
+use aigit_plugin_kit::git::LOCATION_VARS;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -51,16 +52,7 @@ pub fn execute_command(
         .env("AIGIT_TEST_BLOCK", block_name);
 
     // Clear repository/hook overrides so test commands interact cleanly with `test_dir`.
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "AIGIT_HOOK",
-        "AIGIT_NESTED",
-    ] {
+    for var in LOCATION_VARS.iter().chain(&["AIGIT_HOOK", "AIGIT_NESTED"]) {
         cmd.env_remove(var);
     }
 
@@ -72,7 +64,7 @@ pub fn execute_command(
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(&out_path);
-            return Err(TestError::new("exec", format!("无法启动测试命令：{e}")));
+            return Err(Error::new("exec", format!("无法启动测试命令：{e}")));
         }
     };
 
@@ -100,27 +92,24 @@ pub fn execute_command(
 
     let tail = read_tail(&out_path);
     let _ = fs::remove_file(&out_path);
-
-    match status {
-        None => {
-            let note = format!("测试命令超时（超过 {timeout_secs} 秒），已终止子进程");
-            let output_tail = if tail.is_empty() {
-                note
-            } else {
-                format!("{tail}\n[{note}]")
-            };
-            Ok(RunOutcome {
-                passed: false,
-                timed_out: true,
-                output_tail,
-            })
-        }
-        Some(st) => Ok(RunOutcome {
-            passed: st.success(),
-            timed_out: false,
-            output_tail: tail,
-        }),
-    }
+    let Some(status) = status else {
+        let note = format!("测试命令超时（超过 {timeout_secs} 秒），已终止子进程");
+        let output_tail = if tail.is_empty() {
+            note
+        } else {
+            format!("{tail}\n[{note}]")
+        };
+        return Ok(RunOutcome {
+            passed: false,
+            timed_out: true,
+            output_tail,
+        });
+    };
+    Ok(RunOutcome {
+        passed: status.success(),
+        timed_out: false,
+        output_tail: tail,
+    })
 }
 
 fn read_tail(path: &Path) -> String {
@@ -137,11 +126,12 @@ fn read_tail(path: &Path) -> String {
     }
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(TAIL_LINES);
-    let joined = lines[start..].join("\n");
-    let chars: Vec<char> = joined.chars().collect();
-    let trimmed: String = chars[chars.len().saturating_sub(TAIL_MAX_CHARS)..]
-        .iter()
-        .collect();
-    trimmed.trim_end().to_string()
+    let joined = lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n");
+    let skip = joined.chars().count().saturating_sub(TAIL_MAX_CHARS);
+    joined
+        .chars()
+        .skip(skip)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
 }

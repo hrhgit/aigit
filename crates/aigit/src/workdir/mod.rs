@@ -17,16 +17,17 @@ pub use report::{catch_up, report};
 pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
 pub use state::State;
 pub use state::tell_gone;
-pub use sync::{abandon, close, land, new_change, rejection, sync, wait_for};
+pub use sync::{abandon, close, land, new_change, not_landed, rejection, sync, wait_for};
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::request;
 use aigit_core::store::{Store, usable_dir};
+pub(crate) use aigit_core::store::{lock_at, try_take};
 use paths::has_markers;
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
@@ -63,14 +64,15 @@ pub fn ask(store: &Store, req: Value) -> Result<Value> {
     request::handle(store, &req)
 }
 
-pub(super) fn strings(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The items of a JSON array; none when it is not one.
+pub(crate) fn items(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+pub(crate) fn strings(v: &Value) -> Vec<String> {
+    items(v)
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
 }
 
 pub(super) fn text(v: &Value) -> String {
@@ -82,14 +84,45 @@ pub fn clean(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
-fn lock_file(path: &Path) -> Result<File> {
-    let file = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
+/// Taken and held, waiting for it if need be.
+pub(crate) fn lock_file(path: &Path) -> Result<File> {
+    let file = lock_at(path)?;
     file.lock()?;
     Ok(file)
+}
+
+/// A setting that is on or off, the way git reads one; anything else is `default`.
+pub(crate) fn flag(git: &Git, key: &str, default: bool) -> bool {
+    let set = git.config(key).ok().flatten().unwrap_or_default();
+    match set.to_ascii_lowercase().as_str() {
+        "false" | "no" | "off" | "0" => false,
+        "true" | "yes" | "on" | "1" => true,
+        _ => default,
+    }
+}
+
+/// Take a note out of the center's notes.
+pub(super) fn drop_meta(store: &Store, key: &str) -> Result<()> {
+    store.write(|db| {
+        Ok(db
+            .execute("DELETE FROM meta WHERE key=?1", [key])
+            .map(|_| ())?)
+    })
+}
+
+/// What git itself is in the middle of in the git directory `gitdir`.
+pub(crate) fn git_busy(gitdir: &Path) -> Option<&'static str> {
+    [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(file, _)| gitdir.join(file).exists())
+    .map(|(_, what)| what)
 }
 
 impl WorkDir {
@@ -104,23 +137,14 @@ impl WorkDir {
     /// running there, or one waits there for its landing (`pause`). Then `None`.
     pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
         let (root, gitdir) = WorkDir::find(store, start)?;
-        let taken = |lock: &File| match lock.try_lock() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(e)) => Err(Error::from(e)),
-        };
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(gitdir.join(LOCK))?;
-        if taken(&lock)? {
+        let lock = lock_at(&gitdir.join(LOCK))?;
+        if !try_take(&lock)? {
             return Ok(None);
         }
         // With the directory held nobody can begin to wait in it: whoever
         // does holds it until it waits. No such file: nobody ever waited here.
         if let Ok(waiting) = File::open(gitdir.join(WAIT))
-            && taken(&waiting)?
+            && !try_take(&waiting)?
         {
             return Ok(None);
         }
@@ -180,11 +204,7 @@ impl WorkDir {
     /// slow. Whoever comes from outside to move the files finds it taken all
     /// the same (`open_if_free`): a command is at work here.
     pub(super) fn pause(&mut self) -> Result<()> {
-        let waiting = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.gitdir.join(WAIT))?;
+        let waiting = lock_at(&self.gitdir.join(WAIT))?;
         waiting.lock_shared()?; // shared: a second command may come to wait here too
         self.waiting = Some(waiting);
         self.lock = None;
@@ -272,26 +292,11 @@ impl WorkDir {
         }
     }
 
-    /// What git itself is in the middle of in this directory, if anything.
-    fn git_busy(&self) -> Option<&'static str> {
-        [
-            ("rebase-merge", "rebase"),
-            ("rebase-apply", "rebase"),
-            ("MERGE_HEAD", "merge"),
-            ("CHERRY_PICK_HEAD", "cherry-pick"),
-            ("REVERT_HEAD", "revert"),
-            ("BISECT_LOG", "bisect"),
-        ]
-        .into_iter()
-        .find(|(file, _)| self.gitdir.join(file).exists())
-        .map(|(_, what)| what)
-    }
-
     /// Before anything is recorded or moved. While git is half way through an
     /// operation of its own, the files are not something the author made, and
     /// HEAD and the index belong to that operation.
     pub(super) fn check_idle(&self) -> Result<()> {
-        let Some(what) = self.git_busy() else {
+        let Some(what) = git_busy(&self.gitdir) else {
             return Ok(());
         };
         let e = Error::new(
@@ -304,7 +309,7 @@ impl WorkDir {
     /// What this directory is half way through, if anything: then its files
     /// and its HEAD are for a command run here to move, and for no one else.
     pub fn midway(&self) -> Option<String> {
-        if let Some(what) = self.git_busy() {
+        if let Some(what) = git_busy(&self.gitdir) {
             return Some(format!(" git 的 {what} 还没做完"));
         }
         if self.state.merging.is_some() || !self.state.unresolved.is_empty() {

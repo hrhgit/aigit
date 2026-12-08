@@ -255,11 +255,21 @@ impl Lab {
     pub fn mock_agent(&self) {
         let path = self.root.join("bin").join("aigit-agent");
         let script = format!(
-            "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
+            self.root.join("agent.cwd").display(),
             self.root.join("agent.log").display()
         );
         fs::write(&path, script).unwrap();
         Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+    }
+
+    /// 假的 `aigit-agent` 每次被调用时的工作目录。
+    pub fn agent_cwds(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join("agent.cwd"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
     }
 
     /// 假的 `aigit-agent` 收到的每次调用，参数按顺序。
@@ -294,6 +304,30 @@ pub fn lines(prefix: &str, n: usize) -> String {
 pub fn text_of(call: &[String]) -> Option<&str> {
     let i = call.iter().position(|a| a == "--text")?;
     call.get(i + 1).map(String::as_str)
+}
+
+/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`).
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "no"
+    })
+}
+
+/// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
 }
 
 impl Drop for Lab {

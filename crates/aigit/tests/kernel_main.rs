@@ -238,7 +238,7 @@ fn a_center_made_by_an_older_version_gets_the_newer_table() {
     assert_eq!(tables(), 1);
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute("DROP TABLE diffs", [])
+        .execute_batch("DROP TABLE diffs; PRAGMA user_version=0;")
         .unwrap();
     assert_eq!(tables(), 0);
 
@@ -312,7 +312,7 @@ fn a_later_publish_that_died_is_noted_by_the_next() {
     );
     assert_eq!(died.code, 86, "{} {}", died.out, died.err);
     // A commit made in another second is another commit.
-    std::thread::sleep(Duration::from_millis(1100));
+    common::next_second();
     let again = lab.ok(&w, &["publish"]);
     assert_eq!(again["published"], Value::Null, "{again}");
     assert_eq!(again["status"]["versions"], 2, "{again}");
@@ -450,6 +450,10 @@ fn an_old_look_at_main_does_not_undo_what_was_recorded_since() {
         lab.wait_until("the request to have begun to look", || {
             gate.join("reached").exists() || looking.is_finished()
         });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point main_read was never reached"
+        );
         lab.quiet(&repo, &["queue", "run"]);
         while !looking.is_finished() {
             let _ = std::fs::write(gate.join("go"), "");
@@ -466,4 +470,58 @@ fn an_old_look_at_main_does_not_undo_what_was_recorded_since() {
         .filter(|e| e["kind"] == "main_advanced" && e["data"]["rewritten"] == true)
         .count();
     assert_eq!(rewrites, 0);
+}
+
+// 27. 首次发布记下后进程中断，随后直接 sync（文件未改或已继续改）都不重复记旧版。
+#[test]
+fn a_first_publish_that_died_is_noted_by_sync() {
+    for edit in [false, true] {
+        let lab = Lab::new("died-publishing");
+        let w = lab.connect("w1");
+        lab.set_line(&w, "f.txt", 2, "two");
+        let env = [
+            ("AIGIT_FAILPOINT", "after_version"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ];
+        let died = lab.run(&w, &["publish"], &env, None);
+        assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+        common::next_second();
+        if edit {
+            lab.write(&w, "g.txt", "more\n");
+        }
+        let again = lab.ok(&w, &["sync"]);
+        assert_eq!(again["published"].is_string(), edit, "{again}");
+        assert_eq!(
+            again["status"]["versions"],
+            if edit { 2 } else { 1 },
+            "{again}"
+        );
+        let r = lab.ok(&w, &["land"]);
+        assert_eq!(r["entry"]["state"], "landed", "{r}");
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(lab.on_main("g.txt"), if edit { "more" } else { "g" });
+    }
+}
+
+// 提交说明非末尾段落里的伪 Aigit-* 行不算落地（只认末尾 trailer 段落）。
+#[test]
+fn non_trailer_aigit_lines_in_plain_commit_are_ignored() {
+    let lab = Lab::new("non-trailer");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "edit");
+    let ver = lab.quiet(&w, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ch = lab.change(&w);
+    let repo = lab.repo();
+    lab.write(&repo, "g.txt", "changed\n");
+    lab.git(&repo, &["add", "g.txt"]);
+    let msg = format!("subject\n\nAigit-Change: {ch}\nAigit-Version: {ver}\n\nfooter: plain");
+    lab.git(&repo, &["commit", "-q", "-m", &msg]);
+    let show = lab.ok(&repo, &["show", &ch]);
+    assert!(
+        show["landed"].as_array().unwrap().is_empty(),
+        "non-trailer Aigit-* lines must not count as landed: {show}"
+    );
 }

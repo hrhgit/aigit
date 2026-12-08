@@ -1,6 +1,6 @@
 //! The end of a turn waits for its landing (docs/plus/agent/README.md,
 //! "回合结束时等结果"); landings in the middle of a turn do not wait, and
-//! their result comes with the next hook.
+//! a failure is a todo hung on the files of that landing.
 
 mod common;
 
@@ -26,9 +26,8 @@ fn turn_end_not_landed_keeps_the_turn_going_once() {
     // going a second time.
     let again = scene.stop("a", "s1", Some(0), true);
     assert!(again.is_null(), "{again}");
-    // What could not be said waits for the next start.
-    let said = Scene::said(&scene.prompt("a", "s1"));
-    assert!(said.contains("没能进主干"), "{said}");
+    // Said already: not again at the next start.
+    assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
 }
 
 #[test]
@@ -50,11 +49,13 @@ fn turn_end_gives_up_waiting_and_says_it_later() {
         "waited about the configured time"
     );
     let entry = scene.queue()[0]["entry"].as_i64().unwrap();
-    // The result arrives later; the next hook says it.
+    // The result arrives later: said when the agent changes those files.
     std::fs::write(&flag, "").unwrap();
     scene.aigit(&scene.repo, &["queue", "retry", &entry.to_string()]);
     scene.settle();
-    let said = Scene::said(&scene.prompt("a", "s1"));
+    assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
+    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
+    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 22; }\n"));
     assert!(
         said.contains("没能进主干") && said.contains("not good"),
         "{said}"
@@ -62,7 +63,7 @@ fn turn_end_gives_up_waiting_and_says_it_later() {
 }
 
 #[test]
-fn landing_mid_turn_does_not_wait_and_is_told_at_the_next_hook() {
+fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     let scene = Scene::new("mid-turn", &["a"]);
     scene.pre_land("echo 'lint: trailing space'; exit 1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
@@ -70,52 +71,45 @@ fn landing_mid_turn_does_not_wait_and_is_told_at_the_next_hook() {
     scene.bash("a", "s1", "cargo check");
     assert!(started.elapsed().as_secs() < 5);
     scene.settle();
-    let said = Scene::said(&scene.read("a", "s1"));
-    assert!(said.starts_with("aigit："), "an interrupt: {said}");
+    // Not said when the agent only reads, nor when it changes another file.
+    assert!(Scene::said(&scene.read_file("a", "s1", "src/lib.rs")).is_empty());
+    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
+    let held = &scene.agent_status("a")["held"];
+    assert_eq!(
+        held[0]["paths"],
+        serde_json::json!(["src/lib.rs"]),
+        "{held}"
+    );
+    assert_eq!(held[0]["todo"], true, "{held}");
+    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 33; }\n"));
+    assert!(said.starts_with("aigit："), "a todo: {said}");
     assert!(said.contains("刚才通过检查的修改没能进主干"), "{said}");
     assert!(said.contains("lint: trailing space"), "{said}");
     // Said once.
-    assert!(Scene::said(&scene.read("a", "s1")).is_empty());
+    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 34; }\n"));
+    assert!(!said.contains("没能进主干"), "{said}");
 }
 
 #[test]
-fn session_start_reminds_to_commit_and_hands_over_what_waited() {
+fn session_start_reminds_to_commit_and_hands_over_nothing() {
     let scene = Scene::new("session", &["a"]);
     let said = Scene::said(&scene.session_start("a", "s1"));
     assert!(said.contains("git commit"), "{said}");
     // Once per session.
     assert!(Scene::said(&scene.session_start("a", "s1")).is_empty());
     scene.agent(
-        &scene.repo,
+        &scene.dir("a"),
         &[
             "tell",
-            "--dir",
-            scene.dir("a").to_str().unwrap(),
             "--key",
             "k",
-            "--interrupt",
+            "--todo",
             "--text",
             "aigit-test：主干坏了",
         ],
     );
-    scene.session_end("a", "s1");
-    let status = scene.agent_status("a");
-    let kinds: Vec<&str> = status["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["kind"].as_str().unwrap())
-        .collect();
-    assert!(kinds.contains(&"session_ended"), "{status}");
-    let said = Scene::said(&scene.session_start("a", "s2"));
-    assert!(
-        said.contains("git commit") && said.contains("aigit-test：主干坏了"),
-        "{said}"
-    );
-    assert!(
-        scene.agent_status("a")["alarms"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    // Not at the start of a turn either: at its end.
+    assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
+    let said = Scene::said(&scene.stop("a", "s1", None, false));
+    assert_eq!(said, "aigit 转交：aigit-test：主干坏了");
 }

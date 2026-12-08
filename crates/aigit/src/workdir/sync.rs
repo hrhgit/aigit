@@ -2,7 +2,6 @@
 use super::publish::Adopt;
 use super::report::report;
 use super::runner::spawn_runner;
-use super::state::Merging;
 use super::{Outcome, WorkDir, ask, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, now, test_pause};
@@ -82,10 +81,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         wd.apply(&tree, &merged)?;
         out.merged |= merged != tree;
         tree = merged;
-        wd.state.merging = Some(Merging {
-            main: main.clone(),
-            head: wd.head()?,
-        });
+        wd.merging_in(main.clone())?;
         wd.state.unresolved = conflicts;
         wd.save()?;
         if !wd.state.unresolved.is_empty() {
@@ -108,15 +104,20 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         } else {
             "empty"
         };
-        ask(
-            store,
-            json!({"op": "close", "change": change, "reason": reason}),
-        )?;
+        close_change(store, &change, reason)?;
         out.closed = Some((change, reason.to_string()));
         wd.forget(store);
         wd.save()?;
     }
     report(store, wd, out, true)
+}
+
+/// Ask the center to close `change`, saying why.
+fn close_change(store: &Store, change: &str, reason: &str) -> Result<Value> {
+    ask(
+        store,
+        json!({"op": "close", "change": change, "reason": reason}),
+    )
 }
 
 pub fn wait_for(store: &Store, id: i64) -> Result<Value> {
@@ -126,7 +127,7 @@ pub fn wait_for(store: &Store, id: i64) -> Result<Value> {
         let entry = ask(store, json!({"op": "entry", "entry": id}))?;
         if !matches!(
             entry["state"].as_str(),
-            Some("queued") | Some("asking") | Some("landing")
+            Some("queued" | "asking" | "landing")
         ) {
             return Ok(entry);
         }
@@ -203,14 +204,25 @@ pub fn land(
                 Ok((report, 0))
             }
         },
+        _ => {
+            let why = rejection(&entry);
+            not_landed(entry, "落地请求", why)
+        }
+    }
+}
+
+/// A request waited for that has not landed (`what` it was): the hook said
+/// to wait (exit code 2), it was canceled, or it was turned down (`why`).
+pub fn not_landed(entry: Value, what: &str, why: String) -> Result<(Value, i32)> {
+    match entry["state"].as_str().unwrap_or("") {
         "waiting" => Ok((json!({"entry": entry}), 2)),
         "canceled" => {
-            Err(Error::new("canceled", "这次落地请求被取消了").with(json!({"entry": entry})))
+            let e = Error::new("canceled", format!("这次{what}被取消了"));
+            Err(e.with(json!({"entry": entry})))
         }
         _ => {
             let paths = entry["detail"]["paths"].clone();
-            Err(Error::new("rejected", rejection(&entry))
-                .with(json!({"entry": entry, "paths": paths})))
+            Err(Error::new("rejected", why).with(json!({"entry": entry, "paths": paths})))
         }
     }
 }
@@ -219,10 +231,7 @@ pub fn land(
 pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
     let old = wd.state.change.clone();
     if let Some(change) = &old {
-        ask(
-            store,
-            json!({"op": "close", "change": change, "reason": "replaced"}),
-        )?;
+        close_change(store, change, "replaced")?;
     }
     wd.forget(store);
     wd.state.title = title.map(clean).filter(|t| !t.is_empty());
@@ -237,17 +246,12 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
         None => match wd.as_ref().and_then(|w| w.state.change.clone()) {
             Some(change) => change,
             None => {
-                return err(
-                    "nothing",
-                    "这个目录没有进行中的改动；要关别的改动请给出改动号",
-                );
+                let text = "这个目录没有进行中的改动；要关别的改动请给出改动号";
+                return err("nothing", text);
             }
         },
     };
-    let status = ask(
-        store,
-        json!({"op": "close", "change": change, "reason": "closed"}),
-    )?;
+    let status = close_change(store, &change, "closed")?;
     if let Some(wd) = wd
         && wd.state.change.as_deref() == Some(change.as_str())
     {
@@ -267,13 +271,12 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     let main_tree = store.git.tree_of(&main)?;
     let head = wd.head()?;
     let branch = wd.branch()?;
-    let backup =
-        store
-            .git
-            .commit_tree(&tree, &[&head], "aigit: 放弃前的备份\n", &wd.ident(), now())?;
-    store
+    let note = "aigit: 放弃前的备份\n";
+    let backup = store
         .git
-        .update_ref(&format!("refs/aigit/abandoned/{backup}"), &backup, None)?;
+        .commit_tree(&tree, &[&head], note, &wd.ident(), now())?;
+    let kept = format!("refs/aigit/abandoned/{backup}");
+    store.git.update_ref(&kept, &backup, None)?;
     wd.apply(&tree, &main_tree)?;
     // git's index first, HEAD second, as when main is merged in: stopped in
     // between, running this again finishes it.
@@ -281,10 +284,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.move_head(branch.as_deref(), &main, &head)?;
     let change = wd.state.change.clone();
     if let Some(change) = &change {
-        ask(
-            store,
-            json!({"op": "close", "change": change, "reason": "abandoned"}),
-        )?;
+        close_change(store, change, "abandoned")?;
     }
     wd.forget(store);
     wd.state.merging = None;

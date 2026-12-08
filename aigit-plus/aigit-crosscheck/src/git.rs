@@ -1,0 +1,238 @@
+//! 跑 git：找仓库、读配置（共用的 `aigit_plugin_kit::git`），读树和文件、搜名字、
+//! 读主干的历史和说明。
+
+use crate::{Result, err};
+use aigit_plugin_kit::git::Git;
+use std::collections::HashSet;
+use std::io::Write;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
+pub use aigit_plugin_kit::git::MAIN_REF;
+
+/// 这个仓库，和插件自己的目录（在 aigit 数据目录里）。
+#[derive(Debug, Clone)]
+pub struct Repo {
+    git: Git,
+    pub state_dir: PathBuf,
+}
+
+impl Deref for Repo {
+    type Target = Git;
+
+    fn deref(&self) -> &Git {
+        &self.git
+    }
+}
+
+/// 主干第一父提交线上的一个提交。
+#[derive(Debug, Clone)]
+pub struct MainCommit {
+    pub commit: String,
+    pub time: i64,
+    pub change: Option<String>,
+    pub note: String,
+}
+
+impl Repo {
+    /// 从 `start` 找仓库。数据目录优先用环境变量 `AIGIT_DIR`。
+    pub fn discover(start: &Path) -> Result<Self> {
+        let mut git = Git::discover(start, true)?;
+        // 读不了的配置一向当作没有。
+        git.config_error = None;
+        let state_dir = git.data_dir.join("crosscheck");
+        Ok(Self { git, state_dir })
+    }
+
+    /// `base..tip` 的改动，不带上下文。
+    pub fn diff(&self, base: &str, tip: &str) -> Result<String> {
+        let out = self.checked(&[
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+            tip,
+        ])?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// 提交里符合路径通配的文件。
+    pub fn ls_files(&self, commit: &str, specs: &[String]) -> Result<Vec<String>> {
+        // `ls-tree` 不认 `:(glob)`，用“空树到这个提交的 diff”列文件。
+        let empty = self.run_input(&["hash-object", "-t", "tree", "--stdin"], Some(b""))?;
+        let empty = empty.text();
+        let mut args = vec![
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            empty.as_str(),
+            commit,
+            "--",
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        let out = self.run(&args)?;
+        Ok(out.checked(|| format!("读 {commit} 的树"))?.records())
+    }
+
+    /// 一次读出提交里几个文件的内容（二进制文件跳过）。
+    pub fn read_files(&self, commit: &str, paths: &[String]) -> Result<Vec<(String, String)>> {
+        if paths.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut input = Vec::new();
+        for p in paths {
+            writeln!(input, "{commit}:{p}")?;
+        }
+        let out = self.run_input(&["cat-file", "--batch"], Some(&input))?;
+        let mut res = Vec::new();
+        let mut rest = &out.stdout[..];
+        for p in paths {
+            let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+            rest = &rest[nl + 1..];
+            let size: usize = match header.rsplit(' ').next().and_then(|s| s.parse().ok()) {
+                Some(n) if !header.ends_with("missing") => n,
+                _ => continue,
+            };
+            let body = &rest[..size.min(rest.len())];
+            rest = &rest[(size + 1).min(rest.len())..];
+            if !body.contains(&0) {
+                res.push((p.clone(), String::from_utf8_lossy(body).into_owned()));
+            }
+        }
+        Ok(res)
+    }
+
+    /// 这些名字里哪些在提交的整棵树里还出现（按整词比较，跳过二进制文件）。
+    pub fn names_present(&self, commit: &str, names: &[&str]) -> Result<HashSet<String>> {
+        let out = self.grep(commit, names, &["-o", "-h"])?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// 提交的整棵树里含这些名字（按整词比较，跳过二进制文件）的每一行：文件和那一行。
+    pub fn lines_with(&self, commit: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
+        let out = self.grep(commit, names, &["-z"])?;
+        // 每一行是 `<提交>:<文件>\0<那一行>\n`。
+        let prefix = format!("{commit}:");
+        Ok(String::from_utf8_lossy(&out)
+            .split('\n')
+            .filter_map(|l| {
+                let (name, text) = l.split_once('\0')?;
+                let path = name.strip_prefix(&prefix).unwrap_or(name);
+                // 和读 diff 时一样不要行尾的 `\r`。
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                Some((path.to_string(), text.to_string()))
+            })
+            .collect())
+    }
+
+    /// `git grep -w -I -F` 在提交的整棵树里找这些名字。名字多，经一个文件交给 git。
+    fn grep(&self, commit: &str, names: &[&str], flags: &[&str]) -> Result<Vec<u8>> {
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        std::fs::create_dir_all(&self.state_dir)?;
+        let file = self
+            .state_dir
+            .join(format!("grep-{}.txt", std::process::id()));
+        std::fs::write(&file, names.join("\n") + "\n")?;
+        let file_arg = file.to_string_lossy().into_owned();
+        let mut args = vec!["grep"];
+        args.extend(flags);
+        args.extend(["-w", "-I", "-F", "-f", &file_arg, commit]);
+        let out = self.run(&args);
+        let _ = std::fs::remove_file(&file);
+        let out = out?;
+        // 1：一个都没找到。
+        if out.code > 1 {
+            return err("git", format!("git grep 失败：{}", out.stderr.trim()));
+        }
+        Ok(out.stdout)
+    }
+
+    /// `from..to` 之间主干上最近一次动过 `needle`（或路径 `path`）的提交，和它的改动号。
+    pub fn who_on_main(
+        &self,
+        from: &str,
+        to: &str,
+        needle: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let range = format!("{from}..{to}");
+        let s_arg = needle.map(|n| format!("-S{n}"));
+        let mut args = vec![
+            "log",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--no-patch",
+            "-1",
+            "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
+        ];
+        if let Some(s) = &s_arg {
+            args.push(s);
+        }
+        args.push(&range);
+        if let Some(p) = path {
+            args.extend(["--", p]);
+        }
+        let out = self.run(&args)?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().next().unwrap_or("").trim();
+        if out.code != 0 || line.is_empty() {
+            return Ok(None);
+        }
+        let (commit, change) = line.split_once('\x1f').unwrap_or((line, ""));
+        Ok(Some((commit.to_string(), first_change(change))))
+    }
+
+    /// 主干第一父提交线，最新的在前，最多 `limit` 个，带落地的改动号和 `refs/notes/aigit` 的说明。
+    pub fn main_log(&self, limit: usize) -> Result<Vec<MainCommit>> {
+        if self.main_commit()?.is_none() {
+            return Ok(vec![]);
+        }
+        let n = format!("-n{limit}");
+        let text = self.ok(&[
+            "log",
+            "--first-parent",
+            &n,
+            "--notes=aigit",
+            "--format=%H%x1f%ct%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)%x1f%N%x1e",
+            MAIN_REF,
+        ])?;
+        Ok(text
+            .split('\x1e')
+            .filter_map(|rec| {
+                let mut f = rec.trim_start_matches('\n').splitn(4, '\x1f');
+                let commit = f.next()?.trim().to_string();
+                if commit.is_empty() {
+                    return None;
+                }
+                Some(MainCommit {
+                    commit,
+                    time: f.next()?.trim().parse().unwrap_or(0),
+                    change: first_change(f.next().unwrap_or("")),
+                    note: f.next().unwrap_or("").trim().to_string(),
+                })
+            })
+            .collect())
+    }
+}
+
+/// `%(trailers:key=Aigit-Change,valueonly,separator=%x2c)` 里的第一个改动号。
+fn first_change(trailers: &str) -> Option<String> {
+    let change = trailers.split(',').next().unwrap_or("").trim();
+    (!change.is_empty()).then(|| change.to_string())
+}

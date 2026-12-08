@@ -1,5 +1,14 @@
 # aigit-agent · Codex 适配记录
 
+## 子 agent
+
+1. **实测 0.173.0**：子线程调 `Bash` 的 `PreToolUse/PostToolUse` 都有同一 `agent_id`；主线程没有。这个 id 在阻止结束后继续使用。
+2. **实测、源码**：嵌套三级的 `session_id` 都是根 id。工具 hook 的 `transcript_path` 指向当前线程；`SubagentStop` 要用 `agent_transcript_path`，不是上级的 `transcript_path`。子 transcript 首行 `session_meta.payload.source.subagent.thread_spawn.parent_thread_id` 是直接上级。`--ephemeral` 可以没有文件。源码：标签 `rust-v0.173.0` 的 `core/src/hook_runtime.rs`、`session/session.rs`。
+3. **实测**：`SubagentStop` 回 `{"decision":"block","reason":"写 continued.txt"}`，同一个子线程再执行 `Bash`、再停止。`SubagentStart` 不需登记。
+4. **实测**：只在子 `PostToolUse` 返回带文件名的 `additionalContext`，该子线程创建了 `context.txt`。
+5. **源码**：标准 `Stop` 不给活动计数，`settled` 未知。`agent/control_tests.rs` 的 `spawn_child_completion_notifies_parent_history` 确认完成通知送往上级。**没查清**：未等待时主 `Stop` 和通知的具体顺序、所有前端是否会另开一轮。
+6. **实测**：普通派发和嵌套派发的工具 `cwd` 都是临时仓库。**没查清**：隔离 worktree 模式是否可用。
+
 基线版本：本机实测 `codex-cli 0.173.0`（结合 OpenAI Codex 官方文档、`openai/codex` 公开仓库与旧版 `aigit-client` 适配代码）。
 
 ---
@@ -53,17 +62,17 @@
 
 ### `Moment` 映射与 `Reply` 能力矩阵
 
-| `Moment` | Codex hook | `Nothing` | `Deny` | `Context` | `Continue` | 登记进插件包 |
-|---|---|---|---|---|---|---|
-| `SessionStart` | `SessionStart` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `SessionEnd` | `SessionEnd` | 支持（静默） | 不支持 | 不支持 | 不支持 | 是 |
-| `TurnStart` | `UserPromptSubmit` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `BeforeModel` | `PreModelRequest` | 支持（静默） | 不支持 | 不支持（Codex 仅观测） | 不支持 | **否**（避免每次模型请求白起子进程） |
-| `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`permissionDecision: "deny"` + `permissionDecisionReason`） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `AfterTool` | `PostToolUse` | 支持（静默） | 不支持 | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `TurnEnd` | `Stop` / `Interrupt` | 支持（静默） | 不支持 | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | 仅 `Stop` 支持（平铺 `{"decision":"block","reason":...}`） | 是 |
+| `Moment` | Codex hook | `Nothing` | `Context` | `Continue` | 登记进插件包 |
+|---|---|---|---|---|---|
+| `SessionStart` | `SessionStart` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
+| `SessionEnd` | `SessionEnd` | 支持（静默） | 不支持 | 不支持 | 是 |
+| `TurnStart` | `UserPromptSubmit` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
+| `BeforeModel` | `PreModelRequest` | 支持（静默） | 不支持（Codex 仅观测） | 不支持 | **否**（避免每次模型请求白起子进程） |
+| `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
+| `AfterTool` | `PostToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
+| `TurnEnd` | `Stop` / `Interrupt` | 支持（静默） | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | 仅 `Stop` 支持（平铺 `{"decision":"block","reason":...}`） | 是 |
 
-- 未使用的 hook（`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact`、`SubagentStart`、`SubagentStop` 及未来未知事件）返回 `Ok(None)`。`Interrupt` 作为 `TurnEnd` 记录，但不允许续行。
+- `SubagentStop` 记录为子 agent 结束。未使用的 `SubagentStart`、`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact` 及未知事件返回 `Ok(None)`。`Interrupt` 作为 `TurnEnd` 记录，但不允许续行。
 - 无法带回的 `(Moment, Reply)` 组合、`Reply::Nothing`，以及空文本/空原因，一律返回 `Output::quiet()`（stdout/stderr 为空，退出码 0）。
 
 ### 关键字段判断规则

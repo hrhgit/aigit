@@ -1,20 +1,5 @@
 //! Pure-Rust SHA-256 for content-addressed test result caching (zero extra crates).
 
-/// Compute lowercase hex SHA-256 digest of `data`.
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finish_hex()
-}
-
-/// Incremental SHA-256 hasher (FIPS 180-4).
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
 const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -30,84 +15,26 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
-    }
+/// Append `field` to `buf` length-prefixed, so that fields cannot run into
+/// one another (`"ab","c"` and `"a","bc"` hash apart).
+pub fn push_field(buf: &mut Vec<u8>, field: &str) {
+    buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    buf.extend_from_slice(field.as_bytes());
 }
 
-impl Sha256 {
-    pub fn new() -> Self {
-        Self {
-            state: H0,
-            buf: [0; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
-    }
+/// Lowercase hex SHA-256 digest of `data` (FIPS 180-4).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    // Zeros up to 8 bytes short of a whole block, which the length fills.
+    msg.resize((data.len() + 9).next_multiple_of(64) - 8, 0);
+    msg.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
 
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn update_field(&mut self, field: &str) {
-        self.update(&(field.len() as u64).to_be_bytes());
-        self.update(field.as_bytes());
-    }
-
-    pub fn finish_hex(mut self) -> String {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            self.compress(&block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress(&block);
-
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{word:08x}");
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
+    let mut state = H0;
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -117,7 +44,7 @@ impl Sha256 {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -128,22 +55,14 @@ impl Sha256 {
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+            (h, g, f, e, d, c, b) = (g, f, e, d.wrapping_add(t1), c, b, a);
+            a = t1.wrapping_add(s0.wrapping_add(maj));
         }
-        let added = [a, b, c, d, e, f, g, h];
-        for (dst, add) in self.state.iter_mut().zip(added) {
+        for (dst, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *dst = dst.wrapping_add(add);
         }
     }
+    state.iter().map(|word| format!("{word:08x}")).collect()
 }
 
 #[cfg(test)]

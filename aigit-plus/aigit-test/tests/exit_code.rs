@@ -65,13 +65,14 @@ fn run_exits_2_when_not_tested() {
     assert_eq!((code, text), (2, 2), "{r}");
     lab.git(&lab.repo(), &["config", "--unset", "aigit-test.mode"]);
 
-    // Timeout counts as not tested.
+    // Timeout counts as not tested (run once so the test only waits 1s instead of 2s).
     lab.git(&lab.repo(), &["config", "aigit-test.cmd", "sleep 5"]);
     lab.git(&lab.repo(), &["config", "aigit-test.timeout", "1"]);
-    let (code, r, text) = run_both(&lab, true);
-    assert_eq!(r["passed"], false, "{r}");
-    assert_eq!(r["units"][0]["timed_out"], true, "{r}");
-    assert_eq!((code, text), (2, 2), "{r}");
+    let js = lab.test_cmd(&["run", "--all", "--json"]);
+    assert_eq!(js.json["ok"], true, "{} {}", js.out, js.err);
+    assert_eq!(js.json["passed"], false, "{}", js.json);
+    assert_eq!(js.json["units"][0]["timed_out"], true, "{}", js.json);
+    assert_eq!(js.code, 2, "{}", js.json);
 }
 
 #[test]

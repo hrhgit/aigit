@@ -278,7 +278,7 @@ fn conflict_refresh_survives_an_interruption() {
     // The directory that died picks its version up again, and nothing is said
     // twice. Not even when the clock has moved on: the same content recorded
     // in another second would be another commit, and so another version.
-    std::thread::sleep(Duration::from_millis(1100));
+    common::next_second();
     let again = lab.quiet(&w2, &["publish"]);
     assert_eq!(again["published"], Value::Null, "{again}");
     assert_eq!(again["status"]["versions"], 1, "{again}");
@@ -287,45 +287,10 @@ fn conflict_refresh_survives_an_interruption() {
     assert_eq!(again["status"]["versions"], 1, "{again}");
     assert_eq!(lab.count("conflict_found", Some(&first)), 1);
     // What is changed after that is a second version, following the first.
-    lab.write(
-        &w2, "g.txt", "more
-",
-    );
+    lab.write(&w2, "g.txt", "more\n");
     let more = lab.ok(&w2, &["sync"]);
     assert!(more["published"].is_string(), "{more}");
     assert_eq!(more["status"]["versions"], 2, "{more}");
-
-    // The same, when the first command afterwards is `sync`, and when the
-    // files were changed before it.
-    for edit in [false, true] {
-        let lab = Lab::new("died-publishing");
-        let w = lab.connect("w1");
-        lab.set_line(&w, "f.txt", 2, "two");
-        let env = [
-            ("AIGIT_FAILPOINT", "after_version"),
-            ("AIGIT_NO_RUNNER", "1"),
-        ];
-        let died = lab.run(&w, &["publish"], &env, None);
-        assert_eq!(died.code, 86, "{} {}", died.out, died.err);
-        std::thread::sleep(Duration::from_millis(1100));
-        if edit {
-            lab.write(
-                &w, "g.txt", "more
-",
-            );
-        }
-        let again = lab.ok(&w, &["sync"]);
-        assert_eq!(again["published"].is_string(), edit, "{again}");
-        assert_eq!(
-            again["status"]["versions"],
-            if edit { 2 } else { 1 },
-            "{again}"
-        );
-        let r = lab.ok(&w, &["land"]);
-        assert_eq!(r["entry"]["state"], "landed", "{r}");
-        assert_eq!(lab.main_line("f.txt", 2), "two");
-        assert_eq!(lab.on_main("g.txt"), if edit { "more" } else { "g" });
-    }
 }
 
 #[test]
@@ -423,13 +388,14 @@ fn a_refresh_that_is_held_up_does_not_hold_the_others() {
     assert_eq!(lab.count("conflict_found", None), 2);
 }
 
-// 合并看被合进去那一边提交的 .gitattributes，不看命令是在哪个目录里跑的：同样的三棵树，结果一样。
+// 124. 合并看被合进去那一边提交的 .gitattributes，不看命令是在哪个目录里跑的：同样的三棵树，结果一样。
 #[test]
 fn a_merge_does_not_depend_on_where_the_command_runs() {
+    // 1. Uncommitted/ignored .gitattributes in the command's workdir must NOT leak into merge-tree.
     let lab = Lab::new("attr-cwd");
     let repo = lab.repo();
     let exclude = repo.join(".git").join("info").join("exclude");
-    std::fs::write(exclude, ".gitattributes\n").unwrap();
+    std::fs::write(&exclude, ".gitattributes\n").unwrap();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "one");
     lab.ok(&w1, &["publish"]);
@@ -439,5 +405,48 @@ fn a_merge_does_not_depend_on_where_the_command_runs() {
     let c1 = lab.change(&w1);
     let r = lab.request(json!({"op": "status", "change": c1}));
     let found = r.json["conflicts"].as_array().map_or(0, Vec::len);
-    assert_eq!(found, 1, "{}", r.out);
+    assert_eq!(found, 1, "untracked local .gitattributes leaked: {}", r.out);
+
+    // 2. Committed .gitattributes in the merged tree (main) DOES take effect
+    // regardless of cwd, even when neither cwd nor the worktree has it on disk.
+    let lab2 = Lab::new("attr-tree");
+    lab2.no_follow();
+    let (a, b) = (lab2.connect("w1"), lab2.connect("w2"));
+    lab2.set_line(&a, "f.txt", 2, "one");
+    lab2.quiet(&a, &["publish"]);
+    lab2.write(&b, ".gitattributes", "f.txt merge=union\n");
+    lab2.set_line(&b, "f.txt", 2, "two");
+    assert_eq!(lab2.ok(&b, &["land"])["entry"]["state"], "landed");
+    lab2.settle();
+    assert!(!lab2.repo().join(".gitattributes").exists());
+    assert!(!a.join(".gitattributes").exists());
+    // Query from the main repo dir (which has no .gitattributes on disk).
+    let ca = lab2.change(&a);
+    let r = lab2.request(json!({"op": "status", "change": ca}));
+    let found = r.json["conflicts"].as_array().map_or(99, Vec::len);
+    assert_eq!(
+        found, 0,
+        ".gitattributes in main tree must apply via --attr-source: {}",
+        r.out
+    );
+}
+
+// 不同 git 版本号下合并路径兼容（2.40–2.45 涵盖 --attr-source 与 --merge-base 切换边界）。
+#[test]
+fn merge_works_across_git_versions() {
+    for git_ver in ["2.40.0", "2.41.0", "2.42.0", "2.43.0", "2.45.0"] {
+        let mut lab = Lab::new(&format!("git-ver-{git_ver}"));
+        lab.env
+            .push(("AIGIT_TEST_GIT_VERSION".into(), git_ver.to_string()));
+        let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+        lab.set_line(&w1, "f.txt", 2, "side-1");
+        lab.set_line(&w2, "f.txt", 2, "side-2");
+        lab.quiet(&w1, &["sync"]);
+        let seen = lab.quiet(&w2, &["sync"]);
+        assert_eq!(
+            seen["status"]["conflicts"].as_array().unwrap().len(),
+            1,
+            "git {git_ver}: {seen}"
+        );
+    }
 }

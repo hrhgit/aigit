@@ -2,97 +2,335 @@
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
 use super::place::Place;
-use super::run::{git, now};
-use super::state::{self, Note};
+use super::run::{MAIN_REF, git, now};
+use super::state;
+use super::word::{TELL, Word};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
+
+const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
 
 /// A failure, as aigit reports one.
 pub fn failure(code: &str, message: impl Into<String>) -> Value {
     json!({"ok": false, "error": code, "message": message.into(), "data": null})
 }
 
-/// The value of `--name <value>` (or `--name=<value>`).
-fn option(args: &[String], name: &str) -> Option<String> {
+/// What a `tell` does: say words, confirm them for a newer version or main
+/// (the version or main given without `--text`), say they are being
+/// checked again, or take them back.
+#[derive(Debug, PartialEq)]
+enum Form {
+    Say(String),
+    Confirm,
+    Checking,
+    Clear,
+}
+
+struct TellArgs {
+    key: String,
+    form: Form,
+    todo: bool,
+    raw_paths: Vec<String>,
+    paths_from: Vec<String>,
+    version: Option<String>,
+    main: Option<String>,
+}
+
+/// A commit given on the command line: at least 7 hex digits (so it is
+/// never taken for an option or a ref name).
+fn commit_arg(option: &str, value: Option<&String>) -> Result<(), Value> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.len() < 7 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(failure(
+            "usage",
+            format!("{option} 要给提交号（至少 7 位十六进制）：{value}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Which form the options make; anything that fits none is refused.
+fn form_of(a: &TellArgs, text: Option<String>, clear: bool, checking: bool) -> Result<Form, Value> {
+    let premise = a.version.is_some() || a.main.is_some();
+    let marked = a.todo || !a.raw_paths.is_empty() || !a.paths_from.is_empty();
+    match (text, clear, checking) {
+        (Some(text), false, false) => Ok(Form::Say(text)),
+        (None, true, false) if !premise => Ok(Form::Clear),
+        (None, false, true) if !premise && !marked => Ok(Form::Checking),
+        (None, false, false) if premise && !marked => Ok(Form::Confirm),
+        (None, false, false) if !premise => Err(failure(
+            "usage",
+            "要给 --text 说话、--clear 撤掉、--checking 说正在重新核对，或者只给 --version/--main 确认",
+        )),
+        (None, true, false) => Err(failure(
+            "usage",
+            "--version、--main 只和 --text 一起用，或者单独给来确认",
+        )),
+        (None, false, _) => Err(failure(
+            "usage",
+            "确认和 --checking 不改话和文件，不能带 --todo、--path、--paths-from；--checking 也不带版本",
+        )),
+        _ => Err(failure("usage", "--text、--clear、--checking 只能给一个")),
+    }
+}
+
+fn parse_tell_args(args: &[String]) -> Result<TellArgs, Value> {
+    let mut key = None;
+    let mut text = None;
+    let mut todo = false;
+    let mut clear = false;
+    let mut checking = false;
+    let mut raw_paths = Vec::new();
+    let mut paths_from = Vec::new();
+    let mut version = None;
+    let mut main = None;
+
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == name {
-            return iter.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
-            return Some(value.to_string());
+        // An option with a value takes it as `--name value` or `--name=value`.
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        match (name, inline) {
+            ("--todo", None) => todo = true,
+            ("--clear", None) => clear = true,
+            ("--checking", None) => checking = true,
+            // `tell` always prints JSON.
+            ("--json", None) => {}
+            ("--key" | "--text" | "--path" | "--paths-from" | "--version" | "--main", _) => {
+                let value = match inline {
+                    Some(value) => value.to_string(),
+                    None => iter.next().cloned().ok_or_else(|| {
+                        failure("usage", format!("{name} 后面要给值。{TELL_USAGE}"))
+                    })?,
+                };
+                match name {
+                    "--key" => key = Some(value),
+                    "--text" => text = Some(value),
+                    "--path" => raw_paths.push(value),
+                    "--paths-from" => paths_from.push(value),
+                    "--version" => version = Some(value),
+                    _ => main = Some(value),
+                }
+            }
+            _ => {
+                return Err(failure(
+                    "usage",
+                    format!("不认识的参数：{arg}。{TELL_USAGE}"),
+                ));
+            }
         }
     }
-    None
-}
 
-fn flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
-}
-
-/// `tell --dir <dir> --key <key> [--interrupt] --text <text>` and
-/// `tell --dir <dir> --key <key> --clear`.
-///
-/// Saying again under the same key replaces what waits; the same words
-/// again are not handed over twice. `--clear` takes back what has not been
-/// handed over (and forgets what has, so the same words would be said
-/// again).
-pub fn tell(args: &[String]) -> Value {
-    let (Some(dir), Some(key)) = (option(args, "--dir"), option(args, "--key")) else {
-        return failure(
-            "usage",
-            "用法：aigit agent tell --dir <工作目录> --key <键> [--interrupt] --text <话> | --clear",
-        );
+    let Some(key) = key else {
+        return Err(failure("usage", TELL_USAGE));
     };
-    let clear = flag(args, "--clear");
-    let text = option(args, "--text");
-    if clear == text.is_some() {
-        return failure("usage", "要么给 --text，要么给 --clear");
-    }
     if key.is_empty() || text.as_deref().is_some_and(|t| t.trim().is_empty()) {
-        return failure("usage", "--key 和 --text 不能是空的");
+        return Err(failure("usage", "--key 和 --text 不能是空的"));
     }
-    let Some(place) = Place::locate(Path::new(&dir)) else {
-        return failure(
+    let mut parsed = TellArgs {
+        key,
+        form: Form::Clear,
+        todo,
+        raw_paths,
+        paths_from,
+        version,
+        main,
+    };
+    parsed.form = form_of(&parsed, text, clear, checking)?;
+    commit_arg("--version", parsed.version.as_ref())?;
+    commit_arg("--main", parsed.main.as_ref())?;
+    Ok(parsed)
+}
+
+/// Normalize a repository-relative path: strip leading `./` and redundant `.`,
+/// reject absolute paths or `..` escaping the repository root.
+fn normalize_path(raw: &str) -> Result<String, Value> {
+    if raw.is_empty() {
+        return Err(failure("usage", "路径不能是空的"));
+    }
+    let has_drive =
+        raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':';
+    if raw.starts_with('/') || raw.starts_with('\\') || Path::new(raw).is_absolute() || has_drive {
+        return Err(failure(
+            "usage",
+            format!("路径要从仓库顶层算，不能是绝对路径：{raw}"),
+        ));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(failure("usage", format!("路径不能用 .. 跳出仓库：{raw}")));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(failure("usage", format!("路径不能是空的：{raw}")));
+    }
+    Ok(parts.join("/"))
+}
+
+fn collect_paths(raw_paths: &[String], paths_from: &[String]) -> Result<Vec<String>, Value> {
+    let mut out = BTreeSet::new();
+    for raw in raw_paths {
+        out.insert(normalize_path(raw)?);
+    }
+    for source in paths_from {
+        let content = if source == "-" {
+            std::io::read_to_string(std::io::stdin())
+                .map_err(|e| failure("usage", format!("没能从标准输入读路径：{e}")))?
+        } else {
+            fs::read_to_string(source)
+                .map_err(|e| failure("usage", format!("没能读取路径文件 {source}：{e}")))?
+        };
+        for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            out.insert(normalize_path(line)?);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// The full commit of a version given with `--version`, and its tree: a
+/// commit aigit recorded as a version of some change (it names it in
+/// `Aigit-Change`). Anything else is refused, so that a word is never held
+/// for a version that will never come.
+fn version_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
+    let format = "--format=%H%x1f%T%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)";
+    let out = git(root, &["log", "-1", "--no-walk", format, given, "--"]).unwrap_or_default();
+    let mut fields = out.trim().splitn(3, '\x1f');
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(commit), Some(tree), Some(change))
+            if !commit.is_empty() && !tree.is_empty() && !change.trim().is_empty() =>
+        {
+            Ok((commit.to_string(), tree.to_string()))
+        }
+        _ => Err(failure(
+            "unknown_version",
+            format!(
+                "{given} 不是 aigit 记下的哪一版（找不到这个提交，或者它不是版本提交），这句话没有记下"
+            ),
+        )),
+    }
+}
+
+/// The full commit given with `--main`, and main as it is now: a commit on
+/// main's history. Anything else is refused, so that a word is never held
+/// for a main that will never come.
+fn main_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
+    let refused = || {
+        failure(
+            "unknown_main",
+            format!(
+                "{given} 不是主干上的提交（找不到这个提交，或者它不在主干的历史里），这句话没有记下"
+            ),
+        )
+    };
+    let given_commit = format!("{given}^{{commit}}");
+    let out = git(root, &["rev-parse", &given_commit, MAIN_REF]).map_err(|_| refused())?;
+    let mut lines = out.lines();
+    let (Some(commit), Some(main)) = (lines.next(), lines.next()) else {
+        return Err(refused());
+    };
+    git(root, &["merge-base", "--is-ancestor", commit, main]).map_err(|_| refused())?;
+    Ok((commit.to_string(), main.to_string()))
+}
+
+/// `tell --key <key> [--todo] [--path <file>]... [--paths-from <file>]
+/// [--version <commit>] [--main <commit>] --text <text>`; `tell --key <key>`
+/// with only `--version` and/or `--main` (confirm), `--checking` or
+/// `--clear`; acting on the current work directory (`aigit -C <dir>`).
+///
+/// The words are held like the core's own (`word.rs`) and said by the same
+/// rules. Saying again under the same key replaces what waits; the same
+/// words with the same paths and `todo` flag are not said twice (said again
+/// for another `--version` or `--main`, they are confirmed for it, as with
+/// the version or main given alone). `--checking`: the teller is looking at
+/// them again; they wait (`premise.rs`). `--clear` takes back what has not
+/// been said (and forgets what has, so the same words would be said again).
+pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
+    let parsed = parse_tell_args(args)?;
+    let paths = collect_paths(&parsed.raw_paths, &parsed.paths_from)?;
+    if matches!(parsed.form, Form::Say(_)) && !parsed.todo && paths.is_empty() {
+        return Err(failure(
+            "no_paths",
+            "知道就行的话要挂在文件上，请加 --path 或 --paths-from；要 agent 办的事请加 --todo",
+        ));
+    }
+    let Some(place) = Place::locate(cwd) else {
+        return Err(failure(
             "not_aigit",
-            format!("{dir} 不是用着 aigit 的仓库里的工作目录"),
-        );
+            format!("{} 不是用着 aigit 的仓库里的工作目录", cwd.display()),
+        ));
     };
     let root = place.root.to_string_lossy().into_owned();
-    let mut locked = match state::lock(&place.data(), &root) {
-        Ok(locked) => locked,
-        Err(e) => return failure("state", e),
-    };
-    let interrupt = flag(args, "--interrupt");
-    // Once the session has ended, a note is not kept for anyone to read.
-    let dropped = (locked.state.session_ended.is_some() && !interrupt).then(now);
-    let notes = &mut locked.state.notes;
-    let (waiting, cleared) = match text {
-        None => (false, notes.remove(&key).is_some()),
-        Some(text) => {
-            let same = notes
-                .get(&key)
-                .is_some_and(|n| n.text == text && n.interrupt == interrupt);
-            if !same {
-                notes.insert(
-                    key.clone(),
-                    Note {
-                        text,
-                        interrupt,
-                        since: now(),
-                        delivered: dropped,
-                    },
-                );
-            }
-            (notes[&key].delivered.is_none(), false)
-        }
-    };
-    // Told as done: on the disk first.
-    if let Err(e) = locked.save(true) {
-        return failure("state", e);
+    let version = parsed.version.as_ref();
+    let version = version
+        .map(|v| version_commit(&place.root, v))
+        .transpose()?;
+    let main = parsed.main.as_ref();
+    let main = main.map(|m| main_commit(&place.root, m)).transpose()?;
+    let mut locked = state::lock(&place.data(), &root).map_err(|e| failure("state", e))?;
+    let state = &mut locked.state;
+    // Main as it is now: the freshest this plugin can know.
+    if let Some((_, now_main)) = &main {
+        state.main = Some(now_main.clone());
     }
-    json!({"ok": true, "dir": root, "key": key, "interrupt": interrupt,
-           "waiting": waiting, "cleared": cleared})
+    let key = parsed.key;
+    let main = main.map(|(commit, _)| commit);
+    let (mut todo, mut paths) = (parsed.todo, paths);
+    let (mut waiting, mut cleared, mut confirmed, mut checking) = (false, false, false, false);
+    match parsed.form {
+        Form::Clear => cleared = state.withdraw(TELL, &key),
+        Form::Say(text) => {
+            let mut word = Word::new(TELL, &key, todo, paths.clone(), text);
+            if let Some((commit, tree)) = &version {
+                word.version = Some(commit.clone());
+                word.version_tree = Some(tree.clone());
+            }
+            word.main = main.clone();
+            // Once the session has ended, a note is kept as said (see `put`).
+            waiting = state.put(word, false);
+        }
+        Form::Confirm | Form::Checking => {
+            let at = now();
+            let done = if parsed.form == Form::Confirm {
+                state.confirm(TELL, &key, version.clone(), main.clone())
+            } else {
+                state.checking(TELL, &key, at)
+            };
+            if let (Some(waits), Some(word)) = (done, state.word(TELL, &key)) {
+                (todo, paths) = (word.todo, word.paths.clone());
+                waiting = waits;
+                confirmed = parsed.form == Form::Confirm;
+                checking = parsed.form == Form::Checking;
+            }
+        }
+    }
+    // Told as done: on the disk first.
+    locked.save(true).map_err(|e| failure("state", e))?;
+    Ok(json!({
+        "ok": true,
+        "dir": root,
+        "key": key,
+        "todo": todo,
+        "paths": paths,
+        "version": version.as_ref().map(|(commit, _)| commit),
+        "main": main,
+        "waiting": waiting,
+        "cleared": cleared,
+        "confirmed": confirmed,
+        "checking": checking,
+    }))
 }
 
 /// The plugin's name in `aigit.onEvent`.
@@ -109,18 +347,10 @@ pub fn install(dir: &Path, on: bool) -> Value {
         .unwrap_or_default()
         .lines()
         .any(|l| l.trim() == NAME);
+    let only = format!("^{NAME}$");
     let changed = match (on, listed) {
         (true, false) => git(dir, &["config", "--add", "aigit.onEvent", NAME]).map(|_| true),
-        (false, true) => git(
-            dir,
-            &[
-                "config",
-                "--unset-all",
-                "aigit.onEvent",
-                &format!("^{NAME}$"),
-            ],
-        )
-        .map(|_| true),
+        (false, true) => git(dir, &["config", "--unset-all", "aigit.onEvent", &only]).map(|_| true),
         _ => Ok(false),
     };
     match changed {

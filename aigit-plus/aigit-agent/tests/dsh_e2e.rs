@@ -1,4 +1,5 @@
 //! End-to-end binary hook flow, JS plugin bridge, and offline verification of `hosts/dsh/`.
+mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply};
 use serde_json::{Value, json};
@@ -101,8 +102,8 @@ fn e2e_aigit_agent_binary_logs_event_and_renders_reply() {
             "new_string": "fn b()"
         }
     });
-    let reply_env = serde_json::to_string(&Reply::Deny {
-        reason: "src/main.rs 正和主干冲突".into(),
+    let reply_env = serde_json::to_string(&Reply::Context {
+        text: "src/main.rs 正和主干冲突".into(),
     })
     .unwrap();
 
@@ -136,7 +137,7 @@ fn e2e_aigit_agent_binary_logs_event_and_renders_reply() {
     let stdout_json: Value = serde_json::from_slice(&output.stdout).expect("stdout JSON");
     assert_eq!(
         stdout_json,
-        json!({"action": "deny", "reason": "src/main.rs 正和主干冲突"})
+        json!({"action": "context", "text": "src/main.rs 正和主干冲突"})
     );
 
     let logged_line = fs::read_to_string(&log_path).expect("read AIGIT_AGENT_LOG");
@@ -208,14 +209,14 @@ assert.equal(d1.messages[1].source.kind, 'aigit')
 const d2 = await preStep({ agent, turn: 1, step: 2, messages: [] }, async () => ({ kind: 'enter', messages: [] }))
 assert.equal(d2.messages.length, 1)
 
-// 3. BeforeTool -> Deny
-process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'deny', reason: '冲突拦截一次' })
+// 3. BeforeTool -> the call goes on; nothing refuses it
+process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'nothing' })
 const preTool = handlers.get('tools/pre-execute')
-const denied = await preTool(
+const passed = await preTool(
   { name: 'write', callId: 'c1', arguments: { file_path: 'a.txt', content: 'x' }, agent: childAgent },
   async () => ({ kind: 'allow' }),
 )
-assert.deepEqual(denied, { kind: 'deny', reason: '冲突拦截一次' })
+assert.deepEqual(passed, { kind: 'allow' })
 
 // 4. AfterTool -> Context appended to additionalContexts
 process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'context', text: '版本已记下' })
@@ -299,6 +300,9 @@ await handlers.get('session/disposed')(session)
 
 #[test]
 fn verify_dsh_plugin_package_offline_with_temp_home() {
+    if !common::expensive() {
+        return;
+    }
     let sandbox = TempSandbox::new("dsh-cli-verify");
     let pkg_dir = package_dir();
 

@@ -62,26 +62,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         })
     );
 
-    // 3. BeforeTool (PreToolUse) -> Deny 与 Context
+    // 3. BeforeTool (PreToolUse) -> Context
     let ev = event_for(Moment::BeforeTool);
-    let deny = Reply::Deny {
-        reason: "src/lib.rs 与主干冲突，请先合并主干".into(),
-    };
-    assert!(host.can_reply(&ev, &deny));
-    let out = host.render(&ev, &deny);
-    assert_eq!(out.code, 0);
-    assert!(out.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "src/lib.rs 与主干冲突，请先合并主干"
-            }
-        })
-    );
-
     let pre_ctx = Reply::Context {
         text: "另一个改动也在改 src/lib.rs".into(),
     };
@@ -145,9 +127,6 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     ];
     let all_replies = [
         Reply::Nothing,
-        Reply::Deny {
-            reason: "blocked".into(),
-        },
         Reply::Context {
             text: "note".into(),
         },

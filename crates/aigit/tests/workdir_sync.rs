@@ -75,11 +75,13 @@ fn a_landing_is_reported_even_if_the_directory_cannot_catch_up() {
 #[test]
 fn nothing_moves_under_an_unfinished_git_operation() {
     let lab = Lab::new("busy");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "mine");
     lab.git(&w1, &["commit", "-q", "-am", "mine"]);
     lab.set_line(&w2, "f.txt", 2, "theirs");
     assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
 
     // The author merges main by hand and git stops at the conflict.
     let (code, _) = lab.git_code(&w1, &["merge", "-q", "aigit/main"]);
@@ -226,6 +228,9 @@ fn an_edit_made_during_a_command_waits_for_the_next() {
 // 几个目录同时、一轮接一轮地落地：每一次都落成，主干是一条直线，谁的内容都不少。
 #[test]
 fn several_directories_land_again_and_again_at_once() {
+    if !common::expensive() {
+        return;
+    }
     const DIRS: usize = 6;
     const ROUNDS: usize = 4;
     let lab = Lab::new("rounds");

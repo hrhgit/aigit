@@ -1,6 +1,6 @@
 //! Reading refs, commits, ancestry, history, and tree diffs.
 use super::exec::{names, unreadable_name};
-use super::{CommitInfo, Git, Ident, Logged, is_id, shared};
+use super::{CommitInfo, Git, Logged, is_id, shared};
 use crate::error::{Result, err};
 
 impl Git {
@@ -18,11 +18,7 @@ impl Git {
             let out = self.exec(&["rev-parse", "--verify", "--quiet", &name], &[], None)?;
             Ok((out.code == 0).then(|| out.stdout.trim().to_string()))
         };
-        if is_id(spec) {
-            self.fact(format!("commit {spec}"), ask)
-        } else {
-            ask()
-        }
+        self.fact(is_id(spec), || format!("commit {spec}"), ask)
     }
 
     /// The commit that the ref of exactly this name points at; `None` if
@@ -81,21 +77,13 @@ impl Git {
             self.run(&["rev-parse", "--verify", "--quiet", &name])
                 .map(Some)
         };
-        let tree = if is_id(commit) {
-            self.fact(format!("tree {commit}"), ask)?
-        } else {
-            ask()?
-        };
+        let tree = self.fact(is_id(commit), || format!("tree {commit}"), ask)?;
         Ok(tree.unwrap_or_default())
     }
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
-        let known = if shared(sha) {
-            self.inside(|lib| lib.commit_text(sha))
-        } else {
-            None
-        };
-        let text = match known {
+        let known = shared(sha).then(|| self.inside(|lib| lib.commit_text(sha)));
+        let text = match known.flatten() {
             Some(text) => text,
             None => {
                 let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
@@ -106,16 +94,11 @@ impl Git {
             }
         };
         let (head, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
+        let (sha, message) = (sha.to_string(), message.to_string());
         let mut info = CommitInfo {
-            sha: sha.to_string(),
-            tree: String::new(),
-            parents: vec![],
-            author: Ident {
-                name: String::new(),
-                email: String::new(),
-            },
-            time: 0,
-            message: message.to_string(),
+            sha,
+            message,
+            ..CommitInfo::default()
         };
         for line in head.lines() {
             if let Some(v) = line.strip_prefix("tree ") {
@@ -155,11 +138,8 @@ impl Git {
                 ),
             }
         };
-        let answer = if is_id(ancestor) && is_id(of) {
-            self.fact(format!("ancestor {ancestor} {of}"), ask)?
-        } else {
-            ask()?
-        };
+        let key = || format!("ancestor {ancestor} {of}");
+        let answer = self.fact(is_id(ancestor) && is_id(of), key, ask)?;
         Ok(answer.as_deref() == Some("yes"))
     }
 
@@ -181,11 +161,9 @@ impl Git {
                 _ => err("git", format!("无法比较 {a} 和 {b}：{}", out.stderr.trim())),
             }
         };
-        if !(is_id(a) && is_id(b)) {
-            return ask();
-        }
-        let base = self.fact(format!("fork {a} {b}"), ask)?;
-        if let Some(base) = &base {
+        let ids = is_id(a) && is_id(b);
+        let base = self.fact(ids, || format!("fork {a} {b}"), ask)?;
+        if let Some(base) = base.as_ref().filter(|_| ids) {
             // It says this much as well, and both are asked right after.
             for of in [a, b] {
                 self.learn(format!("ancestor {base} {of}"), "yes".to_string());
@@ -231,12 +209,8 @@ impl Git {
             };
             Ok(Some(files.iter().map(mark).collect::<String>()))
         };
-        let text = if is_id(a) && is_id(b) {
-            self.fact(format!("diff {a} {b}"), ask)?
-        } else {
-            ask()?
-        }
-        .unwrap_or_default();
+        let text = self.fact(is_id(a) && is_id(b), || format!("diff {a} {b}"), ask)?;
+        let text = text.unwrap_or_default();
         Ok(text
             .split_terminator('\0')
             .map(|file| {

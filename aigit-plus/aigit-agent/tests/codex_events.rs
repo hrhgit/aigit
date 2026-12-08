@@ -228,7 +228,6 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         "PreCompact",
         "PostCompact",
         "SubagentStart",
-        "SubagentStop",
         "FutureUnknownEvent",
     ] {
         let payload = json!({

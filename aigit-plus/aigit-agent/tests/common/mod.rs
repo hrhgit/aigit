@@ -4,7 +4,10 @@
 #![allow(dead_code)]
 
 mod path;
+mod subagent;
 pub use path::test_path;
+#[allow(unused_imports)]
+pub use subagent::Sub;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -50,11 +53,28 @@ impl Drop for Scene {
     /// Landings run in the background: let them finish first, so that
     /// nothing writes into the scene after it is removed.
     fn drop(&mut self) {
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until && self.data().is_dir() && self.busy() {
-            std::thread::sleep(Duration::from_millis(100));
+        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
+            return;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if self.data().is_dir() {
+            let free = |name: &str| {
+                fs::File::open(self.data().join(name)).map_or(true, |f| f.try_lock().is_ok())
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut quiet = 0;
+            while quiet < 2 && Instant::now() < until {
+                let locks = [
+                    "runner.lock",
+                    "queue.lock",
+                    "branch.lock",
+                    "spread.lock",
+                    "event.lock",
+                ];
+                let all = locks.iter().all(|name| free(name));
+                quiet = if all { quiet + 1 } else { 0 };
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -163,8 +183,13 @@ impl Scene {
     /// Run the Claude hook with `payload`; the raw output.
     pub fn hook_raw(&self, payload: &Value) -> Output {
         let name = payload["hook_event_name"].as_str().unwrap_or("");
+        self.host_hook("claude", name, payload)
+    }
+
+    /// Run the hook of `host` named `name` with `payload`; the raw output.
+    pub fn host_hook(&self, host: &str, name: &str, payload: &Value) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["hook", "claude", name])
+        cmd.args(["hook", host, name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -191,12 +216,10 @@ impl Scene {
         }
     }
 
-    /// The text of the additionalContext / deny reason / block reason.
+    /// The text of the additionalContext / block reason.
     pub fn said(answer: &Value) -> String {
-        let specific = &answer["hookSpecificOutput"];
-        specific["additionalContext"]
+        answer["hookSpecificOutput"]["additionalContext"]
             .as_str()
-            .or(specific["permissionDecisionReason"].as_str())
             .or(answer["reason"].as_str())
             .unwrap_or("")
             .to_string()
@@ -221,9 +244,14 @@ impl Scene {
         ))
     }
 
-    /// A tool that only reads.
+    /// A tool that only reads (f.txt).
     pub fn read(&self, dir: &str, session: &str) -> Value {
-        let input = json!({"file_path": self.dir(dir).join("f.txt")});
+        self.read_file(dir, session, "f.txt")
+    }
+
+    /// The Read tool read `file`.
+    pub fn read_file(&self, dir: &str, session: &str, file: &str) -> Value {
+        let input = json!({"file_path": self.dir(dir).join(file)});
         self.hook(&post_tool(&self.dir(dir), session, "Read", input))
     }
 
@@ -398,6 +426,32 @@ pub fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(30);
     while !ok() {
         assert!(Instant::now() < until, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`,
+/// modeled on git's `GIT_TEST_LONG`).
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "no"
+    })
+}
+
+/// Proptest configuration scaled by test tier: uses `default_cases` normally,
+/// `long_cases` when `AIGIT_TEST_LONG=1`, and honors explicit `PROPTEST_CASES`.
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
 }

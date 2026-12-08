@@ -441,6 +441,24 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     let r3 = lab.ok(&repo, &["init"]);
     assert_eq!(r3["main_hook"]["state"], "installed", "{r3}");
     assert!(hook_path.is_file());
+
+    // Outdated pure-aigit hook is upgraded on re-init; a chained hook is left alone.
+    let current = fs::read_to_string(&hook_path).unwrap();
+    fs::write(
+        &hook_path,
+        "#!/bin/sh\n# aigit-main-hook\n# old version\nexit 0\n",
+    )
+    .unwrap();
+    let r4 = lab.ok(&repo, &["init"]);
+    assert_eq!(r4["main_hook"]["state"], "upgraded", "{r4}");
+    assert_eq!(fs::read_to_string(&hook_path).unwrap(), current);
+
+    let chained =
+        "#!/bin/sh\n# aigit-main-hook\norig=\"$hook_dir/\"post-commit.aigit-orig\nexit 0\n";
+    fs::write(&hook_path, chained).unwrap();
+    let r5 = lab.ok(&repo, &["init"]);
+    assert_eq!(r5["main_hook"]["state"], "existing", "{r5}");
+    assert_eq!(fs::read_to_string(&hook_path).unwrap(), chained);
 }
 
 // 137. 设了 core.hooksPath 的仓库不装钩子，不改那个目录里的文件，init 和 status 都说明原因。

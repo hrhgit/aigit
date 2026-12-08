@@ -9,9 +9,6 @@ use std::path::PathBuf;
 #[test]
 fn can_reply_and_render_cover_all_moments_and_replies() {
     let nothing = Reply::Nothing;
-    let deny = Reply::Deny {
-        reason: "src/lib.rs 与主干冲突".into(),
-    };
     let context = Reply::Context {
         text: "主干已并入 src/a.rs，改前请重读".into(),
     };
@@ -52,11 +49,6 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     for moment in all_moments {
         let event = make_event(moment, json!({}));
         assert!(Claude.can_reply(&event, &nothing));
-        assert_eq!(
-            Claude.can_reply(&event, &deny),
-            moment == Moment::BeforeTool,
-            "Deny capability mismatch for {moment:?}"
-        );
         assert_eq!(
             Claude.can_reply(&event, &context),
             matches!(
@@ -112,23 +104,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         })
     );
 
-    // 3. BeforeTool (PreToolUse) + Deny（按官方文档 hooks.md#pretooluse-decision-control）
+    // 3. BeforeTool (PreToolUse) + Context（按官方文档 hooks.md#pretooluse-decision-control）
     let pre_event = make_event(Moment::BeforeTool, json!({"hook_event_name": "PreToolUse"}));
-    let out = Claude.render(&pre_event, &deny);
-    assert_eq!(out.code, 0);
-    assert!(out.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "src/lib.rs 与主干冲突"
-            }
-        })
-    );
-
-    // 4. BeforeTool (PreToolUse) + Context（按官方文档 hooks.md#pretooluse-decision-control）
     let out = Claude.render(&pre_event, &context);
     assert_eq!(out.code, 0);
     assert!(out.stderr.is_empty());
@@ -196,7 +173,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     for moment in all_moments {
         let ev = make_event(moment, json!({}));
         assert_eq!(Claude.render(&ev, &nothing), Output::quiet());
-        for reply in [&deny, &context, &cont] {
+        for reply in [&context, &cont] {
             if !Claude.can_reply(&ev, reply) {
                 assert_eq!(
                     Claude.render(&ev, reply),

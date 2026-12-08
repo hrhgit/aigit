@@ -9,7 +9,7 @@ use crate::mainhook::{enabled, find_aigit, find_orig};
 use crate::mirror;
 use aigit_core::error::Result;
 use aigit_core::git::{self, trailers};
-use aigit_core::store::{MAIN, Store, meta_set};
+use aigit_core::store::{MAIN, Store, meta_set, one};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -41,8 +41,10 @@ pub fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
                 format!("[ -n \"${{{}:-}}\" ] && exit \"$rc\"", git::NESTED),
             ]);
         }
-        // Nothing else to hand it to: most calls end before reading.
+        // Nothing else to hand it to: most calls end before reading, and
+        // refs other than branches are made without asking it.
         None => lines.extend([
+            git::BRANCHES_ONLY.to_string(),
             "[ \"$1\" = committed ] || exit 0".to_string(),
             format!("[ -n \"${{{}:-}}\" ] && exit 0", git::NESTED),
             "input=$(cat)".to_string(),
@@ -107,13 +109,9 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
         if trailers(&c.message, "Aigit-Version").is_empty() {
             continue;
         }
-        let live: bool = store.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM landings WHERE main_commit=?1
-               AND main_commit NOT IN (SELECT landing FROM reverted))",
-            [&c.id],
-            |r| r.get(0),
-        )?;
-        if live {
+        let sql = "SELECT 1 FROM landings WHERE main_commit=?1
+                   AND main_commit NOT IN (SELECT landing FROM reverted)";
+        if one::<i64>(&store.db, sql, [&c.id])?.is_some() {
             let info = store.git.commit_info(&c.id)?;
             if let Some(parent) = info.parents.first() {
                 let before = store.git.tree_of(parent)?;
@@ -153,24 +151,14 @@ fn words(n: usize, files: &[String], carriers: usize, old: &str, new: &str) -> S
     if files.len() > 12 {
         shown.push("……");
     }
-    let mut text = format!(
-        "aigit：主干退回到 {}，丢下了 {n} 次落地（{}）。",
-        short(new),
-        shown.join("、")
-    );
-    if carriers > 0 {
-        text.push_str(&format!(
-            "有 {carriers} 个别的目录已经并过这些内容，它们下次落地会把这些内容带回主干。"
-        ));
-    } else {
-        text.push_str("别的目录并过这些内容的话，下次落地会把它们带回主干。");
-    }
-    text.push_str(&format!(
-        "要让大家一起退：先 git reset --keep {} 放回去，再运行 aigit revert --to {}。",
-        short(old),
-        short(new)
-    ));
-    text
+    let (old, new, shown) = (short(old), short(new), shown.join("、"));
+    let others = match carriers {
+        0 => "别的目录并过这些内容的话，下次落地会把它们带回主干。".to_string(),
+        n => format!("有 {n} 个别的目录已经并过这些内容，它们下次落地会把这些内容带回主干。"),
+    };
+    format!(
+        "aigit：主干退回到 {new}，丢下了 {n} 次落地（{shown}）。{others}要让大家一起退：先 git reset --keep {old} 放回去，再运行 aigit revert --to {new}。"
+    )
 }
 
 /// Said on standard error by a command that found main put back with
@@ -181,12 +169,10 @@ pub fn dropped_text(store: &Store, said: &Value) -> Option<String> {
         return None;
     }
     let landings = said["landings"].as_array()?;
-    let mut files = BTreeSet::new();
-    for l in landings {
-        let paths = l["paths"].as_array().into_iter().flatten();
-        files.extend(paths.filter_map(Value::as_str).map(str::to_string));
-    }
-    let files: Vec<String> = files.into_iter().collect();
+    let paths = landings
+        .iter()
+        .flat_map(|l| crate::workdir::strings(&l["paths"]));
+    let files: Vec<String> = paths.collect::<BTreeSet<_>>().into_iter().collect();
     let carriers = said["carriers"].as_array().map_or(0, Vec::len);
     let old = said["from"].as_str().unwrap_or("");
     Some(words(landings.len(), &files, carriers, old, main))

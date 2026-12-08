@@ -17,9 +17,8 @@
   },
   "files": [
     "cordis.patch.yml",
-    "lib/index.js",
-    "lib/index.d.ts",
-    "src/index.ts",
+    "lib/",
+    "src/",
     "README.md"
   ],
   "engines": {

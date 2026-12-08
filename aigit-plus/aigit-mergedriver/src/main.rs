@@ -1,0 +1,77 @@
+//! `aigit-mergedriver`：合并驱动，解掉两边在同一处各插了几行的假冲突。
+
+use aigit_mergedriver::git::Repo;
+use aigit_mergedriver::{NAME, Result, driver, install, status};
+use aigit_plugin_kit::Global;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "aigit-mergedriver",
+    version,
+    about = "合并驱动：两边在同一处各插了几行时两边都留；配了懂语法的工具先交给它"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 写好 git 的配置（merge.default 和驱动），不往主干提交任何东西
+    Install,
+    /// 撤掉 git 的配置
+    Uninstall,
+    /// 装没装上、解掉了几份冲突、在哪些文件
+    Status,
+    /// 由 git 叫：%O %A %B %L %P [%S %X %Y]，结果写进 %A
+    Driver {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+fn main() {
+    let raw: Vec<String> = std::env::args().collect();
+    // git 叫的入口不经过参数解析：文件名可能以 `-` 开头。
+    if raw.get(1).map(String::as_str) == Some("driver") {
+        std::process::exit(driver::main(&raw[2..]));
+    }
+    let cli = Cli::parse();
+    if let Err(e) = dispatch(&cli) {
+        cli.global.fail(NAME, &e, 1);
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<()> {
+    let g = &cli.global;
+    let repo = Repo::discover(&g.start()?, true)?;
+    match &cli.cmd {
+        Cmd::Install | Cmd::Uninstall => {
+            let on = matches!(cli.cmd, Cmd::Install);
+            let changed = if on {
+                install::install(&repo)?
+            } else {
+                install::uninstall(&repo)?
+            };
+            let text = if on {
+                format!(
+                    "{NAME}：已装上。属性里没写 merge 的文件合并有冲突时交给它，两边在同一处各插了几行的两边都留"
+                )
+            } else {
+                format!("{NAME}：已拿掉，合并照 git 平常的做法")
+            };
+            let json = serde_json::json!({"ok": true, "installed": on, "changed": changed});
+            g.say(json, text);
+        }
+        Cmd::Status => {
+            let report = status::collect(&repo)?;
+            g.say(&report, status::render(&report));
+        }
+        Cmd::Driver { args } => std::process::exit(driver::main(args)),
+    }
+    Ok(())
+}

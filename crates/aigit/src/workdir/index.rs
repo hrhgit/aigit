@@ -1,13 +1,13 @@
 //! The private index, snapshots, applying merged trees to files, and moving HEAD.
 use super::WorkDir;
 use super::paths::{files_below, test_edit};
-use super::state::STATE;
+use super::state::{Merging, STATE};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{MAIN, Store, failpoint, now};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub(super) const INDEX: &str = "aigit-index";
 
@@ -24,10 +24,8 @@ fn seed_index(real: &Path, index: &Path) {
         let modified = fs::metadata(real)?.modified()?;
         let tmp = index.with_extension("tmp");
         fs::copy(real, &tmp)?;
-        File::options()
-            .write(true)
-            .open(&tmp)?
-            .set_modified(modified)?;
+        let copied = File::options().write(true).open(&tmp)?;
+        copied.set_modified(modified)?;
         fs::rename(&tmp, index)
     };
     if copy().is_err() {
@@ -37,16 +35,12 @@ fn seed_index(real: &Path, index: &Path) {
 
 impl WorkDir {
     fn clear_index_snapshot(&mut self) -> Result<()> {
-        if self.state.index_tree.is_none()
-            && self.state.index_head.is_none()
-            && self.state.index_base.is_none()
-        {
-            return Ok(());
-        }
-        self.state.index_tree = None;
-        self.state.index_head = None;
-        self.state.index_base = None;
-        if self.gitdir.join(STATE).is_file() {
+        let s = &mut self.state;
+        // All three taken (`|`, not `||`); saved only if there was one.
+        let had = s.index_tree.take().is_some()
+            | s.index_head.take().is_some()
+            | s.index_base.take().is_some();
+        if had && self.gitdir.join(STATE).is_file() {
             self.save()?;
         }
         Ok(())
@@ -71,12 +65,12 @@ impl WorkDir {
         head: &str,
     ) -> Result<Option<String>> {
         let paths = self.pathspecs(paths, current_dir)?;
-        if paths.iter().any(|(path, _)| {
-            path.components().any(|part| {
-                part.as_os_str().eq_ignore_ascii_case(".gitignore")
-                    || part.as_os_str().eq_ignore_ascii_case(".gitattributes")
-            })
-        }) {
+        let rules = [".gitignore", ".gitattributes"];
+        let says_how = |part: Component| {
+            let name = part.as_os_str();
+            rules.iter().any(|r| name.eq_ignore_ascii_case(r))
+        };
+        if paths.iter().any(|(_, at)| at.components().any(says_how)) {
             return Ok(None);
         }
         let Some(tree) = self.state.index_tree.as_deref() else {
@@ -97,26 +91,24 @@ impl WorkDir {
         }
         let index = self.private_index()?;
         self.clear_index_snapshot()?;
-        let input = Self::write_pathspecs(paths.into_iter().map(|(_, encoded)| encoded));
-        let out = self.git.exec_input(
-            &[
-                "--literal-pathspecs",
-                "add",
-                "-A",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &[("GIT_INDEX_FILE", &index)],
-            Some(&input),
-        )?;
-        if out.code != 0 {
+        // Each path as git spells it, and a NUL after it.
+        let input: Vec<u8> = paths
+            .into_iter()
+            .flat_map(|(path, _)| path.into_iter().chain([0]))
+            .collect();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let add = [
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        if self.git.exec_input(&add, &env, Some(&input))?.code != 0 {
             return Ok(None);
         }
         failpoint("publish_paths_index");
-        let tree = self
-            .git
-            .run_env(&["write-tree"], &[("GIT_INDEX_FILE", &index)], None)?;
-        Ok(Some(tree))
+        Ok(Some(self.git.run_env(&["write-tree"], &env, None)?))
     }
 
     pub(super) fn remember_index_snapshot(
@@ -191,17 +183,13 @@ impl WorkDir {
             let data = json!({"ignored": named, "ignored_count": lost.len()});
             return Err(Error::new("changed", text).with(data));
         }
-        let out = self.git.exec(
-            &["read-tree", "-m", "-u", from, to],
-            &[("GIT_INDEX_FILE", index.as_str())],
-            None,
-        )?;
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let read = ["read-tree", "-m", "-u", from, to];
+        let out = self.git.exec(&read, &env, None)?;
         if out.code != 0 {
-            let e = Error::new(
-                "changed",
-                "没能把新内容并进文件：要改的文件在这期间被动过，或者有 git 不管的文件挡着。这次并入整体放弃，一个文件都没改",
-            );
-            return Err(e.with(json!({"detail": out.stderr.trim()})));
+            let text = "没能把新内容并进文件：要改的文件在这期间被动过，或者有 git 不管的文件挡着。这次并入整体放弃，一个文件都没改";
+            let data = json!({"detail": out.stderr.trim()});
+            return Err(Error::new("changed", text).with(data));
         }
         // Stopped here, nothing says yet that the files have taken main in.
         // The next run reads them as they are, and merging main in again
@@ -254,9 +242,8 @@ impl WorkDir {
         // Of those, the ones git does not track and ignores: it tells.
         let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
         let ask = ["check-ignore", "--stdin", "-z"];
-        let out = self
-            .git
-            .exec(&ask, &[("GIT_INDEX_FILE", index)], Some(&asked))?;
+        let env = [("GIT_INDEX_FILE", index)];
+        let out = self.git.exec(&ask, &env, Some(&asked))?;
         let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
         match out.code {
             0 => Ok(named().map(str::to_string).chain(odd).collect()),
@@ -283,6 +270,13 @@ impl WorkDir {
         };
         self.at
             .replace(Some((to.to_string(), branch.map(str::to_string))));
+        Ok(())
+    }
+
+    /// The files contain `main` now; HEAD is yet to say so (`finalize`).
+    pub(super) fn merging_in(&mut self, main: String) -> Result<()> {
+        let head = self.head()?;
+        self.state.merging = Some(Merging { main, head });
         Ok(())
     }
 

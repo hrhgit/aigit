@@ -1,6 +1,7 @@
 //! 热点：撞上时再试合一次，看冲突标记落在哪一段，归类；按文件数热度。
 
 use crate::config::Config;
+use crate::files::is_regular;
 use crate::git::Repo;
 use crate::outline;
 use crate::state::{Hit, State, pair_key};
@@ -21,16 +22,10 @@ pub fn advice(kind: &str) -> &'static str {
     }
 }
 
-struct Hunk {
-    start: usize,
-    end: usize,
-    base_len: usize,
-}
-
 /// 从 diff3 样子的合并结果归类：（类，段落，是不是两边都只插了几行）。
 pub fn classify(merged: &str, doc: bool) -> (String, Option<String>, bool) {
     let lines: Vec<&str> = merged.lines().collect();
-    let mut hunks = Vec::new();
+    let mut hunks = Vec::new(); // (开始，结束，基础那段的行数)
     let mut inside = vec![false; lines.len()];
     let mut open: Option<(usize, usize, bool)> = None; // (开始，基础那段的行数，正在基础那段)
     for (i, line) in lines.iter().enumerate() {
@@ -42,11 +37,7 @@ pub fn classify(merged: &str, doc: bool) -> (String, Option<String>, bool) {
             } else if line.starts_with("=======") {
                 *in_base = false;
             } else if line.starts_with(">>>>>>>") {
-                hunks.push(Hunk {
-                    start: *start,
-                    end: i,
-                    base_len: *base_len,
-                });
+                hunks.push((*start, i, *base_len));
                 inside[*start..=i].iter_mut().for_each(|x| *x = true);
                 open = None;
             } else if *in_base {
@@ -57,19 +48,18 @@ pub fn classify(merged: &str, doc: bool) -> (String, Option<String>, bool) {
     let Some(last) = hunks.last() else {
         return ("unknown".into(), None, false);
     };
-    let inserts = hunks.iter().all(|h| h.base_len == 0);
-    let at_end = lines[last.end + 1..].iter().all(|l| l.trim().is_empty());
+    let inserts = hunks.iter().all(|h| h.2 == 0);
+    let at_end = lines[last.1 + 1..].iter().all(|l| l.trim().is_empty());
     if inserts && at_end {
         return (TAIL.into(), None, true);
     }
-    let region_of = |h: &Hunk| -> String {
-        (0..h.start)
-            .rev()
-            .find(|&i| !inside[i] && outline::is_item(lines[i], lines.get(i + 1).copied(), doc))
-            .map_or_else(
-                || "（文件开头）".to_string(),
-                |i| outline::shorten(lines[i]),
-            )
+    let is_item =
+        |i: &usize| !inside[*i] && outline::is_item(lines[*i], lines.get(i + 1).copied(), doc);
+    let region_of = |h: &(usize, usize, usize)| -> String {
+        let item = (0..h.0).rev().find(is_item);
+        item.map_or("（文件开头）".to_string(), |i| {
+            outline::shorten(lines[i])
+        })
     };
     let regions: BTreeSet<String> = hunks.iter().map(region_of).collect();
     if regions.len() == 1 {
@@ -112,7 +102,7 @@ pub fn conflict_found(
     }
 }
 
-/// 两边再试合一次。
+/// 两边再试合一次；合不了的是 `unknown`。
 fn retry_merge(
     repo: &Repo,
     cfg: &Config,
@@ -120,20 +110,18 @@ fn retry_merge(
     b: &str,
     path: &str,
 ) -> (String, Option<String>, bool) {
-    let unknown = || ("unknown".to_string(), None, false);
-    let Ok(Some(base)) = repo.merge_base(a, b) else {
-        return unknown();
-    };
-    let Ok(empty) = repo.empty_blob() else {
-        return unknown();
-    };
-    let blob = |commit: &str| match repo.entry(commit, path) {
-        Ok(Some(e)) if e.mode.starts_with("100") => e.oid,
-        _ => empty.clone(),
-    };
-    match repo.merge_file(&blob(a), &blob(&base), &blob(b)) {
-        Ok(Some(text)) => classify(&text, cfg.is_doc(path)),
-        _ => unknown(),
+    let merged = (|| {
+        let base = repo.merge_base(a, b).ok()??;
+        let empty = repo.empty_blob().ok()?;
+        let blob = |commit: &str| match repo.entry(commit, path) {
+            Ok(Some(e)) if is_regular(&e.mode) => e.oid,
+            _ => empty.clone(),
+        };
+        repo.merge_file(&blob(a), &blob(&base), &blob(b)).ok()?
+    })();
+    match merged {
+        Some(text) => classify(&text, cfg.is_doc(path)),
+        None => ("unknown".into(), None, false),
     }
 }
 
@@ -179,13 +167,9 @@ pub fn heat(state: &State, path: &str, since_day: i64) -> Heat {
         .map(|(k, _)| k);
     let mut regions: Vec<(String, u32)> = regions.into_iter().collect();
     regions.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let busy = rec.busy.range(since_day..).map(|(_, &n)| n);
     Heat {
-        busy: rec
-            .busy
-            .range(since_day..)
-            .map(|(_, &n)| n)
-            .max()
-            .unwrap_or(0),
+        busy: busy.max().unwrap_or(0),
         conflicts: hits.len() as u32,
         inserts: hits.iter().filter(|h| h.inserts).count() as u32,
         with_main: hits.iter().filter(|h| h.main).count() as u32,
@@ -202,13 +186,8 @@ pub fn count_busy(state: &mut State, paths: &BTreeSet<String>, day: i64) {
             .values()
             .filter(|c| c.paths.contains(path))
             .count() as u32;
-        let slot = state
-            .files
-            .entry(path.clone())
-            .or_default()
-            .busy
-            .entry(day)
-            .or_default();
+        let file = state.files.entry(path.clone()).or_default();
+        let slot = file.busy.entry(day).or_default();
         *slot = (*slot).max(n);
     }
 }

@@ -315,12 +315,12 @@ impl Lab {
     }
 
     /// Install a mock `aigit-agent` script into `<root>/bin/aigit-agent` that logs
-    /// every invocation's arguments as one line in `<root>/agent.log`.
+    /// every invocation's cwd, arguments, and stdin into `<root>/agent.log`.
     pub fn install_mock_agent(&self) {
         let log = self.root.join("agent.log");
         let path = self.root.join("bin").join("aigit-agent");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            "#!/bin/sh\nstdin_data=$(cat | tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin_data\" >> '{}'\nexit 0\n",
             log.display()
         );
         fs::write(&path, script).unwrap();
@@ -371,10 +371,34 @@ impl Drop for Lab {
             ];
             let all_free = locks.into_iter().all(free);
             quiet = if all_free { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`).
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
+        let v = v.trim().to_ascii_lowercase();
+        !v.is_empty() && v != "0" && v != "false" && v != "no"
+    })
+}
+
+/// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
 }
 
 /// Exit code `aigit test run` should return for its JSON report:

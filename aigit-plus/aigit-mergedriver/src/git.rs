@@ -1,0 +1,61 @@
+//! 跑 git：找仓库、读写配置（共用的 `aigit_plugin_kit::git`），三方合并一个文件。
+
+use crate::{Result, err};
+use aigit_plugin_kit::git::{command, output};
+use std::path::{Path, PathBuf};
+
+pub use aigit_plugin_kit::git::Git as Repo;
+
+/// 插件自己记事的目录：数据目录下的 `mergedriver/`。
+pub fn state_dir(repo: &Repo) -> PathBuf {
+    repo.data_dir.join("mergedriver")
+}
+
+/// 一个配置项的值（有几个取最后一个），没有就是 `None`。照 `--get-all` 的文字输出
+/// 取最后一行、去掉末尾空白，和这个插件一向的读法一样（共用库的 `Git::config`
+/// 按 NUL 分，值带换行或尾部空白时取到的不同）。
+pub fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
+    let out = repo.run(&["config", "--get-all", key])?;
+    match out.code {
+        0 => Ok(out.text().lines().last().map(str::to_string)),
+        1 => Ok(None),
+        _ => err(
+            "config",
+            format!("读配置 {key} 失败：{}", out.stderr.trim()),
+        ),
+    }
+}
+
+/// git 的版本，(主, 次)。
+pub fn version(repo: &Repo) -> Result<(u32, u32)> {
+    let text = repo.ok(&["version"])?;
+    let mut nums = text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().unwrap_or(0));
+    Ok((nums.next().unwrap_or(0), nums.next().unwrap_or(0)))
+}
+
+/// 三方合并一个文件，冲突块照 diff3 的样子留着（基础那一段也在），标记长 `marker`。
+/// 不改任何文件，合并的结果从标准输出拿。冲突块的个数只看结果里的标记，不看退出码。
+pub fn merge_file(
+    cwd: &Path,
+    ours: &Path,
+    base: &Path,
+    theirs: &Path,
+    marker: usize,
+) -> Result<Vec<u8>> {
+    let size = format!("--marker-size={marker}");
+    let mut cmd = command(cwd);
+    cmd.args(["merge-file", "-p", "--diff3", &size])
+        .args(["-L", "ours", "-L", "base", "-L", "theirs"])
+        .arg(ours)
+        .arg(base)
+        .arg(theirs);
+    let out = output(&mut cmd, None)?;
+    // 退出码：冲突块的个数（最多 127），负数（255 这类）是出错。
+    if !(0..=127).contains(&out.code) {
+        return err("git", format!("git merge-file 失败：{}", out.stderr.trim()));
+    }
+    Ok(out.stdout)
+}

@@ -11,28 +11,33 @@
 
 /// Check whether `path` (repository-relative, `/`-separated) matches `pattern`.
 pub fn matches(pattern: &str, path: &str) -> bool {
-    let path = normalize_path(path);
-    if path.is_empty() {
-        return false;
-    }
-    let raw = normalize_pattern(pattern);
-    if raw.is_empty() {
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches("./").trim_start_matches('/');
+    let raw = pattern.trim().replace('\\', "/");
+    let raw = raw.trim_start_matches("./").trim_start_matches('/');
+    let raw = match raw.strip_suffix('/') {
+        Some("") => return false,
+        Some(dir) => format!("{dir}/**"),
+        None => raw.to_string(),
+    };
+    if path.is_empty() || raw.is_empty() {
         return false;
     }
     if raw == "**" {
         return true;
     }
-    if !has_wildcards(&raw) {
+    if !raw.contains(['*', '?', '[']) {
         return path == raw
-            || (path.len() > raw.len()
-                && path.starts_with(&raw)
-                && path.as_bytes()[raw.len()] == b'/');
+            || (path.starts_with(&raw) && path.as_bytes().get(raw.len()) == Some(&b'/'));
     }
-
-    let trailing_globstar = raw.ends_with("/**");
-    let p_segs: Vec<&str> = raw.split('/').collect();
-    let s_segs: Vec<&str> = path.split('/').collect();
-    match_segments(&p_segs, &s_segs, trailing_globstar)
+    let mut segs: Vec<&str> = raw.split('/').collect();
+    // A trailing `/**` must consume at least one segment, so `a/**` does not
+    // match the file `a`: it is read as `a/*/**`.
+    if raw.ends_with("/**") {
+        segs.insert(segs.len() - 1, "*");
+    }
+    let path: Vec<&str> = path.split('/').collect();
+    wild(&segs, &path, |p| *p == "**", |p, s| match_segment(p, s))
 }
 
 /// Check whether `path` matches any pattern in `patterns`.
@@ -40,130 +45,51 @@ pub fn matches_any(patterns: &[String], path: &str) -> bool {
     patterns.iter().any(|p| matches(p, path))
 }
 
-fn normalize_path(path: &str) -> String {
-    let p = path.replace('\\', "/");
-    p.trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_string()
-}
-
-fn normalize_pattern(pattern: &str) -> String {
-    let p = pattern.trim().replace('\\', "/");
-    let p = p.trim_start_matches("./").trim_start_matches('/');
-    if let Some(dir) = p.strip_suffix('/') {
-        if dir.is_empty() {
-            return String::new();
-        }
-        format!("{dir}/**")
-    } else {
-        p.to_string()
-    }
-}
-
-fn has_wildcards(pat: &str) -> bool {
-    pat.contains(['*', '?', '['])
-}
-
-/// Dynamic-programming matcher over `/`-separated segments.
-fn match_segments(p_segs: &[&str], s_segs: &[&str], trailing_globstar: bool) -> bool {
-    let pn = p_segs.len();
-    let sn = s_segs.len();
-    let mut dp = vec![vec![false; sn + 1]; pn + 1];
-    dp[pn][sn] = true;
-
-    for pi in (0..pn).rev() {
-        let is_trailing_star = trailing_globstar && pi + 1 == pn;
-        if p_segs[pi] == "**" {
-            // Trailing `/**` must consume at least one path segment so `a/**` doesn't match file `a`.
-            dp[pi][sn] = if is_trailing_star {
-                false
-            } else {
-                dp[pi + 1][sn]
-            };
-            for si in (0..sn).rev() {
-                dp[pi][si] = if is_trailing_star {
-                    dp[pi + 1][si + 1] || dp[pi][si + 1]
-                } else {
-                    dp[pi + 1][si] || dp[pi][si + 1]
-                };
-            }
+/// Wildcard matching over any sequence: `star` items match any run of
+/// elements, every other item exactly one element it accepts. Greedy, going
+/// back only to the last star: linear in practice, `O(p·s)` at worst.
+fn wild<P, S>(p: &[P], s: &[S], star: impl Fn(&P) -> bool, one: impl Fn(&P, &S) -> bool) -> bool {
+    let (mut pi, mut si, mut back) = (0, 0, None);
+    while si < s.len() {
+        if pi < p.len() && star(&p[pi]) {
+            back = Some((pi + 1, si));
+            pi += 1;
+        } else if pi < p.len() && one(&p[pi], &s[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some((bp, bs)) = back {
+            back = Some((bp, bs + 1));
+            (pi, si) = (bp, bs + 1);
         } else {
-            for si in (0..sn).rev() {
-                if match_segment(p_segs[pi], s_segs[si]) {
-                    dp[pi][si] = dp[pi + 1][si + 1];
-                }
-            }
+            return false;
         }
     }
-    dp[0][0]
+    p[pi..].iter().all(star)
 }
 
 /// Match one path segment against a segment pattern (`*`, `?`, `[...]`, `\`).
 fn match_segment(pat: &str, seg: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
-    let s: Vec<char> = seg.chars().collect();
-    let (pn, sn) = (p.len(), s.len());
-
-    // Pre-parse tokens for `*`, `?`, `[...]` and `\x`.
-    let mut tokens: Vec<Token> = Vec::with_capacity(pn);
+    let mut tokens = Vec::with_capacity(p.len());
     let mut i = 0;
-    while i < pn {
-        match p[i] {
-            '*' => {
-                if !matches!(tokens.last(), Some(Token::Star)) {
-                    tokens.push(Token::Star);
-                }
-                i += 1;
-            }
-            '?' => {
-                tokens.push(Token::Any);
-                i += 1;
-            }
-            '\\' if i + 1 < pn => {
-                tokens.push(Token::Literal(p[i + 1]));
-                i += 2;
-            }
-            '[' => {
-                if let Some((tok, next)) = parse_class(&p, i) {
-                    tokens.push(tok);
-                    i = next;
-                } else {
-                    tokens.push(Token::Literal('['));
-                    i += 1;
-                }
-            }
-            c => {
-                tokens.push(Token::Literal(c));
-                i += 1;
-            }
-        }
+    while i < p.len() {
+        let (token, len) = match p[i] {
+            '*' => (Token::Star, 1),
+            '?' => (Token::Any, 1),
+            '\\' if i + 1 < p.len() => (Token::Literal(p[i + 1]), 2),
+            '[' => parse_class(&p[i..]).unwrap_or((Token::Literal('['), 1)),
+            c => (Token::Literal(c), 1),
+        };
+        tokens.push(token);
+        i += len;
     }
-
-    let tn = tokens.len();
-    let mut prev = vec![false; sn + 1];
-    let mut curr = vec![false; sn + 1];
-    prev[sn] = true;
-
-    for ti in (0..tn).rev() {
-        curr.fill(false);
-        match &tokens[ti] {
-            Token::Star => {
-                curr[sn] = prev[sn];
-                for si in (0..sn).rev() {
-                    curr[si] = prev[si] || curr[si + 1];
-                }
-            }
-            tok => {
-                for si in (0..sn).rev() {
-                    if tok.matches_char(s[si]) {
-                        curr[si] = prev[si + 1];
-                    }
-                }
-            }
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[0]
+    let s: Vec<char> = seg.chars().collect();
+    wild(
+        &tokens,
+        &s,
+        |t| matches!(t, Token::Star),
+        Token::matches_char,
+    )
 }
 
 enum Token {
@@ -177,30 +103,24 @@ enum Token {
 }
 
 impl Token {
-    fn matches_char(&self, c: char) -> bool {
+    fn matches_char(&self, c: &char) -> bool {
         match self {
-            Token::Star => true,
-            Token::Any => true,
-            Token::Literal(expected) => *expected == c,
+            Token::Star | Token::Any => true,
+            Token::Literal(expected) => expected == c,
             Token::Class { negate, ranges } => {
-                let hit = ranges.iter().any(|(lo, hi)| c >= *lo && c <= *hi);
-                if *negate { !hit } else { hit }
+                negate ^ ranges.iter().any(|(lo, hi)| (lo..=hi).contains(&c))
             }
         }
     }
 }
 
-fn parse_class(p: &[char], start: usize) -> Option<(Token, usize)> {
-    let mut i = start + 1;
-    if i >= p.len() {
-        return None;
-    }
-    let negate = matches!(p[i], '!' | '^');
-    if negate {
-        i += 1;
-    }
+/// A class at the start of `p` (which starts with `[`), and how many
+/// characters it takes. `None`: never closed, so the `[` is a plain one.
+fn parse_class(p: &[char]) -> Option<(Token, usize)> {
+    let negate = matches!(p.get(1), Some('!' | '^'));
+    let first = 1 + usize::from(negate);
     let mut ranges = Vec::new();
-    let first = i;
+    let mut i = first;
     while i < p.len() {
         if p[i] == ']' && i > first {
             return Some((Token::Class { negate, ranges }, i + 1));
