@@ -443,3 +443,37 @@ fn claude_host_idle_todo_does_not_wake_or_record_woken() {
     assert!(st["idle"].is_u64());
     assert_eq!(st["held"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn unsure_idle_does_not_ring_a_host_that_would_cut_in() {
+    let scene = Scene::new("wake-unsure", &["a"]);
+    let (code, token) = wake_token_raw(&scene, &scene.repo, &[]);
+    assert_eq!(code, 0);
+    let fake = FakeAgy::start(&token);
+    write_agy_log(&scene, "cli-20261207_120000.log", "sess-unsure", fake.port);
+    agy_session_start(&scene, "a", "sess-unsure");
+    // No fullyIdle: agy cannot say the turn is settled.
+    agy_hook(
+        &scene,
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": "sess-unsure",
+            "cwd": scene.dir("a"),
+            "terminationReason": "NO_TOOL_CALL",
+            "error": "",
+            "continuationActive": false
+        }),
+    );
+    assert!(scene.agent_status("a")["idle"].is_u64());
+
+    let (code, told) = tell_cmd(&scene, "a", &["--key", "k", "--todo", "--text", "去修"]);
+    assert_eq!(code, 0, "{told}");
+    assert!(
+        fake.take().is_empty(),
+        "agy must not be rung on an unsure idle"
+    );
+    let st = scene.agent_status("a");
+    assert!(st["woken"].is_null(), "{st}");
+    assert_eq!(st["held"].as_array().map(Vec::len), Some(1), "{st}");
+}

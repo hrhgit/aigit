@@ -113,7 +113,7 @@ pub fn ring_locked(data: &Path, state: &mut DirState) {
     let Some(host) = state.host.as_deref().and_then(hosts::by_name) else {
         return;
     };
-    if !host.can_wake() {
+    if !host.can_wake() || (state.idle_unsure && !host.wake_checks_idle()) {
         return;
     }
     let dir = PathBuf::from(&state.dir);

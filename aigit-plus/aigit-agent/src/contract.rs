@@ -231,6 +231,14 @@ pub trait Host {
         false
     }
 
+    /// Whether `wake` itself makes sure the session is idle (or holds the words
+    /// until the running turn is over), so the core may ring after a turn end
+    /// whose `settled` the host could not tell. Hosts that would cut into a
+    /// busy session say `false` and are rung only after a settled turn end.
+    fn wake_checks_idle(&self) -> bool {
+        false
+    }
+
     /// Where to reach this session later to wake it, read from the main
     /// agent's hook payload (a socket, a home directory, ...). The core keeps
     /// the latest one per directory and hands it back in `WakeCall::address`.

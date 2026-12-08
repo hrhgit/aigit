@@ -100,10 +100,15 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
         };
     }
     let reply = hand_over(&mut locked.state, call.host, call.event, mains, wait);
-    if settled == Some(true) && reply == Reply::Nothing && locked.state.session_ended.is_none() {
+    // Idle for waking (docs/plus/agent/wake.md): the host did not say the turn
+    // went wrong or left work running. When it could not say either way, the
+    // idle is unsure and only hosts whose wake checks idleness ring on it.
+    if settled != Some(false) && reply == Reply::Nothing && locked.state.session_ended.is_none() {
         locked.state.idle = Some(now());
+        locked.state.idle_unsure = settled.is_none();
     } else {
         locked.state.idle = None;
+        locked.state.idle_unsure = false;
     }
     let _ = locked.save(false);
     reply

@@ -98,6 +98,9 @@ pub struct DirState {
     /// When the main agent became idle after a settled turn end with nothing
     /// left to continue; cleared on any subsequent hook or session end.
     pub idle: Option<u64>,
+    /// The turn end behind `idle` was not known to be settled (`settled` was
+    /// unknown), so only a host whose wake checks idleness may ring on it.
+    pub idle_unsure: bool,
     /// Result of the most recent attempt to wake an idle session.
     pub woken: Option<Woken>,
     /// Where to reach the session to wake it (`Host::wake_address`).
