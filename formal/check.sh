@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Rebuild every proof, list the axioms the main results use (no `sorry` allowed), then check
-# that queue-golden.jsonl is exactly what the queue model produces. The server test
-# queue::tests::conformance replays that file against the real queue.
+# that queue-golden.jsonl is exactly what the old queue model produces. Nothing replays that
+# file now: the old server it was for is gone (see README.md).
 set -euo pipefail
 cd "$(dirname "$0")"
+export PATH="$HOME/.elan/bin:$PATH"
 lake build
 axioms=$(lake env lean Axioms.lean)
 echo "$axioms"
