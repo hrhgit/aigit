@@ -218,6 +218,32 @@ impl Locked {
     }
 }
 
+/// Take a directory's lock without waiting; `Ok(None)` if another process holds it.
+pub fn try_lock(data: &Path, dir: &str) -> Result<Option<Locked>, String> {
+    let dirs = home(data).join("dirs");
+    fs::create_dir_all(&dirs).map_err(|e| format!("没能建目录 {}：{e}", dirs.display()))?;
+    let key = key(dir);
+    let lock_path = dirs.join(format!("{key}.lock"));
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("没能打开 {}：{e}", lock_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(format!("没能锁上 {}：{e}", lock_path.display())),
+    }
+    let path = dirs.join(format!("{key}.json"));
+    let state = read(&path, dir);
+    Ok(Some(Locked {
+        _lock: lock,
+        path,
+        state,
+    }))
+}
+
 /// Take a directory's lock and read its state.
 pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     let dirs = home(data).join("dirs");

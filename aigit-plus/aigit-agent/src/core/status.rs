@@ -25,7 +25,7 @@ pub fn status(cwd: &Path) -> Value {
         if found.stirred.is_none() || !Path::new(&found.dir).is_dir() {
             continue;
         }
-        let Ok(mut locked) = state::lock(&data, &found.dir) else {
+        let Ok(Some(mut locked)) = state::try_lock(&data, &found.dir) else {
             continue;
         };
         if refresh_stirred(&mut locked.state) {
@@ -36,7 +36,22 @@ pub fn status(cwd: &Path) -> Value {
         .iter()
         .map(|s| dir_json(s, &config))
         .collect();
-    json!({"ok": true, "dirs": dirs})
+    let mut all_alarms = Vec::new();
+    let mut all_held = Vec::new();
+    for dir in &dirs {
+        let dir_path = dir["dir"].clone();
+        for alarm in dir["alarms"].as_array().into_iter().flatten() {
+            let mut item = alarm.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("dir".to_string(), dir_path.clone());
+            }
+            all_alarms.push(item);
+        }
+        for h in dir["held"].as_array().into_iter().flatten() {
+            all_held.push(h.clone());
+        }
+    }
+    json!({"ok": true, "dirs": dirs, "alarms": all_alarms, "held": all_held})
 }
 
 /// Words not done yet, the core's and other plugins', with whose they are
