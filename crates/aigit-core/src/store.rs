@@ -648,7 +648,7 @@ impl Store {
             4
         };
         for _ in 0..tries {
-            let seen = self.look()?;
+            let seen = self.look(true)?;
             if seen.last.as_deref() == Some(seen.main.as_str()) {
                 crate::conflict::catch_up(self); // a refresh that was cut short
                 return Ok(seen.main);
@@ -658,7 +658,10 @@ impl Store {
             }
         }
         let (main, news) = self.write(|db| {
-            let seen = self.look()?;
+            // Skip external `dropped::resolved` merges while holding the global
+            // SQLite write lock; `dropped::carried` still checks `main_tree` and
+            // the next non-contended `reconcile` prunes resolved rows.
+            let seen = self.look(false)?;
             let news = seen.last.as_deref() != Some(seen.main.as_str());
             if news {
                 self.record(db, &seen)?;
@@ -672,7 +675,7 @@ impl Store {
         Ok(main)
     }
 
-    fn look(&self) -> Result<Seen> {
+    fn look(&self, check_resolved: bool) -> Result<Seen> {
         // What was recorded is read first and main last. The other way
         // round, a main recorded by someone else in between would be newer
         // than the main read: main would seem to have been put back, and what
@@ -712,7 +715,9 @@ impl Store {
             seen.lost = crate::dropped::find(self, &seen.commits, &seen.main)?;
             seen.carriers = crate::dropped::carriers(self, &seen.lost, &seen.main)?;
         }
-        seen.resolved_dropped = crate::dropped::resolved(self, &seen.main)?;
+        if check_resolved {
+            seen.resolved_dropped = crate::dropped::resolved(self, &seen.main)?;
+        }
         Ok(seen)
     }
 

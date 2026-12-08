@@ -118,26 +118,117 @@ pub(crate) fn record(
     Ok(Some(said))
 }
 
-/// Does the content at `tree` have what `landing` did? Taking it back from
-/// `tree` changes something (or does not go cleanly) when it does.
-/// Uses read-only merge lookup so `status` never mutates SQLite.
-fn has(store: &Store, after: &str, before: &str, tree: &str) -> Result<bool> {
-    let undone = store.merge3_readonly(after, before, tree)?;
-    Ok(!undone.clean() || undone.tree != tree)
+/// Tree-entry fast path for `carried_in` (`reverse = true`) and `on_main`
+/// (`reverse = false`). Returns `Some(answer)` when comparing the blob mode+OID
+/// of every changed path is conclusive without spawning `git merge-tree`.
+fn quick_check(
+    store: &Store,
+    before: &str,
+    after: &str,
+    target: &str,
+    paths: &[String],
+    reverse: bool,
+) -> Option<bool> {
+    if paths.is_empty() {
+        return None;
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let b = store.git.tree_entries_inside(before, &refs)?;
+    let a = store.git.tree_entries_inside(after, &refs)?;
+    let t = store.git.tree_entries_inside(target, &refs)?;
+    if reverse {
+        // Does `head` (descendant of `after`) still carry `before -> after`?
+        // Any path still at `after` (where `after != before`) means undoing changes it.
+        if (0..refs.len()).any(|i| a[i] != b[i] && t[i] == a[i]) {
+            return Some(true);
+        }
+        // Every changed path back at `before`: undoing is a clean no-op.
+        if (0..refs.len()).all(|i| t[i] == b[i]) {
+            return Some(false);
+        }
+    } else {
+        // Does `main` already have `before -> after`?
+        // Any path still at `before` (where `after != before`) means replaying changes it.
+        if (0..refs.len()).any(|i| b[i] != a[i] && t[i] == b[i]) {
+            return Some(false);
+        }
+        // Every changed path already matches `after`: replaying is a clean no-op.
+        if (0..refs.len()).all(|i| t[i] == a[i]) {
+            return Some(true);
+        }
+    }
+    None
+}
+
+/// Does a directory's `head_tree` (a descendant of `landing`) still carry what
+/// `landing` did (`before -> after`)? Taking it back changes something (or
+/// conflicts) when it does. Never mutates SQLite.
+fn carried_in(
+    store: &Store,
+    after: &str,
+    before: &str,
+    head_tree: &str,
+    paths: &[String],
+) -> Result<bool> {
+    if before == after || head_tree == before {
+        return Ok(false);
+    }
+    if head_tree == after {
+        return Ok(true);
+    }
+    if let Some(ans) = quick_check(store, before, after, head_tree, paths, true) {
+        return Ok(ans);
+    }
+    let undone = store.merge3_readonly(after, before, head_tree)?;
+    Ok(!undone.clean() || undone.tree != head_tree)
+}
+
+/// Does `main_tree` (NOT a descendant of `landing`) already contain all of what
+/// `landing` did (`before -> after`)? Tested by forward replay: replaying
+/// `before -> after` onto `main_tree` must succeed cleanly with no change.
+/// Using reverse merge here would misclassify an unrelated conflicting edit on
+/// `main` as "main already has it".
+fn on_main(
+    store: &Store,
+    before: &str,
+    after: &str,
+    main_tree: &str,
+    paths: &[String],
+    persist: bool,
+) -> Result<bool> {
+    if before == after || main_tree == after {
+        return Ok(true);
+    }
+    if main_tree == before {
+        return Ok(false);
+    }
+    if let Some(ans) = quick_check(store, before, after, main_tree, paths, false) {
+        return Ok(ans);
+    }
+    let replayed = if persist {
+        store.merge3(before, after, main_tree)?
+    } else {
+        store.merge3_readonly(before, after, main_tree)?
+    };
+    Ok(replayed.clean() && replayed.tree == main_tree)
+}
+
+fn path_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }
 
 /// Recorded `dropped` landings that no longer need to be tracked because
 /// `main` already has them (by commit ancestry or content) or the commit
 /// object is gone from the repository. Checked outside the write transaction
-/// during `Store::look()` only when `dropped` is non-empty.
+/// during `Store::look(true)` only when `dropped` is non-empty.
 pub(crate) fn resolved(store: &Store, main: &str) -> Result<Vec<String>> {
-    let landings: Vec<String> = crate::store::column(&store.db, "SELECT landing FROM dropped", [])?;
-    if landings.is_empty() {
+    let entries: Vec<(String, String)> = rows(&store.db, "SELECT landing, paths FROM dropped", [])?;
+    if entries.is_empty() {
         return Ok(vec![]);
     }
     let main_tree = store.git.tree_of(main)?;
     let mut done = vec![];
-    for landing in landings {
+    for (landing, raw_paths) in entries {
         if store.git.is_ancestor(&landing, main).unwrap_or(false) {
             done.push(landing);
             continue;
@@ -149,7 +240,8 @@ pub(crate) fn resolved(store: &Store, main: &str) -> Result<Vec<String>> {
         let Ok(prev) = before(store, &info.parents) else {
             continue;
         };
-        if has(store, &info.tree, &prev, &main_tree).unwrap_or(false) {
+        let paths = path_list(&raw_paths);
+        if on_main(store, &prev, &info.tree, &main_tree, &paths, true).unwrap_or(false) {
             done.push(landing); // content already back on main
         }
     }
@@ -169,7 +261,7 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         return Ok(out);
     }
     let main_tree = store.git.tree_of(main)?;
-    for (landing, change, paths) in rows {
+    for (landing, change, raw_paths) in rows {
         let holds = |head: &&String| store.git.is_ancestor(&landing, head).unwrap_or(false);
         let Some(head) = heads.iter().find(holds) else {
             continue;
@@ -180,14 +272,18 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         let Ok(info) = store.git.commit_info(&landing) else {
             continue;
         };
-        let before = before(store, &info.parents)?;
-        if !has(store, &info.tree, &before, &store.git.tree_of(head)?)?
-            || has(store, &info.tree, &before, &main_tree)?
+        let prev = before(store, &info.parents)?;
+        let paths = path_list(&raw_paths);
+        let head_tree = store.git.tree_of(head)?;
+        if !carried_in(store, &info.tree, &prev, &head_tree, &paths)?
+            || on_main(store, &prev, &info.tree, &main_tree, &paths, false)?
         {
             continue;
         }
         let who = crate::names::from_commit(&info.author, &info.message).to_json();
-        out.push(json!({"landing": landing, "change": change, "who": who, "paths": parsed(paths)}));
+        out.push(json!({
+            "landing": landing, "change": change, "who": who, "paths": parsed(raw_paths)
+        }));
     }
     Ok(out)
 }

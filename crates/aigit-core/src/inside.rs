@@ -8,6 +8,7 @@
 //! caller starts a git for it as before. Files in the work tree and merges
 //! are never touched from here; an index is only read, to store its tree
 //! (`tree.rs`).
+mod query;
 mod tree;
 
 use crate::git::{BRANCHES_ONLY, Ident, Located, Logged, is_id};

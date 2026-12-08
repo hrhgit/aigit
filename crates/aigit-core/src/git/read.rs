@@ -135,6 +135,20 @@ impl Git {
         Ok(found)
     }
 
+    /// Look up `(mode_bits, oid_hex)` for each path in `tree` using the in-process
+    /// git library. Returns `None` if the library is unavailable or any path hits
+    /// a directory or blocker, signaling the caller to fall back to `merge3`.
+    pub(crate) fn tree_entries_inside(
+        &self,
+        tree: &str,
+        paths: &[&str],
+    ) -> Option<Vec<Option<(u16, String)>>> {
+        if !shared(tree) {
+            return None;
+        }
+        self.inside(|lib| lib.tree_entries(tree, paths))
+    }
+
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
         let known = shared(sha).then(|| self.inside(|lib| lib.commit_text(sha)));
         let text = match known.flatten() {

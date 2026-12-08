@@ -287,3 +287,197 @@ fn dropped_rows_are_pruned_and_status_does_not_mutate_merges_cache() {
         .unwrap();
     assert_eq!(dropped_after, 0, "resolved dropped row must be pruned");
 }
+
+// 主干退回后出现与被丢落地同一行冲突的无关提交（且另一文件仍停在 before）时，
+// 不应误判“主干已拿回内容”而提前删掉 dropped 追踪；部分拿回同样保留，全部拿回后才清理。
+#[test]
+fn unrelated_conflicting_edit_on_main_does_not_drop_tracked_landing() {
+    let lab = Lab::new("dropped-conflict-bug");
+    let before = lab.main();
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+
+    // w1 lands changes to two files: f.txt line 2 and extra.txt.
+    lab.set_line(&w1, "f.txt", 2, "from-L");
+    lab.write(&w1, "extra.txt", "extra-from-L\n");
+    let r = lab.ok(&w1, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    let landing = lab.main();
+    lab.settle();
+
+    // w2 syncs so it carries L in its HEAD and files.
+    lab.quiet(&w2, &["sync"]);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "from-L");
+    assert_eq!(lab.read(&w2, "extra.txt"), "extra-from-L\n");
+
+    // Reset main back to `before`, recording L in `dropped`.
+    let repo = lab.repo();
+    lab.git(&repo, &["reset", "-q", "--hard", &before]);
+    lab.quiet(&repo, &["ls"]);
+
+    let dropped_count = || -> i64 {
+        rusqlite::Connection::open(lab.data().join("state.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM dropped", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(dropped_count(), 1);
+
+    // 1. Unrelated commit on main edits the same line of f.txt while extra.txt stays at `before`.
+    lab.set_line(&repo, "f.txt", 2, "unrelated-on-main");
+    lab.git(&repo, &["commit", "-q", "-am", "unrelated edit on f.txt"]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(
+        dropped_count(),
+        1,
+        "unrelated conflicting edit on main must not delete dropped row"
+    );
+    let st = lab.ok(&w2, &["status"]);
+    assert_eq!(
+        st["carried"].as_array().unwrap().len(),
+        1,
+        "carrier must still be warned after unrelated conflicting edit: {st}"
+    );
+    assert_eq!(st["carried"][0]["landing"], landing.as_str());
+
+    // 2. Partial restoration (extra.txt restored, f.txt still unrelated) must still keep tracking.
+    lab.write(&repo, "extra.txt", "extra-from-L\n");
+    lab.git(&repo, &["add", "extra.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "partial restore"]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(dropped_count(), 1, "partial restore must keep dropped row");
+    assert_eq!(
+        lab.ok(&w2, &["status"])["carried"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Full content restoration (plus another unrelated line) resolves and prunes L.
+    lab.set_line(&repo, "f.txt", 2, "from-L");
+    lab.set_line(&repo, "f.txt", 9, "extra-main-line");
+    lab.git(&repo, &["commit", "-q", "-am", "restore L content"]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(dropped_count(), 0, "full content restoration must prune L");
+    assert_eq!(lab.ok(&w2, &["status"])["carried"], serde_json::json!([]));
+
+    // 4. Single-file variant: main edits the exact same line to a different value.
+    let before2 = lab.main();
+    lab.quiet(&w1, &["sync"]);
+    lab.set_line(&w1, "f.txt", 5, "single-L");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    lab.quiet(&w2, &["sync"]);
+    lab.git(&repo, &["reset", "-q", "--hard", &before2]);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(dropped_count(), 1);
+    lab.set_line(&repo, "f.txt", 5, "single-other");
+    lab.git(
+        &repo,
+        &["commit", "-q", "-am", "unrelated single-file edit"],
+    );
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(
+        dropped_count(),
+        1,
+        "single-file conflicting edit on main must not drop tracked landing"
+    );
+    assert_eq!(
+        lab.ok(&w2, &["status"])["carried"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+fn traced_merge_trees(lab: &Lab, dir: &std::path::Path, name: &str, args: &[&str]) -> usize {
+    let trace = lab.root.join(name);
+    std::fs::create_dir_all(&trace).unwrap();
+    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let r = lab.run(dir, args, &traced, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let mut count = 0;
+    for file in std::fs::read_dir(&trace).unwrap() {
+        for line in std::fs::read_to_string(file.unwrap().path())
+            .unwrap()
+            .lines()
+        {
+            let ev: Value = serde_json::from_str(line).unwrap();
+            if ev["event"] != "start" {
+                continue;
+            }
+            if ev["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == Some("merge-tree"))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+// 内置 git 库下，存在多条 dropped 记录时，携带目录的 status、主干无关推进和原样重落
+// 经树条目比对短路，不触发 git merge-tree 风暴；高竞争持锁分支也不在写锁内起 merge-tree。
+#[test]
+fn dropped_checks_avoid_merge_tree_storm_with_library() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("dropped-no-storm");
+    let before = lab.main();
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    for i in 0..5 {
+        lab.write(&w1, &format!("d{i}.txt"), &format!("val {i}\n"));
+        assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+        lab.settle();
+    }
+    lab.quiet(&w2, &["sync"]);
+
+    let repo = lab.repo();
+    lab.git(&repo, &["reset", "-q", "--hard", &before]);
+    lab.quiet(&repo, &["ls"]);
+    // Clear merges cache so any merge3 fallback would spawn git merge-tree.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM merges", []).unwrap();
+    drop(db);
+
+    // 1. Carrier status must report all 5 dropped landings with 0 merge-tree processes.
+    let st = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert_eq!(st["carried"].as_array().unwrap().len(), 5, "{st}");
+    assert_eq!(
+        traced_merge_trees(&lab, &w2, "t-status", &["status", "--no-plugins"]),
+        0,
+        "carrier status should short-circuit via gix tree entries"
+    );
+
+    // 2. Unrelated main commit -> dropped::resolved runs with 0 merge-tree processes.
+    lab.write(&repo, "unrelated.txt", "hello\n");
+    lab.git(&repo, &["add", "unrelated.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "unrelated"]);
+    assert_eq!(
+        traced_merge_trees(&lab, &repo, "t-unrelated", &["ls"]),
+        0,
+        "unrelated main advance should short-circuit via gix tree entries"
+    );
+
+    // 3. Exact re-land of d0.txt -> resolved with 0 merge-tree processes, pruned from 5 to 4.
+    lab.write(&repo, "d0.txt", "val 0\n");
+    lab.git(&repo, &["add", "d0.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "reland d0"]);
+    assert_eq!(
+        traced_merge_trees(&lab, &repo, "t-reland", &["ls"]),
+        0,
+        "exact re-land should short-circuit via gix tree entries"
+    );
+    let left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM dropped", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 4, "d0.txt should be pruned while d1..d4 remain");
+}
