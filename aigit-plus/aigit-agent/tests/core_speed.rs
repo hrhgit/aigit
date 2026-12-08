@@ -55,7 +55,7 @@ fn gits_of(scene: &Scene, name: &str, payload: &Value) -> Vec<String> {
 }
 
 // 写文件之后，插件自己不起 git：仓库在哪里它自己找，HEAD 在哪个提交读 aigit 的回答，
-// 配置只在要用的时候读。剩下的两个是 aigit 读写索引的。
+// 配置只在要用的时候读。剩下的一个是 aigit 读文件、写索引的（索引的树在进程里写）。
 #[test]
 fn a_hook_starts_no_git_of_its_own() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -65,7 +65,7 @@ fn a_hook_starts_no_git_of_its_own() {
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     let path = scene.write("a", "src/lib.rs", "pub fn x() { 2; }\n");
     let edit = post_tool(&scene.dir("a"), "s1", "Edit", json!({"file_path": path}));
-    assert_eq!(gits_of(&scene, "trace-edit", &edit), ["add", "write-tree"]);
+    assert_eq!(gits_of(&scene, "trace-edit", &edit), ["add"]);
     // A tool that only reads: at most the settings, for the idle-steps rule.
     let path = scene.dir("a").join("f.txt");
     let read = post_tool(&scene.dir("a"), "s1", "Read", json!({"file_path": path}));
