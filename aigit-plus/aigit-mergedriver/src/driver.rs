@@ -166,36 +166,16 @@ fn merge(a: &Args) -> Result<bool> {
         // 工具可能在 `%A` 里留了半截结果：放回原样，再用内置规则。
         fs::write(ours, &ours_text)?;
     }
-    let [base_label, ours_label, theirs_label] = a.labels.clone();
-    let style = Style {
-        marker: a.marker,
-        conflict_style: cfg.conflict_style,
-        labels: [ours_label, base_label, theirs_label],
-    };
-    // 基础文件为空（如 add/add 冲突）或整个结果没有上下文正文时，不走内置插入规则，
-    // 避免把两份独立新建的文件静默拼在一起。
-    let has_context = parts.iter().any(|p| matches!(p, hunks::Part::Text(_)));
-    let eof = EofNewlines::from_inputs(&ours_text, &theirs_text);
-    let solved = if !base_text.is_empty() && has_context {
-        hunks::solve_with_eof(&parts, &style, eof)
-    } else {
-        hunks::keep_conflicts_with_eof(&parts, &style, eof)
-    };
-    let output = if solved.solved == 0 && cfg.conflict_style == ConflictStyle::Zdiff3 {
-        // 没有内置规则解掉的块时，直接委托原生 git merge-file --zdiff3，确保末尾换行等语义完全一致。
-        let (_, native) = git::merge_file(
-            &cwd,
-            ours,
-            base,
-            theirs,
-            a.marker,
-            ConflictStyle::Zdiff3,
-            merge_labels,
-        )?;
-        native
-    } else {
-        solved.content
-    };
+    let (output, solved) = solve_builtin(
+        &cwd,
+        a,
+        &parts,
+        &base_text,
+        &ours_text,
+        &theirs_text,
+        cfg.conflict_style,
+        merge_labels,
+    )?;
     fs::write(ours, &output)?;
     rec.solved = solved.solved;
     rec.left = solved.left;
@@ -204,4 +184,47 @@ fn merge(a: &Args) -> Result<bool> {
     }
     warn_log(repo.as_ref(), &rec);
     Ok(solved.left == 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_builtin(
+    cwd: &Path,
+    a: &Args,
+    parts: &[hunks::Part],
+    base_text: &[u8],
+    ours_text: &[u8],
+    theirs_text: &[u8],
+    conflict_style: ConflictStyle,
+    merge_labels: [&str; 3],
+) -> Result<(Vec<u8>, hunks::Solved)> {
+    let style = Style {
+        marker: a.marker,
+        conflict_style,
+        labels: merge_labels.map(str::to_string),
+    };
+    // 基础文件为空（如 add/add 冲突）或整个结果没有上下文正文时，不走内置插入规则，
+    // 避免把两份独立新建的文件静默拼在一起。
+    let has_context = parts.iter().any(|p| matches!(p, hunks::Part::Text(_)));
+    let eof = EofNewlines::from_inputs(ours_text, theirs_text);
+    let solved = if !base_text.is_empty() && has_context {
+        hunks::solve_with_eof(parts, &style, eof)
+    } else {
+        hunks::keep_conflicts_with_eof(parts, &style, eof)
+    };
+    let output = if solved.solved == 0 && conflict_style == ConflictStyle::Zdiff3 {
+        // 没有内置规则解掉的块时，直接委托原生 git merge-file --zdiff3，确保末尾换行等语义完全一致。
+        let (_, native) = git::merge_file(
+            cwd,
+            Path::new(&a.ours),
+            Path::new(&a.base),
+            Path::new(&a.theirs),
+            a.marker,
+            ConflictStyle::Zdiff3,
+            merge_labels,
+        )?;
+        native
+    } else {
+        solved.content.clone()
+    };
+    Ok((output, solved))
 }
