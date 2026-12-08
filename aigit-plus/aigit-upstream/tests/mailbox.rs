@@ -158,3 +158,93 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
         "服务器顶层 alarms 应暴露 failed 信：{st}"
     );
 }
+
+// 回归 #54：服务器仓 `aigit upstream status` 首次查完 `machine` 后写入缓存，后续调用不再起
+// `aigit request main`；信箱只经部分索引查未完成信，耗时不随历史已完成信件数增长。
+#[test]
+fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
+    let w = World::new("status-perf");
+    let first = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    let machine = first["machine"]
+        .as_str()
+        .expect("首次 status 应查到 machine")
+        .to_string();
+    let state = aigit_upstream::local::State::open(&w.server.join("aigit")).unwrap();
+    assert_eq!(
+        state.meta(aigit_upstream::machine::MACHINE_KEY).unwrap(),
+        Some(machine.clone()),
+        "服务器仓首次 status 后应缓存 machine，后续不再起 aigit request main"
+    );
+
+    // 灌入大量已完成信件 + 3 封未完成信件（默认 5000 封，全量 20000 封）。
+    let done_count = if common::expensive() { 20_000 } else { 5_000 };
+    let mb = aigit_upstream::mail::MailBox::open(&w.server.join("aigit")).unwrap();
+    drop(mb);
+    let conn = rusqlite::Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
+    let args = json!(["agent", "tell", "--key", "aigit-test", "--text", "fix"]).to_string();
+    let tx = conn.unchecked_transaction().unwrap();
+    {
+        let mut ins = tx
+            .prepare("INSERT INTO mail(machine, change, path, args, state, result, created, updated) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1700000000, 1700000001)")
+            .unwrap();
+        for i in 0..done_count {
+            ins.execute(rusqlite::params![
+                format!("m{}", i % 5),
+                format!("{i:032x}"),
+                "/work/wt",
+                &args,
+                "done",
+                "ok"
+            ])
+            .unwrap();
+        }
+        for st in ["new", "failed", "aborted"] {
+            ins.execute(rusqlite::params![
+                "m0",
+                "b".repeat(32),
+                "/work/wt",
+                &args,
+                st,
+                "sample"
+            ])
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    // 把 AIGIT_EXE 换成不存在的路径：若 status 再次起 `aigit request main` 会直接丢掉 machine 或失败。
+    let mut times = vec![];
+    let mut last = serde_json::Value::Null;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let out = w
+            .cmd(
+                std::path::Path::new(env!("CARGO_BIN_EXE_aigit-upstream")),
+                &w.server,
+            )
+            .args(["status", "--json"])
+            .env("AIGIT_EXE", w.root.join("no-such-aigit"))
+            .output()
+            .unwrap();
+        times.push(t0.elapsed());
+        assert!(
+            out.status.success(),
+            "后续 status 不应再依赖 aigit 进程：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        last = serde_json::from_slice(&out.stdout).unwrap();
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    eprintln!(
+        "server `aigit-upstream status` ({done_count} done + 3 undone): median={median:?}, all={times:?}"
+    );
+    assert_eq!(last["machine"], machine.as_str());
+    assert_eq!(last["mail"].as_array().map(Vec::len), Some(3), "{last}");
+    assert_eq!(last["alarms"].as_array().map(Vec::len), Some(2), "{last}");
+    assert!(
+        median < std::time::Duration::from_millis(500),
+        "有 {done_count} 条已完成信时 status 中位耗时不应随历史线性膨胀：{median:?}"
+    );
+}

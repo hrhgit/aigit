@@ -1,7 +1,6 @@
 //! `aigit upstream status`：本机服务在不在、两边的主干、警报、还在等的落地请求；
 //! 在服务器上另有信箱里没送到的信（`dir_gone`、跑失败的、还没取的）。
 
-use crate::config::Config;
 use crate::local::State;
 use crate::mail::MailBox;
 use crate::run::Runner;
@@ -10,7 +9,9 @@ use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 
 pub fn collect(git: &Git) -> Result<Value> {
-    let config = Config::load(git)?;
+    let remote = git
+        .config("aigit-upstream.remote")?
+        .filter(|r| !r.trim().is_empty());
     let state = State::open(&git.data_dir)?;
     let run = Runner::new(&git.common_dir);
     let mut alarms: Vec<Value> = state
@@ -27,7 +28,7 @@ pub fn collect(git: &Git) -> Result<Value> {
         })
         .collect();
     let mail = if git.data_dir.join("upstream").join("mail.db").is_file() {
-        let list = MailBox::open(&git.data_dir)?.all()?;
+        let list = MailBox::open(&git.data_dir)?.undone()?;
         for m in &list {
             if matches!(m.state.as_str(), "failed" | "aborted" | "dir_gone") {
                 let text = format!(
@@ -49,23 +50,14 @@ pub fn collect(git: &Git) -> Result<Value> {
                 }));
             }
         }
-        list.iter()
-            .filter(|m| m.state != "done")
-            .map(|m| m.to_json())
-            .collect()
+        list.iter().map(|m| m.to_json()).collect()
     } else {
         vec![]
     };
-    let machine = match state.meta(crate::machine::MACHINE_KEY)? {
-        Some(id) if !id.is_empty() => Some(id),
-        _ => run.request(&json!({"op": "main"}))["machine"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-    };
+    let machine = crate::machine::resolve_machine_id(&state, &run)?;
     Ok(json!({
         "ok": true,
-        "remote": config.remote,
+        "remote": remote,
         "running": daemon::running(git)?,
         "main": run.rev(MAIN_REF)?,
         "upstream_main": run.rev(crate::up::UPSTREAM_MAIN)?,

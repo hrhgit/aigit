@@ -66,17 +66,7 @@ impl Machine {
     /// 本机中心的机器号：优先读缓存，没有就直接向本机中心 `{"op":"main"}` 查询并缓存，
     /// 即使本机还没发过改动也能拿到（避免 `refs/aigit/upstream/in/unknown` 与首次连上禁信箱）。
     pub fn machine_id(&self) -> Result<Option<String>> {
-        if let Some(id) = self.state.meta(MACHINE_KEY)?
-            && !id.is_empty()
-        {
-            return Ok(Some(id));
-        }
-        let info = self.run.request(&json!({"op": "main"}));
-        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
-            self.state.set_meta(MACHINE_KEY, id)?;
-            return Ok(Some(id.to_string()));
-        }
-        Ok(None)
+        resolve_machine_id(&self.state, &self.run)
     }
 
     /// 本机中心的一个请求；失败时报错，错误码照中心的。
@@ -151,6 +141,21 @@ impl Machine {
         self.state
             .alarm("not_installed", text, aigit_plugin_kit::now())
     }
+}
+
+/// 本机中心的机器号：优先读 `state.db` 缓存，没有就向中心 `{"op":"main"}` 查询并写回缓存。
+pub fn resolve_machine_id(state: &State, run: &Runner) -> Result<Option<String>> {
+    if let Some(id) = state.meta(MACHINE_KEY)?
+        && !id.is_empty()
+    {
+        return Ok(Some(id));
+    }
+    let info = run.request(&json!({"op": "main"}));
+    if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
+        state.set_meta(MACHINE_KEY, id)?;
+        return Ok(Some(id.to_string()));
+    }
+    Ok(None)
 }
 
 /// 回答是 `ok` 就给它，不然变成错误（错误码照回答里的）。

@@ -65,7 +65,9 @@ pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
     path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
-    result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);";
+    result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS mail_undone ON mail(id) WHERE state != 'done';
+CREATE INDEX IF NOT EXISTS mail_pending ON mail(machine, id) WHERE state = 'new';";
 
 impl MailBox {
     pub fn open(data_dir: &Path) -> Result<Self> {
@@ -82,39 +84,32 @@ impl MailBox {
         Ok(self.db.last_insert_rowid())
     }
 
-    fn select(&self, filter: &str, arg: &str) -> Result<Vec<Mail>> {
+    fn select(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Mail>> {
         let sql = format!(
             "SELECT id, machine, change, path, args, state, result, created FROM mail {filter} ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;
-        let rows = stmt.query_map([arg], |r| {
-            let args: String = r.get(4)?;
-            Ok(Mail {
-                id: r.get(0)?,
-                machine: r.get(1)?,
-                change: r.get(2)?,
-                path: r.get(3)?,
-                args: serde_json::from_str(&args).unwrap_or_default(),
-                state: r.get(5)?,
-                result: r.get(6)?,
-                created: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params, read_mail)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// 还没回报的信，给 `machine` 的。
     pub fn pending(&self, machine: &str) -> Result<Vec<Mail>> {
-        self.select("WHERE machine=?1 AND state='new'", machine)
+        self.select("WHERE machine=?1 AND state='new'", [machine])
     }
 
-    /// 回报了但不是好好跑完的（`dir_gone`、`failed`、`aborted`），`status` 里看。
+    /// 还没跑完的信（`new`、`failed`、`aborted`、`dir_gone`），`status` 用。
+    pub fn undone(&self) -> Result<Vec<Mail>> {
+        self.select("WHERE state != 'done'", [])
+    }
+
+    /// 回报了但不是好好跑完的（`dir_gone`、`failed`、`aborted`）。
     pub fn troubles(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE state NOT IN ('new', 'done') OR ?1=''", "x")
+        self.select("WHERE state NOT IN ('new', 'done')", [])
     }
 
     pub fn all(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE ?1<>''", "x")
+        self.select("", [])
     }
 
     /// 那台机器回报了：记下结果。已经回报过的不改（重复的回报）。
@@ -133,5 +128,102 @@ impl MailBox {
     pub fn get(&self, id: i64) -> Result<Option<String>> {
         let sql = "SELECT state FROM mail WHERE id=?1";
         Ok(self.db.query_row(sql, [id], |r| r.get(0)).optional()?)
+    }
+}
+
+fn read_mail(r: &rusqlite::Row) -> rusqlite::Result<Mail> {
+    let args: String = r.get(4)?;
+    Ok(Mail {
+        id: r.get(0)?,
+        machine: r.get(1)?,
+        change: r.get(2)?,
+        path: r.get(3)?,
+        args: serde_json::from_str(&args).unwrap_or_default(),
+        state: r.get(5)?,
+        result: r.get(6)?,
+        created: r.get(7)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_mailbox() -> MailBox {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        MailBox { db }
+    }
+
+    fn query_plan(db: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    }
+
+    /// 回归 #54：`undone()` 和 `pending()` 走部分索引，不随历史 `done` 信件数全表扫描。
+    #[test]
+    fn undone_and_pending_use_partial_indexes_over_many_done_mails() {
+        let mb = mem_mailbox();
+        let plan_undone = query_plan(
+            &mb.db,
+            "SELECT id, machine, change, path, args, state, result, created FROM mail WHERE state != 'done' ORDER BY id",
+            [],
+        );
+        assert!(
+            plan_undone.contains("mail_undone"),
+            "undone 应命中部分索引 mail_undone：{plan_undone}"
+        );
+        let plan_pending = query_plan(
+            &mb.db,
+            "SELECT id, machine, change, path, args, state, result, created FROM mail WHERE machine=?1 AND state='new' ORDER BY id",
+            ["m0"],
+        );
+        assert!(
+            plan_pending.contains("mail_pending"),
+            "pending 应命中部分索引 mail_pending：{plan_pending}"
+        );
+
+        let args = json!(["agent", "tell", "--key", "aigit-test", "--text", "fix"]).to_string();
+        let tx = mb.db.unchecked_transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO mail(machine, change, path, args, state, result, created, updated) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, 1)")
+                .unwrap();
+            for i in 0..5_000 {
+                ins.execute(params![
+                    format!("m{}", i % 4),
+                    format!("{i:032x}"),
+                    "/wt",
+                    &args,
+                    "done",
+                    "ok"
+                ])
+                .unwrap();
+            }
+            for state in ["new", "failed", "aborted"] {
+                ins.execute(params!["m0", "a".repeat(32), "/wt", &args, state, "err"])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let t0 = std::time::Instant::now();
+        let undone = mb.undone().unwrap();
+        let dt_undone = t0.elapsed();
+        assert_eq!(undone.len(), 3);
+        assert_eq!(
+            undone.iter().map(|m| m.state.as_str()).collect::<Vec<_>>(),
+            vec!["new", "failed", "aborted"]
+        );
+        assert_eq!(mb.pending("m0").unwrap().len(), 1);
+        assert!(
+            dt_undone < std::time::Duration::from_millis(200),
+            "5000 条已完成信下 undone() 不应全表扫描：{dt_undone:?}"
+        );
     }
 }
