@@ -133,9 +133,9 @@ impl Machine {
         report.sent_versions += up::send_changes(self, link, &mut report)?;
         report.enqueued += up::send_requests(self, link)?;
         report.main_moved |= down::follow_main(self, link)?;
+        report.results += up::check_requests(self, link)?;
         down::scan(self, link)?;
         report.imported += down::import(self, link)?;
-        report.results += up::check_requests(self, link)?;
         report.mail += down::mail(self, link)?;
         self.state.clear_alarm("offline")?;
         self.state.clear_alarm("sync")?;

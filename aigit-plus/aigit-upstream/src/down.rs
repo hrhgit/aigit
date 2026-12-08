@@ -87,6 +87,11 @@ pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
             }
             let by = e["data"]["who"]["machine_id"].as_str();
             if me.is_some() && by == me.as_deref() {
+                // 服务器上直接关掉了本机自己的改动：本机还没记成已关时放进 down_dirty，
+                // 让 `import` 按本机是否有未送新版本与在途请求决定跟着关还是报警。
+                if kind == "closed" && !m.state.sent(change)?.is_some_and(|(_, closed)| closed) {
+                    dirty.push(change.to_string());
+                }
                 continue;
             }
             if kind == "reverted" {
@@ -126,7 +131,7 @@ pub fn import(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
                 .as_str()
                 .or(shown["version"]["who"]["machine_id"].as_str());
             if me.is_some() && theirs == me.as_deref() {
-                m.state.clean("down_dirty", change)?;
+                sync_own_closed(m, change, &shown)?;
                 continue;
             }
             todo.push((change, shown));
@@ -275,4 +280,114 @@ fn run_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
 /// 服务器主干拉回来的引用，`status` 用。
 pub fn upstream_main(m: &Machine) -> Result<Option<String>> {
     m.run.rev(UPSTREAM_MAIN)
+}
+
+/// 本机有未送出的新版本、但服务器已关掉该改动时记的警报（不静默关改动，不打断干活）。
+pub(crate) fn note_server_closed_alarm(
+    m: &Machine,
+    change: &str,
+    reason: Option<&str>,
+) -> Result<()> {
+    let short = aigit_plugin_kit::short_id(change);
+    let why = match reason.filter(|r| !r.is_empty()) {
+        Some(r) => format!("（原因：{r}）"),
+        None => String::new(),
+    };
+    let text = format!(
+        "改动 {short} 已在服务器上关闭{why}，但本机还有未送出的新版本：本机先不自动关，确认不再需要后可在本机运行 aigit close {short}"
+    );
+    m.state.alarm(
+        &format!("server_closed:{change}"),
+        &text,
+        aigit_plugin_kit::now(),
+    )
+}
+
+/// 服务器上关掉了本机发的改动：本机最新版等于已送出版本且没有在途请求时跟着关；
+/// 本机已有未送新版本时不关，记 `server_closed:<改动>` 警报；有在途请求时留待请求结束后再看。
+fn sync_own_closed(m: &mut Machine, change: &str, server_shown: &Value) -> Result<()> {
+    let alarm_kind = format!("server_closed:{change}");
+    let server_state = server_shown["change"]["state"].as_str().unwrap_or("open");
+    if server_state == "open" {
+        m.state.clear_alarm(&alarm_kind)?;
+        m.state.clean("down_dirty", change)?;
+        return Ok(());
+    }
+    let local = m.run.request(&json!({"op": "show", "id": change}));
+    if local["ok"] != true {
+        if local["error"] == "not_found" {
+            m.state.clear_alarm(&alarm_kind)?;
+            m.state.clean("down_dirty", change)?;
+            return Ok(());
+        }
+        return crate::machine::checked(local).map(|_| ());
+    }
+    let local_state = local["change"]["state"].as_str().unwrap_or("open");
+    let server_ver = server_shown["version"]["commit"].as_str().unwrap_or("");
+    let sent_ver = m
+        .state
+        .sent(change)?
+        .map(|(v, _)| v)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| server_ver.to_string());
+    if local_state != "open" {
+        if !sent_ver.is_empty() {
+            m.state.set_sent(change, &sent_ver, true)?;
+        }
+        m.state.clear_alarm(&alarm_kind)?;
+        m.state.clean("down_dirty", change)?;
+        return Ok(());
+    }
+    let local_ver = local["version"]["commit"].as_str().unwrap_or("");
+    let reason = server_shown["change"]["close_reason"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("closed");
+    if local_ver != sent_ver {
+        note_server_closed_alarm(m, change, Some(reason))?;
+        m.state.clean("down_dirty", change)?;
+        return Ok(());
+    }
+    if has_in_flight_request(m, change, &local)? {
+        return Ok(());
+    }
+    let closed = m.local(json!({
+        "op": "close",
+        "change": change,
+        "reason": reason,
+        "unless_queued": true,
+    }))?;
+    if closed["change"]["state"].as_str() == Some("open") {
+        return Ok(());
+    }
+    if !sent_ver.is_empty() {
+        m.state.set_sent(change, &sent_ver, true)?;
+    }
+    m.state.clear_alarm(&alarm_kind)?;
+    m.state.clean("down_dirty", change)?;
+    Ok(())
+}
+
+/// 改动在本机队列或本插件请求表里是否还有在途落地请求。
+fn has_in_flight_request(m: &Machine, change: &str, local_shown: &Value) -> Result<bool> {
+    let q = &local_shown["queue"];
+    if q["reverts"].is_null()
+        && q["to"].is_null()
+        && matches!(
+            q["state"].as_str(),
+            Some("queued" | "asking" | "landing" | "waiting")
+        )
+    {
+        return Ok(true);
+    }
+    let pending = m.state.requests(&[
+        "new",
+        "sending",
+        "sent",
+        "settling",
+        "noop",
+        "canceling",
+        "denied",
+    ])?;
+    Ok(pending.iter().any(|r| r.change == change && r.is_land()))
 }

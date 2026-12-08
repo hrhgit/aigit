@@ -189,6 +189,7 @@ fn version_ref(change: &str, version: &str) -> String {
 }
 
 /// 往服务器发一个版本；遇到 `stale` 且对方最新一版也在本机历史里时接上重试一次。
+/// 返回 `Ok(PublishOutcome)` 区分成功发送、服务器已关（中止后续版本）与跳过。
 #[allow(clippy::too_many_arguments)]
 fn publish_one(
     m: &Machine,
@@ -196,10 +197,11 @@ fn publish_one(
     change: &str,
     version: &str,
     dir: &Value,
+    local_open: bool,
     was: &mut String,
     has_sent: &mut bool,
     pushed: bool,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     if !pushed {
         link.push(&[version_ref(change, version)])?;
     }
@@ -213,11 +215,18 @@ fn publish_one(
         }
         let said = link.call(req)?;
         match answer(&said) {
-            Ok(_) => {
+            Ok(v) => {
+                let server_open = v["change"]["state"].as_str().unwrap_or("open") == "open";
                 m.state.set_sent(change, version, false)?;
                 *was = version.to_string();
                 *has_sent = true;
-                return Ok(true);
+                if server_open {
+                    m.state.clear_alarm(&format!("server_closed:{change}"))?;
+                } else {
+                    // 该版本已在服务器上且服务器已关改动：交给本次同步的 `down::import` 决定跟着关或报警。
+                    m.state.mark_dirty("down_dirty", change)?;
+                }
+                return Ok((true, false));
             }
             // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
             Err((code, _)) if code == "stale" => {
@@ -233,13 +242,24 @@ fn publish_one(
                 *has_sent = true;
             }
             Err((code, _)) if code == "closed" => {
-                m.state.set_sent(change, version, true)?;
-                return Ok(false);
+                if local_open {
+                    // 服务器已关改动，但本机仍有未送出的新版本：不覆盖 `sent`，记警报而不静默关改动。
+                    crate::down::note_server_closed_alarm(m, change, None)?;
+                } else {
+                    let recorded = if was.is_empty() {
+                        version
+                    } else {
+                        was.as_str()
+                    };
+                    m.state.set_sent(change, recorded, true)?;
+                    m.state.clear_alarm(&format!("server_closed:{change}"))?;
+                }
+                return Ok((false, true));
             }
             Err(_) => return report_error(&said),
         }
     }
-    Ok(false)
+    Ok((false, false))
 }
 
 /// 送一个本机改动：按需先送待落地的中间版、再送最新一版，关了就也关掉。返回送了几个版本。
@@ -274,25 +294,34 @@ pub fn send_change(
     {
         m.state.set_meta(MACHINE_KEY, id)?;
     }
+    let state = shown["change"]["state"].as_str().unwrap_or("open");
+    let local_open = state == "open";
     let sent = m.state.sent(change)?;
     let mut has_sent = sent.is_some();
     let (mut was, _) = sent.unwrap_or_default();
     let mut count = 0;
     for version in versions_to_send(m, change, shown)? {
-        if publish_one(
+        let (sent_one, server_closed) = publish_one(
             m,
             link,
             change,
             &version,
             dir,
+            local_open,
             &mut was,
             &mut has_sent,
             pushed,
-        )? {
+        )?;
+        if sent_one {
             count += 1;
         }
+        if server_closed {
+            break;
+        }
     }
-    let state = shown["change"]["state"].as_str().unwrap_or("open");
+    if !local_open {
+        m.state.clear_alarm(&format!("server_closed:{change}"))?;
+    }
     if let Some((version, now_closed, reopen_seq)) = m.state.sent_info(change)? {
         if state == "open" && now_closed {
             m.state.set_sent(change, &version, false)?;

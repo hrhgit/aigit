@@ -237,6 +237,12 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn mark_dirty(&self, table: &str, change: &str) -> Result<()> {
+        let sql = format!("INSERT OR IGNORE INTO {table}(change) VALUES(?1)");
+        self.db.execute(&sql, [change])?;
+        Ok(())
+    }
+
     pub fn clean(&self, table: &str, change: &str) -> Result<()> {
         let sql = format!("DELETE FROM {table} WHERE change=?1");
         self.db.execute(&sql, [change])?;
