@@ -1,8 +1,11 @@
-//! 插件集成测试共用的构建辅助：定位并按源码变化重编工作区里的 `aigit`（或其它插件程序）。
+//! 插件集成测试共用的构建与等待辅助：定位并按源码变化重编工作区里的
+//! `aigit`（或其它插件程序），轮询等待条件成立，以及向子进程标准输入写入。
 
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{ChildStdin, Command};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// 和 `plugin_bin`（通常是 `env!("CARGO_BIN_EXE_<插件>")`）在同一个构建目录里的 `aigit`。
 /// 每个测试进程第一次用到时跑一次 `cargo build -q -p aigit --bin aigit`，
@@ -35,4 +38,41 @@ pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     );
     assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
     exe
+}
+
+/// 轮询等待 `done()` 成立，超过 `limit` 则 panic；返回实际耗时。
+pub fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "等了 {limit:?} 还没有：{what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    start.elapsed()
+}
+
+/// 把 `data` 写进子进程标准输入并关闭管道；子进程提前退出导致的 `BrokenPipe` 忽略，
+/// 让调用方继续用退出码和输出做断言。
+pub fn write_stdin(mut stdin: ChildStdin, data: &[u8]) {
+    if let Err(e) = stdin.write_all(data)
+        && e.kind() != ErrorKind::BrokenPipe
+    {
+        panic!("写入子进程标准输入失败：{e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_until;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_until_returns_once_condition_holds() {
+        let mut tries = 0;
+        let elapsed = wait_until("counter", Duration::from_secs(5), || {
+            tries += 1;
+            tries >= 3
+        });
+        assert_eq!(tries, 3);
+        assert!(elapsed < Duration::from_secs(5));
+    }
 }
