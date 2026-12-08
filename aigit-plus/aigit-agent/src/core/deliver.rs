@@ -157,54 +157,13 @@ pub fn say_read(
         let w = &mut state.words[i];
         w.owner.get_or_insert_with(|| agent.to_string());
         if !carry || held {
-            for p in hit_changed {
-                if !w.due.contains(&p) {
-                    w.due.push(p.clone());
-                }
-                w.due_read.retain(|r| r != &p);
-            }
-            for p in hit_read {
-                if !w.due.contains(&p) {
-                    w.due.push(p.clone());
-                    if !w.due_read.contains(&p) {
-                        w.due_read.push(p);
-                    }
-                }
-            }
+            queue_due(w, hit_changed, hit_read);
             continue;
         }
-        let due = std::mem::take(&mut w.due);
-        let due_read = std::mem::take(&mut w.due_read);
-        w.due_tree = None;
-        let mut mentioned_changed = Vec::new();
-        let mut mentioned_read = Vec::new();
-        for p in hit_changed {
-            if !w.told.contains(&p) {
-                w.told.push(p.clone());
-                mentioned_changed.push(p);
-            }
-        }
-        for p in due {
-            if !w.told.contains(&p) {
-                w.told.push(p.clone());
-                if due_read.contains(&p) {
-                    mentioned_read.push(p);
-                } else {
-                    mentioned_changed.push(p);
-                }
-            }
-        }
-        for p in hit_read {
-            if !w.told.contains(&p) {
-                w.told.push(p.clone());
-                mentioned_read.push(p);
-            }
-        }
+        let (mentioned_changed, mentioned_read) = take_due(w, hit_changed, hit_read);
         if mentioned_changed.is_empty() && mentioned_read.is_empty() {
             continue;
         }
-        mentioned_changed.sort();
-        mentioned_read.sort();
         w.said.get_or_insert(at);
         said.push((i, mentioned_changed, mentioned_read));
     }
@@ -219,6 +178,60 @@ pub fn say_read(
     Reply::Context {
         text: message.text(),
     }
+}
+
+fn queue_due(w: &mut Word, hit_changed: Vec<String>, hit_read: Vec<String>) {
+    for p in hit_changed {
+        if !w.due.contains(&p) {
+            w.due.push(p.clone());
+        }
+        w.due_read.retain(|r| r != &p);
+    }
+    for p in hit_read {
+        if !w.due.contains(&p) {
+            w.due.push(p.clone());
+            if !w.due_read.contains(&p) {
+                w.due_read.push(p);
+            }
+        }
+    }
+}
+
+fn take_due(
+    w: &mut Word,
+    hit_changed: Vec<String>,
+    hit_read: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let due = std::mem::take(&mut w.due);
+    let due_read = std::mem::take(&mut w.due_read);
+    w.due_tree = None;
+    let mut mentioned_changed = Vec::new();
+    let mut mentioned_read = Vec::new();
+    for p in hit_changed {
+        if !w.told.contains(&p) {
+            w.told.push(p.clone());
+            mentioned_changed.push(p);
+        }
+    }
+    for p in due {
+        if !w.told.contains(&p) {
+            w.told.push(p.clone());
+            if due_read.contains(&p) {
+                mentioned_read.push(p);
+            } else {
+                mentioned_changed.push(p);
+            }
+        }
+    }
+    for p in hit_read {
+        if !w.told.contains(&p) {
+            w.told.push(p.clone());
+            mentioned_read.push(p);
+        }
+    }
+    mentioned_changed.sort();
+    mentioned_read.sort();
+    (mentioned_changed, mentioned_read)
 }
 
 /// Pick the unsaid todos owned by `mine` that are not waiting for their

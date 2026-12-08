@@ -304,26 +304,51 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         );
     }
     let wait = confirm_wait(call, state);
-    let (changed, read) = (&step.files, &reads);
-    let reply = deliver::say_read(state, call.host, call.event, &agent, changed, read, wait);
-    // Record what this step read or wrote AFTER `refresh` and `say_read`, so
-    // files first read after a catch-up record the new HEAD and never trigger
-    // a false "changed since you read it" note later.
-    let seen_head = look
-        .as_ref()
-        .and_then(|l| l.head.as_deref())
-        .or(fast_head.as_deref())
-        .or(state.head.as_deref())
-        .map(str::to_string)
-        .or_else(|| {
-            (!reads.is_empty() || !step.files.is_empty()).then(|| record::head(&call.place))?
-        });
-    if let Some(h) = seen_head.as_deref() {
-        state.note_seen(h, &reads);
-        state.note_seen(h, &step.files);
-    }
+    let reply = deliver::say_read(
+        state,
+        call.host,
+        call.event,
+        &agent,
+        &step.files,
+        &reads,
+        wait,
+    );
+    record_seen(
+        call,
+        state,
+        look.as_ref(),
+        fast_head.as_deref(),
+        &reads,
+        &step.files,
+    );
     state.last_files = step.files;
     reply
+}
+
+/// Record what this step read or wrote AFTER `refresh` and `say_read`, so
+/// files first read after a catch-up record the new HEAD and never trigger
+/// a false "changed since you read it" note later.
+fn record_seen(
+    call: &Call,
+    state: &mut DirState,
+    look: Option<&Look>,
+    fast_head: Option<&str>,
+    reads: &[String],
+    files: &[String],
+) {
+    if reads.is_empty() && files.is_empty() {
+        return;
+    }
+    let seen_head = look
+        .and_then(|l| l.head.as_deref())
+        .or(fast_head)
+        .or(state.head.as_deref())
+        .map(str::to_string)
+        .or_else(|| record::head(&call.place));
+    if let Some(h) = seen_head.as_deref() {
+        state.note_seen(h, reads);
+        state.note_seen(h, files);
+    }
 }
 
 /// Record what a reading or searching tool looked in, relative to the work
