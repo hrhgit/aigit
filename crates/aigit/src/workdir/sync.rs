@@ -14,6 +14,7 @@ pub(super) struct ClosedChange {
     pub reason: String,
     pub title: String,
     pub landed_main: Option<String>,
+    pub status: Value,
 }
 
 /// `aigit sync`: record the current version, bring main into the files,
@@ -30,42 +31,44 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
     // by what this command itself puts into them, and that it knows.
     let mut tree = wd.snapshot()?;
     let mut round = 0;
-    let base = loop {
+    let (base, round_status) = loop {
         round += 1;
         if round > 8 {
             return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
         wd.finalize(store, &tree)?;
         let base = wd.base(store)?;
-        match wd.adopt(store, &tree, &base, markers)? {
-            Adopt::No => {}
+        let mut round_status = match wd.adopt(store, &tree, &base, markers)? {
+            Adopt::No(st) => st,
             Adopt::Conflict(paths) => {
                 out.pending = paths;
-                break base;
+                break (base, None);
             }
             Adopt::Done(taken) => {
                 tree = taken;
                 out.merged = true;
                 if !wd.state.unresolved.is_empty() {
-                    break base;
+                    break (base, None);
                 }
                 continue;
             }
-        }
+        };
         // Files that equal their base say nothing new; the change ends below.
         if store.git.tree_of(&base)? != tree {
-            match wd.publish(store, &tree, &base, force) {
-                Ok(Some(version)) => {
-                    out.published = Some(version);
-                    force = false;
+            match wd.publish(store, &tree, &base, force, None, round_status.take()) {
+                Ok(published) => {
+                    if let Some(version) = published.version {
+                        out.published = Some(version);
+                        force = false;
+                    }
+                    round_status = published.status;
                 }
-                Ok(None) => {}
                 Err(e) if e.code == "stale" || e.code == "closed" => continue,
                 Err(e) => return Err(e),
             }
         }
         if base == main {
-            break base;
+            break (base, round_status);
         }
         test_pause("merge");
         let m = ask(
@@ -78,12 +81,12 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         // on the newest main whatever this directory is based on.
         main = text(&m["main"]);
         if base == main {
-            break base;
+            break (base, None);
         }
         let conflicts = strings(&m["conflicts"]);
         if !conflicts.is_empty() && !markers {
             out.pending = conflicts;
-            break base;
+            break (base, None);
         }
         let merged = text(&m["tree"]);
         wd.apply(&tree, &merged)?;
@@ -93,7 +96,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         wd.state.unresolved = conflicts;
         wd.save()?;
         if !wd.state.unresolved.is_empty() {
-            break base;
+            break (base, None);
         }
         // Next round: move HEAD, and publish the version on its new base.
     };
@@ -103,7 +106,14 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
     if settled {
-        out.closed = end_if_done(store, wd, &tree, &main, false)?.map(|c| (c.change, c.reason));
+        if let Some(ended) = end_if_done(store, wd, &tree, &main, false, round_status.as_ref())? {
+            out.closed = Some((ended.change, ended.reason));
+            out.status = Some(ended.status);
+        } else {
+            out.status = round_status;
+        }
+    } else {
+        out.status = round_status;
     }
     report_with(store, wd, out, true, false)
 }
@@ -121,6 +131,7 @@ pub(super) fn end_if_done(
     tree: &str,
     main: &str,
     unless_queued: bool,
+    known_status: Option<&Value>,
 ) -> Result<Option<ClosedChange>> {
     let Some(change) = wd.state.change.clone() else {
         return Ok(None);
@@ -128,7 +139,14 @@ pub(super) fn end_if_done(
     if tree != store.git.tree_of(main)? {
         return Ok(None);
     }
-    let st = ask(store, json!({"op": "status", "change": change}))?;
+    let fetched;
+    let st = match known_status {
+        Some(st) if st["change"]["id"].as_str() == Some(change.as_str()) => st,
+        _ => {
+            fetched = ask(store, json!({"op": "status", "change": change}))?;
+            &fetched
+        }
+    };
     if st["change"]["state"] != "open" {
         wd.forget();
         wd.save()?;
@@ -164,6 +182,7 @@ pub(super) fn end_if_done(
         reason: reason.to_string(),
         title,
         landed_main,
+        status: closed,
     }))
 }
 

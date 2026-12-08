@@ -22,34 +22,35 @@ impl Store {
     /// The kernel's single merge, remembered: the same three trees give the
     /// same answer under the same rules.
     pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        if let Some(trivial) = trivial_merge(base, ours, theirs) {
-            return Ok(trivial);
-        }
-        self.same_rules(true)?;
-        let sql = "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3";
-        if let Some((tree, conflicts)) =
-            row::<(String, String)>(&self.db, sql, [base, ours, theirs])?
-        {
-            let conflicts = serde_json::from_str(&conflicts)?;
-            return Ok(Merge { tree, conflicts });
-        }
-        let merged = self.git.merge3(base, ours, theirs)?;
-        self.db.prepare_cached(
-            "INSERT OR IGNORE INTO merges(base, ours, theirs, tree, conflicts, time) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute(params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()])?;
-        Ok(merged)
+        self.merge3_with(base, ours, theirs, true)
     }
 
     /// Read-only three-way merge: uses the `merges` cache when its recorded
     /// `merge_rules` matches the active rules, and computes via git on a miss
     /// without mutating SQLite. Used on read-only paths like `status`.
     pub(crate) fn merge3_readonly(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        self.merge3_with(base, ours, theirs, false)
+    }
+
+    fn merge3_with(&self, base: &str, ours: &str, theirs: &str, persist: bool) -> Result<Merge> {
         if let Some(trivial) = trivial_merge(base, ours, theirs) {
             return Ok(trivial);
         }
-        let mark = self.merge_rules_fingerprint()?;
-        if meta_get(&self.db, RULES)?.as_deref() == Some(mark.as_str()) {
+        let cache_valid = if persist {
+            self.same_rules(true)?;
+            true
+        } else {
+            let mark = self.merge_rules_fingerprint()?;
+            if self.rules_checked.borrow().as_deref() == Some(mark.as_str()) {
+                true
+            } else if meta_get(&self.db, RULES)?.as_deref() == Some(mark.as_str()) {
+                *self.rules_checked.borrow_mut() = Some(mark);
+                true
+            } else {
+                false
+            }
+        };
+        if cache_valid {
             let sql = "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3";
             if let Some((tree, conflicts)) =
                 row::<(String, String)>(&self.db, sql, [base, ours, theirs])?
@@ -58,26 +59,33 @@ impl Store {
                 return Ok(Merge { tree, conflicts });
             }
         }
-        self.git.merge3(base, ours, theirs)
+        let merged = self.git.merge3(base, ours, theirs)?;
+        if persist {
+            self.db.prepare_cached(
+                "INSERT OR IGNORE INTO merges(base, ours, theirs, tree, conflicts, time) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()])?;
+        }
+        Ok(merged)
     }
 
-    /// Once a process: when the rules are not those the remembered merges
-    /// were made under (a merge driver put in or taken out, say), forget
-    /// them, and have every conflict worked out again. `ask`: start a git to
-    /// read the rules if the library cannot; at the start of a command it
-    /// does not, and the first merge looks instead.
+    /// Once per active rules fingerprint: when the rules are not those the
+    /// remembered merges were made under (a merge driver put in or taken out,
+    /// say), forget them, and have every conflict worked out again. `ask`:
+    /// start a git to read the rules if the library cannot; at the start of a
+    /// command it does not, and the first merge looks instead.
     ///
     /// No transaction of its own: a merge may be asked for inside one. The
     /// note of the rules is written last, so a write lost or rolled back only
     /// makes this be done again.
     pub(crate) fn same_rules(&self, ask: bool) -> Result<()> {
-        if self.rules_checked.get() {
-            return Ok(());
-        }
         let Some(rules) = self.git.merge_rules(ask)? else {
             return Ok(());
         };
         let mark = format!("{:016x}", fnv(rules.as_bytes()));
+        if self.rules_checked.borrow().as_deref() == Some(mark.as_str()) {
+            return Ok(());
+        }
         let noted = meta_get(&self.db, RULES)?;
         if noted.as_deref() != Some(mark.as_str()) {
             self.db.execute("DELETE FROM merges", [])?;
@@ -88,7 +96,7 @@ impl Store {
             }
             meta_set(&self.db, RULES, &mark)?;
         }
-        self.rules_checked.set(true);
+        *self.rules_checked.borrow_mut() = Some(mark);
         Ok(())
     }
 }

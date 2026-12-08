@@ -82,3 +82,21 @@ fn a_report_says_where_head_is() {
     let head = lab.git(&w, &["rev-parse", "HEAD"]);
     assert_eq!(lab.ok(&w, &["status"])["head"], head.trim());
 }
+
+// publish 复用内核返回的 status 时，不带出仅属 publish 请求的 `added` 字段，与 `status` 一致。
+#[test]
+fn publish_reused_status_matches_status_shape() {
+    let lab = Lab::new("speed-status-reuse");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let pub1 = lab.ok(&w, &["publish"]);
+    assert!(pub1["status"].get("added").is_none(), "{pub1}");
+    let st1 = lab.ok(&w, &["status"]);
+    assert_eq!(pub1["status"], st1["status"]);
+
+    // Unchanged publish reuses center_state's status too.
+    let pub2 = lab.ok(&w, &["publish", "--path", "f.txt"]);
+    assert!(pub2["published"].is_null(), "{pub2}");
+    assert!(pub2["status"].get("added").is_none(), "{pub2}");
+    assert_eq!(pub2["status"], st1["status"]);
+}

@@ -30,6 +30,9 @@ pub const NESTED: &str = "AIGIT_NESTED";
 /// the hook is not run for them (see `docs/core/platforms.md`).
 pub const BRANCHES_ONLY: &str = "# aigit: only refs/heads/ moves are looked at";
 
+type DiffEntry = (String, bool, bool);
+type DiffCache = HashMap<(String, String), Vec<DiffEntry>>;
+
 #[derive(Clone, Debug)]
 pub struct Git {
     /// The shared git directory: objects and refs.
@@ -40,6 +43,9 @@ pub struct Git {
     /// its full id. Starting git is the expensive part of most commands, so
     /// these are asked once per process.
     facts: Arc<Mutex<HashMap<String, String>>>,
+    /// Structured tree-diff cache keyed by full `(a, b)` tree ids so `changed`
+    /// and `added` avoid serializing/deserializing strings on miss or hit.
+    diffs: Arc<Mutex<DiffCache>>,
     /// The git library's view of the same repository. A command asks dozens
     /// of small questions, and starting a git for each costs far more than
     /// the answers (tens of milliseconds apiece on Windows).
@@ -164,6 +170,7 @@ impl Git {
             common: common.into(),
             work: None,
             facts: Arc::default(),
+            diffs: Arc::default(),
             lib: Arc::default(),
             started: Arc::default(),
         }
@@ -201,6 +208,7 @@ impl Git {
             common,
             work,
             facts: self.facts.clone(),
+            diffs: self.diffs.clone(),
             lib: self.lib.clone(),
             started: self.started.clone(),
         }

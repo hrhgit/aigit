@@ -121,6 +121,12 @@ impl WorkDir {
             && self.state.last_version.is_some()
             && self.state.last_tree.as_deref() == Some(tree)
         {
+            if self.state.index_tree.as_deref() == Some(tree)
+                && self.state.index_head.as_deref() == Some(head)
+                && self.state.index_base.as_deref() == Some(base)
+            {
+                return Ok(());
+            }
             self.state.index_tree = Some(tree.to_string());
             self.state.index_head = Some(head.to_string());
             self.state.index_base = Some(base.to_string());

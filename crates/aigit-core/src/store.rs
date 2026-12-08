@@ -11,10 +11,12 @@ use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+type ChangedCache = HashMap<(String, String), Vec<(String, bool)>>;
 
 pub struct Store {
     pub git: Git,
@@ -28,9 +30,14 @@ pub struct Store {
     /// the write under way has committed: its answer leaves the center
     /// (`hand_out`).
     hand_out_pending: Cell<i64>,
-    /// Whether this process has checked that the merges remembered were
-    /// made under the merge rules there are now (`merges.rs`).
-    pub(crate) rules_checked: Cell<bool>,
+    /// The merge-rules fingerprint last verified against `meta.merge_rules`
+    /// (`merges.rs`). Compared against the active fingerprint so `git.rest()`
+    /// automatically re-checks if rules changed during a long wait.
+    pub(crate) rules_checked: RefCell<Option<String>>,
+    /// Immutable center machine UUID (`meta.machine`), cached for this process.
+    machine_id: OnceCell<String>,
+    /// In-memory L1 cache for `Store::changed`, checked before SQLite `diffs`.
+    diffs: RefCell<ChangedCache>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -469,7 +476,9 @@ impl Store {
             refresh_errors: RefCell::default(),
             dropped: RefCell::default(),
             hand_out_pending: Cell::default(),
-            rules_checked: Cell::default(),
+            rules_checked: RefCell::default(),
+            machine_id: OnceCell::new(),
+            diffs: RefCell::default(),
             main_branch,
         }
     }
@@ -618,15 +627,23 @@ impl Store {
             .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
     }
 
-    /// This machine's random id (`meta` key `"machine"`), created on first use.
+    /// This machine's random id (`meta` key `"machine"`), created on first use
+    /// and cached in-process (immutable once created).
     /// Shared by `Aigit-Machine` trailers and `publish`'s `dir.machine`.
     pub fn machine_id(&self) -> Result<String> {
-        if let Some(id) = self.meta(crate::names::MACHINE_META)? {
-            return Ok(id);
+        if let Some(id) = self.machine_id.get() {
+            return Ok(id.clone());
         }
-        let id = self.new_id()?;
-        self.write(|db| meta_new(db, crate::names::MACHINE_META, &id).map(|_| ()))?;
-        Ok(self.meta(crate::names::MACHINE_META)?.unwrap_or(id))
+        let id = match self.meta(crate::names::MACHINE_META)? {
+            Some(id) => id,
+            None => {
+                let id = self.new_id()?;
+                self.write(|db| meta_new(db, crate::names::MACHINE_META, &id).map(|_| ()))?;
+                self.meta(crate::names::MACHINE_META)?.unwrap_or(id)
+            }
+        };
+        let _ = self.machine_id.set(id.clone());
+        Ok(id)
     }
 
     pub fn config_secs(&self, key: &str, default: u64) -> Duration {
@@ -881,25 +898,47 @@ impl Store {
         if a == b || !(is_id(a) && is_id(b)) {
             return self.git.changed(a, b);
         }
+        let key = (a.to_string(), b.to_string());
+        if let Some(cached) = self.diffs.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
+        if let Some(found) = self.git.cached_changed(a, b) {
+            self.remember_diff(key, found.clone());
+            return Ok(found);
+        }
         let sql = "SELECT paths, links FROM diffs WHERE a=?1 AND b=?2";
         if let Some((paths, links)) = row::<(String, String)>(&self.db, sql, [a, b])? {
             let paths: Vec<String> = serde_json::from_str(&paths)?;
             let links: HashSet<String> = serde_json::from_str(&links)?;
-            let marked = |p: String| {
-                let link = links.contains(&p);
-                (p, link)
-            };
-            return Ok(paths.into_iter().map(marked).collect());
+            let found: Vec<(String, bool)> = paths
+                .into_iter()
+                .map(|p| {
+                    let link = links.contains(&p);
+                    (p, link)
+                })
+                .collect();
+            self.remember_diff(key, found.clone());
+            return Ok(found);
         }
         let found = self.git.changed(a, b)?;
         let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
         let links: Vec<&str> = found.iter().filter(|f| f.1).map(|f| f.0.as_str()).collect();
         let (paths, links) = (json!(paths).to_string(), json!(links).to_string());
-        self.db.execute(
-            "INSERT OR IGNORE INTO diffs(a, b, paths, links, time) VALUES(?1, ?2, ?3, ?4, ?5)",
-            params![a, b, paths, links, now()],
-        )?;
+        self.db
+            .prepare_cached(
+                "INSERT OR IGNORE INTO diffs(a, b, paths, links, time) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![a, b, paths, links, now()])?;
+        self.remember_diff(key, found.clone());
         Ok(found)
+    }
+
+    fn remember_diff(&self, key: (String, String), found: Vec<(String, bool)>) {
+        let mut cache = self.diffs.borrow_mut();
+        if cache.len() >= 10_000 {
+            cache.clear();
+        }
+        cache.insert(key, found);
     }
 
     /// Paths that differ between two trees.

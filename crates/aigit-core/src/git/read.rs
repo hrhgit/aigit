@@ -253,39 +253,53 @@ impl Git {
         Ok(files.filter(|file| file.2).map(|file| file.0).collect())
     }
 
+    /// In-memory lookup of a previously computed tree diff for `(a, b)`, if any.
+    pub(crate) fn cached_changed(&self, a: &str, b: &str) -> Option<Vec<(String, bool)>> {
+        if !(is_id(a) && is_id(b)) {
+            return None;
+        }
+        let guard = self.diffs.lock().unwrap();
+        guard.get(&(a.to_string(), b.to_string())).map(|files| {
+            files
+                .iter()
+                .map(|(p, link, _)| (p.clone(), *link))
+                .collect()
+        })
+    }
+
     /// Per file that differs: the path, whether it is a submodule pointer on
     /// either side, and whether `a` has no file there.
     fn differing(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {
         if a == b {
             return Ok(vec![]);
         }
-        let ask = || {
-            let files = match self.inside(|lib| lib.changed(a, b)) {
-                Some(files) => {
-                    let text =
-                        |(path, link, came)| String::from_utf8(path).map(|path| (path, link, came));
-                    let files: std::result::Result<Vec<_>, _> =
-                        files.into_iter().map(text).collect();
-                    files.or_else(|_| unreadable_name())?
-                }
-                None => self.changed_says_git(a, b)?,
-            };
-            // Remembered as one text: per file two marks, the path, and a NUL.
-            let mark = |(path, link, came): &(String, bool, bool)| {
-                let (link, came) = (if *link { 'L' } else { '-' }, if *came { '+' } else { '-' });
-                format!("{link}{came}{path}\0")
-            };
-            Ok(Some(files.iter().map(mark).collect::<String>()))
+        let keep = is_id(a) && is_id(b);
+        if keep
+            && let Some(known) = self
+                .diffs
+                .lock()
+                .unwrap()
+                .get(&(a.to_string(), b.to_string()))
+        {
+            return Ok(known.clone());
+        }
+        let files = match self.inside(|lib| lib.changed(a, b)) {
+            Some(files) => {
+                let text =
+                    |(path, link, came)| String::from_utf8(path).map(|path| (path, link, came));
+                let files: std::result::Result<Vec<_>, _> = files.into_iter().map(text).collect();
+                files.or_else(|_| unreadable_name())?
+            }
+            None => self.changed_says_git(a, b)?,
         };
-        let text = self.fact(is_id(a) && is_id(b), || format!("diff {a} {b}"), ask)?;
-        let text = text.unwrap_or_default();
-        Ok(text
-            .split_terminator('\0')
-            .map(|file| {
-                let marks = file.as_bytes();
-                (file[2..].to_string(), marks[0] == b'L', marks[1] == b'+')
-            })
-            .collect())
+        if keep {
+            let mut diffs = self.diffs.lock().unwrap();
+            if diffs.len() >= super::FACTS_MAX {
+                diffs.clear();
+            }
+            diffs.insert((a.to_string(), b.to_string()), files.clone());
+        }
+        Ok(files)
     }
 
     fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<(String, bool, bool)>> {

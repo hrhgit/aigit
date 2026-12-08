@@ -43,6 +43,9 @@ pub struct Outcome {
     /// Paths that conflict; nothing was changed because of them.
     pub pending: Vec<String>,
     pub closed: Option<(String, String)>,
+    /// Pre-fetched kernel `status` for this directory's change on the current
+    /// main, reused by `report` when main has not moved since.
+    pub status: Option<Value>,
 }
 
 pub struct WorkDir {

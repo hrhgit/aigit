@@ -12,35 +12,52 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) enum Adopt {
-    No,
+    /// Nothing to adopt; carries the `status` already fetched for this change, if any.
+    No(Option<Value>),
     /// Taken in; the files now contain this tree.
     Done(String),
     Conflict(Vec<String>),
 }
 
+/// Result of `WorkDir::publish`: newly published version id (if any) and the
+/// kernel `status` snapshot already computed along the way.
+pub(super) struct Published {
+    pub version: Option<String>,
+    pub status: Option<Value>,
+}
+
 enum CenterState {
-    Current,
+    Current(Option<Value>),
     Lost,
     Closed,
 }
 
 impl WorkDir {
     /// Record the files as the next version of this directory's change.
+    /// When `index_head` is `Some`, also records the private index snapshot in
+    /// the same `aigit-work.json` save so `publish` avoids a second write+rename.
     pub(super) fn publish(
         &mut self,
         store: &Store,
         tree: &str,
         base: &str,
         force: bool,
-    ) -> Result<Option<String>> {
+        index_head: Option<&str>,
+        known_status: Option<Value>,
+    ) -> Result<Published> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         self.recall(store)?;
         if !force
             && self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
         {
-            match self.center_state(store)? {
-                CenterState::Current => return Ok(None),
+            match self.center_state(store, known_status)? {
+                CenterState::Current(status) => {
+                    return Ok(Published {
+                        version: None,
+                        status,
+                    });
+                }
                 CenterState::Lost => {}
                 CenterState::Closed => {
                     self.forget();
@@ -50,7 +67,10 @@ impl WorkDir {
         }
         if self.state.change.is_none() {
             if store.git.tree_of(base)? == tree {
-                return Ok(None); // nothing differs from main: there is no change to speak of
+                return Ok(Published {
+                    version: None,
+                    status: None,
+                }); // nothing differs from main: there is no change to speak of
             }
             self.state.change = Some(store.new_id()?);
             self.state.last_landed = None;
@@ -80,50 +100,77 @@ impl WorkDir {
             .commit_tree(tree, &[base], &message, &self.ident(), now())?;
         let previous = self.state.last_version.clone().unwrap_or_default();
         let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from});
-        if let Err(e) = ask(store, req) {
-            // The newest version says exactly what we were about to record:
-            // a later publish of ours that was recorded and never noted here.
-            if e.code == "stale"
-                && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
-                && let Ok(info) = store.git.commit_info(latest)
-                && info.tree == tree
-                && info.parents.first().map(String::as_str) == Some(base)
-            {
-                self.note_last(latest, tree, base)?;
-                return Ok(None);
-            }
-            if e.code == "stale"
-                && let Some(all) = self.center_lost(store, &change)?
-            {
-                // Only when the newest the center has is ours (or it has
-                // none): someone else's on top of it is taken in by `adopt`.
-                let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
-                let kept = self.newest_kept(store, &all);
-                if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
-                    self.go_on_from(latest)?;
-                    return self.publish(store, tree, base, force);
+        let mut status = match ask(store, req) {
+            Ok(st) => st,
+            Err(e) => {
+                // The newest version says exactly what we were about to record:
+                // a later publish of ours that was recorded and never noted here.
+                if e.code == "stale"
+                    && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
+                    && let Ok(info) = store.git.commit_info(latest)
+                    && info.tree == tree
+                    && info.parents.first().map(String::as_str) == Some(base)
+                {
+                    self.note_last_with_index(latest, tree, base, index_head)?;
+                    return Ok(Published {
+                        version: None,
+                        status: None,
+                    });
                 }
+                if e.code == "stale"
+                    && let Some(all) = self.center_lost(store, &change)?
+                {
+                    // Only when the newest the center has is ours (or it has
+                    // none): someone else's on top of it is taken in by `adopt`.
+                    let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
+                    let kept = self.newest_kept(store, &all);
+                    if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
+                        self.go_on_from(latest)?;
+                        return self.publish(store, tree, base, force, index_head, None);
+                    }
+                }
+                if e.code == "closed" {
+                    self.forget(); // closed from elsewhere: what is here now is a new change
+                    self.save()?;
+                }
+                if e.code == "submodule" {
+                    // Our index holds that pointer now, and git would keep it there even
+                    // after the inner repository is gone. Start the index afresh next time.
+                    let _ = fs::remove_file(self.gitdir.join(INDEX));
+                }
+                return Err(e);
             }
-            if e.code == "closed" {
-                self.forget(); // closed from elsewhere: what is here now is a new change
-                self.save()?;
-            }
-            if e.code == "submodule" {
-                // Our index holds that pointer now, and git would keep it there even
-                // after the inner repository is gone. Start the index afresh next time.
-                let _ = fs::remove_file(self.gitdir.join(INDEX));
-            }
-            return Err(e);
+        };
+        if let Some(obj) = status.as_object_mut() {
+            obj.remove("added");
         }
-        self.note_last(&commit, tree, base)?;
-        Ok(Some(commit))
+        self.note_last_with_index(&commit, tree, base, index_head)?;
+        Ok(Published {
+            version: Some(commit),
+            status: Some(status),
+        })
     }
 
     /// Note `version`, made of `tree` on `base`, as the last one recorded here.
     fn note_last(&mut self, version: &str, tree: &str, base: &str) -> Result<()> {
+        self.note_last_with_index(version, tree, base, None)
+    }
+
+    fn note_last_with_index(
+        &mut self,
+        version: &str,
+        tree: &str,
+        base: &str,
+        index_head: Option<&str>,
+    ) -> Result<()> {
         self.state.last_version = Some(version.to_string());
         self.state.last_tree = Some(tree.to_string());
         self.state.last_base = Some(base.to_string());
+        if let Some(head) = index_head {
+            self.state.index_tree = Some(tree.to_string());
+            self.state.index_head = Some(head.to_string());
+            self.state.index_base = Some(base.to_string());
+        }
         self.save()
     }
 
@@ -196,11 +243,14 @@ impl WorkDir {
     /// Whether the center still holds this directory's newest version as an
     /// open change, has lost it (record again), or has closed it elsewhere
     /// (forget and start a new change if files still differ from base).
-    fn center_state(&self, store: &Store) -> Result<CenterState> {
+    fn center_state(&self, store: &Store, known_status: Option<Value>) -> Result<CenterState> {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
-            return Ok(CenterState::Current);
+            return Ok(CenterState::Current(None));
         };
-        let st = ask(store, json!({"op": "status", "change": change}))?;
+        let st = match known_status {
+            Some(st) if st["change"]["id"].as_str() == Some(change.as_str()) => st,
+            _ => ask(store, json!({"op": "status", "change": change}))?,
+        };
         if st["change"].is_null() {
             return Ok(CenterState::Lost);
         }
@@ -208,11 +258,11 @@ impl WorkDir {
             return Ok(CenterState::Closed);
         }
         if st["version"]["commit"].as_str() == Some(mine.as_str()) {
-            return Ok(CenterState::Current);
+            return Ok(CenterState::Current(Some(st)));
         }
         Ok(match self.center_lost(store, change)?.is_some() {
             true => CenterState::Lost,
-            false => CenterState::Current,
+            false => CenterState::Current(Some(st)),
         })
     }
 
@@ -236,7 +286,7 @@ impl WorkDir {
     ) -> Result<Adopt> {
         self.recall(store)?;
         let Some(change) = self.state.change.clone() else {
-            return Ok(Adopt::No);
+            return Ok(Adopt::No(None));
         };
         let st = match ask(store, json!({"op": "status", "change": change})) {
             Ok(st) if !st["change"].is_null() => st,
@@ -246,21 +296,21 @@ impl WorkDir {
                 if self.state.last_version.is_some() {
                     self.go_on_from(None)?;
                 }
-                return Ok(Adopt::No);
+                return Ok(Adopt::No(None));
             }
             Err(e) => return Err(e),
         };
         if st["change"]["state"] != "open" {
             self.forget(); // closed from elsewhere: what is here now is a new change
             self.save()?;
-            return Ok(Adopt::No);
+            return Ok(Adopt::No(None));
         }
         let latest = &st["version"];
         let Some(commit) = latest["commit"].as_str() else {
-            return Ok(Adopt::No);
+            return Ok(Adopt::No(Some(st)));
         };
         if self.state.last_version.as_deref() == Some(commit) {
-            return Ok(Adopt::No);
+            return Ok(Adopt::No(Some(st)));
         }
         // The center lost ours. Its newest, taken for someone else's newer
         // one, would take the files back to what it has.
@@ -269,7 +319,7 @@ impl WorkDir {
                 // The newest it has is ours: the files go on from there.
                 Some(kept) if kept["commit"] == commit => {
                     self.go_on_from(Some(commit))?;
-                    return Ok(Adopt::No);
+                    return Ok(Adopt::No(None));
                 }
                 // Someone else's is on top of what it kept of ours: taken
                 // in like any other, from what it kept.
@@ -285,7 +335,7 @@ impl WorkDir {
         }
         let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
-            return Ok(Adopt::No); // recorded this very moment; the publish that follows is told
+            return Ok(Adopt::No(None)); // recorded this very moment; the publish that follows is told
         };
         let my_base = self
             .state
@@ -337,14 +387,22 @@ pub fn publish_only(
     // or the edits were taken back): the change ends here as in `sync`.
     // Not while a landing of it is on its way: that one says how it ends.
     let mut out = Outcome::default();
-    if base == main && wd.state.merging.is_none() {
-        out.closed = end_if_done(store, wd, &tree, &main, true)?.map(|c| (c.change, c.reason));
+    if base == main
+        && wd.state.merging.is_none()
+        && let Some(ended) = end_if_done(store, wd, &tree, &main, true, None)?
+    {
+        out.closed = Some((ended.change, ended.reason));
+        out.status = Some(ended.status);
     }
     if out.closed.is_none() {
-        out.published = match wd.publish(store, &tree, &base, force) {
-            Err(e) if e.code == "closed" => wd.publish(store, &tree, &base, force)?,
+        let published = match wd.publish(store, &tree, &base, force, Some(&head), None) {
+            Err(e) if e.code == "closed" => {
+                wd.publish(store, &tree, &base, force, Some(&head), None)?
+            }
             other => other?,
         };
+        out.published = published.version;
+        out.status = published.status;
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
     let mut result = report_with(store, wd, out, false, true)?;

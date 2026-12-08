@@ -542,3 +542,46 @@ fn first_parent_notes_matches_between_library_and_program() {
         (c0.clone(), 3, "lint: ok\n\ntests: pass".to_string())
     );
 }
+
+// machine_id 与 Store::changed 优先命中进程内缓存；git.rest() 后规则变化会重新触发 same_rules 清理。
+#[test]
+fn store_caches_machine_id_and_changed_in_memory_before_sqlite() {
+    let repo = Repo::new("store-mem-cache");
+    let c1 = repo.commit("one");
+    std::fs::write(repo.dir().join("extra.txt"), "hello\n").unwrap();
+    repo.git(&["add", "extra.txt"]);
+    let c2 = repo.commit("two");
+    let t1 = repo.git(&["rev-parse", &format!("{c1}^{{tree}}")]);
+    let t2 = repo.git(&["rev-parse", &format!("{c2}^{{tree}}")]);
+
+    let store = aigit_core::Store::init(&repo.dir().join(".git"), &repo.dir(), None).unwrap();
+    let id1 = store.machine_id().unwrap();
+    let db2 = rusqlite::Connection::open(store.dir.join("state.db")).unwrap();
+    db2.execute("UPDATE meta SET value='other' WHERE key='machine'", [])
+        .unwrap();
+    assert_eq!(store.machine_id().unwrap(), id1);
+
+    let diff1 = store.changed(&t1, &t2).unwrap();
+    assert!(
+        diff1.contains(&("extra.txt".to_string(), false)),
+        "{diff1:?}"
+    );
+    db2.execute("DELETE FROM diffs", []).unwrap();
+    let before_gits = store.git.started();
+    let diff2 = store.changed(&t1, &t2).unwrap();
+    assert_eq!(diff2, diff1);
+    assert_eq!(store.git.started(), before_gits);
+    let sqlite_rows: i64 = db2
+        .query_row("SELECT COUNT(*) FROM diffs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sqlite_rows, 0,
+        "L1 memory hit must not re-query/write SQLite"
+    );
+
+    let fp1 = store.merge_rules_fingerprint().unwrap();
+    repo.git(&["config", "merge.default", "union"]);
+    store.git.rest();
+    let fp2 = store.merge_rules_fingerprint().unwrap();
+    assert_ne!(fp1, fp2);
+}
