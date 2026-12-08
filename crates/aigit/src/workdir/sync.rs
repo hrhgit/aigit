@@ -122,7 +122,7 @@ pub(super) fn end_if_done(
     }
     let st = ask(store, json!({"op": "status", "change": change}))?;
     if st["change"]["state"] != "open" {
-        wd.forget(store);
+        wd.forget();
         wd.save()?;
         return Ok(None);
     }
@@ -144,7 +144,7 @@ pub(super) fn end_if_done(
     if closed["change"]["state"] == "open" {
         return Ok(None);
     }
-    wd.forget(store);
+    wd.forget();
     wd.save()?;
     Ok(Some((change, reason.to_string())))
 }
@@ -274,7 +274,7 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
     if let Some(change) = &old {
         close_change(store, change, "replaced")?;
     }
-    wd.forget(store);
+    wd.forget();
     wd.state.title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
     Ok(json!({"closed": old, "title": wd.state.title}))
@@ -296,7 +296,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
     if let Some(wd) = wd
         && wd.state.change.as_deref() == Some(change.as_str())
     {
-        wd.forget(store);
+        wd.forget();
         wd.save()?;
     }
     Ok(status)
@@ -327,7 +327,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     if let Some(change) = &change {
         close_change(store, change, "abandoned")?;
     }
-    wd.forget(store);
+    wd.forget();
     wd.state.merging = None;
     wd.state.unresolved.clear();
     wd.save()?;

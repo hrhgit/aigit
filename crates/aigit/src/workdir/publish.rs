@@ -43,7 +43,7 @@ impl WorkDir {
                 CenterState::Current => return Ok(None),
                 CenterState::Lost => {}
                 CenterState::Closed => {
-                    self.forget(store);
+                    self.forget();
                     self.save()?;
                 }
             }
@@ -56,7 +56,7 @@ impl WorkDir {
             self.save()?; // before publishing, so that a retry uses the same id
         }
         let change = self.state.change.clone().unwrap_or_default();
-        let from = self.own(store, &change)?;
+        let from = self.own(store)?;
         let stamp = names::resolve_stamp(store, configured_machine, agent)?;
         let title = self.title(store);
         let mut message = format!("{title}\n\nAigit-Change: {change}\n");
@@ -104,7 +104,7 @@ impl WorkDir {
                 }
             }
             if e.code == "closed" {
-                self.forget(store); // closed from elsewhere: what is here now is a new change
+                self.forget(); // closed from elsewhere: what is here now is a new change
                 self.save()?;
             }
             if e.code == "submodule" {
@@ -250,7 +250,7 @@ impl WorkDir {
             Err(e) => return Err(e),
         };
         if st["change"]["state"] != "open" {
-            self.forget(store); // closed from elsewhere: what is here now is a new change
+            self.forget(); // closed from elsewhere: what is here now is a new change
             self.save()?;
             return Ok(Adopt::No);
         }

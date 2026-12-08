@@ -5,6 +5,7 @@
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
 mod index;
+mod origin;
 mod paths;
 mod publish;
 mod report;
@@ -99,15 +100,6 @@ pub(crate) fn flag(git: &Git, key: &str, default: bool) -> bool {
         "true" | "yes" | "on" | "1" => true,
         _ => default,
     }
-}
-
-/// Take a note out of the center's notes.
-pub(super) fn drop_meta(store: &Store, key: &str) -> Result<()> {
-    store.write(|db| {
-        Ok(db
-            .execute("DELETE FROM meta WHERE key=?1", [key])
-            .map(|_| ())?)
-    })
 }
 
 /// What git itself is in the middle of in the git directory `gitdir`.

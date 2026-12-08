@@ -1,5 +1,5 @@
 //! What a work directory remembers between commands, and how it is linked to its change.
-use super::{WorkDir, ask, text};
+use super::WorkDir;
 use aigit_core::error::Result;
 use aigit_core::store::Store;
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,6 @@ use std::fs;
 use std::path::Path;
 
 pub(super) const STATE: &str = "aigit-work.json";
-/// Before a change id, in the center's notes: which work directory of this
-/// machine published the change (`own`).
-pub(super) const OWNED: &str = "dir:";
 /// In a work directory's git directory: an id of its own, made when it first
 /// publishes. A directory made later under the same name has another one.
 pub(super) const DIR_ID: &str = "aigit-dir-id";
@@ -69,8 +66,12 @@ fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
     if !super::runner::dir_there(store, git_dir, dir["id"].as_str()) {
         return Some(true);
     }
-    let path = dir["path"].as_str()?;
-    Some(matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    match dir["path"].as_str() {
+        Some(path) => {
+            Some(matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+        }
+        None => Some(false),
+    }
 }
 
 /// `show`'s answer, with whether the directory of the change is gone
@@ -80,18 +81,6 @@ pub fn tell_gone(store: &Store, shown: &mut Value) {
     if shown["dir"].is_object() {
         let gone = origin_gone(store, &shown["dir"]);
         shown["dir"]["gone"] = json!(gone);
-    }
-}
-
-/// What a note of `OWNED` says: the git directory (relative to the
-/// repository's, so that it holds when the repository is moved) and the id
-/// of the directory there.
-pub(super) fn owner(note: &str) -> (String, Option<String>) {
-    match serde_json::from_str::<Value>(note) {
-        Ok(v) if v["dir"].is_string() => (text(&v["dir"]), v["id"].as_str().map(str::to_string)),
-        // An absolute path alone, written by aigit-next up to a7409bf.
-        // Goes once no center of those is left.
-        _ => (note.to_string(), None),
     }
 }
 
@@ -158,31 +147,19 @@ impl WorkDir {
     }
 
     /// No change is noted here (what this directory remembers was lost, or
-    /// put back to an older copy), while the center notes this very
-    /// directory (its id) as where a change still open is published from:
-    /// that is the change worked on here. Its notes of changes ended since
-    /// have done their work, and go.
+    /// put back to an older copy), while the center's `origins` notes this
+    /// very directory (its id) as where a change still open is published
+    /// from: that is the change worked on here.
     fn worked_here(&mut self, store: &Store) {
         let Some(me) = dir_id(&self.gitdir) else {
             return; // nothing was ever published from here
         };
-        let mut open = vec![];
-        for (key, note) in store.metas(OWNED).unwrap_or_default() {
-            if owner(&note).1.as_deref() != Some(me.as_str()) {
-                continue;
-            }
-            let change = key[OWNED.len()..].to_string();
-            let state = match ask(store, json!({"op": "status", "change": change})) {
-                Ok(st) => text(&st["change"]["state"]),
-                Err(e) if e.code == "not_found" => String::new(),
-                Err(_) => continue,
-            };
-            if state == "open" {
-                open.push(change);
-                continue;
-            }
-            let _ = super::drop_meta(store, &key);
-        }
+        let open: Vec<String> = super::origin::open_local_origins(store)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|o| o.id.as_deref() == Some(me.as_str()))
+            .map(|o| o.change)
+            .collect();
         // Two of them cannot both be this directory's: left for a person.
         let [change] = open.as_slice() else {
             return;
@@ -202,17 +179,9 @@ impl WorkDir {
         Ok(())
     }
 
-    /// The change is done with here. The center's note that it is published
-    /// from here goes with it, when the note is of this directory.
-    pub(super) fn forget(&mut self, store: &Store) {
-        if let Some(change) = &self.state.change {
-            let key = format!("{OWNED}{change}");
-            let mine = dir_id(&self.gitdir);
-            let noted = store.meta(&key).ok().flatten();
-            if mine.is_some() && noted.is_some_and(|note| owner(&note).1 == mine) {
-                let _ = super::drop_meta(store, &key);
-            }
-        }
+    /// The change is done with here. The kernel keeps `origins` on its own
+    /// (for `show` and for reopened changes after a revert).
+    pub(super) fn forget(&mut self) {
         self.state.change = None;
         self.state.title = None;
         self.state.last_version = None;
@@ -223,16 +192,12 @@ impl WorkDir {
         self.state.index_base = None;
     }
 
-    /// Note that this directory is where `change` is published from: its git
-    /// directory, and its id, which tells it from a later directory of the
-    /// same name. The change is closed once the directory is gone
-    /// (`close_gone`), and found again here if what the directory remembers
-    /// is lost (`worked_here`).
-    ///
-    /// Returns what the center is told along with the version (`publish`'s
-    /// `dir`): which machine, the directory, its git directory and its id.
-    pub(super) fn own(&self, store: &Store, change: &str) -> Result<Value> {
-        let key = format!("{OWNED}{change}");
+    /// Build the `dir` origin object told to the kernel along with `publish`:
+    /// which machine, the directory, its git directory (relative to the
+    /// repository's), and its id (which tells it from a later directory of the
+    /// same name). The kernel stores it atomically in `origins` when the
+    /// version commits (`close_gone` and `worked_here` read that single copy).
+    pub(super) fn own(&self, store: &Store) -> Result<Value> {
         let id = match dir_id(&self.gitdir) {
             Some(id) => id,
             None => {
@@ -248,14 +213,9 @@ impl WorkDir {
             Ok(rel) => rel.to_string_lossy().into_owned(),
             Err(_) => self.gitdir.to_string_lossy().into_owned(),
         };
-        let from = json!({
+        Ok(json!({
             "machine": store.machine_id()?, "path": self.root.to_string_lossy(),
             "git_dir": dir, "id": id,
-        });
-        let note = json!({"dir": dir, "id": id}).to_string();
-        if store.meta(&key)?.as_deref() != Some(note.as_str()) {
-            store.write(|db| aigit_core::store::meta_set(db, &key, &note))?;
-        }
-        Ok(from)
+        }))
     }
 }

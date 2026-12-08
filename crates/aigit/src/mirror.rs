@@ -625,10 +625,19 @@ pub fn state(store: &Store) -> Result<Value> {
     Ok(said)
 }
 
-/// The work directories of ours, each with the change being worked on in
+/// The work directories of ours, each with the open change being worked on in
 /// it: for whoever has to find the directory that belongs to a change.
-/// Read without holding any of them.
+/// Read without holding any of them, checked against the center's open changes
+/// so titles are filled and externally closed changes are not shown as active.
 pub fn dirs(store: &Store) -> Result<Value> {
+    let open = workdir::ask(store, json!({"op": "changes", "all": false}))?;
+    let open_titles: std::collections::HashMap<String, String> = workdir::items(&open["changes"])
+        .filter_map(|c| {
+            let id = c["id"].as_str()?;
+            let title = c["title"].as_str().unwrap_or("");
+            Some((id.to_string(), title.to_string()))
+        })
+        .collect();
     let mut found = vec![];
     for (dir, branch) in worktrees(store)? {
         let Ok(path) = usable_dir(&dir) else {
@@ -638,9 +647,23 @@ pub fn dirs(store: &Store) -> Result<Value> {
             continue;
         };
         let branch = branch.map(|name| name.trim_start_matches("refs/heads/").to_string());
+        let (change, title, labels) = match state.change {
+            Some(id) => match open_titles.get(&id) {
+                Some(center_title) => {
+                    let title = if !center_title.is_empty() {
+                        Some(center_title.clone())
+                    } else {
+                        state.title
+                    };
+                    (Some(id), title, state.labels)
+                }
+                None => (None, None, Default::default()),
+            },
+            None => (None, state.title, state.labels),
+        };
         found.push(json!({
-            "dir": dir, "branch": branch, "change": state.change,
-            "title": state.title, "labels": state.labels,
+            "dir": dir, "branch": branch, "change": change,
+            "title": title, "labels": labels,
         }));
     }
     Ok(json!({"dirs": found}))

@@ -1,10 +1,11 @@
 //! Closing changes of gone work directories, and starting/tracking the queue runner.
-use super::state::{DIR_ID, OWNED, owner};
+use super::origin::open_local_origins;
+use super::state::DIR_ID;
 use super::{ask, lock_at, try_take};
 use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
 use aigit_core::{overdue, platform};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs::{self, File};
 use std::path::Path;
 
@@ -21,26 +22,23 @@ use std::path::Path;
 /// change, one at a file.
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
-    for (key, note) in store.metas(OWNED)? {
-        let change = &key[OWNED.len()..];
-        let (dir, id) = owner(&note);
-        if dir_there(store, &dir, id.as_deref()) {
+    for origin in open_local_origins(store)? {
+        if dir_there(store, &origin.git_dir, origin.id.as_deref()) {
             continue;
         }
-        let close =
-            json!({"op": "close", "change": change, "reason": "gone", "unless_queued": true});
-        let ended = match ask(store, close) {
-            Ok(ended) => ended,
-            Err(e) if e.code == "not_found" => Value::Null,
-            Err(e) => return Err(e),
-        };
+        let close = json!({
+            "op": "close",
+            "change": origin.change,
+            "reason": "gone",
+            "unless_queued": true,
+        });
+        let ended = ask(store, close)?;
         if ended["change"]["state"] == "open" {
             continue; // a landing of it is asked for
         }
         if ended["change"]["close_reason"] == "gone" {
-            closed.push(change.to_string());
+            closed.push(origin.change);
         }
-        super::drop_meta(store, &key)?;
     }
     Ok(closed)
 }

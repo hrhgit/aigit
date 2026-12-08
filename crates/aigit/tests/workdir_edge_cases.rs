@@ -190,3 +190,167 @@ fn base_clearing_merging_also_clears_resolved_unresolved_list() {
         "w1 must no longer be blocked from catching up"
     );
 }
+
+// #19-1: 发布不再写 meta["dir:*"]；落地关闭后再 revert 重开，删掉目录后 close_gone 仍能凭 origins 关掉它。
+#[test]
+fn origins_only_no_dir_meta_and_reopened_change_closes_when_gone() {
+    let lab = Lab::new("origins-only");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+
+    // No `dir:*` rows should be written to `meta` on publish either.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let dir_meta_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key LIKE 'dir:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dir_meta_count, 0, "CLI must not write meta[\"dir:*\"]");
+    drop(db);
+
+    let landed = lab.ok(&w, &["land"]);
+    let change = landed["entry"]["change"].as_str().unwrap().to_string();
+    lab.settle();
+
+    // Revert the landing so the change reopens even after `forget()` ran on `w`.
+    let rev = lab.ok(&repo, &["revert", &change]);
+    assert_eq!(rev["entry"]["state"], "landed", "{rev}");
+    lab.settle();
+    let st = lab.request(json!({"op": "status", "change": change}));
+    assert_eq!(st.json["change"]["state"], "open", "{}", st.out);
+
+    // Removing the worktree must now close the reopened change via `origins`.
+    lab.git(
+        &repo,
+        &["worktree", "remove", "--force", w.to_str().unwrap()],
+    );
+    let st = lab.request(json!({"op": "status", "change": change}));
+    assert_eq!(
+        st.json["change"]["state"], "closed",
+        "reopened change must close when its workdir is removed: {}",
+        st.out
+    );
+    assert_eq!(st.json["change"]["close_reason"], "gone", "{}", st.out);
+}
+
+// #19-2: 旧中心里已有的 meta["dir:<change>"]（新版 JSON 和早于 a7409bf 的纯路径）在首次打开时一次性迁入 origins 并清掉。
+#[test]
+fn legacy_dir_meta_migrates_into_origins_and_clears_meta() {
+    let lab = Lab::new("origins-migrate");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w1, "f.txt", 2, "one");
+    lab.set_line(&w2, "f.txt", 8, "two");
+    lab.ok(&w1, &["publish"]);
+    lab.ok(&w2, &["publish"]);
+    let c1 = lab.change(&w1);
+    let c2 = lab.change(&w2);
+    let gitdir1 = lab.git(&w1, &["rev-parse", "--absolute-git-dir"]);
+    let gitdir2 = lab.git(&w2, &["rev-parse", "--absolute-git-dir"]);
+    let dir_id1 = std::fs::read_to_string(std::path::Path::new(&gitdir1).join("aigit-dir-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Simulate an old center: clear `origins` and insert both legacy `meta["dir:*"]` formats
+    // plus an orphan row for a nonexistent change.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM origins", []).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        rusqlite::params![
+            format!("dir:{c1}"),
+            json!({"dir": "worktrees/w1", "id": dir_id1}).to_string()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        rusqlite::params![format!("dir:{c2}"), gitdir2],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('dir:deadbeefdeadbeef', '{\"dir\":\"worktrees/missing\"}')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    // Any command triggers migration via `close_gone`; both open changes stay open while dirs exist.
+    lab.ok(&repo, &["ls"]);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let remaining_meta: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key LIKE 'dir:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let migrated_origins: i64 = db
+        .query_row("SELECT COUNT(*) FROM origins", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining_meta, 0, "legacy dir:* meta must be cleaned up");
+    assert_eq!(
+        migrated_origins, 2,
+        "only existing changes should migrate into origins"
+    );
+    drop(db);
+
+    // Removing both worktrees closes both migrated changes as `gone`.
+    for w in [&w1, &w2] {
+        lab.git(
+            &repo,
+            &["worktree", "remove", "--force", w.to_str().unwrap()],
+        );
+    }
+    for c in [&c1, &c2] {
+        let st = lab.request(json!({"op": "status", "change": c}));
+        assert_eq!(st.json["change"]["state"], "closed", "{}", st.out);
+        assert_eq!(st.json["change"]["close_reason"], "gone", "{}", st.out);
+    }
+}
+
+// #19-3: `aigit dirs` 对未传 `--title` 的改动显示中心标题（不为 null），且不把外部已关闭的改动报为进行中。
+#[test]
+fn dirs_shows_kernel_title_and_hides_externally_closed_changes() {
+    let lab = Lab::new("dirs-truth");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let change = lab.change(&w);
+
+    let row_of = |listed: &serde_json::Value| {
+        listed["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| std::path::Path::new(r["dir"].as_str().unwrap_or("")) == w)
+            .cloned()
+            .unwrap()
+    };
+
+    // Without `--title`, `aigit dirs` must still display the change's title from the center (`w1`).
+    let listed = lab.ok(&repo, &["dirs"]);
+    let row = row_of(&listed);
+    assert_eq!(row["change"], change.as_str(), "{row}");
+    assert_eq!(
+        row["title"], "w1",
+        "dirs must fill title from center when --title was not passed: {row}"
+    );
+
+    // After closing externally, `aigit dirs` must not claim the closed change is still active.
+    lab.ok(&repo, &["close", &change]);
+    let listed = lab.ok(&repo, &["dirs"]);
+    let row = row_of(&listed);
+    assert!(
+        row["change"].is_null(),
+        "dirs must not show externally closed change as active: {row}"
+    );
+    assert!(row["title"].is_null(), "{row}");
+}
