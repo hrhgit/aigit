@@ -162,6 +162,12 @@ fn broken_rule_is_reported_not_used() {
     let st = lab.status();
     assert_eq!(st["problems"], res["problems"]);
     assert!(st["rules"].as_array().unwrap().is_empty());
+    let alarms = st["alarms"].as_array().expect("top-level alarms");
+    assert_eq!(alarms.len(), 1, "{st}");
+    assert_eq!(alarms[0]["kind"], "config", "{st}");
+    assert_eq!(alarms[0]["text"], res["problems"][0], "{st}");
+    assert!(alarms[0]["since"].is_i64(), "{st}");
+    assert_eq!(st["held"], serde_json::json!([]), "{st}");
 }
 
 #[test]

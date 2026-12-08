@@ -511,20 +511,25 @@ fn run(
         }
         Cmd::Status { no_plugins } => {
             let store = center()?;
-            let mut wd = WorkDir::open(store, &dir)?;
-            let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
-            r["mirror"] = mirror::state(store)?;
-            if let Some(hook) = mainhook::status(store, &wd.root)? {
-                r["main_hook"] = hook;
-            }
-            // Only words for people: not being able to read them fails nothing.
-            let main = r["main"].as_str().map(str::to_string);
-            r["main_note"] = notes::on_main(store, main.as_deref())
-                .unwrap_or_else(|e| json!({"error": e.message}));
+            let (mut r, wd_root) = {
+                let mut wd = WorkDir::open(store, &dir)?;
+                let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
+                r["mirror"] = mirror::state(store)?;
+                if let Some(hook) = mainhook::status(store, &wd.root)? {
+                    r["main_hook"] = hook;
+                }
+                // Only words for people: not being able to read them fails nothing.
+                let main = r["main"].as_str().map(str::to_string);
+                r["main_note"] = notes::on_main(store, main.as_deref())
+                    .unwrap_or_else(|e| json!({"error": e.message}));
+                (r, wd.root.clone())
+            };
+            // Release the workdir lock before invoking plugins so any plugin
+            // inspecting this workdir cannot deadlock on it.
             r["plugins"] = if no_plugins || plugin_status::in_plugin_status() {
                 json!([])
             } else {
-                plugin_status::collect(store, &wd.root)?
+                plugin_status::collect(store, &wd_root)?
             };
             told(r, work_text)
         }

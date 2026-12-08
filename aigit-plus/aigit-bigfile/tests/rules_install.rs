@@ -72,6 +72,8 @@ fn install_and_uninstall_are_idempotent() {
     assert_eq!(off["changed"], false);
     let r = lab.bigfile(&["status", "--json"]);
     assert_eq!(r.json["installed"], false);
+    assert_eq!(r.json["alarms"], serde_json::json!([]));
+    assert!(r.json["held"].is_array());
     assert!(lab.bigfile(&["status"]).out.contains("没登记"));
     // `--json` 写在名字前面也交给插件。
     let r = lab.run(&lab.repo(), &["--json", "bigfile", "install"], None);

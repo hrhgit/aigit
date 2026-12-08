@@ -404,6 +404,20 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
         .map(|a| a["kind"].as_str().unwrap())
         .collect();
     assert_eq!(kinds, ["waiting"], "{status}");
+
+    // Top-level `alarms` and `held` align with the shared plugin status contract.
+    let full = scene.agent(&scene.repo, &["status", "--json"]);
+    assert_eq!(full["ok"], true, "{full}");
+    let top_alarms = full["alarms"].as_array().expect("top-level alarms");
+    assert_eq!(top_alarms.len(), 1, "{full}");
+    assert_eq!(top_alarms[0]["kind"], "waiting", "{full}");
+    assert!(top_alarms[0]["text"].is_string(), "{full}");
+    assert!(top_alarms[0]["since"].is_u64(), "{full}");
+    assert!(top_alarms[0]["dir"].is_string(), "{full}");
+    let top_held = full["held"].as_array().expect("top-level held");
+    assert_eq!(top_held.len(), 1, "{full}");
+    assert_eq!(top_held[0]["key"], "k", "{full}");
+
     // For people.
     let mut cmd = Command::new(common::bin_dir().join("aigit-agent"));
     cmd.arg("status").current_dir(&scene.repo);

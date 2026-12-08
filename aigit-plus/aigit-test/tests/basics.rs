@@ -36,7 +36,10 @@ fn install_uninstall_mode_off_and_jobs_env() {
     assert_eq!(r.json["installed"], true, "{}", r.out);
     assert_eq!(r.json["changed"], true, "{}", r.out);
     assert!(r.json.get("already").is_none(), "{}", r.out);
-    assert_eq!(lab.test_status()["installed"], true);
+    let st = lab.test_status();
+    assert_eq!(st["installed"], true);
+    assert!(st["alarms"].is_array(), "{st}");
+    assert!(st["held"].is_array(), "{st}");
 
     // Idempotent second install does not duplicate `aigit.onEvent` and reports changed=false.
     let r2 = lab.test_cmd(&["install", "--json"]);

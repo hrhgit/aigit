@@ -48,6 +48,8 @@ fn install_and_uninstall_only_touch_the_config() {
     let st = lab.status();
     assert_eq!(st["installed"], true);
     assert_eq!(st["merges"], 0);
+    assert_eq!(st["alarms"], serde_json::json!([]));
+    assert_eq!(st["held"], serde_json::json!([]));
 
     assert!(race(&lab, ("a", "b"), "f.txt").is_empty());
 

@@ -278,9 +278,14 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push("新消息：".to_string());
         lines.extend(news.into_iter().map(|l| format!("  {l}")));
     }
+    lines.extend(plugin_lines(&r["plugins"]));
+    lines.join("\n")
+}
+
+fn plugin_lines(plugins: &Value) -> Vec<String> {
     let mut alarm_lines = Vec::new();
     let mut err_lines = Vec::new();
-    for p in items(&r["plugins"]) {
+    for p in items(plugins) {
         let name = s(&p["name"]);
         if p["ok"] == false {
             err_lines.push(format!(
@@ -294,12 +299,13 @@ pub(crate) fn work_text(r: &Value) -> String {
             }
         }
     }
+    let mut out = Vec::new();
     if !alarm_lines.is_empty() {
-        lines.push("插件警报：".to_string());
-        lines.extend(alarm_lines);
+        out.push("插件警报：".to_string());
+        out.extend(alarm_lines);
     }
-    lines.extend(err_lines);
-    lines.join("\n")
+    out.extend(err_lines);
+    out
 }
 
 pub(crate) fn land_text(v: &Value) -> String {
