@@ -4,6 +4,7 @@ use super::report::report;
 use super::{Outcome, WorkDir, ask, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
+use aigit_core::names;
 use aigit_core::store::{Store, now};
 use serde_json::{Value, json};
 use std::fs;
@@ -25,6 +26,7 @@ impl WorkDir {
         base: &str,
         force: bool,
     ) -> Result<Option<String>> {
+        let (configured_machine, agent) = names::validate_local(&self.git)?;
         self.recall(store)?;
         if !force
             && self.state.last_tree.as_deref() == Some(tree)
@@ -42,6 +44,7 @@ impl WorkDir {
         }
         let change = self.state.change.clone().unwrap_or_default();
         let from = self.own(store, &change)?;
+        let stamp = names::resolve_stamp(store, configured_machine, agent)?;
         let title = self.title(store);
         let mut message = format!("{title}\n\nAigit-Change: {change}\n");
         // The version this one follows here: if the center loses some, the
@@ -49,6 +52,12 @@ impl WorkDir {
         if let Some(previous) = &self.state.last_version {
             message.push_str(&format!("Aigit-Previous: {previous}\n"));
         }
+        names::push_trailers(
+            &mut message,
+            Some(&stamp.machine_id),
+            Some(&stamp.machine),
+            stamp.agent.as_deref(),
+        );
         for (k, v) in &self.state.labels {
             message.push_str(&format!("Aigit-Label: {k}={v}\n"));
         }

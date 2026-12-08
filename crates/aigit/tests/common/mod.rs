@@ -76,6 +76,7 @@ impl Lab {
         // The plugins of this lab (`plugin`) are found, and nobody else's.
         c.env("PATH", test_path([self.root.join("bin")]));
         for k in [
+            "AIGIT_AGENT",
             "AIGIT_FAILPOINT",
             "AIGIT_HOOK",
             "AIGIT_NESTED",

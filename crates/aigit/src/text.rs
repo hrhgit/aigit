@@ -1,5 +1,6 @@
 //! Human-readable formatting for `aigit` command outputs.
 use crate::workdir::{self, items};
+use aigit_core::names::format_who;
 use serde_json::Value;
 
 /// One line for each item of the array `v`, or `none` when there are none.
@@ -40,9 +41,10 @@ fn conflict_line(c: &Value) -> String {
     if c["with"].is_null() {
         format!("和主干冲突：{}", paths(&c["paths"]))
     } else {
-        let (title, name) = (s(&c["title"]), s(&c["name"]));
+        let who = format_who(&c["who"], s(&c["name"]));
+        let title = s(&c["title"]);
         format!(
-            "和改动 {} “{title}”（{name}）冲突：{}",
+            "和 {who} 的改动冲突（{} “{title}”）：{}",
             short(&c["with"]),
             paths(&c["paths"])
         )
@@ -78,8 +80,12 @@ pub(crate) fn entry_line(e: &Value) -> String {
 }
 
 pub(crate) fn change_line(c: &Value) -> String {
-    let (id, name, title) = (short(&c["id"]), s(&c["name"]), s(&c["title"]));
-    let mut line = format!("{id}  {} 版  {name}  {title}", c["versions"]);
+    let (id, who, title) = (
+        short(&c["id"]),
+        format_who(&c["who"], s(&c["name"])),
+        s(&c["title"]),
+    );
+    let mut line = format!("{id}  {} 版  {who}  {title}", c["versions"]);
     if c["state"] != "open" {
         line.push_str("  [已关闭]");
     }
@@ -93,11 +99,26 @@ pub(crate) fn event_line(e: &Value) -> String {
     let d = &e["data"];
     let (n, sh) = (&d["entry"], |key: &str| short(&d[key]));
     let what = match s(&e["kind"]) {
-        "opened" => format!("新改动 “{}”（{}）", s(&d["title"]), s(&d["name"])),
+        "opened" => format!(
+            "新改动 “{}”（{}）",
+            s(&d["title"]),
+            format_who(&d["who"], s(&d["name"]))
+        ),
         "version" => format!("第 {} 版 {}", d["seq"], sh("version")),
         "conflict_found" if d["with"].is_null() => format!("和主干冲突：{}", paths(&d["paths"])),
+        "conflict_found" if d["with_who"].is_object() => format!(
+            "和 {} 的改动冲突（{}）：{}",
+            format_who(&d["with_who"], ""),
+            sh("with"),
+            paths(&d["paths"])
+        ),
         "conflict_found" => format!("和改动 {} 冲突：{}", sh("with"), paths(&d["paths"])),
         "conflict_cleared" if d["with"].is_null() => "和主干的冲突没有了".to_string(),
+        "conflict_cleared" if d["with_who"].is_object() => format!(
+            "和 {} 的改动（{}）的冲突没有了",
+            format_who(&d["with_who"], ""),
+            sh("with")
+        ),
         "conflict_cleared" => format!("和改动 {} 的冲突没有了", sh("with")),
         "enqueued" if !d["to"].is_null() => format!("请求把主干退回到 {}（第 {n} 号）", sh("to")),
         "enqueued" if !d["reverts"].is_null() => {
@@ -293,19 +314,27 @@ pub(crate) fn waiting_text(e: &Value) -> String {
 
 pub(crate) fn show_text(r: &Value) -> String {
     let c = &r["change"];
-    let (id, title, name) = (s(&c["id"]), s(&c["title"]), s(&c["name"]));
+    let (id, title, who) = (
+        s(&c["id"]),
+        s(&c["title"]),
+        format_who(&c["who"], s(&c["name"])),
+    );
     let state = if c["state"] == "open" {
         "进行中"
     } else {
         "已关闭"
     };
-    let mut lines = vec![format!("改动 {id}  “{title}”  {name}  {state}")];
+    let mut lines = vec![format!("改动 {id}  “{title}”  {who}  {state}")];
     for v in items(&r["all_versions"]) {
         let landed = items(&r["landed"]).any(|l| l["version"] == v["commit"]);
         let landed = if landed { "  [已落地]" } else { "" };
-        let (commit, base, name) = (s(&v["commit"]), short(&v["base"]), s(&v["name"]));
+        let (commit, base, who) = (
+            s(&v["commit"]),
+            short(&v["base"]),
+            format_who(&v["who"], s(&v["name"])),
+        );
         lines.push(format!(
-            "  第 {} 版  {commit}  基线 {base}  {name}{landed}",
+            "  第 {} 版  {commit}  基线 {base}  {who}{landed}",
             v["seq"]
         ));
     }

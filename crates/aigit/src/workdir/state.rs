@@ -56,27 +56,12 @@ fn dir_id(gitdir: &Path) -> Option<String> {
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
-/// In the center's notes: the id of this machine, made the first time a
-/// directory here publishes. Says which machine a change's directory is on
-/// (`publish`'s `dir`), so that only that machine tells whether it is gone.
-const MACHINE: &str = "machine";
-
-/// This machine's id (`MACHINE`), made if there is none yet.
-pub(super) fn machine(store: &Store) -> Result<String> {
-    if let Some(id) = store.meta(MACHINE)? {
-        return Ok(id);
-    }
-    let id = store.new_id()?;
-    store.write(|db| aigit_core::store::meta_new(db, MACHINE, &id).map(|_| ()))?;
-    Ok(store.meta(MACHINE)?.unwrap_or(id))
-}
-
 /// Whether the work directory a change was published from (`dir` of `show`,
 /// as `own` said it) is gone: git no longer has it, the one there now is a
 /// later one of the same name, or its files are not there. `None`: it is
 /// on another machine, or nothing says where it was.
 fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
-    let ours = store.meta(MACHINE).ok().flatten()?;
+    let ours = store.meta(aigit_core::names::MACHINE_META).ok().flatten()?;
     if dir["machine"].as_str() != Some(ours.as_str()) {
         return None;
     }
@@ -264,7 +249,7 @@ impl WorkDir {
             Err(_) => self.gitdir.to_string_lossy().into_owned(),
         };
         let from = json!({
-            "machine": machine(store)?, "path": self.root.to_string_lossy(),
+            "machine": store.machine_id()?, "path": self.root.to_string_lossy(),
             "git_dir": dir, "id": id,
         });
         let note = json!({"dir": dir, "id": id}).to_string();
