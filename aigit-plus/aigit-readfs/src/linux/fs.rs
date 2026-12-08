@@ -21,6 +21,10 @@ use std::time::{Duration, UNIX_EPOCH};
 /// 内核缓存属性和名字多久。改动都经过这一层，缓存不会和原目录对不上；
 /// 别人绕开挂载点直接改原目录时，最多晚这么久看到。
 pub const TTL: Duration = Duration::from_secs(1);
+/// 写时复制时缓存多久：下层只读，上层只经挂载点改，换下层时逐个路径通知内核丢掉
+/// （`control.rs`），缓存不会对不上，可以留得久。整个目录扫一遍（`git status`、aigit 记
+/// 快照）就不用每次都经这一层到用户态转一圈。代价是 `stat` 这类只在内核问到时才记一笔。
+pub const COW_TTL: Duration = Duration::from_secs(60);
 
 pub struct DirEntry {
     pub ino: u64,
@@ -37,6 +41,8 @@ pub struct OpenFile {
 }
 
 pub struct Fs {
+    /// 回给内核的缓存时长：照穿是 `TTL`，写时复制是 `COW_TTL`。
+    pub ttl: Duration,
     pub layers: Arc<Layers>,
     pub nodes: Arc<Nodes>,
     pub files: Mutex<HashMap<u64, OpenFile>>,
@@ -83,6 +89,7 @@ pub fn check_rc(rc: libc::c_int) -> Res<()> {
 impl Fs {
     pub fn new(layers: Layers, rec: Arc<Recorder>) -> Self {
         Self {
+            ttl: if layers.is_cow() { COW_TTL } else { TTL },
             layers: Arc::new(layers),
             nodes: Arc::new(Nodes::default()),
             files: Mutex::default(),
@@ -122,7 +129,7 @@ impl Fs {
             Ok((_, meta)) => {
                 let ino = self.nodes.lookup(rel);
                 match Self::attr(ino, &meta) {
-                    Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+                    Ok(attr) => reply.entry(&self.ttl, &attr, Generation(0)),
                     Err(e) => reply.error(e),
                 }
             }

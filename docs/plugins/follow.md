@@ -1,6 +1,6 @@
 # 替 aigit 写文件：`aigit.followCommand`
 
-主干的新内容自动并进一个工作目录时（`../core/workdir.md` 的“工作目录跟着主干”），平时是 aigit 自己写文件。有的目录 aigit 不该自己写：写时复制的目录（写进去的每个文件都会被复制到上层，见 `../plus/cow.md`）、文件在别的机器上或容器里的目录。给这样的目录配一个程序，写文件这一步交给它；什么时候并、能不能并，还是 aigit 判断。
+主干的新内容自动并进一个工作目录时（`../core/workdir.md` 的“工作目录跟着主干”），平时是 aigit 自己写文件。有的目录 aigit 不该自己写：写时复制的目录（写进去的每个文件都会被复制到上层，见 `../plus/cow/README.md`）、文件在别的机器上或容器里的目录。给这样的目录配一个程序，写文件这一步交给它；什么时候并、能不能并，还是 aigit 判断。
 
 ```sh
 git config extensions.worktreeConfig true            # 一个仓库开一次（git 的 worktree 配置）
@@ -43,7 +43,7 @@ git -C <目录> config --worktree aigit.followCommand 'aigit-readfs cow follow -
 
 ## 做没做完，看文件
 
-退出码 0 是“做完了”，别的是“没做”；标准输出、标准错误 aigit 只拿来写进日志。但结果不按它说的算，按文件算：程序结束以后（不管说成没说成、出错、超时），aigit 记一次快照，看 `paths` 上的文件是不是都已经是 `tree` 里的样子。
+退出码 0 是“做完了”，别的是“没做”；标准输出、标准错误 aigit 只拿来写进日志。但结果不按它说的算，按文件算：程序结束以后（不管说成没说成、出错、超时），aigit 重读 `paths` 上的文件（只读这些，叫之前刚把整个目录读过），看它们是不是都已经是 `tree` 里的样子。
 
 - 都是：算并上了。aigit 把 HEAD 挪到新主干（自己提交过的接一个合并提交）、对齐 git 的索引（没变的文件留着原来的文件信息，不用重读）、记下 `caught_up_from`，和自己写完文件以后一样。
 - 不都是：算没并成，别的都不动，等主干下一次动再叫。写了一半的那些路径，在 aigit 看来就是这个目录自己的修改，恰好和主干改得一样，不挡路（`../core/workdir.md`），下次只叫它写剩下的。
@@ -55,4 +55,4 @@ git -C <目录> config --worktree aigit.followCommand 'aigit-readfs cow follow -
 - 要快：aigit 一个一个目录地走，慢的程序拖着后面的目录。
 - 可以再叫一次：同一份输入可能来第二次（上次被杀了）。已经是 `tree` 样子的路径再写一遍也得对。
 - 别的路径别碰：程序动了别的路径，那些改动在 aigit 看来就是这个目录自己改的。
-- `aigit-readfs cow follow` 是一个现成的例子（`../plus/cow.md`）。
+- `aigit-readfs cow follow` 是一个现成的例子（`../plus/cow/follow.md`）。

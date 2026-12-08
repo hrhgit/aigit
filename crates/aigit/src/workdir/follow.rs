@@ -95,7 +95,8 @@ impl WorkDir {
         let ran = hook::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
         let said = ran.failure(limit, 400);
-        let done = self.settle_follow(store, note_main_branch)?;
+        // Only `paths` were for it to write: only they are read again.
+        let done = self.settle(store, note_main_branch, Some(&paths))?;
         let shown = self.root.display();
         match (said, done) {
             (Some(why), false) => eprintln!("aigit: {KEY} 没有把主干并进 {shown}：{why}"),
@@ -118,10 +119,24 @@ impl WorkDir {
     /// takes it from there (paths already written count as the same edit on
     /// both sides). Returns whether main was brought in.
     pub(super) fn settle_follow(&mut self, store: &Store, note_main_branch: bool) -> Result<bool> {
+        self.settle(store, note_main_branch, None)
+    }
+
+    /// `settle_follow`; `named`: the files were read in full just before the
+    /// program ran, and only these can have changed since.
+    fn settle(
+        &mut self,
+        store: &Store,
+        note_main_branch: bool,
+        named: Option<&[String]>,
+    ) -> Result<bool> {
         let Some(run) = self.state.following.clone() else {
             return Ok(false);
         };
-        let now = self.snapshot()?;
+        let now = match named {
+            Some(paths) => self.snapshot_named(paths)?,
+            None => self.snapshot()?,
+        };
         let paths: HashSet<String> = store
             .git
             .changed_paths(&run.from, &run.to)?

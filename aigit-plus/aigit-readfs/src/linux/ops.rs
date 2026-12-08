@@ -1,6 +1,6 @@
 //! 内核的每种请求：照原样转给原目录里的同一个路径，顺手记一笔。
 
-use super::fs::{Fs, TTL, check_rc, cstr, errno};
+use super::fs::{Fs, check_rc, cstr, errno};
 use crate::record::Kind;
 use fuser::{
     Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -52,7 +52,7 @@ impl Filesystem for Fs {
                 }
                 let ino = self.nodes.lookup(&rel);
                 answer!(reply, Self::attr(ino, &meta), |a| reply.entry(
-                    &TTL,
+                    &self.ttl,
                     &a,
                     Generation(0)
                 ));
@@ -93,7 +93,7 @@ impl Filesystem for Fs {
             self.rec.note(Kind::Stat, r);
         }
         answer!(reply, meta.and_then(|m| Self::attr(ino.0, &m)), |a| reply
-            .attr(&TTL, &a));
+            .attr(&self.ttl, &a));
     }
 
     fn setattr(
@@ -116,7 +116,7 @@ impl Filesystem for Fs {
         reply: ReplyAttr,
     ) {
         let res = self.do_setattr(ino, mode, uid, gid, size, atime, mtime, fh);
-        answer!(reply, res, |a| reply.attr(&TTL, &a));
+        answer!(reply, res, |a| reply.attr(&self.ttl, &a));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -496,7 +496,7 @@ impl Filesystem for Fs {
             Ok((attr, self.keep_file(INodeNo(ino), file, on_upper)))
         })();
         answer!(reply, res, |(attr, fh)| reply.created(
-            &TTL,
+            &self.ttl,
             &attr,
             Generation(0),
             fh,

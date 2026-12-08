@@ -1,4 +1,4 @@
-//! 写时复制挂着的时候收命令：换下层（`docs/plus/cow.md`“跟主干”）。
+//! 写时复制挂着的时候收命令：换下层（`docs/plus/cow/follow.md`）。
 //!
 //! 挂着的进程在每个用户自己的挂载点目录里开一个 Unix 套接字（`slots::control_path`），
 //! 一个连接一问一答，各一行 JSON。换的时候拿着层的写锁换，放开锁以后才让内核丢掉
@@ -98,7 +98,7 @@ fn swap(req: &Value, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Res
         .collect();
     let swapped = crate::cow::swap_in(layers, &lower, old.as_deref(), &paths)?;
     let swap_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let invalidated = invalidate(&paths, nodes, notifier);
+    let invalidated = invalidate(&paths, layers, nodes, notifier);
     Ok(json!({
         "ok": true, "mounted": true, "lower": lower.display().to_string(),
         "dropped": swapped.dropped, "unwhited": swapped.unwhited,
@@ -107,13 +107,26 @@ fn swap(req: &Value, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Res
     }))
 }
 
-/// 让内核丢掉 `paths` 和它们上面各级目录的缓存（名字、属性、页缓存）。只通知内核认得的
-/// 编号；没发过号的路径内核也没缓存。内核说不认得的（已经忘了）不算错。返回通知了几条。
-fn invalidate(paths: &[PathBuf], nodes: &Nodes, notifier: &Notifier) -> usize {
+/// 让内核丢掉 `paths` 的缓存（名字、属性、页缓存），和它们上面各级目录的属性。上面的
+/// 目录还在的不丢它的名字：丢掉一个目录的名字，内核会把它下面所有的名字一起丢掉，下一次
+/// 扫整个目录就全要重新问一遍。只通知内核认得的编号；没发过号的路径内核也没缓存。内核说
+/// 不认得的（已经忘了）不算错。返回通知了几条。
+fn invalidate(paths: &[PathBuf], layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> usize {
     let mut inodes = BTreeSet::new();
     let mut entries = BTreeSet::new();
     for rel in paths {
-        for at in rel.ancestors().filter(|a| !a.as_os_str().is_empty()) {
+        for (depth, at) in rel
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .enumerate()
+        {
+            if let Some(ino) = nodes.known(at) {
+                inodes.insert(ino);
+            }
+            // 路径自己，和换完不在了的上级目录。
+            if depth > 0 && layers.locate(at).is_ok() {
+                continue;
+            }
             let parent = at.parent().unwrap_or(Path::new(""));
             let parent_ino = if parent.as_os_str().is_empty() {
                 Some(ROOT)
@@ -122,9 +135,6 @@ fn invalidate(paths: &[PathBuf], nodes: &Nodes, notifier: &Notifier) -> usize {
             };
             if let (Some(ino), Some(name)) = (parent_ino, at.file_name()) {
                 entries.insert((ino, name.to_os_string()));
-                inodes.insert(ino);
-            }
-            if let Some(ino) = nodes.known(at) {
                 inodes.insert(ino);
             }
         }

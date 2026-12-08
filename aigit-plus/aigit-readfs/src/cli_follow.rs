@@ -1,5 +1,5 @@
 //! `aigit-readfs cow lower|swap|follow|init`：按提交建下层、换下层、替 aigit 跟主干、
-//! 把一个层建成 git 工作树（`docs/plus/cow.md`“跟主干”）。
+//! 把一个层建成 git 工作树（`docs/plus/cow/follow.md`）。
 
 use crate::fail;
 use aigit_plugin_kit::git;
@@ -135,6 +135,13 @@ fn init_inner(ask: &Init) -> Result<Value> {
         ));
     }
     // 挂上之前挂载点是个空目录：git 在那里建工作树，只写一个 `.git` 文件，挪进上层。
+    if std::fs::read_dir(&at).is_ok_and(|mut dir| dir.next().is_some()) {
+        let why = format!(
+            "挂载点 {} 不是空的：层还挂着，或者有别的东西留在那里",
+            at.display()
+        );
+        return Err(Error::new("busy", why));
+    }
     std::fs::create_dir_all(&at).map_err(|e| Error::new("io", format!("{}：{e}", at.display())))?;
     let at_text = at.display().to_string();
     let run = |cwd: &Path, args: &[&str]| -> Result<String> {

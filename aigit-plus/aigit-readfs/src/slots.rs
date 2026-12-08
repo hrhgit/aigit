@@ -78,7 +78,7 @@ pub fn first_mountpoint(base: &Path, source: &Path) -> PathBuf {
     base.join(format!("{}-{:016x}-0", name_of(source), fnv(source)))
 }
 
-/// 挂着写时复制层 `layer` 的进程收命令的地方（换下层，见 `docs/plus/cow.md`）。
+/// 挂着写时复制层 `layer` 的进程收命令的地方（换下层，见 `docs/plus/cow/`）。
 /// 只用编号、不用名字：套接字的路径有长度上限。
 pub fn control_path(base: &Path, layer: &Path) -> PathBuf {
     base.join(format!("{:016x}.ctl", fnv(layer)))

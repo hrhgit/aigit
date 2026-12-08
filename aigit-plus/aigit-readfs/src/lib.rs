@@ -2,7 +2,7 @@
 //!
 //! 把一个目录原样挂到一个临时挂载点，读写都照穿到原目录，只记下经过挂载点碰过哪些文件
 //! （见 [`Record`]）。它是 aigit-test 运行时读集的来源，也是写时复制工作目录的底层
-//! （见 `docs/plus/readfs.md`、`docs/plus/cow.md`）。
+//! （见 `docs/plus/readfs.md`、`docs/plus/cow/`）。
 //!
 //! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 挂的时候报 `unsupported`。

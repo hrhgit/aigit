@@ -1,6 +1,6 @@
 # aigit-readfs：透明的读文件记录层
 
-把一个目录原样挂到一个临时挂载点，在挂载点里读写都照穿到原目录，只记下碰过哪些文件。它是写时复制工作目录的第一步（见 `../ideas.md`），第二步的分层和写时复制也做在它上面（`aigit-readfs cow`，见 `cow.md`）；它也是 `aigit-test` 运行时读集的来源（见 `test.md` 的“自动分块”，已接上）。
+把一个目录原样挂到一个临时挂载点，在挂载点里读写都照穿到原目录，只记下碰过哪些文件。它是写时复制工作目录的第一步（见 `../ideas.md`），第二步的分层和写时复制也做在它上面（`aigit-readfs cow`，见 `cow/README.md`）；它也是 `aigit-test` 运行时读集的来源（见 `test.md` 的“自动分块”，已接上）。
 
 先只做 Linux（FUSE）。代码在 `aigit-plus/aigit-readfs`：一个库，一个命令 `aigit-readfs`。它不依赖内核，也不经 aigit 调用，是谁都能用的独立程序。
 
@@ -43,7 +43,7 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 
 另外两条：`aigit-readfs check` 看这台机器能不能挂；`aigit-readfs clean` 卸掉被杀掉的进程留下的挂载点（写时复制的挂载点也一样清）。
 
-**写时复制。** `aigit-readfs cow run|mount|status` 把一个层目录叠在一个只读的下层上挂出来：输出统一用 `lower` 和 `layer`（`cow run` 环境给 `AIGIT_READFS_LOWER`、`AIGIT_READFS_LAYER`，不混用 `source`），`cow status` 报告互不相交的 `changed`、`deleted`、`opaque`，详见 `cow.md`。
+**写时复制。** `aigit-readfs cow run|mount|status` 把一个层目录叠在一个只读的下层上挂出来：输出统一用 `lower` 和 `layer`（`cow run` 环境给 `AIGIT_READFS_LOWER`、`AIGIT_READFS_LAYER`，不混用 `source`），`cow status` 报告互不相交的 `changed`、`deleted`、`opaque`，详见 `cow/README.md`。
 
 **库。** `Mount::new(目录)` 挂上（写时复制用 `Mount::cow(下层, 层目录)`），`mountpoint()` 是挂载点，`lower()` 和 `layer()` 给出写时复制的下层与层目录，`record()` 随时拿到目前为止的记录（不用卸载），`unmount()` 卸载并交出记录；丢掉 `Mount` 也会卸载。`check()`、`clean_stale()` 和命令的两条一样。
 
@@ -51,7 +51,7 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 
 - **照穿。** 每个请求照原样转给原目录里的同一个路径：读、写、建、删、改名（包括 `RENAME_NOREPLACE`、`RENAME_EXCHANGE`）、硬链接、符号链接、权限、属主、时间、截断、`fallocate`、`fsync`、`statfs`。新建的文件按调用方的 umask 定权限。mmap 照常能用（读写都试过）；`O_APPEND`、`O_TRUNC` 照传。
 - **编号。** 挂载点里的 inode 号是这一层按路径发的，改名时跟着走，删掉以后打开着的文件照样能读写和改属性（`ftruncate`/`fchmod`/`futimens`/`fchown`）。仅经 `readdir` 预分配、尚未被内核 `lookup` 的提示节点（`lookups == 0`）受上限约束并按 LRU 淘汰，避免长时挂载或大目录扫描内存无界膨胀。这张表和系统无关（`nodes.rs`）。
-- **挂载点放哪。** 每个用户一个目录 `$TMPDIR/aigit-readfs-<uid>/`（只有自己能进，建好后规范化路径，`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上），挂载点叫 `<目录名>-<路径的哈希>-<号>`。同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变：cargo 不会因为路径变了就重编，可编进程序里的绝对路径（`CARGO_MANIFEST_DIR`）还是上次的挂载点，上次的已经卸掉了，用到它的测试就会失败（见 `cow.md` 的“量到的”）。同一个目录同时挂几次，号往上加。
+- **挂载点放哪。** 每个用户一个目录 `$TMPDIR/aigit-readfs-<uid>/`（只有自己能进，建好后规范化路径，`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上），挂载点叫 `<目录名>-<路径的哈希>-<号>`。同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变：cargo 不会因为路径变了就重编，可编进程序里的绝对路径（`CARGO_MANIFEST_DIR`）还是上次的挂载点，上次的已经卸掉了，用到它的测试就会失败（见 `cow/README.md` 的“量到的”）。同一个目录同时挂几次，号往上加。
 - **被杀之后。** 每个挂载点旁边有一个 `.lock` 文件，挂着的进程一直锁着它（正常卸载丢锁时显式 `unlock()`，不被同进程未完成 `execve` 的子进程拖住），进程怎么死的锁都由系统放掉。清理残留时单次读 `/proc/self/mountinfo` 筛出基目录下的已挂路径，逐个先持 `.clean.lock` 再抢 `.lock`（先放 `.lock` 再放 `.clean.lock`），拿得到锁、却还挂着的就懒卸载掉（`fusermount3 -u -z`）；并发 `clean` 会等卸载完成，并发挂载也会等清理结束再抢槽位，不会把正在清理的残留误判成活挂载而跳过 `-0`。没用 FUSE 自带的 `auto_unmount`：它要 `allow_other`，普通用户得先改 `/etc/fuse.conf`。
 - **信号与退出。** 挂载前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 由独立线程接收：子进程启动前就收到信号则直接跳过启动并干净卸载；非交互终端运行时为子命令建独立进程组，收到信号向整个进程组转发（宽限期内继续转发后续信号，2 秒仍未退出补发 `SIGKILL`），避免孙进程成孤儿占住挂载点。
 - **卸不干净。** 命令主动留在后台的进程还在用挂载点时，正常卸载会失败，改成懒卸载：挂载点马上从路径上拿掉，那些进程用完再真正断开。这时 `lazy_unmount` 为真，记录截到卸载这一刻。
@@ -62,7 +62,7 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 
 详细的数在 `performance/readfs.md`。本仓库上：
 
-- **构建产物目录必须放在挂载点外面**（如 Rust 用 `CARGO_TARGET_DIR` 指定到挂载点外的目录，其他语言同理）。产物目录留在挂载点里时，编译中间文件与测试进程反复起停的每次读写、查属性、建删临时文件都要经 FUSE 到用户态转一圈：本仓库实测 `target/` 留在挂载点里跑 `cargo test` 慢约 2.2 倍（见 `test.md`；写时复制时还会把几 GB 产物写进上层，见 `cow.md`）。把产物目录挪到挂载点外后，`cargo build`、`cargo test` 与不挂基本分不出差别，工作区源码仍经过挂载点被正常记入读集。
+- **构建产物目录必须放在挂载点外面**（如 Rust 用 `CARGO_TARGET_DIR` 指定到挂载点外的目录，其他语言同理）。产物目录留在挂载点里时，编译中间文件与测试进程反复起停的每次读写、查属性、建删临时文件都要经 FUSE 到用户态转一圈：本仓库实测 `target/` 留在挂载点里跑 `cargo test` 慢约 2.2 倍（见 `test.md`；写时复制时还会把几 GB 产物写进上层，见 `cow/README.md`）。把产物目录挪到挂载点外后，`cargo build`、`cargo test` 与不挂基本分不出差别，工作区源码仍经过挂载点被正常记入读集。
 - 小操作多的命令慢得明显：`git status` 从 0.02 秒到 0.2 秒，把 403 个文件全读一遍从 0.01 秒到 0.17 秒。每个文件第一次打开、查属性都要到用户态转一圈。
 - 每次挂载的固定开销 20–40 毫秒。
 
@@ -79,4 +79,4 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 ## 以后
 
 - **接 `aigit-test`（已做）。** 不编进这个库，只经命令：每块测试用 `aigit-readfs run --dir <测试目录> --out <json>` 跑；读集取 `read`、`stat` 和 `missing`，并进这块以前的读集。`check` 不过就只用依赖图加手写的块。同一个目录总挂到同一个地方，构建缓存一直有效；经挂载跑本仓库的 `cargo test` 慢约 2.2 倍，见 `test.md`。
-- **写时复制（`aigit-readfs cow run|mount|status`，已做）。** 见 `cow.md`：路径落到哪一层由 `layers.rs` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。不卸载换下层（跟主干）还没做，要让内核丢掉缓存，见 `cow.md` 的最后一节。
+- **写时复制（`aigit-readfs cow run|mount|status`，已做）。** 见 `cow/README.md`：路径落到哪一层由 `layers.rs` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。不卸载换下层（跟主干）也做了：按提交建下层、挂着换、只让内核丢掉改到的路径，配成 `aigit.followCommand` 跟着主干走，见 `cow/follow.md`。

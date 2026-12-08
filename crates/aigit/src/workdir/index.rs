@@ -242,6 +242,27 @@ impl WorkDir {
         self.git.write_tree(&index)
     }
 
+    /// The same, when only `paths` can have changed since the last one (a
+    /// program from outside was asked to write just these, `follow.rs`):
+    /// only they are read again. A full one if git will not.
+    pub(super) fn snapshot_named(&mut self, paths: &[String]) -> Result<String> {
+        self.clear_index_snapshot()?;
+        let index = self.private_index()?;
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
+        let add = [
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        if self.git.exec_input(&add, &env, Some(&input))?.code != 0 {
+            return self.snapshot();
+        }
+        self.git.write_tree(&index)
+    }
+
     /// The commit on main that the files are based on.
     pub(super) fn base(&mut self, store: &Store) -> Result<String> {
         let head = self.head()?;
