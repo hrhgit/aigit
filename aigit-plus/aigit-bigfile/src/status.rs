@@ -138,6 +138,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         "conflicts": total,
         "inserts": inserts,
         "files": rows,
+        "alarms": [],
         "held": held,
         "recovered": state.recovered,
     }))
