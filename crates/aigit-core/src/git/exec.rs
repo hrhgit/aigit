@@ -84,15 +84,34 @@ impl Git {
         let mut child = c
             .spawn()
             .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
-        if let Some(bytes) = stdin {
-            let mut pipe = child.stdin.take().expect("stdin was piped");
-            if let Err(e) = pipe.write_all(bytes)
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(e.into());
-            }
+        let (out, write_err) = std::thread::scope(|scope| {
+            let writer = match stdin {
+                Some(bytes) => {
+                    let mut pipe = child.stdin.take().expect("stdin was piped");
+                    match std::thread::Builder::new()
+                        .spawn_scoped(scope, move || pipe.write_all(bytes))
+                    {
+                        Ok(handle) => Some(handle),
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return (Err(e), None);
+                        }
+                    }
+                }
+                None => None,
+            };
+            let out = child.wait_with_output();
+            let write_err = writer.and_then(|handle| match handle.join() {
+                Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Some(e),
+                _ => None,
+            });
+            (out, write_err)
+        });
+        let out = out?;
+        if let Some(e) = write_err {
+            return Err(e.into());
         }
-        let out = child.wait_with_output()?;
         let (stdout, text) = match String::from_utf8(out.stdout) {
             Ok(text) => (text, true),
             Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),

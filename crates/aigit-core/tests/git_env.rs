@@ -320,3 +320,39 @@ fn repositories_out_of_the_ordinary_are_left_to_git() {
     }
     assert!(made > 0, "this git makes neither kind");
 }
+
+// 大量输入同时产生大量输出时（超过管道缓冲），exec_input 并发读写不死锁。
+#[test]
+fn exec_input_streams_large_stdin_and_stdout_without_deadlock() {
+    let repo = Repo::new("exec-input-pipe");
+    fs::write(repo.dir().join(".gitignore"), "ignored/\n").unwrap();
+    let count = 3_000usize;
+    let mut input = Vec::with_capacity(count * 110);
+    for i in 0..count {
+        let path = format!("ignored/{:0>80}/file_{i:04}.tmp", "a");
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    assert!(input.len() > 256 * 1024);
+
+    let dir = repo.dir();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let bytes = input.clone();
+    std::thread::spawn(move || {
+        let git = Git::new(dir.join(".git")).only_git().at(&dir);
+        let res = git.exec_input(&["check-ignore", "--stdin", "-z"], &[], Some(&bytes));
+        let _ = tx.send(res);
+    });
+    let out = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("exec_input deadlocked on large stdin/stdout")
+        .unwrap();
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout.as_bytes(), input.as_slice());
+
+    // Early exit without draining stdin hits BrokenPipe and still returns cleanly.
+    let git = repo.open(How::Program).at(&repo.dir());
+    let early = git.exec_input(&["--version"], &[], Some(&input)).unwrap();
+    assert_eq!(early.code, 0);
+}
+
