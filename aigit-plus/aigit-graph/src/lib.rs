@@ -4,6 +4,7 @@
 //! 按 git blob 号加解析器版本缓存在 `<AIGIT_DIR>/graph/`，同时提供库接口和 `aigit graph` 命令。
 //! 设计见 `docs/plus/graph.md`。
 
+mod analyze;
 pub mod cache;
 pub mod git;
 pub mod graph;

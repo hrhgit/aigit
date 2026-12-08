@@ -1,23 +1,19 @@
-//! 建图：从 git 提交拼出整棵树的依赖图，按 `<AIGIT_DIR>/graph/` 缓存复用未变 blob，
-//! 支持增量更新与多线程并行解析。
+//! 建图：从 git 提交拼出整棵树的依赖图，优先命中 `<AIGIT_DIR>/graph/v<N>/trees/` 整树快照或从最近快照
+//! 按 `git diff-tree` 增量更新，并维护写时复制分层倒排索引。
 
 use crate::Result;
+use crate::analyze::{analyze_entries, summarize_files};
 use crate::cache;
 use crate::git::{Repo, TreeEntry, is_full_oid};
 use crate::index::LayeredIndex;
 use crate::model::{BuildStats, FileGraph, Lang, normalize_path};
-use crate::parse::{self, FileAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
-use tree_sitter::Parser;
 
-/// 单次 `git cat-file --batch` 最多一起读多少个 blob，控制峰值内存。
-const BLOB_CHUNK: usize = 2048;
-
-type BlobKey = (String, Lang);
-type AnalysisMap = HashMap<BlobKey, FileAnalysis>;
-type CacheShardResult = (Vec<(BlobKey, FileAnalysis)>, Vec<BlobKey>);
+/// 增量建图时最多尝试的最近快照候选数（防止旧树对象被 git GC 或损坏文件拖慢回退）。
+const MAX_SNAPSHOT_CANDIDATES: usize = 4;
+/// 增量建图单次变动不超过该阈值时，同时把变动 blob 写入单文件缓存供后续 `Graph::update` 复用。
+const MAX_DELTA_BLOB_CACHE_WRITES: usize = 256;
 
 /// 建图选项。
 #[derive(Debug, Clone)]
@@ -67,14 +63,36 @@ impl Graph {
     }
 
     /// 供已拿到 `(commit, tree)` 的调用方直接建图，避免二次调用 git 解析修订号。
+    ///
+    /// 顺序：
+    /// 1. 目标树快照精确命中 -> 一次顺序读直接返回；
+    /// 2. 命中最近的基准树快照 -> `git diff-tree` 增量更新并落新树快照；
+    /// 3. 全量 `ls-tree` 建图并落单份整树快照（不再把全仓库几万个文件散写为每文件 JSON）。
     pub(crate) fn build_resolved(
         repo: &Repo,
         commit: String,
         tree: String,
         opts: &BuildOptions,
     ) -> Result<Self> {
+        let cache_dir = repo.cache_dir();
+        if let Some(files) = cache::read_snapshot(cache_dir, &tree, opts.parser_version) {
+            let mut stats = summarize_files(&files);
+            stats.cache_hits = files.values().filter(|f| f.lang.is_some()).count();
+            stats.snapshot_hit = true;
+            return Ok(Self::from_files(commit, opts.parser_version, files, stats));
+        }
+
+        if let Some(graph) = try_build_from_nearest_snapshot(repo, &commit, &tree, opts)? {
+            return Ok(graph);
+        }
+
         let entries = repo.ls_tree(&tree)?;
-        let (files, stats) = analyze_entries(repo, &entries, opts)?;
+        let (files, stats) = analyze_entries(repo, &entries, opts, false)?;
+        if cache::write_snapshot(cache_dir, &tree, opts.parser_version, &files).is_ok() {
+            cache::maybe_gc_with(cache_dir, opts.parser_version, None, || {
+                repo.cache_policy().unwrap_or_default()
+            });
+        }
         Ok(Self::from_files(commit, opts.parser_version, files, stats))
     }
 
@@ -94,7 +112,7 @@ impl Graph {
         self.update_with(repo, new_commit, &BuildOptions::default())
     }
 
-    /// 带选项增量更新（保留原图不变，未变文件与未触及倒排桶通过 `Arc` 共享）。
+    /// 带选项增量更新（保留原图不变，未变文件与基底倒排表通过 `Arc` 共享）。
     pub fn update_with(&self, repo: &Repo, new_commit: &str, opts: &BuildOptions) -> Result<Self> {
         let mut next = self.clone();
         next.update_in_place_with(repo, new_commit, opts)?;
@@ -129,6 +147,8 @@ impl Graph {
             self.stats.cache_hits = 0;
             self.stats.cache_misses = 0;
             self.stats.parsed_blobs = 0;
+            self.stats.snapshot_hit = false;
+            self.stats.snapshot_incremental = false;
             return Ok(());
         }
 
@@ -158,7 +178,7 @@ impl Graph {
                 None => removed_paths.push(d.path),
             }
         }
-        let (updated, delta_stats) = analyze_entries(repo, &changed, opts)?;
+        let (updated, delta_stats) = analyze_entries(repo, &changed, opts, true)?;
 
         let mut parsed_files = self.stats.parsed_files;
         let mut unknown_files = self.stats.unknown_files;
@@ -189,6 +209,8 @@ impl Graph {
             cache_hits: delta_stats.cache_hits,
             cache_misses: delta_stats.cache_misses,
             parsed_blobs: delta_stats.parsed_blobs,
+            snapshot_hit: false,
+            snapshot_incremental: false,
         };
         Ok(())
     }
@@ -237,227 +259,129 @@ fn adjust_counts(fg: &FileGraph, add: bool, parsed_files: &mut usize, unknown_fi
     }
 }
 
-fn analyze_entries(
+fn try_build_from_nearest_snapshot(
     repo: &Repo,
-    entries: &[TreeEntry],
+    commit: &str,
+    target_tree: &str,
     opts: &BuildOptions,
-) -> Result<(BTreeMap<String, Arc<FileGraph>>, BuildStats)> {
-    let mut files: BTreeMap<String, Arc<FileGraph>> = BTreeMap::new();
-    let mut supported: Vec<(&TreeEntry, Lang)> = Vec::new();
-    let mut unique_keys: Vec<(String, Lang)> = Vec::new();
-    let mut seen_keys: HashSet<(String, Lang)> = HashSet::new();
+) -> Result<Option<Graph>> {
+    let cache_dir = repo.cache_dir();
+    let candidates =
+        cache::recent_snapshot_trees(cache_dir, opts.parser_version, MAX_SNAPSHOT_CANDIDATES);
+    for base_tree in candidates {
+        if base_tree == target_tree {
+            continue;
+        }
+        // 先跑 `diff-tree` 确认基准树对象仍在 git 对象库里，避免白读一份不可 diff 的大快照。
+        let Ok(deltas) = repo.diff_tree(&base_tree, target_tree) else {
+            continue;
+        };
+        let Some(mut files) = cache::read_snapshot(cache_dir, &base_tree, opts.parser_version)
+        else {
+            continue;
+        };
 
-    for e in entries {
-        match Lang::from_path(&e.path) {
-            Some(lang) => {
-                supported.push((e, lang));
-                let key = (e.blob.clone(), lang);
-                if seen_keys.insert(key.clone()) {
-                    unique_keys.push(key);
+        let mut evicted: Vec<Arc<FileGraph>> = Vec::new();
+        let mut changed: Vec<TreeEntry> = Vec::new();
+        for d in deltas {
+            match d.new_blob {
+                None => {
+                    if let Some(old) = files.remove(&d.path) {
+                        evicted.push(old);
+                    }
+                }
+                Some(blob) => {
+                    // 仅改文件模式（如 chmod +x）而 blob 未变：直接沿用原记录。
+                    if files.get(&d.path).is_some_and(|f| f.blob == blob) {
+                        continue;
+                    }
+                    if let Some(old) = files.remove(&d.path) {
+                        evicted.push(old);
+                    }
+                    changed.push(TreeEntry { path: d.path, blob });
                 }
             }
-            None => {
-                files.insert(
-                    e.path.clone(),
-                    Arc::new(FileGraph::unsupported(e.path.clone(), e.blob.clone())),
-                );
-            }
         }
-    }
 
-    let threads = worker_count(opts.threads);
-    let (mut analyzed, missed) =
-        load_cached(repo.cache_dir(), &unique_keys, opts.parser_version, threads);
-    let hit_keys: HashSet<(String, Lang)> = analyzed.keys().cloned().collect();
+        let unchanged_supported = files.values().filter(|f| f.lang.is_some()).count();
+        let (reused_hits, remaining) = reuse_snapshot_blobs(&mut files, &evicted, changed);
+        let write_blobs = remaining.len() <= MAX_DELTA_BLOB_CACHE_WRITES;
+        let (updated, delta_stats) = analyze_entries(repo, &remaining, opts, write_blobs)?;
+        files.extend(updated);
 
-    let parsed_blobs = missed.len();
-    if !missed.is_empty() {
-        let sample_blob = missed[0].0.clone();
-        let any_written =
-            parse_and_cache_misses(repo, &missed, opts.parser_version, threads, &mut analyzed)?;
-        if any_written {
-            cache::maybe_gc_with(repo.cache_dir(), opts.parser_version, &sample_blob, || {
+        let mut stats = summarize_files(&files);
+        stats.cache_hits = unchanged_supported + reused_hits + delta_stats.cache_hits;
+        stats.cache_misses = delta_stats.cache_misses;
+        stats.parsed_blobs = delta_stats.parsed_blobs;
+        stats.snapshot_incremental = true;
+
+        if cache::write_snapshot(cache_dir, target_tree, opts.parser_version, &files).is_ok() {
+            cache::maybe_gc_with(cache_dir, opts.parser_version, None, || {
                 repo.cache_policy().unwrap_or_default()
             });
         }
+        return Ok(Some(Graph::from_files(
+            commit.to_string(),
+            opts.parser_version,
+            files,
+            stats,
+        )));
     }
+    Ok(None)
+}
 
-    let mut cache_hits = 0;
-    let mut cache_misses = 0;
-    for (e, lang) in supported {
-        let key = (e.blob.clone(), lang);
-        if hit_keys.contains(&key) {
-            cache_hits += 1;
+/// 增量建图时先在已加载的基准快照（含本轮删改移出的条目，覆盖重命名与复制）里按 `(blob, lang)` 复用，
+/// 命中的直接写入 `files`，其余交给外层按单文件缓存与 tree-sitter 解析。
+fn reuse_snapshot_blobs(
+    files: &mut BTreeMap<String, Arc<FileGraph>>,
+    evicted: &[Arc<FileGraph>],
+    changed: Vec<TreeEntry>,
+) -> (usize, Vec<TreeEntry>) {
+    if changed.is_empty() {
+        return (0, changed);
+    }
+    let wanted: HashSet<(&str, Lang)> = changed
+        .iter()
+        .filter_map(|e| Lang::from_path(&e.path).map(|l| (e.blob.as_str(), l)))
+        .collect();
+    if wanted.is_empty() {
+        return (0, changed);
+    }
+    let mut reusable: HashMap<(String, Lang), Arc<FileGraph>> = HashMap::new();
+    for fg in evicted.iter().chain(files.values()) {
+        if let Some(lang) = fg.lang
+            && wanted.contains(&(fg.blob.as_str(), lang))
+        {
+            reusable
+                .entry((fg.blob.clone(), lang))
+                .or_insert_with(|| Arc::clone(fg));
+        }
+    }
+    if reusable.is_empty() {
+        return (0, changed);
+    }
+    let mut reused_hits = 0usize;
+    let mut remaining = Vec::with_capacity(changed.len());
+    for e in changed {
+        if let Some(lang) = Lang::from_path(&e.path)
+            && let Some(src) = reusable.get(&(e.blob.clone(), lang))
+        {
+            files.insert(
+                e.path.clone(),
+                Arc::new(FileGraph {
+                    path: e.path,
+                    blob: src.blob.clone(),
+                    lang: src.lang,
+                    status: src.status,
+                    reason: src.reason,
+                    defs: src.defs.clone(),
+                    refs: src.refs.clone(),
+                }),
+            );
+            reused_hits += 1;
         } else {
-            cache_misses += 1;
-        }
-        let analysis = &analyzed[&key];
-        files.insert(
-            e.path.clone(),
-            Arc::new(FileGraph {
-                path: e.path.clone(),
-                blob: e.blob.clone(),
-                lang: Some(lang),
-                status: analysis.status,
-                reason: analysis.reason,
-                defs: analysis.defs.clone(),
-                refs: analysis.refs.clone(),
-            }),
-        );
-    }
-
-    let mut stats = summarize_files(&files);
-    stats.cache_hits = cache_hits;
-    stats.cache_misses = cache_misses;
-    stats.parsed_blobs = parsed_blobs;
-    Ok((files, stats))
-}
-
-fn summarize_files(files: &BTreeMap<String, Arc<FileGraph>>) -> BuildStats {
-    let parsed_files = files.values().filter(|f| f.is_ok()).count();
-    let unknown_files = files.len() - parsed_files;
-    BuildStats {
-        total_files: files.len(),
-        parsed_files,
-        unknown_files,
-        cache_hits: 0,
-        cache_misses: 0,
-        parsed_blobs: 0,
-    }
-}
-
-fn worker_count(requested: Option<usize>) -> usize {
-    requested
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-        })
-        .max(1)
-}
-
-fn load_cached(
-    cache_dir: &Path,
-    keys: &[BlobKey],
-    parser_version: u32,
-    threads: usize,
-) -> (AnalysisMap, Vec<BlobKey>) {
-    if keys.len() < 128 || threads <= 1 {
-        let mut hits = HashMap::new();
-        let mut missed = Vec::new();
-        for (blob, lang) in keys {
-            match cache::read(cache_dir, blob, *lang, parser_version) {
-                Some(a) => {
-                    hits.insert((blob.clone(), *lang), a);
-                }
-                None => missed.push((blob.clone(), *lang)),
-            }
-        }
-        return (hits, missed);
-    }
-
-    let chunk_size = keys.len().div_ceil(threads);
-    let parts: Vec<CacheShardResult> = std::thread::scope(|s| {
-        let handles: Vec<_> = keys
-            .chunks(chunk_size)
-            .map(|chunk| {
-                s.spawn(move || {
-                    let mut local_hits = Vec::new();
-                    let mut local_miss = Vec::new();
-                    for (blob, lang) in chunk {
-                        match cache::read(cache_dir, blob, *lang, parser_version) {
-                            Some(a) => local_hits.push(((blob.clone(), *lang), a)),
-                            None => local_miss.push((blob.clone(), *lang)),
-                        }
-                    }
-                    (local_hits, local_miss)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut hits = HashMap::new();
-    let mut missed = Vec::new();
-    for (lh, lm) in parts {
-        hits.extend(lh);
-        missed.extend(lm);
-    }
-    (hits, missed)
-}
-
-fn parse_and_cache_misses(
-    repo: &Repo,
-    missed: &[BlobKey],
-    parser_version: u32,
-    threads: usize,
-    out: &mut AnalysisMap,
-) -> Result<bool> {
-    let cache_dir = repo.cache_dir();
-    let mut any_written = false;
-    for chunk in missed.chunks(BLOB_CHUNK) {
-        let mut unique_oids: Vec<String> = Vec::new();
-        let mut oid_idx: HashMap<&str, usize> = HashMap::new();
-        for (blob, _) in chunk {
-            if !oid_idx.contains_key(blob.as_str()) {
-                oid_idx.insert(blob.as_str(), unique_oids.len());
-                unique_oids.push(blob.clone());
-            }
-        }
-        let blobs = repo.read_blobs(&unique_oids)?;
-        let items: Vec<(&str, Lang, &[u8])> = chunk
-            .iter()
-            .map(|(blob, lang)| {
-                (
-                    blob.as_str(),
-                    *lang,
-                    blobs[oid_idx[blob.as_str()]].as_slice(),
-                )
-            })
-            .collect();
-
-        if items.len() < 16 || threads <= 1 {
-            let mut parser = Parser::new();
-            for (blob, lang, data) in items {
-                let analysis = parse::parse_with_parser(&mut parser, lang, data);
-                // 缓存落盘失败（例如只读仓库）降级为仅返回内存解析结果，不令只读查询失败。
-                if cache::write(cache_dir, blob, lang, parser_version, &analysis).is_ok() {
-                    any_written = true;
-                }
-                out.insert((blob.to_string(), lang), analysis);
-            }
-        } else {
-            let per = items.len().div_ceil(threads);
-            let results: Vec<(Vec<(BlobKey, FileAnalysis)>, bool)> = std::thread::scope(|s| {
-                let handles: Vec<_> = items
-                    .chunks(per)
-                    .map(|slice| {
-                        s.spawn(move || {
-                            let mut parser = Parser::new();
-                            let mut local = Vec::with_capacity(slice.len());
-                            let mut wrote = false;
-                            for &(blob, lang, data) in slice {
-                                let analysis = parse::parse_with_parser(&mut parser, lang, data);
-                                if cache::write(cache_dir, blob, lang, parser_version, &analysis)
-                                    .is_ok()
-                                {
-                                    wrote = true;
-                                }
-                                local.push(((blob.to_string(), lang), analysis));
-                            }
-                            (local, wrote)
-                        })
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for (entries, wrote) in results {
-                any_written |= wrote;
-                for (k, v) in entries {
-                    out.insert(k, v);
-                }
-            }
+            remaining.push(e);
         }
     }
-    Ok(any_written)
+    (reused_hits, remaining)
 }

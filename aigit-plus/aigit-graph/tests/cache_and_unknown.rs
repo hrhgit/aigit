@@ -28,16 +28,25 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
     assert_eq!(g_a.stats.parsed_blobs, 7);
     assert_eq!(g_a.stats.cache_hits, 0);
 
-    // 插件 B 紧接着要同一个提交的图：全命中缓存，0 次解析。
+    // 插件 B 紧接着要同一个提交的图：精确命中整树快照，0 次解析。
     let repo_b = lab.graph_repo();
     let g_b = Graph::build(&repo_b, &commit).unwrap();
     assert_eq!(g_b.stats.parsed_blobs, 0);
     assert_eq!(g_b.stats.cache_hits, 8);
+    assert!(g_b.stats.snapshot_hit);
     assert_eq!(g_a.files, g_b.files);
 
-    // 缓存目录里每个 `(blob, lang)` 只有一份文件，且没有残留 `.tmp.*`。
+    // 冷建图只落一份整树快照，不再把全树散写为每文件 JSON，且没有残留 `.tmp.*`。
     let cached = lab.cache_files();
-    assert_eq!(cached.len(), 7, "cache files: {cached:?}");
+    assert_eq!(cached.len(), 1, "cache files: {cached:?}");
+    assert!(
+        cached[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".snap"),
+        "expected tree snapshot: {cached:?}"
+    );
     assert!(
         cached.iter().all(|p| !p
             .file_name()
@@ -47,7 +56,7 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
         "leftover tmp files: {cached:?}"
     );
 
-    // 清空缓存后，多线程 + 多进程同时要同一个提交的结果：结果全部一致、缓存仍只有一份、无残留临时文件。
+    // 清空缓存后，多线程同时要同一个提交的结果：结果全部一致、缓存仍只有一份快照、无残留临时文件。
     fs::remove_dir_all(lab.cache_dir()).unwrap();
     let barrier = Arc::new(Barrier::new(6));
     let mut handles = Vec::new();
@@ -65,7 +74,7 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
         assert_eq!(g.files, g_a.files);
     }
     let cached_after = lab.cache_files();
-    assert_eq!(cached_after.len(), 7, "after concurrent: {cached_after:?}");
+    assert_eq!(cached_after.len(), 1, "after concurrent: {cached_after:?}");
     assert!(cached_after.iter().all(|p| {
         !p.file_name()
             .unwrap()
@@ -78,32 +87,64 @@ fn test_1_shared_and_concurrent_cache_has_single_entry_and_reuses_parse() {
 fn test_2_truncated_corrupted_or_stale_version_cache_recomputes() {
     let lab = Lab::new("cache-repair");
     let commit = lab.git(&lab.repo(), &["rev-parse", common::MAIN]);
+    let tree = lab.git(&lab.repo(), &["rev-parse", &format!("{commit}^{{tree}}")]);
     let repo = lab.graph_repo();
 
     let initial = Graph::build(&repo, &commit).unwrap();
-    let app_blob = initial.file("src/app.rs").unwrap().blob.clone();
-    let cache_path = cache::entry_path(
-        repo.cache_dir(),
-        &app_blob,
-        Lang::Rust,
-        aigit_graph::PARSER_VERSION,
-    );
-    assert!(cache_path.is_file());
+    let snap_path =
+        cache::snapshot_path(repo.cache_dir(), &tree, aigit_graph::PARSER_VERSION).unwrap();
+    assert!(snap_path.is_file());
 
-    // 情况 A：缓存文件被截断一半。
-    let full_bytes = fs::read(&cache_path).unwrap();
-    fs::write(&cache_path, &full_bytes[..full_bytes.len() / 2]).unwrap();
+    // 情况 A：整树快照被截断一半 -> 认出损坏并重建，不返回空引用。
+    let full_snap = fs::read(&snap_path).unwrap();
+    fs::write(&snap_path, &full_snap[..full_snap.len() / 2]).unwrap();
     let g_trunc = Graph::build(&repo, &commit).unwrap();
-    assert_eq!(g_trunc.stats.parsed_blobs, 1);
+    assert!(!g_trunc.stats.snapshot_hit);
+    assert_eq!(g_trunc.stats.parsed_blobs, 6);
+    assert_eq!(g_trunc.files, initial.files);
     assert!(
         g_trunc
             .refs_of("compute")
             .iter()
             .any(|r| r.path == "src/app.rs"),
-        "truncated cache must recompute, not report empty refs"
+        "truncated snapshot must recompute, not report empty refs"
     );
 
-    // 情况 B：缓存文件内容损坏（非 JSON / 错 blob 号 / status=unknown 却缺 reason）。
+    // 情况 B：快照内容损坏（非快照字节 / 翻转单比特 / 尾部垃圾）。
+    let mut flipped = full_snap.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0x40;
+    let mut trailing = full_snap.clone();
+    trailing.push(0xFF);
+    for bad in [
+        b"<<<not snapshot>>>".as_slice(),
+        flipped.as_slice(),
+        trailing.as_slice(),
+    ] {
+        fs::write(&snap_path, bad).unwrap();
+        let g = Graph::build(&repo, &commit).unwrap();
+        assert!(!g.stats.snapshot_hit);
+        assert_eq!(g.stats.parsed_blobs, 6);
+        assert!(g.refs_of("compute").iter().any(|r| r.path == "src/app.rs"));
+    }
+
+    // 情况 C：单文件增量缓存（Graph::update 使用的 blob 缓存）截断/损坏/版本旧时同样重算。
+    let wt = lab.connect("blob-repair");
+    lab.write(
+        &wt,
+        "src/app.rs",
+        "use crate::api::{Config, compute};\npub fn run(cfg: &Config) -> i32 { compute(cfg.retries as i32 + 1) }\n",
+    );
+    let c2 = lab.land(&wt);
+    let g2 = initial.update(&repo, &c2).unwrap();
+    let app_blob = g2.file("src/app.rs").unwrap().blob.clone();
+    let blob_path = cache::entry_path(
+        repo.cache_dir(),
+        &app_blob,
+        Lang::Rust,
+        aigit_graph::PARSER_VERSION,
+    );
+    assert!(blob_path.is_file());
     let pv = aigit_graph::PARSER_VERSION;
     let bad_blob = format!(
         r#"{{"parser_version":{pv},"blob":"deadbeef","lang":"rust","status":"ok","reason":null,"defs":[],"refs":[]}}"#
@@ -111,48 +152,44 @@ fn test_2_truncated_corrupted_or_stale_version_cache_recomputes() {
     let bad_unknown = format!(
         r#"{{"parser_version":{pv},"blob":"{app_blob}","lang":"rust","status":"unknown","reason":null,"defs":[],"refs":[]}}"#
     );
+    let stale_json = format!(
+        r#"{{"parser_version":0,"blob":"{app_blob}","lang":"rust","status":"ok","reason":null,"defs":[],"refs":[]}}"#
+    );
     for bad in [
         b"<<<not json>>>".as_slice(),
         bad_blob.as_bytes(),
         bad_unknown.as_bytes(),
+        stale_json.as_bytes(),
     ] {
-        fs::write(&cache_path, bad).unwrap();
-        let g = Graph::build(&repo, &commit).unwrap();
+        fs::write(&blob_path, bad).unwrap();
+        let g = initial.update(&repo, &c2).unwrap();
         assert_eq!(g.stats.parsed_blobs, 1);
         assert!(g.refs_of("compute").iter().any(|r| r.path == "src/app.rs"));
     }
 
-    // 情况 C：缓存里的解析器版本旧了（或者调用方升级了 parser_version）。
-    let stale_json = format!(
-        r#"{{"parser_version":0,"blob":"{app_blob}","lang":"rust","status":"ok","reason":null,"defs":[],"refs":[]}}"#
-    );
-    fs::write(&cache_path, stale_json).unwrap();
-    let g_stale = Graph::build(&repo, &commit).unwrap();
-    assert_eq!(g_stale.stats.parsed_blobs, 1);
-    assert!(
-        g_stale
-            .refs_of("compute")
-            .iter()
-            .any(|r| r.path == "src/app.rs"),
-        "stale parser_version must recompute instead of trusting empty cached refs"
-    );
-
-    // 修复后下一次建图重新命中缓存。
+    // 修复后下一次建图命中整树快照。
     let g_warm = Graph::build(&repo, &commit).unwrap();
+    assert!(g_warm.stats.snapshot_hit);
     assert_eq!(g_warm.stats.parsed_blobs, 0);
 
-    // 用更高版本号建图时全部重算。
+    // 用更高版本号建图时全部重算并落到新的 v<N+1> 目录。
     let bumped = BuildOptions {
         parser_version: aigit_graph::PARSER_VERSION + 1,
         threads: None,
     };
     let g_bumped = Graph::build_with(&repo, &commit, &bumped).unwrap();
+    assert!(!g_bumped.stats.snapshot_hit);
     assert_eq!(g_bumped.stats.parsed_blobs, 6);
     assert!(
         g_bumped
             .refs_of("compute")
             .iter()
             .any(|r| r.path == "src/app.rs")
+    );
+    assert!(
+        cache::snapshot_path(repo.cache_dir(), &tree, bumped.parser_version)
+            .unwrap()
+            .is_file()
     );
 }
 
@@ -259,9 +296,36 @@ fn unwritable_cache_degrades_to_memory_and_cli_gc_respects_config_and_newer_vers
             .any(|r| r.path == "src/app.rs")
     );
 
-    // 2. 正常建图后，放置一个旧版本 v1 目录与一个更高版本 v999 目录，再设 cacheMaxEntries=2 跑 `aigit graph gc`。
+    // 2. 正常建图并写入多份快照与多条 blob 缓存后，放旧版本 v1 与更高版本 v<N+10> 目录，
+    //    设 cacheMaxEntries=2、snapshotMaxEntries=1 跑 `aigit graph gc`。
     let repo = lab.graph_repo();
-    let _ = Graph::build(&repo, &commit).unwrap();
+    let g1 = Graph::build(&repo, &commit).unwrap();
+    let wt_gc = lab.connect("gc-snap2");
+    lab.write(&wt_gc, "src/gc_extra.rs", "pub fn gc_extra() {}\n");
+    let c2 = lab.land(&wt_gc);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let _ = Graph::build(&repo, &c2).unwrap();
+    // 写入 5 条单文件 blob 缓存以验证 cacheMaxEntries=2 的淘汰。
+    for (i, fg) in g1.files.values().filter(|f| f.is_ok()).take(5).enumerate() {
+        let analysis = aigit_graph::parse::FileAnalysis {
+            status: fg.status,
+            reason: fg.reason,
+            defs: fg.defs.clone(),
+            refs: fg.refs.clone(),
+        };
+        cache::write(
+            repo.cache_dir(),
+            &fg.blob,
+            fg.lang.unwrap(),
+            aigit_graph::PARSER_VERSION,
+            &analysis,
+        )
+        .unwrap();
+        if i == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     let old_file = cache::entry_path(
         repo.cache_dir(),
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -281,10 +345,15 @@ fn unwritable_cache_degrades_to_memory_and_cli_gc_respects_config_and_newer_vers
     fs::write(&newer_file, b"{}").unwrap();
 
     lab.git(&lab.repo(), &["config", "aigit-graph.cacheMaxEntries", "2"]);
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-graph.snapshotMaxEntries", "1"],
+    );
     let gc_out = lab.graph_cli(&["gc"]);
     assert_eq!(gc_out["ok"], true, "{gc_out}");
     assert_eq!(gc_out["removed_stale_version"], 1, "{gc_out}");
-    assert_eq!(gc_out["kept"], 2, "{gc_out}");
+    // 保留 2 条 blob + 1 份整树快照 = 3。
+    assert_eq!(gc_out["kept"], 3, "{gc_out}");
     assert!(
         gc_out["removed_overflow"].as_u64().unwrap() >= 4,
         "{gc_out}"
@@ -295,7 +364,20 @@ fn unwritable_cache_degrades_to_memory_and_cli_gc_respects_config_and_newer_vers
         "gc must never remove newer parser_version dir"
     );
 
-    // 3. 非法配置值在 `aigit graph gc` 中显式报 config 错。
+    // 3. 非法配置值（含 snapshotMaxEntries）在 `aigit graph gc` 中显式报 config 错。
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-graph.snapshotMaxEntries", "bad-snap-n"],
+    );
+    let bad_snap = lab.graph_cli_raw(&lab.repo(), &["gc"]);
+    assert!(!bad_snap.status.success());
+    let err_snap: serde_json::Value = serde_json::from_slice(&bad_snap.stdout).unwrap();
+    assert_eq!(err_snap["error"], "config", "{err_snap}");
+
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-graph.snapshotMaxEntries", "32"],
+    );
     lab.git(
         &lab.repo(),
         &["config", "aigit-graph.cacheMaxAgeDays", "not-a-num"],

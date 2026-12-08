@@ -191,6 +191,12 @@ pub struct BuildStats {
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub parsed_blobs: usize,
+    /// 本次建图是否直接命中了目标树的整树快照。
+    #[serde(default)]
+    pub snapshot_hit: bool,
+    /// 本次建图是否基于最近的一张整树快照按 `diff-tree` 增量算得。
+    #[serde(default)]
+    pub snapshot_incremental: bool,
 }
 
 /// 某个名字的一处定义。

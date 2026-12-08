@@ -1,6 +1,6 @@
 //! 跑 git：找仓库和 `<AIGIT_DIR>/graph/`，列树、比树、批量读 blob 内容。
 
-use crate::cache::{CachePolicy, DEFAULT_MAX_AGE, DEFAULT_MAX_ENTRIES};
+use crate::cache::{CachePolicy, DEFAULT_MAX_AGE, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_SNAPSHOTS};
 use crate::{Error, Result, err};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -91,8 +91,8 @@ impl Repo {
         &self.cache_dir
     }
 
-    /// 从 git 配置读取缓存淘汰策略（`aigit-graph.cacheMaxAgeDays` 默认 30，`aigit-graph.cacheMaxEntries` 默认 50000；
-    /// 写 0 关闭对应项；非数字显式报 `config` 错）。
+    /// 从 git 配置读取缓存淘汰策略（`aigit-graph.cacheMaxAgeDays` 默认 30，`aigit-graph.cacheMaxEntries` 默认 50000，
+    /// `aigit-graph.snapshotMaxEntries` 默认 32；写 0 关闭对应项；非数字显式报 `config` 错）。
     pub fn cache_policy(&self) -> Result<CachePolicy> {
         let max_age = match self.config("aigit-graph.cacheMaxAgeDays")? {
             None => Some(DEFAULT_MAX_AGE),
@@ -118,9 +118,22 @@ impl Repo {
                 (n > 0).then_some(n)
             }
         };
+        let max_snapshots = match self.config("aigit-graph.snapshotMaxEntries")? {
+            None => Some(DEFAULT_MAX_SNAPSHOTS),
+            Some(raw) => {
+                let n: usize = raw.trim().parse().map_err(|_| {
+                    Error::new(
+                        "config",
+                        format!("aigit-graph.snapshotMaxEntries 需要非负整数，不是 {raw:?}"),
+                    )
+                })?;
+                (n > 0).then_some(n)
+            }
+        };
         Ok(CachePolicy {
             max_age,
             max_entries,
+            max_snapshots,
         })
     }
 
