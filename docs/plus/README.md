@@ -43,7 +43,7 @@
 3. 用真的 agent 跑几圈（已完成，量出来的数见 `../ideas.md`）。
 4. 按跑出来的情况加厚：提前发现不碰同一个文件的冲突（`aigit-crosscheck`）、合并驱动（`aigit-mergedriver`，解掉两边在同一处各插几行的假冲突，见 `mergedriver.md`）、热点文件榜（见 `bigfile.md`）、用依赖图给测试自动分块（依赖图做成几个插件共用的一层，见 `graph.md`）。
 5. 多机同步：`aigit-upstream`，设计见 `upstream.md`。
-6. 网页总览：`aigit-web`，多机同步的前端，原来的“给人看的总览”一起做进去，设计见 `web.md`。
+6. 网页总览：`aigit-web`，多机同步的前端，原来的“给人看的总览”一起做进去，设计见 `web.md`（第一版只看不动手，已完成）。
 7. 给以后派活留的接口：`aigit agent status` 加读过、改过的路径（已完成，见 `agent/README.md` 的“读过什么”；派活和编排程序不做，见 `../ideas.md` 的“记下读过什么”）。
 
 以后的构想（先测后落、唤醒闲着的会话等）和跑出来的数，见 `../ideas.md`。
