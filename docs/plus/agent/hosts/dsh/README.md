@@ -91,6 +91,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
   - `apply_patch`：按 `@deepseek-ai/dsh-fs-patch` 语法解析 `input`（兼容 `patch`）中顶格的 `*** Add File: `、`*** Update File: `、`*** Delete File: ` 与 `*** Move to: `（移动前后的两个路径都收录并去重；以 `+`、`-`、空格开头的补丁内容行不会误匹配；空补丁返回 `Some(vec![])`）。
   - 已知只读 / 元数据工具（`read`、`read_image`、`glob`、`grep`、`working_directory`、`todo_write`、`ask_user_question`、`present`、`skill`、`web_search`、`web_fetch`、`job_*`、`terminal_read`、`terminal_list`、`*_goal`、`schedule_*`、`session_*`、`cordis_inspect_*`、`load_workspace_dependencies`、`list_agents`、`list_subagent_models`、`team_task_*`）：`Some(vec![])`。
   - Shell 工具（`bash`、`pwsh`、`terminal_send`）、PTC 代码执行（`run_code`）、子任务委派（`subagent*`、`workflow`、`ralph`）、`create_worktree`、`plugin_manager` 以及未知 / MCP 工具：`None`。
+- **`tool.looks`（读过的路径）**：`read` 和 `command: view` 的 `str_replace_editor` 取读的文件；`glob`、`grep` 取 `path`（`@deepseek-ai/dsh-tool-fs-search` 的参数），没给就是搜整个目录，不记。其他工具为空。
 - **`tool.command`**：`bash` 与 `pwsh` 取 `command`；`terminal_send` 在 `submit != false` 时取 `text`；其余为 `None`。
 - **`tool.background` 与 `tool.ok`**：
   - `BeforeTool`：`ok` 恒为 `None`；`run_in_background == true` 或 `subagent*` 工具时 `background = true`。

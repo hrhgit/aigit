@@ -89,6 +89,7 @@
   - 已知写文件工具（包含当前官方文档工具 `write_file`、`edit_file`，以及旧版/历史工具 `write_to_file`、`multi_edit_file`、`replace_file_content`、`multi_replace_file_content`、`delete_file`）：按顺序从 `toolCall.args` 的 `Path`、`TargetFile`、`file_path`、`path` 取路径；对 `multi_edit_file` 还会扫描 `Edits` / `edits` 数组各条目的路径并去重保序。抽到路径返回 `Some(paths)`；若是已知写文件工具却没抽到路径，返回 `None` 让核心退回整目录扫描，避免误判成“没写文件”。
   - 已知不写工作区文件的工具（`read_file`、`view_file`、`view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search`、`search_web`、`read_url_content`、`list_resources`、`read_resource`、`ask_question`、`update_steps`、`define_subagent`、`schedule`，以及 `Action` 为 `list`/`status` 的 `manage_task` 和 `Action` 为 `list` 的 `manage_subagents`）：返回 `Some(vec![])`。
   - Shell 工具 `run_command`、外部 MCP 工具（`call_mcp_tool`、`mcp_*`）、子 agent / 工作流（`invoke_subagent`、`run_workflow`、`swarm`）、`generate_image` 及其他未识别工具：返回 `None`。
+- **`looks`（读过的路径）**：`read_file`、`view_file`、`view_file_outline` 取 `AbsolutePath`；`view_code_item` 取 `File`；`list_dir` 取 `DirectoryPath`；`find_by_name` 取 `SearchDirectory`；`grep_search`、`code_search` 取 `SearchPath`（兜底 `SearchDirectory`）；都没有时用写文件工具同样的兜底键（`Path`、`TargetFile`、`file_path`、`path`）。参数名按 Windsurf 一系的工具定义，没在 1.5.25 上逐个实测。其他工具为空。
 - **`command`、`background` 与 `ok`**：
   - `run_command` 从 `toolCall.args.CommandLine`（回退 `command`）提取 `tool.command`。
   - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm`（`action == "add"`）在工具前后均标 `true`；`PostToolUse` 若带 `1.5.23+` 的 `result` 且在 `Command output:` 之前的头部没有退出码、且表明命令转入后台运行（尚未退出）也标 `true`，不扫描命令输出正文。

@@ -141,11 +141,21 @@ aigit -C <工作目录> agent tell --key <键> --clear
 
 话常常只对某一版成立：`--version` 写明看的是目录的哪一版，`--main` 写明看的是主干的哪个提交，`--checking` 说插件正在重新核对。前提变了、说话的插件还没确认就先不说，确认了照常说，撤了不说，一直不确认到期注明可能过时再说。规则、怎么知道前提变了、等多久、回合结束怎么办、哪个插件带什么，见 `premise.md`。
 
+## 读过什么
+
+留给以后派活用的接口（派活本身不做，见 `../../ideas.md` 的“记下读过什么”）。只记录，不拿来送话。
+
+- **从哪来。** 读文件、列目录、搜索这类工具调用之后，从它的参数里取读的文件或搜的目录，换成相对工作目录的路径记下。各家认哪些工具、取哪个参数见 `hosts/` 下各家的“读过的路径”。没给路径的搜索（搜整个目录）、工作目录以外的路径、失败的调用不记。命令行里读的（`cat`、`grep`）看不全，不管。
+- **怎么存。** 数据目录下 `agent/reads/`，一个工作目录一个文件，名字和状态文件一样是目录路径的散列，和状态文件在同一把锁下改。第一行写是哪个会话，以后一行一个路径；每一步只往后追加这一步读的，读几千个文件也不每步全量重写。读过的再读就再追加一行，文件长到上次整理后的两倍（至少 64 KiB）才整个重写一次去掉重复，平均每步的开销不随读过的多少变。换了会话从头记。断电丢了最后几行或截断了最后一行：没写完的那行不算，下一次追加另起一行；丢几行只是少些参考，不用补。
+- **怎么看。** `aigit agent status` 每个目录的 `read`、`wrote`，`--path` 只列读过或改过这些路径的目录，字段见下面“插件自己记的”里 `aigit agent status` 那条。`wrote` 不在插件里记，每次从 aigit 查：`aigit dirs` 找到目录在做的改动，`aigit show` 拿它最新一版和基线，两者之间改了的文件就是。
+
 ## 插件自己记的
 
 - **存在哪里。** 数据目录下插件自己的子目录 `agent/dirs/`，一个工作目录一个 JSON 文件，文件名是目录路径的散列。记的是：上次请求落地以后写过的文件、连着没碰它们的步数、上一步的版本和它在改动里的序号、HEAD 和基线、请求过还没处理结果的落地和每次请求的那批文件、和主干的冲突和它的次数、主干并进来说到了哪和并入前目录里是哪一版、上一次工具调用改过的文件、每个文件最后是哪个 agent 改的、子 agent 的上级、会话、事件留下的记号、警报，和要说的话。核心自己的话和 `tell` 来的话是同一种记录：来源（`aigit-agent` 或 `tell`）、键、是不是要它办的事、挂的文件、在谁名下、文字、挂上的时间、已经说到的文件、晚一步要说的文件、说出去的时间；`tell --version` 来的话还记看的哪一版和它的树（`version`、`version_tree`）、第一次该说却在等确认的时间（`stale_since`）、让它该说的那一步记下的版本的树（`due_tree`）；`tell --main` 来的话记看的哪个主干提交（`main`），`tell --checking` 记开始核对的时间（`checking`）；目录这边多记最新一版的树（`version_tree`）和见到的最新主干（`main`）。这些是可以没有的新字段，格式号不升：旧文件读进来就是不带版本的话，旧程序读新文件忽略不认得的字段。说完的话就删掉；`tell` 的和另一边冲突的留着，记着说过，同一句话不再送，等撤掉。
 - **几个进程同时写。** 照 git 写 index 的办法：改之前拿这个文件旁边的锁（操作系统的文件锁，进程死了自动放开），写一个新文件再改名换上，读的人只会看到整份旧的或整份新的。hook 回合结束等落地结果时先放开锁。
 - **断电。** hook 的写入不等落盘（和 git 一样）；`tell`、`on-event` 回答之前先落盘，因为回答出去就是告诉别人“记下了”。读不出来的文件（截断、空、格式号不对，包括记录换了格式之前的旧文件）当成丢了，从头记，`aigit agent status` 里 `recovered` 是 true；该重算的从 aigit 重新查。读得出来但丢了最后几次写入的，用版本序号认出来（见信号 4），话可能多送一次，次数可能少记几次，不会落错版本。
 - **配置**（git 配置，全部有默认值）：`aigit-agent.check`（补充的检查命令）、`aigit-agent.turnEndWait`（回合结束等多久，默认 20 秒）、`aigit-agent.idleSteps`（默认 10）、`aigit-agent.confirmWait`（带前提的话等插件确认最多等多久，默认 10 秒，最多 600）、`aigit-agent.checkWait`（插件说在重新核对时最多等多久，默认 1800 秒，最多 86400）、`aigit-agent.alarmAfter`（有要它办的话没说出去、又这么久没有 hook 被叫到，算报警，默认 1800 秒；知道就行的话等多久都不算）、`aigit-agent.wake`（会话闲着时是否从外面叫醒，默认 `true`，见 `wake.md`）。
-- **`aigit agent status`** 加 `--json` 顶层输出 `dirs`、`alarms`（汇总各目录的 `alarms`，每项附带 `dir`）、`held`（汇总各目录的 `held`）。`dirs` 每个目录一项，字段固定：`dir`、`session`、`session_ended`、`last_hook`、`idle`（主 agent 闲着的起始时间，没有是 null）、`woken`（最近一次叫醒的结果：`at`、`ok`、`why`，没有是 null）、`held`（还没送的话：`dir`、`key`、`todo`、`paths`、`text`、`reason`（`waiting`；前提变了还在等插件确认、或者插件在重新核对时是 `unconfirmed`，见 `premise.md`）、`since`、`from`、`owner`：在谁名下，主 agent 是空字符串，子 agent 是它的编号，还没归属是 null；`version`：`tell --version` 给的版本，没给是 null；`main`：`tell --main` 给的主干提交，没给是 null；`checking`：插件说在重新核对的时间，没有是 null）、`alarms`（`kind` 是 `conflict`、`session_ended` 或 `waiting`，加 `text`、`since`；`session_ended` 是会话已经结束，还有没说出去的要它办的话、没落地的修改、没出结果的落地或和主干的冲突）、`blocked`（因和主干冲突没能落地的次数）、`main_conflict`、`landing`（请求了还没处理结果的落地）、`recovered`。
+- **`aigit agent status`** 加 `--json` 顶层输出 `dirs`、`alarms`（汇总各目录的 `alarms`，每项附带 `dir`）、`held`（汇总各目录的 `held`）。`dirs` 每个目录一项，字段固定：`dir`、`session`、`session_ended`、`last_hook`、`idle`（主 agent 闲着的起始时间，没有是 null）、`woken`（最近一次叫醒的结果：`at`、`ok`、`why`，没有是 null）、`held`（还没送的话：`dir`、`key`、`todo`、`paths`、`text`、`reason`（`waiting`；前提变了还在等插件确认、或者插件在重新核对时是 `unconfirmed`，见 `premise.md`）、`since`、`from`、`owner`：在谁名下，主 agent 是空字符串，子 agent 是它的编号，还没归属是 null；`version`：`tell --version` 给的版本，没给是 null；`main`：`tell --main` 给的主干提交，没给是 null；`checking`：插件说在重新核对的时间，没有是 null）、`alarms`（`kind` 是 `conflict`、`session_ended` 或 `waiting`，加 `text`、`since`；`session_ended` 是会话已经结束，还有没说出去的要它办的话、没落地的修改、没出结果的落地或和主干的冲突）、`blocked`（因和主干冲突没能落地的次数）、`main_conflict`、`landing`（请求了还没处理结果的落地）、`recovered`、`read`（这个目录的会话读过的路径，相对工作目录，按第一次读的先后、不重复；文件或搜过的目录）、`read_error`（读记录出错时的原因，这时 `read` 是 null；没出错是 null）、`wrote`（在途改动碰了的路径：改动最新一版和它的基线之间改了的文件；没有在做的改动或还没有版本是空的）、`wrote_error`（向 aigit 查出错时的原因，这时 `wrote` 是 null；没出错是 null）。
+- **`aigit agent status --path <路径>`**（可以写几个，也可以写 `--path=<路径>`）：只列读过或改过这些路径的目录，顶层的 `alarms`、`held` 也只汇总这些目录。路径照 git 相对当前目录算；读过的或改过的路径和它一样、在它下面、或者是它上面搜过的目录，都算碰过；写工作目录的顶层就是所有读过或改过东西的目录。工作目录以外的路径报 `usage` 错误。
+- **`--help`、`-h`**：任何子命令带上都只打印用法、什么都不做（作为选项的值时，比如 `tell --text --help`，照常当值）。
 - **`aigit agent install` / `uninstall`** 经 `aigit plugin add|remove agent --on-event` 登记、撤掉 `aigit.onEvent` 里的 `agent`，输出 `ok`、`installed`、`changed`。不装也能用：结果和冲突在下一次记版本时查到，只是只读工具前后不去查。

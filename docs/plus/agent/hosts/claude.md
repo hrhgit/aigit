@@ -96,6 +96,7 @@
   - `NotebookEdit`：取 `tool_input.notebook_path`（兜底 `file_path`）-> `Some(vec![path])`，缺失返回 `None`。
   - 已核对的内置只读工具列表 -> `Some(vec![])`。
   - `Bash` / `PowerShell` / `Monitor` / `Agent` / `Task` / `Workflow` / `REPL` / `Skill` / `EnterWorktree` / `ExitWorktree` / `mcp__*` / 未知工具 -> 一律 `None`。虽然新版 `Bash` 在部分模式下有 `tool_response.bashEditDiff`，但官方文档明确称其为 beta、尽力而为、可能遗漏或混入并发修改，因此不采用。
+- **`looks`（读过的路径）**：`Read` 取 `tool_input.file_path`（旧版 `NotebookRead` 取 `notebook_path`）；`Grep`、`Glob`、`LS` 取 `tool_input.path`，没给就是搜整个目录，不记。其他工具为空。
 - **`command`**：`Bash`、`PowerShell`、`Monitor` 取 `tool_input.command`；其他工具填 `None`。
 - **`background`**：
   - `PreToolUse`：`tool_input.run_in_background == true` 或工具为 `Monitor`。

@@ -84,6 +84,7 @@
   - Shell 工具（`Bash`、`bash`、`shell`、`shell_command`、`exec_command`、`local_shell`）：固定 `None`（任意命令都可能写文件）。
   - 已知只读工具（`read_file`、`list_dir`、`grep_files`、`find_files`、`view_image`、`web_search`、`update_plan`、`request_user_input`，以及 Claude 兼容名 `Read`、`Grep`、`Glob`、`LS`、`WebFetch`、`WebSearch`）：返回 `Some(vec![])`。
   - 其他未识别工具（包括 `mcp__*`、`write_stdin`）：返回 `None`。
+- **`tool.looks`（读过的路径）**：`read_file`、`Read` 取 `file_path`（兜底 `path`）；`list_dir` 取 `dir_path`；`grep_files`、`find_files`、`Grep`、`Glob`、`LS` 取 `path`，没给就是搜整个目录，不记。其他工具为空。
 - **`tool.command`**：仅在 shell 类工具上提取，支持 `tool_input.command`（字符串或 `["bash", "-lc", "..."]` 数组）和 `tool_input.cmd`（`exec_command`）。`apply_patch` 即使补丁放在 `tool_input.command` 里，也不填 `tool.command`。
 - **`tool.ok`**（仅 `PostToolUse` 填写，`PreToolUse` 一律 `None`）：
   - 已标后台（`tool.background == true`）时一律填 `None`；
