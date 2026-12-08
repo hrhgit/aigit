@@ -197,6 +197,21 @@ fn run_case(case: &Case, no_lib: bool) -> (i64, usize) {
         )
         .unwrap();
     }
+    // Only a version the center has counts as a landing (docs/core/storage.md):
+    // put it in directly, as `publish` refuses submodule versions.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute(
+        "INSERT INTO changes(id, title, name, created) VALUES (?1, 'v1', 'd', 0)",
+        [change],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created)
+         VALUES (?1, ?2, 1, ?3, ?4, 't', 't@t', 'v1', '[]', 0)",
+        [v_commit.as_str(), change, t_land.as_str(), c_base.as_str()],
+    )
+    .unwrap();
+    drop(db);
     let c_land = commit_tree(
         &lab,
         &repo,
