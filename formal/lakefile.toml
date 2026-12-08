@@ -5,5 +5,5 @@ defaultTargets = ["AigitFormal"]
 name = "AigitFormal"
 
 [[lean_exe]]
-name = "queue_golden"
-root = "QueueGolden"
+name = "queue_v2_golden"
+root = "AigitFormal.QueueV2.Golden"
