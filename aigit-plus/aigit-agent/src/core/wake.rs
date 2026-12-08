@@ -4,6 +4,7 @@
 use super::config::Config;
 use super::deliver;
 use super::place::Place;
+use super::record;
 use super::run::now;
 use super::state::{self, DirState, Locked, Woken};
 use super::tell::failure;
@@ -128,91 +129,192 @@ fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> 
     Some((session, host, dir))
 }
 
+/// Upper bound on wake re-check passes when concurrent callers mark `wake_dirty`
+/// or new events arrive during a lockless refresh.
+const MAX_WAKE_PASSES: usize = 4;
+
 /// Try to wake an idle session without holding the directory state lock across
 /// external `git`, `aigit`, or `host.wake()` I/O.
 ///
-/// The caller's state changes must already be saved (or will be saved here before
-/// unlocking). Returns the re-locked state after persisting the wake outcome.
+/// Lock ordering: `try_lock_wake` is non-blocking, so taking and dropping the
+/// wake lock while holding the directory state lock cannot deadlock, and
+/// linearizes `wake_dirty` handoffs against concurrent callers.
 pub fn ring(data: &Path, mut locked: Locked) -> Result<Locked, String> {
-    let Some((_, _, dir)) = wake_candidate(&locked.state) else {
+    if wake_candidate(&locked.state).is_none() {
         return Ok(locked);
-    };
+    }
     let dir_str = locked.state.dir.clone();
-    let needs_refresh = locked.state.stirred.is_some();
-    // Ensure caller's mutations are durable before releasing the directory lock.
-    locked.save(true)?;
-    drop(locked);
-
-    // Serialize concurrent wake attempts for this directory without blocking hooks or `tell`.
-    let Some(_wake_guard) = state::try_lock_wake(data, &dir_str)? else {
-        return state::lock(data, &dir_str);
-    };
-
-    // Perform config and stirred status fetches outside the directory lock.
-    let config = Config::load(&dir);
-    if !config.wake {
-        return state::lock(data, &dir_str);
-    }
-    let fetched = if needs_refresh {
-        deliver::fetch_stirred(&dir)
-    } else {
-        None
-    };
-
-    // Briefly re-acquire the directory lock to apply refreshed status and pick todos.
-    locked = state::lock(data, &dir_str)?;
-    if let Some((dir_place, aigit, look)) = fetched
-        && locked.state.stirred.is_some()
-    {
-        deliver::refresh(&mut locked.state, &dir_place, &aigit, &look);
-    }
-    let Some((session, host, dir)) = wake_candidate(&locked.state) else {
+    // Acquire the non-blocking wake lock while still holding the directory lock
+    // so a concurrent caller either wins or durably sets `wake_dirty` before
+    // the current holder drops the wake lock under the same directory lock.
+    let Some(wake_guard) = state::try_lock_wake(data, &dir_str)? else {
+        locked.state.wake_dirty = true;
         locked.save(true)?;
         return Ok(locked);
     };
-    let at = now();
-    let Some((picked_idx, text)) = deliver::pick_todos(&mut locked.state, mains, config.wait, at)
-    else {
+
+    let result = ring_loop(data, &dir_str, locked);
+    // Drop `wake_guard` while `dir_lock` is still held (on Ok), or on error exit.
+    drop(wake_guard);
+    result
+}
+
+/// Snapshot of state fields that must remain unchanged for a lockless
+/// `deliver::fetch_stirred` result to be applied safely.
+struct RefreshSnap {
+    stir_seq: u64,
+    last_hook: u64,
+    session: String,
+    idle: Option<u64>,
+}
+
+fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, String> {
+    for _ in 0..MAX_WAKE_PASSES {
+        locked.state.wake_dirty = false;
+        let Some((snap_session, _, dir)) = wake_candidate(&locked.state) else {
+            locked.save(true)?;
+            return Ok(locked);
+        };
+        let needs_refresh = locked.state.stirred.is_some();
+        let snap = RefreshSnap {
+            stir_seq: locked.state.stir_seq,
+            last_hook: locked.state.last_hook,
+            session: snap_session,
+            idle: locked.state.idle,
+        };
         locked.save(true)?;
-        return Ok(locked);
-    };
-    let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
-    let address = locked.state.wake_to.clone();
-    let idle_before = locked.state.idle;
-    locked.save(true)?;
-    drop(locked);
+        drop(locked);
 
-    // Run external host wake I/O with the directory lock released.
-    let token = read_token(data);
-    let result = host.wake(&WakeCall {
-        session: &session,
-        dir: &dir,
-        data,
-        token: token.as_deref(),
-        address: address.as_deref(),
-        text: &text,
-    });
+        let config = Config::load(&dir);
+        if !config.wake {
+            return state::lock(data, dir_str);
+        }
+        let fetched = needs_refresh
+            .then(|| deliver::fetch_stirred(&dir))
+            .flatten();
 
-    // Re-lock and durably persist the wake result before releasing the wake guard.
-    locked = state::lock(data, &dir_str)?;
-    match result {
-        Ok(()) => {
-            deliver::finish_picked(&mut locked.state, &picked, at);
-            if locked.state.idle == idle_before {
-                locked.state.idle = None;
+        locked = state::lock(data, dir_str)?;
+        if let Some(refresh_data) = fetched {
+            match apply_refresh(&mut locked.state, &snap, refresh_data) {
+                RefreshOutcome::Applied => {}
+                RefreshOutcome::Retry => continue,
+                RefreshOutcome::Stop => {
+                    locked.save(true)?;
+                    return Ok(locked);
+                }
             }
-            locked.state.woken = Some(Woken {
+        }
+        let Some((session, host, dir)) = wake_candidate(&locked.state) else {
+            locked.save(true)?;
+            return Ok(locked);
+        };
+        let at = now();
+        let Some((picked_idx, text)) =
+            deliver::pick_todos(&mut locked.state, mains, config.wait, at)
+        else {
+            let newly_stirred = !needs_refresh && locked.state.stirred.is_some();
+            if locked.state.wake_dirty || newly_stirred {
+                continue;
+            }
+            locked.save(true)?;
+            return Ok(locked);
+        };
+        let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
+        let address = locked.state.wake_to.clone();
+        let idle_before = locked.state.idle;
+        locked.save(true)?;
+        drop(locked);
+
+        // Run external host wake I/O with the directory lock released.
+        let token = read_token(data);
+        let wake_res = host.wake(&WakeCall {
+            session: &session,
+            dir: &dir,
+            data,
+            token: token.as_deref(),
+            address: address.as_deref(),
+            text: &text,
+        });
+
+        locked = state::lock(data, dir_str)?;
+        record_wake_outcome(
+            &mut locked.state,
+            &session,
+            idle_before,
+            &picked,
+            at,
+            wake_res,
+        );
+        locked.save(true)?;
+        if !locked.state.wake_dirty || wake_candidate(&locked.state).is_none() {
+            return Ok(locked);
+        }
+    }
+    Ok(locked)
+}
+
+enum RefreshOutcome {
+    Applied,
+    Retry,
+    Stop,
+}
+
+fn is_refresh_fresh(state: &DirState, snap: &RefreshSnap) -> bool {
+    state.stirred.is_some()
+        && state.stir_seq == snap.stir_seq
+        && state.last_hook == snap.last_hook
+        && state.session.as_deref() == Some(snap.session.as_str())
+        && state.idle == snap.idle
+}
+
+fn apply_refresh(
+    state: &mut DirState,
+    snap: &RefreshSnap,
+    (dir_place, aigit, look): (Place, super::run::Aigit, super::look::Look),
+) -> RefreshOutcome {
+    if wake_candidate(state).is_none() {
+        return RefreshOutcome::Stop;
+    }
+    if is_refresh_fresh(state, snap) {
+        deliver::refresh(state, &dir_place, &aigit, &look);
+        record::observe(state, &look, record::head_of(&dir_place, &look));
+        RefreshOutcome::Applied
+    } else if state.stirred.is_some() {
+        RefreshOutcome::Retry
+    } else {
+        RefreshOutcome::Applied
+    }
+}
+
+/// Apply the wake result only when the directory is still on the same session
+/// we woke, so a new session started during wake I/O never loses its own todos.
+fn record_wake_outcome(
+    state: &mut DirState,
+    session: &str,
+    idle_before: Option<u64>,
+    picked: &[deliver::PickedWord],
+    at: u64,
+    wake_res: Result<(), String>,
+) {
+    if state.session.as_deref() != Some(session) {
+        return;
+    }
+    match wake_res {
+        Ok(()) => {
+            deliver::finish_picked(state, picked, at);
+            if state.idle == idle_before {
+                state.idle = None;
+            }
+            state.woken = Some(Woken {
                 at,
                 ok: true,
                 why: String::new(),
             });
         }
         Err(why) => {
-            locked.state.woken = Some(Woken { at, ok: false, why });
+            state.woken = Some(Woken { at, ok: false, why });
         }
     }
-    locked.save(true)?;
-    Ok(locked)
 }
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
@@ -220,4 +322,69 @@ pub fn ring_dir(data: &Path, dir: &str) -> Result<(), String> {
     let locked = state::lock(data, dir)?;
     let _ = ring(data, locked)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::word::{TELL, Word};
+
+    #[test]
+    fn refresh_freshness_rejects_any_concurrent_state_change() {
+        let mut st = DirState::fresh("/tmp");
+        st.session = Some("s1".into());
+        st.idle = Some(100);
+        st.stirred = Some(100);
+        st.stir_seq = 5;
+        st.last_hook = 50;
+
+        let snap = RefreshSnap {
+            stir_seq: 5,
+            last_hook: 50,
+            session: "s1".into(),
+            idle: Some(100),
+        };
+        assert!(is_refresh_fresh(&st, &snap));
+
+        // Any change in stir_seq, last_hook, session, idle, or stirred invalidates it.
+        let mut s = st.clone();
+        s.stir_seq = 6;
+        assert!(!is_refresh_fresh(&s, &snap));
+
+        let mut s = st.clone();
+        s.last_hook = 51;
+        assert!(!is_refresh_fresh(&s, &snap));
+
+        let mut s = st.clone();
+        s.session = Some("s2".into());
+        assert!(!is_refresh_fresh(&s, &snap));
+
+        let mut s = st.clone();
+        s.idle = Some(101);
+        assert!(!is_refresh_fresh(&s, &snap));
+
+        let mut s = st.clone();
+        s.stirred = None;
+        assert!(!is_refresh_fresh(&s, &snap));
+    }
+
+    #[test]
+    fn record_wake_outcome_ignores_stale_session() {
+        let mut st = DirState::fresh("/tmp");
+        st.session = Some("s2".into());
+        st.idle = Some(200);
+        st.put(Word::new(TELL, "k", true, vec![], "do it".into()), false);
+        let picked = deliver::snapshot_picked(&st, &[0]);
+
+        record_wake_outcome(&mut st, "s1", Some(200), &picked, 205, Ok(()));
+        assert!(st.woken.is_none());
+        assert_eq!(st.idle, Some(200));
+        assert!(!st.word(TELL, "k").unwrap().done());
+
+        // Matching session applies cleanly.
+        record_wake_outcome(&mut st, "s2", Some(200), &picked, 205, Ok(()));
+        assert_eq!(st.woken.as_ref().map(|w| w.ok), Some(true));
+        assert_eq!(st.idle, None);
+        assert!(st.word(TELL, "k").unwrap().done());
+    }
 }

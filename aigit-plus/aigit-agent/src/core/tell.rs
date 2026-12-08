@@ -302,7 +302,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             word.main = main.clone();
             // Once the session has ended, a note is kept as said (see `put`).
             waiting = state.put(word, false);
-            should_wake = true;
+            should_wake = todo && waiting;
         }
         Form::Confirm | Form::Checking => {
             let at = now();
@@ -316,15 +316,23 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 waiting = waits;
                 confirmed = parsed.form == Form::Confirm;
                 checking = parsed.form == Form::Checking;
-                should_wake = confirmed;
+                should_wake = todo && confirmed && waiting;
             }
         }
     }
     // Told as done: on the disk first, before releasing the lock for wake I/O.
     locked.save(true).map_err(|e| failure("state", e))?;
     if should_wake {
-        locked = wake::ring(&place.data(), locked).map_err(|e| failure("state", e))?;
-        waiting = locked.state.word(TELL, &key).is_some_and(|w| !w.done());
+        match wake::ring(&place.data(), locked) {
+            Ok(relocked) => {
+                waiting = relocked.state.word(TELL, &key).is_some_and(|w| !w.done());
+            }
+            Err(e) => {
+                // Words are already durably saved; waking is best-effort and
+                // must never turn `tell` into a failure.
+                eprintln!("aigit-agent: {e}");
+            }
+        }
     }
     Ok(json!({
         "ok": true,

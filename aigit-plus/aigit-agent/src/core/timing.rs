@@ -158,12 +158,33 @@ fn entry_done(entry: &serde_json::Value) -> bool {
     )
 }
 
-/// Latest event sequence number for `change` (plus global events).
-fn latest_seq(aigit: &Aigit, change: &str) -> Option<i64> {
+/// Event kinds irrelevant when establishing a wait cursor for a landing entry.
+const WAIT_EXCLUDED_EVENTS: &[&str] = &[
+    "main_advanced",
+    "landings_dropped",
+    "reverted",
+    "branch_apart",
+    "version",
+    "conflict_found",
+    "conflict_cleared",
+];
+
+/// Latest event sequence number for `change`, skipping noisy global events and
+/// bounding pagination by `until` so large histories cannot overrun `turnEndWait`.
+fn latest_seq(aigit: &Aigit, change: &str, until: Instant) -> Option<i64> {
     let mut since = 0i64;
     loop {
+        if Instant::now() >= until {
+            return None;
+        }
         let out = aigit
-            .request(&json!({"op": "events", "change": change, "since": since, "limit": 1000}))
+            .request(&json!({
+                "op": "events",
+                "change": change,
+                "since": since,
+                "limit": 1000,
+                "exclude": WAIT_EXCLUDED_EVENTS,
+            }))
             .ok()?;
         let next = out["next"].as_i64().unwrap_or(since);
         let count = out["events"].as_array().map_or(0, Vec::len);
@@ -188,7 +209,7 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
         .and_then(|e| e["change"].as_str())
         .map(str::to_owned);
     let mut cursor = change.and_then(|c| {
-        let seq = latest_seq(aigit, &c)?;
+        let seq = latest_seq(aigit, &c, until)?;
         Some((c, seq))
     });
     if cursor.is_some()
@@ -282,7 +303,9 @@ pub fn fail_word(request: &Request, state_name: &str, reason: &str) -> Word {
 /// finished entry is withdrawn.
 pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
     let requests = std::mem::take(&mut state.requests);
+    let mut seen_entries = Vec::with_capacity(requests.len());
     for request in requests {
+        seen_entries.push(request.entry);
         let known = look
             .and_then(|l| l.queue.as_ref())
             .filter(|(entry, _, _)| *entry == request.entry)
@@ -297,17 +320,53 @@ pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
         };
         match st.as_str() {
             "landed" => {
+                state.handled_entry = state.handled_entry.max(request.entry);
                 state.withdraw(CORE, LAND_FAILED);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
             }
             "noop" => {
+                state.handled_entry = state.handled_entry.max(request.entry);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
             }
             "rejected" | "canceled" => {
+                state.handled_entry = state.handled_entry.max(request.entry);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
                 state.put(fail_word(&request, &st, &reason), false);
             }
             _ => state.requests.push(request),
+        }
+    }
+    // Reconcile a terminal rejected/canceled queue entry reported by the kernel
+    // even if `state.requests` lost it (e.g. after a power cut or recovery).
+    if let Some((entry, st, version)) = look.and_then(|l| l.queue.as_ref())
+        && *entry > state.handled_entry
+        && !seen_entries.contains(entry)
+    {
+        match st.as_str() {
+            "landed" | "noop" => {
+                state.handled_entry = state.handled_entry.max(*entry);
+                if st == "landed" {
+                    state.withdraw(CORE, LAND_FAILED);
+                }
+                state.withdraw(CORE, &queue_alarm_key(*entry));
+            }
+            "rejected" | "canceled" => {
+                let reason = match aigit.request(&json!({"op": "entry", "entry": entry})) {
+                    Ok(e) => why(&e),
+                    Err(_) => String::new(),
+                };
+                state.handled_entry = state.handled_entry.max(*entry);
+                state.withdraw(CORE, &queue_alarm_key(*entry));
+                let recovered_req = Request {
+                    entry: *entry,
+                    version: version.clone(),
+                    signal: String::new(),
+                    at: now(),
+                    files: state.batch.clone(),
+                };
+                state.put(fail_word(&recovered_req, st, &reason), false);
+            }
+            _ => {}
         }
     }
     clear_finished_queue_alarms(state, aigit, look);

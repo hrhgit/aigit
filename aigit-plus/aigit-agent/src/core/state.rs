@@ -125,6 +125,19 @@ pub struct DirState {
     /// When the event reader first noticed something for this directory
     /// that no hook has looked at since.
     pub stirred: Option<u64>,
+    /// Monotonic counter incremented each time `on-event` marks this directory
+    /// `stirred`, so lockless wake refreshes can verify freshness.
+    #[serde(default)]
+    pub stir_seq: u64,
+    /// Another wake caller arrived while a wake pass was in flight; re-check
+    /// before releasing the wake lock.
+    #[serde(default)]
+    pub wake_dirty: bool,
+    /// Highest landing queue entry already handled as terminal for this
+    /// directory (used to reconcile lost `requests` after recovery without
+    /// duplicating old rejections).
+    #[serde(default)]
+    pub handled_entry: i64,
     /// The reminder to commit was given in this session.
     pub reminded: Option<String>,
     /// Alarms kept until what caused them goes away.
@@ -230,7 +243,6 @@ pub fn temp_path(path: &Path) -> PathBuf {
 /// One directory's state, with its lock held until this is dropped.
 pub struct Locked {
     _lock: File,
-    lock_path: PathBuf,
     path: PathBuf,
     pub state: DirState,
 }
@@ -257,7 +269,9 @@ impl Locked {
         lock(data, &dir)
     }
 
-    /// Remove a deleted worktree's state file, read log, and best-effort lock files.
+    /// Remove a deleted worktree's state file and read log. Lock files
+    /// (`.lock` / `.wake.lock`) are intentionally left in place so concurrent
+    /// `flock` callers never lock different inodes.
     pub fn remove(self, data: &Path) -> Result<(), String> {
         let key = key(&self.state.dir);
         if let Err(e) = fs::remove_file(&self.path)
@@ -267,11 +281,6 @@ impl Locked {
         }
         let read_log = home(data).join("reads").join(format!("{key}.log"));
         let _ = fs::remove_file(read_log);
-        let lock_path = self.lock_path.clone();
-        let wake_lock = home(data).join("dirs").join(format!("{key}.wake.lock"));
-        drop(self);
-        let _ = fs::remove_file(lock_path);
-        let _ = fs::remove_file(wake_lock);
         Ok(())
     }
 }
@@ -321,7 +330,6 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     let state = read(&path, dir);
     Ok(Locked {
         _lock: lock,
-        lock_path,
         path,
         state,
     })

@@ -8,9 +8,11 @@ use super::place::Place;
 use super::readlog;
 use super::run::{Aigit, git};
 use super::state::{self, DirState};
+use crate::platform;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Maximum cached immutable `(base, commit) -> changed paths` entries kept on disk.
@@ -205,7 +207,8 @@ fn save_cache(data: &Path, cache: &BTreeMap<String, Vec<String>>) {
         return;
     };
     let tmp = state::temp_path(&path);
-    if fs::write(&tmp, bytes).is_ok() {
+    let written = platform::create_private_file(&tmp).and_then(|mut f| f.write_all(&bytes));
+    if written.is_ok() {
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -240,12 +243,21 @@ fn fetch_versions(
                     out.insert(id.to_string(), Ok(version_pair(&item["version"])));
                 }
             }
-            Err(_) => {
+            // 兼容过渡：旧版 `aigit` 不认识 `op: "latest"` 时会返回 `usage:` 错误，
+            // 此时才回退到逐条 `aigit show`。其余真实错误（锁超时、数据库损坏、程序
+            // 缺失等）直接向上报出，不退化成 N 次串行进程。
+            // 删除条件：确认所有已部署的 `aigit` 都包含 `op: "latest"` 后删掉此分支。
+            Err(e) if e.starts_with("usage:") => {
                 for id in chunk {
                     let res = aigit
                         .json(&["show", id])
                         .map(|shown| version_pair(&shown["version"]));
                     out.insert(id.clone(), res);
+                }
+            }
+            Err(e) => {
+                for id in chunk {
+                    out.insert(id.clone(), Err(e.clone()));
                 }
             }
         }

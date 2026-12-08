@@ -63,6 +63,7 @@ pub fn on_event() -> i32 {
             return 1;
         };
         locked.state.stirred.get_or_insert(now());
+        locked.state.stir_seq = locked.state.stir_seq.wrapping_add(1);
         apply_events(&mut locked.state, &dir, &events, &change_dirs);
         if wake::may_wake(&locked.state) {
             wake_dirs.push(dir);
@@ -127,17 +128,22 @@ fn apply_one(
                 state.main = Some(main.to_string());
             }
             if mine {
+                if let Some(id) = entry {
+                    state.handled_entry = state.handled_entry.max(id);
+                }
                 apply_landed(state, change, data["version"].as_str());
             }
         }
         "noop" if mine => {
             if let Some(id) = entry {
+                state.handled_entry = state.handled_entry.max(id);
                 state.requests.retain(|r| r.entry != id);
                 state.withdraw(CORE, &timing::queue_alarm_key(id));
             }
         }
         "rejected" | "canceled" if mine => {
             if let Some(id) = entry {
+                state.handled_entry = state.handled_entry.max(id);
                 state.withdraw(CORE, &timing::queue_alarm_key(id));
                 if let Some(pos) = state.requests.iter().position(|r| r.entry == id) {
                     let req = state.requests.remove(pos);
@@ -336,6 +342,10 @@ fn resolve_targets(
         .filter(|s| Path::new(&s.dir).is_dir())
         .collect();
     let known_dirs: BTreeSet<&str> = known.iter().map(|s| s.dir.as_str()).collect();
+    let known_real: HashMap<PathBuf, String> = known
+        .iter()
+        .filter_map(|s| Some((Path::new(&s.dir).canonicalize().ok()?, s.dir.clone())))
+        .collect();
     let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
     for s in &known {
@@ -384,11 +394,22 @@ fn resolve_targets(
             let (Some(dir), Some(change)) = (d["dir"].as_str(), d["change"].as_str()) else {
                 continue;
             };
-            if changes.contains(change) && known_dirs.contains(dir) {
+            if !changes.contains(change) {
+                continue;
+            }
+            let matched = if known_dirs.contains(dir) {
+                Some(dir.to_string())
+            } else {
+                Path::new(dir)
+                    .canonicalize()
+                    .ok()
+                    .and_then(|real| known_real.get(&real).cloned())
+            };
+            if let Some(target_dir) = matched {
                 change_dirs
                     .entry(change.to_string())
                     .or_default()
-                    .insert(dir.to_string());
+                    .insert(target_dir);
             }
         }
     }

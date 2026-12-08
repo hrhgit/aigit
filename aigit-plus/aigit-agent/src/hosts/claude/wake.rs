@@ -28,21 +28,34 @@ const NO_ADDRESS_WHY: &str =
 pub(crate) struct WakeAddress {
     pub(crate) socket: String,
     pub(crate) token: String,
+    #[serde(default)]
+    pub(crate) config_dir: Option<String>,
 }
 
-/// Read Claude Code's cross-session messaging socket and token from the hook
-/// process environment. Returns `None` when either variable is absent or empty.
+/// Read Claude Code's cross-session messaging socket, token, and optional
+/// `CLAUDE_CONFIG_DIR` from the hook process environment. Returns `None` when
+/// socket or token is absent or empty.
 pub(super) fn wake_address() -> Option<String> {
     let socket = std::env::var(SOCKET_ENV).ok();
     let token = std::env::var(TOKEN_ENV).ok();
-    encode_address(socket.as_deref(), token.as_deref())
+    let config_dir = std::env::var(CONFIG_DIR_ENV).ok();
+    encode_address(socket.as_deref(), token.as_deref(), config_dir.as_deref())
 }
 
-/// Encode socket and token into the opaque JSON address stored by the core.
-pub(crate) fn encode_address(socket: Option<&str>, token: Option<&str>) -> Option<String> {
+/// Encode socket, token, and optional config_dir into the opaque JSON address
+/// stored by the core.
+pub(crate) fn encode_address(
+    socket: Option<&str>,
+    token: Option<&str>,
+    config_dir: Option<&str>,
+) -> Option<String> {
     let socket = socket.filter(|s| !s.is_empty())?;
     let token = token.filter(|s| !s.is_empty())?;
-    Some(json!({ "socket": socket, "token": token }).to_string())
+    let mut obj = json!({ "socket": socket, "token": token });
+    if let Some(dir) = config_dir.filter(|s| !s.is_empty()) {
+        obj["config_dir"] = json!(dir);
+    }
+    Some(obj.to_string())
 }
 
 /// Parse the JSON address previously returned by `wake_address`.
@@ -78,7 +91,13 @@ pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(
     }
     let addr = parse_address(address)?;
     let env_config = std::env::var_os(CONFIG_DIR_ENV);
-    let sessions_dir = resolve_sessions_dir(env_config.as_deref(), platform::home_dir())?;
+    let config_dir = addr
+        .config_dir
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(OsStr::new)
+        .or(env_config.as_deref());
+    let sessions_dir = resolve_sessions_dir(config_dir, platform::home_dir())?;
     verify_session_idle(&sessions_dir, &addr.socket, session)?;
 
     let payload = format_wire_messages(&addr.token, text);
@@ -209,18 +228,35 @@ mod tests {
 
     #[test]
     fn encode_and_parse_address_roundtrip_and_reject_incomplete() {
-        assert_eq!(encode_address(None, Some("tok")), None);
-        assert_eq!(encode_address(Some("/tmp/s.sock"), None), None);
-        assert_eq!(encode_address(Some(""), Some("tok")), None);
-        assert_eq!(encode_address(Some("/tmp/s.sock"), Some("")), None);
+        assert_eq!(encode_address(None, Some("tok"), None), None);
+        assert_eq!(encode_address(Some("/tmp/s.sock"), None, None), None);
+        assert_eq!(encode_address(Some(""), Some("tok"), None), None);
+        assert_eq!(encode_address(Some("/tmp/s.sock"), Some(""), None), None);
 
-        let encoded = encode_address(Some("/tmp/cc/s.sock"), Some("secret-tok")).unwrap();
+        let encoded = encode_address(Some("/tmp/cc/s.sock"), Some("secret-tok"), None).unwrap();
         let parsed = parse_address(Some(&encoded)).unwrap();
         assert_eq!(
             parsed,
             WakeAddress {
                 socket: "/tmp/cc/s.sock".into(),
                 token: "secret-tok".into(),
+                config_dir: None,
+            }
+        );
+
+        let with_cfg = encode_address(
+            Some("/tmp/cc/s.sock"),
+            Some("secret-tok"),
+            Some("/tmp/custom-claude"),
+        )
+        .unwrap();
+        let parsed_cfg = parse_address(Some(&with_cfg)).unwrap();
+        assert_eq!(
+            parsed_cfg,
+            WakeAddress {
+                socket: "/tmp/cc/s.sock".into(),
+                token: "secret-tok".into(),
+                config_dir: Some("/tmp/custom-claude".into()),
             }
         );
 

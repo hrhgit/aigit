@@ -18,6 +18,7 @@
 //! work; losing a few costs nothing more.
 
 use super::state::{self, DirState};
+use crate::platform;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -156,15 +157,18 @@ fn append(file: &Path, text: &str) -> Result<u64, String> {
     Ok(size + text.len() as u64)
 }
 
-/// Write the whole file the way the state is written: a new file, then a
-/// rename, so readers see the old or the new one.
+/// Write the whole file the way the state is written: a new private file
+/// (0600 on Unix), then a rename, so readers see the old or the new one.
 fn write_whole(file: &Path, text: &str) -> Result<(), String> {
     let err = |e: std::io::Error| format!("没能写 {}：{e}", file.display());
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(err)?;
     }
     let tmp = state::temp_path(file);
-    if let Err(e) = fs::write(&tmp, text) {
+    let mut out = platform::create_private_file(&tmp).map_err(err)?;
+    let write_res = out.write_all(text.as_bytes());
+    drop(out);
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(err(e));
     }
