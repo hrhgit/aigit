@@ -153,6 +153,11 @@ exit 0"#,
     lab.settle();
     assert_eq!(lab.main_line("f.txt", 2), "two");
     assert_eq!(lab.on_main("g.txt"), "g2");
+    // Nothing of the wait is left on the landed request (`queue/state.rs`).
+    let landed = lab.entry(id);
+    assert_eq!(landed["reason"], "", "{landed}");
+    assert!(landed["detail"].is_null(), "{landed}");
+    assert!(landed["candidate"].is_string(), "{landed}");
     let after = lab.ok(&w1, &["sync"]);
     assert_eq!(after["closed"], "landed");
 }
@@ -353,4 +358,39 @@ fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
         lab2.git(&lab2.repo(), &["for-each-ref", "refs/aigit/cand"]),
         ""
     );
+}
+
+// pre-land 的 JSON 回答里 decision 不是 allow、deny、pending：不当成放行，按不放行
+// 并说明；答 pending 却退出非 0 也不当成还要等。
+#[test]
+fn a_decision_that_is_not_one_of_the_three_is_refused() {
+    for (tag, script, word) in [
+        (
+            "unknown",
+            r#"cat > /dev/null; echo '{"decision":"approve","reason":"好"}'; exit 0"#,
+            "approve",
+        ),
+        (
+            "not-text",
+            r#"cat > /dev/null; echo '{"decision":true}'; exit 0"#,
+            "decision",
+        ),
+        (
+            "pending-failed",
+            r#"cat > /dev/null; echo '{"decision":"pending","reason":"等"}'; echo 坏了 >&2; exit 3"#,
+            "坏了",
+        ),
+    ] {
+        let lab = Lab::new(&format!("decision-{tag}"));
+        lab.hook(script);
+        let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
+        let id = entry["entry"].as_i64().unwrap();
+        lab.ok(&lab.repo(), &["queue", "run"]);
+        let e = lab.entry(id);
+        assert_eq!(e["state"], "rejected", "{tag}: {e}");
+        assert_eq!(e["reason"], "hook", "{tag}: {e}");
+        let said = e["detail"]["message"].as_str().unwrap_or("");
+        assert!(said.contains(word), "{tag}: {e}");
+        assert_eq!(lab.main_line("f.txt", 2), "2", "{tag}: nothing landed");
+    }
 }

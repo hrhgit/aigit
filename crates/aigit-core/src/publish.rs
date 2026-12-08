@@ -342,10 +342,12 @@ pub(crate) fn commit_close(
     reason: &str,
     unless_queued: bool,
 ) -> Result<Vec<i64>> {
-    let asked = "SELECT 1 FROM queue WHERE change_id=?1
-                 AND state IN ('queued', 'asking', 'landing', 'waiting')
-                 AND id NOT IN (SELECT entry FROM reverts)";
-    if unless_queued && one::<i64>(db, asked, [change])?.is_some() {
+    let asked = format!(
+        "SELECT 1 FROM queue WHERE change_id=?1 AND state IN {}
+         AND id NOT IN (SELECT entry FROM reverts)",
+        queue::listed(queue::IN_LINE)
+    );
+    if unless_queued && one::<i64>(db, &asked, [change])?.is_some() {
         return Ok(vec![]);
     }
     let n = db.execute(
@@ -355,18 +357,17 @@ pub(crate) fn commit_close(
     if n == 0 {
         return Ok(vec![]);
     }
-    let canceled = column::<i64>(
+    let asked = column::<i64>(
         db,
-        "SELECT id FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
-         AND id NOT IN (SELECT entry FROM reverts)",
+        "SELECT id FROM queue WHERE change_id=?1 AND id NOT IN (SELECT entry FROM reverts)",
         [change],
     )?;
-    db.execute(
-        "UPDATE queue SET state='canceled', reason='closed', updated=?2
-         WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
-         AND id NOT IN (SELECT entry FROM reverts)",
-        params![change, now()],
-    )?;
+    let to = queue::To::Ended {
+        state: "canceled",
+        reason: "closed",
+        detail: &Value::Null,
+    };
+    let canceled = queue::shift_all(db, &asked, queue::UNSTARTED, to)?;
     event(db, "closed", Some(change), json!({"reason": reason}))?;
     conflict::purge(db)?;
     Ok(canceled)

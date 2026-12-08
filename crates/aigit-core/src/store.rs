@@ -4,6 +4,7 @@
 //! queue, events) and can always be checked against the history of main.
 use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, is_id, trailers};
+use crate::queue;
 use rusqlite::config::DbConfig;
 use rusqlite::types::FromSql;
 use rusqlite::{
@@ -232,11 +233,8 @@ fn taken_back(
         return Ok(false);
     }
     // Requests to take it back that are still to be carried out are done.
-    db.execute(
-        "UPDATE queue SET state='landed', updated=?1 WHERE state IN ('queued', 'asking', 'landing', 'waiting')
-         AND id IN (SELECT entry FROM reverts WHERE landing=?2)",
-        params![now(), landing],
-    )?;
+    let asked = column(db, "SELECT entry FROM reverts WHERE landing=?1", [landing])?;
+    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
     if undone.contains(landing) {
         return Ok(true);
     }
@@ -260,10 +258,8 @@ fn taken_back(
 /// The entry whose candidate `commit` is has landed, whatever its state
 /// says: it may have been canceled a moment too late.
 fn landed_candidate(db: &Connection, commit: &str) -> Result<()> {
-    db.execute(
-        "UPDATE queue SET state='landed', updated=?1 WHERE candidate=?2 AND state<>'landed'",
-        params![now(), commit],
-    )?;
+    let made = column(db, "SELECT id FROM queue WHERE candidate=?1", [commit])?;
+    queue::shift_all(db, &made, queue::NOT_LANDED, queue::To::Landed)?;
     Ok(())
 }
 
@@ -775,12 +771,13 @@ impl Store {
                 landed_candidate(db, &c.id)?;
                 // So has one asking for the same version, landed some other way.
                 if !taken.contains(&c.id) {
-                    db.execute(
-                        "UPDATE queue SET state='landed', updated=?1 WHERE change_id=?2 AND version=?3
-                         AND state IN ('queued', 'asking', 'landing', 'waiting')
+                    let asked = column(
+                        db,
+                        "SELECT id FROM queue WHERE change_id=?1 AND version=?2
                          AND id NOT IN (SELECT entry FROM reverts)",
-                        params![now(), change, version],
+                        [&change, &version],
                     )?;
+                    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
                 }
                 if !known.contains(&(change.clone(), version.clone())) {
                     let data = json!({"version": version, "main": c.id, "who": who.to_json()});

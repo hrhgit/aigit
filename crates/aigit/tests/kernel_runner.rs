@@ -393,3 +393,57 @@ fn taken_back_marks_landing_revert_entry_as_landed() {
         "taken_back must mark landing revert entries as landed"
     );
 }
+
+// 恢复只走核对主干一条路：主干已经推进、核对却出了错时，处理程序不把这个请求标成
+// 退回，留着“正在落地”给下一次核对；核对得了以后记成已落地，没有 rejected 事件。
+#[test]
+fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
+    let lab = Lab::new("landed-unread");
+    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+    let gate = lab.root.join("gate-landed");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("landed={}", gate.display());
+    let r = std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("runner to land", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point landed was never reached"
+        );
+        // Main has moved to the candidate. Take its commit away for a moment:
+        // reading main fails from here on.
+        let main = lab.main();
+        let objects = lab.data().parent().unwrap().join("objects");
+        let loose = objects.join(&main[..2]).join(&main[2..]);
+        let moved = loose.with_extension("away");
+        std::fs::rename(&loose, &moved).unwrap();
+        std::fs::write(gate.join("go"), "").unwrap();
+        let r = runner.join().unwrap();
+        std::fs::rename(&moved, &loose).unwrap();
+        r
+    });
+    let now = lab.entry(id);
+    assert_eq!(now["state"], "landing", "{now} {} {}", r.out, r.err);
+    assert_ne!(
+        r.code, 0,
+        "the runner says it could not read main: {}",
+        r.out
+    );
+    assert_eq!(lab.count("rejected", Some(&change)), 0);
+
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id)["state"], "landed");
+    assert_eq!(lab.count("rejected", Some(&change)), 0);
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+}

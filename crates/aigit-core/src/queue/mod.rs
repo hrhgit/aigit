@@ -16,6 +16,9 @@ use crate::store::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+mod state;
+pub(crate) use state::{IN_LINE, NOT_LANDED, To, UNSTARTED, WORKED_ON, listed, shift, shift_all};
+
 /// Set for the pre-land hook, and so for whatever it starts. A command of
 /// ours that waited there for the queue would wait for the runner, which
 /// is waiting for the hook.
@@ -129,12 +132,12 @@ pub(crate) fn commit_enqueue(
     if state.as_deref() != Some("open") {
         return err("closed", "这个改动已经关闭");
     }
-    let active: Vec<(i64, String, String)> = rows(
-        db,
-        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'landing', 'waiting')
+    let sql = format!(
+        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {}
          AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
-        [change],
-    )?;
+        listed(IN_LINE)
+    );
+    let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
     if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
         return Ok(*id); // already asked for
     }
@@ -146,10 +149,10 @@ pub(crate) fn commit_enqueue(
         // instead. It is the same request: how often it was asked about and
         // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
         // or asking again and again would start the count over each time.
+        shift(db, *id, &["queued", "waiting"], To::Queued)?;
         db.execute(
-            "UPDATE queue SET version=?2, message=?3, files=?4, state='queued', reason='',
-             detail='null', candidate=NULL, main_at=NULL, updated=?5 WHERE id=?1",
-            params![id, version, message, files, now()],
+            "UPDATE queue SET version=?2, message=?3, files=?4 WHERE id=?1",
+            params![id, version, message, files],
         )?;
         event(
             db,
@@ -185,11 +188,17 @@ pub fn enqueue(
     written(store, id)
 }
 
-/// Inside a write transaction: move entry `id` by `sql` (which is given the id
-/// and the time); when it moved, say `kind` with `data` of its change. Returns
-/// whether the row changed.
-fn shift_in(db: &Connection, id: i64, sql: &str, kind: &str, data: Value) -> Result<bool> {
-    if db.execute(sql, params![id, now()])? > 0 {
+/// Inside a write transaction: move entry `id` from `from` to `to`; when it
+/// moved, say `kind` with `data` of its change. Returns whether it moved.
+fn shift_in(
+    db: &Connection,
+    id: i64,
+    from: &[&str],
+    to: To,
+    kind: &str,
+    data: Value,
+) -> Result<bool> {
+    if shift(db, id, from, to)? {
         let change: Option<String> = one(db, "SELECT change_id FROM queue WHERE id=?1", [id])?;
         let change = change.as_deref().filter(|c| !c.is_empty());
         event(db, kind, change, data)?;
@@ -199,8 +208,12 @@ fn shift_in(db: &Connection, id: i64, sql: &str, kind: &str, data: Value) -> Res
 }
 
 pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
-    let sql = "UPDATE queue SET state='canceled', reason='canceled', updated=?2 WHERE id=?1 AND state IN ('queued', 'asking', 'waiting')";
-    let moved = shift_in(db, id, sql, "canceled", json!({"entry": id}))?;
+    let to = To::Ended {
+        state: "canceled",
+        reason: "canceled",
+        detail: &Value::Null,
+    };
+    let moved = shift_in(db, id, UNSTARTED, to, "canceled", json!({"entry": id}))?;
     let out =
         entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
     Ok((out, moved))
@@ -217,9 +230,8 @@ pub fn cancel(store: &Store, id: i64) -> Result<Value> {
 }
 
 pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
-    let sql =
-        "UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'";
-    shift_in(db, id, sql, "enqueued", json!({"entry": id, "retry": true}))?;
+    let data = json!({"entry": id, "retry": true});
+    shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
     entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
 }
 
@@ -281,12 +293,12 @@ pub(crate) fn commit_revert(store: &Store, db: &Connection, p: &PreparedRevert) 
         let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
         return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
     }
-    let asked = one(
-        db,
+    let sql = format!(
         "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
-         WHERE r.landing=?1 AND q.state IN ('queued', 'asking', 'landing', 'waiting')",
-        [&landing],
-    )?;
+         WHERE r.landing=?1 AND q.state IN {}",
+        listed(IN_LINE)
+    );
+    let asked = one(db, &sql, [&landing])?;
     if let Some(id) = asked {
         return Ok(id); // already asked for
     }
@@ -325,8 +337,8 @@ pub fn revert(
 
 pub fn list(store: &Store, all: bool) -> Result<Value> {
     let filter = match all {
-        true => "",
-        false => "WHERE state IN ('queued', 'asking', 'landing', 'waiting')",
+        true => String::new(),
+        false => format!("WHERE state IN {}", listed(IN_LINE)),
     };
     let sql = format!("SELECT id FROM queue {filter} ORDER BY id");
     let mut entries = vec![];
@@ -338,8 +350,11 @@ pub fn list(store: &Store, all: bool) -> Result<Value> {
 
 /// Is there work for a runner?
 pub fn has_work(db: &Connection) -> Result<bool> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN ('queued', 'asking', 'landing'))";
-    Ok(db.query_row(sql, [], |r| r.get(0))?)
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN {})",
+        listed(WORKED_ON)
+    );
+    Ok(db.query_row(&sql, [], |r| r.get(0))?)
 }
 
 /// Process the queue until it is empty. Only one runner works at a time; a
@@ -379,13 +394,7 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
                     "SELECT id FROM queue WHERE state IN ('asking', 'landing')",
                     [],
                 )?;
-                if !ids.is_empty() {
-                    let sql =
-                        "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
-                               WHERE state IN ('asking', 'landing')";
-                    db.execute(sql, [now()])?;
-                }
-                Ok(ids)
+                shift_all(db, &ids, &["asking", "landing"], To::Queued)
             })?;
             for id in stuck {
                 delete_cand_ref(store, id);
@@ -477,14 +486,22 @@ impl Version {
     }
 }
 
-fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) -> Result<()> {
+fn finish(
+    store: &Store,
+    e: &Entry,
+    state: &'static str,
+    reason: &str,
+    detail: Value,
+) -> Result<()> {
     store.write(|db| {
-        let n = db.execute(
-            "UPDATE queue SET state=?2, reason=?3, detail=?4, updated=?5 WHERE id=?1 AND state IN ('queued', 'asking', 'landing')",
-            params![e.id, state, reason, detail.to_string(), now()],
-        )?;
-        if n > 0 {
-            let data = json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
+        let to = To::Ended {
+            state,
+            reason,
+            detail: &detail,
+        };
+        if shift(db, e.id, WORKED_ON, to)? {
+            let data =
+                json!({"entry": e.id, "version": e.version, "reason": reason, "detail": detail});
             event(db, state, e.said_of(), data)?;
         }
         Ok(())
@@ -493,9 +510,19 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
 
 /// An entry that could not be processed goes back to whoever asked, with the
 /// reason. It must not stop the queue, nor leave anyone waiting for ever.
+///
+/// Except one that may be in main already: when main moved and could not be
+/// read since, the request stays `landing` and the error stops the runner.
+/// Only reading main says what became of it (`run` does that first).
 fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
-    store.git.delete_ref(&format!("refs/aigit/cand/{id}"));
-    let _ = store.reconcile(); // if it landed before things went wrong, this says so
+    delete_cand_ref(store, id);
+    // If it landed before things went wrong, this says so.
+    if let Err(unread) = store.reconcile() {
+        let sql = "SELECT state FROM queue WHERE id=?1";
+        if one::<String>(&store.db, sql, [id])?.as_deref() == Some("landing") {
+            return Err(unread);
+        }
+    }
     let sql = "SELECT change_id, version, '', 0, 0 FROM queue WHERE id=?1";
     let Some(e) = Entry::read(&store.db, sql, id)? else {
         return Ok(());
@@ -686,16 +713,21 @@ fn try_land(
     // from: asking again meanwhile puts a newer version into a waiting entry.
     // Then it is still queued, and is taken up again with that version.
     let claimed = store.write(|db| {
-        let n = db.execute(
-            "UPDATE queue SET state='asking', candidate=?2, main_at=?3, attempts=attempts+1, updated=?4
-             WHERE id=?1 AND state='queued' AND version=?5",
-            params![e.id, candidate, main, now(), e.version],
-        )?;
-        if n > 0 {
-            let data = json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});
+        let sql = "SELECT version FROM queue WHERE id=?1";
+        if one::<String>(db, sql, [e.id])?.as_deref() != Some(e.version.as_str()) {
+            return Ok(false);
+        }
+        let to = To::Asking {
+            candidate: &candidate,
+            main,
+        };
+        let claimed = shift(db, e.id, &["queued"], to)?;
+        if claimed {
+            let data =
+                json!({"entry": e.id, "version": e.version, "candidate": candidate, "main": main});
             event(db, "candidate", e.said_of(), data)?;
         }
-        Ok(n > 0)
+        Ok(claimed)
     })?;
     if claimed {
         failpoint("after_candidate");
@@ -718,11 +750,7 @@ fn try_land(
                 finish(store, e, "rejected", "hook", detail)?
             }
             Decision::Pending(why) => store.write(|db| {
-                let n = db.execute(
-                    "UPDATE queue SET state='waiting', reason='hook', detail=?2, updated=?3 WHERE id=?1 AND state='asking'",
-                    params![e.id, said(&why).to_string(), now()],
-                )?;
-                if n > 0 {
+                if shift(db, e.id, &["asking"], To::Waiting(&said(&why)))? {
                     let mut data = said(&why);
                     data["entry"] = json!(e.id);
                     data["version"] = json!(e.version);
@@ -733,12 +761,16 @@ fn try_land(
             // From here on the request cannot be taken back: a cancel that
             // comes now is told so, instead of being told "canceled" about
             // something that is in main a moment later.
-            Decision::Allow if move_entry(store, e.id, "asking", "landing")? => {
+            Decision::Allow if move_entry(store, e.id, "asking", To::Landing)? => {
                 failpoint("before_land");
                 // The answer is for this candidate on this main. If main is no
                 // longer that commit, the answer is void and we start over.
                 // Main moves and the candidate's ref goes away in one step.
-                if store.git.update_and_drop(MAIN, &candidate, main, &candidate_ref)? {
+                if store
+                    .git
+                    .update_and_drop(MAIN, &candidate, main, &candidate_ref)?
+                {
+                    test_pause("landed");
                     failpoint("after_land");
                     store.reconcile()?; // records the landing and marks the entry
                     return Ok(());
@@ -747,7 +779,7 @@ fn try_land(
                     let detail = json!({"attempts": e.attempts + 1});
                     finish(store, e, "rejected", "main_moved", detail)?;
                 } else {
-                    move_entry(store, e.id, "landing", "queued")?;
+                    move_entry(store, e.id, "landing", To::Queued)?;
                 }
             }
             Decision::Allow => {}
@@ -758,11 +790,8 @@ fn try_land(
 }
 
 /// Move an entry from one state to another, if it is still in the first.
-fn move_entry(store: &Store, id: i64, from: &str, to: &str) -> Result<bool> {
-    store.write(|db| {
-        let sql = "UPDATE queue SET state=?3, updated=?4 WHERE id=?1 AND state=?2";
-        Ok(db.execute(sql, params![id, from, to, now()])? > 0)
-    })
+fn move_entry(store: &Store, id: i64, from: &str, to: To) -> Result<bool> {
+    store.write(|db| shift(db, id, &[from], to))
 }
 
 enum Decision {
@@ -866,13 +895,24 @@ fn ask_one(store: &Store, e: &Entry, program: &hook::Program, input: &str) -> Re
         }
         hook::Ran::Stopped => return Ok(Decision::Canceled),
     };
-    if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim()) {
+    // An answer in JSON says what it decides. One that says something else
+    // than the three answers is not taken for any of them: it is refused,
+    // and so is "allow" or "pending" from a program that failed.
+    if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim())
+        && let Some(decision) = reply.get("decision")
+    {
         let why = reply["reason"].as_str().unwrap_or("").to_string();
-        match reply["decision"].as_str() {
+        match decision.as_str() {
             Some("allow") if status.success() => return Ok(Decision::Allow),
+            Some("pending") if status.success() => return Ok(Decision::Pending(why)),
             Some("deny") => return deny(why),
-            Some("pending") => return Ok(Decision::Pending(why)),
-            _ => {}
+            Some("allow" | "pending") => {} // failed: refused below, with what it said
+            _ => {
+                let text = format!(
+                    "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
+                );
+                return deny(text);
+            }
         }
     }
     if status.success() {

@@ -6,6 +6,7 @@
 //! the database (`look`); only when something may be due does it read the
 //! configuration, and only when something is due does it write.
 use crate::error::Result;
+use crate::queue;
 use crate::store::{Store, event, now, parsed, rows};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
@@ -17,9 +18,6 @@ pub const REASK_DEFAULT: u64 = 600;
 /// Said when a request has been in line for so long (seconds).
 pub const ALARM_KEY: &str = "aigit.queueAlarm";
 pub const ALARM_DEFAULT: u64 = 1800;
-
-/// The states of a request that has not left the line.
-const IN_LINE: &str = "('queued', 'asking', 'landing', 'waiting')";
 
 /// How long, in seconds; 0: never.
 #[derive(Clone, Copy, Debug)]
@@ -73,11 +71,15 @@ fn due(since: Option<i64>, limit: i64, at: i64) -> bool {
 
 /// One query: an empty queue costs what it cost before.
 pub fn look(db: &Connection) -> Result<Look> {
+    let (in_line, worked_on) = (
+        queue::listed(queue::IN_LINE),
+        queue::listed(queue::WORKED_ON),
+    );
     let sql = format!(
-        "SELECT COALESCE(MAX(state IN ('queued', 'asking', 'landing')), 0),
+        "SELECT COALESCE(MAX(state IN {worked_on}), 0),
                 MIN(CASE WHEN state='waiting' THEN updated END),
                 MIN(CASE WHEN alarmed IS NULL THEN enqueued END)
-         FROM queue WHERE state IN {IN_LINE}"
+         FROM queue WHERE state IN {in_line}"
     );
     Ok(db.query_row(&sql, [], |r| {
         Ok(Look {
@@ -108,13 +110,11 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
     }
     let cutoff = now() - limits.reask;
     store.write(|db| {
-        let sql = "SELECT id, change_id, version FROM queue WHERE state='waiting' AND updated <= ?1";
+        let sql = "SELECT id, change_id, version FROM queue WHERE state='waiting' AND updated <= ?1
+                   ORDER BY id";
         let due: Vec<(i64, String, String)> = rows(db, sql, [cutoff])?;
         for (id, change, version) in &due {
-            db.execute(
-                "UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'",
-                params![id, now()],
-            )?;
+            queue::shift(db, *id, &["waiting"], queue::To::Queued)?;
             let data = json!({"entry": id, "version": version, "retry": true, "reask": true});
             event(db, "enqueued", Some(change), data)?;
         }
@@ -130,9 +130,10 @@ pub fn raise(store: &Store, limits: Limits) -> Result<usize> {
         return Ok(0);
     }
     let cutoff = now() - limits.alarm;
+    let in_line = queue::listed(queue::IN_LINE);
     store.write(|db| {
         let sql = format!(
-            "SELECT id FROM queue WHERE state IN {IN_LINE} AND alarmed IS NULL AND enqueued <= ?1 ORDER BY id"
+            "SELECT id FROM queue WHERE state IN {in_line} AND alarmed IS NULL AND enqueued <= ?1 ORDER BY id"
         );
         let due: Vec<(i64,)> = rows(db, &sql, [cutoff])?;
         let at = now();
@@ -155,8 +156,9 @@ pub fn alarms(store: &Store, limits: Limits) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     let at = now();
+    let in_line = queue::listed(queue::IN_LINE);
     let sql =
-        format!("SELECT id FROM queue WHERE state IN {IN_LINE} AND enqueued <= ?1 ORDER BY id");
+        format!("SELECT id FROM queue WHERE state IN {in_line} AND enqueued <= ?1 ORDER BY id");
     let ids: Vec<(i64,)> = rows(&store.db, &sql, [at - limits.alarm])?;
     let mut found = vec![];
     for (id,) in ids {
@@ -170,10 +172,11 @@ pub fn alarms(store: &Store, limits: Limits) -> Result<Vec<Value>> {
 /// (`state`; for one that waits, `by` and `message`: which program said so
 /// and why), and how many requests are ahead of it.
 fn one_alarm(db: &Connection, id: i64, at: i64) -> Result<Option<Value>> {
+    let in_line = queue::listed(queue::IN_LINE);
     let sql = format!(
         "SELECT change_id, version, state, detail, enqueued,
-                (SELECT COUNT(*) FROM queue a WHERE a.state IN {IN_LINE} AND a.id < q.id)
-         FROM queue q WHERE id=?1 AND state IN {IN_LINE}"
+                (SELECT COUNT(*) FROM queue a WHERE a.state IN {in_line} AND a.id < q.id)
+         FROM queue q WHERE id=?1 AND state IN {in_line}"
     );
     let found: Vec<(String, String, String, String, i64, i64)> = rows(db, &sql, [id])?;
     Ok(found
