@@ -14,92 +14,6 @@ const LOCK_FILE: &str = "worker.lock";
 /// Prune cached test outcomes older than 30 days.
 const CACHE_TTL_SECS: i64 = 30 * 86400;
 
-const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS running (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    pid INTEGER NOT NULL,
-    commit_sha TEXT NOT NULL,
-    phase TEXT NOT NULL,
-    block_name TEXT NOT NULL,
-    started_at INTEGER NOT NULL,
-    target_commit TEXT
-);
-CREATE TABLE IF NOT EXISTS block_state (
-    block_key TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    last_passed_commit TEXT,
-    last_tested_commit TEXT,
-    state TEXT NOT NULL,
-    first_failed_commit TEXT,
-    last_good_commit TEXT,
-    culprit_commit TEXT,
-    culprit_change TEXT,
-    culprit_dir TEXT,
-    culprit_external INTEGER NOT NULL DEFAULT 0,
-    told_dir TEXT,
-    subsequent_failures INTEGER NOT NULL DEFAULT 0,
-    timed_out INTEGER NOT NULL DEFAULT 0,
-    output_tail TEXT NOT NULL DEFAULT '',
-    alarm_text TEXT,
-    alarm_since INTEGER,
-    held_text TEXT,
-    held_reason TEXT,
-    held_paths TEXT NOT NULL DEFAULT '[]',
-    held_since INTEGER,
-    updated_at INTEGER NOT NULL,
-    failed_tests TEXT NOT NULL DEFAULT '[]',
-    report_error TEXT,
-    report_error_since INTEGER,
-    told_change TEXT,
-    failed_files TEXT NOT NULL DEFAULT '[]',
-    cases_commit TEXT
-);
-CREATE TABLE IF NOT EXISTS cache (
-    cache_key TEXT PRIMARY KEY,
-    block_key TEXT NOT NULL,
-    passed INTEGER NOT NULL,
-    timed_out INTEGER NOT NULL,
-    timeout_secs INTEGER NOT NULL,
-    output_tail TEXT NOT NULL,
-    tested_at INTEGER NOT NULL,
-    report_error TEXT,
-    report_cases TEXT
-);
-CREATE INDEX IF NOT EXISTS cache_time ON cache(tested_at);
-CREATE TABLE IF NOT EXISTS test_cases (
-    block_key TEXT NOT NULL,
-    test_name TEXT NOT NULL,
-    status TEXT NOT NULL,
-    file TEXT,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (block_key, test_name)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS gone_alarms (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    block_key TEXT NOT NULL,
-    display_name TEXT NOT NULL,
-    commit_sha TEXT NOT NULL,
-    text TEXT NOT NULL,
-    gone_tests TEXT NOT NULL DEFAULT '[]',
-    skipped_tests TEXT NOT NULL DEFAULT '[]',
-    added_tests TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL,
-    held_text TEXT,
-    held_reason TEXT,
-    held_paths TEXT NOT NULL DEFAULT '[]',
-    held_dir TEXT,
-    held_change TEXT
-);
-CREATE INDEX IF NOT EXISTS gone_alarms_time ON gone_alarms(created_at);
--- Where changes were worked on, kept here by aigit-test up to 2026-12:
--- `aigit show --json` says it now. Goes once no state.db of those is left.
-DROP TABLE IF EXISTS change_dirs;
-";
-
 /// The columns of `block_state`, in the order `row_to_block` reads them.
 const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_tested_commit, \
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
@@ -275,8 +189,10 @@ impl StateDb {
 
     /// Open `state.db` read-only if it exists, without running WAL/DDL
     /// migrations or competing for SQLite write locks during `status`.
-    /// Quarantines a corrupt DB (`state.db.bad`) and returns `Ok(None)`;
-    /// falls back to `Self::open` once if an older schema needs migration.
+    ///
+    /// Never migrates or quarantines `state.db` without exclusively holding
+    /// `worker.lock` and re-verifying inside the lock, so a read-only `status`
+    /// call can never destroy an active worker's freshly rebuilt WAL database.
     pub fn open_if_exists(state_dir: &Path) -> Result<Option<Self>> {
         let db_path = state_dir.join(DB_FILE);
         if !db_path.is_file() {
@@ -284,16 +200,12 @@ impl StateDb {
         }
         match open_readonly(&db_path) {
             Ok(Some(conn)) => Ok(Some(Self { conn })),
-            Ok(None) => {
-                // Schema predates current columns/tables: migrate unless a worker is initializing.
-                if is_worker_locked(state_dir) {
-                    Ok(None)
-                } else {
-                    Ok(Some(Self::open(state_dir)?))
-                }
-            }
+            Ok(None) => recover_if_unlocked(state_dir, &db_path, None),
             Err(e) if is_corruption(&e) => {
-                quarantine_corrupt_db(&db_path, &e.to_string());
+                recover_if_unlocked(state_dir, &db_path, Some(&e.to_string()))
+            }
+            Err(e) if !db_path.is_file() => {
+                let _ = e;
                 Ok(None)
             }
             Err(e) => Err(e.into()),
@@ -508,54 +420,65 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
     })
 }
 
-fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
-    let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn =
-        Connection::open_with_flags(path, rw).or_else(|_| Connection::open_with_flags(path, ro))?;
-    conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")?;
-    let required = [
-        ("meta", "key"),
-        ("running", "target_commit"),
-        ("block_state", "cases_commit"),
-        ("block_state", "failed_files"),
-        ("gone_alarms", "held_text"),
-        ("read_sets", "block_key"),
-        ("uncovered", "block_key"),
-    ];
-    for (table, col) in required {
-        if !crate::case_store::has_column(&conn, table, col)? {
-            return Ok(None);
+fn recover_if_unlocked(
+    state_dir: &Path,
+    db_path: &Path,
+    corrupt: Option<&str>,
+) -> Result<Option<StateDb>> {
+    let Some(_lock) = WorkerLock::try_acquire(state_dir)? else {
+        if let Some(why) = corrupt {
+            eprintln!("aigit-test: 状态库损坏（{why}），后台任务正在运行，跳过只读隔离");
         }
+        return Ok(None);
+    };
+    if !db_path.is_file() {
+        return Ok(None);
     }
-    let sql = "SELECT value FROM meta WHERE key='last_tested'";
-    let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
-    Ok(Some(conn))
+    // Re-verify inside `worker.lock`: a concurrent worker may have just
+    // migrated or rebuilt a healthy `state.db` before releasing the lock.
+    match open_readonly(db_path) {
+        Ok(Some(conn)) => Ok(Some(StateDb { conn })),
+        Ok(None) => Ok(Some(StateDb::open(state_dir)?)),
+        Err(e) if is_corruption(&e) => {
+            quarantine_corrupt_db(db_path, &e.to_string());
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Stable 31-bit fingerprint of the current SQLite schema (`PRAGMA user_version`).
-fn schema_mark() -> i64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for part in [SCHEMA, crate::readset::SCHEMA, crate::coverage::SCHEMA] {
-        for &b in part.as_bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let probe = |flags| -> rusqlite::Result<Option<Connection>> {
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")?;
+        let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if mark != crate::schema::schema_mark() {
+            return Ok(None);
         }
+        let sql = "SELECT value FROM meta WHERE key='last_tested'";
+        let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
+        Ok(Some(conn))
+    };
+    match probe(ro) {
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+            ) =>
+        {
+            // A WAL database with no live writer needs `-shm` created to open read-only.
+            probe(rw)
+        }
+        other => other,
     }
-    (h & 0x7fff_ffff) as i64
 }
 
 fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL;")?;
-    let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if mark != schema_mark() {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(crate::readset::SCHEMA)?;
-        conn.execute_batch(crate::coverage::SCHEMA)?;
-        crate::case_store::migrate_columns(&conn)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {};", schema_mark()))?;
-    }
+    crate::schema::ensure_current(&mut conn)?;
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";
     let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
@@ -581,4 +504,36 @@ fn quarantine_corrupt_db(db_path: &Path, why: &str) {
         "aigit-test: 状态库损坏（{why}），已移至 {} 并重建",
         backup.display()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn recover_if_unlocked_rechecks_inside_lock_and_keeps_rebuilt_healthy_db() {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("aigit-test-recheck-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let healthy = StateDb::open(&dir).unwrap();
+        healthy.set_meta("last_tested", "rebuilt-ok").unwrap();
+        drop(healthy);
+
+        // Simulate `open_readonly` having seen a corrupt old inode right before a
+        // worker rebuilt `state.db` and released `worker.lock`.
+        let db = recover_if_unlocked(&dir, &dir.join(DB_FILE), Some("stale corrupt error"))
+            .unwrap()
+            .expect("must open the rebuilt healthy DB instead of quarantining it");
+        assert_eq!(
+            db.get_meta("last_tested").unwrap().as_deref(),
+            Some("rebuilt-ok")
+        );
+        assert!(!dir.join("state.db.bad").exists());
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

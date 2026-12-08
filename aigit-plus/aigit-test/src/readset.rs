@@ -19,16 +19,6 @@ const READFS: &str = "aigit-readfs";
 /// mount): the command is run again without it.
 const NOT_RUN: &[&str] = &["unsupported", "mount", "busy"];
 
-pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS read_sets (
-    block_key TEXT NOT NULL,
-    path TEXT NOT NULL,
-    missing INTEGER NOT NULL,
-    first_seen INTEGER NOT NULL,
-    PRIMARY KEY (block_key, path)
-) WITHOUT ROWID;
-";
-
 /// `aigit-readfs` found and able to mount on this machine.
 #[derive(Debug, Clone)]
 pub struct ReadFs {

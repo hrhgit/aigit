@@ -14,16 +14,6 @@ use aigit_graph::Graph;
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS uncovered (
-    block_key TEXT NOT NULL,
-    path TEXT NOT NULL,
-    source TEXT NOT NULL,
-    since INTEGER NOT NULL,
-    PRIMARY KEY (block_key, path)
-) WITHOUT ROWID;
-";
-
 /// A file a block depends on but its configuration does not cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uncovered {

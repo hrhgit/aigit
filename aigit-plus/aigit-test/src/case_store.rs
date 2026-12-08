@@ -55,6 +55,8 @@ pub struct GoneAlarm {
     pub held_paths: Vec<String>,
     pub held_dir: Option<String>,
     pub held_change: Option<String>,
+    pub told_dir: Option<String>,
+    pub told_change: Option<String>,
 }
 
 impl StateDb {
@@ -227,7 +229,8 @@ impl StateDb {
         let mut stmt = self.conn().prepare(
             "SELECT id, block_key, display_name, commit_sha, text,
                     gone_tests, skipped_tests, added_tests, created_at,
-                    held_text, held_reason, held_paths, held_dir, held_change
+                    held_text, held_reason, held_paths, held_dir, held_change,
+                    told_dir, told_change
              FROM gone_alarms
              WHERE created_at >= ?1
              ORDER BY created_at ASC, id ASC",
@@ -252,6 +255,8 @@ impl StateDb {
                 held_paths: serde_json::from_str(&held_paths_raw).unwrap_or_default(),
                 held_dir: r.get(12)?,
                 held_change: r.get(13)?,
+                told_dir: r.get(14)?,
+                told_change: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -293,48 +298,6 @@ impl StateDb {
         }
         Ok(())
     }
-}
-
-/// Add columns introduced after the initial `state.db` schema.
-/// Goes once no pre-JUnit `state.db` remains.
-pub(crate) fn migrate_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let migrations: &[(&str, &str, &str)] = &[
-        ("running", "target_commit", "TEXT"),
-        ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
-        ("block_state", "report_error", "TEXT"),
-        ("block_state", "report_error_since", "INTEGER"),
-        ("block_state", "told_change", "TEXT"),
-        ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
-        ("block_state", "cases_commit", "TEXT"),
-        ("cache", "report_error", "TEXT"),
-        ("cache", "report_cases", "TEXT"),
-        ("gone_alarms", "held_text", "TEXT"),
-        ("gone_alarms", "held_reason", "TEXT"),
-        ("gone_alarms", "held_paths", "TEXT NOT NULL DEFAULT '[]'"),
-        ("gone_alarms", "held_dir", "TEXT"),
-        ("gone_alarms", "held_change", "TEXT"),
-    ];
-    for &(table, col, def) in migrations {
-        if !has_column(conn, table, col)? {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn has_column(
-    conn: &rusqlite::Connection,
-    table: &str,
-    col: &str,
-) -> rusqlite::Result<bool> {
-    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == col {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

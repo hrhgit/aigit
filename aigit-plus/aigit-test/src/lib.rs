@@ -16,6 +16,7 @@ pub mod platform;
 pub mod readset;
 pub mod regression;
 pub mod runner;
+pub mod schema;
 pub mod state;
 pub mod status;
 pub mod worker;

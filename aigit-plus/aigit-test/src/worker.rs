@@ -69,6 +69,23 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
     Ok(Some((config, main, db)))
 }
 
+/// Read-only post-drop check for whether main still needs testing, without
+/// opening `state.db` writable or quarantining outside `worker.lock`.
+fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
+    let config = Config::load(repo)?;
+    if !config.is_active() {
+        return Ok(None);
+    }
+    let Some(main) = repo.main_commit()? else {
+        return Ok(None);
+    };
+    let last_tested = match StateDb::open_if_exists(&repo.state_dir)? {
+        Some(db) => db.get_meta("last_tested")?,
+        None => None,
+    };
+    Ok((last_tested.as_deref() != Some(main.as_str())).then_some(main))
+}
+
 /// Background worker loop: holds `worker.lock`, tests latest `refs/aigit/main`
 /// repeatedly until no new landings remain, then rechecks after dropping the lock.
 pub fn run_worker(repo: &Repo) -> Result<()> {
@@ -88,7 +105,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         drop(lock);
         tested?;
         // Post-drop recheck: close the race where a landing arrived right before `drop(lock)`.
-        if untested(repo)?.is_none() {
+        if untested_commit_readonly(repo)?.is_none() {
             return Ok(());
         }
     }
@@ -131,7 +148,7 @@ pub fn run_foreground(repo: &Repo, opts: RunOpts) -> Result<RunReport> {
     // Wake the background worker only if a newer landing reached main while
     // we held the lock; never immediately re-spawn `_worker` for the exact
     // commit whose foreground run just errored.
-    if matches!(untested(repo), Ok(Some((_, latest, _))) if latest != main) {
+    if matches!(untested_commit_readonly(repo), Ok(Some(latest)) if latest != main) {
         let _ = spawn_worker(repo);
     }
     res
