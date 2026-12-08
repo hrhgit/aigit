@@ -60,7 +60,6 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
     scene.agent(&scene.repo, &["install", "--json"]);
     // `printf` in sh expands `\n`, so emit `\\n` for a valid JSON newline escape.
     let plugin_dir = install_pending_plugin(&scene, "wait", "等人审批\\\\n第二行");
-    scene.config("aigit.queueAlarm", "1");
 
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
@@ -122,7 +121,10 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
         }
     });
 
-    // Wait past `aigit.queueAlarm = 1` so the kernel emits a genuine `queue_alarm`.
+    // Now arm `aigit.queueAlarm = 1` and wait past it so the kernel emits
+    // `queue_alarm` specifically while the entry is in `waiting` (not prematurely
+    // while `queued` under load).
+    scene.config("aigit.queueAlarm", "1");
     std::thread::sleep(std::time::Duration::from_millis(1200));
     let mut ls_cmd = Command::new(common::bin_dir().join("aigit"));
     ls_cmd.arg("-C").arg(&scene.repo).args(["ls", "--json"]);
