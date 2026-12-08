@@ -47,7 +47,7 @@ def refresh():
     where = {d["change"]: d for d in dirs if d["change"]}
     for d in dirs:
         note = os.path.join(d["dir"], NOTE)
-        status = aigit("-C", d["dir"], "status") if d["change"] else {}
+        status = aigit("-C", d["dir"], "status", "--no-plugins") if d["change"] else {}
         lines = []
         for c in (status.get("status") or {}).get("conflicts") or []:
             paths = "、".join(c.get("paths") or [])
