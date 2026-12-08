@@ -1,0 +1,135 @@
+//! What the commits the queue puts on main say.
+use crate::names::{self, Who};
+use serde_json::Value;
+
+/// A request that lands a version: what it says, and about whom.
+pub(crate) struct Landing<'a> {
+    /// What the author wrote; empty for none.
+    pub message: &'a str,
+    pub change: &'a str,
+    pub version: &'a str,
+    /// The version's title, said when the author wrote nothing.
+    pub title: &'a str,
+    pub who: &'a Who,
+    pub labels: &'a Value,
+    /// How many of the files the landing changes on main the first line
+    /// names (`files` in the request); 0: it names none.
+    pub files: i64,
+}
+
+/// What the author wrote goes in as written. The kernel's own lines follow
+/// as a paragraph of their own, and only the last paragraph is ever read back.
+/// `changed` is what the landing changes on main, as the candidate is made:
+/// named on the first line when the request asked for it.
+pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
+    let mut text = l.message.trim().to_string();
+    if text.is_empty() {
+        text = l.title.trim().to_string();
+    }
+    if text.is_empty() {
+        text = format!("aigit: {}", &l.change[..8.min(l.change.len())]);
+    }
+    if l.files > 0 && !changed.is_empty() {
+        let (subject, rest) = match text.split_once('\n') {
+            Some((subject, rest)) => (subject.to_string(), format!("\n{rest}")),
+            None => (text.clone(), String::new()),
+        };
+        text = format!("{subject}：{}{rest}", files_named(changed, l.files));
+    }
+    text.push_str(&format!(
+        "\n\nAigit-Change: {}\nAigit-Version: {}\n",
+        l.change, l.version
+    ));
+    names::push_trailers(
+        &mut text,
+        l.who.machine_id.as_deref(),
+        l.who.machine.as_deref(),
+        l.who.agent.as_deref(),
+    );
+    for (k, val) in l.labels.as_object().into_iter().flatten() {
+        text.push_str(&format!(
+            "Aigit-Label: {k}={}\n",
+            val.as_str().unwrap_or("")
+        ));
+    }
+    text
+}
+
+/// `a、b、c`, or `a、b、c 等 N 个文件` past `max` of them, in name order.
+fn files_named(changed: &[String], max: i64) -> String {
+    let mut sorted: Vec<&str> = changed.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let max = usize::try_from(max).unwrap_or(usize::MAX);
+    let shown = sorted[..sorted.len().min(max)].join("、");
+    if sorted.len() > max {
+        format!("{shown} 等 {} 个文件", sorted.len())
+    } else {
+        shown
+    }
+}
+
+/// A commit that takes a landing back says which one, where a landing says
+/// what it lands.
+pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, who: &Who) -> String {
+    let mut text = message.trim().to_string();
+    if text.is_empty() {
+        // Named after the change: the title of its version is only what
+        // its author's commit happened to say.
+        let what = match title.trim() {
+            "" => &change[..8.min(change.len())],
+            title => title,
+        };
+        text = format!("撤回：{what}");
+    }
+    text.push_str(&format!("\n\nAigit-Revert: {landing}\n"));
+    names::push_trailers(
+        &mut text,
+        who.machine_id.as_deref(),
+        who.machine.as_deref(),
+        who.agent.as_deref(),
+    );
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn files_are_named_up_to_the_most_asked() {
+        assert_eq!(files_named(&paths(&["b", "a"]), 3), "a、b");
+        assert_eq!(
+            files_named(&paths(&["d", "b", "a", "c"]), 3),
+            "a、b、c 等 4 个文件"
+        );
+        assert_eq!(files_named(&paths(&["b", "a", "c"]), 3), "a、b、c");
+    }
+
+    #[test]
+    fn the_files_go_on_the_first_line() {
+        let who = Who::from_ident(crate::Ident {
+            name: "n".into(),
+            email: "e".into(),
+        });
+        let mut l = Landing {
+            message: "dir\n\nmore",
+            change: "c1",
+            version: "v1",
+            title: "",
+            who: &who,
+            labels: &Value::Null,
+            files: 3,
+        };
+        let text = landing(&l, &paths(&["f"]));
+        assert!(
+            text.starts_with("dir：f\n\nmore\n\nAigit-Change: c1\n"),
+            "{text}"
+        );
+        l.files = 0;
+        assert!(landing(&l, &paths(&["f"])).starts_with("dir\n\nmore\n\n"));
+    }
+}

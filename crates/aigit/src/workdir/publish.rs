@@ -1,6 +1,7 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
 use super::index::INDEX;
 use super::report::report;
+use super::sync::end_if_done;
 use super::{Outcome, WorkDir, ask, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
@@ -303,7 +304,7 @@ pub fn publish_only(
 ) -> Result<Value> {
     wd.check_idle()?;
     wd.check_resolved()?;
-    store.reconcile()?;
+    let main = store.reconcile()?;
     let base = wd.base(store)?;
     let head = wd.head()?;
     let (tree, scan) = if paths.is_empty() {
@@ -313,20 +314,21 @@ pub fn publish_only(
     } else {
         (wd.snapshot()?, "full")
     };
-    let published = match wd.publish(store, &tree, &base, force) {
-        Err(e) if e.code == "closed" => wd.publish(store, &tree, &base, force)?,
-        other => other?,
-    };
+    // At main and the same as main (it landed and main was brought in,
+    // or the edits were taken back): the change ends here as in `sync`.
+    // Not while a landing of it is on its way: that one says how it ends.
+    let mut out = Outcome::default();
+    if base == main && wd.state.merging.is_none() {
+        out.closed = end_if_done(store, wd, &tree, &main, true)?;
+    }
+    if out.closed.is_none() {
+        out.published = match wd.publish(store, &tree, &base, force) {
+            Err(e) if e.code == "closed" => wd.publish(store, &tree, &base, force)?,
+            other => other?,
+        };
+    }
     wd.remember_index_snapshot(&tree, &head, &base)?;
-    let mut result = report(
-        store,
-        wd,
-        Outcome {
-            published,
-            ..Outcome::default()
-        },
-        false,
-    )?;
+    let mut result = report(store, wd, out, false)?;
     result["snapshot"] = json!(scan);
     Ok(result)
 }

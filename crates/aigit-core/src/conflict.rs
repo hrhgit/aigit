@@ -330,14 +330,16 @@ pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
     for (other, paths, since) in rows::<(String, String, i64)>(db, sql, [change])? {
         let paths: Value = serde_json::from_str(&paths)?;
         if other.is_empty() {
-            out.push(json!({"with": null, "paths": paths, "since": since}));
+            out.push(json!({"with": null, "with_who": null, "paths": paths, "since": since}));
         } else {
             let info = "SELECT title, name FROM changes WHERE id=?1";
             let (title, name): (String, String) = row(db, info, [&other])?.unwrap_or_default();
             let who = crate::names::change_who(db, &other)?.map(|w| w.to_json());
+            // `who` is the other change's author, as it has always been
+            // here; `with_who` is the same, under the name events give it.
             out.push(json!({
-                "with": other, "title": title, "name": name, "who": who,
-                "paths": paths, "since": since,
+                "with": other, "title": title, "name": name, "who": who.clone(),
+                "with_who": who, "paths": paths, "since": since,
             }));
         }
     }

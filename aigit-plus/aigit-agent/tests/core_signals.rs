@@ -285,9 +285,10 @@ fn landings_not_from_a_commit_say_the_directory_and_its_files() {
         main_subject(&scene),
         "a：src/a.rs、src/b.rs、src/c.rs 等 4 个文件"
     );
-    // Written where no hook saw it: no files to name, just the directory.
+    // Written where no hook saw it: named all the same, as aigit names
+    // what the landing changes on main.
     scene.write("a", "g.txt", "unseen\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.on_main("g.txt").unwrap(), "unseen\n");
-    assert_eq!(main_subject(&scene), "a");
+    assert_eq!(main_subject(&scene), "a：g.txt");
 }

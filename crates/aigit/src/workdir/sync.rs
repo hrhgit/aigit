@@ -94,22 +94,54 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         && out.pending.is_empty()
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
-    if let (true, Some(change)) = (settled, wd.state.change.clone())
-        && tree == store.git.tree_of(&main)?
-    {
-        let st = ask(store, json!({"op": "status", "change": change}))?;
-        let in_effect = |a: &Vec<Value>| a.iter().any(|l| l["reverted"].is_null());
-        let reason = if st["landed"].as_array().is_some_and(in_effect) {
-            "landed"
-        } else {
-            "empty"
-        };
-        close_change(store, &change, reason)?;
-        out.closed = Some((change, reason.to_string()));
-        wd.forget(store);
-        wd.save()?;
+    if settled {
+        out.closed = end_if_done(store, wd, &tree, &main, false)?;
     }
     report(store, wd, out, true)
+}
+
+/// The files hold exactly what main holds, and the directory is at main
+/// with nothing half done: everything its change had is in main, or was
+/// taken back out of the files. The change ends, as landed if a landing of
+/// it is in effect, else as empty. The caller has checked that the
+/// directory is at `main` and settled. With `unless_queued` it stays open
+/// while a landing of it is still on its way. Returns the change and the
+/// reason when it ended.
+pub(super) fn end_if_done(
+    store: &Store,
+    wd: &mut WorkDir,
+    tree: &str,
+    main: &str,
+    unless_queued: bool,
+) -> Result<Option<(String, String)>> {
+    let Some(change) = wd.state.change.clone() else {
+        return Ok(None);
+    };
+    if tree != store.git.tree_of(main)? {
+        return Ok(None);
+    }
+    let st = ask(store, json!({"op": "status", "change": change}))?;
+    // Someone else has published a newer one (`adopt` takes it in): what
+    // it has is not in the files yet.
+    let newest = st["version"]["commit"].as_str();
+    if newest.is_some() && newest != wd.state.last_version.as_deref() {
+        return Ok(None);
+    }
+    let in_effect = |a: &Vec<Value>| a.iter().any(|l| l["reverted"].is_null());
+    let reason = if st["landed"].as_array().is_some_and(in_effect) {
+        "landed"
+    } else {
+        "empty"
+    };
+    let req =
+        json!({"op": "close", "change": change, "reason": reason, "unless_queued": unless_queued});
+    let closed = ask(store, req)?;
+    if closed["change"]["state"] == "open" {
+        return Ok(None);
+    }
+    wd.forget(store);
+    wd.save()?;
+    Ok(Some((change, reason.to_string())))
 }
 
 /// Ask the center to close `change`, saying why.

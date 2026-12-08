@@ -3,7 +3,9 @@
 //! A plugin that looks at main after a landing (runs the slow tests, say)
 //! writes what it found as a git note on that commit, all of them under one
 //! notes ref: `git notes --ref=aigit append -m "..." <commit>`. The kernel
-//! does not read them. `status` shows the newest one on main.
+//! does not read them. `status` shows the newest one on main, and of it what
+//! each plugin said last: a plugin that looks again appends what it finds
+//! now, and what it said before no longer holds.
 use aigit_core::Store;
 use aigit_core::error::Result;
 use aigit_core::store::MAIN;
@@ -45,8 +47,47 @@ pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
             continue;
         };
         if !note.trim().is_empty() {
-            return Ok(json!({"commit": commit, "behind": behind, "text": note.trim_end()}));
+            let text = note.trim_end();
+            let latest = latest(text);
+            return Ok(json!({"commit": commit, "behind": behind, "text": text, "latest": latest}));
         }
     }
     Ok(Value::Null)
+}
+
+/// Of a note, what each one who wrote in it said last, in the order said:
+/// `git notes append` puts a blank line between what is appended, and
+/// whoever says it is named before the first colon of its first line
+/// (`tests: pass` is `tests`'s). A paragraph that names nobody is taken as
+/// said by the same nobody.
+pub fn latest(note: &str) -> Vec<Value> {
+    let mut said: Vec<(String, String)> = vec![];
+    for paragraph in note.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+        let first = paragraph.lines().next().unwrap_or("");
+        let source = first
+            .split_once(':')
+            .or_else(|| first.split_once('：'))
+            .map(|(who, _)| who.trim().to_string())
+            .unwrap_or_default();
+        said.retain(|(who, _)| *who != source);
+        said.push((source, paragraph.to_string()));
+    }
+    said.into_iter()
+        .map(|(source, text)| json!({"source": source, "text": text}))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::latest;
+
+    #[test]
+    fn each_says_what_it_said_last() {
+        let note = "tests: fail\n- all：失败\n\nlint: ok\n\ntests: pass\n";
+        let got = latest(note);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0]["source"], "lint");
+        assert_eq!(got[1]["text"], "tests: pass");
+        assert_eq!(latest("hello")[0]["source"], "");
+    }
 }

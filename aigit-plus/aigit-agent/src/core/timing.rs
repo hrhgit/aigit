@@ -75,6 +75,10 @@ pub enum Landing {
     Asked(i64),
 }
 
+/// The most files the first line of a landing not asked for by a commit
+/// names: `dir：a、b、c 等 N 个文件`.
+const LANDED_FILES: i64 = 3;
+
 /// Ask to land `version` of the directory's change, for `signal`.
 pub fn land(
     state: &mut DirState,
@@ -98,7 +102,13 @@ pub fn land(
     if asked || same_as_main(place, look, version) {
         return Landing::Nothing;
     }
-    let req = json!({"op": "enqueue", "change": change, "version": version, "message": message});
+    let mut req =
+        json!({"op": "enqueue", "change": change, "version": version, "message": message});
+    // A landing not asked for by a commit names the files it changes on
+    // main; aigit counts them as it makes the candidate (`files`).
+    if signal != "commit" {
+        req["files"] = json!(LANDED_FILES);
+    }
     let Ok(entry) = aigit.request(&req) else {
         return Landing::Nothing;
     };

@@ -88,7 +88,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 {"change":"479a3c5554d02e64ac5660cee5803b83","data":{"paths":["f.txt"],"with":"3c8a137cdc99d2845caafb79e62e3d2f"},"kind":"conflict_found","seq":6,"time":1796558845}
 ```
 
-（例子里的提交号截短了，实际是完整的。）每个事件有序号 `seq`、时间 `time`、种类 `kind`、是哪个改动的 `change`（和改动无关的是 `null`），其余在 `data` 里。凡是带改动号的地方都带有 `who`（三段名字，见 `docs/core/names.md`）；两个改动冲突的事件另带对方的 `with_who`。
+（例子里的提交号截短了，实际是完整的。）每个事件有序号 `seq`、时间 `time`、种类 `kind`、是哪个改动的 `change`（和改动无关的是 `null`），其余在 `data` 里。凡是带改动号的地方都带有 `who`（三段名字，见 `docs/core/names.md`）；两个改动冲突的事件另带对方的 `with_who`。`aigit status --json` 的冲突（`status.conflicts`）里对方的名字原来叫 `who`，现在也叫 `with_who`，两个是同一个，用哪个都行。
 
 | `kind` | 什么时候 | `data` 里有什么 |
 |---|---|---|
@@ -147,7 +147,9 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 ```
 
-用 `append` 而不是 `add`，几个插件写同一个提交时不会互相盖掉。`aigit status` 沿主干的第一父提交往回最多看 50 个，显示最新的一条有说明的（`main_note`：`commit` 哪个提交，`behind` 主干比它多走了几个提交，`text` 说明全文；没有时是 `null`）。内核不读这些说明，它们只给人和 agent 看。
+用 `append` 而不是 `add`，几个插件写同一个提交时不会互相盖掉。`aigit status` 沿主干的第一父提交往回最多看 50 个，显示最新的一条有说明的（`main_note`：`commit` 哪个提交，`behind` 主干比它多走了几个提交，`text` 说明全文，`latest` 每个来源最后说的那一段；没有时是 `null`）。内核不读这些说明，它们只给人和 agent 看。
+
+同一个提交上的说明是往后追加的：重测了、结果变了，就再 `append` 一段，前面的不改。`append` 在段和段之间空一行；每段第一行冒号前面的是来源（`tests: pass` 的来源是 `tests`）。`latest` 按来源各取最后一段（`source`、`text`），按说的先后排；给人看的 `status` 只说这些段的第一行，旧的不再显示。所以每段第一行用 `来源: 结果` 开头，同一个插件每次用同一个来源。
 
 ## 当命令用
 
@@ -186,6 +188,8 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 | `aigit events --since <序号> --wait <秒> --json` | 自己按序号读事件，没有新事件时最多等这么久 |
 | `aigit queue ls --json` | 队列 |
 | `aigit plugin ls --json` | 登记了哪些插件，各自的情况 |
+| `aigit request`，`{"op":"latest","ids":[…]}` | 一批改动各自最新的一版，按问的次序一个号一项，找不到的那项单独说（见 `docs/core/commands.md`）。要看很多改动时用它，不用一个一个 `show` |
+| `aigit request`，`{"op":"enqueue",…,"files":3}` | 请求落地，落地提交第一行列出这次落地让主干变了的文件，最多 3 个 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |
 
 运行 aigit 时用环境变量 `AIGIT_EXE` 里的那个程序：它就是叫起你的那个 aigit，不依赖 PATH 上有没有、是不是同一个版本。

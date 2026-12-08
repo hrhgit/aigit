@@ -722,6 +722,13 @@ fn run(
             if req["op"] == "show" {
                 workdir::tell_gone(store, &mut r);
             }
+            if req["op"] == "latest"
+                && let Some(items) = r["changes"].as_array_mut()
+            {
+                items
+                    .iter_mut()
+                    .for_each(|item| workdir::tell_gone(store, item));
+            }
             // Whoever sends requests from outside learns from any answer which
             // way of writing them this center reads up to.
             if let Some(answer) = r.as_object_mut() {

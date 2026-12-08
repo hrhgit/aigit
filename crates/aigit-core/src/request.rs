@@ -113,7 +113,7 @@ fn digest(req: &Value) -> Result<String> {
 fn needs_answer_record(op: &str) -> bool {
     !matches!(
         op,
-        "status" | "show" | "events" | "queue" | "entry" | "main" | "changes"
+        "status" | "show" | "latest" | "events" | "queue" | "entry" | "main" | "changes"
     )
 }
 
@@ -148,6 +148,7 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
         }
         "changes" => publish::changes(store, flag("all")),
         "show" => publish::show(store, need("id")?),
+        "latest" => publish::latest(store, req.get("ids")),
         "events" => publish::events(
             store,
             int("since").unwrap_or(0),
@@ -160,6 +161,7 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
             need("change")?,
             need("version")?,
             text("message").unwrap_or(""),
+            files(req)?,
         ),
         // Main put back to a commit: one request for everything after it.
         "revert" if req.get("to").is_some_and(|to| !to.is_null()) => rollback::enqueue(
@@ -179,6 +181,18 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
         "entry" => queue::entry(store, entry()?),
         "merge" => merge(store, text("change"), need("tree")?, need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
+    }
+}
+
+/// How many of the files a landing changes its first line names
+/// (`enqueue`'s `files`): a whole number, 0 or none for none.
+fn files(req: &Value) -> Result<i64> {
+    match req.get("files") {
+        None | Some(Value::Null) => Ok(0),
+        Some(n) => match n.as_i64() {
+            Some(n) if n >= 0 => Ok(n),
+            _ => err("usage", "请求的 files 要是不小于 0 的整数"),
+        },
     }
 }
 

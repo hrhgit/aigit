@@ -298,14 +298,15 @@ pub fn land_now(call: &Call, state: &mut DirState, look: &Look, signal: &str) ->
 
 /// Ask to land `version` for `signal`; what was batched is then on its way.
 /// A landing asked for by a commit says the commit's subject; any other
-/// says the work directory's name and the files it lands.
+/// says the work directory's name, and aigit adds the files it changes on
+/// main when it lands (`files` of the request, see `timing::land`).
 fn land(call: &Call, state: &mut DirState, look: &Look, version: &str, signal: &str) -> Landing {
     let (place, aigit) = (&call.place, &call.aigit);
     let message = if signal == "commit" {
         git(&place.root, &["log", "-1", "--format=%s"]).unwrap_or_default()
     } else {
         let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-        words::land_message(&name, &state.batch)
+        name.to_string()
     };
     let landing = timing::land(state, place, aigit, look, version, signal, &message);
     if matches!(landing, Landing::Asked(_)) {

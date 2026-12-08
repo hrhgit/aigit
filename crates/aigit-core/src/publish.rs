@@ -291,6 +291,60 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
 }
 
 /// One change with all its versions.
+/// The most ids one `latest` request takes.
+pub const LATEST_MAX: usize = 1000;
+
+/// The newest version of each of a batch of changes, in the order asked,
+/// like `git cat-file --batch`: one item per id, and an id that names no
+/// change is said so in its own item (`ok` false, `error`, `message`)
+/// without failing the others. An item that is found has what `show` has
+/// of it but the history: `change`, `version` (the newest), `versions` (how
+/// many) and `dir`. The whole request fails only when it is not a list of
+/// ids, or is longer than `LATEST_MAX`.
+pub fn latest(store: &Store, ids: Option<&Value>) -> Result<Value> {
+    let Some(ids) = ids.and_then(Value::as_array) else {
+        return err("usage", "请求要写 ids：改动号的列表");
+    };
+    if ids.len() > LATEST_MAX {
+        let text = format!("一次最多问 {LATEST_MAX} 个改动，这次是 {} 个", ids.len());
+        return err("usage", text);
+    }
+    let db = &store.db;
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        let found = match id.as_str() {
+            Some(text) => resolve(db, text),
+            None => err("usage", "ids 里要写字符串"),
+        };
+        let change = match found {
+            Ok(change) => change,
+            Err(e) => {
+                let item = json!({"id": id, "ok": false, "error": e.code, "message": e.message});
+                items.push(item);
+                continue;
+            }
+        };
+        let version = match conflict::latest(db, &change)? {
+            Some(l) => version_json(db, &l.version)?,
+            None => None,
+        };
+        let count: Option<i64> = one(
+            db,
+            "SELECT COUNT(*) FROM versions WHERE change_id=?1",
+            [&change],
+        )?;
+        let dir = one(db, "SELECT dir FROM origins WHERE change_id=?1", [&change])?;
+        items.push(json!({
+            "id": id, "ok": true,
+            "change": change_json(db, &change)?,
+            "version": version,
+            "versions": count,
+            "dir": dir.map(parsed).unwrap_or(Value::Null),
+        }));
+    }
+    Ok(json!({"changes": items}))
+}
+
 pub fn show(store: &Store, id: &str) -> Result<Value> {
     let change = resolve(&store.db, id)?;
     let sql = "SELECT commit_sha FROM versions WHERE change_id=?1 ORDER BY seq";

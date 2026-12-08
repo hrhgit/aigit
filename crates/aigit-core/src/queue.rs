@@ -6,6 +6,7 @@ use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
 use crate::git::Merge;
 use crate::hook;
+use crate::message;
 use crate::names::{self, Who};
 use crate::rollback;
 use crate::store::{
@@ -33,7 +34,7 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
             "SELECT id, change_id, version, message, state, reason, detail, candidate, main_at, attempts, enqueued, updated,
                     (SELECT landing FROM reverts WHERE entry=queue.id),
                     (SELECT target FROM rollbacks WHERE entry=queue.id),
-                    (SELECT upto FROM rollbacks WHERE entry=queue.id)
+                    (SELECT upto FROM rollbacks WHERE entry=queue.id), COALESCE(files, 0)
              FROM queue WHERE id=?1",
             [id],
             |r| {
@@ -45,6 +46,7 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
                     "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
                     "reverts": r.get::<_, Option<String>>(12)?,
                     "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
+                    "files": r.get::<_, i64>(15)?,
                 }))
             },
         )
@@ -79,10 +81,11 @@ pub(crate) fn add(
     change: &str,
     version: &str,
     message: &str,
+    files: i64,
 ) -> Result<i64> {
     db.execute(
-        "INSERT INTO queue(change_id, version, message, state, enqueued, updated) VALUES(?1, ?2, ?3, 'queued', ?4, ?4)",
-        params![change, version, message, now()],
+        "INSERT INTO queue(change_id, version, message, files, state, enqueued, updated) VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
+        params![change, version, message, files, now()],
     )?;
     let id = db.last_insert_rowid();
     store.durable_entry(id)?;
@@ -96,7 +99,15 @@ pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
 
 /// Ask for one exact version to be landed. Publishing newer versions later
 /// does not change which version this entry lands.
-pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Result<Value> {
+/// `files`: the landing's first line names up to this many of the files it
+/// changes on main (0: none).
+pub fn enqueue(
+    store: &Store,
+    change: &str,
+    version: &str,
+    message: &str,
+    files: i64,
+) -> Result<Value> {
     store.reconcile()?;
     let id = store.write(|db| {
         let owner: Option<String> = one(db, "SELECT change_id FROM versions WHERE commit_sha=?1", [version])?;
@@ -119,14 +130,14 @@ pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Res
         if let Some((id, old, _)) = active.iter().find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting")) {
             // Not started yet: keep the place in line, land the newer version instead.
             db.execute(
-                "UPDATE queue SET version=?2, message=?3, state='queued', reason='',
-                 detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?4 WHERE id=?1",
-                params![id, version, message, now()],
+                "UPDATE queue SET version=?2, message=?3, files=?4, state='queued', reason='',
+                 detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?5 WHERE id=?1",
+                params![id, version, message, files, now()],
             )?;
             event(db, "enqueued", Some(change), json!({"entry": id, "version": version, "replaces": old}))?;
             return Ok(*id);
         }
-        let id = add(store, db, change, version, message)?;
+        let id = add(store, db, change, version, message, files)?;
         event(db, "enqueued", Some(change), json!({"entry": id, "version": version}))?;
         Ok(id)
     })?;
@@ -210,7 +221,7 @@ pub fn revert(
         if let Some(id) = asked {
             return Ok(id); // already asked for
         }
-        let id = add(store, db, &change, &version, message)?;
+        let id = add(store, db, &change, &version, message, 0)?;
         db.execute(
             "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
             params![id, landing, who_text],
@@ -313,19 +324,24 @@ struct Entry {
     version: String,
     message: String,
     attempts: i64,
+    /// How many changed files the landing's first line names (0: none).
+    files: i64,
 }
 
 impl Entry {
-    /// Entry `id` as `sql` reads it: change, version, message, attempts.
+    /// Entry `id` as `sql` reads it: change, version, message, attempts, files.
     fn read(db: &Connection, sql: &str, id: i64) -> Result<Option<Entry>> {
         let found = row(db, sql, [id])?;
-        Ok(found.map(|(change, version, message, attempts)| Entry {
-            id,
-            change,
-            version,
-            message,
-            attempts,
-        }))
+        Ok(
+            found.map(|(change, version, message, attempts, files)| Entry {
+                id,
+                change,
+                version,
+                message,
+                attempts,
+                files,
+            }),
+        )
     }
 
     /// The change its events are about: none for one that puts main back,
@@ -381,7 +397,7 @@ fn finish(store: &Store, e: &Entry, state: &str, reason: &str, detail: Value) ->
 fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
     store.git.delete_ref(&format!("refs/aigit/cand/{id}"));
     let _ = store.reconcile(); // if it landed before things went wrong, this says so
-    let sql = "SELECT change_id, version, '', 0 FROM queue WHERE id=?1";
+    let sql = "SELECT change_id, version, '', 0, 0 FROM queue WHERE id=?1";
     let Some(e) = Entry::read(&store.db, sql, id)? else {
         return Ok(());
     };
@@ -395,8 +411,8 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
 fn step(store: &Store, id: i64) -> Result<()> {
     let main = store.reconcile()?;
     let db = &store.db;
-    let sql =
-        "SELECT change_id, version, message, attempts FROM queue WHERE id=?1 AND state='queued'";
+    let sql = "SELECT change_id, version, message, attempts, COALESCE(files, 0) FROM queue
+               WHERE id=?1 AND state='queued'";
     let Some(e) = Entry::read(db, sql, id)? else {
         return Ok(()); // landed or canceled meanwhile
     };
@@ -455,9 +471,25 @@ fn step(store: &Store, id: i64) -> Result<()> {
         let Some(v) = version else {
             return finish(store, &e, "rejected", "missing", Value::Null);
         };
+        let merged = conflict::merge_onto(store, &v.latest, &main_tree)?;
+        // Named as the candidate is made: what this landing changes on main
+        // as it is now, not what the version holds since its first base.
+        let changed = match e.files > 0 && merged.clean() {
+            true => store.changed_paths(&main_tree, &merged.tree)?,
+            false => vec![],
+        };
+        let said = message::Landing {
+            message: &e.message,
+            change: &e.change,
+            version: &e.version,
+            title: &v.title,
+            who: &v.who,
+            labels: &v.labels,
+            files: e.files,
+        };
         let made = Made {
-            merged: conflict::merge_onto(store, &v.latest, &main_tree)?,
-            message: landing_message(&e, &v),
+            message: message::landing(&said, &changed),
+            merged,
             who: v.who.clone(),
             extra: json!({"reverts": null}),
             always: false,
@@ -496,7 +528,13 @@ fn step(store: &Store, id: i64) -> Result<()> {
     // What the landing did, the other way round, onto main as it is now.
     let made = Made {
         merged: store.merge3(&landed.tree, &before, &main_tree)?,
-        message: revert_message(&e, &title(db, &e.change)?, &landing, &initiator),
+        message: message::revert(
+            &e.message,
+            &e.change,
+            &title(db, &e.change)?,
+            &landing,
+            &initiator,
+        ),
         who: initiator,
         extra: json!({"reverts": landing}),
         // A landing whose changes are out of main already (undone by hand)
@@ -626,58 +664,6 @@ fn move_entry(store: &Store, id: i64, from: &str, to: &str) -> Result<bool> {
         let sql = "UPDATE queue SET state=?3, updated=?4 WHERE id=?1 AND state=?2";
         Ok(db.execute(sql, params![id, from, to, now()])? > 0)
     })
-}
-
-/// What the author wrote goes in as written. The kernel's own lines follow
-/// as a paragraph of their own, and only the last paragraph is ever read back.
-fn landing_message(e: &Entry, v: &Version) -> String {
-    let mut text = e.message.trim().to_string();
-    if text.is_empty() {
-        text = v.title.trim().to_string();
-    }
-    if text.is_empty() {
-        text = format!("aigit: {}", &e.change[..8.min(e.change.len())]);
-    }
-    text.push_str(&format!(
-        "\n\nAigit-Change: {}\nAigit-Version: {}\n",
-        e.change, e.version
-    ));
-    names::push_trailers(
-        &mut text,
-        v.who.machine_id.as_deref(),
-        v.who.machine.as_deref(),
-        v.who.agent.as_deref(),
-    );
-    for (k, val) in v.labels.as_object().into_iter().flatten() {
-        text.push_str(&format!(
-            "Aigit-Label: {k}={}\n",
-            val.as_str().unwrap_or("")
-        ));
-    }
-    text
-}
-
-/// A commit that takes a landing back says which one, where a landing says
-/// what it lands.
-fn revert_message(e: &Entry, title: &str, landing: &str, who: &Who) -> String {
-    let mut text = e.message.trim().to_string();
-    if text.is_empty() {
-        // Named after the change: the title of its version is only what
-        // its author's commit happened to say.
-        let what = match title.trim() {
-            "" => &e.change[..8.min(e.change.len())],
-            title => title,
-        };
-        text = format!("撤回：{what}");
-    }
-    text.push_str(&format!("\n\nAigit-Revert: {landing}\n"));
-    names::push_trailers(
-        &mut text,
-        who.machine_id.as_deref(),
-        who.machine.as_deref(),
-        who.agent.as_deref(),
-    );
-    text
 }
 
 enum Decision {

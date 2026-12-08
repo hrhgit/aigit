@@ -245,7 +245,16 @@ pub(crate) fn work_text(r: &Value) -> String {
             Some(0) => format!("主干 {commit} 上"),
             _ => format!("主干往回第 {} 个提交 {commit} 上", note["behind"]),
         };
-        lines.push(format!("{at}有说明：{}", text.lines().next().unwrap_or("")));
+        // What each plugin said last; the first line of each.
+        let said: Vec<&str> = items(&note["latest"])
+            .filter_map(|l| l["text"].as_str())
+            .map(|t| t.lines().next().unwrap_or(""))
+            .collect();
+        let said = match said.is_empty() {
+            true => text.lines().next().unwrap_or("").to_string(),
+            false => said.join("；"),
+        };
+        lines.push(format!("{at}有说明：{said}"));
     } else if let Some(e) = note["error"].as_str() {
         lines.push(format!("没能读主干上的说明：{e}"));
     }
@@ -269,6 +278,10 @@ pub(crate) fn work_text(r: &Value) -> String {
                     | "candidate"
                     | "closed"
                     | "canceled"
+                    // Conflicts are said above as they are now; one found
+                    // and since cleared is not news to act on.
+                    | "conflict_found"
+                    | "conflict_cleared"
                     | "branch_apart" // said above for as long as it stands
             )
         })

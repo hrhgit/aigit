@@ -1,6 +1,6 @@
 //! Conflict detection and refresh recovery, event ordering, merge attributes,
 //! and synthetic-commit merge fallback
-//! (docs/core/acceptance.md #7, #13, #19, #27, #28, #111, #124;
+//! (docs/core/acceptance.md #7, #13, #19, #27, #28, #111, #124, #155;
 //! docs/core/merge.md, docs/core/platforms.md).
 mod common;
 
@@ -449,4 +449,48 @@ fn merge_works_across_git_versions() {
             "git {git_ver}: {seen}"
         );
     }
+}
+
+// 155. `status` 的冲突里对方的名字既叫 `who`，也叫 `with_who`（事件里的叫法），两个
+// 一样；给人看的 `status` 只说现在的冲突，“新消息”里不列冲突出现、消失的事件：
+// 已经解决的冲突不再出现。
+#[test]
+fn status_says_conflicts_as_they_are_now() {
+    let lab = Lab::new("conflicts-now");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "from w1");
+    lab.set_line(&w2, "f.txt", 2, "from w2");
+    lab.ok(&w1, &["publish"]);
+    let r = lab.ok(&w2, &["publish"]);
+    let c = &r["status"]["conflicts"][0];
+    assert!(c["who"].is_object(), "{r}");
+    assert_eq!(c["with_who"], c["who"]);
+    let events = lab.events();
+    let found = events
+        .iter()
+        .find(|e| e["kind"] == "conflict_found" && e["change"] == lab.change(&w2).as_str());
+    assert_eq!(found.unwrap()["data"]["with_who"], c["who"]);
+    let said = lab.text(&w2, &["status"]);
+    assert!(said.contains("冲突（"), "the conflict now: {said}");
+
+    // Resolved: status no longer speaks of it at all.
+    lab.set_line(&w2, "f.txt", 2, "2");
+    lab.set_line(&w2, "f.txt", 9, "nine");
+    let r = lab.ok(&w2, &["publish"]);
+    assert!(
+        r["status"]["conflicts"].as_array().unwrap().is_empty(),
+        "{r}"
+    );
+    let kinds: Vec<&str> = r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"conflict_found"),
+        "the JSON keeps it: {kinds:?}"
+    );
+    let said = lab.text(&w2, &["status"]);
+    assert!(!said.contains("冲突"), "{said}");
 }

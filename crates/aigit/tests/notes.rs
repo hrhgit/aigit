@@ -1,4 +1,5 @@
-//! What plugins wrote on main's commits, shown by `status`.
+//! What plugins wrote on main's commits, shown by `status`
+//! (docs/core/acceptance.md #156).
 mod common;
 
 use common::Lab;
@@ -111,4 +112,31 @@ fn notes_are_looked_for_fifty_commits_back() {
     lab.git(&repo, &["update-ref", common::MAIN, &past]);
     let r = lab.ok(&w, &["status"]);
     assert!(r["main_note"].is_null(), "{r}");
+}
+
+// 156. 主干提交上的说明是往后追加的：`status` 按来源（第一行冒号前面）各取最后
+// 一段，`latest` 里列出，给人看的只说这些；全文仍在 `text`。
+#[test]
+fn status_shows_what_each_said_last() {
+    let lab = Lab::new("notes-last");
+    let main = land(&lab, "w1", 2, "two");
+    note(&lab, &main, "tests: fail\n- all：失败");
+    note(&lab, &main, "lint: ok");
+    note(&lab, &main, "tests: pass");
+    let w = lab.connect("w2");
+    let r = lab.ok(&w, &["status"]);
+    let latest = r["main_note"]["latest"].as_array().unwrap();
+    assert_eq!(latest.len(), 2, "{r}");
+    assert_eq!(latest[0]["source"], "lint");
+    assert_eq!(latest[1]["source"], "tests");
+    assert_eq!(latest[1]["text"], "tests: pass");
+    assert!(
+        r["main_note"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("tests: fail")
+    );
+    let said = lab.text(&w, &["status"]);
+    assert!(said.contains("有说明：lint: ok；tests: pass"), "{said}");
+    assert!(!said.contains("fail"), "{said}");
 }

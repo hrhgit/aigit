@@ -15,6 +15,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) use crate::migrate::ensure_request_digest;
+
 pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
@@ -40,6 +42,8 @@ pub struct Store {
 /// can be written `aigit/main`.
 pub const MAIN: &str = "refs/aigit/main";
 
+/// Raised only for a change an older program must not read; then the
+/// steps in `migrate.rs` go.
 const FORMAT: &str = "1";
 
 const SCHEMA: &str = "
@@ -76,7 +80,8 @@ CREATE TABLE IF NOT EXISTS queue(
   id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL);
+  attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
+  files INTEGER);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
@@ -102,45 +107,6 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     })
-}
-
-fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
-    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
-    let has: bool = db.query_row(&sql, [col], |r| r.get(0))?;
-    if !has {
-        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
-    }
-    Ok(())
-}
-
-fn migrate_columns(db: &Connection) -> Result<()> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    for col in ["machine", "machine_id", "agent"] {
-        ensure_column(&tx, "versions", col, "TEXT")?;
-    }
-    for col in ["name", "email", "machine", "machine_id", "agent"] {
-        ensure_column(&tx, "landings", col, "TEXT")?;
-    }
-    ensure_column(&tx, "reverts", "who", "TEXT")?;
-    ensure_column(&tx, "rollbacks", "who", "TEXT")?;
-    tx.commit()?;
-    Ok(())
-}
-
-pub(crate) fn ensure_request_digest(db: &Connection) -> Result<()> {
-    let has_digest = |db: &Connection| -> Result<bool> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='digest')";
-        Ok(db.query_row(sql, [], |r| r.get(0))?)
-    };
-    if !has_digest(db)? {
-        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        if !has_digest(&tx)? {
-            let sql = "ALTER TABLE requests ADD COLUMN digest TEXT NOT NULL DEFAULT ''";
-            tx.execute(sql, [])?;
-        }
-        tx.commit()?;
-    }
-    Ok(())
 }
 
 /// A column of JSON text, as the value it writes (`null` when it is none).
@@ -475,7 +441,7 @@ impl Store {
         std::fs::create_dir_all(dir.join("hooks"))?;
         let db = connect(&dir)?;
         db.execute_batch(SCHEMA)?;
-        migrate_columns(&db)?;
+        crate::migrate::columns(&db)?;
         db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
         meta_new(&db, "format", FORMAT)?;
         let store = Store::with(git, dir, db, branch);
@@ -520,7 +486,7 @@ impl Store {
         let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if mark != schema_mark() {
             db.execute_batch(SCHEMA)?;
-            migrate_columns(&db)?;
+            crate::migrate::columns(&db)?;
             db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
         }
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());

@@ -88,25 +88,6 @@ pub fn not_landed(signal: &str) -> String {
     )
 }
 
-/// The most files named in a landing message.
-const MESSAGE_FILES: usize = 3;
-
-/// What a landing not asked for by a commit says on main: the work
-/// directory's name and the files landed (`a、b、c 等 N 个文件` past three).
-pub fn land_message(dir: &str, files: &[String]) -> String {
-    if files.is_empty() {
-        return dir.to_string();
-    }
-    let mut sorted: Vec<&str> = files.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let shown = sorted[..sorted.len().min(MESSAGE_FILES)].join("、");
-    if sorted.len() > MESSAGE_FILES {
-        format!("{dir}：{shown} 等 {} 个文件", sorted.len())
-    } else {
-        format!("{dir}：{shown}")
-    }
-}
-
 /// Added to words said for files that changed again after they were
 /// worked out, when whoever said them did not look again in time.
 pub const MAYBE_STALE: &str = "（这句话是按你前面某一步的文件说的，之后文件又变了，说这话的插件还没重新核对，可能已经过时。）";
@@ -185,31 +166,5 @@ impl Message {
             .collect();
         // Hosts cut what they are given at about ten thousand characters.
         lines.join("\n").chars().take(9000).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn paths(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| n.to_string()).collect()
-    }
-
-    #[test]
-    fn land_messages() {
-        assert_eq!(land_message("r1-a", &[]), "r1-a");
-        assert_eq!(
-            land_message("r1-a", &paths(&["textkit/ops/strings.py"])),
-            "r1-a：textkit/ops/strings.py"
-        );
-        assert_eq!(
-            land_message("r1-a", &paths(&["d.py", "b.py", "a.py", "c.py"])),
-            "r1-a：a.py、b.py、c.py 等 4 个文件"
-        );
-        assert_eq!(
-            land_message("r1-a", &paths(&["b.py", "a.py", "c.py"])),
-            "r1-a：a.py、b.py、c.py"
-        );
     }
 }

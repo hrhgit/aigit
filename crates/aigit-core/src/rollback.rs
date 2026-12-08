@@ -44,7 +44,7 @@ pub fn enqueue(store: &Store, to: &str, message: &str) -> Result<Value> {
     let initiator = names::local_who(store, &store.git)?;
     let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
-        let id = add(store, db, "", "", message)?;
+        let id = add(store, db, "", "", message, 0)?;
         let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
         db.execute(sql, params![id, target, main, who_text])?;
         let data = json!({"entry": id, "version": "", "to": target, "upto": main});

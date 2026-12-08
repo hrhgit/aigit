@@ -9,6 +9,8 @@ pub mod git;
 pub mod hook;
 mod inside;
 mod merges;
+mod message;
+mod migrate;
 pub mod names;
 pub mod platform;
 pub mod publish;
