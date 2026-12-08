@@ -127,15 +127,19 @@ export function wire(ctx, callHook) {
             const agent = typeof session.id === 'string'
                 ? ctx.get?.('agents')?.get?.(session.id)
                 : undefined;
+            const activeJobs = countActiveJobs(ctx, session.id);
+            const activeSubagents = countActiveSubagents(ctx, agent, state);
             await sendHook('turn-end', {
                 ...basePayload('turn-end', 'turn/end', session, cwd),
                 ...(turn !== undefined ? { turn } : {}),
                 ...(reason !== undefined ? { stop_reason: reason } : {}),
-                active_jobs: countActiveJobs(ctx, session.id),
-                active_subagents: countActiveSubagents(ctx, agent, state),
+                active_jobs: activeJobs,
+                active_subagents: activeSubagents,
                 continued,
             }, cwd);
-            markLocalSubagentEnded(session);
+            if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
+                markLocalSubagentEnded(session);
+            }
         }
     });
     ctx.on('session/disposed', async (rawSession) => {
@@ -252,12 +256,14 @@ export function wire(ctx, callHook) {
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
         const stopReason = signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn);
         const cwd = resolveCwd(ctx, session, state);
+        const activeJobs = countActiveJobs(ctx, session?.id);
+        const activeSubagents = countActiveSubagents(ctx, agent, state);
         const reply = await sendHook('turn-end', {
             ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
             ...(turn !== undefined ? { turn } : {}),
             stop_reason: stopReason,
-            active_jobs: countActiveJobs(ctx, session?.id),
-            active_subagents: countActiveSubagents(ctx, agent, state),
+            active_jobs: activeJobs,
+            active_subagents: activeSubagents,
             continued,
         }, cwd, signal);
         if (reply.action === 'continue' && reply.reason) {
@@ -274,7 +280,9 @@ export function wire(ctx, callHook) {
             if (turn === undefined) {
                 state.continuedFallback = false;
             }
-            markLocalSubagentEnded(session);
+            if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
+                markLocalSubagentEnded(session);
+            }
         }
     });
 }

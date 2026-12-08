@@ -233,7 +233,7 @@ fn apply_dropped(state: &mut DirState, carrier: &Value) {
     state.put(Word::new(CORE, DROPPED, false, paths, text), false);
 }
 
-fn apply_queue_alarm(state: &mut DirState, dir: &str, change: &str, entry: i64, data: &Value) {
+fn apply_queue_alarm(state: &mut DirState, dir: &str, _change: &str, entry: i64, data: &Value) {
     let version = data["version"].as_str().unwrap_or("");
     let qstate = data["state"].as_str().unwrap_or("queued");
     let waited = data["waited"].as_i64().unwrap_or(0);
@@ -247,8 +247,13 @@ fn apply_queue_alarm(state: &mut DirState, dir: &str, change: &str, entry: i64, 
         .find(|r| r.entry == entry && !r.files.is_empty())
         .map(|r| r.files.clone())
         .unwrap_or_else(|| version_files(Path::new(dir), version));
-    let text = words::queue_alarm(change, entry, waited, qstate, ahead, by, message);
-    let word = Word::new(CORE, &outcome::queue_alarm_key(entry), true, paths, text);
+    // Non-blocking note: never hung without files so it never interrupts
+    // unrelated work, blocks Stop, or wakes an idle session (M-20).
+    if paths.is_empty() {
+        return;
+    }
+    let text = words::queue_alarm(entry, waited, qstate, ahead, by, message);
+    let word = Word::new(CORE, &outcome::queue_alarm_key(entry), false, paths, text);
     state.put(word, false);
 }
 

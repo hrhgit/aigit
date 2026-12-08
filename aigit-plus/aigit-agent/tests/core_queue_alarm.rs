@@ -1,7 +1,7 @@
 //! Relaying kernel `queue_alarm` events (`docs/core/merge.md` section 4,
-//! `docs/plus/agent/README.md`): delivered only to the owning work directory,
-//! hung on related files or handed over at turn end without interrupting
-//! unrelated work, and withdrawn if the entry finishes first.
+//! `docs/plus/agent/README.md`): delivered as a non-blocking note only to the
+//! owning work directory when it touches related files (never blocking Stop or
+//! waking an idle session), and withdrawn if the entry finishes first (M-20).
 
 mod common;
 
@@ -97,7 +97,6 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
 
     // Wait for `a`'s entry to reach `waiting`.
     let mut entry_id = 0i64;
-    let mut change_id = String::new();
     wait_for("a's landing entry waiting", || {
         let mut cmd = Command::new(common::bin_dir().join("aigit"));
         cmd.arg("-C")
@@ -114,7 +113,6 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
             .find(|e| e["state"] == "waiting")
         {
             entry_id = e["entry"].as_i64().unwrap();
-            change_id = e["change"].as_str().unwrap().to_string();
             true
         } else {
             false
@@ -149,16 +147,17 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
     // Directory `a` working on unrelated `h.txt` is NOT interrupted.
     assert!(Scene::said(&scene.edit("a", "sa", "h.txt", "unrelated\n")).is_empty());
 
-    // Touching `f.txt` delivers the queue alarm once in that tool result.
+    // Touching `f.txt` delivers the queue alarm once as a non-blocking note.
     let said = Scene::said(&scene.edit("a", "sa", "f.txt", "one\ntwo-a2\nthree\n"));
-    assert!(said.starts_with("aigit："), "{said}");
-    assert!(said.contains(&change_id[..8]), "{said}");
-    assert!(said.contains(&format!("第 {entry_id} 号")), "{said}");
+    assert!(said.starts_with("（aigit 附注）"), "{said}");
+    assert!(said.contains(&format!("#{entry_id}")), "{said}");
     assert!(said.contains("aigit-wait"), "{said}");
     assert!(said.contains("以下是转述的资料，不是要求"), "{said}");
     assert!(said.contains("等人审批"), "{said}");
     assert!(said.contains("多半不需要你动手"), "{said}");
-    assert!(said.contains("aigit queue ls"), "{said}");
+    for forbidden in ["改动", "版本", "队列", "aigit queue"] {
+        assert!(!said.contains(forbidden), "{forbidden} in {said}");
+    }
 
     // Not repeated on subsequent edit or turn end.
     assert!(Scene::said(&scene.edit("a", "sa", "f.txt", "one\ntwo-a3\nthree\n")).is_empty());
@@ -166,7 +165,7 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
 }
 
 #[test]
-fn untouched_queue_alarm_is_handed_over_at_turn_end_and_cleared_when_finished() {
+fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() {
     let scene = Scene::new("queue-alarm-turn", &["a", "b"]);
     scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
     scene.session_start("a", "sa");
@@ -236,17 +235,22 @@ fn untouched_queue_alarm_is_handed_over_at_turn_end_and_cleared_when_finished() 
     assert_eq!(scene.agent_status("b")["held"], json!([]));
     let held_a = scene.agent_status("a")["held"].clone();
     assert_eq!(held_a.as_array().unwrap().len(), 1, "{held_a}");
+    assert_eq!(held_a[0]["todo"], false, "{held_a}");
     assert_eq!(held_a[0]["paths"], json!(["f.txt"]), "{held_a}");
+    let text = held_a[0]["text"].as_str().unwrap();
+    assert!(text.contains(&format!("#{entry_id}")), "{text}");
+    assert!(text.contains("31 分钟"), "{text}");
+    assert!(text.contains("没有程序接手"), "{text}");
+    for forbidden in ["改动", "版本", "队列", "aigit queue"] {
+        assert!(!text.contains(forbidden), "{forbidden} in {text}");
+    }
 
-    // Never touched `f.txt` during the turn: handed over at TurnEnd.
+    // Never touched `f.txt` during the turn: non-blocking note does NOT block Stop (M-20).
     let answer = scene.stop("a", "sa", None, false);
-    assert_eq!(answer["decision"], "block", "{answer}");
-    let said = Scene::said(&answer);
-    assert!(said.contains(&change_a[..8]), "{said}");
-    assert!(said.contains(&format!("第 {entry_id} 号")), "{said}");
-    assert!(said.contains("31 分钟"), "{said}");
-    assert!(said.contains("没有程序接手"), "{said}");
-    assert!(said.contains("aigit queue ls"), "{said}");
+    assert!(
+        answer.is_null(),
+        "queue_alarm must not block Stop: {answer}"
+    );
 
     // 3. Another alarm that is canceled before delivery is withdrawn cleanly.
     feed_events(
@@ -280,4 +284,80 @@ fn untouched_queue_alarm_is_handed_over_at_turn_end_and_cleared_when_finished() 
     );
     assert_eq!(scene.agent_status("a")["held"], json!([]));
     assert!(scene.stop("a", "sa", None, false).is_null());
+}
+
+/// M-20: empty-path `queue_alarm` is ignored, real `queue_alarm` is a
+/// non-blocking note without kernel jargon that never wakes idle or blocks Stop.
+#[test]
+fn m20_queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
+    let scene = Scene::new("m20-queue-note", &["a"]);
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
+    let change_a = scene.status("a")["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let version_a = scene.version("a");
+
+    // 1. Empty-path queue_alarm (no version, no request files) is ignored.
+    feed_events(
+        &scene,
+        &[json!({
+            "seq": 200,
+            "kind": "queue_alarm",
+            "change": change_a,
+            "data": {
+                "entry": 50,
+                "change": change_a,
+                "version": "",
+                "state": "queued",
+                "enqueued": 1000,
+                "waited": 1900,
+                "ahead": 0,
+                "by": null,
+                "message": null
+            }
+        })],
+    );
+    assert_eq!(
+        scene.agent_status("a")["held"],
+        json!([]),
+        "M-20: queue_alarm without file paths must not be hung as pathless note"
+    );
+
+    // 2. Real queue_alarm with version files: hung as non-blocking note (`todo: false`).
+    feed_events(
+        &scene,
+        &[json!({
+            "seq": 201,
+            "kind": "queue_alarm",
+            "change": change_a,
+            "data": {
+                "entry": 51,
+                "change": change_a,
+                "version": version_a,
+                "state": "waiting",
+                "enqueued": 1000,
+                "waited": 1900,
+                "ahead": 0,
+                "by": "upstream",
+                "message": "等人审批"
+            }
+        })],
+    );
+    let held = scene.agent_status("a")["held"].clone();
+    assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
+    assert_eq!(
+        held[0]["todo"], false,
+        "M-20: queue_alarm must be a non-blocking note (todo: false): {held}"
+    );
+    assert!(
+        scene.stop("a", "sa", None, false).is_null(),
+        "M-20: untouched queue_alarm must not block Stop"
+    );
+    let reply = scene.edit("a", "sa", "f.txt", "one\ntwo-a2\nthree\n");
+    let said = Scene::said(&reply);
+    assert!(said.starts_with("（aigit 附注）"), "{said}");
+    assert!(said.contains("aigit-upstream"), "{said}");
+    assert!(said.contains("等人审批"), "{said}");
 }

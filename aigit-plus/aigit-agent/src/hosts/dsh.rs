@@ -32,12 +32,18 @@ impl Host for Dsh {
             return Ok(None);
         };
         let session = opt_str(obj, "session_id")?.or(opt_str(obj, "session")?);
+        let turn_end = (moment == Moment::TurnEnd)
+            .then(|| parse_turn_end(obj, hook_name))
+            .transpose()?;
         let subagent = match obj.get("subagent") {
             None | Some(Value::Null) => None,
             Some(Value::Object(actor)) => {
                 let id = opt_str(actor, "id")?;
                 let kind = opt_str(actor, "kind")?;
-                let end = moment == Moment::TurnEnd;
+                // A subagent pausing with active background jobs/subagents is not
+                // finished yet (M-07).
+                let end = moment == Moment::TurnEnd
+                    && turn_end.as_ref().is_none_or(|t| t.background != Some(true));
                 if end && id.is_none() {
                     return Err("subagent end requires id".into());
                 }
@@ -64,9 +70,7 @@ impl Host for Dsh {
             tool: tool
                 .then(|| parse_tool(obj, moment == Moment::AfterTool))
                 .transpose()?,
-            turn_end: (moment == Moment::TurnEnd)
-                .then(|| parse_turn_end(obj, hook_name))
-                .transpose()?,
+            turn_end,
             raw: payload.clone(),
         }))
     }

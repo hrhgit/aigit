@@ -173,6 +173,12 @@ fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
     state.session.idle_unsure = false;
     state.learn(event);
     if event.subagent.is_some() {
+        // Multi-turn standalone worktree subagent resuming after an earlier exit:
+        // reopen `session.ended` only when no main session owns this directory (S-06).
+        if state.session.id.is_none() && !event.is_subagent_end() {
+            state.session.ended = None;
+            state.clear_alarm("session_ended");
+        }
         return;
     }
     if event.moment == Moment::SessionEnd {

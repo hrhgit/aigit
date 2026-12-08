@@ -8,7 +8,7 @@
 use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
-use super::place::Place;
+use super::place::{self, Place};
 use super::run::now;
 use super::state::{self, DirState};
 use super::tell::failure;
@@ -16,6 +16,7 @@ use super::word::CORE;
 use super::words;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Set by `aigit status` when collecting plugin alarms and held words
@@ -54,14 +55,39 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .map(|(s, f)| dir_json(s, Some(f), &get_config))
             .collect()
     };
+    let labels = dir_labels(&dirs);
+    let mut order: Vec<usize> = (0..dirs.len()).collect();
+    // Place the caller's own work directory first in top-level `alarms`/`held`
+    // so `aigit status` (which caps displayed alarms) always shows local alarms
+    // before sibling worktrees (followups #101).
+    if dirs.len() > 1
+        && dirs.iter().any(|d| {
+            d["alarms"].as_array().is_some_and(|a| !a.is_empty())
+                || d["held"].as_array().is_some_and(|h| !h.is_empty())
+        })
+    {
+        order.sort_by_key(|&i| {
+            let p = dirs[i]["dir"].as_str().unwrap_or("");
+            let is_cur =
+                p == place.root.to_string_lossy() || place::same_dir(Path::new(p), &place.root);
+            (!is_cur, i)
+        });
+    }
     let mut all_alarms = Vec::new();
     let mut all_held = Vec::new();
-    for dir in &dirs {
+    for i in order {
+        let dir = &dirs[i];
         let dir_path = dir["dir"].clone();
+        let label = &labels[i];
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             let mut item = alarm.clone();
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("dir".to_string(), dir_path.clone());
+                if !label.is_empty()
+                    && let Some(text) = obj.get("text").and_then(Value::as_str)
+                {
+                    obj.insert("text".to_string(), json!(format!("目录 {label}：{text}")));
+                }
             }
             all_alarms.push(item);
         }
@@ -70,6 +96,32 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         }
     }
     json!({"ok": true, "dirs": dirs, "alarms": all_alarms, "held": all_held})
+}
+
+/// Concise label for each directory in `dirs`: basename when unique across all
+/// entries, otherwise the full path (followups #101).
+fn dir_labels(dirs: &[Value]) -> Vec<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let bases: Vec<Option<String>> = dirs
+        .iter()
+        .map(|d| {
+            let p = d["dir"].as_str()?;
+            let name = Path::new(p).file_name()?.to_string_lossy().into_owned();
+            if name.is_empty() {
+                None
+            } else {
+                *counts.entry(name.clone()).or_default() += 1;
+                Some(name)
+            }
+        })
+        .collect();
+    dirs.iter()
+        .zip(bases)
+        .map(|(d, base)| match base {
+            Some(name) if counts.get(&name).copied().unwrap_or(0) == 1 => name,
+            _ => d["dir"].as_str().unwrap_or("").to_string(),
+        })
+        .collect()
 }
 
 /// Words not done yet, the core's and other plugins', with whose they are

@@ -145,6 +145,8 @@ impl DirState {
             }
             if w.todo {
                 w.owner = Some(heir.to_string());
+                w.due.clear();
+                w.set_due_tree(None);
                 return true;
             }
             drop_note(w, at)
@@ -165,8 +167,28 @@ impl DirState {
         }
     }
 
-    /// Every subagent is over: all of them hand over to the main agent.
-    pub fn end_subagents(&mut self) {
+    /// Whether `agent` is a standalone subagent owning this worktree: no live
+    /// main session and no non-main superior has recorded activity here (S-06).
+    pub fn is_standalone_subagent(&self, agent: &str) -> bool {
+        if self.session.id.is_some() && self.session.ended.is_none() {
+            return false;
+        }
+        !self.chain(agent).into_iter().any(|sup| {
+            sup != agent
+                && sup != MAIN
+                && (self.session.seen.contains_key(&sup)
+                    || self.session.last_files.contains_key(&sup)
+                    || self.session.writers.values().any(|w| w == &sup)
+                    || self
+                        .inbox
+                        .words
+                        .iter()
+                        .any(|w| w.owner.as_deref() == Some(sup.as_str())))
+        })
+    }
+
+    /// End every subagent other than `keep`, handing their todos to `keep`.
+    pub fn end_other_subagents(&mut self, keep: &str) {
         let mut subs: Vec<String> = self
             .inbox
             .words
@@ -177,13 +199,18 @@ impl DirState {
             .chain(self.session.seen.keys().cloned())
             .chain(self.session.last_files.keys().cloned())
             .chain(self.session.deferred_notes.iter().map(|n| n.agent.clone()))
-            .filter(|a| a != MAIN)
+            .filter(|a| a != MAIN && a != keep)
             .collect();
         subs.sort();
         subs.dedup();
         for sub in subs {
-            self.end_agent(&sub, MAIN);
+            self.end_agent(&sub, keep);
         }
+    }
+
+    /// Every subagent is over: all of them hand over to the main agent.
+    pub fn end_subagents(&mut self) {
+        self.end_other_subagents(MAIN);
     }
 
     /// The session is over: notes are dropped, nobody will read them; todos

@@ -21,11 +21,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub fn turn_end(call: &Call, mut locked: Locked) -> Reply {
     if call.event.subagent.is_some() {
+        let agent = agent_of(call.event);
+        // Standalone worktree subagent (no live main session or superior here)
+        // runs the full publish / land / wait / hold-release turn-end flow (S-06).
+        if locked.state.is_standalone_subagent(&agent) {
+            return finish_turn(call, locked, Some(agent));
+        }
         let reply = if call.event.is_subagent_end() {
-            subagent_end(call, &mut locked.state)
+            subagent_end(call, &mut locked.state, &agent)
         } else {
-            // A subagent stopping for a while (agy's sub-conversation
-            // waiting on background work) is not the end of anything.
+            // A subagent stopping for a while (waiting on background work) is
+            // not the end of anything.
             Reply::Nothing
         };
         if let Err(e) = locked.save(false) {
@@ -33,25 +39,33 @@ pub fn turn_end(call: &Call, mut locked: Locked) -> Reply {
         }
         return reply;
     }
-    main_turn_end(call, locked)
+    finish_turn(call, locked, None)
 }
 
-/// A subagent is over. Todos it never got to: it goes on for one more
-/// round with them if the host can do that, else they go to its superior
-/// (the main agent when the host did not say who that is) and are handed
-/// over when the superior's turn is over. Its notes are dropped. Nothing is
-/// recorded or landed here: the main agent's steps and turn end do that.
-fn subagent_end(call: &Call, state: &mut DirState) -> Reply {
-    let agent = agent_of(call.event);
-    let wait = confirm_wait(call, state);
-    let its_own = |owner: Option<&str>| owner == Some(agent.as_str());
-    let reply = hand_over(state, call.host, call.event, its_own, wait);
-    if reply != Reply::Nothing {
-        return reply;
+/// A subagent sharing a directory with its superior is over. If it still has
+/// background work running, do nothing; if it failed, skip continuation and
+/// transfer todos straight up; otherwise hand over its own todos once or move
+/// them to its superior (M-07).
+fn subagent_end(call: &Call, state: &mut DirState, agent: &str) -> Reply {
+    let turn_end = call.event.turn_end.as_ref();
+    if turn_end.and_then(|t| t.background) == Some(true) {
+        return Reply::Nothing;
     }
-    let heir = state.session.agents.get(&agent).cloned();
-    let heir = heir.unwrap_or_else(|| MAIN.into());
-    state.end_agent(&agent, &heir);
+    if !turn_end.is_some_and(TurnEnd::failed) {
+        let wait = confirm_wait(call, state);
+        let its_own = |owner: Option<&str>| owner == Some(agent);
+        let reply = hand_over(state, call.host, call.event, its_own, wait);
+        if reply != Reply::Nothing {
+            return reply;
+        }
+    }
+    let heir = state
+        .session
+        .agents
+        .get(agent)
+        .cloned()
+        .unwrap_or_else(|| MAIN.into());
+    state.end_agent(agent, &heir);
     Reply::Nothing
 }
 
@@ -120,59 +134,49 @@ fn resolve_turn_background(call: &Call, state: &mut DirState, host_bg: Option<bo
     }
 }
 
-/// End of the main agent's turn: record everything; if the host says the
-/// turn really ended, land and wait for the result a while. Then hand over
-/// the todos that were never said (a landing that failed, a conflict with
-/// main still there), unless the turn was already kept going once.
-fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
+/// End of the main agent's turn — or of a standalone-worktree subagent
+/// (`standalone_agent = Some(id)`): record everything, land when settled and
+/// wait for the result, release `hold`, and hand over unsaid todos (S-06, M-02).
+fn finish_turn(call: &Call, mut locked: Locked, standalone_agent: Option<String>) -> Reply {
     let turn_end = call.event.turn_end.as_ref();
     let settled = turn_end.and_then(TurnEnd::settled);
     let failed = turn_end.is_some_and(TurnEnd::failed);
+    let continued = turn_end.is_some_and(|t| t.continued);
     let host_bg = turn_end.and_then(|t| t.background);
     let bg_running = resolve_turn_background(call, &mut locked.state, host_bg);
-    // `settled()` is already `Some(false)` when `host_bg == Some(true)` or
-    // `failed`; when `host_bg == None` and `!failed`, `turn_unfinished` stays
-    // `false` so pending todos are still handed over and `hold` is released.
     let turn_unfinished = failed || settled == Some(false);
     let snap_session = locked.state.session.id.clone();
     let snap_seq = locked.state.session.hook_seq;
+    let sub_ending = standalone_agent.is_some() && call.event.is_subagent_end();
+    // Main turn end requires `settled == Some(true)`; a standalone subagent's
+    // final stop (`is_subagent_end`) also lands when `settled` is unknown
+    // (e.g. Claude/Codex `SubagentStop` omitting `background_tasks`) as long as
+    // it did not fail and no background work is active (S-06).
+    let can_land = if standalone_agent.is_some() {
+        sub_ending && !bg_running && !failed && settled != Some(false)
+    } else {
+        !bg_running && !failed && settled == Some(true)
+    };
 
     let (mut asked, publish_ok) =
-        publish_and_land_at_turn_end(call, &mut locked.state, bg_running, failed, settled);
+        publish_and_land_at_turn_end(call, &mut locked.state, bg_running, can_land);
     if !turn_unfinished && asked.is_none() {
         asked = locked.state.landing.requests.last().map(|r| r.entry);
     }
     if let Some(entry) = asked {
-        let land_env_before = locked.state.alarm_text("land_env").map(str::to_string);
-        let limit = || Config::load(&call.place.root).turn_end_wait;
-        let wait = || timing::wait(&call.aigit, entry, limit());
-        locked = match locked.pause(&call.place.data(), wait) {
-            Ok(relocked) => relocked,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                return Reply::Nothing;
-            }
+        locked = match wait_for_landing(call, locked, entry, &snap_session, snap_seq) {
+            Some(locked) => locked,
+            None => return Reply::Nothing,
         };
-        let printed_env_fault =
-            timing::results_with_mode(&mut locked.state, &call.aigit, None, true);
-        main_after_landing(call, &mut locked.state);
-        report_raced_land_env(
-            &mut locked.state,
-            land_env_before.as_deref(),
-            printed_env_fault,
-        );
-        if !turn_is_fresh(&locked.state, &snap_session, snap_seq) {
-            if let Err(e) = locked.save(false) {
-                eprintln!("aigit-agent: {e}");
-            }
-            return Reply::Nothing;
-        }
     }
 
     let state = &mut locked.state;
-    // Nothing runs any more: every subagent is over.
+    // Nothing runs any more: every remaining subagent is over.
     if settled == Some(true) && !bg_running && !failed {
-        state.end_subagents();
+        match standalone_agent.as_deref() {
+            Some(agent) => state.end_other_subagents(agent),
+            None => state.end_subagents(),
+        }
     }
     // Clear `background` unless the host explicitly says work still runs, or
     // the turn failed without telling us whether background work stopped.
@@ -183,33 +187,38 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
         state.session.last_files.clear();
         state.clear_due();
     }
+    let mine = |owner: Option<&str>| match standalone_agent.as_deref() {
+        None => mains(owner),
+        Some(agent) => owner.is_none() || owner == Some(agent) || owner == Some(MAIN),
+    };
     let reply = if turn_unfinished {
         Reply::Nothing
     } else {
-        conflict::at_turn_end(state);
+        // On `continued == true`, `hand_over` will not block again: do not put
+        // a fresh `main-conflict-again` todo that would trigger a wake loop (M-02).
+        if !continued {
+            conflict::at_turn_end(state);
+        }
         let wait = confirm_wait(call, state);
         if wait != Wait::default() {
-            locked = match wait_confirmed(call, locked, wait, &snap_session, snap_seq) {
+            locked = match wait_confirmed(call, locked, mine, wait, &snap_session, snap_seq) {
                 Some(locked) => locked,
                 None => return Reply::Nothing,
             };
         }
-        hand_over(&mut locked.state, call.host, call.event, mains, wait)
+        hand_over(&mut locked.state, call.host, call.event, mine, wait)
     };
-    // Idle for waking (docs/plus/agent/wake.md): the host did not say the turn
-    // went wrong or left work running, and publish succeeded. When the host
-    // could not say either way, idle is unsure (`idle_unsure = true`).
-    if !turn_unfinished
-        && publish_ok
-        && reply == Reply::Nothing
-        && locked.state.session.ended.is_none()
-    {
-        locked.state.session.idle = Some(now());
-        locked.state.session.idle_unsure = settled.is_none();
-    } else {
-        locked.state.session.idle = None;
-        locked.state.session.idle_unsure = false;
-    }
+    finalize_turn_state(
+        &mut locked.state,
+        standalone_agent.as_deref(),
+        sub_ending,
+        bg_running,
+        turn_unfinished,
+        continued,
+        settled,
+        publish_ok,
+        &reply,
+    );
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
@@ -219,14 +228,88 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     reply
 }
 
-/// Publish the directory at turn end and, when settled without errors or
-/// running background work, request landing. Returns `(entry_to_wait, publish_ok)`.
+/// Release the directory lock while waiting on landing `entry`, process the
+/// result, and return `None` if a newer hook or session superseded this turn.
+fn wait_for_landing(
+    call: &Call,
+    mut locked: Locked,
+    entry: i64,
+    snap_session: &Option<String>,
+    snap_seq: u64,
+) -> Option<Locked> {
+    let land_env_before = locked.state.alarm_text("land_env").map(str::to_string);
+    let limit = || Config::load(&call.place.root).turn_end_wait;
+    let wait = || timing::wait(&call.aigit, entry, limit());
+    locked = match locked.pause(&call.place.data(), wait) {
+        Ok(relocked) => relocked,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return None;
+        }
+    };
+    let printed_env_fault = timing::results_with_mode(&mut locked.state, &call.aigit, None, true);
+    main_after_landing(call, &mut locked.state);
+    report_raced_land_env(
+        &mut locked.state,
+        land_env_before.as_deref(),
+        printed_env_fault,
+    );
+    if !turn_is_fresh(&locked.state, snap_session, snap_seq) {
+        if let Err(e) = locked.save(false) {
+            eprintln!("aigit-agent: {e}");
+        }
+        return None;
+    }
+    Some(locked)
+}
+
+/// Update `session.ended` (standalone subagent exit) or `session.idle` (main
+/// agent) after `hand_over`. Skips marking `idle` when `continued == true`
+/// deliberately skipped unsaid todos so sibling `main_advanced` does not start
+/// an infinite wake loop (M-02).
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_state(
+    state: &mut DirState,
+    standalone_agent: Option<&str>,
+    sub_ending: bool,
+    bg_running: bool,
+    turn_unfinished: bool,
+    continued: bool,
+    settled: Option<bool>,
+    publish_ok: bool,
+    reply: &Reply,
+) {
+    if let Some(agent) = standalone_agent {
+        if sub_ending && !bg_running && *reply == Reply::Nothing {
+            state.end_agent(agent, MAIN);
+            state.session.ended = Some(now());
+        }
+        state.session.idle = None;
+        state.session.idle_unsure = false;
+        return;
+    }
+    let skipped_todos = continued && !state.unsaid_todos(mains).is_empty();
+    if !turn_unfinished
+        && !skipped_todos
+        && publish_ok
+        && *reply == Reply::Nothing
+        && state.session.ended.is_none()
+    {
+        state.session.idle = Some(now());
+        state.session.idle_unsure = settled.is_none();
+    } else {
+        state.session.idle = None;
+        state.session.idle_unsure = false;
+    }
+}
+
+/// Publish the directory at turn end and, when `can_land`, request landing.
+/// Returns `(entry_to_wait, publish_ok)`.
 fn publish_and_land_at_turn_end(
     call: &Call,
     state: &mut DirState,
     bg_running: bool,
-    failed: bool,
-    settled: Option<bool>,
+    can_land: bool,
 ) -> (Option<i64>, bool) {
     let out = match call.aigit.publish(&[]) {
         Ok(out) => out,
@@ -242,7 +325,7 @@ fn publish_and_land_at_turn_end(
         if look.version.is_some() {
             eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
         }
-    } else if !failed && settled == Some(true) && look.version.is_some() {
+    } else if can_land && look.version.is_some() {
         // Release any holder from earlier in the turn before waiting on landing.
         state.session.background = None;
         asked = match land_now(call, state, &look, "turn_end") {
@@ -287,6 +370,7 @@ fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
 fn wait_confirmed(
     call: &Call,
     mut locked: Locked,
+    mine: impl Fn(Option<&str>) -> bool,
     wait: Wait,
     snap_session: &Option<String>,
     snap_seq: u64,
@@ -307,7 +391,7 @@ fn wait_confirmed(
     let mut saved_initial = false;
     loop {
         let at = now();
-        let pending = locked.state.unsaid_todos(mains);
+        let pending = locked.state.unsaid_todos(&mine);
         let mut dirty = false;
         let mut any_unconfirmed = false;
         for i in pending {

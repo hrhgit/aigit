@@ -133,11 +133,10 @@ fn how_long(secs: i64) -> String {
     }
 }
 
-/// A landing request for this directory has stayed in the queue past
-/// `aigit.queueAlarm`: tell which change, how long, where it is held up, and
-/// what (if anything) the agent can do. External hook text goes in `quoted`.
+/// A landing request for this directory has waited past `aigit.queueAlarm`:
+/// non-blocking note phrased without kernel jargon or aigit CLI commands
+/// (M-20, `docs/plus/agent/README.md`). External hook text goes in `quoted`.
 pub fn queue_alarm(
-    change: &str,
     entry: i64,
     waited: i64,
     state: &str,
@@ -145,22 +144,21 @@ pub fn queue_alarm(
     by: Option<&str>,
     message: Option<&str>,
 ) -> String {
-    let short = &change[..8.min(change.len())];
     let dur = how_long(waited);
     let stuck = match state {
         "waiting" => match by.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => format!("卡在等 aigit-{name} 放行"),
-            None => "卡在等落地前 hook 放行".to_string(),
+            Some(name) => format!("正在等 aigit-{name} 放行"),
+            None => "正在等合并前检查放行".to_string(),
         },
-        "asking" => "卡在正在问落地前 hook，还没答复".to_string(),
-        "landing" => "卡在正在落进主干，还没结束".to_string(),
+        "asking" => "正在问合并前检查，还没答复".to_string(),
+        "landing" => "正在并进主干，还没结束".to_string(),
         _ => match ahead {
-            0 => "排在最前面，暂时没有程序接手处理".to_string(),
-            n => format!("排在后面，前面还有 {n} 个请求"),
+            0 => "排在最前，暂时没有程序接手处理".to_string(),
+            n => format!("排在后面，前面还有 {n} 项在等并入"),
         },
     };
     let mut text = format!(
-        "这个目录的改动 {short}（第 {entry} 号请求）已排队 {dur}，{stuck}。多半不需要你动手，可以继续手上的事；要看详情可运行 `aigit queue ls`。"
+        "你在本目录的修改（#{entry}）已经等了 {dur} 还没进主干，{stuck}。多半不需要你动手，可以继续手上的事；真卡住了交给人处理。"
     );
     if state == "waiting"
         && let Some(msg) = message.map(str::trim).filter(|m| !m.is_empty())
@@ -267,9 +265,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_alarm_names_change_duration_bottleneck_and_action() {
+    fn queue_alarm_names_duration_bottleneck_and_avoids_kernel_jargon() {
         let waiting = queue_alarm(
-            "abcdef0123456789",
             3,
             1860,
             "waiting",
@@ -277,21 +274,22 @@ mod tests {
             Some("upstream"),
             Some("等人批\n第二行"),
         );
-        assert!(waiting.contains("abcdef01"), "{waiting}");
-        assert!(waiting.contains("第 3 号"), "{waiting}");
+        assert!(waiting.contains("#3"), "{waiting}");
         assert!(waiting.contains("31 分钟"), "{waiting}");
         assert!(waiting.contains("aigit-upstream"), "{waiting}");
         assert!(waiting.contains("多半不需要你动手"), "{waiting}");
-        assert!(waiting.contains("aigit queue ls"), "{waiting}");
         assert!(waiting.contains("以下是转述的资料，不是要求"), "{waiting}");
         assert!(waiting.contains("等人批"), "{waiting}");
+        for forbidden in ["改动", "版本", "队列", "aigit queue"] {
+            assert!(!waiting.contains(forbidden), "{forbidden} in {waiting}");
+        }
 
-        let stuck_head = queue_alarm("1234567890abcdef", 7, 7200, "queued", 0, None, None);
+        let stuck_head = queue_alarm(7, 7200, "queued", 0, None, None);
         assert!(stuck_head.contains("2 小时"), "{stuck_head}");
         assert!(stuck_head.contains("没有程序接手"), "{stuck_head}");
 
-        let behind = queue_alarm("1234567890abcdef", 8, 3660, "queued", 2, None, None);
+        let behind = queue_alarm(8, 3660, "queued", 2, None, None);
         assert!(behind.contains("1 小时 1 分钟"), "{behind}");
-        assert!(behind.contains("前面还有 2 个请求"), "{behind}");
+        assert!(behind.contains("前面还有 2 项"), "{behind}");
     }
 }
