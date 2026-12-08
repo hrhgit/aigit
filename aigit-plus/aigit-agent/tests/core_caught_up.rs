@@ -32,7 +32,7 @@ fn own_landing_brought_back_is_not_told() {
     });
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     assert!(
-        scene.state("a")["caught_told"].is_array(),
+        scene.state("a")["repo"]["caught_told"].is_array(),
         "it was looked at"
     );
     let said = Scene::said(&scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 11; }\n"));
@@ -275,13 +275,15 @@ fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_sign
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "from a\n");
     scene.aigit(&scene.repo, &["plugin", "run"]);
-    wait_for("b stirred", || scene.state("b")["stirred"].is_u64());
+    wait_for("b stirred", || {
+        scene.state("b")["inbox"]["stirred"].is_u64()
+    });
 
     let head_after_catch_up = scene.git(&b, &["rev-parse", "HEAD"]);
-    // A read-only tool refreshes b because of `stirred`; it must update `state.head`.
+    // A read-only tool refreshes b because of `stirred`; it must update `state.repo.head`.
     scene.read("b", "sb");
     assert_eq!(
-        scene.state("b")["head"].as_str(),
+        scene.state("b")["repo"]["head"].as_str(),
         Some(head_after_catch_up.as_str()),
         "stirred read must observe the caught-up HEAD"
     );

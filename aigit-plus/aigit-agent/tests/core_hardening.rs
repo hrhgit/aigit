@@ -161,9 +161,9 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
         "note hung on g.txt must be delivered on first shell edit: {said:?}"
     );
     let st = scene.state("a");
-    assert_eq!(st["batch"], json!(["g.txt"]), "{st}");
-    assert_eq!(st["writers"]["g.txt"], json!(""), "{st}");
-    assert_eq!(st["last_files"], json!(["g.txt"]), "{st}");
+    assert_eq!(st["landing"]["batch"], json!(["g.txt"]), "{st}");
+    assert_eq!(st["session"]["writers"]["g.txt"], json!(""), "{st}");
+    assert_eq!(st["session"]["last_files"], json!(["g.txt"]), "{st}");
 
     // Moving to a new place afterwards (Doc `g.txt` -> Code `src/new_mod.rs`) must trigger
     // Signal 4 and land the shell edit without landing `src/new_mod.rs`.
@@ -197,8 +197,8 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
     let b_state_path = scene.state_file("b");
     let c_state_path = scene.state_file("c");
     let mut b_state: Value = serde_json::from_slice(&fs::read(&b_state_path).unwrap()).unwrap();
-    b_state["stirred"] = json!(1);
-    fs::write(&b_state_path, serde_json::to_vec_pretty(&b_state).unwrap()).unwrap();
+    b_state["inbox"]["stirred"] = json!(1);
+    fs::write(&b_state_path, serde_json::to_vec(&b_state).unwrap()).unwrap();
 
     fs::remove_dir_all(scene.dir("b")).unwrap();
     fs::remove_dir_all(scene.dir("c")).unwrap();
@@ -240,11 +240,11 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
     );
     let c_state: Value = serde_json::from_slice(&fs::read(&c_state_path).unwrap()).unwrap();
     assert!(
-        c_state["stirred"].is_null(),
+        c_state["inbox"]["stirred"].is_null(),
         "deleted worktree `c` must not be stamped stirred: {c_state}"
     );
     assert_eq!(
-        c_state["words"].as_array().map(Vec::len),
+        c_state["inbox"]["words"].as_array().map(Vec::len),
         Some(1),
         "deleted worktree `c` unresolved todo must be preserved: {c_state}"
     );

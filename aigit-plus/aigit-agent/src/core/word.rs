@@ -13,7 +13,7 @@ use super::state::DirState;
 use super::words;
 use crate::contract::HookEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// Whether concrete file `file` matches a word's target path `target`:
 /// either the exact file or a file beneath directory prefix `target`.
@@ -32,6 +32,40 @@ pub const UNNAMED: &str = "?";
 /// The most files whose writers are remembered.
 const MAX_WRITERS: usize = 4096;
 
+/// Premise tracking for words tied to a version (`tell --version`), main
+/// commit (`tell --main`), or active teller re-check (`tell --checking`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Premise {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_tree: Option<String>,
+    /// The tree of the version recorded at the step that last changed a file
+    /// this word is due at (`DirState::behind_files`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_tree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    /// When the teller said it is checking the words again (`tell --checking`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checking: Option<u64>,
+    /// When the words were first due while behind (`confirmWait` deadline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_since: Option<u64>,
+}
+
+/// Per-file template rendering for words like `caught-up`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerFile {
+    /// Template containing `{files}` rendered for just the files touched.
+    pub template: String,
+    /// Where in each file what the word is about is (`第 3 行、第 10–12 行`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spots: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Word {
@@ -41,80 +75,116 @@ pub struct Word {
     pub from: String,
     /// Something to act on, rather than a note to read.
     pub todo: bool,
-    /// The files it hangs on (relative to the work directory).
+    /// The files it hangs on (relative to the work directory, deduplicated).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Whose it is: `None` while nobody has changed its files (the first
     /// agent that does claims it), `""` the main agent, else a subagent.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     pub text: String,
     pub since: u64,
     /// Files it has been said at.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<String>,
     /// Files to take as changed at the next moment that can carry words:
     /// changed one step before the word was hung, or changed at a moment
     /// the host could not carry words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub due: Vec<String>,
     /// When it was first said.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub said: Option<u64>,
     /// Kept once done, until withdrawn: so the same words are not said
     /// again (`tell`), or not worked out again (another change's conflict).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
     /// Reading one of its files silently clears that file from this word
-    /// without saying anything (e.g. `caught-up`: the agent just read the
-    /// latest content, so no warning is needed unless it edits without reading).
-    #[serde(default, alias = "said_on_read")]
+    /// without saying anything (e.g. `caught-up`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub read_clears: bool,
-    /// When set, saying this word at a subset of its files renders this
-    /// template with those files (replacing `{files}`) instead of saying
-    /// the whole `text`.
-    pub per_file: Option<String>,
-    /// The version the words were worked out from (`tell --version`), and
-    /// its tree: while the directory's files have changed since and the
-    /// teller has not said them again for the new version, they wait (see
-    /// `DirState::behind`).
-    pub version: Option<String>,
-    pub version_tree: Option<String>,
-    /// When the words were first due while behind: they wait at most
-    /// `aigit-agent.confirmWait` seconds from then, and are then said as
-    /// usual, marked as possibly out of date.
-    pub stale_since: Option<u64>,
-    /// The tree of the version the directory recorded at the step that last
-    /// changed one of the files the word is due at: words confirmed for
-    /// that still hold for what triggered them (see `DirState::behind`).
-    pub due_tree: Option<String>,
-    /// The main commit the words were worked out from (`tell --main`):
-    /// while main has moved on and the teller has not said them again for
-    /// the new main, they wait like words behind their version.
-    pub main: Option<String>,
-    /// When the teller said it is checking the words again (`tell
-    /// --checking`): they wait until it confirms or takes them back, at
-    /// most `aigit-agent.checkWait` seconds from then (see `premise.rs`).
-    pub checking: Option<u64>,
-    /// Where in each file what the word is about is, for words said per
-    /// file (`第 3 行、第 10–12 行`): named after the file when it is said.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub spots: BTreeMap<String, String>,
+    /// Optional per-file template & spots rendering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_file: Option<PerFile>,
+    /// Optional version/main/checking premise state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub premise: Option<Premise>,
+    /// Short in-flight wake lease (seconds since epoch) while `host.wake()`
+    /// runs outside the directory lock, preventing duplicate delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waking_until: Option<u64>,
 }
 
 impl Word {
     /// A word from `from` under `key`, not said yet.
     pub fn new(from: &str, key: &str, todo: bool, paths: Vec<String>, text: String) -> Word {
+        let mut unique = Vec::with_capacity(paths.len());
+        for p in paths {
+            if !unique.contains(&p) {
+                unique.push(p);
+            }
+        }
         Word {
             key: key.into(),
             from: from.into(),
             todo,
-            paths,
+            paths: unique,
             text,
             keep: from == TELL,
             ..Word::default()
         }
     }
 
+    pub fn premise_mut(&mut self) -> &mut Premise {
+        self.premise.get_or_insert_with(Premise::default)
+    }
+
+    pub fn version(&self) -> Option<&str> {
+        self.premise.as_ref()?.version.as_deref()
+    }
+
+    pub fn version_tree(&self) -> Option<&str> {
+        self.premise.as_ref()?.version_tree.as_deref()
+    }
+
+    pub fn due_tree(&self) -> Option<&str> {
+        self.premise.as_ref()?.due_tree.as_deref()
+    }
+
+    pub fn main(&self) -> Option<&str> {
+        self.premise.as_ref()?.main.as_deref()
+    }
+
+    pub fn checking(&self) -> Option<u64> {
+        self.premise.as_ref()?.checking
+    }
+
+    pub fn stale_since(&self) -> Option<u64> {
+        self.premise.as_ref()?.stale_since
+    }
+
+    pub fn set_due_tree(&mut self, tree: Option<String>) {
+        match (&mut self.premise, tree) {
+            (Some(p), tree) => p.due_tree = tree,
+            (None, Some(tree)) => {
+                self.premise = Some(Premise {
+                    due_tree: Some(tree),
+                    ..Premise::default()
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub fn is_waking(&self, at: u64) -> bool {
+        self.waking_until.is_some_and(|until| at < until)
+    }
+
     /// Text to say when `paths` triggered this word: rendered from
     /// `per_file` for just those files if set, otherwise the whole `text`.
     pub fn text_for(&self, paths: &[String]) -> String {
         match &self.per_file {
-            Some(template) if !paths.is_empty() => words::fill_at(template, paths, &self.spots),
+            Some(pf) if !paths.is_empty() => words::fill_at(&pf.template, paths, &pf.spots),
             _ => self.text.clone(),
         }
     }
@@ -122,9 +192,16 @@ impl Word {
     /// Nothing more to say: said at every file, or said once if it has none.
     pub fn done(&self) -> bool {
         if self.paths.is_empty() {
-            self.said.is_some()
-        } else {
+            return self.said.is_some();
+        }
+        if self.told.len() < self.paths.len() {
+            return false;
+        }
+        if self.paths.len() <= 32 {
             self.paths.iter().all(|p| self.told.contains(p))
+        } else {
+            let told: HashSet<&str> = self.told.iter().map(String::as_str).collect();
+            self.paths.iter().all(|p| told.contains(p.as_str()))
         }
     }
 
@@ -132,7 +209,8 @@ impl Word {
     pub fn finish(&mut self, at: u64) {
         self.told = self.paths.clone();
         self.due.clear();
-        self.due_tree = None;
+        self.set_due_tree(None);
+        self.waking_until = None;
         self.said.get_or_insert(at);
     }
 }
@@ -152,12 +230,13 @@ pub fn mains(owner: Option<&str>) -> bool {
 
 impl DirState {
     pub fn word(&self, from: &str, key: &str) -> Option<&Word> {
-        self.find(from, key).map(|i| &self.words[i])
+        self.find(from, key).map(|i| &self.inbox.words[i])
     }
 
     /// Where the word from `from` under `key` is.
     pub fn find(&self, from: &str, key: &str) -> Option<usize> {
-        self.words
+        self.inbox
+            .words
             .iter()
             .position(|w| w.from == from && w.key == key)
     }
@@ -174,30 +253,42 @@ impl DirState {
         let at = now();
         let old = self.find(&word.from, &word.key);
         if let Some(i) = old {
-            let o = &mut self.words[i];
+            let o = &mut self.inbox.words[i];
+            let same_template = o.per_file.as_ref().map(|p| &p.template)
+                == word.per_file.as_ref().map(|p| &p.template);
             if o.text == word.text
                 && o.todo == word.todo
                 && o.paths == word.paths
-                && o.per_file == word.per_file
+                && same_template
                 && o.read_clears == word.read_clears
             {
                 // The same words for another version or main: they still hold.
-                let moved = o.version != word.version || o.main != word.main;
-                o.version = word.version;
-                o.version_tree = word.version_tree;
-                o.main = word.main;
+                let new_ver = word.version().map(str::to_string);
+                let new_tree = word.version_tree().map(str::to_string);
+                let new_main = word.main().map(str::to_string);
+                let moved = o.version() != new_ver.as_deref() || o.main() != new_main.as_deref();
+                if new_ver.is_some()
+                    || new_tree.is_some()
+                    || new_main.is_some()
+                    || o.premise.is_some()
+                {
+                    let p = o.premise_mut();
+                    p.version = new_ver;
+                    p.version_tree = new_tree;
+                    p.main = new_main;
+                }
                 self.settle(i, moved);
-                return !self.words[i].done();
+                return !self.inbox.words[i].done();
             }
         }
-        let old = old.map(|i| self.words.remove(i));
+        let old = old.map(|i| self.inbox.words.remove(i));
         word.since = at;
         if carry && let Some(o) = &old {
             word.since = o.since;
             word.told = keep_in(&o.told, &word.paths);
             word.due = keep_in(&o.due, &word.paths);
             if !word.due.is_empty() {
-                word.due_tree = o.due_tree.clone();
+                word.set_due_tree(o.due_tree().map(str::to_string));
             }
             word.said = o.said;
             word.owner = o.owner.clone();
@@ -206,43 +297,49 @@ impl DirState {
             word.owner = self.owner_of(&word.paths);
         }
         // Changed by the step just before: said at the next one.
+        let mut added_due = false;
         for p in &word.paths {
-            if self.last_files.iter().any(|f| path_matches(f, p))
+            if self.session.last_files.iter().any(|f| path_matches(f, p))
                 && !word.told.contains(p)
                 && !word.due.contains(p)
             {
                 word.due.push(p.clone());
-                word.due_tree = self.version_tree.clone();
+                added_due = true;
             }
         }
-        if self.session_ended.is_some() && !word.todo {
+        if added_due && word.premise.is_some() {
+            word.set_due_tree(self.repo.version_tree.clone());
+        }
+        if self.session.ended.is_some() && !word.todo {
             if word.from == CORE {
                 return false;
             }
             word.finish(at);
         }
         let waits = !word.done();
-        self.words.push(word);
+        self.inbox.words.push(word);
         waits
     }
 
     /// Todos never said whose owner `mine` picks.
     pub fn unsaid_todos(&self, mine: impl Fn(Option<&str>) -> bool) -> Vec<usize> {
-        let words = self.words.iter().enumerate();
+        let words = self.inbox.words.iter().enumerate();
         let unsaid = words.filter(|(_, w)| w.todo && w.said.is_none() && mine(w.owner.as_deref()));
         unsaid.map(|(i, _)| i).collect()
     }
 
     /// Take a word back. Returns whether there was one.
     pub fn withdraw(&mut self, from: &str, key: &str) -> bool {
-        let before = self.words.len();
-        self.words.retain(|w| !(w.from == from && w.key == key));
-        self.words.len() != before
+        let before = self.inbox.words.len();
+        self.inbox
+            .words
+            .retain(|w| !(w.from == from && w.key == key));
+        self.inbox.words.len() != before
     }
 
     /// Forget what is done, except what is kept.
     pub fn tidy(&mut self) {
-        self.words.retain(|w| w.keep || !w.done());
+        self.inbox.words.retain(|w| w.keep || !w.done());
     }
 
     /// A subagent seen: remember its superior when the host tells it.
@@ -258,7 +355,7 @@ impl DirState {
             (Some(parent), false) if parent != id => parent.clone(),
             _ => return,
         };
-        self.agents.insert(id.clone(), parent);
+        self.session.agents.insert(id.clone(), parent);
     }
 
     /// Record that the current session read or wrote `files` while `HEAD` was
@@ -268,36 +365,39 @@ impl DirState {
             return;
         }
         for file in files {
-            if !self.seen.contains_key(file) && self.seen.len() >= MAX_WRITERS {
+            if !self.session.seen.contains_key(file) && self.session.seen.len() >= MAX_WRITERS {
                 let victim = self
+                    .session
                     .seen
                     .keys()
-                    .find(|k| !self.batch.contains(k) && !files.contains(k))
-                    .or_else(|| self.seen.keys().next())
+                    .find(|k| !self.landing.batch.contains(k) && !files.contains(k))
+                    .or_else(|| self.session.seen.keys().next())
                     .cloned();
                 if let Some(victim) = victim {
-                    self.seen.remove(&victim);
+                    self.session.seen.remove(&victim);
                 }
             }
-            self.seen.insert(file.clone(), head.to_string());
+            self.session.seen.insert(file.clone(), head.to_string());
         }
     }
 
     /// `agent` changed `files`.
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
         for file in files {
-            if !self.writers.contains_key(file) && self.writers.len() >= MAX_WRITERS {
+            if !self.session.writers.contains_key(file) && self.session.writers.len() >= MAX_WRITERS
+            {
                 let victim = self
+                    .session
                     .writers
                     .keys()
-                    .find(|k| !self.batch.contains(k) && !files.contains(k))
-                    .or_else(|| self.writers.keys().next())
+                    .find(|k| !self.landing.batch.contains(k) && !files.contains(k))
+                    .or_else(|| self.session.writers.keys().next())
                     .cloned();
                 if let Some(victim) = victim {
-                    self.writers.remove(&victim);
+                    self.session.writers.remove(&victim);
                 }
             }
-            self.writers.insert(file.clone(), agent.to_string());
+            self.session.writers.insert(file.clone(), agent.to_string());
         }
     }
 
@@ -307,11 +407,11 @@ impl DirState {
     pub fn owner_of(&self, paths: &[String]) -> Option<String> {
         let mut owners: Vec<&String> = Vec::new();
         for p in paths {
-            if let Some(w) = self.writers.get(p) {
+            if let Some(w) = self.session.writers.get(p) {
                 owners.push(w);
             }
             let prefix = format!("{p}/");
-            for (k, w) in self.writers.range(prefix.clone()..) {
+            for (k, w) in self.session.writers.range(prefix.clone()..) {
                 if !k.starts_with(&prefix) {
                     break;
                 }
@@ -335,7 +435,7 @@ impl DirState {
         let mut out = vec![agent.to_string()];
         let mut at = agent;
         while at != MAIN && out.len() <= 32 {
-            at = self.agents.get(at).map_or(MAIN, String::as_str);
+            at = self.session.agents.get(at).map_or(MAIN, String::as_str);
             if out.iter().any(|a| a == at) {
                 break;
             }
@@ -360,7 +460,7 @@ impl DirState {
     /// are dropped, the files it changed count as the heir's.
     pub fn end_agent(&mut self, agent: &str, heir: &str) {
         let at = now();
-        self.words.retain_mut(|w| {
+        self.inbox.words.retain_mut(|w| {
             if w.owner.as_deref() != Some(agent) {
                 return true;
             }
@@ -370,13 +470,13 @@ impl DirState {
             }
             drop_note(w, at)
         });
-        for writer in self.writers.values_mut() {
+        for writer in self.session.writers.values_mut() {
             if writer == agent {
                 *writer = heir.to_string();
             }
         }
-        self.agents.remove(agent);
-        for parent in self.agents.values_mut() {
+        self.session.agents.remove(agent);
+        for parent in self.session.agents.values_mut() {
             if parent == agent {
                 *parent = heir.to_string();
             }
@@ -386,11 +486,12 @@ impl DirState {
     /// Every subagent is over: all of them hand over to the main agent.
     pub fn end_subagents(&mut self) {
         let mut subs: Vec<String> = self
+            .inbox
             .words
             .iter()
             .filter_map(|w| w.owner.clone())
-            .chain(self.writers.values().cloned())
-            .chain(self.agents.keys().cloned())
+            .chain(self.session.writers.values().cloned())
+            .chain(self.session.agents.keys().cloned())
             .filter(|a| a != MAIN)
             .collect();
         subs.sort();
@@ -403,40 +504,39 @@ impl DirState {
     /// The session is over: notes are dropped, nobody will read them; todos
     /// stay for the next session, as the main agent's.
     pub fn close_session(&mut self) {
-        self.idle = None;
-        self.end_subagents();
         let at = now();
-        self.words.retain_mut(|w| w.todo || drop_note(w, at));
+        self.end_subagents();
+        self.inbox.words.retain_mut(|w| w.todo || drop_note(w, at));
         self.clear_due();
-        self.last_files.clear();
-        self.seen.clear();
+        self.session.clear_on_end(at);
     }
 
     /// Clear any leftover `due` / `due_tree` marks across all words (used when
     /// a turn or session finishes so old turn-step triggers do not leak).
     pub fn clear_due(&mut self) {
-        for w in &mut self.words {
+        for w in &mut self.inbox.words {
             w.due.clear();
-            w.due_tree = None;
+            w.set_due_tree(None);
         }
     }
 
-    /// A new session: on hosts without `SessionEnd` (e.g. agy), first close
-    /// the unclosed prior session so its notes and subagents do not leak into
-    /// the new one. What was half said in the last one counts as not said; it
-    /// is said again by the same rules.
-    pub fn new_session(&mut self, had_session: bool) {
-        if had_session && self.session_ended.is_none() {
+    /// Switch to a new session: close any unclosed prior session so its notes,
+    /// background lease, writers, and subagents never leak into the new one.
+    /// Unfinished todos from the last session count as unsaid and are delivered
+    /// again by the usual rules.
+    pub fn switch_session(&mut self, new_id: String) {
+        let had_session = self.session.id.is_some();
+        if had_session && self.session.ended.is_none() {
             self.close_session();
         }
-        for w in self.words.iter_mut().filter(|w| w.todo && !w.done()) {
+        self.session.reset_for(new_id);
+        for w in self.inbox.words.iter_mut().filter(|w| w.todo && !w.done()) {
             w.said = None;
             w.told.clear();
+            w.waking_until = None;
         }
         self.clear_due();
         self.withdraw(CORE, super::caught_up::CAUGHT_UP);
-        self.last_files.clear();
-        self.seen.clear();
     }
 }
 
@@ -462,9 +562,9 @@ mod tests {
 
     fn state() -> DirState {
         let mut s = DirState::fresh("/w");
-        s.agents.insert("a".into(), MAIN.into());
-        s.agents.insert("b".into(), "a".into());
-        s.agents.insert("c".into(), "a".into());
+        s.session.agents.insert("a".into(), MAIN.into());
+        s.session.agents.insert("b".into(), "a".into());
+        s.session.agents.insert("c".into(), "a".into());
         s
     }
 
@@ -505,6 +605,6 @@ mod tests {
         assert_eq!(s.word(CORE, "t").unwrap().owner.as_deref(), Some("a"));
         assert!(s.word(CORE, "n").is_none());
         assert!(s.word(TELL, "m").unwrap().done());
-        assert_eq!(s.writers["x"], "a");
+        assert_eq!(s.session.writers["x"], "a");
     }
 }

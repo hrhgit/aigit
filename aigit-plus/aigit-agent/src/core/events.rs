@@ -62,8 +62,8 @@ pub fn on_event() -> i32 {
         let Ok(mut locked) = state::lock(&data, &dir) else {
             return 1;
         };
-        locked.state.stirred.get_or_insert(now());
-        locked.state.stir_seq = locked.state.stir_seq.wrapping_add(1);
+        locked.state.inbox.stirred.get_or_insert(now());
+        locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);
         apply_events(&mut locked.state, &dir, &events, &change_dirs);
         if wake::may_wake(&locked.state) {
             wake_dirs.push(dir);
@@ -87,10 +87,10 @@ fn apply_events(
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
 ) {
-    let mut max_seq = state.event_seq;
+    let mut max_seq = state.inbox.event_seq;
     for ev in events {
         let seq = ev["seq"].as_i64().unwrap_or(0);
-        if seq > 0 && seq <= state.event_seq {
+        if seq > 0 && seq <= state.inbox.event_seq {
             continue;
         }
         if seq > max_seq {
@@ -98,7 +98,7 @@ fn apply_events(
         }
         apply_one(state, dir, ev, change_dirs);
     }
-    state.event_seq = max_seq;
+    state.inbox.event_seq = max_seq;
 }
 
 fn apply_one(
@@ -115,38 +115,38 @@ fn apply_one(
     match kind {
         "main_advanced" => {
             if let Some(to) = data["to"].as_str() {
-                state.main = Some(to.to_string());
+                state.repo.main = Some(to.to_string());
             }
         }
         "reverted" => {
             if let Some(main) = data["main"].as_str() {
-                state.main = Some(main.to_string());
+                state.repo.main = Some(main.to_string());
             }
         }
         "landed" => {
             if let Some(main) = data["main"].as_str() {
-                state.main = Some(main.to_string());
+                state.repo.main = Some(main.to_string());
             }
             if mine {
                 if let Some(id) = entry {
-                    state.handled_entry = state.handled_entry.max(id);
+                    state.landing.handled_entry = state.landing.handled_entry.max(id);
                 }
                 apply_landed(state, change, data["version"].as_str());
             }
         }
         "noop" if mine => {
             if let Some(id) = entry {
-                state.handled_entry = state.handled_entry.max(id);
-                state.requests.retain(|r| r.entry != id);
+                state.landing.handled_entry = state.landing.handled_entry.max(id);
+                state.landing.requests.retain(|r| r.entry != id);
                 state.withdraw(CORE, &timing::queue_alarm_key(id));
             }
         }
         "rejected" | "canceled" if mine => {
             if let Some(id) = entry {
-                state.handled_entry = state.handled_entry.max(id);
+                state.landing.handled_entry = state.landing.handled_entry.max(id);
                 state.withdraw(CORE, &timing::queue_alarm_key(id));
-                if let Some(pos) = state.requests.iter().position(|r| r.entry == id) {
-                    let req = state.requests.remove(pos);
+                if let Some(pos) = state.landing.requests.iter().position(|r| r.entry == id) {
+                    let req = state.landing.requests.remove(pos);
                     let reason_code = data["reason"].as_str().unwrap_or("");
                     let reason_text = timing::why(data);
                     let entry_main = data["detail"]["main"].as_str();
@@ -163,28 +163,18 @@ fn apply_one(
             }
         }
         "conflict_found" if mine && data["with"].is_null() => {
-            if state.change.is_none() || state.change.as_deref() == change {
+            if state.repo.change.is_none() || state.repo.change.as_deref() == change {
                 conflict::track_main_paths(state, strings(&data["paths"]));
             }
         }
         "conflict_cleared" if mine && data["with"].is_null() => {
-            if state.change.is_none() || state.change.as_deref() == change {
+            if state.repo.change.is_none() || state.repo.change.as_deref() == change {
                 conflict::track_main_paths(state, Vec::new());
             }
         }
         "closed" => {
-            if change.is_some() && state.change.as_deref() == change {
-                state.change = None;
-                state.version = None;
-                state.version_seq = 0;
-                state.version_tree = None;
-                state.version_base = None;
-                state.batch.clear();
-                state.batch_step = 0;
-                state.idle_steps = 0;
-                timing::clear_landing_failures(state);
-                conflict::track_main_paths(state, Vec::new());
-                timing::withdraw_queue_alarms(state);
+            if change.is_some() && state.repo.change.as_deref() == change {
+                state.close_change();
             }
         }
         "landings_dropped" => {
@@ -209,7 +199,7 @@ fn apply_one(
 fn apply_landed(state: &mut DirState, change: Option<&str>, version: Option<&str>) {
     let mut matched = Vec::new();
     if let Some(ver) = version {
-        state.requests.retain(|r| {
+        state.landing.requests.retain(|r| {
             if r.version == ver {
                 matched.push(r.entry);
                 false
@@ -223,7 +213,7 @@ fn apply_landed(state: &mut DirState, change: Option<&str>, version: Option<&str
         for id in matched {
             state.withdraw(CORE, &timing::queue_alarm_key(id));
         }
-    } else if change.is_some() && state.change.as_deref() == change {
+    } else if change.is_some() && state.repo.change.as_deref() == change {
         timing::withdraw_queue_alarms(state);
     }
 }
@@ -246,6 +236,7 @@ fn apply_queue_alarm(state: &mut DirState, dir: &str, change: &str, entry: i64, 
     let by = data["by"].as_str();
     let message = data["message"].as_str();
     let paths = state
+        .landing
         .requests
         .iter()
         .find(|r| r.entry == entry && !r.files.is_empty())
@@ -293,14 +284,14 @@ fn owns(
     change_dirs: &HashMap<String, BTreeSet<String>>,
 ) -> bool {
     if let Some(c) = change {
-        if state.change.as_deref() == Some(c) {
+        if state.repo.change.as_deref() == Some(c) {
             return true;
         }
         if change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir)) {
             return true;
         }
     }
-    entry.is_some_and(|id| state.requests.iter().any(|r| r.entry == id))
+    entry.is_some_and(|id| state.landing.requests.iter().any(|r| r.entry == id))
 }
 
 fn wake_all(data: &Path, dirs: &[String]) {
@@ -329,6 +320,10 @@ fn wake_all(data: &Path, dirs: &[String]) {
 /// or active alarms; clear any stale `stirred` flag on deleted dirs that still
 /// hold unresolved work so they never trigger phantom `waiting` alarms.
 fn prune_missing(data: &Path) {
+    let home = state::home(data);
+    state::prune_stale_temps(&home, state::STALE_TMP_AGE);
+    state::prune_stale_temps(&home.join("dirs"), state::STALE_TMP_AGE);
+    state::prune_stale_temps(&home.join("reads"), state::STALE_TMP_AGE);
     for s in state::all(data) {
         if Path::new(&s.dir).is_dir() {
             continue;
@@ -339,11 +334,11 @@ fn prune_missing(data: &Path) {
         if Path::new(&locked.state.dir).is_dir() {
             continue;
         }
-        let has_unfinished = locked.state.words.iter().any(|w| w.todo && !w.done())
-            || !locked.state.alarms.is_empty();
+        let has_unfinished = locked.state.inbox.words.iter().any(|w| w.todo && !w.done())
+            || !locked.state.inbox.alarms.is_empty();
         if !has_unfinished {
             let _ = locked.remove(data);
-        } else if locked.state.stirred.take().is_some() {
+        } else if locked.state.inbox.stirred.take().is_some() {
             let _ = locked.save(true);
         }
     }
@@ -368,13 +363,13 @@ fn resolve_targets(
     let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
     for s in &known {
-        if let Some(c) = &s.change {
+        if let Some(c) = &s.repo.change {
             change_dirs
                 .entry(c.clone())
                 .or_default()
                 .insert(s.dir.clone());
         }
-        for req in &s.requests {
+        for req in &s.landing.requests {
             entry_dirs
                 .entry(req.entry)
                 .or_default()

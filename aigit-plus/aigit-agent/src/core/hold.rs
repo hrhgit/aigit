@@ -37,7 +37,7 @@ const START_WAIT: Duration = Duration::from_secs(3);
 /// nobody holds the lock for it yet, so start the holder and wait until it
 /// holds the lock. Errors are said on standard error, as the hook's are.
 pub fn ensure(data: &Path, state: &DirState) {
-    if state.background.is_none() || held(data, &state.dir) {
+    if state.session.background.is_none() || held(data, &state.dir) {
         return;
     }
     if let Err(e) = start(data, &state.dir) {
@@ -141,11 +141,11 @@ pub fn hold(args: &[String]) -> i32 {
 
 /// Whether the state still says a background command runs in `dir`.
 fn still_running(data: &Path, dir: &str, limit: u64) -> bool {
-    let Some(state) = state::peek(data, dir) else {
+    let Ok(Some(state)) = state::peek_result(data, dir) else {
         return false;
     };
-    let Some(since) = state.background else {
+    let Some(bg) = &state.session.background else {
         return false;
     };
-    state.session_ended.is_none() && now().saturating_sub(since) < limit
+    state.session.ended.is_none() && now().saturating_sub(bg.since) < limit
 }

@@ -47,7 +47,7 @@ fn on_event_in_the_git_directory_marks_the_directories() {
     writeln!(stdin, "{event}").unwrap();
     drop(stdin);
     assert!(child.wait().unwrap().success());
-    assert!(scene.state("a")["stirred"].is_u64());
+    assert!(scene.state("a")["inbox"]["stirred"].is_u64());
 }
 
 /// Run the program with its standard output a pipe nobody reads any more.

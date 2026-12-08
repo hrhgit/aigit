@@ -10,27 +10,32 @@
 //! whose success is told to someone outside (`tell`, `on-event`) do.
 //!
 //! After a power cut a file may be missing its last few writes, or be
-//! empty or cut short. A file that does not read is taken as lost
-//! (`recovered` is set) and what it held is worked out again from aigit;
-//! one that reads but is old is caught where it matters (see
-//! `DirState::version_seq`).
+//! empty or cut short. A file that fails to parse or has another format
+//! version is taken as lost (`recovered` is set) and what it held is worked
+//! out again from aigit; non-`NotFound` IO errors propagate so a transient
+//! read error never overwrites live state with a blank file.
 
+use super::conflict;
 use super::run::now;
-use super::word::Word;
+use super::timing;
+use super::word::{CORE, Word};
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The format of the files. A file of another format is read as lost.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 /// How long to wait for another process holding a directory's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Default age after which crashed `*.tmp` leftovers are cleaned up.
+pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,129 +43,237 @@ pub struct DirState {
     pub format: u32,
     /// The work directory.
     pub dir: String,
-    /// The file could not be read and was started again.
+    /// The file could not be read as valid current-format JSON and was started again.
     pub recovered: bool,
+    /// Host session lifecycle, idle/background lease, and per-session context.
+    pub session: Session,
+    /// Observed repository, change, version, conflict, and catch-up tracking.
+    pub repo: RepoTrack,
+    /// Landing batch, signal counters, queue requests, and outcome tracking.
+    pub landing: LandingTrack,
+    /// Pending words, alarms, event cursor, and wake coordination.
+    pub inbox: Inbox,
+}
+
+/// Active background command or subagent lease for a work directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Background {
+    /// Since when the current background lease started (seconds since epoch).
+    pub since: u64,
+    /// True when acquired speculatively at `BeforeTool` before `AfterTool` or
+    /// `TurnEnd(background: true)` confirmed that background work launched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    /// Tool call id from `BeforeTool` when supplied by the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<String>,
+}
+
+/// Session-scoped state for one work directory. Reset in one place (`reset_for`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    /// The session last seen working here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// When that session ended (`SessionEnd`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+    /// The host of the last hook seen here (`event.host`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Monotonic counter incremented on every hook call in this directory,
+    /// used for exact freshness checks across lock releases in `turn.rs` and `wake.rs`.
+    pub hook_seq: u64,
+    /// When a hook last ran here.
+    pub last_hook: u64,
+    /// When the main agent became idle after a turn end with nothing left to
+    /// continue; cleared on any subsequent hook or session end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
+    /// The turn end behind `idle` was not known to be settled (`settled()` was
+    /// `None`), so only a host whose wake checks idleness may ring on it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub idle_unsure: bool,
+    /// Result of the most recent attempt to wake an idle session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub woken: Option<Woken>,
+    /// Where to reach the session to wake it (`Host::wake_address`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_to: Option<String>,
+    /// Active background work lease: while set, `hold.rs` keeps main from merging in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background: Option<Background>,
+    /// The reminder to commit was given in this session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminded: Option<String>,
+    /// Size of the record of what was read (`readlog.rs`) after last rewrite.
+    pub read_log: u64,
+    /// Who last changed each file in this session: `""` main agent, else subagent.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub writers: BTreeMap<String, String>,
+    /// Files the current session read or wrote, mapped to `HEAD` at that moment.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen: BTreeMap<String, String>,
+    /// The direct superior of each subagent seen (`""`: the main agent).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, String>,
+    /// Files the last tool call changed (for one-step-late delivery).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last_files: Vec<String>,
+}
+
+impl Session {
+    /// Reset all session-scoped fields when switching to a new session id,
+    /// keeping monotonic `hook_seq`, current `host`, and `last_hook`.
+    pub fn reset_for(&mut self, id: String) {
+        self.id = Some(id);
+        self.ended = None;
+        self.idle = None;
+        self.idle_unsure = false;
+        self.woken = None;
+        self.wake_to = None;
+        self.background = None;
+        self.reminded = None;
+        self.read_log = 0;
+        self.writers.clear();
+        self.seen.clear();
+        self.agents.clear();
+        self.last_files.clear();
+    }
+
+    /// Clear active session state when the session ends.
+    pub fn clear_on_end(&mut self, at: u64) {
+        self.ended = Some(at);
+        self.idle = None;
+        self.idle_unsure = false;
+        self.background = None;
+        self.writers.clear();
+        self.seen.clear();
+        self.agents.clear();
+        self.last_files.clear();
+    }
+
+    /// Record or refresh a speculative `BeforeTool` background lease without
+    /// downgrading an already confirmed background lease.
+    pub fn mark_background_provisional(&mut self, at: u64, tool_id: Option<String>) {
+        match &mut self.background {
+            Some(bg) if !bg.provisional => bg.since = at,
+            _ => {
+                self.background = Some(Background {
+                    since: at,
+                    provisional: true,
+                    tool_id,
+                });
+            }
+        }
+    }
+
+    /// Record or refresh a confirmed background lease (`AfterTool` or `TurnEnd`).
+    pub fn mark_background_confirmed(&mut self, at: u64) {
+        self.background = Some(Background {
+            since: at,
+            provisional: false,
+            tool_id: None,
+        });
+    }
+
+    /// Clear a speculative `BeforeTool` lease if no confirming hook arrived.
+    pub fn clear_provisional_background(&mut self) {
+        if self.background.as_ref().is_some_and(|b| b.provisional) {
+            self.background = None;
+        }
+    }
+}
+
+/// Repository and open-change state observed from aigit/git.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoTrack {
     /// The change this directory was last seen working on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<String>,
-    /// The newest version of that change seen after a step, and its number
-    /// within the change. A version is landed as "the version before this
-    /// step" only when the step's own version is the next number: so a file
-    /// that lost its last writes never has an old version landed.
+    /// The newest version of that change seen after a step, and its number.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub version_seq: i64,
-    /// The tree of that version: what the files held. Words told for a
-    /// version are checked against it (`DirState::behind`).
+    /// The tree of that version (`DirState::behind`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version_tree: Option<String>,
-    /// The main commit that version is based on. What a command changed is
-    /// told from what main brought in between two versions by their own
-    /// bases: the directory's base may have moved on before the next
-    /// version is recorded (main brought in, seen at the start of a turn).
+    /// The main commit that version is based on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version_base: Option<String>,
-    /// Since when a command the agent left running in the background uses
-    /// the directory: while set, `hold.rs` keeps main from being brought in.
-    pub background: Option<u64>,
-    /// The newest main commit seen: as aigit said it at the last look
-    /// (`main` in `publish` and `status`), as `tell --main` read it, or
-    /// read again after landing at the end of a turn. Words told for an
-    /// older main are checked against it (`DirState::behind`).
+    /// The newest main commit seen.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
-    /// HEAD and the base (common ancestor with main) after the last step.
+    /// HEAD and base (common ancestor with main) after the last step.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
-    /// Files written since landing was last asked for (relative paths).
+    /// The conflict with main, while there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_conflict: Option<MainConflict>,
+    /// Landing moments that passed without landing because of a conflict with main.
+    pub blocked: u64,
+    /// Cached `opened` event `seq` per change for peer-conflict ordering.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub opened: BTreeMap<String, i64>,
+    /// Main brought into this directory: up to which commit told (`caught_up_from`, base).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caught_told: Option<(String, String)>,
+    /// The newest version recorded here, of whatever change; kept when change closes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded: Option<String>,
+}
+
+/// Landing batching, signal counters, queue requests, and outcome tracking.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LandingTrack {
+    /// Files written since landing was last asked for (Signal 4/5 and `Request.files`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<String>,
-    /// Monotonic counter incremented on each main-agent `TurnStart` or
-    /// `BeforeModel` (`PreInvocation`), so parallel multi-file edits within
-    /// one model step do not trigger mid-step Signal 4 landings.
-    #[serde(default)]
+    /// Monotonic counter incremented on each main-agent `BeforeModel`.
     pub model_step: u64,
     /// `model_step` when `batch` last received a non-test write.
-    #[serde(default)]
     pub batch_step: u64,
     /// Steps in a row that touched none of `batch`.
     pub idle_steps: u32,
     /// Landings asked for whose result has not been dealt with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<Request>,
-    /// Most recent rejected landing (`version`, `main`, `reason`, `env_fault`),
-    /// preventing repeated auto-re-enqueue of the exact same `(version, main)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Most recent rejected landing (`version`, `main`, `reason`, `env_fault`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_rejected: Option<RejectedLanding>,
-    /// The conflict with main, while there is one.
-    pub main_conflict: Option<MainConflict>,
-    /// Landing moments that passed without landing because of a conflict
-    /// with main, ever.
-    pub blocked: u64,
-    /// The change that started first, of this one and another: cached
-    /// order of start (the `seq` of the change's `opened` event).
-    pub opened: BTreeMap<String, i64>,
-    /// Main brought into this directory: up to which main commit the agent
-    /// has been told (`caught_up_from`, base).
-    pub caught_told: Option<(String, String)>,
-    /// The newest version recorded here, of whatever change: what the
-    /// files held then. Kept when the change closes; what main brought in
-    /// is compared with it.
-    pub recorded: Option<String>,
-    /// Everything to be said: the core's own words and those other plugins
-    /// pass on (`aigit agent tell`), in one kind of record (see `word.rs`).
-    pub words: Vec<Word>,
-    /// Who last changed each file: `""` the main agent, else a subagent.
-    /// Words hung on files belong to whoever changed them.
-    pub writers: BTreeMap<String, String>,
-    /// Files the current session has read or written, mapped to the work
-    /// directory's `HEAD` commit at that moment. Main catching up only tells
-    /// the agent about files it had already seen before the new main came in.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub seen: BTreeMap<String, String>,
-    /// The direct superior of each subagent seen (`""`: the main agent).
-    /// A subagent whose superior the host did not tell is not listed.
-    pub agents: BTreeMap<String, String>,
-    /// Files the last tool call changed: words hung on them later are said
-    /// at the next tool call (one step late).
-    pub last_files: Vec<String>,
-    /// The session last seen working here, and whether it has ended.
-    pub session: Option<String>,
-    pub session_ended: Option<u64>,
-    /// The host of the last hook seen here (`event.host`).
-    pub host: Option<String>,
-    /// When the main agent became idle after a settled turn end with nothing
-    /// left to continue; cleared on any subsequent hook or session end.
-    pub idle: Option<u64>,
-    /// The turn end behind `idle` was not known to be settled (`settled` was
-    /// unknown), so only a host whose wake checks idleness may ring on it.
-    pub idle_unsure: bool,
-    /// Result of the most recent attempt to wake an idle session.
-    pub woken: Option<Woken>,
-    /// Where to reach the session to wake it (`Host::wake_address`).
-    pub wake_to: Option<String>,
-    /// When a hook last ran here.
-    pub last_hook: u64,
-    /// When the event reader first noticed something for this directory
-    /// that no hook has looked at since.
-    pub stirred: Option<u64>,
-    /// Monotonic counter incremented each time `on-event` marks this directory
-    /// `stirred`, so lockless wake refreshes can verify freshness.
-    #[serde(default)]
-    pub stir_seq: u64,
-    /// Another wake caller arrived while a wake pass was in flight; re-check
-    /// before releasing the wake lock.
-    #[serde(default)]
-    pub wake_dirty: bool,
-    /// Highest landing queue entry already handled as terminal for this
-    /// directory (used to reconcile lost `requests` after recovery without
-    /// duplicating old rejections).
-    #[serde(default)]
+    /// Latest version of the current change already confirmed as landed or noop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landed_version: Option<String>,
+    /// Highest landing queue entry already handled as terminal for this directory.
     pub handled_entry: i64,
-    /// The reminder to commit was given in this session.
-    pub reminded: Option<String>,
+}
+
+/// Pending words, alarms, event cursor, and wake coordination.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Inbox {
+    /// Everything to be said: core words and `tell` words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
     /// Alarms kept until what caused them goes away.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub alarms: Vec<Alarm>,
-    /// Size of the record of what was read (`readlog.rs`) after it was
-    /// last rewritten.
-    pub read_log: u64,
-    /// Highest kernel event sequence number already applied to this directory
-    /// by `on-event` (so retried event batches stay idempotent).
-    #[serde(default)]
+    /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
+    /// When the event reader first noticed something for this directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stirred: Option<u64>,
+    /// Monotonic counter incremented each time `on-event` marks `stirred`.
+    pub stir_seq: u64,
+    /// Another wake caller arrived while a wake pass was in flight.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wake_dirty: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -218,10 +331,27 @@ impl DirState {
         }
     }
 
+    /// Whether the directory currently has an open change whose latest recorded
+    /// version has not yet landed.
+    pub fn has_unlanded_work(&self) -> bool {
+        match (&self.repo.change, &self.repo.version) {
+            (Some(_), Some(ver)) => self.landing.landed_version.as_deref() != Some(ver.as_str()),
+            _ => false,
+        }
+    }
+
+    pub fn alarm_text(&self, kind: &str) -> Option<&str> {
+        self.inbox
+            .alarms
+            .iter()
+            .find(|a| a.kind == kind)
+            .map(|a| a.text.as_str())
+    }
+
     /// Put up an alarm of this kind, unless one is up already.
     pub fn raise(&mut self, kind: &str, text: String) {
-        if !self.alarms.iter().any(|a| a.kind == kind) {
-            self.alarms.push(Alarm {
+        if !self.inbox.alarms.iter().any(|a| a.kind == kind) {
+            self.inbox.alarms.push(Alarm {
                 kind: kind.into(),
                 text,
                 since: now(),
@@ -230,7 +360,31 @@ impl DirState {
     }
 
     pub fn clear_alarm(&mut self, kind: &str) {
-        self.alarms.retain(|a| a.kind != kind);
+        self.inbox.alarms.retain(|a| a.kind != kind);
+    }
+
+    /// Clear every field scoped to an open change. Shared by `events.rs`
+    /// (`closed`), `record::switch`, and `deliver::refresh`.
+    pub fn close_change(&mut self) {
+        self.repo.change = None;
+        self.repo.version = None;
+        self.repo.version_seq = 0;
+        self.repo.version_tree = None;
+        self.repo.version_base = None;
+        self.repo.main_conflict = None;
+        self.landing.batch.clear();
+        self.landing.batch_step = 0;
+        self.landing.idle_steps = 0;
+        self.landing.requests.clear();
+        self.landing.last_rejected = None;
+        self.landing.landed_version = None;
+        self.clear_alarm("conflict");
+        self.clear_alarm("land_env");
+        self.withdraw(CORE, conflict::FIRST);
+        self.withdraw(CORE, conflict::AGAIN);
+        self.withdraw(CORE, timing::LAND_FAILED);
+        self.withdraw(CORE, timing::LAND_ENV);
+        timing::withdraw_queue_alarms(self);
     }
 }
 
@@ -249,6 +403,11 @@ pub fn key(dir: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Path to one directory's state JSON file.
+pub fn state_path(data: &Path, dir: &str) -> PathBuf {
+    home(data).join("dirs").join(format!("{}.json", key(dir)))
+}
+
 /// Unique temp filename in the same directory as `path`, avoiding fixed `.new`
 /// collisions with lockless readers on Windows and concurrent writers.
 pub fn temp_path(path: &Path) -> PathBuf {
@@ -259,6 +418,34 @@ pub fn temp_path(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "tmp".into());
     path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
+}
+
+/// Remove `*.tmp` crash leftovers in `dir` whose modification time is older
+/// than `max_age`. Best-effort; ignores unreadable entries.
+pub fn prune_stale_temps(dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now().checked_sub(max_age);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = match (meta.modified().ok(), cutoff) {
+            (Some(modified), Some(cutoff)) => modified <= cutoff,
+            _ => max_age.is_zero(),
+        };
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// One directory's state, with its lock held until this is dropped.
@@ -280,10 +467,11 @@ impl Locked {
         write_atomic(&self.path, &self.state, durable)
     }
 
-    /// Let go of the lock while `meanwhile` runs (what is held written back
-    /// first), then take it again and read the state as others left it.
+    /// Let go of the lock while `meanwhile` runs (writing current state back
+    /// first and propagating any save error), then take it again and read the
+    /// state as others left it.
     pub fn pause(self, data: &Path, meanwhile: impl FnOnce()) -> Result<Locked, String> {
-        let _ = self.save(false);
+        self.save(false)?;
         let dir = self.state.dir.clone();
         drop(self);
         meanwhile();
@@ -296,7 +484,7 @@ impl Locked {
     pub fn remove(self, data: &Path) -> Result<(), String> {
         let key = key(&self.state.dir);
         if let Err(e) = fs::remove_file(&self.path)
-            && e.kind() != std::io::ErrorKind::NotFound
+            && e.kind() != io::ErrorKind::NotFound
         {
             return Err(format!("没能删 {}：{e}", self.path.display()));
         }
@@ -348,7 +536,7 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
         }
     }
     let path = dirs.join(format!("{key}.json"));
-    let state = read(&path, dir);
+    let state = read(&path, dir)?;
     Ok(Locked {
         _lock: lock,
         path,
@@ -356,31 +544,62 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     })
 }
 
-/// A directory's state as last written, without its lock; `None` when there
-/// is none or it does not read.
-pub fn peek(data: &Path, dir: &str) -> Option<DirState> {
-    let path = home(data).join("dirs").join(format!("{}.json", key(dir)));
-    let state: DirState = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    (state.format == FORMAT && state.dir == dir).then_some(state)
+/// A directory's state as last written, without its lock; distinguishes
+/// transient IO errors (e.g. Windows sharing violations) from missing/corrupt
+/// state so lockless pollers (`hold.rs`) can retry safely.
+pub fn peek_result(data: &Path, dir: &str) -> io::Result<Option<DirState>> {
+    let path = state_path(data, dir);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Ok(state) = serde_json::from_slice::<DirState>(&bytes) else {
+        return Ok(None);
+    };
+    Ok((state.format == FORMAT && state.dir == dir).then_some(state))
 }
 
-/// Read a state file. Missing: a fresh state. Unreadable (cut short by a
-/// power cut, another format): a fresh state marked `recovered`.
-fn read(path: &Path, dir: &str) -> DirState {
+/// Read a state file. Missing (`NotFound`): fresh state. Corrupt or wrong
+/// format: fresh state marked `recovered`. Other IO errors (`PermissionDenied`,
+/// `EIO`, `EISDIR`, etc.) fail loudly so live state is never overwritten.
+fn read(path: &Path, dir: &str) -> Result<DirState, String> {
     match fs::read(path) {
-        Err(_) => DirState::fresh(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DirState::fresh(dir)),
+        Err(e) => Err(format!("没能读 {}：{e}", path.display())),
         Ok(bytes) => match serde_json::from_slice::<DirState>(&bytes) {
-            Ok(state) if state.format == FORMAT && state.dir == dir => state,
-            _ => DirState {
+            Ok(state) if state.format == FORMAT && state.dir == dir => Ok(state),
+            _ => Ok(DirState {
                 recovered: true,
                 ..DirState::fresh(dir)
-            },
+            }),
         },
     }
 }
 
+/// Rename `tmp` over `path`, retrying briefly on transient Windows sharing
+/// violations caused by lockless readers.
+pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
+    let mut delay = Duration::from_millis(5);
+    for attempt in 0..6 {
+        match fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 5
+                    && (platform::is_sharing_violation(&e)
+                        || e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 fn write_atomic(path: &Path, state: &DirState, durable: bool) -> Result<(), String> {
-    let text = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    let text = serde_json::to_vec(state).map_err(|e| e.to_string())?;
     let tmp = temp_path(path);
     let mut file = platform::create_private_file(&tmp)
         .map_err(|e| format!("没能写 {}：{e}", tmp.display()))?;
@@ -392,7 +611,7 @@ fn write_atomic(path: &Path, state: &DirState, durable: bool) -> Result<(), Stri
         let _ = fs::remove_file(&tmp);
         return Err(format!("没能写 {}：{e}", tmp.display()));
     }
-    if let Err(e) = fs::rename(&tmp, path) {
+    if let Err(e) = rename_with_retry(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("没能写 {}：{e}", path.display()));
     }
@@ -418,4 +637,49 @@ pub fn all(data: &Path) -> Vec<DirState> {
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_stale_temps_removes_expired_tmp_only() {
+        let root = std::env::temp_dir().join(format!("aigit-agent-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let old_tmp = root.join("abc.1234.0.tmp");
+        let keep_json = root.join("abc.json");
+        let keep_lock = root.join("abc.lock");
+        fs::write(&old_tmp, b"partial").unwrap();
+        fs::write(&keep_json, b"{}").unwrap();
+        fs::write(&keep_lock, b"").unwrap();
+
+        // Non-zero max_age keeps a freshly created tmp file.
+        prune_stale_temps(&root, Duration::from_secs(3600));
+        assert!(old_tmp.exists());
+
+        // Zero max_age prunes the tmp file while leaving json and lock untouched.
+        prune_stale_temps(&root, Duration::ZERO);
+        assert!(!old_tmp.exists());
+        assert!(keep_json.exists());
+        assert!(keep_lock.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pause_propagates_save_error_instead_of_swallowing() {
+        let root = std::env::temp_dir().join(format!("aigit-agent-pause-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let dir = "/tmp/demo-pause";
+        let locked = lock(&data, dir).unwrap();
+        // Replace target state file path with a non-empty directory so rename fails.
+        fs::create_dir_all(locked.path().join("blocker")).unwrap();
+        let res = locked.pause(&data, || {});
+        assert!(res.is_err(), "pause must propagate save failure");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -148,53 +148,54 @@ proptest! {
         track_main in any::<bool>(),
     ) {
         let mut s = DirState::fresh("/w");
-        s.version_tree = Some("t0".into());
-        s.main = Some("m0".into());
+        s.repo.version_tree = Some("t0".into());
+        s.repo.main = Some("m0".into());
         let mut w = Word::new(TELL, "k", true, vec!["f.txt".into()], "fix".into());
         if track_version {
-            w.version = Some("c0".into());
-            w.version_tree = Some("t0".into());
+            let p = w.premise_mut();
+            p.version = Some("c0".into());
+            p.version_tree = Some("t0".into());
         }
         if track_main {
-            w.main = Some("m0".into());
+            w.premise_mut().main = Some("m0".into());
         }
-        s.words.push(w);
+        s.inbox.words.push(w);
 
         let mut clock = 1000u64;
         for op in ops {
             match op {
                 PremiseOp::NewCommitSameTree(commit) => {
-                    let before = s.behind(&s.words[0]);
-                    if s.words[0].version.is_some() {
-                        s.words[0].version = Some(commit);
+                    let before = s.behind(&s.inbox.words[0]);
+                    if s.inbox.words[0].version().is_some() {
+                        s.inbox.words[0].premise_mut().version = Some(commit);
                     }
-                    prop_assert_eq!(s.behind(&s.words[0]), before);
+                    prop_assert_eq!(s.behind(&s.inbox.words[0]), before);
                 }
                 PremiseOp::NewCommitNewTree(_commit, tree) => {
-                    s.version_tree = Some(tree.clone());
-                    if track_version && s.words[0].version_tree.as_deref() != Some(tree.as_str()) {
-                        prop_assert!(s.behind(&s.words[0]));
-                        prop_assert!(s.awaits(&s.words[0]));
+                    s.repo.version_tree = Some(tree.clone());
+                    if track_version && s.inbox.words[0].version_tree() != Some(tree.as_str()) {
+                        prop_assert!(s.behind(&s.inbox.words[0]));
+                        prop_assert!(s.awaits(&s.inbox.words[0]));
                     }
                 }
                 PremiseOp::AdvanceMain(main) => {
-                    s.main = Some(main.clone());
-                    if track_main && s.words[0].main.as_deref() != Some(main.as_str()) {
-                        prop_assert!(s.behind(&s.words[0]));
-                        prop_assert!(s.awaits(&s.words[0]));
+                    s.repo.main = Some(main.clone());
+                    if track_main && s.inbox.words[0].main() != Some(main.as_str()) {
+                        prop_assert!(s.behind(&s.inbox.words[0]));
+                        prop_assert!(s.awaits(&s.inbox.words[0]));
                     }
                 }
                 PremiseOp::MarkChecking(delta) => {
                     clock += delta;
                     prop_assert_eq!(s.checking(TELL, "k", clock), Some(true));
-                    prop_assert!(s.awaits(&s.words[0]));
+                    prop_assert!(s.awaits(&s.inbox.words[0]));
                 }
                 PremiseOp::Confirm { version, main } => {
                     prop_assert_eq!(s.confirm(TELL, "k", version, main), Some(true));
-                    prop_assert_eq!(s.words[0].checking, None);
-                    if !s.behind(&s.words[0]) {
-                        prop_assert_eq!(s.words[0].stale_since, None);
-                        prop_assert!(!s.awaits(&s.words[0]));
+                    prop_assert_eq!(s.inbox.words[0].checking(), None);
+                    if !s.behind(&s.inbox.words[0]) {
+                        prop_assert_eq!(s.inbox.words[0].stale_since(), None);
+                        prop_assert!(!s.awaits(&s.inbox.words[0]));
                     }
                 }
                 PremiseOp::Tick(delta) => {
@@ -204,13 +205,13 @@ proptest! {
         }
 
         // 最后把前提确认到最新状态：必然不再等待也不再落后。
-        let cur_tree = s.version_tree.clone().map(|t| ("final".to_string(), t));
-        let cur_main = s.main.clone();
+        let cur_tree = s.repo.version_tree.clone().map(|t| ("final".to_string(), t));
+        let cur_main = s.repo.main.clone();
         s.confirm(TELL, "k", cur_tree, cur_main);
-        prop_assert!(!s.behind(&s.words[0]));
-        prop_assert_eq!(s.words[0].checking, None);
-        prop_assert_eq!(s.words[0].stale_since, None);
-        prop_assert!(!s.awaits(&s.words[0]));
+        prop_assert!(!s.behind(&s.inbox.words[0]));
+        prop_assert_eq!(s.inbox.words[0].checking(), None);
+        prop_assert_eq!(s.inbox.words[0].stale_since(), None);
+        prop_assert!(!s.awaits(&s.inbox.words[0]));
     }
 
     // B29：四家宿主适配器面对任意畸形/缺字段 JSON 不得 panic（来源：6ae904f、7756ee7）。

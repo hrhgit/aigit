@@ -265,10 +265,12 @@ fn a_main_event_makes_the_next_step_know_the_new_main() {
     let (scene, _) = scene_with_todo("main-event");
     scene.agent(&scene.repo, &["install", "--json"]);
     let m2 = advance_main(&scene, "h.txt");
-    wait_for("the event read", || scene.state("a")["stirred"].is_u64());
+    wait_for("the event read", || {
+        scene.state("a")["inbox"]["stirred"].is_u64()
+    });
     // A step that changes nothing asks aigit because of the event.
     scene.read("a", "s1");
-    assert_eq!(scene.state("a")["main"], m2.as_str());
+    assert_eq!(scene.state("a")["repo"]["main"], m2.as_str());
     assert_eq!(held(&scene)[0]["reason"], "unconfirmed");
 }
 
@@ -323,14 +325,12 @@ fn a_state_file_written_before_main_words_is_read_as_it_was() {
     let (scene, _) = scene_with_todo("main-old-state");
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for w in state["words"].as_array_mut().unwrap() {
+    for w in state["inbox"]["words"].as_array_mut().unwrap() {
         let w = w.as_object_mut().unwrap();
-        for field in ["main", "checking"] {
-            assert!(w.remove(field).is_some(), "{field} is written");
-        }
+        assert!(w.remove("premise").is_some(), "premise is written");
     }
-    let dir = state.as_object_mut().unwrap();
-    assert!(dir.remove("main").is_some(), "main is written");
+    let repo = state["repo"].as_object_mut().unwrap();
+    assert!(repo.remove("main").is_some(), "repo.main is written");
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
     let h = held(&scene);
     assert_eq!(h.len(), 1, "{h:?}");

@@ -139,7 +139,7 @@ fn notes_after_the_session_ended_are_not_kept() {
     // a note, not kept either.
     scene.settle();
     scene.aigit(&scene.repo, &["plugin", "run"]);
-    wait_for("a marked", || scene.state("a")["stirred"].is_u64());
+    wait_for("a marked", || scene.state("a")["inbox"]["stirred"].is_u64());
     let status = scene.agent_status("a");
     assert!(held(&status).is_empty(), "{status}");
     assert!(status["landing"].as_array().unwrap().is_empty(), "{status}");

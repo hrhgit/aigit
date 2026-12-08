@@ -110,16 +110,17 @@ pub fn may_wake(state: &DirState) -> bool {
 }
 
 fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> {
-    if state.idle.is_none() || state.session_ended.is_some() {
+    if state.session.idle.is_none() || state.session.ended.is_some() {
         return None;
     }
     let session = state
         .session
+        .id
         .as_deref()
         .filter(|s| !s.is_empty())?
         .to_owned();
-    let host = state.host.as_deref().and_then(hosts::by_name)?;
-    if !host.can_wake() || (state.idle_unsure && !host.wake_checks_idle()) {
+    let host = state.session.host.as_deref().and_then(hosts::by_name)?;
+    if !host.can_wake() || (state.session.idle_unsure && !host.wake_checks_idle()) {
         return None;
     }
     let dir = PathBuf::from(&state.dir);
@@ -132,6 +133,9 @@ fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> 
 /// Upper bound on wake re-check passes when concurrent callers mark `wake_dirty`
 /// or new events arrive during a lockless refresh.
 const MAX_WAKE_PASSES: usize = 4;
+/// Short lease protecting picked todos from duplicate delivery while `host.wake()`
+/// runs outside the directory lock (M-11). Auto-expires if the waker crashes.
+const WAKE_INFLIGHT_SECS: u64 = 30;
 
 /// Try to wake an idle session without holding the directory state lock across
 /// external `git`, `aigit`, or `host.wake()` I/O.
@@ -148,7 +152,7 @@ pub fn ring(data: &Path, mut locked: Locked) -> Result<Locked, String> {
     // so a concurrent caller either wins or durably sets `wake_dirty` before
     // the current holder drops the wake lock under the same directory lock.
     let Some(wake_guard) = state::try_lock_wake(data, &dir_str)? else {
-        locked.state.wake_dirty = true;
+        locked.state.inbox.wake_dirty = true;
         locked.save(true)?;
         return Ok(locked);
     };
@@ -159,28 +163,26 @@ pub fn ring(data: &Path, mut locked: Locked) -> Result<Locked, String> {
     result
 }
 
-/// Snapshot of state fields that must remain unchanged for a lockless
-/// `deliver::fetch_stirred` result to be applied safely.
+/// Snapshot of monotonic state counters that must remain unchanged for a
+/// lockless `deliver::fetch_stirred` result to be applied safely.
 struct RefreshSnap {
     stir_seq: u64,
-    last_hook: u64,
+    hook_seq: u64,
     session: String,
-    idle: Option<u64>,
 }
 
 fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, String> {
     for _ in 0..MAX_WAKE_PASSES {
-        locked.state.wake_dirty = false;
+        locked.state.inbox.wake_dirty = false;
         let Some((snap_session, _, dir)) = wake_candidate(&locked.state) else {
             locked.save(true)?;
             return Ok(locked);
         };
-        let needs_refresh = locked.state.stirred.is_some();
+        let needs_refresh = locked.state.inbox.stirred.is_some();
         let snap = RefreshSnap {
-            stir_seq: locked.state.stir_seq,
-            last_hook: locked.state.last_hook,
+            stir_seq: locked.state.inbox.stir_seq,
+            hook_seq: locked.state.session.hook_seq,
             session: snap_session,
-            idle: locked.state.idle,
         };
         locked.save(true)?;
         drop(locked);
@@ -212,16 +214,21 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
         let Some((picked_idx, text)) =
             deliver::pick_todos(&mut locked.state, mains, config.wait, at)
         else {
-            let newly_stirred = !needs_refresh && locked.state.stirred.is_some();
-            if locked.state.wake_dirty || newly_stirred {
+            let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
+            if locked.state.inbox.wake_dirty || newly_stirred {
                 continue;
             }
             locked.save(true)?;
             return Ok(locked);
         };
         let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
-        let address = locked.state.wake_to.clone();
-        let idle_before = locked.state.idle;
+        let address = locked.state.session.wake_to.clone();
+        let hook_seq_before = locked.state.session.hook_seq;
+        deliver::mark_waking(
+            &mut locked.state,
+            &picked_idx,
+            at.saturating_add(WAKE_INFLIGHT_SECS),
+        );
         locked.save(true)?;
         drop(locked);
 
@@ -240,13 +247,13 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
         record_wake_outcome(
             &mut locked.state,
             &session,
-            idle_before,
+            hook_seq_before,
             &picked,
             at,
             wake_res,
         );
         locked.save(true)?;
-        if !locked.state.wake_dirty || wake_candidate(&locked.state).is_none() {
+        if !locked.state.inbox.wake_dirty || wake_candidate(&locked.state).is_none() {
             return Ok(locked);
         }
     }
@@ -260,11 +267,11 @@ enum RefreshOutcome {
 }
 
 fn is_refresh_fresh(state: &DirState, snap: &RefreshSnap) -> bool {
-    state.stirred.is_some()
-        && state.stir_seq == snap.stir_seq
-        && state.last_hook == snap.last_hook
-        && state.session.as_deref() == Some(snap.session.as_str())
-        && state.idle == snap.idle
+    state.inbox.stirred.is_some()
+        && state.inbox.stir_seq == snap.stir_seq
+        && state.session.hook_seq == snap.hook_seq
+        && state.session.id.as_deref() == Some(snap.session.as_str())
+        && state.session.idle.is_some()
 }
 
 fn apply_refresh(
@@ -279,7 +286,7 @@ fn apply_refresh(
         deliver::refresh(state, &dir_place, &aigit, &look);
         record::observe(state, &look, record::head_of(&dir_place, &look));
         RefreshOutcome::Applied
-    } else if state.stirred.is_some() {
+    } else if state.inbox.stirred.is_some() {
         RefreshOutcome::Retry
     } else {
         RefreshOutcome::Applied
@@ -287,32 +294,35 @@ fn apply_refresh(
 }
 
 /// Apply the wake result only when the directory is still on the same session
-/// we woke, so a new session started during wake I/O never loses its own todos.
+/// we woke, so a new session started during wake I/O never loses its own todos;
+/// only clear `idle` when `hook_seq` has not advanced (avoiding same-second ABA).
 fn record_wake_outcome(
     state: &mut DirState,
     session: &str,
-    idle_before: Option<u64>,
+    hook_seq_before: u64,
     picked: &[deliver::PickedWord],
     at: u64,
     wake_res: Result<(), String>,
 ) {
-    if state.session.as_deref() != Some(session) {
+    deliver::clear_waking(state, picked);
+    if state.session.id.as_deref() != Some(session) {
         return;
     }
     match wake_res {
         Ok(()) => {
             deliver::finish_picked(state, picked, at);
-            if state.idle == idle_before {
-                state.idle = None;
+            if state.session.hook_seq == hook_seq_before {
+                state.session.idle = None;
+                state.session.idle_unsure = false;
             }
-            state.woken = Some(Woken {
+            state.session.woken = Some(Woken {
                 at,
                 ok: true,
                 why: String::new(),
             });
         }
         Err(why) => {
-            state.woken = Some(Woken { at, ok: false, why });
+            state.session.woken = Some(Woken { at, ok: false, why });
         }
     }
 }
@@ -332,59 +342,73 @@ mod tests {
     #[test]
     fn refresh_freshness_rejects_any_concurrent_state_change() {
         let mut st = DirState::fresh("/tmp");
-        st.session = Some("s1".into());
-        st.idle = Some(100);
-        st.stirred = Some(100);
-        st.stir_seq = 5;
-        st.last_hook = 50;
+        st.session.id = Some("s1".into());
+        st.session.idle = Some(100);
+        st.session.hook_seq = 50;
+        st.inbox.stirred = Some(100);
+        st.inbox.stir_seq = 5;
 
         let snap = RefreshSnap {
             stir_seq: 5,
-            last_hook: 50,
+            hook_seq: 50,
             session: "s1".into(),
-            idle: Some(100),
         };
         assert!(is_refresh_fresh(&st, &snap));
 
-        // Any change in stir_seq, last_hook, session, idle, or stirred invalidates it.
+        // Any change in stir_seq, hook_seq, session, idle, or stirred invalidates it.
         let mut s = st.clone();
-        s.stir_seq = 6;
+        s.inbox.stir_seq = 6;
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
-        s.last_hook = 51;
+        s.session.hook_seq = 51;
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
-        s.session = Some("s2".into());
+        s.session.id = Some("s2".into());
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
-        s.idle = Some(101);
+        s.session.idle = None;
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
-        s.stirred = None;
+        s.inbox.stirred = None;
         assert!(!is_refresh_fresh(&s, &snap));
     }
 
     #[test]
-    fn record_wake_outcome_ignores_stale_session() {
+    fn record_wake_outcome_ignores_stale_session_and_same_second_aba() {
         let mut st = DirState::fresh("/tmp");
-        st.session = Some("s2".into());
-        st.idle = Some(200);
+        st.session.id = Some("s2".into());
+        st.session.idle = Some(200);
+        st.session.hook_seq = 10;
         st.put(Word::new(TELL, "k", true, vec![], "do it".into()), false);
         let picked = deliver::snapshot_picked(&st, &[0]);
 
-        record_wake_outcome(&mut st, "s1", Some(200), &picked, 205, Ok(()));
-        assert!(st.woken.is_none());
-        assert_eq!(st.idle, Some(200));
+        record_wake_outcome(&mut st, "s1", 10, &picked, 205, Ok(()));
+        assert!(st.session.woken.is_none());
+        assert_eq!(st.session.idle, Some(200));
         assert!(!st.word(TELL, "k").unwrap().done());
 
-        // Matching session applies cleanly.
-        record_wake_outcome(&mut st, "s2", Some(200), &picked, 205, Ok(()));
-        assert_eq!(st.woken.as_ref().map(|w| w.ok), Some(true));
-        assert_eq!(st.idle, None);
+        // Same-second ABA (M-11): another turn started and became idle at the
+        // exact same Unix second (200), advancing hook_seq from 10 to 12.
+        // `idle` must NOT be cleared even though idle timestamp equals 200.
+        let mut aba = st.clone();
+        aba.session.hook_seq = 12;
+        record_wake_outcome(&mut aba, "s2", 10, &picked, 200, Ok(()));
+        assert_eq!(aba.session.woken.as_ref().map(|w| w.ok), Some(true));
+        assert_eq!(
+            aba.session.idle,
+            Some(200),
+            "same-second ABA must keep idle"
+        );
+        assert!(aba.word(TELL, "k").unwrap().done());
+
+        // Matching session and unchanged hook_seq clears idle cleanly.
+        record_wake_outcome(&mut st, "s2", 10, &picked, 205, Ok(()));
+        assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
+        assert_eq!(st.session.idle, None);
         assert!(st.word(TELL, "k").unwrap().done());
     }
 }

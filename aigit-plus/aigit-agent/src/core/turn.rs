@@ -46,7 +46,7 @@ fn subagent_end(call: &Call, state: &mut DirState) -> Reply {
     if reply != Reply::Nothing {
         return reply;
     }
-    let heir = state.agents.get(&agent).cloned();
+    let heir = state.session.agents.get(&agent).cloned();
     let heir = heir.unwrap_or_else(|| MAIN.into());
     state.end_agent(&agent, &heir);
     Reply::Nothing
@@ -75,14 +75,14 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     // firing `PostToolUse`), ensure `hold` protects the worktree from catch-up
     // merges while the background command finishes.
     if host_bg == Some(true) {
-        locked.state.background.get_or_insert(now());
+        locked.state.session.mark_background_confirmed(now());
     }
     let mut asked =
         publish_and_land_at_turn_end(call, &mut locked.state, bg_running, failed, settled);
     // Even when `settled` is unknown (`None`) or `look.version` is absent, wait
     // for any landing already enqueued earlier in this finished turn.
     if !turn_unfinished && asked.is_none() {
-        asked = locked.state.requests.last().map(|r| r.entry);
+        asked = locked.state.landing.requests.last().map(|r| r.entry);
     }
     if let Some(entry) = asked {
         let limit = || Config::load(&call.place.root).turn_end_wait;
@@ -102,10 +102,10 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     // Clear `background` unless the host explicitly says work still runs, or
     // the turn failed without telling us whether background work stopped.
     if host_bg == Some(false) || (host_bg.is_none() && settled != Some(false)) {
-        state.background = None;
+        state.session.background = None;
     }
     if !turn_unfinished {
-        state.last_files.clear();
+        state.session.last_files.clear();
         state.clear_due();
     }
     let reply = if turn_unfinished {
@@ -124,12 +124,12 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     // Idle for waking (docs/plus/agent/wake.md): the host did not say the turn
     // went wrong or left work running. When it could not say either way, the
     // idle is unsure and only hosts whose wake checks idleness ring on it.
-    if !turn_unfinished && reply == Reply::Nothing && locked.state.session_ended.is_none() {
-        locked.state.idle = Some(now());
-        locked.state.idle_unsure = settled.is_none();
+    if !turn_unfinished && reply == Reply::Nothing && locked.state.session.ended.is_none() {
+        locked.state.session.idle = Some(now());
+        locked.state.session.idle_unsure = settled.is_none();
     } else {
-        locked.state.idle = None;
-        locked.state.idle_unsure = false;
+        locked.state.session.idle = None;
+        locked.state.session.idle_unsure = false;
     }
     let _ = locked.save(false);
     hold::ensure(&call.place.data(), &locked.state);
@@ -156,11 +156,11 @@ fn publish_and_land_at_turn_end(
         }
     } else if !failed && settled == Some(true) && look.version.is_some() {
         // Release any holder from earlier in the turn before waiting on landing.
-        state.background = None;
+        state.session.background = None;
         asked = match land_now(call, state, &look, "turn_end") {
             Landing::Asked(entry) => Some(entry),
             // Asked for earlier in the turn and not finished: wait for that.
-            Landing::Nothing => state.requests.last().map(|r| r.entry),
+            Landing::Nothing => state.landing.requests.last().map(|r| r.entry),
             Landing::Blocked => None,
         };
     }
@@ -172,11 +172,16 @@ fn publish_and_land_at_turn_end(
 /// for main are checked against main as it is now. Read only when such
 /// words wait to be said.
 fn main_after_landing(call: &Call, state: &mut DirState) {
-    if !state.words.iter().any(|w| w.main.is_some() && !w.done()) {
+    if !state
+        .inbox
+        .words
+        .iter()
+        .any(|w| w.main().is_some() && !w.done())
+    {
         return;
     }
     if let Ok(main) = git(&call.place.root, &["rev-parse", "--verify", "-q", MAIN_REF]) {
-        state.main = Some(main);
+        state.repo.main = Some(main);
     }
 }
 
@@ -215,11 +220,11 @@ fn wait_confirmed(call: &Call, mut locked: Locked, wait: Wait) -> Option<Locked>
         let mut dirty = false;
         let mut any_unconfirmed = false;
         for i in pending {
-            let had_stale = locked.state.words[i].stale_since.is_some();
+            let had_stale = locked.state.inbox.words[i].stale_since().is_some();
             if locked.state.unconfirmed(i, wait, at) {
                 any_unconfirmed = true;
             }
-            if !had_stale && locked.state.words[i].stale_since.is_some() {
+            if !had_stale && locked.state.inbox.words[i].stale_since().is_some() {
                 dirty = true;
             }
         }

@@ -228,14 +228,14 @@ fn reading_many_files_appends_and_rarely_rewrites() {
     // The first step after the record grew past twice its size drops
     // repeats once.
     time("first.txt");
-    let after_first = scene.state("a")["read_log"].as_u64().unwrap();
+    let after_first = scene.state("a")["session"]["read_log"].as_u64().unwrap();
     assert!(after_first > 300_000, "rewritten once: {after_first}");
     let mut slowest = std::time::Duration::ZERO;
     for i in 0..30 {
         slowest = slowest.max(time(&format!("more{i}.txt")));
     }
     assert_eq!(
-        scene.state("a")["read_log"].as_u64().unwrap(),
+        scene.state("a")["session"]["read_log"].as_u64().unwrap(),
         after_first,
         "no step rewrote the record"
     );

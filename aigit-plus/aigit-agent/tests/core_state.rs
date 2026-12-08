@@ -53,7 +53,11 @@ fn many_processes_write_one_directory_state_at_once() {
             .read_dir()
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().ends_with(".new")),
+            .any(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".new") || name.ends_with(".tmp")
+            }),
         "no half-written files left"
     );
 }
@@ -84,11 +88,32 @@ fn two_directories_and_two_sessions_at_once() {
 fn a_cut_short_state_file_is_recognized_and_started_again() {
     let scene = Scene::new("torn", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    fs::write(scene.state_file("a"), "{\"format\":3,\"dir\":").unwrap();
+    fs::write(scene.state_file("a"), "{\"format\":4,\"dir\":").unwrap();
     // Works on, and says it started again.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     assert_eq!(scene.state("a")["recovered"], true);
     assert_eq!(scene.agent_status("a")["recovered"], true);
+    let answer = scene.stop("a", "s1", Some(0), false);
+    assert!(answer.is_null(), "{answer}");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+}
+
+#[test]
+fn an_older_format_state_file_is_recovered_cleanly() {
+    let scene = Scene::new("old-format", &["a"]);
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    fs::write(
+        scene.state_file("a"),
+        format!(
+            "{{\"format\":3,\"dir\":{:?},\"session\":\"s1\",\"batch\":[\"src/lib.rs\"]}}",
+            scene.dir("a")
+        ),
+    )
+    .unwrap();
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
+    let st = scene.state("a");
+    assert_eq!(st["format"], 4, "{st}");
+    assert_eq!(st["recovered"], true, "{st}");
     let answer = scene.stop("a", "s1", Some(0), false);
     assert!(answer.is_null(), "{answer}");
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");

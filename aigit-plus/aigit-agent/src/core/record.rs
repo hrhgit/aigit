@@ -61,14 +61,14 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -
 /// knows it: the same change, and this step's version is the next one (or
 /// nothing new was recorded and it is the same one).
 fn before(state: &DirState, look: &Look) -> Option<String> {
-    if look.change.is_none() || state.change != look.change {
+    if look.change.is_none() || state.repo.change != look.change {
         return None;
     }
     let next = match look.published {
-        Some(_) => look.version_seq == state.version_seq + 1,
-        None => look.version == state.version,
+        Some(_) => look.version_seq == state.repo.version_seq + 1,
+        None => look.version == state.repo.version,
     };
-    next.then(|| state.version.clone()).flatten()
+    next.then(|| state.repo.version.clone()).flatten()
 }
 
 /// Files a shell-like call changed: between the version before and the one
@@ -94,7 +94,11 @@ fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -
     let mut files = diff(place, before, after);
     // By the bases of the two versions (an older state file knows only the
     // directory's base then).
-    let old = state.version_base.as_deref().or(state.base.as_deref());
+    let old = state
+        .repo
+        .version_base
+        .as_deref()
+        .or(state.repo.base.as_deref());
     let new = look.version_base.as_deref().or(look.base.as_deref());
     if let (Some(old), Some(new)) = (old, new)
         && old != new
@@ -143,7 +147,7 @@ pub fn committed_subject(
     look: &Look,
     head: Option<&str>,
 ) -> Option<String> {
-    let (Some(old), Some(new)) = (state.head.as_deref(), head) else {
+    let (Some(old), Some(new)) = (state.repo.head.as_deref(), head) else {
         return None;
     };
     if old == new {
@@ -189,29 +193,30 @@ fn is_catch_up_merge(parents: &str, subject: &str) -> bool {
 /// The directory works on another change now (the old one landed or was
 /// closed): what was written for the old one is not waiting any more.
 pub fn switch(state: &mut DirState, look: &Look) {
-    if look.change != state.change {
-        state.batch.clear();
-        state.batch_step = 0;
-        state.idle_steps = 0;
-        state.last_rejected = None;
+    if look.change != state.repo.change {
+        state.landing.batch.clear();
+        state.landing.batch_step = 0;
+        state.landing.idle_steps = 0;
+        state.landing.last_rejected = None;
+        state.landing.landed_version = None;
         state.clear_alarm("land_env");
-        state.change = look.change.clone();
+        state.repo.change = look.change.clone();
     }
 }
 
 /// Remember what the directory looks like after this step.
 pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
     switch(state, look);
-    state.version = look.version.clone();
-    state.version_seq = look.version_seq;
-    state.version_tree = look.version_tree.clone();
-    state.version_base = look.version_base.clone();
+    state.repo.version = look.version.clone();
+    state.repo.version_seq = look.version_seq;
+    state.repo.version_tree = look.version_tree.clone();
+    state.repo.version_base = look.version_base.clone();
     if look.version.is_some() {
-        state.recorded = look.version.clone();
+        state.repo.recorded = look.version.clone();
     }
-    state.base = look.base.clone();
+    state.repo.base = look.base.clone();
     if head.is_some() {
-        state.head = head;
+        state.repo.head = head;
     }
 }
 

@@ -173,7 +173,7 @@ fn concurrent_todo_during_failed_wake_triggers_recheck_via_wake_dirty() {
             &["--key", "k2", "--todo", "--text", "todo-two"],
         );
         assert_eq!(c2, 0, "{t2}");
-        assert_eq!(scene_ref.state("a")["wake_dirty"], true);
+        assert_eq!(scene_ref.state("a")["inbox"]["wake_dirty"], true);
 
         let _ = first_release_tx.send(());
         let (c1, t1) = w1.join().unwrap();
@@ -253,7 +253,7 @@ fn wake_refresh_updates_observed_version_and_head() {
 
     let raw_state = scene.state("b");
     assert_eq!(
-        raw_state["version"].as_str(),
+        raw_state["repo"]["version"].as_str(),
         Some(expected_ver.as_str()),
         "wake refresh must call record::observe to update state.version: {raw_state}"
     );
@@ -399,7 +399,7 @@ fn on_event_matches_symlinked_workdir_path_against_aigit_dirs() {
         })
         .expect("state file for b-link");
     let mut st: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    st["change"] = Value::Null;
+    st["repo"]["change"] = Value::Null;
     fs::write(&state_path, serde_json::to_vec_pretty(&st).unwrap()).unwrap();
 
     // `a` lands conflicting f.txt -> `conflict_found` for `b`'s change -> `on-event`.
@@ -414,7 +414,7 @@ fn on_event_matches_symlinked_workdir_path_against_aigit_dirs() {
     scene.aigit(&scene.repo, &["plugin", "run"]);
     common::wait_for("symlinked state got conflict", || {
         let cur: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-        cur["main_conflict"]["paths"] == json!(["f.txt"])
+        cur["repo"]["main_conflict"]["paths"] == json!(["f.txt"])
     });
 }
 

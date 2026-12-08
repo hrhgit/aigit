@@ -53,6 +53,13 @@ pub fn detach(cmd: &mut std::process::Command) {
     imp::detach(cmd);
 }
 
+/// Whether an IO error is a transient file-sharing or lock violation on
+/// platforms where lockless readers can briefly race with `fs::rename`
+/// (Windows `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
+pub fn is_sharing_violation(err: &io::Error) -> bool {
+    imp::is_sharing_violation(err)
+}
+
 #[cfg(test)]
 pub(crate) fn sleep_command(secs: u32) -> (std::ffi::OsString, Vec<String>) {
     imp::sleep_command(secs)
@@ -98,6 +105,10 @@ mod imp {
     pub fn detach(cmd: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+
+    pub fn is_sharing_violation(_err: &io::Error) -> bool {
+        false
     }
 
     pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
@@ -198,6 +209,16 @@ mod imp {
 
     #[cfg(not(windows))]
     pub fn detach(_cmd: &mut std::process::Command) {}
+
+    #[cfg(windows)]
+    pub fn is_sharing_violation(err: &io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(32 | 33))
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_sharing_violation(_err: &io::Error) -> bool {
+        false
+    }
 
     pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
         let text = path.to_str()?;

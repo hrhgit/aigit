@@ -430,7 +430,7 @@ fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
 
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["host"] = json!("unknown");
+    state["session"]["host"] = json!("unknown");
     fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
 
     let (code, told) = tell_cmd(

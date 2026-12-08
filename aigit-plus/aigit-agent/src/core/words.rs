@@ -185,7 +185,7 @@ pub const MAYBE_STALE_CHECKING: &str =
 /// What to add to a word said after waiting in vain for its teller: the
 /// check it never finished, else which premise(s) moved on.
 pub fn maybe_stale(word: &Word, behind_files: bool, behind_main: bool) -> &'static str {
-    if word.checking.is_some() {
+    if word.checking().is_some() {
         MAYBE_STALE_CHECKING
     } else if behind_files && behind_main {
         MAYBE_STALE_BOTH
@@ -193,9 +193,9 @@ pub fn maybe_stale(word: &Word, behind_files: bool, behind_main: bool) -> &'stat
         MAYBE_STALE
     } else if behind_main {
         MAYBE_STALE_MAIN
-    } else if word.version.is_some() && word.main.is_some() {
+    } else if word.version().is_some() && word.main().is_some() {
         MAYBE_STALE_BOTH
-    } else if word.version.is_some() {
+    } else if word.version().is_some() {
         MAYBE_STALE
     } else {
         MAYBE_STALE_MAIN

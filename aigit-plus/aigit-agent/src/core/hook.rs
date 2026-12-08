@@ -85,7 +85,11 @@ fn before_tool_background(host: &dyn Host, event: &HookEvent) {
         return;
     };
     seen(&mut locked.state, host, event);
-    locked.state.background.get_or_insert(now());
+    let tool_id = event.tool.as_ref().and_then(|t| t.id.clone());
+    locked
+        .state
+        .session
+        .mark_background_provisional(now(), tool_id);
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
@@ -107,7 +111,7 @@ fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<Str
     if !plain {
         return None;
     }
-    let session = state.session.as_deref().or(event.session.as_deref())?;
+    let session = state.session.id.as_deref().or(event.session.as_deref())?;
     let session = session.trim();
     if session.is_empty() || session.contains(['\n', '\r', '\0']) {
         return None;
@@ -118,31 +122,30 @@ fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<Str
 /// Note which session works here, whether it has ended, and who is above
 /// a subagent. Only the main agent's session counts as the session.
 fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
-    state.last_hook = now();
-    state.host = Some(event.host.clone());
-    state.idle = None;
+    state.session.hook_seq = state.session.hook_seq.saturating_add(1);
+    state.session.last_hook = now();
+    state.session.host = Some(event.host.clone());
+    state.session.idle = None;
+    state.session.idle_unsure = false;
     state.learn(event);
     if event.subagent.is_some() {
         return;
     }
     if event.moment == Moment::SessionEnd {
-        if event.session.is_none() || event.session == state.session {
-            state.session_ended = Some(now());
-            state.background = None;
+        if event.session.is_none() || event.session == state.session.id {
             state.close_session();
         }
         return;
     }
-    if event.session.is_some() && event.session != state.session {
-        let had_session = state.session.is_some();
-        state.session = event.session.clone();
-        state.new_session(had_session);
-        state.wake_to = None;
+    if let Some(new_id) = &event.session
+        && state.session.id.as_deref() != Some(new_id.as_str())
+    {
+        state.switch_session(new_id.clone());
     }
     if let Some(to) = host.wake_address(event) {
-        state.wake_to = Some(to);
+        state.session.wake_to = Some(to);
     }
-    state.session_ended = None;
+    state.session.ended = None;
     state.clear_alarm("session_ended");
 }
 
@@ -162,9 +165,9 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
         return Reply::Nothing;
     }
     look_now(call, state);
-    state.last_files.clear();
+    state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
-    if state.reminded.as_deref() == Some(session.as_str()) {
+    if state.session.reminded.as_deref() == Some(session.as_str()) {
         return Reply::Nothing;
     }
     let reply = Reply::Context {
@@ -173,7 +176,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     if !call.host.can_reply(call.event, &reply) {
         return Reply::Nothing;
     }
-    state.reminded = Some(session);
+    state.session.reminded = Some(session);
     reply
 }
 
@@ -183,7 +186,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// agent's).
 fn due(call: &Call, state: &mut DirState) -> Reply {
     if call.event.moment == Moment::BeforeModel && call.event.subagent.is_none() {
-        state.model_step = state.model_step.saturating_add(1);
+        state.landing.model_step = state.landing.model_step.saturating_add(1);
     }
     if call.event.moment == Moment::TurnStart {
         look_now(call, state);
@@ -196,7 +199,7 @@ fn due(call: &Call, state: &mut DirState) -> Reply {
 /// `aigit-agent.checkWait`). The configuration is read only when some word
 /// not said yet may wait (see `premise.rs`): most calls have none.
 pub fn confirm_wait(call: &Call, state: &DirState) -> Wait {
-    if state.words.iter().any(|w| state.awaits(w)) {
+    if state.inbox.words.iter().any(|w| state.awaits(w)) {
         Config::load(&call.place.root).wait
     } else {
         Wait::default()
@@ -211,7 +214,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     };
     let agent = agent_of(call.event);
     if tool.background {
-        state.background.get_or_insert(now());
+        state.session.mark_background_confirmed(now());
     }
     // Read only when a rule needs it: most steps need none, and reading
     // starts a git.
@@ -236,12 +239,17 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     // Signal 4: written into a new place. Land the version from before, except
     // when this batch is still being written inside the same model step
     // (`PreInvocation` / `BeforeModel` parallel multi-file edit).
-    let same_model_step = state.model_step > 0 && state.model_step == state.batch_step;
-    let new_place = !same_model_step && step.writes.iter().any(|w| is_new_place(&state.batch, w));
+    let same_model_step =
+        state.landing.model_step > 0 && state.landing.model_step == state.landing.batch_step;
+    let new_place = !same_model_step
+        && step
+            .writes
+            .iter()
+            .any(|w| is_new_place(&state.landing.batch, w));
     let mut blocked = false;
     if new_place
         && let (Some(before), Some(look)) = (step.before.as_deref(), look.as_ref())
-        && !state.batch.is_empty()
+        && !state.landing.batch.is_empty()
     {
         blocked = land(call, state, look, before, "new_place", None) == Landing::Blocked;
     }
@@ -288,7 +296,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         &reads,
         &step.files,
     );
-    state.last_files = step.files;
+    state.session.last_files = step.files;
     reply
 }
 
@@ -312,9 +320,9 @@ fn resolve_after_tool_look(
         && cur_head.is_some_and(|h| {
             reads
                 .iter()
-                .any(|p| state.seen.get(p).is_some_and(|old| old != h))
+                .any(|p| state.session.seen.get(p).is_some_and(|old| old != h))
         });
-    if look.is_none() && (state.stirred.is_some() || reread_after_move) {
+    if look.is_none() && (state.inbox.stirred.is_some() || reread_after_move) {
         look = call.aigit.status().ok().map(|v| Look::from(&v));
     }
     if let Some(look) = &look {
@@ -345,10 +353,10 @@ fn landing_signal<'a>(
     } else if recorded.is_some_and(checked) {
         Some("check")
     } else if !blocked
-        && !state.batch.is_empty()
+        && !state.landing.batch.is_empty()
         // `idleSteps` is at least 1: no step idle yet needs no settings.
-        && state.idle_steps > 0
-        && state.idle_steps >= config().idle_steps
+        && state.landing.idle_steps > 0
+        && state.landing.idle_steps >= config().idle_steps
     {
         Some("idle")
     } else {
@@ -374,7 +382,7 @@ fn record_seen(
     let seen_head = look
         .and_then(|l| l.head.as_deref())
         .or(fast_head)
-        .or(state.head.as_deref())
+        .or(state.repo.head.as_deref())
         .map(str::to_string)
         .or_else(|| record::head(&call.place));
     if let Some(h) = seen_head.as_deref() {
@@ -403,16 +411,16 @@ fn note_looks(call: &Call, state: &mut DirState, tool: &Tool) {
 /// Count a step toward signal 5, and add what it wrote to the batch.
 fn count_step(state: &mut DirState, step: &Step) {
     if step.touched || !step.files.is_empty() {
-        state.idle_steps = 0;
+        state.landing.idle_steps = 0;
     } else {
-        state.idle_steps += 1;
+        state.landing.idle_steps += 1;
     }
     for file in &step.files {
-        if !state.batch.contains(file) {
-            state.batch.push(file.clone());
+        if !state.landing.batch.contains(file) {
+            state.landing.batch.push(file.clone());
         }
         if place::kind(file) != place::Kind::Test {
-            state.batch_step = state.model_step;
+            state.landing.batch_step = state.landing.model_step;
         }
     }
 }
@@ -434,7 +442,7 @@ fn land_with_subject(
     };
     let landing = land(call, state, look, &version, signal, subject);
     if landing != Landing::Nothing {
-        state.idle_steps = 0;
+        state.landing.idle_steps = 0;
     }
     landing
 }
@@ -463,8 +471,8 @@ fn land(
     };
     let landing = timing::land(state, place, aigit, look, version, signal, &message);
     if matches!(landing, Landing::Asked(_)) {
-        state.batch.clear();
-        state.batch_step = 0;
+        state.landing.batch.clear();
+        state.landing.batch_step = 0;
     }
     landing
 }

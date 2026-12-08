@@ -20,7 +20,7 @@ fn a_file_written_in_another_work_directory_is_recorded_there() {
     ));
     let b = scene.status("b");
     assert!(b["status"]["version"].is_object(), "{b}");
-    assert_eq!(scene.state("b")["last_files"], json!(["g.txt"]));
+    assert_eq!(scene.state("b")["session"]["last_files"], json!(["g.txt"]));
     assert!(scene.status("a")["status"]["version"].is_null());
     // A relative path is the session's directory's.
     scene.write("a", "f.txt", "a\n");
@@ -30,7 +30,7 @@ fn a_file_written_in_another_work_directory_is_recorded_there() {
         "Edit",
         json!({"file_path": "f.txt"}),
     ));
-    assert_eq!(scene.state("a")["last_files"], json!(["f.txt"]));
+    assert_eq!(scene.state("a")["session"]["last_files"], json!(["f.txt"]));
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn a_call_with_no_path_or_a_path_elsewhere_is_the_sessions_directory() {
     let outside = scene.root.join("outside.txt");
     std::fs::write(&outside, "x\n").unwrap();
     scene.write("a", "g.txt", "and g\n");
-    let before = scene.state("a")["version_seq"].clone();
+    let before = scene.state("a")["repo"]["version_seq"].clone();
     let payload = post_tool(
         &scene.dir("a"),
         "sa",
@@ -53,7 +53,7 @@ fn a_call_with_no_path_or_a_path_elsewhere_is_the_sessions_directory() {
     );
     scene.hook(&payload);
     assert_eq!(
-        scene.state("a")["version_seq"],
+        scene.state("a")["repo"]["version_seq"],
         before,
         "nothing of a's written"
     );

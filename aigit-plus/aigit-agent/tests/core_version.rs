@@ -283,18 +283,16 @@ fn a_state_file_written_before_versions_is_read_as_it_was() {
             "旧状态文件里的话",
         ],
     );
-    // The same format, without the fields words have had since.
+    // The same format, without optional version-premise fields.
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for w in state["words"].as_array_mut().unwrap() {
+    for w in state["inbox"]["words"].as_array_mut().unwrap() {
         let w = w.as_object_mut().unwrap();
-        for field in ["version", "version_tree", "stale_since", "due_tree"] {
-            assert!(w.remove(field).is_some(), "{field} is written");
-        }
+        w.remove("premise");
     }
-    let dir = state.as_object_mut().unwrap();
+    let repo = state["repo"].as_object_mut().unwrap();
     assert!(
-        dir.remove("version_tree").is_some(),
+        repo.remove("version_tree").is_some(),
         "version_tree is written"
     );
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
@@ -302,6 +300,7 @@ fn a_state_file_written_before_versions_is_read_as_it_was() {
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["version"], Value::Null);
     assert_eq!(h[0]["reason"], "waiting");
+    assert_eq!(scene.state("a")["recovered"], false);
     let said = Scene::said(&scene.edit("a", "s1", "f.txt", "changed\n"));
     assert_eq!(said, "（aigit 转交）旧状态文件里的话");
 }

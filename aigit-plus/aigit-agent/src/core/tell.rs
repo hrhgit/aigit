@@ -284,7 +284,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let state = &mut locked.state;
     // Main as it is now: the freshest this plugin can know.
     if let Some((_, now_main)) = &main {
-        state.main = Some(now_main.clone());
+        state.repo.main = Some(now_main.clone());
     }
     let key = parsed.key;
     let main = main.map(|(commit, _)| commit);
@@ -296,10 +296,13 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
         Form::Say(text) => {
             let mut word = Word::new(TELL, &key, todo, paths.clone(), text);
             if let Some((commit, tree)) = &version {
-                word.version = Some(commit.clone());
-                word.version_tree = Some(tree.clone());
+                let p = word.premise_mut();
+                p.version = Some(commit.clone());
+                p.version_tree = Some(tree.clone());
             }
-            word.main = main.clone();
+            if let Some(m) = &main {
+                word.premise_mut().main = Some(m.clone());
+            }
             // Once the session has ended, a note is kept as said (see `put`).
             waiting = state.put(word, false);
             should_wake = todo && waiting;

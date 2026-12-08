@@ -107,7 +107,7 @@ fn plugin_status_stays_fast_and_constant_work_across_15_stirred_workdirs() {
     wait_for("all 15 workdirs stirred", || {
         names
             .iter()
-            .all(|name| scene.state(name)["stirred"].is_u64())
+            .all(|name| scene.state(name)["inbox"]["stirred"].is_u64())
     });
 
     // Under `AIGIT_IN_PLUGIN_STATUS=1` (as invoked by `aigit status`), `aigit-agent

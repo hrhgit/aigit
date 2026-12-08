@@ -9,7 +9,7 @@ use super::place::Place;
 use super::record::diff;
 use super::run::git;
 use super::state::DirState;
-use super::word::{CORE, Word};
+use super::word::{CORE, PerFile, Word};
 use super::words;
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,7 +22,7 @@ pub const CAUGHT_UP: &str = "caught-up";
 /// note: files left from the last one, and the new (where in a file is the
 /// newest stretch's, when both have it).
 pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
-    if state.session_ended.is_some() {
+    if state.session.ended.is_some() {
         state.withdraw(CORE, CAUGHT_UP);
         return;
     }
@@ -30,39 +30,39 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     // open change (e.g. finished worktrees on hosts without SessionEnd). Keep
     // `caught_told` untouched so a resumed turn in the same session still sees
     // what changed in files it previously read.
-    if state.idle.is_some() && look.change.is_none() {
+    if state.session.idle.is_some() && look.change.is_none() {
         return;
     }
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
-        state.caught_told = None;
+        state.repo.caught_told = None;
         return;
     };
-    let start = match &state.caught_told {
+    let start = match &state.repo.caught_told {
         Some((told_from, told_to)) if *told_from == from => told_to.clone(),
         _ => from.clone(),
     };
     if start == base {
         return;
     }
-    if state.seen.is_empty() {
-        state.caught_told = Some((from, base));
+    if state.session.seen.is_empty() {
+        state.repo.caught_told = Some((from, base));
         return;
     }
     let candidates: Vec<String> = diff(place, &start, &base)
         .into_iter()
-        .filter(|p| state.seen.contains_key(p))
+        .filter(|p| state.session.seen.contains_key(p))
         .collect();
     if candidates.is_empty() {
-        state.caught_told = Some((from, base));
+        state.repo.caught_told = Some((from, base));
         return;
     }
     let groups = group_by_start(place, state, &start, &base, candidates);
     if groups.is_empty() {
-        state.caught_told = Some((from, base));
+        state.repo.caught_told = Some((from, base));
         return;
     }
     // A version git no longer has: compared with main as it was.
-    let before = state.recorded.clone().filter(|v| {
+    let before = state.repo.recorded.clone().filter(|v| {
         git(
             &place.root,
             &["rev-parse", "--verify", "-q", &format!("{v}^{{commit}}")],
@@ -79,13 +79,17 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
             spots.insert(path, spot);
         }
     }
-    state.caught_told = Some((from, base));
+    state.repo.caught_told = Some((from, base));
     if spots.is_empty() {
         return;
     }
     if let Some(old) = state.word(CORE, CAUGHT_UP) {
+        let old_spots = old.per_file.as_ref().map(|pf| &pf.spots);
         for p in old.paths.iter().filter(|p| !old.told.contains(p)) {
-            let spot = old.spots.get(p).cloned().unwrap_or_default();
+            let spot = old_spots
+                .and_then(|m| m.get(p))
+                .cloned()
+                .unwrap_or_default();
             spots.entry(p.clone()).or_insert(spot);
         }
     }
@@ -94,8 +98,10 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     let text = words::caught_up(&files, &spots);
     let mut word = Word::new(CORE, CAUGHT_UP, false, files, text);
     word.read_clears = true;
-    word.per_file = Some(words::CAUGHT_UP_TEMPLATE.into());
-    word.spots = spots;
+    word.per_file = Some(PerFile {
+        template: words::CAUGHT_UP_TEMPLATE.into(),
+        spots,
+    });
     state.put(word, false);
 }
 
@@ -112,7 +118,7 @@ fn group_by_start(
     let mut newer_cache: HashMap<String, bool> = HashMap::new();
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in candidates {
-        let Some(seen_head) = state.seen.get(&path) else {
+        let Some(seen_head) = state.session.seen.get(&path) else {
             continue;
         };
         if seen_head == base {

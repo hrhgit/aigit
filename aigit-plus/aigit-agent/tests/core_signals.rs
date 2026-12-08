@@ -207,8 +207,13 @@ fn ten_steps_without_touching_the_files_land_the_current_version() {
     assert_eq!(newest(&scene).expect("asked").0, version);
     // Waiting without working is not a step: nothing more is asked.
     let state = scene.state("a");
-    assert_eq!(state["idle_steps"], 0);
-    assert!(state["batch"].as_array().unwrap().is_empty());
+    assert_eq!(state["landing"]["idle_steps"], 0);
+    assert!(
+        state["landing"]
+            .get("batch")
+            .and_then(|v| v.as_array())
+            .is_none_or(Vec::is_empty)
+    );
 }
 
 #[test]

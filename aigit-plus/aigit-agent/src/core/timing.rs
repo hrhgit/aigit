@@ -30,6 +30,7 @@ pub fn queue_alarm_key(entry: i64) -> String {
 /// Remove every queue-alarm word held for this directory.
 pub fn withdraw_queue_alarms(state: &mut DirState) {
     state
+        .inbox
         .words
         .retain(|w| !(w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX)));
 }
@@ -111,15 +112,19 @@ pub fn land(
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    let asked = state.requests.iter().any(|r| r.version == version)
+    let asked = state.landing.requests.iter().any(|r| r.version == version)
         || look.queue.as_ref().is_some_and(|(_, st, v)| {
             v == version && matches!(st.as_str(), "queued" | "asking" | "landing" | "landed")
         });
-    let cur_main = look.main.as_deref().or(state.main.as_deref()).unwrap_or("");
-    let same_rejected = state
-        .last_rejected
-        .as_ref()
-        .is_some_and(|rej| rej.version == version && !cur_main.is_empty() && rej.main == cur_main);
+    let cur_main = look
+        .main
+        .as_deref()
+        .or(state.repo.main.as_deref())
+        .unwrap_or("");
+    let same_rejected =
+        state.landing.last_rejected.as_ref().is_some_and(|rej| {
+            rej.version == version && !cur_main.is_empty() && rej.main == cur_main
+        });
     if asked || same_rejected || same_as_main(place, look, version) {
         return Landing::Nothing;
     }
@@ -136,15 +141,15 @@ pub fn land(
     let Some(id) = entry["entry"].as_i64() else {
         return Landing::Nothing;
     };
-    state.requests.retain(|r| r.entry != id);
-    state.requests.push(Request {
+    state.landing.requests.retain(|r| r.entry != id);
+    state.landing.requests.push(Request {
         entry: id,
         version: version.to_string(),
         signal: signal.to_string(),
         at: now(),
-        files: state.batch.clone(),
+        files: state.landing.batch.clone(),
     });
-    state.idle_steps = 0;
+    state.landing.idle_steps = 0;
     Landing::Asked(id)
 }
 
@@ -373,10 +378,10 @@ pub fn handle_terminal_failure(
     if state_name == "rejected" {
         let main = main_commit
             .filter(|s| !s.is_empty())
-            .or(state.main.as_deref())
+            .or(state.repo.main.as_deref())
             .unwrap_or("")
             .to_string();
-        state.last_rejected = Some(RejectedLanding {
+        state.landing.last_rejected = Some(RejectedLanding {
             version: request.version.clone(),
             main,
             reason: shown.to_string(),
@@ -407,7 +412,7 @@ pub fn handle_terminal_failure(
 
 /// Clear rejection tracking and environment-fault alarm once a landing succeeds.
 pub fn clear_landing_failures(state: &mut DirState) {
-    state.last_rejected = None;
+    state.landing.last_rejected = None;
     state.clear_alarm("land_env");
     state.withdraw(CORE, LAND_FAILED);
     state.withdraw(CORE, LAND_ENV);
@@ -429,7 +434,7 @@ pub fn results_with_mode(
     look: Option<&Look>,
     from_turn_end: bool,
 ) {
-    let requests = std::mem::take(&mut state.requests);
+    let requests = std::mem::take(&mut state.landing.requests);
     let mut seen_entries = Vec::with_capacity(requests.len());
     for request in requests {
         seen_entries.push(request.entry);
@@ -446,16 +451,16 @@ pub fn results_with_mode(
         let (st, reason_code, reason_text, entry_main) = fetched;
         match st.as_str() {
             "landed" => {
-                state.handled_entry = state.handled_entry.max(request.entry);
+                state.landing.handled_entry = state.landing.handled_entry.max(request.entry);
                 clear_landing_failures(state);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
             }
             "noop" => {
-                state.handled_entry = state.handled_entry.max(request.entry);
+                state.landing.handled_entry = state.landing.handled_entry.max(request.entry);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
             }
             "rejected" | "canceled" => {
-                state.handled_entry = state.handled_entry.max(request.entry);
+                state.landing.handled_entry = state.landing.handled_entry.max(request.entry);
                 state.withdraw(CORE, &queue_alarm_key(request.entry));
                 let main_ref = entry_main
                     .as_deref()
@@ -470,7 +475,7 @@ pub fn results_with_mode(
                     from_turn_end,
                 );
             }
-            _ => state.requests.push(request),
+            _ => state.landing.requests.push(request),
         }
     }
     reconcile_queue_from_look(state, aigit, look, &seen_entries, from_turn_end);
@@ -504,12 +509,12 @@ fn reconcile_queue_from_look(
     let Some((entry, st, version)) = look.and_then(|l| l.queue.as_ref()) else {
         return;
     };
-    if *entry <= state.handled_entry || seen_entries.contains(entry) {
+    if *entry <= state.landing.handled_entry || seen_entries.contains(entry) {
         return;
     }
     match st.as_str() {
         "landed" | "noop" => {
-            state.handled_entry = state.handled_entry.max(*entry);
+            state.landing.handled_entry = state.landing.handled_entry.max(*entry);
             if st == "landed" {
                 clear_landing_failures(state);
             }
@@ -517,14 +522,14 @@ fn reconcile_queue_from_look(
         }
         "rejected" | "canceled" => {
             let (_, reason_code, reason_text, entry_main) = fetch_entry_outcome(aigit, *entry);
-            state.handled_entry = state.handled_entry.max(*entry);
+            state.landing.handled_entry = state.landing.handled_entry.max(*entry);
             state.withdraw(CORE, &queue_alarm_key(*entry));
             let recovered_req = Request {
                 entry: *entry,
                 version: version.clone(),
                 signal: String::new(),
                 at: now(),
-                files: state.batch.clone(),
+                files: state.landing.batch.clone(),
             };
             let main_ref = entry_main
                 .as_deref()
@@ -548,6 +553,7 @@ fn reconcile_queue_from_look(
 /// state.
 fn clear_finished_queue_alarms(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
     let extras: Vec<(String, i64)> = state
+        .inbox
         .words
         .iter()
         .filter(|w| w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX))
@@ -557,7 +563,7 @@ fn clear_finished_queue_alarms(state: &mut DirState, aigit: &Aigit, look: Option
                 .strip_prefix(QUEUE_ALARM_PREFIX)?
                 .parse::<i64>()
                 .ok()?;
-            (!state.requests.iter().any(|r| r.entry == id)).then(|| (w.key.clone(), id))
+            (!state.landing.requests.iter().any(|r| r.entry == id)).then(|| (w.key.clone(), id))
         })
         .collect();
     for (key, id) in extras {

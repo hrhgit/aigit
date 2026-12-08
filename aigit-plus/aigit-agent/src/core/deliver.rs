@@ -23,12 +23,12 @@ use std::path::Path;
 /// Bring what is to be said up to date with the directory as it is now.
 pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) {
     if look.main.is_some() {
-        state.main = look.main.clone();
+        state.repo.main = look.main.clone();
     }
     conflict::track_main(state, look);
     caught_up(state, place, look);
     timing::results(state, aigit, Some(look));
-    state.stirred = None;
+    state.inbox.stirred = None;
 }
 
 /// Fetch `aigit status` for a stirred directory without holding a directory state lock.
@@ -59,7 +59,7 @@ pub fn compose<'a>(
 }
 
 fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
-    if word.stale_since.is_none() {
+    if word.stale_since().is_none() {
         return "";
     }
     words::maybe_stale(word, state.behind_files(word), state.behind_main(word))
@@ -102,9 +102,9 @@ pub fn say_read(
     );
     let at = now();
     let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
-    for i in 0..state.words.len() {
-        let w = &state.words[i];
-        if w.done() || !state.hears(agent, w.owner.as_deref()) {
+    for i in 0..state.inbox.words.len() {
+        let w = &state.inbox.words[i];
+        if w.done() || w.is_waking(at) || !state.hears(agent, w.owner.as_deref()) {
             continue;
         }
         let hit_changed: Vec<String> = w
@@ -128,23 +128,26 @@ pub fn say_read(
                 .cloned()
                 .collect();
             if !cleared.is_empty() {
-                let w = &mut state.words[i];
+                let w = &mut state.inbox.words[i];
                 for p in cleared {
                     w.told.push(p.clone());
                     w.due.retain(|d| d != &p);
                 }
             }
         }
-        if hit_changed.is_empty() && state.words[i].due.is_empty() {
+        if hit_changed.is_empty() && state.inbox.words[i].due.is_empty() {
             continue;
         }
         if !hit_changed.is_empty() {
             // Triggered by this step: what it recorded is what must be confirmed.
-            state.words[i].due_tree = state.version_tree.clone();
+            let tree = state.repo.version_tree.clone();
+            if state.inbox.words[i].premise.is_some() || tree.is_some() {
+                state.inbox.words[i].set_due_tree(tree);
+            }
         }
         let held = state.unconfirmed(i, wait, at);
-        let suffix = stale_suffix(state, &state.words[i]);
-        let w = &mut state.words[i];
+        let suffix = stale_suffix(state, &state.inbox.words[i]);
+        let w = &mut state.inbox.words[i];
         w.owner.get_or_insert_with(|| agent.to_string());
         if !carry || held {
             queue_due(w, hit_changed);
@@ -159,7 +162,7 @@ pub fn say_read(
     }
     let message = compose(
         said.iter()
-            .map(|(i, files, suffix)| (&state.words[*i], files.as_slice(), *suffix)),
+            .map(|(i, files, suffix)| (&state.inbox.words[*i], files.as_slice(), *suffix)),
     );
     state.tidy();
     if message.is_empty() {
@@ -180,7 +183,7 @@ fn queue_due(w: &mut Word, hit_changed: Vec<String>) {
 
 fn take_due(w: &mut Word, hit_changed: Vec<String>) -> Vec<String> {
     let due = std::mem::take(&mut w.due);
-    w.due_tree = None;
+    w.set_due_tree(None);
     let mut mentioned = Vec::new();
     for p in hit_changed.into_iter().chain(due) {
         if !w.told.contains(&p) {
@@ -193,8 +196,9 @@ fn take_due(w: &mut Word, hit_changed: Vec<String>) -> Vec<String> {
 }
 
 /// Pick the unsaid todos owned by `mine` that are not waiting for their
-/// teller to confirm them (see `premise.rs`), and render them into one
-/// message. Shared by turn-end handover and waking an idle session.
+/// teller to confirm them (see `premise.rs`) and not currently in-flight to a
+/// host wake call, and render them into one message. Shared by turn-end
+/// handover and waking an idle session.
 pub fn pick_todos(
     state: &mut DirState,
     mine: impl Fn(Option<&str>) -> bool,
@@ -204,16 +208,16 @@ pub fn pick_todos(
     let unsaid = state.unsaid_todos(mine);
     let picked: Vec<usize> = unsaid
         .into_iter()
-        .filter(|&i| !state.unconfirmed(i, wait, at))
+        .filter(|&i| !state.inbox.words[i].is_waking(at) && !state.unconfirmed(i, wait, at))
         .collect();
     if picked.is_empty() {
         return None;
     }
     let text = compose(picked.iter().map(|&i| {
         (
-            &state.words[i],
+            &state.inbox.words[i],
             [].as_slice(),
-            stale_suffix(state, &state.words[i]),
+            stale_suffix(state, &state.inbox.words[i]),
         )
     }))
     .text();
@@ -234,7 +238,7 @@ pub struct PickedWord {
 pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
     indices
         .iter()
-        .filter_map(|&i| state.words.get(i))
+        .filter_map(|&i| state.inbox.words.get(i))
         .map(|w| PickedWord {
             from: w.from.clone(),
             key: w.key.clone(),
@@ -244,10 +248,30 @@ pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
         .collect()
 }
 
+/// Mark `indices` as currently in-flight for an external wake call until `until`.
+pub fn mark_waking(state: &mut DirState, indices: &[usize], until: u64) {
+    for &i in indices {
+        if let Some(w) = state.inbox.words.get_mut(i) {
+            w.waking_until = Some(until);
+        }
+    }
+}
+
+/// Clear in-flight wake leases on words matching `picked`.
+pub fn clear_waking(state: &mut DirState, picked: &[PickedWord]) {
+    for item in picked {
+        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
+            w.from == item.from && w.key == item.key && w.text == item.text && w.paths == item.paths
+        }) {
+            w.waking_until = None;
+        }
+    }
+}
+
 /// Mark the picked todos as handed over and drop finished non-kept words.
 pub fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
     for &i in picked {
-        state.words[i].finish(at);
+        state.inbox.words[i].finish(at);
     }
     state.tidy();
 }
@@ -256,7 +280,7 @@ pub fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
 /// If a word was replaced with new text/paths or cleared meanwhile, it is left alone.
 pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
     for item in picked {
-        if let Some(w) = state.words.iter_mut().find(|w| {
+        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
             w.from == item.from
                 && w.key == item.key
                 && w.text == item.text
@@ -300,7 +324,7 @@ pub fn hand_over(
 mod tests {
     use super::*;
     use crate::contract::{Moment, Output};
-    use crate::core::word::{CORE, MAIN};
+    use crate::core::word::{CORE, MAIN, PerFile};
     use serde_json::{Value, json};
 
     struct StubHost {
@@ -375,7 +399,10 @@ mod tests {
             paths.clone(),
             super::super::words::fill_at(template, &paths, &Default::default()),
         );
-        w.per_file = Some(template.into());
+        w.per_file = Some(PerFile {
+            template: template.into(),
+            spots: Default::default(),
+        });
         s.put(w, false);
 
         // First call cannot carry: queues a.rs as due.
@@ -429,7 +456,10 @@ mod tests {
             words::caught_up(&paths, &Default::default()),
         );
         w.read_clears = true;
-        w.per_file = Some(words::CAUGHT_UP_TEMPLATE.into());
+        w.per_file = Some(PerFile {
+            template: words::CAUGHT_UP_TEMPLATE.into(),
+            spots: Default::default(),
+        });
         s.put(w, false);
         let other = Word::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
         s.put(other, false);
@@ -512,25 +542,28 @@ mod tests {
     #[test]
     fn maybe_stale_distinguishes_files_main_and_both_premises() {
         let mut s = DirState::fresh("/w");
-        s.version_tree = Some("t1".into());
-        s.main = Some("m1".into());
+        s.repo.version_tree = Some("t1".into());
+        s.repo.main = Some("m1".into());
         let mut w = Word::new(TELL, "k", true, vec![], "请修".into());
-        w.version = Some("v1".into());
-        w.version_tree = Some("t1".into());
-        w.main = Some("m1".into());
-        w.stale_since = Some(10);
-        s.words.push(w);
+        {
+            let p = w.premise_mut();
+            p.version = Some("v1".into());
+            p.version_tree = Some("t1".into());
+            p.main = Some("m1".into());
+            p.stale_since = Some(10);
+        }
+        s.inbox.words.push(w);
 
         // Only main moved on: must say main moved, not files.
-        s.main = Some("m2".into());
-        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE_MAIN);
+        s.repo.main = Some("m2".into());
+        assert_eq!(stale_suffix(&s, &s.inbox.words[0]), words::MAYBE_STALE_MAIN);
 
         // Both files and main moved on: must mention both.
-        s.version_tree = Some("t2".into());
-        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE_BOTH);
+        s.repo.version_tree = Some("t2".into());
+        assert_eq!(stale_suffix(&s, &s.inbox.words[0]), words::MAYBE_STALE_BOTH);
 
         // Only files moved on: must say files moved.
-        s.main = Some("m1".into());
-        assert_eq!(stale_suffix(&s, &s.words[0]), words::MAYBE_STALE);
+        s.repo.main = Some("m1".into());
+        assert_eq!(stale_suffix(&s, &s.inbox.words[0]), words::MAYBE_STALE);
     }
 }

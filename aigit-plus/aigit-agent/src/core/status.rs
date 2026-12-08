@@ -78,31 +78,27 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`.
 fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
-    if !s.words.iter().any(|w| !w.done()) {
+    if !s.inbox.words.iter().any(|w| !w.done()) {
         return Vec::new();
     }
-    let dormant_caught_up = s.session_ended.is_some()
-        || (s.idle.is_some()
-            && s.batch.is_empty()
-            && s.requests.is_empty()
-            && s.main_conflict.is_none());
+    let dormant_caught_up = s.session.ended.is_some()
+        || (s.session.idle.is_some()
+            && !s.has_unlanded_work()
+            && s.landing.batch.is_empty()
+            && s.landing.requests.is_empty()
+            && s.repo.main_conflict.is_none());
     let t = now();
-    let wait = if s.words.iter().any(|w| s.awaits(w)) {
+    let wait = if s.inbox.words.iter().any(|w| s.awaits(w)) {
         config().wait
     } else {
         Default::default()
     };
-    // Asking notes when a wait starts: on a copy, nothing is written.
-    let mut probe = s.clone();
-    (0..s.words.len())
-        .filter(|&i| {
-            let w = &s.words[i];
-            !w.done() && !(dormant_caught_up && w.from == CORE && w.key == CAUGHT_UP)
-        })
-        .map(|i| {
-            let w = &s.words[i];
-            let unconfirmed = probe.unconfirmed(i, wait, t);
-            let reason = if unconfirmed {
+    s.inbox
+        .words
+        .iter()
+        .filter(|w| !w.done() && !(dormant_caught_up && w.from == CORE && w.key == CAUGHT_UP))
+        .map(|w| {
+            let reason = if s.is_unconfirmed(w, wait, t) {
                 "unconfirmed"
             } else {
                 "waiting"
@@ -117,9 +113,9 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
                 "since": w.since,
                 "from": w.from,
                 "owner": w.owner,
-                "version": w.version,
-                "main": w.main,
-                "checking": w.checking,
+                "version": w.version(),
+                "main": w.main(),
+                "checking": w.checking(),
             })
         })
         .collect()
@@ -128,15 +124,16 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
 /// Alarms kept in the state, and those that hold now.
 fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) -> Vec<Value> {
     let mut out: Vec<Value> = s
+        .inbox
         .alarms
         .iter()
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
         .collect();
     let unfinished = held.iter().any(|p| p["todo"] == true)
-        || !s.batch.is_empty()
-        || !s.requests.is_empty()
-        || s.main_conflict.is_some();
-    if let Some(ended) = s.session_ended
+        || !s.landing.batch.is_empty()
+        || !s.landing.requests.is_empty()
+        || s.repo.main_conflict.is_some();
+    if let Some(ended) = s.session.ended
         && unfinished
     {
         out.push(
@@ -153,7 +150,9 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
     if let Some(since) = oldest {
         let t = now();
         let alarm_after = config().alarm_after;
-        if t.saturating_sub(since) >= alarm_after && t.saturating_sub(s.last_hook) >= alarm_after {
+        if t.saturating_sub(since) >= alarm_after
+            && t.saturating_sub(s.session.last_hook) >= alarm_after
+        {
             let text = words::alarm_waiting(t - since);
             out.push(json!({"kind": "waiting", "text": text, "since": since}));
         }
@@ -169,15 +168,18 @@ fn dir_json<'a>(
     let held = held(s, config);
     let alarms = alarms(s, &held, config);
     let conflict = s
+        .repo
         .main_conflict
         .as_ref()
         .map(|c| json!({"paths": c.paths, "count": c.count, "since": c.since}));
     let landing: Vec<Value> = s
+        .landing
         .requests
         .iter()
         .map(|r| json!({"entry": r.entry, "version": r.version, "signal": r.signal, "at": r.at}))
         .collect();
     let woken = s
+        .session
         .woken
         .as_ref()
         .map(|w| json!({"at": w.at, "ok": w.ok, "why": w.why}));
@@ -192,14 +194,14 @@ fn dir_json<'a>(
     };
     json!({
         "dir": s.dir,
-        "session": s.session,
-        "session_ended": s.session_ended,
-        "last_hook": s.last_hook,
-        "idle": s.idle,
+        "session": s.session.id,
+        "session_ended": s.session.ended,
+        "last_hook": s.session.last_hook,
+        "idle": s.session.idle,
         "woken": woken,
         "held": held,
         "alarms": alarms,
-        "blocked": s.blocked,
+        "blocked": s.repo.blocked,
         "main_conflict": conflict,
         "landing": landing,
         "recovered": s.recovered,

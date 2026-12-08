@@ -34,7 +34,7 @@ fn own_command_after_main_came_in_does_not_tell_mains_files() {
     assert!(said.is_empty(), "{said}");
     let state = scene.state("b");
     assert_eq!(
-        state["last_files"],
+        state["session"]["last_files"],
         serde_json::json!(["src/lib.rs"]),
         "{state}"
     );

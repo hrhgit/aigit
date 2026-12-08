@@ -43,7 +43,7 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         return Ok(false);
     }
     let file = path(data, &state.dir);
-    let session = state.session.as_deref().unwrap_or("");
+    let session = state.session.id.as_deref().unwrap_or("");
     let header = format!("{HEADER}{}\n", session.replace(['\n', '\r'], " "));
     let mut text = String::new();
     for p in &paths {
@@ -52,11 +52,11 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
     }
     if first_line(&file)?.as_deref() != header.strip_suffix('\n') {
         write_whole(&file, &format!("{header}{text}"))?;
-        state.read_log = (header.len() + text.len()) as u64;
+        state.session.read_log = (header.len() + text.len()) as u64;
         return Ok(true);
     }
     let size = append(&file, &text)?;
-    if size <= SMALL.max(state.read_log * 2) {
+    if size <= SMALL.max(state.session.read_log * 2) {
         return Ok(false);
     }
     let read = load_file(&file)?;
@@ -66,7 +66,7 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         whole.push('\n');
     }
     write_whole(&file, &whole)?;
-    state.read_log = whole.len() as u64;
+    state.session.read_log = whole.len() as u64;
     Ok(true)
 }
 

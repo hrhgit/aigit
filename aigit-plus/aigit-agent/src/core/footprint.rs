@@ -147,7 +147,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     dirs.iter()
         .zip(dir_changes)
         .map(|(s, change)| Footprint {
-            read: readlog::load(&data, &s.dir, s.session.as_deref()),
+            read: readlog::load(&data, &s.dir, s.session.id.as_deref()),
             wrote: match change {
                 Err(e) => Err(e),
                 Ok(None) => Ok(Vec::new()),

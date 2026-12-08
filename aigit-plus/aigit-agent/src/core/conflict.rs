@@ -29,7 +29,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
     paths.sort();
     paths.dedup();
     if paths.is_empty() {
-        state.main_conflict = None;
+        state.repo.main_conflict = None;
         state.clear_alarm("conflict");
         state.withdraw(CORE, FIRST);
         state.withdraw(CORE, AGAIN);
@@ -37,7 +37,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
     }
     let text = words::main_conflict(&paths);
     let first = Word::new(CORE, FIRST, true, paths.clone(), text);
-    match &mut state.main_conflict {
+    match &mut state.repo.main_conflict {
         // The same conflict, maybe with fewer files: what is held names the
         // files as they are now; what was said of them stays said.
         Some(known) if paths.iter().all(|p| known.paths.contains(p)) => {
@@ -50,7 +50,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
             }
         }
         _ => {
-            state.main_conflict = Some(MainConflict {
+            state.repo.main_conflict = Some(MainConflict {
                 paths,
                 since: now(),
                 ..MainConflict::default()
@@ -66,7 +66,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
 /// The end of the main agent's turn with the conflict still there: ask
 /// for the merge, unless the first word, not said yet, asks for it already.
 pub fn at_turn_end(state: &mut DirState) {
-    if state.main_conflict.is_none() {
+    if state.repo.main_conflict.is_none() {
         return;
     }
     let first_waits = state
@@ -79,7 +79,7 @@ pub fn at_turn_end(state: &mut DirState) {
 
 /// The reminder: a todo with no files, for the end of the turn.
 fn again(state: &mut DirState) {
-    let Some(conflict) = &state.main_conflict else {
+    let Some(conflict) = &state.repo.main_conflict else {
         return;
     };
     let text = words::main_conflict_again(&conflict.paths);
@@ -91,12 +91,12 @@ fn again(state: &mut DirState) {
 /// A landing moment while there is a conflict with main: no landing; count
 /// it, nothing is said. Returns whether landing is blocked.
 pub fn blocked(state: &mut DirState) -> bool {
-    let Some(conflict) = state.main_conflict.as_mut() else {
+    let Some(conflict) = state.repo.main_conflict.as_mut() else {
         return false;
     };
     conflict.count += 1;
     let (paths, count) = (conflict.paths.clone(), conflict.count);
-    state.blocked += 1;
+    state.repo.blocked += 1;
     if count >= 3 {
         state.raise("conflict", words::alarm_conflict(&paths, count));
     }
@@ -113,6 +113,7 @@ pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String])
         .map(|(w, _)| format!("peer:{w}"))
         .collect();
     state
+        .inbox
         .words
         .retain(|w| w.from != CORE || !w.key.starts_with("peer:") || keep.contains(&w.key));
     let Some(own) = look.change.clone() else {
@@ -146,7 +147,7 @@ fn started_later(state: &mut DirState, aigit: &Aigit, own: &str, other: &str) ->
 
 /// The number of a change's `opened` event: the order changes started in.
 fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
-    if let Some(seq) = state.opened.get(change) {
+    if let Some(seq) = state.repo.opened.get(change) {
         return Some(*seq);
     }
     let out = aigit
@@ -154,8 +155,9 @@ fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
         .ok()?;
     let first = out["events"].as_array()?.first()?;
     let seq = (first["kind"] == "opened").then(|| first["seq"].as_i64())??;
-    while state.opened.len() >= 64 {
+    while state.repo.opened.len() >= 64 {
         let Some(oldest) = state
+            .repo
             .opened
             .iter()
             .min_by_key(|(_, seq)| **seq)
@@ -163,8 +165,8 @@ fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
         else {
             break;
         };
-        state.opened.remove(&oldest);
+        state.repo.opened.remove(&oldest);
     }
-    state.opened.insert(change.to_string(), seq);
+    state.repo.opened.insert(change.to_string(), seq);
     Some(seq)
 }

@@ -52,7 +52,7 @@ fn main_stays_out_while_a_background_command_runs() {
     let scene = Scene::new("bg-hold", &["a", "b", "c"]);
     scene.session_start("a", "sa");
     background(&scene, "a", "sa", "cargo bench");
-    assert!(scene.state("a")["background"].is_u64());
+    assert!(scene.state("a")["session"]["background"]["since"].is_u64());
     assert!(held(&scene, "a"), "held as soon as the hook returns");
     assert!(!b_lands_and_a_follows(&scene, "b1\n"));
     // The turn ends with the command still running: still held.
@@ -61,7 +61,7 @@ fn main_stays_out_while_a_background_command_runs() {
     assert!(!b_lands_and_a_follows(&scene, "b2\n"));
     // Nothing runs any more at the next end: let go; main comes in again.
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    assert!(scene.state("a")["background"].is_null());
+    assert!(scene.state("a")["session"]["background"].is_null());
     wait_for("let go", || !held(&scene, "a"));
     assert!(b_lands_and_a_follows(&scene, "b3\n"));
 }
@@ -100,7 +100,7 @@ fn a_foreground_command_holds_nothing() {
     let scene = Scene::new("bg-none", &["a"]);
     scene.session_start("a", "sa");
     scene.bash("a", "sa", "cargo test");
-    assert!(scene.state("a")["background"].is_null());
+    assert!(scene.state("a")["session"]["background"].is_null());
     assert!(!held(&scene, "a"));
 }
 
@@ -258,7 +258,7 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     pre_bg["tool_name"] = json!("Bash");
     pre_bg["tool_input"] = json!({"command": "cargo test", "run_in_background": true});
     assert!(scene.hook(&pre_bg).is_null());
-    assert!(scene.state("a")["background"].is_u64());
+    assert!(scene.state("a")["session"]["background"]["since"].is_u64());
     assert!(
         held(&scene, "a"),
         "hold must be active right after PreToolUse"
