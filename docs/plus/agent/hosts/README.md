@@ -10,16 +10,16 @@
 | `Host::can_reply` 接收完整 `&HookEvent`，`TurnEnd` 增加 `can_continue` | Claude `StopFailure`、Codex `Interrupt` 和 dsh 事后的 `turn/end` 与正常 `Stop` 同属回合结束，但不能续行。回复能力必须按具体 hook 判断。 |
 | `HookEvent` 保存规范化的 `hook_name` 与可选 `subagent` | 有的宿主只在命令行参数里给 hook 名，有的把子 agent 工具调用混在父会话事件中。核心使用统一字段，无需依赖宿主原始 JSON。 |
 | 增加 `Host::noop`，主程序在解析错误或未使用事件时调用 | agy 要求 hook 输出合法 JSON 对象，`PreToolUse` 还需要 `decision`。其他宿主默认可静默退出。 |
-| `TurnEnd.settled` 改为 `Option<bool>`，并区分 `background: Option<bool>` 与 `failed: bool` | `settled` 中 `true` 表示确认无后台工作且没有错误或打断，`false` 表示有明确未完成证据，`null` 表示宿主信息不足。`background` 单独表示宿主是否报告后台仍在运行（供核心决定是否提示并配合 `hold`），`failed` 单独表示回合因报错/上限/打断结束（只记版本，不落地、不续行）。 |
+| `TurnEnd` 收为正交的 `outcome`（`normal`/`failed`/`unknown`）与 `background: Option<bool>`，由 `TurnEnd::settled()` 统一推导 | 四个宿主各自只报回合本身是否正常停下（`outcome`）以及后台任务是否仍在运行（`background`），不再重复手写推导逻辑。`settled()` 返 `Some(true)` 表示正常停下且确认无后台工作，`Some(false)` 表示回合失败/打断或有后台在跑，`None` 表示任一项未知且无明确未完成证据。 |
 | Codex 与 dsh 共用 `apply_patch` 路径提取 | 两家使用相同补丁头格式，共用解析可保持路径、移动两端与空补丁语义一致。 |
 
-`HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd.can_continue` 有 serde 默认值，以便读取旧版事件日志。`settled` 序列化为 JSON `true`、`false` 或 `null`，旧事件日志中缺少该字段时按 `null` 读取。
+`HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd` 各字段均有 serde 默认值，缺少时按 `outcome: unknown`、`background: null`、`can_continue: false`、`continued: false` 读取（`settled()` 为 `None`）。
 
-## `TurnEnd.settled` 三档来源
+## `TurnEnd::settled()` 三档来源
 
-| 宿主 | 确认结束 `true` | 确认未结束 `false` | 未知 `null` |
+| 宿主 | 确认结束 `Some(true)` | 确认未结束 `Some(false)` | 未知 `None` |
 |---|---|---|---|
-| Claude Code | `Stop.background_tasks` 是空数组。 | `Stop.background_tasks` 非空，或 hook 是 `StopFailure`。 | `background_tasks` 缺失或为 `null`。 |
+| Claude Code | `Stop.background_tasks` 是空数组且无报错/中断标志。 | `Stop.background_tasks` 非空，或 `StopFailure`，或 `Stop` 带非空 `error`/`is_error`/`interrupted`/`aborted`/异常 `stop_reason`。 | `background_tasks` 缺失或为 `null` 且无报错/中断标志。 |
 | Codex | 载荷明确给出完整空闲证据，例如空 `background_tasks`、`fully_idle: true` / `fullyIdle: true`，或 `has_background_tasks: false` / `has_background_work: false`。 | `Interrupt`、明确错误或打断字段、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空后台任务清单或正数活动计数。 | 标准 Codex `Stop` schema 没有后台活动清单，普通 `Stop` 返回 `null`。此前 `PostToolUse` 的 `tool.background` 事件可由核心与后续事件合并判断。 |
 | agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且没有非空 `error`。 | 非空且非 `NO_TOOL_CALL` 的结束原因、`fullyIdle == false` 或非空 `error`。 | 结束原因或 `fullyIdle` 缺失 / 空 / `null`，且没有其它明确未完成证据。 |
 | dsh | `stop_reason` / `reason` 为 `completed`，`active_jobs == 0`、`active_subagents == 0`，且没有非空 `error` 或其它未完成证据。 | 已知非完成原因、`aborted == true`、`has_background_work == true`、任一活动计数大于零或非空 `error`。 | 原因或任一活动计数缺失、原因不认识，且没有明确未完成证据。 |
