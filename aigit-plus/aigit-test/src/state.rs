@@ -4,7 +4,6 @@
 use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
-use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::fs::{self, File, TryLockError};
@@ -548,10 +547,9 @@ fn schema_mark() -> i64 {
 fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL;")?;
-    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
     let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if mark != schema_mark() {
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 64;")?;
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::readset::SCHEMA)?;
         conn.execute_batch(crate::coverage::SCHEMA)?;
