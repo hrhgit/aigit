@@ -80,9 +80,10 @@ def exclude_file():
 
 
 def install():
-    named = git("config", "--get-all", "aigit.onEvent").stdout.split()
-    if NAME not in named:
-        git("config", "--add", "aigit.onEvent", NAME)
+    res = aigit("plugin", "add", NAME, "--on-event")
+    if not res.get("ok"):
+        print("aigit-tell：" + (res.get("message") or "登记失败"), file=sys.stderr)
+        return 1
     # The note is not part of anyone's change: git, and so aigit, leaves it out.
     path = exclude_file()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -95,7 +96,10 @@ def install():
 
 
 def uninstall():
-    git("config", "--unset-all", "aigit.onEvent", f"^{NAME}$")
+    res = aigit("plugin", "remove", NAME, "--on-event")
+    if not res.get("ok"):
+        print("aigit-tell：" + (res.get("message") or "撤掉登记失败"), file=sys.stderr)
+        return 1
     for d in aigit("dirs").get("dirs", []):
         note = os.path.join(d["dir"], NOTE)
         if os.path.exists(note):
