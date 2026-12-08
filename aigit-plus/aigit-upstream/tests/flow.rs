@@ -165,8 +165,9 @@ fn not_being_last_in_pre_land_is_an_alarm() {
 // 本机原位换掉还在排队的版本：清掉旧 server_entry 并取消服务器上的旧排队项，旧版绝不能落地。
 #[test]
 fn in_place_replacement_cancels_superseded_server_entry() {
-    // 场景 A：v1 送上服务器后被 v2 原位替换，v2 又被 v3 盖过（v2 本机被拒）-> v1 必须被取消且不落地。
-    let w = World::new("replace-denied");
+    // 场景 A：v1 送上服务器后被 v2 原位替换，随后又改出 v3：
+    // v1 必须被取消且不落地；v2（中间版本）按精确版本落地语义照常送上去并落地，同时 v3 仍是最新一版。
+    let w = World::new("replace-intermediate");
     let a = w.machine("alpha");
     let v1 = w.edit(&a, "f0.txt", 1, "v1")["published"]
         .as_str()
@@ -178,21 +179,39 @@ fn in_place_replacement_cancels_superseded_server_entry() {
     assert_eq!(q1["entries"].as_array().unwrap().len(), 1);
     let s1 = q1["entries"][0]["entry"].as_i64().unwrap();
 
-    // 原位换成 v2（再跑 pre-land），随后又改出 v3 让 v2 在 send_requests 时被拒。
-    w.edit(&a, "f0.txt", 1, "v2");
+    // 原位换成 v2（再跑 pre-land），随后又改出 v3。
+    let v2 = w.edit(&a, "f0.txt", 1, "v2")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
     land(&w, &a);
     let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
     let req = local_state.requests(&["new"]).unwrap();
     assert_eq!(req.len(), 1);
     assert_eq!(req[0].server_entry, None, "换版后必须清掉旧 server_entry");
 
-    w.edit(&a, "f0.txt", 1, "v3");
+    let v3 = w.edit(&a, "f0.txt", 1, "v3")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = w.change(&a);
     w.sync(&a);
     w.server_queue_run();
+    let landings = w.server_landings();
     assert!(
-        w.server_landings().is_empty(),
-        "旧版 v1 ({v1}) 被换掉后绝不能落地：{:?}",
-        w.server_landings()
+        !landings.contains(&v1),
+        "旧版 v1 ({v1}) 被换掉后绝不能落地：{landings:?}"
+    );
+    assert_eq!(
+        landings,
+        vec![v2],
+        "中间版本 v2 应按精确版本落地：{landings:?}"
+    );
+    let shown = w.ok(&w.server, &["show", &change]);
+    assert_eq!(
+        shown["version"]["commit"],
+        v3.as_str(),
+        "服务器最新版应仍是 v3：{shown}"
     );
     let q2 = w.ok(&w.server, &["queue", "ls", "--all"]);
     let e1 = q2["entries"]
@@ -202,6 +221,20 @@ fn in_place_replacement_cancels_superseded_server_entry() {
         .find(|e| e["entry"] == s1)
         .unwrap();
     assert_eq!(e1["state"], "canceled", "服务器上的旧排队项必须取消：{q2}");
+
+    // 场景 A2：v1 送上服务器后被 v2 原位替换，随后本机取消 v2（v2 不再入队）-> v1 仍必须被取消且不落地。
+    let w = World::new("replace-canceled");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "v1");
+    land(&w, &a);
+    w.sync(&a);
+    w.edit(&a, "f0.txt", 1, "v2");
+    land(&w, &a);
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.sync(&a);
+    w.server_queue_run();
+    assert!(w.server_landings().is_empty(), "v1 取消后绝不能落地");
 
     // 场景 B：v1 送上服务器后被 v2 原位替换并正常同步 -> v1 取消，只有 v2 落地。
     let w = World::new("replace-land");

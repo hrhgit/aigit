@@ -41,7 +41,32 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     Ok(true)
 }
 
-/// 读服务器的事件：别的机器的改动有了新版本或关了，记下来等着拿。
+/// 新机器首次同步：不从事件 0 翻完历史所有已关闭改动，只按服务器此刻仍开着的改动
+/// （`{"op":"changes","all":false}`）记进 `down_dirty`，并把 `SERVER_SEQ` 置到 `last_event`；
+/// 之后的 `down::scan` 会补齐 `last_event` 之后的新事件。
+pub fn bootstrap_open(m: &mut Machine, link: &mut dyn Link, last_event: i64) -> Result<()> {
+    if last_event <= 0 {
+        return m.state.set_meta(SERVER_SEQ, "0");
+    }
+    let me = m.machine_id()?;
+    let said = link.call(json!({"op": "changes", "all": false}))?;
+    let got = crate::machine::checked(said)?;
+    let mut dirty = vec![];
+    for c in got["changes"].as_array().into_iter().flatten() {
+        let Some(id) = c["id"].as_str() else {
+            continue;
+        };
+        let by = c["who"]["machine_id"].as_str();
+        if me.is_some() && by == me.as_deref() {
+            continue;
+        }
+        dirty.push(id.to_string());
+    }
+    m.state
+        .note_dirty("down_dirty", &dirty, SERVER_SEQ, last_event)
+}
+
+/// 读服务器的事件：别的机器的改动有了新版本、关了或被撤回重开，记下来等着拿。
 pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     let me = m.machine_id()?;
     for _ in 0..100 {
@@ -51,20 +76,28 @@ pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         let events = got["events"].as_array().cloned().unwrap_or_default();
         let next = got["next"].as_i64().unwrap_or(since);
         let mut dirty = vec![];
+        let mut reopened = vec![];
         for e in &events {
             let Some(change) = e["change"].as_str() else {
                 continue;
             };
-            if !matches!(e["kind"].as_str(), Some("version" | "closed" | "opened")) {
+            let kind = e["kind"].as_str().unwrap_or("");
+            if !matches!(kind, "version" | "closed" | "opened" | "reverted") {
                 continue;
             }
             let by = e["data"]["who"]["machine_id"].as_str();
             if me.is_some() && by == me.as_deref() {
                 continue;
             }
-            dirty.push(change.to_string());
+            if kind == "reverted" {
+                let seq = e["seq"].as_i64().unwrap_or(next);
+                reopened.push((change.to_string(), seq));
+            } else {
+                dirty.push(change.to_string());
+            }
         }
-        m.state.note_dirty("down_dirty", &dirty, SERVER_SEQ, next)?;
+        m.state
+            .note_dirty_reopened("down_dirty", &dirty, &reopened, SERVER_SEQ, next)?;
         if events.len() < 1000 {
             break;
         }
@@ -121,9 +154,14 @@ fn taken_ref(change: &str) -> String {
     format!("refs/aigit/upstream/v/{change}")
 }
 
-/// 要拿的那一版：比上次拿到的新时。
+/// 要拿的那一版：比上次拿到的新时；从未拿进过且服务器上已经关闭的历史改动直接跳过。
 fn to_take(m: &Machine, change: &str, shown: &Value) -> Result<Option<String>> {
-    let (had_version, had_seq, _) = m.state.imported(change)?.unwrap_or_default();
+    let had = m.state.imported(change)?;
+    let state = shown["change"]["state"].as_str().unwrap_or("open");
+    if had.is_none() && state != "open" {
+        return Ok(None);
+    }
+    let (had_version, had_seq, _) = had.unwrap_or_default();
     let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
     Ok(shown["version"]["commit"]
         .as_str()
@@ -160,7 +198,11 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
         let _ = m.run.git(&["update-ref", "-d", &tmp]);
     }
     let state = shown["change"]["state"].as_str().unwrap_or("open");
-    if state != "open" && !had_closed && (added || had.is_some()) {
+    if state == "open" && had_closed {
+        let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
+        m.state.set_imported(change, &v, s, false)?;
+    } else if state != "open" && (added || had.is_some()) {
+        // 幂等关闭：即使缓存里曾记过 closed=1（之后经主干撤回重开），也确保本机中心关闭它。
         let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
         m.local(json!({"op": "close", "change": change, "reason": reason}))?;
         let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
@@ -203,6 +245,9 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
             m.state.mail_reported(mail.id)?;
         }
     }
+    let _ = m
+        .state
+        .prune_mail(aigit_plugin_kit::now() - crate::local::MAIL_KEEP_SECS);
     Ok(count)
 }
 

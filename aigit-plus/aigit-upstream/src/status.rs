@@ -20,7 +20,15 @@ pub fn collect(git: &Git) -> Result<Value> {
         .map(|(kind, text, since)| json!({"kind": kind, "text": text, "since": since}))
         .collect();
     let requests: Vec<Value> = state
-        .requests(&["new", "sending", "sent", "settling", "denied"])?
+        .requests(&[
+            "new",
+            "sending",
+            "sent",
+            "settling",
+            "noop",
+            "canceling",
+            "denied",
+        ])?
         .into_iter()
         .map(|r| {
             json!({"entry": r.entry, "change": r.change, "version": r.version, "state": r.state,
@@ -129,6 +137,8 @@ pub fn render(v: &Value) -> String {
             Some("sending") => "送过、还没收到服务器的回答",
             Some("sent") => "在服务器上排队",
             Some("settling") => "服务器已落，等本机收尾",
+            Some("noop") => "服务器判定没有改动，等本机结束",
+            Some("canceling") => "服务器已取消，等本机取消",
             _ => "服务器没落，等本机退回",
         };
         out.push(format!("落地请求 {}：{state}", r["entry"]));

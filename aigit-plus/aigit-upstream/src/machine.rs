@@ -90,6 +90,7 @@ impl Machine {
         // 只看本机的配置，断网时也看。
         self.check_installed()?;
         let mut report = Report::default();
+        let first_sync = self.state.meta(SERVER_SEQ)?.is_none();
         let since = self.state.seq(SERVER_SEQ)?;
         let id = self.machine_id()?.unwrap_or_default();
         let hello = link.call(json!({"op": "hello", "machine": id, "since": since}))?;
@@ -106,9 +107,13 @@ impl Machine {
         self.state.clear_alarm("protocol")?;
         self.server_main = hello["main"].as_str().map(String::from);
         self.check_merge_rules(&hello)?;
-        // 读事件的位置只是个记号：往下拿的东西都从服务器现在的状态重新拿。服务器
-        // 的事件从头来过了（位置比它最后一个还大），就从头读。
-        if hello["last_event"]
+        // 新机首次同步只按 `changes(all=false)` 拿仍开着的改动，跳过历史所有已关闭改动；
+        // 之后若服务器事件从头来过（位置比它最后一个还大），从 0 重读。
+        if first_sync {
+            if let Some(last) = hello["last_event"].as_i64() {
+                down::bootstrap_open(self, link, last)?;
+            }
+        } else if hello["last_event"]
             .as_i64()
             .is_some_and(|last| last < since)
         {
@@ -116,6 +121,7 @@ impl Machine {
         }
         // 推下来的只当成“该去看看了”，下面照样按序号去读。
         link.pushes();
+        up::recover_waiting(self)?;
         up::main(self, link)?;
         up::scan(self)?;
         report.sent_versions += up::send_changes(self, link, &mut report)?;

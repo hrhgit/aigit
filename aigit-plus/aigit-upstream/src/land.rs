@@ -66,6 +66,11 @@ pub fn pre_land(git: &Git, input: &Value) -> Result<Decision> {
             state.move_request(entry, version, "denied", "told", None, &r.reason)?;
             Ok(Decision::Deny(r.reason))
         }
+        "noop" => {
+            let why = "服务器判定这次落地没有改动（noop），主干随后又有变化；请同步后按需重新请求";
+            state.move_request(entry, version, "noop", "told", None, why)?;
+            Ok(Decision::Deny(why.to_string()))
+        }
         "landed" | "settling" if !rollback_to.is_empty() => Ok(Decision::Deny(
             "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回".to_string(),
         )),

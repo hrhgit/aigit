@@ -2,7 +2,7 @@
 
 mod requests;
 
-pub use requests::{check_requests, send_requests};
+pub use requests::{check_requests, recover_waiting, send_requests};
 
 use crate::Result;
 use crate::batch;
@@ -73,7 +73,8 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     Ok(())
 }
 
-/// 读本机中心的新事件：有新版本、关掉了的改动记下来，等着送。
+/// 读本机中心的新事件：有新版本、关掉了、被撤回重开的改动记下来等着送；
+/// 顺带补回 `state.db` 漏记的本机 `waiting` 请求。
 pub fn scan(m: &mut Machine) -> Result<()> {
     let me = m.machine_id()?;
     loop {
@@ -82,11 +83,25 @@ pub fn scan(m: &mut Machine) -> Result<()> {
         let events = got["events"].as_array().cloned().unwrap_or_default();
         let next = got["next"].as_i64().unwrap_or(since);
         let mut dirty = vec![];
+        let mut reopened = vec![];
+        let mut waiting = vec![];
         for e in &events {
+            let kind = e["kind"].as_str().unwrap_or("");
+            if kind == "waiting" && e["data"]["by"] == crate::NAME {
+                if let Some(entry) = e["data"]["entry"].as_i64() {
+                    waiting.push(entry);
+                }
+                continue;
+            }
             let Some(change) = e["change"].as_str() else {
                 continue;
             };
-            if !matches!(e["kind"].as_str(), Some("version" | "closed")) {
+            if kind == "reverted" {
+                let seq = e["seq"].as_i64().unwrap_or(next);
+                reopened.push((change.to_string(), seq));
+                continue;
+            }
+            if !matches!(kind, "version" | "closed") {
                 continue;
             }
             // 别的机器的（拿进来的）不往上送。
@@ -98,28 +113,137 @@ pub fn scan(m: &mut Machine) -> Result<()> {
             }
             dirty.push(change.to_string());
         }
-        m.state.note_dirty("up_dirty", &dirty, LOCAL_SEQ, next)?;
+        m.state
+            .note_dirty_reopened("up_dirty", &dirty, &reopened, LOCAL_SEQ, next)?;
+        for entry in waiting {
+            if m.state.request(entry)?.is_none() {
+                requests::recover_one_waiting(m, entry)?;
+            }
+        }
         if events.len() < 1000 {
             return Ok(());
         }
     }
 }
 
-/// 要送上去的那一版（最新的一版，和上次送的不一样时）。
-fn to_send(m: &Machine, change: &str, shown: &Value) -> Result<Option<String>> {
+/// 改动 `change` 要按先后顺序送到服务器的版本：先送尚未送上且早于 `latest` 的待落地中间版，
+/// 再送 `latest` 本身，保证服务器上的 `seq` 顺序不倒挂。
+fn versions_to_send(m: &Machine, change: &str, shown: &Value) -> Result<Vec<String>> {
+    if !shown["dir"]["gone"].is_boolean() {
+        return Ok(vec![]);
+    }
+    let Some(latest) = shown["version"]["commit"].as_str() else {
+        return Ok(vec![]);
+    };
     let (was, _) = m.state.sent(change)?.unwrap_or_default();
-    Ok(shown["version"]["commit"]
-        .as_str()
-        .filter(|latest| *latest != was && shown["dir"]["gone"].is_boolean())
-        .map(str::to_string))
+    let mut out = pending_intermediate_versions(m, change, latest, &was)?;
+    if latest != was {
+        out.push(latest.to_string());
+    }
+    Ok(out)
+}
+
+/// 找出本机还在等送上去的落地请求里，早于 `latest` 且晚于 `was` 的中间版本（按本机 `seq` 升序）。
+fn pending_intermediate_versions(
+    m: &Machine,
+    change: &str,
+    latest: &str,
+    was: &str,
+) -> Result<Vec<String>> {
+    let wanted: Vec<String> = m
+        .state
+        .requests(&["new", "sending"])?
+        .into_iter()
+        .filter(|r| r.is_land() && r.change == change && r.version != latest && r.version != was)
+        .map(|r| r.version)
+        .collect();
+    if wanted.is_empty() {
+        return Ok(vec![]);
+    }
+    let all = m.local(json!({"op": "show", "id": change}))?;
+    let commits: Vec<&str> = all["all_versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["commit"].as_str())
+        .collect();
+    let after = if was.is_empty() {
+        None
+    } else {
+        commits.iter().position(|c| *c == was)
+    };
+    let mut out = vec![];
+    for (idx, c) in commits.iter().enumerate() {
+        if after.is_some_and(|w| idx <= w) || *c == latest {
+            continue;
+        }
+        if wanted.iter().any(|w| w == c) && !out.iter().any(|x| x == c) {
+            out.push((*c).to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn version_ref(change: &str, version: &str) -> String {
     format!("{version}:refs/aigit/v/{change}/{version}")
 }
 
-/// 送一个本机改动：最新的一版，关了就也关掉。返回送了几个版本。`shown` 是
-/// 本机中心 `latest` 给它的那一项；`pushed`：那一版已经推上去了。
+/// 往服务器发一个版本；遇到 `stale` 且对方最新一版也在本机历史里时接上重试一次。
+#[allow(clippy::too_many_arguments)]
+fn publish_one(
+    m: &Machine,
+    link: &mut dyn Link,
+    change: &str,
+    version: &str,
+    dir: &Value,
+    was: &mut String,
+    has_sent: &mut bool,
+    pushed: bool,
+) -> Result<bool> {
+    if !pushed {
+        link.push(&[version_ref(change, version)])?;
+    }
+    for _ in 0..2 {
+        let mut req = json!({
+            "op": "publish", "change": change, "commit": version, "dir": dir,
+            "request_id": format!("up/pub/{version}/{was}"),
+        });
+        if *has_sent {
+            req["previous"] = json!(was.as_str());
+        }
+        let said = link.call(req)?;
+        match answer(&said) {
+            Ok(_) => {
+                m.state.set_sent(change, version, false)?;
+                *was = version.to_string();
+                *has_sent = true;
+                return Ok(true);
+            }
+            // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
+            Err((code, _)) if code == "stale" => {
+                let theirs = said["data"]["latest"].as_str().unwrap_or("").to_string();
+                let all = m.local(json!({"op": "show", "id": change}))?;
+                let ours = all["all_versions"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|v| v["commit"] == json!(theirs)));
+                if !ours || theirs == *was {
+                    return report_error(&said);
+                }
+                *was = theirs;
+                *has_sent = true;
+            }
+            Err((code, _)) if code == "closed" => {
+                m.state.set_sent(change, version, true)?;
+                return Ok(false);
+            }
+            Err(_) => return report_error(&said),
+        }
+    }
+    Ok(false)
+}
+
+/// 送一个本机改动：按需先送待落地的中间版、再送最新一版，关了就也关掉。返回送了几个版本。
+/// `shown` 是本机中心 `latest` 给它的那一项；`pushed`：要送的版本已经推上去了。
 pub fn send_change(
     m: &mut Machine,
     link: &mut dyn Link,
@@ -151,62 +275,41 @@ pub fn send_change(
         m.state.set_meta(MACHINE_KEY, id)?;
     }
     let sent = m.state.sent(change)?;
-    let (mut was, closed) = sent.clone().unwrap_or_default();
+    let mut has_sent = sent.is_some();
+    let (mut was, _) = sent.unwrap_or_default();
     let mut count = 0;
-    if let Some(latest) = shown["version"]["commit"].as_str()
-        && was != latest
-    {
-        if !pushed {
-            link.push(&[version_ref(change, latest)])?;
-        }
-        for _ in 0..2 {
-            let mut req = json!({
-                "op": "publish", "change": change, "commit": latest, "dir": dir,
-                "request_id": format!("up/pub/{latest}/{was}"),
-            });
-            if sent.is_some() {
-                req["previous"] = json!(was);
-            }
-            let said = link.call(req)?;
-            match answer(&said) {
-                Ok(_) => {
-                    m.state.set_sent(change, latest, false)?;
-                    count += 1;
-                    break;
-                }
-                // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
-                Err((code, _)) if code == "stale" => {
-                    let theirs = said["data"]["latest"].as_str().unwrap_or("").to_string();
-                    // 少见：`latest` 不带全部版本，这时再问一次本机的 `show`。
-                    let all = m.local(json!({"op": "show", "id": change}))?;
-                    let ours = all["all_versions"]
-                        .as_array()
-                        .is_some_and(|all| all.iter().any(|v| v["commit"] == json!(theirs)));
-                    if !ours || theirs == was {
-                        return report_error(&said);
-                    }
-                    was = theirs;
-                }
-                Err((code, _)) if code == "closed" => {
-                    m.state.set_sent(change, latest, true)?;
-                    break;
-                }
-                Err(_) => return report_error(&said),
-            }
+    for version in versions_to_send(m, change, shown)? {
+        if publish_one(
+            m,
+            link,
+            change,
+            &version,
+            dir,
+            &mut was,
+            &mut has_sent,
+            pushed,
+        )? {
+            count += 1;
         }
     }
     let state = shown["change"]["state"].as_str().unwrap_or("open");
-    let (version, now_closed) = m.state.sent(change)?.unwrap_or_default();
-    if state != "open" && !closed && !now_closed && m.state.sent(change)?.is_some() {
-        let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
-        let req = json!({"op": "close", "change": change, "reason": reason,
-            "request_id": format!("up/close/{change}")});
-        let said = link.call(req)?;
-        if answer(&said).is_err() && said["error"] != "not_found" {
-            return report_error(&said);
+    if let Some((version, now_closed, reopen_seq)) = m.state.sent_info(change)? {
+        if state == "open" && now_closed {
+            m.state.set_sent(change, &version, false)?;
+        } else if state != "open" && !now_closed {
+            let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
+            // 带上最近一次重开事件号，避免撤回重开后再次关闭撞上 7 天内的旧请求号缓存。
+            let req = json!({
+                "op": "close", "change": change, "reason": reason,
+                "request_id": format!("up/close/{change}/{reopen_seq}/{reason}"),
+            });
+            let said = link.call(req)?;
+            if answer(&said).is_err() && said["error"] != "not_found" {
+                return report_error(&said);
+            }
+            m.state.set_sent(change, &version, true)?;
+            report.closed += 1;
         }
-        m.state.set_sent(change, &version, true)?;
-        report.closed += 1;
     }
     m.state.clean("up_dirty", change)?;
     m.state.clear_alarm(&format!("send:{change}"))?;
@@ -226,7 +329,7 @@ pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -
         let shown = batch::local(m, chunk)?;
         let mut refspecs = vec![];
         for (change, item) in chunk.iter().zip(&shown) {
-            if let Some(version) = to_send(m, change, item)? {
+            for version in versions_to_send(m, change, item)? {
                 refspecs.push(version_ref(change, &version));
             }
         }

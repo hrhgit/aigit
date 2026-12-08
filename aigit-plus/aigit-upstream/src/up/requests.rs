@@ -4,9 +4,58 @@ use super::{report_error, send_change};
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
-use crate::local::Request;
+use crate::local::{Ask, Request};
 use crate::machine::{LOCAL_SEQ, Machine, Report};
 use serde_json::{Value, json};
+
+const QUEUE_CHECKED: &str = "queue_checked";
+
+/// `state.db` 丢失重建后首次同步：查本机活跃队列，把 `waiting` 且等本插件的项补回 `requests`
+/// （记成 `sending`），免得等内核 `reaskAfter`（默认 10 分钟）或丢掉“已送出”标记。
+pub fn recover_waiting(m: &Machine) -> Result<()> {
+    if m.state.meta(QUEUE_CHECKED)?.is_some() {
+        return Ok(());
+    }
+    let got = m.local(json!({"op": "queue", "all": false}))?;
+    for e in got["entries"].as_array().into_iter().flatten() {
+        recover_entry(m, e)?;
+    }
+    m.state.set_meta(QUEUE_CHECKED, "1")
+}
+
+/// 补记单条 `waiting`（应对断电丢掉 `pre-land` 最后一次写入）。
+pub(super) fn recover_one_waiting(m: &Machine, entry: i64) -> Result<()> {
+    let e = m.run.request(&json!({"op": "entry", "entry": entry}));
+    if e["ok"] == true {
+        recover_entry(m, &e)?;
+    }
+    Ok(())
+}
+
+fn recover_entry(m: &Machine, e: &Value) -> Result<()> {
+    if e["state"] != "waiting" || e["detail"]["by"] != crate::NAME {
+        return Ok(());
+    }
+    let Some(entry) = e["entry"].as_i64() else {
+        return Ok(());
+    };
+    let change = e["change"].as_str().unwrap_or("");
+    let version = e["version"].as_str().unwrap_or("");
+    let reverts = e["reverts"].as_str().unwrap_or("");
+    let rollback_to = e["to"].as_str().unwrap_or("");
+    if reverts.is_empty() && rollback_to.is_empty() && (change.is_empty() || version.is_empty()) {
+        return Ok(());
+    }
+    m.state.recover_request(Ask {
+        entry,
+        change,
+        version,
+        reverts,
+        rollback_to,
+        who: "",
+    })?;
+    Ok(())
+}
 
 /// 把还没送上去的落地/撤回/退回请求送到服务器排队。请求号用本机队列的号和目标，重发不会排两次。
 pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
@@ -28,9 +77,15 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
 }
 
 fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<bool> {
-    let mut report = Report::default();
-    let sent = m.state.sent(&r.change)?.map(|s| s.0);
-    if sent.as_deref() != Some(r.version.as_str()) {
+    let mut server_shown = show_on_server(link, &r.change)?;
+    if !version_on_server(server_shown.as_ref(), &r.version) {
+        if server_ahead_of(m, &r.change, server_shown.as_ref(), &r.version)? {
+            let why = "要落地的这一版没有送到服务器，且服务器上已有更新的版本（无法倒序补发），请再请求落地一次";
+            m.state
+                .move_request(r.entry, &r.version, &r.state, "denied", None, why)?;
+            return Ok(false);
+        }
+        let mut report = Report::default();
         m.state.note_dirty(
             "up_dirty",
             std::slice::from_ref(&r.change),
@@ -39,10 +94,10 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
         )?;
         let shown = batch::local(m, std::slice::from_ref(&r.change))?;
         send_change(m, link, &r.change, &shown[0], false, &mut report)?;
+        server_shown = show_on_server(link, &r.change)?;
     }
-    if m.state.sent(&r.change)?.map(|s| s.0).as_deref() != Some(r.version.as_str()) {
-        let why =
-            "要落地的这一版不是送到服务器上的最新一版（之后又记了新的版本），请再请求落地一次";
+    if !version_on_server(server_shown.as_ref(), &r.version) {
+        let why = "要落地的这一版没能送到服务器，请再请求落地一次";
         m.state
             .move_request(r.entry, &r.version, &r.state, "denied", None, why)?;
         return Ok(false);
@@ -50,7 +105,7 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
     // 服务器上已经排着或落了；送过、回答丢了的，也认下它已经有的结果
     // （请求号过了服务器保存的 7 天也一样）：不再排一次。
     let tried = r.state == "sending";
-    if let Some((to, entry)) = already_asked(link, &r.change, &r.version, tried)? {
+    if let Some((to, entry)) = already_asked_from(server_shown.as_ref(), &r.version, tried) {
         m.state
             .move_request(r.entry, &r.version, &r.state, to, entry, "")?;
         return Ok(true);
@@ -69,6 +124,39 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
         "request_id": format!("up/{id}/{}/{}", r.entry, r.version),
     });
     finish_send(m, link, r, req, "落地")
+}
+
+/// 服务器上这个改动的 `all_versions` 里是否已经有 `version`。
+fn version_on_server(shown: Option<&Value>, version: &str) -> bool {
+    let Some(shown) = shown else {
+        return false;
+    };
+    shown["all_versions"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|v| v["commit"] == version))
+}
+
+/// 服务器最新一版在本机版本历史里是否已经严于 `version`（此时不能把旧版再 publish 上去，
+/// 否则内核按插入顺序给旧版更高的 `seq` 会把服务器最新一版倒退）。
+fn server_ahead_of(
+    m: &Machine,
+    change: &str,
+    server_shown: Option<&Value>,
+    version: &str,
+) -> Result<bool> {
+    let Some(srv_latest) = server_shown.and_then(|s| s["version"]["commit"].as_str()) else {
+        return Ok(false);
+    };
+    let local = m.local(json!({"op": "show", "id": change}))?;
+    let commits: Vec<&str> = local["all_versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["commit"].as_str())
+        .collect();
+    let srv_idx = commits.iter().position(|c| *c == srv_latest);
+    let req_idx = commits.iter().position(|c| *c == version);
+    Ok(matches!((srv_idx, req_idx), (Some(s), Some(q)) if s > q))
 }
 
 /// 转发单次撤回请求（带本机发起人 `who`）。
@@ -167,30 +255,23 @@ fn finish_send(
     }
 }
 
-/// 服务器上这一版的请求：已经落了（`landed`），或者服务器上这个改动最后一条
-/// 请求就是这一版、还在排（`sent` 和它的号）。`tried`（送过、没收到回答）时
-/// 那一条已经有了结果也认下（`sent`，结果下面照常查）；没送过时，结束了的旧
-/// 请求是以前那次的，不认。只问一次 `show`，不随队列长短变。
-fn already_asked(
-    link: &mut dyn Link,
-    change: &str,
+/// 从已取回的服务器 `show` 判断这一版是否已落或已排队。`tried`（送过、没收到回答）时
+/// 最后一条已结束也认下；没送过时不认以前结束的旧请求。
+fn already_asked_from(
+    shown: Option<&Value>,
     version: &str,
     tried: bool,
-) -> Result<Option<(&'static str, Option<i64>)>> {
-    let Some(shown) = show_on_server(link, change)? else {
-        return Ok(None);
-    };
+) -> Option<(&'static str, Option<i64>)> {
+    let shown = shown?;
     let landed = shown["landed"].as_array().cloned().unwrap_or_default();
     if landed
         .iter()
         .any(|l| l["version"] == version && l["reverted"].is_null())
     {
-        return Ok(Some(("landed", None)));
+        return Some(("landed", None));
     }
-    let Some(last) = last_entry_for(&shown, version) else {
-        return Ok(None);
-    };
-    Ok((is_active_entry(last) || tried).then(|| ("sent", last["entry"].as_i64())))
+    let last = last_entry_for(shown, version)?;
+    (is_active_entry(last) || tried).then(|| ("sent", last["entry"].as_i64()))
 }
 
 fn already_asked_revert(
@@ -391,18 +472,18 @@ fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     Ok(())
 }
 
-/// 看服务器上排着的请求有没有结果：落了记下；没落就让本机重问，这次照抄原因不放行。
+/// 看服务器上排着的请求有没有结果：落了记下；`canceled` 本机也取消；`noop` 在主干追上后
+/// 让本机自然结成 `noop`；`rejected` 才照抄原因退回。
 pub fn check_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     forward_cancels(m, link)?;
     let mut count = 0;
-    let mut any_landed = false;
+    let mut need_follow_main = false;
     for r in m.state.requests(&["sent"])? {
         let Some(entry) = r.server_entry else {
             continue;
         };
         let said = link.call(json!({"op": "entry", "entry": entry}))?;
         let Ok(e) = answer(&said) else { continue };
-        let reason = denial(e);
         match e["state"].as_str() {
             Some("landed") => {
                 let next = if r.is_rollback() {
@@ -412,10 +493,22 @@ pub fn check_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
                 };
                 m.state
                     .move_request(r.entry, &r.version, "sent", next, None, "")?;
-                any_landed = true;
+                need_follow_main = true;
                 count += 1;
             }
-            Some("rejected" | "noop" | "canceled") => {
+            Some("noop") => {
+                m.state
+                    .move_request(r.entry, &r.version, "sent", "noop", None, "")?;
+                need_follow_main = true;
+                count += 1;
+            }
+            Some("canceled") => {
+                m.state
+                    .move_request(r.entry, &r.version, "sent", "canceling", None, "")?;
+                count += 1;
+            }
+            Some("rejected") => {
+                let reason = denial(e);
                 m.state
                     .move_request(r.entry, &r.version, "sent", "denied", None, &reason)?;
                 count += 1;
@@ -423,28 +516,34 @@ pub fn check_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
             _ => {}
         }
     }
-    // 刚在 check_requests 里见到新落地时补跟一次主干，保证本机队列立刻认出落地/退回。
-    if any_landed {
+    // 刚见到新落地或 noop 时补跟一次主干，保证本机队列能立刻认出落地或自然结成 noop。
+    if need_follow_main {
         m.server_main = None;
         let _ = crate::down::follow_main(m, link)?;
     }
-    for r in m.state.requests(&["settling"])? {
+    for r in m.state.requests(&["canceling"])? {
         let entry = r.entry.to_string();
-        let said = m.run.aigit(&["queue", "retry", &entry, "--json"]);
-        let state = said["entry"]["state"].as_str().or(said["state"].as_str());
-        if said["ok"] == true && state.is_some_and(|s| s != "waiting" && s != "queued") {
-            m.state
-                .move_request(r.entry, &r.version, "settling", "landed", None, "")?;
+        let said = m.run.aigit(&["queue", "cancel", &entry, "--json"]);
+        if said["ok"] == true {
+            m.state.move_request(
+                r.entry,
+                &r.version,
+                "canceling",
+                "canceled",
+                None,
+                "服务器取消了",
+            )?;
         }
     }
-    for r in m.state.requests(&["denied"])? {
-        let entry = r.entry.to_string();
-        let said = m.run.aigit(&["queue", "retry", &entry, "--json"]);
-        let state = said["entry"]["state"].as_str().or(said["state"].as_str());
-        // 本机这条已经不在等了（被取消、或者已经照抄过）：不用再告诉它。
-        if said["ok"] == true && state.is_some_and(|s| s != "waiting" && s != "queued") {
-            m.state
-                .move_request(r.entry, &r.version, "denied", "told", None, &r.reason)?;
+    for (from, to) in [("settling", "landed"), ("noop", "told"), ("denied", "told")] {
+        for r in m.state.requests(&[from])? {
+            let entry = r.entry.to_string();
+            let said = m.run.aigit(&["queue", "retry", &entry, "--json"]);
+            let state = said["entry"]["state"].as_str().or(said["state"].as_str());
+            if said["ok"] == true && state.is_some_and(|s| s != "waiting" && s != "queued") {
+                m.state
+                    .move_request(r.entry, &r.version, from, to, None, &r.reason)?;
+            }
         }
     }
     Ok(count)

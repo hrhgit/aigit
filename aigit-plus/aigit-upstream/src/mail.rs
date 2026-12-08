@@ -62,12 +62,16 @@ pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
     Ok(db)
 }
 
+/// 已完成的信保留这么久（30 天），之后在回报完成时自动清理（未完成或出错的信不删）。
+pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
+
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
     path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
     result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS mail_undone ON mail(id) WHERE state != 'done';
-CREATE INDEX IF NOT EXISTS mail_pending ON mail(machine, id) WHERE state = 'new';";
+CREATE INDEX IF NOT EXISTS mail_pending ON mail(machine, id) WHERE state = 'new';
+CREATE INDEX IF NOT EXISTS mail_done_old ON mail(updated) WHERE state = 'done';";
 
 impl MailBox {
     pub fn open(data_dir: &Path) -> Result<Self> {
@@ -118,11 +122,23 @@ impl MailBox {
             "dir_gone" | "failed" | "aborted" => state,
             _ => "done",
         };
+        let now = aigit_plugin_kit::now();
         let n = self.db.execute(
             "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state='new'",
-            params![id, state, result, aigit_plugin_kit::now()],
+            params![id, state, result, now],
         )?;
+        if n > 0 && state == "done" {
+            let _ = self.prune_done(now - MAIL_KEEP_SECS);
+        }
         Ok(n > 0)
+    }
+
+    /// 清理超过保留期且已正常跑完（`done`）的信件记录；`new`/`failed`/`aborted`/`dir_gone` 永不自动删。
+    pub fn prune_done(&self, before: i64) -> Result<usize> {
+        Ok(self.db.execute(
+            "DELETE FROM mail WHERE state = 'done' AND updated < ?1",
+            [before],
+        )?)
     }
 
     pub fn get(&self, id: i64) -> Result<Option<String>> {

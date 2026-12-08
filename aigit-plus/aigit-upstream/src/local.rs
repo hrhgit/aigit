@@ -14,8 +14,8 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 本机改动有了新的版本或关了，要往上送。
 CREATE TABLE IF NOT EXISTS up_dirty(change TEXT PRIMARY KEY);
--- 每个本机改动上次送到服务器的那一版，关了没有。
-CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
+-- 每个本机改动上次送到服务器的那一版，关了没有，最近一次因撤回重新打开的本地事件号。
+CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0, reopen_seq INTEGER NOT NULL DEFAULT 0);
 -- 本机的落地/撤回/退回请求：本机队列的号、改动、版本、撤回目标、发起人，在服务器上的号和结果。
 CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
     state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
 CREATE TABLE IF NOT EXISTS imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
 -- 信箱里取到过的信：跑之前记下，所以同一封只跑一次。
-CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0);
 -- 警报。
 CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
 ";
@@ -94,6 +94,9 @@ pub struct State {
     pub db: Connection,
 }
 
+/// 已回报的信保留这么久（30 天）用于防重，过期后自动清理。
+pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
+
 const REQUEST_COLS: &str =
     "entry, change, version, state, server_entry, reason, reverts, rollback_to, who";
 
@@ -105,14 +108,17 @@ fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
     Ok(cols.iter().any(|c| c == col))
 }
 
-/// 旧版 `state.db` 升级加列：先只读检查，缺列时在 `BEGIN IMMEDIATE` 事务内幂等补齐。
+/// 旧版 `state.db` 升级加列：先只读检查，缺列时在 `BEGIN IMMEDIATE` 事务内幂等补齐；
+/// 依赖新增列的索引放在加列之后建，避免旧库打开时先报 `no such column`。
 fn migrate(db: &Connection) -> Result<()> {
-    const ADDED: [(&str, &str, &str); 5] = [
+    const ADDED: [(&str, &str, &str); 7] = [
         ("requests", "reverts", "TEXT NOT NULL DEFAULT ''"),
         ("requests", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
         ("requests", "who", "TEXT NOT NULL DEFAULT ''"),
         ("superseded", "reverts", "TEXT NOT NULL DEFAULT ''"),
         ("superseded", "rollback_to", "TEXT NOT NULL DEFAULT ''"),
+        ("sent", "reopen_seq", "INTEGER NOT NULL DEFAULT 0"),
+        ("mail", "updated", "INTEGER NOT NULL DEFAULT 0"),
     ];
     let mut missing = false;
     for (table, col, _) in ADDED {
@@ -121,16 +127,29 @@ fn migrate(db: &Connection) -> Result<()> {
             break;
         }
     }
-    if !missing {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    for (table, col, ty) in ADDED {
-        if !has_column(&tx, table, col)? {
-            tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
+    if missing {
+        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+        let mut added_mail_updated = false;
+        for (table, col, ty) in ADDED {
+            if !has_column(&tx, table, col)? {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ty}"), [])?;
+                if table == "mail" && col == "updated" {
+                    added_mail_updated = true;
+                }
+            }
         }
+        if added_mail_updated {
+            tx.execute(
+                "UPDATE mail SET updated=?1 WHERE updated=0",
+                [aigit_plugin_kit::now()],
+            )?;
+        }
+        tx.commit()?;
     }
-    tx.commit()?;
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS mail_reported_old ON mail(updated) WHERE reported = 1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -139,6 +158,15 @@ impl State {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         migrate(&db)?;
         Ok(Self { db })
+    }
+
+    /// 写事务一律用 `BEGIN IMMEDIATE`：先拿写锁再读，避免 `DEFERRED` 升级锁时绕过
+    /// `busy_timeout` 直接报 `SQLITE_BUSY`。
+    fn write_tx(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.db,
+            TransactionBehavior::Immediate,
+        )?)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -159,12 +187,39 @@ impl State {
     }
 
     /// 记下一批要做的事（`table` 是 `up_dirty` 或 `down_dirty`），再把读事件的位置
-    /// 移到 `next`：同一个事务里。
+    /// 移到 `next`：同一个 `IMMEDIATE` 事务里。
     pub fn note_dirty(&self, table: &str, changes: &[String], key: &str, next: i64) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
+        self.note_dirty_reopened(table, changes, &[], key, next)
+    }
+
+    /// 同 `note_dirty`，顺带在同一事务里清掉因 `reverted` 重新打开的改动的 `closed` 缓存：
+    /// `up_dirty` 更新 `sent(closed=0, reopen_seq=MAX(reopen_seq, seq))`，`down_dirty` 更新 `imported(closed=0)`。
+    pub fn note_dirty_reopened(
+        &self,
+        table: &str,
+        changes: &[String],
+        reopened: &[(String, i64)],
+        key: &str,
+        next: i64,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
         let sql = format!("INSERT OR IGNORE INTO {table}(change) VALUES(?1)");
         for c in changes {
             tx.execute(&sql, [c])?;
+        }
+        for (c, seq) in reopened {
+            if table == "up_dirty" {
+                let n = tx.execute(
+                    "UPDATE sent SET closed=0, reopen_seq=MAX(reopen_seq, ?2) WHERE change=?1",
+                    params![c, seq],
+                )?;
+                if n > 0 {
+                    tx.execute(&sql, [c])?;
+                }
+            } else {
+                tx.execute("UPDATE imported SET closed=0 WHERE change=?1", [c])?;
+                tx.execute(&sql, [c])?;
+            }
         }
         tx.execute(
             "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -190,10 +245,15 @@ impl State {
 
     /// 上次送到服务器的那一版，关了没有。
     pub fn sent(&self, change: &str) -> Result<Option<(String, bool)>> {
-        let sql = "SELECT version, closed FROM sent WHERE change=?1";
+        Ok(self.sent_info(change)?.map(|(v, c, _)| (v, c)))
+    }
+
+    /// 上次送到服务器的那一版、是否已关闭、以及最近一次因撤回重新打开的本地事件号。
+    pub fn sent_info(&self, change: &str) -> Result<Option<(String, bool, i64)>> {
+        let sql = "SELECT version, closed, reopen_seq FROM sent WHERE change=?1";
         Ok(self
             .db
-            .query_row(sql, [change], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(sql, [change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?)
     }
 
@@ -243,7 +303,7 @@ impl State {
     /// 换掉还在等服务器结果的旧版本时，清掉旧的 `server_entry` 并记进 `superseded`，
     /// 下次同步到服务器上取消，免得旧版还能落地。
     pub fn ask(&self, ask: Ask<'_>) -> Result<Request> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = self.write_tx()?;
         let sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE entry=?1");
         let old = tx.query_row(&sql, [ask.entry], read_request).optional()?;
         let fresh = old.as_ref().is_none_or(|r| {
@@ -280,6 +340,25 @@ impl State {
         }
         tx.commit()?;
         Ok(self.request(ask.entry)?.expect("just written"))
+    }
+
+    /// 从本机中心 `waiting` 队列恢复丢掉的请求记录（如 `state.db` 丢失或断电丢尾部写入）：
+    /// 记为 `sending`，以便同步时既能认下服务器上已有结果，取消时也能查服务器取消；不覆写已有记录。
+    pub fn recover_request(&self, ask: Ask<'_>) -> Result<bool> {
+        let n = self.db.execute(
+            "INSERT OR IGNORE INTO requests(entry, change, version, state, server_entry, updated, reverts, rollback_to, who)
+             VALUES(?1, ?2, ?3, 'sending', NULL, ?4, ?5, ?6, ?7)",
+            params![
+                ask.entry,
+                ask.change,
+                ask.version,
+                aigit_plugin_kit::now(),
+                ask.reverts,
+                ask.rollback_to,
+                ask.who,
+            ],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn note_superseded(
@@ -341,8 +420,8 @@ impl State {
     /// 信 `id` 是第一次取到：记下，返回 `true`。取到过：`false`。
     pub fn take_mail(&self, id: i64) -> Result<bool> {
         let n = self.db.execute(
-            "INSERT OR IGNORE INTO mail(id, state) VALUES(?1, 'running')",
-            [id],
+            "INSERT OR IGNORE INTO mail(id, state, updated) VALUES(?1, 'running', ?2)",
+            params![id, aigit_plugin_kit::now()],
         )?;
         Ok(n > 0)
     }
@@ -355,16 +434,26 @@ impl State {
 
     pub fn finish_mail(&self, id: i64, state: &str, result: &str) -> Result<()> {
         self.db.execute(
-            "UPDATE mail SET state=?2, result=?3 WHERE id=?1",
-            params![id, state, result],
+            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1",
+            params![id, state, result, aigit_plugin_kit::now()],
         )?;
         Ok(())
     }
 
     pub fn mail_reported(&self, id: i64) -> Result<()> {
-        self.db
-            .execute("UPDATE mail SET reported=1 WHERE id=?1", [id])?;
+        self.db.execute(
+            "UPDATE mail SET reported=1, updated=?2 WHERE id=?1",
+            params![id, aigit_plugin_kit::now()],
+        )?;
         Ok(())
+    }
+
+    /// 清理超过保留期且已经回报给服务器的信件记录，避免 `mail` 表无限增长。
+    pub fn prune_mail(&self, before: i64) -> Result<usize> {
+        Ok(self.db.execute(
+            "DELETE FROM mail WHERE reported = 1 AND updated > 0 AND updated < ?1",
+            [before],
+        )?)
     }
 
     pub fn alarm(&self, kind: &str, text: &str, since: i64) -> Result<()> {
