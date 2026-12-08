@@ -60,8 +60,16 @@ pub fn render(v: &Value) -> String {
         Some(pid) => out.push(format!("本机服务在跑（进程 {pid}）")),
         None => out.push("本机服务没在跑".to_string()),
     }
-    let short = |k: &str| v[k].as_str().map_or("-", aigit_plugin_kit::short_id).to_string();
-    out.push(format!("本机主干 {}，服务器主干（上次拉到的）{}", short("main"), short("upstream_main")));
+    let short = |k: &str| {
+        v[k].as_str()
+            .map_or("-", aigit_plugin_kit::short_id)
+            .to_string()
+    };
+    out.push(format!(
+        "本机主干 {}，服务器主干（上次拉到的）{}",
+        short("main"),
+        short("upstream_main")
+    ));
     for a in v["alarms"].as_array().into_iter().flatten() {
         out.push(format!("警报：{}", a["text"].as_str().unwrap_or("")));
     }
@@ -77,7 +85,9 @@ pub fn render(v: &Value) -> String {
         out.push(format!(
             "信 {} 给机器 {} 的目录 {}：{} {}",
             m["id"],
-            m["machine"].as_str().map_or("-", aigit_plugin_kit::short_id),
+            m["machine"]
+                .as_str()
+                .map_or("-", aigit_plugin_kit::short_id),
             m["dir"].as_str().unwrap_or(""),
             m["state"].as_str().unwrap_or(""),
             m["result"].as_str().unwrap_or("")

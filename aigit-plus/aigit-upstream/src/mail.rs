@@ -40,7 +40,10 @@ impl Mail {
             machine: v["machine"].as_str()?.to_string(),
             change: v["change"].as_str()?.to_string(),
             path: v["dir"].as_str()?.to_string(),
-            args: args.iter().filter_map(|a| a.as_str().map(String::from)).collect(),
+            args: args
+                .iter()
+                .filter_map(|a| a.as_str().map(String::from))
+                .collect(),
             state: v["state"].as_str().unwrap_or("new").to_string(),
             result: v["result"].as_str().unwrap_or("").to_string(),
             created: v["created"].as_i64().unwrap_or(0),

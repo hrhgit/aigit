@@ -90,7 +90,10 @@ impl Machine {
         let hello = link.call(json!({"op": "hello", "machine": id, "since": since}))?;
         let hello = checked(hello)?;
         if hello["protocol"].as_i64() != Some(PROTOCOL) {
-            let text = format!("服务器的协议版本是 {}，这里是 {PROTOCOL}", hello["protocol"]);
+            let text = format!(
+                "服务器的协议版本是 {}，这里是 {PROTOCOL}",
+                hello["protocol"]
+            );
             return crate::err("protocol", text);
         }
         self.server_main = hello["main"].as_str().map(String::from);
@@ -105,9 +108,24 @@ impl Machine {
         report.imported += down::import(self, link)?;
         report.results += up::check_requests(self, link)?;
         report.mail += down::mail(self, link)?;
+        self.check_installed()?;
         self.state.clear_alarm("offline")?;
-        self.state.set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
+        self.state
+            .set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
         Ok(report)
+    }
+}
+
+impl Machine {
+    /// 配了上游，本机不落地靠的是 `aigit.preLand` 最后一个是这个插件：不是就记警报。
+    fn check_installed(&self) -> Result<()> {
+        let pre = self.git.config_all("aigit.preLand")?;
+        if pre.last().map(|s| s.trim()) == Some(crate::NAME) {
+            return self.state.clear_alarm("not_installed");
+        }
+        let text = "配了 aigit-upstream.remote，但 aigit-upstream 不是 aigit.preLand 的最后一个：本机中心可能自己落地。运行 aigit upstream install";
+        self.state
+            .alarm("not_installed", text, aigit_plugin_kit::now())
     }
 }
 
@@ -122,8 +140,20 @@ pub fn checked(v: Value) -> Result<Value> {
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
     const KNOWN: [&str; 14] = [
-        "not_found", "invalid", "stale", "closed", "usage", "conflict", "busy", "protocol",
-        "request_reused", "dir_unknown", "not_a_repo", "git", "aigit", "offline",
+        "not_found",
+        "invalid",
+        "stale",
+        "closed",
+        "usage",
+        "conflict",
+        "busy",
+        "protocol",
+        "request_reused",
+        "dir_unknown",
+        "not_a_repo",
+        "git",
+        "aigit",
+        "offline",
     ];
     KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

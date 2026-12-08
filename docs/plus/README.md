@@ -21,7 +21,7 @@
 | 验 | 落地之后在主干上跑测试，坏了找出是哪次落地 | `aigit-test` |
 | 回 | 冲突、没落成、弄坏了主干，这些话交回给那个 agent，它接着改 | `aigit-agent` |
 
-处理不了的事变成警报挂着，不停在等谁的地方。多机同步也是插件 `aigit-upstream`，设计见 `upstream.md`（还没做）。
+处理不了的事变成警报挂着，不停在等谁的地方。多机同步也是插件 `aigit-upstream`，见 `upstream.md`（第一版已做）。
 
 **警报。** 每个插件自己记警报：出现时记下，解决了自己撤掉，并在各自的 `status --json` 顶层统一给出 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（还没交给 agent 的话，没有这个概念的插件给空数组）。`aigit status` 并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒）：`--json` 汇总在 `plugins` 里，给人看的输出末尾列出有警报的插件和条数（没有警报就不多说），插件找不到、超时或输出不是 JSON 时显式报错不静默跳过。落地后测试的结果另外写成主干提交上的 git notes，`aigit status` 的 `main_note` 里看得到。
 
@@ -42,7 +42,7 @@
 2. `aigit-test` 最简的一版（已完成）。
 3. 用真的 agent 跑几圈（已完成，量出来的数见 `../ideas.md`）。
 4. 按跑出来的情况加厚：提前发现不碰同一个文件的冲突（`aigit-crosscheck`）、合并驱动（`aigit-mergedriver`，解掉两边在同一处各插几行的假冲突，见 `mergedriver.md`）、热点文件榜（见 `bigfile.md`）、用依赖图给测试自动分块（依赖图做成几个插件共用的一层，见 `graph.md`）。
-5. 多机同步：`aigit-upstream`，设计见 `upstream.md`。
+5. 多机同步：`aigit-upstream`，见 `upstream.md`（第一版已做）。
 6. 网页总览：`aigit-web`，多机同步的前端，原来的“给人看的总览”一起做进去，设计见 `web.md`（第一版只看不动手，已完成）。
 7. 给以后派活留的接口：`aigit agent status` 加读过、改过的路径（已完成，见 `agent/README.md` 的“读过什么”；派活和编排程序不做，见 `../ideas.md` 的“记下读过什么”）。
 

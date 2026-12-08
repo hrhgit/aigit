@@ -86,7 +86,9 @@ impl State {
     }
 
     pub fn dirty(&self, table: &str) -> Result<Vec<String>> {
-        let mut stmt = self.db.prepare(&format!("SELECT change FROM {table} ORDER BY change"))?;
+        let mut stmt = self
+            .db
+            .prepare(&format!("SELECT change FROM {table} ORDER BY change"))?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -100,7 +102,10 @@ impl State {
     /// 上次送到服务器的那一版，关了没有。
     pub fn sent(&self, change: &str) -> Result<Option<(String, bool)>> {
         let sql = "SELECT version, closed FROM sent WHERE change=?1";
-        Ok(self.db.query_row(sql, [change], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+        Ok(self
+            .db
+            .query_row(sql, [change], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
     }
 
     pub fn set_sent(&self, change: &str, version: &str, closed: bool) -> Result<()> {
@@ -133,7 +138,11 @@ impl State {
     }
 
     pub fn requests(&self, states: &[&str]) -> Result<Vec<Request>> {
-        let list = states.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
+        let list = states
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!(
             "SELECT entry, change, version, state, server_entry, reason FROM requests WHERE state IN ({list}) ORDER BY entry"
         );
@@ -152,7 +161,9 @@ impl State {
                 read_request,
             )
             .optional()?;
-        let fresh = old.as_ref().is_none_or(|r| r.version != version || r.change != change);
+        let fresh = old
+            .as_ref()
+            .is_none_or(|r| r.version != version || r.change != change);
         if fresh {
             tx.execute(
                 "INSERT INTO requests(entry, change, version, state, updated) VALUES(?1, ?2, ?3, 'new', ?4)
@@ -207,7 +218,8 @@ impl State {
     }
 
     pub fn mail_reported(&self, id: i64) -> Result<()> {
-        self.db.execute("UPDATE mail SET reported=1 WHERE id=?1", [id])?;
+        self.db
+            .execute("UPDATE mail SET reported=1 WHERE id=?1", [id])?;
         Ok(())
     }
 
@@ -220,12 +232,15 @@ impl State {
     }
 
     pub fn clear_alarm(&self, kind: &str) -> Result<()> {
-        self.db.execute("DELETE FROM alarms WHERE kind=?1", [kind])?;
+        self.db
+            .execute("DELETE FROM alarms WHERE kind=?1", [kind])?;
         Ok(())
     }
 
     pub fn alarms(&self) -> Result<Vec<(String, String, i64)>> {
-        let mut stmt = self.db.prepare("SELECT kind, text, since FROM alarms ORDER BY kind")?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT kind, text, since FROM alarms ORDER BY kind")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

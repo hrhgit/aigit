@@ -16,11 +16,19 @@ fn offline_works_locally_and_lands_after_reconnect() {
 
     let wt2 = w.root.join("alpha-w2");
     w.ok(&a.repo, &["connect", wt2.to_str().unwrap()]);
-    let a2 = Mach { name: "alpha2".into(), repo: a.repo.clone(), wt: wt2 };
+    let a2 = Mach {
+        name: "alpha2".into(),
+        repo: a.repo.clone(),
+        wt: wt2,
+    };
     w.edit(&a, "f0.txt", 2, "one");
     w.edit(&a2, "f0.txt", 2, "two");
     let s = w.ok(&a.wt, &["status"]);
-    assert_eq!(s["status"]["conflicts"].as_array().map(Vec::len), Some(1), "本机内照样发现冲突：{s}");
+    assert_eq!(
+        s["status"]["conflicts"].as_array().map(Vec::len),
+        Some(1),
+        "本机内照样发现冲突：{s}"
+    );
 
     w.edit(&a, "f1.txt", 2, "one");
     w.ok(&a.wt, &["land", "--no-wait"]);
@@ -47,12 +55,24 @@ fn offline_works_locally_and_lands_after_reconnect() {
 fn commit_on_main(w: &World, m: &Mach, file: &str, text: &str) -> String {
     std::fs::write(m.repo.join(file), text).unwrap();
     w.git(&m.repo, &["add", file]);
-    w.git(&m.repo, &["commit", "-q", "-m", &format!("{} 在 main 上提交 {file}", m.name)]);
+    w.git(
+        &m.repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            &format!("{} 在 main 上提交 {file}", m.name),
+        ],
+    );
     w.git(&m.repo, &["rev-parse", "HEAD"])
 }
 
 fn is_ancestor(w: &World, dir: &std::path::Path, a: &str, b: &str) -> bool {
-    let out = w.cmd(std::path::Path::new("git"), dir).args(["merge-base", "--is-ancestor", a, b]).status().unwrap();
+    let out = w
+        .cmd(std::path::Path::new("git"), dir)
+        .args(["merge-base", "--is-ancestor", a, b])
+        .status()
+        .unwrap();
     out.success()
 }
 
@@ -86,10 +106,17 @@ fn commits_on_main_go_up_and_main_only_moves_forward() {
     assert!(is_ancestor(&w, &w.server, &c2, &server), "并进了服务器主干");
     let after = w.main_of(&a.repo);
     assert_eq!(after, server, "本机跟上服务器");
-    assert!(is_ancestor(&w, &a.repo, &before, &after), "本机主干没往回走");
+    assert!(
+        is_ancestor(&w, &a.repo, &before, &after),
+        "本机主干没往回走"
+    );
     w.sync(&b);
     assert_eq!(w.main_of(&b.repo), server);
-    assert_eq!(w.local_entries(&b)[0]["state"], "landed", "beta 的落地还认得");
+    assert_eq!(
+        w.local_entries(&b)[0]["state"],
+        "landed",
+        "beta 的落地还认得"
+    );
     // 第一父提交线上还是 beta 的落地。
     let first = w.git(&w.server, &["log", "--first-parent", "--format=%s", MAIN]);
     assert!(first.lines().any(|l| l.contains("beta")), "{first}");

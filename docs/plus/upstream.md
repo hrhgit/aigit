@@ -1,6 +1,6 @@
 # `aigit-upstream`：几台机器、几个人共用一个主干
 
-设计，还没做。
+第一版已做，在 `aigit-plus/aigit-upstream`。下面先讲设计，后面“这一版怎么做的”讲实现的细节，“这一版还没做的”列出和设计不一样、还没做到的地方。
 
 ## 要做到的
 
@@ -52,7 +52,7 @@
 - 服务器上的插件用 `aigit upstream at <改动号> -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a -- agent tell --key aigit-test --todo --text …`：这个改动的目录在哪台机器，就把这条命令放进那台机器的信箱。改动没记着目录，报 `dir_unknown`，不放。
 - 那台机器的本机服务收到后，在那个目录里运行 `aigit -C <目录> <参数…>`，跑完告诉服务器删掉。每封有编号，重复取到的只跑一次。目录已经没了，回报 `dir_gone`，留在服务器的 `aigit upstream status` 里。
 - 只能放 aigit 的命令，不能放任意程序。
-- `aigit-test` 遇到 `dir_remote` 时改用这条，装了 `aigit-upstream` 才这样做。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`agent/wake.md`）。
+- `aigit-test` 遇到 `dir_remote` 时改用这条，装了 `aigit-upstream` 才这样做（还没做，见最后）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`agent/wake.md`）。
 
 ## 本机服务
 
@@ -98,6 +98,68 @@
 9. 三台机器、每台 20 个改动：量一次同步的时间、送和拿的数据量随改动数怎么长。
 10. 本机服务在送到一半、拿到一半时被杀掉再起来：不丢、不重复排队、不重复跑信箱里的命令。
 11. 一台机器上的 agent 全闲着：服务器来的“请修”一两秒内挂到目录上，并叫醒那个会话。
+
+## 这一版怎么做的
+
+**线上说什么。** 一行一个 JSON。往上是请求 `{"call":<号>,"op":…}`，回答 `{"re":<号>,"ok":…}`；服务器主动推的是 `{"push":"events","events":[…],"next":<序号>}` 和 `{"push":"mail","mail":[…]}`。`op` 是 `publish`、`close`、`enqueue`、`entry`、`show`、`events`、`main`、`queue`、`changes`、`status` 时，去掉 `call` 原样交给服务器上的 `aigit request`；另有这里自己的四个：
+
+| `op` | 做什么 |
+|---|---|
+| `hello` | 连上。带 `machine`（本机中心的机器号）和 `since`（读到服务器的第几个事件）。回答 `protocol`（现在是 1，对不上本机不连）和服务器现在的主干 `main` |
+| `main_in` | 本机主干有服务器没有的提交（先推到服务器的 `refs/aigit/upstream/in/<机器号>`）：服务器主干在它的历史里就直接前进；不然做一个合并提交，第一个父提交是服务器主干（第一父提交线上的落地记录不变），带着读到的旧位置移动主干，再让中心认下、`main` 分支跟上。冲突时不动，回答 `conflict` 和冲突的文件 |
+| `mail` | 给 `machine` 的、还没回报的信 |
+| `mail_done` | 回报一封信：`state` 是 `done`、`failed` 或 `dir_gone`，`result` 是输出 |
+
+推下来的东西只当成“该去看看了”：本机照样按自己记的序号去读事件，所以推的丢了、重了、乱了都不要紧。
+
+**git 对象。** 版本推到服务器的 `refs/aigit/v/<改动>/<提交>`；主干拉到本机的 `refs/aigit/upstream/main`；别的机器的版本先拉到 `refs/aigit/upstream/v/<改动>`，在本机 `publish` 之后删掉。用的是 `aigit-upstream.remote` 那个远端；设了 `aigit-upstream.ssh` 时 git 也用它（`GIT_SSH_COMMAND`）。
+
+**远端地址。** 照 git 认：`ssh://…`、`主机:路径` 经 ssh，叫起服务器上的 `aigit-upstream serve '<路径>'`（命令照 `GIT_SSH_COMMAND` 的写法用 sh 运行）；本机路径（和 `file://`）不经 ssh，直接起 `aigit-upstream serve <路径>`，测试就用这个。HTTP 等别的地址报错。
+
+**一次同步做什么**（`aigit upstream` 和本机服务每次被叫醒都一样）：`hello` → 本机主干送上去（`main_in`） → 读本机的事件，记下有新版本、关掉了的本机改动 → 送这些改动最新的一版（`publish`，`previous` 是上次送到的那一版，请求号 `up/pub/<提交>/<上一版>`），关了的也 `close` → 送还没送的落地请求（`enqueue`，请求号 `up/<机器号>/<本机队列的号>/<版本>`） → 拉服务器主干、本机主干只快进过去（`git update-ref` 带着旧位置，再让本机中心 `main` 认下） → 读服务器的事件，记下别的机器有新版本、关掉了的改动 → 拿进来（服务器 `show`，在本机 `publish`，`dir` 照服务器记的） → 查服务器上排着的请求有没有结果 → 取信、跑、回报。
+
+**记在哪里。** 本机这一边的事都在数据目录的 `upstream/state.db`（SQLite）：读到本机、服务器的第几个事件，要送、要拿的改动，每个本机改动送到了哪一版，每个落地请求的情况，取到过的信，警报。每一步先记“要做什么”，再把读事件的位置往前移，做完再记“做完了”。进程在哪一步被杀，下一次从库里接着做；做过的再做一遍也一样，因为请求都带请求号。服务器上的信箱在服务器数据目录的 `upstream/mail.db`。
+
+**机器号。** 内核没有命令直接给出本机中心的机器号，这里从本机改动的 `show` 里 `dir.machine` 学来记下。还没送过本机改动时不知道，这时服务器上也不会有给它的信。
+
+**落地。** `aigit-upstream install` 把自己登记在 `aigit.preLand` 的最后（已经登记、但不在最后时挪到最后）和 `aigit.onEvent`。被问时不连网：把请求记下、回答“还要等”（原因“在服务器上排队（aigit-upstream）”），顺手看一眼本机服务在不在。服务器落了，本机拉回主干时本机中心自己认出来，那条请求记成已落地；服务器退回、`noop` 或取消时，本机 `aigit queue retry`，再被问时不放行，原因照抄服务器那条的 `detail.message`（没有时写原因码）。没配 `aigit-upstream.remote` 时一律放行。撤回和退回主干的请求在本机不放行，原因是要在服务器上做。要落地的那一版已经不是送到服务器的最新一版（请求之后又记了新版本）时不放行，请再请求一次。请求号带着版本：本机原位换了新版本（同一个号），送上去是另一个请求。送请求之前先看服务器的队列和这个改动已落的版本，已经在排或已经落了就认下、不再排，所以回答丢了、请求号过了服务器保存的 7 天，都不会排两次。本机取消了已经送上去的请求（`aigit queue cancel`），服务器上也取消。配了上游、但 `aigit-upstream` 不是 `aigit.preLand` 的最后一个时，本机中心可能自己落地，记警报 `not_installed`。
+
+**信箱。** 本机取到一封信先记下再跑，所以同一封重复取到只跑一次；跑到一半本机服务被杀，下次不再跑，回报“没有再跑”（宁可少跑，不跑两遍）。所以保证的是最多一次；模型里“稳定后恰好一次”只在跑信的中途没被杀时成立（`formal/README.md` 的“设计要补的”第 1 条）。取到过的号一直记着，不忘。目录是看本机中心 `show` 这个改动的 `dir`：不是信里那个目录、或者 `gone` 是 `true`、或者目录不在了，回报 `dir_gone`。`at` 的改动目录就在服务器这台机器上时直接跑，不进信箱。
+
+**本机服务。** 进程号在 `upstream/daemon.pid`，日志在 `upstream/daemon.log`，锁是 `upstream/daemon.lock`。它连着服务器时，一边等服务器推下来的东西，一边用 `aigit events --wait` 看本机的事件，哪边有事都同步一次（之后先等 `interval` 秒攒一攒）；都没事时半分钟同步一次，顺便看连接还在不在。断了按 1、2、4…秒重连，最长 1 分钟，同步成功一次就从头算。仓库没了、上游配置拿掉了，它自己退出。同一时间只做一个同步（`upstream/pass.lock`），本机服务和前台的 `aigit upstream` 不会一起做。测试时设环境变量 `AIGIT_UPSTREAM_NO_DAEMON=1` 不自动拉起。
+
+**命令。**
+
+| 命令 | 做什么 |
+|---|---|
+| `aigit upstream` | 前台同步一次就退出；连不上报 `offline` |
+| `aigit upstream start`、`stop` | 起、停本机服务 |
+| `aigit upstream status` | 本机服务在不在、两边的主干、警报（`alarms`：`offline` 连不上太久，`apart` 两边主干分开了，`main_conflict` 本机主干送不上去，`send:<改动>` 改动送不上去）、还在等的落地请求（`requests`），在服务器上还有信箱里没送到的信（`mail`） |
+| `aigit upstream at <改动> -- <参数…>` | 在服务器上给改动所在的目录放一条 aigit 命令 |
+| `aigit upstream install`、`uninstall` | 登记、撤掉（撤掉时停掉本机服务） |
+| `aigit-upstream serve <仓库>` | 服务器那一端，由 ssh 叫起 |
+
+**配置。**
+
+| 配置 | 默认 | 意思 |
+|---|---|---|
+| `aigit-upstream.remote` | 不写 | git 远端的名字。不写就不同步，落地前一律放行 |
+| `aigit-upstream.interval` | 1 | 本机有事后攒几秒一起送 |
+| `aigit-upstream.ssh` | `ssh` | 连服务器的命令，照 `GIT_SSH_COMMAND` |
+| `aigit-upstream.alarmAfter` | 300 | 连不上超过这么多秒记一条警报 |
+
+**测试。** `aigit-plus/aigit-upstream/tests/`，都是默认级：`flow.rs`（1、2、3、8）、`offline_main.rs`（5、6）、`mailbox.rs`（7 和 `dir_gone`、`dir_unknown`）、`daemon.rs`（11 的“一两秒内到”，重连和警报，被告诉事件时自己起来）。`sim/` 是模拟：服务器那一端（`Server::handle`）和几台机器的本机这一边（`Machine::pass`）在一个进程里，之间是假网络 `sim/net.rs`，按种子丢请求、丢回答、重复、延迟后打乱次序送到、git 推拉失败、断网、同步做到第几步时杀掉。`sim/invariants.rs` 查 Lean 模型（`formal/`）的四条：已落地只由服务器产生（本机主干都在服务器主干的历史里）、本机主干只快进、信每条最多跑一次且稳定后恰好一次、落地请求不丢不重（服务器为一个本机请求最多排一次，稳定后本机请求都有结果、和服务器对得上）。确定的 4、9、10 也在这里。随机场景默认级跑一个种子 30 步两台机器，全量级（`AIGIT_TEST_LONG=1`）12 个种子 60 步三台机器；出错时打印种子，`UPSTREAM_SIM_SEED=<种子>` 重放，`UPSTREAM_SIM_TRACE=1` 打印每一步。
+
+量到的数（9，默认级是每台 4 个改动）：一次闲着的同步问 3 句，不随改动数变；三台机器各 4 个新改动时两遍同步共 54 句、上行约 6.6 KB、下行约 70–110 KB，下行大头是服务器 `show` 的回答（带着全部版本）。
+
+## 这一版还没做的
+
+- `aigit-test` 遇到 `dir_remote` 时改用 `aigit upstream at`：要连它之后的撤话、确认、`--checking` 一起经信箱送，还没做；现在照旧留在 `held` 里。
+- `aigit upstream status` 比两边的合并规则指纹：内核没有命令给出指纹，还没做。
+- “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
+- 往下拿时只看服务器上的改动；服务器上直接关掉本机的改动，本机不跟着关。
+- 一个本机请求换了更新的版本、而旧的那一版没送到服务器时，不放行，要再请求一次。
+- 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，本机主干不再在服务器主干的历史里，拉不下来：只记警报（`apart`、`main_conflict`），由人处理。
 
 ## 现在不做的
 

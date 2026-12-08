@@ -81,7 +81,9 @@ pub fn parse_url(url: &str, base: &Path) -> Result<Where> {
             _ => (auth.to_string(), None),
         };
         // `ssh://host/~/x` 和 git 一样当成家目录下的路径。
-        let path = path.strip_prefix("/~").map_or(path.to_string(), |p| format!("~{p}"));
+        let path = path
+            .strip_prefix("/~")
+            .map_or(path.to_string(), |p| format!("~{p}"));
         return Ok(Where::Ssh { host, port, path });
     }
     if let Some(path) = url.strip_prefix("file://") {
@@ -141,7 +143,10 @@ mod tests {
             path: path.into(),
         };
         let cases = [
-            ("ssh://me@h:2222/srv/x.git", ssh("me@h", Some("2222"), "/srv/x.git")),
+            (
+                "ssh://me@h:2222/srv/x.git",
+                ssh("me@h", Some("2222"), "/srv/x.git"),
+            ),
             ("ssh://h/~/x.git", ssh("h", None, "~/x.git")),
             ("me@h:srv/x.git", ssh("me@h", None, "srv/x.git")),
             ("/srv/x.git", Where::Local("/srv/x.git".into())),

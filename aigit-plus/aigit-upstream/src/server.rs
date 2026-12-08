@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 /// 原样转给中心的请求。只读的和本机要用到的写操作；撤回、退回主干这一版不经这里。
-pub const FORWARDED: [&str; 10] = [
-    "publish", "close", "enqueue", "entry", "show", "events", "main", "queue", "changes", "status",
+pub const FORWARDED: [&str; 11] = [
+    "publish", "close", "enqueue", "cancel", "entry", "show", "events", "main", "queue", "changes",
+    "status",
 ];
 
 pub struct Server {
@@ -33,7 +34,10 @@ impl Server {
         if !git.data_dir.join("aigit.db").is_file() && !git.data_dir.is_dir() {
             return crate::err(
                 "not_a_center",
-                format!("{} 还不是 aigit 中心，先在那里运行 aigit init", path.display()),
+                format!(
+                    "{} 还不是 aigit 中心，先在那里运行 aigit init",
+                    path.display()
+                ),
             );
         }
         Ok(Self {
@@ -144,7 +148,9 @@ impl Server {
             }
             _ => return crate::err("git", format!("git merge-tree 失败：{}", out.stderr.trim())),
         }
-        let who = self.run.git_ok(&["log", "-1", "--format=%an%x00%ae", other])?;
+        let who = self
+            .run
+            .git_ok(&["log", "-1", "--format=%an%x00%ae", other])?;
         let (name, email) = who.split_once('\0').unwrap_or(("aigit-upstream", ""));
         let message = format!("aigit-upstream: 并入机器 {machine} 的 main 分支上的提交");
         let mut run = self.run.clone();
@@ -156,7 +162,16 @@ impl Server {
         ] {
             run.envs.push((k.to_string(), v.to_string()));
         }
-        let args = ["commit-tree", &tree, "-p", main, "-p", other, "-m", &message];
+        let args = [
+            "commit-tree",
+            &tree,
+            "-p",
+            main,
+            "-p",
+            other,
+            "-m",
+            &message,
+        ];
         Ok(Ok(run.git_ok(&args)?))
     }
 

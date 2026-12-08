@@ -24,7 +24,10 @@ pub fn landed_only_on_server(sim: &Sim) -> Result<(), String> {
         let run = crate::world::runner(&sim.w, &m.repo);
         let known = run.rev(&server).ok().flatten().is_some();
         if known && !run.is_ancestor(&local, &server).unwrap_or(false) {
-            return Err(format!("{} 的本机主干 {local} 不在服务器主干 {server} 的历史里", m.name));
+            return Err(format!(
+                "{} 的本机主干 {local} 不在服务器主干 {server} 的历史里",
+                m.name
+            ));
         }
     }
     Ok(())
@@ -67,7 +70,10 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
     for m in &sim.ms {
         let local = sim.w.main_of(&m.repo);
         if local != server {
-            return Err(format!("稳定之后 {} 的主干 {local} 不是服务器的 {server}", m.name));
+            return Err(format!(
+                "稳定之后 {} 的主干 {local} 不是服务器的 {server}",
+                m.name
+            ));
         }
     }
     let runs = mail_runs(sim);
@@ -86,7 +92,10 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
             let version = e["version"].as_str().unwrap_or("").to_string();
             let change = e["change"].as_str().unwrap_or("").to_string();
             if matches!(state, "queued" | "asking" | "landing" | "waiting") {
-                return Err(format!("稳定之后 {} 的请求 {} 还在 {state}", m.name, e["entry"]));
+                return Err(format!(
+                    "稳定之后 {} 的请求 {} 还在 {state}",
+                    m.name, e["entry"]
+                ));
             }
             if state == "landed" && !landed.contains(&version) {
                 return Err(format!("{} 认作落了的 {version} 不在服务器主干上", m.name));
@@ -99,7 +108,9 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
                 .filter(|e| e["change"] == change.as_str() && e["version"] == version.as_str())
                 .count();
             if on_server > n {
-                return Err(format!("{version} 本机请求了 {n} 次，服务器上排了 {on_server} 次"));
+                return Err(format!(
+                    "{version} 本机请求了 {n} 次，服务器上排了 {on_server} 次"
+                ));
             }
         }
     }

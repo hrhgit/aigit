@@ -188,7 +188,10 @@ fn run_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
     args.extend(mail.args.iter().map(String::as_str));
     match runner.aigit_out(&args, None) {
         Ok(out) if out.code == 0 => ("done", out.text()),
-        Ok(out) => ("failed", format!("退出码 {}：{}{}", out.code, out.text(), out.stderr.trim())),
+        Ok(out) => (
+            "failed",
+            format!("退出码 {}：{}{}", out.code, out.text(), out.stderr.trim()),
+        ),
         Err(e) => ("failed", e.message),
     }
 }

@@ -7,7 +7,10 @@ use serde_json::Value;
 
 fn conflicts(w: &World, m: &Mach) -> Vec<Value> {
     let s = w.ok(&m.wt, &["status"]);
-    s["status"]["conflicts"].as_array().cloned().unwrap_or_default()
+    s["status"]["conflicts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 // 1、8. 两台机器改同一处：同步之后两边都发现冲突，冲突里是对面的三段名字。
@@ -46,7 +49,9 @@ fn land(w: &World, m: &Mach) {
 
 fn local_states(w: &World, m: &Mach) -> Vec<String> {
     let list = w.local_entries(m);
-    list.iter().map(|e| e["state"].as_str().unwrap_or("").to_string()).collect()
+    list.iter()
+        .map(|e| e["state"].as_str().unwrap_or("").to_string())
+        .collect()
 }
 
 // 2. 两台同时请求落地：服务器排成一条直线，每个请求恰好落一次；两边拉回主干后
@@ -56,8 +61,14 @@ fn two_machines_land_at_once_each_exactly_once() {
     let w = World::new("land2");
     let a = w.machine("alpha");
     let b = w.machine("beta");
-    let va = w.edit(&a, "f0.txt", 1, "a")["published"].as_str().unwrap().to_string();
-    let vb = w.edit(&b, "f1.txt", 1, "b")["published"].as_str().unwrap().to_string();
+    let va = w.edit(&a, "f0.txt", 1, "a")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let vb = w.edit(&b, "f1.txt", 1, "b")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
     land(&w, &a);
     land(&w, &b);
     assert_eq!(local_states(&w, &a), ["waiting"], "本机不落地");
@@ -68,15 +79,26 @@ fn two_machines_land_at_once_each_exactly_once() {
     w.sync(&a);
     w.sync(&b);
     let landings = w.server_landings();
-    assert_eq!(landings.iter().filter(|v| **v == va).count(), 1, "{landings:?}");
-    assert_eq!(landings.iter().filter(|v| **v == vb).count(), 1, "{landings:?}");
+    assert_eq!(
+        landings.iter().filter(|v| **v == va).count(),
+        1,
+        "{landings:?}"
+    );
+    assert_eq!(
+        landings.iter().filter(|v| **v == vb).count(),
+        1,
+        "{landings:?}"
+    );
     let server = w.main_of(&w.server);
     for m in [&a, &b] {
         assert_eq!(w.main_of(&m.repo), server, "{} 的主干跟上服务器", m.name);
         assert_eq!(local_states(&w, m), ["landed"], "{} 认出自己的落地", m.name);
     }
     // 本机主干只是快进到服务器的，没有本机自己做的提交。
-    let n = w.git(&a.repo, &["rev-list", "--count", &format!("{before}..{server}")]);
+    let n = w.git(
+        &a.repo,
+        &["rev-list", "--count", &format!("{before}..{server}")],
+    );
     assert_eq!(n, "2");
 }
 
@@ -100,4 +122,42 @@ fn server_hook_denies_and_local_copies_the_reason() {
     // 没再说一遍：再同步一次，本机这条不变。
     w.sync(&a);
     assert_eq!(w.local_entries(&a)[0]["state"], "rejected");
+}
+
+// 本机取消一个已经送上去的请求：服务器上也取消，不会照样落地。
+#[test]
+fn a_local_cancel_is_forwarded() {
+    let w = World::new("cancel");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "a");
+    land(&w, &a);
+    w.sync(&a);
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.sync(&a);
+    w.server_queue_run();
+    assert_eq!(w.server_landings().len(), 0, "服务器上也取消了");
+    let q = w.ok(&w.server, &["queue", "ls", "--all"]);
+    assert_eq!(q["entries"][0]["state"], "canceled", "{q}");
+}
+
+// 配了上游，但 aigit-upstream 不在 aigit.preLand 的最后：记警报（本机中心可能自己落地）。
+#[test]
+fn not_being_last_in_pre_land_is_an_alarm() {
+    let w = World::new("not-last");
+    let a = w.machine("alpha");
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(st["alarms"], serde_json::json!([]), "{st}");
+    w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(st["alarms"][0]["kind"], "not_installed", "{st}");
+    w.aigit(&a.repo, &["upstream", "install"]);
+    let pre = w.git(&a.repo, &["config", "--get-all", "aigit.preLand"]);
+    assert_eq!(
+        pre.lines().last(),
+        Some("upstream"),
+        "install 挪到最后：{pre}"
+    );
 }

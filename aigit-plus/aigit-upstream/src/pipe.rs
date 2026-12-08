@@ -56,9 +56,9 @@ impl PipeLink {
             cmd.env_remove(var);
         }
         cmd.env_remove("AIGIT_DIR");
-        let mut child = cmd.spawn().map_err(|e| {
-            crate::Error::new("offline", format!("起不来连服务器的程序：{e}"))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| crate::Error::new("offline", format!("起不来连服务器的程序：{e}")))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, rx) = channel();
@@ -102,13 +102,18 @@ impl PipeLink {
             }
             Ok(_) => Ok(false), // 晚到的回答，没人等它了
             Err(RecvTimeoutError::Timeout) => Ok(false),
-            Err(RecvTimeoutError::Disconnected) => Err(LinkError::Down("服务器那一端退出了".into())),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(LinkError::Down("服务器那一端退出了".into()))
+            }
         }
     }
 
     fn git(&self, args: Vec<String>) -> LinkResult<()> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.local.git(&args).map_err(|e| LinkError::Down(e.message))?;
+        let out = self
+            .local
+            .git(&args)
+            .map_err(|e| LinkError::Down(e.message))?;
         if out.code != 0 {
             return Err(LinkError::Down(format!(
                 "git {} 失败：{}",
@@ -172,7 +177,12 @@ impl Link for PipeLink {
         if refspecs.is_empty() {
             return Ok(());
         }
-        let mut args = vec!["fetch".into(), "-q".into(), "--no-tags".into(), self.remote.clone()];
+        let mut args = vec![
+            "fetch".into(),
+            "-q".into(),
+            "--no-tags".into(),
+            self.remote.clone(),
+        ];
         args.extend(refspecs.iter().cloned());
         self.git(args)
     }

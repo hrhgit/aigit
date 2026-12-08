@@ -53,14 +53,25 @@ impl Sim {
     }
 
     /// 同步一次。`budget`：做到第几步时本机服务被杀。
-    pub fn pass(&mut self, i: usize, faults: Faults, budget: Option<usize>) -> Result<Report, String> {
+    pub fn pass(
+        &mut self,
+        i: usize,
+        faults: Faults,
+        budget: Option<usize>,
+    ) -> Result<Report, String> {
         self.net.borrow_mut().faults = faults;
         let mut m = self.machine(i);
         let mut link = FakeLink::new(&self.net, &self.server, m.run.clone());
         link.down = self.down[i];
         link.budget = budget;
-        let r = m.pass(&mut link).map_err(|e| format!("{}: {}", e.code, e.message));
-        self.trace.push(format!("pass {} budget={budget:?} -> {}", self.ms[i].name, short(&r)));
+        let r = m
+            .pass(&mut link)
+            .map_err(|e| format!("{}: {}", e.code, e.message));
+        self.trace.push(format!(
+            "pass {} budget={budget:?} -> {}",
+            self.ms[i].name,
+            short(&r)
+        ));
         r
     }
 
@@ -69,7 +80,13 @@ impl Sim {
         let mains: Vec<String> = self.ms.iter().map(|m| self.w.main_of(&m.repo)).collect();
         for (i, now) in mains.iter().enumerate() {
             let ok = invariants::only_forward(&self.server.run, &self.mains[i], now);
-            self.assert(ok, &format!("{} 的本机主干往回走了：{} -> {now}", self.ms[i].name, self.mains[i]));
+            self.assert(
+                ok,
+                &format!(
+                    "{} 的本机主干往回走了：{} -> {now}",
+                    self.ms[i].name, self.mains[i]
+                ),
+            );
         }
         self.mains = mains;
         let r = invariants::landed_only_on_server(self);

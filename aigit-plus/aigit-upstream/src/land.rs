@@ -39,7 +39,8 @@ pub fn pre_land(git: &Git, input: &Value) -> Result<Decision> {
     }
     let reverts = !input["reverts"].is_null() || !input["to"].is_null();
     if reverts {
-        let why = "这个仓库接了上游（aigit-upstream），撤回和退回主干要在服务器上做，本机不推进主干";
+        let why =
+            "这个仓库接了上游（aigit-upstream），撤回和退回主干要在服务器上做，本机不推进主干";
         return Ok(Decision::Deny(why.to_string()));
     }
     let (Some(entry), Some(change), Some(version)) = (

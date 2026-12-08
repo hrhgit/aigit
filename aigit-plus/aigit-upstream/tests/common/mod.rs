@@ -101,14 +101,24 @@ impl World {
         fs::write(root.join("gitconfig"), config).unwrap();
         let env = vec![
             ("HOME".into(), root.to_string_lossy().into_owned()),
-            ("GIT_CONFIG_GLOBAL".into(), root.join("gitconfig").to_string_lossy().into_owned()),
+            (
+                "GIT_CONFIG_GLOBAL".into(),
+                root.join("gitconfig").to_string_lossy().into_owned(),
+            ),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-            ("PATH".into(), test_path([bin.clone()]).to_string_lossy().into_owned()),
+            (
+                "PATH".into(),
+                test_path([bin.clone()]).to_string_lossy().into_owned(),
+            ),
             ("AIGIT_NO_RUNNER".into(), "1".into()),
             ("AIGIT_UPSTREAM_NO_DAEMON".into(), "1".into()),
         ];
         let server = root.join("server.git");
-        let w = Self { root: root.clone(), server: server.clone(), env };
+        let w = Self {
+            root: root.clone(),
+            server: server.clone(),
+            env,
+        };
         let src = root.join("src");
         fs::create_dir_all(&src).unwrap();
         w.git(&src, &["init", "-q", "-b", "main"]);
@@ -155,13 +165,25 @@ impl World {
         assert_eq!(r.code, 0, "install: {} {}", r.out, r.err);
         let wt = self.root.join(format!("{name}-w1"));
         self.ok(&repo, &["connect", wt.to_str().unwrap()]);
-        Mach { name: name.into(), repo, wt }
+        Mach {
+            name: name.into(),
+            repo,
+            wt,
+        }
     }
 
     pub fn cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = Command::new(program);
         c.current_dir(dir);
-        for k in ["AIGIT_DIR", "AIGIT_EXE", "AIGIT_HOOK", "AIGIT_NESTED", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        for k in [
+            "AIGIT_DIR",
+            "AIGIT_EXE",
+            "AIGIT_HOOK",
+            "AIGIT_NESTED",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+        ] {
             c.env_remove(k);
         }
         for (k, v) in &self.env {
@@ -171,18 +193,37 @@ impl World {
     }
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.cmd(Path::new("git"), dir).args(args).stdin(Stdio::null()).output().unwrap();
-        assert!(out.status.success(), "git {args:?} in {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
+        let out = self
+            .cmd(Path::new("git"), dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
     }
 
     pub fn aigit_in(&self, dir: &Path, args: &[&str], input: Option<&str>) -> RunOut {
         let mut c = self.cmd(aigit_bin(), dir);
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+        c.stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
         let mut child = c.spawn().unwrap();
         if let Some(text) = input {
-            child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
         }
         let out = child.wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -203,14 +244,25 @@ impl World {
         let mut full = vec!["--json"];
         full.extend_from_slice(args);
         let r = self.aigit(dir, &full);
-        assert_eq!(r.code, 0, "aigit {args:?} in {}: {} {}", dir.display(), r.out, r.err);
+        assert_eq!(
+            r.code,
+            0,
+            "aigit {args:?} in {}: {} {}",
+            dir.display(),
+            r.out,
+            r.err
+        );
         r.json
     }
 
     /// 前台同步一次（`aigit upstream --json`），要成功。
     pub fn sync(&self, m: &Mach) -> Value {
         let r = self.aigit(&m.repo, &["upstream", "--json"]);
-        assert_eq!(r.code, 0, "aigit upstream on {}: {} {}", m.name, r.out, r.err);
+        assert_eq!(
+            r.code, 0,
+            "aigit upstream on {}: {} {}",
+            m.name, r.out, r.err
+        );
         r.json
     }
 
@@ -238,7 +290,10 @@ impl World {
 
     pub fn change(&self, m: &Mach) -> String {
         let s = self.ok(&m.wt, &["status"]);
-        s["status"]["change"]["id"].as_str().unwrap_or_default().to_string()
+        s["status"]["change"]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub fn count_log(&self) -> Vec<String> {
@@ -248,8 +303,20 @@ impl World {
 
     /// 服务器主干第一父提交线上每次落地的 `Aigit-Version`。
     pub fn server_landings(&self) -> Vec<String> {
-        let log = self.git(&self.server, &["log", "--first-parent", "--format=%(trailers:key=Aigit-Version,valueonly)%x00", MAIN]);
-        log.split('\0').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+        let log = self.git(
+            &self.server,
+            &[
+                "log",
+                "--first-parent",
+                "--format=%(trailers:key=Aigit-Version,valueonly)%x00",
+                MAIN,
+            ],
+        );
+        log.split('\0')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
     }
 
     /// 本机队列里的请求（全部）。

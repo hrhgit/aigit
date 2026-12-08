@@ -39,9 +39,14 @@ fn mail_reaches_the_directory_within_seconds() {
     let _guard = Running(&w, a.clone());
     assert!(status(&w, &a)["running"].is_u64());
     let change = w.change(&a);
-    let r = w.aigit(&w.server, &["upstream", "at", &change, "--", "count", "now"]);
+    let r = w.aigit(
+        &w.server,
+        &["upstream", "at", &change, "--", "count", "now"],
+    );
     assert_eq!(r.code, 0, "{}", r.err);
-    let took = wait_for("信在目录里跑了", Duration::from_secs(10), || !w.count_log().is_empty());
+    let took = wait_for("信在目录里跑了", Duration::from_secs(10), || {
+        !w.count_log().is_empty()
+    });
     eprintln!("信从放进信箱到跑完用了 {took:?}");
     assert!(took < Duration::from_secs(4), "一两秒内到：{took:?}");
     // 别的机器上的改动也很快拿进来。
@@ -49,7 +54,11 @@ fn mail_reaches_the_directory_within_seconds() {
     w.edit(&b, "f1.txt", 1, "b");
     w.sync(&b);
     let cb = w.change(&b);
-    wait_for("beta 的改动到了 alpha", Duration::from_secs(10), || w.aigit(&a.repo, &["show", &cb, "--json"]).code == 0);
+    wait_for(
+        "beta 的改动到了 alpha",
+        Duration::from_secs(10),
+        || w.aigit(&a.repo, &["show", &cb, "--json"]).code == 0,
+    );
     let r = w.aigit(&a.repo, &["upstream", "stop", "--json"]);
     assert_eq!(r.json["stopped"], true, "{}", r.out);
     assert!(status(&w, &a)["running"].is_null());
@@ -69,17 +78,28 @@ fn reconnects_after_the_server_comes_back() {
     assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
     let _guard = Running(&w, a.clone());
     wait_for("记了连不上的警报", Duration::from_secs(10), || {
-        status(&w, &a)["alarms"].as_array().is_some_and(|l| l.iter().any(|x| x["kind"] == "offline"))
+        status(&w, &a)["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"] == "offline"))
     });
     w.git(&a.repo, &["remote", "set-url", "origin", &url]);
     w.edit(&a, "f0.txt", 2, "after");
     let change = w.change(&a);
-    let want = w.ok(&a.wt, &["status"])["status"]["version"]["commit"].as_str().unwrap().to_string();
-    wait_for("重连后新版本送上去了", Duration::from_secs(40), || {
-        let s = w.aigit(&w.server, &["show", &change, "--json"]).json;
-        s["version"]["commit"] == want.as_str()
+    let want = w.ok(&a.wt, &["status"])["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for(
+        "重连后新版本送上去了",
+        Duration::from_secs(40),
+        || {
+            let s = w.aigit(&w.server, &["show", &change, "--json"]).json;
+            s["version"]["commit"] == want.as_str()
+        },
+    );
+    wait_for("警报撤了", Duration::from_secs(10), || {
+        status(&w, &a)["alarms"] == serde_json::json!([])
     });
-    wait_for("警报撤了", Duration::from_secs(10), || status(&w, &a)["alarms"] == serde_json::json!([]));
 }
 
 // 配了上游、被告诉事件时，本机服务自己起来；已经在跑就不再起一个。
@@ -91,12 +111,16 @@ fn an_event_starts_the_service_once() {
     let _guard = Running(&w, a.clone());
     w.edit(&a, "f0.txt", 1, "a");
     w.ok(&a.repo, &["plugin", "run"]);
-    wait_for("本机服务起来了", Duration::from_secs(10), || status(&w, &a)["running"].is_u64());
+    wait_for("本机服务起来了", Duration::from_secs(10), || {
+        status(&w, &a)["running"].is_u64()
+    });
     let pid = status(&w, &a)["running"].clone();
     w.edit(&a, "f0.txt", 2, "b");
     w.ok(&a.repo, &["plugin", "run"]);
     assert_eq!(status(&w, &a)["running"], pid, "还是那一个");
     // 版本由它送上去。
     let change = w.change(&a);
-    wait_for("送上去了", Duration::from_secs(10), || w.aigit(&w.server, &["show", &change, "--json"]).code == 0);
+    wait_for("送上去了", Duration::from_secs(10), || {
+        w.aigit(&w.server, &["show", &change, "--json"]).code == 0
+    });
 }

@@ -34,7 +34,10 @@ fn random_scenarios_keep_the_four_rules() {
 /// 机器 `i` 改一行、请求落地（本机回答还要等）。
 fn work(sim: &Sim, i: usize, file: &str, text: &str) -> String {
     let m = &sim.ms[i];
-    let v = sim.w.edit(m, file, 1, text)["published"].as_str().unwrap().to_string();
+    let v = sim.w.edit(m, file, 1, text)["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
     sim.w.ok(&m.wt, &["land", "--no-wait"]);
     sim.w.local_queue_run(m);
     v
@@ -90,13 +93,18 @@ fn killed_mid_sync_loses_and_repeats_nothing() {
     for round in 0..rounds {
         let text = format!("r{round}");
         work(&sim, 0, &format!("f{}.txt", round % 4), &text);
-        sim.w.edit(&sim.ms[1].clone(), "f3.txt", 5 + round % 5, &text);
+        sim.w
+            .edit(&sim.ms[1].clone(), "f3.txt", 5 + round % 5, &text);
         // 给 alpha 的目录放一封信（改动送上去了才放得进）。
         let change = sim.w.change(&sim.ms[0]);
         let data = sim.server.git.data_dir.clone();
         let tag = format!("mail{round}");
-        if let Ok(v) = aigit_upstream::at::at_with(&sim.server.run, &data, &change, &["count".into(), tag.clone()])
-            && v["mail"].is_i64()
+        if let Ok(v) = aigit_upstream::at::at_with(
+            &sim.server.run,
+            &data,
+            &change,
+            &["count".into(), tag.clone()],
+        ) && v["mail"].is_i64()
         {
             sim.mail.push(tag);
         }
@@ -125,14 +133,27 @@ fn sync_cost_follows_what_changed() {
             for k in 0..per {
                 let wt = sim.ms[i].wt.clone();
                 let dir = sim.w.root.join(format!("{}-c{round}-{k}", sim.ms[i].name));
-                sim.w.ok(&sim.ms[i].repo, &["connect", dir.to_str().unwrap()]);
-                let m = common::Mach { wt: dir, ..sim.ms[i].clone() };
-                sim.w.edit(&m, &format!("f{}.txt", k % 4), 1 + (i * 3 + k) % 10, &format!("{i}-{k}-{round}"));
+                sim.w
+                    .ok(&sim.ms[i].repo, &["connect", dir.to_str().unwrap()]);
+                let m = common::Mach {
+                    wt: dir,
+                    ..sim.ms[i].clone()
+                };
+                sim.w.edit(
+                    &m,
+                    &format!("f{}.txt", k % 4),
+                    1 + (i * 3 + k) % 10,
+                    &format!("{i}-{k}-{round}"),
+                );
                 let _ = wt;
             }
         }
         let made = start.elapsed();
-        let before = (sim.net.borrow().calls, sim.net.borrow().bytes_up, sim.net.borrow().bytes_down);
+        let before = (
+            sim.net.borrow().calls,
+            sim.net.borrow().bytes_up,
+            sim.net.borrow().bytes_down,
+        );
         let start = std::time::Instant::now();
         for i in 0..3 {
             sim.pass(i, Faults::none(), None).unwrap();
@@ -141,7 +162,11 @@ fn sync_cost_follows_what_changed() {
             sim.pass(i, Faults::none(), None).unwrap();
         }
         let busy = start.elapsed();
-        let after = (sim.net.borrow().calls, sim.net.borrow().bytes_up, sim.net.borrow().bytes_down);
+        let after = (
+            sim.net.borrow().calls,
+            sim.net.borrow().bytes_up,
+            sim.net.borrow().bytes_down,
+        );
         let start = std::time::Instant::now();
         let c0 = sim.net.borrow().calls;
         sim.pass(0, Faults::none(), None).unwrap();
@@ -149,7 +174,10 @@ fn sync_cost_follows_what_changed() {
         idle.push(idle_calls);
         eprintln!(
             "3 台机器、每台 {per} 个改动（第 {round} 轮，造改动 {made:?}）：两遍同步 {busy:?}，{} 次请求，上行 {} 字节，下行 {} 字节；闲着同步一次 {:?}、{idle_calls} 次请求",
-            after.0 - before.0, after.1 - before.1, after.2 - before.2, start.elapsed()
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            start.elapsed()
         );
     }
     assert_eq!(idle[0], idle[1], "闲着时的一次同步不随改动数变多：{idle:?}");

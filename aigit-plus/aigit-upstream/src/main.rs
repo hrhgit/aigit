@@ -9,7 +9,11 @@ use std::io::Read;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "aigit-upstream", version, about = "几台机器共用一个主干：在本机中心和服务器之间搬东西")]
+#[command(
+    name = "aigit-upstream",
+    version,
+    about = "几台机器共用一个主干：在本机中心和服务器之间搬东西"
+)]
 struct Cli {
     #[command(flatten)]
     global: Global,
@@ -84,13 +88,20 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 report.sent_versions,
                 report.enqueued,
                 report.imported,
-                if report.main_moved { "，主干前进了" } else { "" }
+                if report.main_moved {
+                    "，主干前进了"
+                } else {
+                    ""
+                }
             );
             g.say(v, text);
         }
         Some(Cmd::Install) => {
             let v = install::install(&git)?;
-            g.say(&v, "aigit-upstream：已登记（aigit.preLand 的最后、aigit.onEvent）");
+            g.say(
+                &v,
+                "aigit-upstream：已登记（aigit.preLand 的最后、aigit.onEvent）",
+            );
         }
         Some(Cmd::Uninstall) => {
             let v = install::uninstall(&git)?;
@@ -98,11 +109,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Some(Cmd::Start) => {
             let pid = daemon::start(&git)?;
-            g.say(json!({"ok": true, "pid": pid}), format!("本机服务在跑（进程 {pid}）"));
+            g.say(
+                json!({"ok": true, "pid": pid}),
+                format!("本机服务在跑（进程 {pid}）"),
+            );
         }
         Some(Cmd::Stop) => {
             let stopped = daemon::stop(&git)?;
-            let text = if stopped { "本机服务停了" } else { "本机服务本来就没在跑" };
+            let text = if stopped {
+                "本机服务停了"
+            } else {
+                "本机服务本来就没在跑"
+            };
             g.say(json!({"ok": true, "stopped": stopped}), text);
         }
         Some(Cmd::Status) => {
@@ -112,7 +130,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Some(Cmd::At { change, args }) => {
             let v = at::at(&git, change, args)?;
             let text = match v["mail"].as_i64() {
-                Some(id) => format!("放进了机器 {} 的信箱（第 {id} 封）", v["machine"].as_str().unwrap_or("")),
+                Some(id) => format!(
+                    "放进了机器 {} 的信箱（第 {id} 封）",
+                    v["machine"].as_str().unwrap_or("")
+                ),
                 None => format!("在本机的目录里跑了：{}", v["output"].as_str().unwrap_or("")),
             };
             g.say(&v, text);

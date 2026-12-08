@@ -28,12 +28,17 @@ fn mail_runs_once_in_the_directory_on_its_machine() {
     assert!(w.count_log().is_empty(), "别的机器不跑");
     w.sync(&a);
     let wt = a.wt.canonicalize().unwrap();
-    assert_eq!(w.count_log(), [format!("hello {}", wt.display())], "在那个目录里跑了一次");
+    assert_eq!(
+        w.count_log(),
+        [format!("hello {}", wt.display())],
+        "在那个目录里跑了一次"
+    );
 
     // 服务器没收到回报（比如回报丢了），同一封又取到一次：不再跑。
     let db = w.server.join("aigit/upstream/mail.db");
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.execute("UPDATE mail SET state='new' WHERE id=?1", [id]).unwrap();
+    conn.execute("UPDATE mail SET state='new' WHERE id=?1", [id])
+        .unwrap();
     w.sync(&a);
     assert_eq!(w.count_log().len(), 1, "同一封只跑一次");
     let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
@@ -50,7 +55,10 @@ fn a_gone_directory_and_an_unknown_one_are_said() {
     // 改动交上来的目录记着，但目录已经没了。
     let r = at(&w, &change, &["count", "late"]);
     assert_eq!(r.code, 0, "{}", r.out);
-    w.git(&a.repo, &["worktree", "remove", "--force", a.wt.to_str().unwrap()]);
+    w.git(
+        &a.repo,
+        &["worktree", "remove", "--force", a.wt.to_str().unwrap()],
+    );
     w.sync(&a);
     assert!(w.count_log().is_empty());
     let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
@@ -60,14 +68,25 @@ fn a_gone_directory_and_an_unknown_one_are_said() {
     let src = w.root.join("src");
     std::fs::write(src.join("x.txt"), "x\n").unwrap();
     let id = "0123456789abcdef0123456789abcdef";
-    w.git(&src, &["fetch", "-q", w.server.to_str().unwrap(), "refs/aigit/main"]);
+    w.git(
+        &src,
+        &["fetch", "-q", w.server.to_str().unwrap(), "refs/aigit/main"],
+    );
     w.git(&src, &["checkout", "-q", "FETCH_HEAD"]);
     std::fs::write(src.join("x.txt"), "x\n").unwrap();
     w.git(&src, &["add", "x.txt"]);
     let msg = format!("by hand\n\nAigit-Change: {id}");
     w.git(&src, &["commit", "-q", "-m", &msg]);
     let v = w.git(&src, &["rev-parse", "HEAD"]);
-    w.git(&src, &["push", "-q", w.server.to_str().unwrap(), &format!("{v}:refs/aigit/v/{id}/{v}")]);
+    w.git(
+        &src,
+        &[
+            "push",
+            "-q",
+            w.server.to_str().unwrap(),
+            &format!("{v}:refs/aigit/v/{id}/{v}"),
+        ],
+    );
     let req = json!({"op": "publish", "change": id, "commit": v}).to_string();
     let p = w.aigit_in(&w.server, &["request"], Some(&req));
     assert_eq!(p.code, 0, "{}", p.out);

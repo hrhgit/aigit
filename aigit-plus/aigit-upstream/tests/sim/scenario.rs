@@ -51,7 +51,10 @@ pub fn run(seed: u64, machines: usize, steps: usize) {
     }
     let landed = sim.w.server_landings().len();
     let log = sim.net.borrow().log.len();
-    eprintln!("种子 {seed}：{steps} 步，服务器落了 {landed} 次，信 {} 封，网络出毛病 {log} 次", sim.mail.len());
+    eprintln!(
+        "种子 {seed}：{steps} 步，服务器落了 {landed} 次，信 {} 封，网络出毛病 {log} 次",
+        sim.mail.len()
+    );
 }
 
 fn apply(sim: &mut Sim, op: Op, step: usize) {
@@ -75,11 +78,16 @@ fn apply(sim: &mut Sim, op: Op, step: usize) {
         Op::Land(i) => {
             let m = sim.ms[i].clone();
             let r = sim.w.aigit(&m.wt, &["land", "--no-wait", "--json"]);
-            sim.trace.push(format!("  land -> {} {}", r.code, r.json["error"]));
+            sim.trace
+                .push(format!("  land -> {} {}", r.code, r.json["error"]));
             sim.w.local_queue_run(&m);
         }
         Op::Pass(i) => {
-            let faults = if sim.net.borrow_mut().rng.chance(500) { Faults::some() } else { Faults::none() };
+            let faults = if sim.net.borrow_mut().rng.chance(500) {
+                Faults::some()
+            } else {
+                Faults::none()
+            };
             let _ = sim.pass(i, faults, None);
         }
         Op::KillMidPass(i) => {
@@ -102,8 +110,16 @@ fn apply(sim: &mut Sim, op: Op, step: usize) {
             }
             let tag = format!("mail{step}");
             let data = sim.server.git.data_dir.clone();
-            let r = at_with(&sim.server.run, &data, &change, &["count".into(), tag.clone()]);
-            sim.trace.push(format!("  at {change} -> {:?}", r.as_ref().map(|v| v["mail"].clone()).map_err(|e| e.code)));
+            let r = at_with(
+                &sim.server.run,
+                &data,
+                &change,
+                &["count".into(), tag.clone()],
+            );
+            sim.trace.push(format!(
+                "  at {change} -> {:?}",
+                r.as_ref().map(|v| v["mail"].clone()).map_err(|e| e.code)
+            ));
             if r.is_ok_and(|v| v["mail"].is_i64()) {
                 sim.mail.push(tag);
             }

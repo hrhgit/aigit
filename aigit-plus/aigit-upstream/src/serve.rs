@@ -80,7 +80,10 @@ fn watch(server: &Server, out: &Mutex<std::io::Stdout>, session: &Mutex<Session>
         let events = got["events"].as_array().cloned().unwrap_or_default();
         if !events.is_empty() {
             let next = got["next"].as_i64().unwrap_or(since);
-            write_line(out, &json!({"push": "events", "events": events, "next": next}));
+            write_line(
+                out,
+                &json!({"push": "events", "events": events, "next": next}),
+            );
             let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
             if s.since == Some(since) {
                 s.since = Some(next);

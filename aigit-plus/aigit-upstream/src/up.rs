@@ -40,7 +40,8 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         Err((code, msg)) => {
             let paths = said["data"]["paths"].clone();
             let text = format!("本机主干送不上去（{code}）：{msg} {paths}");
-            m.state.alarm("main_conflict", &text, aigit_plugin_kit::now())?;
+            m.state
+                .alarm("main_conflict", &text, aigit_plugin_kit::now())?;
         }
     }
     Ok(())
@@ -79,7 +80,12 @@ pub fn scan(m: &mut Machine) -> Result<()> {
 }
 
 /// 送一个本机改动：最新的一版，关了就也关掉。返回送了几个版本。
-pub fn send_change(m: &mut Machine, link: &mut dyn Link, change: &str, report: &mut Report) -> Result<usize> {
+pub fn send_change(
+    m: &mut Machine,
+    link: &mut dyn Link,
+    change: &str,
+    report: &mut Report,
+) -> Result<usize> {
     let shown = m.run.request(&json!({"op": "show", "id": change}));
     if shown["ok"] != true {
         if shown["error"] == "not_found" {
@@ -124,9 +130,9 @@ pub fn send_change(m: &mut Machine, link: &mut dyn Link, change: &str, report: &
                 // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
                 Err((code, _)) if code == "stale" => {
                     let theirs = said["data"]["latest"].as_str().unwrap_or("").to_string();
-                    let ours = shown["all_versions"].as_array().is_some_and(|all| {
-                        all.iter().any(|v| v["commit"] == json!(theirs))
-                    });
+                    let ours = shown["all_versions"]
+                        .as_array()
+                        .is_some_and(|all| all.iter().any(|v| v["commit"] == json!(theirs)));
                     if !ours || theirs == was {
                         return report_error(&said);
                     }
@@ -170,7 +176,8 @@ pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -
             Err(e) if e.code == "offline" => return Err(e),
             Err(e) => {
                 let text = format!("改动 {change} 送不上去：{}", e.message);
-                m.state.alarm(&format!("send:{change}"), &text, aigit_plugin_kit::now())?;
+                m.state
+                    .alarm(&format!("send:{change}"), &text, aigit_plugin_kit::now())?;
             }
         }
     }
@@ -184,12 +191,27 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         let mut report = Report::default();
         let sent = m.state.sent(&r.change)?.map(|s| s.0);
         if sent.as_deref() != Some(r.version.as_str()) {
-            m.state.note_dirty("up_dirty", std::slice::from_ref(&r.change), LOCAL_SEQ, m.state.seq(LOCAL_SEQ)?)?;
+            m.state.note_dirty(
+                "up_dirty",
+                std::slice::from_ref(&r.change),
+                LOCAL_SEQ,
+                m.state.seq(LOCAL_SEQ)?,
+            )?;
             send_change(m, link, &r.change, &mut report)?;
         }
         if m.state.sent(&r.change)?.map(|s| s.0).as_deref() != Some(r.version.as_str()) {
-            let why = "要落地的这一版不是送到服务器上的最新一版（之后又记了新的版本），请再请求落地一次";
-            m.state.move_request(r.entry, &r.version, "new", "denied", None, why)?;
+            let why =
+                "要落地的这一版不是送到服务器上的最新一版（之后又记了新的版本），请再请求落地一次";
+            m.state
+                .move_request(r.entry, &r.version, "new", "denied", None, why)?;
+            continue;
+        }
+        // 服务器上已经排着或落了（回答丢了、请求号过期了）：认下，不再排一次。
+        if let Some(found) = already_asked(link, &r.change, &r.version)? {
+            let (to, entry) = found;
+            m.state
+                .move_request(r.entry, &r.version, "new", to, entry, "")?;
+            count += 1;
             continue;
         }
         let id = m.machine_id()?.unwrap_or_default();
@@ -201,33 +223,92 @@ pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         match answer(&said) {
             Ok(v) => {
                 let entry = v["entry"].as_i64();
-                m.state.move_request(r.entry, &r.version, "new", "sent", entry, "")?;
+                m.state
+                    .move_request(r.entry, &r.version, "new", "sent", entry, "")?;
                 count += 1;
             }
             Err((code, msg)) => {
                 let why = format!("服务器不收这个落地请求（{code}）：{msg}");
-                m.state.move_request(r.entry, &r.version, "new", "denied", None, &why)?;
+                m.state
+                    .move_request(r.entry, &r.version, "new", "denied", None, &why)?;
             }
         }
     }
     Ok(count)
 }
 
+/// 服务器上这一版是不是已经在排（`sent` 和它的号）或已经落了（`landed`）。
+fn already_asked(
+    link: &mut dyn Link,
+    change: &str,
+    version: &str,
+) -> Result<Option<(&'static str, Option<i64>)>> {
+    let said = link.call(json!({"op": "queue"}))?;
+    let q = crate::machine::checked(said)?;
+    let entries = q["entries"].as_array().cloned().unwrap_or_default();
+    let mine =
+        |e: &&Value| e["change"] == change && e["version"] == version && e["reverts"].is_null();
+    if let Some(e) = entries.iter().find(mine) {
+        return Ok(Some(("sent", e["entry"].as_i64())));
+    }
+    let said = link.call(json!({"op": "show", "id": change}))?;
+    let landed = answer(&said)
+        .ok()
+        .and_then(|v| v["landed"].as_array().cloned())
+        .unwrap_or_default();
+    let done = landed
+        .iter()
+        .any(|l| l["version"] == version && l["reverted"].is_null());
+    Ok(done.then_some(("landed", None)))
+}
+
+/// 本机取消了的请求：已经送上去的，服务器上也取消。
+fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    for r in m.state.requests(&["new", "sent"])? {
+        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        if local["state"] != "canceled" || local["version"] != r.version.as_str() {
+            continue;
+        }
+        if let Some(entry) = r.server_entry.filter(|_| r.state == "sent") {
+            let req =
+                json!({"op": "cancel", "entry": entry, "request_id": format!("up/cancel/{entry}")});
+            let said = link.call(req)?;
+            if answer(&said).is_err() && said["error"] != "not_found" {
+                return report_error(&said);
+            }
+        }
+        m.state.move_request(
+            r.entry,
+            &r.version,
+            &r.state,
+            "canceled",
+            None,
+            "本机取消了",
+        )?;
+    }
+    Ok(())
+}
+
 /// 看服务器上排着的请求有没有结果：落了记下；没落就让本机重问，这次照抄原因不放行。
 pub fn check_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
+    forward_cancels(m, link)?;
     let mut count = 0;
     for r in m.state.requests(&["sent"])? {
-        let Some(entry) = r.server_entry else { continue };
+        let Some(entry) = r.server_entry else {
+            continue;
+        };
         let said = link.call(json!({"op": "entry", "entry": entry}))?;
         let Ok(e) = answer(&said) else { continue };
         let reason = denial(e);
         match e["state"].as_str() {
             Some("landed") => {
-                m.state.move_request(r.entry, &r.version, "sent", "landed", None, "")?;
+                m.state
+                    .move_request(r.entry, &r.version, "sent", "landed", None, "")?;
                 count += 1;
             }
             Some("rejected" | "noop" | "canceled") => {
-                m.state.move_request(r.entry, &r.version, "sent", "denied", None, &reason)?;
+                m.state
+                    .move_request(r.entry, &r.version, "sent", "denied", None, &reason)?;
                 count += 1;
             }
             _ => {}
@@ -239,7 +320,8 @@ pub fn check_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         let state = said["entry"]["state"].as_str().or(said["state"].as_str());
         // 本机这条已经不在等了（被取消、或者已经照抄过）：不用再告诉它。
         if said["ok"] == true && state.is_some_and(|s| s != "waiting" && s != "queued") {
-            m.state.move_request(r.entry, &r.version, "denied", "told", None, &r.reason)?;
+            m.state
+                .move_request(r.entry, &r.version, "denied", "told", None, &r.reason)?;
         }
     }
     Ok(count)

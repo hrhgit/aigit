@@ -41,7 +41,10 @@ impl Runner {
 
     /// 一条 aigit，`input` 写进标准输入。
     pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
-        let exe = self.exe.clone().unwrap_or_else(aigit_plugin_kit::aigit::exe);
+        let exe = self
+            .exe
+            .clone()
+            .unwrap_or_else(aigit_plugin_kit::aigit::exe);
         let mut cmd = Command::new(exe);
         cmd.args(args).current_dir(&self.cwd);
         for var in git::LOCATION_VARS {
@@ -86,7 +89,9 @@ impl Runner {
     pub fn rev(&self, name: &str) -> Result<Option<String>> {
         let spec = format!("{name}^{{commit}}");
         let out = self.git(&["rev-parse", "--verify", "--quiet", &spec])?;
-        Ok((out.code == 0).then(|| out.text()).filter(|s| !s.is_empty()))
+        Ok((out.code == 0)
+            .then(|| out.text())
+            .filter(|s| !s.is_empty()))
     }
 
     /// `a` 在不在 `b` 的历史里（`a` 是 `b` 也算）。

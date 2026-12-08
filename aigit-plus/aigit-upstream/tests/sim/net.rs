@@ -47,7 +47,13 @@ impl Faults {
     }
 
     pub fn some() -> Self {
-        Self { drop_req: 50, drop_resp: 50, dup: 80, delay: 80, git_fail: 30 }
+        Self {
+            drop_req: 50,
+            drop_resp: 50,
+            dup: 80,
+            delay: 80,
+            git_fail: 30,
+        }
     }
 }
 
@@ -65,7 +71,15 @@ pub struct Net {
 
 impl Net {
     pub fn new(seed: u64) -> Self {
-        Self { rng: Rng(seed), faults: Faults::none(), late: vec![], calls: 0, bytes_up: 0, bytes_down: 0, log: vec![] }
+        Self {
+            rng: Rng(seed),
+            faults: Faults::none(),
+            late: vec![],
+            calls: 0,
+            bytes_up: 0,
+            bytes_down: 0,
+            log: vec![],
+        }
     }
 }
 
@@ -87,7 +101,16 @@ pub struct FakeLink<'a> {
 impl<'a> FakeLink<'a> {
     pub fn new(net: &'a RefCell<Net>, server: &'a Server, local: Runner) -> Self {
         let server_url = server.git.common_dir.to_string_lossy().into_owned();
-        Self { net, server, local, server_url, budget: None, down: false, lose_answer_of: None, steps: 0 }
+        Self {
+            net,
+            server,
+            local,
+            server_url,
+            budget: None,
+            down: false,
+            lose_answer_of: None,
+            steps: 0,
+        }
     }
 
     fn step(&mut self) -> LinkResult<()> {
@@ -117,9 +140,15 @@ impl<'a> FakeLink<'a> {
         drop(net);
         let mut args = vec![verb, "-q", self.server_url.as_str()];
         args.extend(refspecs.iter().map(String::as_str));
-        let out = self.local.git(&args).map_err(|e| LinkError::Down(e.message))?;
+        let out = self
+            .local
+            .git(&args)
+            .map_err(|e| LinkError::Down(e.message))?;
         if out.code != 0 {
-            return Err(LinkError::Down(format!("git {verb}：{}", out.stderr.trim())));
+            return Err(LinkError::Down(format!(
+                "git {verb}：{}",
+                out.stderr.trim()
+            )));
         }
         Ok(())
     }

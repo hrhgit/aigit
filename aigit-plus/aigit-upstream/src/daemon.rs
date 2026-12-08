@@ -26,7 +26,11 @@ fn dir(git: &Git) -> PathBuf {
 fn lock_file(git: &Git) -> Result<File> {
     std::fs::create_dir_all(dir(git))?;
     let path = dir(git).join("daemon.lock");
-    Ok(File::options().create(true).truncate(false).write(true).open(path)?)
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?)
 }
 
 /// 本机服务在跑的话，它的进程号。
@@ -139,7 +143,14 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
         }
         match PipeLink::connect(git, &config) {
             Ok(mut link) => {
-                if connected(&mut machine, &mut link, &config, &local, clock, &mut backoff) {
+                if connected(
+                    &mut machine,
+                    &mut link,
+                    &config,
+                    &local,
+                    clock,
+                    &mut backoff,
+                ) {
                     continue;
                 }
             }
@@ -199,7 +210,10 @@ fn connected(
         let _ = link.pushes();
         // 攒一会儿一起送。
         clock.sleep(config.interval);
-        if Config::load(&machine.git).map(|c| c.remote != config.remote).unwrap_or(true) {
+        if Config::load(&machine.git)
+            .map(|c| c.remote != config.remote)
+            .unwrap_or(true)
+        {
             return true;
         }
     }
