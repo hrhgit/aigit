@@ -278,6 +278,27 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push("新消息：".to_string());
         lines.extend(news.into_iter().map(|l| format!("  {l}")));
     }
+    let mut alarm_lines = Vec::new();
+    let mut err_lines = Vec::new();
+    for p in items(&r["plugins"]) {
+        let name = s(&p["name"]);
+        if p["ok"] == false {
+            err_lines.push(format!(
+                "没能查插件 aigit-{name} 的状态：{}",
+                s(&p["error"])
+            ));
+        } else {
+            let n = p["alarm_count"].as_u64().unwrap_or(0);
+            if n > 0 {
+                alarm_lines.push(format!("  aigit-{name}：{n} 条警报（aigit {name} status）"));
+            }
+        }
+    }
+    if !alarm_lines.is_empty() {
+        lines.push("插件警报：".to_string());
+        lines.extend(alarm_lines);
+    }
+    lines.extend(err_lines);
     lines.join("\n")
 }
 

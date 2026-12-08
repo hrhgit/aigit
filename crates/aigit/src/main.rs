@@ -5,6 +5,7 @@ mod mainhook;
 mod mirror;
 mod notes;
 mod plugin;
+mod plugin_status;
 mod revert;
 mod text;
 mod workdir;
@@ -98,7 +99,11 @@ enum Cmd {
         no_wait: bool,
     },
     /// 看这个目录和它的改动现在怎么样
-    Status,
+    Status {
+        /// 不查各插件的状态（只看这个目录本身）
+        #[arg(long)]
+        no_plugins: bool,
+    },
     /// 从现在起算另一个改动
     New { title: Option<String> },
     /// 关闭改动（默认是这个目录的），文件不动
@@ -504,7 +509,7 @@ fn run(
             let text = revert::text(&value);
             Ok(Out { value, text, code })
         }
-        Cmd::Status => {
+        Cmd::Status { no_plugins } => {
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
@@ -516,6 +521,11 @@ fn run(
             let main = r["main"].as_str().map(str::to_string);
             r["main_note"] = notes::on_main(store, main.as_deref())
                 .unwrap_or_else(|e| json!({"error": e.message}));
+            r["plugins"] = if no_plugins || plugin_status::in_plugin_status() {
+                json!([])
+            } else {
+                plugin_status::collect(store, &wd.root)?
+            };
             told(r, work_text)
         }
         Cmd::New { title } => {
