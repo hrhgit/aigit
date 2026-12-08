@@ -61,7 +61,10 @@ fn child() {
     let default = Repo::open_default(&lab.repo()).unwrap();
     assert_eq!(default.cache_dir(), lab.cache_dir());
 
-    // 正式的命令照 git 认 `GIT_DIR` 的做法，仍认 `AIGIT_DIR`。
+    // 正式的命令照 git 认 `GIT_DIR` 的做法，在它自己的仓库里运行时仍认 `AIGIT_DIR`
+    // （`aigit_plugin_kit::git::Git::discover`：目标就是当前目录所在的仓库时才用）。
+    // 子进程里只跑这一个测试，改当前目录不影响别的测试。
+    std::env::set_current_dir(lab.repo()).unwrap();
     let discovered = Repo::discover(&lab.repo()).unwrap();
     assert_eq!(discovered.cache_dir(), outer.join("graph"));
 }

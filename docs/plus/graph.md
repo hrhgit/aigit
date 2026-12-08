@@ -23,7 +23,7 @@
 ## 怎么用
 
 - **库（`aigit-plus/aigit-graph`）。** 像 `aigit-plugin-kit` 那样编进要用的插件，插件仍然能单独装、单独拿掉。主要接口：
-  - `Repo::discover` / `Repo::from_git`：找仓库和 `<AIGIT_DIR>/graph/`。`discover` 照 git 认 `GIT_DIR` 的做法认环境变量 `AIGIT_DIR`，正式的命令用它。
+  - `Repo::discover` / `Repo::from_git`：找仓库和 `<AIGIT_DIR>/graph/`。`discover` 照 git 认 `GIT_DIR` 的做法认环境变量 `AIGIT_DIR`（目标就是当前目录所在的仓库时才用，见 `aigit-plugin-kit` 的 `Git::discover`），正式的命令用它。
   - `Repo::open(起点, 数据目录)` / `Repo::open_default(起点)`：不读 `AIGIT_DIR`，数据目录明确给出或用默认的 `<git 公共目录>/aigit`。在进程里建图的测试用它：上一波测试进程继承了外面的 `AIGIT_DIR`，用了真仓库的缓存，也把它写脏了。
   - `Graph::empty`：什么文件都没有的图，里面的文件都算“不知道”，给测试和不想建图的地方用。
   - `Graph::build` / `Graph::build_with`：算一个提交的图；`Graph::update`：基于已有图按 `git diff-tree` 增量更新到新提交。
