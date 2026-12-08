@@ -68,6 +68,10 @@ pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let mountpoint = path.with_extension("");
+        // 先看挂没挂着，没挂的不去锁：锁一下也会让正在找挂载点的人以为有人在用，跳到下一个号。
+        if !imp::is_mounted(&mountpoint)? {
+            continue;
+        }
         let Some(_lock) = try_lock(&path)? else {
             continue;
         };
@@ -142,9 +146,6 @@ mod tests {
         assert_eq!(name_of(Path::new("/a/my dir!")), "my_dir_");
         assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
         assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
-        assert_eq!(
-            lock_path(Path::new("/t/x-1")),
-            PathBuf::from("/t/x-1.lock")
-        );
+        assert_eq!(lock_path(Path::new("/t/x-1")), PathBuf::from("/t/x-1.lock"));
     }
 }

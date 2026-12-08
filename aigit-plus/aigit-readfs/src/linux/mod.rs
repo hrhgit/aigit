@@ -1,0 +1,171 @@
+//! Linux：用 FUSE 把目录照穿着挂出来。aigit-readfs 里所有只有 Linux 才有的代码都在这个目录里：
+//! 这里管挂载、卸载、找残留；`fs.rs` 是照穿的文件系统，`ops.rs` 是它回答内核的每种请求。
+//!
+//! 挂载、卸载走 `fusermount3`（不要 root）。编号和路径的对应在 `../nodes.rs`，记录在
+//! `../record.rs`。
+
+mod fs;
+mod ops;
+
+use crate::record::Recorder;
+use crate::{Error, Result};
+use fs::Fs;
+use fuser::{BackgroundSession, Config, MountOption};
+use std::fs::OpenOptions;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+fn unsupported(why: String) -> Error {
+    Error::new("unsupported", why)
+}
+
+/// 挂载、卸载用的程序：和 fuser 一样先认 `FUSERMOUNT_PATH`，再找 `fusermount3`、`fusermount`。
+fn fusermount() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("FUSERMOUNT_PATH") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    ["fusermount3", "fusermount"].iter().find_map(|name| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
+}
+
+pub fn check() -> Result<()> {
+    if let Err(e) = OpenOptions::new().read(true).write(true).open("/dev/fuse") {
+        return Err(unsupported(format!(
+            "打不开 /dev/fuse（{e}）：这台机器没有 FUSE，或者没有权限用它"
+        )));
+    }
+    if fusermount().is_none() {
+        return Err(unsupported(
+            "找不到 fusermount3 或 fusermount（装 fuse3 包），不用 root 挂不上".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// 每个用户一份放挂载点的目录，只有自己能进。
+pub fn base_dir() -> Result<PathBuf> {
+    // SAFETY: geteuid 不会失败，也不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    let base = std::env::temp_dir().join(format!("aigit-readfs-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+        Ok(()) => Ok(base),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(base),
+        Err(e) => Err(crate::slots::io_error(&base, e)),
+    }
+}
+
+/// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的。
+pub fn is_mounted(mountpoint: &Path) -> Result<bool> {
+    let info = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
+    let want = mountpoint.as_os_str().as_bytes();
+    Ok(info
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .any(|field| unescape(field) == want))
+}
+
+/// mountinfo 把空格等写成 `\040` 这样的八进制。
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while i < field.len() {
+        let oct = field
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (field[i], oct) {
+            (b'\\', Some(d)) => {
+                out.push(
+                    d.iter()
+                        .fold(0u8, |acc, c| acc.wrapping_mul(8) + (c - b'0')),
+                );
+                i += 4;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 懒卸载：马上从路径上拿掉，还在用的进程用完再断开。
+pub fn force_unmount(mountpoint: &Path) -> Result<()> {
+    let prog = fusermount().ok_or_else(|| unsupported("找不到 fusermount3".into()))?;
+    let out = Command::new(&prog)
+        .args(["-u", "-z", "--"])
+        .arg(mountpoint)
+        .output()
+        .map_err(|e| crate::slots::io_error(&prog, e))?;
+    if out.status.success() || !is_mounted(mountpoint)? {
+        return Ok(());
+    }
+    Err(Error::new(
+        "unmount",
+        format!(
+            "卸不掉 {}：{}",
+            mountpoint.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    ))
+}
+
+/// 命令的退出码；被信号杀掉时照 shell 的习惯是 128 加信号号，并给出信号号。
+pub fn exit_code(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => (code, None),
+        (None, Some(sig)) => (128 + sig, Some(sig)),
+        (None, None) => (1, None),
+    }
+}
+
+pub struct Session(BackgroundSession);
+
+pub fn mount(source: &Path, mountpoint: &Path, recorder: Arc<Recorder>) -> Result<Session> {
+    let fs = Fs::new(source, recorder);
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("aigit-readfs".into()),
+        MountOption::Subtype("aigit-readfs".into()),
+        MountOption::DefaultPermissions,
+    ];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    config.n_threads = Some(threads);
+    config.clone_fd = true;
+    fuser::spawn_mount(fs, mountpoint, &config)
+        .map(Session)
+        .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))
+}
+
+impl Session {
+    /// 卸载；有进程还在用、只能懒卸载时返回 `true`。
+    pub fn unmount(self, mountpoint: &Path) -> Result<bool> {
+        match self.0.umount_and_join() {
+            Ok(()) => Ok(false),
+            Err(_) if !is_mounted(mountpoint)? => Ok(true),
+            Err(_) => force_unmount(mountpoint).map(|()| true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_escapes() {
+        assert_eq!(unescape(br"/tmp/a\040b"), b"/tmp/a b");
+        assert_eq!(unescape(br"/tmp/x\\y"), br"/tmp/x\\y");
+        assert_eq!(unescape(b"/plain"), b"/plain");
+    }
+}

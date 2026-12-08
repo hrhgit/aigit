@@ -4,23 +4,25 @@
 //! （见 [`Record`]）。它是 aigit-test 运行时读集的来源，也是以后写时复制工作目录的底层
 //! （见 `docs/plus/readfs.md`）。
 //!
-//! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux.rs`；别的系统编译得过，
+//! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 挂的时候报 `unsupported`。
 //!
 //! ```no_run
 //! let mount = aigit_readfs::Mount::new("/path/to/dir")?;
 //! std::process::Command::new("cargo").arg("build").current_dir(mount.mountpoint()).status().ok();
-//! let record = mount.unmount()?;
-//! println!("{:?}", record.read);
+//! let done = mount.unmount()?;
+//! println!("{:?}", done.record.read);
 //! # Ok::<(), aigit_readfs::Error>(())
 //! ```
 
+// 编号表只有真能挂的系统用得上。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
 mod record;
 mod slots;
 
 #[cfg(target_os = "linux")]
-#[path = "linux.rs"]
+#[path = "linux/mod.rs"]
 mod imp;
 #[cfg(not(target_os = "linux"))]
 #[path = "unsupported.rs"]
@@ -106,10 +108,7 @@ impl Mount {
         let dir = dir.as_ref();
         let source = std::fs::canonicalize(dir).map_err(|e| slots::io_error(dir, e))?;
         if !source.is_dir() {
-            return Err(Error::new(
-                "io",
-                format!("{} 不是目录", source.display()),
-            ));
+            return Err(Error::new("io", format!("{} 不是目录", source.display())));
         }
         let base = imp::base_dir()?;
         slots::clean_stale(&base)?;

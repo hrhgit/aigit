@@ -103,7 +103,11 @@ fn run(dir: Option<PathBuf>, out: Option<&Path>, command: &[String]) -> i32 {
             let not_found = e.kind() == std::io::ErrorKind::NotFound;
             let err = Error::new("command", format!("运行不了 {}：{e}", command[0]));
             fail(&err, out);
-            return if not_found { EXIT_NOT_FOUND } else { EXIT_SPAWN };
+            return if not_found {
+                EXIT_NOT_FOUND
+            } else {
+                EXIT_SPAWN
+            };
         }
     };
     let unmounted = match unmounted {

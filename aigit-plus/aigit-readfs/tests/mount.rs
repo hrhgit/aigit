@@ -1,0 +1,105 @@
+//! 库：挂载点放哪、边跑边拿记录、进程被杀后残留的挂载点能清掉。没有 FUSE 时跳过。
+
+mod common;
+
+use aigit_readfs::Mount;
+use common::{Scratch, fuse_or_skip, mounted, readfs};
+use std::time::{Duration, Instant};
+
+#[test]
+fn same_dir_same_mountpoint_and_parallel_mounts_get_their_own() {
+    if !fuse_or_skip("same_dir_same_mountpoint_and_parallel_mounts_get_their_own") {
+        return;
+    }
+    let lab = Scratch::new("slots");
+    lab.write("f.txt", "f\n");
+    let first = Mount::new(&lab.root).unwrap();
+    let mp = first.mountpoint().to_path_buf();
+    let second = Mount::new(&lab.root).unwrap();
+    assert_ne!(second.mountpoint(), mp);
+    assert_eq!(
+        std::fs::read_to_string(second.mountpoint().join("f.txt")).unwrap(),
+        "f\n"
+    );
+    // 边跑边拿：没卸载也看得到。
+    assert!(second.record().read.contains("f.txt"));
+    assert!(first.record().read.is_empty());
+    drop(second);
+    let done = first.unmount().unwrap();
+    assert!(!done.lazy && done.record.read.is_empty());
+    assert!(!mounted(&mp));
+    // 再挂还是同一个地方：构建工具记的绝对路径不会变。
+    let again = Mount::new(&lab.root).unwrap();
+    assert_eq!(again.mountpoint(), mp);
+}
+
+#[test]
+fn refuses_a_file_and_keeps_errors_visible() {
+    if !fuse_or_skip("refuses_a_file_and_keeps_errors_visible") {
+        return;
+    }
+    let lab = Scratch::new("notdir");
+    lab.write("f.txt", "f\n");
+    let err = Mount::new(lab.path("f.txt")).err().unwrap();
+    assert_eq!(err.code, "io");
+    let err = Mount::new(lab.path("missing")).err().unwrap();
+    assert_eq!(err.code, "io");
+}
+
+/// `run` 被 SIGKILL 以后挂载点还挂着（残留）；下次起来（或 `clean`）把它卸掉。
+#[test]
+fn killed_mount_is_cleaned_next_time() {
+    if !fuse_or_skip("killed_mount_is_cleaned_next_time") {
+        return;
+    }
+    let lab = Scratch::new("kill");
+    let src = lab.path("src");
+    lab.write("src/a.txt", "a\n");
+    let note = lab.path("mountpoint.txt");
+    let pid = lab.path("pid.txt");
+    let script = format!(
+        "echo $$ > '{}'; echo \"$AIGIT_READFS_MOUNT\" > '{}'; exec sleep 30",
+        pid.display(),
+        note.display()
+    );
+    let mut child = readfs()
+        .arg("run")
+        .arg("--dir")
+        .arg(&src)
+        .args(["--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mp = loop {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && text.ends_with('\n')
+        {
+            break std::path::PathBuf::from(text.trim());
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "命令没起来");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(mounted(&mp));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // 挂着的进程死了，挂载点还在，只是断了。
+    assert!(mounted(&mp), "进程被杀后挂载点应该还在");
+    assert!(std::fs::read_dir(&mp).is_err());
+
+    // `clean` 和下次挂载都会清；别的测试也可能先清掉了，所以只看结果。
+    let out = readfs().arg("clean").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!mounted(&mp));
+    let again = Mount::new(&src).unwrap();
+    assert_eq!(again.mountpoint(), mp);
+    assert_eq!(std::fs::read_to_string(mp.join("a.txt")).unwrap(), "a\n");
+    // `sleep` 是孤儿，还拿着旧挂载点当当前目录；懒卸载不等它。
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", pid.trim()])
+        .status();
+}
