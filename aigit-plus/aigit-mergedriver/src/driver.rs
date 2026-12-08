@@ -116,16 +116,37 @@ fn merge(a: &Args) -> Result<bool> {
     }
     // 动态挑一个不在三份输入缓冲里出现的标记长度，避免 39 字符分隔线等撞上标记。
     let wide = hunks::safe_marker_size(a.marker, &[&base_text, &ours_text, &theirs_text]);
-    let (code, merged) = git::merge_file(&cwd, ours, base, theirs, wide, ConflictStyle::Diff3)?;
+    let (code, merged) = git::merge_file(
+        &cwd,
+        ours,
+        base,
+        theirs,
+        wide,
+        ConflictStyle::Diff3,
+        ["ours", "base", "theirs"],
+    )?;
     if code == 0 {
         fs::write(ours, &merged)?;
         return Ok(true);
     }
     let repo = Repo::discover(&cwd, true).ok();
     let cfg = config(repo.as_ref());
+    let merge_labels = [
+        a.labels[1].as_str(),
+        a.labels[0].as_str(),
+        a.labels[2].as_str(),
+    ];
     let Some(parts) = hunks::parse(&merged, wide) else {
-        // 标记对不上时不解，照 git 平常的样子留下冲突标记。
-        let (_, plain) = git::merge_file(&cwd, ours, base, theirs, a.marker, cfg.conflict_style)?;
+        // 标记对不上时不解，照 git 平常的样子留下冲突标记并保留 %X/%S/%Y 标签。
+        let (_, plain) = git::merge_file(
+            &cwd,
+            ours,
+            base,
+            theirs,
+            a.marker,
+            cfg.conflict_style,
+            merge_labels,
+        )?;
         fs::write(ours, plain)?;
         return Ok(false);
     };

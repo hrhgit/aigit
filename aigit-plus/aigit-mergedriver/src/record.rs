@@ -5,15 +5,20 @@
 //! 同一个 `key` 只算一次。只往后追加一行，几个驱动同时写也不互相盖掉。
 
 use crate::git::{Repo, state_dir};
-use crate::{Result, now};
+use crate::{Result, err, now};
 use serde_json::{Value, json};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// 单个日志文件大小上限（1 MiB）：超过时轮转到 `log.jsonl.1`，只保留最近两份，
 /// 保证磁盘占用与 `status` 读取耗时有上界。
 pub const MAX_LOG_BYTES: u64 = 1 << 20;
+
+/// 等日志锁的最长时间：单次轮转加一行追加只需微秒级；超时后降级返回 `busy`，
+/// 驱动只发警告、绝不阻断合并，`status` 也不会被卡死。
+const LOG_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 一次被叫的结果。
 #[derive(Debug, Clone, Default)]
@@ -63,48 +68,87 @@ pub fn append(repo: &Repo, record: &Record) -> Result<()> {
     append_with_limit(repo, record, MAX_LOG_BYTES)
 }
 
-/// 带字节上限的追加：文件达到 `max_bytes` 时在排他锁下轮转到 `log.jsonl.1`。
+/// 带字节上限的追加：在 `log.lock` 排他锁下串行完成大小检查、轮转和单行追加，
+/// 避免并发写进已轮转的旧文件或 Windows 共享冲突。
 pub fn append_with_limit(repo: &Repo, record: &Record, max_bytes: u64) -> Result<()> {
+    append_with_limit_and_timeout(repo, record, max_bytes, LOG_LOCK_TIMEOUT)
+}
+
+fn append_with_limit_and_timeout(
+    repo: &Repo,
+    record: &Record,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<()> {
     if !repo.data_dir.is_dir() {
         return Ok(());
     }
-    fs::create_dir_all(state_dir(repo))?;
+    let dir = state_dir(repo);
+    fs::create_dir_all(&dir)?;
+    let _lock = acquire_exclusive(&dir.join("log.lock"), timeout)?;
     let path = log_path(repo);
     if max_bytes > 0 && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= max_bytes) {
-        rotate_log(repo, &path, max_bytes);
+        let prev = rotated_log_path(repo);
+        // 直接原子改名覆盖 `log.jsonl.1`（Unix rename 与 Windows MoveFileExW 均替换目标），
+        // 不先删 `log.jsonl.1`，避免崩溃或改名遇并发错误时丢掉历史日志。
+        let _ = fs::rename(&path, &prev);
     }
     let line = format!("{}\n", record.to_json());
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    // 一次写完一整行：追加模式下一次写入不会和别的进程的写入交错。
     f.write_all(line.as_bytes())?;
     Ok(())
 }
 
-/// 轮转 `log.jsonl` -> `log.jsonl.1`。拿不到锁或改名遇临时并发错误时静默跳过，
-/// 下一次追加再试，不因此让合并失败。
-fn rotate_log(repo: &Repo, path: &Path, max_bytes: u64) {
-    let lock_path = state_dir(repo).join("log.lock");
-    let Ok(lock) = File::options()
+fn acquire_exclusive(lock_path: &Path, timeout: Duration) -> Result<File> {
+    let lock = File::options()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(lock_path)
-    else {
-        return;
-    };
-    if lock.try_lock().is_err() {
-        return;
+        .open(lock_path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return err("busy", "等待日志排他锁超时");
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
-    if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= max_bytes) {
-        return;
-    }
-    let prev = rotated_log_path(repo);
-    let _ = fs::remove_file(&prev);
-    let _ = fs::rename(path, &prev);
 }
 
-/// 记下的每一行（先读上一代 `log.jsonl.1`，再读当前 `log.jsonl`），读不出来的行跳过。
+fn acquire_shared_if_exists(lock_path: &Path, timeout: Duration) -> Result<Option<File>> {
+    let lock = match File::open(lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return err("busy", "等待日志共享锁超时");
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// 记下的每一行（在共享锁下先读上一代 `log.jsonl.1`，再读当前 `log.jsonl`），读不出来的行跳过。
+/// 纯只读：目录或锁文件不存在时不创建任何文件。
 pub fn read(repo: &Repo) -> Result<Vec<Value>> {
+    let dir = state_dir(repo);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let _lock = acquire_shared_if_exists(&dir.join("log.lock"), LOG_LOCK_TIMEOUT)?;
     let mut out = Vec::new();
     for path in [rotated_log_path(repo), log_path(repo)] {
         let text = match fs::read_to_string(&path) {
