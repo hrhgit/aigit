@@ -1,5 +1,6 @@
 //! 热点：撞上时再试合一次，看冲突标记落在哪一段，归类；按文件数热度。
 
+use crate::aigit;
 use crate::config::Config;
 use crate::files::is_regular;
 use crate::git::Repo;
@@ -22,27 +23,69 @@ pub fn advice(kind: &str) -> &'static str {
     }
 }
 
-/// 从 diff3 样子的合并结果归类：（类，段落，是不是两边都只插了几行）。
+/// 挑一个不会和三份内容里任何行首冲突标记字符碰撞的标记宽度（至少 7）。
+pub fn safe_marker_size(buffers: &[&[u8]]) -> usize {
+    let mut max_run = 0usize;
+    for buf in buffers {
+        for line in buf.split(|&b| b == b'\n') {
+            let Some(&first) = line.first() else {
+                continue;
+            };
+            if matches!(first, b'<' | b'|' | b'=' | b'>') {
+                let run = line.iter().take_while(|&&b| b == first).count();
+                max_run = max_run.max(run);
+            }
+        }
+    }
+    max_run.saturating_add(1).max(7)
+}
+
+fn is_labeled_marker(line: &str, marker: &str) -> bool {
+    line.strip_prefix(marker)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// 从默认 7 字符宽度的 diff3 合并结果归类：（类，段落，是不是两边都只插了几行）。
 pub fn classify(merged: &str, doc: bool) -> (String, Option<String>, bool) {
+    classify_with_marker(merged, doc, 7)
+}
+
+/// 从指定标记宽度的 diff3 合并结果归类：（类，段落，是不是两边都只插了几行）。
+pub fn classify_with_marker(
+    merged: &str,
+    doc: bool,
+    marker_size: usize,
+) -> (String, Option<String>, bool) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Ours,
+        Base,
+        Theirs,
+    }
+    let m_open = "<".repeat(marker_size);
+    let m_base = "|".repeat(marker_size);
+    let m_mid = "=".repeat(marker_size);
+    let m_close = ">".repeat(marker_size);
+
     let lines: Vec<&str> = merged.lines().collect();
     let mut hunks = Vec::new(); // (开始，结束，基础那段的行数)
     let mut inside = vec![false; lines.len()];
-    let mut open: Option<(usize, usize, bool)> = None; // (开始，基础那段的行数，正在基础那段)
+    let mut open: Option<(usize, usize, Stage)> = None;
     for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("<<<<<<<") {
-            open = Some((i, 0, false));
-        } else if let Some((start, base_len, in_base)) = open.as_mut() {
-            if line.starts_with("|||||||") {
-                *in_base = true;
-            } else if line.starts_with("=======") {
-                *in_base = false;
-            } else if line.starts_with(">>>>>>>") {
+        if let Some((start, base_len, stage)) = open.as_mut() {
+            if *stage == Stage::Ours && is_labeled_marker(line, &m_base) {
+                *stage = Stage::Base;
+            } else if (*stage == Stage::Ours || *stage == Stage::Base) && *line == m_mid {
+                *stage = Stage::Theirs;
+            } else if *stage == Stage::Theirs && is_labeled_marker(line, &m_close) {
                 hunks.push((*start, i, *base_len));
                 inside[*start..=i].iter_mut().for_each(|x| *x = true);
                 open = None;
-            } else if *in_base {
+            } else if *stage == Stage::Base {
                 *base_len += 1;
             }
+        } else if is_labeled_marker(line, &m_open) {
+            open = Some((i, 0, Stage::Ours));
         }
     }
     let Some(last) = hunks.last() else {
@@ -82,9 +125,17 @@ pub fn conflict_found(
     let key = pair_key(change, with);
     let now: BTreeSet<String> = paths.iter().cloned().collect();
     let before = state.pairs.insert(key, now.clone()).unwrap_or_default();
-    let ours = state.changes.get(change).map(|c| c.version.clone());
+    let version_of = |id: &str| {
+        state
+            .changes
+            .get(id)
+            .filter(|c| !c.version.is_empty())
+            .map(|c| c.version.clone())
+            .or_else(|| aigit::change_version(repo, id).map(|(v, _)| v))
+    };
+    let ours = version_of(change);
     let theirs = match with {
-        Some(other) => state.changes.get(other).map(|c| c.version.clone()),
+        Some(other) => version_of(other),
         None => repo.commit(crate::git::MAIN_REF).ok().flatten(),
     };
     for path in now.difference(&before) {
@@ -112,15 +163,27 @@ fn retry_merge(
 ) -> (String, Option<String>, bool) {
     let merged = (|| {
         let base = repo.merge_base(a, b).ok()??;
-        let empty = repo.empty_blob().ok()?;
-        let blob = |commit: &str| match repo.entry(commit, path) {
-            Ok(Some(e)) if is_regular(&e.mode) => e.oid,
-            _ => empty.clone(),
+        let oid_of = |commit: &str| match repo.entry(commit, path) {
+            Ok(Some(e)) if is_regular(&e.mode) => Some(e.oid),
+            _ => None,
         };
-        repo.merge_file(&blob(a), &blob(&base), &blob(b)).ok()?
+        let slots = [oid_of(a), oid_of(&base), oid_of(b)];
+        let oids: Vec<String> = slots.iter().flatten().cloned().collect();
+        let mut blobs = repo.blobs(&oids).ok()?.into_iter();
+        let mut content = [Vec::new(), Vec::new(), Vec::new()];
+        for (dst, slot) in content.iter_mut().zip(slots.iter()) {
+            if slot.is_some() {
+                *dst = blobs.next().flatten().unwrap_or_default();
+            }
+        }
+        let marker_size = safe_marker_size(&[&content[0], &content[1], &content[2]]);
+        let text = repo
+            .merge_bytes(&content[0], &content[1], &content[2], marker_size)
+            .ok()??;
+        Some((text, marker_size))
     })();
     match merged {
-        Some(text) => classify(&text, cfg.is_doc(path)),
+        Some((text, marker_size)) => classify_with_marker(&text, cfg.is_doc(path), marker_size),
         None => ("unknown".into(), None, false),
     }
 }
@@ -221,5 +284,22 @@ mod tests {
             (SAME.into(), Some("# T".into()), true)
         );
         assert_eq!(classify("clean\n", false).0, "unknown");
+    }
+
+    #[test]
+    fn rst_underlines_do_not_break_diff3_parsing() {
+        // 超过 7 个 `=` 的 RST 标题下划线不会提前结束默认 7 字符宽度的 base 段。
+        let long_eq = format!("Title\n{}\n", hunk("Heading\n============\nold\n"));
+        let (kind, _, inserts) = classify(&long_eq, true);
+        assert_eq!(kind, SAME);
+        assert!(!inserts, "base 段非空，不应误判成纯插入");
+
+        // 恰好 7 个 `=` 时，safe_marker_size 挑宽度 8，classify_with_marker 不会碰撞。
+        let m = safe_marker_size(&[b"Heading\n=======\nold\n"]);
+        assert_eq!(m, 8);
+        let merged = "<<<<<<<< a\nHeading\n=======\nours\n|||||||| b\nHeading\n=======\nbase\n========\nHeading\n=======\ntheirs\n>>>>>>>> c\n";
+        let (kind, _, inserts) = classify_with_marker(merged, true, m);
+        assert_ne!(kind, TAIL);
+        assert!(!inserts, "7 个 `=` 下划线不应把 base 段切空");
     }
 }

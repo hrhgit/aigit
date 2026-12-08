@@ -103,3 +103,43 @@ fn killed_mount_is_cleaned_next_time() {
         .args(["-9", pid.trim()])
         .status();
 }
+
+/// 收到 `SIGTERM` 时，`aigit-readfs run` 应先转发信号给子进程再干净卸载，不留下残留挂载点。
+#[test]
+fn sigterm_unmounts_cleanly_without_dangling_mount() {
+    if !fuse_or_skip("sigterm_unmounts_cleanly_without_dangling_mount") {
+        return;
+    }
+    let lab = Scratch::new("sigterm");
+    let src = lab.path("src");
+    lab.write("src/a.txt", "a\n");
+    let note = lab.path("mountpoint.txt");
+    let script = format!(
+        "echo \"$AIGIT_READFS_MOUNT\" > '{}'; exec sleep 30",
+        note.display()
+    );
+    let mut child = readfs()
+        .arg("run")
+        .arg("--dir")
+        .arg(&src)
+        .args(["--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mp = loop {
+        if let Ok(text) = std::fs::read_to_string(&note)
+            && text.ends_with('\n')
+        {
+            break std::path::PathBuf::from(text.trim());
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "命令没起来");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(mounted(&mp));
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(143), "应返回 128+SIGTERM：{status:?}");
+    assert!(!mounted(&mp), "SIGTERM 后必须干净卸载，不应残留挂载点");
+}

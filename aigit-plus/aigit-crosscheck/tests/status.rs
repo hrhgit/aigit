@@ -192,9 +192,146 @@ fn tell_is_on_by_default() {
         "另一方落地后要加 --todo：{log}"
     );
 
-    // 关掉开关就不再说。
+    // 关掉开关时撤掉先前发过的提醒并清空已提醒记录，之后再查不再调用 aigit-agent。
     lab.git(&lab.repo(), &["config", "aigit-crosscheck.tell", "false"]);
     lab.check();
-    assert_eq!(lab.agent_log(), log);
+    let after_off = lab.agent_log();
+    let delta = &after_off[log.len()..];
+    assert!(
+        delta.contains("args=tell --key aigit-crosscheck --clear"),
+        "关闭开关应撤掉旧提醒：{delta}"
+    );
+    assert!(!delta.contains("--text"), "{delta}");
+    lab.check();
+    assert_eq!(lab.agent_log(), after_off, "清空后再次检查不应再发任何调用");
     assert_eq!(lab.status()["tell"], false);
+}
+
+#[test]
+fn blamed_from_aigit_test_status_json_without_notes() {
+    let lab = Lab::new("status-test-json");
+    let (_, landing) = break_main(&lab);
+    let mock = serde_json::json!({
+        "ok": true,
+        "failures": [{
+            "block": "all",
+            "state": "failing",
+            "culprit": {"commit": landing}
+        }],
+        "alarms": []
+    })
+    .to_string();
+    lab.install_mock_test(&mock);
+    let st = lab.status();
+    let h = &st["hits"][0];
+    assert_eq!(
+        h["blamed"], true,
+        "应从 aigit test status --json 归因：{st}"
+    );
+    assert_eq!(st["summary"]["blamed"], 1);
+    assert_eq!(st["summary"]["blamed_landings"], 1);
+    assert!(st["summary"]["missed"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn blamed_from_structured_culprit_note_without_chinese() {
+    let lab = Lab::new("status-structured-note");
+    let (_, landing) = break_main(&lab);
+    let note = format!("tests: fail\nculprit: {}", &landing[..10]);
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "append", "-m", &note, MAIN],
+    );
+    let st = lab.status();
+    let h = &st["hits"][0];
+    assert_eq!(h["tests"], "fail", "{st}");
+    assert_eq!(h["blamed"], true, "应识别非中文结构化 culprit 字段：{st}");
+    assert_eq!(st["summary"]["blamed"], 1);
+}
+
+#[test]
+fn comments_strings_and_docs_do_not_trigger_tell_alerts() {
+    let lab = Lab::new("status-within-filter");
+    lab.install_mock_agent();
+    let del = lab.connect("del");
+    let c_comment = lab.connect("comment");
+    let c_string = lab.connect("string");
+    let c_doc = lab.connect("doc");
+
+    lab.write(&del, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&del);
+    lab.write(&c_comment, "src/a.c", "// old_helper\n");
+    lab.publish(&c_comment);
+    lab.write(&c_string, "src/b.c", "const char *s = \"old_helper\";\n");
+    lab.publish(&c_string);
+    lab.write(&c_doc, "docs/guide.md", "See old_helper for details.\n");
+    lab.publish(&c_doc);
+    lab.land(&del);
+
+    lab.check();
+    // 仍记在 status 里供统计，但绝不发 --todo / tell 提醒打断 agent。
+    assert_eq!(lab.active().len(), 3, "{}", lab.status());
+    assert!(
+        lab.agent_log().is_empty(),
+        "注释/字符串/文档命中不应触发 tell 提醒：{}",
+        lab.agent_log()
+    );
+}
+
+#[test]
+fn failed_tell_does_not_clear_prior_reminder() {
+    let lab = Lab::new("status-tell-fail");
+    lab.install_mock_agent();
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.write(&a, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&a);
+    lab.write(&b, "src/extra.rs", "fn extra() {\n    old_helper();\n}\n");
+    lab.publish(&b);
+    lab.check();
+    let before = lab.agent_log();
+    assert!(before.contains("--text"), "{before}");
+
+    // 模拟一次 tell 失败：绝不能顺手发 --clear 抹掉之前有效的提醒。
+    lab.install_failing_tell_mock_agent();
+    lab.land(&a);
+    lab.check();
+    let after = lab.agent_log();
+    let delta = &after[before.len()..];
+    assert!(delta.contains("--text"), "{delta}");
+    assert!(
+        !delta.contains("--clear"),
+        "单次 tell 失败不应误发 --clear：{delta}"
+    );
+}
+
+#[test]
+fn dash_c_works_even_when_git_dir_env_is_set() {
+    let lab = Lab::new("status-dash-c");
+    let other = lab.root.join("other-repo");
+    std::fs::create_dir_all(&other).unwrap();
+    lab.git(&other, &["init", "-q", "-b", "main"]);
+    let other_git_dir = other.join(".git");
+    let aigit_exe = common::aigit_bin().to_str().unwrap();
+    let envs = [
+        ("GIT_DIR", other_git_dir.to_str().unwrap()),
+        ("AIGIT_EXE", aigit_exe),
+    ];
+    let res = lab.crosscheck_with_env(
+        &other,
+        &["-C", lab.repo().to_str().unwrap(), "status", "--json"],
+        &envs,
+    );
+    assert_eq!(res["ok"], true, "{res}");
+    // 确认查到的是 lab.repo() 而不是 other-repo（lab.repo 没登记但有主干，check 也能正常跑）。
+    let chk = lab.crosscheck_with_env(
+        &other,
+        &["-C", lab.repo().to_str().unwrap(), "check", "--json"],
+        &envs,
+    );
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert!(
+        chk["main"].as_str().is_some(),
+        "-C 应指向目标仓库而不是 GIT_DIR：{chk}"
+    );
 }

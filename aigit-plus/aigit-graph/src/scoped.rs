@@ -57,7 +57,7 @@ impl Graph {
                 let Some(locs) = self.defs_by_name.get(&r.name) else {
                     continue;
                 };
-                for (p, _) in locs {
+                for (p, _) in locs.iter() {
                     if !seen.contains(p) && Self::package_of(&packages, p) == pkg {
                         seen.insert(p.clone());
                         queue.push_back(p.clone());

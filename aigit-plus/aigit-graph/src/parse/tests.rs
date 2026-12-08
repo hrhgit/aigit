@@ -16,18 +16,22 @@ fn has_any_ref(a: &FileAnalysis, name: &str) -> bool {
 }
 
 #[test]
-fn lang_detection_only_supports_rust_python_ts() {
+fn lang_detection_supports_rust_python_ts_and_js() {
     assert_eq!(Lang::from_path("src/lib.rs"), Some(Lang::Rust));
     assert_eq!(Lang::from_path("a/b/mod.py"), Some(Lang::Python));
     assert_eq!(Lang::from_path("types.pyi"), Some(Lang::Python));
     assert_eq!(Lang::from_path("web/app.ts"), Some(Lang::TypeScript));
     assert_eq!(Lang::from_path("web/app.mts"), Some(Lang::TypeScript));
+    assert_eq!(Lang::from_path("web/app.cts"), Some(Lang::TypeScript));
     assert_eq!(Lang::from_path("web/App.tsx"), Some(Lang::Tsx));
+    assert_eq!(Lang::from_path("web/index.js"), Some(Lang::TypeScript));
+    assert_eq!(Lang::from_path("web/mod.mjs"), Some(Lang::TypeScript));
+    assert_eq!(Lang::from_path("web/mod.cjs"), Some(Lang::TypeScript));
+    assert_eq!(Lang::from_path("web/Widget.jsx"), Some(Lang::Tsx));
 
     assert_eq!(Lang::from_path("README.md"), None);
     assert_eq!(Lang::from_path("main.go"), None);
     assert_eq!(Lang::from_path("Cargo.toml"), None);
-    assert_eq!(Lang::from_path("index.js"), None);
     assert_eq!(Lang::from_path("no_extension"), None);
 }
 
@@ -261,4 +265,140 @@ fn binary_and_heavily_broken_files_are_unknown() {
     let empty = parse_bytes(Lang::Rust, b"");
     assert_eq!(empty.status, FileStatus::Ok);
     assert_eq!(empty.reason, None);
+}
+
+#[test]
+fn rust_match_guard_turbofish_and_macro_body_extract_refs() {
+    let code = r#"
+macro_rules! make_thing {
+    ($arg:expr) => {
+        macro_helper($arg, MACRO_CONST)
+    };
+}
+
+pub fn check_val(x: Option<i32>) -> i32 {
+    let _ = Foo::<BarType>::baz();
+    match x {
+        Some(v) if guard_fn(v) && GUARD_LIMIT > 0 => use_val(v),
+        _ => 0,
+    }
+}
+"#;
+    let a = parse_bytes(Lang::Rust, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    assert!(has_ref(&a, "guard_fn", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "GUARD_LIMIT", RefKind::Value), "{:?}", a.refs);
+    assert!(has_ref(&a, "use_val", RefKind::Call), "{:?}", a.refs);
+    assert!(
+        !has_any_ref(&a, "v"),
+        "pattern var must stay local: {:?}",
+        a.refs
+    );
+
+    assert!(has_ref(&a, "Foo", RefKind::Type), "{:?}", a.refs);
+    assert!(has_ref(&a, "BarType", RefKind::Type), "{:?}", a.refs);
+    assert!(has_ref(&a, "baz", RefKind::Call), "{:?}", a.refs);
+
+    assert!(has_any_ref(&a, "macro_helper"), "{:?}", a.refs);
+    assert!(has_any_ref(&a, "MACRO_CONST"), "{:?}", a.refs);
+    assert!(
+        !has_any_ref(&a, "expr"),
+        "macro fragment specifier must not leak: {:?}",
+        a.refs
+    );
+}
+
+#[test]
+fn python_fstring_class_attrs_and_type_checking_extract_correctly() {
+    let code = r#"
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pkg.models import UserModel
+    TYPE_ONLY_CONST = 42
+    class TypeHelper:
+        def describe(self) -> UserModel: ...
+
+class Service:
+    MAX_RETRIES: int = 3
+    client: UserModel
+
+    def greet(self, user: UserModel) -> str:
+        return f"hello {format_user(user)}:{DEFAULT_TAG}"
+"#;
+    let a = parse_bytes(Lang::Python, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    let defs = def_names(&a);
+    assert!(
+        defs.contains(&("TYPE_ONLY_CONST", DefKind::Const)),
+        "{defs:?}"
+    );
+    assert!(defs.contains(&("TypeHelper", DefKind::Class)), "{defs:?}");
+    assert!(defs.contains(&("MAX_RETRIES", DefKind::Const)), "{defs:?}");
+    assert!(defs.contains(&("client", DefKind::Var)), "{defs:?}");
+    let max_def = a.defs.iter().find(|d| d.name == "MAX_RETRIES").unwrap();
+    assert_eq!(max_def.container.as_deref(), Some("class Service"));
+    let greet_def = a.defs.iter().find(|d| d.name == "greet").unwrap();
+    assert_eq!(greet_def.container.as_deref(), Some("class Service"));
+
+    assert!(has_ref(&a, "UserModel", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "format_user", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "DEFAULT_TAG", RefKind::Value), "{:?}", a.refs);
+    assert!(!has_any_ref(&a, "user"), "{:?}", a.refs);
+}
+
+#[test]
+fn typescript_and_js_wildcards_destructuring_and_class_fields() {
+    let code = r#"
+import * as utils from "./helpers.js";
+export * from "./reexported";
+export * as nsOut from "./barrel/index.ts";
+
+export const { alpha, beta: renamedBeta = defaultBeta() } = sourceObj;
+export const [firstItem] = sourceArr;
+
+export class Widget {
+    readonly count: number = 1;
+    label = "hi";
+    onClick = (ev: ClickEvent): void => handleClick(ev, utils);
+}
+"#;
+    let a = parse_bytes(Lang::TypeScript, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    let defs = def_names(&a);
+    assert!(defs.contains(&("alpha", DefKind::Const)), "{defs:?}");
+    assert!(defs.contains(&("renamedBeta", DefKind::Const)), "{defs:?}");
+    assert!(!defs.iter().any(|(n, _)| *n == "beta"), "{defs:?}");
+    assert!(defs.contains(&("firstItem", DefKind::Const)), "{defs:?}");
+    assert!(defs.contains(&("count", DefKind::Const)), "{defs:?}");
+    assert!(defs.contains(&("label", DefKind::Var)), "{defs:?}");
+    assert!(defs.contains(&("onClick", DefKind::Method)), "{defs:?}");
+    let onclick = a.defs.iter().find(|d| d.name == "onClick").unwrap();
+    assert_eq!(onclick.container.as_deref(), Some("class Widget"));
+
+    assert!(has_ref(&a, "utils", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "helpers", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "reexported", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "nsOut", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "barrel", RefKind::Import), "{:?}", a.refs);
+    assert!(has_ref(&a, "defaultBeta", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "handleClick", RefKind::Call), "{:?}", a.refs);
+    assert!(has_ref(&a, "ClickEvent", RefKind::Type), "{:?}", a.refs);
+}
+
+#[test]
+fn large_file_with_few_isolated_errors_stays_ok() {
+    let mut src = String::new();
+    for i in 0..250 {
+        src.push_str(&format!(
+            "pub fn valid_fn_{i}(x: i32) -> i32 {{ x + {i} }}\n"
+        ));
+    }
+    // 插入 5 个局部孤立错误（占比远小于 20%，且非空白字节 > 8000）：大文件不应被固定 >=5 误判为 ParseError。
+    for i in 0..5 {
+        src.push_str(&format!("const BROKEN_{i}: i32 = @;\n"));
+    }
+    let a = parse_bytes(Lang::Rust, src.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok, "{:?}", a.reason);
+    assert!(a.defs.iter().any(|d| d.name == "valid_fn_0"));
 }

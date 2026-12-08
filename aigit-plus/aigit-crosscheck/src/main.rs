@@ -10,7 +10,7 @@ use std::io::Read;
 #[command(
     name = "aigit-crosscheck",
     version,
-    about = "提前发现不碰同一个文件的冲突：先只记录"
+    about = "提前发现不碰同一个文件的冲突并提醒 agent"
 )]
 struct Cli {
     #[command(flatten)]
@@ -49,7 +49,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
             let text = if on {
-                "aigit-crosscheck：已登记。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里"
+                "aigit-crosscheck：已登记。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里并提醒 agent（aigit-crosscheck.tell 默认开）"
             } else {
                 "aigit-crosscheck：已撤掉登记"
             };

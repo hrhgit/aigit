@@ -276,3 +276,50 @@ fn past_the_warn_line_is_only_listed() {
     }
     assert!(lab.status()["files"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn preexisting_open_change_marks_file_not_ready() {
+    let lab = Lab::new("reconcile-touching");
+    lab.config("aigit-bigfile.warnLines", "3");
+    base(&lab, "src/big.rs", "1\n2\n3\n4\n5\n");
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", "1\n2\n3\n4\n5\n6\n");
+
+    // 抹掉插件状态文件（模拟先有改动后装插件或状态重建），status/task 仍须经 aigit ls 认出在途改动。
+    let _ = std::fs::remove_file(lab.repo().join(".git/aigit/bigfile/state.json"));
+    let st = lab.status();
+    let r = row(&st, "src/big.rs");
+    assert_eq!(r["ready"], false, "在途改动仍在改它，不能误报 ready：{st}");
+    assert_eq!(r["touching"].as_array().unwrap().len(), 1, "{st}");
+
+    let t = lab.bigfile(&["task", "src/big.rs", "--json"]).json;
+    assert_eq!(t["ready"], false, "{t}");
+    assert_eq!(t["touching"].as_array().unwrap().len(), 1, "{t}");
+}
+
+#[test]
+fn rst_heading_conflict_not_misclassified_as_inserts() {
+    let lab = Lab::new("rst-conflict");
+    let doc = "Intro\n=====\n\nSection\n=======\n\nold body\n";
+    base(&lab, "docs/guide.rst", doc);
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    lab.publish(
+        &a,
+        "docs/guide.rst",
+        "Intro\n=====\n\nSection A\n=======\n\nbody a\n",
+    );
+    lab.publish(
+        &b,
+        "docs/guide.rst",
+        "Intro\n=====\n\nSection B\n=======\n\nbody b\n",
+    );
+    let st = lab.status();
+    let r = row(&st, "docs/guide.rst");
+    assert_eq!(r["conflicts"], 1, "{st}");
+    assert_eq!(
+        r["inserts"], 0,
+        "含 7 个 `=` RST 下划线的修改冲突不能误判成纯插入：{st}"
+    );
+    assert_ne!(r["kind"], "tail", "{st}");
+}

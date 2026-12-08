@@ -136,7 +136,9 @@ fn is_too_broken(root: Node, errs: &ErrorStats, non_ws: usize) -> bool {
         return true;
     }
     let total_errs = errs.error_nodes + errs.missing_nodes;
-    if total_errs >= 5 {
+    // 错误节点阈值随文件非空白字节数线性放宽（至少 5），避免大文件因少数新语法报错整文件退化。
+    let max_errs = 5usize.max(non_ws / 1000);
+    if total_errs >= max_errs {
         return true;
     }
     non_ws > 0 && errs.error_non_ws_bytes * 5 >= non_ws
@@ -151,19 +153,34 @@ fn count_non_ws(s: &str) -> usize {
 pub(crate) struct Collector {
     defs: Vec<Def>,
     refs: BTreeMap<(String, RefKind), BTreeSet<u32>>,
+    containers: Vec<String>,
 }
 
 impl Collector {
+    pub(crate) fn push_container(&mut self, name: String) {
+        self.containers.push(name);
+    }
+
+    pub(crate) fn pop_container(&mut self) {
+        self.containers.pop();
+    }
+
+    fn current_container(&self) -> Option<String> {
+        (!self.containers.is_empty()).then(|| self.containers.join("::"))
+    }
+
     pub(crate) fn add_def(&mut self, name: &str, kind: DefKind, line: u32, signature: String) {
         let name = name.trim();
         if name.is_empty() || name == "_" {
             return;
         }
+        let container = self.current_container();
         self.defs.push(Def {
             name: name.to_string(),
             kind,
             line,
             signature,
+            container,
         });
     }
 

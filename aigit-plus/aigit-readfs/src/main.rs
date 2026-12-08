@@ -11,6 +11,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// 挂不上。
 const EXIT_MOUNT: i32 = 125;
@@ -85,6 +88,7 @@ fn main() {
 }
 
 /// 挂上（`mount` 拿到当前目录），在挂载点里跑命令，卸载，输出 JSON。
+/// 挂载前挡住 `SIGINT`/`SIGTERM`/`SIGHUP`，收到时先转发给子进程再干净卸载 FUSE，不留残留挂载点。
 fn run(
     mount: impl FnOnce(&Path) -> Result<Mount, Error>,
     out: Option<&Path>,
@@ -94,6 +98,7 @@ fn run(
         Ok(cwd) => cwd,
         Err(e) => return fail(&Error::new("io", format!("当前目录：{e}")), out),
     };
+    let signals_blocked = aigit_readfs::block_stop_signals().is_ok();
     let mount = match mount(&cwd) {
         Ok(mount) => mount,
         Err(e) => return fail(&e, out),
@@ -112,10 +117,55 @@ fn run(
     if let Some(lower) = mount.lower() {
         cmd.env("AIGIT_READFS_LOWER", lower);
     }
-    let status = cmd.status();
+    if signals_blocked {
+        aigit_readfs::unblock_stop_signals_in_child(&mut cmd);
+    }
     let source = mount.source().display().to_string();
     let lower = mount.lower().map(|p| p.display().to_string());
     let mountpoint = mount.mountpoint().display().to_string();
+
+    let live_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+    let received_sig = Arc::new(AtomicI32::new(0));
+    if signals_blocked {
+        let live = Arc::clone(&live_pid);
+        let got = Arc::clone(&received_sig);
+        let _ = std::thread::Builder::new()
+            .name("readfs-sig".into())
+            .spawn(move || {
+                if let Ok(sig) = aigit_readfs::wait_stop_signal() {
+                    got.store(sig, Ordering::SeqCst);
+                    let pid = *live.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(pid) = pid {
+                        aigit_readfs::send_signal(pid, sig);
+                        // 若子进程吞掉 SIGTERM/SIGINT，宽限 2 秒后补 SIGKILL，避免卸载永远卡住。
+                        for _ in 0..40 {
+                            std::thread::sleep(Duration::from_millis(50));
+                            if live.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                                return;
+                            }
+                        }
+                        if let Some(still) = *live.lock().unwrap_or_else(|e| e.into_inner()) {
+                            aigit_readfs::send_signal(still, aigit_readfs::SIGKILL);
+                        }
+                    }
+                }
+            });
+    }
+
+    let status = match cmd.spawn() {
+        Ok(mut child) => {
+            let pid = child.id();
+            *live_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pid);
+            let early_sig = received_sig.load(Ordering::SeqCst);
+            if early_sig > 0 {
+                aigit_readfs::send_signal(pid, early_sig);
+            }
+            let st = child.wait();
+            *live_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            st
+        }
+        Err(e) => Err(e),
+    };
     let unmounted = mount.unmount();
     let status = match status {
         Ok(status) => status,
@@ -134,7 +184,12 @@ fn run(
         Ok(u) => u,
         Err(e) => return fail(&e, out),
     };
-    let (code, signal) = aigit_readfs::exit_code(&status);
+    let (mut code, mut signal) = aigit_readfs::exit_code(&status);
+    let stop_sig = received_sig.load(Ordering::SeqCst);
+    if stop_sig > 0 && signal.is_none() {
+        signal = Some(stop_sig);
+        code = 128 + stop_sig;
+    }
     let mut res = json!({
         "ok": true,
         "exit_code": code,

@@ -87,7 +87,7 @@ impl Lab {
             .stdin(Stdio::null());
         let mut path = vec![self.root.join("bin")];
         let keep = |dir: &Path| {
-            !["aigit", "aigit-agent"].iter().any(|name| {
+            !["aigit", "aigit-agent", "aigit-test"].iter().any(|name| {
                 dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
                     .is_file()
             })
@@ -232,6 +232,50 @@ impl Lab {
         )
         .unwrap();
         let _ = Command::new("chmod").arg("+x").arg(&path).status();
+    }
+
+    /// 假的 `aigit-agent`：遇到 `--text` 时失败（模拟单次 tell 失败），遇到 `--clear` 时成功并记日志。
+    pub fn install_failing_tell_mock_agent(&self) {
+        let log = self.root.join("agent.log");
+        let path = self.root.join("bin").join("aigit-agent");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--text\" ]; then exit 1; fi\ndone\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+    }
+
+    /// 假的 `aigit-test`：返回指定的 `status --json` 内容。
+    pub fn install_mock_test(&self, json_body: &str) {
+        let path = self.root.join("bin").join("aigit-test");
+        let body_file = self.root.join("mock-test-status.json");
+        fs::write(&body_file, json_body).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\ncat '{}'\nexit 0\n", body_file.display()),
+        )
+        .unwrap();
+        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+    }
+
+    pub fn crosscheck_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+        let mut c = self.cmd(Path::new(CROSSCHECK), dir);
+        c.args(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "aigit-crosscheck {args:?}: {text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_str(text.trim()).unwrap_or(Value::Null)
     }
 
     pub fn agent_log(&self) -> String {

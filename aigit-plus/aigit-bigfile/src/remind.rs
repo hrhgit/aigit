@@ -136,16 +136,15 @@ pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look
     let text = notice_text(look);
     let paths = notice_paths(look);
     let gone_splits: Vec<String> = rec
-        .splits
-        .iter()
-        .filter(|(p, n)| n.sent && !look.crossed.contains_key(*p) && !look.grown.contains_key(*p))
+        .live_splits()
+        .filter(|(p, _)| !look.crossed.contains_key(*p) && !look.grown.contains_key(*p))
         .filter(|(p, _)| !still_over(repo, cfg, &rec.version, p))
         .map(|(p, _)| p.clone())
         .collect();
     let same = rec
         .notice
         .as_ref()
-        .is_some_and(|n| n.text == text && n.paths == paths)
+        .is_some_and(|n| n.sent && n.text == text && n.paths == paths)
         || (rec.notice.is_none() && text.is_empty());
     if same && gone_splits.is_empty() {
         return;
@@ -157,8 +156,19 @@ pub fn update(repo: &Repo, cfg: &Config, change: &str, rec: &mut ChangeRec, look
         closed(repo, rec);
         rec.notice = None;
     } else if !same {
+        let prev = rec.notice.as_ref();
         let dir = rec.dir.as_deref();
-        rec.notice = Some(notice(repo, dir, aigit::KEY, false, paths, text));
+        let mut next = notice(repo, dir, aigit::KEY, false, paths, text);
+        if !next.sent
+            && let Some(old) = prev
+            && !old.sent
+            && old.text == next.text
+            && old.paths == next.paths
+            && old.reason == next.reason
+        {
+            next.since = old.since;
+        }
+        rec.notice = Some(next);
     }
     for path in gone_splits {
         clear_split(repo, rec, &path);

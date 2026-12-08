@@ -20,8 +20,8 @@ impl Lang {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Self::Rust),
             "py" | "pyi" => Some(Self::Python),
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
+            "ts" | "mts" | "cts" | "js" | "mjs" | "cjs" => Some(Self::TypeScript),
+            "tsx" | "jsx" => Some(Self::Tsx),
             _ => None,
         }
     }
@@ -65,6 +65,9 @@ pub struct Def {
     pub line: u32,
     /// 定义那一行（空白规整成单空格，不含函数体）。
     pub signature: String,
+    /// 所属容器（如 `impl Foo`、`impl Trait for Foo`、`trait Bar`、`class Baz`）；顶层定义为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
 }
 
 /// 引用的种类。
@@ -165,6 +168,8 @@ pub struct DefSite {
     pub kind: DefKind,
     pub line: u32,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
 }
 
 /// 带名字的一处定义（用于路径查询的 `defined_in`）。
@@ -175,6 +180,8 @@ pub struct NamedDefSite {
     pub kind: DefKind,
     pub line: u32,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
 }
 
 /// 某个名字的一处引用。
@@ -247,6 +254,8 @@ pub struct SignatureChange {
     pub name: String,
     pub path: String,
     pub kind: DefKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
     pub old_signature: String,
     pub new_signature: String,
     pub old_line: u32,

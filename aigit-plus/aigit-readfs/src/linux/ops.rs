@@ -9,7 +9,7 @@ use fuser::{
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
@@ -72,10 +72,10 @@ impl Filesystem for Fs {
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         // 写时复制时打开着的可能是复制上去之前的下层文件，先按路径找；删掉了才用打开着的。
+        let rel = self.rel(ino).ok();
         let by_path = || {
-            self.rel(ino)
-                .and_then(|rel| self.locate(&rel))
-                .map(|(_, m)| m)
+            let r = rel.as_deref().ok_or(Errno::ENOENT)?;
+            self.locate(r).map(|(_, m)| m)
         };
         let open = fh.and_then(|fh| self.file(fh).ok());
         let meta = match open {
@@ -83,6 +83,11 @@ impl Filesystem for Fs {
             Some(f) => by_path().or_else(|_| f.metadata().map_err(errno)),
             None => by_path(),
         };
+        if let (Ok(m), Some(r)) = (&meta, &rel)
+            && !m.is_dir()
+        {
+            self.rec.note(Kind::Stat, r);
+        }
         answer!(reply, meta.and_then(|m| Self::attr(ino.0, &m)), |a| reply
             .attr(&TTL, &a));
     }
@@ -134,6 +139,7 @@ impl Filesystem for Fs {
             let c = cstr(&real)?;
             // SAFETY: `c` 是以 0 结尾的路径。
             check_rc(unsafe { libc::mknod(c.as_ptr(), mode & !umask, libc::dev_t::from(rdev)) })?;
+            self.fix_mode(&real, mode, umask)?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
         });
@@ -234,9 +240,7 @@ impl Filesystem for Fs {
                     flags.bits(),
                 )
             })?;
-            self.layers
-                .renamed(&from, &to, exchange)
-                .map_err(errno)?;
+            self.layers.renamed(&from, &to, exchange).map_err(errno)?;
             if exchange {
                 self.nodes.exchange(&from, &to);
             } else {
@@ -377,7 +381,7 @@ impl Filesystem for Fs {
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let res = self.rel(ino).and_then(|rel| {
-            let entries = self.list(&rel)?;
+            let entries = self.list(ino.0, &rel)?;
             self.rec.note(Kind::Listed, &rel);
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
             let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
@@ -462,14 +466,12 @@ impl Filesystem for Fs {
             };
             let file = self.open_with(&real, flags, Some(mode))?;
             if !existed {
-                self.fix_mode(&real, mode, umask)?;
+                let perm = std::fs::Permissions::from_mode(mode & !umask & 0o7777);
+                file.set_permissions(perm).map_err(errno)?;
             }
             self.note_open(&rel, flags);
             self.rec.note(Kind::Written, &rel);
-            let attr = Self::attr(
-                self.nodes.lookup(&rel),
-                &file.metadata().map_err(errno)?,
-            )?;
+            let attr = Self::attr(self.nodes.lookup(&rel), &file.metadata().map_err(errno)?)?;
             Ok((attr, self.keep_file(file)))
         })();
         answer!(reply, res, |(attr, fh)| reply.created(

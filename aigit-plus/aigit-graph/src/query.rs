@@ -21,6 +21,7 @@ impl Graph {
                     kind: d.kind,
                     line: d.line,
                     signature: d.signature.clone(),
+                    container: d.container.clone(),
                 }
             })
             .collect()
@@ -52,7 +53,7 @@ impl Graph {
         let mut out = BTreeSet::new();
         for r in &fg.refs {
             if let Some(locs) = self.defs_by_name.get(&r.name) {
-                for (p, _) in locs {
+                for (p, _) in locs.iter() {
                     if p != &key {
                         out.insert(p.clone());
                     }
@@ -71,7 +72,7 @@ impl Graph {
         let mut out = BTreeSet::new();
         for d in &fg.defs {
             if let Some(locs) = self.refs_by_name.get(&d.name) {
-                for (p, _) in locs {
+                for (p, _) in locs.iter() {
                     if p != &key {
                         out.insert(p.clone());
                     }
@@ -171,7 +172,7 @@ impl Graph {
         let mut seen_defs = HashSet::new();
         for r in &fg.refs {
             if let Some(locs) = self.defs_by_name.get(&r.name) {
-                for (p, idx) in locs {
+                for (p, idx) in locs.iter() {
                     if p != &key && seen_defs.insert((p.as_str(), *idx)) {
                         let d = &self.files[p].defs[*idx];
                         defined_in.push(NamedDefSite {
@@ -180,6 +181,7 @@ impl Graph {
                             kind: d.kind,
                             line: d.line,
                             signature: d.signature.clone(),
+                            container: d.container.clone(),
                         });
                     }
                 }
@@ -190,7 +192,7 @@ impl Graph {
         let mut seen_refs = HashSet::new();
         for d in &fg.defs {
             if let Some(locs) = self.refs_by_name.get(&d.name) {
-                for (p, idx) in locs {
+                for (p, idx) in locs.iter() {
                     if p != &key && seen_refs.insert((p.as_str(), *idx)) {
                         let r = &self.files[p].refs[*idx];
                         referenced_by.push(NamedRefSite {
@@ -223,8 +225,9 @@ impl Graph {
     }
 }
 
-/// 比较两张图之间名字还在但签名变了的定义（按 `(path, name, kind)` 配对）。
+/// 比较两张图之间名字还在但签名变了的定义（按 `(path, container, name, kind)` 配对）。
 pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
+    type GroupKey<'a> = (Option<&'a str>, &'a str, DefKind);
     let mut changes = Vec::new();
     for (path, tip_fg) in &tip.files {
         if !tip_fg.is_ok() {
@@ -236,22 +239,22 @@ pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
         if base_fg.blob == tip_fg.blob {
             continue;
         }
-        let mut base_groups: BTreeMap<(&str, DefKind), Vec<(u32, &str)>> = BTreeMap::new();
+        let mut base_groups: BTreeMap<GroupKey<'_>, Vec<(u32, &str)>> = BTreeMap::new();
         for d in &base_fg.defs {
             base_groups
-                .entry((d.name.as_str(), d.kind))
+                .entry((d.container.as_deref(), d.name.as_str(), d.kind))
                 .or_default()
                 .push((d.line, d.signature.as_str()));
         }
-        let mut tip_groups: BTreeMap<(&str, DefKind), Vec<(u32, &str)>> = BTreeMap::new();
+        let mut tip_groups: BTreeMap<GroupKey<'_>, Vec<(u32, &str)>> = BTreeMap::new();
         for d in &tip_fg.defs {
             tip_groups
-                .entry((d.name.as_str(), d.kind))
+                .entry((d.container.as_deref(), d.name.as_str(), d.kind))
                 .or_default()
                 .push((d.line, d.signature.as_str()));
         }
-        for ((name, kind), old_list) in base_groups {
-            let Some(new_list) = tip_groups.get(&(name, kind)) else {
+        for ((container, name, kind), old_list) in base_groups {
+            let Some(new_list) = tip_groups.get(&(container, name, kind)) else {
                 continue;
             };
             let new_sigs: HashSet<&str> = new_list.iter().map(|(_, s)| *s).collect();
@@ -270,6 +273,7 @@ pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
                     name: name.to_string(),
                     path: path.clone(),
                     kind,
+                    container: container.map(str::to_string),
                     old_signature: old_sig.to_string(),
                     new_signature: new_sig.to_string(),
                     old_line,

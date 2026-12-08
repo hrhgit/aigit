@@ -11,11 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const FORMAT: u32 = 1;
 const FILE: &str = "state.json";
 const LOCK: &str = "state.lock";
 pub const KEEP_CLOSED: usize = 50;
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
@@ -92,9 +95,9 @@ pub struct FileRec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub day: i64,
-    /// `tail`、`spot`、`scattered`，再试合没合出冲突标记时是 `unknown`。
+    /// `tail`、`same`、`scattered`，再试合没合出冲突标记时是 `unknown`。
     pub kind: String,
-    /// 撞在哪一段：冲突标记上面最近的一行提纲（`spot` 才有）。
+    /// 撞在哪一段：冲突标记上面最近的一行提纲（`same` 才有）。
     pub region: Option<String>,
     /// 两边都只是在同一处插了几行，没删也没改别的。
     pub inserts: bool,
@@ -122,14 +125,41 @@ impl Locked {
     /// 写回去：新文件落盘后改名换上。
     pub fn save(&self) -> Result<()> {
         let dir = &self.repo.state_dir;
-        let tmp = dir.join(format!("{FILE}.tmp"));
-        let mut f = File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec(&self.state)?)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, dir.join(FILE))?;
+        let tmp = dir.join(format!(
+            "{FILE}.{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_res = (|| -> Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(&self.state)?)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let target = dir.join(FILE);
+        if let Err(e) = retry_sharing(|| fs::rename(&tmp, &target)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
+}
+
+/// 并发无锁读和改名换上在 Windows 上可能短暂遇到共享冲突，重试几次。
+fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for attempt in 0..6 {
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
 }
 
 /// 拿锁、读出来。读不出来时在持锁下挪成 `state.json.bad` 并立刻写回 `recovered`。
@@ -165,7 +195,7 @@ fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
         recovered,
         ..State::default()
     };
-    let bytes = match fs::read(&path) {
+    let bytes = match retry_sharing(|| fs::read(&path)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh(None), false)),
         Err(e) => return Err(e.into()),

@@ -375,3 +375,52 @@ fn older_base_edit_does_not_clear_split_until_main_drops() {
         "应发 --clear：{splits:?}"
     );
 }
+
+#[test]
+fn preexisting_change_gets_split_on_land() {
+    let lab = Lab::new("preexisting-enqueue");
+    lab.mock_agent();
+    small_limits(&lab);
+    // 改动先发布，再清空 bigfile 状态（等价于安装前或状态损坏后已有的改动）。
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    assert!(lab.tells(SPLIT).is_empty());
+    let state_file = lab.repo().join(".git/aigit/bigfile/state.json");
+    let _ = std::fs::remove_file(&state_file);
+
+    lab.land(&a);
+    let splits = lab.tells(SPLIT);
+    assert_eq!(
+        splits.len(),
+        1,
+        "状态缺失时 enqueued 仍应补齐并提醒拆分：{splits:?}"
+    );
+    assert!(splits[0].contains(&"--todo".to_string()), "{splits:?}");
+}
+
+#[test]
+fn held_split_is_cleared_when_file_shrinks() {
+    let lab = Lab::new("held-split-clear");
+    // 不装 mock_agent，拆分提醒留在 held。
+    small_limits(&lab);
+    let a = lab.connect("a");
+    lab.publish(&a, "src/big.rs", &lines("x", 12));
+    // 用真实的 land --no-wait 发出 enqueued 事件（还未 close），让拆分提醒挂在 held 上。
+    lab.aigit(&a, &["--json", "land", "--no-wait"]);
+    lab.deliver();
+    let st = lab.status();
+    let held = st["held"].as_array().unwrap();
+    assert!(
+        held.iter().any(|h| h["key"] == SPLIT),
+        "应有挂起的拆分提醒：{st}"
+    );
+
+    // 同一改动随后把文件缩回上限以内：挂起的拆分提醒也应被标为 cleared 并从 held 消失。
+    lab.publish(&a, "src/big.rs", &lines("x", 6));
+    let st = lab.status();
+    let held = st["held"].as_array().unwrap();
+    assert!(
+        held.iter().all(|h| h["key"] != SPLIT),
+        "文件缩回上限后挂起的拆分提醒应清除：{st}"
+    );
+}

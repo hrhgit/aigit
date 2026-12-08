@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirEntryExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -269,15 +269,19 @@ impl Fs {
         Self::attr(ino.0, &meta)
     }
 
-    pub fn list(&self, rel: &Path) -> Res<Vec<DirEntry>> {
+    pub fn list(&self, dir_ino: u64, rel: &Path) -> Res<Vec<DirEntry>> {
+        let parent_ino = match rel.parent() {
+            Some(parent) if !rel.as_os_str().is_empty() => self.nodes.ino_for(parent),
+            _ => ROOT,
+        };
         let mut out = vec![
             DirEntry {
-                ino: ROOT,
+                ino: dir_ino,
                 kind: FileType::Directory,
                 name: ".".into(),
             },
             DirEntry {
-                ino: ROOT,
+                ino: parent_ino,
                 kind: FileType::Directory,
                 name: "..".into(),
             },
@@ -288,11 +292,9 @@ impl Fs {
                 .ok()
                 .and_then(FileType::from_std)
                 .unwrap_or(FileType::RegularFile);
-            out.push(DirEntry {
-                ino: entry.ino(),
-                kind,
-                name: entry.file_name(),
-            });
+            let name = entry.file_name();
+            let ino = self.nodes.ino_for(&rel.join(&name));
+            out.push(DirEntry { ino, kind, name });
         }
         Ok(out)
     }

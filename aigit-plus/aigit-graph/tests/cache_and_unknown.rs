@@ -99,13 +99,17 @@ fn test_2_truncated_corrupted_or_stale_version_cache_recomputes() {
     );
 
     // 情况 B：缓存文件内容损坏（非 JSON / 错 blob 号 / status=unknown 却缺 reason）。
+    let pv = aigit_graph::PARSER_VERSION;
+    let bad_blob = format!(
+        r#"{{"parser_version":{pv},"blob":"deadbeef","lang":"rust","status":"ok","reason":null,"defs":[],"refs":[]}}"#
+    );
+    let bad_unknown = format!(
+        r#"{{"parser_version":{pv},"blob":"{app_blob}","lang":"rust","status":"unknown","reason":null,"defs":[],"refs":[]}}"#
+    );
     for bad in [
         b"<<<not json>>>".as_slice(),
-        br#"{"parser_version":1,"blob":"deadbeef","lang":"rust","status":"ok","reason":null,"defs":[],"refs":[]}"#,
-        format!(
-            r#"{{"parser_version":1,"blob":"{app_blob}","lang":"rust","status":"unknown","reason":null,"defs":[],"refs":[]}}"#
-        )
-        .as_bytes(),
+        bad_blob.as_bytes(),
+        bad_unknown.as_bytes(),
     ] {
         fs::write(&cache_path, bad).unwrap();
         let g = Graph::build(&repo, &commit).unwrap();

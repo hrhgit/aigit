@@ -6,8 +6,11 @@ use aigit_plugin_kit::git::{Git, Out};
 use std::io::Write;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use aigit_plugin_kit::git::MAIN_REF;
+
+static NEXT_GREP_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// 这个仓库，和插件自己的目录（在 aigit 数据目录里）。
 #[derive(Debug, Clone)]
@@ -34,9 +37,9 @@ pub struct MainCommit {
 }
 
 impl Repo {
-    /// 从 `start` 找仓库。数据目录优先用环境变量 `AIGIT_DIR`。
+    /// 从 `start` 找仓库（忽略环境里的 `GIT_DIR` 等定位变量，避免覆盖 `-C`）。
     pub fn discover(start: &Path) -> Result<Self> {
-        let mut git = Git::discover(start, true)?;
+        let mut git = Git::discover(start, false)?;
         // 读不了的配置一向当作没有。
         git.config_error = None;
         let state_dir = git.data_dir.join("crosscheck");
@@ -135,23 +138,29 @@ impl Repo {
         aigit_graph::Repo::from_git(self.git.clone())
     }
 
-    /// `git grep -w -I -F` 在提交的整棵树里找这些名字。名字多，经一个文件交给 git。
+    /// `git grep -w -I -F` 在提交的整棵树里找这些名字。名字多，经临时文件交给 git（放在系统临时目录并用 Drop 清理，不污染状态目录）。
     fn grep(&self, commit: &str, names: &[&str], flags: &[&str]) -> Result<Vec<u8>> {
         if names.is_empty() {
             return Ok(vec![]);
         }
-        std::fs::create_dir_all(&self.state_dir)?;
-        let file = self
-            .state_dir
-            .join(format!("grep-{}.txt", std::process::id()));
+        let file = std::env::temp_dir().join(format!(
+            "aigit-crosscheck-grep-{}-{}.txt",
+            std::process::id(),
+            NEXT_GREP_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct TempFile(PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         std::fs::write(&file, names.join("\n") + "\n")?;
+        let _guard = TempFile(file.clone());
         let file_arg = file.to_string_lossy().into_owned();
         let mut args = vec!["grep"];
         args.extend(flags);
         args.extend(["-w", "-I", "-F", "-f", &file_arg, commit]);
-        let out = self.run(&args);
-        let _ = std::fs::remove_file(&file);
-        let out = out?;
+        let out = self.run(&args)?;
         grep_output(out)
     }
 
@@ -163,8 +172,30 @@ impl Repo {
         needle: Option<&str>,
         path: Option<&str>,
     ) -> Result<Option<(String, Option<String>)>> {
+        self.who_on_main_filtered(from, to, needle, path, None)
+    }
+
+    /// `from..to` 之间主干上新增路径 `path` 的提交和它的改动号（`--diff-filter=A`）。
+    pub fn who_added_on_main(
+        &self,
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        self.who_on_main_filtered(from, to, None, Some(path), Some("A"))
+    }
+
+    fn who_on_main_filtered(
+        &self,
+        from: &str,
+        to: &str,
+        needle: Option<&str>,
+        path: Option<&str>,
+        diff_filter: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>> {
         let range = format!("{from}..{to}");
         let s_arg = needle.map(|n| format!("-S{n}"));
+        let f_arg = diff_filter.map(|f| format!("--diff-filter={f}"));
         let mut args = vec![
             "log",
             "--first-parent",
@@ -173,6 +204,9 @@ impl Repo {
             "-1",
             "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
         ];
+        if let Some(f) = &f_arg {
+            args.push(f);
+        }
         if let Some(s) = &s_arg {
             args.push(s);
         }

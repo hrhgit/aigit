@@ -4,10 +4,14 @@
 use crate::{Error, Result};
 pub use aigit_plugin_kit::git::MAIN_REF;
 use aigit_plugin_kit::git::{Git, Out};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MERGE_DIR: AtomicU64 = AtomicU64::new(0);
 
 /// 仓库，和插件自己的目录：数据目录下的 `bigfile/`。
 #[derive(Debug, Clone)]
@@ -163,26 +167,48 @@ impl Repo {
         Ok(result)
     }
 
-    /// 空文件的对象号，并保证它在对象库里（再试合时缺的一边用它）。
-    pub fn empty_blob(&self) -> Result<String> {
-        // 标准输入是空的，读进来的正是一个空文件。
-        self.ok(&["hash-object", "-w", "--stdin"])
-    }
-
-    /// 三份内容再试合一次，用 diff3 的样子留下冲突标记（`git merge-file`）。
-    pub fn merge_file(&self, ours: &str, base: &str, theirs: &str) -> Result<Option<String>> {
-        let args = [
-            "merge-file",
-            "-p",
-            "--diff3",
-            "--object-id",
-            ours,
-            base,
-            theirs,
-        ];
-        let out = self.run(&args)?;
+    /// 三份内容再试合一次，用 diff3 的样子留下冲突标记（`git merge-file`），不写对象库。
+    pub fn merge_bytes(
+        &self,
+        ours: &[u8],
+        base: &[u8],
+        theirs: &[u8],
+        marker_size: usize,
+    ) -> Result<Option<String>> {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-bigfile-merge-{}-{}",
+            std::process::id(),
+            NEXT_MERGE_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir)?;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(dir.clone());
+        let p_ours = dir.join("ours");
+        let p_base = dir.join("base");
+        let p_theirs = dir.join("theirs");
+        fs::write(&p_ours, ours)?;
+        fs::write(&p_base, base)?;
+        fs::write(&p_theirs, theirs)?;
+        let marker = format!("--marker-size={marker_size}");
+        let out = self
+            .command()
+            .args(["merge-file", "-p", "--diff3", &marker])
+            .arg(&p_ours)
+            .arg(&p_base)
+            .arg(&p_theirs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
+        let code = out.status.code().unwrap_or(-1);
         // 出错时退出码是负的（显示成 255 这类）；不然是冲突的段数，最多 127。
-        let merged = (0..=127).contains(&out.code);
+        let merged = (0..=127).contains(&code);
         Ok(merged.then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 }

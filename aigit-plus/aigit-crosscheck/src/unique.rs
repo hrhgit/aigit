@@ -273,7 +273,7 @@ fn main_collision<'a>(
                 continue;
             };
             let other = repo
-                .who_on_main(s.origin, main, None, Some(&m.file))?
+                .who_added_on_main(s.origin, main, &m.file)?
                 .and_then(|w| w.1);
             if other.as_deref() == Some(s.change) {
                 continue;
@@ -282,14 +282,16 @@ fn main_collision<'a>(
         }
         return Ok(None);
     }
-    let m = &mk[0];
-    let other = repo
-        .who_on_main(s.origin, main, Some(k), None)?
-        .and_then(|w| w.1);
-    if other.as_deref() == Some(s.change) {
-        return Ok(None);
+    for m in mk {
+        let other = repo
+            .who_on_main(s.origin, main, Some(k), Some(&m.file))?
+            .and_then(|w| w.1);
+        if other.as_deref() == Some(s.change) {
+            continue;
+        }
+        return Ok(Some((&places[0], other, m)));
     }
-    Ok(Some((&places[0], other, m)))
+    Ok(None)
 }
 
 fn hit(

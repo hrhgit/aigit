@@ -142,3 +142,42 @@ fn test_4_signature_change_with_inflight_caller_caller_lands_first() {
     let g_body = Graph::build(&repo, &body_only_ver).unwrap();
     assert!(diff_signatures(&g_base, &g_body).is_empty());
 }
+
+#[test]
+fn diff_signatures_matches_methods_within_same_container_only() {
+    let lab = Lab::new("sig-containers");
+    let wt = lab.connect("c");
+    lab.write(
+        &wt,
+        "src/multi.rs",
+        "pub struct Foo;\npub struct Bar;\nimpl Foo {\n    pub fn new(a: i32) -> Self { Foo }\n}\nimpl Bar {\n    pub fn new(s: &str) -> Self { Bar }\n}\n",
+    );
+    let c1 = lab.land(&wt);
+
+    // 删除 Foo::new，新增 Baz::new，并只修改 Bar::new 的签名：
+    // 不应把 Foo::new 和 Baz::new 错配成签名变化，只应报 Bar::new。
+    let wt2 = lab.connect("c2");
+    lab.write(
+        &wt2,
+        "src/multi.rs",
+        "pub struct Foo;\npub struct Bar;\npub struct Baz;\nimpl Bar {\n    pub fn new(s: &str, flag: bool) -> Self { Bar }\n}\nimpl Baz {\n    pub fn new(b: bool) -> Self { Baz }\n}\n",
+    );
+    let c2 = lab.land(&wt2);
+
+    let repo = lab.graph_repo();
+    let g1 = Graph::build(&repo, &c1).unwrap();
+    let g2 = g1.update(&repo, &c2).unwrap();
+    let changes = diff_signatures(&g1, &g2);
+    assert_eq!(
+        changes.len(),
+        1,
+        "只应匹配同一容器 Bar 内的 new：{changes:?}"
+    );
+    assert_eq!(changes[0].name, "new");
+    assert_eq!(changes[0].container.as_deref(), Some("impl Bar"));
+    assert_eq!(changes[0].old_signature, "pub fn new(s: &str) -> Self");
+    assert_eq!(
+        changes[0].new_signature,
+        "pub fn new(s: &str, flag: bool) -> Self"
+    );
+}

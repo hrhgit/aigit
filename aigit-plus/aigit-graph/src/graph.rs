@@ -8,6 +8,7 @@ use crate::model::{BuildStats, FileGraph, Lang, normalize_path};
 use crate::parse::{self, FileAnalysis};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use tree_sitter::Parser;
 
 /// 单次 `git cat-file --batch` 最多一起读多少个 blob，控制峰值内存。
@@ -35,15 +36,17 @@ impl Default for BuildOptions {
     }
 }
 
-/// 一个提交上的完整依赖图（含按名字建好的倒排索引）。
+type IndexMap = HashMap<String, Arc<Vec<(String, usize)>>>;
+
+/// 一个提交上的完整依赖图（含按名字建好的写时复制倒排索引）。
 #[derive(Debug, Clone)]
 pub struct Graph {
     pub commit: String,
     pub parser_version: u32,
-    pub files: BTreeMap<String, FileGraph>,
+    pub files: BTreeMap<String, Arc<FileGraph>>,
     pub stats: BuildStats,
-    pub(crate) defs_by_name: HashMap<String, Vec<(String, usize)>>,
-    pub(crate) refs_by_name: HashMap<String, Vec<(String, usize)>>,
+    pub(crate) defs_by_name: IndexMap,
+    pub(crate) refs_by_name: IndexMap,
 }
 
 impl Graph {
@@ -71,82 +74,146 @@ impl Graph {
         )
     }
 
-    /// 基于旧图增量更新到新提交：用 `git diff-tree` 只处理增删改的文件，未变文件直接复用。
+    /// 基于旧图增量更新到新提交：用 `git diff-tree` 只处理增删改的文件，未变文件共享 `Arc` 且按增量维护倒排索引。
     pub fn update(&self, repo: &Repo, new_commit: &str) -> Result<Self> {
         self.update_with(repo, new_commit, &BuildOptions::default())
     }
 
-    /// 带选项增量更新。
+    /// 带选项增量更新（保留原图不变，未变文件与未触及倒排桶通过 `Arc` 共享）。
     pub fn update_with(&self, repo: &Repo, new_commit: &str, opts: &BuildOptions) -> Result<Self> {
+        let mut next = self.clone();
+        next.update_in_place_with(repo, new_commit, opts)?;
+        Ok(next)
+    }
+
+    /// 原地增量更新到新提交（不克隆文件表和倒排索引骨架）。
+    pub fn update_in_place(&mut self, repo: &Repo, new_commit: &str) -> Result<()> {
+        self.update_in_place_with(repo, new_commit, &BuildOptions::default())
+    }
+
+    /// 带选项原地增量更新。
+    pub fn update_in_place_with(
+        &mut self,
+        repo: &Repo,
+        new_commit: &str,
+        opts: &BuildOptions,
+    ) -> Result<()> {
         let new_commit = repo.resolve_commit(Some(new_commit))?;
         if self.parser_version != opts.parser_version {
-            return Self::build_with(repo, &new_commit, opts);
+            *self = Self::build_with(repo, &new_commit, opts)?;
+            return Ok(());
         }
         if new_commit == self.commit {
-            let mut stats = self.stats.clone();
-            stats.cache_hits = 0;
-            stats.cache_misses = 0;
-            stats.parsed_blobs = 0;
-            return Ok(Self::from_files(
-                new_commit,
-                opts.parser_version,
-                self.files.clone(),
-                stats,
-            ));
+            self.stats.cache_hits = 0;
+            self.stats.cache_misses = 0;
+            self.stats.parsed_blobs = 0;
+            return Ok(());
         }
 
         let deltas = repo.diff_tree(&self.commit, &new_commit)?;
-        let mut files = self.files.clone();
         let mut changed = Vec::new();
+        let mut removed_paths = Vec::new();
         for d in deltas {
             match d.new_blob {
                 Some(blob) => changed.push(TreeEntry { path: d.path, blob }),
-                None => {
-                    files.remove(&d.path);
-                }
+                None => removed_paths.push(d.path),
             }
         }
         let (updated, delta_stats) = analyze_entries(repo, &changed, opts)?;
-        for (path, fg) in updated {
-            files.insert(path, fg);
+
+        let mut parsed_files = self.stats.parsed_files;
+        let mut unknown_files = self.stats.unknown_files;
+        let mut dirty_defs: HashSet<String> = HashSet::new();
+        let mut dirty_refs: HashSet<String> = HashSet::new();
+
+        for path in &removed_paths {
+            if let Some(old_fg) = self.files.remove(path) {
+                adjust_counts(&old_fg, false, &mut parsed_files, &mut unknown_files);
+                remove_from_index(
+                    &old_fg,
+                    path,
+                    &mut self.defs_by_name,
+                    &mut self.refs_by_name,
+                );
+            }
         }
-        let mut stats = summarize_files(&files);
-        stats.cache_hits = delta_stats.cache_hits;
-        stats.cache_misses = delta_stats.cache_misses;
-        stats.parsed_blobs = delta_stats.parsed_blobs;
-        Ok(Self::from_files(
-            new_commit,
-            opts.parser_version,
-            files,
-            stats,
-        ))
+        for (path, fg) in updated {
+            if let Some(old_fg) = self.files.remove(&path) {
+                adjust_counts(&old_fg, false, &mut parsed_files, &mut unknown_files);
+                remove_from_index(
+                    &old_fg,
+                    &path,
+                    &mut self.defs_by_name,
+                    &mut self.refs_by_name,
+                );
+            }
+            adjust_counts(&fg, true, &mut parsed_files, &mut unknown_files);
+            insert_into_index(
+                &fg,
+                &path,
+                &mut self.defs_by_name,
+                &mut self.refs_by_name,
+                &mut dirty_defs,
+                &mut dirty_refs,
+            );
+            self.files.insert(path, fg);
+        }
+        for name in dirty_defs {
+            if let Some(arc) = self.defs_by_name.get_mut(&name) {
+                Arc::make_mut(arc).sort();
+            }
+        }
+        for name in dirty_refs {
+            if let Some(arc) = self.refs_by_name.get_mut(&name) {
+                Arc::make_mut(arc).sort();
+            }
+        }
+
+        self.commit = new_commit;
+        self.stats = BuildStats {
+            total_files: self.files.len(),
+            parsed_files,
+            unknown_files,
+            cache_hits: delta_stats.cache_hits,
+            cache_misses: delta_stats.cache_misses,
+            parsed_blobs: delta_stats.parsed_blobs,
+        };
+        Ok(())
     }
 
     fn from_files(
         commit: String,
         parser_version: u32,
-        files: BTreeMap<String, FileGraph>,
+        files: BTreeMap<String, Arc<FileGraph>>,
         stats: BuildStats,
     ) -> Self {
-        let mut defs_by_name: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        let mut refs_by_name: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        let mut raw_defs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+        let mut raw_refs: HashMap<String, Vec<(String, usize)>> = HashMap::new();
         for (path, fg) in &files {
             if !fg.is_ok() {
                 continue;
             }
             for (idx, d) in fg.defs.iter().enumerate() {
-                defs_by_name
+                raw_defs
                     .entry(d.name.clone())
                     .or_default()
                     .push((path.clone(), idx));
             }
             for (idx, r) in fg.refs.iter().enumerate() {
-                refs_by_name
+                raw_refs
                     .entry(r.name.clone())
                     .or_default()
                     .push((path.clone(), idx));
             }
         }
+        let defs_by_name = raw_defs
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
+        let refs_by_name = raw_refs
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect();
         Self {
             commit,
             parser_version,
@@ -159,12 +226,93 @@ impl Graph {
 
     /// 查单个文件在图里的结果。
     pub fn file(&self, path: &str) -> Option<&FileGraph> {
-        self.files.get(&normalize_path(path))
+        self.files.get(&normalize_path(path)).map(Arc::as_ref)
     }
 
     /// 图里所有标成“不知道”的文件。
     pub fn unknown_files(&self) -> Vec<&FileGraph> {
-        self.files.values().filter(|f| f.is_unknown()).collect()
+        self.files
+            .values()
+            .filter(|f| f.is_unknown())
+            .map(Arc::as_ref)
+            .collect()
+    }
+}
+
+fn adjust_counts(fg: &FileGraph, add: bool, parsed_files: &mut usize, unknown_files: &mut usize) {
+    let slot = if fg.is_ok() {
+        parsed_files
+    } else {
+        unknown_files
+    };
+    if add {
+        *slot += 1;
+    } else {
+        *slot = slot.saturating_sub(1);
+    }
+}
+
+fn remove_from_index(
+    fg: &FileGraph,
+    path: &str,
+    defs_by_name: &mut IndexMap,
+    refs_by_name: &mut IndexMap,
+) {
+    if !fg.is_ok() {
+        return;
+    }
+    let def_names: HashSet<&str> = fg.defs.iter().map(|d| d.name.as_str()).collect();
+    for name in def_names {
+        let empty = if let Some(arc) = defs_by_name.get_mut(name) {
+            let v = Arc::make_mut(arc);
+            v.retain(|(p, _)| p != path);
+            v.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            defs_by_name.remove(name);
+        }
+    }
+    let ref_names: HashSet<&str> = fg.refs.iter().map(|r| r.name.as_str()).collect();
+    for name in ref_names {
+        let empty = if let Some(arc) = refs_by_name.get_mut(name) {
+            let v = Arc::make_mut(arc);
+            v.retain(|(p, _)| p != path);
+            v.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            refs_by_name.remove(name);
+        }
+    }
+}
+
+fn insert_into_index(
+    fg: &FileGraph,
+    path: &str,
+    defs_by_name: &mut IndexMap,
+    refs_by_name: &mut IndexMap,
+    dirty_defs: &mut HashSet<String>,
+    dirty_refs: &mut HashSet<String>,
+) {
+    if !fg.is_ok() {
+        return;
+    }
+    for (idx, d) in fg.defs.iter().enumerate() {
+        let arc = defs_by_name
+            .entry(d.name.clone())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(arc).push((path.to_string(), idx));
+        dirty_defs.insert(d.name.clone());
+    }
+    for (idx, r) in fg.refs.iter().enumerate() {
+        let arc = refs_by_name
+            .entry(r.name.clone())
+            .or_insert_with(|| Arc::new(Vec::new()));
+        Arc::make_mut(arc).push((path.to_string(), idx));
+        dirty_refs.insert(r.name.clone());
     }
 }
 
@@ -172,8 +320,8 @@ fn analyze_entries(
     repo: &Repo,
     entries: &[TreeEntry],
     opts: &BuildOptions,
-) -> Result<(BTreeMap<String, FileGraph>, BuildStats)> {
-    let mut files = BTreeMap::new();
+) -> Result<(BTreeMap<String, Arc<FileGraph>>, BuildStats)> {
+    let mut files: BTreeMap<String, Arc<FileGraph>> = BTreeMap::new();
     let mut supported: Vec<(&TreeEntry, Lang)> = Vec::new();
     let mut unique_keys: Vec<(String, Lang)> = Vec::new();
     let mut seen_keys: HashSet<(String, Lang)> = HashSet::new();
@@ -190,7 +338,7 @@ fn analyze_entries(
             None => {
                 files.insert(
                     e.path.clone(),
-                    FileGraph::unsupported(e.path.clone(), e.blob.clone()),
+                    Arc::new(FileGraph::unsupported(e.path.clone(), e.blob.clone())),
                 );
             }
         }
@@ -203,7 +351,9 @@ fn analyze_entries(
 
     let parsed_blobs = missed.len();
     if !missed.is_empty() {
+        let sample_blob = missed[0].0.clone();
         parse_and_cache_misses(repo, &missed, opts.parser_version, threads, &mut analyzed)?;
+        cache::maybe_gc(repo.cache_dir(), opts.parser_version, &sample_blob);
     }
 
     let mut cache_hits = 0;
@@ -218,7 +368,7 @@ fn analyze_entries(
         let analysis = &analyzed[&key];
         files.insert(
             e.path.clone(),
-            FileGraph {
+            Arc::new(FileGraph {
                 path: e.path.clone(),
                 blob: e.blob.clone(),
                 lang: Some(lang),
@@ -226,7 +376,7 @@ fn analyze_entries(
                 reason: analysis.reason,
                 defs: analysis.defs.clone(),
                 refs: analysis.refs.clone(),
-            },
+            }),
         );
     }
 
@@ -237,7 +387,7 @@ fn analyze_entries(
     Ok((files, stats))
 }
 
-fn summarize_files(files: &BTreeMap<String, FileGraph>) -> BuildStats {
+fn summarize_files(files: &BTreeMap<String, Arc<FileGraph>>) -> BuildStats {
     let parsed_files = files.values().filter(|f| f.is_ok()).count();
     let unknown_files = files.len() - parsed_files;
     BuildStats {

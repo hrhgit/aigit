@@ -1,7 +1,7 @@
 //! Rust 语法树提取器：定义、签名、调用、类型、导入和值引用。
 
 use crate::model::{DefKind, RefKind};
-use crate::parse::{Collector, Scope, header_sig, line_of, line_sig, node_text};
+use crate::parse::{Collector, Scope, header_sig, line_of, line_sig, node_text, normalize_sig};
 use tree_sitter::Node;
 
 const SKIP_IDENTS: &[&str] = &[
@@ -28,8 +28,9 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_b
         | "primitive_type"
         | "lifetime" => return,
 
-        "function_item" => return handle_fn(node, src, out, scope, in_type_body),
-        "function_signature_item" => return handle_fn_sig(node, src, out, scope, in_type_body),
+        "function_item" | "function_signature_item" => {
+            return handle_fn(node, src, out, scope, in_type_body);
+        }
         "struct_item" => return handle_struct(node, src, out, scope),
         "enum_item" | "union_item" | "trait_item" => {
             return handle_type_item(node, src, out, scope);
@@ -37,7 +38,7 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_b
         "type_item" => return handle_type_alias(node, src, out, scope),
         "const_item" | "static_item" => return handle_const_static(node, src, out, scope),
         "mod_item" => return handle_mod(node, src, out, scope),
-        "macro_definition" => return handle_macro_def(node, src, out),
+        "macro_definition" => return handle_macro_def(node, src, out, scope),
         "impl_item" => return handle_impl(node, src, out, scope),
 
         "use_declaration" => {
@@ -48,7 +49,7 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_b
         }
         "call_expression" => return handle_call(node, src, out, scope),
         "macro_invocation" => return handle_macro_call(node, src, out, scope),
-        "scoped_identifier" => return handle_scoped_ident(node, src, out, RefKind::Value),
+        "scoped_identifier" => return handle_scoped_ident(node, src, out, scope, RefKind::Value),
         "type_identifier" => {
             let name = node_text(node, src);
             if !scope.is_local(name) {
@@ -132,7 +133,22 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, in_type_b
         "match_arm" => {
             scope.push();
             if let Some(pat) = node.child_by_field_name("pattern") {
-                bind_pattern(pat, src, out, scope);
+                if pat.kind() == "match_pattern" {
+                    // tree-sitter-rust 把 `if <guard>` 放在 match_pattern 的 condition 字段里：
+                    // 先绑定模式变量，再按表达式遍历 guard，避免把 guard 里调用的函数/常量误绑成局部变量。
+                    let cond = pat.child_by_field_name("condition");
+                    let mut cursor = pat.walk();
+                    for child in pat.children(&mut cursor) {
+                        if Some(child) != cond {
+                            bind_pattern(child, src, out, scope);
+                        }
+                    }
+                    if let Some(c) = cond {
+                        walk(c, src, out, scope, false);
+                    }
+                } else {
+                    bind_pattern(pat, src, out, scope);
+                }
             }
             if let Some(val) = node.child_by_field_name("value") {
                 walk(val, src, out, scope, false);
@@ -213,30 +229,6 @@ fn handle_fn(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_m
     scope.pop();
 }
 
-fn handle_fn_sig(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_method: bool) {
-    if let Some(name) = node.child_by_field_name("name") {
-        let kind = if is_method {
-            DefKind::Method
-        } else {
-            DefKind::Fn
-        };
-        let sig = header_sig(src, node.start_byte(), node.end_byte(), None);
-        out.add_def(node_text(name, src), kind, line_of(name), sig);
-    }
-    scope.push();
-    if let Some(tp) = node.child_by_field_name("type_parameters") {
-        bind_type_params(tp, src, out, scope);
-    }
-    if let Some(params) = node.child_by_field_name("parameters") {
-        walk_fn_params(params, src, out, scope);
-    }
-    if let Some(ret) = node.child_by_field_name("return_type") {
-        walk(ret, src, out, scope, false);
-    }
-    walk_where_clause(node, src, out, scope);
-    scope.pop();
-}
-
 fn handle_struct(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     let body = node.child_by_field_name("body");
     // 元组结构体保留括号字段在签名里，花括号结构体截到 `{` 之前。
@@ -263,6 +255,12 @@ fn handle_type_item(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
         "union_item" => DefKind::Union,
         _ => DefKind::Trait,
     };
+    let trait_name = if node.kind() == "trait_item" {
+        node.child_by_field_name("name")
+            .map(|n| format!("trait {}", node_text(n, src)))
+    } else {
+        None
+    };
     if let Some(name) = node.child_by_field_name("name") {
         let sig = header_sig(src, node.start_byte(), node.end_byte(), body);
         out.add_def(node_text(name, src), kind, line_of(name), sig);
@@ -276,7 +274,13 @@ fn handle_type_item(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
     }
     walk_where_clause(node, src, out, scope);
     if let Some(b) = body {
-        walk(b, src, out, scope, node.kind() == "trait_item");
+        if let Some(c) = trait_name {
+            out.push_container(c);
+            walk(b, src, out, scope, true);
+            out.pop_container();
+        } else {
+            walk(b, src, out, scope, false);
+        }
     }
     scope.pop();
 }
@@ -316,23 +320,48 @@ fn handle_const_static(node: Node, src: &str, out: &mut Collector, scope: &mut S
 
 fn handle_mod(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     let body = node.child_by_field_name("body");
+    let mod_name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src).to_string());
     if let Some(name) = node.child_by_field_name("name") {
         let sig = header_sig(src, node.start_byte(), node.end_byte(), body);
         out.add_def(node_text(name, src), DefKind::Mod, line_of(name), sig);
     }
     if let Some(b) = body {
-        walk(b, src, out, scope, false);
+        if let Some(m) = mod_name {
+            out.push_container(format!("mod {m}"));
+            walk(b, src, out, scope, false);
+            out.pop_container();
+        } else {
+            walk(b, src, out, scope, false);
+        }
     }
 }
 
-fn handle_macro_def(node: Node, src: &str, out: &mut Collector) {
+fn handle_macro_def(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     if let Some(name) = node.child_by_field_name("name") {
         let sig = line_sig(src, node.start_byte(), node.end_byte());
         out.add_def(node_text(name, src), DefKind::Macro, line_of(name), sig);
     }
+    // 遍历每条 macro_rule 的展开体（right），跳过匹配模式（left）以免把 `$x:expr` 的片段类型当成引用。
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "macro_rule"
+            && let Some(right) = child.child_by_field_name("right")
+        {
+            walk_token_tree(right, src, out, scope);
+        }
+    }
 }
 
 fn handle_impl(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+    let container = node.child_by_field_name("type").map(|ty| {
+        let ty_s = normalize_sig(node_text(ty, src));
+        match node.child_by_field_name("trait") {
+            Some(tr) => format!("impl {} for {ty_s}", normalize_sig(node_text(tr, src))),
+            None => format!("impl {ty_s}"),
+        }
+    });
     scope.push();
     if let Some(tp) = node.child_by_field_name("type_parameters") {
         bind_type_params(tp, src, out, scope);
@@ -345,7 +374,13 @@ fn handle_impl(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     }
     walk_where_clause(node, src, out, scope);
     if let Some(body) = node.child_by_field_name("body") {
-        walk(body, src, out, scope, true);
+        if let Some(c) = container {
+            out.push_container(c);
+            walk(body, src, out, scope, true);
+            out.pop_container();
+        } else {
+            walk(body, src, out, scope, true);
+        }
     }
     scope.pop();
 }
@@ -375,7 +410,7 @@ fn walk_callee(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
                 out.add_ref(node_text(field, src), RefKind::Call, line_of(field));
             }
         }
-        "scoped_identifier" => handle_scoped_ident(node, src, out, RefKind::Call),
+        "scoped_identifier" => handle_scoped_ident(node, src, out, scope, RefKind::Call),
         "generic_function" => {
             if let Some(f) = node.child_by_field_name("function") {
                 walk_callee(f, src, out, scope);
@@ -392,7 +427,7 @@ fn handle_macro_call(node: Node, src: &str, out: &mut Collector, scope: &mut Sco
     if let Some(m) = node.child_by_field_name("macro") {
         match m.kind() {
             "identifier" => out.add_ref(node_text(m, src), RefKind::Call, line_of(m)),
-            "scoped_identifier" => handle_scoped_ident(m, src, out, RefKind::Call),
+            "scoped_identifier" => handle_scoped_ident(m, src, out, scope, RefKind::Call),
             _ => walk(m, src, out, scope, false),
         }
     }
@@ -427,9 +462,15 @@ fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope: &mut Scope
     }
 }
 
-fn handle_scoped_ident(node: Node, src: &str, out: &mut Collector, leaf_kind: RefKind) {
+fn handle_scoped_ident(
+    node: Node,
+    src: &str,
+    out: &mut Collector,
+    scope: &mut Scope,
+    leaf_kind: RefKind,
+) {
     if let Some(path) = node.child_by_field_name("path") {
-        walk_path_prefix(path, src, out);
+        walk_path_prefix(path, src, out, scope);
     }
     if let Some(name) = node.child_by_field_name("name") {
         let text = node_text(name, src);
@@ -439,11 +480,11 @@ fn handle_scoped_ident(node: Node, src: &str, out: &mut Collector, leaf_kind: Re
     }
 }
 
-fn walk_path_prefix(node: Node, src: &str, out: &mut Collector) {
+fn walk_path_prefix(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     match node.kind() {
         "identifier" | "type_identifier" => {
             let text = node_text(node, src);
-            if !SKIP_IDENTS.contains(&text) {
+            if !SKIP_IDENTS.contains(&text) && !scope.is_local(text) {
                 let kind = if node.kind() == "type_identifier"
                     || text.chars().next().is_some_and(char::is_uppercase)
                 {
@@ -456,17 +497,21 @@ fn walk_path_prefix(node: Node, src: &str, out: &mut Collector) {
         }
         "scoped_identifier" | "scoped_type_identifier" => {
             if let Some(p) = node.child_by_field_name("path") {
-                walk_path_prefix(p, src, out);
+                walk_path_prefix(p, src, out, scope);
             }
             if let Some(n) = node.child_by_field_name("name") {
-                walk_path_prefix(n, src, out);
+                walk_path_prefix(n, src, out, scope);
             }
         }
-        "generic_type" => {
+        "generic_type" | "generic_type_with_turbofish" => {
             if let Some(ty) = node.child_by_field_name("type") {
-                walk_path_prefix(ty, src, out);
+                walk_path_prefix(ty, src, out, scope);
+            }
+            if let Some(ta) = node.child_by_field_name("type_arguments") {
+                walk(ta, src, out, scope, false);
             }
         }
+        "bracketed_type" => walk(node, src, out, scope, false),
         _ => {}
     }
 }
@@ -527,10 +572,10 @@ fn bind_closure_params(params: Node, src: &str, out: &mut Collector, scope: &mut
 fn bind_pattern(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     match node.kind() {
         "identifier" => scope.bind(node_text(node, src)),
-        "scoped_identifier" => handle_scoped_ident(node, src, out, RefKind::Value),
+        "scoped_identifier" => handle_scoped_ident(node, src, out, scope, RefKind::Value),
         "tuple_struct_pattern" | "struct_pattern" => {
             if let Some(ty) = node.child_by_field_name("type") {
-                walk_path_prefix(ty, src, out);
+                walk_path_prefix(ty, src, out, scope);
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {

@@ -59,6 +59,24 @@ impl Nodes {
         self.lock().by_ino.get(&ino)?.path.clone()
     }
 
+    /// 取 `path` 对应的合成编号（没有就预分配一个，`lookups = 0`），不增加内核引用计数。
+    /// 供 `readdir` 返回与 `lookup`/`getattr` 一致的 `d_ino == st_ino`。
+    pub fn ino_for(&self, path: &Path) -> u64 {
+        let mut inner = self.lock();
+        if let Some(&ino) = inner.by_path.get(path) {
+            return ino;
+        }
+        let ino = inner.next;
+        inner.next += 1;
+        let node = Node {
+            path: Some(path.to_path_buf()),
+            lookups: 0,
+        };
+        inner.by_ino.insert(ino, node);
+        inner.by_path.insert(path.to_path_buf(), ino);
+        ino
+    }
+
     /// 内核找到了 `path`：给它编号（没有就发一个新的），引用加一。
     pub fn lookup(&self, path: &Path) -> u64 {
         let mut inner = self.lock();
@@ -101,36 +119,30 @@ impl Nodes {
         }
     }
 
-    /// `path` 被删了：编号还留着给打开着的文件用，路径不再对它。
+    /// `path` 被删了：内核还有引用时编号留着给打开着的文件用，路径不再对它；引用为 0 时直接回收。
     pub fn remove(&self, path: &Path) {
         let mut inner = self.lock();
-        if let Some(ino) = inner.by_path.remove(path)
-            && let Some(node) = inner.by_ino.get_mut(&ino)
-        {
-            node.path = None;
-        }
+        remove_locked(&mut inner, path);
     }
 
-    /// `from` 改名成了 `to`：它和它下面的编号都跟着走，原来在 `to` 的被盖掉。
-    ///
-    /// 要扫一遍认得的路径找 `from` 下面的，开销随内核手里的编号数增长；改名本来就少。
+    /// `from` 改名成了 `to`：单次持锁原子移除 `to` 并搬移 `from` 及其子树，避免并发锁间隙。
     pub fn rename(&self, from: &Path, to: &Path) {
-        self.remove(to);
+        if from == to {
+            return;
+        }
         let mut inner = self.lock();
+        remove_locked(&mut inner, to);
         let moved: Vec<(PathBuf, u64)> = inner
             .by_path
             .iter()
             .filter(|(p, _)| p.starts_with(from))
             .map(|(p, &ino)| (p.clone(), ino))
             .collect();
+        for (old, _) in &moved {
+            inner.by_path.remove(old);
+        }
         for (old, ino) in moved {
-            let rest = old.strip_prefix(from).unwrap_or(Path::new(""));
-            let new = if rest.as_os_str().is_empty() {
-                to.to_path_buf()
-            } else {
-                to.join(rest)
-            };
-            inner.by_path.remove(&old);
+            let new = remap_prefix(&old, from, to);
             inner.by_path.insert(new.clone(), ino);
             if let Some(node) = inner.by_ino.get_mut(&ino) {
                 node.path = Some(new);
@@ -138,18 +150,68 @@ impl Nodes {
         }
     }
 
-    /// `a` 和 `b` 对调了（`RENAME_EXCHANGE`）。
+    /// `a` 和 `b` 对调了（`RENAME_EXCHANGE`）：单次持锁原子互换两棵子树，不用共享临时路径。
     pub fn exchange(&self, a: &Path, b: &Path) {
-        let tmp = Path::new("\0aigit-readfs-exchange");
-        self.rename(a, tmp);
-        self.rename(b, a);
-        self.rename(tmp, b);
+        if a == b {
+            return;
+        }
+        let mut inner = self.lock();
+        let from_a: Vec<(PathBuf, u64)> = inner
+            .by_path
+            .iter()
+            .filter(|(p, _)| p.starts_with(a))
+            .map(|(p, &ino)| (p.clone(), ino))
+            .collect();
+        let from_b: Vec<(PathBuf, u64)> = inner
+            .by_path
+            .iter()
+            .filter(|(p, _)| p.starts_with(b))
+            .map(|(p, &ino)| (p.clone(), ino))
+            .collect();
+        for (old, _) in from_a.iter().chain(from_b.iter()) {
+            inner.by_path.remove(old);
+        }
+        for (old, ino) in from_a {
+            let new = remap_prefix(&old, a, b);
+            inner.by_path.insert(new.clone(), ino);
+            if let Some(node) = inner.by_ino.get_mut(&ino) {
+                node.path = Some(new);
+            }
+        }
+        for (old, ino) in from_b {
+            let new = remap_prefix(&old, b, a);
+            inner.by_path.insert(new.clone(), ino);
+            if let Some(node) = inner.by_ino.get_mut(&ino) {
+                node.path = Some(new);
+            }
+        }
     }
 
     /// 内核手里有多少个编号。
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().by_ino.len()
+    }
+}
+
+fn remove_locked(inner: &mut Inner, path: &Path) {
+    if let Some(ino) = inner.by_path.remove(path)
+        && let Some(node) = inner.by_ino.get_mut(&ino)
+    {
+        if node.lookups == 0 && ino != ROOT {
+            inner.by_ino.remove(&ino);
+        } else {
+            node.path = None;
+        }
+    }
+}
+
+fn remap_prefix(old: &Path, from: &Path, to: &Path) -> PathBuf {
+    let rest = old.strip_prefix(from).unwrap_or(Path::new(""));
+    if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
     }
 }
 
@@ -198,5 +260,45 @@ mod tests {
         assert_eq!(n.len(), 2);
         n.forget(ROOT, 10);
         assert_eq!(n.path(ROOT).unwrap(), Path::new(""));
+    }
+
+    #[test]
+    fn ino_for_matches_lookup_without_bumping_refcount() {
+        let n = Nodes::default();
+        let hinted = n.ino_for(Path::new("sub/a.txt"));
+        assert_eq!(n.lookup(Path::new("sub/a.txt")), hinted);
+        // 只有一次 lookup，forget(1) 后应正常释放。
+        n.forget(hinted, 1);
+        assert_eq!(n.path(hinted), None);
+        assert_eq!(n.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_exchange_has_no_shared_sentinel_race() {
+        use std::sync::Arc;
+        let n = Arc::new(Nodes::default());
+        let a1 = n.lookup(Path::new("dir1/a"));
+        let b1 = n.lookup(Path::new("dir1/b"));
+        let a2 = n.lookup(Path::new("dir2/a"));
+        let b2 = n.lookup(Path::new("dir2/b"));
+        std::thread::scope(|s| {
+            let n1 = Arc::clone(&n);
+            let n2 = Arc::clone(&n);
+            s.spawn(move || {
+                for _ in 0..200 {
+                    n1.exchange(Path::new("dir1/a"), Path::new("dir1/b"));
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..200 {
+                    n2.exchange(Path::new("dir2/a"), Path::new("dir2/b"));
+                }
+            });
+        });
+        // 偶数次互换回到原位，且四条路径都完好无损。
+        assert_eq!(n.path(a1).as_deref(), Some(Path::new("dir1/a")));
+        assert_eq!(n.path(b1).as_deref(), Some(Path::new("dir1/b")));
+        assert_eq!(n.path(a2).as_deref(), Some(Path::new("dir2/a")));
+        assert_eq!(n.path(b2).as_deref(), Some(Path::new("dir2/b")));
     }
 }

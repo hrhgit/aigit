@@ -12,17 +12,54 @@ use crate::{Result, list, state, text};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 从中心核对此刻真正还开着且未落地的改动各自碰了哪些文件。
+/// 中心查不到时退回状态缓存里未关掉的改动。
+pub fn active_changes(repo: &Repo, state: &State) -> BTreeMap<String, BTreeSet<String>> {
+    if let Some(open) = aigit::open_changes(repo) {
+        let mut active = BTreeMap::new();
+        for c in open {
+            let paths = if let Some(rec) = state
+                .changes
+                .get(&c.id)
+                .filter(|r| r.closed.is_none() && r.version == c.version && r.base == c.base)
+            {
+                rec.paths.clone()
+            } else {
+                repo.diff(&c.base, &c.version)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| d.path)
+                    .collect()
+            };
+            active.insert(c.id, paths);
+        }
+        return active;
+    }
+    state
+        .changes
+        .iter()
+        .filter(|(_, c)| c.closed.is_none())
+        .map(|(id, c)| (id.clone(), c.paths.clone()))
+        .collect()
+}
+
 /// 一个文件的一行：主干上的行数（`None` 是主干上没有，给 `null`）、过了哪条线，
 /// 加上最近几天的热度：同时在改它的最多几个改动（`busy`），撞上几次、其中和主干撞的、
 /// 两边都只插了几行的各几次，多半撞在哪一类（`kind`），撞得多的段落，正在改它的改动。
-pub fn row(cfg: &Config, state: &State, path: &str, lines: Option<u64>, since_day: i64) -> Value {
+pub fn row(
+    cfg: &Config,
+    state: &State,
+    active: &BTreeMap<String, BTreeSet<String>>,
+    path: &str,
+    lines: Option<u64>,
+    since_day: i64,
+) -> Value {
     let limits = cfg.limits(path);
     let over = lines.map_or(Over::None, |n| Over::of(n, limits));
     let heat = hot::heat(state, path, since_day);
-    let touching: Vec<&String> = state
-        .changes
+    let touching: Vec<&String> = active
         .iter()
-        .filter(|(_, c)| c.paths.contains(path))
+        .filter(|(_, paths)| paths.contains(path))
         .map(|(id, _)| id)
         .collect();
     let advice = match (heat.kind, over) {
@@ -92,6 +129,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             paths.insert(path.clone());
         }
     }
+    let active = active_changes(repo, &state);
     let mut rows = Vec::new();
     for path in paths {
         let lines = match (big.get(&path), &main) {
@@ -99,7 +137,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             (None, Some(c)) => lines_on(repo, &cfg, c, &path)?,
             (None, None) => None,
         };
-        rows.push(row(&cfg, &state, &path, lines, since_day));
+        rows.push(row(&cfg, &state, &active, &path, lines, since_day));
     }
     let number = |r: &Value, key: &str| r[key].as_u64().unwrap_or(0);
     rows.sort_by(|a, b| {

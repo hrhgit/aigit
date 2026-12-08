@@ -56,6 +56,12 @@ pub fn wait_stop_signal() -> Result<i32> {
     Err(unsupported())
 }
 
+pub fn unblock_stop_signals_in_child(_cmd: &mut std::process::Command) {}
+
+pub fn send_signal(_pid: u32, _sig: i32) {}
+
+pub const SIGKILL: i32 = 9;
+
 pub struct Session;
 
 pub fn mount(_layers: Layers, _mountpoint: &Path, _recorder: Arc<Recorder>) -> Result<Session> {

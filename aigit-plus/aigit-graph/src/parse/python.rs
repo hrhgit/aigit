@@ -54,10 +54,42 @@ fn walk_block_stmts(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
             "function_definition" => handle_fn(child, src, out, scope, ctx == Context::Class),
             "class_definition" => handle_class(child, src, out, scope),
             "type_alias_statement" => handle_type_alias(child, src, out, scope),
-            "expression_statement" if ctx == Context::Module => {
-                handle_module_expr_stmt(child, src, out, scope);
+            "expression_statement" if ctx != Context::Function => {
+                handle_binding_expr_stmt(child, src, out, scope);
+            }
+            "if_statement" if ctx != Context::Function => {
+                handle_block_if(child, src, out, scope, ctx);
             }
             _ => walk(child, src, out, scope),
+        }
+    }
+}
+
+/// 模块或类体内的 `if`（如 `if TYPE_CHECKING:`）：保留外层 `Context`，使分支里的定义和类属性正常入图。
+fn handle_block_if(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, ctx: Context) {
+    if let Some(cond) = node.child_by_field_name("condition") {
+        walk(cond, src, out, scope);
+    }
+    if let Some(cons) = node.child_by_field_name("consequence") {
+        walk_block_stmts(cons, src, out, scope, ctx);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "elif_clause" => {
+                if let Some(cond) = child.child_by_field_name("condition") {
+                    walk(cond, src, out, scope);
+                }
+                if let Some(cons) = child.child_by_field_name("consequence") {
+                    walk_block_stmts(cons, src, out, scope, ctx);
+                }
+            }
+            "else_clause" => {
+                if let Some(body) = child.child_by_field_name("body") {
+                    walk_block_stmts(body, src, out, scope, ctx);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -127,6 +159,9 @@ fn handle_fn(node: Node, src: &str, out: &mut Collector, scope: &mut Scope, is_m
 
 fn handle_class(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     let body = node.child_by_field_name("body");
+    let class_name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src).to_string());
     if let Some(name) = node.child_by_field_name("name") {
         let sig = py_header_sig(src, node, body);
         out.add_def(node_text(name, src), DefKind::Class, line_of(name), sig);
@@ -135,7 +170,13 @@ fn handle_class(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
         walk_type(supers, src, out);
     }
     if let Some(b) = body {
-        walk_block_stmts(b, src, out, scope, Context::Class);
+        if let Some(c) = class_name {
+            out.push_container(format!("class {c}"));
+            walk_block_stmts(b, src, out, scope, Context::Class);
+            out.pop_container();
+        } else {
+            walk_block_stmts(b, src, out, scope, Context::Class);
+        }
     }
 }
 
@@ -152,7 +193,7 @@ fn handle_type_alias(node: Node, src: &str, out: &mut Collector, scope: &mut Sco
     let _ = scope;
 }
 
-fn handle_module_expr_stmt(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+fn handle_binding_expr_stmt(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() == "assignment"
@@ -180,9 +221,37 @@ fn handle_module_expr_stmt(node: Node, src: &str, out: &mut Collector, scope: &m
     }
 }
 
+/// 抽取 f-string（及拼接字符串）里 `{...}` 插值表达式中的引用，跳过纯文本字面量。
+fn walk_string_interpolations(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "interpolation" => {
+                if let Some(expr) = child.child_by_field_name("expression") {
+                    walk(expr, src, out, scope);
+                }
+                let mut ic = child.walk();
+                for sub in child.children(&mut ic) {
+                    if sub.kind() == "format_specifier" {
+                        walk_string_interpolations(sub, src, out, scope);
+                    }
+                }
+            }
+            "string" | "concatenated_string" | "format_specifier" => {
+                walk_string_interpolations(child, src, out, scope);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     match node.kind() {
-        "comment" | "string" | "concatenated_string" | "string_content" | "escape_sequence" => {
+        "comment" | "string_content" | "escape_sequence" | "string_start" | "string_end" => {
+            return;
+        }
+        "string" | "concatenated_string" => {
+            walk_string_interpolations(node, src, out, scope);
             return;
         }
         "import_statement" => return handle_import(node, src, out),

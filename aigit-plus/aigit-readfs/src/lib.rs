@@ -102,6 +102,19 @@ pub fn wait_stop_signal() -> Result<i32> {
     imp::wait_stop_signal()
 }
 
+/// 让子进程在 `exec` 前解除对叫停信号的屏蔽，保证子进程照常响应 `SIGINT`/`SIGTERM`。
+pub fn unblock_stop_signals_in_child(cmd: &mut std::process::Command) {
+    imp::unblock_stop_signals_in_child(cmd);
+}
+
+/// 给子进程转发信号。
+pub fn send_signal(pid: u32, sig: i32) {
+    imp::send_signal(pid, sig);
+}
+
+/// 强杀信号号。
+pub const SIGKILL: i32 = imp::SIGKILL;
+
 /// 卸载以后交出来的东西。
 #[derive(Debug, Clone)]
 pub struct Unmounted {

@@ -7,10 +7,18 @@
 use crate::git::Repo;
 use crate::{Result, now};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const FORMAT: u32 = 1;
+/// 历史已失效命中最多保留的天数。
+pub const KEEP_INACTIVE_SECS: i64 = 90 * 86_400;
+/// 历史已失效命中最多保留的条数（按 `last_seen` 留最新的）。
+pub const MAX_INACTIVE_HITS: usize = 1000;
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// 命中的一处：哪个文件、第几行、那一行写的什么。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,10 +121,30 @@ fn path(repo: &Repo) -> std::path::PathBuf {
     repo.state_dir.join("state.json")
 }
 
+/// 并发无锁读与改名换上在 Windows 上可能短暂遇到共享冲突，重试几次。
+fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for attempt in 0..6 {
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
 /// 读状态。没有文件是空的；读不出来也是空的，但标上 `recovered`。
 pub fn load(repo: &Repo) -> State {
-    let Ok(bytes) = fs::read(path(repo)) else {
-        return State::default();
+    let bytes = match retry_sharing(|| fs::read(path(repo))) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::default(),
+        Err(_) => {
+            return State {
+                recovered: true,
+                ..State::default()
+            };
+        }
     };
     match serde_json::from_slice::<State>(&bytes) {
         Ok(s) if s.format == FORMAT => s,
@@ -130,15 +158,26 @@ pub fn load(repo: &Repo) -> State {
 /// 写状态并落盘：回答“接住了”之前要先落盘。
 pub fn save(repo: &Repo, state: &State) -> Result<()> {
     fs::create_dir_all(&repo.state_dir)?;
-    let tmp = repo
-        .state_dir
-        .join(format!("state.json.{}.tmp", std::process::id()));
-    {
+    let tmp = repo.state_dir.join(format!(
+        "state.json.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_res = (|| -> Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(state)?)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path(repo))?;
+    let target = path(repo);
+    if let Err(e) = retry_sharing(|| fs::rename(&tmp, &target)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -154,14 +193,21 @@ pub fn lock(repo: &Repo) -> Result<File> {
     Ok(f)
 }
 
-/// 把这一次找到的命中并进记录：还在的更新，新的加上，这次没找到的标成不在了。
+/// 把这一次找到的命中并进记录：还在的更新，新的加上，这次没找到的标成不在了，并裁剪过期/超量的历史失效命中。
 pub fn merge(state: &mut State, found: Vec<Hit>) -> Vec<String> {
     let t = now();
     let mut new_ids = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut index: HashMap<String, usize> = state
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.id(), i))
+        .collect();
+    let mut seen_idx: HashSet<usize> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for h in found {
         let id = h.id();
-        if !seen.insert(id.clone()) {
+        if !seen_ids.insert(id.clone()) {
             continue;
         }
         let fresh = |first_seen| Hit {
@@ -171,19 +217,55 @@ pub fn merge(state: &mut State, found: Vec<Hit>) -> Vec<String> {
             ..h
         };
         // 还在的：换成这一次看到的样子，只留第一次看到的时间。
-        if let Some(old) = state.hits.iter_mut().find(|o| o.id() == id) {
-            *old = fresh(old.first_seen);
+        if let Some(&idx) = index.get(&id) {
+            let first = state.hits[idx].first_seen;
+            state.hits[idx] = fresh(first);
+            seen_idx.insert(idx);
         } else {
+            let idx = state.hits.len();
+            index.insert(id.clone(), idx);
+            seen_idx.insert(idx);
             new_ids.push(id);
             state.hits.push(fresh(t));
         }
     }
-    for h in &mut state.hits {
-        if !seen.contains(&h.id()) {
+    for (i, h) in state.hits.iter_mut().enumerate() {
+        if !seen_idx.contains(&i) {
             h.active = false;
         }
     }
+    prune(state, t, KEEP_INACTIVE_SECS, MAX_INACTIVE_HITS);
     new_ids
+}
+
+/// 裁剪历史已失效命中：活跃命中永远保留；失效命中超过 `max_age_secs` 或总数超过 `max_inactive` 时，优先丢掉最早的。
+pub fn prune(state: &mut State, current: i64, max_age_secs: i64, max_inactive: usize) {
+    let cutoff = current.saturating_sub(max_age_secs);
+    state.hits.retain(|h| h.active || h.last_seen >= cutoff);
+    let inactive: Vec<(i64, usize)> = state
+        .hits
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| !h.active)
+        .map(|(i, h)| (h.last_seen, i))
+        .collect();
+    if inactive.len() <= max_inactive {
+        return;
+    }
+    let mut by_age = inactive;
+    by_age.sort_by_key(|&(ts, i)| (ts, i));
+    let drop_count = by_age.len() - max_inactive;
+    let drop_set: HashSet<usize> = by_age
+        .into_iter()
+        .take(drop_count)
+        .map(|(_, i)| i)
+        .collect();
+    let mut idx = 0usize;
+    state.hits.retain(|_| {
+        let keep = !drop_set.contains(&idx);
+        idx += 1;
+        keep
+    });
 }
 
 #[cfg(test)]
@@ -219,5 +301,31 @@ mod tests {
         updated.within = Some("code".into());
         merge(&mut st, vec![updated]);
         assert_eq!(st.hits[0].within.as_deref(), Some("code"));
+    }
+
+    #[test]
+    fn prune_bounds_inactive_hits_and_keeps_active() {
+        let mk = |key: &str, last_seen: i64, active: bool| Hit {
+            kind: "name".into(),
+            key: key.into(),
+            change: format!("c-{key}"),
+            last_seen,
+            first_seen: last_seen,
+            active,
+            ..Hit::default()
+        };
+        let mut st = State {
+            hits: vec![
+                mk("active-old", 10, true),
+                mk("expired", 100, false),
+                mk("recent-1", 950, false),
+                mk("recent-2", 960, false),
+                mk("recent-3", 970, false),
+            ],
+            ..State::default()
+        };
+        prune(&mut st, 1000, 100, 2);
+        let keys: Vec<&str> = st.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys, ["active-old", "recent-2", "recent-3"]);
     }
 }

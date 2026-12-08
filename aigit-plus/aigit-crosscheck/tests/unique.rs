@@ -239,3 +239,73 @@ fn landed_migration_does_not_collide_with_itself() {
     assert_eq!(h["at"]["file"], "migrations/0003_other.sql");
     assert_eq!(h["other_at"]["file"], "migrations/0003_x.sql");
 }
+
+#[test]
+fn line_unique_collision_not_hidden_by_unrelated_file_mention() {
+    let lab = Lab::new("uniq-line-scope");
+    errors_rule(&lab);
+    let a = lab.connect("a");
+    let b = lab.connect("b");
+    // b 先发布一个版本固定 origin 在 a 落地之前。
+    lab.write(&b, "README.md", "Documenting E300 here\n");
+    lab.publish(&b);
+
+    // a 在 errors.txt 里加了 E300 并落地。
+    lab.write(
+        &a,
+        "errors.txt",
+        "E100 not found\nE200 denied\nE300 from a\n",
+    );
+    let ca = lab.publish(&a);
+    lab.land(&a);
+
+    // b 把规则外的 README.md（含 E300）落地（不关改动），然后同步并在 errors.txt 里净增一条 E300：
+    // who_on_main 必须限定在 errors.txt，不能被 README.md 里的提及误判成 b 自己加的而漏报。
+    lab.aigit(&b, &["land", "--no-wait"]);
+    lab.aigit(&lab.repo(), &["queue", "run"]);
+    lab.aigit(&b, &["sync"]);
+
+    lab.write(
+        &b,
+        "errors.txt",
+        "E100 not found\nE200 denied\nE300 from a\nE300 from b\n",
+    );
+    let cb = lab.publish(&b);
+    lab.check();
+    let hits = lab.active();
+    assert_eq!(hits.len(), 1, "规则外文件提及不应隐藏重号：{hits:?}");
+    assert_eq!(hits[0]["key"], "E300");
+    assert_eq!(hits[0]["change"], cb.as_str());
+    assert_eq!(hits[0]["other"], ca.as_str());
+}
+
+#[test]
+fn by_path_unique_blames_creator_not_later_editor() {
+    let lab = Lab::new("uniq-path-creator");
+    migrations_rule(&lab);
+    let a = lab.connect("a");
+    let d = lab.connect("d");
+    let b = lab.connect("b");
+    // b 先开工作目录记下起点基线。
+    lab.write(&b, "wip.txt", "wip\n");
+    lab.publish(&b);
+
+    // a 创建 migrations/0005_a.sql 并落地。
+    lab.write(&a, "migrations/0005_a.sql", "create table a;\n");
+    let ca = lab.publish(&a);
+    lab.land(&a);
+
+    // d 随后只修改了 migrations/0005_a.sql 内容并落地。
+    lab.aigit(&d, &["sync"]);
+    lab.write(&d, "migrations/0005_a.sql", "create table a (id int);\n");
+    lab.publish(&d);
+    lab.land(&d);
+
+    // b 添加 migrations/0005_b.sql 撞号：other 应归因到创建者 a，而不是后来修改它的 d。
+    lab.write(&b, "migrations/0005_b.sql", "create table b;\n");
+    lab.publish(&b);
+    lab.check();
+    let hits = lab.active();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["other"], ca.as_str(), "应归因到创建者 a：{hits:?}");
+}

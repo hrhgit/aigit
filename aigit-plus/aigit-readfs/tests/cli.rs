@@ -143,3 +143,78 @@ fn runs_where_you_are_and_prints_json_last() {
     let json: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
     assert_eq!(set(&json, "read"), vec!["sub/x.txt".to_string()]);
 }
+
+#[cfg(unix)]
+#[test]
+fn readdir_inodes_match_stat_and_getattr_records_stat() {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    if !fuse_or_skip("readdir_inodes_match_stat_and_getattr_records_stat") {
+        return;
+    }
+    let lab = Scratch::new("d-ino");
+    lab.write("sub/deep/item.txt", "hello\n");
+    let mount = aigit_readfs::Mount::new(&lab.root).unwrap();
+    let mp = mount.mountpoint();
+
+    // 1. readdir 返回的 d_ino 必须与 stat 的 st_ino 一致，且子目录的 `.` 不是 ROOT(1)。
+    let sub_stat = std::fs::symlink_metadata(mp.join("sub")).unwrap();
+    let deep_stat = std::fs::symlink_metadata(mp.join("sub/deep")).unwrap();
+    assert_ne!(sub_stat.ino(), 1);
+    assert_ne!(deep_stat.ino(), 1);
+
+    let entries: Vec<_> = std::fs::read_dir(mp.join("sub/deep"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let item_entry = &entries[0];
+    let item_stat = std::fs::symlink_metadata(mp.join("sub/deep/item.txt")).unwrap();
+    assert_eq!(
+        item_entry.ino(),
+        item_stat.ino(),
+        "readdir d_ino 必须等于 stat st_ino"
+    );
+    // 也检查 `.` 与 `..` 的 d_ino（std::fs::read_dir 会跳过它们，用 ls -ai 验证）。
+    let ls_out = std::process::Command::new("ls")
+        .args(["-a", "-i"])
+        .arg(mp.join("sub/deep"))
+        .output()
+        .unwrap();
+    assert!(ls_out.status.success());
+    let ls_text = String::from_utf8_lossy(&ls_out.stdout);
+    let mut dot_ino = None;
+    let mut dotdot_ino = None;
+    for line in ls_text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(ino_s), Some(name)) = (parts.next(), parts.next()) {
+            let parsed = ino_s.parse::<u64>().ok();
+            match name {
+                "." => dot_ino = parsed,
+                ".." => dotdot_ino = parsed,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        dot_ino,
+        Some(deep_stat.ino()),
+        "sub/deep/. 的 d_ino 应等于 sub/deep 的 st_ino：{ls_text}"
+    );
+    assert_eq!(
+        dotdot_ino,
+        Some(sub_stat.ino()),
+        "sub/deep/.. 的 d_ino 应等于 sub 的 st_ino：{ls_text}"
+    );
+
+    // 2. 新建文件（走 create 而非 lookup），等 1s 属性 TTL 过期后再 fstat（强制触发内核 FUSE_GETATTR），应记入 stat。
+    let f = std::fs::File::create(mp.join("fresh.txt")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let _ = f.metadata().unwrap();
+    drop(f);
+    let done = mount.unmount().unwrap();
+    assert!(
+        done.record.stat.contains("fresh.txt"),
+        "getattr 应记录 Kind::Stat：{:?}",
+        done.record.stat
+    );
+}

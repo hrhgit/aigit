@@ -1,8 +1,9 @@
 //! `aigit bigfile task <文件>`：一份拆分任务，交给哪个 agent 都行。插件自己不拆。
 
 use crate::config::Config;
+use crate::files::{count_lines, is_regular, skipped_path};
 use crate::git::Repo;
-use crate::status::{kind_words, lines_on, row};
+use crate::status::{active_changes, kind_words, row};
 use crate::{Result, err, list, outline, state, text};
 use serde_json::{Value, json};
 
@@ -15,26 +16,34 @@ pub fn collect(repo: &Repo, path: &str) -> Result<Value> {
         return err("no_main", "还没有主干");
     };
     let path = path.trim_start_matches("./");
-    let Some(lines) = lines_on(repo, &cfg, &main, path)? else {
-        return err(
+    let no_file = || {
+        err(
             "no_file",
             format!(
                 "主干上没有 {path}，或者它是跳过的文件（二进制、链接、子模块、锁文件、exclude 里的）"
             ),
-        );
+        )
     };
-    let Value::Object(mut t) = row(&cfg, &state, path, Some(lines), cfg.since_day()) else {
+    let Some(entry) = repo.entry(&main, path)? else {
+        return no_file();
+    };
+    if !is_regular(&entry.mode) || skipped_path(&cfg, path) {
+        return no_file();
+    }
+    let Some(text) = repo.blobs(&[entry.oid])?.pop().flatten() else {
+        return no_file();
+    };
+    let Some(lines) = count_lines(&text) else {
+        return no_file();
+    };
+    let active = active_changes(repo, &state);
+    let Value::Object(mut t) = row(&cfg, &state, &active, path, Some(lines), cfg.since_day())
+    else {
         unreachable!("一行是一个 JSON 对象");
     };
     // 拆分任务不分和主干撞的、两边都只插了几行的次数。
     t.remove("with_main");
     t.remove("inserts");
-    let entry = repo.entry(&main, path)?.expect("lines_on 找到过");
-    let text = repo
-        .blobs(&[entry.oid])?
-        .pop()
-        .flatten()
-        .unwrap_or_default();
     let items: Vec<Value> = outline::outline(&String::from_utf8_lossy(&text), t["doc"] == true)
         .into_iter()
         .map(|(line, text)| json!({"line": line, "text": text}))

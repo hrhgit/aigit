@@ -8,7 +8,8 @@ use crate::state::{self, Hit, State};
 use crate::{Result, main_uses, names, signature, unique};
 use aigit_graph::{Graph, SignatureChange, diff_signatures};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 /// 哪些事件之后要检查一遍：有新版本、主干动了、改动结束。
@@ -45,6 +46,8 @@ pub fn run(repo: &Repo) -> Result<CheckReport> {
     st.problems = problems.clone();
     if repo.config_bool("aigit-crosscheck.tell", true)? {
         tell_all(repo, &mut st, &changes);
+    } else {
+        clear_told(repo, &mut st);
     }
     state::save(repo, &st)?;
     Ok(CheckReport {
@@ -228,22 +231,61 @@ pub fn describe(h: &Hit) -> String {
     }
 }
 
-/// 开关打开时：每个有命中的目录说一遍（另一方已经落地就是要办的事，否则附注），没有了就撤掉。
+/// 哪些路径是纯文档/散文，不拿名字交叉检查去打断 agent。
+fn is_doc_path(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "rst" | "adoc" | "asciidoc" | "txt" | "org"
+    )
+}
+
+/// 一条命中是否应该经 `aigit agent tell` 提醒 agent：
+/// 唯一编号命中总是提醒；名字命中过滤掉注释、字符串和文档文件，避免把 `--todo` 发给误报。
+pub fn should_tell(h: &Hit) -> bool {
+    if h.kind != "name" {
+        return true;
+    }
+    if matches!(h.within.as_deref(), Some("comment" | "string")) {
+        return false;
+    }
+    let use_file = if h.deletes {
+        &h.other_at.file
+    } else {
+        &h.at.file
+    };
+    !is_doc_path(use_file)
+}
+
+/// 关闭 `aigit-crosscheck.tell` 时，撤掉先前发过且还在的提醒并清空 `st.told`。
+fn clear_told(repo: &Repo, st: &mut State) {
+    for dir in st.told.drain(..) {
+        aigit::tell(repo, &dir, None);
+    }
+}
+
+/// 开关打开时：每个有可提醒命中的目录说一遍（另一方已经落地就是要办的事，否则附注），
+/// 不再有命中的才撤掉；单次 `tell` 失败时不误发 `--clear` 抹掉之前有效的提醒。
 /// 同样的话再说一次不会重复送（见 `aigit agent tell`）。
 fn tell_all(repo: &Repo, st: &mut State, changes: &[OpenChange]) {
-    let mut told = Vec::new();
+    let prev_told: HashSet<String> = st.told.iter().cloned().collect();
+    let mut should_have_notice: HashSet<String> = HashSet::new();
+    let mut next_told: Vec<String> = Vec::new();
     for c in changes {
         let Some(dir) = &c.dir else { continue };
         let mine: Vec<&Hit> = st
             .hits
             .iter()
-            .filter(|h| h.active && h.change == c.id)
+            .filter(|h| h.active && h.change == c.id && should_tell(h))
             .collect();
         // 先扩后收：它改了签名，别的在途改动还按旧的在用。
         let widen = signature::widen_note(&st.hits, &c.id);
         if mine.is_empty() && widen.is_none() {
             continue;
         }
+        should_have_notice.insert(dir.clone());
         let todo = mine.iter().any(|h| h.other_landed);
         let mut paths: BTreeSet<String> = mine
             .iter()
@@ -269,14 +311,20 @@ fn tell_all(repo: &Repo, st: &mut State, changes: &[OpenChange]) {
             todo,
             paths: &paths,
         };
-        if aigit::tell(repo, dir, Some(words)) {
-            told.push(dir.clone());
+        if (aigit::tell(repo, dir, Some(words)) || prev_told.contains(dir))
+            && !next_told.contains(dir)
+        {
+            next_told.push(dir.clone());
         }
     }
     for dir in &st.told {
-        if !told.contains(dir) {
-            aigit::tell(repo, dir, None);
+        if !should_have_notice.contains(dir)
+            && !aigit::tell(repo, dir, None)
+            && Path::new(dir).exists()
+            && !next_told.contains(dir)
+        {
+            next_told.push(dir.clone());
         }
     }
-    st.told = told;
+    st.told = next_told;
 }

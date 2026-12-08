@@ -3,6 +3,7 @@
 //! 按序号认重复（处理过的跳过）。同一个改动在这一批里发了几版，只按最后一版提醒；
 //! 每一版改过哪些文件都拿来数热度。不认识的种类跳过。
 
+use crate::aigit;
 use crate::config::Config;
 use crate::git::Repo;
 use crate::remind::{self, Look};
@@ -77,13 +78,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
                 let Some(version) = data["version"].as_str() else {
                     continue;
                 };
-                // 先按这一批里更早的版本把夹带那一条更新好，再插话。
-                flush(repo, &cfg, &mut st.changes, &change, &mut latest);
-                let crossed =
-                    crossed_at(repo, &cfg, st.changes.get(&change), version).unwrap_or_default();
-                if let Some(rec) = st.changes.get_mut(&change) {
-                    remind::split_on_land(repo, &change, rec, &crossed);
-                }
+                handle_enqueued(repo, &cfg, st, &change, version, &mut latest);
             }
             "landed" => {
                 if let Some(main) = data["main"].as_str() {
@@ -150,20 +145,44 @@ fn flush(
     }
 }
 
-/// 请求落地的那一版里撑过上限的文件。就是记着的最新一版时直接用，不然现算（基线是版本的父提交）。
-fn crossed_at(
+/// 处理 `enqueued`：即使这个改动在安装插件或状态重建之前就已存在，也从中心/父提交补齐并提醒拆分。
+fn handle_enqueued(
     repo: &Repo,
     cfg: &Config,
-    rec: Option<&ChangeRec>,
+    st: &mut crate::state::State,
+    change: &str,
     version: &str,
-) -> Result<BTreeMap<String, (u64, u64)>> {
-    if let Some(rec) = rec.filter(|r| r.version == version) {
-        return Ok(rec.crossed.clone());
-    }
-    let Some(base) = repo.commit(&format!("{version}^1"))? else {
-        return Ok(BTreeMap::new());
+    latest: &mut BTreeMap<String, Look>,
+) {
+    // 先按这一批里更早的版本把夹带那一条更新好，再插话。
+    flush(repo, cfg, &mut st.changes, change, latest);
+    let crossed = if let Some(rec) = st.changes.get(change).filter(|r| r.version == version) {
+        rec.crossed.clone()
+    } else {
+        let base = aigit::change_version(repo, change)
+            .filter(|(v, _)| v == version)
+            .map(|(_, b)| b)
+            .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
+        match base {
+            Some(base) => {
+                let look = remind::look(repo, cfg, &base, version).unwrap_or_default();
+                let crossed = look.crossed.clone();
+                if !crossed.is_empty() || st.changes.contains_key(change) {
+                    let rec = st.changes.entry(change.to_string()).or_default();
+                    rec.closed = None;
+                    rec.version = version.to_string();
+                    rec.base = base;
+                    rec.paths = look.paths;
+                    rec.crossed = look.crossed;
+                }
+                crossed
+            }
+            None => BTreeMap::new(),
+        }
     };
-    Ok(remind::look(repo, cfg, &base, version)?.crossed)
+    if let Some(rec) = st.changes.get_mut(change) {
+        remind::split_on_land(repo, change, rec, &crossed);
+    }
 }
 
 /// 关掉的改动最多留这么多个，最早关掉的先丢。

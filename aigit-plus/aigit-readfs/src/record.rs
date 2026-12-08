@@ -65,18 +65,44 @@ pub struct Recorder {
 impl Recorder {
     /// 记一笔。`rel` 相对原目录，空路径就是原目录自己。
     pub fn note(&self, kind: Kind, rel: &Path) {
-        let key = key(rel);
+        if let Some(k) = fast_key(rel) {
+            let mut record = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let set = record.set_mut(kind);
+            // 同一个文件反复碰，绝大多数时候已经在里面：借用 `&str` 判重，命中时零分配。
+            if !set.contains(k) {
+                set.insert(k.to_string());
+            }
+            return;
+        }
+        let k = key(rel);
         let mut record = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let set = record.set_mut(kind);
-        // 同一个文件反复碰，绝大多数时候已经在里面：先查再插，省得每次都分配。
-        if !set.contains(&key) {
-            set.insert(key);
+        if !set.contains(&k) {
+            set.insert(k);
         }
     }
 
     /// 到现在为止的记录。
     pub fn snapshot(&self) -> Record {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// 常见的规整相对 UTF-8 路径直接借用 `&str`，不分配 `String`；其余路径退回 [`key`]。
+fn fast_key(rel: &Path) -> Option<&str> {
+    let s = rel.to_str()?;
+    if s.is_empty() {
+        return Some(".");
+    }
+    if !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains('\\')
+        && !s.contains("//")
+        && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    {
+        Some(s)
+    } else {
+        None
     }
 }
 
@@ -114,5 +140,25 @@ mod tests {
         assert!(snap.set(Kind::Written).contains("a"));
         assert!(snap.missing.contains("b"));
         assert!(snap.stat.is_empty() && snap.listed.is_empty());
+    }
+
+    #[test]
+    fn fast_key_borrows_normal_paths_and_matches_key() {
+        assert_eq!(fast_key(Path::new("")), Some("."));
+        assert_eq!(
+            fast_key(Path::new("src/linux/fs.rs")),
+            Some("src/linux/fs.rs")
+        );
+        assert_eq!(fast_key(Path::new("./a/b")), None);
+        assert_eq!(fast_key(Path::new("a//b")), None);
+        assert_eq!(fast_key(Path::new("/abs")), None);
+        let r = Recorder::default();
+        r.note(Kind::Stat, Path::new(""));
+        r.note(Kind::Stat, Path::new("x//y"));
+        r.note(Kind::Stat, Path::new("./z"));
+        let snap = r.snapshot();
+        assert!(snap.stat.contains("."));
+        assert!(snap.stat.contains("x/y"));
+        assert!(snap.stat.contains(&key(Path::new("./z"))));
     }
 }

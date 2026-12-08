@@ -179,6 +179,37 @@ pub fn wait_stop_signal() -> Result<i32> {
     Ok(sig)
 }
 
+/// 让子进程在 `exec` 前恢复默认信号屏蔽字（不被父进程的 `block_stop_signals` 屏蔽）。
+pub fn unblock_stop_signals_in_child(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let set = stop_signals();
+    // SAFETY: `sigprocmask` 是 POSIX 异步信号安全函数，只读局部拷贝的 `set`。
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// 给子进程转发信号（`sig == 0` 或非正 PID 时忽略）。
+pub fn send_signal(pid: u32, sig: i32) {
+    if let Ok(pid) = i32::try_from(pid)
+        && pid > 0
+        && sig > 0
+    {
+        // SAFETY: 向已确认存活的子进程发信号。
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// 强杀信号号（`SIGKILL`）。
+pub const SIGKILL: i32 = libc::SIGKILL;
+
 pub struct Session(BackgroundSession);
 
 pub fn mount(layers: Layers, mountpoint: &Path, recorder: Arc<Recorder>) -> Result<Session> {

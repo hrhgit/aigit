@@ -1,8 +1,9 @@
 //! `aigit crosscheck status`：记下的命中，和落地之后测试真坏的情况对照。
 //!
-//! 对照每次现算，不存：读主干第一父提交线上 `refs/notes/aigit` 的说明（`aigit-test` 写的
-//! `tests: pass` / `tests: fail`，失败块后面有“源自 <落地提交>”）。
+//! 对照每次现算，不存：优先读 `aigit test status --json` 的结构化归因，并结合主干第一父提交线上
+//! `refs/notes/aigit` 的 `tests: pass` / `tests: fail` 记录（支持 `culprit: <提交>` 或失败段落中的提交号）。
 
+use crate::aigit;
 use crate::git::{MainCommit, Repo};
 use crate::state::{self, Hit};
 use crate::{Result, check, short_id};
@@ -100,7 +101,7 @@ pub struct Status {
 pub fn collect(repo: &Repo) -> Result<Status> {
     let st = state::load(repo);
     let log = repo.main_log(LOG_LIMIT)?;
-    let blamed_set = blamed_landings(&log);
+    let blamed_set = blamed_landings(repo, &log);
     let mut hits = Vec::new();
     let mut s = Summary::default();
     let mut hit_landings = HashSet::new();
@@ -220,28 +221,96 @@ fn view(hit: Hit, log: &[MainCommit], blamed: &HashSet<String>) -> HitView {
     }
 }
 
-/// 测试说明里“源自 <提交>”指到的主干提交。
-fn blamed_landings(log: &[MainCommit]) -> HashSet<String> {
+/// 优先从 `aigit test status --json` 读取结构化归因提交，并补充主干 `tests: fail` 笔记段落中指到的提交
+/// （支持结构化 `culprit: <提交>` / `tests-culprit: <提交>` 字段与失败块中的提交短号，不依赖中文措辞）。
+fn blamed_landings(repo: &Repo, log: &[MainCommit]) -> HashSet<String> {
     let mut res = HashSet::new();
-    for c in log {
-        if !c.note.lines().any(|l| l.trim().starts_with("tests: fail")) {
-            continue;
+    for id in aigit::test_blamed_commits(repo) {
+        if let Some(full) = resolve_commit(log, &id) {
+            res.insert(full);
         }
-        for part in c.note.split("源自").skip(1) {
-            let id: String = part
-                .trim_start()
-                .chars()
-                .take_while(char::is_ascii_hexdigit)
-                .collect();
-            if id.len() < 7 {
+    }
+    for c in log {
+        for para in c.note.split("\n\n") {
+            let mut lines = para.lines().map(str::trim).filter(|l| !l.is_empty());
+            let Some(head) = lines.next() else { continue };
+            if !head.starts_with("tests: fail") {
                 continue;
             }
-            if let Some(found) = log.iter().find(|x| x.commit.starts_with(&id)) {
-                res.insert(found.commit.clone());
+            for line in lines {
+                if let Some(id) = structured_culprit(line) {
+                    if let Some(full) = resolve_commit(log, id) {
+                        res.insert(full);
+                    }
+                    continue;
+                }
+                for token in hex_commit_tokens(line) {
+                    if let Some(full) = resolve_commit(log, token) {
+                        res.insert(full);
+                    }
+                }
             }
         }
     }
     res
+}
+
+/// 识别结构化非散文键：`culprit: <hex>`、`tests-culprit: <hex>`、`culprit=<hex>`。
+fn structured_culprit(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(['-', '*', ' ']);
+    let lower = trimmed.to_ascii_lowercase();
+    let rest_idx = if lower.starts_with("tests-culprit:") {
+        "tests-culprit:".len()
+    } else if lower.starts_with("culprit:") {
+        "culprit:".len()
+    } else if lower.starts_with("culprit=") {
+        "culprit=".len()
+    } else {
+        return None;
+    };
+    let val = trimmed[rest_idx..].trim();
+    let hex_len = val.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    (7..=40).contains(&hex_len).then_some(&val[..hex_len])
+}
+
+/// 抽取一行里由非字母数字字符分隔、长度为 7..=40 的小写十六进制提交号候选。
+fn hex_commit_tokens(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let tok = &line[start..i];
+            if (7..=40).contains(&tok.len())
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                out.push(tok);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 把完整或前缀提交号解析成 `log` 里唯一对应的完整提交号。
+fn resolve_commit(log: &[MainCommit], prefix: &str) -> Option<String> {
+    let prefix = prefix.trim();
+    if prefix.len() < 7 {
+        return None;
+    }
+    let mut matches = log.iter().filter(|x| x.commit.starts_with(prefix));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first.commit.clone())
 }
 
 /// 给人看的 `status`。
