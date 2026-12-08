@@ -12,7 +12,7 @@ use super::record;
 use super::run::{MAIN_REF, git, now};
 use super::state::{DirState, Locked};
 use super::timing::{self, Landing};
-use super::word::{MAIN, agent_of};
+use super::word::{MAIN, agent_of, mains};
 use crate::contract::Reply;
 use std::time::Duration;
 
@@ -100,13 +100,13 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
         };
     }
     let reply = hand_over(&mut locked.state, call.host, call.event, mains, wait);
+    if settled == Some(true) && reply == Reply::Nothing && locked.state.session_ended.is_none() {
+        locked.state.idle = Some(now());
+    } else {
+        locked.state.idle = None;
+    }
     let _ = locked.save(false);
     reply
-}
-
-/// Words the main agent's turn end hands over: its own and nobody's yet.
-fn mains(owner: Option<&str>) -> bool {
-    owner.is_none_or(|o| o == MAIN)
 }
 
 /// The landing this turn end waited for may have moved main: words told

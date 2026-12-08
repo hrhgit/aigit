@@ -18,6 +18,7 @@ use super::timing;
 use super::word::{TELL, Word};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
+use std::path::Path;
 
 /// Bring what is to be said up to date with the directory as it is now.
 pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) {
@@ -28,6 +29,27 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) 
     caught_up(state, place, look);
     timing::results(state, aigit, Some(look));
     state.stirred = None;
+}
+
+/// If events marked this directory (`stirred`), ask aigit how it looks now
+/// and bring what is to be said up to date. Returns whether it refreshed.
+pub fn refresh_stirred(state: &mut DirState) -> bool {
+    if state.stirred.is_none() {
+        return false;
+    }
+    let dir = Path::new(&state.dir);
+    if !dir.is_dir() {
+        return false;
+    }
+    let aigit = Aigit::new(dir);
+    let Some(dir_place) = Place::locate(dir) else {
+        return false;
+    };
+    let Ok(out) = aigit.status() else {
+        return false;
+    };
+    refresh(state, &dir_place, &aigit, &Look::from(&out));
+    true
 }
 
 /// One message from several words: todos first, then notes, each marked
@@ -150,6 +172,35 @@ pub fn say(
     }
 }
 
+/// Pick the unsaid todos owned by `mine` that are not waiting for their
+/// teller to confirm them (see `premise.rs`), and render them into one
+/// message. Shared by turn-end handover and waking an idle session.
+pub fn pick_todos(
+    state: &mut DirState,
+    mine: impl Fn(Option<&str>) -> bool,
+    wait: Wait,
+    at: u64,
+) -> Option<(Vec<usize>, String)> {
+    let unsaid = state.unsaid_todos(mine);
+    let picked: Vec<usize> = unsaid
+        .into_iter()
+        .filter(|&i| !state.unconfirmed(i, wait, at))
+        .collect();
+    if picked.is_empty() {
+        return None;
+    }
+    let text = compose(picked.iter().map(|&i| (&state.words[i], [].as_slice()))).text();
+    Some((picked, text))
+}
+
+/// Mark the picked todos as handed over and drop finished non-kept words.
+pub fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
+    for &i in picked {
+        state.words[i].finish(at);
+    }
+    state.tidy();
+}
+
 /// At the end of a turn: hand over, as one request to go on, the todos
 /// `mine` picks that were never said, except those waiting for their
 /// teller to confirm them (see `premise.rs`). Not when the turn was
@@ -166,24 +217,14 @@ pub fn hand_over(
         return Reply::Nothing;
     }
     let at = now();
-    let unsaid = state.unsaid_todos(mine);
-    let picked: Vec<usize> = unsaid
-        .into_iter()
-        .filter(|&i| !state.unconfirmed(i, wait, at))
-        .collect();
-    if picked.is_empty() {
+    let Some((picked, reason)) = pick_todos(state, mine, wait, at) else {
         return Reply::Nothing;
-    }
-    let reply = Reply::Continue {
-        reason: compose(picked.iter().map(|&i| (&state.words[i], [].as_slice()))).text(),
     };
+    let reply = Reply::Continue { reason };
     if !host.can_reply(event, &reply) {
         return Reply::Nothing;
     }
-    for i in picked {
-        state.words[i].finish(at);
-    }
-    state.tidy();
+    finish_todos(state, &picked, at);
     reply
 }
 

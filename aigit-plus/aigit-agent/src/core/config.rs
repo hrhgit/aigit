@@ -26,6 +26,9 @@ pub struct Config {
     /// it is checking them again (`aigit-agent.checkWait`, seconds, default
     /// 1800).
     pub wait: Wait,
+    /// Whether to wake an idle session from outside when todos arrive
+    /// (`aigit-agent.wake`, default true).
+    pub wake: bool,
 }
 
 impl Default for Config {
@@ -39,6 +42,7 @@ impl Default for Config {
                 confirm: 10,
                 check: 1800,
             },
+            wake: true,
         }
     }
 }
@@ -74,9 +78,20 @@ impl Config {
                 "aigit-agent.checkwait" => {
                     c.wait.check = secs.map_or(c.wait.check, |n| n.min(86400));
                 }
+                "aigit-agent.wake" => {
+                    c.wake = parse_bool(value).unwrap_or(c.wake);
+                }
                 _ => {}
             }
         }
         c
+    }
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
     }
 }

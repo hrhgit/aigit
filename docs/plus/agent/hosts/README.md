@@ -48,7 +48,7 @@
 |---|---|---|
 | Claude Code | 文档公开的跨会话 socket 与 token 可将消息投递给空闲会话。第二行消息体没有稳定公开的格式。 | 未实现外部唤醒，通知等下一次 hook。 |
 | Codex | `codex queue --thread <id> --message <text> --resume` 可请求本机 app-server 恢复线程并开始新一轮。独占线程锁可能妨碍已有 TUI 会话。 | 未调用 queue，通知等下一次 hook。 |
-| agy | 没有向已打开空闲会话发送消息的本机命令。`agy -p --conversation` 会另起进程续跑，不能唤醒原前端窗口。 | 通知等下一次 `PreInvocation` 或 `SessionStart`。 |
+| agy | 本机 language server 的 HTTP `SendUserCascadeMessage` 接口（端口来自日志，启动时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传口令）。 | 已实现外部唤醒（仅空闲时发），失败时退回等下一次 hook，见 `../wake.md`。 |
 | dsh | 同进程可使用 agent 的 `followup`。headless 可另起进程续跑已保存会话。Web / Desktop 的远程 RPC 需要进程内令牌，ACP / SDK 使用父进程独占 stdio。 | 未接入外部唤醒；插件只监听会话中的 hook。 |
 
 ## 安装是否需要人工确认
@@ -77,7 +77,7 @@
 2. **旧版 agy 的后台任务和子会话识别**：部分旧安装的 PostToolUse 可能缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
 3. **验证范围**：下表的实测均为临时 git 仓库中的 CLI 会话，不含 GUI。dsh headless 在请求模型前报缺凭据，不能把桥接测试当成真实子会话。
 
-4. **闲置会话的外部唤醒**：Claude 跨会话消息体协议未公开，agy 没有本机入口，dsh Web / Desktop 需要进程内令牌。Codex `queue --resume` 尚未接入核心，且可能与活动 TUI 的线程锁冲突。
+4. **闲置会话的外部唤醒**：`agy` 已接入（需启动时传 `ANTIGRAVITY_SERVER_CSRF_TOKEN`，细节和局限见 `../wake.md`）；Claude 跨会话消息体协议未公开，dsh Web / Desktop 需要进程内令牌，Codex `queue --resume` 尚未接入核心且可能与活动 TUI 的线程锁冲突。
 5. **部分工具结果只能保留未知值**：Codex 纯文本 PostToolUse、agy 旧版退出状态、dsh 持久 shell 与交互式 PTY 无法总是给出 `tool.ok`。这些情况继续返回 `None`，由核心依据工作区快照和后续事件判断。
 6. **dsh 会话释放事件语义**：`session/disposed` 可能伴随回滚或移除。当前映射到 `SessionEnd` 用于观察，核心不应仅凭它认定用户主动结束会话。
 7. **dsh PTC 直接文件操作与补丁部分提交**：`run_code` 内直接调用 Node `fs` 的路径不可静态预知，`apply_patch` 中途失败也可能部分写盘。当前由后续工作区快照校准。

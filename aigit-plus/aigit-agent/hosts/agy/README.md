@@ -59,6 +59,29 @@ agy plugin uninstall aigit-agent
 
 （在 TUI 内可运行 `/plugin uninstall aigit-agent`。）
 
+## 让闲着的会话能被叫醒
+
+希望 `agy` 一轮做完闲着以后，有新冲突、落地失败或别的插件转交的待办时能自动开一轮接住，在仓库目录里带口令启动 `agy`：
+
+```sh
+ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
+```
+
+可以在 shell 配置里设一个函数或别名（不在用着 aigit 的目录里照常启动）：
+
+```sh
+agyw() {
+  local tok
+  if tok=$(aigit agent wake-token 2>/dev/null); then
+    ANTIGRAVITY_SERVER_CSRF_TOKEN="$tok" agy "$@"
+  else
+    agy "$@"
+  fi
+}
+```
+
+直接运行 `agy` 仍正常触发所有 hook，只是闲着时收不到外部叫醒，话照旧留到下一轮。规则和局限见仓库文档 `docs/plus/agent/wake.md`。
+
 ## 各前端是否生效
 
 按 Antigravity 官方文档（`docs/plugins.md`、`docs/hooks.md`、`docs/cli/acp.md`）核对结果如下：

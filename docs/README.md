@@ -37,6 +37,7 @@
 | `README.md` | 一圈怎么转、警报、不做的、先后 |
 | `agent/README.md` | `aigit-agent`：接各家 agent |
 | `agent/premise.md` | 话看的是哪一版：`--version`、`--main` 和 `--checking`，前提变了先等说话的插件确认 |
+| `agent/wake.md` | 叫醒闲着的会话：规则、口令与局限 |
 | `agent/hosts/` | 四家的调研；`README.md` 是四家能力对照表和还剩下的事 |
 | `test.md` | `aigit-test`：落地之后测试 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |

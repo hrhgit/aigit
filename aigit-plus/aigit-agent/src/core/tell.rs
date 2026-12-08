@@ -4,6 +4,7 @@
 use super::place::Place;
 use super::run::{MAIN_REF, git, now};
 use super::state;
+use super::wake;
 use super::word::{TELL, Word};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -289,6 +290,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let main = main.map(|(commit, _)| commit);
     let (mut todo, mut paths) = (parsed.todo, paths);
     let (mut waiting, mut cleared, mut confirmed, mut checking) = (false, false, false, false);
+    let mut should_wake = false;
     match parsed.form {
         Form::Clear => cleared = state.withdraw(TELL, &key),
         Form::Say(text) => {
@@ -300,6 +302,7 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             word.main = main.clone();
             // Once the session has ended, a note is kept as said (see `put`).
             waiting = state.put(word, false);
+            should_wake = true;
         }
         Form::Confirm | Form::Checking => {
             let at = now();
@@ -313,8 +316,13 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
                 waiting = waits;
                 confirmed = parsed.form == Form::Confirm;
                 checking = parsed.form == Form::Checking;
+                should_wake = confirmed;
             }
         }
+    }
+    if should_wake {
+        wake::ring_locked(&place.data(), &mut locked.state);
+        waiting = locked.state.word(TELL, &key).is_some_and(|w| !w.done());
     }
     // Told as done: on the disk first.
     locked.save(true).map_err(|e| failure("state", e))?;

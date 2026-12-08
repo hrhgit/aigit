@@ -14,7 +14,7 @@ fn main() {
             Some(code) => std::process::exit(code),
             None => {
                 eprintln!(
-                    "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | install | uninstall | on-event"
+                    "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | wake-token | install | uninstall | on-event"
                 );
                 std::process::exit(2);
             }

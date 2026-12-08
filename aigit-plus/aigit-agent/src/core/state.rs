@@ -93,6 +93,13 @@ pub struct DirState {
     /// The session last seen working here, and whether it has ended.
     pub session: Option<String>,
     pub session_ended: Option<u64>,
+    /// The host of the last hook seen here (`event.host`).
+    pub host: Option<String>,
+    /// When the main agent became idle after a settled turn end with nothing
+    /// left to continue; cleared on any subsequent hook or session end.
+    pub idle: Option<u64>,
+    /// Result of the most recent attempt to wake an idle session.
+    pub woken: Option<Woken>,
     /// When a hook last ran here.
     pub last_hook: u64,
     /// When the event reader first noticed something for this directory
@@ -131,6 +138,14 @@ pub struct Alarm {
     pub kind: String,
     pub text: String,
     pub since: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Woken {
+    pub at: u64,
+    pub ok: bool,
+    pub why: String,
 }
 
 impl DirState {

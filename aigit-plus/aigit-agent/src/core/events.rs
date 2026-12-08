@@ -6,7 +6,7 @@
 use super::look::strings;
 use super::run::{Aigit, now};
 use super::word::{CORE, Word};
-use super::{state, words};
+use super::{state, wake, words};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -53,6 +53,7 @@ pub fn on_event() -> i32 {
             return 1;
         };
         locked.state.stirred.get_or_insert(now());
+        wake::ring_locked(&data, &mut locked.state);
         if locked.save(true).is_err() {
             return 1;
         }

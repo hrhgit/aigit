@@ -225,6 +225,18 @@ pub trait Host {
             None => self.quiet(event),
         }
     }
+
+    /// Whether this host can start a new turn for an idle session from outside.
+    fn can_wake(&self) -> bool {
+        false
+    }
+
+    /// Start a new turn for an idle session from outside, handing `text` over
+    /// as a user message. Returns `Err(reason)` when the host cannot do it or
+    /// the call fails.
+    fn wake(&self, _session: &str, _token: &str, _text: &str) -> Result<(), String> {
+        Err("这个宿主不能从外面开一轮".into())
+    }
 }
 
 #[cfg(test)]

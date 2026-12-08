@@ -5,6 +5,8 @@
 //! values, and renders core [`Reply`] decisions back into Antigravity's
 //! protojson stdout contract.
 
+mod wake;
+
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
 use serde_json::{Map, Value, json};
@@ -89,6 +91,14 @@ impl Host for Agy {
             .filter(|s| !s.is_empty())
             .or_else(|| payload?.get("hookEventName")?.as_str().map(str::trim));
         noop_output(name == Some("PreToolUse"))
+    }
+
+    fn can_wake(&self) -> bool {
+        true
+    }
+
+    fn wake(&self, session: &str, token: &str, text: &str) -> Result<(), String> {
+        wake::wake(session, token, text)
     }
 }
 

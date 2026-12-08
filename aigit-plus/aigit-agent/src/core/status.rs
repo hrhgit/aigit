@@ -4,10 +4,9 @@
 //! worked out when asked.
 
 use super::config::Config;
-use super::deliver::refresh;
-use super::look::Look;
+use super::deliver::refresh_stirred;
 use super::place::Place;
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::{self, DirState};
 use super::tell::failure;
 use super::words;
@@ -29,11 +28,7 @@ pub fn status(cwd: &Path) -> Value {
         let Ok(mut locked) = state::lock(&data, &found.dir) else {
             continue;
         };
-        let aigit = Aigit::new(Path::new(&found.dir));
-        if let Some(dir_place) = Place::locate(Path::new(&found.dir))
-            && let Ok(out) = aigit.status()
-        {
-            refresh(&mut locked.state, &dir_place, &aigit, &Look::from(&out));
+        if refresh_stirred(&mut locked.state) {
             let _ = locked.save(false);
         }
     }
@@ -130,11 +125,17 @@ fn dir_json(s: &DirState, config: &Config) -> Value {
         .iter()
         .map(|r| json!({"entry": r.entry, "version": r.version, "signal": r.signal, "at": r.at}))
         .collect();
+    let woken = s
+        .woken
+        .as_ref()
+        .map(|w| json!({"at": w.at, "ok": w.ok, "why": w.why}));
     json!({
         "dir": s.dir,
         "session": s.session,
         "session_ended": s.session_ended,
         "last_hook": s.last_hook,
+        "idle": s.idle,
+        "woken": woken,
         "held": held,
         "alarms": alarms,
         "blocked": s.blocked,
@@ -156,6 +157,10 @@ pub fn text(value: &Value) -> String {
         ));
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             lines.push(format!("  警报：{}", alarm["text"].as_str().unwrap_or("")));
+        }
+        if dir["woken"]["ok"] == false {
+            let why = dir["woken"]["why"].as_str().unwrap_or("");
+            lines.push(format!("  叫醒失败：{why}"));
         }
         for p in dir["held"].as_array().into_iter().flatten() {
             let mut how = if p["todo"] == true {

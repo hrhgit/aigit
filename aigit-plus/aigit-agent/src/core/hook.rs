@@ -65,6 +65,8 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
 /// a subagent. Only the main agent's session counts as the session.
 fn seen(state: &mut DirState, event: &HookEvent) {
     state.last_hook = now();
+    state.host = Some(event.host.clone());
+    state.idle = None;
     state.learn(event);
     if event.subagent.is_some() {
         return;

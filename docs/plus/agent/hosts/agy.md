@@ -102,20 +102,11 @@
 
 ---
 
-## 3. 闲着时怎么叫醒（只调研记录，未实现）
+## 3. 闲着时怎么叫醒
 
-当会话开着、agent 正处于空闲等待状态时，逐一核对了 `agy` 现有的外部入口：
+已接入：启动 `agy` 时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传入插件保管的口令，会话闲着时插件从 `$HOME/.gemini/antigravity-cli/log/cli-*.log` 取该会话最新的 HTTP 端口，调用本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）开一轮把话交过去。完整规则、失败退路和局限见 `../wake.md`。
 
-| 入口 | 工作方式 | 能不能从外部唤醒**已开着的空闲会话** | 适用前端与限制 |
-|---|---|---|---|
-| `agy --remote-control` / TUI 内 `/remote-control` / App 设置 `Enable Remote Control` | 把当前交互式终端或桌面 App 通过反向隧道连到 `https://antigravity.google.com` | **本机外部程序不能直接调** | 面向人在网页/手机浏览器上用同一 Google 账号远程操控；默认不开启，且**没有公开的本机 CLI 子命令或本地接口**让 `aigit-agent` 往本机某个会话发消息。 |
-| `agy remote-control start\|status\|stop` | 注册/管理本机常驻无头守护进程（Linux `systemd --user` `antigravity-cli-daemon`）接入 `antigravity.google.com` | **本机外部程序不能直接调** | 只有 `start`、`status`、`stop` 三个管理子命令，没有 `send` / `prompt` 子命令，同样只服务云端网页控制台。 |
-| `agy acp`（Agent Client Protocol） | 启动走 `stdio` 的 JSON-RPC 服务（支持 `session/prompt`、`session/fork` 等） | **只有拉起它的父进程（编辑器）能发** | 供 Zed、JetBrains、Android Studio、Xcode 等编辑器作为子进程独占 `stdio` 管道托管会话，没有对外监听 socket 供旁路进程注入消息。 |
-| `agy --input-format stream-json --output-format stream-json` | 单进程长连接，从 `stdin` 逐行读 `{"event":"user","message":{"content":"..."}}` 触发新一轮 | **只有持有 `stdin` 管道的父进程能发** | 仅适合由外部包装程序托管启动的非交互 CLI 会话；不适用于用户自己在终端直接敲 `agy` 打开的 TUI（不符合 `docs/plus/agent/README.md`“不要求用户换启动方式”的约束）。 |
-| `agy -p "<话>" --conversation <conversationId>` | 另起一个非交互 `agy` 进程恢复指定 `conversationId` 跑一轮后退出 | **能跑一轮，但不是唤醒原前端窗口** | 另起新进程读写同一会话，不适合原 TUI / App / IDE 窗口正开着交互的场景，且无头模式下遇到未预授权工具会被 soft-deny。 |
-| 本机 Language Server `ConversationService`（内置 `conversations` skill 披露） | `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<Method>`（带 `x-antigravity-csrf-token`） | **公开方法不支持向已有会话发消息** | 公开的 5 个方法只有 `CreateConversation`（仅新建会话时可带初始 `prompt`）、`ListConversations`、`GetConversation`（可读 `state.runState`）、`UpdateConversation`（只改标题/标签/归档）、`DeleteConversation`；没有向已有空闲 `conversationId` 追加用户消息的公开方法，且地址与 CSRF token 仅注入在子进程环境变量中。 |
-
-**结论**：在不改变用户启动方式的前提下，各前端（TUI、桌面端 App、IDE）目前都**没有**类似 `codex queue` 那样供本机外部进程直接往任意已打开的空闲会话推一轮消息的公开本地入口。对 `agy`，闲置期间进来的事件应走 `docs/plus/agent/README.md` 规定的通用退路：把话攒着（在 `aigit agent status` 可见，久等不醒报警），等会话下一次开工时在第一个 `PreInvocation`（或重开会话时的 `SessionStart`）经 `injectSteps` 一次交过去。
+（此前核对过的官方公开入口——`remote-control`、`agy acp`、`--input-format stream-json`、`agy -p --conversation`、`ConversationService`——仍不支持在不独占进程的前提下往已有交互会话推消息，因此采用上述本机接口。）
 
 ---
 
@@ -140,7 +131,7 @@
 1. **旧版 `agy` 自动转后台信号缺失（还留着）**：`agy < 1.5.23` 的 `PostToolUse` 没有 `result`，无法区分自动转后台与快速完成。当前仍以已知工具参数标出后台，较新版本读取 `result`；`Stop.fullyIdle` 对回合空闲状态兜底，但不补全单次工具的 `background` / `ok`。
 2. **`PostToolUse` 的上下文回复和细分退出状态（已查清，宿主能力有限）**：`PostToolUse` 没有可追加上下文的可靠输出，`Reply::Context` 留待下一次 `PreInvocation`。退出状态优先读 `result` 中退出码，旧版本只有 `error` 时无法区分全部结果。
 3. **没有独立 `TurnStart`，且注入内容会留在对话历史（还留着）**：`PreInvocation` 统一映射为 `BeforeModel`；核心实现时必须控制通知消费，避免跨多个模型调用重复生成同一通知。
-4. **无通用本机外部唤醒命令（还留着）**：`--input-format stream-json` 与 `agy acp` 使用父进程独占 stdio，Remote Control 走云端隧道。空闲通知留到下一次 hook 送达。
+4. **空闲唤醒依赖未公开本机接口（已接入，有局限）**：需启动时传入 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)`，且 `agy` 升级可能改变本机端口日志或接口格式；失败时自动退回等下一次 hook 送达，详见 `../wake.md`。
 5. **ACP 插件管理界面与远程会话（已查清）**：公开资料未确认所有 ACP 编辑器都有独立插件管理界面；通过本机 `agy acp` 的配置可复用。`--remote-agent` 不携带本机插件或 `PATH` 程序，README 已标明此限制。
 6. **共用约定建议（已解决）**：新增宿主专属 `Host::noop`，agy 的错误或未使用 hook 也输出 JSON 对象；新增 `SessionEnd`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。
 

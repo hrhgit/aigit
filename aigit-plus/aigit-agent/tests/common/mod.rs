@@ -5,6 +5,7 @@
 
 mod path;
 mod subagent;
+pub mod wake;
 pub use path::test_path;
 #[allow(unused_imports)]
 pub use subagent::Sub;

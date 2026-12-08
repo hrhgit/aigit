@@ -23,6 +23,7 @@ mod status;
 mod tell;
 pub mod timing;
 mod turn;
+mod wake;
 pub mod word;
 mod words;
 
@@ -47,6 +48,14 @@ pub fn command(args: &[String]) -> Option<i32> {
             let value = status::status(&cwd);
             if !json && value["ok"] == true {
                 println!("{}", status::text(&value));
+                return Some(0);
+            }
+            value
+        }
+        "wake-token" => {
+            let value = wake::token_cmd(&cwd, rest);
+            if !json && value["ok"] == true {
+                println!("{}", value["token"].as_str().unwrap_or(""));
                 return Some(0);
             }
             value

@@ -130,6 +130,11 @@ pub fn agent_of(event: &HookEvent) -> String {
     }
 }
 
+/// Words the main agent owns or that nobody owns yet.
+pub fn mains(owner: Option<&str>) -> bool {
+    owner.is_none_or(|o| o == MAIN)
+}
+
 impl DirState {
     pub fn word(&self, from: &str, key: &str) -> Option<&Word> {
         self.find(from, key).map(|i| &self.words[i])
@@ -336,6 +341,7 @@ impl DirState {
     /// The session is over: notes are dropped, nobody will read them; todos
     /// stay for the next session, as the main agent's.
     pub fn close_session(&mut self) {
+        self.idle = None;
         self.end_subagents();
         let at = now();
         self.words.retain_mut(|w| w.todo || drop_note(w, at));
