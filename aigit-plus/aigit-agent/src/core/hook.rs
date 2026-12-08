@@ -3,6 +3,7 @@
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
+use super::hold;
 use super::look::Look;
 use super::place::{Place, is_new_place};
 use super::premise::Wait;
@@ -62,6 +63,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
+    hold::ensure(&call.place.data(), &locked.state);
     reply
 }
 
@@ -137,6 +139,7 @@ fn seen(state: &mut DirState, event: &HookEvent) {
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session {
             state.session_ended = Some(now());
+            state.background = None;
             state.close_session();
         }
         return;
@@ -211,6 +214,9 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         return Reply::Nothing;
     };
     let agent = agent_of(call.event);
+    if tool.background {
+        state.background.get_or_insert(now());
+    }
     // Read only when a rule needs it: most steps need none, and reading
     // starts a git.
     let config = std::cell::OnceCell::new();

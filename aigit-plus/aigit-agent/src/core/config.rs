@@ -29,6 +29,10 @@ pub struct Config {
     /// Whether to wake an idle session from outside when todos arrive
     /// (`aigit-agent.wake`, default true).
     pub wake: bool,
+    /// How long, at most, a command left running in the background keeps
+    /// main out of the directory (`aigit-agent.backgroundHold`, seconds,
+    /// default 7200).
+    pub background_hold: u64,
 }
 
 impl Default for Config {
@@ -43,6 +47,7 @@ impl Default for Config {
                 check: 1800,
             },
             wake: true,
+            background_hold: 7200,
         }
     }
 }
@@ -77,6 +82,9 @@ impl Config {
                 }
                 "aigit-agent.checkwait" => {
                     c.wait.check = secs.map_or(c.wait.check, |n| n.min(86400));
+                }
+                "aigit-agent.backgroundhold" => {
+                    c.background_hold = secs.unwrap_or(c.background_hold);
                 }
                 "aigit-agent.wake" => {
                     c.wake = parse_bool(value).unwrap_or(c.wake);

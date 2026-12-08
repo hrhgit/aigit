@@ -54,6 +54,9 @@ pub struct DirState {
     /// bases: the directory's base may have moved on before the next
     /// version is recorded (main brought in, seen at the start of a turn).
     pub version_base: Option<String>,
+    /// Since when a command the agent left running in the background uses
+    /// the directory: while set, `hold.rs` keeps main from being brought in.
+    pub background: Option<u64>,
     /// The newest main commit seen: as aigit said it at the last look
     /// (`main` in `publish` and `status`), as `tell --main` read it, or
     /// read again after landing at the end of a turn. Words told for an
@@ -255,6 +258,14 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
         path,
         state,
     })
+}
+
+/// A directory's state as last written, without its lock; `None` when there
+/// is none or it does not read.
+pub fn peek(data: &Path, dir: &str) -> Option<DirState> {
+    let path = home(data).join("dirs").join(format!("{}.json", key(dir)));
+    let state: DirState = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    (state.format == FORMAT && state.dir == dir).then_some(state)
 }
 
 /// Read a state file. Missing: a fresh state. Unreadable (cut short by a

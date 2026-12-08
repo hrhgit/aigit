@@ -90,6 +90,11 @@ fn main_turn_end(call: &Call, mut locked: Locked) -> Reply {
     if settled == Some(true) {
         state.end_subagents();
     }
+    // What was left running in the background is over, unless the host
+    // says work still runs (when it cannot tell, the turn's end is the end).
+    if settled != Some(false) {
+        state.background = None;
+    }
     state.last_files.clear();
     conflict::at_turn_end(state);
     let wait = confirm_wait(call, state);

@@ -24,6 +24,12 @@ pub fn send_local_socket(path: &Path, bytes: &[u8], timeout: Duration) -> io::Re
     imp::send_local_socket(path, bytes, timeout)
 }
 
+/// Let a process started from a hook outlive it: out of the host's process
+/// group, so what the host does to the hook's group does not reach it.
+pub fn detach(cmd: &mut std::process::Command) {
+    imp::detach(cmd);
+}
+
 #[cfg(unix)]
 mod imp {
     use std::ffi::OsString;
@@ -49,6 +55,11 @@ mod imp {
 
     pub fn fallback_home() -> Option<OsString> {
         None
+    }
+
+    pub fn detach(cmd: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     pub fn send_local_socket(path: &Path, bytes: &[u8], timeout: Duration) -> io::Result<()> {
@@ -93,6 +104,16 @@ mod imp {
     pub fn fallback_home() -> Option<OsString> {
         std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
     }
+
+    #[cfg(windows)]
+    pub fn detach(cmd: &mut std::process::Command) {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+    }
+
+    #[cfg(not(windows))]
+    pub fn detach(_cmd: &mut std::process::Command) {}
 
     pub fn send_local_socket(_path: &Path, _bytes: &[u8], _timeout: Duration) -> io::Result<()> {
         Err(io::Error::new(

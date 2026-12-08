@@ -14,6 +14,7 @@ mod conflict;
 mod deliver;
 mod events;
 mod footprint;
+mod hold;
 mod hook;
 mod look;
 pub mod place;
@@ -46,6 +47,7 @@ pub fn command(args: &[String]) -> Option<i32> {
     let json = rest.iter().any(|a| a == "--json");
     let value = match name {
         "on-event" => return Some(events::on_event()),
+        "hold" => return Some(hold::hold(rest)),
         "tell" => tell::tell(&cwd, rest).unwrap_or_else(|refused| refused),
         "install" => tell::install(&cwd, true),
         "uninstall" => tell::install(&cwd, false),
