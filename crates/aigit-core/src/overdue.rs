@@ -94,10 +94,9 @@ pub fn look(db: &Connection) -> Result<Look> {
 /// only, read-only, no git.
 pub fn look_at(data_dir: &Path) -> Result<Look> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
-    look(&Connection::open_with_flags(
-        data_dir.join("state.db"),
-        flags,
-    )?)
+    let db = Connection::open_with_flags(data_dir.join("state.db"), flags)?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(5));
+    look(&db)
 }
 
 /// Put back in line, to be asked again from the first program, every
