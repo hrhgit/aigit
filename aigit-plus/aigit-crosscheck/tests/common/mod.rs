@@ -22,10 +22,10 @@ pub fn aigit_bin() -> &'static Path {
         if !exe.is_file() {
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let ok = Command::new(cargo)
-                .args(["build", "--bin", "aigit"])
+                .args(["build", "-p", "aigit", "--bin", "aigit"])
                 .status()
-                .expect("cargo build --bin aigit");
-            assert!(ok.success(), "cargo build --bin aigit failed");
+                .expect("cargo build -p aigit --bin aigit");
+            assert!(ok.success(), "cargo build -p aigit --bin aigit failed");
         }
         exe
     })
@@ -123,12 +123,17 @@ impl Lab {
 
     /// `aigit --json <args>`，要求成功。
     pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
-        let out = self
-            .cmd(aigit_bin(), dir)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
+        self.aigit_with_env(dir, args, &[])
+    }
+
+    /// `aigit --json <args>`，带额外环境变量，要求成功。
+    pub fn aigit_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+        let mut c = self.cmd(aigit_bin(), dir);
+        c.arg("--json").args(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success(),
@@ -208,6 +213,35 @@ impl Lab {
     pub fn land(&self, dir: &Path) -> String {
         let r = self.aigit(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.git(&self.repo(), &["rev-parse", MAIN])
+    }
+
+    /// 落地当前这一版但不关闭该工作目录的改动（模拟中途落地、目录接着改的窗口）。
+    /// 关闭后台队列进程（`AIGIT_NO_RUNNER=1`）并确认入队条目落到主干后才返回，
+    /// 避免和后台 `queue run` 抢锁导致条目尚未落地就继续。
+    pub fn land_keep_open(&self, dir: &Path) -> String {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        let enq = self.aigit_with_env(dir, &["land", "--no-wait"], &env);
+        let entry_id = enq["entry"]["entry"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("missing entry id: {enq}"));
+        self.wait_until("queue entry landed", || {
+            let _ = self.aigit_with_env(&self.repo(), &["queue", "run"], &env);
+            let ls = self.aigit_with_env(&self.repo(), &["queue", "ls", "--all"], &env);
+            ls["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["entry"].as_i64() == Some(entry_id))
+                .is_some_and(|e| {
+                    let state = e["state"].as_str().unwrap_or("");
+                    assert!(
+                        matches!(state, "queued" | "asking" | "landing" | "landed"),
+                        "entry {entry_id} unexpected state: {e}"
+                    );
+                    state == "landed"
+                })
+        });
         self.git(&self.repo(), &["rev-parse", MAIN])
     }
 

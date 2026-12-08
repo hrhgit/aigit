@@ -183,8 +183,7 @@ fn landed_migration_does_not_collide_with_itself() {
     // a 加了 migrations/0003_x.sql，落地但尚未关闭（模拟 landed 事件触发检查的窗口）。
     lab.write(&a, "migrations/0003_x.sql", "create table x;\n");
     let ca = lab.publish(&a);
-    lab.aigit(&a, &["land", "--no-wait"]);
-    lab.aigit(&lab.repo(), &["queue", "run"]);
+    lab.land_keep_open(&a);
     lab.check();
     let st = lab.status();
     assert!(
@@ -194,7 +193,7 @@ fn landed_migration_does_not_collide_with_itself() {
 
     // 即使 a 在同步主干前又发了新一版（仍以旧基线为父，diff 里还带着 0003_x.sql），也不应和自己重号。
     lab.write(&a, "notes.txt", "follow-up\n");
-    lab.publish(&a);
+    assert_eq!(lab.publish(&a), ca, "a 应仍是同一个改动");
     lab.check();
     let st = lab.status();
     assert!(
@@ -248,7 +247,7 @@ fn line_unique_collision_not_hidden_by_unrelated_file_mention() {
     let b = lab.connect("b");
     // b 先发布一个版本固定 origin 在 a 落地之前。
     lab.write(&b, "README.md", "Documenting E300 here\n");
-    lab.publish(&b);
+    let cb = lab.publish(&b);
 
     // a 在 errors.txt 里加了 E300 并落地。
     lab.write(
@@ -259,18 +258,17 @@ fn line_unique_collision_not_hidden_by_unrelated_file_mention() {
     let ca = lab.publish(&a);
     lab.land(&a);
 
-    // b 把规则外的 README.md（含 E300）落地（不关改动），然后同步并在 errors.txt 里净增一条 E300：
+    // b 把规则外的 README.md（含 E300）落地但不关改动（land --no-wait 会先同步 a 的 errors.txt），
+    // 再在同一改动里往 errors.txt 净增一条 E300：
     // who_on_main 必须限定在 errors.txt，不能被 README.md 里的提及误判成 b 自己加的而漏报。
-    lab.aigit(&b, &["land", "--no-wait"]);
-    lab.aigit(&lab.repo(), &["queue", "run"]);
-    lab.aigit(&b, &["sync"]);
+    lab.land_keep_open(&b);
 
     lab.write(
         &b,
         "errors.txt",
         "E100 not found\nE200 denied\nE300 from a\nE300 from b\n",
     );
-    let cb = lab.publish(&b);
+    assert_eq!(lab.publish(&b), cb, "b 应仍是同一个改动");
     lab.check();
     let hits = lab.active();
     assert_eq!(hits.len(), 1, "规则外文件提及不应隐藏重号：{hits:?}");
