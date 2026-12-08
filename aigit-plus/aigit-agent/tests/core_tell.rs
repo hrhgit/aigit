@@ -5,7 +5,6 @@ mod common;
 
 use common::Scene;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -25,12 +24,7 @@ fn tell_raw(scene: &Scene, dir: &Path, args: &[&str], stdin: Option<&str>) -> (i
     scene.env(&mut cmd);
     let mut child = cmd.spawn().expect("spawn aigit agent tell");
     if let Some(input) = stdin {
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        common::write_stdin(&mut child, input.as_bytes(), true);
     }
     let out = child.wait_with_output().expect("wait aigit agent tell");
     let code = out.status.code().unwrap_or(-1);

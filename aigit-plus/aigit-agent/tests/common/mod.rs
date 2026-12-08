@@ -183,12 +183,9 @@ impl Scene {
             .stderr(Stdio::piped());
         self.env(&mut cmd);
         let mut child = cmd.spawn().expect("spawn aigit-agent");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.to_string().as_bytes())
-            .unwrap();
+        // `BeforeTool` hooks short-circuit without reading stdin unless test overrides are active.
+        let may_close_early = matches!(name, "PreToolUse" | "before-tool" | "tools/pre-execute");
+        write_stdin(&mut child, payload.to_string().as_bytes(), may_close_early);
         child.wait_with_output().expect("wait aigit-agent")
     }
 
@@ -407,6 +404,18 @@ pub fn post_tool(cwd: &Path, session: &str, tool: &str, input: Value) -> Value {
     payload["tool_input"] = input;
     payload["tool_response"] = json!({"success": true});
     payload
+}
+
+/// Write `bytes` to a child process's piped stdin. When `may_close_early` is
+/// true (e.g. a `BeforeTool` hook that short-circuits without reading stdin),
+/// `BrokenPipe` is expected and ignored; otherwise any write error panics.
+pub fn write_stdin(child: &mut std::process::Child, bytes: &[u8], may_close_early: bool) {
+    let mut stdin = child.stdin.take().expect("child stdin");
+    match stdin.write_all(bytes) {
+        Ok(()) => {}
+        Err(e) if may_close_early && e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("write child stdin failed: {e}"),
+    }
 }
 
 /// Poll until `ok`, at most 30 seconds.

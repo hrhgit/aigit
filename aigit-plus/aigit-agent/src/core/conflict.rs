@@ -20,7 +20,14 @@ pub const AGAIN: &str = "main-conflict-again";
 
 /// Bring the remembered conflict with main up to date with `look`.
 pub fn track_main(state: &mut DirState, look: &Look) {
-    let paths = look.main_conflict.clone();
+    track_main_paths(state, look.main_conflict.clone());
+}
+
+/// Bring the remembered conflict with main up to date with `paths` (empty
+/// clears the conflict and its alarm).
+pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
+    paths.sort();
+    paths.dedup();
     if paths.is_empty() {
         state.main_conflict = None;
         state.clear_alarm("conflict");

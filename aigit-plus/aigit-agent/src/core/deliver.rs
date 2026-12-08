@@ -42,19 +42,6 @@ pub fn fetch_stirred(dir: &Path) -> Option<(Place, Aigit, Look)> {
     Some((dir_place, aigit, Look::from(&out)))
 }
 
-/// If events marked this directory (`stirred`), ask aigit how it looks now
-/// and bring what is to be said up to date. Returns whether it refreshed.
-pub fn refresh_stirred(state: &mut DirState) -> bool {
-    if state.stirred.is_none() {
-        return false;
-    }
-    let Some((dir_place, aigit, look)) = fetch_stirred(Path::new(&state.dir)) else {
-        return false;
-    };
-    refresh(state, &dir_place, &aigit, &look);
-    true
-}
-
 /// One message from several words: todos first, then notes, each marked
 /// with who says it. Each word is paired with the changed files and read-only
 /// files that triggered it this time (both empty when handed over as a whole).

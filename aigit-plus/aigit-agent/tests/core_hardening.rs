@@ -362,12 +362,8 @@ fn pre_tool_use_short_circuits_without_parsing_payload() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"{not valid json")
-            .unwrap();
+        // Short-circuit exits without reading stdin, so `BrokenPipe` is expected.
+        common::write_stdin(&mut child, b"{not valid json", true);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{host}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected_stdout);

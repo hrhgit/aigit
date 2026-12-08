@@ -16,7 +16,20 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 /// The key of the todo on a landing that did not land.
-const LAND_FAILED: &str = "land-failed";
+pub const LAND_FAILED: &str = "land-failed";
+/// Prefix of keys for queue-alarm todos (`queue-alarm:<entry>`).
+pub const QUEUE_ALARM_PREFIX: &str = "queue-alarm:";
+
+pub fn queue_alarm_key(entry: i64) -> String {
+    format!("{QUEUE_ALARM_PREFIX}{entry}")
+}
+
+/// Remove every queue-alarm word held for this directory.
+pub fn withdraw_queue_alarms(state: &mut DirState) {
+    state
+        .words
+        .retain(|w| !(w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX)));
+}
 
 /// Command-line prefixes that verify: build, test, type check.
 const CHECKS: &str = "
@@ -236,7 +249,7 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
 
 /// Why a landing request ended as it did: the words of whoever refused
 /// it (and who that was), else aigit's reason code.
-fn why(entry: &serde_json::Value) -> String {
+pub fn why(entry: &serde_json::Value) -> String {
     let detail = &entry["detail"];
     let message = detail["message"].as_str().unwrap_or("").trim();
     let reason = entry["reason"].as_str().unwrap_or("");
@@ -247,9 +260,26 @@ fn why(entry: &serde_json::Value) -> String {
     }
 }
 
+/// Build the `land-failed` todo for a request that ended as `rejected` or
+/// `canceled`.
+pub fn fail_word(request: &Request, state_name: &str, reason: &str) -> Word {
+    let reason = if reason.is_empty() {
+        state_name
+    } else {
+        reason
+    };
+    let text = format!(
+        "{}\n{}",
+        words::not_landed(&request.signal),
+        words::quoted(reason)
+    );
+    Word::new(CORE, LAND_FAILED, true, request.files.clone(), text)
+}
+
 /// Deal with finished landings. Landed: nothing is said, and an earlier
 /// failure is taken back. Not landed: a todo hung on the files the landing
-/// carried, with the reason as quoted material.
+/// carried, with the reason as quoted material. Any queue alarm for a
+/// finished entry is withdrawn.
 pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
     let requests = std::mem::take(&mut state.requests);
     for request in requests {
@@ -257,7 +287,7 @@ pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
             .and_then(|l| l.queue.as_ref())
             .filter(|(entry, _, _)| *entry == request.entry)
             .map(|(_, st, _)| (st.clone(), String::new()));
-        let (st, mut reason) = match known {
+        let (st, reason) = match known {
             Some(found) if !matches!(found.0.as_str(), "rejected" | "canceled") => found,
             _ => match aigit.request(&json!({"op": "entry", "entry": request.entry})) {
                 Ok(e) => (e["state"].as_str().unwrap_or("").to_string(), why(&e)),
@@ -268,21 +298,49 @@ pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
         match st.as_str() {
             "landed" => {
                 state.withdraw(CORE, LAND_FAILED);
+                state.withdraw(CORE, &queue_alarm_key(request.entry));
             }
-            "noop" => {}
+            "noop" => {
+                state.withdraw(CORE, &queue_alarm_key(request.entry));
+            }
             "rejected" | "canceled" => {
-                if reason.is_empty() {
-                    reason = st.clone();
-                }
-                let text = format!(
-                    "{}\n{}",
-                    words::not_landed(&request.signal),
-                    words::quoted(&reason)
-                );
-                let word = Word::new(CORE, LAND_FAILED, true, request.files.clone(), text);
-                state.put(word, false);
+                state.withdraw(CORE, &queue_alarm_key(request.entry));
+                state.put(fail_word(&request, &st, &reason), false);
             }
             _ => state.requests.push(request),
+        }
+    }
+    clear_finished_queue_alarms(state, aigit, look);
+}
+
+/// Withdraw any `queue-alarm:<entry>` word whose entry is no longer in
+/// `state.requests` (e.g., enqueued outside hooks) and has reached a terminal
+/// state.
+fn clear_finished_queue_alarms(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
+    let extras: Vec<(String, i64)> = state
+        .words
+        .iter()
+        .filter(|w| w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX))
+        .filter_map(|w| {
+            let id = w
+                .key
+                .strip_prefix(QUEUE_ALARM_PREFIX)?
+                .parse::<i64>()
+                .ok()?;
+            (!state.requests.iter().any(|r| r.entry == id)).then(|| (w.key.clone(), id))
+        })
+        .collect();
+    for (key, id) in extras {
+        let done = match look.and_then(|l| l.queue.as_ref()) {
+            Some((entry, st, _)) if *entry == id => entry_done(&json!({"state": st})),
+            _ => match aigit.request(&json!({"op": "entry", "entry": id})) {
+                Ok(e) => entry_done(&e),
+                Err(e) if e.starts_with("not_found") => true,
+                Err(_) => false,
+            },
+        };
+        if done {
+            state.withdraw(CORE, &key);
         }
     }
 }

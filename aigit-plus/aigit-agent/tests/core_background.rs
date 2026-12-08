@@ -35,8 +35,8 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     scene.edit("b", "sb", "g.txt", text);
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
-    let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).unwrap();
-    wait_for("main came into c", || read("c") == text);
+    let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).ok();
+    wait_for("main came into c", || read("c").as_deref() == Some(text));
     let spread = scene.data().join("spread.lock");
     wait_for("the pass is over", || {
         OpenOptions::new()
@@ -44,7 +44,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
             .open(&spread)
             .is_ok_and(|f| f.try_lock().is_ok())
     });
-    read("a") == text
+    read("a").as_deref() == Some(text)
 }
 
 #[test]

@@ -7,10 +7,14 @@
 use super::place::Place;
 use super::readlog;
 use super::run::{Aigit, git};
-use super::state::DirState;
+use super::state::{self, DirState};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Maximum cached immutable `(base, commit) -> changed paths` entries kept on disk.
+const MAX_CACHE: usize = 256;
 
 /// What a directory read and wrote; `Err` when the record could not be
 /// read or aigit could not say.
@@ -79,8 +83,12 @@ fn under(path: &str, dir: &str) -> bool {
 
 /// Each directory's footprint, in the order of `dirs`. Asks aigit once for
 /// active changes (`dirs`), batches their latest versions with one `latest`
-/// request, and diffs unique `(base, commit)` pairs in parallel.
+/// request, and reuses cached immutable `(base, commit)` diffs before running
+/// `git diff` in parallel only for uncached pairs.
 pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
+    if dirs.is_empty() {
+        return Vec::new();
+    }
     let aigit = Aigit::new(&place.root);
     let changes = aigit.json(&["dirs"]).map(|v| changes_by_dir(&v));
     let dir_changes: Vec<Result<Option<String>, String>> = dirs
@@ -98,19 +106,46 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         .collect();
     let versions = fetch_versions(&aigit, &unique_ids);
 
-    // Collect distinct (base, commit) pairs to diff, running in parallel when > 1.
+    // Collect distinct (base, commit) pairs; look up immutable cache first, and
+    // run `git diff` only for uncached pairs.
     let pairs: Vec<(String, String)> = versions
         .values()
         .filter_map(|v| v.as_ref().ok()?.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let diffs = diff_all(&place.root, &pairs);
+    let data = place.data();
+    let mut cache = load_cache(&data);
+    let mut diffs: HashMap<(String, String), Result<Vec<String>, String>> = HashMap::new();
+    let mut missing = Vec::new();
+    for pair in &pairs {
+        let key = cache_key(&pair.0, &pair.1);
+        if let Some(files) = cache.get(&key) {
+            diffs.insert(pair.clone(), Ok(files.clone()));
+        } else {
+            missing.push(pair.clone());
+        }
+    }
+    if !missing.is_empty() {
+        let fresh = diff_all(&place.root, &missing);
+        let mut updated = false;
+        for (pair, res) in fresh {
+            if let Ok(files) = &res {
+                cache.insert(cache_key(&pair.0, &pair.1), files.clone());
+                updated = true;
+            }
+            diffs.insert(pair, res);
+        }
+        if updated {
+            trim_cache(&mut cache, &pairs);
+            save_cache(&data, &cache);
+        }
+    }
 
     dirs.iter()
         .zip(dir_changes)
         .map(|(s, change)| Footprint {
-            read: readlog::load(&place.data(), &s.dir, s.session.as_deref()),
+            read: readlog::load(&data, &s.dir, s.session.as_deref()),
             wrote: match change {
                 Err(e) => Err(e),
                 Ok(None) => Ok(Vec::new()),
@@ -125,6 +160,58 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
             },
         })
         .collect()
+}
+
+fn cache_path(data: &Path) -> PathBuf {
+    state::home(data).join("wrote-cache.json")
+}
+
+fn cache_key(base: &str, commit: &str) -> String {
+    format!("{base}..{commit}")
+}
+
+fn load_cache(data: &Path) -> BTreeMap<String, Vec<String>> {
+    fs::read(cache_path(data))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn trim_cache(cache: &mut BTreeMap<String, Vec<String>>, keep: &[(String, String)]) {
+    if cache.len() <= MAX_CACHE {
+        return;
+    }
+    let active: BTreeSet<String> = keep.iter().map(|(b, c)| cache_key(b, c)).collect();
+    let victims: Vec<String> = cache
+        .keys()
+        .filter(|k| !active.contains(*k))
+        .take(cache.len().saturating_sub(MAX_CACHE))
+        .cloned()
+        .collect();
+    for k in victims {
+        cache.remove(&k);
+    }
+}
+
+fn save_cache(data: &Path, cache: &BTreeMap<String, Vec<String>>) {
+    let path = cache_path(data);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = state::temp_path(&path);
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 /// Fetch `(base, commit)` of the newest version for each change in `ids` via

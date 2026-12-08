@@ -6,7 +6,6 @@
 //! directories that read or wrote the given paths.
 
 use super::config::Config;
-use super::deliver::refresh_stirred;
 use super::footprint::{self, Footprint};
 use super::place::Place;
 use super::run::now;
@@ -14,7 +13,14 @@ use super::state::{self, DirState};
 use super::tell::failure;
 use super::words;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::path::Path;
+
+/// Set by `aigit status` when collecting plugin alarms and held words
+/// (`crates/aigit/src/plugin_status.rs`); that caller never reads per-dir
+/// `read`/`wrote` footprints, so skipping `footprint::of_all` avoids spawning
+/// any `aigit` or `git diff` subprocesses.
+const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
 
 pub fn status(cwd: &Path, args: &[String]) -> Value {
     let Some(place) = Place::locate_repo(cwd) else {
@@ -24,42 +30,28 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         Ok(wanted) => wanted,
         Err(e) => return failure("usage", e),
     };
-    let config = Config::load(&place.root);
     let data = place.data();
-    // Directories the event reader marked: work out what waits there from how
-    // they are now on an in-memory copy so `status` stays read-only and leaves
-    // `stirred` intact for the next hook (which also updates `state.head`).
-    // Refresh in parallel when several dirs are stirred so `aigit status` stays
-    // well within its plugin status timeout.
-    let mut states = state::all(&data);
-    let stirred_count = states
-        .iter()
-        .filter(|s| s.stirred.is_some() && Path::new(&s.dir).is_dir())
-        .count();
-    if stirred_count > 1 {
-        std::thread::scope(|scope| {
-            for s in &mut states {
-                if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
-                    scope.spawn(move || {
-                        refresh_stirred(s);
-                    });
-                }
-            }
-        });
+    // Read-only: event updates (`main`, conflicts, finished landings, queue
+    // alarms) are already persisted by `on-event` and hooks, so `status` never
+    // spawns per-directory refreshes.
+    let states = state::all(&data);
+    let config = OnceCell::new();
+    let get_config = || config.get_or_init(|| Config::load(&place.root));
+    let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
+    let dirs: Vec<Value> = if fast_plugin {
+        states
+            .iter()
+            .map(|s| dir_json(s, None, &get_config))
+            .collect()
     } else {
-        for s in &mut states {
-            if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
-                refresh_stirred(s);
-            }
-        }
-    }
-    let prints = footprint::of_all(&place, &states);
-    let dirs: Vec<Value> = states
-        .iter()
-        .zip(&prints)
-        .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
-        .map(|(s, f)| dir_json(s, f, &config))
-        .collect();
+        let prints = footprint::of_all(&place, &states);
+        states
+            .iter()
+            .zip(&prints)
+            .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
+            .map(|(s, f)| dir_json(s, Some(f), &get_config))
+            .collect()
+    };
     let mut all_alarms = Vec::new();
     let mut all_held = Vec::new();
     for dir in &dirs {
@@ -83,8 +75,16 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
 /// `reason` is `unconfirmed` while words wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`.
-fn held(s: &DirState, config: &Config) -> Vec<Value> {
-    let (t, wait) = (now(), config.wait);
+fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
+    if !s.words.iter().any(|w| !w.done()) {
+        return Vec::new();
+    }
+    let t = now();
+    let wait = if s.words.iter().any(|w| s.awaits(w)) {
+        config().wait
+    } else {
+        Default::default()
+    };
     // Asking notes when a wait starts: on a copy, nothing is written.
     let mut probe = s.clone();
     (0..s.words.len())
@@ -116,7 +116,7 @@ fn held(s: &DirState, config: &Config) -> Vec<Value> {
 }
 
 /// Alarms kept in the state, and those that hold now.
-fn alarms(s: &DirState, held: &[Value], config: &Config) -> Vec<Value> {
+fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) -> Vec<Value> {
     let mut out: Vec<Value> = s
         .alarms
         .iter()
@@ -134,27 +134,28 @@ fn alarms(s: &DirState, held: &[Value], config: &Config) -> Vec<Value> {
         );
     }
     // Notes wait for the agent to come near their files, however long:
-    // only todos count. Deleted worktrees cannot be refreshed, so ignore any
-    // stale `stirred` stamp on missing dirs rather than emitting phantom alarms.
-    let dir_stirred = Path::new(&s.dir).is_dir().then_some(s.stirred).flatten();
+    // only todos count.
     let oldest = held
         .iter()
         .filter(|p| p["todo"] == true)
         .filter_map(|p| p["since"].as_u64())
-        .chain(dir_stirred)
         .min();
-    let t = now();
-    if let Some(since) = oldest
-        && t.saturating_sub(since) >= config.alarm_after
-        && t.saturating_sub(s.last_hook) >= config.alarm_after
-    {
-        let text = words::alarm_waiting(t - since);
-        out.push(json!({"kind": "waiting", "text": text, "since": since}));
+    if let Some(since) = oldest {
+        let t = now();
+        let alarm_after = config().alarm_after;
+        if t.saturating_sub(since) >= alarm_after && t.saturating_sub(s.last_hook) >= alarm_after {
+            let text = words::alarm_waiting(t - since);
+            out.push(json!({"kind": "waiting", "text": text, "since": since}));
+        }
     }
     out
 }
 
-fn dir_json(s: &DirState, print: &Footprint, config: &Config) -> Value {
+fn dir_json<'a>(
+    s: &DirState,
+    print: Option<&Footprint>,
+    config: &impl Fn() -> &'a Config,
+) -> Value {
     let held = held(s, config);
     let alarms = alarms(s, &held, config);
     let conflict = s
@@ -170,6 +171,15 @@ fn dir_json(s: &DirState, print: &Footprint, config: &Config) -> Value {
         .woken
         .as_ref()
         .map(|w| json!({"at": w.at, "ok": w.ok, "why": w.why}));
+    let (read, read_error, wrote, wrote_error) = match print {
+        Some(f) => (
+            f.read.as_ref().ok(),
+            f.read.as_ref().err(),
+            f.wrote.as_ref().ok(),
+            f.wrote.as_ref().err(),
+        ),
+        None => (None, None, None, None),
+    };
     json!({
         "dir": s.dir,
         "session": s.session,
@@ -183,10 +193,10 @@ fn dir_json(s: &DirState, print: &Footprint, config: &Config) -> Value {
         "main_conflict": conflict,
         "landing": landing,
         "recovered": s.recovered,
-        "read": print.read.as_ref().ok(),
-        "read_error": print.read.as_ref().err(),
-        "wrote": print.wrote.as_ref().ok(),
-        "wrote_error": print.wrote.as_ref().err(),
+        "read": read,
+        "read_error": read_error,
+        "wrote": wrote,
+        "wrote_error": wrote_error,
     })
 }
 

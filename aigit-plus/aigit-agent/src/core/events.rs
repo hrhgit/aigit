@@ -1,15 +1,19 @@
-//! `on-event`: aigit hands over new events. They only say "worth a look":
-//! the directories they concern are marked (`stirred`), and the next hook
-//! there (or `aigit agent status`) asks aigit how things are now. Marking
-//! is written to the disk before the batch is acknowledged, and idle sessions
+//! `on-event`: aigit hands over new events. They update each concerned
+//! directory's durable state (`main`, main conflicts, finished landings,
+//! dropped-landing notes, queue alarms) and mark it `stirred` so the next
+//! hook refreshes catch-up state; `aigit agent status` reads these saved
+//! states directly instead of spawning per-directory refreshes. Idle sessions
 //! are woken afterward without holding directory state locks across I/O.
 
+use super::conflict;
 use super::look::strings;
-use super::run::{Aigit, now};
+use super::run::{Aigit, git, now};
+use super::state::{self, DirState};
+use super::timing;
 use super::word::{CORE, Word};
-use super::{state, wake, words};
+use super::{wake, words};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +22,7 @@ const DROPPED: &str = "dropped";
 
 /// The kinds of event that may change what an agent is to be told.
 const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled waiting
-    reverted closed main_advanced landings_dropped";
+    reverted closed main_advanced landings_dropped queue_alarm";
 
 /// Read the events on standard input; the exit code says whether they
 /// were taken care of.
@@ -49,14 +53,9 @@ pub fn on_event() -> i32 {
     // `stirred` or emit permanent phantom `waiting` alarms.
     prune_missing(&data);
 
-    let everyone = events.iter().any(|e| e["kind"] == "main_advanced");
-    let changes: BTreeSet<String> = events
-        .iter()
-        .filter_map(|e| e["change"].as_str().map(str::to_string))
-        .collect();
-    let dirs = concerned(&data, &cwd, everyone, &changes);
+    let (targets, change_dirs) = resolve_targets(&data, &cwd, &events);
     let mut wake_dirs = Vec::new();
-    for dir in dirs {
+    for dir in targets {
         if !Path::new(&dir).is_dir() {
             continue;
         }
@@ -64,6 +63,7 @@ pub fn on_event() -> i32 {
             return 1;
         };
         locked.state.stirred.get_or_insert(now());
+        apply_events(&mut locked.state, &dir, &events, &change_dirs);
         if wake::may_wake(&locked.state) {
             wake_dirs.push(dir);
         }
@@ -71,18 +71,211 @@ pub fn on_event() -> i32 {
             return 1;
         }
     }
-    let dropped = events.iter().filter(|e| e["kind"] == "landings_dropped");
-    let carriers = dropped.flat_map(|e| e["data"]["carriers"].as_array().into_iter().flatten());
-    for carrier in carriers {
-        if tell_dropped(&data, &cwd, carrier).is_err() {
-            return 1;
-        }
-    }
-    // Wake idle sessions after all durable marks & dropped notes are persisted,
+    // Wake idle sessions after all durable state updates are persisted,
     // outside directory locks and in parallel so slow hosts cannot starve other dirs
     // or breach `aigit.eventTimeout`.
     wake_all(&data, &wake_dirs);
     0
+}
+
+/// Apply all events in `events` relevant to `dir` in order, skipping any
+/// already applied (`seq <= state.event_seq`).
+fn apply_events(
+    state: &mut DirState,
+    dir: &str,
+    events: &[Value],
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+) {
+    let mut max_seq = state.event_seq;
+    for ev in events {
+        let seq = ev["seq"].as_i64().unwrap_or(0);
+        if seq > 0 && seq <= state.event_seq {
+            continue;
+        }
+        if seq > max_seq {
+            max_seq = seq;
+        }
+        apply_one(state, dir, ev, change_dirs);
+    }
+    state.event_seq = max_seq;
+}
+
+fn apply_one(
+    state: &mut DirState,
+    dir: &str,
+    ev: &Value,
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+) {
+    let kind = ev["kind"].as_str().unwrap_or("");
+    let change = ev["change"].as_str();
+    let data = &ev["data"];
+    let entry = data["entry"].as_i64();
+    let mine = owns(state, dir, change, entry, change_dirs);
+    match kind {
+        "main_advanced" => {
+            if let Some(to) = data["to"].as_str() {
+                state.main = Some(to.to_string());
+            }
+        }
+        "reverted" => {
+            if let Some(main) = data["main"].as_str() {
+                state.main = Some(main.to_string());
+            }
+        }
+        "landed" => {
+            if let Some(main) = data["main"].as_str() {
+                state.main = Some(main.to_string());
+            }
+            if mine {
+                apply_landed(state, change, data["version"].as_str());
+            }
+        }
+        "noop" if mine => {
+            if let Some(id) = entry {
+                state.requests.retain(|r| r.entry != id);
+                state.withdraw(CORE, &timing::queue_alarm_key(id));
+            }
+        }
+        "rejected" | "canceled" if mine => {
+            if let Some(id) = entry {
+                state.withdraw(CORE, &timing::queue_alarm_key(id));
+                if let Some(pos) = state.requests.iter().position(|r| r.entry == id) {
+                    let req = state.requests.remove(pos);
+                    let reason = timing::why(data);
+                    state.put(timing::fail_word(&req, kind, &reason), false);
+                }
+            }
+        }
+        "conflict_found" if mine && data["with"].is_null() => {
+            if state.change.is_none() || state.change.as_deref() == change {
+                conflict::track_main_paths(state, strings(&data["paths"]));
+            }
+        }
+        "conflict_cleared" if mine && data["with"].is_null() => {
+            if state.change.is_none() || state.change.as_deref() == change {
+                conflict::track_main_paths(state, Vec::new());
+            }
+        }
+        "closed" => {
+            if change.is_some() && state.change.as_deref() == change {
+                conflict::track_main_paths(state, Vec::new());
+                timing::withdraw_queue_alarms(state);
+            }
+        }
+        "landings_dropped" => {
+            for carrier in data["carriers"].as_array().into_iter().flatten() {
+                let c = carrier["change"].as_str();
+                if owns(state, dir, c, None, change_dirs) {
+                    apply_dropped(state, carrier);
+                }
+            }
+        }
+        "queue_alarm" => {
+            if let (Some(c), Some(id)) = (change, entry)
+                && owns(state, dir, Some(c), Some(id), change_dirs)
+            {
+                apply_queue_alarm(state, dir, c, id, data);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_landed(state: &mut DirState, change: Option<&str>, version: Option<&str>) {
+    let mut matched = Vec::new();
+    if let Some(ver) = version {
+        state.requests.retain(|r| {
+            if r.version == ver {
+                matched.push(r.entry);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    state.withdraw(CORE, timing::LAND_FAILED);
+    if !matched.is_empty() {
+        for id in matched {
+            state.withdraw(CORE, &timing::queue_alarm_key(id));
+        }
+    } else if change.is_some() && state.change.as_deref() == change {
+        timing::withdraw_queue_alarms(state);
+    }
+}
+
+fn apply_dropped(state: &mut DirState, carrier: &Value) {
+    let (paths, commits) = (strings(&carrier["paths"]), strings(&carrier["landings"]));
+    if paths.is_empty() {
+        // A note needs files to hang on: none named, nothing to say.
+        return;
+    }
+    let text = words::dropped(&paths, &commits);
+    state.put(Word::new(CORE, DROPPED, false, paths, text), false);
+}
+
+fn apply_queue_alarm(state: &mut DirState, dir: &str, change: &str, entry: i64, data: &Value) {
+    let version = data["version"].as_str().unwrap_or("");
+    let qstate = data["state"].as_str().unwrap_or("queued");
+    let waited = data["waited"].as_i64().unwrap_or(0);
+    let ahead = data["ahead"].as_i64().unwrap_or(0);
+    let by = data["by"].as_str();
+    let message = data["message"].as_str();
+    let paths = state
+        .requests
+        .iter()
+        .find(|r| r.entry == entry && !r.files.is_empty())
+        .map(|r| r.files.clone())
+        .unwrap_or_else(|| version_files(Path::new(dir), version));
+    let text = words::queue_alarm(change, entry, waited, qstate, ahead, by, message);
+    let word = Word::new(CORE, &timing::queue_alarm_key(entry), true, paths, text);
+    state.put(word, false);
+}
+
+/// Files changed by a version commit (relative to its sole parent, its base).
+fn version_files(dir: &Path, version: &str) -> Vec<String> {
+    if version.is_empty() {
+        return Vec::new();
+    }
+    let parent = format!("{version}^");
+    let out = git(
+        dir,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &parent,
+            version,
+            "--",
+        ],
+    )
+    .unwrap_or_default();
+    let mut files: Vec<String> = out
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn owns(
+    state: &DirState,
+    dir: &str,
+    change: Option<&str>,
+    entry: Option<i64>,
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+) -> bool {
+    if let Some(c) = change {
+        if state.change.as_deref() == Some(c) {
+            return true;
+        }
+        if change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir)) {
+            return true;
+        }
+    }
+    entry.is_some_and(|id| state.requests.iter().any(|r| r.entry == id))
 }
 
 fn wake_all(data: &Path, dirs: &[String]) {
@@ -131,57 +324,90 @@ fn prune_missing(data: &Path) {
     }
 }
 
-/// Main was put back with git and the directory of a change took in what
-/// was dropped: a note hung on the files dropped, on what it carries and
-/// what to do if it does not want it.
-fn tell_dropped(data: &Path, cwd: &Path, carrier: &Value) -> Result<(), String> {
-    let Some(change) = carrier["change"].as_str() else {
-        return Ok(());
-    };
-    let (paths, commits) = (strings(&carrier["paths"]), strings(&carrier["landings"]));
-    let one = BTreeSet::from([change.to_string()]);
-    for dir in concerned(data, cwd, false, &one) {
-        let mut locked = state::lock(data, &dir)?;
-        if paths.is_empty() {
-            // A note needs files to hang on: none named, nothing to say.
-            continue;
-        }
-        let text = words::dropped(&paths, &commits);
-        locked
-            .state
-            .put(Word::new(CORE, DROPPED, false, paths.clone(), text), false);
-        locked.save(true)?;
-    }
-    Ok(())
-}
-
-/// Existing directories with an agent's state that the events concern.
-fn concerned(data: &Path, cwd: &Path, everyone: bool, changes: &BTreeSet<String>) -> Vec<String> {
-    let known: Vec<state::DirState> = state::all(data)
+/// Resolve which existing directories the batch concerns, and map each
+/// referenced change id to its known work directory(s).
+fn resolve_targets(
+    data: &Path,
+    cwd: &Path,
+    events: &[Value],
+) -> (Vec<String>, HashMap<String, BTreeSet<String>>) {
+    let known: Vec<DirState> = state::all(data)
         .into_iter()
         .filter(|s| Path::new(&s.dir).is_dir())
         .collect();
-    if everyone {
-        return known.into_iter().map(|s| s.dir).collect();
+    let known_dirs: BTreeSet<&str> = known.iter().map(|s| s.dir.as_str()).collect();
+    let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
+    for s in &known {
+        if let Some(c) = &s.change {
+            change_dirs
+                .entry(c.clone())
+                .or_default()
+                .insert(s.dir.clone());
+        }
+        for req in &s.requests {
+            entry_dirs
+                .entry(req.entry)
+                .or_default()
+                .insert(s.dir.clone());
+        }
     }
-    let mut dirs: BTreeSet<String> = known
-        .iter()
-        .filter(|s| s.change.as_ref().is_some_and(|c| changes.contains(c)))
-        .map(|s| s.dir.clone())
-        .collect();
-    // A change the state has not seen yet: ask aigit which directory it is in.
-    let seen: BTreeSet<&String> = known.iter().filter_map(|s| s.change.as_ref()).collect();
-    if changes.iter().any(|c| !seen.contains(c))
+
+    let mut changes = BTreeSet::new();
+    let mut entries = BTreeSet::new();
+    let mut everyone = false;
+    for ev in events {
+        let kind = ev["kind"].as_str().unwrap_or("");
+        if matches!(kind, "main_advanced" | "reverted") {
+            everyone = true;
+        }
+        if let Some(c) = ev["change"].as_str() {
+            changes.insert(c.to_string());
+        }
+        if let Some(id) = ev["data"]["entry"].as_i64() {
+            entries.insert(id);
+        }
+        if kind == "landings_dropped" {
+            for carrier in ev["data"]["carriers"].as_array().into_iter().flatten() {
+                if let Some(c) = carrier["change"].as_str() {
+                    changes.insert(c.to_string());
+                }
+            }
+        }
+    }
+
+    // A change no state file has seen yet: ask aigit once which directory it is in.
+    if changes.iter().any(|c| !change_dirs.contains_key(c))
         && let Ok(out) = Aigit::new(cwd).json(&["dirs"])
     {
         for d in out["dirs"].as_array().into_iter().flatten() {
             let (Some(dir), Some(change)) = (d["dir"].as_str(), d["change"].as_str()) else {
                 continue;
             };
-            if changes.contains(change) && known.iter().any(|s| s.dir == dir) {
-                dirs.insert(dir.to_string());
+            if changes.contains(change) && known_dirs.contains(dir) {
+                change_dirs
+                    .entry(change.to_string())
+                    .or_default()
+                    .insert(dir.to_string());
             }
         }
     }
-    dirs.into_iter().collect()
+
+    let targets: BTreeSet<String> = if everyone {
+        known.into_iter().map(|s| s.dir).collect()
+    } else {
+        let mut out = BTreeSet::new();
+        for c in &changes {
+            if let Some(ds) = change_dirs.get(c) {
+                out.extend(ds.iter().cloned());
+            }
+        }
+        for id in &entries {
+            if let Some(ds) = entry_dirs.get(id) {
+                out.extend(ds.iter().cloned());
+            }
+        }
+        out
+    };
+    (targets.into_iter().collect(), change_dirs)
 }

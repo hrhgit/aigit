@@ -8,7 +8,7 @@ use common::Scene;
 use common::wake::tell_cmd;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -133,12 +133,8 @@ fn claude_hook_env(
         }
     }
     let mut child = cmd.spawn().expect("spawn aigit-agent");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .unwrap();
+    let may_close_early = matches!(name, "PreToolUse" | "before-tool" | "tools/pre-execute");
+    common::write_stdin(&mut child, payload.to_string().as_bytes(), may_close_early);
     let out = child.wait_with_output().expect("wait aigit-agent");
     assert!(out.status.success(), "claude hook {name} failed: {out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
