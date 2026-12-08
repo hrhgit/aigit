@@ -160,7 +160,9 @@ fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("后台命令还在跑，这一版先不落地"), "{err}");
     assert!(scene.queue().is_empty());
-    wait_for("hold releases after unknown turn end", || !held(&scene, "a"));
+    wait_for("hold releases after unknown turn end", || {
+        !held(&scene, "a")
+    });
 
     // Restart background command and let `backgroundHold` expire on its own:
     // expiring does NOT land by itself; the next settled turn end lands.
@@ -179,10 +181,7 @@ fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
         !String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"),
         "{out:?}"
     );
-    assert_eq!(
-        scene.on_main("src/lib.rs").unwrap(),
-        "pub fn x() { 2; }\n"
-    );
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
 }
 
 #[test]

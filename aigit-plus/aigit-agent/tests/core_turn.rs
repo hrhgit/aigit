@@ -121,7 +121,14 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     scene.session_start("a", "s1");
     scene.agent(
         &dir,
-        &["tell", "--key", "t", "--todo", "--text", "aigit-test：主干坏了"],
+        &[
+            "tell",
+            "--key",
+            "t",
+            "--todo",
+            "--text",
+            "aigit-test：主干坏了",
+        ],
     );
     scene.write("a", "src/lib.rs", "pub fn x() { 42; }\n");
 

@@ -10,7 +10,7 @@
 | `Host::can_reply` 接收完整 `&HookEvent`，`TurnEnd` 增加 `can_continue` | Claude `StopFailure`、Codex `Interrupt` 和 dsh 事后的 `turn/end` 与正常 `Stop` 同属回合结束，但不能续行。回复能力必须按具体 hook 判断。 |
 | `HookEvent` 保存规范化的 `hook_name` 与可选 `subagent` | 有的宿主只在命令行参数里给 hook 名，有的把子 agent 工具调用混在父会话事件中。核心使用统一字段，无需依赖宿主原始 JSON。 |
 | 增加 `Host::noop`，主程序在解析错误或未使用事件时调用 | agy 要求 hook 输出合法 JSON 对象，`PreToolUse` 还需要 `decision`。其他宿主默认可静默退出。 |
-| `TurnEnd.settled` 改为 `Option<bool>` | `true` 表示确认无后台工作且没有错误或打断，`false` 表示有明确未完成证据，`null` 表示宿主信息不足。未知留给核心结合工具事件和工作区变化判断。 |
+| `TurnEnd.settled` 改为 `Option<bool>`，并区分 `background: Option<bool>` 与 `failed: bool` | `settled` 中 `true` 表示确认无后台工作且没有错误或打断，`false` 表示有明确未完成证据，`null` 表示宿主信息不足。`background` 单独表示宿主是否报告后台仍在运行（供核心决定是否提示并配合 `hold`），`failed` 单独表示回合因报错/上限/打断结束（只记版本，不落地、不续行）。 |
 | Codex 与 dsh 共用 `apply_patch` 路径提取 | 两家使用相同补丁头格式，共用解析可保持路径、移动两端与空补丁语义一致。 |
 
 `HookEvent::session_source()` 从原始输入读取宿主的会话启动原因。新增的 `hook_name`、`TurnEnd.can_continue` 有 serde 默认值，以便读取旧版事件日志。`settled` 序列化为 JSON `true`、`false` 或 `null`，旧事件日志中缺少该字段时按 `null` 读取。

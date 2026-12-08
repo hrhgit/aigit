@@ -29,7 +29,10 @@ pub fn build_bin(plugin_bin: &Path, package: &str, bin: &str) -> PathBuf {
     let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("没能启动 cargo build -p {package} --bin {bin}：{e}"));
-    assert!(status.success(), "cargo build -p {package} --bin {bin} 失败");
+    assert!(
+        status.success(),
+        "cargo build -p {package} --bin {bin} 失败"
+    );
     assert!(exe.is_file(), "编完之后找不到 {bin}：{}", exe.display());
     exe
 }

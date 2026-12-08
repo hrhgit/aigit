@@ -111,7 +111,7 @@
     3. 若 `tool_response` 为对象：先看 `interrupted == true` / `is_error == true` / `isError == true` -> `Some(false)`；再看显式数值 `exit_code` 或 `metadata.exit_code` -> `Some(code == 0)`；对 `Bash` / `PowerShell` 无 `exit_code` 时，延续旧版 `missing_exit_means_success` 逻辑：仅当 `stdout` 是字符串且 `interrupted == false` 时判 `Some(true)`，否则 `None`；其余工具的常规对象响应按 `PostToolUse` 成功语义判 `Some(true)`。
     4. 若 `tool_response` 为字符串：内置工具成功时都是对象，字符串表示托管 hook 收到的失败文本 -> `Some(false)`；非内置（MCP）工具返回纯文本 -> `Some(true)`。
 - **`turn_end.continued`**：`Stop` 输入的 `stop_hook_active`（缺失按 `false`）。
-- **`turn_end.settled`**：`Stop` 的 `background_tasks` 数组非空时为 `Some(false)`、空数组时为 `Some(true)`；缺失或为 `null` 时为 `None`。`StopFailure` 为 `Some(false)`，因为该 hook 表示 API 错误结束。`session_crons`（定时任务）不阻塞 settled 判断。
+- **`turn_end.settled` / `background` / `failed`**：`Stop` 的 `background_tasks` 非空时 `background = Some(true)`、空数组时 `Some(false)`、缺失或 `null` 时 `None`。`StopFailure` 或 `Stop` 带有非空 `error`、`is_error`/`interrupted`/`aborted: true`、或异常 `stop_reason`（如 `rate_limit`、`max_tokens`、`error`）时 `failed = true`、`settled = Some(false)`；否则有后台任务为 `Some(false)`、确认无后台任务为 `Some(true)`、未知为 `None`。`session_crons`（定时任务）不阻塞判断。
 
 ---
 
