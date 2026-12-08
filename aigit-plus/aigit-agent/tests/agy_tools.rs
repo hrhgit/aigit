@@ -296,3 +296,178 @@ fn parse_post_tool_use_success_failure_and_background_result() {
     assert!(bg_tool.background);
     assert_eq!(bg_tool.ok, None);
 }
+
+/// Real `PostToolUse` payload shape captured from `agy 1.5.25` via `.agents/hooks.json`.
+fn live_agy_run_command(command: &str, result: &str) -> serde_json::Value {
+    json!({
+        "artifactDirectoryPath": "/home/user/.gemini/antigravity-cli/brain/dbd346e1-342d-4a10-8d7e-8a5da8d8fe73",
+        "conversationId": "dbd346e1-342d-4a10-8d7e-8a5da8d8fe73",
+        "cwd": "/tmp/agy-capture-h12",
+        "error": "",
+        "hookEventName": "PostToolUse",
+        "lastUserInput": "Run checks",
+        "modelName": "gemini-4-neon-high",
+        "result": result,
+        "rootConversationId": "dbd346e1-342d-4a10-8d7e-8a5da8d8fe73",
+        "stepIdx": 2,
+        "toolCall": {
+            "args": {
+                "CommandLine": command,
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run shell command"
+            },
+            "id": "call_14894748126757220729",
+            "name": "run_command"
+        },
+        "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/dbd346e1-342d-4a10-8d7e-8a5da8d8fe73/.system_generated/logs/transcript_full.jsonl",
+        "workspacePaths": ["/tmp/agy-capture-h12"]
+    })
+}
+
+#[test]
+fn parse_post_tool_use_run_command_multiline_headers_and_body() {
+    let host = Agy;
+
+    // 1. Live agy 1.5.25 exit 0 whose stdout mentions "background task" -> ok=Some(true), not background.
+    let ok_with_bg_stdout = live_agy_run_command(
+        "echo \"background task mentioned in stdout\"",
+        "Command exited with code 0.\n\nCommand output:\nbackground task mentioned in stdout\r\n",
+    );
+    let tool = host
+        .parse(None, &ok_with_bg_stdout)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(true));
+    assert!(!tool.background);
+
+    // 2. Live agy 1.5.25 exit 101 (note: error is "") -> ok=Some(false), not background.
+    let fail_live = live_agy_run_command(
+        "sh -c \"echo failing; exit 101\"",
+        "Command exited with code 101.\n\nCommand output:\nfailing\r\n",
+    );
+    let tool = host.parse(None, &fail_live).unwrap().unwrap().tool.unwrap();
+    assert_eq!(tool.ok, Some(false));
+    assert!(!tool.background);
+
+    // 3. Live agy 1.5.25 Duration header prefix: exit 0 and exit 101 with "background task" in stdout.
+    let duration_ok = live_agy_run_command(
+        "sleep 3",
+        "Duration: 3s\nCommand exited with code 0.\n\nNo output from the command.",
+    );
+    let tool = host
+        .parse(None, &duration_ok)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(true));
+    assert!(!tool.background);
+
+    let duration_fail_bg_stdout = live_agy_run_command(
+        "cargo test",
+        "Duration: 2s\nCommand exited with code 101.\n\nCommand output:\nbackground task in stdout\r\n",
+    );
+    let tool = host
+        .parse(None, &duration_fail_bg_stdout)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(false));
+    assert!(!tool.background);
+
+    // 4. Multi-line header with Created At / Completed At / truncation notice:
+    //    exit 0 -> Some(true), exit 101 / -1 -> Some(false), stdout "background task" -> not background.
+    let timestamps_ok = live_agy_run_command(
+        "cargo test",
+        "Created At: 2026-12-07T16:26:08-08:00\nCompleted At: 2026-12-07T16:26:09-08:00\nOutput truncated to last 200 lines.\nCommand exited with code 0.\n\nCommand output:\nrunning in the background task test\r\n",
+    );
+    let tool = host
+        .parse(None, &timestamps_ok)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(true));
+    assert!(!tool.background);
+
+    let timestamps_fail = live_agy_run_command(
+        "cargo test",
+        "Created At: 2026-12-07T16:26:08-08:00\nCompleted At: 2026-12-07T16:26:09-08:00\nCommand exited with code 101.\nOutput truncated.\n\nCommand output:\ntest failed\r\n",
+    );
+    let tool = host
+        .parse(None, &timestamps_fail)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(false));
+    assert!(!tool.background);
+
+    let neg_exit = live_agy_run_command(
+        "cargo test",
+        "Created At: 2026-12-07T16:26:08-08:00\nCompleted At: 2026-12-07T16:26:09-08:00\nCommand exited with code -1.\n\nCommand output:\nkilled\r\n",
+    );
+    let tool = host.parse(None, &neg_exit).unwrap().unwrap().tool.unwrap();
+    assert_eq!(tool.ok, Some(false));
+    assert!(!tool.background);
+
+    // 5. Unparseable exit code in header (even if stdout prints an exit code or "background task")
+    //    -> ok=None, background=false.
+    let unparseable = live_agy_run_command(
+        "cargo test",
+        "Created At: 2026-12-07T16:26:08-08:00\nCompleted At: 2026-12-07T16:26:09-08:00\nOutput truncated.\n\nCommand output:\nCommand exited with code 0.\nbackground task mentioned in stdout\r\n",
+    );
+    let tool = host
+        .parse(None, &unparseable)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, None);
+    assert!(!tool.background);
+
+    // Missing result on run_command must also return ok=None, not Some(true).
+    let mut missing_result = live_agy_run_command("cargo test", "");
+    missing_result.as_object_mut().unwrap().remove("result");
+    let tool = host
+        .parse(None, &missing_result)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, None);
+    assert!(!tool.background);
+
+    // 6. Real background task notice in header -> background=true, ok=None.
+    let bg_header = live_agy_run_command(
+        "cargo test",
+        "Created At: 2026-12-07T16:28:52-08:00\nCompleted At: 2026-12-07T16:28:53-08:00\nTool is running as a background task with task id: conv-1/task-1\nTask logs are available at: file:///tmp/task-1.log",
+    );
+    let tool = host.parse(None, &bg_header).unwrap().unwrap().tool.unwrap();
+    assert!(tool.background);
+    assert_eq!(tool.ok, None);
+
+    // 7. Non-run_command tool whose result mentions an exit code string is still ok=Some(true).
+    let read_payload = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "conv-read",
+        "error": "",
+        "result": "Command exited with code 101.\n",
+        "toolCall": {
+            "id": "r1",
+            "name": "read_file",
+            "args": { "Path": "tests/agy_tools.rs" }
+        }
+    });
+    let tool = host
+        .parse(None, &read_payload)
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(tool.ok, Some(true));
+    assert!(!tool.background);
+}

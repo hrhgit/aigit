@@ -91,8 +91,8 @@
   - Shell 工具 `run_command`、外部 MCP 工具（`call_mcp_tool`、`mcp_*`）、子 agent / 工作流（`invoke_subagent`、`run_workflow`、`swarm`）、`generate_image` 及其他未识别工具：返回 `None`。
 - **`command`、`background` 与 `ok`**：
   - `run_command` 从 `toolCall.args.CommandLine`（回退 `command`）提取 `tool.command`。
-  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm`（`action == "add"`）在工具前后均标 `true`；`PostToolUse` 若带 `1.5.23+` 的 `result` 且表明命令转入后台运行（尚未退出）也标 `true`。
-  - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时若 `1.5.23+` `result` 中带 `"Command exited with code <N>"` 或 `exitCode` 则按退出码是否为 `0` 判定；若 `run_command` 已转入后台（还没跑完）则填 `None`；其余为空 `error` 的完成调用填 `Some(true)`。
+  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm`（`action == "add"`）在工具前后均标 `true`；`PostToolUse` 若带 `1.5.23+` 的 `result` 且在 `Command output:` 之前的头部没有退出码、且表明命令转入后台运行（尚未退出）也标 `true`，不扫描命令输出正文。
+  - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时，对 `run_command`：若已标后台则填 `None`，否则按 `1.5.23+` `result`（对象型看 `exitCode`/`exit_code`，字符串型在 `Command output:` 之前的头部各行扫描 `"Command exited with code <N>"`，容忍 `Created At:`、`Completed At:`、`Duration:` 与截断提示行）中的退出码是否为 `0` 判定，解析不出退出码（含缺省 `result`）时返回 `None`（不默认成 `Some(true)`）；其余为空 `error` 的完成调用若无非 0 对象退出码则填 `Some(true)`。
 - **`settled`（回合真的结束）**：
   - `terminationReason == "NO_TOOL_CALL"`、`error` 为空且 `fullyIdle == true` 时为 `Some(true)`。
   - 非空且不是 `"NO_TOOL_CALL"` 的 `terminationReason`、`fullyIdle == false` 或非空 `error` 都是明确未完成证据，映射为 `Some(false)`。

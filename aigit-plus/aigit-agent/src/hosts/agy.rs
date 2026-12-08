@@ -232,8 +232,10 @@ fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) -> bool {
     }
     match obj.get("result") {
         Some(Value::String(s)) if name == "run_command" => {
-            !s.starts_with("Command exited with code ")
-                && (s.contains("running in the background") || s.contains("background task"))
+            header_exit_code(s).is_none()
+                && result_header(s).any(|line| {
+                    line.contains("running in the background") || line.contains("background task")
+                })
         }
         Some(Value::Object(rmap)) => {
             rmap.get("background").and_then(Value::as_bool) == Some(true)
@@ -250,11 +252,18 @@ fn determine_tool_ok(name: &str, obj: &Obj, background: bool) -> Option<bool> {
     if has_non_empty_error(obj) {
         return Some(false);
     }
-    if let Some(exit_ok) = result_exit_ok(obj) {
-        return Some(exit_ok);
+    if name == "run_command" {
+        return (!background).then(|| result_exit_ok(obj)).flatten();
     }
-    // A backgrounded shell command has not exited yet when PostToolUse fires.
-    (name != "run_command" || !background).then_some(true)
+    if let Some(Value::Object(rmap)) = obj.get("result")
+        && let Some(code) = rmap
+            .get("exitCode")
+            .or_else(|| rmap.get("exit_code"))
+            .and_then(Value::as_i64)
+    {
+        return Some(code == 0);
+    }
+    Some(true)
 }
 
 fn has_non_empty_error(obj: &Obj) -> bool {
@@ -266,15 +275,38 @@ fn has_non_empty_error(obj: &Obj) -> bool {
     }
 }
 
+/// Lines in a `run_command` string result before the `Command output:` body.
+fn result_header(s: &str) -> impl Iterator<Item = &str> {
+    s.lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .take_while(|line| !line.trim_start().starts_with("Command output:"))
+}
+
+fn line_exit_code(line: &str) -> Option<i64> {
+    let rest = line.trim().strip_prefix("Command exited with code ")?;
+    let digits = rest.strip_prefix('-').unwrap_or(rest);
+    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    let len = n + usize::from(rest.starts_with('-'));
+    if !rest
+        .as_bytes()
+        .get(len)
+        .is_none_or(|b| *b == b'.' || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    rest.get(..len)?.parse().ok()
+}
+
+fn header_exit_code(s: &str) -> Option<i64> {
+    result_header(s).find_map(line_exit_code)
+}
+
 fn result_exit_ok(obj: &Obj) -> Option<bool> {
     let code: i64 = match obj.get("result")? {
-        Value::String(s) => {
-            let rest = s.strip_prefix("Command exited with code ")?;
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit() && c != '-')
-                .unwrap_or(rest.len());
-            rest.get(..end)?.parse().ok()?
-        }
+        Value::String(s) => header_exit_code(s)?,
         Value::Object(rmap) => rmap
             .get("exitCode")
             .or_else(|| rmap.get("exit_code"))
