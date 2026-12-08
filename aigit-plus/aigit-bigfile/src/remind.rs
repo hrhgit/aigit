@@ -203,8 +203,21 @@ pub fn update(
         }
     }
 
-    // 需要新增、升级（grown -> crossed）或重试未送达的文件才查目录并发送。
-    let to_send: Vec<(String, &'static str, String)> = desired
+    let to_send = collect_notices_to_send(rec, desired);
+    if !to_send.is_empty() {
+        send_file_notices(repo, change, rec, to_send, dirs);
+    }
+
+    for path in gone_splits {
+        clear_split(repo, rec, &path, None);
+    }
+}
+
+fn collect_notices_to_send(
+    rec: &ChangeRec,
+    desired: BTreeMap<String, (&'static str, String)>,
+) -> Vec<(String, &'static str, String)> {
+    desired
         .into_iter()
         .filter(|(path, (kind, _))| {
             let Some(old) = rec.notices.get(path) else {
@@ -220,38 +233,41 @@ pub fn update(
             )
         })
         .map(|(path, (kind, text))| (path, kind, text))
-        .collect();
+        .collect()
+}
 
-    if !to_send.is_empty() {
-        let dir_res = resolve_dir(repo, change, rec, dirs);
-        if dir_res != Err("dir_remote") {
-            let dir_ref = dir_res.as_deref().map_err(|e| *e);
-            for (path, kind, text) in to_send {
-                let prev = rec.notices.get(&path);
-                let mut next = send_notice(
-                    repo,
-                    dir_ref,
-                    &aigit::notice_key(&path),
-                    false,
-                    vec![path.clone()],
-                    text,
-                    Some(kind),
-                );
-                if !next.sent
-                    && let Some(old) = prev
-                    && !old.sent
-                    && old.kind == next.kind
-                    && old.reason == next.reason
-                {
-                    next.since = old.since;
-                }
-                rec.notices.insert(path, next);
-            }
-        }
+fn send_file_notices(
+    repo: &Repo,
+    change: &str,
+    rec: &mut ChangeRec,
+    to_send: Vec<(String, &'static str, String)>,
+    dirs: &mut DirCache,
+) {
+    let dir_res = resolve_dir(repo, change, rec, dirs);
+    if dir_res == Err("dir_remote") {
+        return;
     }
-
-    for path in gone_splits {
-        clear_split(repo, rec, &path, None);
+    let dir_ref = dir_res.as_deref().map_err(|e| *e);
+    for (path, kind, text) in to_send {
+        let prev = rec.notices.get(&path);
+        let mut next = send_notice(
+            repo,
+            dir_ref,
+            &aigit::notice_key(&path),
+            false,
+            vec![path.clone()],
+            text,
+            Some(kind),
+        );
+        if !next.sent
+            && let Some(old) = prev
+            && !old.sent
+            && old.kind == next.kind
+            && old.reason == next.reason
+        {
+            next.since = old.since;
+        }
+        rec.notices.insert(path, next);
     }
 }
 
