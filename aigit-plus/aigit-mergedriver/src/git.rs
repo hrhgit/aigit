@@ -99,3 +99,41 @@ pub fn merge_file(
     }
     Ok((out.code, out.stdout))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn merge_file_preserves_custom_labels() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-mergedriver-git-labels-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (o, a, b) = (root.join("o"), root.join("a"), root.join("b"));
+        fs::write(&o, "top\nold\nend\n").unwrap();
+        fs::write(&a, "top\nours\nend\n").unwrap();
+        fs::write(&b, "top\ntheirs\nend\n").unwrap();
+
+        let (code, merged) = merge_file(
+            &root,
+            &a,
+            &o,
+            &b,
+            7,
+            ConflictStyle::Diff3,
+            ["MY_OURS", "MY_BASE", "MY_THEIRS"],
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        let text = String::from_utf8(merged).unwrap();
+        assert!(text.contains("<<<<<<< MY_OURS\n"), "{text}");
+        assert!(text.contains("||||||| MY_BASE\n"), "{text}");
+        assert!(text.contains(">>>>>>> MY_THEIRS\n"), "{text}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

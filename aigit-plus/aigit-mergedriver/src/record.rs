@@ -230,4 +230,164 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    fn temp_repo(tag: &str) -> (PathBuf, Repo) {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "aigit-mergedriver-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("aigit");
+        fs::create_dir_all(&data_dir).unwrap();
+        let repo = Repo {
+            common_dir: root.clone(),
+            data_dir,
+            config_error: Some("config"),
+        };
+        (root, repo)
+    }
+
+    #[test]
+    fn concurrent_append_and_read_across_rotations_stay_ordered_and_consistent() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (root, repo) = temp_repo("conc-rot");
+        // 先落一条种子记录，保证并发读在任意时刻至少能看到记录。
+        append_with_limit(
+            &repo,
+            &Record {
+                path: "seed".into(),
+                key: "seed".into(),
+                by: Some("inserts"),
+                solved: 1,
+                ..Record::default()
+            },
+            400,
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let repo_arc = Arc::new(repo);
+        std::thread::scope(|s| {
+            let mut writers = Vec::new();
+            for tid in 0..4usize {
+                let r = Arc::clone(&repo_arc);
+                writers.push(s.spawn(move || {
+                    for seq in 0..40usize {
+                        let rec = Record {
+                            path: format!("w{tid}:{seq:04}"),
+                            key: format!("{tid:04x}{seq:012x}"),
+                            by: Some("inserts"),
+                            solved: 1,
+                            ..Record::default()
+                        };
+                        append_with_limit(&r, &rec, 400).unwrap();
+                    }
+                }));
+            }
+            let mut readers = Vec::new();
+            for _ in 0..2 {
+                let r = Arc::clone(&repo_arc);
+                let d = Arc::clone(&done);
+                readers.push(s.spawn(move || {
+                    let mut reads = 0usize;
+                    while !d.load(Ordering::Acquire) || reads < 5 {
+                        let rows = read(&r).unwrap();
+                        assert!(!rows.is_empty(), "轮转并发读不得出现空快照");
+                        // 同一写线程的记录跨 log.jsonl.1 -> log.jsonl 必须严格递增，不能倒序写回旧文件。
+                        let mut last_by_writer: HashMap<usize, usize> = HashMap::new();
+                        for row in &rows {
+                            let path = row["path"].as_str().unwrap_or_default();
+                            if let Some((w, seq)) = path.split_once(':')
+                                && let Some(tid) =
+                                    w.strip_prefix('w').and_then(|n| n.parse::<usize>().ok())
+                                && let Ok(seq) = seq.parse::<usize>()
+                            {
+                                if let Some(&prev) = last_by_writer.get(&tid) {
+                                    assert!(seq > prev, "写线程 {tid} 记录倒序：{prev} -> {seq}");
+                                }
+                                last_by_writer.insert(tid, seq);
+                            }
+                        }
+                        reads += 1;
+                    }
+                }));
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            for r in readers {
+                r.join().unwrap();
+            }
+        });
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn held_log_lock_times_out_cleanly_and_read_is_side_effect_free() {
+        let (root, repo) = temp_repo("lock-busy");
+        // 未写过日志时 read 必须纯只读，不创建目录或锁文件。
+        assert!(read(&repo).unwrap().is_empty());
+        assert!(!state_dir(&repo).exists());
+
+        fs::create_dir_all(state_dir(&repo)).unwrap();
+        let lock_file = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(state_dir(&repo).join("log.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let err = append_with_limit_and_timeout(
+            &repo,
+            &Record {
+                path: "a.txt".into(),
+                key: "0001".into(),
+                ..Record::default()
+            },
+            400,
+            Duration::from_millis(30),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "busy");
+        drop(lock_file);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_rotation_preserves_existing_rotated_log_target() {
+        let (root, repo) = temp_repo("rot-keep");
+        let dir = state_dir(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        // 把 log.jsonl.1 设成非空目录，令 fs::rename 确定失败；验证不会提前删除旧目标，且追加仍成功。
+        let prev = rotated_log_path(&repo);
+        fs::create_dir_all(&prev).unwrap();
+        fs::write(prev.join("keep"), "sentinel").unwrap();
+        fs::write(log_path(&repo), "x".repeat(600)).unwrap();
+
+        append_with_limit(
+            &repo,
+            &Record {
+                path: "after.txt".into(),
+                key: "abcd".into(),
+                by: Some("inserts"),
+                solved: 1,
+                ..Record::default()
+            },
+            400,
+        )
+        .unwrap();
+        assert!(prev.join("keep").is_file(), "轮转失败不得提前删掉旧目标");
+        let content = fs::read_to_string(log_path(&repo)).unwrap();
+        assert!(content.contains("\"path\":\"after.txt\""), "{content}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
