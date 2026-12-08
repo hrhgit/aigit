@@ -13,7 +13,7 @@ use super::run::{Aigit, git, now};
 use super::state::{self, DirState};
 use super::timing::{self, Landing};
 use super::turn;
-use super::where_dir::{attach_main_checkout_warning, main_checkout_warning, where_called};
+use super::where_dir::{Target, main_checkout_warning, resolve_target};
 use super::word::agent_of;
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
@@ -39,8 +39,13 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         return Reply::Nothing;
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let Some(place) = where_called(event, cwd) else {
-        return Reply::Nothing;
+    let (place, visitor) = match resolve_target(event, cwd) {
+        Some(Target::Local(place)) => (place, false),
+        Some(Target::Visitor(place)) => (place, true),
+        Some(Target::OutsideMainWrite(warn)) => {
+            return deliver::attach_note_only(host, event, Reply::Nothing, warn);
+        }
+        None => return Reply::Nothing,
     };
     let mut call = Call {
         host,
@@ -56,8 +61,23 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             return Reply::Nothing;
         }
     };
+    if visitor {
+        call.aigit
+            .set_agent(agent_env(host, event, event.session.as_deref()));
+        let reply = visitor_after_tool(&call, &mut locked.state);
+        if let Err(e) = locked.save(false) {
+            eprintln!("aigit-agent: {e}");
+        }
+        return reply;
+    }
     seen(&mut locked.state, host, event);
-    call.aigit.set_agent(agent_env(host, event, &locked.state));
+    let session_id = locked
+        .state
+        .session
+        .id
+        .as_deref()
+        .or(event.session.as_deref());
+    call.aigit.set_agent(agent_env(host, event, session_id));
     let reply = match event.moment {
         Moment::SessionStart => session_start(&call, &mut locked.state),
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
@@ -79,7 +99,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
 /// `PostToolUse`.
 fn before_tool_background(host: &dyn Host, event: &HookEvent) {
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let Some(place) = where_called(event, cwd) else {
+    let Some(place) = cwd.and_then(|c| Place::locate(&c)) else {
         return;
     };
     let dir = place.root.to_string_lossy().into_owned();
@@ -99,9 +119,8 @@ fn before_tool_background(host: &dyn Host, event: &HookEvent) {
     hold::ensure(&place, true);
 }
 
-/// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions:
-/// host name plus the session id already known for this directory.
-fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<String> {
+/// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
+fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Option<String> {
     let vendor = if !event.host.is_empty() {
         event.host.as_str()
     } else {
@@ -114,12 +133,32 @@ fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<Str
     if !plain {
         return None;
     }
-    let session = state.session.id.as_deref().or(event.session.as_deref())?;
-    let session = session.trim();
+    let session = session?.trim();
     if session.is_empty() || session.contains(['\n', '\r', '\0']) {
         return None;
     }
     Some(format!("{vendor}/{session}"))
+}
+
+/// Cross-directory visitor write (S-01): record the written file(s) as a
+/// version in the target worktree and report active words directly hung on
+/// those files, without modifying target session state, `readlog`, or `hold`.
+fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
+    let Some(tool) = call.event.tool.as_ref() else {
+        return Reply::Nothing;
+    };
+    let step = record::after_tool(state, &call.place, &call.aigit, tool);
+    if let Some(look) = &step.look {
+        refresh(state, &call.place, &call.aigit, look);
+        conflict::peers(state, &call.aigit, look, &step.files);
+        record::observe(state, look, record::head_of(&call.place, look));
+    }
+    let wait = confirm_wait(call, state);
+    let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, wait);
+    if let Some(warn) = main_checkout_warning(call, tool) {
+        reply = deliver::attach_note_only(call.host, call.event, reply, warn);
+    }
+    reply
 }
 
 /// Note which session works here, whether it has ended, and who is above
@@ -263,7 +302,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         wait,
     );
     if let Some(warn) = main_checkout_warning(call, tool) {
-        reply = attach_main_checkout_warning(call, state, &agent, reply, warn);
+        reply = deliver::attach_or_defer_note(state, call.host, call.event, &agent, reply, warn);
     }
     record_seen(
         call,

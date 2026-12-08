@@ -63,6 +63,18 @@ pub struct Background {
     pub tool_id: Option<String>,
 }
 
+/// One-shot core note that the host could not carry at the moment it was
+/// produced (e.g. agy `PostToolUse`), delivered on that agent's next moment
+/// that can carry `Reply::Context` and cleared on turn/agent/session end (M-16).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeferredNote {
+    /// Which agent should receive this note (`""` = main agent).
+    pub agent: String,
+    /// Unformatted core note body (rendered via `words::Message`).
+    pub text: String,
+}
+
 /// Session-scoped state for one work directory. Reset in one place (`reset_for`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -115,6 +127,9 @@ pub struct Session {
     /// Files the last tool call changed (for one-step-late delivery).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub last_files: Vec<String>,
+    /// One-shot core notes deferred for hosts that cannot reply after a tool.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deferred_notes: Vec<DeferredNote>,
 }
 
 impl Session {
@@ -134,6 +149,7 @@ impl Session {
         self.seen.clear();
         self.agents.clear();
         self.last_files.clear();
+        self.deferred_notes.clear();
     }
 
     /// Clear active session state when the session ends.
@@ -146,6 +162,7 @@ impl Session {
         self.seen.clear();
         self.agents.clear();
         self.last_files.clear();
+        self.deferred_notes.clear();
     }
 
     /// Record or refresh a speculative `BeforeTool` background lease without

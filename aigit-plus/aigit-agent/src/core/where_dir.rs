@@ -1,34 +1,48 @@
-//! Resolving which work directory a hook call belongs to, and warning when a
-//! tool writes outside the session's `cwd` into the repository's `aigit.main`
-//! checkout.
+//! Resolving which work directory a hook call belongs to, separating
+//! cross-directory visitor writes from session ownership, and warning when a
+//! tool writes outside the session's worktree into the repository's
+//! `aigit.main` checkout (S-01, S-05, M-24).
 
 use super::hook::Call;
 use super::place::{self, Place};
-use super::state::DirState;
-use super::word::{CORE, Word};
 use super::words;
-use crate::contract::{HookEvent, Reply, Tool};
-use std::path::PathBuf;
+use crate::contract::{HookEvent, Moment, Tool};
+use std::path::{Path, PathBuf};
 
-/// The most paths of one call looked at to find its work directory: a
-/// search may name many, and all of them are mostly in one directory.
+/// The most write paths of one call looked at to find its work directory.
 const MAX_LOCATED: usize = 8;
 
-/// Word key for a one-shot warning queued on hosts that cannot reply on `AfterTool`.
-const MAIN_CHECKOUT_WARN_KEY: &str = "main-checkout-write";
+/// Resolved target of a hook call.
+pub enum Target {
+    /// Normal call belonging to the session's own work directory (or `cwd` absent).
+    Local(Place),
+    /// Explicit cross-directory write into another worktree (not `aigit.main`):
+    /// record version and report direct write-related words without altering the
+    /// target directory's session or readlog (S-01).
+    Visitor(Place),
+    /// The session's `cwd` is outside any aigit worktree, yet an explicit write
+    /// targeted an aigit repository's `aigit.main` checkout: warn directly
+    /// without creating a state file for the main checkout (S-05).
+    OutsideMainWrite(String),
+}
 
-/// The work directory a call is about: the one holding the files it names
-/// (a subagent may write in another directory by absolute path); the
-/// session's directory for calls that name none (shell commands), or
-/// whose files are in no directory of a repository using aigit, or when a
-/// write target falls outside `cwd` into the repository's `aigit.main` checkout.
-pub fn where_called(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Place> {
-    let named = event.tool.iter().flat_map(|t| {
-        let writes = t.writes.iter().flatten();
-        writes.chain(&t.reads).chain(&t.looks)
-    });
-    let mut tried = Vec::new();
-    for path in named.take(MAX_LOCATED) {
+/// Resolve which work directory a call acts on.
+///
+/// Only explicit write paths (`Tool::writes` on `AfterTool`) route across
+/// worktrees; read-only and search calls always stay on `event.cwd` (S-01, M-24).
+/// Main-checkout detection uses canonical path equality (`same_dir`) and caches
+/// the lookup in [`Place`] so nested worktrees (e.g. `.claude/worktrees/agent-*`)
+/// are never confused with the main checkout (S-05, M-24).
+pub fn resolve_target(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Target> {
+    let cwd_place = cwd.as_deref().and_then(Place::locate);
+    let writes = (event.moment == Moment::AfterTool)
+        .then(|| event.tool.as_ref().and_then(|t| t.writes.as_deref()))
+        .flatten()
+        .unwrap_or(&[]);
+    let mut main_cache: Option<(PathBuf, Option<(PathBuf, String)>)> = None;
+    let mut outside_main: Option<(PathBuf, String, Vec<String>)> = None;
+
+    for path in writes.iter().take(MAX_LOCATED) {
         let abs = match (&cwd, path.is_absolute()) {
             (_, true) => path.clone(),
             (Some(cwd), false) => cwd.join(path),
@@ -37,51 +51,107 @@ pub fn where_called(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Place> {
         let Some(dir) = abs.ancestors().find(|d| d.is_dir()) else {
             continue;
         };
-        if tried.iter().any(|t: &PathBuf| t == dir) {
+        let Some(mut place) = Place::locate(dir) else {
+            continue;
+        };
+        if let Some(cp) = &cwd_place
+            && place::same_dir(&place.root, &cp.root)
+        {
+            seed_if_same_repo(cp, &main_cache);
+            return Some(Target::Local(cp.clone()));
+        }
+        let mc = cached_main_checkout(&place, &mut main_cache);
+        if let Some((main_root, branch)) = mc
+            && place::same_dir(&place.root, &main_root)
+        {
+            if cwd_place.is_none()
+                && let Some(rel) = place::relative_to(&main_root, &abs)
+            {
+                let entry =
+                    outside_main.get_or_insert_with(|| (main_root.clone(), branch, Vec::new()));
+                entry.2.push(rel);
+            }
             continue;
         }
-        tried.push(dir.to_path_buf());
-        if let Some(mut place) = Place::locate(dir) {
-            // Do not hijack a session's worktree onto the main checkout when an
-            // agent writes outside its own `cwd` into `aigit.main`: stay on the
-            // session's directory so `after_tool` can warn without polluting
-            // main checkout state.
-            if let Some(cwd_dir) = &cwd
-                && !place::is_within(cwd_dir, &place.root)
-                && place
-                    .main_checkout()
-                    .is_some_and(|(main_root, _)| place::is_within(&place.root, &main_root))
-            {
-                continue;
-            }
-            // Relative paths stay relative to where the session is.
-            place.cwd = cwd.clone().unwrap_or_else(|| dir.to_path_buf());
-            return Some(place);
-        }
+        place.cwd = cwd.unwrap_or_else(|| dir.to_path_buf());
+        return Some(Target::Visitor(place));
     }
-    cwd.and_then(|cwd| Place::locate(&cwd))
+
+    if let Some(cp) = cwd_place {
+        seed_if_same_repo(&cp, &main_cache);
+        return Some(Target::Local(cp));
+    }
+    if let Some((main_root, branch, mut hit)) = outside_main
+        && !hit.is_empty()
+    {
+        hit.sort();
+        hit.dedup();
+        return Some(Target::OutsideMainWrite(words::wrote_main_checkout(
+            &main_root.to_string_lossy(),
+            &branch,
+            &hit,
+        )));
+    }
+    None
 }
 
-/// When a tool wrote to target(s) outside `event.cwd` that land inside the
-/// repository's `aigit.main` checkout, return a warning message. Zero extra
-/// git commands when all write targets stay inside `event.cwd`.
+fn cached_main_checkout(
+    place: &Place,
+    cache: &mut Option<(PathBuf, Option<(PathBuf, String)>)>,
+) -> Option<(PathBuf, String)> {
+    if let Some((common, mc)) = cache
+        && place::same_dir(&place.common, common)
+    {
+        place.seed_main_checkout(mc.clone());
+        return mc.clone();
+    }
+    let mc = place.main_checkout();
+    *cache = Some((place.common.clone(), mc.clone()));
+    mc
+}
+
+fn seed_if_same_repo(target: &Place, cache: &Option<(PathBuf, Option<(PathBuf, String)>)>) {
+    if let Some((common, mc)) = cache
+        && place::same_dir(&target.common, common)
+    {
+        target.seed_main_checkout(mc.clone());
+    }
+}
+
+/// Whether `abs` belongs directly to the worktree rooted at `root` (and NOT to
+/// a nested worktree inside `root`, such as `.claude/worktrees/agent-<id>`).
+fn belongs_to_worktree(abs: &Path, root: &Path) -> bool {
+    if !place::is_within(abs, root) {
+        return false;
+    }
+    abs.ancestors()
+        .find(|d| d.is_dir())
+        .and_then(Place::locate)
+        .is_some_and(|p| place::same_dir(&p.root, root))
+}
+
+/// When a tool wrote to target(s) outside `call.place`'s worktree that land
+/// directly inside the repository's `aigit.main` checkout, return a warning
+/// message. Runs zero `git` commands when all write targets stay in `call.place`
+/// (including subdirectory-to-sibling edits), and reuses `Place`'s cached
+/// `main_checkout` lookup when already resolved (S-05, M-24).
 pub fn main_checkout_warning(call: &Call, tool: &Tool) -> Option<String> {
-    let cwd = call.event.cwd.as_deref()?;
     let writes = tool.writes.as_deref()?;
     let outside: Vec<PathBuf> = writes
         .iter()
         .map(|p| call.place.absolute(p))
-        .filter(|abs| !place::is_within(abs, cwd))
+        .filter(|abs| !belongs_to_worktree(abs, &call.place.root))
         .collect();
     if outside.is_empty() {
         return None;
     }
     let (main_root, branch) = call.place.main_checkout()?;
-    if place::is_within(cwd, &main_root) {
+    if place::same_dir(&call.place.root, &main_root) {
         return None;
     }
     let mut hit: Vec<String> = outside
         .iter()
+        .filter(|abs| belongs_to_worktree(abs, &main_root))
         .filter_map(|abs| place::relative_to(&main_root, abs))
         .collect();
     if hit.is_empty() {
@@ -94,45 +164,4 @@ pub fn main_checkout_warning(call: &Call, tool: &Tool) -> Option<String> {
         &branch,
         &hit,
     ))
-}
-
-/// Attach a main-checkout write warning directly to `reply` when the host can
-/// carry `Context` after a tool, otherwise queue it as a one-shot due note for
-/// the next `BeforeModel` / `TurnStart` (e.g. agy).
-pub fn attach_main_checkout_warning(
-    call: &Call,
-    state: &mut DirState,
-    agent: &str,
-    reply: Reply,
-    warn: String,
-) -> Reply {
-    let formatted = format!("（aigit 附注）{warn}");
-    let can_carry = call.host.can_reply(
-        call.event,
-        &Reply::Context {
-            text: String::new(),
-        },
-    );
-    if can_carry {
-        return match reply {
-            Reply::Nothing => Reply::Context { text: formatted },
-            Reply::Context { mut text } => {
-                text.push('\n');
-                text.push_str(&formatted);
-                Reply::Context { text }
-            }
-            other => other,
-        };
-    }
-    let mut word = Word::new(
-        CORE,
-        MAIN_CHECKOUT_WARN_KEY,
-        false,
-        vec![MAIN_CHECKOUT_WARN_KEY.into()],
-        warn,
-    );
-    word.owner = Some(agent.to_string());
-    word.due.push(MAIN_CHECKOUT_WARN_KEY.into());
-    state.put(word, false);
-    reply
 }

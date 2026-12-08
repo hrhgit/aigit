@@ -1,0 +1,133 @@
+//! Turning unsaid todos into a continuation request at turn end, or picking
+//! and leasing them when waking an idle session.
+
+use super::deliver::{compose, stale_suffix};
+use super::premise::Wait;
+use super::run::now;
+use super::state::DirState;
+use crate::contract::{HookEvent, Host, Reply};
+
+/// Identity snapshot of a picked todo so it can be matched safely after
+/// releasing and re-acquiring the directory state lock around external wake I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedWord {
+    pub from: String,
+    pub key: String,
+    pub text: String,
+    pub paths: Vec<String>,
+}
+
+/// Pick the unsaid todos owned by `mine` that are not waiting for their
+/// teller to confirm them (see `premise.rs`) and not currently in-flight to a
+/// host wake call, and render them into one message. Shared by turn-end
+/// handover and waking an idle session.
+pub fn pick_todos(
+    state: &mut DirState,
+    mine: impl Fn(Option<&str>) -> bool,
+    wait: Wait,
+    at: u64,
+) -> Option<(Vec<usize>, String)> {
+    let unsaid = state.unsaid_todos(mine);
+    let picked: Vec<usize> = unsaid
+        .into_iter()
+        .filter(|&i| !state.inbox.words[i].is_waking(at) && !state.unconfirmed(i, wait, at))
+        .collect();
+    if picked.is_empty() {
+        return None;
+    }
+    let text = compose(picked.iter().map(|&i| {
+        (
+            &state.inbox.words[i],
+            [].as_slice(),
+            stale_suffix(state, &state.inbox.words[i]),
+        )
+    }))
+    .text();
+    Some((picked, text))
+}
+
+/// Snapshot the identities of words at `indices`.
+pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
+    indices
+        .iter()
+        .filter_map(|&i| state.inbox.words.get(i))
+        .map(|w| PickedWord {
+            from: w.from.clone(),
+            key: w.key.clone(),
+            text: w.text.clone(),
+            paths: w.paths.clone(),
+        })
+        .collect()
+}
+
+/// Mark `indices` as currently in-flight for an external wake call until `until`.
+pub fn mark_waking(state: &mut DirState, indices: &[usize], until: u64) {
+    for &i in indices {
+        if let Some(w) = state.inbox.words.get_mut(i) {
+            w.waking_until = Some(until);
+        }
+    }
+}
+
+/// Clear in-flight wake leases on words matching `picked`.
+pub fn clear_waking(state: &mut DirState, picked: &[PickedWord]) {
+    for item in picked {
+        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
+            w.from == item.from && w.key == item.key && w.text == item.text && w.paths == item.paths
+        }) {
+            w.waking_until = None;
+        }
+    }
+}
+
+/// Mark the picked todos as handed over and drop finished non-kept words.
+fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
+    for &i in picked {
+        state.inbox.words[i].finish(at);
+    }
+    state.tidy();
+}
+
+/// Mark todos that still match `picked` as handed over after re-locking.
+/// If a word was replaced with new text/paths or cleared meanwhile, it is left alone.
+pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
+    for item in picked {
+        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
+            w.from == item.from
+                && w.key == item.key
+                && w.text == item.text
+                && w.paths == item.paths
+                && !w.done()
+        }) {
+            w.finish(at);
+        }
+    }
+    state.tidy();
+}
+
+/// At the end of a turn: hand over, as one request to go on, the todos
+/// `mine` picks that were never said, except those waiting for their
+/// teller to confirm them (see `premise.rs`). Not when the turn was
+/// itself kept going, or the host cannot keep it going: they wait for the
+/// next end.
+pub fn hand_over(
+    state: &mut DirState,
+    host: &dyn Host,
+    event: &HookEvent,
+    mine: impl Fn(Option<&str>) -> bool,
+    wait: Wait,
+) -> Reply {
+    if event.turn_end.as_ref().is_some_and(|t| t.continued) {
+        return Reply::Nothing;
+    }
+    let at = now();
+    let Some((picked, reason)) = pick_todos(state, mine, wait, at) else {
+        return Reply::Nothing;
+    };
+    let reply = Reply::Continue { reason };
+    if !host.can_reply(event, &reply) {
+        return Reply::Nothing;
+    }
+    finish_todos(state, &picked, at);
+    reply
+}

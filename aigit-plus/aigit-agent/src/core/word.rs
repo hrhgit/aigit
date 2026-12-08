@@ -476,6 +476,7 @@ impl DirState {
             }
         }
         self.session.agents.remove(agent);
+        self.session.deferred_notes.retain(|n| n.agent != agent);
         for parent in self.session.agents.values_mut() {
             if parent == agent {
                 *parent = heir.to_string();
@@ -511,13 +512,15 @@ impl DirState {
         self.session.clear_on_end(at);
     }
 
-    /// Clear any leftover `due` / `due_tree` marks across all words (used when
-    /// a turn or session finishes so old turn-step triggers do not leak).
+    /// Clear any leftover `due` / `due_tree` marks across all words and any
+    /// deferred one-shot notes (used when a turn or session finishes so old
+    /// turn-step triggers do not leak).
     pub fn clear_due(&mut self) {
         for w in &mut self.inbox.words {
             w.due.clear();
             w.set_due_tree(None);
         }
+        self.session.deferred_notes.clear();
     }
 }
 

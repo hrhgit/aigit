@@ -9,12 +9,15 @@
 
 use super::caught_up::caught_up;
 use super::conflict;
+pub use super::handover::{
+    PickedWord, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
+};
 use super::look::Look;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
 use super::run::{Aigit, now};
-use super::state::DirState;
+use super::state::{DeferredNote, DirState};
 use super::timing;
 use super::word::{TELL, Word, path_matches};
 use super::words::{self, Message};
@@ -60,7 +63,7 @@ pub fn compose<'a>(
     message
 }
 
-fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
+pub(super) fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
     if word.stale_since().is_none() {
         return "";
     }
@@ -119,23 +122,7 @@ pub fn say_read(
             .collect();
         // Reading a file with `read_clears` (caught-up) silently clears it.
         if w.read_clears && !read.is_empty() {
-            let cleared: Vec<String> = w
-                .paths
-                .iter()
-                .filter(|target| {
-                    read.iter().any(|f| path_matches(f, target))
-                        && !changed.iter().any(|f| path_matches(f, target))
-                        && !w.told.contains(target)
-                })
-                .cloned()
-                .collect();
-            if !cleared.is_empty() {
-                let w = &mut state.inbox.words[i];
-                for p in cleared {
-                    w.told.push(p.clone());
-                    w.due.retain(|d| d != &p);
-                }
-            }
+            clear_read_paths(&mut state.inbox.words[i], read, changed);
         }
         if hit_changed.is_empty() && state.inbox.words[i].due.is_empty() {
             continue;
@@ -162,10 +149,13 @@ pub fn say_read(
         w.said.get_or_insert(at);
         said.push((i, mentioned, suffix));
     }
-    let message = compose(
+    let mut message = compose(
         said.iter()
             .map(|(i, files, suffix)| (&state.inbox.words[*i], files.as_slice(), *suffix)),
     );
+    if carry && !state.session.deferred_notes.is_empty() {
+        drain_deferred_notes(state, agent, &mut message);
+    }
     state.tidy();
     if message.is_empty() {
         return Reply::Nothing;
@@ -173,6 +163,145 @@ pub fn say_read(
     Reply::Context {
         text: message.text(),
     }
+}
+
+/// Read-only delivery for a visitor cross-directory write (S-01): report active
+/// words directly hung on `changed` files when the host can carry `Context`,
+/// without mutating target-directory session, `told`, `said`, `due`, or `owner`.
+pub fn say_visitor(
+    state: &DirState,
+    host: &dyn Host,
+    event: &HookEvent,
+    changed: &[String],
+    wait: Wait,
+) -> Reply {
+    if changed.is_empty()
+        || !host.can_reply(
+            event,
+            &Reply::Context {
+                text: String::new(),
+            },
+        )
+    {
+        return Reply::Nothing;
+    }
+    let at = now();
+    let mut matched: Vec<(&Word, Vec<String>, &'static str)> = Vec::new();
+    for w in &state.inbox.words {
+        if w.done() || w.read_clears || w.is_waking(at) || state.is_unconfirmed(w, wait, at) {
+            continue;
+        }
+        let hit: Vec<String> = w
+            .paths
+            .iter()
+            .filter(|target| {
+                changed.iter().any(|f| path_matches(f, target)) && !w.told.contains(target)
+            })
+            .cloned()
+            .collect();
+        if !hit.is_empty() {
+            matched.push((w, hit, stale_suffix(state, w)));
+        }
+    }
+    let message = compose(
+        matched
+            .iter()
+            .map(|(w, files, suffix)| (*w, files.as_slice(), *suffix)),
+    );
+    if message.is_empty() {
+        Reply::Nothing
+    } else {
+        Reply::Context {
+            text: message.text(),
+        }
+    }
+}
+
+/// Attach a one-shot core note directly to `reply` when the host can carry
+/// `Context`, otherwise drop it (used when there is no owning session to defer into).
+pub fn attach_note_only(host: &dyn Host, event: &HookEvent, reply: Reply, note: String) -> Reply {
+    if !host.can_reply(
+        event,
+        &Reply::Context {
+            text: String::new(),
+        },
+    ) {
+        return reply;
+    }
+    append_core_note(reply, &note)
+}
+
+/// Attach a one-shot core note directly to `reply` when the host can carry
+/// `Context`, otherwise queue it in `state.session.deferred_notes` for that
+/// agent's next `BeforeModel` / `TurnStart` (M-16).
+pub fn attach_or_defer_note(
+    state: &mut DirState,
+    host: &dyn Host,
+    event: &HookEvent,
+    agent: &str,
+    reply: Reply,
+    note: String,
+) -> Reply {
+    if host.can_reply(
+        event,
+        &Reply::Context {
+            text: String::new(),
+        },
+    ) {
+        return append_core_note(reply, &note);
+    }
+    let item = DeferredNote {
+        agent: agent.to_string(),
+        text: note,
+    };
+    if !state.session.deferred_notes.contains(&item) {
+        state.session.deferred_notes.push(item);
+    }
+    reply
+}
+
+fn append_core_note(reply: Reply, note: &str) -> Reply {
+    let mut msg = Message::default();
+    msg.add(false, false, note);
+    let formatted = msg.text();
+    match reply {
+        Reply::Nothing => Reply::Context { text: formatted },
+        Reply::Context { mut text } => {
+            text.push('\n');
+            text.push_str(&formatted);
+            Reply::Context { text }
+        }
+        other => other,
+    }
+}
+
+fn clear_read_paths(w: &mut Word, read: &[String], changed: &[String]) {
+    let cleared: Vec<String> = w
+        .paths
+        .iter()
+        .filter(|target| {
+            read.iter().any(|f| path_matches(f, target))
+                && !changed.iter().any(|f| path_matches(f, target))
+                && !w.told.contains(target)
+        })
+        .cloned()
+        .collect();
+    for p in cleared {
+        w.told.push(p.clone());
+        w.due.retain(|d| d != &p);
+    }
+}
+
+fn drain_deferred_notes(state: &mut DirState, agent: &str, message: &mut Message) {
+    let mut kept = Vec::new();
+    for note in std::mem::take(&mut state.session.deferred_notes) {
+        if note.agent == agent {
+            message.add(false, false, &note.text);
+        } else {
+            kept.push(note);
+        }
+    }
+    state.session.deferred_notes = kept;
 }
 
 fn queue_due(w: &mut Word, hit_changed: Vec<String>) {
@@ -195,131 +324,6 @@ fn take_due(w: &mut Word, hit_changed: Vec<String>) -> Vec<String> {
     }
     mentioned.sort();
     mentioned
-}
-
-/// Pick the unsaid todos owned by `mine` that are not waiting for their
-/// teller to confirm them (see `premise.rs`) and not currently in-flight to a
-/// host wake call, and render them into one message. Shared by turn-end
-/// handover and waking an idle session.
-pub fn pick_todos(
-    state: &mut DirState,
-    mine: impl Fn(Option<&str>) -> bool,
-    wait: Wait,
-    at: u64,
-) -> Option<(Vec<usize>, String)> {
-    let unsaid = state.unsaid_todos(mine);
-    let picked: Vec<usize> = unsaid
-        .into_iter()
-        .filter(|&i| !state.inbox.words[i].is_waking(at) && !state.unconfirmed(i, wait, at))
-        .collect();
-    if picked.is_empty() {
-        return None;
-    }
-    let text = compose(picked.iter().map(|&i| {
-        (
-            &state.inbox.words[i],
-            [].as_slice(),
-            stale_suffix(state, &state.inbox.words[i]),
-        )
-    }))
-    .text();
-    Some((picked, text))
-}
-
-/// Identity snapshot of a picked todo so it can be matched safely after
-/// releasing and re-acquiring the directory state lock around external wake I/O.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PickedWord {
-    pub from: String,
-    pub key: String,
-    pub text: String,
-    pub paths: Vec<String>,
-}
-
-/// Snapshot the identities of words at `indices`.
-pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
-    indices
-        .iter()
-        .filter_map(|&i| state.inbox.words.get(i))
-        .map(|w| PickedWord {
-            from: w.from.clone(),
-            key: w.key.clone(),
-            text: w.text.clone(),
-            paths: w.paths.clone(),
-        })
-        .collect()
-}
-
-/// Mark `indices` as currently in-flight for an external wake call until `until`.
-pub fn mark_waking(state: &mut DirState, indices: &[usize], until: u64) {
-    for &i in indices {
-        if let Some(w) = state.inbox.words.get_mut(i) {
-            w.waking_until = Some(until);
-        }
-    }
-}
-
-/// Clear in-flight wake leases on words matching `picked`.
-pub fn clear_waking(state: &mut DirState, picked: &[PickedWord]) {
-    for item in picked {
-        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
-            w.from == item.from && w.key == item.key && w.text == item.text && w.paths == item.paths
-        }) {
-            w.waking_until = None;
-        }
-    }
-}
-
-/// Mark the picked todos as handed over and drop finished non-kept words.
-pub fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
-    for &i in picked {
-        state.inbox.words[i].finish(at);
-    }
-    state.tidy();
-}
-
-/// Mark todos that still match `picked` as handed over after re-locking.
-/// If a word was replaced with new text/paths or cleared meanwhile, it is left alone.
-pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
-    for item in picked {
-        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
-            w.from == item.from
-                && w.key == item.key
-                && w.text == item.text
-                && w.paths == item.paths
-                && !w.done()
-        }) {
-            w.finish(at);
-        }
-    }
-    state.tidy();
-}
-
-/// At the end of a turn: hand over, as one request to go on, the todos
-/// `mine` picks that were never said, except those waiting for their
-/// teller to confirm them (see `premise.rs`). Not when the turn was
-/// itself kept going, or the host cannot keep it going: they wait for the
-/// next end.
-pub fn hand_over(
-    state: &mut DirState,
-    host: &dyn Host,
-    event: &HookEvent,
-    mine: impl Fn(Option<&str>) -> bool,
-    wait: Wait,
-) -> Reply {
-    if event.turn_end.as_ref().is_some_and(|t| t.continued) {
-        return Reply::Nothing;
-    }
-    let at = now();
-    let Some((picked, reason)) = pick_todos(state, mine, wait, at) else {
-        return Reply::Nothing;
-    };
-    let reply = Reply::Continue { reason };
-    if !host.can_reply(event, &reply) {
-        return Reply::Nothing;
-    }
-    finish_todos(state, &picked, at);
-    reply
 }
 
 #[cfg(test)]

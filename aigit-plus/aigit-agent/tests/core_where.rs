@@ -20,7 +20,10 @@ fn a_file_written_in_another_work_directory_is_recorded_there() {
     ));
     let b = scene.status("b");
     assert!(b["status"]["version"].is_object(), "{b}");
-    assert_eq!(scene.state("b")["session"]["last_files"], json!(["g.txt"]));
+    assert!(
+        scene.state("b")["session"]["id"].is_null(),
+        "visitor write must not hijack target directory's session"
+    );
     assert!(scene.status("a")["status"]["version"].is_null());
     // A relative path is the session's directory's.
     scene.write("a", "f.txt", "a\n");
