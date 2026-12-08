@@ -171,6 +171,13 @@ fn a_landing_that_has_begun_cannot_be_canceled() {
         assert_eq!(r.json["ok"], false, "{point}: {}", r.out);
         assert_eq!(r.json["error"], "cannot_cancel", "{point}: {}", r.out);
         assert_eq!(r.json["data"]["state"], "landing", "{point}: {}", r.out);
+        // The request's fields stay at the top, as before (only added to).
+        assert_eq!(r.json["state"], "landing", "{point}: {}", r.out);
+        assert_eq!(
+            r.json["entry"], r.json["data"]["entry"],
+            "{point}: {}",
+            r.out
+        );
         lab.ok(&lab.repo(), &["queue", "run"]);
         assert_eq!(lab.entries()[0]["state"], "landed", "{point}");
         assert_eq!(lab.main_line("f.txt", 2), "two");

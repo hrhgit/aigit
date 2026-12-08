@@ -48,8 +48,13 @@ pub(crate) fn prepare_enqueue(
         return err("empty", "主干就在这个提交上，没有要退的");
     }
     // On the line when it is the first parent of the oldest commit after it.
-    let line = store.git.log_first_parent(Some(&target), &main)?;
-    if line.first().and_then(|c| c.parent.as_deref()) != Some(target.as_str()) {
+    // One that main does not have at all is told without reading main's
+    // whole history for it.
+    let on_line = store.git.is_ancestor(&target, &main)? && {
+        let line = store.git.log_first_parent(Some(&target), &main)?;
+        line.first().and_then(|c| c.parent.as_deref()) == Some(target.as_str())
+    };
+    if !on_line {
         let at = short(&target);
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": main})));
@@ -110,8 +115,15 @@ pub(crate) fn make(
     main_tree: &str,
 ) -> Result<std::result::Result<Made, Ended>> {
     let detail = json!({"main": main, "to": back.target});
-    if !store.git.is_ancestor(&back.target, main).unwrap_or(false) {
-        return Ok(Err(("rejected", "missing", detail))); // main was rewritten past it
+    // Main was rewritten or put back with git past the commit to go back to,
+    // or past main as it was when asked: what the stretch undoes is no
+    // longer what main has. Nothing is guessed; the request goes back.
+    for end in [&back.target, &back.upto] {
+        if !store.git.is_ancestor(end, main).unwrap_or(false) {
+            let mut detail = detail;
+            detail["upto"] = json!(back.upto);
+            return Ok(Err(("rejected", "missing", detail)));
+        }
     }
     // The landings in that stretch that are still in effect.
     let mut landings = vec![];

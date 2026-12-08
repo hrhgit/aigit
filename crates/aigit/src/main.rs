@@ -251,8 +251,10 @@ fn main() {
             if !is_external {
                 if as_json {
                     let mut value = o.value;
+                    // An answer that says itself it did not do what was
+                    // asked (`queue cancel`) keeps its `ok: false`.
                     if let Some(map) = value.as_object_mut() {
-                        map.insert("ok".to_string(), json!(true));
+                        map.entry("ok").or_insert(json!(true));
                     }
                     say(&value.to_string());
                 } else if !o.text.trim().is_empty() {
@@ -690,7 +692,8 @@ fn run(
                 }
                 QueueCmd::Cancel { entry } => {
                     let r = ask(store, json!({"op": "cancel", "entry": entry}))?;
-                    told(queue_text::canceled(r)?, entry_line)
+                    let (value, text, code) = queue_text::canceled(r);
+                    Ok(Out { value, text, code })
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Words about the queue for the commands that act on one request
 //! (`queue cancel`, `queue retry`) and for the alarms `aigit status` lists.
 use crate::text::{entry_line, s, short};
-use aigit_core::error::{Error, Result};
+use aigit_core::error::Error;
 use serde_json::{Value, json};
 
 /// How many alarms of one plugin `aigit status` lists; it counts the rest.
@@ -27,13 +27,22 @@ fn not_canceled(e: &Value) -> Option<String> {
     })
 }
 
-/// The answer to `queue cancel`: the request when it is taken back; an
-/// error that says why when it is not, with the request as it is in `data`.
-pub(crate) fn canceled(e: Value) -> Result<Value> {
-    match not_canceled(&e) {
-        None => Ok(e),
-        Some(why) => Err(Error::new("cannot_cancel", why).with(e)),
+/// The answer to `queue cancel`, and the exit code: the request when it is
+/// taken back (0); when it is not (1), an error that says why, with the
+/// request as it is in `data`. The request's fields stay at the top too, as
+/// they were before this answered with an error (fields are only added),
+/// but for `message`, which says why: the request's own is in `data`.
+pub(crate) fn canceled(e: Value) -> (Value, String, i32) {
+    let Some(why) = not_canceled(&e) else {
+        let text = entry_line(&e);
+        return (e, text, 0);
+    };
+    let mut said = e.clone();
+    let refused = Error::new("cannot_cancel", why.clone()).with(e);
+    if let (Some(top), Value::Object(error)) = (said.as_object_mut(), refused.to_json()) {
+        top.extend(error);
     }
+    (said, why, 1)
 }
 
 /// The answer to `queue retry`, and its words. A request that no longer
@@ -178,10 +187,18 @@ mod tests {
 
     #[test]
     fn cancel_that_did_not_happen_is_an_error() {
-        let e = json!({"entry": 4, "state": "rejected", "detail": {"message": "冲突"}});
-        let err = canceled(e).unwrap_err();
-        assert_eq!(err.code, "cannot_cancel");
-        assert!(err.message.contains("rejected"), "{}", err.message);
-        assert!(canceled(json!({"entry": 4, "state": "canceled"})).is_ok());
+        let e = json!({"entry": 4, "state": "rejected", "message": "落 a", "detail": {"message": "冲突"}});
+        let (said, why, code) = canceled(e);
+        assert_eq!(code, 1);
+        assert_eq!(said["ok"], false);
+        assert_eq!(said["error"], "cannot_cancel");
+        assert_eq!(said["message"], why.as_str());
+        assert!(why.contains("rejected"), "{why}");
+        // The request as before, at the top and in `data`.
+        assert_eq!(said["state"], "rejected");
+        assert_eq!(said["entry"], 4);
+        assert_eq!(said["data"]["message"], "落 a");
+        let (_, _, code) = canceled(json!({"entry": 4, "state": "canceled"}));
+        assert_eq!(code, 0);
     }
 }

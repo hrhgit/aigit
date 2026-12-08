@@ -439,7 +439,7 @@ impl Version {
             },
             who,
             title: String::new(),
-            labels: Value::Null,
+            labels: json!({}),
         }
     }
 }

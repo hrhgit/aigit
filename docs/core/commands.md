@@ -10,7 +10,7 @@
 
 `aigit status [--no-plugins]` 除了工作目录本身的状态，还并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的 `aigit-<名字> status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；加 `--no-plugins` 跳过）。`--json` 的 `plugins` 数组给每个插件列 `name`、`ok`、`error`、`alarm_count`、`alarms`、`held_count`、`held`；找不到程序、超时、退出非 0 或输出不是合法 JSON 时 `ok` 为 false 并写明 `error`。`--json` 另有 `queue_alarms`：排上队超过 `aigit.queueAlarm` 还没离开队列的请求，按号排，每项有 `entry`、`change`、`version`、`state`、`enqueued`、`waited`（排了几秒）、`ahead`（前面还有几个）、`by` 和 `message`（停在一边等时，等谁、它说的原因；别的状态是 `null`），见 `merge.md` 第 4 节。给人看的输出末尾一段“警报：”，排得久的请求和插件的警报放在一起，一条一行：请求说号、改动、排了多久、卡在哪；插件每个最多列 3 条警报，各取 `text` 的第一行，多的说还有几条。没有警报不多说。
 
-`aigit queue cancel <号>` 没取消成（已经在落、已经落了、被退回了、没有要落的、号不存在）时退出码 1，`--json` 是 `ok: false`，`error` 是 `cannot_cancel`（号不存在是 `not_found`），`message` 说清原因，`data` 是请求现在的样子。已经取消了的再取消照样成功。`aigit queue retry <号>` 遇到不在等的请求不算错：退出码 0，回答是请求现在的样子，另有 `retried`（现在是不是排着或正在问）和 `message`（没重问时说为什么）。
+`aigit queue cancel <号>` 没取消成（已经在落、已经落了、被退回了、没有要落的、号不存在）时退出码 1，`--json` 是 `ok: false`，`error` 是 `cannot_cancel`（号不存在是 `not_found`），`message` 说清原因，`data` 是请求现在的样子；顶层也照旧给请求现在的各个字段（`entry`、`state`、`detail` 等，和这个回答还不是错误时一样，字段只加不改），只有 `message` 是原因，请求自己的说明在 `data.message` 里。已经取消了的再取消照样成功。`aigit queue retry <号>` 遇到不在等的请求不算错：退出码 0，回答是请求现在的样子，另有 `retried`（现在是不是排着或正在问）和 `message`（没重问时说为什么）。
 
 `aigit request` 从标准输入读一个 JSON 请求、输出 JSON 回答，是内核唯一的入口，其余命令都是它的包装。以后多机传输就是把这个请求送到另一台机器上去执行。
 

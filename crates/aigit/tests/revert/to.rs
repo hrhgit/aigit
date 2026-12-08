@@ -250,3 +250,29 @@ fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
 
     drop(go);
 }
+
+// 请求时记下的主干（`upto`）在处理时已经不在主干上了（有人用 git 把主干退到了
+// 中间）：不拿它当基础去反并，和要退到的提交不在主干上一样退回（missing）。
+#[test]
+fn a_rollback_whose_upto_is_gone_from_main_is_rejected() {
+    let lab = Lab::new("to-upto-gone");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    lab.settle();
+    let middle = lab.main();
+    land(&lab, "w2", 8, "eight");
+    lab.settle();
+    let id = ask_to(&lab, &start);
+    lab.git(&lab.repo(), &["update-ref", crate::common::MAIN, &middle]);
+    run(&lab);
+    let e = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["reason"], "missing", "{e}");
+    assert_eq!(lab.main(), middle, "main stays where it was put");
+}

@@ -25,6 +25,9 @@
 | `who` | 这次候选的三段名字（`name`、`email`、`machine`、`machine_id`、`agent`，见 `docs/core/names.md`）；落地时同 `change.who`，撤回时是发起撤回的一方 |
 | `entry` | 这次落地请求在队列里的号 |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
+| `stage` | 现在总是 `land` |
+| `tree` | 候选的树 |
+| `to`、`landings` | 只在把主干退回到某个提交时有：`to` 是要退到的提交，`landings` 是这次撤回的各次落地。这时请求不属于哪个改动：`change.id`、`version` 是空的，`labels` 是 `{}`，`base` 是请求时的主干，`who` 和 `change.who` 是发起退回的一方 |
 | `reverts` | 平常是 `null`。这次是撤回一次落地时，是被撤回的那次落地在主干上的提交；`change`、`version` 是那次落地的改动和版本，`candidate` 是把它拿走之后的主干 |
 
 回答三种之一：
