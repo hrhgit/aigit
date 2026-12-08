@@ -49,6 +49,6 @@ fn dispatch(cli: &Cli) -> Result<()> {
     } else {
         graph.query(&cli.names, &cli.paths)
     };
-    println!("{}", serde_json::to_string(&res)?);
+    aigit_plugin_kit::out::line(serde_json::to_string(&res)?);
     Ok(())
 }

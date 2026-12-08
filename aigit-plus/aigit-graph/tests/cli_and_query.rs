@@ -170,3 +170,21 @@ fn same_name_across_files_matches_all_defs_and_incremental_update_matches_full()
             .any(|r| r.path == "src/top.rs" && r.kind == RefKind::Call && r.lines == vec![4])
     );
 }
+
+#[test]
+fn output_into_closed_pipe_exits_quietly_with_141() {
+    let lab = Lab::new("closed-pipe");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = lab
+        .cmd(std::path::Path::new(common::GRAPH_BIN), &lab.repo())
+        .arg("--all")
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out.status.code(), Some(141));
+}

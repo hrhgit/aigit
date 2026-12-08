@@ -191,3 +191,27 @@ fn cli_minus_c_ignores_exported_git_dir() {
         "-C 必须指向 repo B，而非环境变量 GIT_DIR 里的 repo A：{json}"
     );
 }
+
+#[test]
+fn output_into_closed_pipe_exits_quietly_with_141() {
+    let lab = Lab::new("closed-pipe", "f.txt", BASE);
+    for args in [&["status"][..], &["status", "--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = std::process::Command::new(common::DRIVER)
+            .current_dir(lab.repo())
+            .env("HOME", &lab.root)
+            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert!(err.is_empty(), "{args:?}: {err}");
+        assert_eq!(out.status.code(), Some(141), "{args:?}");
+    }
+}
