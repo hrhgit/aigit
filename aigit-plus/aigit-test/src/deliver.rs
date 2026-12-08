@@ -9,7 +9,7 @@ use crate::Result;
 use crate::config::Config;
 use crate::git::{Repo, trailers};
 use crate::gone_store::{GoneHeld, mark_gone_alarm_held_tx};
-use crate::notify::{self, Target};
+use crate::notify::{self, ConfirmOutcome, Target};
 use crate::state::{BlockRecord, StateDb, upsert_block_tx};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,7 @@ pub fn stage_failure_delivery(
             rec.culprit_dir = Some(display_dir(&target));
             rec.told_dir = Some(target.dir.clone());
             rec.told_change = target.via.clone();
+            rec.told_mail_id = None;
             rec.clear_held();
             Some((
                 target,
@@ -123,10 +124,23 @@ pub fn flush_pending_tells(repo: &Repo, db: &StateDb, config: &Config) -> Result
         };
         match p.action.as_str() {
             "confirm" => {
-                if notify::confirm_tell(repo, &target, &p.main_commit) {
-                    delete_pending_tell(db, &p.target_dir, &p.tell_key)?;
-                } else {
-                    flush_sync(repo, db, config, &target, &p)?;
+                let prev_mail = target
+                    .via
+                    .as_ref()
+                    .and_then(|_| target_mail_id(db, &target.dir).ok().flatten());
+                match notify::confirm_tell(repo, &target, &p.main_commit, prev_mail) {
+                    ConfirmOutcome::Confirmed(mail_id) => {
+                        if let Some(id) = mail_id {
+                            set_target_mail_id(db, &target.dir, Some(id))?;
+                        }
+                        delete_pending_tell(db, &p.target_dir, &p.tell_key)?;
+                    }
+                    ConfirmOutcome::DirGone => {
+                        revert_target_to_held(repo, db, config, &target.dir, "dir_gone", &p)?;
+                    }
+                    ConfirmOutcome::NeedsResend => {
+                        flush_sync(repo, db, config, &target, &p)?;
+                    }
                 }
             }
             "sync" => flush_sync(repo, db, config, &target, &p)?,
@@ -155,7 +169,12 @@ fn flush_sync(
     }
     let joined = texts.join("\n\n---\n\n");
     match notify::send_tell(repo, target, &joined, &paths, &p.main_commit) {
-        Ok(()) => delete_pending_tell(db, &p.target_dir, &p.tell_key),
+        Ok(mail_id) => {
+            if target.via.is_some() {
+                set_target_mail_id(db, &target.dir, mail_id)?;
+            }
+            delete_pending_tell(db, &p.target_dir, &p.tell_key)
+        }
         Err(reason) if !p.new_blocks.is_empty() => {
             let tx = db.immediate_tx()?;
             for nb in &p.new_blocks {
@@ -230,10 +249,56 @@ fn revert_block_to_held(
     );
     rec.told_dir = None;
     rec.told_change = None;
+    rec.told_mail_id = None;
     rec.held_text = Some(text);
     rec.held_reason = Some(reason.to_string());
     rec.held_paths = paths;
     rec.held_since = prev_held_since.or_else(|| Some(crate::now()));
+}
+
+fn revert_target_to_held(
+    repo: &Repo,
+    db: &StateDb,
+    config: &Config,
+    target_dir: &str,
+    reason: &str,
+    p: &PendingTell,
+) -> Result<()> {
+    let blocks = db.list_blocks()?;
+    let tx = db.immediate_tx()?;
+    for mut rec in blocks {
+        if rec.state == "failing" && rec.told_dir.as_deref() == Some(target_dir) {
+            let prev_held = rec.held_since;
+            revert_block_to_held(repo, config, &mut rec, reason, prev_held);
+            upsert_block_tx(&tx, &rec)?;
+        }
+    }
+    delete_pending_tell_tx(&tx, &p.target_dir, &p.tell_key)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Last mailbox letter ID recorded across all failing blocks told to `target_dir`.
+/// Returns `None` if any failing block on `target_dir` lacks a recorded letter ID.
+fn target_mail_id(db: &StateDb, target_dir: &str) -> Result<Option<i64>> {
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT told_mail_id FROM block_state WHERE state='failing' AND told_dir=?1")?;
+    let ids: Vec<Option<i64>> = stmt
+        .query_map([target_dir], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if ids.is_empty() || ids.iter().any(Option::is_none) {
+        return Ok(None);
+    }
+    Ok(ids.into_iter().flatten().max())
+}
+
+fn set_target_mail_id(db: &StateDb, target_dir: &str, mail_id: Option<i64>) -> Result<()> {
+    db.conn().execute(
+        "UPDATE block_state SET told_mail_id=?1 WHERE state='failing' AND told_dir=?2",
+        params![mail_id, target_dir],
+    )?;
+    Ok(())
 }
 
 /// Clear any `--checking` markers sent before `run_units` failed so agent todos
@@ -250,10 +315,28 @@ pub fn release_checking_on_error(
         let rem = dir_failures(repo, db, config, &target.dir, None).ok();
         if rem.as_ref().is_some_and(|(t, _)| t.is_empty()) {
             notify::clear_tell(repo, target);
-        } else if !prev_main.is_some_and(|prev| notify::confirm_tell(repo, target, prev))
-            && let Some((texts, paths)) = rem
-        {
-            notify::release_checking(repo, target, &texts, &paths);
+            continue;
+        }
+        let prev_mail = target
+            .via
+            .as_ref()
+            .and_then(|_| target_mail_id(db, &target.dir).ok().flatten());
+        let outcome = match prev_main {
+            Some(prev) => notify::confirm_tell(repo, target, prev, prev_mail),
+            None => ConfirmOutcome::NeedsResend,
+        };
+        match outcome {
+            ConfirmOutcome::Confirmed(Some(id)) => {
+                let _ = set_target_mail_id(db, &target.dir, Some(id));
+            }
+            ConfirmOutcome::Confirmed(None) | ConfirmOutcome::DirGone => {}
+            ConfirmOutcome::NeedsResend => {
+                if let Some((texts, paths)) = rem
+                    && let Some(id) = notify::release_checking(repo, target, &texts, &paths)
+                {
+                    let _ = set_target_mail_id(db, &target.dir, Some(id));
+                }
+            }
         }
     }
 }

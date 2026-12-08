@@ -182,3 +182,147 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     );
     assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
 }
+
+/// Install a stateful mock `aigit-upstream` that assigns incrementing mail IDs
+/// on `at`, logs every `at` invocation, and serves `status --json` from `status_file`.
+fn install_stateful_upstream(
+    lab: &Lab,
+    log: &std::path::Path,
+    seq_file: &std::path::Path,
+    status_file: &std::path::Path,
+) {
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = status ]; then\n\
+           cat '{status}'\n\
+           exit 0\n\
+         fi\n\
+         n=$(cat '{seq}' 2>/dev/null || echo 0)\n\
+         n=$((n + 1))\n\
+         echo \"$n\" > '{seq}'\n\
+         printf '%d|%s' \"$n\" \"$*\" | tr '\\n' '~' >> '{log}'\n\
+         echo >> '{log}'\n\
+         printf '{{\"ok\":true,\"ran\":false,\"mail\":%d,\"machine\":\"other-machine\"}}\\n' \"$n\"\n",
+        status = status_file.display(),
+        seq = seq_file.display(),
+        log = log.display(),
+    );
+    let bin = lab.root.join("bin").join("aigit-upstream");
+    std::fs::write(&bin, script).unwrap();
+    std::process::Command::new("chmod")
+        .args(["+x"])
+        .arg(&bin)
+        .status()
+        .unwrap();
+}
+
+/// Followups #95: if a remote `--todo` mailbox letter was `aborted` (or stayed
+/// `new`/`failed`) on the other machine, the next failing round MUST resend the
+/// full `--todo --text ... --main <sha>` rather than only sending `--main`.
+/// Once `aigit upstream status --json` shows the letter finished (`done`), the
+/// following failing round switches back to lightweight `--main` confirmation.
+#[test]
+fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
+    let lab = Lab::new("find-dir-aborted-resend");
+    let log = lab.root.join("upstream.log");
+    let seq = lab.root.join("upstream.seq");
+    let status = lab.root.join("upstream-status.json");
+    std::fs::write(&status, r#"{"ok":true,"mail":[]}"#).unwrap();
+    install_stateful_upstream(&lab, &log, &seq, &status);
+
+    land_from_afar(&lab);
+    let m1 = lab.main();
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let lines1: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines1.len(), 1, "{lines1:?}");
+    assert!(lines1[0].starts_with("1|at "), "{lines1:?}");
+    assert!(
+        lines1[0].contains("--todo --text aigit-test："),
+        "{lines1:?}"
+    );
+    assert!(lines1[0].ends_with(&format!("--main {m1}")), "{lines1:?}");
+
+    // Mail #1 was picked up by the remote machine and `aborted` before finishing!
+    std::fs::write(
+        &status,
+        r#"{"ok":true,"mail":[{"id":1,"state":"aborted","result":"interrupted"}]}"#,
+    )
+    .unwrap();
+    let w2 = lab.connect("w2");
+    let m2 = lab.land_file(&w2, "b/file.txt", "unrelated-1\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let lines2: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    // Call 2 is `--checking`; Call 3 MUST be a full `--todo --text` resend, NOT bare `--main`!
+    assert_eq!(lines2.len(), 3, "{lines2:?}");
+    assert!(lines2[1].contains("--checking"), "{lines2:?}");
+    assert!(
+        lines2[2].starts_with("3|at ")
+            && lines2[2].contains("--todo --text aigit-test：")
+            && lines2[2].ends_with(&format!("--main {m2}")),
+        "aborted mail must trigger full --todo resend: {lines2:?}"
+    );
+
+    // Mail #3 is still `new` (not finished yet) -> next failing round also resends full `--todo`.
+    std::fs::write(&status, r#"{"ok":true,"mail":[{"id":3,"state":"new"}]}"#).unwrap();
+    let m3 = lab.land_file(&w2, "b/file.txt", "unrelated-2\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let lines3: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines3.len(), 5, "{lines3:?}");
+    assert!(
+        lines3[4].starts_with("5|at ")
+            && lines3[4].contains("--todo --text aigit-test：")
+            && lines3[4].ends_with(&format!("--main {m3}")),
+        "unfinished `new` mail must trigger full --todo resend: {lines3:?}"
+    );
+
+    // Now mail #5 finished `done` (absent from `undone` list) -> next round sends bare `--main`!
+    std::fs::write(&status, r#"{"ok":true,"mail":[]}"#).unwrap();
+    let m4 = lab.land_file(&w2, "b/file.txt", "unrelated-3\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let lines4: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines4.len(), 7, "{lines4:?}");
+    assert!(
+        lines4[6].starts_with("7|at ")
+            && !lines4[6].contains("--todo")
+            && !lines4[6].contains("--text")
+            && lines4[6].ends_with(&format!("--main {m4}")),
+        "confirmed done mail should use lightweight --main confirmation: {lines4:?}"
+    );
+
+    // If mail #7 (`--main`) itself reports `dir_gone`, move block to `held` (`dir_gone`)
+    // and stop sending further mailbox letters on subsequent failing rounds!
+    std::fs::write(
+        &status,
+        r#"{"ok":true,"mail":[{"id":7,"state":"dir_gone","result":"missing"}]}"#,
+    )
+    .unwrap();
+    lab.land_file(&w2, "b/file.txt", "unrelated-4\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let st = lab.test_status();
+    assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["held"][0]["reason"], "dir_gone", "{st}");
+    let count_after_gone = std::fs::read_to_string(&log).unwrap().lines().count();
+    lab.land_file(&w2, "b/file.txt", "unrelated-5\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        count_after_gone,
+        "must not keep sending mails once remote dir_gone moved block to held"
+    );
+}

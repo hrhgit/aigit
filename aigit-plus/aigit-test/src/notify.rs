@@ -238,19 +238,33 @@ fn why_not(target: &Target, told: Option<Told>) -> Result<(), &'static str> {
     }
 }
 
+/// Extract the queued mailbox letter ID when `told` went through `aigit upstream at`
+/// without running locally (`ran != true`).
+fn mail_id_of(target: &Target, told: &Told) -> Option<i64> {
+    (target.via.is_some() && told.said["ran"] != true)
+        .then(|| told.said["mail"].as_i64())
+        .flatten()
+}
+
 /// Attempt to tell the agent in `target` about the failure via `aigit agent
 /// tell`. `main`: the main commit the failure was seen on; the words hold
 /// only while main is there (`--main`, see `docs/plus/agent/`).
-/// `Err`: why the words could not be delivered, to keep them in `aigit test status`.
+/// Returns `Ok(Some(mail_id))` when queued into `aigit-upstream`'s mailbox,
+/// `Ok(None)` when delivered locally, or `Err(reason)` to hold in `status`.
 pub fn send_tell(
     repo: &Repo,
     target: &Target,
     text: &str,
     paths: &[String],
     main: &str,
-) -> Result<(), &'static str> {
+) -> Result<Option<i64>, &'static str> {
     let args = ["--todo", "--text", text, "--main", main];
-    why_not(target, tell(repo, target, TELL_KEY, &args, paths))
+    let told = tell(repo, target, TELL_KEY, &args, paths);
+    let mail_id = told
+        .as_ref()
+        .filter(|t| t.ok)
+        .and_then(|t| mail_id_of(target, t));
+    why_not(target, told).map(|()| mail_id)
 }
 
 /// Key under which `tests_gone` non-todo notes are stored for `block_name`.
@@ -320,33 +334,119 @@ pub fn mark_checking(repo: &Repo, target: &Target) {
     tell(repo, target, TELL_KEY, &["--checking"], &[]);
 }
 
+/// Status of a previously queued `aigit-upstream` mailbox letter as reported
+/// by `aigit upstream status --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailState {
+    /// No longer in `status.mail` (finished `done`), or explicitly marked `done`.
+    Done,
+    /// Still `new`, `aborted`, or `failed`, or `aigit upstream status` unavailable.
+    NotDone,
+    /// Remote machine reported the target directory is gone (`dir_gone`).
+    DirGone,
+}
+
+/// Outcome of confirming previously delivered failure words for `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    /// Confirmed (`Some(mail_id)` when a new remote mailbox letter was queued).
+    Confirmed(Option<i64>),
+    /// Could not confirm (lost locally, or previous remote letter did not finish `done`).
+    NeedsResend,
+    /// Remote machine reported the target directory no longer exists (`dir_gone`).
+    DirGone,
+}
+
+/// Query `aigit upstream status --json` to verify whether mailbox letter `mail_id`
+/// finished running (`done`) on the remote machine.
+pub fn check_mail(repo: &Repo, mail_id: i64) -> MailState {
+    let Some(out) = aigit::run(&repo.common_dir, &["upstream", "status", "--json"], None) else {
+        return MailState::NotDone;
+    };
+    if !out.status.success() {
+        return MailState::NotDone;
+    }
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if said["ok"] != true {
+        return MailState::NotDone;
+    }
+    let Some(mails) = said["mail"].as_array() else {
+        return MailState::NotDone;
+    };
+    match mails.iter().find(|m| m["id"].as_i64() == Some(mail_id)) {
+        Some(m) => match m["state"].as_str() {
+            Some("done") => MailState::Done,
+            Some("dir_gone") => MailState::DirGone,
+            _ => MailState::NotDone,
+        },
+        None => MailState::Done,
+    }
+}
+
 /// Clear a pending `--checking` state without asserting that an untested main
 /// commit still fails (fallback when `confirm_tell` on the prior main fails,
-/// e.g. after history rewrite).
-pub fn release_checking(repo: &Repo, target: &Target, texts: &[String], paths: &[String]) {
+/// e.g. after history rewrite). Returns the queued mailbox ID if remote.
+pub fn release_checking(
+    repo: &Repo,
+    target: &Target,
+    texts: &[String],
+    paths: &[String],
+) -> Option<i64> {
     if texts.is_empty() {
         tell(repo, target, TELL_KEY, &["--clear"], &[]);
+        None
     } else {
         let joined = texts.join("\n\n---\n\n");
-        let _ = tell(
+        let told = tell(
             repo,
             target,
             TELL_KEY,
             &["--todo", "--text", &joined],
             paths,
         );
+        told.filter(|t| t.ok).and_then(|t| mail_id_of(target, &t))
     }
 }
 
 /// The failures told to `target` still hold on `main` (`tell --main` with no
-/// text: the words stay as they were). Whether the agent had them to
-/// confirm; when not (lost, or no `aigit-agent`), the caller tells again.
-/// Through the mailbox the answer only comes later, so a letter put in the
-/// mailbox counts as confirmed (words lost over there stay lost).
-pub fn confirm_tell(repo: &Repo, target: &Target, main: &str) -> bool {
-    tell(repo, target, TELL_KEY, &["--main", main], &[]).is_some_and(|t| {
-        t.ok && (t.said["confirmed"] == true || (target.via.is_some() && t.said["mail"].is_i64()))
-    })
+/// text: the words stay as they were).
+///
+/// For remote mailbox targets (`target.via.is_some()`), first verifies via
+/// `aigit upstream status --json` that `prev_mail` actually finished (`done`)
+/// on the remote machine; if it is still `new`, `aborted`, or `failed` (or
+/// unknown), returns `NeedsResend` so the caller resends the full `--todo`.
+pub fn confirm_tell(
+    repo: &Repo,
+    target: &Target,
+    main: &str,
+    prev_mail: Option<i64>,
+) -> ConfirmOutcome {
+    if target.via.is_some() {
+        let Some(mail_id) = prev_mail else {
+            return ConfirmOutcome::NeedsResend;
+        };
+        match check_mail(repo, mail_id) {
+            MailState::Done => {}
+            MailState::DirGone => return ConfirmOutcome::DirGone,
+            MailState::NotDone => return ConfirmOutcome::NeedsResend,
+        }
+    }
+    let Some(t) = tell(repo, target, TELL_KEY, &["--main", main], &[]) else {
+        return ConfirmOutcome::NeedsResend;
+    };
+    if !t.ok {
+        return ConfirmOutcome::NeedsResend;
+    }
+    if target.via.is_some() && t.said["ran"] != true {
+        match t.said["mail"].as_i64() {
+            Some(id) => ConfirmOutcome::Confirmed(Some(id)),
+            None => ConfirmOutcome::NeedsResend,
+        }
+    } else if t.said["confirmed"] == true {
+        ConfirmOutcome::Confirmed(None)
+    } else {
+        ConfirmOutcome::NeedsResend
+    }
 }
 
 /// How a failing or flaky block reads in a note or `status`:

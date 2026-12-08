@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS block_state (
     report_error_since INTEGER,
     told_change TEXT,
     failed_files TEXT NOT NULL DEFAULT '[]',
-    cases_commit TEXT
+    cases_commit TEXT,
+    told_mail_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
@@ -168,6 +169,7 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ("block_state", "told_change", "TEXT"),
         ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "cases_commit", "TEXT"),
+        ("block_state", "told_mail_id", "INTEGER"),
         ("cache", "report_error", "TEXT"),
         ("cache", "report_cases", "TEXT"),
         ("gone_alarms", "held_text", "TEXT"),

@@ -21,7 +21,8 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
-    failed_tests, report_error, report_error_since, told_change, failed_files, cases_commit";
+    failed_tests, report_error, report_error_since, told_change, failed_files, cases_commit, \
+    told_mail_id";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -118,6 +119,9 @@ pub struct BlockRecord {
     pub failed_files: Vec<String>,
     /// Main commit whose JUnit report last synced `test_cases` for this block.
     pub cases_commit: Option<String>,
+    /// Last `aigit-upstream` mailbox letter ID sent for this block's remote `--todo`
+    /// or `--main` confirmation (`None` for local targets or before first mailbox send).
+    pub told_mail_id: Option<i64>,
 }
 
 impl BlockRecord {
@@ -379,7 +383,7 @@ pub(crate) fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Resul
 }
 
 pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<()> {
-    let marks = (1..=28)
+    let marks = (1..=29)
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -415,6 +419,7 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
             b.told_change,
             serde_json::to_string(&b.failed_files)?,
             b.cases_commit,
+            b.told_mail_id,
         ],
     )?;
     Ok(())
@@ -453,6 +458,7 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         told_change: r.get(25)?,
         failed_files: serde_json::from_str(&raw_files).unwrap_or_default(),
         cases_commit: r.get(27)?,
+        told_mail_id: r.get(28)?,
     })
 }
 
