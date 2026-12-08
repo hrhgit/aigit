@@ -24,7 +24,7 @@
 | `publish-path.md` | 发布只看指定路径 |
 | `plugins.md` | 加了插件之后 |
 | `per-step.md` | 每一步的开销 |
-| `graph.md` | 依赖图建图与增量更新（`aigit-graph`） |
-| `readfs.md` | 读文件记录层（`aigit-readfs`） |
 | `write-tree.md` | 索引的树在进程里写 |
 | `queue.md` | 一批落地时冲突在锁外算一次 |
+
+aigit-plus 插件的实测在 `../../plus/performance/`（`graph.md`、`readfs.md`）。
