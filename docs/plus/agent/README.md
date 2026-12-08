@@ -25,7 +25,7 @@
 | 写文件之后 | 20–23 ms（原来 65–68 ms） | 47–53 ms（原来 87–90 ms） | 23–49 ms（原来 70–87 ms） |
 | 只读工具之后 | 6 ms（原来 8 ms） | 6 ms（原来 8 ms） | 7 ms（原来 9–10 ms） |
 
-上表是同一天新旧两个版本交替各跑两遍。写文件之后起的进程只剩 4 个：插件、`aigit publish --path`、`git add`、`git write-tree`。插件自己不起 git：找仓库读 `.git`，HEAD 用 `publish` 回的 `head`，配置用到才读。只读工具之后不起 git（攒着文件、要数闲着的步数时读一次配置）。文件多了慢的部分是 `git add` 和 `write-tree` 本身。内核这一边省了什么见 `docs/core/performance.md` 的“每一步的开销”。
+上表是同一天新旧两个版本交替各跑两遍。写文件之后起的进程只剩 4 个：插件、`aigit publish --path`、`git add`、`git write-tree`。插件自己不起 git：找仓库读 `.git`，HEAD 用 `publish` 回的 `head`，配置用到才读。只读工具之后不起 git（攒着文件、要数闲着的步数时读一次配置）。文件多了慢的部分是 `git add` 和 `write-tree` 本身。内核这一边省了什么见 `docs/core/performance/per-step.md`。
 
 ## 什么时候落地
 

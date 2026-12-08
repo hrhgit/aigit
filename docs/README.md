@@ -19,7 +19,7 @@
 | `plugins.md` | 内核给插件开的接口，为什么这样开 |
 | `commands.md` | 命令 |
 | `platforms.md` | 能在各种系统上用 |
-| `performance.md` | 速度 |
+| `performance/` | 速度；`README.md` 是初测和索引，各次实测按主题各一篇 |
 | `acceptance.md` | 必须处理的情况（验收测试，测试里按编号引用） |
 | `testing.md` | 测试分级、运行方式和编写约定 |
 | `not-doing.md` | 现在不做的 |
@@ -28,7 +28,14 @@
 
 | 篇 | 讲什么 |
 |---|---|
-| `README.md` | 写一个插件：落地前被问、有事件时被告诉、写给 `status` 看的话、当命令用、环境、Windows |
+| `README.md` | 插件是什么、四种来往总表、最小例子和各篇索引 |
+| `pre-land.md` | 落地前被问：`pre-land` |
+| `on-event.md` | 有事件时被告诉：`on-event`，事件表和规则 |
+| `status.md` | 写给 `status` 看的话、看插件的情况 |
+| `commands.md` | 当命令用、自己去查和做 |
+| `conventions.md` | 插件的约定 |
+| `environment.md` | 环境和 Windows |
+| `example-tell.md` | 一个完整的例子：`aigit-tell` |
 | `examples/aigit-tell` | 一个能用的小插件 |
 
 ## aigit-plus：`plus/`

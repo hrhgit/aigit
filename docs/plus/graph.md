@@ -73,5 +73,5 @@ aigit graph [-C <目录>] [--commit <提交>] [--name <名字>...] [--path <路�
 2. 缓存文件截断、损坏、解析器版本变了：重算，不当成“没有引用”。
 3. 解析不了的文件：测试分块整套跑，交叉检查按文本查（交叉检查这一半在 `aigit-crosscheck/tests/graph_names.rs`）。
 4. 一个改动改了签名，另一个在途改动按旧签名新写了调用：两边各收到话，挂在对的文件上；改签名的一方先落地、后落地各一遍（`aigit-crosscheck/tests/signature.rs`）。
-5. 几万个文件的仓库：第一次建图要多久，之后每个改动增量算要多久，量出来写进 `../core/performance.md`。
+5. 几万个文件的仓库：第一次建图要多久，之后每个改动增量算要多久，量出来写进 `../core/performance/graph.md`。
 6. 测试在进程里建图，外面设了 `AIGIT_DIR` 也不受影响（`aigit-graph/tests/hermetic.rs`）。
