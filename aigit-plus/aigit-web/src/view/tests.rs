@@ -117,12 +117,150 @@ fn agent_status_gives_busy_idle_stuck_and_alarms_are_collected() {
     assert_eq!(v["held"][0]["text"], "请修");
     let n = |k: &str| v[k].as_array().map(Vec::len);
     assert_eq!(
-        (n("alarms"), n("held")),
-        (Some(1), Some(1)),
-        "顶层的汇总不重复收"
+        (n("alarms"), n("held"), n("decisions")),
+        (Some(1), Some(1), Some(1)),
+        "顶层的汇总不重复收，决策卡也不重复"
     );
     assert_eq!(v["decisions"][0]["kind"], "session_ended");
     assert_eq!(v["errors"][0]["what"], "test status");
+}
+
+#[test]
+fn legacy_agent_missing_idle_uses_last_hook_and_unknown_machine_is_not_local() {
+    let mut raw = Raw {
+        changes: Some(Ok(json!({"changes": [
+            {"id": R, "name": "ghost", "title": "no-dir", "state": "open", "versions": 1, "conflicts": 0, "landed": 0},
+        ]}))),
+        dirs: Some(Ok(json!({"dirs": [
+            {"dir": "/w/idle-legacy", "branch": "aigit/a", "change": null},
+            {"dir": "/w/busy-legacy", "branch": "aigit/b", "change": null},
+            {"dir": "/w/explicit-busy", "branch": "aigit/c", "change": null},
+            {"dir": "/w/explicit-idle", "branch": "aigit/d", "change": null},
+        ]}))),
+        queue: Some(Ok(json!({"entries": []}))),
+        landings: Some(Ok(json!([]))),
+        ..Default::default()
+    };
+    // 未知机器改动：dir 为 null（没有 machine）。
+    raw.shows.insert(
+        R.into(),
+        Ok(json!({
+            "change": {"id": R, "name": "ghost", "title": "no-dir", "state": "open"},
+            "dir": null,
+            "version": {"base": "base", "commit": "vr", "created": 100},
+            "conflicts": [],
+        })),
+    );
+    raw.plugins.insert(
+        "agent".into(),
+        PluginState::Ok(json!({
+            "alarms": [], "held": [],
+            "dirs": [
+                // 旧版 agent 无 idle 字段：last_hook 很久以前 -> idle
+                {"dir": "/w/idle-legacy", "session": "s1", "session_ended": null, "last_hook": 100, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
+                // 旧版 agent 无 idle 字段：last_hook 刚触发 -> busy
+                {"dir": "/w/busy-legacy", "session": "s2", "session_ended": null, "last_hook": 950, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
+                // 新版 agent 显式 idle: null -> busy（即使 last_hook 很久以前）
+                {"dir": "/w/explicit-busy", "session": "s3", "session_ended": null, "last_hook": 100, "idle": null, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
+                // 新版 agent 显式 idle: <ts> -> idle
+                {"dir": "/w/explicit-idle", "session": "s4", "session_ended": null, "last_hook": 990, "idle": 980, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
+            ]
+        })),
+    );
+
+    let v = build(&raw, 1000);
+    let machines = v["machines"].as_array().unwrap();
+    assert_eq!(
+        machines.len(),
+        2,
+        "本机和未知机器不能因 None==None 合并：{v}"
+    );
+    let local = machines.iter().find(|m| m["local"] == true).unwrap();
+    let unknown = machines.iter().find(|m| m["local"] == false).unwrap();
+    assert_eq!(unknown["machine"], Value::Null);
+    assert_eq!(unknown["dirs"].as_array().unwrap().len(), 1);
+    assert_eq!(unknown["dirs"][0]["change"], R);
+
+    let states: Vec<(&str, &str)> = local["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["dir"].as_str().unwrap(), d["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("/w/idle-legacy", "idle"),
+            ("/w/busy-legacy", "busy"),
+            ("/w/explicit-busy", "busy"),
+            ("/w/explicit-idle", "idle"),
+        ]
+    );
+
+    // 内核直接给出 machine_id 时，即使 0 个本机改动也有本机 machine id。
+    raw.machine = Some("m-from-kernel".into());
+    let v2 = build(&raw, 1000);
+    let local2 = v2["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["local"] == true)
+        .unwrap();
+    assert_eq!(local2["machine"], "m-from-kernel");
+}
+
+#[test]
+fn closed_landing_keeps_three_part_who_and_old_culprit_finds_open_fixer() {
+    let mut raw = raw();
+    let closed_id = "cccccccccccccccccccccccccccccccc";
+    let closed_who = json!({
+        "name": "alice", "email": "a@example.com",
+        "machine": "laptop", "machine_id": "m1", "agent": "claude/5f3a9b"
+    });
+    raw.landings = Some(Ok(json!([
+        {
+            "commit": "m2", "time": 9, "author": "alice", "subject": "closed landing",
+            "change": closed_id, "version": "vc", "who": closed_who, "note": null
+        },
+    ])));
+    // 较早的 culprit 落地不在最近 landings 里，但在 culprit_landings 里，且改动 A 仍开着。
+    raw.culprit_landings.insert(
+        "old-culprit".into(),
+        json!({
+            "commit": "old-culprit", "time": 2, "author": "bob", "subject": "older landing",
+            "change": A, "version": "va0", "who": Value::Null, "note": null
+        }),
+    );
+    raw.plugins.insert(
+        "test".into(),
+        PluginState::Ok(json!({
+            "ok": true, "installed": true, "configured": true,
+            "last_tested": "m2", "last_passed": null, "running": null, "untested": {"count": 0},
+            "alarms": [], "held": [],
+            "failures": [{"block": "unit", "state": "failing", "culprit": "old-culprit", "subsequent_failures": 5, "updated_at": 10}]
+        })),
+    );
+
+    let v = build(&raw, 1000);
+    let landing = &v["main"]["landings"][0];
+    assert_eq!(landing["who"]["machine"], "laptop");
+    assert_eq!(landing["who_text"], "alice@laptop/claude#5f3a");
+
+    let cl = &v["main"]["tests"]["failures"][0]["culprit_landing"];
+    assert_eq!(cl["commit"], "old-culprit");
+    assert_eq!(cl["change"]["change"], A);
+    assert_eq!(
+        cl["fixer"]["change"], A,
+        "旧回归对应的开放改动应被认出为 fixer：{v}"
+    );
+    assert!(
+        v["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["kind"] != "tests_failing"),
+        "有人在修时不该误报 tests_failing 决策：{v}"
+    );
 }
 
 #[test]

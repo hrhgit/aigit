@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, 
 -- 本机的落地请求：本机队列的号、版本，在服务器上的号和结果。
 CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
     state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL);
+-- 被本机原位换掉、要到服务器上取消的旧排队请求。
+CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
+    version TEXT NOT NULL, server_entry INTEGER);
 -- 别的机器的改动有了新的版本或关了，要拿进本机中心。
 CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
@@ -40,6 +43,15 @@ pub struct Request {
     pub state: String,
     pub server_entry: Option<i64>,
     pub reason: String,
+}
+
+/// 被本机原位换掉、要到服务器上取消的旧排队请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Superseded {
+    pub id: i64,
+    pub change: String,
+    pub version: String,
+    pub server_entry: Option<i64>,
 }
 
 pub struct State {
@@ -152,6 +164,8 @@ impl State {
     }
 
     /// 落地前程序问到的请求：新的，或者换了版本的，记成 `new`。
+    /// 换掉还在等服务器结果的旧版本时，清掉旧的 `server_entry` 并记进 `superseded`，
+    /// 下次同步到服务器上取消，免得旧版还能落地。
     pub fn ask(&self, entry: i64, change: &str, version: &str) -> Result<Request> {
         let tx = self.db.unchecked_transaction()?;
         let old = tx
@@ -165,15 +179,57 @@ impl State {
             .as_ref()
             .is_none_or(|r| r.version != version || r.change != change);
         if fresh {
+            if let Some(old) = &old
+                && matches!(old.state.as_str(), "new" | "sent")
+            {
+                tx.execute(
+                    "INSERT INTO superseded(change, version, server_entry) VALUES(?1, ?2, ?3)",
+                    params![old.change, old.version, old.server_entry],
+                )?;
+            }
             tx.execute(
-                "INSERT INTO requests(entry, change, version, state, updated) VALUES(?1, ?2, ?3, 'new', ?4)
+                "INSERT INTO requests(entry, change, version, state, server_entry, updated) VALUES(?1, ?2, ?3, 'new', NULL, ?4)
                  ON CONFLICT(entry) DO UPDATE SET change=excluded.change, version=excluded.version,
-                 state='new', reason='', updated=excluded.updated",
+                 state='new', server_entry=NULL, reason='', updated=excluded.updated",
                 params![entry, change, version, aigit_plugin_kit::now()],
             )?;
         }
         tx.commit()?;
         Ok(self.request(entry)?.expect("just written"))
+    }
+
+    pub fn note_superseded(
+        &self,
+        change: &str,
+        version: &str,
+        server_entry: Option<i64>,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO superseded(change, version, server_entry) VALUES(?1, ?2, ?3)",
+            params![change, version, server_entry],
+        )?;
+        Ok(())
+    }
+
+    pub fn superseded(&self) -> Result<Vec<Superseded>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, change, version, server_entry FROM superseded ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Superseded {
+                id: r.get(0)?,
+                change: r.get(1)?,
+                version: r.get(2)?,
+                server_entry: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn clear_superseded(&self, id: i64) -> Result<()> {
+        self.db
+            .execute("DELETE FROM superseded WHERE id=?1", [id])?;
+        Ok(())
     }
 
     /// 把请求从 `from` 改成 `to`；请求已经不在 `from`（被别的进程改了）时什么也不做。

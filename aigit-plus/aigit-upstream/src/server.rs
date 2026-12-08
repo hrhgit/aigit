@@ -92,7 +92,7 @@ impl Server {
     }
 
     /// 本机 `main` 分支上用 git 做的提交（已经推到服务器上）：并进主干。
-    /// 主干包含它时什么也不做；主干在它的历史里就直接前进；不然做一个合并
+    /// 主干包含它时什么也不做；主干在它的第一父提交线上就直接前进；不然做一个合并
     /// 提交，第一个父提交是主干，这样第一父提交线上的落地记录不变。冲突时不动。
     pub fn main_in(&self, commit: &str, machine: &str) -> Result<Value> {
         let Some(commit) = self.run.rev(commit)? else {
@@ -103,7 +103,7 @@ impl Server {
             if self.run.is_ancestor(&commit, &main)? {
                 return Ok(json!({"ok": true, "main": main, "merged": false}));
             }
-            let new = if self.run.is_ancestor(&main, &commit)? {
+            let new = if self.run.is_first_parent_ancestor(&main, &commit)? {
                 commit.clone()
             } else {
                 match self.merge_commit(&main, &commit, machine)? {

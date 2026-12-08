@@ -106,6 +106,7 @@ pub fn send_change(
     if shown["ok"] != true {
         if shown["error"] == "not_found" {
             m.state.clean("up_dirty", change)?;
+            m.state.clear_alarm(&format!("send:{change}"))?;
             return Ok(0);
         }
         crate::machine::checked(shown.clone())?;
@@ -114,8 +115,11 @@ pub fn send_change(
     // 目录在别的机器上（拿进来的改动）：不是本机的。
     if dir["gone"].is_null() {
         m.state.clean("up_dirty", change)?;
+        m.state.clear_alarm(&format!("send:{change}"))?;
         return Ok(0);
     }
+    // 过渡兼容：旧版内核 `{"op":"main"}` 未返回 `machine` 时从本机改动的 `dir.machine` 学；
+    // 确认不再兼容不返回 `main.machine` 的旧内核后可删除。
     if let Some(id) = dir["machine"].as_str()
         && m.machine_id()?.as_deref() != Some(id)
     {
@@ -180,6 +184,7 @@ pub fn send_change(
         report.closed += 1;
     }
     m.state.clean("up_dirty", change)?;
+    m.state.clear_alarm(&format!("send:{change}"))?;
     Ok(count)
 }
 
@@ -205,7 +210,10 @@ pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -
         }
         for (change, item) in chunk.iter().zip(&shown) {
             match send_change(m, link, change, item, true, report) {
-                Ok(n) => count += n,
+                Ok(n) => {
+                    m.state.clear_alarm(&format!("send:{change}"))?;
+                    count += n;
+                }
                 Err(e) if e.code == "offline" => return Err(e),
                 Err(e) => {
                     let text = format!("改动 {change} 送不上去：{}", e.message);
@@ -220,6 +228,7 @@ pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -
 
 /// 把还没送上去的落地请求送到服务器排队。请求号用本机队列的号和版本，重发不会排两次。
 pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
+    forward_cancels(m, link)?;
     let mut count = 0;
     for r in m.state.requests(&["new"])? {
         let mut report = Report::default();
@@ -301,11 +310,58 @@ fn already_asked(
     Ok(done.then_some(("landed", None)))
 }
 
-/// 本机取消了的请求：已经送上去的，服务器上也取消。
+/// 本机原位换掉的旧版本：把服务器上还在排的旧请求取消，免得旧版还能落地。
+fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    let items = m.state.superseded()?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut queue_cache: Option<Vec<Value>> = None;
+    for item in items {
+        let target = match item.server_entry {
+            Some(se) => Some(se),
+            None => {
+                if queue_cache.is_none() {
+                    let said = link.call(json!({"op": "queue"}))?;
+                    let q = crate::machine::checked(said)?;
+                    queue_cache = Some(q["entries"].as_array().cloned().unwrap_or_default());
+                }
+                queue_cache.as_ref().and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| {
+                            e["change"] == item.change.as_str()
+                                && e["version"] == item.version.as_str()
+                                && e["reverts"].is_null()
+                        })
+                        .and_then(|e| e["entry"].as_i64())
+                })
+            }
+        };
+        if let Some(se) = target {
+            let req = json!({"op": "cancel", "entry": se, "request_id": format!("up/cancel/{se}")});
+            let said = link.call(req)?;
+            if answer(&said).is_err() && said["error"] != "not_found" {
+                return report_error(&said);
+            }
+        }
+        m.state.clear_superseded(item.id)?;
+    }
+    Ok(())
+}
+
+/// 本机取消或原位换掉版本的请求：已经送上去的，服务器上也取消。
 fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     for r in m.state.requests(&["new", "sent"])? {
         let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
-        if local["state"] != "canceled" || local["version"] != r.version.as_str() {
+        if local["ok"] != true {
+            continue;
+        }
+        let canceled = local["state"] == "canceled" && local["version"] == r.version.as_str();
+        let replaced = local["version"]
+            .as_str()
+            .is_some_and(|v| v != r.version.as_str());
+        if !canceled && !replaced {
             continue;
         }
         if let Some(entry) = r.server_entry.filter(|_| r.state == "sent") {
@@ -315,16 +371,18 @@ fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
             if answer(&said).is_err() && said["error"] != "not_found" {
                 return report_error(&said);
             }
+        } else if replaced {
+            m.state.note_superseded(&r.change, &r.version, None)?;
         }
-        m.state.move_request(
-            r.entry,
-            &r.version,
-            &r.state,
-            "canceled",
-            None,
-            "本机取消了",
-        )?;
+        let why = if replaced {
+            "本机换了新版本"
+        } else {
+            "本机取消了"
+        };
+        m.state
+            .move_request(r.entry, &r.version, &r.state, "canceled", None, why)?;
     }
+    cancel_superseded(m, link)?;
     Ok(())
 }
 

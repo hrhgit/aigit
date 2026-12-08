@@ -13,7 +13,7 @@ pub fn collect(git: &Git) -> Result<Value> {
     let config = Config::load(git)?;
     let state = State::open(&git.data_dir)?;
     let run = Runner::new(&git.common_dir);
-    let alarms: Vec<Value> = state
+    let mut alarms: Vec<Value> = state
         .alarms()?
         .into_iter()
         .map(|(kind, text, since)| json!({"kind": kind, "text": text, "since": since}))
@@ -28,6 +28,27 @@ pub fn collect(git: &Git) -> Result<Value> {
         .collect();
     let mail = if git.data_dir.join("upstream").join("mail.db").is_file() {
         let list = MailBox::open(&git.data_dir)?.all()?;
+        for m in &list {
+            if matches!(m.state.as_str(), "failed" | "aborted" | "dir_gone") {
+                let text = format!(
+                    "信 {}（改动 {}，目录 {}）{}：{}",
+                    m.id,
+                    aigit_plugin_kit::short_id(&m.change),
+                    m.path,
+                    m.state,
+                    m.result
+                );
+                alarms.push(json!({
+                    "kind": format!("mail:{}:{}", m.state, m.id),
+                    "text": text,
+                    "since": m.created,
+                    "dir": m.path,
+                    "mail": m.id,
+                    "change": m.change,
+                    "state": m.state,
+                }));
+            }
+        }
         list.iter()
             .filter(|m| m.state != "done")
             .map(|m| m.to_json())
@@ -35,13 +56,20 @@ pub fn collect(git: &Git) -> Result<Value> {
     } else {
         vec![]
     };
+    let machine = match state.meta(crate::machine::MACHINE_KEY)? {
+        Some(id) if !id.is_empty() => Some(id),
+        _ => run.request(&json!({"op": "main"}))["machine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    };
     Ok(json!({
         "ok": true,
         "remote": config.remote,
         "running": daemon::running(git)?,
         "main": run.rev(MAIN_REF)?,
         "upstream_main": run.rev(crate::up::UPSTREAM_MAIN)?,
-        "machine": state.meta(crate::machine::MACHINE_KEY)?,
+        "machine": machine,
         "last_ok": state.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok()),
         "alarms": alarms,
         "requests": requests,

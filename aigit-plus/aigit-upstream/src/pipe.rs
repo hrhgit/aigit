@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub struct PipeLink {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
     next: i64,
     pushes: Vec<Value>,
@@ -80,7 +80,7 @@ impl PipeLink {
         }
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             rx,
             next: 1,
             pushes: vec![],
@@ -127,6 +127,17 @@ impl PipeLink {
 
 impl Drop for PipeLink {
     fn drop(&mut self) {
+        self.stdin.take();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -137,8 +148,12 @@ impl Link for PipeLink {
         let id = self.next;
         self.next += 1;
         req["call"] = json!(id);
-        writeln!(self.stdin, "{req}")
-            .and_then(|_| self.stdin.flush())
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| LinkError::Down("连接已关闭".into()))?;
+        writeln!(stdin, "{req}")
+            .and_then(|_| stdin.flush())
             .map_err(|e| LinkError::Down(e.to_string()))?;
         let deadline = Instant::now() + self.timeout;
         loop {

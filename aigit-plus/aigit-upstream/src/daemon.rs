@@ -99,10 +99,16 @@ pub fn stop(git: &Git) -> Result<bool> {
 fn watch_local(git: &Git) -> Receiver<()> {
     let (tx, rx) = channel();
     let run = crate::run::Runner::new(&git.common_dir);
+    let data_dir = git.data_dir.clone();
     std::thread::spawn(move || {
-        // 从现在的最后一个事件之后开始看。
-        let last = run.request(&serde_json::json!({"op": "events", "since": 0, "limit": 100000}));
-        let mut at = last["next"].as_i64().unwrap_or(0);
+        // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
+        let last = run.aigit(&["plugin", "ls", "--json"]);
+        let mut at = last["last_event"].as_i64().unwrap_or_else(|| {
+            crate::local::State::open(&data_dir)
+                .ok()
+                .and_then(|s| s.seq(crate::machine::LOCAL_SEQ).ok())
+                .unwrap_or(0)
+        });
         loop {
             let s = at.to_string();
             let since = run.aigit(&["events", "--since", &s, "--wait", "30", "--json"]);
@@ -119,6 +125,15 @@ fn watch_local(git: &Git) -> Receiver<()> {
         }
     });
     rx
+}
+
+enum LoopEnd {
+    /// 配置改了，立刻按新配置重连。
+    Reconnect,
+    /// 连不上或断线，按断网记时并退避重连。
+    Offline,
+    /// 协议不匹配等错误，断开连接并退避重连，但不误算作断网。
+    Backoff,
 }
 
 /// 本机服务的主循环（`_daemon`）。拿不到锁（已经有一个在跑）就退出。
@@ -142,18 +157,21 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
             return Ok(()); // 上游拿掉了
         }
         match PipeLink::connect(git, &config) {
-            Ok(mut link) => {
-                if connected(
-                    &mut machine,
-                    &mut link,
-                    &config,
-                    &local,
-                    clock,
-                    &mut backoff,
-                ) {
+            Ok(mut link) => match connected(
+                &mut machine,
+                &mut link,
+                &config,
+                &local,
+                clock,
+                &mut backoff,
+            ) {
+                LoopEnd::Reconnect => continue,
+                LoopEnd::Backoff => {
+                    clock.sleep(backoff.wait());
                     continue;
                 }
-            }
+                LoopEnd::Offline => {}
+            },
             Err(e) => eprintln!("aigit-upstream：连不上服务器：{}", e.message),
         }
         offline(&machine, &config, clock)?;
@@ -161,7 +179,7 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
     }
 }
 
-/// 连着的时候：同步一次，等事，再同步。断了返回 `false`；配置变了要重连返回 `true`。
+/// 连着的时候：同步一次，等事，再同步。
 fn connected(
     machine: &mut Machine,
     link: &mut PipeLink,
@@ -169,10 +187,10 @@ fn connected(
     local: &Receiver<()>,
     clock: &dyn Clock,
     backoff: &mut Backoff,
-) -> bool {
+) -> LoopEnd {
     loop {
         if !machine.git.data_dir.is_dir() {
-            return false;
+            return LoopEnd::Offline;
         }
         match machine.pass(link) {
             Ok(_) => {
@@ -181,11 +199,24 @@ fn connected(
             }
             Err(e) if e.code == "offline" => {
                 eprintln!("aigit-upstream：{}", e.message);
-                return false;
+                return LoopEnd::Offline;
+            }
+            Err(e) if e.code == "protocol" => {
+                let _ = machine.state.alarm("protocol", &e.message, clock.unix());
+                eprintln!("aigit-upstream：{}", e.message);
+                return LoopEnd::Backoff;
             }
             Err(e) => {
+                let _ = machine.state.alarm("sync", &e.message, clock.unix());
                 eprintln!("aigit-upstream：同步出错：{}", e.message);
                 clock.sleep(backoff.wait());
+                if Config::load(&machine.git)
+                    .map(|c| c.remote != config.remote)
+                    .unwrap_or(true)
+                {
+                    return LoopEnd::Reconnect;
+                }
+                continue;
             }
         }
         // 等服务器推下来的、本机的事件，或者半分钟（顺便看看连接还在不在）。
@@ -200,7 +231,7 @@ fn connected(
             match link.wait_push(Duration::from_millis(100)) {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(_) => return false,
+                Err(_) => return LoopEnd::Offline,
             }
             waited += Duration::from_millis(100);
             if waited >= Duration::from_secs(30) || !machine.git.data_dir.is_dir() {
@@ -214,7 +245,7 @@ fn connected(
             .map(|c| c.remote != config.remote)
             .unwrap_or(true)
         {
-            return true;
+            return LoopEnd::Reconnect;
         }
     }
 }

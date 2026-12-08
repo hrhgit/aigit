@@ -58,7 +58,7 @@
 
 每个仓库一个服务，照 `upstream.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。地址、进程号、口令写在 `web/server.json`，日志在 `web/server.log`。服务没在跑时 `on-event` 什么也不做，不替人起服务：总览是看的时候才要。
 
-服务在 `start` 时所在的工作目录里跑命令（`aigit agent status` 要在工作目录里跑；不在工作目录里就用 git 公共目录）。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
+服务锚定在稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库）里跑命令，不绑在可删除的附属工作目录上。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
 
 ### 配置
 
@@ -70,11 +70,11 @@
 
 ### 拿数据和推送
 
-- 一个线程负责拿数据：`on-event` 敲门（`POST /api/poke`）或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推。一阵连着来的事件等 150 毫秒合成一次。
-- 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
+- 一个线程负责拿数据：有页面连着时，`on-event` 敲门（`POST /api/poke`）或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次。
+- 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
 - 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里版本数、冲突数、落地数都没变、也没有新事件提到它时用上次的，不重跑。
-- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver` 里 PATH 上有程序的，几个一起问。PATH 上没有、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
-- 页面用 SSE 连着 `GET /api/stream`。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
+- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`、`upstream` 里 PATH 上有程序的，几个一起问。PATH 上没有、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
+- 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
 ### 接口
 
@@ -84,18 +84,18 @@
 | `GET /api/state` | 现在的总览，JSON |
 | `GET /api/stream` | SSE：`hello`（`id` 是现在的序号）、`aigit`（一个事件，原样）、`state`（新的总览）、`gap` |
 | `GET /api/health` | `pid`、`seq`、`clients` |
-| `POST /api/poke` | 叫服务去读新事件（`on-event` 用） |
-| `POST /api/stop` | 退出；要带 `server.json` 里的口令 |
+| `POST /api/poke` | 叫服务去读新事件（`on-event` 用）；要带 `server.json` 里的口令并防跨站来源 |
+| `POST /api/stop` | 优雅退出（停掉拉取线程、断开 SSE 连接并清理 `server.json`）；要带 `server.json` 里的口令 |
 | `POST /api/do` | 动手，见“第二版怎么做的” |
 
 `/api/state` 的字段固定，只加不改：
 
 - `seq`：总览看到第几个事件；`time`；`repo`。
-- `machines`：每台机器 `machine`（机器号，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分。
+- `machines`：每台机器 `machine`（机器号，本机直接从中心 `{"op":"main"}` 的 `machine` 拿，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分，未知机器改动始终 `local: false`。
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（有报警、和主干冲突或落地被挡过）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲看 `aigit agent status` 的 `idle`，旧版没有时看最近一次 hook 是不是在 2 分钟内。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中，没装是 `null`。
-- `main`：`commit`、`queue`（排队的请求）、`landings`（主干第一父提交线上最近的提交，带 `change`、`who`、`note` 和从说明里认出的 `tests`）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`unknown`，`failures` 里的 `culprit_landing` 对上落地的改动，改动还开着就是 `fixer`），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
+- `main`：`commit`、`queue`（排队的请求）、`landings`（主干第一父提交线上最近的提交，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`unknown`，`failures` 里的 `culprit_landing` 对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
 - `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 的在每个目录下面，加上 `dir`。
 - `decisions`：要人决定的事，每项 `kind`、`title`、`detail`、`since`、`options`（`label`、`effect`）。一条规则：挑出光靠 agent 办不了的。现在有四种：会话结束了还有没办完的事（`session_ended` 报警）、落地请求在等插件回答（`waiting`）、主干测坏了却没人在修（`tests_failing`）、改动还开着目录却没了（`dir_gone`）。第一版只列出来。
 - `plugins`：问过的插件，`state` 是 `ok`、`missing`、`failed`。`errors`：没成的命令，`what` 和 `message`。
@@ -134,7 +134,7 @@
 2. 必须带 `Origin`，而且就是 `http://` 加上 `Host`。浏览器发 POST 一定带它；`ssh -L` 转发时两边一起变，照样对得上。
 3. 带了 `Sec-Fetch-Site` 的要是 `same-origin`。
 4. `Content-Type: application/json`，加口令头 `X-Aigit-Web-Token`：别的网站发这样的请求要先预检，服务不答应预检。
-5. 口令对得上。服务每次起来新生成一个（操作系统给的 128 位随机数），写进 `server.json`，放进发给页面的 HTML 的 `<meta>`。别的网站读不到这个页面，也就拿不到。`stop` 用的也是它。
+5. 口令对得上。服务每次起来新生成一个（操作系统给的 128 位随机数），写进 `server.json`，放进发给页面的 HTML 的 `<meta>`。别的网站读不到这个页面，也就拿不到。`poke` 和 `stop` 用的也是它。
 
 所有回答都带 `X-Frame-Options: DENY` 和 `frame-ancestors 'none'`，别的网页不能把总览嵌进去骗人点按钮。用 curl 动手要自己带上 `Origin` 和 `server.json` 里的口令：能读这个文件的人本来就有全部权限。
 

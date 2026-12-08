@@ -7,19 +7,28 @@ use std::collections::{BTreeMap, BTreeSet};
 /// 多久没有 hook 被叫到就算闲着（旧的 `aigit-agent` 没有 `idle` 字段时用）。
 const BUSY_WITHIN: i64 = 120;
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MachineKey {
+    Local,
+    Remote(String),
+    Unknown,
+}
+
 /// 按机器分好的目录，和去了重的冲突。
 pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
     let agent = ctx.plugin("agent");
-    let mut local_machine: Option<String> = None;
-    for show in ctx.raw.shows.values().flatten() {
-        if show["dir"]["gone"].is_boolean()
-            && let Some(m) = show["dir"]["machine"].as_str()
-        {
-            local_machine = Some(m.to_string());
+    let mut local_machine: Option<String> = ctx.raw.machine.clone();
+    if local_machine.is_none() {
+        for show in ctx.raw.shows.values().flatten() {
+            if show["dir"]["gone"].is_boolean()
+                && let Some(m) = show["dir"]["machine"].as_str()
+            {
+                local_machine = Some(m.to_string());
+            }
         }
     }
-    // 机器号 → 这台机器上的目录。本机的目录先从 `aigit dirs` 来，带着闲着的目录。
-    let mut machines: BTreeMap<Option<String>, Vec<Value>> = BTreeMap::new();
+    // 机器键 → 这台机器上的目录。本机目录与未知机器的改动分开建键，避免 `None == None` 误标 `local: true`。
+    let mut machines: BTreeMap<MachineKey, Vec<Value>> = BTreeMap::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let local_dirs = dirs.and_then(|d| d["dirs"].as_array());
     for d in local_dirs.into_iter().flatten() {
@@ -31,7 +40,7 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
         if let Some(c) = change {
             seen.insert(c.to_string());
         }
-        machines.entry(local_machine.clone()).or_default().push(row);
+        machines.entry(MachineKey::Local).or_default().push(row);
     }
     // 别的进行中的改动：别的机器上的，或者目录已经不在了的。
     let open = ctx.changes.and_then(|c| c["changes"].as_array());
@@ -53,12 +62,24 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
             row["agent"] = agent_of(agent, row["dir"].as_str());
             row["state"] = state_of(ctx, agent, &row["agent"]);
         }
-        machines.entry(machine).or_default().push(row);
+        let key = if here {
+            MachineKey::Local
+        } else {
+            match machine {
+                Some(m) => MachineKey::Remote(m),
+                None => MachineKey::Unknown,
+            }
+        };
+        machines.entry(key).or_default().push(row);
     }
     let list: Vec<Value> = machines
         .into_iter()
-        .map(|(id, dirs)| {
-            let local = id == local_machine;
+        .map(|(key, dirs)| {
+            let (id, local) = match key {
+                MachineKey::Local => (local_machine.clone(), true),
+                MachineKey::Remote(m) => (Some(m), false),
+                MachineKey::Unknown => (None, false),
+            };
             let name = machine_name(&dirs);
             json!({"machine": id, "name": name, "local": local, "dirs": dirs})
         })
@@ -113,12 +134,17 @@ fn agent_of(agent: Option<&Value>, dir: Option<&str>) -> Value {
     let Some(d) = list.into_iter().flatten().find(|d| d["dir"] == dir) else {
         return json!({});
     };
-    json!({
+    let mut out = json!({
         "session": d["session"], "session_ended": d["session_ended"], "last_hook": d["last_hook"],
-        "idle": d.get("idle").cloned(), "blocked": d["blocked"], "main_conflict": d["main_conflict"],
+        "blocked": d["blocked"], "main_conflict": d["main_conflict"],
         "alarms": d["alarms"].as_array().map_or(0, Vec::len),
         "held": d["held"].as_array().map_or(0, Vec::len),
-    })
+    });
+    // 只有 `aigit-agent` 显式给出 `idle` 时才写入，避免缺失字段被序列化成 `null` 而误判为 busy。
+    if let Some(idle) = d.get("idle") {
+        out["idle"] = idle.clone();
+    }
+    out
 }
 
 /// 忙着、闲着、卡住了、没有会话；没装 `aigit-agent`（或看不到这台机器）是 `null`。
@@ -134,10 +160,11 @@ fn state_of(ctx: &Ctx, agent: Option<&Value>, a: &Value) -> Value {
     {
         "stuck"
     } else {
-        match &a["idle"] {
-            Value::Null => "busy",
-            Value::Number(_) => "idle",
-            // 旧的 `aigit-agent` 没有 `idle`：看最近一次 hook。
+        match a.get("idle") {
+            Some(Value::Null) => "busy",
+            Some(Value::Number(_)) => "idle",
+            // 过渡兼容：未输出 `idle` 字段的旧版 `aigit-agent` 按最近 hook 时间推算；
+            // 确认不再兼容无 `idle` 字段的旧版 `aigit-agent` 后可删除。
             _ => match a["last_hook"].as_i64() {
                 Some(t) if ctx.now - t <= BUSY_WITHIN => "busy",
                 _ => "idle",

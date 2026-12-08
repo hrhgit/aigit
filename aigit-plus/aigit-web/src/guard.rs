@@ -17,6 +17,35 @@ use crate::http::{self, Request};
 /// 口令放在哪个请求头里。
 pub const TOKEN_HEADER: &str = "x-aigit-web-token";
 
+/// 仅需口令保护的本机管理接口（`POST /api/poke`、`POST /api/stop`）：
+/// 查本机 `Host`、若带浏览器来源头则必须同源，并用常量时间核对 `X-Aigit-Web-Token`。
+pub fn check_token(req: &Request, token: &str) -> Result<(), (&'static str, String)> {
+    let host = req.header("host");
+    if !http::local_host(host) {
+        return Err(("host", "只答本机的名字（127.0.0.1、localhost）".into()));
+    }
+    let host = host.unwrap_or_default();
+    if let Some(origin) = req.header("origin")
+        && !origin.eq_ignore_ascii_case(&format!("http://{host}"))
+    {
+        let text = format!("来源 {origin} 不是这个服务（http://{host}）的页面");
+        return Err(("origin", text));
+    }
+    if let Some(site) = req.header("sec-fetch-site")
+        && !site.eq_ignore_ascii_case("same-origin")
+    {
+        return Err((
+            "origin",
+            format!("浏览器说这个请求来自 {site}，不是同一个页面"),
+        ));
+    }
+    match req.header(TOKEN_HEADER) {
+        Some(given) if same(given.as_bytes(), token.as_bytes()) => Ok(()),
+        Some(_) => Err(("token", "口令不对：服务重启过就重新打开页面".into())),
+        None => Err(("token", "没有口令（X-Aigit-Web-Token）".into())),
+    }
+}
+
 /// 一个能动手的请求放不放行：放行是 `Ok`，不放行给出错误码和原因。
 pub fn check_action(req: &Request, token: &str) -> Result<(), (&'static str, String)> {
     let host = req.header("host");
@@ -137,5 +166,28 @@ mod tests {
         let (a, b) = (new_token().unwrap(), new_token().unwrap());
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn token_guard_blocks_cross_origin_and_missing_token() {
+        use super::check_token;
+        let cli = req(&[("Host", "127.0.0.1:7171"), ("X-Aigit-Web-Token", "abc")]);
+        assert!(check_token(&cli, "abc").is_ok());
+        let no_tok = req(&[("Host", "127.0.0.1:7171")]);
+        assert_eq!(check_token(&no_tok, "abc").unwrap_err().0, "token");
+        let cross_origin = req(&[
+            ("Host", "127.0.0.1:7171"),
+            ("Origin", "http://evil.example"),
+            ("X-Aigit-Web-Token", "abc"),
+        ]);
+        assert_eq!(check_token(&cross_origin, "abc").unwrap_err().0, "origin");
+        let cross_site = req(&[
+            ("Host", "127.0.0.1:7171"),
+            ("Sec-Fetch-Site", "cross-site"),
+            ("X-Aigit-Web-Token", "abc"),
+        ]);
+        assert_eq!(check_token(&cross_site, "abc").unwrap_err().0, "origin");
+        let bad_host = req(&[("Host", "127.0.0.1:evil"), ("X-Aigit-Web-Token", "abc")]);
+        assert_eq!(check_token(&bad_host, "abc").unwrap_err().0, "host");
     }
 }

@@ -63,6 +63,12 @@ fn a_gone_directory_and_an_unknown_one_are_said() {
     assert!(w.count_log().is_empty());
     let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
     assert_eq!(st["mail"][0]["state"], "dir_gone", "{st}");
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["state"] == "dir_gone")),
+        "dir_gone 信应出现在顶层 alarms：{st}"
+    );
 
     // 没说是从哪个目录交上来的改动：不知道送到哪里。
     let src = w.root.join("src");
@@ -93,4 +99,62 @@ fn a_gone_directory_and_an_unknown_one_are_said() {
     let r = at(&w, id, &["count", "x"]);
     assert_ne!(r.code, 0);
     assert_eq!(r.json["error"], "dir_unknown", "{}", r.out);
+}
+
+#[test]
+fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
+    let w = World::new("mail-crash-fail");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "a");
+    w.sync(&a);
+    let change = w.change(&a);
+
+    // 1. 模拟跑信中途本机服务被杀：本机库里留着 state='running'。
+    let r = at(&w, &change, &["count", "interrupted"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let id_aborted = r.json["mail"].as_i64().unwrap();
+    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    assert!(local_state.take_mail(id_aborted).unwrap());
+
+    w.sync(&a);
+    assert!(w.count_log().is_empty(), "中断的信不能再跑第二遍");
+    let (st_local, _, reported) = local_state.mail_result(id_aborted).unwrap().unwrap();
+    assert_eq!(
+        st_local, "aborted",
+        "本机必须如实记为 aborted，不能记成 done"
+    );
+    assert!(reported);
+
+    let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["mail"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|m| m["id"] == id_aborted && m["state"] == "aborted")),
+        "服务器 status.mail 应留着 aborted 的信：{st}"
+    );
+    assert!(
+        st["alarms"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x["mail"] == id_aborted && x["state"] == "aborted")),
+        "服务器顶层 alarms 应暴露 aborted 信：{st}"
+    );
+
+    // 2. 跑失败的信（不存在的子命令）：记为 failed，并出现在顶层 alarms。
+    let r = at(&w, &change, &["definitely-not-a-subcommand"]);
+    assert_eq!(r.code, 0, "{}", r.out);
+    let id_failed = r.json["mail"].as_i64().unwrap();
+    w.sync(&a);
+    let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["mail"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|m| m["id"] == id_failed && m["state"] == "failed")),
+        "服务器 status.mail 应留着 failed 的信：{st}"
+    );
+    assert!(
+        st["alarms"].as_array().is_some_and(|l| l
+            .iter()
+            .any(|x| x["mail"] == id_failed && x["state"] == "failed")),
+        "服务器顶层 alarms 应暴露 failed 信：{st}"
+    );
 }

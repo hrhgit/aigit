@@ -81,10 +81,18 @@ pub fn import(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     for chunk in dirty.chunks(batch::MAX) {
         let mut todo = vec![];
         for (change, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
+            match answer(&shown) {
+                Ok(_) => {}
+                Err((code, _)) if code == "not_found" => {
+                    m.state.clean("down_dirty", change)?;
+                    continue;
+                }
+                Err(_) => return crate::machine::checked(shown).map(|_| count),
+            }
             let theirs = shown["dir"]["machine"]
                 .as_str()
                 .or(shown["version"]["who"]["machine_id"].as_str());
-            if answer(&shown).is_err() || (me.is_some() && theirs == me.as_deref()) {
+            if me.is_some() && theirs == me.as_deref() {
                 m.state.clean("down_dirty", change)?;
                 continue;
             }
@@ -183,9 +191,10 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         }
         let (mut state, mut result, _) = m.state.mail_result(mail.id)?.unwrap_or_default();
         if state == "running" {
-            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍。
-            state = "done".into();
+            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍，如实记作 aborted。
+            state = "aborted".into();
             result = "本机服务在跑这封信时被停掉，没有再跑".into();
+            m.state.finish_mail(mail.id, &state, &result)?;
         }
         let req = json!({"op": "mail_done", "mail": mail.id, "state": state, "result": result});
         let said = link.call(req)?;

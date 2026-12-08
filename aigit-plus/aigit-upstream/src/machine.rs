@@ -63,9 +63,20 @@ impl Machine {
         })
     }
 
-    /// 本机中心的机器号：从本机改动的 `dir.machine` 学来的，还没学到时是 `None`。
+    /// 本机中心的机器号：优先读缓存，没有就直接向本机中心 `{"op":"main"}` 查询并缓存，
+    /// 即使本机还没发过改动也能拿到（避免 `refs/aigit/upstream/in/unknown` 与首次连上禁信箱）。
     pub fn machine_id(&self) -> Result<Option<String>> {
-        self.state.meta(MACHINE_KEY)
+        if let Some(id) = self.state.meta(MACHINE_KEY)?
+            && !id.is_empty()
+        {
+            return Ok(Some(id));
+        }
+        let info = self.run.request(&json!({"op": "main"}));
+        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
+            self.state.set_meta(MACHINE_KEY, id)?;
+            return Ok(Some(id.to_string()));
+        }
+        Ok(None)
     }
 
     /// 本机中心的一个请求；失败时报错，错误码照中心的。
@@ -94,8 +105,11 @@ impl Machine {
                 "服务器的协议版本是 {}，这里是 {PROTOCOL}",
                 hello["protocol"]
             );
+            self.state
+                .alarm("protocol", &text, aigit_plugin_kit::now())?;
             return crate::err("protocol", text);
         }
+        self.state.clear_alarm("protocol")?;
         self.server_main = hello["main"].as_str().map(String::from);
         // 推下来的只当成“该去看看了”，下面照样按序号去读。
         link.pushes();
@@ -110,6 +124,7 @@ impl Machine {
         report.mail += down::mail(self, link)?;
         self.check_installed()?;
         self.state.clear_alarm("offline")?;
+        self.state.clear_alarm("sync")?;
         self.state
             .set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
         Ok(report)

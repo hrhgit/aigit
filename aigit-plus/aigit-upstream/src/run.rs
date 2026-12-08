@@ -39,8 +39,8 @@ impl Runner {
         cmd
     }
 
-    /// 一条 aigit，`input` 写进标准输入。
-    pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
+    /// 构造运行 aigit 的 `Command`（清掉会带偏仓库位置的环境）。
+    pub fn aigit_command(&self, args: &[&str]) -> Command {
         let exe = self
             .exe
             .clone()
@@ -51,7 +51,12 @@ impl Runner {
             cmd.env_remove(var);
         }
         cmd.env_remove("AIGIT_DIR").env_remove("AIGIT_HOOK");
-        git::output(&mut self.with_envs(cmd), input)
+        self.with_envs(cmd)
+    }
+
+    /// 一条 aigit，`input` 写进标准输入。
+    pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
+        git::output(&mut self.aigit_command(args), input)
     }
 
     /// 一条 aigit 的 JSON 回答。没能运行或者答的不是 JSON 时，自己写一个出错的回答。
@@ -102,6 +107,22 @@ impl Runner {
             1 => Ok(false),
             _ => crate::err("git", format!("git merge-base 失败：{}", out.stderr.trim())),
         }
+    }
+
+    /// `a` 在不在 `b` 的第一父提交线上（`a` 是 `b` 也算）。
+    pub fn is_first_parent_ancestor(&self, a: &str, b: &str) -> Result<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        let range = format!("{a}..{b}");
+        let out = self.git(&["rev-list", "--first-parent", "--parents", &range])?;
+        if out.code != 0 {
+            return crate::err("git", format!("git rev-list 失败：{}", out.stderr.trim()));
+        }
+        Ok(out
+            .text()
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(a)))
     }
 }
 

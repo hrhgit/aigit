@@ -240,3 +240,202 @@ fn sync_cost_follows_what_changed() {
     assert!(idle[0] <= 6, "闲着时只问几句：{idle:?}");
     sim.check();
 }
+
+// 模拟跑信中途崩溃（state='running'）：绝不重跑，如实回报 aborted 并出现在服务器 alarms。
+#[test]
+fn crashed_mid_mail_reports_aborted_and_alarms() {
+    let mut sim = Sim::new("sim-mail-crash", 1, 77);
+    sim.w.edit(&sim.ms[0], "f0.txt", 1, "a");
+    sim.pass(0, Faults::none(), None).unwrap();
+    let change = sim.w.change(&sim.ms[0]);
+    let data = sim.server.git.data_dir.clone();
+    let v = aigit_upstream::at::at_with(
+        &sim.server.run,
+        &data,
+        &change,
+        &["count".into(), "crash-tag".into()],
+    )
+    .unwrap();
+    let id = v["mail"].as_i64().unwrap();
+    // 模拟 take_mail 写下 'running' 后立刻被杀。
+    let st = aigit_upstream::local::State::open(&sim.ms[0].repo.join(".git/aigit")).unwrap();
+    assert!(st.take_mail(id).unwrap());
+
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(sim.w.count_log().is_empty(), "中断的信不能再跑");
+    assert_eq!(st.mail_result(id).unwrap().unwrap().0, "aborted");
+    let srv = sim
+        .w
+        .aigit(&sim.w.server, &["upstream", "status", "--json"])
+        .json;
+    assert!(
+        srv["alarms"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["mail"] == id && x["state"] == "aborted")),
+        "服务器 alarms 应包含 aborted 信：{srv}"
+    );
+}
+
+// 警报与恢复回归：send:<change> 成功后清除；protocol 不匹配进 alarms 并成功后清除；
+// down::import 遇服务器 show 暂时 busy 不清 down_dirty、下次同步能拿进来。
+#[test]
+fn send_alarm_clears_protocol_alarms_and_down_dirty_survives_busy() {
+    use aigit_upstream::link::{Link, LinkResult};
+    use serde_json::{Value, json};
+
+    struct FaultLink<'a> {
+        inner: net::FakeLink<'a>,
+        fail_publish: bool,
+        wrong_protocol: bool,
+        busy_latest_once: bool,
+        busy_old_show_once: bool,
+    }
+
+    impl Link for FaultLink<'_> {
+        fn call(&mut self, req: Value) -> LinkResult<Value> {
+            match req["op"].as_str() {
+                Some("hello") if self.wrong_protocol => {
+                    return Ok(json!({"ok": true, "protocol": 999, "main": ""}));
+                }
+                Some("publish") if self.fail_publish => {
+                    return Ok(
+                        json!({"ok": false, "error": "busy", "message": "注入的 publish 忙"}),
+                    );
+                }
+                Some("latest") if self.busy_latest_once => {
+                    self.busy_latest_once = false;
+                    let ids = req["ids"].as_array().cloned().unwrap_or_default();
+                    let items: Vec<Value> = ids
+                        .into_iter()
+                        .map(|id| json!({"id": id, "ok": false, "error": "busy", "message": "注入的 latest 单项忙"}))
+                        .collect();
+                    return Ok(json!({"ok": true, "changes": items}));
+                }
+                Some("latest") if self.busy_old_show_once => {
+                    return Ok(
+                        json!({"ok": false, "error": "usage", "message": "旧服务器不认 latest"}),
+                    );
+                }
+                Some("show") if self.busy_old_show_once => {
+                    self.busy_old_show_once = false;
+                    return Ok(json!({"ok": false, "error": "busy", "message": "注入的 show 忙"}));
+                }
+                _ => {}
+            }
+            self.inner.call(req)
+        }
+
+        fn pushes(&mut self) -> Vec<Value> {
+            self.inner.pushes()
+        }
+
+        fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
+            self.inner.push(refspecs)
+        }
+
+        fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
+            self.inner.fetch(refspecs)
+        }
+    }
+
+    let mut sim = Sim::new("alarm-recovery", 2, 88);
+    // 1. protocol 不匹配记警报，协议对上后清除。
+    {
+        let mut m = sim.machine(0);
+        let mut link = FaultLink {
+            inner: net::FakeLink::new(&sim.net, &sim.server, m.run.clone()),
+            fail_publish: false,
+            wrong_protocol: true,
+            busy_latest_once: false,
+            busy_old_show_once: false,
+        };
+        let err = m.pass(&mut link).unwrap_err();
+        assert_eq!(err.code, "protocol");
+        assert!(
+            m.state
+                .alarms()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == "protocol"),
+            "protocol 错误应记警报"
+        );
+        link.wrong_protocol = false;
+        m.pass(&mut link).unwrap();
+        assert!(
+            !m.state
+                .alarms()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == "protocol"),
+            "重连成功后应清除 protocol 警报"
+        );
+    }
+
+    // 2. send:<change> 失败后记警报，下次成功送上去后清除。
+    sim.w.edit(&sim.ms[0], "f0.txt", 1, "alpha-1");
+    let ca = sim.w.change(&sim.ms[0]);
+    {
+        let mut m = sim.machine(0);
+        let mut link = FaultLink {
+            inner: net::FakeLink::new(&sim.net, &sim.server, m.run.clone()),
+            fail_publish: true,
+            wrong_protocol: false,
+            busy_latest_once: false,
+            busy_old_show_once: false,
+        };
+        m.pass(&mut link).unwrap();
+        let alarm_key = format!("send:{ca}");
+        assert!(
+            m.state
+                .alarms()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == &alarm_key),
+            "publish 失败应记 send:<change> 警报"
+        );
+        link.fail_publish = false;
+        m.pass(&mut link).unwrap();
+        assert!(
+            !m.state
+                .alarms()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == &alarm_key),
+            "后续发送成功后应清除 send:<change> 警报"
+        );
+    }
+
+    // 3. down::import 遇到 latest 单项 busy 或旧服务器 show 返回 busy：均不清 down_dirty，下一次同步拿进来。
+    sim.w.edit(&sim.ms[1], "f1.txt", 1, "beta-1");
+    let cb = sim.w.change(&sim.ms[1]);
+    sim.pass(1, Faults::none(), None).unwrap();
+    {
+        let mut m = sim.machine(0);
+        let mut link = FaultLink {
+            inner: net::FakeLink::new(&sim.net, &sim.server, m.run.clone()),
+            fail_publish: false,
+            wrong_protocol: false,
+            busy_latest_once: true,
+            busy_old_show_once: true,
+        };
+        // 第一次：latest 单项返回 busy -> 不清 down_dirty。
+        let err = m.pass(&mut link).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert!(
+            m.state.dirty("down_dirty").unwrap().contains(&cb),
+            "latest 返回 busy 时不能清掉 down_dirty"
+        );
+        // 第二次：退回旧服务器 show 返回 busy -> 同样不清 down_dirty。
+        let err = m.pass(&mut link).unwrap_err();
+        assert_eq!(err.code, "busy");
+        assert!(
+            m.state.dirty("down_dirty").unwrap().contains(&cb),
+            "show 返回 busy 时不能清掉 down_dirty"
+        );
+        // 第三次：正常拿进来。
+        m.pass(&mut link).unwrap();
+        assert!(!m.state.dirty("down_dirty").unwrap().contains(&cb));
+        let shown = sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]);
+        assert_eq!(shown.code, 0, "重试后应成功拿进远端改动：{}", shown.out);
+    }
+}

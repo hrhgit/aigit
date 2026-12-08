@@ -1,7 +1,7 @@
 //! 服务器上的信箱：给别的机器上的目录的 aigit 命令，每台机器一个。
 //!
 //! 存在服务器数据目录的 `upstream/mail.db` 里。每封有编号；那台机器跑完回报，
-//! 这里记成 `done`（跑过了，不管成没成）或 `dir_gone`（目录没了）。
+//! 这里记成 `done`（跑成了）、`failed`（跑失败）、`aborted`（跑时被停掉）或 `dir_gone`（目录没了）。
 
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -108,7 +108,7 @@ impl MailBox {
         self.select("WHERE machine=?1 AND state='new'", machine)
     }
 
-    /// 回报了但不是好好跑完的（`dir_gone`、`failed`），`status` 里看。
+    /// 回报了但不是好好跑完的（`dir_gone`、`failed`、`aborted`），`status` 里看。
     pub fn troubles(&self) -> Result<Vec<Mail>> {
         self.select("WHERE state NOT IN ('new', 'done') OR ?1=''", "x")
     }
@@ -120,7 +120,7 @@ impl MailBox {
     /// 那台机器回报了：记下结果。已经回报过的不改（重复的回报）。
     pub fn done(&self, id: i64, state: &str, result: &str) -> Result<bool> {
         let state = match state {
-            "dir_gone" | "failed" => state,
+            "dir_gone" | "failed" | "aborted" => state,
             _ => "done",
         };
         let n = self.db.execute(

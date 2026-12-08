@@ -20,10 +20,18 @@ pub fn build(ctx: &Ctx, queue: Option<&Value>, landings: Option<&Value>) -> Valu
     let landings = landings.map(|l| {
         let rows = l.as_array().into_iter().flatten().map(|c| {
             let mut row = c.clone();
-            if let Some(change) = c["change"].as_str() {
+            let author = c["author"].as_str().unwrap_or("");
+            if !c["who"].is_null() {
+                row["who"] = c["who"].clone();
+                row["who_text"] = json!(super::who_text(&c["who"], author));
+            } else if let Some(change) = c["change"].as_str() {
                 let (who, text) = ctx.who(change);
                 row["who"] = who;
-                row["who_text"] = json!(text);
+                row["who_text"] = json!(if text.is_empty() {
+                    author.to_string()
+                } else {
+                    text
+                });
             }
             row["tests"] = note_tests(&c["note"]);
             row
@@ -112,12 +120,27 @@ fn culprit(ctx: &Ctx, landings: &[&Value], commit: Option<&str>) -> Value {
     let Some(commit) = commit else {
         return Value::Null;
     };
-    let landing = landings.iter().find(|c| c["commit"] == commit);
+    let landing = landings
+        .iter()
+        .copied()
+        .find(|c| c["commit"] == commit)
+        .or_else(|| ctx.raw.culprit_landings.get(commit));
     let change = landing.and_then(|c| c["change"].as_str());
     let Some(change) = change else {
         return json!({"commit": commit, "change": null, "fixer": null});
     };
+    let mut brief = ctx.brief(change);
+    if let Some(l) = landing {
+        if brief["who"].is_null() && !l["who"].is_null() {
+            let text = super::who_text(&l["who"], l["author"].as_str().unwrap_or(""));
+            brief["who"] = l["who"].clone();
+            brief["who_text"] = json!(text);
+        }
+        if brief["title"].is_null() && !l["subject"].is_null() {
+            brief["title"] = l["subject"].clone();
+        }
+    }
     let open = ctx.change(change).is_some_and(|c| c["state"] == "open");
     let fixer = if open { ctx.brief(change) } else { Value::Null };
-    json!({"commit": commit, "change": ctx.brief(change), "subject": landing.map(|c| c["subject"].clone()), "fixer": fixer})
+    json!({"commit": commit, "change": brief, "subject": landing.map(|c| c["subject"].clone()), "fixer": fixer})
 }

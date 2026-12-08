@@ -263,3 +263,289 @@ fn only_local_names_and_addresses_are_served() {
     assert!(!ok);
     assert_eq!(r["error"], "not_local", "{r}");
 }
+
+fn page_token(addr: std::net::SocketAddr) -> String {
+    let (code, html) = get(addr, "/");
+    assert_eq!(code, 200);
+    let at = html
+        .find("name=\"aigit-web-token\" content=\"")
+        .expect("页面里有口令");
+    let rest = &html[at + "name=\"aigit-web-token\" content=\"".len()..];
+    rest[..rest.find('"').unwrap()].to_string()
+}
+
+/// `POST /api/poke` 需要口令且防跨站来源（CSRF）。
+#[test]
+fn poke_requires_token_and_blocks_cross_origin() {
+    let lab = Lab::new("poke-csrf");
+    let addr = lab.start();
+    let token = page_token(addr);
+
+    let (code, body) = aigit_web::http::call(addr, "POST", "/api/poke", &[], SOON).unwrap();
+    assert_eq!(code, 403, "无口令拒绝：{body}");
+    let (code, body) = aigit_web::http::call(
+        addr,
+        "POST",
+        "/api/poke",
+        &[("X-Aigit-Web-Token", "wrong")],
+        SOON,
+    )
+    .unwrap();
+    assert_eq!(code, 403, "错口令拒绝：{body}");
+    let (code, body) = aigit_web::http::call(
+        addr,
+        "POST",
+        "/api/poke",
+        &[
+            ("Origin", "http://evil.example"),
+            ("X-Aigit-Web-Token", &token),
+        ],
+        SOON,
+    )
+    .unwrap();
+    assert_eq!(code, 403, "跨站 Origin 拒绝：{body}");
+    let (code, body) = aigit_web::http::call(
+        addr,
+        "POST",
+        "/api/poke",
+        &[
+            ("Sec-Fetch-Site", "cross-site"),
+            ("X-Aigit-Web-Token", &token),
+        ],
+        SOON,
+    )
+    .unwrap();
+    assert_eq!(code, 403, "cross-site 拒绝：{body}");
+    let (code, body) = aigit_web::http::call(
+        addr,
+        "POST",
+        "/api/poke",
+        &[("X-Aigit-Web-Token", &token)],
+        SOON,
+    )
+    .unwrap();
+    assert_eq!(code, 200, "带正确口令放行：{body}");
+}
+
+/// 0 个客户端时暂停周期轮询，有 HTTP/SSE 请求时按需刷新；客户端断开后立刻归零并恢复暂停。
+#[test]
+fn zero_clients_skips_polling_and_refreshes_on_demand() {
+    let lab = Lab::new("zero-poll");
+    let count_file = lab.root.join("test-status-calls.log");
+    let status_file = lab.root.join("test-status.json");
+    let failing = json!({"ok": true, "installed": true, "configured": true, "last_tested": "m1", "last_passed": null,
+        "running": null, "untested": {"count": 0}, "alarms": [], "held": [],
+        "failures": [{"block": "all", "state": "failing", "culprit": null, "subsequent_failures": 1, "updated_at": 1}]});
+    std::fs::write(&status_file, failing.to_string()).unwrap();
+    let plugin = lab.root.join("bin").join("aigit-test");
+    let script = format!(
+        "#!/bin/sh\necho 1 >> '{}'\ncat '{}'\n",
+        count_file.display(),
+        status_file.display()
+    );
+    std::fs::write(&plugin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let calls = || {
+        std::fs::read_to_string(&count_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    let addr = lab.start();
+    let initial = calls();
+    assert_eq!(initial, 1, "启动只抓一次初始快照");
+    // 0 客户端等 2.2 秒（refresh=1s）：不应轮询。
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(calls(), initial, "0 客户端期间不得周期轮询");
+
+    // 改插件状态后查 /api/state：按需刷新立刻看到新状态。
+    let mut passing = failing.clone();
+    passing["last_passed"] = json!("m1");
+    passing["failures"] = json!([]);
+    std::fs::write(&status_file, passing.to_string()).unwrap();
+    let state = get_json(addr, "/api/state");
+    assert_eq!(state["main"]["tests"]["state"], "pass", "{state}");
+    let after_demand = calls();
+    assert!(after_demand > initial, "按需刷新应触发拉取");
+
+    // 打开 SSE 客户端：恢复周期轮询；断开后立刻 clients==0 并停止轮询。
+    let sse = Sse::open(addr, None);
+    let before_sse = calls();
+    std::thread::sleep(Duration::from_millis(1600));
+    assert!(calls() > before_sse, "有 SSE 客户端时恢复周期轮询");
+    drop(sse);
+    // 等服务器检测到连接断开并清理客户端。
+    let deadline = std::time::Instant::now() + SOON;
+    while get_json(addr, "/api/health")["clients"] != 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(get_json(addr, "/api/health")["clients"], 0);
+    let after_close = calls();
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(calls(), after_close, "所有客户端断开后应再次暂停周期轮询");
+}
+
+/// 从可删除的附属 worktree 里启动 `aigit web start`，删掉该 worktree 后服务仍正常运行。
+#[test]
+fn started_from_removable_worktree_survives_worktree_removal() {
+    let lab = Lab::new("wt-cwd");
+    let wt = lab.connect("ephemeral");
+    let r = lab.aigit(&wt, &["web", "start"]);
+    assert_eq!(r["started"], true, "{r}");
+    let addr: std::net::SocketAddr = r["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+
+    // 删掉启动时所在的附属 worktree。
+    lab.git(
+        &lab.repo(),
+        &["worktree", "remove", "--force", wt.to_str().unwrap()],
+    );
+    assert!(!wt.exists());
+
+    // 再建一个 worktree 发版并同步敲门，服务不报 ENOENT 且按需刷新看到改动。
+    let b = lab.connect("survivor");
+    lab.write(&b, "f.txt", "alive\n");
+    lab.publish(&b);
+    let (ok, out) = lab.try_aigit(&lab.repo(), &["web", "on-event"], Some(""));
+    assert!(ok, "on-event 失败：{out}");
+    let state = get_json(addr, "/api/state");
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(
+        state["errors"],
+        json!([]),
+        "删掉原 worktree 后不能报错：{state}"
+    );
+    assert_eq!(dir_of(&dirs(&state), &b)["files"], json!(["f.txt"]));
+}
+
+/// 已关闭落地的三段名字、超出 landings 窗口的 culprit 归因、以及 `KNOWN_PLUGINS` 里的 `upstream`。
+#[test]
+fn closed_landing_who_old_culprit_and_upstream_plugin_are_shown() {
+    let lab = Lab::new("who-culprit-up");
+    lab.git(&lab.repo(), &["config", "aigit.machineName", "workbox"]);
+    lab.git(&lab.repo(), &["config", "aigit-web.landings", "1"]);
+    lab.fake_plugin(
+        "upstream",
+        &json!({
+            "ok": true, "installed": true,
+            "alarms": [{"kind": "mail:aborted:1", "text": "信 1 中断", "since": 10}],
+            "held": []
+        })
+        .to_string(),
+    );
+
+    // 第一次落地（带 AIGIT_AGENT），落地后改动保持打开（或再发第二版）；另一次落地并关闭。
+    let a = lab.connect("a");
+    lab.write(&a, "f.txt", "first\n");
+    let (_, _) = lab.try_aigit(&a, &["publish"], None);
+    let (_, _) = lab.try_aigit(&a, &["land"], None);
+    let old_landing = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+    let a_change = lab.aigit(&lab.repo(), &["ls", "--all"])["changes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 让 a 的改动保持开着以便充当 fixer（再改一笔重新打开，或者直接看第二笔关闭的落地）。
+    let b = lab.connect("b");
+    lab.write(&b, "g.txt", "second\n");
+    // 用带 AIGIT_AGENT 的子进程发布并落地，然后关闭改动 b。
+    let mut cmd = std::process::Command::new(common::aigit_bin());
+    cmd.current_dir(&b)
+        .args(["land", "--json"])
+        .env("HOME", &lab.root)
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .env("AIGIT_AGENT", "claude/abcd1234")
+        .env_remove("AIGIT_DIR");
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = lab.try_aigit(&b, &["close"], None);
+
+    // 假装 aigit-test 指认超出 landings=1 窗口的 old_landing 为 culprit。
+    lab.fake_plugin(
+        "test",
+        &json!({
+            "ok": true, "installed": true, "configured": true,
+            "last_tested": lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]),
+            "last_passed": null, "running": null, "untested": {"count": 0},
+            "alarms": [], "held": [],
+            "failures": [{"block": "unit", "state": "failing", "culprit": old_landing, "subsequent_failures": 3, "updated_at": 20}]
+        })
+        .to_string(),
+    );
+
+    let addr = lab.start();
+    let state = get_json(addr, "/api/state");
+    // 1. 已关闭的最近落地保留完整三段名字。
+    let latest = &state["main"]["landings"][0];
+    assert_eq!(latest["who"]["machine"], "workbox", "{latest}");
+    assert_eq!(latest["who"]["agent"], "claude/abcd1234", "{latest}");
+    assert_eq!(latest["who_text"], "tester@workbox/claude#abcd", "{latest}");
+
+    // 2. 超出 landings=1 窗口的旧 culprit 也能对上改动。
+    let cl = &state["main"]["tests"]["failures"][0]["culprit_landing"];
+    assert_eq!(cl["commit"], old_landing, "{cl}");
+    assert_eq!(cl["change"]["change"], a_change, "{cl}");
+
+    // 3. KNOWN_PLUGINS 包含 upstream，未挂钩子也能汇总其报警。
+    let up = state["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "upstream")
+        .expect("upstream 应在 plugins 列表里");
+    assert_eq!(up["state"], "ok", "{up}");
+    assert!(
+        state["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["plugin"] == "upstream" && x["kind"] == "mail:aborted:1"),
+        "upstream 报警应进入总览 alarms：{state}"
+    );
+}
+
+/// 0 个本机开放改动时，本机机器仍从内核拿到真实 `machine_id`，且未知机器改动不会被 `None == None` 误标 `local: true`。
+#[test]
+fn fresh_repo_with_zero_open_changes_reports_local_machine_id_and_separates_unknown() {
+    let lab = Lab::new("fresh-machine-id");
+    let idle = lab.connect("idle");
+    let (_, commit) = foreign_commit(&lab, &idle);
+    // 手工经请求接口记进一个无 dir（未知机器）的改动。
+    let req =
+        json!({"op": "publish", "change": "f".repeat(32), "commit": commit, "title": "orphan"});
+    let (ok, r) = lab.try_aigit(&lab.repo(), &["request"], Some(&req.to_string()));
+    assert!(ok, "{r}");
+
+    let main_req = lab.try_aigit(&lab.repo(), &["request"], Some(r#"{"op":"main"}"#));
+    assert!(main_req.0, "{}", main_req.1);
+    let want_machine = main_req.1["machine"]
+        .as_str()
+        .expect("内核 main 请求应给出 machine")
+        .to_string();
+
+    let addr = lab.start();
+    let state = get_json(addr, "/api/state");
+    let machines = state["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 2, "本机和未知机器必须分开列：{state}");
+    let local = machines.iter().find(|m| m["local"] == true).unwrap();
+    assert_eq!(local["machine"], want_machine.as_str(), "{local}");
+    assert_eq!(local["dirs"].as_array().unwrap().len(), 1);
+    assert_eq!(local["dirs"][0]["dir"], idle.to_string_lossy().as_ref());
+
+    let unknown = machines.iter().find(|m| m["local"] == false).unwrap();
+    assert_eq!(unknown["machine"], Value::Null, "{unknown}");
+    assert_eq!(unknown["dirs"].as_array().unwrap().len(), 1);
+    assert_eq!(unknown["dirs"][0]["change"], "f".repeat(32));
+}

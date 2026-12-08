@@ -10,8 +10,15 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
-/// git 的配置里）。PATH 上没有这个程序就算没装。
-pub const KNOWN_PLUGINS: [&str; 5] = ["agent", "test", "crosscheck", "bigfile", "mergedriver"];
+/// git 的配置里，服务器上 `upstream` 也不登记在钩子里）。PATH 上没有这个程序就算没装。
+pub const KNOWN_PLUGINS: [&str; 6] = [
+    "agent",
+    "test",
+    "crosscheck",
+    "bigfile",
+    "mergedriver",
+    "upstream",
+];
 
 /// 一个改动最多列多少个文件。
 const MAX_FILES: usize = 200;
@@ -32,6 +39,8 @@ pub enum PluginState {
 /// 一次拿到的全部原始数据。
 #[derive(Debug, Default)]
 pub struct Raw {
+    /// 本机中心的机器号（内核提供时直接用，不靠改动反推）。
+    pub machine: Option<String>,
     pub changes: Option<Fetched>,
     pub dirs: Option<Fetched>,
     pub queue: Option<Fetched>,
@@ -39,8 +48,10 @@ pub struct Raw {
     pub shows: BTreeMap<String, Fetched>,
     /// 版本提交 → 它改了的文件（最多 `MAX_FILES` 个）和总数。
     pub files: BTreeMap<String, (Vec<String>, usize)>,
-    /// 主干最近的提交：`commit`、`time`、`subject`、`author`、`change`、`version`、`note`。
+    /// 主干最近的提交：`commit`、`time`、`subject`、`author`、`change`、`version`、`who`、`note`。
     pub landings: Option<Fetched>,
+    /// 超出最近 N 条主干记录、但被 `aigit-test` 指为 `culprit` 的落地提交。
+    pub culprit_landings: BTreeMap<String, Value>,
     pub plugins: BTreeMap<String, PluginState>,
 }
 
@@ -57,11 +68,15 @@ pub struct Source {
     pub landings: usize,
 }
 
-/// 跨几次拿数据留着的：改动的 `show` 和版本的文件，没变就不重拿。
+/// 跨几次拿数据留着的：本机机器号、改动的 `show`、版本的文件、旧 culprit 提交，没变就不重拿。
 #[derive(Default)]
 pub struct Cache {
+    machine: Option<String>,
     shows: HashMap<String, (String, Value)>,
     files: HashMap<String, (Vec<String>, usize)>,
+    culprits: HashMap<String, Value>,
+    /// 上一次推送给页面的总览（去掉了 `time`），避免每次重解析 JSON。
+    pub(crate) comparable: Option<Value>,
 }
 
 impl Cache {
@@ -150,10 +165,6 @@ fn run_timed(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("没能运行：{e}"))?;
-    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
-        // 请求很小，写得进管道；写完关上，它才知道读完了。
-        let _ = pipe.write_all(input);
-    }
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = vec![];
@@ -165,6 +176,14 @@ fn run_timed(
     };
     let out = read(child.stdout.take().map(|p| Box::new(p) as _));
     let err = read(child.stderr.take().map(|p| Box::new(p) as _));
+    let writer = if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        let data = input.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+        }))
+    } else {
+        None
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -173,11 +192,17 @@ fn run_timed(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 return Err(format!("超过 {} 秒没结束，停掉了", timeout.as_secs()));
             }
             Err(e) => return Err(e.to_string()),
         }
     };
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
     Ok((status.success(), stdout, stderr))
@@ -190,7 +215,22 @@ impl Source {
 
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
     pub fn fetch(&self, cache: &mut Cache) -> Raw {
-        let mut raw = Raw::default();
+        if cache.machine.is_none()
+            && let Ok(ran) = run_aigit(
+                &self.cwd,
+                &["request"],
+                Some(br#"{"op":"main"}"#),
+                self.timeout,
+            )
+            && ran.ok
+            && let Some(id) = ran.value["machine"].as_str().filter(|s| !s.is_empty())
+        {
+            cache.machine = Some(id.to_string());
+        }
+        let mut raw = Raw {
+            machine: cache.machine.clone(),
+            ..Raw::default()
+        };
         let plugins = std::thread::scope(|s| {
             let plugins = s.spawn(|| self.plugins());
             raw.changes = Some(self.json(&["ls"]));
@@ -201,7 +241,44 @@ impl Source {
         });
         raw.plugins = plugins;
         self.fetch_changes(&mut raw, cache);
+        self.fetch_culprits(&mut raw, cache);
         raw
+    }
+
+    /// 补查不在最近 N 次落地里的 `aigit-test` 故障 culprit 提交，避免旧回归误报“没人在修”。
+    fn fetch_culprits(&self, raw: &mut Raw, cache: &mut Cache) {
+        let Some(PluginState::Ok(test)) = raw.plugins.get("test") else {
+            return;
+        };
+        let recent: BTreeSet<String> = raw
+            .landings
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["commit"].as_str().map(str::to_string))
+            .collect();
+        for f in test["failures"].as_array().into_iter().flatten() {
+            let Some(commit) = f["culprit"].as_str() else {
+                continue;
+            };
+            if recent.contains(commit)
+                || !(4..=64).contains(&commit.len())
+                || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let entry = match cache.culprits.get(commit) {
+                Some(v) => Some(v.clone()),
+                None => self.landing_of(commit).ok().flatten().inspect(|v| {
+                    cache.culprits.insert(commit.to_string(), v.clone());
+                }),
+            };
+            if let Some(v) = entry {
+                raw.culprit_landings.insert(commit.to_string(), v);
+            }
+        }
     }
 
     /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的版本数、冲突数、落地数
@@ -277,39 +354,34 @@ impl Source {
         (all, total)
     }
 
-    /// 主干第一父提交线上最近的几个提交，带落地的改动、版本和说明（git notes）。
+    /// 主干第一父提交线上最近的几个提交，带落地的改动、版本、三段名字和说明（git notes）。
     fn landings(&self) -> Fetched {
         let Some(_) = self.git.main_commit().map_err(|e| e.message)? else {
             return Ok(json!([]));
         };
         let n = format!("-n{}", self.landings.max(1));
-        let format = "--format=%H%x1f%ct%x1f%an%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2C)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x2C)%x1f%N%x1e";
         let args = [
             "log",
             &n,
             "--first-parent",
             "--notes=aigit",
-            format,
+            LANDING_FORMAT,
             MAIN_REF,
         ];
         let out = self.git.checked(&args).map_err(|e| e.message)?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut list = vec![];
-        for rec in text.split('\x1e') {
-            let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
-            if f.len() < 7 {
-                continue;
-            }
-            let opt = |s: &str| {
-                let s = s.trim();
-                if s.is_empty() { Value::Null } else { json!(s) }
-            };
-            list.push(json!({
-                "commit": f[0], "time": f[1].parse::<i64>().unwrap_or(0), "author": f[2],
-                "subject": f[3], "change": opt(f[4]), "version": opt(f[5]), "note": opt(f[6]),
-            }));
+        Ok(Value::Array(parse_landings(&text)))
+    }
+
+    /// 单独查某一次落地提交（用于超出最近 N 条的 `culprit`）。
+    fn landing_of(&self, commit: &str) -> Result<Option<Value>, String> {
+        let args = ["log", "-n1", "--notes=aigit", LANDING_FORMAT, commit];
+        let out = self.git.run(&args).map_err(|e| e.message)?;
+        if out.code != 0 {
+            return Ok(None);
         }
-        Ok(Value::Array(list))
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(parse_landings(&text).into_iter().next())
     }
 
     /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里 PATH 上有程序的。几个一起问。
@@ -343,4 +415,58 @@ impl Source {
             Err(e) => PluginState::Failed(e),
         }
     }
+}
+
+const LANDING_FORMAT: &str = "--format=%H%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
+
+fn last_trailer(raw: &str) -> Option<&str> {
+    raw.split('\x1d').map(str::trim).rfind(|s| !s.is_empty())
+}
+
+fn parse_machine_trailer(raw: &str) -> (Option<&str>, Option<&str>) {
+    match last_trailer(raw).and_then(|s| s.split_once(char::is_whitespace)) {
+        Some((id, name)) if !id.is_empty() && !name.trim().is_empty() => {
+            (Some(id), Some(name.trim()))
+        }
+        _ => (None, None),
+    }
+}
+
+fn parse_landings(text: &str) -> Vec<Value> {
+    let mut list = vec![];
+    for rec in text.split('\x1e') {
+        let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
+        if f.len() < 10 {
+            continue;
+        }
+        let opt = |s: Option<&str>| s.map_or(Value::Null, |v| json!(v));
+        let note = {
+            let s = f[9].trim();
+            if s.is_empty() { Value::Null } else { json!(s) }
+        };
+        let (machine_id, machine) = parse_machine_trailer(f[7]);
+        let agent = last_trailer(f[8]);
+        let who = if machine_id.is_some() || agent.is_some() {
+            json!({
+                "name": f[2],
+                "email": f[3],
+                "machine": machine,
+                "machine_id": machine_id,
+                "agent": agent,
+            })
+        } else {
+            Value::Null
+        };
+        list.push(json!({
+            "commit": f[0],
+            "time": f[1].parse::<i64>().unwrap_or(0),
+            "author": f[2],
+            "subject": f[4],
+            "change": opt(last_trailer(f[5])),
+            "version": opt(last_trailer(f[6])),
+            "who": who,
+            "note": note,
+        }));
+    }
+    list
 }

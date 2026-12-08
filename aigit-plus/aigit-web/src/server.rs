@@ -15,8 +15,16 @@ use std::fs::{File, TryLockError};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// 等服务起来、停下最多等多久。
 const WAIT: Duration = Duration::from_secs(15);
@@ -82,14 +90,16 @@ fn addr_of(info: &Value) -> Option<SocketAddr> {
     info["addr"].as_str()?.parse().ok()
 }
 
-/// 在哪个目录里跑 aigit 的命令：`start` 时所在的工作目录的顶层，不在工作目录里就是公共目录。
-pub fn workdir(git: &Git, start: &Path) -> PathBuf {
-    let mut cmd = aigit_plugin_kit::git::command(start);
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    match aigit_plugin_kit::git::output(&mut cmd, None) {
-        Ok(out) if out.code == 0 && !out.text().is_empty() => PathBuf::from(out.text()),
-        _ => git.common_dir.clone(),
+/// 在哪个目录里跑 aigit 的命令：锚定到稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库），
+/// 不绑在可删除的附属 worktree 上，避免 worktree 被移除后后续拉取报 ENOENT。
+pub fn workdir(git: &Git, _start: &Path) -> PathBuf {
+    if git.common_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+        && let Some(parent) = git.common_dir.parent()
+        && parent.is_dir()
+    {
+        return parent.to_path_buf();
     }
+    git.common_dir.clone()
 }
 
 /// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。顺带登记 `aigit.onEvent`。
@@ -238,8 +248,10 @@ pub fn poke(git: &Git) -> Result<()> {
         return Ok(());
     }
     let info = paths.info().unwrap_or(Value::Null);
+    let token = info["token"].as_str().unwrap_or("");
     if let Some(addr) = addr_of(&info) {
-        http::call(addr, "POST", "/api/poke", &[], Duration::from_secs(2))?;
+        let headers = [("X-Aigit-Web-Token", token)];
+        http::call(addr, "POST", "/api/poke", &headers, Duration::from_secs(2))?;
     }
     Ok(())
 }
@@ -276,8 +288,9 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         Error::new("listen", text)
     })?;
     let addr = listener.local_addr()?;
+    let stable_cwd = workdir(git, cwd);
     let source = Source {
-        cwd: cwd.to_path_buf(),
+        cwd: stable_cwd.clone(),
         git: git.clone(),
         timeout: COMMAND_TIMEOUT,
         landings: config.landings,
@@ -287,7 +300,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let info = json!({
         "nonce": nonce, "pid": std::process::id(), "addr": addr.to_string(),
         "url": format!("http://{addr}/"), "token": token, "started": crate::now(),
-        "cwd": cwd.to_string_lossy(),
+        "cwd": stable_cwd.to_string_lossy(),
     });
     Paths::write_json(&paths.info, &info)?;
     eprintln!(
@@ -295,31 +308,50 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         std::process::id()
     );
     let runner = hub.clone();
-    std::thread::spawn(move || runner.run(cache));
+    let hub_thread = std::thread::spawn(move || runner.run(cache));
     let open = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(mut stream) = stream else { continue };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
         if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-            continue; // 丢掉这个连接
+            respond_busy(&mut stream);
+            continue;
         }
         open.fetch_add(1, Ordering::SeqCst);
-        let (hub, open, token) = (hub.clone(), open.clone(), token.clone());
-        std::thread::spawn(move || {
+        let guard = ConnGuard(open.clone());
+        let (hub, token, shutdown) = (hub.clone(), token.clone(), shutdown.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-            if let Err(e) = handle(&hub, stream, &token)
+            if let Err(e) = handle(&hub, stream, &token, &shutdown, addr)
                 && !matches!(e.kind(), BrokenPipe | ConnectionReset)
             {
                 eprintln!("aigit-web：{e}");
             }
-            open.fetch_sub(1, Ordering::SeqCst);
         });
     }
+    hub.stop();
+    let _ = hub_thread.join();
+    let _ = std::fs::remove_file(&paths.info);
+    drop(listener);
     drop(lock);
     Ok(())
 }
 
 /// 答一个连接上的一个请求。
-fn handle(hub: &Hub, mut stream: TcpStream, token: &str) -> std::io::Result<()> {
+fn handle(
+    hub: &Hub,
+    mut stream: TcpStream,
+    token: &str,
+    shutdown: &AtomicBool,
+    addr: SocketAddr,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let Some(req) = http::read_request(&stream)? else {
         return Ok(());
@@ -391,21 +423,30 @@ fn handle(hub: &Hub, mut stream: TcpStream, token: &str) -> std::io::Result<()> 
             stream.set_write_timeout(Some(Duration::from_secs(60)))?;
             hub.stream(&mut stream, since(&req))
         }
-        ("POST", "/api/poke") => {
-            hub.poke();
-            http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")
-        }
-        ("POST", "/api/stop") if req.header(guard::TOKEN_HEADER) == Some(token) => {
-            http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
-            eprintln!("aigit-web：叫停了");
-            std::process::exit(0);
-        }
-        ("POST", "/api/stop") => http::respond(
-            &mut stream,
-            403,
-            json_type,
-            b"{\"ok\":false,\"error\":\"token\"}",
-        ),
+        ("POST", "/api/poke") => match guard::check_token(&req, token) {
+            Ok(()) => {
+                hub.poke();
+                http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")
+            }
+            Err((error, message)) => {
+                let body = json!({"ok": false, "error": error, "message": message});
+                http::respond(&mut stream, 403, json_type, body.to_string().as_bytes())
+            }
+        },
+        ("POST", "/api/stop") => match guard::check_token(&req, token) {
+            Ok(()) => {
+                http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
+                eprintln!("aigit-web：叫停了");
+                shutdown.store(true, Ordering::SeqCst);
+                hub.stop();
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+                Ok(())
+            }
+            Err((error, message)) => {
+                let body = json!({"ok": false, "error": error, "message": message});
+                http::respond(&mut stream, 403, json_type, body.to_string().as_bytes())
+            }
+        },
         (
             _,
             "/" | "/app.css" | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream"
@@ -431,4 +472,70 @@ fn since(req: &Request) -> Option<i64> {
         .header("last-event-id")
         .and_then(|v| v.trim().parse().ok());
     header.or_else(|| req.param("since").and_then(|v| v.parse().ok()))
+}
+
+fn respond_busy(stream: &mut TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = http::respond(
+        stream,
+        503,
+        "application/json; charset=utf-8",
+        "{\"ok\":false,\"error\":\"busy\",\"message\":\"连接数已满\"}".as_bytes(),
+    );
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut drain = [0u8; 512];
+    let _ = std::io::Read::read(stream, &mut drain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn conn_guard_decrements_on_normal_drop_and_panic() {
+        let open = Arc::new(AtomicUsize::new(0));
+        open.fetch_add(1, Ordering::SeqCst);
+        {
+            let _g = ConnGuard(open.clone());
+            assert_eq!(open.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(open.load(Ordering::SeqCst), 0);
+
+        open.fetch_add(1, Ordering::SeqCst);
+        let open_panic = open.clone();
+        let res = std::panic::catch_unwind(move || {
+            let _g = ConnGuard(open_panic);
+            panic!("boom");
+        });
+        assert!(res.is_err());
+        assert_eq!(
+            open.load(Ordering::SeqCst),
+            0,
+            "线程 panic 时 RAII 守卫也必须归还连接名额"
+        );
+    }
+
+    #[test]
+    fn connection_cap_responds_with_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            respond_busy(&mut stream);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{resp}"
+        );
+        assert!(resp.contains("\"error\":\"busy\""), "{resp}");
+    }
 }

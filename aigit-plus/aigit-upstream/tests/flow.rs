@@ -161,3 +161,83 @@ fn not_being_last_in_pre_land_is_an_alarm() {
         "install 挪到最后：{pre}"
     );
 }
+
+// 本机原位换掉还在排队的版本：清掉旧 server_entry 并取消服务器上的旧排队项，旧版绝不能落地。
+#[test]
+fn in_place_replacement_cancels_superseded_server_entry() {
+    // 场景 A：v1 送上服务器后被 v2 原位替换，v2 又被 v3 盖过（v2 本机被拒）-> v1 必须被取消且不落地。
+    let w = World::new("replace-denied");
+    let a = w.machine("alpha");
+    let v1 = w.edit(&a, "f0.txt", 1, "v1")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    land(&w, &a);
+    w.sync(&a);
+    let q1 = w.ok(&w.server, &["queue", "ls", "--all"]);
+    assert_eq!(q1["entries"].as_array().unwrap().len(), 1);
+    let s1 = q1["entries"][0]["entry"].as_i64().unwrap();
+
+    // 原位换成 v2（再跑 pre-land），随后又改出 v3 让 v2 在 send_requests 时被拒。
+    w.edit(&a, "f0.txt", 1, "v2");
+    land(&w, &a);
+    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    let req = local_state.requests(&["new"]).unwrap();
+    assert_eq!(req.len(), 1);
+    assert_eq!(req[0].server_entry, None, "换版后必须清掉旧 server_entry");
+
+    w.edit(&a, "f0.txt", 1, "v3");
+    w.sync(&a);
+    w.server_queue_run();
+    assert!(
+        w.server_landings().is_empty(),
+        "旧版 v1 ({v1}) 被换掉后绝不能落地：{:?}",
+        w.server_landings()
+    );
+    let q2 = w.ok(&w.server, &["queue", "ls", "--all"]);
+    let e1 = q2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["entry"] == s1)
+        .unwrap();
+    assert_eq!(e1["state"], "canceled", "服务器上的旧排队项必须取消：{q2}");
+
+    // 场景 B：v1 送上服务器后被 v2 原位替换并正常同步 -> v1 取消，只有 v2 落地。
+    let w = World::new("replace-land");
+    let a = w.machine("alpha");
+    let v1 = w.edit(&a, "f0.txt", 1, "v1")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    land(&w, &a);
+    w.sync(&a);
+    let v2 = w.edit(&a, "f0.txt", 1, "v2")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    land(&w, &a);
+    w.sync(&a);
+    w.server_queue_run();
+    w.sync(&a);
+    let landings = w.server_landings();
+    assert!(!landings.contains(&v1), "v1 不应落地：{landings:?}");
+    assert_eq!(landings, vec![v2], "应只落 v2");
+    assert_eq!(local_states(&w, &a), ["landed"]);
+
+    // 场景 C：本机原位换版但还没来得及跑 local_queue_run/pre-land，同步就跑了 -> 同样取消服务器上的 v1。
+    let w = World::new("replace-before-preland");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "v1");
+    land(&w, &a);
+    w.sync(&a);
+    w.edit(&a, "f0.txt", 1, "v2");
+    w.ok(&a.wt, &["land", "--no-wait"]); // 不跑 local_queue_run
+    w.sync(&a);
+    w.server_queue_run();
+    assert!(
+        w.server_landings().is_empty(),
+        "pre-land 前同步也应取消服务器上的 v1：{:?}",
+        w.server_landings()
+    );
+}

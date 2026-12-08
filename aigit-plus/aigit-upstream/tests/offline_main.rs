@@ -121,3 +121,128 @@ fn commits_on_main_go_up_and_main_only_moves_forward() {
     let first = w.git(&w.server, &["log", "--first-parent", "--format=%s", MAIN]);
     assert!(first.lines().any(|l| l.contains("beta")), "{first}");
 }
+
+// 回归测试：本机 main 分支和服务器主干冲突后，按提示本地 `git merge` 解决再推上去，
+// 服务器不能把主干直接快进到本机的合并提交（否则第一父提交线会切到本机分支、丢掉服务器历史）。
+#[test]
+fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
+    let w = World::new("main-conflict-first-parent");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+
+    // beta 先在服务器落一次改 f0.txt 第 1 行。
+    w.edit(&b, "f0.txt", 1, "from-beta");
+    w.ok(&b.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    w.server_queue_run();
+    let server_before = w.main_of(&w.server);
+
+    // alpha 在落后的本机 main 分支上改同一行，造成冲突。
+    let content = std::fs::read_to_string(a.repo.join("f0.txt")).unwrap();
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    lines[0] = "from-alpha".into();
+    let c_alpha = commit_on_main(&w, &a, "f0.txt", &(lines.join("\n") + "\n"));
+    w.ok(&a.repo, &["status"]);
+    assert_eq!(w.main_of(&a.repo), c_alpha);
+
+    // 第一次同步：冲突，记 main_conflict 警报，服务器主干不动。
+    w.sync(&a);
+    assert_eq!(w.main_of(&w.server), server_before);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"] == "main_conflict")),
+        "应记 main_conflict 警报：{st}"
+    );
+
+    // alpha 按提示在 main 上 git merge 服务器主干，解决冲突并提交（^1 是 c_alpha，^2 是 server_before）。
+    let merge = w
+        .cmd(std::path::Path::new("git"), &a.repo)
+        .args(["merge", "--no-edit", "refs/aigit/upstream/main"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "应当产生合并冲突");
+    lines[0] = "resolved-both".into();
+    std::fs::write(a.repo.join("f0.txt"), lines.join("\n") + "\n").unwrap();
+    w.git(&a.repo, &["add", "f0.txt"]);
+    w.git(&a.repo, &["commit", "-q", "-m", "merge server main"]);
+    let local_merge = w.git(&a.repo, &["rev-parse", "HEAD"]);
+    assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^1"]), c_alpha);
+    assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^2"]), server_before);
+    w.ok(&a.repo, &["status"]);
+    assert_eq!(w.main_of(&a.repo), local_merge);
+
+    // 再同步：服务器应以 server_before 为 ^1、local_merge 为 ^2 建合并提交，保住第一父提交线。
+    w.sync(&a);
+    let server_after = w.main_of(&w.server);
+    assert_ne!(
+        server_after, local_merge,
+        "不能直接快进到 ^1 不是服务器主干的合并提交"
+    );
+    assert_eq!(
+        w.git(&w.server, &["rev-parse", &format!("{MAIN}^1")]),
+        server_before
+    );
+    assert_eq!(
+        w.git(&w.server, &["rev-parse", &format!("{MAIN}^2")]),
+        local_merge
+    );
+    let first = w.git(&w.server, &["log", "--first-parent", "--format=%s", MAIN]);
+    assert!(
+        first.lines().any(|l| l.contains("beta")),
+        "第一父提交线上必须保留 beta 的落地：{first}"
+    );
+    assert_eq!(w.main_of(&a.repo), server_after, "本机快进跟上服务器主干");
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(
+        st["alarms"],
+        serde_json::json!([]),
+        "冲突警报应已清除：{st}"
+    );
+
+    w.sync(&b);
+    assert_eq!(w.main_of(&b.repo), server_after);
+    assert_eq!(w.local_entries(&b)[0]["state"], "landed");
+}
+
+// 回归测试：新机器在从未 publish 过任何改动前就能从内核拿到 machine_id，
+// main_in 不会推到共享的 refs/aigit/upstream/in/unknown，且 status 立刻显示机器号。
+#[test]
+fn fresh_machine_knows_machine_id_before_any_publish() {
+    let w = World::new("fresh-machine-id");
+    let a = w.machine("alpha");
+    // 从未发过版本，直接查 upstream status 即可拿到本机 machine_id。
+    let st0 = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    let id = st0["machine"]
+        .as_str()
+        .expect("新机器应直接拿到 machine_id")
+        .to_string();
+    assert_eq!(id.len(), 32, "machine_id 应为 32 位十六进制：{id}");
+
+    // 未发任何改动直接在 main 分支提交并同步：推到专属 refs/aigit/upstream/in/<id>，绝不用 unknown。
+    let c = commit_on_main(&w, &a, "fresh.txt", "hello\n");
+    w.ok(&a.repo, &["status"]);
+    w.sync(&a);
+    assert_eq!(w.main_of(&w.server), c);
+    let unknown_ref = w
+        .cmd(std::path::Path::new("git"), &w.server)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/aigit/upstream/in/unknown",
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        !unknown_ref.success(),
+        "不能写到共享的 refs/aigit/upstream/in/unknown"
+    );
+    let own_ref = w.git(
+        &w.server,
+        &["rev-parse", &format!("refs/aigit/upstream/in/{id}")],
+    );
+    assert_eq!(own_ref, c);
+}
