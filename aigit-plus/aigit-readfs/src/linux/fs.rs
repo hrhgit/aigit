@@ -143,6 +143,17 @@ impl Fs {
         }
     }
 
+    /// 打开文件时让内核留着页缓存吗。写时复制时留：下层只读，上层只经挂载点改，缓存不会
+    /// 和文件对不上；不留的话每次打开都丢缓存，每起一次程序就要把整个可执行文件经这一层
+    /// 再读一遍（本仓库的测试要起几百次）。照穿时不留：原目录可能被绕开挂载点改。
+    pub fn keep_cache(&self) -> fuser::FopenFlags {
+        if self.layers.is_cow() {
+            fuser::FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            fuser::FopenFlags::empty()
+        }
+    }
+
     /// 这样打开会不会改文件：要写，或者要截断。
     pub fn writes(flags: i32) -> bool {
         OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY || flags & libc::O_TRUNC != 0

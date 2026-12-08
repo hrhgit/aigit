@@ -176,7 +176,7 @@ impl Mount {
             ));
         }
         slots::clean_stale(&base)?;
-        let slot = slots::claim(&base, &layer)?;
+        let slot = slots::claim_within(&base, &layer, cow::PATIENCE)?;
         let layers = Layers::cow(&lower, &layer).map_err(|e| slots::io_error(&layer, e))?;
         let recorder = Arc::new(Recorder::default());
         let session = imp::mount(layers, &slot.mountpoint, recorder.clone())?;

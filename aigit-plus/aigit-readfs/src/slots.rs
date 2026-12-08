@@ -1,8 +1,9 @@
 //! 挂载点放在哪、谁在用、哪些是被杀掉的进程留下的。和系统无关，真正卸载交给 `imp`。
 //!
 //! 挂载点在一个每个用户一份的目录下，名字由原目录定：`<目录名>-<路径的哈希>-<号>`。
-//! 同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变（不然 cargo 会把
-//! 整个工作区当成新的重编）；同一个目录同时挂几次，号往上加。
+//! 同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变（cargo 不会因为
+//! 路径变了就重编，编进程序里的 `CARGO_MANIFEST_DIR` 却会指到上次的挂载点）；同一个目录
+//! 同时挂几次，号往上加。
 //!
 //! 每个挂载点旁边有一个 `.lock` 文件，挂着的进程一直锁着它。进程不管怎么死的，锁都由
 //! 系统放掉：拿得到锁、却还挂着的，就是残留，卸掉再用。
@@ -10,6 +11,7 @@
 use crate::{Error, Result, imp};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// 同一个目录最多同时挂几次。
 const MAX_SLOTS: u32 = 64;
@@ -23,6 +25,12 @@ pub struct Slot {
 
 /// 给 `source`（已经是绝对路径）找一个挂载点并占住；上次没卸掉的先卸掉。
 pub fn claim(base: &Path, source: &Path) -> Result<Slot> {
+    claim_within(base, source, Duration::ZERO)
+}
+
+/// 同 [`claim`]，但第一个挂载点被锁着时先等一会儿（见 [`try_lock_within`]）：写时复制的层
+/// 同时只挂一次，第一个挂载点只是被短暂占着，不该换到别的号、换了挂载点的路径。
+pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Slot> {
     if base.starts_with(source) {
         return Err(Error::new(
             "mount",
@@ -36,7 +44,8 @@ pub fn claim(base: &Path, source: &Path) -> Result<Slot> {
     let stem = format!("{}-{:016x}", name_of(source), fnv(source));
     for n in 0..MAX_SLOTS {
         let mountpoint = base.join(format!("{stem}-{n}"));
-        let Some(lock) = try_lock(&lock_path(&mountpoint))? else {
+        let wait = if n == 0 { patience } else { Duration::ZERO };
+        let Some(lock) = try_lock_within(&lock_path(&mountpoint), wait)? else {
             continue;
         };
         if imp::is_mounted(&mountpoint)? {
@@ -89,8 +98,25 @@ fn lock_path(mountpoint: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 锁上就返回文件；别人锁着，等到 `patience` 还锁着，返回 `None`。
+///
+/// 要等是因为锁会被短暂地多拿一会儿：别的线程这时起子进程，子进程在换成新程序之前带着
+/// 这个文件的一份，放锁的人关了自己那份，锁还在，直到子进程换完。负载重时能有几十毫秒。
+pub fn try_lock_within(path: &Path, patience: Duration) -> Result<Option<File>> {
+    let start = Instant::now();
+    loop {
+        if let Some(file) = try_lock(path)? {
+            return Ok(Some(file));
+        }
+        if start.elapsed() >= patience {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 锁上就返回文件；别人锁着返回 `None`。
-pub fn try_lock(path: &Path) -> Result<Option<File>> {
+fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

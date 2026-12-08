@@ -50,6 +50,9 @@ fn walk_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Resul
     Ok(())
 }
 
+/// 层目录和它的挂载点被锁着时等多久再报 `busy`（见 `slots::try_lock_within`）。
+pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 占住层目录：建好，锁上。别人挂着时报 `busy`。下层和层目录不能互相套着。
 pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, File)> {
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
@@ -69,7 +72,7 @@ pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, File)> {
         ));
     }
     let lock_path = layer.join("lock");
-    let lock = crate::slots::try_lock(&lock_path)?.ok_or_else(|| {
+    let lock = crate::slots::try_lock_within(&lock_path, PATIENCE)?.ok_or_else(|| {
         Error::new(
             "busy",
             format!(

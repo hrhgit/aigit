@@ -284,7 +284,7 @@ impl Filesystem for Fs {
             self.note_open(&rel, flags.0);
             Ok(self.keep_file(file))
         });
-        answer!(reply, res, |fh| reply.opened(fh, FopenFlags::empty()));
+        answer!(reply, res, |fh| reply.opened(fh, self.keep_cache()));
     }
 
     fn read(
@@ -480,7 +480,7 @@ impl Filesystem for Fs {
             &attr,
             Generation(0),
             fh,
-            FopenFlags::empty()
+            self.keep_cache()
         ));
     }
 

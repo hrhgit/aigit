@@ -53,6 +53,7 @@
 | `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（库和命令已做，已接进 `aigit-crosscheck` 和 `aigit-test`） |
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
+| `cow.md` | `aigit-readfs cow`：写时复制的工作目录，分层、量到的开目录和构建时间、跟主干的设计（跟主干没做） |
 | `upstream/README.md` | `aigit-upstream`：几台机器、几个人共用一个主干（第一版已做） |
 | `upstream/impl.md` | `aigit-upstream` 这一版怎么做的：线上说什么、一次同步做什么、命令和配置、量到的数 |
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口怎么定的：信箱只跑一次、请求号过期、取消、结果和事件位置存在哪、本机不落地、主干被退回 |
