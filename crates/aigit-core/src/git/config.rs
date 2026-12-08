@@ -21,6 +21,28 @@ impl Git {
         }
     }
 
+    /// The raw last value of `key` without trimming whitespace or line breaks,
+    /// so callers that forbid line breaks see them as configured.
+    pub fn config_raw(&self, key: &str) -> Result<Option<String>> {
+        if let Some(values) = self.inside(|lib| lib.config(key)) {
+            return Ok(values.into_iter().last());
+        }
+        let out = self.exec(&["config", "--get", "-z", key], &[], None)?;
+        match out.code {
+            0 => Ok(Some(
+                out.stdout
+                    .strip_suffix('\0')
+                    .unwrap_or(&out.stdout)
+                    .to_string(),
+            )),
+            1 => Ok(None),
+            _ => err(
+                "git",
+                format!("git config --get {key} 失败：{}", out.stderr.trim()),
+            ),
+        }
+    }
+
     /// Every value of a key that may be set several times, in the order git reads them.
     pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
         let tidy = |values: Vec<String>| {

@@ -18,13 +18,23 @@ pub fn check_id(id: &str) -> Result<()> {
 pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
-            "SELECT commit_sha, change_id, seq, tree, base, name, title, labels, created FROM versions WHERE commit_sha=?1",
+            "SELECT commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent FROM versions WHERE commit_sha=?1",
             [sha],
             |r| {
+                let name: String = r.get(5)?;
+                let email: String = r.get(6)?;
+                let who = crate::names::Who {
+                    name: name.clone(),
+                    email,
+                    machine: r.get(10)?,
+                    machine_id: r.get(11)?,
+                    agent: r.get(12)?,
+                };
                 Ok(json!({
                     "commit": r.get::<_, String>(0)?, "change": r.get::<_, String>(1)?, "seq": r.get::<_, i64>(2)?,
-                    "tree": r.get::<_, String>(3)?, "base": r.get::<_, String>(4)?, "name": r.get::<_, String>(5)?,
-                    "title": r.get::<_, String>(6)?, "labels": parsed(r.get(7)?), "created": r.get::<_, i64>(8)?,
+                    "tree": r.get::<_, String>(3)?, "base": r.get::<_, String>(4)?, "name": name,
+                    "who": who.to_json(),
+                    "title": r.get::<_, String>(7)?, "labels": parsed(r.get(8)?), "created": r.get::<_, i64>(9)?,
                 }))
             },
         )
@@ -32,7 +42,7 @@ pub fn version_json(db: &Connection, sha: &str) -> Result<Option<Value>> {
 }
 
 pub fn change_json(db: &Connection, id: &str) -> Result<Option<Value>> {
-    Ok(db
+    let found = db
         .query_row("SELECT id, title, name, state, created, closed, close_reason FROM changes WHERE id=?1", [id], |r| {
             Ok(json!({
                 "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
@@ -40,7 +50,14 @@ pub fn change_json(db: &Connection, id: &str) -> Result<Option<Value>> {
                 "closed": r.get::<_, Option<i64>>(5)?, "close_reason": r.get::<_, Option<String>>(6)?,
             }))
         })
-        .optional()?)
+        .optional()?;
+    let Some(mut value) = found else {
+        return Ok(None);
+    };
+    value["who"] = crate::names::change_who(db, id)?
+        .map(|w| w.to_json())
+        .unwrap_or(Value::Null);
+    Ok(Some(value))
 }
 
 /// Find a change by its id or a unique prefix of it.
@@ -73,7 +90,8 @@ pub fn status(store: &Store, change: &str) -> Result<Value> {
          LEFT JOIN reverted r ON r.landing=l.main_commit WHERE l.change_id=?1 ORDER BY l.rowid";
     let mut landed = vec![];
     for (version, at, reverted) in rows::<(String, String, Option<String>)>(db, sql, [change])? {
-        landed.push(json!({"version": version, "main": at, "reverted": reverted}));
+        let who = crate::names::landing_who(db, &at)?.map(|w| w.to_json());
+        landed.push(json!({"version": version, "main": at, "reverted": reverted, "who": who}));
     }
     Ok(json!({
         "change": change_json(db, change)?,
@@ -129,6 +147,7 @@ pub fn publish(
             "版本提交的说明里没有写明它属于这个改动（Aigit-Change）",
         );
     }
+    let who = crate::names::from_commit_strict(&info.author, &info.message)?;
     let mut labels = Map::new();
     for label in info.trailers("Aigit-Label") {
         if let Some((k, v)) = label.split_once('=') {
@@ -139,6 +158,7 @@ pub fn publish(
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
     store.git.update_ref(&version_ref, &commit, None)?;
     let subject = info.subject().to_string();
+    let who_json = who.to_json();
     let added = store.write(|db| {
         let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
         if let Some(owner) = one::<String>(db, sql, [&commit])? {
@@ -155,7 +175,12 @@ pub fn publish(
                     "INSERT INTO changes(id, title, name, created) VALUES(?1, ?2, ?3, ?4)",
                     params![change, title.unwrap_or(&subject), info.author.name, now()],
                 )?;
-                event(db, "opened", Some(change), json!({"title": title.unwrap_or(&subject), "name": info.author.name}))?;
+                event(
+                    db,
+                    "opened",
+                    Some(change),
+                    json!({"title": title.unwrap_or(&subject), "name": info.author.name, "who": who_json}),
+                )?;
             }
             Some("open") => {
                 if let Some(t) = title.filter(|t| !t.is_empty()) {
@@ -173,13 +198,18 @@ pub fn publish(
         }
         let seq = latest.map(|l| l.seq).unwrap_or(0) + 1;
         db.execute(
-            "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![commit, change, seq, info.tree, base, info.author.name, info.author.email, subject,
-                Value::Object(labels.clone()).to_string(), now()],
+                Value::Object(labels.clone()).to_string(), now(), who.machine, who.machine_id, who.agent],
         )?;
         note_origin(db, change, dir)?;
-        event(db, "version", Some(change), json!({"version": commit, "seq": seq, "base": base, "tree": info.tree}))?;
+        event(
+            db,
+            "version",
+            Some(change),
+            json!({"version": commit, "seq": seq, "base": base, "tree": info.tree, "who": who_json}),
+        )?;
         mark_stale(db, change)?;
         Ok(true)
     })?;
@@ -251,8 +281,9 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
     let mut found = vec![];
     let all = rows::<Change>(&store.db, &sql, [])?;
     for (id, title, name, state, created, versions, landed, conflicts) in all {
+        let who = crate::names::change_who(&store.db, &id)?.map(|w| w.to_json());
         found.push(json!({
-            "id": id, "title": title, "name": name, "state": state, "created": created,
+            "id": id, "title": title, "name": name, "who": who, "state": state, "created": created,
             "versions": versions, "landed": landed, "conflicts": conflicts,
         }));
     }

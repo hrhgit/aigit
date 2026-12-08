@@ -23,6 +23,13 @@ pub fn username() -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
+/// This machine's hostname, if the operating system gives a usable one.
+pub fn hostname() -> Option<String> {
+    imp::hostname()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+}
+
 /// The log of a program in the background starts afresh once it is this long.
 const LOG_MAX: u64 = 1 << 20;
 
@@ -161,6 +168,19 @@ mod imp {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
     }
+    unsafe extern "C" {
+        fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+    }
+    pub fn hostname() -> Option<String> {
+        let mut buf = [0u8; 256];
+        // SAFETY: `buf` is valid for `buf.len()` writable bytes and outlives the call.
+        let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+        if rc != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
 }
 
 #[cfg(windows)]
@@ -225,6 +245,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
     }
 
     /// The detached program gets a console of its own that has no window.
@@ -290,5 +311,14 @@ mod imp {
     }
     pub fn make_executable(_path: &Path) -> std::io::Result<()> {
         Ok(())
+    }
+    pub fn hostname() -> Option<String> {
+        let mut buf = [0u16; 256];
+        let mut size = buf.len() as u32;
+        // SAFETY: `buf` is valid for `size` UTF-16 code units and `size` is a valid pointer.
+        if unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut size) } != 0 {
+            return String::from_utf16(&buf[..size as usize]).ok();
+        }
+        std::env::var("COMPUTERNAME").ok()
     }
 }

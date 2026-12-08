@@ -4,8 +4,9 @@
 //! sure of that). The CLI starts a short-lived runner when it finds work.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
-use crate::git::{Ident, Merge};
+use crate::git::Merge;
 use crate::hook;
+use crate::names::{self, Who};
 use crate::rollback;
 use crate::store::{
     MAIN, Store, event, failpoint, now, one, parsed, row, rows, test_pause, try_take,
@@ -97,6 +98,8 @@ pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
 /// does not change which version this entry lands.
 pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Result<Value> {
     store.reconcile()?;
+    let initiator = names::local_who(store, &store.git)?;
+    let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         let owner: Option<String> = one(db, "SELECT change_id FROM versions WHERE commit_sha=?1", [version])?;
         if owner.as_deref() != Some(change) {
@@ -174,6 +177,8 @@ pub fn revert(
     message: &str,
 ) -> Result<Value> {
     store.reconcile()?;
+    let initiator = names::local_who(store, &store.git)?;
+    let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         let found: Option<(String, String, String)> = match (landing, change) {
             (Some(landing), _) => row(
@@ -209,8 +214,8 @@ pub fn revert(
         }
         let id = add(store, db, &change, &version, message)?;
         db.execute(
-            "INSERT INTO reverts(entry, landing) VALUES(?1, ?2)",
-            params![id, landing],
+            "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
+            params![id, landing, who_text],
         )?;
         event(
             db,
@@ -334,7 +339,7 @@ impl Entry {
 
 struct Version {
     latest: Latest,
-    who: Ident,
+    who: Who,
     title: String,
     labels: Value,
 }
@@ -342,7 +347,7 @@ struct Version {
 impl Version {
     /// For a request that lands no version that was published (one that
     /// takes something back): only its base is known, and it is aigit's.
-    fn bare(store: &Store, e: &Entry, base: String) -> Version {
+    fn bare(e: &Entry, base: String, who: Who) -> Version {
         let (change, version) = (e.change.clone(), e.version.clone());
         Version {
             latest: Latest {
@@ -352,7 +357,7 @@ impl Version {
                 tree: String::new(),
                 base,
             },
-            who: store.git.ident(),
+            who,
             title: String::new(),
             labels: Value::Null,
         }
@@ -406,14 +411,27 @@ fn step(store: &Store, id: i64) -> Result<()> {
             Err((state, reason, detail)) => return finish(store, &e, state, reason, detail),
         };
         // About no one change and no version: the hook is told what it puts back.
-        let v = Version::bare(store, &e, back.upto);
+        let v = Version::bare(&e, back.upto, made.who.clone());
         return try_land(store, &e, &v, &main, &main_tree, made);
     }
-    let reverts: Option<String> = one(db, "SELECT landing FROM reverts WHERE entry=?1", [id])?;
-    let sql =
-        "SELECT seq, tree, base, name, email, title, labels FROM versions WHERE commit_sha=?1";
-    let version =
-        row(db, sql, [&e.version])?.map(|(seq, tree, base, name, email, title, labels)| {
+    let reverts: Option<(String, Option<String>)> =
+        row(db, "SELECT landing, who FROM reverts WHERE entry=?1", [id])?;
+    let sql = "SELECT seq, tree, base, name, email, machine, machine_id, agent, title, labels
+               FROM versions WHERE commit_sha=?1";
+    type VersionRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let version = row::<VersionRow>(db, sql, [&e.version])?.map(
+        |(seq, tree, base, name, email, machine, machine_id, agent, title, labels)| {
             let (change, version) = (e.change.clone(), e.version.clone());
             Version {
                 latest: Latest {
@@ -423,12 +441,19 @@ fn step(store: &Store, id: i64) -> Result<()> {
                     tree,
                     base,
                 },
-                who: Ident { name, email },
+                who: Who {
+                    name,
+                    email,
+                    machine,
+                    machine_id,
+                    agent,
+                },
                 title,
                 labels: parsed(labels),
             }
-        });
-    let Some(landing) = reverts else {
+        },
+    );
+    let Some((landing, revert_who)) = reverts else {
         let Some(v) = version else {
             return finish(store, &e, "rejected", "missing", Value::Null);
         };
@@ -441,13 +466,21 @@ fn step(store: &Store, id: i64) -> Result<()> {
         };
         return try_land(store, &e, &v, &main, &main_tree, made);
     };
+    let initiator = revert_who
+        .and_then(|s| Who::from_json(&parsed(s)))
+        .unwrap_or_else(|| {
+            names::local_who(store, &store.git)
+                .unwrap_or_else(|_| Who::from_ident(store.git.ident()))
+        });
     // Taking a landing back needs main's history only: the version it came
     // from may not be known here (a center put back from a copy).
     let v = match version {
         Some(v) => v,
         None => {
-            let parents = store.git.commit_info(&landing)?.parents;
-            Version::bare(store, &e, parents.first().cloned().unwrap_or_default())
+            let landed_info = store.git.commit_info(&landing)?;
+            let landed_who = names::from_commit(&landed_info.author, &landed_info.message);
+            let base = landed_info.parents.first().cloned().unwrap_or_default();
+            Version::bare(&e, base, landed_who)
         }
     };
     // Main's history says what is in effect. A landing that is no longer on
@@ -465,8 +498,8 @@ fn step(store: &Store, id: i64) -> Result<()> {
     // What the landing did, the other way round, onto main as it is now.
     let made = Made {
         merged: store.merge3(&landed.tree, &before, &main_tree)?,
-        message: revert_message(&e, &title(db, &e.change)?, &landing),
-        who: store.git.ident(),
+        message: revert_message(&e, &title(db, &e.change)?, &landing, &initiator),
+        who: initiator,
         extra: json!({"reverts": landing}),
         // A landing whose changes are out of main already (undone by hand)
         // is still taken back by a commit that says so, if one with no
@@ -482,7 +515,7 @@ fn step(store: &Store, id: i64) -> Result<()> {
 pub(crate) struct Made {
     pub merged: Merge,
     pub message: String,
-    pub who: Ident,
+    pub who: Who,
     pub extra: Value,
     pub always: bool,
 }
@@ -507,7 +540,7 @@ fn try_land(
     let candidate =
         store
             .git
-            .commit_tree(&merged.tree, &[main], &made.message, &made.who, now())?;
+            .commit_tree(&merged.tree, &[main], &made.message, &made.who.ident(), now())?;
     let candidate_ref = format!("refs/aigit/cand/{}", e.id);
     store.git.update_ref(&candidate_ref, &candidate, None)?;
     test_pause("claim");
@@ -529,7 +562,7 @@ fn try_land(
     if claimed {
         failpoint("after_candidate");
         let trees = [main_tree, merged.tree.as_str()];
-        let (decision, by) = ask_hook(store, e, v, main, &candidate, trees, &made.extra)?;
+        let (decision, by) = ask_hook(store, e, v, &made.who, main, &candidate, trees, &made.extra)?;
         // Which plugin said so, when it was one and not the file in `hooks/`.
         let said = |why: &str| {
             let mut said = json!({"message": why});
@@ -607,6 +640,12 @@ fn landing_message(e: &Entry, v: &Version) -> String {
         "\n\nAigit-Change: {}\nAigit-Version: {}\n",
         e.change, e.version
     ));
+    names::push_trailers(
+        &mut text,
+        v.who.machine_id.as_deref(),
+        v.who.machine.as_deref(),
+        v.who.agent.as_deref(),
+    );
     for (k, val) in v.labels.as_object().into_iter().flatten() {
         text.push_str(&format!(
             "Aigit-Label: {k}={}\n",
@@ -618,7 +657,7 @@ fn landing_message(e: &Entry, v: &Version) -> String {
 
 /// A commit that takes a landing back says which one, where a landing says
 /// what it lands.
-fn revert_message(e: &Entry, title: &str, landing: &str) -> String {
+fn revert_message(e: &Entry, title: &str, landing: &str, who: &Who) -> String {
     let mut text = e.message.trim().to_string();
     if text.is_empty() {
         // Named after the change: the title of its version is only what
@@ -630,6 +669,12 @@ fn revert_message(e: &Entry, title: &str, landing: &str) -> String {
         text = format!("撤回：{what}");
     }
     text.push_str(&format!("\n\nAigit-Revert: {landing}\n"));
+    names::push_trailers(
+        &mut text,
+        who.machine_id.as_deref(),
+        who.machine.as_deref(),
+        who.agent.as_deref(),
+    );
     text
 }
 
@@ -648,10 +693,12 @@ enum Decision {
 ///
 /// Nobody to ask: allow. A program that is named and not there, cannot be
 /// started, crashes or takes too long: deny.
+#[allow(clippy::too_many_arguments)]
 fn ask_hook(
     store: &Store,
     e: &Entry,
     v: &Version,
+    made_who: &Who,
     main: &str,
     candidate: &str,
     trees: [&str; 2],
@@ -666,7 +713,11 @@ fn ask_hook(
     store.git.rest(); // a hook may run for a long time
     let mut input = json!({
         "stage": "land", "entry": e.id, "attempt": e.attempts + 1,
-        "change": {"id": e.change, "title": title(&store.db, &e.change)?, "name": v.who.name, "labels": v.labels},
+        "who": made_who.to_json(),
+        "change": {
+            "id": e.change, "title": title(&store.db, &e.change)?,
+            "name": v.who.name, "who": v.who.to_json(), "labels": v.labels,
+        },
         "version": e.version, "base": v.latest.base, "main": main,
         "candidate": candidate, "tree": tree, "paths": paths,
     });

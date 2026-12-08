@@ -17,6 +17,7 @@ pub(crate) struct Lost {
     change: String,
     version: String,
     paths: Vec<String>,
+    who: Value,
 }
 
 /// The tree a commit was made on: its first parent's, or (the first commit
@@ -46,11 +47,13 @@ pub(crate) fn find(store: &Store, commits: &[Logged], main: &str) -> Result<Vec<
         };
         let before = before(store, &info.parents)?;
         let paths = store.git.changed_paths(&before, &info.tree)?;
+        let who = crate::names::from_commit(&info.author, &info.message).to_json();
         lost.push(Lost {
             landing,
             change,
             version,
             paths,
+            who,
         });
     }
     Ok(lost)
@@ -76,7 +79,8 @@ pub(crate) fn carriers(store: &Store, lost: &[Lost], main: &str) -> Result<Vec<V
             }
         }
         if !landings.is_empty() {
-            out.push(json!({"change": v.change, "landings": landings, "paths": paths}));
+            let who = crate::names::change_who(&store.db, &v.change)?.map(|w| w.to_json());
+            out.push(json!({"change": v.change, "who": who, "landings": landings, "paths": paths}));
         }
     }
     Ok(out)
@@ -104,6 +108,7 @@ pub(crate) fn record(
         )?;
         landings.push(json!({
             "landing": l.landing, "change": l.change, "version": l.version, "paths": l.paths,
+            "who": l.who,
         }));
     }
     let data = json!({"from": from, "main": main, "landings": landings, "carriers": carriers});
@@ -148,7 +153,8 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         {
             continue;
         }
-        out.push(json!({"landing": landing, "change": change, "paths": parsed(paths)}));
+        let who = crate::names::from_commit(&info.author, &info.message).to_json();
+        out.push(json!({"landing": landing, "change": change, "who": who, "paths": parsed(paths)}));
     }
     Ok(out)
 }

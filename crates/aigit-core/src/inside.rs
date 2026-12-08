@@ -303,6 +303,7 @@ impl Inside {
                 return None; // git cuts the message there
             }
             let mut parent = None;
+            let mut author = Ident::default();
             for line in head.lines() {
                 if line.starts_with(b"encoding ") {
                     return None; // git turns the message into UTF-8
@@ -311,11 +312,18 @@ impl Inside {
                     && let Some(id) = line.strip_prefix(b"parent ")
                 {
                     parent = Some(gix::ObjectId::from_hex(id).ok()?);
+                } else if let Some(v) = line.strip_prefix(b"author ") {
+                    let v = String::from_utf8_lossy(v);
+                    if let (Some(lt), Some(gt)) = (v.find(" <"), v.rfind('>')) {
+                        author.name = v[..lt].to_string();
+                        author.email = v[lt + 2..gt].to_string();
+                    }
                 }
             }
             commits.push(Logged {
                 id: at.to_string(),
                 parent: parent.map(|id| id.to_string()),
+                author,
                 message: String::from_utf8_lossy(message).into_owned(),
             });
             match parent {

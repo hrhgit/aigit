@@ -123,7 +123,7 @@ pub fn said<T: std::fmt::Debug>(answer: aigit_core::Result<T>) -> String {
 
 pub fn logged(answer: aigit_core::Result<Vec<aigit_core::git::Logged>>) -> String {
     said(answer.map(|commits| {
-        let each = |c: aigit_core::git::Logged| (c.id, c.parent, c.message);
+        let each = |c: aigit_core::git::Logged| (c.id, c.parent, c.author, c.message);
         commits.into_iter().map(each).collect::<Vec<_>>()
     }))
 }

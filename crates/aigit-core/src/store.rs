@@ -52,15 +52,16 @@ CREATE TABLE IF NOT EXISTS versions(
   commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
   tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
   title TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL,
+  machine TEXT, machine_id TEXT, agent TEXT,
   UNIQUE(change_id, seq));
 CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  created INTEGER NOT NULL);
+  created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
+CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL, who TEXT);
 CREATE TABLE IF NOT EXISTS dropped(
   landing TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   paths TEXT NOT NULL, main TEXT NOT NULL, created INTEGER NOT NULL);
@@ -101,6 +102,29 @@ pub(crate) fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
+    let has: bool = db.query_row(&sql, [col], |r| r.get(0))?;
+    if !has {
+        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+    }
+    Ok(())
+}
+
+fn migrate_columns(db: &Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    for col in ["machine", "machine_id", "agent"] {
+        ensure_column(&tx, "versions", col, "TEXT")?;
+    }
+    for col in ["name", "email", "machine", "machine_id", "agent"] {
+        ensure_column(&tx, "landings", col, "TEXT")?;
+    }
+    ensure_column(&tx, "reverts", "who", "TEXT")?;
+    ensure_column(&tx, "rollbacks", "who", "TEXT")?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn ensure_request_digest(db: &Connection) -> Result<()> {
@@ -164,7 +188,29 @@ pub fn now() -> i64 {
 }
 
 /// Append one event inside a write transaction. Returns its sequence number.
-pub fn event(db: &Connection, kind: &str, change: Option<&str>, data: Value) -> Result<i64> {
+/// Every event about a change carries `who` in `data` (using the version named
+/// in `data.version`, or the change's latest version).
+pub fn event(db: &Connection, kind: &str, change: Option<&str>, mut data: Value) -> Result<i64> {
+    if let Some(change) = change
+        && let Some(map) = data.as_object_mut()
+        && !map.contains_key("who")
+    {
+        let version = map
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let who = match version {
+            Some(v) => match crate::names::version_who(db, v)? {
+                Some(w) => Some(w),
+                None => crate::names::change_who(db, change)?,
+            },
+            None => crate::names::change_who(db, change)?,
+        };
+        map.insert(
+            "who".to_string(),
+            who.map(|w| w.to_json()).unwrap_or(Value::Null),
+        );
+    }
     db.execute(
         "INSERT INTO events(time, kind, change_id, data) VALUES(?1, ?2, ?3, ?4)",
         params![now(), kind, change, data.to_string()],
@@ -226,8 +272,14 @@ fn taken_back(
          WHERE id=?1 AND state='closed' AND close_reason='landed'",
         [&change],
     )? > 0;
-    let data =
-        json!({"landing": landing, "version": version, "main": commit, "reopened": reopened});
+    let who = match crate::names::landing_who(db, landing)? {
+        Some(w) => Some(w),
+        None => crate::names::change_who(db, &change)?,
+    };
+    let data = json!({
+        "landing": landing, "version": version, "main": commit, "reopened": reopened,
+        "who": who.map(|w| w.to_json()),
+    });
     event(db, "reverted", Some(&change), data)?;
     Ok(true)
 }
@@ -423,6 +475,8 @@ impl Store {
         std::fs::create_dir_all(dir.join("hooks"))?;
         let db = connect(&dir)?;
         db.execute_batch(SCHEMA)?;
+        migrate_columns(&db)?;
+        db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
         meta_new(&db, "format", FORMAT)?;
         let store = Store::with(git, dir, db, branch);
         store.reconcile()?; // main starts here, where the branch is
@@ -466,6 +520,7 @@ impl Store {
         let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if mark != schema_mark() {
             db.execute_batch(SCHEMA)?;
+            migrate_columns(&db)?;
             db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
         }
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());
@@ -576,6 +631,17 @@ impl Store {
         Ok(self
             .db
             .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
+    }
+
+    /// This machine's random id (`meta` key `"machine"`), created on first use.
+    /// Shared by `Aigit-Machine` trailers and `publish`'s `dir.machine`.
+    pub fn machine_id(&self) -> Result<String> {
+        if let Some(id) = self.meta(crate::names::MACHINE_META)? {
+            return Ok(id);
+        }
+        let id = self.new_id()?;
+        self.write(|db| meta_new(db, crate::names::MACHINE_META, &id).map(|_| ()))?;
+        Ok(self.meta(crate::names::MACHINE_META)?.unwrap_or(id))
     }
 
     pub fn config_secs(&self, key: &str, default: u64) -> Duration {
@@ -717,9 +783,11 @@ impl Store {
                 external += 1;
                 continue;
             };
+            let who = crate::names::from_commit(&c.author, &c.message);
             let added = db.execute(
-                "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created) VALUES(?1, ?2, ?3, ?4)",
-                params![c.id, change, version, now()],
+                "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created, name, email, machine, machine_id, agent)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![c.id, change, version, now(), who.name, who.email, who.machine, who.machine_id, who.agent],
             )?;
             if added > 0 {
                 // Back in main: no longer one it was put back from.
@@ -735,7 +803,7 @@ impl Store {
                     )?;
                 }
                 if !known.contains(&(change.clone(), version.clone())) {
-                    let data = json!({"version": version, "main": c.id});
+                    let data = json!({"version": version, "main": c.id, "who": who.to_json()});
                     event(db, "landed", Some(&change), data)?;
                 }
             }

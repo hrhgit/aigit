@@ -9,6 +9,7 @@ pub mod git;
 pub mod hook;
 mod inside;
 mod merges;
+pub mod names;
 pub mod platform;
 pub mod publish;
 pub mod queue;

@@ -293,8 +293,20 @@ fn announce(db: &Connection, kind: &str, a: &str, b: &str, paths: &[String]) -> 
     if b.is_empty() {
         event(db, kind, Some(a), json!({"with": null, "paths": paths}))?;
     } else {
-        event(db, kind, Some(a), json!({"with": b, "paths": paths}))?;
-        event(db, kind, Some(b), json!({"with": a, "paths": paths}))?;
+        let who_a = crate::names::change_who(db, a)?.map(|w| w.to_json());
+        let who_b = crate::names::change_who(db, b)?.map(|w| w.to_json());
+        event(
+            db,
+            kind,
+            Some(a),
+            json!({"with": b, "paths": paths, "who": who_a, "with_who": who_b}),
+        )?;
+        event(
+            db,
+            kind,
+            Some(b),
+            json!({"with": a, "paths": paths, "who": who_b, "with_who": who_a}),
+        )?;
     }
     Ok(())
 }
@@ -320,9 +332,13 @@ pub fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
         if other.is_empty() {
             out.push(json!({"with": null, "paths": paths, "since": since}));
         } else {
-            let who = "SELECT title, name FROM changes WHERE id=?1";
-            let (title, name): (String, String) = row(db, who, [&other])?.unwrap_or_default();
-            out.push(json!({"with": other, "title": title, "name": name, "paths": paths, "since": since}));
+            let info = "SELECT title, name FROM changes WHERE id=?1";
+            let (title, name): (String, String) = row(db, info, [&other])?.unwrap_or_default();
+            let who = crate::names::change_who(db, &other)?.map(|w| w.to_json());
+            out.push(json!({
+                "with": other, "title": title, "name": name, "who": who,
+                "paths": paths, "since": since,
+            }));
         }
     }
     Ok(out)

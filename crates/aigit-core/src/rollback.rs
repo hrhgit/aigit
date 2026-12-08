@@ -10,8 +10,9 @@
 //! reading main records them as taken back the way it does for one revert.
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
+use crate::names::{self, Who};
 use crate::queue::{Made, add, written};
-use crate::store::{Store, event, row};
+use crate::store::{Store, event, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -40,10 +41,12 @@ pub fn enqueue(store: &Store, to: &str, message: &str) -> Result<Value> {
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": main})));
     }
+    let initiator = names::local_who(store, &store.git)?;
+    let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         let id = add(store, db, "", "", message)?;
-        let sql = "INSERT INTO rollbacks(entry, target, upto) VALUES(?1, ?2, ?3)";
-        db.execute(sql, params![id, target, main])?;
+        let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
+        db.execute(sql, params![id, target, main, who_text])?;
         let data = json!({"entry": id, "version": "", "to": target, "upto": main});
         event(db, "enqueued", None, data)?;
         Ok(id)
@@ -55,11 +58,20 @@ pub fn enqueue(store: &Store, to: &str, message: &str) -> Result<Value> {
 pub(crate) struct Back {
     pub target: String,
     pub upto: String,
+    pub who: Option<Who>,
 }
 
 pub(crate) fn of(db: &Connection, entry: i64) -> Result<Option<Back>> {
-    let sql = "SELECT target, upto FROM rollbacks WHERE entry=?1";
-    Ok(row(db, sql, [entry])?.map(|(target, upto)| Back { target, upto }))
+    let sql = "SELECT target, upto, who FROM rollbacks WHERE entry=?1";
+    Ok(
+        row::<(String, String, Option<String>)>(db, sql, [entry])?.map(|(target, upto, who)| {
+            Back {
+                target,
+                upto,
+                who: who.and_then(|s| Who::from_json(&parsed(s))),
+            }
+        }),
+    )
 }
 
 /// How the request ends without a candidate: state, reason, detail.
@@ -106,15 +118,24 @@ pub(crate) fn make(
         let subject = store.git.commit_info(&back.target)?.subject().to_string();
         text = format!("退回到 {}：{subject}", short(&back.target));
     }
+    let who = back.who.clone().unwrap_or_else(|| {
+        names::local_who(store, &store.git).unwrap_or_else(|_| Who::from_ident(store.git.ident()))
+    });
     text.push_str(&format!("\n\n{TRAILER}: {}\n", back.target));
     for landing in &landings {
         text.push_str(&format!("Aigit-Revert: {landing}\n"));
     }
+    names::push_trailers(
+        &mut text,
+        who.machine_id.as_deref(),
+        who.machine.as_deref(),
+        who.agent.as_deref(),
+    );
     let extra = json!({"reverts": null, "to": back.target, "landings": landings});
     Ok(Ok(Made {
         merged,
         message: text,
-        who: store.git.ident(),
+        who,
         extra,
         always: true,
     }))

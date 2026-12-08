@@ -256,26 +256,32 @@ impl Git {
             None => to.to_string(),
         };
         // A message may hold any character but NUL: one commit per NUL, its
-        // ids on the first line.
+        // ids, author name and author email on the first three lines.
         let out = self.run(&[
             "log",
             "-z",
             "--first-parent",
             "--reverse",
-            "--format=%H %P%n%B",
+            "--format=%H %P%n%an%n%ae%n%B",
             &range,
         ])?;
         let mut commits = vec![];
         for rec in out.split('\0') {
             let rec = rec.trim_start_matches(['\n', '\r']);
-            let (ids, message) = rec.split_once('\n').unwrap_or((rec, ""));
+            let (ids, rest) = rec.split_once('\n').unwrap_or((rec, ""));
             let mut ids = ids.split(' ');
             let Some(id) = ids.next().filter(|id| !id.is_empty()) else {
                 continue;
             };
+            let (name, rest) = rest.split_once('\n').unwrap_or((rest, ""));
+            let (email, message) = rest.split_once('\n').unwrap_or((rest, ""));
             commits.push(Logged {
                 id: id.to_string(),
                 parent: ids.next().filter(|p| !p.is_empty()).map(str::to_string),
+                author: super::Ident {
+                    name: name.to_string(),
+                    email: email.to_string(),
+                },
                 message: message.to_string(),
             });
         }

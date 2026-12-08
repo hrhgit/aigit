@@ -151,6 +151,7 @@ pub struct Logged {
     pub id: String,
     /// Its first parent; `None` for the very first commit.
     pub parent: Option<String>,
+    pub author: Ident,
     pub message: String,
 }
 
