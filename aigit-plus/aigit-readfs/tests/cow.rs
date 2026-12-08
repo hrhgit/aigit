@@ -134,7 +134,8 @@ fn deletes_are_whiteouts_and_survive_remount() {
     lower_untouched(&lab);
     let changes = aigit_readfs::changes(&lab.path("layer")).unwrap();
     assert_eq!(changes.changed, ["a.txt"]);
-    assert_eq!(changes.deleted, ["a.txt", "d", "empty"]);
+    assert_eq!(changes.deleted, ["empty"]);
+    assert_eq!(changes.opaque, ["d"]);
 }
 
 #[test]
@@ -255,7 +256,7 @@ fn cow_mount_waits_for_signal_and_status_reads_while_mounted() {
     lower_untouched(&lab);
 }
 
-/// `cow run`：和 `run` 一样的 JSON，多一个 `lower`；命令的环境里有 `AIGIT_READFS_LOWER`。
+/// `cow run`：输出 `lower` 与 `layer`（不混用 `source`）；环境里有 `AIGIT_READFS_LOWER` 与 `AIGIT_READFS_LAYER`。
 #[test]
 fn cow_run_reports_like_run() {
     if !fuse_or_skip("cow_run_reports_like_run") {
@@ -274,17 +275,135 @@ fn cow_run_reports_like_run() {
             "--",
             "sh",
             "-c",
-            "cat a.txt > copy.txt; test -n \"$AIGIT_READFS_LOWER\"; exit 3",
+            "cat a.txt > copy.txt; test -n \"$AIGIT_READFS_LOWER\"; test -n \"$AIGIT_READFS_LAYER\"; test -z \"${AIGIT_READFS_SOURCE:-}\"; exit 3",
         ])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     assert_eq!(json["ok"], true);
     assert_eq!(json["exit_code"], 3);
     assert!(json["lower"].as_str().unwrap().ends_with("lower"));
+    assert!(json["layer"].as_str().unwrap().ends_with("layer"));
+    assert!(
+        json["source"].is_null(),
+        "cow run 不应再输出 source：{json}"
+    );
     assert_eq!(json["written"], serde_json::json!(["copy.txt"]));
     assert_eq!(lab.read("layer/tree/copy.txt"), "a\n");
     assert!(!lab.path("lower/copy.txt").exists());
+}
+
+/// 原子保存（rename 覆写下层文件）不产生假 deleted；失败的 O_EXCL / rename 不污染上层。
+#[test]
+fn atomic_save_and_failed_ops_keep_changes_clean() {
+    if !fuse_or_skip("atomic_save_and_failed_ops_keep_changes_clean") {
+        return;
+    }
+    let lab = lab("cow-contract");
+    let m = Mount::cow(lab.path("lower"), lab.path("layer")).unwrap();
+    let mp = m.mountpoint().to_path_buf();
+
+    // O_CREAT | O_EXCL 撞上下层已有文件：报 EEXIST 且不复制到上层。
+    let err = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(mp.join("a.txt"))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+    // 改名失败（目标是非空下层目录）：报 ENOTEMPTY 且不把源目录复制上来。
+    let err = std::fs::rename(mp.join("e"), mp.join("d")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::DirectoryNotEmpty);
+
+    // 编辑器原子保存：写临时文件再 rename 覆写下层文件。
+    std::fs::write(mp.join("d/.b.tmp"), "atomic\n").unwrap();
+    std::fs::rename(mp.join("d/.b.tmp"), mp.join("d/b.txt")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(mp.join("d/b.txt")).unwrap(),
+        "atomic\n"
+    );
+
+    drop(m);
+    let changes = aigit_readfs::changes(&lab.path("layer")).unwrap();
+    assert_eq!(changes.changed, ["d/b.txt"]);
+    assert!(
+        changes.deleted.is_empty(),
+        "原子保存不应出现 deleted：{changes:?}"
+    );
+    assert!(
+        changes.opaque.is_empty(),
+        "文件覆写不应出现 opaque：{changes:?}"
+    );
+    lower_untouched(&lab);
+}
+
+/// 写时复制里已打开并删掉的上层文件，继续 ftruncate / fchmod / futimens / fstat 不报 ENOENT。
+#[cfg(unix)]
+#[test]
+fn unlinked_open_file_supports_ftruncate_fchmod_futimens_in_cow() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::UNIX_EPOCH;
+
+    if !fuse_or_skip("unlinked_open_file_supports_ftruncate_fchmod_futimens_in_cow") {
+        return;
+    }
+    let lab = lab("cow-unlinked");
+    let m = Mount::cow(lab.path("lower"), lab.path("layer")).unwrap();
+    let mp = m.mountpoint().to_path_buf();
+
+    // 场景 1：下层文件以写模式打开（触发 copy_up 到上层）后 unlink，再改大小/权限/时间。
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mp.join("a.txt"))
+        .unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(b"hello world").unwrap();
+    std::fs::remove_file(mp.join("a.txt")).unwrap();
+
+    f.set_len(5).unwrap();
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let target_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    f.set_times(std::fs::FileTimes::new().set_modified(target_time))
+        .unwrap();
+
+    let meta = f.metadata().unwrap();
+    assert_eq!(meta.len(), 5);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.modified().unwrap(), target_time);
+    f.seek(SeekFrom::Start(0)).unwrap();
+    let mut buf = String::new();
+    f.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "hello");
+    drop(f);
+
+    // 场景 2：上层新建的匿名临时文件（创建后立即 unlink）也一样可用。
+    let mut anon = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(mp.join("anon.tmp"))
+        .unwrap();
+    std::fs::remove_file(mp.join("anon.tmp")).unwrap();
+    anon.write_all(b"1234567890").unwrap();
+    anon.set_len(4).unwrap();
+    anon.set_permissions(std::fs::Permissions::from_mode(0o640))
+        .unwrap();
+    let meta = anon.metadata().unwrap();
+    assert_eq!(meta.len(), 4);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    drop(anon);
+
+    drop(m);
+    lower_untouched(&lab);
 }

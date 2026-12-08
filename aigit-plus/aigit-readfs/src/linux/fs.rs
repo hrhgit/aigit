@@ -12,6 +12,7 @@ use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,10 +28,18 @@ pub struct DirEntry {
     pub name: std::ffi::OsString,
 }
 
+#[derive(Clone)]
+pub struct OpenFile {
+    pub ino: u64,
+    pub file: Arc<File>,
+    /// 打开的文件句柄是否在上层（单层照穿时恒为 `true`；写时复制只读打开下层文件时为 `false`）。
+    pub on_upper: bool,
+}
+
 pub struct Fs {
     pub layers: Layers,
     pub nodes: Nodes,
-    pub files: Mutex<HashMap<u64, Arc<File>>>,
+    pub files: Mutex<HashMap<u64, OpenFile>>,
     pub dirs: Mutex<HashMap<u64, Arc<Vec<DirEntry>>>>,
     pub next_fh: AtomicU64,
     pub rec: Arc<Recorder>,
@@ -57,6 +66,7 @@ pub fn errno(e: std::io::Error) -> Errno {
         K::DirectoryNotEmpty => Errno::ENOTEMPTY,
         K::Unsupported => Errno::EOPNOTSUPP,
         K::PermissionDenied => Errno::EACCES,
+        K::InvalidInput => Errno::EINVAL,
         _ => Errno::EIO,
     }
 }
@@ -120,15 +130,36 @@ impl Fs {
         }
     }
 
-    pub fn file(&self, fh: FileHandle) -> Res<Arc<File>> {
+    pub fn open_file(&self, fh: FileHandle) -> Res<OpenFile> {
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         files.get(&fh.0).cloned().ok_or(Errno::EBADF)
     }
 
-    pub fn keep_file(&self, file: File) -> FileHandle {
+    /// 按 inode 查找一个仍然打开的句柄：Linux 内核对 `fchmod`/`futimens`/`fchown`
+    /// 发来的 `FUSE_SETATTR` 不带 `fh`，文件被 `unlink` 后只能经由同一 inode 的打开句柄操作。
+    pub fn open_for_ino(&self, ino: u64, require_upper: bool) -> Option<OpenFile> {
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        files
+            .values()
+            .find(|of| of.ino == ino && (!require_upper || of.on_upper))
+            .cloned()
+    }
+
+    pub fn file(&self, fh: FileHandle) -> Res<Arc<File>> {
+        Ok(self.open_file(fh)?.file)
+    }
+
+    pub fn keep_file(&self, ino: INodeNo, file: File, on_upper: bool) -> FileHandle {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
-        files.insert(fh, Arc::new(file));
+        files.insert(
+            fh,
+            OpenFile {
+                ino: ino.0,
+                file: Arc::new(file),
+                on_upper,
+            },
+        );
         FileHandle(fh)
     }
 
@@ -159,17 +190,6 @@ impl Fs {
         OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY || flags & libc::O_TRUNC != 0
     }
 
-    /// 写时复制时在上层改名，看不见只在下层的目标：`RENAME_NOREPLACE` 要先合起来看一眼。
-    pub fn check_noreplace(&self, to: &Path, flags: fuser::RenameFlags) -> Res<()> {
-        if self.layers.is_cow()
-            && flags.contains(fuser::RenameFlags::RENAME_NOREPLACE)
-            && self.layers.locate(to).is_ok()
-        {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    }
-
     /// 新建的东西按调用方的 umask 定权限：我们自己进程的 umask 不该掺进来。
     pub fn fix_mode(&self, real: &Path, mode: u32, umask: u32) -> Res<()> {
         let want = mode & !umask & 0o7777;
@@ -194,7 +214,7 @@ impl Fs {
         opts.open(real).map_err(errno)
     }
 
-    pub fn set_times(real: &Path, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> Res<()> {
+    fn time_specs(atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> [libc::timespec; 2] {
         fn spec(t: Option<TimeOrNow>) -> libc::timespec {
             let (sec, nsec) = match t {
                 None => (0, libc::UTIME_OMIT),
@@ -216,7 +236,11 @@ impl Fs {
                 tv_nsec: nsec as _,
             }
         }
-        let times = [spec(atime), spec(mtime)];
+        [spec(atime), spec(mtime)]
+    }
+
+    pub fn set_times(real: &Path, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> Res<()> {
+        let times = Self::time_specs(atime, mtime);
         let c = cstr(real)?;
         // SAFETY: `c` 是以 0 结尾的路径，`times` 是两个 timespec。
         check_rc(unsafe {
@@ -227,6 +251,16 @@ impl Fs {
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         })
+    }
+
+    pub fn set_times_fd(
+        fd: libc::c_int,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+    ) -> Res<()> {
+        let times = Self::time_specs(atime, mtime);
+        // SAFETY: `fd` 在调用方持有 `File` 期间有效，`times` 是两个 timespec。
+        check_rc(unsafe { libc::futimens(fd, times.as_ptr()) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,11 +275,25 @@ impl Fs {
         mtime: Option<TimeOrNow>,
         fh: Option<FileHandle>,
     ) -> Res<FileAttr> {
-        // 写时复制时打开着的可能是下层的文件，不能在它上面改：一律按路径改上层。
+        // 写时复制时，仅当打开的句柄已在上层才直接操作 fd（支持已 unlink 的匿名打开文件）；
+        // Linux 内核对 fchmod/futimens/fchown 不传 fh，已 unlink 时回退到同一 inode 的上层打开句柄。
+        // 打开的是只读下层文件时仍按路径复制到上层再改，绝不修改下层。
+        let rel = self.rel(ino).ok();
+        let require_upper = self.layers.is_cow();
         let open = fh
-            .filter(|_| !self.layers.is_cow())
-            .and_then(|fh| self.file(fh).ok());
-        let real = || self.rel(ino).and_then(|r| self.writable(&r));
+            .and_then(|fh| self.open_file(fh).ok())
+            .filter(|of| !require_upper || of.on_upper)
+            .or_else(|| {
+                rel.is_none()
+                    .then(|| self.open_for_ino(ino.0, require_upper))
+                    .flatten()
+            })
+            .map(|of| of.file);
+        let real = || {
+            rel.as_deref()
+                .ok_or(Errno::ENOENT)
+                .and_then(|r| self.writable(r))
+        };
         if let Some(mode) = mode {
             let perm = std::fs::Permissions::from_mode(mode & 0o7777);
             match &open {
@@ -255,7 +303,19 @@ impl Fs {
             .map_err(errno)?;
         }
         if uid.is_some() || gid.is_some() {
-            std::os::unix::fs::lchown(real()?, uid, gid).map_err(errno)?;
+            match &open {
+                Some(f) => {
+                    // SAFETY: fd 在 `f` 活着时有效；`u32::MAX`（即 -1）表示不改对应属主/属组。
+                    check_rc(unsafe {
+                        libc::fchown(
+                            f.as_raw_fd(),
+                            uid.unwrap_or(u32::MAX),
+                            gid.unwrap_or(u32::MAX),
+                        )
+                    })?;
+                }
+                None => std::os::unix::fs::lchown(real()?, uid, gid).map_err(errno)?,
+            }
         }
         if let Some(size) = size {
             match &open {
@@ -268,7 +328,10 @@ impl Fs {
             .map_err(errno)?;
         }
         if atime.is_some() || mtime.is_some() {
-            Self::set_times(&real()?, atime, mtime)?;
+            match &open {
+                Some(f) => Self::set_times_fd(f.as_raw_fd(), atime, mtime)?,
+                None => Self::set_times(&real()?, atime, mtime)?,
+            }
         }
         if let Ok(rel) = self.rel(ino) {
             self.rec.note(Kind::Written, &rel);

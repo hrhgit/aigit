@@ -56,6 +56,7 @@ pub(crate) fn run(
     let cmd = build_command(&mount, &cwd, command, signals_blocked, own_pgrp);
     let source = mount.source().display().to_string();
     let lower = mount.lower().map(|p| p.display().to_string());
+    let layer = mount.layer().map(|p| p.display().to_string());
     let mountpoint = mount.mountpoint().display().to_string();
 
     let outcome = run_child(cmd, &sig_state, own_pgrp);
@@ -65,6 +66,7 @@ pub(crate) fn run(
         unmounted,
         &source,
         lower.as_deref(),
+        layer.as_deref(),
         &mountpoint,
         out,
         &command[0],
@@ -87,10 +89,12 @@ fn build_command(
     cmd.args(&command[1..])
         .current_dir(&here)
         .env("PWD", &here)
-        .env("AIGIT_READFS_SOURCE", mount.source())
         .env("AIGIT_READFS_MOUNT", mount.mountpoint());
-    if let Some(lower) = mount.lower() {
-        cmd.env("AIGIT_READFS_LOWER", lower);
+    if let (Some(lower), Some(layer)) = (mount.lower(), mount.layer()) {
+        cmd.env("AIGIT_READFS_LOWER", lower)
+            .env("AIGIT_READFS_LAYER", layer);
+    } else {
+        cmd.env("AIGIT_READFS_SOURCE", mount.source());
     }
     signal::prepare_child(&mut cmd, signals_blocked, own_pgrp);
     cmd
@@ -224,11 +228,13 @@ fn wait_pgrp_exit(pid: u32, max_wait: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_run(
     outcome: ChildOutcome,
     unmounted: aigit_readfs::Result<aigit_readfs::Unmounted>,
     source: &str,
     lower: Option<&str>,
+    layer: Option<&str>,
     mountpoint: &str,
     out: Option<&Path>,
     prog: &str,
@@ -264,12 +270,14 @@ fn finish_run(
         "ok": true,
         "exit_code": code,
         "signal": sig,
-        "source": source,
         "mountpoint": mountpoint,
         "lazy_unmount": unmounted.lazy,
     });
-    if let Some(lower) = lower {
+    if let (Some(lower), Some(layer)) = (lower, layer) {
         res["lower"] = json!(lower);
+        res["layer"] = json!(layer);
+    } else {
+        res["source"] = json!(source);
     }
     add_record(&mut res, &unmounted.record);
     if unmounted.lazy {

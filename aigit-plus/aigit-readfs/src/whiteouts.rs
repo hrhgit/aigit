@@ -4,19 +4,19 @@
 //! 看得见（删掉一个目录再建一个同名的，新目录里看不到下层原来的东西）。只记删除这一种：
 //! 新建的落在上层，本来就盖住下层。
 //!
-//! 存在层目录里的 `whiteouts` 文件，一行一个路径，只往后追加；挂上时读一遍、去掉被上面的
-//! 目录盖住的，重写一份。和 git 一样不等每次落盘：断电可能丢最后几条，丢了的那几个删掉的
-//! 文件会重新露出来（下层的样子），不会变成别的内容。
+//! 存在层目录里的 `whiteouts` 文件，一行一个路径，只往后追加；每次新增先写入并 `sync_data`
+//! 落盘再更新内存集合，写失败不产生内存/磁盘分叉。挂上时整理重写并落盘。未以换行结尾的
+//! 残缺尾行在读取时丢弃。
 
 use crate::imp;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 pub struct Whiteouts {
-    set: Mutex<BTreeSet<PathBuf>>,
+    set: RwLock<BTreeSet<PathBuf>>,
     journal: Mutex<File>,
 }
 
@@ -32,7 +32,7 @@ impl Whiteouts {
         Ok(set.into_iter().collect())
     }
 
-    /// 读 `path`（没有就是空的），整理后重写，之后往后追加。
+    /// 读 `path`（没有就是空的），整理后原子重写并落盘，之后往后追加。
     pub fn load(path: &Path) -> std::io::Result<Self> {
         let set: BTreeSet<PathBuf> = Self::read(path)?.into_iter().collect();
         let mut text = Vec::new();
@@ -41,22 +41,27 @@ impl Whiteouts {
             text.push(b'\n');
         }
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &text)?;
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&text)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         let journal = OpenOptions::new().append(true).open(path)?;
         Ok(Self {
-            set: Mutex::new(set),
+            set: RwLock::new(set),
             journal: Mutex::new(journal),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<PathBuf>> {
-        self.set.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// `rel` 或它上面的某个目录记过：下层在 `rel` 的东西看不见。
     pub fn covers(&self, rel: &Path) -> bool {
-        let set = self.lock();
+        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
         if set.is_empty() {
             return false;
         }
@@ -65,20 +70,60 @@ impl Whiteouts {
             .any(|a| set.contains(a))
     }
 
-    /// 记下 `rel`：它下面原来记的都被它盖住，一起去掉。
+    /// 记下 `rel`：先写入并落盘再更新内存集合；写失败时不改内存。
     pub fn add(&self, rel: &Path) -> std::io::Result<()> {
-        let mut set = self.lock();
-        add_to(&mut set, rel.to_path_buf());
-        let mut line = escape(&imp::path_bytes(rel));
-        line.push(b'\n');
-        // 拿着 `set` 的锁写，文件里的先后和内存里一样。
+        self.add_many(&[rel])
+    }
+
+    /// 批量记下多条路径：只写尚未被覆盖的路径，一次写盘并 `sync_data`，成功后再更新内存。
+    pub fn add_many(&self, rels: &[&Path]) -> std::io::Result<()> {
+        if rels.is_empty() {
+            return Ok(());
+        }
+        let mut set = self.set.write().unwrap_or_else(|e| e.into_inner());
+        let mut fresh: Vec<&Path> = Vec::new();
+        for &rel in rels {
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let covered = rel
+                .ancestors()
+                .filter(|a| !a.as_os_str().is_empty())
+                .any(|a| set.contains(a));
+            if !covered && !fresh.contains(&rel) {
+                fresh.push(rel);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for &rel in &fresh {
+            buf.extend(escape(&imp::path_bytes(rel)));
+            buf.push(b'\n');
+        }
         let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-        journal.write_all(&line)
+        let prev_len = journal.metadata()?.len();
+        if let Err(e) = journal.write_all(&buf).and_then(|()| journal.sync_data()) {
+            let _ = journal.set_len(prev_len);
+            return Err(e);
+        }
+        for rel in fresh {
+            add_to(&mut set, rel.to_path_buf());
+        }
+        Ok(())
     }
 }
 
 fn parse_into(set: &mut BTreeSet<PathBuf>, bytes: &[u8]) {
-    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+    // 完整记录必然以 `\n` 结尾；断电截断的残缺尾行丢弃，避免造出不存在的白名单。
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return;
+    };
+    for line in bytes[..end]
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.is_empty())
+    {
         add_to(set, imp::path_from_bytes(&unescape(line)));
     }
 }
@@ -174,6 +219,31 @@ mod tests {
         );
         assert!(w.covers(Path::new("d")));
         assert_eq!(std::fs::read(&path).unwrap(), b"d\nodd\\nname\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn torn_tail_is_ignored_and_write_error_does_not_mutate_memory() {
+        let dir = std::env::temp_dir().join(format!("aigit-readfs-wo-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whiteouts");
+        std::fs::write(&path, b"good.txt\ntorn_without_newline").unwrap();
+        assert_eq!(
+            Whiteouts::read(&path).unwrap(),
+            vec![PathBuf::from("good.txt")]
+        );
+
+        // 只读打开 journal 模拟写入失败：内存集合绝不能提前插入。
+        let ro = File::open(&path).unwrap();
+        let w = Whiteouts {
+            set: RwLock::new(BTreeSet::from([PathBuf::from("good.txt")])),
+            journal: Mutex::new(ro),
+        };
+        assert!(w.add(Path::new("fail.txt")).is_err());
+        assert!(!w.covers(Path::new("fail.txt")));
+        assert!(w.covers(Path::new("good.txt")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

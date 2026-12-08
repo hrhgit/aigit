@@ -1,8 +1,8 @@
 //! aigit-readfs：透明的读文件记录层。
 //!
 //! 把一个目录原样挂到一个临时挂载点，读写都照穿到原目录，只记下经过挂载点碰过哪些文件
-//! （见 [`Record`]）。它是 aigit-test 运行时读集的来源，也是以后写时复制工作目录的底层
-//! （见 `docs/plus/readfs.md`）。
+//! （见 [`Record`]）。它是 aigit-test 运行时读集的来源，也是写时复制工作目录的底层
+//! （见 `docs/plus/readfs.md`、`docs/plus/cow.md`）。
 //!
 //! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 挂的时候报 `unsupported`。
@@ -44,7 +44,7 @@ use std::sync::Arc;
 /// 出错时给人和程序看的东西：一个错误码和一句话。
 ///
 /// 错误码：`unsupported`（这个系统不支持，或者这台机器没有 FUSE）、`mount`（挂不上）、
-/// `unmount`（卸不掉）、`busy`（同一个目录挂了太多次）、`io`。
+/// `unmount`（卸不掉）、`busy`（同一个目录挂了太多次，或者写时复制的同一层已经挂着了）、`io`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub code: &'static str,
@@ -224,6 +224,11 @@ impl Mount {
     /// 写时复制时的下层（绝对路径）；照穿时是 `None`。
     pub fn lower(&self) -> Option<&Path> {
         self.lower.as_deref()
+    }
+
+    /// 写时复制时的层目录（绝对路径）；照穿时是 `None`。
+    pub fn layer(&self) -> Option<&Path> {
+        self.lower.as_ref().map(|_| self.source.as_path())
     }
 
     /// 原目录（绝对路径）；写时复制时是层目录。

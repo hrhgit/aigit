@@ -10,7 +10,7 @@ use std::time::Instant;
 
 #[derive(Subcommand)]
 pub enum CowCmd {
-    /// 叠上层挂出来，在挂载点里跑命令，卸载，输出 JSON（和 run 一样，多一个 lower）
+    /// 叠上层挂出来，在挂载点里跑命令，卸载，输出 JSON（带 lower 与 layer）
     Run {
         /// 只读的下层（比如主干的检出，几个目录共用）
         #[arg(long, value_name = "目录")]
@@ -78,7 +78,7 @@ fn mount(lower: &Path, layer: &Path) -> i32 {
         "ok": true,
         "mountpoint": mount.mountpoint().display().to_string(),
         "lower": mount.lower().map(|p| p.display().to_string()),
-        "layer": mount.source().display().to_string(),
+        "layer": mount.layer().map(|p| p.display().to_string()),
         "mount_ms": start.elapsed().as_secs_f64() * 1000.0,
     });
     // 已经挂上之后再输出就绪行：不能直接调 `out::line`（BrokenPipe 会直接 exit 跳过卸载）。

@@ -12,27 +12,56 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 /// 上层比下层改了什么。路径相对根、用 `/` 分隔。
+///
+/// 三组互不相交：`changed` 是上层现存的文件和符号链接，`deleted` 是确实不再存在的路径，
+/// `opaque` 是上层重建或改名覆写过的目录（目录本身还在，下层原目录内容被盖住）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Changes {
     /// 上层里有的文件和符号链接（不算目录）：新建的、改过的、复制上来过的。
     pub changed: Vec<String>,
-    /// 白名单里的路径：下层有、这里删掉了的（目录记一条，下面的都算删了）。
+    /// 删掉了的路径（白名单里有，且上层里不再存在；删掉一个目录只记一条）。
     pub deleted: Vec<String>,
+    /// 上层重建或改名覆写过的目录（白名单里有，且上层里是目录；下层原目录内容不可见）。
+    pub opaque: Vec<String>,
 }
 
 /// 层目录 `layer` 比下层改了什么。只读，挂着的时候也能看。
 pub fn changes(layer: &Path) -> Result<Changes> {
     let tree = layer.join(TREE);
-    let mut changed = Vec::new();
+    let mut changed_paths = Vec::new();
     if tree.is_dir() {
-        walk_files(&tree, Path::new(""), &mut changed).map_err(|e| io_error(&tree, e))?;
+        walk_files(&tree, Path::new(""), &mut changed_paths).map_err(|e| io_error(&tree, e))?;
     }
+    let mut changed: Vec<String> = changed_paths.iter().map(|p| key(p)).collect();
     changed.sort();
-    let path = layer.join(WHITEOUTS);
-    let deleted = Whiteouts::read(&path).map_err(|e| io_error(&path, e))?;
+
+    let wo_path = layer.join(WHITEOUTS);
+    let whiteouts = Whiteouts::read(&wo_path).map_err(|e| io_error(&wo_path, e))?;
+    let mut deleted = Vec::new();
+    let mut opaque = Vec::new();
+    for p in whiteouts {
+        let up = tree.join(&p);
+        match std::fs::symlink_metadata(&up) {
+            Ok(meta) if meta.is_dir() => opaque.push(key(&p)),
+            // 上层存在同名文件或符号链接：逻辑上是改过（已在 changed 里），不是删了。
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                deleted.push(key(&p));
+            }
+            Err(e) => return Err(io_error(&up, e)),
+        }
+    }
+    deleted.sort();
+    opaque.sort();
     Ok(Changes {
-        changed: changed.iter().map(|p| key(p)).collect(),
-        deleted: deleted.iter().map(|p| key(p)).collect(),
+        changed,
+        deleted,
+        opaque,
     })
 }
 

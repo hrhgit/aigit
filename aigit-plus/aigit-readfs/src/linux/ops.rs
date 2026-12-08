@@ -77,10 +77,14 @@ impl Filesystem for Fs {
             let r = rel.as_deref().ok_or(Errno::ENOENT)?;
             self.locate(r).map(|(_, m)| m)
         };
-        let open = fh.and_then(|fh| self.file(fh).ok());
+        let open = fh.and_then(|fh| self.open_file(fh).ok()).or_else(|| {
+            rel.is_none()
+                .then(|| self.open_for_ino(ino.0, false))
+                .flatten()
+        });
         let meta = match open {
-            Some(f) if !self.layers.is_cow() => f.metadata().map_err(errno),
-            Some(f) => by_path().or_else(|_| f.metadata().map_err(errno)),
+            Some(of) if !self.layers.is_cow() || of.on_upper => of.file.metadata().map_err(errno),
+            Some(of) => by_path().or_else(|_| of.file.metadata().map_err(errno)),
             None => by_path(),
         };
         if let (Ok(m), Some(r)) = (&meta, &rel)
@@ -221,32 +225,43 @@ impl Filesystem for Fs {
         let res = (|| {
             let from = self.child(parent, name)?;
             let to = self.child(newparent, newname)?;
+            let allowed = RenameFlags::RENAME_NOREPLACE | RenameFlags::RENAME_EXCHANGE;
             let exchange = flags.contains(RenameFlags::RENAME_EXCHANGE);
-            let paths = if exchange {
-                self.layers.exchange_paths(&from, &to)
-            } else {
-                self.check_noreplace(&to, flags)?;
-                self.layers.rename_paths(&from, &to)
-            };
-            let (a, b) = paths.map_err(errno)?;
-            let (a, b) = (cstr(&a)?, cstr(&b)?);
-            // SAFETY: 两个都是以 0 结尾的路径；renameat2 不认得的标志自己报 EINVAL。
-            check_rc(unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    a.as_ptr(),
-                    libc::AT_FDCWD,
-                    b.as_ptr(),
-                    flags.bits(),
-                )
-            })?;
-            let renamed = self.layers.renamed(&from, &to, exchange).map_err(errno);
-            if exchange {
-                self.nodes.exchange(&from, &to);
-            } else {
-                self.nodes.rename(&from, &to);
+            let noreplace = flags.contains(RenameFlags::RENAME_NOREPLACE);
+            if !(flags - allowed).is_empty() || (exchange && noreplace) {
+                return Err(Errno::EINVAL);
             }
-            renamed?;
+            let moved = self
+                .layers
+                .rename(&from, &to, noreplace, exchange, |a, b| {
+                    let a = std::ffi::CString::new(a.as_os_str().as_bytes())
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                    let b = std::ffi::CString::new(b.as_os_str().as_bytes())
+                        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                    // SAFETY: 两个都是以 0 结尾的路径；renameat2 不认得的标志自己报 EINVAL。
+                    let rc = unsafe {
+                        libc::renameat2(
+                            libc::AT_FDCWD,
+                            a.as_ptr(),
+                            libc::AT_FDCWD,
+                            b.as_ptr(),
+                            flags.bits(),
+                        )
+                    };
+                    if rc == -1 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(errno)?;
+            if moved {
+                if exchange {
+                    self.nodes.exchange(&from, &to);
+                } else {
+                    self.nodes.rename(&from, &to);
+                }
+            }
             self.rec.note(Kind::Written, &from);
             self.rec.note(Kind::Written, &to);
             Ok(())
@@ -265,8 +280,9 @@ impl Filesystem for Fs {
         let res = (|| {
             let from = self.rel(ino)?;
             let to = self.child(newparent, newname)?;
-            let (a, b) = self.layers.link_paths(&from, &to).map_err(errno)?;
-            std::fs::hard_link(a, b).map_err(errno)?;
+            self.layers
+                .link(&from, &to, |a, b| std::fs::hard_link(a, b))
+                .map_err(errno)?;
             self.rec.note(Kind::Written, &to);
             Ok(to)
         })();
@@ -275,14 +291,15 @@ impl Filesystem for Fs {
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         let res = self.rel(ino).and_then(|rel| {
-            let real = if Self::writes(flags.0) {
-                self.writable(&rel)?
+            let (real, on_upper) = if Self::writes(flags.0) {
+                (self.writable(&rel)?, true)
             } else {
-                self.locate(&rel)?.0
+                let (p, _, on_upper) = self.layers.locate_with_layer(&rel).map_err(errno)?;
+                (p, on_upper)
             };
             let file = self.open_with(&real, flags.0, None)?;
             self.note_open(&rel, flags.0);
-            Ok(self.keep_file(file))
+            Ok(self.keep_file(ino, file, on_upper))
         });
         answer!(reply, res, |fh| reply.opened(fh, self.keep_cache()));
     }
@@ -459,21 +476,24 @@ impl Filesystem for Fs {
     ) {
         let res = (|| {
             let rel = self.child(parent, name)?;
-            let existed = self.layers.locate(&rel).is_ok();
-            let real = if existed {
-                self.writable(&rel)?
-            } else {
-                self.layers.create_at(&rel).map_err(errno)?
-            };
+            let excl = flags & libc::O_EXCL != 0;
+            let writes = Self::writes(flags);
+            let (real, existed, on_upper) = self
+                .layers
+                .prepare_create(&rel, excl, writes)
+                .map_err(errno)?;
             let file = self.open_with(&real, flags, Some(mode))?;
             if !existed {
                 let perm = std::fs::Permissions::from_mode(mode & !umask & 0o7777);
                 file.set_permissions(perm).map_err(errno)?;
             }
             self.note_open(&rel, flags);
-            self.rec.note(Kind::Written, &rel);
-            let attr = Self::attr(self.nodes.lookup(&rel), &file.metadata().map_err(errno)?)?;
-            Ok((attr, self.keep_file(file)))
+            if !existed || writes {
+                self.rec.note(Kind::Written, &rel);
+            }
+            let ino = self.nodes.lookup(&rel);
+            let attr = Self::attr(ino, &file.metadata().map_err(errno)?)?;
+            Ok((attr, self.keep_file(INodeNo(ino), file, on_upper)))
         })();
         answer!(reply, res, |(attr, fh)| reply.created(
             &TTL,
