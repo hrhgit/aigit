@@ -2,12 +2,14 @@
 //!
 //! It does four things: record versions with their base, detect conflicts,
 //! queue and atomically land candidates, and ask a hook before landing.
+mod advance;
 pub mod conflict;
 pub mod dropped;
 pub mod error;
 pub mod git;
 pub mod hook;
 mod inside;
+mod landing;
 mod merges;
 mod message;
 mod migrate;

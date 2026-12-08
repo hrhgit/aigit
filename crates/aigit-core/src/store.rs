@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
+CREATE TABLE IF NOT EXISTS claims(
+  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
+  name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
+CREATE INDEX IF NOT EXISTS claims_version ON claims(version);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
@@ -270,7 +274,7 @@ fn taken_back(
 
 /// The entry whose candidate `commit` is has landed, whatever its state
 /// says: it may have been canceled a moment too late.
-fn landed_candidate(db: &Connection, commit: &str) -> Result<()> {
+pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<()> {
     let made = column(db, "SELECT id FROM queue WHERE candidate=?1", [commit])?;
     queue::shift_all(db, &made, queue::NOT_LANDED, queue::To::Landed)?;
     Ok(())
@@ -775,6 +779,7 @@ impl Store {
                 .collect();
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
+            crate::landing::forget_claims(db)?;
         }
         // Landings taken back by a commit read here. One of them read again
         // (main read anew after a rewrite) is not what was asked for since by
@@ -809,29 +814,11 @@ impl Store {
                 continue;
             };
             let who = crate::names::from_commit(&c.author, &c.message);
-            let added = db.execute(
-                "INSERT OR IGNORE INTO landings(main_commit, change_id, version, created, name, email, machine, machine_id, agent)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![c.id, change, version, now(), who.name, who.email, who.machine, who.machine_id, who.agent],
-            )?;
-            if added > 0 {
-                // Back in main: no longer one it was put back from.
-                db.execute("DELETE FROM dropped WHERE landing=?1", [&c.id])?;
-                landed_candidate(db, &c.id)?;
-                // So has one asking for the same version, landed some other way.
-                if !taken.contains(&c.id) {
-                    let asked = column(
-                        db,
-                        "SELECT id FROM queue WHERE change_id=?1 AND version=?2
-                         AND id NOT IN (SELECT entry FROM reverts)",
-                        [&change, &version],
-                    )?;
-                    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
-                }
-                if !known.contains(&(change.clone(), version.clone())) {
-                    let data = json!({"version": version, "main": c.id, "who": who.to_json()});
-                    event(db, "landed", Some(&change), data)?;
-                }
+            let announce = |change: &str, version: &str| {
+                !known.contains(&(change.to_string(), version.to_string()))
+            };
+            if !crate::landing::record(db, &c.id, &change, &version, &who, &announce, &taken)? {
+                external += 1; // names a version this center does not have
             }
         }
         if seen.last.is_some() {

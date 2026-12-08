@@ -468,7 +468,7 @@ fn unknown_commands_run_outside_programs() {
 
     let r = lab.run(&lab.repo(), &["no-such-thing"], &[], None);
     assert_eq!(r.code, 1);
-    assert_eq!(r.json["error"], "usage");
+    assert_eq!(r.json["error"], "plugin_not_found");
 
     // Only a plain word is looked for as a program: not a way to somewhere else.
     // (`<bin>/aigit-x/../hello` is a program that is there.)

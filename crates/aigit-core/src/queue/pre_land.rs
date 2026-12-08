@@ -31,7 +31,7 @@ pub(crate) struct Said {
 }
 
 impl Said {
-    fn new(why: impl Into<String>) -> Said {
+    pub(crate) fn new(why: impl Into<String>) -> Said {
         Said {
             why: why.into(),
             ..Said::default()

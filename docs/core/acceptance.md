@@ -176,3 +176,7 @@
 174. `pre-land` 的回答带 `paths`：不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里；`paths` 不是文件名列表时按不放行。
 175. 插件答还要等时带 `ask_cancel: true`：取消这个请求之前先问它（`stage: "cancel"`）。它不放行报 `cancel_refused`、它还要等报 `cancel_pending`，请求都照旧等着；放行才取消。没带 `ask_cancel`、插件已从 `aigit.preLand` 撤掉时不问。
 176. 关掉改动取消它排着的请求，走同一条路：先问拿着请求的插件，不放行时不关、改动还开着；关掉的回答等落盘之后才交出去。
+177. `advance` 把主干移到用 git 做的提交：主干是它的第一父提交时直接前进；已经在主干里不动（`advanced: false`）；分开了要 `merge: true` 才做第一父提交是主干的合并提交，不然报 `not_fast_forward`；冲突报 `conflict` 和文件；带落地说明行的报 `landing_outside`。报错时主干都不动。
+178. `advance` 带 `base`：中心的主干已经不在它后面（中间被 git 退回过）报 `rewound`，不动；主干在它后面又走了几步，照常并。
+179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算落地：手写的算外来提交（`main_advanced.external`），没有 `landed`，排着的请求不动；那一版后来记进中心时才记成落地、说 `landed`。
+180. `aigit.landHere` 是 `false` 的中心不推进主干：hook 都放行的请求也停在一边等、说明为什么，`{"op":"main"}` 的 `lands` 是 `false`；用 `advance`（`landings: true`）跟上落了这一版的主干时记成已落地。

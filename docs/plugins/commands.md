@@ -26,13 +26,14 @@
 | `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况。和 `publish` 一样带着这个目录的 HEAD 在哪个提交（`head`）、文件基于主干的哪个提交（`base`），用不着再起一个 git 去问 |
 | `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节，包括它是从哪个目录交上来的（`dir`） |
 | `aigit events --since <序号> --kind <种类> --wait <秒> --json` | 自己按序号读事件，只要某几种时写 `--kind`（可以写多个，`--exclude` 反过来），没有新事件时最多等这么久 |
-| `aigit request`，`{"op":"main"}` | 主干，和最新的事件序号 `last_event`：要从现在起看事件，从它往后读 |
+| `aigit request`，`{"op":"main"}` | 主干，和最新的事件序号 `last_event`：要从现在起看事件，从它往后读；`lands` 说这个中心推不推进主干（`aigit.landHere`） |
 | `aigit queue ls --json` | 队列 |
 | `aigit queue wait <号> --timeout <秒> --json` | 等一个请求离开队列（落了 0、hook 说还要等 2、被退回 1、到时限还在排 3）；加 `--settled` 时还要等也接着等。不用自己隔一会儿问一次 |
 | `aigit plugin ls --json` | 登记了哪些插件，各自的情况 |
 | `aigit request`，`{"op":"latest","ids":[…]}` 或 `{"op":"latest","open":true}` | 一批改动（或所有开着的改动）各自最新的一版，按问的次序一个号一项，找不到的那项单独说；每项有 `latest_landed`（最新一版已在主干上）、`first_base`（第一版的基线）、`change.opened_seq`，带 `"conflicts":true` 时有冲突；顶层 `main` 是同一刻的主干（见 `docs/core/commands.md`）。要看很多改动时用它，不用一个一个 `show` |
 | `aigit request`，`{"op":"enqueue",…,"files":3}` | 请求落地，落地提交第一行列出这次落地让主干变了的文件，最多 3 个 |
 | `aigit request`，`{"op":"enqueue",…,"request_id":"…"}` | 请求落地。一个改动只有一条在排的请求：比在排的或已经落了的版本旧，报 `replaced`（`data` 里是更新的那一版 `version`，和排着的请求号 `by` 或那次落地 `landed`）。带的请求号存进排队记录，回答、`aigit queue --json`、`show` 的 `queue` 里的 `request_id` 就是它，没带的是 `null`；撤回和退回也一样 |
+| `aigit request`，`{"op":"advance","commit":…,"base":…,"merge":…,"landings":…}` | 把别处用 git 做的提交并进主干：带调用方看到的主干 `base`，主干被退回过就报 `rewound`；要合并写 `merge: true`；带落地说明行的报 `landing_outside`，跟着会落地的中心走时写 `landings: true`（见 `docs/core/main-branch.md`）。不要自己 `git update-ref refs/aigit/main` |
 | `aigit request`，`{"op":"revert","to":…,"upto":…}` | 把主干退回到 `to`。带了 `upto`（你看到的主干）而中心的主干已经不是它，报 `main_moved`（`data` 里有 `upto`、`main`），什么也不排 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |
 | `aigit request --stream` | 一行一个请求、一行一个回答，读到标准输入结束才退出。要连着问很多句时只起一个 aigit |

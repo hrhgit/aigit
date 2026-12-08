@@ -112,3 +112,19 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 为什么不让 `main` 分支归检出它的目录自己管（上一版的做法：在那里跑 `aigit sync` 才跟上）：用 git 的人和工具看到的 `main` 落后于主干，`git push`、`git clone` 拿到的不是落地后的内容；在 `main` 上的提交还要另走一次 `land`。
 
 现在的做法：主干是自己的引用，处理程序落地时只动它，不等任何目录。带动 `main` 分支放在落地之后，用 git 自己的快进（文件、索引、分支一起动，动不了就都不动），带不成也不影响落地。
+
+## 把用 git 做的提交并进主干：`advance`
+
+`main` 分支上的提交由对齐带进主干（上面）。别处来的提交（另一个中心的主干、服务器收到的某台机器 `main` 分支上的提交）用请求 `{"op":"advance","commit":<提交>,…}`，不再各自 `git merge-tree`、`git update-ref`：
+
+| 字段 | 意思 |
+|---|---|
+| `commit` | 要并进来的提交，要已经在这个仓库里 |
+| `base` | 可选。调用方以为的主干。中心的主干已经不在它后面（中间被 git 退回过）就报 `rewound`（`data` 里有 `base`、`main`），什么也不动：不然退掉的提交会被悄悄送回来 |
+| `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
+| `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列。跟着一个会落地的中心走时写 `true`；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
+| `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
+
+回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。
+
+**不推进主干的中心：`aigit.landHere`。** 设成 `false`（默认 `true`）时，这个中心的队列从不把主干移到候选上：hook 都放行了的请求也停在一边等，说明“这个中心不推进主干”。落地由推进主干的那个中心产生，这里用 `advance`（`landings: true`）跟上它的主干时，按“算落地的提交”把请求记成已落地。`{"op":"main"}` 的回答带 `lands`。挂着上游的本机中心这样设，不管插件装没装好、排在哪，本机都不会自己落地。

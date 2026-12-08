@@ -59,3 +59,4 @@
 **等一个请求：`aigit queue wait`。** `aigit queue wait <号>` 在一个进程里等这个请求离开队列，和 `land` 排上队之后等的一样：落了或内容已在主干里退出码 0，hook 说还要等 2，被退回、取消报 `rejected`、`canceled`（请求在 `data.entry`），退出码 1。加 `--settled` 时 hook 说还要等也接着等，直到落了、被退回或取消。`--timeout <秒>` 到了还在排，退出码 3，回答是 `{"entry":…,"timed_out":true}`。等的时候每两秒看一次有没有人在处理队列、有没有该重问的请求，没有就拉起处理程序。只读库、不读 git，不用插件自己隔几十毫秒起一个 `aigit request` 去问。
 
 **一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；不是请求的那一行回答它的错误（带 `protocol`），接着读；空行跳过；读到头就退出，所以内核仍然不常驻。打开中心、对齐分支这些每条命令开头的事只在第一句之前做一次。排进队列的请求答完就拉起处理程序，留下的事件答完就交给插件，不等流结束。转发很多请求的程序（`aigit-upstream` 的服务器那一端）、要连着问很多句的插件用它，整批只起一个 aigit。
+**把别处的提交并进主干：`advance`。** `{"op":"advance","commit":…}` 带可选的 `base`、`merge`、`landings`、`message`、`who`，按主干本来的规则把用 git 做的提交并进主干，见 `main-branch.md` 的“把用 git 做的提交并进主干”。新加的操作，不加协议版本；旧的中心报 `usage`。`{"op":"main"}` 的回答另带 `lands`（`aigit.landHere`）。

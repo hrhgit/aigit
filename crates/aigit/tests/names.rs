@@ -321,16 +321,28 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
     let shown_b = lab.ok(&b, &["show", &change]);
     assert_eq!(shown_b["landed"][0]["who"], expected_who, "{shown_b}");
 
-    // Clone C reconciles main and records the landed event with bob's full `who`.
+    // Clone C reads main before it has the version: the commit only claims
+    // a landing (#179). Once the version comes (pulled and published, as
+    // multi-machine sync does), it is the landing, with bob's full `who`.
+    let c_landed = || {
+        let events = lab.ok(&c, &["events", "--limit", "1000"])["events"].clone();
+        let events = events.as_array().unwrap().clone();
+        events
+            .into_iter()
+            .find(|e| e["kind"] == "landed" && e["change"] == change)
+    };
     lab.ok(&c, &["status"]);
-    let c_events = lab.ok(&c, &["events", "--limit", "1000"])["events"]
-        .as_array()
-        .unwrap()
-        .clone();
-    let c_landed = c_events
-        .iter()
-        .find(|e| e["kind"] == "landed" && e["change"] == change)
-        .expect("C saw landed event");
+    assert!(c_landed().is_none(), "a version C does not have");
+    let fetch = format!("refs/aigit/v/{change}/{version}:refs/aigit/v/{change}/{version}");
+    lab.git(&c, &["fetch", "-q", center.to_str().unwrap(), &fetch]);
+    let published = lab.run(
+        &c,
+        &["request"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        Some(&json!({"op": "publish", "change": change, "commit": version}).to_string()),
+    );
+    assert_eq!(published.code, 0, "{}", published.out);
+    let c_landed = c_landed().expect("C saw landed event");
     assert_eq!(c_landed["data"]["who"], expected_who, "{c_landed}");
 
     // Revert on center writes the reverter's Aigit-Machine and Aigit-Agent.

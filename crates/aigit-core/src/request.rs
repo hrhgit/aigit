@@ -100,7 +100,9 @@ enum PreparedWrite {
     Retry {
         id: i64,
     },
-    Merge(Value),
+    /// Done while preparing (`merge` reads, `advance` moves main itself):
+    /// only the answer is left to keep.
+    Ready(Value),
 }
 
 impl PreparedWrite {
@@ -196,7 +198,7 @@ impl PreparedWrite {
                 let out = queue::commit_retry(db, *id)?;
                 Ok((out, Post::None))
             }
-            PreparedWrite::Merge(value) => Ok((value.clone(), Post::None)),
+            PreparedWrite::Ready(value) => Ok((value.clone(), Post::None)),
         }
     }
 }
@@ -247,7 +249,7 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
     } else {
         let prepared = prepare_write(store, req)?;
         let (response, post) = match prepared {
-            PreparedWrite::Merge(value) => (value, Post::None),
+            PreparedWrite::Ready(value) => (value, Post::None),
             other => store.write(|db| other.commit(store, db))?,
         };
         finish_post(store, response, post, None)
@@ -372,6 +374,7 @@ fn execute_read(store: &Store, req: &Value) -> Result<Value> {
                 "machine": store.machine_id()?,
                 "merge_rules": store.merge_rules_fingerprint()?,
                 "last_event": last_event,
+                "lands": queue::lands_here(store),
             }))
         }
         "status" => {
@@ -489,7 +492,19 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
             Ok(PreparedWrite::Cancel { id })
         }
         "retry" => Ok(PreparedWrite::Retry { id: entry()? }),
-        "merge" => Ok(PreparedWrite::Merge(merge(
+        "advance" => {
+            let who = opt_who(req)?;
+            let ask = crate::advance::Ask {
+                commit: need("commit")?,
+                base: text("base"),
+                merge: flag("merge"),
+                landings: flag("landings"),
+                message: text("message"),
+                who,
+            };
+            Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
+        }
+        "merge" => Ok(PreparedWrite::Ready(merge(
             store,
             text("change"),
             need("tree")?,

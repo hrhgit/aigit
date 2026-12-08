@@ -173,6 +173,8 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             p.who.agent,
         ],
     )?;
+    // A commit on main that named this version before it was here lands it now.
+    crate::landing::settle(db, change, &p.commit)?;
     note_origin(db, change, p.dir.as_ref())?;
     event(
         db,

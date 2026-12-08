@@ -29,6 +29,7 @@ pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
 };
 pub use pre_land::{IN_HOOK, KEY, POINT};
+pub(crate) use runner::lands_here;
 pub use runner::run;
 pub(crate) use state::{IN_LINE, NOT_LANDED, To, UNSTARTED, WORKED_ON, listed, shift, shift_all};
 

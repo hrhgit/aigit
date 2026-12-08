@@ -3,7 +3,7 @@
 //! recovers from one that died (`docs/core/merge.md`).
 use super::candidate::{self, Made, Version};
 use super::order::back_in_line;
-use super::pre_land::{self, Decision};
+use super::pre_land::{self, Decision, Said};
 use super::{To, WORKED_ON, delete_cand_ref, shift};
 use crate::error::{Error, Result};
 use crate::overdue;
@@ -268,6 +268,13 @@ fn answered(
     candidate: &str,
     candidate_ref: &str,
 ) -> Result<bool> {
+    // A center that does not land (`aigit.landHere` false) never moves main
+    // to a candidate, whoever allows it: it waits, for the landing that the
+    // center that lands makes; following that center's main marks it landed.
+    let decision = match decision {
+        Decision::Allow if !lands_here(store) => Decision::Pending(Said::new(NOT_HERE)),
+        other => other,
+    };
     match decision {
         Decision::Canceled => {}
         Decision::Deny(said) => {
@@ -313,6 +320,20 @@ fn answered(
         Decision::Allow => {}
     }
     Ok(false)
+}
+
+/// What a request waits with in a center that does not land.
+const NOT_HERE: &str = "这个中心不推进主干（aigit.landHere 是 false）：落地由推进主干的中心产生，跟上它的主干时记成已落地";
+
+/// Whether this center lands what is allowed (`aigit.landHere`, default
+/// true). A center that follows another one which lands says false, so it
+/// never lands on its own, whatever plugins are or are not installed.
+pub(crate) fn lands_here(store: &Store) -> bool {
+    let set = store.git.config("aigit.landHere").ok().flatten();
+    !matches!(
+        set.map(|v| v.to_ascii_lowercase()).as_deref(),
+        Some("false" | "no" | "off" | "0")
+    )
 }
 
 /// Move an entry from one state to another, if it is still in the first.
