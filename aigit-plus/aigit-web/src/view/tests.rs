@@ -89,11 +89,15 @@ fn missing_plugins_leave_their_blocks_null_and_the_rest_works() {
 #[test]
 fn agent_status_gives_busy_idle_stuck_and_alarms_are_collected() {
     let mut raw = raw();
-    let agent = json!({"dirs": [
+    let alarm = json!({"kind": "session_ended", "text": "会话结束了", "since": 50});
+    let held = json!({"dir": "/w/b", "key": "k", "todo": true, "paths": [], "text": "请修", "reason": "waiting", "since": 40});
+    // 顶层是各目录的汇总，和真的 `aigit agent status --json` 一样。
+    let mut summary = alarm.clone();
+    summary["dir"] = json!("/w/b");
+    let agent = json!({"alarms": [summary], "held": [held], "dirs": [
         {"dir": "/w/a", "session": "s1", "session_ended": null, "last_hook": 990, "idle": null, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
         {"dir": "/w/b", "session": "s2", "session_ended": null, "last_hook": 10, "blocked": 0, "main_conflict": null,
-         "alarms": [{"kind": "session_ended", "text": "会话结束了", "since": 50}],
-         "held": [{"dir": "/w/b", "key": "k", "todo": true, "paths": [], "text": "请修", "reason": "waiting", "since": 40}]},
+         "alarms": [alarm], "held": [held]},
     ]});
     raw.plugins.insert("agent".into(), PluginState::Ok(agent));
     raw.plugins
@@ -111,6 +115,12 @@ fn agent_status_gives_busy_idle_stuck_and_alarms_are_collected() {
     assert_eq!(v["alarms"][0]["plugin"], "agent");
     assert_eq!(v["alarms"][0]["dir"], "/w/b");
     assert_eq!(v["held"][0]["text"], "请修");
+    let n = |k: &str| v[k].as_array().map(Vec::len);
+    assert_eq!(
+        (n("alarms"), n("held")),
+        (Some(1), Some(1)),
+        "顶层的汇总不重复收"
+    );
     assert_eq!(v["decisions"][0]["kind"], "session_ended");
     assert_eq!(v["errors"][0]["what"], "test status");
 }

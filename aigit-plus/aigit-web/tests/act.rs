@@ -217,6 +217,7 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     assert_eq!(out["error"], "rejected");
     assert_eq!(out["entry"]["reason"], "conflict", "{out}");
     assert!(out["message"].as_str().unwrap().contains("冲突"), "{out}");
+    let rejected = out["entry"]["entry"].clone();
 
     let (_, out) = act(addr, &token, &json!({"op": "retry", "entry": 999}));
     assert_eq!(
@@ -231,6 +232,13 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     assert_eq!(out["command"], "aigit queue retry 999");
     let (_, out) = act(addr, &token, &json!({"op": "cancel", "entry": 999}));
     assert_eq!(out["ok"], false, "{out}");
+    // 已经退回的请求取消不了：命令退出码 1、不带话，页面照样拿到原因。
+    let (_, out) = act(addr, &token, &json!({"op": "cancel", "entry": rejected}));
+    assert_eq!(out["ok"], false, "{out}");
+    assert!(
+        out["message"].as_str().unwrap().contains("rejected"),
+        "{out}"
+    );
 
     for bad in [
         json!({"op": "land", "change": "--to=HEAD"}),

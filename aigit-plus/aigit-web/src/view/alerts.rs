@@ -34,9 +34,11 @@ pub fn build(ctx: &Ctx, main: &Value) -> Alerts {
                 held.push(h);
             }
         };
-        take(v, &Value::Null);
-        for d in v["dirs"].as_array().into_iter().flatten() {
-            take(d, &d["dir"]);
+        // `aigit-agent` 的顶层是各目录的汇总（见 docs/plus/agent/README.md）：有 `dirs` 时只从
+        // 各目录收，不然每条会收两次。
+        match v["dirs"].as_array() {
+            Some(dirs) => dirs.iter().for_each(|d| take(d, &d["dir"])),
+            None => take(v, &Value::Null),
         }
     }
     let by_since = |a: &Value, b: &Value| b["since"].as_i64().cmp(&a["since"].as_i64());

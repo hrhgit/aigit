@@ -57,7 +57,14 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     out["answer"] = ran.value.clone();
     if !succeeded(&ran) {
         let code = ran.value["error"].as_str().unwrap_or("failed").to_string();
-        let message = ran.message();
+        let mut message = ran.message();
+        // `queue cancel` 没取消成时只给出请求现在的样子，不带话：照它的样子说。
+        if let (true, Some(state)) = (message.is_empty(), ran.value["state"].as_str()) {
+            message = format!("没做成：第 {} 号请求现在是 {state}", ran.value["entry"]);
+            out["entry"] = ran.value.clone();
+        } else if message.is_empty() {
+            message = "退出码不是 0，没说原因".to_string();
+        }
         return failed(out, &code, message);
     }
     if !plan.queued {

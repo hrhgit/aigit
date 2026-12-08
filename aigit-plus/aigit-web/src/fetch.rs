@@ -77,7 +77,11 @@ pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration) -> Fetched {
     if ran.ok && ran.value.is_object() && ran.value["ok"] != false {
         return Ok(ran.value);
     }
-    Err(format!("{}：{}", ran.what, ran.message()))
+    let message = match ran.message() {
+        m if m.is_empty() => "退出码不是 0，没说原因".to_string(),
+        m => m,
+    };
+    Err(format!("{}：{message}", ran.what))
 }
 
 /// 一条 aigit 命令跑完的样子：退出码是不是 0、读成的 JSON（不是 JSON 是 `null`）、标准错误。
@@ -91,10 +95,14 @@ pub struct Ran {
 impl Ran {
     /// 没成时的那句话：命令自己的 `message`，没有就是标准错误。
     pub fn message(&self) -> String {
-        if let Some(m) = self.value["message"].as_str() {
+        if let Some(m) = self.value["message"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+        {
             return m.to_string();
         }
         match self.stderr.trim() {
+            "" if self.value.is_object() => String::new(),
             "" => "输出不是 JSON".to_string(),
             err => err.to_string(),
         }

@@ -140,7 +140,7 @@ function renderMain() {
   else html += `<table>${m.queue.map((e) => `<tr><td class="mono">#${esc(e.entry)}</td>
       <td><span class="chip ${e.state === "waiting" ? "warn" : ""}">${esc(e.state)}</span></td>
       <td>${e.change ? who(e.change) : esc(e.message)}${e.detail ? `<div class="muted">${esc(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail))}</div>` : ""}</td>
-      <td class="muted">${ago(e.enqueued)}</td><td>${queueButtons(e)}</td></tr>`).join("")}</table>`;
+      <td class="muted">${ago(e.enqueued)}</td><td><div class="acts">${queueButtons(e)}</div></td></tr>`).join("")}</table>`;
   html += "<h3>最近的落地</h3>";
   if (m.landings === null || m.landings === undefined) html += NO_DATA;
   else if (!m.landings.length) html += NONE("主干上还没有提交");
