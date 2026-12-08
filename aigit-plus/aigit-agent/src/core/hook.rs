@@ -268,26 +268,8 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
         blocked = land(call, state, look, before, "new_place", None) == Landing::Blocked;
     }
     count_step(state, &step);
-    // Signals 2, 3, 5 land the version of this moment; only from a version
-    // this step recorded. One landing moment per step at most is counted.
-    let recorded = step.look.as_ref().filter(|_| !blocked);
-    let checked = |look: &Look| is_checked(tool, look, || &config().checks);
-    let commit_subject =
-        recorded.and_then(|l| record::committed_subject(state, &call.place, l, head.as_deref()));
-    let signal = if commit_subject.is_some() {
-        Some("commit")
-    } else if recorded.is_some_and(checked) {
-        Some("check")
-    } else if !blocked
-        && !state.batch.is_empty()
-        // `idleSteps` is at least 1: no step idle yet needs no settings.
-        && state.idle_steps > 0
-        && state.idle_steps >= config().idle_steps
-    {
-        Some("idle")
-    } else {
-        None
-    };
+    let (signal, commit_subject) =
+        landing_signal(call, state, tool, &step, head.as_deref(), blocked, config);
     if let Some(signal) = signal {
         if look.is_none() {
             look = call.aigit.status().ok().map(|v| Look::from(&v));
@@ -323,6 +305,38 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     );
     state.last_files = step.files;
     reply
+}
+
+/// Signals 2, 3, 5 land the version of this moment; only from a version
+/// this step recorded. One landing moment per step at most is counted.
+fn landing_signal<'a>(
+    call: &Call,
+    state: &DirState,
+    tool: &Tool,
+    step: &Step,
+    head: Option<&str>,
+    blocked: bool,
+    config: impl Fn() -> &'a Config,
+) -> (Option<&'static str>, Option<String>) {
+    let recorded = step.look.as_ref().filter(|_| !blocked);
+    let checked = |look: &Look| is_checked(tool, look, || &config().checks);
+    let commit_subject =
+        recorded.and_then(|l| record::committed_subject(state, &call.place, l, head));
+    let signal = if commit_subject.is_some() {
+        Some("commit")
+    } else if recorded.is_some_and(checked) {
+        Some("check")
+    } else if !blocked
+        && !state.batch.is_empty()
+        // `idleSteps` is at least 1: no step idle yet needs no settings.
+        && state.idle_steps > 0
+        && state.idle_steps >= config().idle_steps
+    {
+        Some("idle")
+    } else {
+        None
+    };
+    (signal, commit_subject)
 }
 
 /// Record what this step read or wrote AFTER `refresh` and `say_read`, so
