@@ -29,40 +29,77 @@ pub fn driver_command(version: (u32, u32)) -> String {
     c
 }
 
-/// 装上了：`merge.default` 指着它，驱动也写好了。
-pub fn installed(repo: &Repo) -> Result<bool> {
-    let default = git::config(repo, "merge.default")?;
-    let driver = git::config(repo, &driver_key())?;
-    Ok(default.as_deref() == Some(NAME) && driver.is_some())
+/// 当前仓库里驱动的生效状态（综合全局与本仓库配置）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    /// 驱动命令已配置（`merge.aigit-mergedriver.driver` 非空），含仅在 `.gitattributes` 按文件启用的模式。
+    pub installed: bool,
+    /// `merge.default` 指着这个驱动，且驱动命令已配置。
+    pub as_default: bool,
+    pub default: Option<String>,
+    pub driver: Option<String>,
 }
 
-/// 装上。`merge.default` 已经是别的驱动时不动它，报 `taken`。返回改没改配置。
-pub fn install(repo: &Repo) -> Result<bool> {
+/// 读取当前生效的安装状态。
+pub fn state(repo: &Repo) -> Result<State> {
     let default = git::config(repo, "merge.default")?;
-    if let Some(other) = default.as_deref().filter(|d| *d != NAME) {
-        return err(
-            "taken",
-            format!(
-                "merge.default 已经是 {other}，没有改它。要换成这个驱动，先 git config --unset merge.default"
-            ),
-        );
-    }
+    let driver = git::config(repo, &driver_key())?.filter(|s| !s.trim().is_empty());
+    let installed = driver.is_some();
+    let as_default = installed && default.as_deref() == Some(NAME);
+    Ok(State {
+        installed,
+        as_default,
+        default,
+        driver,
+    })
+}
+
+/// 装上了：驱动命令已配置。
+pub fn installed(repo: &Repo) -> Result<bool> {
+    Ok(state(repo)?.installed)
+}
+
+/// 装上：一律写入本仓库（`--local`）配置。
+///
+/// `no_default == false` 时同时写 `merge.default = aigit-mergedriver`；`merge.default` 已经是别的驱动时
+/// 不动它，按来源（本地 / 全局或外部）给出明确提示并报 `taken`。
+/// `no_default == true` 时只写驱动定义，不动 `merge.default`（用于 `.gitattributes` 局部启用）。
+/// 返回改没改配置。
+pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
+    let default = if no_default {
+        None
+    } else {
+        let cur = git::config(repo, "merge.default")?;
+        if let Some(other) = cur.as_deref().filter(|d| *d != NAME) {
+            let is_local = git::local_config(repo, "merge.default")?.is_some();
+            let hint = if is_local {
+                "要换成这个驱动，先 git config --local --unset merge.default（或用 --no-default 只装驱动供 .gitattributes 使用）"
+            } else {
+                "该项来自全局或外部配置；先用 git config --show-origin merge.default 查来源并移除（如 git config --global --unset merge.default），或用 --no-default 只装驱动供 .gitattributes 使用"
+            };
+            return err(
+                "taken",
+                format!("merge.default 已经是 {other}，没有改它。{hint}"),
+            );
+        }
+        cur
+    };
     let mut changed = false;
     let want = [
         (
-            format!("merge.{NAME}.name"),
+            name_key(),
             "aigit-mergedriver：两边在同一处各插了几行时两边都留".to_string(),
         ),
         (driver_key(), driver_command(git::version(repo)?)),
     ];
     for (key, value) in want {
         if git::config(repo, &key)?.as_deref() != Some(value.as_str()) {
-            repo.ok(&["config", "--replace-all", &key, &value])?;
+            repo.ok(&["config", "--local", "--replace-all", &key, &value])?;
             changed = true;
         }
     }
-    if default.is_none() {
-        repo.ok(&["config", "merge.default", NAME])?;
+    if !no_default && default.is_none() {
+        repo.ok(&["config", "--local", "merge.default", NAME])?;
         changed = true;
     }
     Ok(changed)

@@ -16,7 +16,7 @@ merge.aigit-mergedriver.driver = aigit-mergedriver driver %O %A %B %L %P %S %X %
 merge.default                  = aigit-mergedriver
 ```
 
-`%S %X %Y`（三边的名字，写进冲突标记）git 2.44 起才有，更旧的 git 只写到 `%P`。驱动按名字在 PATH 上找，和别的插件一样。`merge.default` 已经是别的驱动时不动它，报 `taken`。`uninstall` 撤掉这几项（`merge.default` 只在指着它时撤），记下的不删。
+`%S %X %Y`（三边的名字，写进冲突标记）git 2.44 起才有，更旧的 git 只写到 `%P`。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）和 `name`/`driver`（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
 
 在 git 2.56 上核实过：
 
@@ -27,7 +27,7 @@ merge.default                  = aigit-mergedriver
 
 **一个改动改不了自己的合并规则。** 驱动和 `merge.default` 在 git 配置里，不在树里；属性只取自主干（`--attr-source`）。改动里改了 `.gitattributes`，落地之后才影响后面的合并。
 
-**覆盖哪些文件。** 默认所有属性里没写 `merge` 的文件，不用配置。不想让它管的，在主干的 `.gitattributes` 里写 `<路径> merge=text`（照 git 平常的按行合并）；只在本机不想用，写进 `info/attributes`。二进制文件（含 NUL 字节）驱动不合，和 git 一样留着我方、算冲突。只让它管一部分文件：不装 `merge.default`，自己在 `.gitattributes` 里给这些文件写 `merge=aigit-mergedriver`。
+**覆盖哪些文件。** 默认所有属性里没写 `merge` 的文件，不用配置。不想让它管的，在主干的 `.gitattributes` 里写 `<路径> merge=text`（照 git 平常的按行合并）；只在本机不想用，写进 `info/attributes`。二进制文件（含 NUL 字节）驱动不合，和 git 一样留着我方、算冲突。只让它管一部分文件：用 `aigit mergedriver install --no-default` 只装驱动、不设 `merge.default`，再在 `.gitattributes` 里给这些文件写 `merge=aigit-mergedriver`。
 
 ## 工作目录这一边
 
@@ -94,7 +94,8 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 | 字段 | 意思 |
 |---|---|
-| `installed` | `merge.default` 指着它、驱动配置好了 |
+| `installed` | 驱动已配置好（含仅按 `.gitattributes` 启用的模式） |
+| `as_default` | `merge.default` 指着它且驱动已配置好 |
 | `default`、`driver`、`tool` | 这三项配置现在的值 |
 | `calls` | 记了几行（驱动被叫、有冲突块的次数） |
 | `merges` | 见过几份冲突（按 `key` 去重，不算二进制） |

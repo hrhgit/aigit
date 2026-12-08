@@ -26,7 +26,7 @@ fn install_and_uninstall_only_touch_the_config() {
     let r = lab.driver(&["install", "--json"]).json;
     assert_eq!(
         r,
-        serde_json::json!({"ok": true, "installed": true, "changed": true})
+        serde_json::json!({"ok": true, "installed": true, "as_default": true, "changed": true})
     );
     let r = lab.driver(&["install", "--json"]).json;
     assert_eq!(r["changed"], false, "装第二遍什么都不改");
@@ -47,6 +47,7 @@ fn install_and_uninstall_only_touch_the_config() {
     assert!(!lab.repo().join(".gitattributes").exists());
     let st = lab.status();
     assert_eq!(st["installed"], true);
+    assert_eq!(st["as_default"], true);
     assert_eq!(st["merges"], 0);
     assert_eq!(st["alarms"], serde_json::json!([]));
     assert_eq!(st["held"], serde_json::json!([]));
@@ -56,13 +57,14 @@ fn install_and_uninstall_only_touch_the_config() {
     let r = lab.driver(&["uninstall", "--json"]).json;
     assert_eq!(
         r,
-        serde_json::json!({"ok": true, "installed": false, "changed": true})
+        serde_json::json!({"ok": true, "installed": false, "as_default": false, "changed": true})
     );
     assert_eq!(lab.driver(&["uninstall", "--json"]).json["changed"], false);
     assert_eq!(config(&lab, "merge.default"), None);
     assert_eq!(config(&lab, "merge.aigit-mergedriver.driver"), None);
     let st = lab.status();
     assert_eq!(st["installed"], false);
+    assert_eq!(st["as_default"], false);
     assert_eq!(st["solved"], 1, "记下的不删：{st}");
     // 拿掉之后，新的冲突照 git 平常的做法报出来。
     assert_eq!(race(&lab, ("c", "d"), "g.txt"), ["g.txt"]);
@@ -163,6 +165,18 @@ fn uninstall_ignores_global_config_without_failing() {
     );
     assert_eq!(r.json["ok"], true, "{}", r.out);
     assert_eq!(r.json["changed"], false, "{}", r.out);
+    assert_eq!(
+        r.json["installed"], true,
+        "全局配置仍生效时 uninstall 不得硬编码 installed: false：{}",
+        r.out
+    );
+    assert_eq!(r.json["as_default"], true, "{}", r.out);
+    assert_eq!(lab.status()["installed"], true);
+    let text = lab.driver(&["uninstall"]).out;
+    assert!(
+        text.contains("全局或外部配置"),
+        "文字输出应明示全局配置仍生效：{text}"
+    );
 }
 
 #[test]
@@ -240,4 +254,85 @@ fn uninstall_preserves_merge_tool_config() {
         config(&lab, "merge.aigit-mergedriver.tool").as_deref(),
         Some("mergiraf merge %O %A %B")
     );
+}
+
+#[test]
+fn install_taken_error_distinguishes_global_vs_local_scope() {
+    let lab = Lab::new("taken-scope", "f.txt", BASE);
+    // 1. 全局配置里已有 merge.default = other：报错必须指出全局来源与 --global / --no-default。
+    let global = lab.root.join("gitconfig");
+    let mut text = std::fs::read_to_string(&global).unwrap();
+    text.push_str("\n[merge]\n\tdefault = other\n");
+    std::fs::write(&global, text).unwrap();
+
+    let r_global = lab.driver(&["install", "--json"]);
+    assert_eq!(r_global.code, 1);
+    assert_eq!(r_global.json["error"], "taken", "{}", r_global.out);
+    let msg = r_global.json["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("--global"), "全局占用提示应含 --global：{msg}");
+    assert!(
+        msg.contains("--no-default"),
+        "提示应告知可用 --no-default：{msg}"
+    );
+
+    // 2. 本地配置覆盖为 local-other：报错指出 --local --unset。
+    lab.config("merge.default", "local-other");
+    let r_local = lab.driver(&["install", "--json"]);
+    assert_eq!(r_local.code, 1);
+    assert_eq!(r_local.json["error"], "taken", "{}", r_local.out);
+    let msg = r_local.json["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("--local"), "本地占用提示应含 --local：{msg}");
+}
+
+#[test]
+fn install_no_default_for_gitattributes_reports_installed_and_surfaces_alarms() {
+    let lab = Lab::new("no-default", "special.txt", BASE);
+    lab.write(&lab.repo(), "plain.txt", BASE);
+    lab.write(
+        &lab.repo(),
+        ".gitattributes",
+        "special.txt merge=aigit-mergedriver\n",
+    );
+    lab.git(&lab.repo(), &["add", "-A"]);
+    lab.git(&lab.repo(), &["commit", "-q", "-m", "attrs and plain"]);
+    // 即使 merge.default 已被别的驱动占用，--no-default 仍能装好驱动且不动 merge.default。
+    lab.config("merge.default", "other");
+
+    let r = lab.driver(&["install", "--no-default", "--json"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(
+        r.json,
+        serde_json::json!({"ok": true, "installed": true, "as_default": false, "changed": true})
+    );
+    assert_eq!(config(&lab, "merge.default").as_deref(), Some("other"));
+    assert!(config(&lab, "merge.aigit-mergedriver.driver").is_some());
+
+    // 配一个缺失的外部工具，验证局部启用模式下 status 既报 installed: true，也不吞 tool_missing 警报。
+    lab.config(
+        "merge.aigit-mergedriver.tool",
+        "no-such-local-tool %O %A %B",
+    );
+    assert!(
+        race(&lab, ("a", "b"), "special.txt").is_empty(),
+        "写有 merge=aigit-mergedriver 的文件应由驱动解掉"
+    );
+    assert_eq!(
+        race(&lab, ("c", "d"), "plain.txt"),
+        ["plain.txt"],
+        "未写 merge 属性的文件不受影响"
+    );
+
+    let st = lab.status();
+    assert_eq!(st["installed"], true, "{st}");
+    assert_eq!(st["as_default"], false, "{st}");
+    assert_eq!(st["solved"], 1, "{st}");
+    let alarms = st["alarms"].as_array().unwrap();
+    assert_eq!(
+        alarms.len(),
+        1,
+        "局部启用模式不得吞掉 tool_missing 警报：{st}"
+    );
+    assert_eq!(alarms[0]["kind"], "tool_missing");
+    let text = lab.driver(&["status"]).out;
+    assert!(text.contains(".gitattributes"), "{text}");
 }

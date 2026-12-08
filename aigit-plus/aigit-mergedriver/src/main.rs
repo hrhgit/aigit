@@ -22,7 +22,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// 写好 git 的配置（merge.default 和驱动），不往主干提交任何东西
-    Install,
+    Install {
+        /// 只配驱动，不写 merge.default（给在 .gitattributes 里按文件写 merge=aigit-mergedriver 的用法）
+        #[arg(long)]
+        no_default: bool,
+    },
     /// 撤掉 git 的配置
     Uninstall,
     /// 装没装上、解掉了几份冲突、在哪些文件
@@ -55,21 +59,46 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let g = &cli.global;
     let repo = Repo::discover(&g.start()?, false)?;
     match &cli.cmd {
-        Cmd::Install | Cmd::Uninstall => {
-            let on = matches!(cli.cmd, Cmd::Install);
-            let changed = if on {
-                install::install(&repo)?
-            } else {
-                install::uninstall(&repo)?
-            };
-            let text = if on {
+        Cmd::Install { no_default } => {
+            let changed = install::install(&repo, *no_default)?;
+            let st = install::state(&repo)?;
+            let text = if st.as_default {
                 format!(
                     "{NAME}：已装上。属性里没写 merge 的文件合并有冲突时交给它，两边在同一处各插了几行的两边都留"
                 )
             } else {
-                format!("{NAME}：已拿掉，合并照 git 平常的做法")
+                format!(
+                    "{NAME}：已装上驱动（未设 merge.default）。在 .gitattributes 里写 merge={NAME} 的文件合并有冲突时交给它"
+                )
             };
-            let json = serde_json::json!({"ok": true, "installed": on, "changed": changed});
+            let json = serde_json::json!({
+                "ok": true,
+                "installed": st.installed,
+                "as_default": st.as_default,
+                "changed": changed,
+            });
+            g.say(json, text);
+        }
+        Cmd::Uninstall => {
+            let changed = install::uninstall(&repo)?;
+            let st = install::state(&repo)?;
+            let text = if !st.installed {
+                format!("{NAME}：已拿掉，合并照 git 平常的做法")
+            } else if changed {
+                format!(
+                    "{NAME}：已拿掉本仓库配置，但全局或外部配置里仍启用着这个驱动（用 git config --show-origin 查来源）"
+                )
+            } else {
+                format!(
+                    "{NAME}：本仓库没有配置可拿掉，但全局或外部配置里仍启用着这个驱动（用 git config --show-origin 查来源）"
+                )
+            };
+            let json = serde_json::json!({
+                "ok": true,
+                "installed": st.installed,
+                "as_default": st.as_default,
+                "changed": changed,
+            });
             g.say(json, text);
         }
         Cmd::Status => {

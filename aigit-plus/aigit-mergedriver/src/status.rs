@@ -1,6 +1,6 @@
 //! `status`：装没装上、配了什么工具、解掉了几份冲突、在哪些文件。
 
-use crate::git::{self, Repo};
+use crate::git::Repo;
 use crate::{Result, install, record, tool};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -92,11 +92,13 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "since": since,
         }));
     }
+    let st = install::state(repo)?;
     let mut out = json!({
         "ok": true,
-        "installed": install::installed(repo)?,
-        "default": git::config(repo, "merge.default")?,
-        "driver": git::config(repo, &install::driver_key())?,
+        "installed": st.installed,
+        "as_default": st.as_default,
+        "default": st.default,
+        "driver": st.driver,
         "tool": tool,
         "calls": records.len(),
         "binary": binary,
@@ -128,7 +130,13 @@ fn missing_since(records: &[Value]) -> Option<i64> {
 pub fn render(report: &Value) -> String {
     let mut out = String::new();
     if report["installed"] == true {
-        out.push_str("已装上：属性里没写 merge 的文件，合并时有冲突交给 aigit-mergedriver\n");
+        if report["as_default"] == false {
+            out.push_str(
+                "已装上（仅按 .gitattributes）：写有 merge=aigit-mergedriver 的文件，合并时有冲突交给它\n",
+            );
+        } else {
+            out.push_str("已装上：属性里没写 merge 的文件，合并时有冲突交给 aigit-mergedriver\n");
+        }
     } else {
         out.push_str("没装上（aigit mergedriver install）\n");
     }
