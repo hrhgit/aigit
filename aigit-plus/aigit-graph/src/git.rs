@@ -1,0 +1,203 @@
+//! 跑 git：找仓库和 `<AIGIT_DIR>/graph/`，列树、比树、批量读 blob 内容。
+
+use crate::{Error, Result, err};
+use aigit_plugin_kit::git::{Git, MAIN_REF};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+/// 仓库以及依赖图的缓存目录（`<AIGIT_DIR>/graph`）。
+#[derive(Debug, Clone)]
+pub struct Repo {
+    git: Git,
+    pub cache_dir: PathBuf,
+}
+
+impl Deref for Repo {
+    type Target = Git;
+
+    fn deref(&self) -> &Git {
+        &self.git
+    }
+}
+
+/// `git ls-tree` 里的一项普通文件（非子模块、非树）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub path: String,
+    pub blob: String,
+}
+
+/// `git diff-tree` 里一项变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeDelta {
+    pub path: String,
+    /// 新 blob；删掉或变成子模块时为 `None`。
+    pub new_blob: Option<String>,
+}
+
+impl Repo {
+    /// 从 `start` 找仓库；数据目录优先取环境变量 `AIGIT_DIR`。
+    pub fn discover(start: &Path) -> Result<Self> {
+        let git = Git::discover(start, false)?;
+        Ok(Self::from_git(git))
+    }
+
+    /// 从已经打开的 `aigit_plugin_kit::git::Git` 构造。
+    pub fn from_git(git: Git) -> Self {
+        let cache_dir = git.data_dir.join("graph");
+        Self { git, cache_dir }
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// 把给定的修订号解析成完整提交号；不给时默认主干（`refs/aigit/main`），还没有主干时退到 `HEAD`。
+    pub fn resolve_commit(&self, rev: Option<&str>) -> Result<String> {
+        match rev {
+            Some(r) => self
+                .commit(r)?
+                .ok_or_else(|| Error::new("no_commit", format!("找不到提交：{r}"))),
+            None => {
+                if let Some(c) = self.commit(MAIN_REF)? {
+                    return Ok(c);
+                }
+                if let Some(c) = self.commit("HEAD")? {
+                    return Ok(c);
+                }
+                err("no_commit", "仓库里既没有主干（refs/aigit/main）也没有 HEAD")
+            }
+        }
+    }
+
+    /// 列出提交树里的所有普通 blob 文件（跳过 gitlink/子模块）。
+    pub fn ls_tree(&self, commit: &str) -> Result<Vec<TreeEntry>> {
+        let out = self.checked(&["ls-tree", "-r", "-z", commit])?;
+        let entries = out
+            .records()
+            .into_iter()
+            .filter_map(|rec| {
+                let (meta, path) = rec.split_once('\t')?;
+                let mut parts = meta.split_whitespace();
+                let mode = parts.next()?;
+                let kind = parts.next()?;
+                let oid = parts.next()?;
+                // 只看普通文件（100644/100755）；跳过符号链接 120000 和子模块 160000。
+                if kind != "blob" || (mode != "100644" && mode != "100755") {
+                    return None;
+                }
+                Some(TreeEntry {
+                    path: path.to_string(),
+                    blob: oid.to_string(),
+                })
+            })
+            .collect();
+        Ok(entries)
+    }
+
+    /// 比较两个提交的树，给出增删改的文件清单（不做重命名检测）。
+    pub fn diff_tree(&self, from: &str, to: &str) -> Result<Vec<TreeDelta>> {
+        let out = self.checked(&["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to])?;
+        let mut deltas = Vec::new();
+        let mut iter = out.records().into_iter();
+        while let (Some(meta), Some(path)) = (iter.next(), iter.next()) {
+            let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [_old_mode, new_mode, _old_oid, new_oid, ..] = fields[..] else {
+                continue;
+            };
+            let is_file = new_mode == "100644" || new_mode == "100755";
+            let is_zero = new_oid.bytes().all(|b| b == b'0');
+            let new_blob = (is_file && !is_zero).then(|| new_oid.to_string());
+            deltas.push(TreeDelta { path, new_blob });
+        }
+        Ok(deltas)
+    }
+
+    /// 一次 `git cat-file --batch` 按顺序读出多个 blob 的原始字节。
+    /// 任何一个指定的 blob 读不到或 git 异常退出时返回错误，不静默吞成空内容。
+    pub fn read_blobs(&self, oids: &[String]) -> Result<Vec<Vec<u8>>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut child = self
+            .command()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
+
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+
+        let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut results = Vec::with_capacity(oids.len());
+        let mut read_err: Option<Error> = None;
+
+        for oid in oids {
+            let mut header = String::new();
+            match reader.read_line(&mut header) {
+                Ok(0) => {
+                    read_err = Some(Error::new(
+                        "git",
+                        format!("git cat-file 输出提前结束，缺少对象 {oid}"),
+                    ));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    read_err = Some(Error::from(e));
+                    break;
+                }
+            }
+            let fields: Vec<&str> = header.split_whitespace().collect();
+            let [_, kind, size_str] = fields[..] else {
+                read_err = Some(Error::new(
+                    "git",
+                    format!("读对象 {oid} 失败：{}", header.trim()),
+                ));
+                break;
+            };
+            if kind != "blob" {
+                read_err = Some(Error::new(
+                    "git",
+                    format!("对象 {oid} 不是 blob，而是 {kind}"),
+                ));
+                break;
+            }
+            let Ok(size) = size_str.parse::<usize>() else {
+                read_err = Some(Error::new(
+                    "git",
+                    format!("对象 {oid} 的大小无法解析：{size_str}"),
+                ));
+                break;
+            };
+            let mut data = vec![0u8; size + 1];
+            if let Err(e) = reader.read_exact(&mut data) {
+                read_err = Some(Error::from(e));
+                break;
+            }
+            data.pop();
+            results.push(data);
+        }
+
+        drop(reader);
+        let _ = writer.join();
+        let status = child.wait()?;
+        if let Some(e) = read_err {
+            return Err(e);
+        }
+        if !status.success() {
+            let mut stderr = String::new();
+            if let Some(mut s) = child.stderr.take() {
+                let _ = s.read_to_string(&mut stderr);
+            }
+            return err("git", format!("git cat-file --batch 失败：{}", stderr.trim()));
+        }
+        Ok(results)
+    }
+}
