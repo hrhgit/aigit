@@ -322,6 +322,8 @@ fn a_revert_message_may_hold_any_character() {
 #[test]
 fn a_revert_asked_for_before_the_directory_ends_the_change_is_kept() {
     let lab = Lab::new("revert-before-sync");
+    // Keep the change open until `sync` below (otherwise `catch_up` auto-closes it).
+    lab.no_follow();
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     lab.quiet(&w, &["land", "--no-wait"]);

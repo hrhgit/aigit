@@ -158,8 +158,13 @@ exit 0"#,
     assert_eq!(landed["reason"], "", "{landed}");
     assert!(landed["detail"].is_null(), "{landed}");
     assert!(landed["candidate"].is_string(), "{landed}");
+    // Runner's `catch_up` brought main into `w1` and closed the landed change.
+    let change = landed["change"].as_str().unwrap();
+    let shown = lab.ok(&lab.repo(), &["show", change]);
+    assert_eq!(shown["change"]["state"], "closed", "{shown}");
+    assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
     let after = lab.ok(&w1, &["sync"]);
-    assert_eq!(after["closed"], "landed");
+    assert!(after["status"].is_null(), "{after}");
 }
 
 // 87. hook 还在跑的时候请求被取消了：没人要它的回答了，把它停下，不等它跑完。
