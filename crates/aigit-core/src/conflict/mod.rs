@@ -6,7 +6,10 @@ mod apply;
 pub(crate) mod filter;
 mod refresh;
 pub(crate) mod text;
+
 pub use refresh::{catch_up, refresh};
+#[doc(hidden)]
+pub use text::disjoint_text_edits;
 
 use crate::error::Result;
 use crate::git::Merge;

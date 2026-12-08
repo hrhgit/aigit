@@ -482,3 +482,98 @@ fn indexed_refresh_matches_full_pairwise_oracle() {
         "full refresh conflicts diverged from full pairwise oracle"
     );
 }
+
+// #11：热点文件上多改动编辑互不相邻行时，全量刷新（主干无关推进与热点文件自身推进）
+// 经进程内文本行区间筛查零 git merge-tree 完成，同时相邻行仍准确报出冲突。
+#[test]
+fn hotspot_disjoint_lines_avoid_merge_tree_storm_while_adjacent_still_conflicts() {
+    let lab = Lab::new("conflict-hotspot-fast");
+    let repo = lab.repo();
+    let base_hot = (0..40)
+        .map(|i| format!("row-{i:02} content\n"))
+        .collect::<String>();
+    lab.write(&repo, "hot.txt", &base_hot);
+    lab.git(&repo, &["add", "hot.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "seed hot"]);
+    lab.quiet(&repo, &["ls"]);
+    let m0 = lab.main();
+
+    // 6 open changes editing strictly separated lines (0, 5, 10, 15, 20, 25) plus
+    // 1 change editing line 1 (adjacent to line 0 -> must still conflict!).
+    let edit_line = |line: usize, tag: &str| {
+        base_hot.replace(
+            &format!("row-{line:02} content\n"),
+            &format!("row-{line:02} {tag}\n"),
+        )
+    };
+    for (idx, line) in [0usize, 5, 10, 15, 20, 25].into_iter().enumerate() {
+        let cid = format!("{:032x}", idx + 1);
+        let body = edit_line(line, &format!("chg-{idx}"));
+        let v = make_commit(&lab, &repo, &m0, &cid, &[("hot.txt", Some(&body))]);
+        publish_raw(&lab, &cid, &v);
+    }
+
+    let traced_mt = |name: &str, args: &[&str]| -> usize {
+        let trace = lab.root.join(name);
+        std::fs::create_dir_all(&trace).unwrap();
+        let env = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+        let r = lab.run(&repo, args, &env, None);
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        std::fs::read_dir(&trace)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .is_some_and(|ev| {
+                        ev["event"] == "start"
+                            && ev["argv"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("merge-tree")))
+                    })
+            })
+            .count()
+    };
+
+    // Unrelated landing and disjoint hotspot landing on main -> full refresh with 0 merge-tree.
+    lab.write(&repo, "other.txt", "unrelated\n");
+    lab.git(&repo, &["add", "other.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "unrelated"]);
+    let mt_unrel = traced_mt("t-unrel", &["ls"]);
+
+    let main_hot = edit_line(35, "MAIN");
+    lab.write(&repo, "hot.txt", &main_hot);
+    lab.git(&repo, &["add", "hot.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "main hotspot edit"]);
+    let mt_hot = traced_mt("t-hot", &["ls"]);
+
+    if std::env::var_os("AIGIT_NO_LIB").is_none() {
+        assert_eq!(mt_unrel, 0, "unrelated landing should spawn 0 merge-tree");
+        assert_eq!(
+            mt_hot, 0,
+            "disjoint hotspot landing should spawn 0 merge-tree"
+        );
+    }
+
+    // Add an adjacent-line change (line 1 vs change 1's line 0) -> must conflict!
+    let adj_cid = format!("{:032x}", 99);
+    let adj_body = edit_line(1, "ADJ");
+    let adj_v = make_commit(&lab, &repo, &m0, &adj_cid, &[("hot.txt", Some(&adj_body))]);
+    publish_raw(&lab, &adj_cid, &adj_v);
+    let pairs: Vec<(String, String)> = {
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        let mut s = db
+            .prepare("SELECT a, b FROM conflicts WHERE b<>'' ORDER BY a, b")
+            .unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        pairs,
+        vec![(format!("{:032x}", 1), adj_cid)],
+        "adjacent edit must still report conflict with line-0 change"
+    );
+}

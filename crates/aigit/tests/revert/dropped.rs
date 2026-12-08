@@ -481,3 +481,50 @@ fn dropped_checks_avoid_merge_tree_storm_with_library() {
         .unwrap();
     assert_eq!(left, 4, "d0.txt should be pruned while d1..d4 remain");
 }
+
+// #27：携带目录在被丢落地改过的文件的不相邻行继续修改并提交后，
+// status 经进程内文本行区间筛查即可证明仍携带该落地，无需起 git merge-tree。
+#[test]
+fn carrier_disjoint_edit_on_dropped_file_avoids_merge_tree() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("dropped-carrier-disjoint");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    let init = (0..12).map(|i| format!("line-{i}\n")).collect::<String>();
+    lab.write(&w1, "shared.txt", &init);
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    let before = lab.main();
+
+    // Landing modifies line 1, then gets dropped by git reset on main.
+    let landed = init.replace("line-1\n", "LANDED-1\n");
+    lab.write(&w1, "shared.txt", &landed);
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    lab.quiet(&w2, &["sync"]);
+
+    // Carrier w2 modifies a disjoint line (line 10) and commits on its branch.
+    let carried_edit = landed.replace("line-10\n", "LOCAL-10\n");
+    lab.write(&w2, "shared.txt", &carried_edit);
+    lab.git(&w2, &["add", "shared.txt"]);
+    lab.git(&w2, &["commit", "-q", "-m", "local disjoint edit"]);
+
+    let repo = lab.repo();
+    lab.git(&repo, &["reset", "-q", "--hard", &before]);
+    lab.quiet(&repo, &["ls"]);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM merges", []).unwrap();
+    drop(db);
+
+    let mt = traced_merge_trees(&lab, &w2, "t-disjoint", &["status", "--no-plugins"]);
+    assert_eq!(mt, 0, "disjoint carrier edit should avoid git merge-tree");
+    let st = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert_eq!(st["carried"].as_array().unwrap().len(), 1, "{st}");
+    let cached: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cached, 0, "read-only status must not write merges cache");
+}

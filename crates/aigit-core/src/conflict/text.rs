@@ -39,7 +39,7 @@ fn spans_disjoint(a: (usize, usize), b: (usize, usize)) -> bool {
 /// relative to `base` are separated by at least one untouched, non-ambiguous
 /// line in `base`. Guarantees a clean 3-way text merge (and, when `ours != base`,
 /// a merged result different from `theirs`).
-pub(crate) fn disjoint_text_edits(base: &[u8], ours: &[u8], theirs: &[u8]) -> bool {
+pub fn disjoint_text_edits(base: &[u8], ours: &[u8], theirs: &[u8]) -> bool {
     if base.contains(&0) || ours.contains(&0) || theirs.contains(&0) {
         return false;
     }
