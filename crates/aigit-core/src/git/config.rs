@@ -1,6 +1,6 @@
 //! Reading git configuration values and resolving author identity.
 use super::{Git, Ident};
-use crate::error::Result;
+use crate::error::{Result, err};
 use crate::inside::Inside;
 use crate::platform;
 
@@ -11,9 +11,14 @@ impl Git {
             return Ok(last.filter(|value| !value.is_empty()));
         }
         let out = self.exec(&["config", "--get", key], &[], None)?;
-        Ok((out.code == 0)
-            .then(|| out.stdout.trim().to_string())
-            .filter(|v| !v.is_empty()))
+        match out.code {
+            0 => Ok(Some(out.stdout.trim().to_string()).filter(|v| !v.is_empty())),
+            1 => Ok(None),
+            _ => err(
+                "git",
+                format!("git config --get {key} 失败：{}", out.stderr.trim()),
+            ),
+        }
     }
 
     /// Every value of a key that may be set several times, in the order git reads them.
@@ -25,8 +30,15 @@ impl Git {
         if let Some(values) = self.inside(|lib| lib.config(key)) {
             return Ok(tidy(values));
         }
-        let out = self.exec(&["config", "--get-all", key], &[], None)?;
-        Ok(tidy(out.stdout.lines().map(str::to_string).collect()))
+        let out = self.exec(&["config", "--get-all", "-z", key], &[], None)?;
+        match out.code {
+            0 => Ok(tidy(out.stdout.split('\0').map(str::to_string).collect())),
+            1 => Ok(vec![]),
+            _ => err(
+                "git",
+                format!("git config --get-all {key} 失败：{}", out.stderr.trim()),
+            ),
+        }
     }
 
     /// The name recorded on versions: configured, or the login name. Never verified.

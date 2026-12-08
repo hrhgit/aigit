@@ -356,3 +356,45 @@ fn exec_input_streams_large_stdin_and_stdout_without_deadlock() {
     assert_eq!(early.code, 0);
 }
 
+// 读配置时，退出码 0 返回值、1 视为未配置，其它退出码（如损坏的 .git/config）必须报错而不是静默放行。
+#[test]
+fn config_and_config_all_surface_git_errors() {
+    let repo = Repo::new("config-exit-codes");
+    repo.git(&["config", "--add", "aigit.preLand", "first"]);
+    repo.git(&["config", "--add", "aigit.preLand", "second"]);
+
+    for how in [How::Program, How::Library] {
+        if how == How::Library && library_is_off() {
+            continue;
+        }
+        let git = repo.open(how);
+        assert_eq!(
+            git.config("aigit.preLand").unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            git.config_all("aigit.preLand").unwrap(),
+            vec!["first".to_string(), "second".to_string()]
+        );
+        assert_eq!(git.config("aigit.unsetKey").unwrap(), None);
+        assert!(git.config_all("aigit.unsetKey").unwrap().is_empty());
+    }
+
+    // Corrupt .git/config causes git config to exit 128.
+    let cfg = repo.dir().join(".git/config");
+    let before = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{before}\n[broken\n")).unwrap();
+
+    for how in [How::Program, How::Library] {
+        if how == How::Library && library_is_off() {
+            continue;
+        }
+        let git = repo.open(how);
+        let err_one = git.config("aigit.preLand").unwrap_err();
+        assert_eq!(err_one.code, "git", "{how:?}: {err_one}");
+        let err_all = git.config_all("aigit.preLand").unwrap_err();
+        assert_eq!(err_all.code, "git", "{how:?}: {err_all}");
+    }
+}
+
+
