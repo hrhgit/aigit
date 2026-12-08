@@ -8,6 +8,7 @@ use super::run::now;
 use super::state::{self, DirState, Woken};
 use super::tell::failure;
 use super::word::mains;
+use crate::contract::WakeCall;
 use crate::{hosts, platform};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -16,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LOCK_WAIT: Duration = Duration::from_secs(30);
-const NO_TOKEN_WHY: &str = "没有叫醒口令：启动 agy 时没带 aigit agent wake-token";
 
 /// `aigit agent wake-token [--json]`: print or return the repository's wake token,
 /// generating it on first use.
@@ -116,7 +116,8 @@ pub fn ring_locked(data: &Path, state: &mut DirState) {
     if !host.can_wake() {
         return;
     }
-    let dir = Path::new(&state.dir);
+    let dir = PathBuf::from(&state.dir);
+    let dir = dir.as_path();
     if !dir.is_dir() {
         return;
     }
@@ -132,10 +133,15 @@ pub fn ring_locked(data: &Path, state: &mut DirState) {
         return;
     };
 
-    let result = match read_token(data) {
-        Some(token) => host.wake(&session, &token, &text),
-        None => Err(NO_TOKEN_WHY.into()),
-    };
+    let token = read_token(data);
+    let result = host.wake(&WakeCall {
+        session: &session,
+        dir,
+        data,
+        token: token.as_deref(),
+        address: state.wake_to.as_deref(),
+        text: &text,
+    });
 
     match result {
         Ok(()) => {

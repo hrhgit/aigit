@@ -8,7 +8,7 @@
 mod wake;
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
-use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd, WakeCall};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -97,8 +97,8 @@ impl Host for Agy {
         true
     }
 
-    fn wake(&self, session: &str, token: &str, text: &str) -> Result<(), String> {
-        wake::wake(session, token, text)
+    fn wake(&self, call: &WakeCall) -> Result<(), String> {
+        wake::wake(call.session, call.token, call.text)
     }
 }
 

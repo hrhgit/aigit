@@ -100,6 +100,8 @@ pub struct DirState {
     pub idle: Option<u64>,
     /// Result of the most recent attempt to wake an idle session.
     pub woken: Option<Woken>,
+    /// Where to reach the session to wake it (`Host::wake_address`).
+    pub wake_to: Option<String>,
     /// When a hook last ran here.
     pub last_hook: u64,
     /// When the event reader first noticed something for this directory

@@ -11,7 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// When the host called us.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,12 +231,38 @@ pub trait Host {
         false
     }
 
-    /// Start a new turn for an idle session from outside, handing `text` over
-    /// as a user message. Returns `Err(reason)` when the host cannot do it or
-    /// the call fails.
-    fn wake(&self, _session: &str, _token: &str, _text: &str) -> Result<(), String> {
+    /// Where to reach this session later to wake it, read from the main
+    /// agent's hook payload (a socket, a home directory, ...). The core keeps
+    /// the latest one per directory and hands it back in `WakeCall::address`.
+    /// Opaque to the core; `None` keeps what was recorded before.
+    fn wake_address(&self, _event: &HookEvent) -> Option<String> {
+        None
+    }
+
+    /// Start a new turn for an idle session from outside, handing `call.text`
+    /// over as a user message. Returns `Err(reason)` when the host cannot do it
+    /// or the call fails.
+    fn wake(&self, _call: &WakeCall) -> Result<(), String> {
         Err("这个宿主不能从外面开一轮".into())
     }
+}
+
+/// What a host gets when asked to wake an idle session (docs/plus/agent/wake.md).
+#[derive(Debug, Clone, Copy)]
+pub struct WakeCall<'a> {
+    /// The main agent's session id, as the host's hooks reported it.
+    pub session: &'a str,
+    /// The working directory the session runs in.
+    pub dir: &'a Path,
+    /// The repository's aigit data directory (`.git/aigit`).
+    pub data: &'a Path,
+    /// The repository's wake token (`aigit agent wake-token`), if one exists.
+    /// Hosts that need no token ignore it.
+    pub token: Option<&'a str>,
+    /// What `Host::wake_address` last returned for this session, if anything.
+    pub address: Option<&'a str>,
+    /// The words to hand over, the same text turn end would give.
+    pub text: &'a str,
 }
 
 #[cfg(test)]

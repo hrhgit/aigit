@@ -15,13 +15,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAX_LOGS: usize = 50;
+const NO_TOKEN_WHY: &str = "没有叫醒口令：启动 agy 时没带 aigit agent wake-token";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ERROR_BODY: usize = 512;
 const PORT_MARKER: &str = "Language server listening on random port at ";
 const ENDPOINT: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
 
 /// Wake an idle agy session by posting `text` to its local HTTP server.
-pub(super) fn wake(session: &str, token: &str, text: &str) -> Result<(), String> {
+pub(super) fn wake(session: &str, token: Option<&str>, text: &str) -> Result<(), String> {
+    let token = token.ok_or_else(|| NO_TOKEN_WHY.to_string())?;
     if token.contains(['\r', '\n']) {
         return Err("叫醒口令格式不对".into());
     }

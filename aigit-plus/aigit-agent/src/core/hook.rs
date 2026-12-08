@@ -14,6 +14,7 @@ use super::turn;
 use super::word::agent_of;
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
+use crate::hosts;
 
 /// One hook call in one work directory.
 pub struct Call<'a> {
@@ -81,6 +82,10 @@ fn seen(state: &mut DirState, event: &HookEvent) {
     if event.session.is_some() && event.session != state.session {
         state.session = event.session.clone();
         state.new_session();
+        state.wake_to = None;
+    }
+    if let Some(to) = hosts::by_name(&event.host).and_then(|h| h.wake_address(event)) {
+        state.wake_to = Some(to);
     }
     state.session_ended = None;
     state.clear_alarm("session_ended");
