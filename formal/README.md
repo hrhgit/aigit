@@ -6,14 +6,13 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-golden.jsonl` 和旧队列模型生成的一样。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
+`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v2-golden.jsonl` 和新队列模型 `QueueV2` 生成的一样。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
 
 ## 旧版的（对的是旧版服务器）
 
 从旧版的 `aformal` 原样搬来，对的是旧版服务器（`crates/aigit-server`，现在已经没有了），新内核不能直接用：
 
 - `AigitFormal/Queue.lean`：旧队列的活性 `Queue.eventually_leaves`。按队列顺序验证；有待落地提交时队列不前进；环境超时放回队尾，次数有限；落地恢复连续失败到上限时通知负责人。
-- `AigitFormal/QueueTrace.lean`、`QueueGolden.lean`、`queue-golden.jsonl`：给旧队列带上号，生成对照文件。旧服务器的测试重放过它；现在没有重放它的测试，`check.sh` 只核对文件和模型一致。
 - `AigitFormal/Order.lean`：冲突时“谁迁就谁”的次序不成环（`Order.no_cycle`、`Order.someone_free`）。新内核没有这条次序，留着备用。
 - `AigitFormal/Parallel.lean`：并行预先验证时，落地的一定是验过的那棵树（`Parallel.safe` 等）。等“一次验证多个候选”要做时再用。
 
@@ -49,9 +48,9 @@ cd formal && ./check.sh
 - 往下送的东西（主干、信件、退回结果）都能从服务器现在的状态重新拿到，事件只是提醒。
 - 本机 `main` 分支上用 git 做的提交不带落地的说明行（`Aigit-Version`）。
 
-## 新内核的队列（`AigitFormal/QueueV2/`，对的是 `crates/aigit-core/src/queue.rs`）
+## 新内核的队列（`AigitFormal/QueueV2/`，对的是 `crates/aigit-core/src/queue.rs` 与 `overdue.rs`）
 
-照负责人定的新规则建模（内核还在照着改）：
+照负责人定的新规则建模（内核已按此落地，验收 157–162）：
 
 - `Model.lean`：一次问一个，按请求的先后取第一个排着的问。问的结果：离开队列（落了、不放行、超时、冲突、没东西可落、出错）；主干动了就再问，到第 `MAX` 次（内核 `MAX_ATTEMPTS = 20`，每问一次算一次）退回；还要等的停下。内核兜底：停了 `R + 1` 格的放回排队重问（`Cfg.reask`，时长是参数）。报警按排队时间：每个请求记排上队以来过了几格（`age`），过了 `T` 格还在队列里就给它自己报警，只报一次（`T = 0` 不报）。每一步对手可以排进新请求、取消别的请求、从外面 `queue retry`、原位换版本；换版本让请求回到排着，问的次数、排队时间和报警都不变。
 - `Alarm.lean`：
@@ -60,6 +59,15 @@ cd formal && ./check.sh
   - `QueueV2.alarm_once`：每个请求最多报一次警。
 - `Live.lean`：`QueueV2.leaves_unless_pending`。兜底开着时，对任意的 `P`，排着的请求在 `M P c q` 步之内离开队列，或者它自己或排在它前面的某个请求已经答了 `P` 次还要等。也就是队列只会被“还要等”拖住，每次最多拖 `R + 1` 格；换版本不让任何东西重来。`M` 是一个每步都降的量。
 - `Counter.lean`：`QueueV2.stuck_without_reask`。没有兜底、也没人 retry 时，答一次还要等的请求永远留在队列里，之后 hook 都放行也没用；报警也关着时没人知道。`leaves_with_fallback`：同样的回答，开着兜底就重问、落地。
+- `Trace.lean`、`Golden.lean`、`queue-v2-golden.jsonl`：给 `QueueV2` 带上请求号和结果记录，证明擦掉号与记录回到 `QueueV2`（`arriveL_erase`、`tickL_erase`、`askL_erase`、`stepL_erase`、`stepL_world`），生成 20 条轨迹（8 条定向 + 12 条固定种子随机，覆盖重问到期、报警到点只报一次、换版本不清零、还要等被 retry、主干变了重做、上限 20 次退回）。默认级测试 `crates/aigit/tests/queue_golden.rs` 拿真 `aigit` 程序逐步重放，每步核对队列顺序、状态、`attempts`、`queue_alarm` / `reask` / `waiting` 事件和 `status` 的 `queue_alarms`。
+
+对照重放时故意不重放的部分及原因：
+
+- `E.target`：只用于证明里选定观察目标；内核对所有请求一视同仁。
+- `Cfg.MAX ≠ 20`：内核 `MAX_ATTEMPTS` 固定为 20，对照轨迹统一取 `MAX = 20`。
+- 合并冲突、空改动（`noop`）、hook 超时 / 崩溃 / 输出超限、处理程序崩溃恢复：模型把这些离开队列的情况统归为 `Ans.deny` 或放进前提，对照轨迹用假 hook 不放行覆盖 `Ans.deny`，其余由 `kernel_hooks.rs`、`kernel_queue.rs`、`kernel_runner.rs` 和 `sim` 分别测。
+- 真实墙钟等待与单次 `queue run` 连续批处理：重放把 SQLite 的 `enqueued`/`updated` 往回拨 1000 秒算走一格（阈值配为 `N * 1000 - 500` 秒避开秒级抖动），并用测试开关 `AIGIT_TEST_ONE_STEP` 让一次 `queue run` 只问队首一项，以对齐模型每步只问一次的粒度；命令结束（`kick_runner`）触发报警和拉起处理程序的路径由同文件的 `command_exit_matches_queue_v2_reask_and_alarm` 另行核对。
+- 同格同时触发重问和报警时 `queue_alarm` 事件里的 `state` 字段：`queue run` 先重问再报警（记 `queued`），命令出口 `kick_runner` 先报警再拉起处理程序（记 `waiting`）；模型只关心该请求是否报过警（`al`），不区分事件里的这个字段。
 
 “前面的请求”在 `leaves_unless_pending` 里去不掉：前面的请求答还要等、又马上被重问（外面一直 retry，或者兜底时长比别的请求排的短），它每一步都是第一个排着的，后面的请求一直轮不到问。这时靠的是按排队时间的报警，`eventually_leaves` 报在后面这个请求自己身上。
 
@@ -90,6 +98,4 @@ cd formal && ./check.sh
 
 ## 下一步
 
-- 新队列的对照文件：照旧版 `QueueTrace.lean` 和 `QueueGolden.lean` 的做法，给 `QueueV2` 带上号，生成操作序列和每步之后的状态，存进仓库；在 `crates/aigit-core` 里写重放它的测试，逐条比对。这次没做。
-- 多机同步实现之后，同样给 `Upstream` 生成对照文件，由 `docs/plus/upstream.md` 里说的那张假网络重放。
-- 旧的 `queue-golden.jsonl` 没人重放了，新队列的对照文件做好之后删掉。
+- 多机同步实现之后，同样给 `Upstream` 生成对照文件，由 `docs/plus/upstream/` 里说的那张假网络重放。
