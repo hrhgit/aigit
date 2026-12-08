@@ -50,6 +50,9 @@ const STEPS: &[Step] = &[
     // 2026-12-09: `queue.alarmed`, when a request that waited too long in
     // line was said to (`overdue.rs`).
     col("queue", "alarmed", "INTEGER"),
+    // 2026-12-10: `queue.request_id`, the request that put an entry in line
+    // (`docs/core/merge.md`, "排队和落地").
+    col("queue", "request_id", "TEXT"),
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {

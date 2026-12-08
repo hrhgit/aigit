@@ -186,6 +186,9 @@ theorem ask_ok (P : Nat) (c : Cfg) (ans : Ans) (mv : Bool) :
         | deny =>
           right; simp [outcome] at hnt' ⊢
           exact ⟨by simp [nt, htg] at hnt; omega, by simp [w]; omega⟩
+        | drop =>
+          right; simp [outcome] at hnt' ⊢
+          exact ⟨by simp [nt, htg] at hnt; omega, by simp [w]; omega⟩
         | allow =>
           simp only [outcome]
           by_cases hm : mv = true
@@ -216,6 +219,7 @@ theorem ask_ok (P : Nat) (c : Cfg) (ans : Ans) (mv : Bool) :
         rw [hMq]
         cases ans with
         | deny => left; left; simpa [outcome] using htes
+        | drop => left; left; simpa [outcome] using htes
         | allow =>
           simp only [outcome]
           by_cases hm : mv = true

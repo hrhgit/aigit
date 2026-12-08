@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 mod candidate;
 mod ops;
+mod order;
 mod pre_land;
 pub mod rollback;
 mod runner;
@@ -31,7 +32,7 @@ pub(crate) use state::{IN_LINE, NOT_LANDED, To, UNSTARTED, WORKED_ON, listed, sh
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
             q.main_at, q.attempts, q.enqueued, q.updated,
-            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0)
+            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id
      FROM queue q
      LEFT JOIN reverts rv ON rv.entry=q.id
      LEFT JOIN rollbacks rb ON rb.entry=q.id";
@@ -47,7 +48,7 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
         "reverts": r.get::<_, Option<String>>(12)?,
         "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
-        "files": r.get::<_, i64>(15)?,
+        "files": r.get::<_, i64>(15)?, "request_id": r.get::<_, Option<String>>(16)?,
     }))
 }
 
@@ -65,27 +66,37 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
     entry_json(&store.db, id)?.ok_or_else(missing)
 }
 
-/// The most recent queue entry of a change, in whatever state.
+/// The change's latest request to land a version, in whatever state; not
+/// one that takes a landing back. While one is in line it is the newest of
+/// them: the one that is not landing yet, if there is one behind one that
+/// is (`order.rs`).
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
-    let sql = format!("{ENTRY_SELECT} WHERE q.change_id=?1 ORDER BY q.id DESC LIMIT 1");
+    let sql = format!(
+        "{ENTRY_SELECT} WHERE q.change_id=?1 AND rv.landing IS NULL ORDER BY q.id DESC LIMIT 1"
+    );
     Ok(db
         .prepare_cached(&sql)?
         .query_row([change], entry_from_row)
         .optional()?)
 }
 
+/// What a request to the queue says besides what it asks for: the text
+/// for the commit it makes, how many changed files its first line names
+/// (0: none), and the request's own number, if it gave one.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked<'a> {
+    pub message: &'a str,
+    pub files: i64,
+    pub request_id: Option<&'a str>,
+}
+
 /// Inside a write: a new entry at the end of the line. Its number is made
 /// durable before anyone is told it (`Store::hand_out`, by whoever answers).
-pub(crate) fn add(
-    db: &Connection,
-    change: &str,
-    version: &str,
-    message: &str,
-    files: i64,
-) -> Result<i64> {
+pub(crate) fn add(db: &Connection, change: &str, version: &str, asked: Asked) -> Result<i64> {
     db.execute(
-        "INSERT INTO queue(change_id, version, message, files, state, enqueued, updated) VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?5)",
-        params![change, version, message, files, now()],
+        "INSERT INTO queue(change_id, version, message, files, request_id, state, enqueued, updated)
+         VALUES(?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
+        params![change, version, asked.message, asked.files, asked.request_id, now()],
     )?;
     Ok(db.last_insert_rowid())
 }

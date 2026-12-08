@@ -37,8 +37,6 @@ import AigitFormal
 #print axioms QueueV2.leaves_unless_pending
 #print axioms QueueV2.stuck_without_reask
 #print axioms QueueV2.leaves_with_fallback
-#print axioms QueueV2.arriveL_erase
-#print axioms QueueV2.tickL_erase
-#print axioms QueueV2.askL_erase
-#print axioms QueueV2.stepL_erase
+#print axioms QueueV2.askQ_q
 #print axioms QueueV2.stepL_world
+#print axioms QueueV2.freshEntries_ok

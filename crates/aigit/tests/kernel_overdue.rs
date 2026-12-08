@@ -338,3 +338,88 @@ fn old_center_without_alarmed_upgrades_on_open_and_external_exit() {
     lab.settle();
     assert_eq!(lab.main_line("f.txt", 2), "two");
 }
+
+// 一个处理程序连着处理时，处理期间到了时长的停在一边的请求也在这一次里重问：
+// 第 1 号答还要等，第 2 号的 hook 要跑一阵，这期间第 1 号到期；第 2 号落了之后
+// 处理程序不就此退出，把第 1 号放回排队重问、落地。不靠 AIGIT_TEST_ONE_STEP。
+#[test]
+fn one_runner_asks_again_what_came_due_while_it_worked() {
+    let lab = Lab::new("reask-in-batch");
+    set(&lab, "aigit.reaskAfter", "1");
+    lab.hook(
+        r#"input=$(cat)
+case "$input" in
+  *'"entry":1,'*) case "$input" in
+      *'"attempt":1,'*) echo '{"decision":"pending","reason":"wait"}' ;;
+    esac ;;
+  *) sleep 2.5 ;;
+esac
+exit 0"#,
+    );
+    let (_w, _, first) = queued(&lab, "w1", 2, "two");
+    let (_w2, _, second) = queued(&lab, "w2", 8, "eight");
+    assert_eq!(
+        (first["entry"].as_i64(), second["entry"].as_i64()),
+        (Some(1), Some(2))
+    );
+    let r = lab.run(
+        &lab.repo(),
+        &["queue", "run"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let e = lab
+        .request(serde_json::json!({"op": "entry", "entry": 1}))
+        .json;
+    assert_eq!(e["state"], "landed", "{e}");
+    assert_eq!(e["attempts"], 2, "{e}");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.main_line("f.txt", 8), "eight");
+}
+
+// 160：已经在排着的请求（比如内核已经重问过）再 retry，什么也不做，retried 是 false。
+#[test]
+fn retry_of_a_request_already_in_line_says_it_did_nothing() {
+    let lab = Lab::new("retry-queued");
+    let (_w, _, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].to_string();
+    let quiet = [("AIGIT_NO_RUNNER", "1")];
+    let r = lab.run(&lab.repo(), &["queue", "retry", &id], &quiet, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["retried"], false, "{}", r.out);
+    assert!(
+        r.json["message"].as_str().unwrap().contains("queued"),
+        "{}",
+        r.out
+    );
+    let asked = serde_json::json!({"op": "retry", "entry": entry["entry"]});
+    assert_eq!(lab.request(asked).json["retried"], false);
+}
+
+// 把主干退回的请求被内核兜底重问时，enqueued 事件的 change 是 null，和别处一样。
+#[test]
+fn a_rollback_asked_again_is_about_no_change() {
+    let lab = Lab::new("reask-rollback");
+    let start = lab.main();
+    let (_w, _, _) = queued(&lab, "w1", 2, "two");
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    lab.hook(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
+    let r = lab.request(serde_json::json!({"op": "revert", "to": start}));
+    let id = r.json["entry"].as_i64().unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id)["state"], "waiting");
+    age(&lab, id, "updated", 601);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let reasked: Vec<Value> = lab
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "enqueued" && e["data"]["reask"] == true)
+        .collect();
+    assert_eq!(reasked.len(), 1, "{reasked:?}");
+    assert!(reasked[0]["change"].is_null(), "{}", reasked[0]);
+    let seq = reasked[0]["seq"].as_i64().unwrap();
+    let sql = "SELECT change_id IS NULL FROM events WHERE seq=?1";
+    let stored: bool = db(&lab).query_row(sql, [seq], |r| r.get(0)).unwrap();
+    assert!(stored, "kept as no change, not as an empty one");
+}

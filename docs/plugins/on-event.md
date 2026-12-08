@@ -18,7 +18,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `conflict_found` | 改动和主干或另一个改动撞上了，或撞上的文件变了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
 | `conflict_cleared` | 撞上的地方没有了 | `with` 同上，`paths` 是空数组 |
 | `branch_apart` | 对齐时发现分支和主干有冲突或没有共同祖先。同一分支在同一提交上遇到同一种问题时只通知一次 | `name` 分支名，`at` 分支的提交，`main` 主干的提交，`kind` 是 `conflict` 或 `unrelated`，`paths` 是冲突文件（`unrelated` 时为空数组） |
-| `enqueued` | 请求新入队、替换旧版本，或重试停在一边的请求 | `entry` 队列里的号。新入队和替换时有 `version`，替换时另有 `replaces`（旧版本的提交）。重试时有 `retry: true`；内核自己兜底重问时（`aigit.reaskAfter`）另有 `reask: true`。请求撤回时另有 `reverts`，被撤回的落地提交。请求把主干退回到某个提交时 `change` 是 `null`，`version` 是空的，另有 `to`（退回到哪个提交）和 `upto`（请求时的主干） |
+| `enqueued` | 请求新入队、替换旧版本，或重试停在一边的请求 | `entry` 队列里的号。新入队和替换时有 `version` 和 `request_id`（排上它的请求的号，没带是 `null`），替换时另有 `replaces`（旧版本的提交）：这条记录从此是新请求的了。重试时有 `retry: true`；内核自己兜底重问时（`aigit.reaskAfter`）另有 `reask: true`。请求撤回时另有 `reverts`，被撤回的落地提交。请求把主干退回到某个提交时 `change` 是 `null`，`version` 是空的，另有 `to`（退回到哪个提交）和 `upto`（请求时的主干） |
 | `candidate` | 候选做好了 | `entry`，`version`，`candidate`，`main` |
 | `waiting` | 有程序说还要等 | `entry`，`version`，`message`。由登记的插件回答时有 `by`（插件名） |
 | `queue_alarm` | 一个请求排上队超过 `aigit.queueAlarm` 还没离开队列，每个请求只记一次 | `entry`，`version`，`state`（现在卡在哪），`enqueued`，`waited`（排了几秒），`ahead`（前面几个），停在一边等时有 `by`、`message`；把主干退回的请求 `change` 是 `null` |
@@ -26,7 +26,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `reverted` | 一次落地被撤回了 | `landing` 被撤回的落地提交，`version` 它落的那一版，`main` 撤回它的提交，`reopened` 改动是不是因此重新打开 |
 | `rejected` | 被退回 | `entry`，`version`，`reason`，`detail` 处理结果的详细信息 |
 | `noop` | 内容已经在主干里 | `entry`，`version`，`reason`，`detail` |
-| `canceled` | 请求被取消 | `entry` |
+| `canceled` | 请求被取消，或被这个改动更新的一版顶替 | `entry`。被顶替时另有 `version`、`reason`（`replaced`）和 `detail`：排着的更新的请求 `by` 或已经落了的 `landed`，和那一版 `version`（见 `docs/core/merge.md` 的“一个改动一条在排的请求”） |
 | `closed` | 改动结束 | `reason` |
 | `landings_dropped` | 主干被人用 git 退回或改写，有还算数的落地不在主干里了（重读第一父提交这条线时发现）。和改动无关，`change` 是 `null` | `from` 原来的主干，`main` 现在的主干，`landings` 丢下的每次落地（`landing` 落地提交，`change`，`version`，`paths` 它改了的文件），`carriers` 已经并过这些内容的进行中的改动（`change`，`landings` 它带着的落地提交，`paths` 这些落地改了的文件）：它们的目录下次落地会把这些内容带回主干 |
 | `main_advanced` | 主干动了 | `from`，`to`，`rewritten` 表示第一父提交线是否被改写。`external` 是第一父提交线上新增的非落地提交数（缺少 `Aigit-Change` 或 `Aigit-Version`；头一回撤回某次落地的撤回提交、把主干退回到某个提交的撤回提交不算），改写时为 `null` |

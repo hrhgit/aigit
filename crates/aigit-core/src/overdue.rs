@@ -115,10 +115,34 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
         for (id, change, version) in &due {
             queue::shift(db, *id, &["waiting"], queue::To::Queued)?;
             let data = json!({"entry": id, "version": version, "retry": true, "reask": true});
-            event(db, "enqueued", Some(change), data)?;
+            // A request that puts main back is about no one change.
+            let change = Some(change.as_str()).filter(|c| !c.is_empty());
+            event(db, "enqueued", change, data)?;
         }
         Ok(due.len())
     })
+}
+
+/// For the runner, before it takes up the next request: ask again what is
+/// due to be asked again, say what is due to be said. One look when nothing
+/// is due, no write.
+pub fn tend(store: &Store, limits: Limits) -> Result<()> {
+    let found = look(&store.db)?;
+    let at = now();
+    if found.reask_due(limits, at) {
+        reask(store, limits)?;
+    }
+    if found.alarm_due(limits, at) {
+        raise(store, limits)?;
+    }
+    Ok(())
+}
+
+/// Is there work for a runner: a request queued, asked about or landing,
+/// or one told to wait that is due to be asked again.
+pub fn has_work(store: &Store, limits: Limits) -> Result<bool> {
+    let found = look(&store.db)?;
+    Ok(found.work || found.reask_due(limits, now()))
 }
 
 /// Say once, as an event `queue_alarm`, of every request that has been in

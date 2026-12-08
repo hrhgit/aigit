@@ -1,27 +1,33 @@
 /-!
-# The new core's queue (`crates/aigit-core/src/queue/`): the model
+# The new core's queue (`crates/aigit-core/src/queue/`, `overdue.rs`): the model
 
 What decides whether a queued request can wait for ever, and nothing else:
 
 * entries are kept in request order; one runner takes the first entry that is queued (not
   waiting) and asks about it, one at a time;
-* asking ends (hooks have a timeout: a timeout, crash or flood counts as "deny") in one of:
-  - leaves the queue: landed, denied by a hook, timed out, conflict, nothing to land, an
-    error (`Ans.deny`, or `Ans.allow` with main still where it was);
+* taking it up ends (hooks have a timeout: a timeout, crash or flood counts as "deny") in one
+  of:
+  - leaves the queue before any hook is asked, not counted as an ask: conflict, nothing to
+    land, replaced by a newer version of its change, its version missing (`Ans.drop`);
+  - leaves the queue after the hooks were asked: landed, denied by a hook, timed out, an error
+    (`Ans.deny`, or `Ans.allow` with main still where it was);
   - main moved under the candidate (`Ans.allow` and `moved`): asked again, unless this was ask
     number `MAX` (core: `MAX_ATTEMPTS = 20`, counting every ask), then rejected
     (`main_moved`);
   - "pending": the entry waits;
 * the core's fallback: a waiting entry whose last answer is `R + 1` ticks old is put back in
-  the queue and asked again from the first hook (`reask`; the core does this when a command
-  ends, after a configured time, `0` meaning never);
+  the queue and asked again from the first hook (`reask`; the runner does this before each
+  request it takes up, a command that ends starts a runner for it; after a configured time,
+  `0` meaning never);
 * the alarm goes by time in the queue: every entry counts the ticks since it was queued
   (`age`); once `T` ticks have passed and it is still in the queue, it raises an alarm on
   itself, once (`al`; core: a configured time, `0` meaning no alarm);
 * around it, at every step: new requests arrive behind, requests other than the target are
   cancelled, waiting entries are retried from outside (`aigit queue retry`), and an entry's
-  version is replaced in place (the author asks to land the same change again). Replacing
-  puts the entry back in the queue and keeps its count of asks, its age and its alarm.
+  version is replaced in place (the author asks to land a newer version of the same change:
+  the core keeps one request in line per change). Replacing puts the entry back in the queue
+  and keeps its count of asks, its age and its alarm. The outside picks entries by their
+  number (`E.id`), as the core does.
 
 Answers, main moving, arrivals, cancels, retries and replacements are chosen by an adversary
 (`Env`). `p` counts pending answers: the core does not keep it, the proofs use it.
@@ -33,7 +39,15 @@ Premises:
   neither happens): one step of the model is one tick with a command ending;
 * the runner runs whenever there is work: some command ends and starts it, or it is alive;
 * asking is one step: a runner that dies while landing is followed by one that reads main
-  first (core: reconcile), which ends the ask either way;
+  first (core: reconcile), which ends the ask either way. So main can be read in the end: while
+  it cannot, a runner that finds a request landing stops, and nothing moves;
+* a request is not replaced between the runner reading it and claiming it (making its
+  candidate) for ever: each time that happens the runner takes it up again without an ask
+  (core: the claim fails), so the model's one ask per step needs it to stop at some point;
+* a newer version asked for while the target is being asked about or landing goes in line
+  behind as a new request; if the target then comes back in line it leaves, replaced (the
+  core's one request in line per change). In the model that is `Ans.drop` or `Ans.deny` at
+  that step;
 * cancelling the target is not needed: it is leaving the queue.
 -/
 
@@ -50,6 +64,8 @@ structure Cfg where
   reask : Bool
 
 structure E where
+  /-- its number in the queue (only to pick it from outside) -/
+  id     : Nat
   target : Bool
   /-- pending answers so far (only for the proofs) -/
   p      : Nat
@@ -65,12 +81,15 @@ deriving Repr, DecidableEq
 
 inductive Ans where
   | allow | deny | pending
+  /-- leaves before any hook is asked: not an ask -/
+  | drop
 deriving Repr, DecidableEq
 
 /-- What asking about `e` leaves in its place. -/
 def outcome (c : Cfg) (ans : Ans) (moved : Bool) (e : E) : List E :=
   match ans with
   | .deny => []
+  | .drop => []
   | .allow =>
     if moved then (if c.MAX ≤ e.a + 1 then [] else [{ e with a := e.a + 1 }]) else []
   | .pending => [{ e with p := e.p + 1, a := e.a + 1, t := c.R + 1 }]

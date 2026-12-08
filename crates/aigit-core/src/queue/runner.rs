@@ -2,8 +2,9 @@
 //! candidate, asks the hook, lands it. Reading main first is how it
 //! recovers from one that died (`docs/core/merge.md`).
 use super::candidate::{self, Made, Version};
+use super::order::back_in_line;
 use super::pre_land::{self, Decision};
-use super::{To, WORKED_ON, delete_cand_ref, has_work, shift, shift_all};
+use super::{To, WORKED_ON, delete_cand_ref, shift};
 use crate::error::{Error, Result};
 use crate::overdue;
 use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause, try_take};
@@ -44,26 +45,30 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             // We hold the lock and main has been checked, so any entry still
             // marked as being worked on belongs to a runner that died before
             // advancing main. Clean up orphaned candidate refs outside the write.
+            // Back in line, unless a newer version of its change is in line by now.
             let stuck: Vec<i64> = store.write(|db| {
                 let ids = crate::store::column::<i64>(
                     db,
                     "SELECT id FROM queue WHERE state IN ('asking', 'landing')",
                     [],
                 )?;
-                shift_all(db, &ids, &["asking", "landing"], To::Queued)
+                for &id in &ids {
+                    back_in_line(db, id, &["asking", "landing"], To::Queued)?;
+                }
+                Ok(ids)
             })?;
             for id in stuck {
                 delete_cand_ref(store, id);
             }
         }
         // Requests told to wait that nobody came back for are asked again;
-        // those in line too long are said (`overdue.rs`).
+        // those in line too long are said (`overdue.rs`). Before each
+        // request too: one may come due while the one before is asked about.
         let limits = overdue::Limits::of(store);
-        overdue::reask(store, limits)?;
-        overdue::raise(store, limits)?;
         let before = store.meta("last_main")?;
         let one_step = one_step_for_golden();
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
+        overdue::tend(store, limits)?;
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = candidate::step(store, id) {
                 give_up(store, id, &e)?;
@@ -72,6 +77,7 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             if one_step {
                 break;
             }
+            overdue::tend(store, limits)?;
         }
         drop(lock);
         // Main moved in this batch: the conflicts are worked out once, for
@@ -84,14 +90,15 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
             store.recorded(main)?;
         }
         after(store);
-        // Someone may have enqueued meanwhile and found the lock taken.
-        if one_step || !has_work(&store.db)? {
+        // Someone may have enqueued meanwhile and found the lock taken, or
+        // a request told to wait may have come due.
+        if one_step || !overdue::has_work(store, limits)? {
             return Ok(json!({"running": false, "processed": processed}));
         }
     }
 }
 
-/// Test hook, for `tests/queue_golden.rs` only: with `AIGIT_TEST_ONE_STEP`
+/// Test hook, for `tests/queue_golden/` only: with `AIGIT_TEST_ONE_STEP`
 /// set, a runner asks about one entry and stops, as the `QueueV2` model asks
 /// one per step. A limit of how many a run takes would be no use outside a
 /// replay: what is left waits for the next command to start a runner.
@@ -140,6 +147,12 @@ pub(super) fn finish(
     detail: Value,
 ) -> Result<()> {
     store.write(|db| {
+        // Only the version it was taken up with: one put in its place
+        // meanwhile is still queued, and is taken up again.
+        let sql = "SELECT version FROM queue WHERE id=?1";
+        if one::<String>(db, sql, [e.id])?.as_deref() != Some(e.version.as_str()) {
+            return Ok(());
+        }
         let to = To::Ended {
             state,
             reason,
@@ -267,8 +280,9 @@ fn answered(
             detail["candidate"] = json!(candidate);
             finish(store, e, "rejected", "hook", detail)?
         }
+        // It waits, unless a newer version of its change is in line by now.
         Decision::Pending(why) => store.write(|db| {
-            if shift(db, e.id, &["asking"], To::Waiting(&said(&why)))? {
+            if back_in_line(db, e.id, &["asking"], To::Waiting(&said(&why)))? {
                 let mut data = said(&why);
                 data["entry"] = json!(e.id);
                 data["version"] = json!(e.version);
@@ -297,7 +311,7 @@ fn answered(
                 let detail = json!({"attempts": e.attempts + 1});
                 finish(store, e, "rejected", "main_moved", detail)?;
             } else {
-                move_entry(store, e.id, "landing", To::Queued)?;
+                store.write(|db| back_in_line(db, e.id, &["landing"], To::Queued))?;
             }
         }
         Decision::Allow => {}

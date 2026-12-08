@@ -67,7 +67,7 @@
 - **旧版的三份**原样留着：排队的改动不会永远卡住（对旧服务器的队列）；冲突时“谁迁就谁”不成环；并行预先验证时落地的一定是验过的那棵树。等“一次验证多个候选”要做时再用并行那一份。
 - **多机同步**（`formal/AigitFormal/Upstream/`）在实现之前先证明：已落地只由推进主干的那个中心产生；本机的主干只快进；信箱里的信每条最多跑一次，连接稳定时恰好一次；落地请求断线重连后不丢、不重复排队。网络会丢、重复、乱序、断开，本机服务会被杀掉。另有两个反例：跑信和记号分成两步时一封信会跑两次；服务器忘了请求号时同一个请求会排两次。
 - **新队列**（`formal/AigitFormal/QueueV2/`）：一次问一个，hook 可以答还要等，有超时；内核兜底重问，按排队时间各自报警且只报一次，原位换版本不清零问的次数和排队时间。排着的请求在有限步内离开队列，或者它自己报警。另有反例：不开兜底重问时，答还要等的请求永远停着也不报警。内核已按此落地，见 `merge.md` 第 4 节。
-- **对照文件**：`QueueV2/Trace.lean`、`QueueV2/Golden.lean` 生成 `formal/queue-v2-golden.jsonl`（20 条轨迹），`formal/check.sh` 核对文件和模型一致，默认级测试 `crates/aigit/tests/queue_golden.rs` 拿真 `aigit` 程序逐步重放、每步核对（验收 162）。旧版队列的 `queue-golden.jsonl` 已删掉；多机同步（`Upstream`）的对照文件留作下一步。
+- **对照文件**：`QueueV2/Trace.lean`、`QueueV2/Golden.lean` 生成 `formal/queue-v2-golden.jsonl`（21 条轨迹），`formal/check.sh` 核对文件和模型一致，默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放、每步核对（验收 162）。旧版队列的 `queue-golden.jsonl` 已删掉；多机同步（`Upstream`）的对照文件留作下一步。
 
 ## 写测试的几点约定
 

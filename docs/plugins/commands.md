@@ -32,6 +32,8 @@
 | `aigit plugin ls --json` | 登记了哪些插件，各自的情况 |
 | `aigit request`，`{"op":"latest","ids":[…]}` 或 `{"op":"latest","open":true}` | 一批改动（或所有开着的改动）各自最新的一版，按问的次序一个号一项，找不到的那项单独说；每项有 `latest_landed`（最新一版已在主干上）、`first_base`（第一版的基线）、`change.opened_seq`，带 `"conflicts":true` 时有冲突；顶层 `main` 是同一刻的主干（见 `docs/core/commands.md`）。要看很多改动时用它，不用一个一个 `show` |
 | `aigit request`，`{"op":"enqueue",…,"files":3}` | 请求落地，落地提交第一行列出这次落地让主干变了的文件，最多 3 个 |
+| `aigit request`，`{"op":"enqueue",…,"request_id":"…"}` | 请求落地。一个改动只有一条在排的请求：比在排的或已经落了的版本旧，报 `replaced`（`data` 里是更新的那一版 `version`，和排着的请求号 `by` 或那次落地 `landed`）。带的请求号存进排队记录，回答、`aigit queue --json`、`show` 的 `queue` 里的 `request_id` 就是它，没带的是 `null`；撤回和退回也一样 |
+| `aigit request`，`{"op":"revert","to":…,"upto":…}` | 把主干退回到 `to`。带了 `upto`（你看到的主干）而中心的主干已经不是它，报 `main_moved`（`data` 里有 `upto`、`main`），什么也不排 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |
 | `aigit request --stream` | 一行一个请求、一行一个回答，读到标准输入结束才退出。要连着问很多句时只起一个 aigit |
 

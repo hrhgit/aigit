@@ -1,15 +1,16 @@
 //! What a request comes to on main as it is now: a version landed, a
 //! landing taken back, main put back to a commit (`rollback.rs`).
+use super::order::newer_than;
 use super::rollback;
 use super::runner::{Entry, finish, try_land};
-use super::{IN_LINE, listed, title};
+use super::title;
 use crate::conflict::{self, Latest};
 use crate::error::Result;
 use crate::git::Merge;
 use crate::message;
 use crate::names::{self, Who};
 use crate::store::{Store, one, parsed, row};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 pub(super) struct Version {
@@ -137,7 +138,8 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
     let Some(v) = version else {
         return finish(store, e, "rejected", "missing", Value::Null);
     };
-    if let Some(newer) = newer_than(&store.db, e, v.latest.seq)? {
+    // A newer version landed meanwhile, from main's history (`order.rs`).
+    if let Some(newer) = newer_than(&store.db, &e.change, Some(e.id), v.latest.seq)? {
         return finish(store, e, "canceled", "replaced", newer);
     }
     let merged = conflict::merge_onto(store, &v.latest, on.tree)?;
@@ -207,28 +209,6 @@ fn take_back(
         always: true,
     };
     try_land(store, e, &v, on.main, on.tree, made)
-}
-
-/// A newer version of the same change that is in line to land, or has
-/// landed (and was not taken back): what a request for an older one is
-/// replaced by. Versions of a change land in the order they were published;
-/// the newer one holds what the older one had.
-fn newer_than(db: &Connection, e: &Entry, seq: i64) -> Result<Option<Value>> {
-    let sql = format!(
-        "SELECT q.id, q.version FROM queue q JOIN versions v ON v.commit_sha=q.version
-         WHERE q.change_id=?1 AND q.id<>?2 AND v.seq>?3 AND q.state IN {}
-         AND q.id NOT IN (SELECT entry FROM reverts) ORDER BY q.id LIMIT 1",
-        listed(IN_LINE)
-    );
-    if let Some((by, version)) = row::<(i64, String)>(db, &sql, params![e.change, e.id, seq])? {
-        return Ok(Some(json!({"by": by, "version": version})));
-    }
-    let sql =
-        "SELECT l.main_commit, l.version FROM landings l JOIN versions v ON v.commit_sha=l.version
-               WHERE l.change_id=?1 AND v.seq>?2
-               AND l.main_commit NOT IN (SELECT landing FROM reverted) ORDER BY v.seq DESC LIMIT 1";
-    let landed = row::<(String, String)>(db, sql, params![e.change, seq])?;
-    Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
 }
 
 /// What a request comes to on main as it is now: the content and message

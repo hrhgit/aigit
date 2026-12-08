@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS queue(
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-  files INTEGER, alarmed INTEGER);
+  files INTEGER, alarmed INTEGER, request_id TEXT);
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
 CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;

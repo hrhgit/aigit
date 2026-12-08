@@ -59,11 +59,11 @@ pub(crate) fn canceled(e: Value) -> (Value, String, i32) {
 /// The answer to `queue retry`, and its words. A request that no longer
 /// waits is not an error (whoever said to wait may come back late, after
 /// the kernel asked again or the request was taken back): `retried` says
-/// whether it is in line to be asked now, `message` why not.
+/// whether this put it back in line (the kernel says), `message` why not.
 pub(crate) fn retried(mut e: Value) -> (Value, String) {
     let n = e["entry"].clone();
     let state = s(&e["state"]).to_string();
-    let asked = matches!(state.as_str(), "queued" | "asking");
+    let asked = e["retried"].as_bool().unwrap_or(false);
     e["retried"] = json!(asked);
     if asked {
         return (e.clone(), entry_line(&e));

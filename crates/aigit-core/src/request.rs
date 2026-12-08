@@ -90,6 +90,7 @@ enum PreparedWrite {
         version: String,
         message: String,
         files: i64,
+        request_id: Option<String>,
     },
     Rollback(rollback::PreparedRollback),
     Revert(queue::PreparedRevert),
@@ -156,8 +157,14 @@ impl PreparedWrite {
                 version,
                 message,
                 files,
+                request_id,
             } => {
-                let id = queue::commit_enqueue(db, change, version, message, *files)?;
+                let asked = queue::Asked {
+                    message,
+                    files: *files,
+                    request_id: request_id.as_deref(),
+                };
+                let id = queue::commit_enqueue(db, change, version, asked)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
                 Ok((out, Post::None))
@@ -440,17 +447,24 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
                 version,
                 message,
                 files,
+                request_id: text("request_id").map(str::to_string),
             })
         }
         // Main put back to a commit: one request for everything after it.
         "revert" if req.get("to").is_some_and(|to| !to.is_null()) => {
             let to = text("to").ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
-            let who = opt_who(req)?;
+            let upto = match req.get("upto") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(text("upto").ok_or_else(|| missing("upto"))?),
+            };
+            let ask = rollback::RollbackAsk {
+                upto,
+                message: text("message").unwrap_or(""),
+                who: opt_who(req)?,
+                request_id: text("request_id"),
+            };
             Ok(PreparedWrite::Rollback(rollback::prepare_enqueue(
-                store,
-                to,
-                text("message").unwrap_or(""),
-                who,
+                store, to, ask,
             )?))
         }
         "revert" => {
@@ -461,6 +475,7 @@ fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
                 text("change"),
                 text("message").unwrap_or(""),
                 who,
+                text("request_id"),
             )?))
         }
         "cancel" => Ok(PreparedWrite::Cancel { id: entry()? }),

@@ -3,7 +3,7 @@ import AigitFormal.QueueV2.Trace
 /-!
 Writes `queue-v2-golden.jsonl`: targeted and seeded scripts for `QueueV2` together with the
 model's observation after every step. Replayed step-by-step against the real `aigit` binary by
-`crates/aigit/tests/queue_golden.rs`.
+`crates/aigit/tests/queue_golden/`.
 -/
 
 open QueueV2
@@ -22,6 +22,7 @@ def ansName : Ans → String
   | .allow   => "allow"
   | .deny    => "deny"
   | .pending => "pending"
+  | .drop    => "drop"
 
 def cfgJson (c : Cfg) : String :=
   "{\"R\":" ++ toString c.R ++ ",\"T\":" ++ toString c.T ++
@@ -35,10 +36,9 @@ def actJson (a : StepAct) : String :=
   ",\"ans\":\"" ++ ansName a.ans ++ "\"" ++
   ",\"moved\":" ++ boolJson a.moved ++ "}"
 
-def entryObsJson (p : Nat × E) : String :=
-  let (id, e) := p
+def entryObsJson (e : E) : String :=
   let st := if e.t == 0 then "queued" else "waiting"
-  "{\"id\":" ++ toString id ++ ",\"state\":\"" ++ st ++ "\"" ++
+  "{\"id\":" ++ toString e.id ++ ",\"state\":\"" ++ st ++ "\"" ++
   ",\"attempts\":" ++ toString e.a ++
   ",\"alarmed\":" ++ boolJson (e.al > 0) ++
   ",\"p\":" ++ toString e.p ++ "}"
@@ -48,6 +48,7 @@ def obsJson (s : LState) : String :=
   ",\"landed\":" ++ natListJson s.landed ++
   ",\"rejected_hook\":" ++ natListJson s.rejectedHook ++
   ",\"rejected_moved\":" ++ natListJson s.rejectedMoved ++
+  ",\"dropped\":" ++ natListJson s.dropped ++
   ",\"canceled\":" ++ natListJson s.canceled ++
   ",\"done_attempts\":" ++ pairListJson s.doneAttempts ++
   ",\"alarmed\":" ++ natListJson s.alarmed ++
@@ -196,6 +197,19 @@ def scReaskAlarmAndOverMax : String :=
     ]
   runScenario "reask_alarm_and_over_max" 7 c 1 (part1 ++ part2)
 
+/-- 8. Leaving before any hook is asked (`drop`: a conflict, nothing to land, a newer version
+of the change landed) is not an ask: `attempts` stays, also after a pending answer and a
+reask. -/
+def scDropIsNotAnAsk : String :=
+  let c : Cfg := { R := 0, T := 0, MAX := 20, reask := true }
+  let steps : List StepAct := [
+    { ans := .drop },                          -- step 0: #1 dropped with a=0; #2 queued
+    { ans := .pending },                       -- step 1: #2 pending (a=1, t=1)
+    { arrivals := 1, ans := .drop },           -- step 2: #3 arrives; #2 reask (t=0) -> dropped with a=1
+    { ans := .allow }                          -- step 3: #3 lands (a=1)
+  ]
+  runScenario "drop_is_not_an_ask" 8 c 2 steps
+
 /-! ## Seeded pseudo-random scenarios -/
 
 def nextRng (x : Nat) : Nat := (x * 6364136223846793005 + 1442695040888963407) % 2 ^ 64
@@ -228,8 +242,8 @@ def seededScenario (seed : Nat) : String := Id.run do
   let mut obs : Array String := #[]
 
   for _ in [0:nSteps] do
-    let activeIds := s.q.map Prod.fst
-    let waitingIds := (s.q.filter fun p => p.2.t > 0).map Prod.fst
+    let activeIds := s.q.map (·.id)
+    let waitingIds := (s.q.filter fun e => e.t > 0).map (·.id)
     let mut cancels : List Nat := []
     let mut retries : List Nat := []
     let mut replaces : List Nat := []
@@ -267,10 +281,11 @@ def seededScenario (seed : Nat) : String := Id.run do
 
     -- Hook answer: weighted towards pending & allow so queues stay rich.
     x := nextRng x
-    let ans : Ans := match pick x 7 with
+    let ans : Ans := match pick x 8 with
       | 0 | 1 | 2 => .pending
       | 3 | 4 | 5 => .allow
-      | _         => .deny
+      | 6         => .deny
+      | _         => .drop
 
     -- Whether main moved during the ask.
     x := nextRng x
@@ -302,7 +317,8 @@ def main : IO Unit := do
     scRetryAndCancel,
     scMainMoved,
     scMaxAttempts,
-    scReaskAlarmAndOverMax
+    scReaskAlarmAndOverMax,
+    scDropIsNotAnAsk
   ] do
     IO.println line
   for seed in [100:112] do

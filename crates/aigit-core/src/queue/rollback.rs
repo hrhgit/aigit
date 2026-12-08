@@ -11,7 +11,7 @@
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
 use crate::names::{self, Who};
-use crate::queue::{Made, add};
+use crate::queue::{Asked, Made, add};
 use crate::store::{Store, event, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -30,17 +30,38 @@ pub(crate) struct PreparedRollback {
     pub main: String,
     pub message: String,
     pub who_text: String,
+    pub request_id: Option<String>,
 }
 
-/// Phase 1 of `rollback::enqueue`: reconcile main, check `to` is on main's
-/// first-parent line, and resolve the initiator (`who`, defaulting to local).
+/// What a request to put main back says besides where to: main as whoever
+/// asked saw it (`upto`, optional), its text, who asked, its number.
+pub(crate) struct RollbackAsk<'a> {
+    pub upto: Option<&'a str>,
+    pub message: &'a str,
+    pub who: Option<Who>,
+    pub request_id: Option<&'a str>,
+}
+
+/// Phase 1 of `rollback::enqueue`: reconcile main, check it is still main
+/// as whoever asked saw it (when the request says, `upto`: so that what is
+/// put back is only what they saw), check `to` is on main's first-parent
+/// line, and resolve the initiator (`who`, defaulting to local).
 pub(crate) fn prepare_enqueue(
     store: &Store,
     to: &str,
-    message: &str,
-    who: Option<Who>,
+    ask: RollbackAsk,
 ) -> Result<PreparedRollback> {
     let main = store.reconcile()?;
+    if let Some(upto) = ask.upto
+        && store.git.rev(upto)?.as_deref() != Some(main.as_str())
+    {
+        let text = format!(
+            "主干已经不在 {}，在 {}：退回会把请求时没看到的落地也退掉",
+            short(upto),
+            short(&main)
+        );
+        return Err(Error::new("main_moved", text).with(json!({"upto": upto, "main": main})));
+    }
     let Some(target) = store.git.rev(to)? else {
         return err("not_found", format!("没有提交 {to}"));
     };
@@ -59,24 +80,31 @@ pub(crate) fn prepare_enqueue(
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": main})));
     }
-    let initiator = match who {
+    let initiator = match ask.who {
         Some(w) => w,
         None => names::local_who(store, &store.git)?,
     };
     Ok(PreparedRollback {
         target,
         main,
-        message: message.to_string(),
+        message: ask.message.to_string(),
         who_text: initiator.to_json().to_string(),
+        request_id: ask.request_id.map(str::to_string),
     })
 }
 
 /// Phase 2 of `rollback::enqueue`: pure-SQLite write transaction.
 pub(crate) fn commit_enqueue(db: &Connection, p: &PreparedRollback) -> Result<i64> {
-    let id = add(db, "", "", &p.message, 0)?;
+    let asked = Asked {
+        message: &p.message,
+        files: 0,
+        request_id: p.request_id.as_deref(),
+    };
+    let id = add(db, "", "", asked)?;
     let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
     db.execute(sql, params![id, p.target, p.main, p.who_text])?;
-    let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main});
+    let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main,
+                      "request_id": p.request_id});
     event(db, "enqueued", None, data)?;
     Ok(id)
 }

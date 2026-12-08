@@ -18,9 +18,9 @@ def cStuck : Cfg := ⟨0, 0, 20, false⟩
 def envStuck : Env := ⟨fun i => if i = 0 then .pending else .allow, fun _ => false,
   fun _ _ => false, fun _ _ => false, fun _ _ => false, fun _ => []⟩
 
-def qStart : List E := [⟨true, 0, 0, 0, 0, 0⟩]
+def qStart : List E := [⟨0, true, 0, 0, 0, 0, 0⟩]
 
-def qWaiting (k : Nat) : List E := [⟨true, 1, 1, 1, k, 0⟩]
+def qWaiting (k : Nat) : List E := [⟨0, true, 1, 1, 1, k, 0⟩]
 
 theorem stuck_fixed : ∀ i n k, run cStuck envStuck (i + 1) n (qWaiting k) = qWaiting (k + n)
   | _, 0, _ => rfl

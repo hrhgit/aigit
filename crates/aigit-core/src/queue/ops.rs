@@ -2,29 +2,29 @@
 //! asking the hook again. Each is the part of a request that writes, inside
 //! its transaction (`request.rs`).
 use super::rollback;
-use super::{IN_LINE, To, UNSTARTED, add, entry_json, listed, shift};
+use super::{Asked, IN_LINE, To, UNSTARTED, add, entry_json, listed, order, shift};
 use crate::error::{Error, Result, err};
 use crate::names::{self, Who};
 use crate::store::{Store, event, one, row, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-/// Pure-SQLite write transaction for `enqueue`.
+/// Pure-SQLite write transaction for `enqueue`, by the one rule of
+/// `order.rs`: the version asked for already in line is that request; one
+/// older than a version in line or landed is refused; one newer than the
+/// change's request that is not being asked about or landing yet takes its
+/// place; otherwise it goes in line at the end.
 pub(crate) fn commit_enqueue(
     db: &Connection,
     change: &str,
     version: &str,
-    message: &str,
-    files: i64,
+    asked: Asked,
 ) -> Result<i64> {
-    let owner: Option<String> = one(
-        db,
-        "SELECT change_id FROM versions WHERE commit_sha=?1",
-        [version],
-    )?;
-    if owner.as_deref() != Some(change) {
+    let sql = "SELECT change_id, seq FROM versions WHERE commit_sha=?1";
+    let owner: Option<(String, i64)> = row(db, sql, [version])?;
+    let Some(seq) = owner.filter(|(c, _)| c == change).map(|(_, seq)| seq) else {
         return err("not_found", "这个改动没有这个版本");
-    }
+    };
     let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
     if state.as_deref() != Some("open") {
         return err("closed", "这个改动已经关闭");
@@ -38,6 +38,9 @@ pub(crate) fn commit_enqueue(
     if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
         return Ok(*id); // already asked for
     }
+    if let Some(newer) = order::newer_than(db, change, None, seq)? {
+        return Err(order::older(newer));
+    }
     if let Some((id, old, _)) = active
         .iter()
         .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
@@ -46,26 +49,20 @@ pub(crate) fn commit_enqueue(
         // instead. It is the same request: how often it was asked about and
         // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
         // or asking again and again would start the count over each time.
+        // The request it is now is the one that asked for this version.
         shift(db, *id, &["queued", "waiting"], To::Queued)?;
         db.execute(
-            "UPDATE queue SET version=?2, message=?3, files=?4 WHERE id=?1",
-            params![id, version, message, files],
+            "UPDATE queue SET version=?2, message=?3, files=?4, request_id=?5 WHERE id=?1",
+            params![id, version, asked.message, asked.files, asked.request_id],
         )?;
-        event(
-            db,
-            "enqueued",
-            Some(change),
-            json!({"entry": id, "version": version, "replaces": old}),
-        )?;
+        let data = json!({"entry": id, "version": version, "replaces": old,
+                          "request_id": asked.request_id});
+        event(db, "enqueued", Some(change), data)?;
         return Ok(*id);
     }
-    let id = add(db, change, version, message, files)?;
-    event(
-        db,
-        "enqueued",
-        Some(change),
-        json!({"entry": id, "version": version}),
-    )?;
+    let id = add(db, change, version, asked)?;
+    let data = json!({"entry": id, "version": version, "request_id": asked.request_id});
+    event(db, "enqueued", Some(change), data)?;
     Ok(id)
 }
 
@@ -100,10 +97,16 @@ pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
     Ok((out, moved))
 }
 
+/// The request as it is now, and `retried`: whether this put it back in
+/// line. One that was not waiting (queued already, asked about, ended) is
+/// left as it is.
 pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
     let data = json!({"entry": id, "retry": true});
-    shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
-    entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
+    let moved = shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
+    let mut out =
+        entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
+    out["retried"] = json!(moved);
+    Ok(out)
 }
 
 /// Prepared facts for a single-landing `revert`, resolved outside SQLite's write lock.
@@ -112,6 +115,7 @@ pub(crate) struct PreparedRevert {
     pub change: Option<String>,
     pub message: String,
     pub who_text: String,
+    pub request_id: Option<String>,
 }
 
 pub(crate) fn prepare_revert(
@@ -120,6 +124,7 @@ pub(crate) fn prepare_revert(
     change: Option<&str>,
     message: &str,
     who: Option<Who>,
+    request_id: Option<&str>,
 ) -> Result<PreparedRevert> {
     store.reconcile()?;
     let initiator = match who {
@@ -131,6 +136,7 @@ pub(crate) fn prepare_revert(
         change: change.map(str::to_string),
         message: message.to_string(),
         who_text: initiator.to_json().to_string(),
+        request_id: request_id.map(str::to_string),
     })
 }
 
@@ -168,16 +174,18 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
     if let Some(id) = asked {
         return Ok(id); // already asked for
     }
-    let id = add(db, &change, &version, &p.message, 0)?;
+    let asked = Asked {
+        message: &p.message,
+        files: 0,
+        request_id: p.request_id.as_deref(),
+    };
+    let id = add(db, &change, &version, asked)?;
     db.execute(
         "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
         params![id, landing, p.who_text],
     )?;
-    event(
-        db,
-        "enqueued",
-        Some(&change),
-        json!({"entry": id, "version": version, "reverts": landing}),
-    )?;
+    let data = json!({"entry": id, "version": version, "reverts": landing,
+                      "request_id": p.request_id});
+    event(db, "enqueued", Some(&change), data)?;
     Ok(id)
 }
