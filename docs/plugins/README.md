@@ -57,7 +57,8 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `main` | 当前主干的提交 |
 | `version`、`base` | 作者发的那一版，和它的基线 |
 | `paths` | 这个改动涉及的文件 |
-| `change` | 改动号、作者的名字、标题、标签 |
+| `change` | 改动号、作者的名字、三段名字 `who`、标题、标签 |
+| `who` | 这次候选的三段名字（`name`、`email`、`machine`、`machine_id`、`agent`，见 `docs/core/names.md`）；落地时同 `change.who`，撤回时是发起撤回的一方 |
 | `entry` | 这次落地请求在队列里的号 |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
 | `reverts` | 平常是 `null`。这次是撤回一次落地时，是被撤回的那次落地在主干上的提交；`change`、`version` 是那次落地的改动和版本，`candidate` 是把它拿走之后的主干 |
@@ -87,7 +88,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 {"change":"479a3c5554d02e64ac5660cee5803b83","data":{"paths":["f.txt"],"with":"3c8a137cdc99d2845caafb79e62e3d2f"},"kind":"conflict_found","seq":6,"time":1796558845}
 ```
 
-（例子里的提交号截短了，实际是完整的。）每个事件有序号 `seq`、时间 `time`、种类 `kind`、是哪个改动的 `change`（和改动无关的是 `null`），其余在 `data` 里。
+（例子里的提交号截短了，实际是完整的。）每个事件有序号 `seq`、时间 `time`、种类 `kind`、是哪个改动的 `change`（和改动无关的是 `null`），其余在 `data` 里。凡是带改动号的地方都带有 `who`（三段名字，见 `docs/core/names.md`）；两个改动冲突的事件另带对方的 `with_who`。
 
 | `kind` | 什么时候 | `data` 里有什么 |
 |---|---|---|

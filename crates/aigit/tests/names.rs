@@ -226,6 +226,14 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
     );
     assert_eq!(lab.run(&center, &["init"], &[], None).code, 0);
 
+    // Clone C is created before the landing on center so pulling main advances its refs/aigit/main.
+    let c = root.join("c");
+    lab.git(
+        &root,
+        &["clone", "-q", center.to_str().unwrap(), c.to_str().unwrap()],
+    );
+    assert_eq!(lab.run(&c, &["init"], &[], None).code, 0);
+
     // Clone B publishes a version with bob / workstation / codex/ab12cd34.
     let b = root.join("b");
     lab.git(
@@ -296,13 +304,7 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         "{land_msg}"
     );
 
-    // Pull main back to B and to a third clone C that never saw the version.
-    let c = root.join("c");
-    lab.git(
-        &root,
-        &["clone", "-q", center.to_str().unwrap(), c.to_str().unwrap()],
-    );
-    assert_eq!(lab.run(&c, &["init"], &[], None).code, 0);
+    // Pull main back to B and to clone C (which never saw the version).
     for peer in [&b, &c] {
         lab.git(
             peer,
