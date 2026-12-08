@@ -2,7 +2,7 @@
 //! 读主干的历史和说明。
 
 use crate::{Result, err};
-use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::git::{Git, Out};
 use std::collections::HashSet;
 use std::io::Write;
 use std::ops::Deref;
@@ -156,11 +156,7 @@ impl Repo {
         let out = self.run(&args);
         let _ = std::fs::remove_file(&file);
         let out = out?;
-        // 1：一个都没找到。
-        if out.code > 1 {
-            return err("git", format!("git grep 失败：{}", out.stderr.trim()));
-        }
-        Ok(out.stdout)
+        grep_output(out)
     }
 
     /// `from..to` 之间主干上最近一次动过 `needle`（或路径 `path`）的提交，和它的改动号。
@@ -231,8 +227,55 @@ impl Repo {
     }
 }
 
+/// `git grep` 的退出码：0 有命中，1 无命中，其余（包括被信号杀死的 -1）都是失败。
+fn grep_output(out: Out) -> Result<Vec<u8>> {
+    if !matches!(out.code, 0 | 1) {
+        return err("git", format!("git grep 失败：{}", out.stderr.trim()));
+    }
+    Ok(out.stdout)
+}
+
 /// `%(trailers:key=Aigit-Change,valueonly,separator=%x2c)` 里的第一个改动号。
 fn first_change(trailers: &str) -> Option<String> {
     let change = trailers.split(',').next().unwrap_or("").trim();
     (!change.is_empty()).then(|| change.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grep_output;
+    use aigit_plugin_kit::git::Out;
+
+    #[test]
+    fn grep_output_rejects_signal_exit_code() {
+        let matched = grep_output(Out {
+            code: 0,
+            stdout: b"foo\n".to_vec(),
+            stderr: String::new(),
+        });
+        assert_eq!(matched.unwrap(), b"foo\n");
+
+        let empty = grep_output(Out {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        });
+        assert!(empty.unwrap().is_empty());
+
+        let err2 = grep_output(Out {
+            code: 2,
+            stdout: Vec::new(),
+            stderr: "fatal: bad revision".into(),
+        })
+        .unwrap_err();
+        assert_eq!(err2.code, "git");
+
+        let killed = grep_output(Out {
+            code: -1,
+            stdout: Vec::new(),
+            stderr: String::new(),
+        })
+        .unwrap_err();
+        assert_eq!(killed.code, "git");
+    }
 }
