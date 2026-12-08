@@ -111,8 +111,9 @@ impl Lab {
         self.root.join("repo")
     }
 
+    /// 在进程里建图用的仓库：数据目录明确给成这个临时仓库的，不受外面 `AIGIT_DIR` 影响。
     pub fn graph_repo(&self) -> Repo {
-        Repo::discover(&self.repo()).expect("discover graph repo")
+        Repo::open(&self.repo(), &self.repo().join(".git/aigit")).expect("open graph repo")
     }
 
     pub fn cache_dir(&self) -> PathBuf {

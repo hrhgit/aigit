@@ -44,6 +44,22 @@ impl Repo {
         Ok(Self::from_git(git))
     }
 
+    /// 从 `start` 找仓库，数据目录用明确给出的 `data_dir`，不读环境变量 `AIGIT_DIR`。
+    /// 在进程里建图的测试和别的插件用它，免得被外面的 `AIGIT_DIR` 带到别的仓库的缓存上
+    /// （正式的命令照 git 认 `GIT_DIR` 的做法，仍用 `discover` 认 `AIGIT_DIR`）。
+    pub fn open(start: &Path, data_dir: &Path) -> Result<Self> {
+        let mut git = Git::discover(start, false)?;
+        git.data_dir = data_dir.to_path_buf();
+        Ok(Self::from_git(git))
+    }
+
+    /// 从 `start` 找仓库，数据目录用默认的 `<git 公共目录>/aigit`，不读环境变量 `AIGIT_DIR`。
+    pub fn open_default(start: &Path) -> Result<Self> {
+        let mut git = Git::discover(start, false)?;
+        git.data_dir = git.common_dir.join("aigit");
+        Ok(Self::from_git(git))
+    }
+
     /// 从已经打开的 `aigit_plugin_kit::git::Git` 构造。
     pub fn from_git(git: Git) -> Self {
         let cache_dir = git.data_dir.join("graph");
