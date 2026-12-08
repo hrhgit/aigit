@@ -3,13 +3,16 @@
 //! Communicates with aigit strictly via `aigit` / `git` commands and JSON.
 
 pub mod bisect;
+pub mod case_store;
 pub mod config;
 pub mod engine;
 pub mod git;
 pub mod glob;
 pub mod hash;
+pub mod junit;
 pub mod notify;
 pub mod platform;
+pub mod regression;
 pub mod runner;
 pub mod state;
 pub mod status;

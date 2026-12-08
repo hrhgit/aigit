@@ -4,6 +4,7 @@
 use crate::config::{Config, TestUnit};
 use crate::git::{Repo, TreeEntry};
 use crate::hash::{push_field, sha256_hex};
+use crate::junit::{self, CaseStatus};
 use crate::runner::{self, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
 use crate::{Result, glob};
@@ -46,6 +47,12 @@ impl<'a> EvalCtx<'a> {
         let mut buf = Vec::new();
         for field in ["v1", &unit.key, &unit.cmd] {
             push_field(&mut buf, field);
+        }
+        if !unit.report.is_empty() {
+            push_field(&mut buf, "report");
+            for pat in &unit.report {
+                push_field(&mut buf, pat);
+            }
         }
         if unit.whole_tree {
             push_field(&mut buf, "whole");
@@ -105,8 +112,9 @@ impl<'a> EvalCtx<'a> {
             block: unit.name.clone(),
             started_at: crate::now(),
         })?;
+        junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;
-        let outcome = runner::execute_command(
+        let mut outcome = runner::execute_command(
             &unit.cmd,
             &self.config.dir,
             &self.repo.state_dir,
@@ -115,6 +123,21 @@ impl<'a> EvalCtx<'a> {
             self.config.jobs,
             self.config.timeout_secs,
         )?;
+        if !unit.report.is_empty() && !outcome.timed_out {
+            match junit::read_reports(&self.config.dir, &unit.report) {
+                Ok(cases) => {
+                    if cases.iter().any(|c| c.status == CaseStatus::Fail) {
+                        outcome.passed = false;
+                    }
+                    outcome.test_cases = Some(cases);
+                    outcome.report_error = None;
+                }
+                Err(reason) => {
+                    outcome.test_cases = None;
+                    outcome.report_error = Some(reason);
+                }
+            }
+        }
         if use_cache {
             self.remember(&cache_key, unit, &outcome)?;
         }

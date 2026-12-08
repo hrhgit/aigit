@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_ALARM_AFTER: u32 = 3;
+pub const DEFAULT_GONE_DAYS: u32 = 14;
 
 /// `aigit-test.mode`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,12 +27,13 @@ impl Mode {
     }
 }
 
-/// One configured test block (`aigit-test.block.<name>.cmd` / `.paths`).
+/// One configured test block (`aigit-test.block.<name>.cmd` / `.paths` / `.report`).
 #[derive(Debug, Clone)]
 pub struct BlockConfig {
     pub name: String,
     pub cmd: String,
     pub paths: Vec<String>,
+    pub report: Vec<String>,
 }
 
 /// Complete `aigit-test.*` configuration loaded from git config.
@@ -39,12 +41,14 @@ pub struct BlockConfig {
 pub struct Config {
     pub mode: Mode,
     pub cmd: Option<String>,
+    pub report: Vec<String>,
     pub blocks: BTreeMap<String, BlockConfig>,
     pub globals: Vec<String>,
     pub timeout_secs: u64,
     pub jobs: usize,
     pub dir: PathBuf,
     pub alarm_after: u32,
+    pub gone_days: u32,
 }
 
 /// A testable unit: either the whole-repo command (`aigit-test.cmd`) or a named block.
@@ -60,6 +64,8 @@ pub struct TestUnit {
     pub whole_tree: bool,
     /// Block dependency glob patterns (empty when `whole_tree` is true).
     pub paths: Vec<String>,
+    /// JUnit XML report path globs relative to the test checkout directory (empty if unused).
+    pub report: Vec<String>,
 }
 
 impl BlockConfig {
@@ -71,6 +77,7 @@ impl BlockConfig {
             cmd: self.cmd.clone(),
             whole_tree: whole_tree || self.paths.is_empty(),
             paths: self.paths.clone(),
+            report: self.report.clone(),
         }
     }
 }
@@ -81,20 +88,27 @@ impl Config {
         let mut config = Config {
             mode: Mode::Part,
             cmd: None,
+            report: Vec::new(),
             blocks: BTreeMap::new(),
             globals: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             jobs: platform::default_jobs(),
             dir: repo.state_dir.join("work"),
             alarm_after: DEFAULT_ALARM_AFTER,
+            gone_days: DEFAULT_GONE_DAYS,
         };
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (key, val) in repo.config_regexp(r"^aigit-test\.")? {
             let val = val.trim();
             if let Some(rest) = key.strip_prefix("aigit-test.block.") {
-                let Some((name, field @ ("cmd" | "paths"))) = rest.rsplit_once('.') else {
+                let Some((name, raw_field)) = rest.rsplit_once('.') else {
                     continue;
                 };
+                let field = raw_field.to_ascii_lowercase();
+                if !matches!(field.as_str(), "cmd" | "paths" | "report") {
+                    continue;
+                }
                 if name.is_empty() {
                     return err("config", "配置错误：块名不能为空");
                 }
@@ -102,15 +116,18 @@ impl Config {
                 if val.is_empty() {
                     continue;
                 }
-                if field == "cmd" {
-                    let block = BlockConfig {
-                        name: name.clone(),
-                        cmd: val,
-                        paths: vec![],
-                    };
-                    config.blocks.insert(name, block);
-                } else {
-                    block_paths.entry(name).or_default().push(val);
+                match field.as_str() {
+                    "cmd" => {
+                        let block = BlockConfig {
+                            name: name.clone(),
+                            cmd: val,
+                            paths: vec![],
+                            report: vec![],
+                        };
+                        config.blocks.insert(name, block);
+                    }
+                    "paths" => block_paths.entry(name).or_default().push(val),
+                    _ => block_reports.entry(name).or_default().push(val),
                 }
                 continue;
             }
@@ -124,12 +141,16 @@ impl Config {
             match key.to_ascii_lowercase().as_str() {
                 "aigit-test.mode" => config.mode = parse_mode(val)?,
                 "aigit-test.cmd" => config.cmd = (!val.is_empty()).then(|| val.to_string()),
+                "aigit-test.report" if !val.is_empty() => config.report.push(val.to_string()),
                 "aigit-test.global" if !val.is_empty() => config.globals.push(val.to_string()),
                 "aigit-test.timeout" => config.timeout_secs = positive("aigit-test.timeout")?,
                 "aigit-test.jobs" => config.jobs = positive("aigit-test.jobs")? as usize,
                 "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
                 "aigit-test.alarmafter" => {
                     config.alarm_after = positive("aigit-test.alarmAfter")? as u32;
+                }
+                "aigit-test.gonedays" => {
+                    config.gone_days = positive("aigit-test.goneDays")? as u32;
                 }
                 _ => {}
             }
@@ -142,6 +163,17 @@ impl Config {
                 );
             };
             block.paths = paths;
+        }
+        for (name, report) in block_reports {
+            let Some(block) = config.blocks.get_mut(&name) else {
+                return err(
+                    "config",
+                    format!(
+                        "配置错误：块 {name} 配了 report，但没有配 aigit-test.block.{name}.cmd"
+                    ),
+                );
+            };
+            block.report = report;
         }
         Ok(config)
     }
@@ -167,6 +199,7 @@ impl Config {
             cmd: cmd.clone(),
             whole_tree: true,
             paths: vec![],
+            report: self.report.clone(),
         }]
     }
 

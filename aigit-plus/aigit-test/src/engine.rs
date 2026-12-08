@@ -7,6 +7,7 @@ use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, TestUnit, block_key};
 use crate::git::{Repo, short_id, trailers};
 use crate::notify;
+use crate::regression;
 use crate::runner::RunOutcome;
 use crate::state::{BlockRecord, StateDb};
 use aigit_plugin_kit::aigit;
@@ -20,6 +21,10 @@ pub struct UnitSummary {
     pub cached: bool,
     pub timed_out: bool,
     pub culprit: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,9 +144,25 @@ fn run_units(
     for unit in units {
         let eval = ctx.eval(unit, main_commit, "testing", true)?;
         let prev = stored(db, unit.key.clone(), unit.name.clone())?;
+        let main_report_error = eval.outcome.report_error.clone();
         let rec = if eval.outcome.passed {
             full_cmd_passed |= unit.key == "@all";
-            changed_dirs.extend(mark_passed(db, prev, main_commit)?);
+            let prev_passed = prev.last_passed_commit.clone();
+            changed_dirs.extend(mark_passed(
+                db,
+                prev,
+                main_commit,
+                Some(main_report_error.clone()),
+            )?);
+            if let Some(cases) = eval.outcome.test_cases.as_deref() {
+                regression::handle_passing_report(
+                    ctx,
+                    unit,
+                    prev_passed.as_deref(),
+                    main_commit,
+                    cases,
+                )?;
+            }
             None
         } else {
             let outcome = eval.outcome;
@@ -154,7 +175,11 @@ fn run_units(
             state: rec.as_ref().map_or("pass", |r| &r.state).to_string(),
             cached: eval.cached,
             timed_out: rec.as_ref().is_some_and(|r| r.timed_out),
-            culprit: rec.and_then(|r| r.culprit_commit),
+            culprit: rec.as_ref().and_then(|r| r.culprit_commit.clone()),
+            failed_tests: rec
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.failed_tests.clone()),
+            report_error: main_report_error,
         });
     }
     // If `@all` passed, all known and configured named blocks are also good at `main_commit`.
@@ -169,7 +194,7 @@ fn run_units(
         );
         for name in names {
             let prev = stored(db, block_key(&name), name)?;
-            changed_dirs.extend(mark_passed(db, prev, main_commit)?);
+            changed_dirs.extend(mark_passed(db, prev, main_commit, None)?);
         }
     }
     Ok((summaries, changed_dirs, full_cmd_passed))
@@ -184,10 +209,20 @@ fn stored(db: &StateDb, key: String, name: String) -> Result<BlockRecord> {
 
 /// The block passed on `commit`: whatever was known of a failure goes.
 /// Returns the directory that had been told about it.
-fn mark_passed(db: &StateDb, rec: BlockRecord, commit: &str) -> Result<Option<String>> {
+/// `report_error_update`: `Some(err)` updates `report_error` from this run;
+/// `None` preserves any previous `report_error` (when cleared via `@all`).
+fn mark_passed(
+    db: &StateDb,
+    rec: BlockRecord,
+    commit: &str,
+    report_error_update: Option<Option<String>>,
+) -> Result<Option<String>> {
     let mut fresh = rec.restart("ok");
     fresh.last_passed_commit = Some(commit.to_string());
     fresh.last_tested_commit = Some(commit.to_string());
+    if let Some(err) = report_error_update {
+        fresh.set_report_error(err);
+    }
     db.upsert_block(&fresh)?;
     Ok(rec.told_dir)
 }
@@ -205,9 +240,21 @@ fn unit_failed(
 ) -> Result<BlockRecord> {
     rec.last_tested_commit = Some(main_commit.to_string());
     rec.updated_at = crate::now();
+    if !outcome.timed_out {
+        rec.set_report_error(outcome.report_error.clone());
+    }
+    let failed_from = |o: &RunOutcome| -> Result<(Vec<String>, Vec<String>)> {
+        match o.test_cases.as_deref() {
+            Some(cases) => regression::failed_tests_for_run(ctx.db, &unit.key, cases),
+            None => Ok((Vec::new(), Vec::new())),
+        }
+    };
     if rec.state == "failing" || rec.state == "flaky" {
         if rec.state == "failing" && is_new_commit {
             rec.subsequent_failures += 1;
+        }
+        if !outcome.timed_out {
+            rec.failed_tests = failed_from(&outcome)?.0;
         }
         rec.timed_out = outcome.timed_out;
         rec.output_tail = outcome.output_tail;
@@ -221,12 +268,20 @@ fn unit_failed(
     // below do not set stays as it was stored.
     let Some(last_good) = rec.last_passed_commit.clone() else {
         // Never passed: nothing to search back to.
-        start_failing(&mut rec, "failing", main_commit, None, outcome);
+        let (failed_tests, _) = failed_from(&outcome)?;
+        start_failing(&mut rec, "failing", main_commit, None, outcome, failed_tests);
         return Ok(rec);
     };
     match bisect_unit(ctx, unit, &last_good, main_commit)? {
         BisectResult::Flaky => {
-            start_failing(&mut rec, "flaky", main_commit, Some(last_good), outcome);
+            start_failing(
+                &mut rec,
+                "flaky",
+                main_commit,
+                Some(last_good),
+                outcome,
+                Vec::new(),
+            );
             // Nothing is kept of an earlier failure but who was told.
             (rec.culprit_commit, rec.culprit_change, rec.culprit_dir) = (None, None, None);
             rec.culprit_external = false;
@@ -234,7 +289,15 @@ fn unit_failed(
             rec.clear_held();
         }
         BisectResult::HistoryRewritten => {
-            start_failing(&mut rec, "failing", main_commit, Some(last_good), outcome);
+            let (failed_tests, _) = failed_from(&outcome)?;
+            start_failing(
+                &mut rec,
+                "failing",
+                main_commit,
+                Some(last_good),
+                outcome,
+                failed_tests,
+            );
             rec.culprit_commit = None;
         }
         BisectResult::Culprit { commit, outcome } => {
@@ -249,9 +312,17 @@ fn unit_failed(
             {
                 return Ok(rec);
             }
-            start_failing(&mut rec, "failing", &commit, Some(last_good), outcome);
+            let (failed_tests, failed_files) = failed_from(&outcome)?;
+            start_failing(
+                &mut rec,
+                "failing",
+                &commit,
+                Some(last_good),
+                outcome,
+                failed_tests,
+            );
             rec.culprit_commit = Some(commit.clone());
-            blame_and_notify(ctx, &mut rec, &commit, main_commit)?;
+            blame_and_notify(ctx, &mut rec, &commit, main_commit, &failed_files)?;
         }
     }
     Ok(rec)
@@ -265,6 +336,7 @@ fn start_failing(
     first: &str,
     last_good: Option<String>,
     outcome: RunOutcome,
+    failed_tests: Vec<String>,
 ) {
     rec.state = state.to_string();
     rec.first_failed_commit = Some(first.to_string());
@@ -272,6 +344,7 @@ fn start_failing(
     rec.subsequent_failures = 0;
     rec.timed_out = outcome.timed_out;
     rec.output_tail = outcome.output_tail;
+    rec.failed_tests = failed_tests;
 }
 
 /// Tell the author of `culprit` (seen breaking the block on `main`) to fix
@@ -283,16 +356,21 @@ fn blame_and_notify(
     rec: &mut BlockRecord,
     culprit: &str,
     main: &str,
+    extra_paths: &[String],
 ) -> Result<()> {
     let (repo, config) = (ctx.repo, ctx.config);
     let msg = repo.commit_message(culprit).unwrap_or_default();
     let change = trailers(&msg, "Aigit-Change").pop();
-    let paths = repo.commit_paths(culprit).unwrap_or_default();
+    let mut paths = repo.commit_paths(culprit).unwrap_or_default();
+    paths.extend(extra_paths.iter().cloned());
+    paths.sort();
+    paths.dedup();
     let text = notify::format_failure_text(
         &rec.display_name,
         culprit,
         rec.timed_out,
         config.timeout_secs,
+        &rec.failed_tests,
         &rec.output_tail,
     );
     rec.culprit_external = change.is_none();
@@ -356,6 +434,7 @@ fn dir_failures(
             commit,
             b.timed_out,
             config.timeout_secs,
+            &b.failed_tests,
             &b.output_tail,
         ));
         if !commit.is_empty()

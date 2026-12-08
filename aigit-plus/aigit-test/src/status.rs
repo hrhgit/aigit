@@ -33,6 +33,8 @@ pub struct FailureInfo {
     pub timed_out: bool,
     pub output_tail: String,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +59,12 @@ pub struct AlarmInfo {
     pub block: String,
     pub subsequent_failures: u32,
     pub culprit_commit: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gone_tests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_tests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added_tests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,7 +130,8 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
 
     let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
     for b in db
-        .map(|db| db.list_blocks())
+        .as_ref()
+        .map(StateDb::list_blocks)
         .transpose()?
         .unwrap_or_default()
     {
@@ -143,6 +152,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
                 timed_out: b.timed_out,
                 output_tail: b.output_tail.clone(),
                 updated_at: b.updated_at,
+                failed_tests: b.failed_tests.clone(),
             });
         }
         if let Some(text) = b.held_text {
@@ -164,11 +174,49 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
                 kind: "failing".to_string(),
                 text,
                 since: b.alarm_since.unwrap_or(b.updated_at),
-                block: b.display_name,
+                block: b.display_name.clone(),
                 subsequent_failures: b.subsequent_failures,
-                culprit_commit: b.culprit_commit,
+                culprit_commit: b.culprit_commit.clone(),
+                gone_tests: Vec::new(),
+                skipped_tests: Vec::new(),
+                added_tests: Vec::new(),
             });
         }
+        if let Some(err) = b.report_error {
+            alarms.push(AlarmInfo {
+                kind: "report_error".to_string(),
+                text: format!(
+                    "块 {} 的测试报告解析失败：{}（当前按退出码判断）",
+                    b.display_name, err
+                ),
+                since: b.report_error_since.unwrap_or(b.updated_at),
+                block: b.display_name,
+                subsequent_failures: 0,
+                culprit_commit: None,
+                gone_tests: Vec::new(),
+                skipped_tests: Vec::new(),
+                added_tests: Vec::new(),
+            });
+        }
+    }
+    let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
+    for g in db
+        .as_ref()
+        .map(|db| db.list_gone_alarms(gone_cutoff))
+        .transpose()?
+        .unwrap_or_default()
+    {
+        alarms.push(AlarmInfo {
+            kind: "tests_gone".to_string(),
+            text: g.text,
+            since: g.created_at,
+            block: g.display_name,
+            subsequent_failures: 0,
+            culprit_commit: Some(g.commit_sha),
+            gone_tests: g.gone_tests,
+            skipped_tests: g.skipped_tests,
+            added_tests: g.added_tests,
+        });
     }
 
     let notice = if !configured {
@@ -255,6 +303,15 @@ pub fn render_text(s: &StatusReport) -> String {
         }
         if f.subsequent_failures > 0 {
             row.push_str(&format!("，之后又测了 {} 次仍失败", f.subsequent_failures));
+        }
+        if !f.failed_tests.is_empty() {
+            let preview: Vec<&str> = f.failed_tests.iter().take(5).map(String::as_str).collect();
+            let extra = if f.failed_tests.len() > 5 {
+                format!(" 等 {} 个", f.failed_tests.len())
+            } else {
+                String::new()
+            };
+            row.push_str(&format!("，失败测试：{}{extra}", preview.join(", ")));
         }
         lines.push(row);
     }

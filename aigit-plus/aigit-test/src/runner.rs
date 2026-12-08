@@ -1,6 +1,7 @@
 //! Execute a single test command in the persistent test directory with timeout,
 //! process-tree termination, `AIGIT_TEST_JOBS`, and bounded tail capture.
 
+use crate::junit::TestCase;
 use crate::{Error, Result, platform};
 use aigit_plugin_kit::git::LOCATION_VARS;
 use std::fs::{self, File};
@@ -24,6 +25,10 @@ pub struct RunOutcome {
     pub passed: bool,
     pub timed_out: bool,
     pub output_tail: String,
+    /// Parsed JUnit XML test cases when report globs were configured and parsed cleanly.
+    pub test_cases: Option<Vec<TestCase>>,
+    /// Reason why JUnit XML report loading/parsing failed (falls back to exit-code-only).
+    pub report_error: Option<String>,
 }
 
 /// Run `script` via `sh -c` in `test_dir` with `AIGIT_TEST_JOBS` set and
@@ -106,12 +111,16 @@ pub fn execute_command(
             passed: false,
             timed_out: true,
             output_tail,
+            test_cases: None,
+            report_error: None,
         });
     };
     Ok(RunOutcome {
         passed: status.success(),
         timed_out: false,
         output_tail: tail,
+        test_cases: None,
+        report_error: None,
     })
 }
 

@@ -139,6 +139,18 @@ fn render_run_text(r: &RunReport) -> String {
         if let Some(c) = &u.culprit {
             line.push_str(&format!("，源自 {}", short_id(c)));
         }
+        if !u.failed_tests.is_empty() {
+            let preview: Vec<&str> = u.failed_tests.iter().take(5).map(String::as_str).collect();
+            let extra = if u.failed_tests.len() > 5 {
+                format!(" 等 {} 个", u.failed_tests.len())
+            } else {
+                String::new()
+            };
+            line.push_str(&format!("，失败测试：{}{extra}", preview.join(", ")));
+        }
+        if let Some(err) = &u.report_error {
+            line.push_str(&format!("（报告解析失败：{err}）"));
+        }
         lines.push(line);
     }
     lines.join("\n")

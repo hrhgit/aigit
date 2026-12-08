@@ -2,6 +2,7 @@
 //! plus the exclusive worker file lock `<AIGIT_DIR>/test/worker.lock`.
 
 use crate::Result;
+use crate::junit::TestCase;
 use crate::runner::RunOutcome;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use serde::Serialize;
@@ -48,7 +49,10 @@ CREATE TABLE IF NOT EXISTS block_state (
     held_reason TEXT,
     held_paths TEXT NOT NULL DEFAULT '[]',
     held_since INTEGER,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    failed_tests TEXT NOT NULL DEFAULT '[]',
+    report_error TEXT,
+    report_error_since INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
     cache_key TEXT PRIMARY KEY,
@@ -57,9 +61,31 @@ CREATE TABLE IF NOT EXISTS cache (
     timed_out INTEGER NOT NULL,
     timeout_secs INTEGER NOT NULL,
     output_tail TEXT NOT NULL,
-    tested_at INTEGER NOT NULL
+    tested_at INTEGER NOT NULL,
+    report_error TEXT,
+    report_cases TEXT
 );
 CREATE INDEX IF NOT EXISTS cache_time ON cache(tested_at);
+CREATE TABLE IF NOT EXISTS test_cases (
+    block_key TEXT NOT NULL,
+    test_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    file TEXT,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (block_key, test_name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS gone_alarms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    block_key TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    text TEXT NOT NULL,
+    gone_tests TEXT NOT NULL DEFAULT '[]',
+    skipped_tests TEXT NOT NULL DEFAULT '[]',
+    added_tests TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gone_alarms_time ON gone_alarms(created_at);
 -- Where changes were worked on, kept here by aigit-test up to 2026-12:
 -- `aigit show --json` says it now. Goes once no state.db of those is left.
 DROP TABLE IF EXISTS change_dirs;
@@ -69,7 +95,8 @@ DROP TABLE IF EXISTS change_dirs;
 const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_tested_commit, \
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
-    alarm_since, held_text, held_reason, held_paths, held_since, updated_at";
+    alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
+    failed_tests, report_error, report_error_since";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -149,6 +176,9 @@ pub struct BlockRecord {
     pub held_paths: Vec<String>,
     pub held_since: Option<i64>,
     pub updated_at: i64,
+    pub failed_tests: Vec<String>,
+    pub report_error: Option<String>,
+    pub report_error_since: Option<i64>,
 }
 
 impl BlockRecord {
@@ -173,13 +203,29 @@ impl BlockRecord {
     }
 
     /// The same block in `state`, with nothing kept of an earlier failure:
-    /// only which commits were tested and passed last stays.
+    /// only which commits were tested and passed last (and report error) stays.
     pub fn restart(&self, state: &str) -> Self {
         let mut fresh = Self::new_ok(self.block_key.clone(), self.display_name.clone());
         fresh.state = state.to_string();
         fresh.last_passed_commit = self.last_passed_commit.clone();
         fresh.last_tested_commit = self.last_tested_commit.clone();
+        fresh.report_error = self.report_error.clone();
+        fresh.report_error_since = self.report_error_since;
         fresh
+    }
+
+    /// Update the block's JUnit report error status, preserving `since` while broken.
+    pub fn set_report_error(&mut self, error: Option<String>) {
+        match error {
+            Some(msg) => {
+                self.report_error = Some(msg);
+                self.report_error_since.get_or_insert_with(crate::now);
+            }
+            None => {
+                self.report_error = None;
+                self.report_error_since = None;
+            }
+        }
     }
 }
 
@@ -200,6 +246,10 @@ impl StateDb {
             opened => opened?,
         };
         Ok(Self { conn })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// Open `state.db` if it already exists, returning `None` when no state exists yet.
@@ -266,7 +316,7 @@ impl StateDb {
     }
 
     pub fn upsert_block(&self, b: &BlockRecord) -> Result<()> {
-        let marks = (1..=22)
+        let marks = (1..=25)
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -296,6 +346,9 @@ impl StateDb {
                 serde_json::to_string(&b.held_paths)?,
                 b.held_since,
                 b.updated_at,
+                serde_json::to_string(&b.failed_tests)?,
+                b.report_error,
+                b.report_error_since,
             ],
         )?;
         Ok(())
@@ -303,13 +356,19 @@ impl StateDb {
 
     /// A remembered outcome, and the timeout it ran under.
     pub fn get_cache(&self, cache_key: &str) -> Result<Option<(RunOutcome, u64)>> {
-        let sql =
-            "SELECT passed, timed_out, output_tail, timeout_secs FROM cache WHERE cache_key=?1";
+        let sql = "SELECT passed, timed_out, output_tail, timeout_secs, report_error, report_cases
+                   FROM cache WHERE cache_key=?1";
         let read = |r: &rusqlite::Row<'_>| {
+            let cases_raw: Option<String> = r.get(5)?;
+            let test_cases = cases_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<TestCase>>(s).ok());
             let outcome = RunOutcome {
                 passed: r.get::<_, i64>(0)? != 0,
                 timed_out: r.get::<_, i64>(1)? != 0,
                 output_tail: r.get(2)?,
+                test_cases,
+                report_error: r.get(4)?,
             };
             Ok((outcome, r.get::<_, i64>(3)? as u64))
         };
@@ -325,9 +384,16 @@ impl StateDb {
         outcome: &RunOutcome,
         timeout_secs: u64,
     ) -> Result<()> {
+        let report_cases = outcome
+            .test_cases
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         self.conn.execute(
-            "INSERT OR REPLACE INTO cache(cache_key, block_key, passed, timed_out, timeout_secs, output_tail, tested_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR REPLACE INTO cache(
+                cache_key, block_key, passed, timed_out, timeout_secs,
+                output_tail, tested_at, report_error, report_cases
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 cache_key,
                 block_key,
@@ -336,11 +402,13 @@ impl StateDb {
                 timeout_secs as i64,
                 outcome.output_tail,
                 crate::now(),
+                outcome.report_error,
+                report_cases,
             ],
         )?;
         let cutoff = crate::now() - CACHE_TTL_SECS;
         let _ = self
-            .conn
+            .conn()
             .execute("DELETE FROM cache WHERE tested_at < ?1", [cutoff]);
         Ok(())
     }
@@ -354,6 +422,7 @@ impl StateDb {
 
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
     let raw_paths: String = r.get(19)?;
+    let raw_failed: String = r.get(22)?;
     Ok(BlockRecord {
         block_key: r.get(0)?,
         display_name: r.get(1)?,
@@ -377,6 +446,9 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         held_paths: serde_json::from_str(&raw_paths).unwrap_or_default(),
         held_since: r.get(20)?,
         updated_at: r.get(21)?,
+        failed_tests: serde_json::from_str(&raw_failed).unwrap_or_default(),
+        report_error: r.get(23)?,
+        report_error_since: r.get(24)?,
     })
 }
 
@@ -388,10 +460,44 @@ fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    migrate_columns(&conn)?;
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";
     let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
     Ok(conn)
+}
+
+/// Add columns introduced after the initial `state.db` schema.
+/// Goes once no pre-JUnit `state.db` remains.
+fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
+    let migrations: &[(&str, &str, &str)] = &[
+        (
+            "block_state",
+            "failed_tests",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+        ("block_state", "report_error", "TEXT"),
+        ("block_state", "report_error_since", "INTEGER"),
+        ("cache", "report_error", "TEXT"),
+        ("cache", "report_cases", "TEXT"),
+    ];
+    for &(table, col, def) in migrations {
+        if !has_column(conn, table, col)? {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def};"))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn is_corruption(e: &rusqlite::Error) -> bool {
