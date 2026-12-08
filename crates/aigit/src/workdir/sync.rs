@@ -2,7 +2,7 @@
 use super::publish::Adopt;
 use super::report::report_with;
 use super::runner::spawn_runner;
-use super::{Outcome, WorkDir, ask, clean, strings, text};
+use super::{Outcome, StatusSnap, WorkDir, ask, ask_status, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ pub(super) struct ClosedChange {
     pub reason: String,
     pub title: String,
     pub landed_main: Option<String>,
-    pub status: Value,
+    pub status: StatusSnap,
 }
 
 /// `aigit sync`: record the current version, bring main into the files,
@@ -106,7 +106,14 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
     if settled {
-        if let Some(ended) = end_if_done(store, wd, &tree, &main, false, round_status.as_ref())? {
+        if let Some(ended) = end_if_done(
+            store,
+            wd,
+            &tree,
+            &main,
+            false,
+            round_status.as_ref().map(|s| &s.value),
+        )? {
             out.closed = Some((ended.change, ended.reason));
             out.status = Some(ended.status);
         } else {
@@ -115,7 +122,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
     } else {
         out.status = round_status;
     }
-    report_with(store, wd, out, true, false)
+    Ok(report_with(store, wd, out, true, false)?.0)
 }
 
 /// The files hold exactly what main holds, and the directory is at main
@@ -148,7 +155,7 @@ pub(super) fn end_if_done(
         }
     };
     if st["change"]["state"] != "open" {
-        wd.forget();
+        wd.forget_stale();
         wd.save()?;
         return Ok(None);
     }
@@ -170,8 +177,8 @@ pub(super) fn end_if_done(
     };
     let req =
         json!({"op": "close", "change": change, "reason": reason, "unless_queued": unless_queued});
-    let closed = ask(store, req)?;
-    if closed["change"]["state"] == "open" {
+    let closed = ask_status(store, req)?;
+    if closed.value["change"]["state"] == "open" {
         return Ok(None);
     }
     let title = text(&st["change"]["title"]);

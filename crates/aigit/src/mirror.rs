@@ -458,10 +458,31 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     if !follows(store) {
         return Ok(());
     }
-    // Main has moved with no landing. It is the runner that takes main to
-    // the work directories (`spread`); after a batch that is who we are.
-    // Persist `spread_owed` too so a crashed runner does not lose catch-up.
-    if moved && !after_batch {
+    // Main has moved with no landing (from the branch or externally on
+    // `refs/aigit/main`, e.g. `aigit-upstream` pulling server main). It is
+    // the runner that takes main to the work directories (`spread`); after a
+    // batch that is who we are. Persist `spread_owed` too so a crashed runner
+    // does not lose catch-up.
+    let mut need_spread = moved;
+    if !after_batch && !need_spread {
+        let cur_main = behind
+            .as_ref()
+            .map(|(m, _)| m.clone())
+            .or_else(|| store.git.ref_commit(MAIN).ok().flatten());
+        if let Some(cur_main) = cur_main {
+            let ahead_of_spread = store.meta(SPREAD)?.as_deref() != Some(cur_main.as_str());
+            let external_move =
+                behind.is_some() || store.meta("last_main")?.as_deref() != Some(cur_main.as_str());
+            if ahead_of_spread
+                && external_move
+                && !queue::has_work(&store.db)?
+                && !spread_owed(store)
+            {
+                need_spread = true;
+            }
+        }
+    }
+    if need_spread && !after_batch {
         let _ = owe_spread(store);
         spread.set(true);
     }

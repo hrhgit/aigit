@@ -109,8 +109,10 @@ fn inside(top: &Path, path: &Path, fold: bool) -> Option<PathBuf> {
     {
         return Some(rel.to_path_buf());
     }
-    if fs::canonicalize(path).is_ok_and(|whole| whole == top) {
-        return Some(PathBuf::new());
+    if let Ok(whole) = fs::canonicalize(path)
+        && let Ok(rel) = whole.strip_prefix(top)
+    {
+        return Some(rel.to_path_buf());
     }
     None
 }

@@ -389,3 +389,66 @@ pub fn events(
     }
     Ok(json!({"events": list, "next": next}))
 }
+
+/// Read visible events for one change after `since` without advancing a global
+/// cursor or writing to the database. Used by read-only `aigit status` so it
+/// never acquires a SQLite write lock or fsyncs when the directory has no
+/// unflushed visible events; returns the newest returned `seq` when it still
+/// lies above `events_durable` so the caller can flush it outside directory locks.
+pub fn peek_events(
+    store: &Store,
+    since: i64,
+    change: &str,
+    limit: i64,
+    skip: &[&str],
+) -> Result<(Vec<Value>, Option<i64>)> {
+    let capped = limit.clamp(1, 100_000);
+    type Event = (i64, i64, String, Option<String>, String);
+    let (found, durable) = {
+        let tx = store
+            .db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
+            .transpose()?;
+        let db: &Connection = tx.as_deref().unwrap_or(&store.db);
+        let durable = store.durable_events()?;
+        let found: Vec<Event> = if skip.is_empty() {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND (change_id=?2 OR change_id IS NULL)
+                 ORDER BY seq LIMIT ?3";
+            rows::<Event>(db, sql, params![since, change, capped])?
+        } else {
+            let marks = vec!["?"; skip.len()].join(", ");
+            let sql = format!(
+                "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>? AND (change_id=? OR change_id IS NULL)
+                   AND kind NOT IN ({marks})
+                 ORDER BY seq LIMIT ?"
+            );
+            let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + skip.len());
+            vals.push(since.into());
+            vals.push(change.to_string().into());
+            for &kind in skip {
+                vals.push(kind.to_string().into());
+            }
+            vals.push(capped.into());
+            let mut stmt = db.prepare(&sql)?;
+            let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| Event::try_from(r))?;
+            iter.collect::<rusqlite::Result<_>>()?
+        };
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        (found, durable)
+    };
+    let mut list = Vec::with_capacity(found.len());
+    for (seq, time, kind, change, data) in found {
+        let data = parsed(data);
+        list.push(json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": data}));
+    }
+    let flush_to = list
+        .last()
+        .and_then(|e| e["seq"].as_i64())
+        .filter(|&seq| seq > durable);
+    Ok((list, flush_to))
+}

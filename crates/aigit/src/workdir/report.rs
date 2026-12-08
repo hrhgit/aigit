@@ -1,7 +1,7 @@
 //! Catching idle work directories up with main, and reporting work-directory state.
 use super::state::LastLanded;
 use super::sync::end_if_done;
-use super::{Outcome, WorkDir, ask, strings, text};
+use super::{Outcome, WorkDir, ask, data_version, has_stale_for, strings, text};
 use aigit_core::error::Result;
 use aigit_core::store::{MAIN, Store, test_pause};
 use serde_json::{Value, json};
@@ -36,7 +36,34 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
     let Ok(base) = wd.base(store) else {
         return Ok(false);
     };
-    if store.git.ref_commit(MAIN)?.as_deref() == Some(base.as_str()) {
+    let Some(main_now) = store.git.ref_commit(MAIN)? else {
+        return Ok(false);
+    };
+    if main_now == base {
+        // Even when HEAD is already at main (e.g. `mirror::follow` fast-forwarded
+        // a clean main checkout ahead of `spread`), close an open change whose
+        // files already match main and that is not actively queued (#30 / #10).
+        if let Some(change) = wd.state.change.clone() {
+            let st = ask(store, json!({"op": "status", "change": change}))?;
+            let waiting = ["queued", "asking", "landing"];
+            if !waiting.iter().any(|state| st["queue"]["state"] == *state) {
+                let had_trust = wd.state.index_tree.is_some();
+                let head = wd.head()?;
+                let tree = wd.snapshot()?;
+                if let Some(ended) = end_if_done(store, wd, &tree, &main_now, true, Some(&st))? {
+                    if ended.reason == "landed" {
+                        wd.state.last_landed = Some(LastLanded {
+                            change: ended.change,
+                            title: ended.title,
+                            main: ended.landed_main.unwrap_or(main_now),
+                        });
+                        wd.save()?;
+                    }
+                } else if had_trust && wd.state.last_base.as_deref() == Some(main_now.as_str()) {
+                    wd.remember_index_snapshot(&tree, &head, &main_now)?;
+                }
+            }
+        }
         return Ok(false);
     }
     // Its landing is waiting in the queue. The command that asked for it
@@ -88,10 +115,12 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
     Ok(true)
 }
 
-/// What the directory and its change look like now, for `aigit status`
-/// (flushes pending events to disk before handing them out).
-pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Result<Value> {
-    report_with(store, wd, out, read, false)
+/// What the directory and its change look like now, for `aigit status`.
+/// Returns the JSON report plus an optional event sequence watermark that must
+/// be flushed via `Store::durable_to` after the workdir lock is released (only
+/// when visible events for this directory are still above `events_durable`).
+pub fn report_status(store: &Store, wd: &mut WorkDir) -> Result<(Value, Option<i64>)> {
+    report_with(store, wd, Outcome::default(), false, false)
 }
 
 /// What the directory and its change look like now.
@@ -103,7 +132,7 @@ pub(super) fn report_with(
     mut out: Outcome,
     read: bool,
     on_disk: bool,
-) -> Result<Value> {
+) -> Result<(Value, Option<i64>)> {
     test_pause("report");
     let main = store.reconcile()?;
     let base = wd.base(store)?;
@@ -114,6 +143,7 @@ pub(super) fn report_with(
         .or(out.closed.as_ref().map(|c| c.0.clone()));
     let mut status = Value::Null;
     let mut events = vec![];
+    let mut flush_to = None;
     // Said by every report until one that reads (`sync`, `land`) has said it.
     let caught_up_from = wd.state.caught_up_from.clone();
     let mut noted = read && caught_up_from.is_some();
@@ -135,34 +165,49 @@ pub(super) fn report_with(
         json!(wd.state.last_landed)
     };
     if let Some(change) = &change {
-        let reuse = std::env::var_os("AIGIT_TEST_PAUSE").is_none()
-            && out.status.as_ref().is_some_and(|st| {
-                st["change"]["id"].as_str() == Some(change.as_str())
-                    && st["main"].as_str() == Some(main.as_str())
-            });
+        let reuse = out.status.as_ref().is_some_and(|snap| {
+            snap.value["change"]["id"].as_str() == Some(change.as_str())
+                && snap.value["main"].as_str() == Some(main.as_str())
+                && data_version(store) == snap.dv_before
+                && aigit_core::publish::last_event(store).ok() == Some(snap.seq_after)
+                && !has_stale_for(store, change)
+        });
         status = if reuse {
-            out.status.take().unwrap()
+            out.status.take().unwrap().value
         } else {
             ask(store, json!({"op": "status", "change": change}))?
         };
-        // High-frequency `publish` (`on_disk: true`) skips fsync; `status` and
-        // `sync`/`land` (`on_disk: false`) flush before handing out events so
-        // `landed` is visible right away.
-        let ev = ask(
-            store,
-            json!({
-                "op": "events",
-                "since": wd.state.cursor,
-                "change": change,
-                "limit": 200,
-                "on_disk": on_disk,
-                "exclude": ["main_advanced"],
-            }),
-        )?;
-        events = ev["events"].as_array().cloned().unwrap_or_default();
-        if read {
-            wd.state.cursor = ev["next"].as_i64().unwrap_or(wd.state.cursor);
-            noted = true;
+        if !read && !on_disk {
+            // Read-only `status`: fetch visible events without advancing any
+            // global cursor or writing SQLite while holding `aigit-work.lock`.
+            let (peeked, need_flush) = aigit_core::publish::peek_events(
+                store,
+                wd.state.cursor,
+                change,
+                200,
+                &["main_advanced"],
+            )?;
+            events = peeked;
+            flush_to = need_flush;
+        } else {
+            // High-frequency `publish` (`on_disk: true`) skips fsync; `sync`/`land`
+            // (`read: true`) flush and advance the directory cursor.
+            let ev = ask(
+                store,
+                json!({
+                    "op": "events",
+                    "since": wd.state.cursor,
+                    "change": change,
+                    "limit": 200,
+                    "on_disk": on_disk,
+                    "exclude": ["main_advanced"],
+                }),
+            )?;
+            events = ev["events"].as_array().cloned().unwrap_or_default();
+            if read {
+                wd.state.cursor = ev["next"].as_i64().unwrap_or(wd.state.cursor);
+                noted = true;
+            }
         }
     }
     if noted {
@@ -175,29 +220,32 @@ pub(super) fn report_with(
     let mut heads = vec![head.clone()];
     heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
     let carried = aigit_core::dropped::carried(store, &heads, &main)?;
-    Ok(json!({
-        "workdir": wd.root.to_string_lossy(),
-        "branch": wd.branch()?,
-        "main": main,
-        "machine": store.machine_id()?,
-        "merge_rules": store.merge_rules_fingerprint()?,
-        "base": base,
-        // The commit HEAD is at: a plugin reads it here instead of asking git.
-        "head": head,
-        "behind": base != main,
-        "merged": out.merged,
-        "caught_up_from": caught_up_from,
-        "published": out.published,
-        "pending": out.pending,
-        "unresolved": wd.state.unresolved,
-        "closed": out.closed.map(|c| c.1),
-        "last_landed": last_landed,
-        "status": status,
-        "events": events,
-        "carried": carried,
-        // From when the center took a directory off the branch main. It no
-        // longer does; kept for programs that read it. Can go when the
-        // output is next given a new version.
-        "parked": false,
-    }))
+    Ok((
+        json!({
+            "workdir": wd.root.to_string_lossy(),
+            "branch": wd.branch()?,
+            "main": main,
+            "machine": store.machine_id()?,
+            "merge_rules": store.merge_rules_fingerprint()?,
+            "base": base,
+            // The commit HEAD is at: a plugin reads it here instead of asking git.
+            "head": head,
+            "behind": base != main,
+            "merged": out.merged,
+            "caught_up_from": caught_up_from,
+            "published": out.published,
+            "pending": out.pending,
+            "unresolved": wd.state.unresolved,
+            "closed": out.closed.map(|c| c.1),
+            "last_landed": last_landed,
+            "status": status,
+            "events": events,
+            "carried": carried,
+            // From when the center took a directory off the branch main. It no
+            // longer does; kept for programs that read it. Can go when the
+            // output is next given a new version.
+            "parked": false,
+        }),
+        flush_to,
+    ))
 }

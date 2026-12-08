@@ -15,7 +15,7 @@ mod sync;
 
 pub use publish::publish_only;
 pub(crate) use report::catch_up_in_branch_lock;
-pub use report::{catch_up, report};
+pub use report::{catch_up, report_status};
 pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
 pub use state::State;
 pub use state::tell_gone;
@@ -29,12 +29,54 @@ pub(crate) use aigit_core::store::{lock_at, try_take};
 use paths::has_markers;
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
 /// Held, shared, by a command that waits in the directory for its landing.
 const WAIT: &str = "aigit-wait.lock";
+
+/// Explicit `--title` / `--label` flags passed to the current command.
+/// Kept in memory so forgetting an externally closed change does not wipe the
+/// caller's fresh description for the new change.
+#[derive(Default, Clone)]
+pub struct Describe {
+    pub title: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Describe {
+    pub fn parse(title: Option<&str>, labels: &[String]) -> Result<Self> {
+        let mut out = Self {
+            title: title.map(clean),
+            labels: BTreeMap::new(),
+        };
+        for label in labels {
+            // Kept as written. It becomes one line of a commit message, so it has to be one line.
+            let pair = label.split_once('=').map(|(k, v)| (k.trim(), v.trim()));
+            let Some((k, v)) = pair.filter(|(k, _)| !k.is_empty() && !label.contains(['\n', '\r']))
+            else {
+                let shown = label.escape_debug();
+                return err("usage", format!("标签要写成一行 键=值，键不能空：{shown}"));
+            };
+            out.labels.insert(k.to_string(), v.to_string());
+        }
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.labels.is_empty()
+    }
+}
+
+/// Pre-fetched kernel `status` paired with DB change tokens so `report_with`
+/// reuses it only when neither another connection nor this one changed the DB.
+pub struct StatusSnap {
+    pub value: Value,
+    pub dv_before: i64,
+    pub seq_after: i64,
+}
 
 /// What one run did, for the report.
 #[derive(Default)]
@@ -45,8 +87,8 @@ pub struct Outcome {
     pub pending: Vec<String>,
     pub closed: Option<(String, String)>,
     /// Pre-fetched kernel `status` for this directory's change on the current
-    /// main, reused by `report` when main has not moved since.
-    pub status: Option<Value>,
+    /// main, reused by `report` only when nothing in the center changed since.
+    pub status: Option<StatusSnap>,
 }
 
 pub struct WorkDir {
@@ -54,6 +96,7 @@ pub struct WorkDir {
     pub gitdir: PathBuf,
     pub git: Git,
     pub state: State,
+    pub(super) pending_describe: Describe,
     lock: Option<File>,
     waiting: Option<File>,
     /// HEAD and the branch it is on. Asked once: while a command holds the
@@ -67,6 +110,35 @@ pub struct WorkDir {
 
 pub fn ask(store: &Store, req: Value) -> Result<Value> {
     request::handle(store, &req)
+}
+
+pub(super) fn data_version(store: &Store) -> i64 {
+    store
+        .db
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+pub(super) fn has_stale_for(store: &Store, change: &str) -> bool {
+    store
+        .db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM stale WHERE change_id='' OR change_id=?1)",
+            [change],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(true)
+}
+
+pub(super) fn ask_status(store: &Store, req: Value) -> Result<StatusSnap> {
+    let dv_before = data_version(store);
+    let value = ask(store, req)?;
+    let seq_after = aigit_core::publish::last_event(store).unwrap_or(-1);
+    Ok(StatusSnap {
+        value,
+        dv_before,
+        seq_after,
+    })
 }
 
 /// The items of a JSON array; none when it is not one.
@@ -163,6 +235,7 @@ impl WorkDir {
             root,
             gitdir,
             state: State::default(),
+            pending_describe: Describe::default(),
             lock: Some(lock),
             waiting: None,
             at: RefCell::new(None),

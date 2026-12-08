@@ -317,3 +317,59 @@ fn path_publish_handles_symlinks_inside_workdir() {
         lab.root.join("other_missing").to_string_lossy()
     );
 }
+
+// #16: 指向工作目录内部子目录或文件的外部符号链接，作为 `-C` 工作目录或 `--path` 传入时
+// 都应按其真实位置归入工作目录并走快路径。
+#[cfg(unix)]
+#[test]
+fn path_publish_accepts_external_symlink_pointing_to_subdir_or_file_inside_workdir() {
+    let lab = Lab::new("paths-ext-subdir-link");
+    let dir = lab.connect("a");
+    lab.write(&dir, "sub/f.txt", "one\n");
+    publish_tree(&lab, &dir, &[], "seed");
+
+    let sub_link = lab.root.join("sub_link");
+    std::os::unix::fs::symlink(dir.join("sub"), &sub_link).unwrap();
+    let file_link = lab.root.join("file_link");
+    std::os::unix::fs::symlink(dir.join("sub/f.txt"), &file_link).unwrap();
+
+    // 1. `-C sub_link publish --path .`
+    lab.write(&dir, "sub/f.txt", "two\n");
+    let sub_link_str = sub_link.display().to_string();
+    let res = lab.run(
+        &lab.root,
+        &["-C", &sub_link_str, "publish", "--path", "."],
+        &[],
+        None,
+    );
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    assert_eq!(res.json["snapshot"], "paths", "{}", res.out);
+    let commit = res.json["published"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{commit}:sub/f.txt")]),
+        "two"
+    );
+
+    // 2. `--path /.../sub_link` from the workdir root
+    lab.write(&dir, "sub/f.txt", "three\n");
+    let (tree, how) = publish_tree(&lab, &dir, &[sub_link_str], "via ext sub_link");
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:sub/f.txt")]),
+        "three"
+    );
+
+    // 3. `--path /.../file_link` pointing to a file inside the workdir
+    lab.write(&dir, "sub/f.txt", "four\n");
+    let (tree, how) = publish_tree(
+        &lab,
+        &dir,
+        &[file_link.display().to_string()],
+        "via ext file_link",
+    );
+    assert_eq!(how, "paths");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{tree}:sub/f.txt")]),
+        "four"
+    );
+}

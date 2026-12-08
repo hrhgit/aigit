@@ -129,3 +129,72 @@ fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
     assert_eq!(st["last_landed"]["change"], change.as_str(), "{st}");
     assert_eq!(st["mirror"]["state"], "level", "{st}");
 }
+
+// #10: 主检出里打开改动后撤回本地修改，另一目录落地新文件、`queue run` 先经 `mirror::follow`
+// 将主检出快进到新主干后，`catch_up` 仍须自动关掉这个已经和主干一致的空改动。
+#[test]
+fn main_checkout_reverted_edit_auto_closes_after_follow_fast_forwards() {
+    let lab = Lab::new("main-co-reverted-empty");
+    let repo = lab.repo();
+    let w2 = lab.connect("w2");
+
+    // Open a change in the main checkout, then revert its local edit with plain git.
+    lab.set_line(&repo, "f.txt", 2, "temp");
+    lab.quiet(&repo, &["publish"]);
+    let c1 = lab.change(&repo);
+    lab.git(&repo, &["checkout", "-q", "--", "f.txt"]);
+
+    // Land an unrelated change from w2 via `queue run`.
+    lab.write(&w2, "other.txt", "other\n");
+    lab.quiet(&w2, &["land", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    assert_eq!(lab.branch_main(), lab.main());
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(
+        shown["change"]["state"], "closed",
+        "empty change in main checkout must auto-close even when follow fast-forwarded first: {shown}"
+    );
+    assert_eq!(shown["change"]["close_reason"], "empty", "{shown}");
+    let open = lab.ok(&repo, &["ls"])["changes"].as_array().unwrap().len();
+    assert_eq!(open, 0);
+}
+
+// #12: 外部直接推进 `refs/aigit/main`（模拟 `aigit-upstream` `down::follow_main` 或手工 `update-ref`）
+// 后调用 `aigit request '{"op":"main"}'`，`mirror::align` 必须登记并触发 `spread`，
+// 让空闲工作目录跟上主干并经 `#30` 自动关掉已落地改动。
+#[test]
+fn external_main_advance_triggers_spread_and_auto_closes_landed_change() {
+    let lab = Lab::new("external-main-spread");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
+
+    lab.set_line(&w1, "f.txt", 2, "from-upstream");
+    let pub_r = lab.quiet(&w1, &["publish"]);
+    let c1 = lab.change(&w1);
+    let version = pub_r["published"].as_str().unwrap().to_string();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{version}^{{tree}}")]);
+    let msg = format!("upstream landing\n\nAigit-Change: {c1}\nAigit-Version: {version}\n");
+    let m1 = lab.git(&repo, &["commit-tree", &tree, "-p", &m0, "-m", &msg]);
+    lab.git(&repo, &["update-ref", common::MAIN, &m1, &m0]);
+
+    // Invoke `aigit request '{"op":"main"}'` WITHOUT `AIGIT_NO_RUNNER`, just like aigit-upstream.
+    let r = lab.run(&repo, &["request"], &[], Some(r#"{"op":"main"}"#));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+
+    lab.wait_until(
+        "idle workdirs to catch up to externally advanced main",
+        || lab.git(&w1, &["rev-parse", "HEAD"]) == m1 && lab.git(&w2, &["rev-parse", "HEAD"]) == m1,
+    );
+    lab.settle();
+
+    assert_eq!(lab.branch_main(), m1);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "from-upstream");
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(
+        shown["change"]["state"], "closed",
+        "landed change must auto-close after external main spread: {shown}"
+    );
+    assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
+}

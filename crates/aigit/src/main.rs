@@ -26,7 +26,7 @@ use text::{
     change_line, dirs_text, entry_line, event_line, land_text, lines_or, short, show_text,
     work_text,
 };
-use workdir::{Outcome, WorkDir, ask};
+use workdir::{WorkDir, ask};
 
 #[derive(Parser)]
 #[command(
@@ -332,25 +332,8 @@ fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
-fn describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
-    if let Some(title) = &d.title {
-        wd.state.title = Some(workdir::clean(title));
-    }
-    for label in &d.labels {
-        // Kept as written. It becomes one line of a commit message, so it has to be one line.
-        let pair = label.split_once('=').map(|(k, v)| (k.trim(), v.trim()));
-        let Some((k, v)) = pair.filter(|(k, _)| !k.is_empty() && !label.contains(['\n', '\r']))
-        else {
-            let shown = label.escape_debug();
-            return err("usage", format!("标签要写成一行 键=值，键不能空：{shown}"));
-        };
-        wd.state.labels.insert(k.to_string(), v.to_string());
-    }
-    let changed = d.title.is_some() || !d.labels.is_empty();
-    if changed {
-        wd.save()?;
-    }
-    Ok(changed)
+fn apply_describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
+    wd.apply_describe(workdir::Describe::parse(d.title.as_deref(), &d.labels)?)
 }
 
 fn run(
@@ -481,7 +464,7 @@ fn run(
         Cmd::Sync(d) | Cmd::Merge(d) => {
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = describe(&mut wd, &d)?;
+            let force = apply_describe(&mut wd, &d)?;
             let mut r = workdir::sync(store, &mut wd, markers, force)?;
             r["mirror"] = mirror::state(store)?;
             told(r, work_text)
@@ -500,7 +483,7 @@ fn run(
             }
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = describe(&mut wd, &d)?;
+            let force = apply_describe(&mut wd, &d)?;
             let (mut value, code) = workdir::land(
                 store,
                 &mut wd,
@@ -532,15 +515,18 @@ fn run(
         }
         Cmd::Status { no_plugins } => {
             let store = center()?;
-            let (mut r, wd_root) = {
+            let (mut r, wd_root, flush_to) = {
                 let mut wd = WorkDir::open(store, &dir)?;
-                let mut r = workdir::report(store, &mut wd, Outcome::default(), false)?;
+                let (mut r, flush_to) = workdir::report_status(store, &mut wd)?;
                 r["mirror"] = mirror::state(store)?;
                 if let Some(hook) = mainhook::status(store, &wd.root)? {
                     r["main_hook"] = hook;
                 }
-                (r, wd.root.clone())
+                (r, wd.root.clone(), flush_to)
             };
+            if let Some(seq) = flush_to {
+                store.durable_to(seq)?;
+            }
             // Only words for people: not being able to read them fails nothing.
             let main = r["main"].as_str().map(str::to_string);
             r["main_note"] = notes::on_main(store, main.as_deref())
@@ -585,7 +571,7 @@ fn run(
         Cmd::Publish { paths, describe: d } => {
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = describe(&mut wd, &d)?;
+            let force = apply_describe(&mut wd, &d)?;
             let mut r = workdir::publish_only(store, &mut wd, force, &paths, &dir)?;
             r["mirror"] = mirror::state(store)?;
             told(r, work_text)
