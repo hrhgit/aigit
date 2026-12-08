@@ -2,7 +2,7 @@
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
 use super::place::Place;
-use super::run::{Aigit, MAIN_REF, git, now};
+use super::run::{MAIN_REF, git, now};
 use super::state;
 use super::wake;
 use super::word::{TELL, Word};
@@ -320,12 +320,12 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             }
         }
     }
+    // Told as done: on the disk first, before releasing the lock for wake I/O.
+    locked.save(true).map_err(|e| failure("state", e))?;
     if should_wake {
-        wake::ring_locked(&place.data(), &mut locked.state);
+        locked = wake::ring(&place.data(), locked).map_err(|e| failure("state", e))?;
         waiting = locked.state.word(TELL, &key).is_some_and(|w| !w.done());
     }
-    // Told as done: on the disk first.
-    locked.save(true).map_err(|e| failure("state", e))?;
     Ok(json!({
         "ok": true,
         "dir": root,
@@ -347,21 +347,13 @@ const NAME: &str = "agent";
 /// `install`: be told of events in this repository (`aigit.onEvent`).
 /// `uninstall`: stop. Hooks in the hosts are installed with each host's
 /// own plugin commands, not here.
-pub fn install(dir: &Path, on: bool) -> Value {
-    let args: &[&str] = if on {
-        &["plugin", "add", NAME, "--on-event"]
-    } else {
-        &["plugin", "remove", NAME, "--on-event"]
-    };
-    match Aigit::new(dir).json(args) {
-        Ok(v) => json!({
-            "ok": true,
-            "installed": v["installed"].as_bool().unwrap_or(on),
-            "changed": v["changed"].as_bool().unwrap_or(false),
-        }),
-        Err(e) => match e.split_once(": ") {
-            Some((code, msg)) => failure(code, msg),
-            None => failure("aigit", e),
-        },
+pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
+    if args.iter().any(|a| a != "--json") {
+        let cmd = if on { "install" } else { "uninstall" };
+        return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
+    }
+    match aigit_plugin_kit::aigit::set_on_event(dir, NAME, on) {
+        Ok(v) => v,
+        Err(e) => e.to_json(),
     }
 }

@@ -250,10 +250,18 @@ impl DirState {
 
     /// `agent` changed `files`.
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
-        if self.writers.len() + files.len() > MAX_WRITERS {
-            self.writers.clear();
-        }
         for file in files {
+            if !self.writers.contains_key(file) && self.writers.len() >= MAX_WRITERS {
+                let victim = self
+                    .writers
+                    .keys()
+                    .find(|k| !self.batch.contains(k) && !files.contains(k))
+                    .or_else(|| self.writers.keys().next())
+                    .cloned();
+                if let Some(victim) = victim {
+                    self.writers.remove(&victim);
+                }
+            }
             self.writers.insert(file.clone(), agent.to_string());
         }
     }

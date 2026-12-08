@@ -1,6 +1,6 @@
 # aigit-agent Codex 插件包
 
-把 Codex 会话接到 `aigit-agent` 的插件包。包内通过 `hooks/hooks.json` 登记了 7 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`、`Interrupt`、`SessionEnd`，触发时调用 `aigit-agent hook codex <HookName>`。`Interrupt` 和 `SessionEnd` 只记录结束事件，不尝试续行。
+把 Codex 会话接到 `aigit-agent` 的插件包。包内通过 `hooks/hooks.json` 登记了 8 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`SubagentStop`、`Stop`、`Interrupt`、`SessionEnd`，触发时调用 `aigit-agent hook codex <HookName>`。`Interrupt` 和 `SessionEnd` 只记录结束事件，不尝试续行。
 
 > 本包已按 `codex-cli 0.173.0` 的本地市场与插件格式离线验证。
 
@@ -27,7 +27,7 @@ codex plugin add aigit-agent@aigit
 
 安装完成后需要二选一：
 
-1. **交互式使用（TUI / 桌面端）**：打开 Codex TUI 运行 `/hooks`（或在桌面端 Settings -> Hooks），逐项审阅并信任 `aigit-agent@aigit` 的 7 条 hook。信任后 Codex 会把对应条目的哈希记入 `~/.codex/config.toml` 的 `[hooks.state."<key>"]`。如果之后升级插件改了 `hooks/hooks.json`，状态会变成 `modified`，需要重新信任。
+1. **交互式使用（TUI / 桌面端）**：打开 Codex TUI 运行 `/hooks`（或在桌面端 Settings -> Hooks），逐项审阅并信任 `aigit-agent@aigit` 的 8 条 hook。信任后 Codex 会把对应条目的哈希记入 `~/.codex/config.toml` 的 `[hooks.state."<key>"]`。如果之后升级插件改了 `hooks/hooks.json`，状态会变成 `modified`，需要重新信任。
 2. **非交互自动化（`codex exec`）**：若未在 `config.toml` 中持久化信任，可在启动时显式传入 `--dangerously-bypass-hook-trust`（仅用于已审计的自动化环境）。
 
 ## 确认已安装
@@ -40,7 +40,7 @@ codex plugin marketplace list
 codex plugin list --json
 ```
 
-此外，在 Codex TUI 中运行 `/hooks` 可确认 7 条 `aigit-agent@aigit` hook 均已加载且状态为 `trusted`（没有 load warnings / errors）。
+此外，在 Codex TUI 中运行 `/hooks` 可确认 8 条 `aigit-agent@aigit` hook 均已加载且状态为 `trusted`（没有 load warnings / errors）。
 
 ## 卸载
 

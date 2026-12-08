@@ -11,7 +11,7 @@ name = "aigit-agent"
 path = "src/main.rs"
 
 [dependencies]
-aigit-plugin-kit = { path = "../aigit-plugin-kit" }
+aigit-plugin-kit = { path = "../aigit-plugin-kit", default-features = false }
 getrandom = "0.4"
 serde = { workspace = true }
 serde_json.workspace = true

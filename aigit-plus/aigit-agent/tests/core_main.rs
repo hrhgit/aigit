@@ -263,7 +263,7 @@ fn a_check_that_never_finishes_ends_at_its_limit() {
 #[test]
 fn a_main_event_makes_the_next_step_know_the_new_main() {
     let (scene, _) = scene_with_todo("main-event");
-    scene.agent(&scene.repo, &["install"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     let m2 = advance_main(&scene, "h.txt");
     wait_for("the event read", || scene.state("a")["stirred"].is_u64());
     // A step that changes nothing asks aigit because of the event.

@@ -163,9 +163,16 @@ fn write_whole(file: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(err)?;
     }
-    let tmp = file.with_extension("log.new");
-    fs::write(&tmp, text).map_err(err)?;
-    fs::rename(&tmp, file).map_err(err)
+    let tmp = state::temp_path(file);
+    if let Err(e) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err(e));
+    }
+    if let Err(e) = fs::rename(&tmp, file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err(e));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

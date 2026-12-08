@@ -15,7 +15,6 @@
 
 - 官方在线文档：`https://antigravity.google/docs/hooks.md`、`docs/plugins.md`、`docs/build-plugins.md`、`docs/permissions.md`、`docs/remote-control.md`、`docs/cli/headless.md`、`docs/cli/acp.md`、`docs/cli/reference.md`、`docs/changelog.md`。
 - 本机 `agy 1.5.25` 内置技能文档（`agy-customizations`、`antigravity-guide`、`conversations`）以及 `agy --help`、`agy plugin --help`、`agy changelog`。
-- 旧版适配与测试：`/dev/shm/aigit-agent/ref/crates/aigit-client/src/adapters/hosts/agy.rs`、`tests/unified_pipeline.rs`、`tests/agy_stop.rs`。
 
 ---
 
@@ -87,7 +86,7 @@
   - `cwd` 优先取非空的 `cwd`；若 `cwd` 为空或缺省，回退取 `workspacePaths[0]`（兼容无 `cwd` 的旧版载荷）。
 - **`writes`（写哪些文件）**：
   - 已知写文件工具（包含当前官方文档工具 `write_file`、`edit_file`，以及旧版/历史工具 `write_to_file`、`multi_edit_file`、`replace_file_content`、`multi_replace_file_content`、`delete_file`）：按顺序从 `toolCall.args` 的 `Path`、`TargetFile`、`file_path`、`path` 取路径；对 `multi_edit_file` 还会扫描 `Edits` / `edits` 数组各条目的路径并去重保序。抽到路径返回 `Some(paths)`；若是已知写文件工具却没抽到路径，返回 `None` 让核心退回整目录扫描，避免误判成“没写文件”。
-  - 已知不写工作区文件的工具（`read_file`、`view_file`、`view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search`、`search_web`、`read_url_content`、`list_resources`、`read_resource`、`ask_question`、`update_steps`、`define_subagent`、`schedule`，以及 `Action` 为 `list`/`status` 的 `manage_task` 和 `Action` 为 `list` 的 `manage_subagents`）：返回 `Some(vec![])`。
+  - 已知不写工作区文件的工具（`read_file`、`view_file`、`view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search`、`search_web`、`read_url_content`、`list_resources`、`read_resource`、`ask_question`、`update_steps`、`update_focus`、`define_subagent`、`schedule`、`read_board`、`post_message`、`swarm_wait`、`search_marketplace`、`list_plugin_accounts`，以及 `Action` 为 `list`/`status` 的 `manage_task` 和 `Action` 为 `list` 的 `manage_subagents`）：返回 `Some(vec![])`。
   - Shell 工具 `run_command`、外部 MCP 工具（`call_mcp_tool`、`mcp_*`）、子 agent / 工作流（`invoke_subagent`、`run_workflow`、`swarm`）、`generate_image` 及其他未识别工具：返回 `None`。
 - **`looks`（读过的路径）**：`read_file`、`view_file`、`view_file_outline` 取 `AbsolutePath`；`view_code_item` 取 `File`；`list_dir` 取 `DirectoryPath`；`find_by_name` 取 `SearchDirectory`；`grep_search`、`code_search` 取 `SearchPath`（兜底 `SearchDirectory`）；都没有时用写文件工具同样的兜底键（`Path`、`TargetFile`、`file_path`、`path`）。参数名按 Windsurf 一系的工具定义，没在 1.5.25 上逐个实测。其他工具为空。
 - **`command`、`background` 与 `ok`**：
@@ -134,34 +133,4 @@
 3. **没有独立 `TurnStart`，且注入内容会留在对话历史（还留着）**：`PreInvocation` 统一映射为 `BeforeModel`；核心实现时必须控制通知消费，避免跨多个模型调用重复生成同一通知。
 4. **空闲唤醒依赖未公开本机接口（已接入，有局限）**：需启动时传入 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)`，且 `agy` 升级可能改变本机端口日志或接口格式；失败时自动退回等下一次 hook 送达，详见 `../wake.md`。
 5. **ACP 插件管理界面与远程会话（已查清）**：公开资料未确认所有 ACP 编辑器都有独立插件管理界面；通过本机 `agy acp` 的配置可复用。`--remote-agent` 不携带本机插件或 `PATH` 程序，README 已标明此限制。
-6. **共用约定建议（已解决）**：新增宿主专属 `Host::noop`，agy 的错误或未使用 hook 也输出 JSON 对象；新增 `SessionEnd`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。
-
----
-
-## 第一轮改动与验证（合并前）
-
-### 改动与新增文件（未添加任何新的 crate 依赖）
-
-- 修改 `aigit-plus/aigit-agent/src/hosts/agy.rs`：实现 `Agy` 的 `Host` trait（`parse`、`can_reply`、`render`）。
-- 新增 `aigit-plus/aigit-agent/hosts/agy/plugin.json`：原生 Antigravity 插件清单（`name: "aigit-agent"`）。
-- 新增 `aigit-plus/aigit-agent/hosts/agy/hooks.json`：登记 `SessionStart`、`PreInvocation`、`PreToolUse`（`matcher: "*"`）、`PostToolUse`（`matcher: "*"`）、`Stop`（`timeout: 60`）五个事件到 `aigit-agent hook agy <hook 名>`。
-- 新增 `aigit-plus/aigit-agent/hosts/agy/assets/logo.svg`：1:1 插件图标，使 `agy plugin validate --strict` 零告警、零提示通过。
-- 新增 `aigit-plus/aigit-agent/hosts/agy/README.md`：校验、安装、确认、停用/启用、卸载命令与各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/agy_{events,tools,reply,e2e}.rs`：各事件 `parse` 样例测试、全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试（`AIGIT_AGENT_LOG` + `AIGIT_AGENT_REPLY`），以及临时 `HOME` 下调 `agy plugin validate --strict --json` 与 `install`/`list`/`uninstall` 的校验测试。
-- 新增 `docs/plus/agent/hosts/agy.md`：本记录文档。
-
-### 验证命令与结果
-
-在 `CARGO_TARGET_DIR=/dev/shm/aigit-agent-ws/target-agy`、`TMPDIR=/dev/shm/aigit-agent-ws/tmp-agy`、`HOME=/dev/shm/aigit-agent-ws/tmp-agy/home`（仅校验插件包命令设置临时 `HOME`，全程未触碰真实用户家目录配置，未触发任何模型调用）下执行：
-
-1. `HOME=/dev/shm/aigit-agent-ws/tmp-agy/home agy plugin validate --strict --json aigit-plus/aigit-agent/hosts/agy`：退出码 `0`，`"findings": []`。
-2. `cargo test -p aigit-agent --test agy`：9 项测试全部通过。
-3. `cargo clippy -p aigit-agent --all-targets -- -D warnings`：零警告通过。
-4. `cargo fmt -p aigit-agent -- --check`：格式检查通过。
-
-## 第二轮改动
-
-- 新增宿主专属 `noop`。无效 JSON、事件解析失败、当前插件未登记的 hook 都返回宿主可接受的 JSON 对象，`PreToolUse` 返回 `{"decision":"allow"}`。
-- 从 `conversationId` 与 `rootConversationId` 判断子 agent 调用。二者不同且均存在时把子会话 id 写入 `HookEvent.subagent`。
-- `Stop` 的 `terminationReason` 或 `fullyIdle` 缺失时，在没有非空 error、后台工作或其它明确未完成证据时令 `settled` 为 `None`；已知错误或非空结束原因仍为 `Some(false)`。agy 没有原生 `SessionEnd` 和独立 `TurnStart`。
-- 共用契约的变更理由、各时刻回复能力和宿主边界见本目录的 [适配对照](README.md)。
+6. **共用约定建议（已解决）**：新增宿主专属 `Host::noop`，agy 的错误或未使用 hook 也输出 JSON 对象；新增 `SessionEnd`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。四家完整对照见本目录的 [适配对照](README.md)。

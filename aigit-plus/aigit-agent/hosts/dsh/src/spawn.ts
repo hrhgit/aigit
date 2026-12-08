@@ -4,7 +4,8 @@ import type { AigitDshConfig, HookReply } from './types.js'
 import { NOTHING, isRecord } from './types.js'
 
 const DEFAULT_TIMEOUT_MS = 10_000
-const DEFAULT_TURN_END_TIMEOUT_MS = 30_000
+const DEFAULT_TURN_END_TIMEOUT_MS = 60_000
+const MAX_STDERR_BYTES = 4096
 
 function parseReply(raw: string): HookReply {
   const trimmed = raw.trim()
@@ -49,7 +50,7 @@ export function spawnHook(
       child = spawn(executable, ['hook', 'dsh', hook], {
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         detached,
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       })
     } catch {
       done(NOTHING)
@@ -94,15 +95,29 @@ export function spawnHook(
     signal?.addEventListener('abort', onAbort, { once: true })
 
     let stdout = ''
+    let stderr = ''
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       stdout += chunk
     })
-    child.on('error', () => finish(NOTHING))
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      if (stderr.length < MAX_STDERR_BYTES) {
+        stderr += chunk.slice(0, MAX_STDERR_BYTES - stderr.length)
+      }
+    })
+    child.on('error', err => {
+      console.error(`[aigit-dsh] ${hook}: spawn failed: ${err.message}`)
+      finish(NOTHING)
+    })
     child.stdin.on('error', () => {
       // Broken pipe settles via close or timeout.
     })
     child.on('close', code => {
+      const diag = stderr.trim()
+      if (diag) {
+        console.error(`[aigit-dsh] ${hook}: ${diag}`)
+      }
       if (code !== 0) {
         finish(NOTHING)
         return

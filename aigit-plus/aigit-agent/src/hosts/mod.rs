@@ -195,5 +195,11 @@ pub fn all() -> Vec<Box<dyn Host>> {
 }
 
 pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
-    all().into_iter().find(|host| host.name() == name)
+    match name {
+        "claude" => Some(Box::new(claude::Claude)),
+        "codex" => Some(Box::new(codex::Codex)),
+        "agy" => Some(Box::new(agy::Agy)),
+        "dsh" => Some(Box::new(dsh::Dsh)),
+        _ => None,
+    }
 }

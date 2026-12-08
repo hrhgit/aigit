@@ -39,40 +39,86 @@ pub use tell::TELL_USAGE;
 
 /// `aigit-agent <command> …` other than `hook`: the plugin's commands as
 /// `aigit agent <command> …`, and `on-event` when aigit hands events over.
+/// Accepts leading `--json` as passed by `aigit --json agent <command> …`.
 /// `None` for a command that is not one of these.
 pub fn command(args: &[String]) -> Option<i32> {
+    let mut leading_json = false;
+    let mut start = 0;
+    while args.get(start).is_some_and(|a| a == "--json") {
+        leading_json = true;
+        start += 1;
+    }
+    command_with_json(&args[start..], leading_json)
+}
+
+pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
     let name = args.first()?.as_str();
     let rest = &args[1..];
     let cwd = std::env::current_dir().unwrap_or_default();
-    let json = rest.iter().any(|a| a == "--json");
-    let value = match name {
-        "on-event" => return Some(events::on_event()),
-        "hold" => return Some(hold::hold(rest)),
-        "tell" => tell::tell(&cwd, rest).unwrap_or_else(|refused| refused),
-        "install" => tell::install(&cwd, true),
-        "uninstall" => tell::install(&cwd, false),
+    match name {
+        "on-event" => Some(events::on_event()),
+        "hold" => Some(hold::hold(rest)),
+        "tell" => {
+            let value = tell::tell(&cwd, rest).unwrap_or_else(|refused| refused);
+            Some(print_json(&value))
+        }
+        "install" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = tell::install(&cwd, rest, true);
+            Some(finish(&value, json, |_| {
+                "aigit-agent：已登记到 aigit.onEvent".into()
+            }))
+        }
+        "uninstall" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
+            let value = tell::install(&cwd, rest, false);
+            Some(finish(&value, json, |_| {
+                "aigit-agent：已从 aigit.onEvent 撤掉登记".into()
+            }))
+        }
         "status" => {
+            let json = leading_json || has_status_json(rest);
             let value = status::status(&cwd, rest);
-            if !json && value["ok"] == true {
-                line(status::text(&value));
-                return Some(0);
-            }
-            value
+            Some(finish(&value, json, status::text))
         }
         "wake-token" => {
+            let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = wake::token_cmd(&cwd, rest);
-            if !json && value["ok"] == true {
-                line(value["token"].as_str().unwrap_or(""));
-                return Some(0);
-            }
-            value
+            Some(finish(&value, json, |v| {
+                v["token"].as_str().unwrap_or("").to_string()
+            }))
         }
-        _ => return None,
-    };
-    Some(print(&value))
+        _ => None,
+    }
 }
 
-fn print(value: &Value) -> i32 {
+fn has_status_json(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--path" {
+            it.next();
+        } else if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+fn finish(value: &Value, json: bool, render: impl FnOnce(&Value) -> String) -> i32 {
+    if json {
+        return print_json(value);
+    }
+    if value["ok"] == true {
+        line(render(value));
+        0
+    } else {
+        let msg = value["message"].as_str().unwrap_or("操作失败");
+        eprintln!("aigit-agent：{msg}");
+        1
+    }
+}
+
+fn print_json(value: &Value) -> i32 {
     line(value);
     if value["ok"] == true { 0 } else { 1 }
 }

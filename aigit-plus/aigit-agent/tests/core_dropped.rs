@@ -9,7 +9,7 @@ use common::{Scene, wait_for};
 #[test]
 fn a_directory_that_took_in_what_was_dropped_is_left_a_note() {
     let scene = Scene::new("dropped", &["a", "b"]);
-    scene.agent(&scene.repo, &["install"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     let before = scene.git(&scene.repo, &["rev-parse", "HEAD"]);
     scene.session_start("b", "sb");
     scene.edit("a", "sa", "g.txt", "from a\n");

@@ -11,6 +11,7 @@
 use crate::platform;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use std::time::{Duration, SystemTime};
 
 const SOCKET_ENV: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN_ENV: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
+const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const NO_ADDRESS_WHY: &str =
     "没有 Claude Code 的收件地址：hook 里没拿到 CLAUDE_CODE_MESSAGING_SOCKET";
@@ -54,6 +56,20 @@ pub(crate) fn parse_address(address: Option<&str>) -> Result<WakeAddress, String
     Ok(parsed)
 }
 
+/// Resolve Claude Code's `sessions/` directory: `$CLAUDE_CONFIG_DIR/sessions`
+/// when `CLAUDE_CONFIG_DIR` is set and non-empty, else `$HOME/.claude/sessions`.
+pub(crate) fn resolve_sessions_dir(
+    config_dir: Option<&OsStr>,
+    home_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = config_dir.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(dir).join("sessions"));
+    }
+    let home =
+        home_dir.ok_or_else(|| "找不到用户主目录，没法读 Claude Code 会话登记".to_string())?;
+    Ok(home.join(".claude").join("sessions"))
+}
+
 /// Wake an idle Claude Code session by verifying its session registration file
 /// and writing the `auth` + `user` JSON lines to its local messaging socket.
 pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(), String> {
@@ -61,9 +77,8 @@ pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(
         return Err("缺少会话号".into());
     }
     let addr = parse_address(address)?;
-    let home = platform::home_dir()
-        .ok_or_else(|| "找不到用户主目录，没法读 Claude Code 会话登记".to_string())?;
-    let sessions_dir = home.join(".claude").join("sessions");
+    let env_config = std::env::var_os(CONFIG_DIR_ENV);
+    let sessions_dir = resolve_sessions_dir(env_config.as_deref(), platform::home_dir())?;
     verify_session_idle(&sessions_dir, &addr.socket, session)?;
 
     let payload = format_wire_messages(&addr.token, text);
@@ -152,7 +167,10 @@ pub(crate) fn verify_session_idle(
         return Ok(());
     }
 
-    Err("在 ~/.claude/sessions/ 里找不到这个 Claude Code 会话的登记文件".into())
+    Err(format!(
+        "在 {} 里找不到这个 Claude Code 会话的登记文件",
+        sessions_dir.display()
+    ))
 }
 
 /// Format the two newline-terminated JSON lines sent to Claude Code's messaging socket.
@@ -345,5 +363,21 @@ mod tests {
         assert!(verify_session_idle(&dir, "/tmp/reused.sock", "sess-stale").is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_sessions_dir_prefers_claude_config_dir() {
+        let custom = resolve_sessions_dir(
+            Some(OsStr::new("/tmp/custom-claude")),
+            Some(PathBuf::from("/home/u")),
+        )
+        .unwrap();
+        assert_eq!(custom, PathBuf::from("/tmp/custom-claude/sessions"));
+
+        let fallback =
+            resolve_sessions_dir(Some(OsStr::new("")), Some(PathBuf::from("/home/u"))).unwrap();
+        assert_eq!(fallback, PathBuf::from("/home/u/.claude/sessions"));
+
+        assert!(resolve_sessions_dir(None, None).is_err());
     }
 }

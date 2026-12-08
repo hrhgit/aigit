@@ -31,24 +31,27 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) 
     state.stirred = None;
 }
 
+/// Fetch `aigit status` for a stirred directory without holding a directory state lock.
+pub fn fetch_stirred(dir: &Path) -> Option<(Place, Aigit, Look)> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let aigit = Aigit::new(dir);
+    let dir_place = Place::locate(dir)?;
+    let out = aigit.status().ok()?;
+    Some((dir_place, aigit, Look::from(&out)))
+}
+
 /// If events marked this directory (`stirred`), ask aigit how it looks now
 /// and bring what is to be said up to date. Returns whether it refreshed.
 pub fn refresh_stirred(state: &mut DirState) -> bool {
     if state.stirred.is_none() {
         return false;
     }
-    let dir = Path::new(&state.dir);
-    if !dir.is_dir() {
-        return false;
-    }
-    let aigit = Aigit::new(dir);
-    let Some(dir_place) = Place::locate(dir) else {
+    let Some((dir_place, aigit, look)) = fetch_stirred(Path::new(&state.dir)) else {
         return false;
     };
-    let Ok(out) = aigit.status() else {
-        return false;
-    };
-    refresh(state, &dir_place, &aigit, &Look::from(&out));
+    refresh(state, &dir_place, &aigit, &look);
     true
 }
 
@@ -184,10 +187,51 @@ pub fn pick_todos(
     Some((picked, text))
 }
 
+/// Identity snapshot of a picked todo so it can be matched safely after
+/// releasing and re-acquiring the directory state lock around external wake I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedWord {
+    pub from: String,
+    pub key: String,
+    pub text: String,
+    pub paths: Vec<String>,
+}
+
+/// Snapshot the identities of words at `indices`.
+pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
+    indices
+        .iter()
+        .filter_map(|&i| state.words.get(i))
+        .map(|w| PickedWord {
+            from: w.from.clone(),
+            key: w.key.clone(),
+            text: w.text.clone(),
+            paths: w.paths.clone(),
+        })
+        .collect()
+}
+
 /// Mark the picked todos as handed over and drop finished non-kept words.
 pub fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
     for &i in picked {
         state.words[i].finish(at);
+    }
+    state.tidy();
+}
+
+/// Mark todos that still match `picked` as handed over after re-locking.
+/// If a word was replaced with new text/paths or cleared meanwhile, it is left alone.
+pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
+    for item in picked {
+        if let Some(w) = state.words.iter_mut().find(|w| {
+            w.from == item.from
+                && w.key == item.key
+                && w.text == item.text
+                && w.paths == item.paths
+                && !w.done()
+        }) {
+            w.finish(at);
+        }
     }
     state.tidy();
 }

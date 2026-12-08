@@ -9,7 +9,7 @@
 5. **实测**：后台子 agent 写文件前，主 agent 已触发 `Stop`；子 agent 结束后主 agent 又收到 `UserPromptSubmit`。`settled` 看 `background_tasks`，非空为假，缺失为未知，不看 `stop_hook_active`。
 6. **实测**：默认同目录；`isolation:worktree` 时子工具和 `SubagentStop.cwd` 都是 `.claude/worktrees/agent-<id>`，主 agent 的 hook 仍在原仓库。
 
-本记录对应 `aigit-plus/aigit-agent/src/hosts/claude.rs` 与 `aigit-plus/aigit-agent/hosts/claude/`。主要依据 Claude Code 官方文档（`code.claude.com/docs/en/`，含 `hooks`、`tools-reference`、`cross-session-messaging`、`channels`、`channels-reference`、`plugins/*`、`desktop`、`desktop-wsl`、`vs-code`、`jetbrains`、`worktrees`、`agent-sdk/typescript`），结合本机安装的 `claude 2.1.335` 离线命令实测，以及旧版适配代码 `/dev/shm/aigit-agent/ref/crates/aigit-client/src/adapters/`（`hosts/claude.rs`、`spec.rs`、`tests/`）核对整理。
+本记录对应 `aigit-plus/aigit-agent/src/hosts/claude.rs` 与 `aigit-plus/aigit-agent/hosts/claude/`。主要依据 Claude Code 官方文档（`code.claude.com/docs/en/`，含 `hooks`、`tools-reference`、`cross-session-messaging`、`channels`、`channels-reference`、`plugins/*`、`desktop`、`desktop-wsl`、`vs-code`、`jetbrains`、`worktrees`、`agent-sdk/typescript`），结合本机安装的 `claude 2.1.335` 离线命令实测核对整理。
 
 ---
 
@@ -120,8 +120,8 @@
 已接入：通过 Claude Code 默认开启的跨会话消息（Cross-Session Messaging）本机 Unix 域套接字唤醒空闲会话。两行线协议在 Claude Code 2.1.335 上手工实测过；插件整条链路还没在真 Claude Code 上跑过（测试用假套接字），先在真机上验一次再依赖它。
 
 - **怎么做**：
-  - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET` 和 `CLAUDE_CODE_MESSAGING_TOKEN`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`）；换会话时清掉。这个口令是会话级的，会话结束就没用了。
-  - 会话闲着且来了要办的事时，先扫 `~/.claude/sessions/*.json` 找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
+  - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET` 和 `CLAUDE_CODE_MESSAGING_TOKEN`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`，Unix 权限 `0600`）；换会话时清掉。这个口令是会话级的，会话结束就没用了。
+  - 会话闲着且来了要办的事时，先扫 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/*.json` 找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
   - 核对通过后连上套接字（连接、写入各 3 秒超时），发送 `{"type":"auth","token":"..."}` 与 `{"type":"user","from":"aigit-agent","message":{"role":"user","content":"..."}}` 两行 JSON 后关闭连接。带上 `auth` 行是为了在 `bypassPermissions` 模式下不被扣下等人批准。
 - **用户要做什么**：什么都不用做，照常启动 Claude Code 即可（无需像 `agy` 那样配 `wake-token`）。
 - **局限**：
@@ -161,35 +161,4 @@
 7. **GUI 的 `PATH`（还留着）**：桌面端与 IDE 实际启动环境未在本机验证。README 给出系统 `PATH` 或 `settings.json` `env.PATH` 配置说明；Desktop WSL 会话不支持插件是已确认的平台限制。
 8. **Windows 无 Git Bash 的 hook 失败处理（已处理，旧版兼容性待验证）**：`PreToolUse` 增加 `onFailure: "continue"`。该字段从 Claude Code 2.1.295 起支持，README 将完整 hook 配置建议版本更新到 2.1.295+。
 9. **Stop 的非报错续行格式（已查清并采用）**：继续使用兼容性更广的 `decision: "block"` 与 `reason`。
-10. **未运行真实模型会话（按约束保留）**：目标版本的实际 hook 载荷与 GUI 行为仍需有 Claude Code 会话时确认，本轮只做插件包离线校验和测试。
-
----
-
-## 第一轮改动与验证（合并前）
-
-### 改动与新增文件
-
-- 修改 `aigit-plus/aigit-agent/src/hosts/claude.rs`：实现 `Claude` 的 `Host` trait（`parse`、`can_reply`、`render`）。未改 `Cargo.toml` 及任何共用或其他宿主文件。
-- 新增 `aigit-plus/aigit-agent/hosts/claude/`：
-  - `.claude-plugin/plugin.json`：插件清单（插件名 `aigit-agent`，避开 `claude-*` 保留前缀）。
-  - `.claude-plugin/marketplace.json`：本地市场清单（`aigit-local`，`source: "./"`），使插件目录可直接通过 `claude plugin install aigit-agent --marketplace <路径>` 安装。
-- `hooks/hooks.json`：第一轮登记 6 个 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`；第二轮再加入 `StopFailure` 和 `SessionEnd`。
-  - `README.md`：安装、确认、卸载命令及各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/claude_{events,tools,reply,e2e}.rs`：当前覆盖 hook 解析、工具写路径、只读工具、shell 前后台、失败与打断、旧版兼容、无关事件与错误输入，覆盖全部 `(Moment, Reply)` 的 `can_reply` 与 `render`，并通过真实二进制和临时 `HOME` 完成端到端及插件包安装校验。
-- 新增 `docs/plus/agent/hosts/claude.md`：本记录。
-
-### 验证命令与结果
-
-在 `CARGO_TARGET_DIR=/dev/shm/aigit-agent-ws/target-claude`、`TMPDIR=/dev/shm/aigit-agent-ws/tmp-claude`、`CARGO_BUILD_JOBS=4` 下运行：
-
-- `cargo test -p aigit-agent --test claude`：11 passed, 0 failed（含 `validate_and_smoke_install_plugin_package_in_temp_home`，内部在临时 `HOME` 执行 `claude plugin validate --strict`、`claude plugin install`、`claude plugin list --json`、`claude plugin uninstall`、`claude plugin marketplace remove`）。
-- `cargo clippy -p aigit-agent --all-targets -- -D warnings`：通过，0 warning。
-- `cargo fmt -p aigit-agent -- --check`：通过。
-- 在临时 `HOME` 手动复核 `claude plugin validate --strict aigit-plus/aigit-agent/hosts/claude` 与 `claude plugin details aigit-agent@aigit-local`：校验通过，识别 8 个 hook、常驻上下文开销 `~0 tok`。
-
-## 第二轮改动
-
-- 新增 `SessionEnd` 观测与 `StopFailure` 不可续行的 `TurnEnd`。`Host::can_reply(&HookEvent, ...)` 现在只允许正常 `Stop` 带回 `Continue`。
-- `HookEvent` 显式记录 `hook_name` 和子 agent 身份。Claude 从 `agent_id` 与 `agent_type` 提取子 agent，`AfterTool` 输出事件名改用规范化的 `hook_name`。
-- 第二轮当时将缺失的 `background_tasks` 映射为 `false`；本轮改为 `None`，供核心结合工具事件和工作区变化判断。插件新增两个 hook，`PreToolUse` 设置 `onFailure: "continue"`，完整配置建议 Claude Code 2.1.295 或更高版本。
-- 本轮共享字段和回复规则变更的理由见本目录的 [适配对照](README.md)。本轮验证统一记录在该工作区最终变更中。
+10. **未运行真实模型会话（按约束保留）**：目标版本的实际 hook 载荷与 GUI 行为仍需有 Claude Code 会话时确认，本轮只做插件包离线校验和测试。四家完整对照见本目录的 [适配对照](README.md)。

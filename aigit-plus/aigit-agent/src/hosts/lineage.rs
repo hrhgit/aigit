@@ -2,23 +2,27 @@ use crate::contract::{Subagent, SubagentMoment};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const LIMIT: u64 = 64 * 1024;
+const HEADER_LIMIT: u64 = 1024 * 1024;
+const MAX_AGY_MESSAGES: usize = 256;
 
 fn json(path: &Path, first_line: bool) -> Option<Value> {
+    let limit = if first_line { HEADER_LIMIT } else { LIMIT };
     let file = File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let mut reader = BufReader::new(file.take(LIMIT + 1));
+    let mut reader = BufReader::new(file.take(limit + 1));
     let mut bytes = Vec::new();
     if first_line {
         reader.read_until(b'\n', &mut bytes).ok()?;
     } else {
         reader.read_to_end(&mut bytes).ok()?;
     }
-    (bytes.len() <= LIMIT as usize).then(|| serde_json::from_slice(&bytes).ok())?
+    (bytes.len() <= limit as usize).then(|| serde_json::from_slice(&bytes).ok())?
 }
 
 pub(super) fn actor(id: String, kind: Option<String>, end: bool) -> Subagent {
@@ -35,7 +39,7 @@ pub(super) fn claude(actor: &mut Subagent, payload: &Value) -> Option<()> {
     let id = actor.id.as_deref()?;
     if !id
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return None;
     }
@@ -94,12 +98,10 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
         .join(".system_generated/messages")
         .read_dir()
         .ok()?;
-    for entry in entries.take(32) {
-        let Ok(entry) = entry else {
-            continue;
-        };
+    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name() else {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let Ok(file_type) = entry.file_type() else {
@@ -111,10 +113,22 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
         {
             continue;
         }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        candidates.push((modified, name.to_owned(), path));
+    }
+    // Check oldest messages first (with deterministic filename tie-break) so the
+    // initial dispatch message is found first even on busy subagents with >32 messages.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(MAX_AGY_MESSAGES);
+
+    for (_, _, path) in candidates {
         let Some(msg) = json(&path, false) else {
             continue;
         };
-        let Some("invoke_subagent") = msg
+        let Some("invoke_subagent" | "swarm" | "run_workflow") = msg
             .pointer("/sourceMetadata/tool/toolCall/name")
             .and_then(Value::as_str)
         else {
@@ -263,6 +277,57 @@ mod tests {
                 assert!(!sub.parent_is_root);
                 assert_eq!(sub.parent.as_deref(), Some(parent_id));
             }
+        }
+    }
+
+    #[test]
+    fn agy_lineage_recognizes_swarm_and_run_workflow_past_32_messages() {
+        for tool_name in ["swarm", "run_workflow"] {
+            let tmp = TempDir::new(tool_name);
+            let child_id = format!("worker-{tool_name}");
+            let parent_id = "coord-conv";
+            let artifact_dir = tmp.0.join(&child_id);
+            let msg_dir = artifact_dir.join(".system_generated/messages");
+            fs::create_dir_all(&msg_dir).unwrap();
+
+            // Write 40 noise messages (exceeding the old `.take(32)` cap) alongside the dispatch.
+            for i in 0..40 {
+                let sys = json!({
+                    "sender": "system",
+                    "recipient": child_id,
+                    "content": format!("notice {i}")
+                });
+                fs::write(
+                    msg_dir.join(format!("m-{i:03}.json")),
+                    serde_json::to_vec(&sys).unwrap(),
+                )
+                .unwrap();
+            }
+            let dispatch = json!({
+                "sender": parent_id,
+                "recipient": child_id,
+                "sourceMetadata": {
+                    "tool": {
+                        "toolCall": { "name": tool_name },
+                        "conversationId": parent_id
+                    }
+                }
+            });
+            fs::write(
+                msg_dir.join("zzz-dispatch.json"),
+                serde_json::to_vec(&dispatch).unwrap(),
+            )
+            .unwrap();
+
+            let mut sub = actor(child_id.clone(), None, false);
+            let payload = json!({
+                "conversationId": child_id,
+                "rootConversationId": "root-conv",
+                "artifactDirectoryPath": artifact_dir,
+            });
+            assert_eq!(agy(&mut sub, &payload), Some(()), "tool {tool_name}");
+            assert!(!sub.parent_is_root);
+            assert_eq!(sub.parent.as_deref(), Some(parent_id));
         }
     }
 }

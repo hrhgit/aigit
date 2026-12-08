@@ -147,8 +147,16 @@ fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
         .ok()?;
     let first = out["events"].as_array()?.first()?;
     let seq = (first["kind"] == "opened").then(|| first["seq"].as_i64())??;
-    if state.opened.len() > 64 {
-        state.opened.clear();
+    while state.opened.len() >= 64 {
+        let Some(oldest) = state
+            .opened
+            .iter()
+            .min_by_key(|(_, seq)| **seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        state.opened.remove(&oldest);
     }
     state.opened.insert(change.to_string(), seq);
     Some(seq)

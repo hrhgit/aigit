@@ -119,12 +119,13 @@ pub(crate) fn check_session_alive(codex_home: &Path, session: &str) -> Result<()
     }
 }
 
-/// Whether the user's app-server daemon control socket exists under `$CODEX_HOME`.
+/// Whether the user's app-server daemon control socket under `$CODEX_HOME` is
+/// actually accepting connections (rejecting stale socket files left by a crash).
 pub(crate) fn app_server_socket_exists(codex_home: &Path) -> bool {
-    codex_home
+    let sock = codex_home
         .join("app-server-control")
-        .join("app-server-control.sock")
-        .exists()
+        .join("app-server-control.sock");
+    platform::local_socket_connectable(&sock, Duration::from_millis(200))
 }
 
 /// Build the argument vector for `codex queue`.
@@ -421,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn build_queue_args_adds_remote_only_when_control_socket_exists() {
+    fn build_queue_args_adds_remote_only_when_control_socket_is_live() {
         let tmp = TempDir::new("args");
         assert_eq!(
             build_queue_args(&tmp.0, "thr-42", "hello"),
@@ -430,19 +431,29 @@ mod tests {
 
         let sock_dir = tmp.0.join("app-server-control");
         fs::create_dir_all(&sock_dir).unwrap();
-        fs::write(sock_dir.join("app-server-control.sock"), "").unwrap();
+        let sock_path = sock_dir.join("app-server-control.sock");
+        // Stale regular file must NOT add `--remote unix://`.
+        fs::write(&sock_path, "").unwrap();
         assert_eq!(
             build_queue_args(&tmp.0, "thr-42", "hello"),
-            vec![
-                "queue",
-                "--thread",
-                "thr-42",
-                "--message",
-                "hello",
-                "--remote",
-                "unix://",
-            ]
+            vec!["queue", "--thread", "thr-42", "--message", "hello"]
         );
+        let _ = fs::remove_file(&sock_path);
+
+        if let Some(_guard) = platform::bind_test_local_socket(&sock_path) {
+            assert_eq!(
+                build_queue_args(&tmp.0, "thr-42", "hello"),
+                vec![
+                    "queue",
+                    "--thread",
+                    "thr-42",
+                    "--message",
+                    "hello",
+                    "--remote",
+                    "unix://",
+                ]
+            );
+        }
     }
 
     #[test]
@@ -474,16 +485,10 @@ mod tests {
         .unwrap_err();
         assert!(missing.contains("找不到 codex"), "{missing}");
 
-        // Timeout test using `sh -c "sleep 5"` (available in test environment).
-        let args = vec!["-c".to_string(), "sleep 5".to_string()];
-        let err = run_codex_queue(
-            OsStr::new("sh"),
-            &tmp.0,
-            &tmp.0,
-            &args,
-            Duration::from_millis(150),
-        )
-        .unwrap_err();
+        // Cross-platform timeout test via platform::sleep_command.
+        let (prog, args) = platform::sleep_command(5);
+        let err =
+            run_codex_queue(&prog, &tmp.0, &tmp.0, &args, Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("超时"), "{err}");
     }
 }

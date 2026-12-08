@@ -115,7 +115,7 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
 #[test]
 fn notes_after_the_session_ended_are_not_kept() {
     let scene = Scene::new("end-later", &["a"]);
-    scene.agent(&scene.repo, &["install"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     scene.git(&scene.dir("a"), &["commit", "-qam", "x two"]);

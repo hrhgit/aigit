@@ -359,13 +359,18 @@ fn nonzero_codex_exit_records_stderr_reason_and_keeps_word() {
 fn app_server_socket_adds_remote_unix_flag() {
     let scene = Scene::new("codex-wake-remote", &["a"]);
     let fake = FakeCodex::in_scene(&scene);
-    let codex_home = scene.root.join("codex-home-daemon");
+    // Keep the Unix socket path short so `app-server-control/app-server-control.sock`
+    // stays well under Linux's 108-byte SUN_LEN limit.
+    let codex_home = std::env::temp_dir().join(format!("aigit-cx-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&codex_home);
     let session = "thr-daemon-1";
     let _lock = hold_writer_lock(&codex_home, session);
 
     let sock_dir = codex_home.join("app-server-control");
     fs::create_dir_all(&sock_dir).unwrap();
-    fs::write(sock_dir.join("app-server-control.sock"), "").unwrap();
+    let sock_path = sock_dir.join("app-server-control.sock");
+    // Stale regular file at the socket path must NOT trigger `--remote unix://`.
+    fs::write(&sock_path, "").unwrap();
 
     codex_session_start(
         &scene,
@@ -379,13 +384,12 @@ fn app_server_socket_adds_remote_unix_flag() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：走 daemon"],
+        &["--key", "k0", "--todo", "--text", "aigit-test：坏 socket"],
     );
     assert_eq!(code, 0, "{told}");
-
-    let calls = fake.calls();
+    let stale_calls = fake.calls();
     assert_eq!(
-        calls,
+        stale_calls,
         vec![RecordedCall {
             codex_home: codex_home.to_string_lossy().into_owned(),
             args: vec![
@@ -393,16 +397,51 @@ fn app_server_socket_adds_remote_unix_flag() {
                 "--thread".into(),
                 session.into(),
                 "--message".into(),
-                "aigit 转交：aigit-test：走 daemon".into(),
-                "--remote".into(),
-                "unix://".into(),
+                "aigit 转交：aigit-test：坏 socket".into(),
             ],
         }]
     );
-    let st = scene.agent_status("a");
-    assert_eq!(st["woken"]["ok"], true, "{st}");
-    assert!(st["idle"].is_null(), "{st}");
-    assert_eq!(st["held"], json!([]), "{st}");
+
+    // Live listening Unix socket DOES trigger `--remote unix://`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixListener;
+        let _ = fs::remove_file(&sock_path);
+        let _listener = UnixListener::bind(&sock_path).expect("bind live control socket");
+        let _ = fs::remove_file(&fake.log_path);
+        assert_eq!(codex_stop(&scene, "a", session, None), Value::Null);
+
+        let (code, told) = tell_with_fake_codex(
+            &scene,
+            &fake,
+            "a",
+            &["--key", "k1", "--todo", "--text", "aigit-test：走 daemon"],
+        );
+        assert_eq!(code, 0, "{told}");
+
+        let calls = fake.calls();
+        assert_eq!(
+            calls,
+            vec![RecordedCall {
+                codex_home: codex_home.to_string_lossy().into_owned(),
+                args: vec![
+                    "queue".into(),
+                    "--thread".into(),
+                    session.into(),
+                    "--message".into(),
+                    "aigit 转交：aigit-test：走 daemon".into(),
+                    "--remote".into(),
+                    "unix://".into(),
+                ],
+            }]
+        );
+        let st = scene.agent_status("a");
+        assert_eq!(st["woken"]["ok"], true, "{st}");
+        assert!(st["idle"].is_null(), "{st}");
+        assert_eq!(st["held"], json!([]), "{st}");
+    }
+    drop(_lock);
+    let _ = fs::remove_dir_all(&codex_home);
 }
 
 #[test]

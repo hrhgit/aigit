@@ -29,10 +29,28 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     // Directories the event reader marked: work out what waits there from how
     // they are now on an in-memory copy so `status` stays read-only and leaves
     // `stirred` intact for the next hook (which also updates `state.head`).
+    // Refresh in parallel when several dirs are stirred so `aigit status` stays
+    // well within its plugin status timeout.
     let mut states = state::all(&data);
-    for s in &mut states {
-        if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
-            refresh_stirred(s);
+    let stirred_count = states
+        .iter()
+        .filter(|s| s.stirred.is_some() && Path::new(&s.dir).is_dir())
+        .count();
+    if stirred_count > 1 {
+        std::thread::scope(|scope| {
+            for s in &mut states {
+                if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
+                    scope.spawn(move || {
+                        refresh_stirred(s);
+                    });
+                }
+            }
+        });
+    } else {
+        for s in &mut states {
+            if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
+                refresh_stirred(s);
+            }
         }
     }
     let prints = footprint::of_all(&place, &states);
@@ -116,12 +134,14 @@ fn alarms(s: &DirState, held: &[Value], config: &Config) -> Vec<Value> {
         );
     }
     // Notes wait for the agent to come near their files, however long:
-    // only todos count.
+    // only todos count. Deleted worktrees cannot be refreshed, so ignore any
+    // stale `stirred` stamp on missing dirs rather than emitting phantom alarms.
+    let dir_stirred = Path::new(&s.dir).is_dir().then_some(s.stirred).flatten();
     let oldest = held
         .iter()
         .filter(|p| p["todo"] == true)
         .filter_map(|p| p["since"].as_u64())
-        .chain(s.stirred)
+        .chain(dir_stirred)
         .min();
     let t = now();
     if let Some(since) = oldest

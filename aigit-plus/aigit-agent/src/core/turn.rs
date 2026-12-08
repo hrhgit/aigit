@@ -10,11 +10,12 @@ use super::look::Look;
 use super::premise::Wait;
 use super::record;
 use super::run::{MAIN_REF, git, now};
-use super::state::{DirState, Locked};
+use super::state::{self, DirState, Locked};
 use super::timing::{self, Landing};
 use super::word::{MAIN, agent_of, mains};
 use crate::contract::Reply;
-use std::time::Duration;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 pub fn turn_end(call: &Call, mut locked: Locked) -> Reply {
     if call.event.subagent.is_some() {
@@ -131,6 +132,13 @@ fn main_after_landing(call: &Call, state: &mut DirState) {
     }
 }
 
+/// Snapshot of a state file's size and modification time so `wait_confirmed`
+/// can detect external `tell` updates without rewriting or relocking 10x/sec.
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
 /// Todos to hand over now that wait for their teller (see `premise.rs`):
 /// the end of the turn waits for that (letting go of the lock meanwhile),
 /// at most until their wait is over and at most `confirmWait` seconds. So
@@ -147,22 +155,46 @@ fn wait_confirmed(call: &Call, mut locked: Locked, wait: Wait) -> Option<Locked>
         return Some(locked);
     }
     let until = now().saturating_add(wait.confirm);
+    let data = call.place.data();
+    let dir = locked.state.dir.clone();
+    let state_path = locked.path().to_path_buf();
+
+    // Visit every pending todo once to initialize `stale_since` before releasing the lock.
+    let mut saved_initial = false;
     loop {
         let at = now();
-        if at >= until {
+        let pending = locked.state.unsaid_todos(mains);
+        let mut dirty = false;
+        let mut any_unconfirmed = false;
+        for i in pending {
+            let had_stale = locked.state.words[i].stale_since.is_some();
+            if locked.state.unconfirmed(i, wait, at) {
+                any_unconfirmed = true;
+            }
+            if !had_stale && locked.state.words[i].stale_since.is_some() {
+                dirty = true;
+            }
+        }
+        if !any_unconfirmed || at >= until {
             return Some(locked);
         }
-        let state = &mut locked.state;
-        let pending = state.unsaid_todos(mains);
-        // Visit every pending todo without short-circuiting so each initializes
-        // its `stale_since` timer before `hand_over`.
-        if !pending
-            .into_iter()
-            .fold(false, |any, i| state.unconfirmed(i, wait, at) | any)
-        {
-            return Some(locked);
+        if dirty || !saved_initial {
+            let _ = locked.save(false);
+            saved_initial = true;
         }
-        let nap = || std::thread::sleep(Duration::from_millis(100));
-        locked = locked.pause(&call.place.data(), nap).ok()?;
+        // Release the lock without rewriting unchanged state on disk.
+        let last_stamp = file_stamp(&state_path);
+        drop(locked);
+
+        let recheck_at = Instant::now() + Duration::from_millis(500);
+        let mut step = Duration::from_millis(50);
+        while now() < until && Instant::now() < recheck_at {
+            std::thread::sleep(step);
+            if file_stamp(&state_path) != last_stamp {
+                break;
+            }
+            step = (step * 2).min(Duration::from_millis(200));
+        }
+        locked = state::lock(&data, &dir).ok()?;
     }
 }

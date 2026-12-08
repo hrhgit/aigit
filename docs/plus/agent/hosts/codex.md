@@ -105,14 +105,14 @@
 - **怎么做的**：
   - 主 agent 触发 hook 时，通过 `wake_address` 从载荷 `transcript_path`（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-….jsonl`）反推出 `sessions` 的上一级作为 `$CODEX_HOME`；取不到时在叫醒时依次退回环境变量 `CODEX_HOME` 和 `$HOME/.codex`。
   - 排队前先用 `File::try_lock_shared` 检查 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：只有返回 `WouldBlock`（活着的 TUI 独占持锁）才算会话活着；锁文件不存在或未被占用说明会话已退出，直接记失败、不排队（避免消息留在库里，等用户下次 `codex resume` 时过时执行）。
-  - 确认活着后，带上 `CODEX_HOME` 运行 `PATH` 上的 `codex queue --thread <session_id> --message <text>`（不加 `--resume`、`-c`、`-m`）；若 `$CODEX_HOME/app-server-control/app-server-control.sock` 存在（用户自己开着 app-server daemon），额外加上 `--remote unix://`。
+  - 确认活着后，带上 `CODEX_HOME` 运行 `PATH` 上的 `codex queue --thread <session_id> --message <text>`（不加 `--resume`、`-c`、`-m`）；若 `$CODEX_HOME/app-server-control/app-server-control.sock` 探测可连接（用户自己开着活着的 app-server daemon，而非崩溃残留的坏文件），额外加上 `--remote unix://`。
   - 命令设 10 秒超时；超时杀掉子进程，非零退出码时截取 stderr 前一两行记入 `aigit agent status` 的 `woken.why`，话原样留着。
 - **用户要做什么**：什么都不用做。照常启动 `codex` 即可，不用单独开 daemon，也不用传口令（`aigit agent wake-token` 对 Codex 无须使用）。
 - **局限**：
   - 依赖实验性的 `codex queue` 命令，后续版本可能变动；失败时不影响 hook 与 `tell`，话照旧留到下一轮。
   - 活着的 TUI 按轮询取走队列消息，约有 **5 秒**延迟（闲着就开新一轮，忙就排到本轮结束后，不插话）。
   - 在 TUI 里切换到别的线程后，旧线程若仍持锁，排给旧线程的消息会在后台跑起来。
-  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），目前核心只在 `settled == Some(true)` 时设置空闲标记，见下方第 3 项。
+  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），核心会将其记为“不确定的闲着”（`idle_unsure`）；因为 Codex 适配器标明 `wake_checks_idle`（`codex queue` 不会打断进行中的回合），此时仍会正常唤醒，仅不以 `Stop` 触发回合结束落地（见下方第 3 项与 `../wake.md`）。
   - 桌面端与 VS Code 扩展下 `codex queue` 唤醒未做真机实测。
 
 ---
@@ -137,34 +137,4 @@
 4. **`PreToolUse` 返回 `additionalContext` 尚未经真模型会话实测**：`codex-cli 0.173.0` 的文档与 `hooks/list`（带有 `additionalContextLimit`）均表明支持 `PreToolUse` 附带 `additionalContext`，但旧版 Codex 曾有 #19385 拒绝该字段。目前 `can_reply(BeforeTool, Context)` 返回 `true` 并按 `hookSpecificOutput` 渲染；如在真实 `0.173.0` 会话里发现被拒，只要把 `can_reply(BeforeTool, Context)` 改为 `false`，核心就会自动退回在 `PostToolUse` 送达。
 5. **桌面端、VS Code 扩展的插件/hook 与叫醒未做真机实测**：本环境无法启动 GUI 前端，桌面端 `trusted_hash` 写入、VS Code 内嵌版本以及这两个前端下的 `codex queue` 唤醒均来自文档线索，需在真机验证（交互式 TUI 下的 `codex queue` 已在 `0.173.0` 实测并接入）。
 6. **插件安装、列表和状态检查未统一接入（还留着）**：README 和离线测试覆盖了 Codex 的安装、列表、卸载与 `hooks/list` 校验命令，但适配器没有提供统一的 `aigit-agent` 子命令来执行这些检查。需要外部插件安装流程或后续独立管理命令承接。
-7. **共用约定建议（已解决）**：`Host::can_reply` 现接收 `&HookEvent`，Codex `Interrupt` 映射为不可续行的 `TurnEnd`；`HookEvent::session_source()` 提供启动原因读取方法；`HookEvent.subagent` 保存宿主能提供的子 agent 身份。Codex 插件的人工信任仍是第 1 项。
-
----
-
-## 第一轮改动与验证（合并前）
-
-### 改动文件
-
-- `aigit-plus/aigit-agent/src/hosts/codex.rs`：实现 `Host` trait（`parse`、`can_reply`、`render`）。
-- `aigit-plus/aigit-agent/hosts/codex/.agents/plugins/marketplace.json`：Codex 本地插件市场索引。
-- `aigit-plus/aigit-agent/hosts/codex/.codex-plugin/plugin.json`：Codex 插件清单。
-- `aigit-plus/aigit-agent/hosts/codex/hooks/hooks.json`：第一轮登记 5 条 hook，包含 `SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`；第二轮再加入 `Interrupt` 和 `SessionEnd`，当前共 7 条。
-- `aigit-plus/aigit-agent/hosts/codex/README.md`：安装、信任、确认、卸载和各前端生效说明。
-- `aigit-plus/aigit-agent/tests/codex_{events,tools,reply,e2e}.rs`：单元测试、端到端二进制测试、以及基于临时 `HOME` 的 `codex-cli 0.173.0` 离线插件安装/校验/卸载测试。
-- `docs/plus/agent/hosts/codex.md`：本记录。
-
-### 验证命令与结果
-
-在 `PATH=$HOME/.cargo/bin:$PATH CARGO_TARGET_DIR=/dev/shm/aigit-agent-ws/target-codex TMPDIR=/dev/shm/aigit-agent-ws/tmp-codex CARGO_BUILD_JOBS=4` 环境下执行：
-
-1. `cargo test -p aigit-agent --test codex`：8 个测试全部通过（覆盖全部 hook 解析、全部 `(Moment, Reply)` 的 `can_reply` 与 `render`、`aigit-agent` 二进制端到端 `AIGIT_AGENT_LOG` / `AIGIT_AGENT_REPLY` 测试，以及基于临时 `HOME`/`CODEX_HOME` 的 `codex-cli 0.173.0` 离线插件安装、`app-server` `hooks/list` 无错无警告校验与卸载）。
-2. `cargo clippy -p aigit-agent --all-targets -- -D warnings`：通过，0 警告 0 错误。
-3. `cargo fmt -p aigit-agent -- --check`：通过，无格式差异。
-4. 在临时 `HOME` / `CODEX_HOME` 下逐条验证 `hosts/codex/README.md` 中的安装、查看与卸载命令（`codex plugin marketplace add ./aigit-plus/aigit-agent/hosts/codex`、`codex plugin add aigit-agent@aigit`、`codex plugin marketplace list`、`codex plugin list --json`、`codex plugin remove aigit-agent@aigit`、`codex plugin marketplace remove aigit`）：全部退出码 0（注：本地相对路径必须以 `./` 开头，否则 Codex 会按 `owner/repo` 语法报错）。
-5. 额外离线实测：在临时 `CODEX_HOME/config.toml` 写入 `[hooks.state."<key>"]` 与 `currentHash` 第一段后，`hooks/list` 的 `trustStatus` 由 `untrusted` 变为 `trusted`，验证了插件 hook 的哈希信任机制。
-
-## 第二轮改动
-
-- 插件现在登记 `SessionEnd` 和 `Interrupt`。`Interrupt` 映射为不可续行的 `TurnEnd`，`Stop` 可续行。第二轮当时将 `settled` 映射为布尔值，普通 Stop 固定为 `false`，本轮已改为三档。
-- 解析可选的 `agent_id` / `agent_type`，并共用 Codex 与 dsh 的 `apply_patch` 路径解析。
-- 新增旧版事件日志反序列化覆盖，检查新增字段的默认值。当前插件能力、手工信任要求和未解决的后台状态限制见本目录的 [适配对照](README.md)。
+7. **共用约定建议（已解决）**：`Host::can_reply` 现接收 `&HookEvent`，Codex `Interrupt` 映射为不可续行的 `TurnEnd`；`HookEvent::session_source()` 提供启动原因读取方法；`HookEvent.subagent` 保存宿主能提供的子 agent 身份。Codex 插件的人工信任仍是第 1 项。当前四家对比见本目录的 [适配对照](README.md)。

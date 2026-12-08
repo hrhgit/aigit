@@ -41,7 +41,7 @@
 
 ### 2. `hosts/dsh/` 与 `aigit-agent hook dsh <hook>` 的 JSON 协议
 
-TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地默认超时 30s），在 `stdin` 写入单行 JSON：
+TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地与确认默认超时 60s），在 `stdin` 写入单行 JSON：
 
 - 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）、`aigit_wake`（本机叫醒入口的 `{"port", "token"}`，入口未开时不带）。
 - `session-start`：附带 `source`（`"startup"` | `"resume"` | `"compact"` | `"clear"`）。
@@ -133,37 +133,4 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 6. **桌面端 GUI 与独立 IDE 扩展缺少本机实物验证（保留）**：当前依据 dsh 源码与 ACP 接口记录前端差异，未安装 Electron 客户端或运行真实 agent 会话。
 7. **同一 `TurnEnd` 的回复能力差异（已解决）**：`Host::can_reply` 接收 `&HookEvent`；`agent/turn-stopping` 可续行，事后 `turn/end` 不可续行。
 8. **子 agent 工具调用身份（已解决）**：新增 `HookEvent.subagent`；dsh bridge 从 session header 的 `origin`、`agentPreset` 和 session id 提供子 agent 信息。
-9. **SessionEnd 事件（已接入，语义有边界）**：bridge 转发 `session/disposed`，adapter 记录 `SessionEnd`。该事件会用于 session 释放，也可能伴随回滚或移除，不能单独等同于用户正常关闭会话。
-
----
-
-## 第一轮改动与验证（合并前）
-
-### 改动与新增文件
-
-- 修改 `aigit-plus/aigit-agent/src/hosts/dsh.rs`：实现 `Dsh` 的 `Host` trait（`name`、`parse`、`can_reply`、`render`），覆盖初版六个 `Moment`、工具路径提取（`write`、`edit`、`str_replace_editor`、`apply_patch`、只读工具与 shell / 未知工具区分）、一次性与持久 `bash`/`pwsh` 结果判定及 `settled` / `continued` 计算，未新增任何 crate 依赖。
-- 新增 `aigit-plus/aigit-agent/hosts/dsh/`：
-  - `package.json`、`cordis.patch.yml`：`dsh` 原生 bundle 清单与 Cordis 插件挂载补丁。
-  - `src/index.ts`、`tsconfig.json`、`lib/index.js`、`lib/index.d.ts`：Cordis 事件桥接实现与预编译 ESM 产物（避免 Node 24 拒绝在 `node_modules` 内直接剥离 TS 类型及 pnpm 11 拦截 `prepare` 脚本）。
-  - `README.md`：安装、离线确认、卸载命令及各前端生效情况说明。
-- 新增 `aigit-plus/aigit-agent/tests/dsh_{events,tools,reply,e2e}.rs`：覆盖全部 hook 样例的 `parse` 单元测试、`Moment × Reply` 全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试、真实 Node 运行 `hosts/dsh` 驱动 `aigit-agent` 的端到端测试，以及在临时 `HOME`/`DSH_HOME` 下调用 `dsh plugin add`、`--dump-config`、`--dump-config-schema`、`dsh plugin remove` 的离线插件包校验测试。
-- 新增 `docs/plus/agent/hosts/dsh/README.md`：本记录文档。
-
-### 验证命令与结果
-
-均使用临时目录 `/dev/shm/aigit-agent-ws/tmp-dsh` 隔离 `HOME` / `DSH_HOME` / `TMPDIR`，未触碰真实用户配置，未发起任何模型调用：
-
-1. TypeScript 严格类型检查与编译：
-   `/dev/shm/aigit-agent-ws/tmp-dsh/tscheck/node_modules/.bin/tsc --noEmit -p aigit-plus/aigit-agent/hosts/dsh/tsconfig.json --typeRoots /usr/local/node/lib/node_modules/@deepseek-ai/dsh/node_modules/@types --types node` → 退出码 0，0 错误。
-2. Rust 单元、端到端与离线插件包校验测试：
-   `cargo test -p aigit-agent --test dsh` → 10 个测试全部通过（含 `e2e_aigit_agent_binary_logs_event_and_renders_reply`、`e2e_dsh_js_plugin_drives_aigit_agent_binary`、`verify_dsh_plugin_package_offline_with_temp_home`）。
-3. Clippy 静态检查：
-   `cargo clippy -p aigit-agent --all-targets -- -D warnings` → 退出码 0，0 警告。
-4. 格式检查：
-   `cargo fmt -p aigit-agent -- --check` → 退出码 0，无格式差异。
-
-## 第二轮改动
-
-- bridge 转发 `session/disposed`，adapter 记为 `SessionEnd`。端到端测试覆盖该生命周期事件，也验证子 agent session header 转换为 `HookEvent.subagent`。
-- `agent/turn-stopping` 可以带回 `Continue`，事后的 `turn/end` 不可续行。后台任务或子 agent 查询失败、缺失时传 `null`，`settled` 只在原因完成且活动计数明确为零时才为 `Some(true)`；已知未完成时为 `Some(false)`，其余为 `None`。
-- Codex 与 dsh 共用补丁路径解析。持久 shell、PTY、PTC 直接文件操作与补丁部分提交的剩余限制见上级目录的 [适配对照](../README.md)。
+9. **SessionEnd 事件（已接入，语义有边界）**：bridge 转发 `session/disposed`，adapter 记录 `SessionEnd`。该事件会用于 session 释放，也可能伴随回滚或移除，不能单独等同于用户正常关闭会话。四家完整对照见上级目录的 [适配对照](../README.md)。

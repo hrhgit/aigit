@@ -16,7 +16,6 @@ use super::turn;
 use super::word::agent_of;
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
-use crate::hosts;
 use std::path::PathBuf;
 
 /// One hook call in one work directory.
@@ -51,7 +50,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             return Reply::Nothing;
         }
     };
-    seen(&mut locked.state, event);
+    seen(&mut locked.state, host, event);
     call.aigit.set_agent(agent_env(host, event, &locked.state));
     let reply = match event.moment {
         Moment::SessionStart => session_start(&call, &mut locked.state),
@@ -128,7 +127,7 @@ fn agent_env(host: &dyn Host, event: &HookEvent, state: &DirState) -> Option<Str
 
 /// Note which session works here, whether it has ended, and who is above
 /// a subagent. Only the main agent's session counts as the session.
-fn seen(state: &mut DirState, event: &HookEvent) {
+fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
     state.last_hook = now();
     state.host = Some(event.host.clone());
     state.idle = None;
@@ -149,7 +148,7 @@ fn seen(state: &mut DirState, event: &HookEvent) {
         state.new_session();
         state.wake_to = None;
     }
-    if let Some(to) = hosts::by_name(&event.host).and_then(|h| h.wake_address(event)) {
+    if let Some(to) = host.wake_address(event) {
         state.wake_to = Some(to);
     }
     state.session_ended = None;

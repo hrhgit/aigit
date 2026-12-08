@@ -1,7 +1,8 @@
 //! `on-event`: aigit hands over new events. They only say "worth a look":
 //! the directories they concern are marked (`stirred`), and the next hook
 //! there (or `aigit agent status`) asks aigit how things are now. Marking
-//! is written to the disk before the batch is acknowledged.
+//! is written to the disk before the batch is acknowledged, and idle sessions
+//! are woken afterward without holding directory state locks across I/O.
 
 use super::look::strings;
 use super::run::{Aigit, now};
@@ -40,20 +41,32 @@ pub fn on_event() -> i32 {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let data = std::env::var_os("AIGIT_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.join("aigit"));
+
+    // Clean up deleted worktrees before marking so removed dirs never get stamped
+    // `stirred` or emit permanent phantom `waiting` alarms.
+    prune_missing(&data);
+
     let everyone = events.iter().any(|e| e["kind"] == "main_advanced");
     let changes: BTreeSet<String> = events
         .iter()
         .filter_map(|e| e["change"].as_str().map(str::to_string))
         .collect();
     let dirs = concerned(&data, &cwd, everyone, &changes);
+    let mut wake_dirs = Vec::new();
     for dir in dirs {
+        if !Path::new(&dir).is_dir() {
+            continue;
+        }
         let Ok(mut locked) = state::lock(&data, &dir) else {
             return 1;
         };
         locked.state.stirred.get_or_insert(now());
-        wake::ring_locked(&data, &mut locked.state);
+        if wake::may_wake(&locked.state) {
+            wake_dirs.push(dir);
+        }
         if locked.save(true).is_err() {
             return 1;
         }
@@ -65,7 +78,57 @@ pub fn on_event() -> i32 {
             return 1;
         }
     }
+    // Wake idle sessions after all durable marks & dropped notes are persisted,
+    // outside directory locks and in parallel so slow hosts cannot starve other dirs
+    // or breach `aigit.eventTimeout`.
+    wake_all(&data, &wake_dirs);
     0
+}
+
+fn wake_all(data: &Path, dirs: &[String]) {
+    match dirs {
+        [] => {}
+        [one] => {
+            if let Err(e) = wake::ring_dir(data, one) {
+                eprintln!("aigit-agent: {e}");
+            }
+        }
+        many => {
+            std::thread::scope(|scope| {
+                for dir in many {
+                    scope.spawn(move || {
+                        if let Err(e) = wake::ring_dir(data, dir) {
+                            eprintln!("aigit-agent: {e}");
+                        }
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// Remove stale state files for deleted worktrees that have no pending todos
+/// or active alarms; clear any stale `stirred` flag on deleted dirs that still
+/// hold unresolved work so they never trigger phantom `waiting` alarms.
+fn prune_missing(data: &Path) {
+    for s in state::all(data) {
+        if Path::new(&s.dir).is_dir() {
+            continue;
+        }
+        let Ok(mut locked) = state::lock(data, &s.dir) else {
+            continue;
+        };
+        if Path::new(&locked.state.dir).is_dir() {
+            continue;
+        }
+        let has_unfinished = locked.state.words.iter().any(|w| w.todo && !w.done())
+            || !locked.state.alarms.is_empty();
+        if !has_unfinished {
+            let _ = locked.remove(data);
+        } else if locked.state.stirred.take().is_some() {
+            let _ = locked.save(true);
+        }
+    }
 }
 
 /// Main was put back with git and the directory of a change took in what
@@ -92,9 +155,12 @@ fn tell_dropped(data: &Path, cwd: &Path, carrier: &Value) -> Result<(), String> 
     Ok(())
 }
 
-/// Directories with an agent's state that the events concern.
+/// Existing directories with an agent's state that the events concern.
 fn concerned(data: &Path, cwd: &Path, everyone: bool, changes: &BTreeSet<String>) -> Vec<String> {
-    let known = state::all(data);
+    let known: Vec<state::DirState> = state::all(data)
+        .into_iter()
+        .filter(|s| Path::new(&s.dir).is_dir())
+        .collect();
     if everyone {
         return known.into_iter().map(|s| s.dir).collect();
     }

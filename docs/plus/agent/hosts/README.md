@@ -56,7 +56,7 @@
 | 宿主 | 安装与启用 |
 |---|---|
 | Claude Code | 由用户运行插件安装命令或在插件界面安装。本包没有 marketplace 声明的安装命令，未发现 Codex 式逐条 hook 信任状态。桌面端与 IDE 仍需能在进程 `PATH` 中找到 `aigit-agent`。 |
-| Codex | 安装后 7 条插件 hook 初始为 `untrusted`，交互使用时必须在 `/hooks` 或桌面端 Settings -> Hooks 审阅并信任。非交互 `codex exec` 可显式传 `--dangerously-bypass-hook-trust`。 |
+| Codex | 安装后 8 条插件 hook 初始为 `untrusted`，交互使用时必须在 `/hooks` 或桌面端 Settings -> Hooks 审阅并信任。非交互 `codex exec` 可显式传 `--dangerously-bypass-hook-trust`。 |
 | agy | 通过 `agy plugin install` 安装并启用，未发现单独的 hook 信任步骤。工具放行仍交给宿主默认权限策略。 |
 | dsh | 每个 profile 通过 `dsh plugin --profile <name> add` 安装。桌面端是受管理的 profile，需通过桌面端插件管理或桌面运行时启用。 |
 
@@ -77,7 +77,7 @@
 2. **旧版 agy 的后台任务和子会话识别**：部分旧安装的 PostToolUse 可能缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
 3. **验证范围**：下表的实测均为临时 git 仓库中的 CLI 会话，不含 GUI。dsh headless 在请求模型前报缺凭据，不能把桥接测试当成真实子会话。
 
-4. **闲置会话的外部唤醒**：`agy` 已接入（需启动时传 `ANTIGRAVITY_SERVER_CSRF_TOKEN`，细节和局限见 `../wake.md`）；Claude 跨会话消息体协议未公开，dsh Web / Desktop 需要进程内令牌，Codex `queue --resume` 尚未接入核心且可能与活动 TUI 的线程锁冲突。
+4. **闲置会话的外部唤醒（四家均已接入，各自仍有宿主侧局限）**：`agy` 需启动时传 `ANTIGRAVITY_SERVER_CSRF_TOKEN`（见 `../wake.md`）；Claude 跨会话消息第二行格式未公开且仅限 Unix（见 `claude.md`）；Codex 依赖实验性的 `codex queue` 且 TUI 轮询约有 5 秒延迟（见 `codex.md`）；dsh 仅在桥接常驻进程存活时可用，`headless` 单轮结束即退出（见 `dsh/wake.md`）。失败时均退回等下一次 hook 送达。
 5. **部分工具结果只能保留未知值**：Codex 纯文本 PostToolUse、agy 旧版退出状态、dsh 持久 shell 与交互式 PTY 无法总是给出 `tool.ok`。这些情况继续返回 `None`，由核心依据工作区快照和后续事件判断。
 6. **dsh 会话释放事件语义**：`session/disposed` 可能伴随回滚或移除。当前映射到 `SessionEnd` 用于观察，核心不应仅凭它认定用户主动结束会话。
 7. **dsh PTC 直接文件操作与补丁部分提交**：`run_code` 内直接调用 Node `fs` 的路径不可静态预知，`apply_patch` 中途失败也可能部分写盘。当前由后续工作区快照校准。

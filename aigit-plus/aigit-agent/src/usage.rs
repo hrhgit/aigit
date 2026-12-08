@@ -15,8 +15,8 @@ pub fn text(command: Option<&str>) -> String {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录"
         }
         Some("wake-token") => "用法：aigit agent wake-token [--json]：打印叫醒用的令牌，没有就新建",
-        Some("install") => "用法：aigit agent install：登记到 aigit.onEvent",
-        Some("uninstall") => "用法：aigit agent uninstall：从 aigit.onEvent 撤掉登记",
+        Some("install") => "用法：aigit agent install [--json]：登记到 aigit.onEvent",
+        Some("uninstall") => "用法：aigit agent uninstall [--json]：从 aigit.onEvent 撤掉登记",
         Some("on-event") => "aigit-agent on-event：由 aigit 调用，标准输入一行一个事件",
         _ => {
             "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | wake-token | install | uninstall | on-event"

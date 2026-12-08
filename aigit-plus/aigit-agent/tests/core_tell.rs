@@ -426,14 +426,14 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("1 条话没送"), "{text}");
 
-    // install / uninstall output `changed`.
-    let r1 = scene.agent(&scene.repo, &["install"]);
+    // install / uninstall output `changed` under `--json`.
+    let r1 = scene.agent(&scene.repo, &["install", "--json"]);
     assert_eq!(r1, json!({"ok": true, "installed": true, "changed": true}));
-    let r2 = scene.agent(&scene.repo, &["install"]);
+    let r2 = scene.agent(&scene.repo, &["install", "--json"]);
     assert_eq!(r2, json!({"ok": true, "installed": true, "changed": false}));
-    let r3 = scene.agent(&scene.repo, &["uninstall"]);
+    let r3 = scene.agent(&scene.repo, &["uninstall", "--json"]);
     assert_eq!(r3, json!({"ok": true, "installed": false, "changed": true}));
-    let r4 = scene.agent(&scene.repo, &["uninstall"]);
+    let r4 = scene.agent(&scene.repo, &["uninstall", "--json"]);
     assert_eq!(
         r4,
         json!({"ok": true, "installed": false, "changed": false})

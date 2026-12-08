@@ -17,11 +17,13 @@
 
 use super::run::now;
 use super::word::Word;
+use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The format of the files. A file of another format is read as lost.
@@ -204,14 +206,32 @@ pub fn key(dir: &str) -> String {
     format!("{hash:016x}")
 }
 
+/// Unique temp filename in the same directory as `path`, avoiding fixed `.new`
+/// collisions with lockless readers on Windows and concurrent writers.
+pub fn temp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".into());
+    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
+}
+
 /// One directory's state, with its lock held until this is dropped.
 pub struct Locked {
     _lock: File,
+    lock_path: PathBuf,
     path: PathBuf,
     pub state: DirState,
 }
 
 impl Locked {
+    /// Path to the state JSON file on disk.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Write the state back. `durable`: wait for the disk, for what is
     /// about to be told as done to someone outside.
     pub fn save(&self, durable: bool) -> Result<(), String> {
@@ -226,6 +246,43 @@ impl Locked {
         drop(self);
         meanwhile();
         lock(data, &dir)
+    }
+
+    /// Remove a deleted worktree's state file, read log, and best-effort lock files.
+    pub fn remove(self, data: &Path) -> Result<(), String> {
+        let key = key(&self.state.dir);
+        if let Err(e) = fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("没能删 {}：{e}", self.path.display()));
+        }
+        let read_log = home(data).join("reads").join(format!("{key}.log"));
+        let _ = fs::remove_file(read_log);
+        let lock_path = self.lock_path.clone();
+        let wake_lock = home(data).join("dirs").join(format!("{key}.wake.lock"));
+        drop(self);
+        let _ = fs::remove_file(lock_path);
+        let _ = fs::remove_file(wake_lock);
+        Ok(())
+    }
+}
+
+/// Take a non-blocking per-directory wake lock so concurrent `tell`/`on-event`
+/// callers do not send duplicate wakes while `<key>.lock` is released during I/O.
+pub fn try_lock_wake(data: &Path, dir: &str) -> Result<Option<File>, String> {
+    let dirs = home(data).join("dirs");
+    fs::create_dir_all(&dirs).map_err(|e| format!("没能建目录 {}：{e}", dirs.display()))?;
+    let lock_path = dirs.join(format!("{}.wake.lock", key(dir)));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("没能打开 {}：{e}", lock_path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(format!("没能锁上 {}：{e}", lock_path.display())),
     }
 }
 
@@ -255,6 +312,7 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     let state = read(&path, dir);
     Ok(Locked {
         _lock: lock,
+        lock_path,
         path,
         state,
     })
@@ -285,13 +343,21 @@ fn read(path: &Path, dir: &str) -> DirState {
 
 fn write_atomic(path: &Path, state: &DirState, durable: bool) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.new");
-    let mut file = File::create(&tmp).map_err(|e| format!("没能写 {}：{e}", tmp.display()))?;
-    file.write_all(&text)
-        .and_then(|()| if durable { file.sync_all() } else { Ok(()) })
+    let tmp = temp_path(path);
+    let mut file = platform::create_private_file(&tmp)
         .map_err(|e| format!("没能写 {}：{e}", tmp.display()))?;
+    let write_res = file
+        .write_all(&text)
+        .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| format!("没能写 {}：{e}", path.display()))?;
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("没能写 {}：{e}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("没能写 {}：{e}", path.display()));
+    }
     if durable && let Some(parent) = path.parent() {
         // Where directories cannot be opened this way the rename is as
         // durable as the system makes it.

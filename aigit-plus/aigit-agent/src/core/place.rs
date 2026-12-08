@@ -1,7 +1,8 @@
 //! Where a hook runs: the work directory, the repository's data directory,
 //! and what kind of place (directory, code / test / doc) a file is in.
 
-use super::run::git;
+use super::run::{MAIN_REF, git};
+use crate::platform;
 use std::path::{Component, Path, PathBuf};
 
 /// A work directory of a repository that has an aigit center.
@@ -13,6 +14,8 @@ pub struct Place {
     pub cwd: PathBuf,
     /// The repository's git common directory.
     pub common: PathBuf,
+    /// The center's data directory (`AIGIT_DIR` if set, else `<common>/aigit`).
+    data_dir: PathBuf,
 }
 
 impl Place {
@@ -40,13 +43,12 @@ impl Place {
                 (PathBuf::from(lines.next()?), PathBuf::from(lines.next()?))
             }
         };
-        if !common.join("aigit").join("state.db").is_file() {
-            return None;
-        }
+        let data_dir = resolve_data(&common)?;
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
             common,
+            data_dir,
         })
     }
 
@@ -73,9 +75,10 @@ impl Place {
         .ok()?;
         let mut lines = out.lines();
         let common = PathBuf::from(lines.next()?);
-        if lines.next()? != "true" || !common.join("aigit").join("state.db").is_file() {
+        if lines.next()? != "true" {
             return None;
         }
+        let data_dir = resolve_data(&common)?;
         let main_tree = common
             .parent()
             .filter(|top| common.file_name().is_some_and(|n| n == ".git") && top.is_dir());
@@ -84,12 +87,13 @@ impl Place {
             root,
             cwd: cwd.to_path_buf(),
             common,
+            data_dir,
         })
     }
 
-    /// The center's data directory (`.git/aigit`).
+    /// The center's data directory (`AIGIT_DIR` or `.git/aigit`).
     pub fn data(&self) -> PathBuf {
-        self.common.join("aigit")
+        self.data_dir.clone()
     }
 
     /// An absolute form of a path the host gave (absolute, or relative to
@@ -149,13 +153,12 @@ fn find(cwd: &Path) -> Found {
     {
         return Found::AskGit;
     }
-    let Ok(start) = cwd.canonicalize() else {
+    let Ok(raw_start) = cwd.canonicalize() else {
         return Found::AskGit;
     };
-    // A form git does not print (`\\?\` on Windows).
-    if start.to_string_lossy().starts_with(r"\\") {
+    let Some(start) = platform::git_printed_path(&raw_start) else {
         return Found::AskGit;
-    }
+    };
     for dir in start.ancestors() {
         let dot = dir.join(".git");
         let gitdir = match dot.symlink_metadata() {
@@ -193,6 +196,7 @@ fn here(dir: &Path, gitdir: &Path) -> Option<Found> {
         Err(_) => return None,
     };
     let common = common.canonicalize().ok()?;
+    let common = platform::git_printed_path(&common)?;
     // The work tree set to be somewhere else (`core.worktree`).
     let config = std::fs::read_to_string(common.join("config")).ok()?;
     let moved = config.lines().any(|line| {
@@ -203,6 +207,39 @@ fn here(dir: &Path, gitdir: &Path) -> Option<Found> {
         return None;
     }
     Some(Found::Here(dir.to_path_buf(), common))
+}
+
+/// Resolve the aigit data directory without probing kernel-internal SQLite files:
+/// honor `AIGIT_DIR` when explicitly set and present, otherwise check the public
+/// data directory (`<common>/aigit`) and public center markers (`hooks/` or
+/// `refs/aigit/main`).
+fn resolve_data(common: &Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("AIGIT_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_dir);
+        return path.is_dir().then_some(path);
+    }
+    let path = common.join("aigit");
+    if !path.is_dir() {
+        return None;
+    }
+    if path.join("hooks").is_dir() || has_main_ref(common) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn has_main_ref(common: &Path) -> bool {
+    if common.join(MAIN_REF).is_file() {
+        return true;
+    }
+    std::fs::read_to_string(common.join("packed-refs")).is_ok_and(|text| {
+        text.lines().any(|line| {
+            !line.starts_with('#')
+                && !line.starts_with('^')
+                && line.split_whitespace().nth(1) == Some(MAIN_REF)
+        })
+    })
 }
 
 /// `.` and `..` taken out without touching the disk.

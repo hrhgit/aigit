@@ -72,14 +72,25 @@ fn before(state: &DirState, look: &Look) -> Option<String> {
 }
 
 /// Files a shell-like call changed: between the version before and the one
-/// after, less what main brought in meanwhile.
+/// after, less what main brought in meanwhile. On the first version of a new
+/// change (`before` is `None`, `version_seq == 1`), diff against the version's
+/// own base so `step.files` is not dropped.
 fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -> Vec<String> {
-    let (Some(before), Some(after)) = (before, look.version.as_deref()) else {
+    let Some(after) = look.version.as_deref() else {
         return Vec::new();
     };
     if look.published.is_none() {
         return Vec::new();
     }
+    let Some(before) = before else {
+        if look.version_seq != 1 {
+            return Vec::new();
+        }
+        let Some(base) = look.version_base.as_deref().or(look.base.as_deref()) else {
+            return Vec::new();
+        };
+        return diff(place, base, after);
+    };
     let mut files = diff(place, before, after);
     // By the bases of the two versions (an older state file knows only the
     // directory's base then).

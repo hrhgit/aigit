@@ -114,6 +114,7 @@ fn several_files_brought_in_are_told_at_the_first_change_of_each() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "new g\n");
+    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n"));
     assert!(
         said.contains("`g.txt`（第 1 行） 刚被主干的新内容改过"),
@@ -138,6 +139,7 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "new g\n");
+    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     scene.prompt("b", "sb");
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
     assert!(said.contains("`g.txt`"), "{said}");
@@ -162,6 +164,7 @@ fn due_file_from_silent_host_names_only_that_file() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     brought(&scene, "b", "g.txt", "new g\n");
+    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     // On a host that cannot reply after a tool (agy), editing g.txt queues it
     // as due; the next PreInvocation names only g.txt, leaving f.txt and
     // src/lib.rs held for later.
@@ -197,7 +200,7 @@ fn due_file_from_silent_host_names_only_that_file() {
 #[test]
 fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_signal() {
     let scene = Scene::new("stirred-head", &["a", "b"]);
-    scene.agent(&scene.repo, &["install"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     let b = scene.dir("b");
     scene.session_start("b", "sb");
 

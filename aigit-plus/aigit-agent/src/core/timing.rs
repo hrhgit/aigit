@@ -137,17 +137,100 @@ fn same_as_main(place: &Place, look: &Look, version: &str) -> bool {
     })
 }
 
-/// Wait up to `limit` for a landing to finish.
+/// Whether a queue entry has reached a terminal state.
+fn entry_done(entry: &serde_json::Value) -> bool {
+    matches!(
+        entry["state"].as_str(),
+        Some("landed" | "rejected" | "noop" | "canceled")
+    )
+}
+
+/// Latest event sequence number for `change` (plus global events).
+fn latest_seq(aigit: &Aigit, change: &str) -> Option<i64> {
+    let mut since = 0i64;
+    loop {
+        let out = aigit
+            .request(&json!({"op": "events", "change": change, "since": since, "limit": 1000}))
+            .ok()?;
+        let next = out["next"].as_i64().unwrap_or(since);
+        let count = out["events"].as_array().map_or(0, Vec::len);
+        if count < 1000 || next <= since {
+            return Some(next);
+        }
+        since = next;
+    }
+}
+
+/// Wait up to `limit` for a landing to finish. Uses `aigit events --wait` when
+/// waiting >= 1s so turn-end waiting does not spawn 10 processes/sec.
 pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
     let until = Instant::now() + limit;
+    let first = aigit.request(&json!({"op": "entry", "entry": entry}));
+    if first.as_ref().is_ok_and(entry_done) || limit.is_zero() {
+        return;
+    }
+    let change = first
+        .as_ref()
+        .ok()
+        .and_then(|e| e["change"].as_str())
+        .map(str::to_owned);
+    let mut cursor = change.and_then(|c| {
+        let seq = latest_seq(aigit, &c)?;
+        Some((c, seq))
+    });
+    if cursor.is_some()
+        && aigit
+            .request(&json!({"op": "entry", "entry": entry}))
+            .as_ref()
+            .is_ok_and(entry_done)
+    {
+        return;
+    }
+
     loop {
-        let found = aigit.request(&json!({"op": "entry", "entry": entry}));
-        let state = found.as_ref().ok().and_then(|e| e["state"].as_str());
-        let done = matches!(state, Some("landed" | "rejected" | "noop" | "canceled"));
-        if done || Instant::now() >= until {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        if let Some((change, since)) = cursor.as_mut()
+            && remaining >= Duration::from_secs(1)
+        {
+            let wait_secs = remaining.as_secs().min(30);
+            let since_str = since.to_string();
+            let wait_str = wait_secs.to_string();
+            match aigit.json(&[
+                "events",
+                "--change",
+                change.as_str(),
+                "--since",
+                &since_str,
+                "--wait",
+                &wait_str,
+            ]) {
+                Ok(ev) => {
+                    *since = ev["next"].as_i64().unwrap_or(*since);
+                    if aigit
+                        .request(&json!({"op": "entry", "entry": entry}))
+                        .as_ref()
+                        .is_ok_and(entry_done)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    cursor = None;
+                }
+            }
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+        if aigit
+            .request(&json!({"op": "entry", "entry": entry}))
+            .as_ref()
+            .is_ok_and(entry_done)
+        {
+            return;
+        }
     }
 }
 

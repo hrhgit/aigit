@@ -309,7 +309,7 @@ fn wake_config_false_disables_waking() {
 fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     // Part 1: landing rejected after turn end -> on-event refreshes and wakes.
     let scene = Scene::new("wake-event-reject", &["a"]);
-    scene.agent(&scene.repo, &["install"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     scene.config("aigit-agent.turnEndWait", "0");
     scene.pre_land("sleep 0.3\necho 'lint 没过' >&2\nexit 1");
     let (_, token) = wake_token_raw(&scene, &scene.repo, &[]);
@@ -339,7 +339,7 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
 
     // Part 2: main conflict discovered via on-event while idle.
     let scene2 = Scene::new("wake-event-conflict", &["a", "b"]);
-    scene2.agent(&scene2.repo, &["install"]);
+    scene2.agent(&scene2.repo, &["install", "--json"]);
     let (_, token2) = wake_token_raw(&scene2, &scene2.repo, &[]);
     let fake2 = FakeAgy::start(&token2);
     write_agy_log(&scene2, "cli-20261207_120000.log", "sess-b2", fake2.port);

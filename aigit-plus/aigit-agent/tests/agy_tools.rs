@@ -474,3 +474,25 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
     assert_eq!(tool.ok, Some(true));
     assert!(!tool.background);
 }
+
+#[test]
+fn agy_read_only_tools_include_swarm_focus_and_marketplace() {
+    let host = Agy;
+    for name in [
+        "update_focus",
+        "read_board",
+        "post_message",
+        "swarm_wait",
+        "search_marketplace",
+        "list_plugin_accounts",
+    ] {
+        let payload = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-ro",
+            "toolCall": { "id": "ro-1", "name": name, "args": {} },
+            "error": ""
+        });
+        let tool = host.parse(None, &payload).unwrap().unwrap().tool.unwrap();
+        assert_eq!(tool.writes, Some(vec![]), "expected {name} to be read-only");
+    }
+}

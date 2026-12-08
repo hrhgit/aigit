@@ -166,9 +166,12 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
 #[test]
 fn events_mark_the_directory_so_the_next_hook_looks() {
     let scene = Scene::new("on-event", &["a", "b"]);
-    let installed = scene.agent(&scene.repo, &["install"]);
+    let installed = scene.agent(&scene.repo, &["install", "--json"]);
     assert_eq!(installed["changed"], true, "{installed}");
-    assert_eq!(scene.agent(&scene.repo, &["install"])["changed"], false);
+    assert_eq!(
+        scene.agent(&scene.repo, &["install", "--json"])["changed"],
+        false
+    );
     scene.session_start("b", "sb");
     scene.edit("a", "sa", "g.txt", "new g\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
@@ -182,7 +185,7 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
     assert!(scene.state("b")["stirred"].is_null());
     let held = &scene.agent_status("b")["held"];
     assert_eq!(held[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
-    let removed = scene.agent(&scene.repo, &["uninstall"]);
+    let removed = scene.agent(&scene.repo, &["uninstall", "--json"]);
     assert_eq!(removed["changed"], true, "{removed}");
     let mut left_cmd = std::process::Command::new("git");
     scene.env(&mut left_cmd);

@@ -204,7 +204,8 @@ const WRITE_TOOLS: &str = "edit_file write_file write_to_file multi_edit_file
 
 const READ_ONLY_TOOLS: &str = "read_file view_file view_file_outline view_code_item list_dir
     find_by_name grep_search code_search search_web read_url_content list_resources
-    read_resource ask_question update_steps define_subagent schedule";
+    read_resource ask_question update_steps update_focus define_subagent schedule
+    read_board post_message swarm_wait search_marketplace list_plugin_accounts";
 
 fn classify_tool_writes(name: &str, args: &Obj) -> Option<Vec<PathBuf>> {
     if super::listed(WRITE_TOOLS, name) {
