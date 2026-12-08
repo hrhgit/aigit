@@ -46,7 +46,7 @@
 
 | 宿主 | 可用入口 | 本插件当前行为 |
 |---|---|---|
-| Claude Code | 文档公开的跨会话 socket 与 token 可将消息投递给空闲会话。第二行消息体没有稳定公开的格式。 | 未实现外部唤醒，通知等下一次 hook。 |
+| Claude Code | 文档公开的跨会话 socket 与 token 可将消息投递给空闲会话。第二行消息体没有稳定公开的格式。 | 已实现：hook 里记下收件套接字和口令，核对 `~/.claude/sessions/` 登记的会话号和 `idle` 状态后发 `auth` + `user` 两行；失败时退回等下一次 hook，见 `claude.md`。 |
 | Codex | `codex queue --thread <id> --message <text> --resume` 可请求本机 app-server 恢复线程并开始新一轮。独占线程锁可能妨碍已有 TUI 会话。 | 已实现：线程活着（线程写锁被占）时用 `codex queue` 交过去，有 app-server 控制 socket 就走 `--remote`；失败时退回等下一次 hook，见 `codex.md`。 |
 | agy | 本机 language server 的 HTTP `SendUserCascadeMessage` 接口（端口来自日志，启动时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传口令）。 | 已实现外部唤醒（仅空闲时发），失败时退回等下一次 hook，见 `../wake.md`。 |
 | dsh | 同进程可使用 agent 的 `followup`。headless 可另起进程续跑已保存会话。Web / Desktop 的远程 RPC 需要进程内令牌，ACP / SDK 使用父进程独占 stdio。 | 已实现：桥接在本机随机端口收叫醒请求，会话 `idle` 时调 `followup`；失败时退回等下一次 hook，见 `dsh/wake.md`。 |

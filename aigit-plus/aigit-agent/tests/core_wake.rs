@@ -425,21 +425,29 @@ fn wake_token_is_stable_has_json_and_600_mode_on_unix() {
 }
 
 #[test]
-fn claude_host_idle_todo_does_not_wake_or_record_woken() {
-    let scene = Scene::new("wake-claude", &["a"]);
+fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
+    let scene = Scene::new("wake-unknown-host", &["a"]);
     let _ = wake_token_raw(&scene, &scene.repo, &[]);
     scene.session_start("a", "sc");
     assert!(scene.stop("a", "sc", Some(0), false).is_null());
     assert!(scene.agent_status("a")["idle"].is_u64());
 
+    let path = scene.state_file("a");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["host"] = json!("unknown");
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
     let (code, told) = tell_cmd(
         &scene,
         "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：claude 不叫"],
+        &["--key", "k", "--todo", "--text", "aigit-test：未知宿主不叫"],
     );
     assert_eq!(code, 0, "{told}");
     let st = scene.agent_status("a");
-    assert!(st["woken"].is_null(), "claude must not record woken: {st}");
+    assert!(
+        st["woken"].is_null(),
+        "unknown host must not record woken: {st}"
+    );
     assert!(st["idle"].is_u64());
     assert_eq!(st["held"].as_array().unwrap().len(), 1);
 }

@@ -4,8 +4,10 @@
 //! `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) to and from the
 //! unified `aigit-agent` contract (`crate::contract`).
 
+mod wake;
+
 use super::{Obj, exit_code, listed, object, opt_bool, opt_str};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd};
+use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, WakeCall};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -61,6 +63,22 @@ impl Host for Claude {
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
         let failure = event.hook_name == "PostToolUseFailure";
         super::hook_output(event.moment, reply, failure)
+    }
+
+    fn can_wake(&self) -> bool {
+        true
+    }
+
+    fn wake_checks_idle(&self) -> bool {
+        true
+    }
+
+    fn wake_address(&self, _event: &HookEvent) -> Option<String> {
+        wake::wake_address()
+    }
+
+    fn wake(&self, call: &WakeCall) -> Result<(), String> {
+        wake::wake(call.session, call.address, call.text)
     }
 }
 

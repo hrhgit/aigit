@@ -114,39 +114,23 @@
 
 ---
 
-## 3. 闲着时怎么叫醒（仅调研记录，未实现）
+## 3. 叫醒
 
-按官方文档查到 Claude Code 自身有两条能在会话开着、agent 闲着时把话送进去并开新一轮的入口：
+已接入：通过 Claude Code 默认开启的跨会话消息（Cross-Session Messaging）本机 Unix 域套接字唤醒空闲会话。两行线协议在 Claude Code 2.1.335 上手工实测过；插件整条链路还没在真 Claude Code 上跑过（测试用假套接字），先在真机上验一次再依赖它。
 
-### 入口一：会话间消息（Cross-Session Messaging）— 最贴合
+- **怎么做**：
+  - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET` 和 `CLAUDE_CODE_MESSAGING_TOKEN`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`）；换会话时清掉。这个口令是会话级的，会话结束就没用了。
+  - 会话闲着且来了要办的事时，先扫 `~/.claude/sessions/*.json` 找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
+  - 核对通过后连上套接字（连接、写入各 3 秒超时），发送 `{"type":"auth","token":"..."}` 与 `{"type":"user","from":"aigit-agent","message":{"role":"user","content":"..."}}` 两行 JSON 后关闭连接。带上 `auth` 行是为了在 `bypassPermissions` 模式下不被扣下等人批准。
+- **用户要做什么**：什么都不用做，照常启动 Claude Code 即可（无需像 `agy` 那样配 `wake-token`）。
+- **局限**：
+  - **依赖跨会话消息功能**：未开启跨会话消息（例如 `claude --bare`）或未来版本变更线协议时无法叫醒，会自动退回下一轮送达。
+  - **消息会被框起来**：模型看到的话前面会被 Claude Code 加上“另一个会话发来的消息”之类的框，插件改不了。
+  - **受 `crossSessionInbound` 策略约束**：用户把 `crossSessionInbound` 设为 `refuse` 时消息会被丢掉，设为 `hold` 时会被扣下（VS Code 与桌面端无审批弹窗，只能等超时）。
+  - **原生 Windows 暂不支持**：Windows 上 Claude Code 走命名管道，尚未验证；非 Unix 平台调用叫醒会明确返回“这个平台还不支持”，话留到下一轮。
+  - **和用户同时发话存在竞争**：检查完登记文件为 `idle` 到消息送达之间，若用户刚好发了新消息，叫醒的话可能插进刚开的这一轮里。
 
-- **文档**：`https://code.claude.com/docs/en/cross-session-messaging`、`env-vars`（要求 v2.1.224+，Windows v2.1.234+，认证令牌 v2.1.228+）。
-- **如何发现与连接**：
-  - 每个启用跨会话消息的会话在启动时、**早于任何 hook（包括 `SessionStart`）** 绑定一个专属本地收件箱：macOS/Linux/WSL2 为 Unix 域套接字（如 `/tmp/cc-socks-<uid>/...`），原生 Windows 为命名管道。
-  - Claude Code 自动把路径和每次会话独立的令牌导出给所有 hook 与 Bash 子进程：`CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN`。`aigit-agent` 可以在 `SessionStart`（或其他 hook）时顺手记下该会话的 socket 路径与 token。
-  - 建连后首行可发送认证行 `{"type":"auth","token":"<token>"}`（原生 Windows 必选，Unix 可选但在 macOS 进程已退出或容器 PID 1 场景下用于证明“本会话子进程”身份）。建连后需在 30 秒内发完完整一行。
-- **闲着时的效果**：官方文档明确写出“When the receiving session is idle, Claude Code starts a new turn with the message”；如果正在干活，则在工具调用间隙投递。到达的消息走 `UserPromptSubmit` hook，但不会被当成用户命令执行（如 `/compact` 仅作纯文本），也不能代用户批准权限。
-- **准入控制（`crossSessionInbound`）**：
-  - `accept`：直接投递；`hold`：暂挂；`refuse`：丢弃。
-  - 未配置时按权限模式分两类：若接收方在 `bypassPermissions` 下，而外部进程未能通过同级进程证据或 `CLAUDE_CODE_MESSAGING_TOKEN` 被识别为本会话子进程，消息会被 `hold`（默认 5 分钟过期；桌面端和 VS Code 无审批弹窗，只能等超时或切模式）。用 `SessionStart` 记录下来的 `CLAUDE_CODE_MESSAGING_TOKEN` 在认证行发送，可按“本会话子进程”路径投递。
-  - 注意：`claude --bare` 模式不绑定收件箱 socket；容器与宿主机之间、WSL2 与 Windows 宿主之间不能跨边界直连。
-- **关键缺口**：官方文档公开了 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN` 和首行 `{"type":"auth","token":"..."}` 握手，但**没有正式文档化第二行消息体的稳定 JSON 格式**（只能依赖未公开的线协议或等官方开放），实现前须针对目标版本实测确认。
-- **各前端可用性**：
-  - 交互式 CLI/TUI：可用（且默认 `hold` 时能弹审批框）。
-  - 非交互 `claude -p`：常规模式绑定 socket 可用（建议 `crossSessionInbound: "accept"`），`--bare` 不可用。
-  - JetBrains IDE：跑的是 CLI，与终端一致，可用。
-  - VS Code 扩展：文档明确提到接收端属于跨会话消息覆盖范围，但无法弹审批框（若触发默认 `hold` 会暂挂至 `dialogExpiry` 超时）。
-  - 桌面端（Code 本地会话）：同 VS Code，受跨会话消息与 `crossSessionInbound` 控制且无法弹审批框（另注：桌面端自带的“Work across sessions”仅在桌面端会话之间可见，不互通 CLI/VS Code）。
-
-### 入口二：插件自带的 Channel（Channels）— 目前不适合
-
-- **文档**：`https://code.claude.com/docs/en/channels`、`channels-reference`、`platforms`。
-- **机制**：插件在 `.mcp.json` / `plugin.json` 中内置 stdio MCP server，声明 `capabilities.experimental['claude/channel'] = {}`，通过 `notifications/claude/channel` 推送文本；空闲会话会立即唤醒开新一轮，模型收到 `<channel source="...">...</channel>`。
-- **为何目前不适合**：
-  1. 处于 **Research Preview**，标志与协议可能变动；
-  2. **仅支持 CLI**（`platforms` 文档明确标注运行端仅限 CLI，桌面端与 VS Code 扩展不支持）；
-  3. **强迫用户改启动方式**：必须显式带 `--channels plugin:<name>@<marketplace>`，且预览期不在 Anthropic 白名单里的自定义插件必须带 `--dangerously-load-development-channels`（会弹开发确认框，且 `-p` 模式下会被忽略），违背 `docs/plus/agent/README.md`“不要求用户换启动方式”的原则；
-  4. 不支持 Bedrock / Vertex / Foundry，且 Team/Enterprise 需管理员配置 `channelsEnabled` 与 `allowedChannelPlugins`。
+（未采用 Channels 入口：仍处 Research Preview、仅限 CLI 且强迫用户带 `--channels` 启动，违背不改启动方式的原则。）
 
 ---
 
@@ -172,7 +156,7 @@
 3. **同一 `TurnEnd` 的可续行差异（已解决）**：`Host::can_reply` 现接收 `&HookEvent`；`Stop` 设置 `can_continue: true`，`StopFailure` 设置 `false` 并作为观测事件登记。
 4. **缺少 `SessionEnd` 时刻（已解决）**：新增 `Moment::SessionEnd`，Claude `SessionEnd` 已登记并只供观察。
 5. **子 agent 工具调用身份（已解决）**：新增 `HookEvent.subagent`，Claude 从 `agent_id`、`agent_type` 解析。
-6. **`CLAUDE_CODE_MESSAGING_SOCKET` 消息体格式（还留着）**：文档公开了 socket 与认证行，没有稳定公开第二行消息体协议。唤醒功能暂不实现，需要正式协议或针对目标版本的真会话验证。
+6. **`CLAUDE_CODE_MESSAGING_SOCKET` 叫醒（已接入，有局限）**：已在 2.1.335 实测并接入两行 JSON 协议（见第 3 节）；第二行消息体仍属未公开格式，原生 Windows 命名管道尚未支持，失败时自动退回下一轮送达。
 7. **GUI 的 `PATH`（还留着）**：桌面端与 IDE 实际启动环境未在本机验证。README 给出系统 `PATH` 或 `settings.json` `env.PATH` 配置说明；Desktop WSL 会话不支持插件是已确认的平台限制。
 8. **Windows 无 Git Bash 的 hook 失败处理（已处理，旧版兼容性待验证）**：`PreToolUse` 增加 `onFailure: "continue"`。该字段从 Claude Code 2.1.295 起支持，README 将完整 hook 配置建议版本更新到 2.1.295+。
 9. **Stop 的非报错续行格式（已查清并采用）**：继续使用兼容性更广的 `decision: "block"` 与 `reason`。
