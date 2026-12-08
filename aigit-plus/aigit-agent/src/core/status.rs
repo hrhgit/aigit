@@ -19,22 +19,17 @@ pub fn status(cwd: &Path) -> Value {
     };
     let config = Config::load(&place.root);
     let data = place.data();
-    // Directories the event reader marked: what waits there is worked out
-    // from how they are now, as a hook would.
-    for found in state::all(&data) {
-        if found.stirred.is_none() || !Path::new(&found.dir).is_dir() {
-            continue;
-        }
-        let Ok(Some(mut locked)) = state::try_lock(&data, &found.dir) else {
-            continue;
-        };
-        if refresh_stirred(&mut locked.state) {
-            let _ = locked.save(false);
-        }
-    }
+    // Directories the event reader marked: work out what waits there from how
+    // they are now on an in-memory copy so `status` stays read-only and leaves
+    // `stirred` intact for the next hook (which also updates `state.head`).
     let dirs: Vec<Value> = state::all(&data)
-        .iter()
-        .map(|s| dir_json(s, &config))
+        .into_iter()
+        .map(|mut s| {
+            if s.stirred.is_some() && Path::new(&s.dir).is_dir() {
+                refresh_stirred(&mut s);
+            }
+            dir_json(&s, &config)
+        })
         .collect();
     let mut all_alarms = Vec::new();
     let mut all_held = Vec::new();
