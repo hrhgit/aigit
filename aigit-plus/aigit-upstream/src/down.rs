@@ -1,0 +1,200 @@
+//! 往下拿：服务器的主干、别的机器的改动、给本机目录的信。
+
+use crate::Result;
+use crate::link::{Link, answer};
+use crate::machine::{Machine, SERVER_SEQ};
+use crate::mail::Mail;
+use crate::run::Runner;
+use crate::up::{UPSTREAM_MAIN, fetch_main};
+use aigit_plugin_kit::git::MAIN_REF;
+use serde_json::{Value, json};
+
+/// 本机主干跟上服务器的：只往前移（服务器主干包含本机主干时）。移了是 `true`。
+pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
+    let Some(server) = fetch_main(m, link)? else {
+        return Ok(false);
+    };
+    let Some(local) = m.run.rev(MAIN_REF)? else {
+        return Ok(false);
+    };
+    if local == server || m.run.is_ancestor(&server, &local)? {
+        m.state.clear_alarm("apart")?;
+        return Ok(false);
+    }
+    if !m.run.is_ancestor(&local, &server)? {
+        let text = format!(
+            "本机主干 {} 和服务器的主干 {} 分开了，本机主干先不动",
+            aigit_plugin_kit::short_id(&local),
+            aigit_plugin_kit::short_id(&server)
+        );
+        m.state.alarm("apart", &text, aigit_plugin_kit::now())?;
+        return Ok(false);
+    }
+    // 带着读到的旧位置：这中间本机主干被动过就不移，下次再看。
+    let out = m.run.git(&["update-ref", MAIN_REF, &server, &local])?;
+    if out.code != 0 {
+        return Ok(false);
+    }
+    m.state.clear_alarm("apart")?;
+    // 本机中心认下新主干：记下落地，排着的请求记成已落地，main 分支跟上。
+    m.local(json!({"op": "main"}))?;
+    Ok(true)
+}
+
+/// 读服务器的事件：别的机器的改动有了新版本或关了，记下来等着拿。
+pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    let me = m.machine_id()?;
+    for _ in 0..100 {
+        let since = m.state.seq(SERVER_SEQ)?;
+        let said = link.call(json!({"op": "events", "since": since, "limit": 1000}))?;
+        let got = crate::machine::checked(said)?;
+        let events = got["events"].as_array().cloned().unwrap_or_default();
+        let next = got["next"].as_i64().unwrap_or(since);
+        let mut dirty = vec![];
+        for e in &events {
+            let Some(change) = e["change"].as_str() else {
+                continue;
+            };
+            if !matches!(e["kind"].as_str(), Some("version" | "closed" | "opened")) {
+                continue;
+            }
+            let by = e["data"]["who"]["machine_id"].as_str();
+            if me.is_some() && by == me.as_deref() {
+                continue;
+            }
+            dirty.push(change.to_string());
+        }
+        m.state.note_dirty("down_dirty", &dirty, SERVER_SEQ, next)?;
+        if events.len() < 1000 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 拿进别的机器的改动：最新的一版在本机中心 `publish`，关了的也关掉。
+pub fn import(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
+    let mut count = 0;
+    for change in m.state.dirty("down_dirty")? {
+        let said = link.call(json!({"op": "show", "id": change}))?;
+        let shown = match answer(&said) {
+            Ok(v) => v.clone(),
+            Err(_) => {
+                m.state.clean("down_dirty", &change)?;
+                continue;
+            }
+        };
+        let me = m.machine_id()?;
+        let theirs = shown["dir"]["machine"]
+            .as_str()
+            .or(shown["version"]["who"]["machine_id"].as_str());
+        if me.is_some() && theirs == me.as_deref() {
+            m.state.clean("down_dirty", &change)?;
+            continue;
+        }
+        if import_one(m, link, &change, &shown)? {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// 拿进一个改动。拿进来了新版本是 `true`；本机主干还没到它的基线时留着下次再拿。
+fn import_one(m: &mut Machine, link: &mut dyn Link, change: &str, shown: &Value) -> Result<bool> {
+    let had = m.state.imported(change)?;
+    let (had_version, had_seq, had_closed) = had.clone().unwrap_or((String::new(), 0, false));
+    let mut added = false;
+    let latest = shown["version"]["commit"].as_str();
+    let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
+    let mut done = true;
+    if let Some(v) = latest
+        && v != had_version
+        && seq > had_seq
+    {
+        let tmp = format!("refs/aigit/upstream/v/{change}");
+        link.fetch(&[format!("+refs/aigit/v/{change}/{v}:{tmp}")])?;
+        let mut req = json!({"op": "publish", "change": change, "commit": v,
+            "request_id": format!("down/{v}")});
+        if !shown["dir"].is_null() {
+            req["dir"] = shown["dir"].clone();
+        }
+        let said = m.run.request(&req);
+        match said["error"].as_str() {
+            _ if said["ok"] == true => {
+                m.state.set_imported(change, v, seq, false)?;
+                added = true;
+            }
+            Some("closed") => m.state.set_imported(change, v, seq, true)?,
+            // 基线还不在本机主干上（本机主干还没跟上）：下次再拿。
+            Some("invalid") => done = false,
+            _ => crate::machine::checked(said).map(|_| ())?,
+        }
+        let _ = m.run.git(&["update-ref", "-d", &tmp]);
+    }
+    let state = shown["change"]["state"].as_str().unwrap_or("open");
+    if state != "open" && !had_closed && (added || had.is_some()) {
+        let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
+        m.local(json!({"op": "close", "change": change, "reason": reason}))?;
+        let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
+        m.state.set_imported(change, &v, s, true)?;
+    }
+    if done {
+        m.state.clean("down_dirty", change)?;
+    }
+    Ok(added)
+}
+
+/// 取信箱里给本机的信，在那个目录里跑，跑完回报。同一封只跑一次。
+pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
+    let Some(me) = m.machine_id()? else {
+        return Ok(0);
+    };
+    let said = link.call(json!({"op": "mail", "machine": me}))?;
+    let got = crate::machine::checked(said)?;
+    let mut count = 0;
+    for v in got["mail"].as_array().cloned().unwrap_or_default() {
+        let Some(mail) = Mail::from_json(&v) else {
+            continue;
+        };
+        if m.state.take_mail(mail.id)? {
+            let (state, result) = run_mail(m, &mail);
+            m.state.finish_mail(mail.id, state, &result)?;
+            count += 1;
+        }
+        let (mut state, mut result, _) = m.state.mail_result(mail.id)?.unwrap_or_default();
+        if state == "running" {
+            // 跑到一半本机服务被杀了：不知道跑没跑完，不再跑第二遍。
+            state = "done".into();
+            result = "本机服务在跑这封信时被停掉，没有再跑".into();
+        }
+        let req = json!({"op": "mail_done", "mail": mail.id, "state": state, "result": result});
+        let said = link.call(req)?;
+        if said["ok"] == true {
+            m.state.mail_reported(mail.id)?;
+        }
+    }
+    Ok(count)
+}
+
+/// 在信写的那个目录里跑那条 aigit 命令：目录没了是 `dir_gone`。
+fn run_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
+    let shown = m.run.request(&json!({"op": "show", "id": mail.change}));
+    let dir = &shown["dir"];
+    let here = dir["path"].as_str() == Some(mail.path.as_str()) && dir["gone"] == false;
+    if !here || !std::path::Path::new(&mail.path).is_dir() {
+        return ("dir_gone", format!("目录 {} 已经没了", mail.path));
+    }
+    let runner = Runner::new(std::path::Path::new(&mail.path));
+    let mut args = vec!["-C", mail.path.as_str()];
+    args.extend(mail.args.iter().map(String::as_str));
+    match runner.aigit_out(&args, None) {
+        Ok(out) if out.code == 0 => ("done", out.text()),
+        Ok(out) => ("failed", format!("退出码 {}：{}{}", out.code, out.text(), out.stderr.trim())),
+        Err(e) => ("failed", e.message),
+    }
+}
+
+/// 服务器主干拉回来的引用，`status` 用。
+pub fn upstream_main(m: &Machine) -> Result<Option<String>> {
+    m.run.rev(UPSTREAM_MAIN)
+}

@@ -1,0 +1,121 @@
+//! 一台机器的本机这一边：一次同步（`pass`）往上送、往下拿各一遍。
+//!
+//! 一次同步只用到 `Link`，不管它是真的进程还是测试里的假网络。中途断了就
+//! 报错返回；做到哪一步都记在 `upstream/state.db` 里，下一次接着做。
+
+use crate::link::{Link, answer};
+use crate::local::State;
+use crate::run::Runner;
+use crate::{PROTOCOL, Result, down, up};
+use aigit_plugin_kit::git::Git;
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// 本机中心那一边要的东西。
+pub struct Machine {
+    pub git: Git,
+    pub run: Runner,
+    pub state: State,
+    /// 本次同步时服务器的主干（`hello` 的回答）。
+    pub server_main: Option<String>,
+}
+
+/// 一次同步做了什么，给人看、测试量。
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    pub sent_versions: usize,
+    pub closed: usize,
+    pub enqueued: usize,
+    pub results: usize,
+    pub imported: usize,
+    pub main_moved: bool,
+    pub mail: usize,
+    pub calls: usize,
+}
+
+impl Report {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "sent_versions": self.sent_versions, "closed": self.closed, "enqueued": self.enqueued,
+            "results": self.results, "imported": self.imported, "main_moved": self.main_moved,
+            "mail": self.mail,
+        })
+    }
+}
+
+pub const MACHINE_KEY: &str = "machine";
+pub const LOCAL_SEQ: &str = "local_seq";
+pub const SERVER_SEQ: &str = "server_seq";
+
+impl Machine {
+    pub fn open(start: &Path) -> Result<Self> {
+        let git = Git::discover(start, false)?;
+        Self::from_git(git)
+    }
+
+    pub fn from_git(git: Git) -> Result<Self> {
+        let state = State::open(&git.data_dir)?;
+        Ok(Self {
+            run: Runner::new(&git.common_dir),
+            git,
+            state,
+            server_main: None,
+        })
+    }
+
+    /// 本机中心的机器号：从本机改动的 `dir.machine` 学来的，还没学到时是 `None`。
+    pub fn machine_id(&self) -> Result<Option<String>> {
+        self.state.meta(MACHINE_KEY)
+    }
+
+    /// 本机中心的一个请求；失败时报错，错误码照中心的。
+    pub fn local(&self, req: Value) -> Result<Value> {
+        let v = self.run.request(&req);
+        checked(v)
+    }
+
+    /// 一次同步：连上、往上送、往下拿。
+    pub fn pass(&mut self, link: &mut dyn Link) -> Result<Report> {
+        let mut report = Report::default();
+        let since = self.state.seq(SERVER_SEQ)?;
+        let id = self.machine_id()?.unwrap_or_default();
+        let hello = link.call(json!({"op": "hello", "machine": id, "since": since}))?;
+        let hello = checked(hello)?;
+        if hello["protocol"].as_i64() != Some(PROTOCOL) {
+            let text = format!("服务器的协议版本是 {}，这里是 {PROTOCOL}", hello["protocol"]);
+            return crate::err("protocol", text);
+        }
+        self.server_main = hello["main"].as_str().map(String::from);
+        // 推下来的只当成“该去看看了”，下面照样按序号去读。
+        link.pushes();
+        up::main(self, link)?;
+        up::scan(self)?;
+        report.sent_versions += up::send_changes(self, link, &mut report)?;
+        report.enqueued += up::send_requests(self, link)?;
+        report.main_moved |= down::follow_main(self, link)?;
+        down::scan(self, link)?;
+        report.imported += down::import(self, link)?;
+        report.results += up::check_requests(self, link)?;
+        report.mail += down::mail(self, link)?;
+        self.state.clear_alarm("offline")?;
+        self.state.set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
+        Ok(report)
+    }
+}
+
+/// 回答是 `ok` 就给它，不然变成错误（错误码照回答里的）。
+pub fn checked(v: Value) -> Result<Value> {
+    match answer(&v) {
+        Ok(_) => Ok(v),
+        Err((code, msg)) => Err(crate::Error::new(leak(code), msg)),
+    }
+}
+
+/// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
+fn leak(code: String) -> &'static str {
+    const KNOWN: [&str; 14] = [
+        "not_found", "invalid", "stale", "closed", "usage", "conflict", "busy", "protocol",
+        "request_reused", "dir_unknown", "not_a_repo", "git", "aigit", "offline",
+    ];
+    KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
+}

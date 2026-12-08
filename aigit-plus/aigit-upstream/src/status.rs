@@ -1,0 +1,87 @@
+//! `aigit upstream status`：本机服务在不在、两边的主干、警报、还在等的落地请求；
+//! 在服务器上另有信箱里没送到的信（`dir_gone`、跑失败的、还没取的）。
+
+use crate::config::Config;
+use crate::local::State;
+use crate::mail::MailBox;
+use crate::run::Runner;
+use crate::{Result, daemon};
+use aigit_plugin_kit::git::{Git, MAIN_REF};
+use serde_json::{Value, json};
+
+pub fn collect(git: &Git) -> Result<Value> {
+    let config = Config::load(git)?;
+    let state = State::open(&git.data_dir)?;
+    let run = Runner::new(&git.common_dir);
+    let alarms: Vec<Value> = state
+        .alarms()?
+        .into_iter()
+        .map(|(kind, text, since)| json!({"kind": kind, "text": text, "since": since}))
+        .collect();
+    let requests: Vec<Value> = state
+        .requests(&["new", "sent", "denied"])?
+        .into_iter()
+        .map(|r| {
+            json!({"entry": r.entry, "change": r.change, "version": r.version, "state": r.state,
+                "server_entry": r.server_entry, "reason": r.reason})
+        })
+        .collect();
+    let mail = if git.data_dir.join("upstream").join("mail.db").is_file() {
+        let list = MailBox::open(&git.data_dir)?.all()?;
+        list.iter()
+            .filter(|m| m.state != "done")
+            .map(|m| m.to_json())
+            .collect()
+    } else {
+        vec![]
+    };
+    Ok(json!({
+        "ok": true,
+        "remote": config.remote,
+        "running": daemon::running(git)?,
+        "main": run.rev(MAIN_REF)?,
+        "upstream_main": run.rev(crate::up::UPSTREAM_MAIN)?,
+        "machine": state.meta(crate::machine::MACHINE_KEY)?,
+        "last_ok": state.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok()),
+        "alarms": alarms,
+        "requests": requests,
+        "mail": mail,
+        "held": [],
+    }))
+}
+
+pub fn render(v: &Value) -> String {
+    let mut out = vec![];
+    match v["remote"].as_str() {
+        Some(r) => out.push(format!("上游：远端 {r}")),
+        None => out.push("没有配上游（aigit-upstream.remote），只在本机".to_string()),
+    }
+    match v["running"].as_u64() {
+        Some(pid) => out.push(format!("本机服务在跑（进程 {pid}）")),
+        None => out.push("本机服务没在跑".to_string()),
+    }
+    let short = |k: &str| v[k].as_str().map_or("-", aigit_plugin_kit::short_id).to_string();
+    out.push(format!("本机主干 {}，服务器主干（上次拉到的）{}", short("main"), short("upstream_main")));
+    for a in v["alarms"].as_array().into_iter().flatten() {
+        out.push(format!("警报：{}", a["text"].as_str().unwrap_or("")));
+    }
+    for r in v["requests"].as_array().into_iter().flatten() {
+        let state = match r["state"].as_str() {
+            Some("new") => "还没送上去",
+            Some("sent") => "在服务器上排队",
+            _ => "服务器没落，等本机退回",
+        };
+        out.push(format!("落地请求 {}：{state}", r["entry"]));
+    }
+    for m in v["mail"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "信 {} 给机器 {} 的目录 {}：{} {}",
+            m["id"],
+            m["machine"].as_str().map_or("-", aigit_plugin_kit::short_id),
+            m["dir"].as_str().unwrap_or(""),
+            m["state"].as_str().unwrap_or(""),
+            m["result"].as_str().unwrap_or("")
+        ));
+    }
+    out.join("\n")
+}
