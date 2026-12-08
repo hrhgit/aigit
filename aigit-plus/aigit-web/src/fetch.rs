@@ -22,6 +22,10 @@ pub const KNOWN_PLUGINS: [&str; 6] = [
 
 /// 一个改动最多列多少个文件。
 const MAX_FILES: usize = 200;
+/// `Cache.shows` 单条最长留多久：即使无新事件且 `ls` 字段未变，到期也会重拉，防止 `dir.gone` 等漂移。
+const SHOW_TTL: Duration = Duration::from_secs(60);
+/// `Cache.culprits` 上限，超出时按当前在用集裁剪。
+const MAX_CULPRITS: usize = 256;
 
 /// 一条命令的结果：读成的 JSON，或者出错的那句话。
 pub type Fetched = Result<Value, String>;
@@ -72,7 +76,7 @@ pub struct Source {
 #[derive(Default)]
 pub struct Cache {
     machine: Option<String>,
-    shows: HashMap<String, (String, Value)>,
+    shows: HashMap<String, (String, Value, Instant)>,
     files: HashMap<String, (Vec<String>, usize)>,
     culprits: HashMap<String, Value>,
     /// 上一次推送给页面的总览（去掉了 `time`），避免每次重解析 JSON。
@@ -83,6 +87,11 @@ impl Cache {
     /// 这个改动有了新的事件：下次重拿它的 `show`。
     pub fn forget(&mut self, change: &str) {
         self.shows.remove(change);
+    }
+
+    /// 读事件出错时清掉 `shows` 缓存，避免漏掉事件后长期读到陈旧状态。
+    pub fn clear_shows(&mut self) {
+        self.shows.clear();
     }
 }
 
@@ -296,10 +305,11 @@ impl Source {
                 raw.culprit_landings.insert(commit, v);
             }
         }
+        prune_culprits(&mut cache.culprits, &raw.culprit_landings);
     }
 
-    /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的版本数、冲突数、落地数
-    /// 都没变、也没有新事件提到它时，用上次的。
+    /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的字段未变、本地目录列表未变化、
+    /// 缓存未过期且无新事件提到它时复用上次结果。
     fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache) {
         let Some(Ok(changes)) = &raw.changes else {
             return;
@@ -309,20 +319,36 @@ impl Source {
             .iter()
             .filter_map(|c| c["id"].as_str().map(str::to_string))
             .collect();
+        let local_dirs: Option<BTreeSet<&str>> = raw.dirs.as_ref().and_then(|r| {
+            r.as_ref().ok().map(|v| {
+                v["dirs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["dir"].as_str())
+                    .collect()
+            })
+        });
         cache.shows.retain(|id, _| open.contains(id));
         for c in &list {
             let Some(id) = c["id"].as_str() else { continue };
             let key = format!(
-                "{}/{}/{}/{}",
-                c["versions"], c["conflicts"], c["landed"], c["state"]
+                "{}/{}/{}/{}/{}",
+                c["versions"], c["conflicts"], c["landed"], c["state"], c["title"]
             );
-            let show = match cache.shows.get(id) {
-                Some((k, v)) if *k == key => Ok(v.clone()),
-                _ => self.json(&["show", id]).map(|mut v| {
+            let cached = cache
+                .shows
+                .get(id)
+                .filter(|(k, v, at)| show_cache_valid(k, &key, v, *at, local_dirs.as_ref()));
+            let show = match cached {
+                Some((_, v, _)) => Ok(v.clone()),
+                None => self.json(&["show", id]).map(|mut v| {
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("all_versions");
                     }
-                    cache.shows.insert(id.to_string(), (key, v.clone()));
+                    cache
+                        .shows
+                        .insert(id.to_string(), (key, v.clone(), Instant::now()));
                     v
                 }),
             };
@@ -486,4 +512,72 @@ fn parse_landings(text: &str) -> Vec<Value> {
         }));
     }
     list
+}
+
+fn show_cache_valid(
+    cached_key: &str,
+    want_key: &str,
+    cached_show: &Value,
+    fetched_at: Instant,
+    local_dirs: Option<&BTreeSet<&str>>,
+) -> bool {
+    if cached_key != want_key || fetched_at.elapsed() >= SHOW_TTL {
+        return false;
+    }
+    if let Some(dirs) = local_dirs
+        && let Some(gone) = cached_show["dir"]["gone"].as_bool()
+        && let Some(path) = cached_show["dir"]["path"].as_str()
+    {
+        let present = dirs.contains(path);
+        if (!gone && !present) || (gone && present) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prune_culprits(cache: &mut HashMap<String, Value>, active: &BTreeMap<String, Value>) {
+    if cache.len() > MAX_CULPRITS {
+        cache.retain(|k, _| active.contains_key(k));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_cache_invalidates_when_local_dir_flips_or_ttl_expires() {
+        let show_live = json!({"dir": {"path": "/w/a", "gone": false}});
+        let show_gone = json!({"dir": {"path": "/w/a", "gone": true}});
+        let with_a: BTreeSet<&str> = ["/w/a"].into_iter().collect();
+        let empty: BTreeSet<&str> = BTreeSet::new();
+        let now = Instant::now();
+        assert!(show_cache_valid("k", "k", &show_live, now, Some(&with_a)));
+        assert!(
+            !show_cache_valid("k", "k", &show_live, now, Some(&empty)),
+            "本地目录消失后应立即失效"
+        );
+        assert!(
+            !show_cache_valid("k", "k", &show_gone, now, Some(&with_a)),
+            "已消失目录重新出现后应立即失效"
+        );
+        let expired = now.checked_sub(SHOW_TTL + Duration::from_secs(1));
+        if let Some(old) = expired {
+            assert!(!show_cache_valid("k", "k", &show_live, old, Some(&with_a)));
+        }
+    }
+
+    #[test]
+    fn culprits_cache_is_pruned_above_limit() {
+        let mut cache = HashMap::new();
+        for i in 0..(MAX_CULPRITS + 20) {
+            cache.insert(format!("{i:08x}"), json!({"commit": format!("{i:08x}")}));
+        }
+        let mut active = BTreeMap::new();
+        active.insert("00000001".to_string(), json!({"commit": "00000001"}));
+        prune_culprits(&mut cache, &active);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key("00000001"));
+    }
 }

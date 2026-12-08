@@ -1,0 +1,242 @@
+//! 服务生命周期与缓存边界：重启窗口旧 `server.json`（#24）与 `Cache.shows` 陈旧刷新。
+
+mod common;
+
+use common::{Lab, get_json};
+use serde_json::{Value, json};
+use std::fs::{self, File, TryLockError};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn lock_held(lock_path: &Path) -> bool {
+    let Ok(f) = File::options().write(true).open(lock_path) else {
+        return false;
+    };
+    matches!(f.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+fn slow_test_plugin(lab: &Lab, delay_secs: &str) {
+    let plugin = lab.root.join("bin").join("aigit-test");
+    let script =
+        format!("#!/bin/sh\nsleep {delay_secs}\necho '{{\"ok\":true,\"installed\":false}}'\n");
+    fs::write(&plugin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// #24：崩溃遗留旧 `server.json` 后立刻重启，新 `_serve` 持锁运行 `Hub::new` 期间：
+/// 1. `status` 不能报旧 PID 的假 `unreachable` 警报，应识别为启动中；
+/// 2. `stop` 必须停掉新服务而不是误杀旧 PID 后报 `stuck`。
+#[test]
+fn restart_window_with_stale_server_json_status_and_stop_do_not_use_dead_pid() {
+    let lab = Lab::new("restart-window");
+    slow_test_plugin(&lab, "2");
+    let web_dir = lab.repo().join(".git").join("aigit").join("web");
+    fs::create_dir_all(&web_dir).unwrap();
+    let stale_pid: u64 = 999_999_999;
+    let stale = json!({
+        "nonce": "stale-nonce",
+        "pid": stale_pid,
+        "addr": "127.0.0.1:1",
+        "url": "http://127.0.0.1:1/",
+        "token": "dead-token",
+        "started": 1,
+    });
+    fs::write(web_dir.join("server.json"), stale.to_string()).unwrap();
+
+    // 直接拉起 `_serve`，模拟崩溃后刚拿到 `server.lock`、正在跑耗时 `Hub::new` 的启动窗口。
+    let repo_str = lab.repo().to_string_lossy().into_owned();
+    let mut child = Command::new(common::WEB)
+        .current_dir(lab.repo())
+        .env("HOME", &lab.root)
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AIGIT_EXE", common::aigit_bin())
+        .env("PATH", {
+            let mut p = vec![lab.root.join("bin")];
+            if let Some(old) = std::env::var_os("PATH") {
+                p.extend(std::env::split_paths(&old));
+            }
+            std::env::join_paths(p).unwrap()
+        })
+        .args(["-C", &repo_str, "_serve", "--nonce", "fresh-nonce"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let real_pid = u64::from(child.id());
+
+    // 等新 `_serve` 拿到 server.lock（仍处于 2 秒的 Hub::new 窗口中）。
+    let lock_path = web_dir.join("server.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lock_held(&lock_path) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lock_held(&lock_path), "_serve 应已持有 server.lock");
+    // 给 write_json 极短时间落盘（如果有的话），仍在 2 秒窗口内。
+    std::thread::sleep(Duration::from_millis(50));
+
+    let st = lab.web(&["status"]);
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(
+        st["alarms"],
+        json!([]),
+        "启动窗口内不能把旧 server.json 当成 unreachable 警报：{st}"
+    );
+    assert_eq!(
+        st["pid"],
+        json!(real_pid),
+        "启动窗口内应报告新服务 PID，而非旧 PID {stale_pid}：{st}"
+    );
+    assert_eq!(st["starting"], true, "应显式标明启动中：{st}");
+
+    // 停掉启动中的新服务：不能因尝试杀旧 PID 而报 stuck。
+    let (ok, stopped) = lab.try_aigit(&lab.repo(), &["web", "stop"], None);
+    let _ = child.wait();
+    assert!(ok, "启动窗口内 stop 应成功停掉新服务：{stopped}");
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert!(!lock_held(&lock_path), "stop 返回后锁应已释放");
+}
+
+/// #24：崩溃遗留旧 `server.json` 后重启期间，并发的第二个 `aigit web start` 必须等新服务就绪并
+/// 返回真实的 url/pid，而不是旧 `server.json` 里的死地址。
+#[test]
+fn concurrent_start_during_restart_window_returns_new_ready_url() {
+    let lab = Lab::new("concurrent-start");
+    slow_test_plugin(&lab, "1");
+    let web_dir = lab.repo().join(".git").join("aigit").join("web");
+    fs::create_dir_all(&web_dir).unwrap();
+    let stale = json!({
+        "nonce": "stale-nonce",
+        "pid": 999_999_998,
+        "addr": "127.0.0.1:1",
+        "url": "http://127.0.0.1:1/",
+        "token": "dead-token",
+        "started": 1,
+    });
+    fs::write(web_dir.join("server.json"), stale.to_string()).unwrap();
+
+    let repo_str = lab.repo().to_string_lossy().into_owned();
+    let mut child = Command::new(common::WEB)
+        .current_dir(lab.repo())
+        .env("HOME", &lab.root)
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AIGIT_EXE", common::aigit_bin())
+        .env("PATH", {
+            let mut p = vec![lab.root.join("bin")];
+            if let Some(old) = std::env::var_os("PATH") {
+                p.extend(std::env::split_paths(&old));
+            }
+            std::env::join_paths(p).unwrap()
+        })
+        .args(["-C", &repo_str, "_serve", "--nonce", "fresh-nonce"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let real_pid = u64::from(child.id());
+
+    let lock_path = web_dir.join("server.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lock_held(&lock_path) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(lock_held(&lock_path));
+
+    let started = lab.web(&["start"]);
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["running"], true, "{started}");
+    assert_eq!(started["started"], false, "{started}");
+    assert_eq!(started["pid"], json!(real_pid), "{started}");
+    assert_ne!(started["url"], "http://127.0.0.1:1/", "{started}");
+
+    let addr: std::net::SocketAddr = started["url"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    assert_eq!(get_json(addr, "/api/health")["pid"], json!(real_pid));
+
+    let _ = lab.web(&["stop"]);
+    let _ = child.wait();
+}
+
+/// #24：开放改动的工作目录被删后，`ls` 字段没变、也没有新事件，但刷新后 `Cache.shows`
+/// 不能永久停留在 `gone: false`，必须识别出 `dir_gone` 决策卡。
+#[test]
+fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
+    let lab = Lab::new("stale-show");
+    let a = lab.connect("a");
+    lab.write(&a, "f.txt", "changed\n");
+    let change = lab.publish(&a);
+
+    // 挂一个返回 pending 的 pre-land 钩子，让改动因排队保持 open（即使目录被删也不自动关）。
+    let hook = lab.root.join("bin").join("aigit-hold");
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho '{\"decision\":\"pending\",\"reason\":\"wait\"}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    lab.aigit(&lab.repo(), &["plugin", "add", "hold", "--pre-land"]);
+    let ver = lab.aigit(&lab.repo(), &["show", &change])["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let enq = json!({"op": "enqueue", "change": change, "version": ver, "message": "hold"});
+    assert!(
+        lab.try_aigit(&lab.repo(), &["request"], Some(&enq.to_string()))
+            .0
+    );
+    let _ = lab.aigit(&lab.repo(), &["queue", "run"]);
+
+    let addr = lab.start();
+    let before = get_json(addr, "/api/state");
+    assert!(
+        before["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["kind"] != "dir_gone"),
+        "删除目录前不应有 dir_gone：{before}"
+    );
+
+    // 删掉工作目录：无新内核事件，ls 的 versions/conflicts/landed/state 全都不变。
+    lab.git(
+        &lab.repo(),
+        &["worktree", "remove", "--force", a.to_str().unwrap()],
+    );
+    assert!(!a.exists());
+
+    // 等超过 refresh=1s 后查 /api/state（触发一次按需刷新）。
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = get_json(addr, "/api/state");
+    assert!(
+        after["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"] == "dir_gone"),
+        "删掉目录后刷新应发现 dir.gone == true 并生成 dir_gone 决策卡：{after}"
+    );
+    let gone_dir: Option<&Value> = after["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m["dirs"].as_array().into_iter().flatten())
+        .find(|d| d["change"] == change.as_str());
+    assert_eq!(gone_dir.unwrap()["gone"], true, "{after}");
+}

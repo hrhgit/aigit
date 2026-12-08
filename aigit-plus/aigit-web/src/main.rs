@@ -105,7 +105,9 @@ fn s(v: &Value) -> &str {
 
 fn status_text(r: &Value) -> String {
     let mut lines = vec![];
-    if r["running"] == true {
+    if r["running"] == true && r["starting"] == true {
+        lines.push(format!("aigit-web：正在启动（进程 {}）", r["pid"]));
+    } else if r["running"] == true {
         lines.push(format!(
             "aigit-web：在跑，{}（进程 {}）",
             s(&r["url"]),

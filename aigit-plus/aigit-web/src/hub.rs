@@ -258,6 +258,9 @@ impl Hub {
             seq = e["seq"].as_i64().unwrap_or(seq);
             self.broadcast(Msg::Event(seq, Arc::new(e.to_string())), Some(seq));
         }
+        if error.is_some() {
+            cache.clear_shows();
+        }
         let errors = error
             .map(|e| json!({"what": "events", "message": e}))
             .into_iter()

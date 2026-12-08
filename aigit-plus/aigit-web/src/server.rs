@@ -6,25 +6,21 @@
 
 use crate::config::Config;
 use crate::fetch::Source;
-use crate::http::{self, Request};
+use crate::http;
 use crate::hub::Hub;
-use crate::{Error, Result, act, err, guard, platform};
+use crate::routes::{self, ConnGuard};
+use crate::{Error, Result, err, platform};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 use std::fs::{File, TryLockError};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// 等服务起来、停下最多等多久。
 const WAIT: Duration = Duration::from_secs(15);
@@ -32,11 +28,6 @@ const WAIT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 128;
 /// 一条 aigit 命令最多等多久。
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-
-const INDEX: &str = include_str!("page/index.html");
-const CSS: &str = include_str!("page/app.css");
-const JS: &str = include_str!("page/app.js");
-const ACT_JS: &str = include_str!("page/act.js");
 
 /// 服务在数据目录下的几个文件。
 pub struct Paths {
@@ -78,16 +69,82 @@ impl Paths {
         serde_json::from_str(&text).ok()
     }
 
+    fn open_lock(&self) -> Result<File> {
+        std::fs::create_dir_all(&self.dir)?;
+        Ok(File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.lock)?)
+    }
+
+    /// 尝试拿锁并清掉上次崩溃残留的 `server.json`；若锁已被在跑的服务拿着，不动它并返回 `false`。
+    fn clean_stale_info(&self) -> Result<bool> {
+        let lock = self.open_lock()?;
+        match lock.try_lock() {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&self.info);
+                Ok(true)
+            }
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// 原子写 JSON：带进程号和序号的独立临时文件 + `sync_all` + 改名，避免并发覆写。
     fn write_json(path: &Path, value: &Value) -> Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, value.to_string())?;
-        std::fs::rename(&tmp, path)?;
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+        let tmp = path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()));
+        let write = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp)?;
+            f.write_all(value.to_string().as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 }
 
 fn addr_of(info: &Value) -> Option<SocketAddr> {
     info["addr"].as_str()?.parse().ok()
+}
+
+/// `server.json` 是否已经就绪（而非启动窗口期写下的 `"starting"` 占位）。
+fn is_ready(info: &Value) -> bool {
+    info["state"] != "starting" && info["url"].is_string() && addr_of(info).is_some()
+}
+
+/// 等正在启动中的服务就绪；若期间它退出了返回 `Ok(None)`，超时报错。
+fn wait_ready(paths: &Paths, within: Duration) -> Result<Option<Value>> {
+    let deadline = Instant::now() + within;
+    loop {
+        if !paths.running()? {
+            return Ok(None);
+        }
+        if let Some(info) = paths.info().filter(is_ready) {
+            return Ok(Some(info));
+        }
+        if Instant::now() >= deadline {
+            return err(
+                "timeout",
+                format!(
+                    "已在启动的服务 {} 秒内没就绪，看 {}",
+                    within.as_secs(),
+                    paths.log.display()
+                ),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 在哪个目录里跑 aigit 的命令：锚定到稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库），
@@ -109,14 +166,22 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     if !installed {
         git.set_on_event(crate::NAME, true)?;
     }
-    if paths.running()? {
-        let info = paths.info().unwrap_or(Value::Null);
+    if paths.running()?
+        && let Some(info) = wait_ready(&paths, WAIT)?
+    {
         return Ok(
             json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
         );
     }
     Config::load(git)?; // 配置写错了当场说，不等后台的服务说
     std::fs::create_dir_all(&paths.dir)?;
+    if !paths.clean_stale_info()?
+        && let Some(info) = wait_ready(&paths, WAIT)?
+    {
+        return Ok(
+            json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
+        );
+    }
     let _ = std::fs::remove_file(&paths.failed);
     let nonce = crate::guard::new_token()?;
     let cwd = workdir(git, start);
@@ -131,12 +196,22 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let pid = platform::spawn_detached(&exe, &args, &cwd, &paths.log, &envs)?;
     let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
-        if let Some(info) = paths.info().filter(|i| i["nonce"] == nonce.as_str()) {
+        if let Some(info) = paths
+            .info()
+            .filter(|i| i["nonce"] == nonce.as_str() && is_ready(i))
+        {
             return Ok(
                 json!({"ok": true, "running": true, "started": true, "url": info["url"], "pid": info["pid"]}),
             );
         }
         if let Some(f) = read(&paths.failed).filter(|f| f["nonce"] == nonce.as_str()) {
+            if f["error"] == "already_running"
+                && let Some(info) = wait_ready(&paths, WAIT)?
+            {
+                return Ok(
+                    json!({"ok": true, "running": true, "started": false, "url": info["url"], "pid": info["pid"]}),
+                );
+            }
             let msg = f["message"].as_str().unwrap_or("服务没能起来").to_string();
             return Err(Error::new(code(&f["error"]), msg));
         }
@@ -167,17 +242,12 @@ fn code(v: &Value) -> &'static str {
     }
 }
 
-/// `aigit web stop`：请服务自己退出，不理就杀掉。
+/// `aigit web stop`：请服务自己退出，不理（或仍在启动窗口）就杀掉。
 pub fn stop(git: &Git) -> Result<Value> {
     let paths = Paths::new(git);
     if !paths.running()? {
+        let _ = paths.clean_stale_info();
         return Ok(json!({"ok": true, "running": false, "stopped": false}));
-    }
-    let info = paths.info().unwrap_or(Value::Null);
-    let token = info["token"].as_str().unwrap_or("");
-    if let Some(addr) = addr_of(&info) {
-        let headers = [("X-Aigit-Web-Token", token)];
-        let _ = http::call(addr, "POST", "/api/stop", &headers, Duration::from_secs(3));
     }
     let gone = |within: Duration| -> Result<bool> {
         let deadline = Instant::now() + within;
@@ -189,16 +259,37 @@ pub fn stop(git: &Git) -> Result<Value> {
         }
         Ok(false)
     };
+    // 若服务刚拿锁还没写完 `server.json` 或处于 `"starting"`，稍等一下它就绪或写出真实 PID。
+    let wait_info = Instant::now() + Duration::from_millis(500);
+    while paths.running()?
+        && paths.info().as_ref().is_none_or(|i| !is_ready(i))
+        && Instant::now() < wait_info
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let info = paths.info().unwrap_or(Value::Null);
+    let mut graceful = false;
+    if is_ready(&info)
+        && let Some(addr) = addr_of(&info)
+    {
+        let token = info["token"].as_str().unwrap_or("");
+        let headers = [("X-Aigit-Web-Token", token)];
+        let _ = http::call(addr, "POST", "/api/stop", &headers, Duration::from_secs(3));
+        graceful = gone(Duration::from_secs(5))?;
+    } else if !paths.running()? {
+        graceful = true;
+    }
     let mut killed = false;
-    if !gone(Duration::from_secs(5))? {
-        if let Some(pid) = info["pid"].as_u64() {
+    if !graceful {
+        let latest = paths.info().unwrap_or(info);
+        if let Some(pid) = latest["pid"].as_u64().filter(|&p| p > 0) {
             killed = platform::kill_pid(pid as u32);
         }
         if !gone(Duration::from_secs(3))? {
-            return err("stuck", format!("服务（进程 {}）停不下来", info["pid"]));
+            return err("stuck", format!("服务（进程 {}）停不下来", latest["pid"]));
         }
     }
-    let _ = std::fs::remove_file(&paths.info);
+    let _ = paths.clean_stale_info();
     Ok(json!({"ok": true, "running": false, "stopped": true, "killed": killed}))
 }
 
@@ -208,14 +299,25 @@ pub fn status(git: &Git) -> Result<Value> {
     let paths = Paths::new(git);
     let installed = git.on_event(crate::NAME)?;
     let mut out = json!({
-        "ok": true, "installed": installed, "running": false, "url": null, "pid": null,
-        "started": null, "seq": null, "clients": null, "alarms": [], "held": [],
+        "ok": true, "installed": installed, "running": false, "starting": false,
+        "url": null, "pid": null, "started": null, "seq": null, "clients": null,
+        "alarms": [], "held": [],
     });
     if !paths.running()? {
         return Ok(out);
     }
-    let info = paths.info().unwrap_or(Value::Null);
     out["running"] = json!(true);
+    let info = paths.info();
+    if info.as_ref().is_none_or(|i| !is_ready(i)) {
+        out["starting"] = json!(true);
+        if let Some(i) = &info {
+            for k in ["pid", "started"] {
+                out[k] = i[k].clone();
+            }
+        }
+        return Ok(out);
+    }
+    let info = info.unwrap_or(Value::Null);
     for k in ["url", "pid", "started"] {
         out[k] = info[k].clone();
     }
@@ -268,17 +370,79 @@ pub fn serve(git: &Git, cwd: &Path, nonce: &str) -> Result<()> {
 }
 
 fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> {
-    std::fs::create_dir_all(&paths.dir)?;
-    let lock = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&paths.lock)?;
+    let lock = paths.open_lock()?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return err("serve", "已经有一个服务在跑"),
+        Err(TryLockError::WouldBlock) => return err("already_running", "已经有一个服务在跑"),
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
+    // 占锁后立刻覆写旧 `server.json`，避免崩溃后重启窗口期被 `stop`/`status`/`start` 读到旧 PID。
+    let started = crate::now();
+    let starting = json!({
+        "state": "starting",
+        "nonce": nonce,
+        "pid": std::process::id(),
+        "started": started,
+    });
+    Paths::write_json(&paths.info, &starting)?;
+    let booted = boot_server(git, cwd, nonce, started, paths);
+    let (listener, addr, hub, cache, token) = match booted {
+        Ok(parts) => parts,
+        Err(e) => {
+            let _ = std::fs::remove_file(&paths.info);
+            return Err(e);
+        }
+    };
+    eprintln!(
+        "aigit-web：在 http://{addr}/ 上，进程 {}",
+        std::process::id()
+    );
+    let runner = hub.clone();
+    let hub_thread = std::thread::spawn(move || runner.run(cache));
+    let open = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    for stream in listener.incoming() {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(mut stream) = stream else { continue };
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            routes::respond_busy(&mut stream);
+            continue;
+        }
+        open.fetch_add(1, Ordering::SeqCst);
+        let guard = ConnGuard(open.clone());
+        let (hub, token, shutdown) = (hub.clone(), token.clone(), shutdown.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+            if let Err(e) = routes::handle(&hub, stream, &token, &shutdown, addr)
+                && !matches!(e.kind(), BrokenPipe | ConnectionReset)
+            {
+                eprintln!("aigit-web：{e}");
+            }
+        });
+    }
+    hub.stop();
+    let _ = hub_thread.join();
+    let _ = std::fs::remove_file(&paths.info);
+    drop(listener);
+    drop(lock);
+    Ok(())
+}
+
+type Booted = (
+    TcpListener,
+    SocketAddr,
+    Arc<Hub>,
+    crate::fetch::Cache,
+    String,
+);
+
+fn boot_server(git: &Git, cwd: &Path, nonce: &str, started: i64, paths: &Paths) -> Result<Booted> {
     let config = Config::load(git)?;
     let listener = TcpListener::bind(config.listen).map_err(|e| {
         let text = format!(
@@ -298,244 +462,10 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
     let (hub, cache) = Hub::new(source, config.refresh)?;
     let token = crate::guard::new_token()?;
     let info = json!({
-        "nonce": nonce, "pid": std::process::id(), "addr": addr.to_string(),
-        "url": format!("http://{addr}/"), "token": token, "started": crate::now(),
+        "state": "ready", "nonce": nonce, "pid": std::process::id(), "addr": addr.to_string(),
+        "url": format!("http://{addr}/"), "token": token, "started": started,
         "cwd": stable_cwd.to_string_lossy(),
     });
     Paths::write_json(&paths.info, &info)?;
-    eprintln!(
-        "aigit-web：在 http://{addr}/ 上，进程 {}",
-        std::process::id()
-    );
-    let runner = hub.clone();
-    let hub_thread = std::thread::spawn(move || runner.run(cache));
-    let open = Arc::new(AtomicUsize::new(0));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    for stream in listener.incoming() {
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let Ok(mut stream) = stream else { continue };
-        if shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-            respond_busy(&mut stream);
-            continue;
-        }
-        open.fetch_add(1, Ordering::SeqCst);
-        let guard = ConnGuard(open.clone());
-        let (hub, token, shutdown) = (hub.clone(), token.clone(), shutdown.clone());
-        let _ = std::thread::Builder::new().spawn(move || {
-            let _guard = guard;
-            use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-            if let Err(e) = handle(&hub, stream, &token, &shutdown, addr)
-                && !matches!(e.kind(), BrokenPipe | ConnectionReset)
-            {
-                eprintln!("aigit-web：{e}");
-            }
-        });
-    }
-    hub.stop();
-    let _ = hub_thread.join();
-    let _ = std::fs::remove_file(&paths.info);
-    drop(listener);
-    drop(lock);
-    Ok(())
-}
-
-/// 答一个连接上的一个请求。
-fn handle(
-    hub: &Hub,
-    mut stream: TcpStream,
-    token: &str,
-    shutdown: &AtomicBool,
-    addr: SocketAddr,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let Some(req) = http::read_request(&stream)? else {
-        return Ok(());
-    };
-    stream.set_read_timeout(None)?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    if !http::local_host(req.header("host")) {
-        return http::respond(
-            &mut stream,
-            403,
-            "text/plain; charset=utf-8",
-            "只答本机的名字（127.0.0.1、localhost）".as_bytes(),
-        );
-    }
-    let json_type = "application/json; charset=utf-8";
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") => http::respond(
-            &mut stream,
-            200,
-            "text/html; charset=utf-8",
-            INDEX.replace("{{TOKEN}}", token).as_bytes(),
-        ),
-        ("GET", "/act.js") => http::respond(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            ACT_JS.as_bytes(),
-        ),
-        ("POST", "/api/do") => {
-            let (code, body) = match guard::check_action(&req, token) {
-                Ok(()) => {
-                    let (code, body) = act::run(hub.source(), &req.body);
-                    eprintln!(
-                        "aigit-web：网页上动手 {}：{}",
-                        body["command"].as_str().unwrap_or("?"),
-                        if body["ok"] == true {
-                            "成了"
-                        } else {
-                            "没成"
-                        }
-                    );
-                    hub.poke(); // 不等事件，马上重看一遍
-                    (code, body)
-                }
-                Err((error, message)) => {
-                    let body = json!({"ok": false, "error": error, "message": message});
-                    (403, body)
-                }
-            };
-            http::respond(&mut stream, code, json_type, body.to_string().as_bytes())
-        }
-        ("GET", "/app.css") => {
-            http::respond(&mut stream, 200, "text/css; charset=utf-8", CSS.as_bytes())
-        }
-        ("GET", "/app.js") => http::respond(
-            &mut stream,
-            200,
-            "text/javascript; charset=utf-8",
-            JS.as_bytes(),
-        ),
-        ("GET", "/api/state") => http::respond(&mut stream, 200, json_type, hub.state().as_bytes()),
-        ("GET", "/api/health") => {
-            let (seq, clients) = hub.health();
-            let body =
-                json!({"ok": true, "pid": std::process::id(), "seq": seq, "clients": clients});
-            http::respond(&mut stream, 200, json_type, body.to_string().as_bytes())
-        }
-        ("GET", "/api/stream") => {
-            stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-            hub.stream(&mut stream, since(&req))
-        }
-        ("POST", "/api/poke") => match guard::check_token(&req, token) {
-            Ok(()) => {
-                hub.poke();
-                http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")
-            }
-            Err((error, message)) => {
-                let body = json!({"ok": false, "error": error, "message": message});
-                http::respond(&mut stream, 403, json_type, body.to_string().as_bytes())
-            }
-        },
-        ("POST", "/api/stop") => match guard::check_token(&req, token) {
-            Ok(()) => {
-                http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
-                eprintln!("aigit-web：叫停了");
-                shutdown.store(true, Ordering::SeqCst);
-                hub.stop();
-                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-                Ok(())
-            }
-            Err((error, message)) => {
-                let body = json!({"ok": false, "error": error, "message": message});
-                http::respond(&mut stream, 403, json_type, body.to_string().as_bytes())
-            }
-        },
-        (
-            _,
-            "/" | "/app.css" | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream"
-            | "/api/poke" | "/api/do",
-        ) => http::respond(
-            &mut stream,
-            405,
-            json_type,
-            b"{\"ok\":false,\"error\":\"method\"}",
-        ),
-        _ => http::respond(
-            &mut stream,
-            404,
-            json_type,
-            b"{\"ok\":false,\"error\":\"not_found\"}",
-        ),
-    }
-}
-
-/// 页面看到的最后一个事件：浏览器重连时带的 `Last-Event-ID`，或者网址里的 `since`。
-fn since(req: &Request) -> Option<i64> {
-    let header = req
-        .header("last-event-id")
-        .and_then(|v| v.trim().parse().ok());
-    header.or_else(|| req.param("since").and_then(|v| v.parse().ok()))
-}
-
-fn respond_busy(stream: &mut TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = http::respond(
-        stream,
-        503,
-        "application/json; charset=utf-8",
-        "{\"ok\":false,\"error\":\"busy\",\"message\":\"连接数已满\"}".as_bytes(),
-    );
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut drain = [0u8; 512];
-    let _ = std::io::Read::read(stream, &mut drain);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-
-    #[test]
-    fn conn_guard_decrements_on_normal_drop_and_panic() {
-        let open = Arc::new(AtomicUsize::new(0));
-        open.fetch_add(1, Ordering::SeqCst);
-        {
-            let _g = ConnGuard(open.clone());
-            assert_eq!(open.load(Ordering::SeqCst), 1);
-        }
-        assert_eq!(open.load(Ordering::SeqCst), 0);
-
-        open.fetch_add(1, Ordering::SeqCst);
-        let open_panic = open.clone();
-        let res = std::panic::catch_unwind(move || {
-            let _g = ConnGuard(open_panic);
-            panic!("boom");
-        });
-        assert!(res.is_err());
-        assert_eq!(
-            open.load(Ordering::SeqCst),
-            0,
-            "线程 panic 时 RAII 守卫也必须归还连接名额"
-        );
-    }
-
-    #[test]
-    fn connection_cap_responds_with_503() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            respond_busy(&mut stream);
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
-        client
-            .write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .unwrap();
-        let mut resp = String::new();
-        client.read_to_string(&mut resp).unwrap();
-        srv.join().unwrap();
-        assert!(
-            resp.starts_with("HTTP/1.1 503 Service Unavailable"),
-            "{resp}"
-        );
-        assert!(resp.contains("\"error\":\"busy\""), "{resp}");
-    }
+    Ok((listener, addr, hub, cache, token))
 }
