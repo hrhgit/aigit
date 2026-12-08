@@ -76,6 +76,7 @@ impl WorkDir {
         let Some(tree) = self.state.index_tree.as_deref() else {
             return Ok(None);
         };
+        let prev_tree = tree.to_string();
         if self.state.change.is_none()
             || self.state.last_version.is_none()
             || self.state.last_tree.as_deref() != Some(tree)
@@ -108,7 +109,20 @@ impl WorkDir {
             return Ok(None);
         }
         failpoint("publish_paths_index");
-        Ok(Some(self.git.write_tree(&index)?))
+        let new_tree = self.git.write_tree(&index)?;
+        // A directory pathspec (including `.`) may have added, edited, or
+        // removed a `.gitignore`/`.gitattributes` inside it: fall back to a
+        // full scan so newly ignored or re-attributed files are handled.
+        if new_tree != prev_tree
+            && self
+                .git
+                .changed_paths(&prev_tree, &new_tree)?
+                .iter()
+                .any(|p| Path::new(p).components().any(says_how))
+        {
+            return Ok(None);
+        }
+        Ok(Some(new_tree))
     }
 
     pub(super) fn remember_index_snapshot(
@@ -374,6 +388,15 @@ impl WorkDir {
     /// The files are based on `merging.main` now; make history say the same.
     /// `tree` is what the files contain.
     pub(super) fn finalize(&mut self, store: &Store, tree: &str) -> Result<()> {
+        self.finalize_with(store, tree, true)
+    }
+
+    pub(super) fn finalize_with(
+        &mut self,
+        store: &Store,
+        tree: &str,
+        note_main_branch: bool,
+    ) -> Result<()> {
         let Some(m) = self.state.merging.clone() else {
             return Ok(());
         };
@@ -396,6 +419,9 @@ impl WorkDir {
         if fork.as_deref() == Some(main.as_str()) {
             // HEAD already contains that commit: an earlier run moved HEAD
             // and died before it could clear the record.
+            if note_main_branch && head == main {
+                crate::mirror::note_branch_moved(store, branch.as_deref(), &head)?;
+            }
             self.state.merging = None;
             return self.save();
         }
@@ -432,6 +458,9 @@ impl WorkDir {
         failpoint("merge_index");
         self.move_head(branch.as_deref(), &new_head, &head)?;
         failpoint("merge_head");
+        if note_main_branch {
+            crate::mirror::note_branch_moved(store, branch.as_deref(), &new_head)?;
+        }
         self.state.merging = None;
         self.save()
     }

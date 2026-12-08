@@ -17,6 +17,16 @@ use std::collections::HashSet;
 /// queued and no newer version from elsewhere, the change is closed here as
 /// well (`end_if_done`), and a landed closure is remembered for one `status`.
 pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
+    catch_up_inner(store, wd, true)
+}
+
+/// Same as `catch_up`, called while `mirror::branch_lock` is already held by
+/// the caller (which records `branch_seen` / clears `branch_note` itself).
+pub(crate) fn catch_up_in_branch_lock(store: &Store, wd: &mut WorkDir) -> Result<bool> {
+    catch_up_inner(store, wd, false)
+}
+
+fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Result<bool> {
     // Half way through something: for a command run here to finish.
     if wd.midway().is_some() {
         return Ok(false);
@@ -62,7 +72,7 @@ pub fn catch_up(store: &Store, wd: &mut WorkDir) -> Result<bool> {
     wd.merging_in(main.clone())?;
     wd.state.caught_up_from.get_or_insert(base);
     wd.save()?;
-    wd.finalize(store, &merged)?;
+    wd.finalize_with(store, &merged, note_main_branch)?;
     if wd.state.merging.is_none()
         && wd.state.unresolved.is_empty()
         && let Some(ended) = end_if_done(store, wd, &merged, &main, true, None)?

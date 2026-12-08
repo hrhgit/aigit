@@ -242,7 +242,8 @@ fn take_in(store: &Store, moved: &mut bool) -> Result<Option<(String, String)>> 
 }
 
 enum Followed {
-    Yes,
+    /// Brought forward to this commit (already on `refs/aigit/main`'s line).
+    Yes(String),
     /// Someone else is at it, or something has moved meanwhile: next time.
     Later,
     /// Git would not, and why.
@@ -324,7 +325,7 @@ fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Fo
     let ask = ["update-ref", "--no-deref", "-m", note, name, main, branch];
     let out = store.git.exec(&ask, &[], None)?;
     if out.code == 0 {
-        return Ok(Followed::Yes);
+        return Ok(Followed::Yes(main.to_string()));
     }
     if branch_at(store)?.as_deref() != Some(branch) {
         return Ok(Followed::Later);
@@ -346,7 +347,7 @@ pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
 
 /// Our side: bring the branch forward from `branch` to `main`. The caller
 /// holds the branch's lock.
-fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
+fn follow(store: &Store, main: &str, branch: &str, after_batch: bool) -> Result<Followed> {
     // Forward only. A main that was put somewhere else by hand has left
     // commits of the branch behind, and those are not ours to drop.
     if !store.git.is_ancestor(branch, main)? {
@@ -360,7 +361,7 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
     };
     // The files there are moved the way a command of ours run there moves
     // them: holding the directory, and not while one is running in it.
-    let Some(wd) = WorkDir::open_if_free(store, &dir)? else {
+    let Some(mut wd) = WorkDir::open_if_free(store, &dir)? else {
         return Ok(Followed::Later);
     };
     let shown = dir.display();
@@ -401,7 +402,25 @@ fn follow(store: &Store, main: &str, branch: &str) -> Result<Followed> {
         if branch_at(store)?.as_deref() != Some(main) {
             return Ok(Followed::Later);
         }
-        return Ok(Followed::Yes);
+        return Ok(Followed::Yes(main.to_string()));
+    }
+    // When the main checkout is an active aigit workdir whose own edit just
+    // landed, `git merge --ff-only` refuses over the uncommitted file even
+    // though `catch_up` can advance HEAD cleanly and auto-close the change
+    // without touching local edits or emitting a spurious `branch_apart`.
+    if after_batch
+        && wd.is_enlisted()
+        && workdir::catch_up_in_branch_lock(store, &mut wd).unwrap_or(false)
+        && let Some(now_at) = branch_at(store)?
+        && now_at != branch
+        && store.git.is_ancestor(branch, &now_at)?
+        && store
+            .git
+            .ref_commit(MAIN)?
+            .as_deref()
+            .is_some_and(|m| m == now_at || store.git.is_ancestor(&now_at, m).unwrap_or(false))
+    {
+        return Ok(Followed::Yes(now_at));
     }
     let said: String = out.stderr.trim().chars().take(600).collect();
     let why = format!(
@@ -455,15 +474,39 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     if !after_batch && (queue::has_work(&store.db)? || note_for(store, &main, &branch).is_some()) {
         return Ok(());
     }
-    let followed = follow(store, &main, &branch);
+    let followed = follow(store, &main, &branch, after_batch);
     match followed.unwrap_or_else(|e| Followed::No(e.message)) {
-        Followed::Yes => {
-            remember(store, Some(&branch), &main)?;
+        Followed::Yes(at) => {
+            remember(store, Some(&branch), &at)?;
             forget_note(store)
         }
         Followed::Later => Ok(()),
         Followed::No(why) => set_note(store, (&main, &branch), "blocked", &[], &why),
     }
+}
+
+/// Sync `branch_seen:<main_branch>` and clear `branch_note` after a workdir
+/// command (`finalize` / `abandon`) moved the checked-out `aigit.main` branch
+/// to a commit on `refs/aigit/main`'s history. No-op for any other branch.
+pub(crate) fn note_branch_moved(store: &Store, branch: Option<&str>, new_head: &str) -> Result<()> {
+    if branch != Some(branch_ref(store).as_str()) {
+        return Ok(());
+    }
+    let Some(_turn) = branch_lock(store, true)? else {
+        return Ok(());
+    };
+    let seen = store.meta(&seen_key(store))?;
+    let Some(main) = store.git.ref_commit(MAIN)? else {
+        return Ok(());
+    };
+    if branch_at(store)?.as_deref() != Some(new_head) {
+        return Ok(());
+    }
+    if main == new_head || store.git.is_ancestor(new_head, &main)? {
+        remember(store, seen.as_deref(), new_head)?;
+        forget_note(store)?;
+    }
+    Ok(())
 }
 
 /// Noted by a runner before it lands anything (or when `align` moves main),

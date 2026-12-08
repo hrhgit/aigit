@@ -240,6 +240,78 @@ fn path_publish_falls_back_when_gitignore_or_gitattributes_changes() {
     assert_eq!(partial.0, complete);
 }
 
+// #7: `publish --path <目录>`（含 `--path .`）下新增或修改 `.gitignore`/`.gitattributes` 时
+// 必须回退完整扫描，防止此前在索引里、现已被忽略的文件泄漏进版本；未动规则文件时目录仍走快路径。
+#[test]
+fn path_publish_on_directory_falls_back_when_rule_file_changes() {
+    // 1. Directory pathspec `--path sub` with a newly added `sub/.gitignore`.
+    let lab = Lab::new("paths-dir-gitignore");
+    let fast = lab.connect("fast");
+    let full = lab.connect("full");
+    for dir in [&fast, &full] {
+        lab.write(dir, "sub/a.txt", "keep\n");
+        lab.write(dir, "sub/local.tmp", "temp\n");
+        full_publish_tree(&lab, dir, "seed");
+        lab.write(dir, "sub/.gitignore", "local.tmp\n");
+    }
+    let (partial_tree, mode) = publish_tree(&lab, &fast, &["sub".to_string()], "add gitignore");
+    let complete_tree = full_publish_tree(&lab, &full, "add gitignore full");
+    assert_eq!(mode, "full", "new sub/.gitignore must trigger full scan");
+    assert_eq!(partial_tree, complete_tree);
+    let listed = lab.git(&fast, &["ls-tree", "-r", "--name-only", &partial_tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/local.tmp"),
+        "newly ignored file must not leak into published tree: {listed}"
+    );
+    assert!(listed.lines().any(|p| p == "sub/.gitignore"), "{listed}");
+
+    // Unrelated edit inside `sub` without touching rule files still takes fast path.
+    lab.write(&fast, "sub/a.txt", "keep v2\n");
+    lab.write(&full, "sub/a.txt", "keep v2\n");
+    let (fast_next, mode_next) = publish_tree(&lab, &fast, &["sub".to_string()], "edit a");
+    let full_next = full_publish_tree(&lab, &full, "edit a full");
+    assert_eq!(mode_next, "paths");
+    assert_eq!(fast_next, full_next);
+
+    // 2. Root directory pathspec `--path .` with modified `sub/.gitignore` ignoring another file.
+    for dir in [&fast, &full] {
+        lab.write(dir, "sub/drop.log", "drop\n");
+    }
+    publish_tree(&lab, &fast, &["sub/drop.log".to_string()], "track log");
+    full_publish_tree(&lab, &full, "track log full");
+    for dir in [&fast, &full] {
+        lab.write(dir, "sub/.gitignore", "local.tmp\ndrop.log\n");
+    }
+    let (dot_tree, dot_mode) = publish_tree(&lab, &fast, &[".".to_string()], "dot gitignore");
+    let dot_full = full_publish_tree(&lab, &full, "dot gitignore full");
+    assert_eq!(
+        dot_mode, "full",
+        "--path . with .gitignore edit must full scan"
+    );
+    assert_eq!(dot_tree, dot_full);
+    let listed = lab.git(&fast, &["ls-tree", "-r", "--name-only", &dot_tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/drop.log"),
+        "newly ignored file must not leak under --path .: {listed}"
+    );
+
+    // 3. Directory pathspec `--path sub` with a `.gitattributes` change.
+    let lab = Lab::new("paths-dir-gitattributes");
+    let fast = lab.connect("fast");
+    let full = lab.connect("full");
+    for dir in [&fast, &full] {
+        lab.write(dir, "sub/.gitattributes", "text.txt -text\n");
+        lab.write(dir, "sub/text.txt", "one\r\ntwo\r\n");
+        full_publish_tree(&lab, dir, "seed");
+        lab.write(dir, "sub/.gitattributes", "text.txt text\n");
+        lab.write(dir, "sub/text.txt", "longer\r\nlines\r\n");
+    }
+    let (attr_tree, attr_mode) = publish_tree(&lab, &fast, &["sub".to_string()], "dir attrs");
+    let attr_full = full_publish_tree(&lab, &full, "dir attrs full");
+    assert_eq!(attr_mode, "full", "sub/.gitattributes edit must full scan");
+    assert_eq!(attr_tree, attr_full);
+}
+
 #[test]
 fn status_preserves_the_trusted_index_for_a_later_path_publish() {
     let lab = Lab::new("paths-status-preserves-index");

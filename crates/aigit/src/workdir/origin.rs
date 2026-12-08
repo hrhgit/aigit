@@ -44,6 +44,34 @@ pub(super) fn open_local_origins(store: &Store) -> Result<Vec<LocalOrigin>> {
     Ok(out)
 }
 
+/// Open changes originating from the work directory with `dir_id` on this
+/// machine that have never been closed (nor reopened by a revert). Used only
+/// by `worked_here()` to recover a lost/corrupted/rewound `aigit-work.json`
+/// without rebinding a directory to a change it already finished and forgot.
+pub(super) fn unclosed_dir_changes(store: &Store, dir_id: &str) -> Result<Vec<String>> {
+    migrate_legacy_dir_meta(store)?;
+    let machine = store.machine_id()?;
+    let sql = "SELECT c.id
+               FROM changes c
+               JOIN origins o ON o.change_id = c.id
+               WHERE c.state = 'open'
+                 AND json_extract(o.dir, '$.machine') = ?1
+                 AND json_extract(o.dir, '$.id') = ?2
+                 AND NOT EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.change_id = c.id
+                     AND (e.kind = 'closed'
+                          OR (e.kind = 'reverted' AND json_extract(e.data, '$.reopened') = 1))
+                 )
+               ORDER BY c.id";
+    Ok(
+        rows::<(String,)>(&store.db, sql, [machine.as_str(), dir_id])?
+            .into_iter()
+            .map(|(id,)| id)
+            .collect(),
+    )
+}
+
 /// Transitional compat: migrate legacy `meta["dir:<change>"]` rows written by
 /// older CLIs (both `{"dir","id"}` JSON and pre-`a7409bf` raw paths) into the
 /// kernel's `origins` table once, then remove all `dir:*` keys from `meta`.

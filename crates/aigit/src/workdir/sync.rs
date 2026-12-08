@@ -361,6 +361,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     // between, running this again finishes it.
     wd.git.run(&["read-tree", "--reset", &main_tree])?;
     wd.move_head(branch.as_deref(), &main, &head)?;
+    crate::mirror::note_branch_moved(store, branch.as_deref(), &main)?;
     let change = wd.state.change.clone();
     if let Some(change) = &change {
         close_change(store, change, "abandoned")?;

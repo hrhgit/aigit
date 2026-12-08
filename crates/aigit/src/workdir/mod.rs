@@ -14,6 +14,7 @@ mod state;
 mod sync;
 
 pub use publish::publish_only;
+pub(crate) use report::catch_up_in_branch_lock;
 pub use report::{catch_up, report};
 pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
 pub use state::State;

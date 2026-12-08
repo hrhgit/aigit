@@ -120,6 +120,12 @@ impl WorkDir {
         serde_json::from_str(&text).ok()
     }
 
+    /// Whether this work directory has an `aigit-work.json` state file
+    /// (i.e. aigit has been put to work here).
+    pub(crate) fn is_enlisted(&self) -> bool {
+        self.gitdir.join(STATE).is_file()
+    }
+
     /// From now on this is a work directory of ours (`is_ours`).
     pub fn enlist(&self) -> Result<()> {
         if self.gitdir.join(STATE).is_file() {
@@ -160,18 +166,13 @@ impl WorkDir {
 
     /// No change is noted here (what this directory remembers was lost, or
     /// put back to an older copy), while the center's `origins` notes this
-    /// very directory (its id) as where a change still open is published
-    /// from: that is the change worked on here.
+    /// very directory (its id) as where an open change that was never closed
+    /// is published from: that is the change worked on here.
     fn worked_here(&mut self, store: &Store) {
         let Some(me) = dir_id(&self.gitdir) else {
             return; // nothing was ever published from here
         };
-        let open: Vec<String> = super::origin::open_local_origins(store)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|o| o.id.as_deref() == Some(me.as_str()))
-            .map(|o| o.change)
-            .collect();
+        let open = super::origin::unclosed_dir_changes(store, &me).unwrap_or_default();
         // Two of them cannot both be this directory's: left for a person.
         let [change] = open.as_slice() else {
             return;
