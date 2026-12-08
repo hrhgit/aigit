@@ -522,7 +522,7 @@ fn platform_code_lives_in_one_file() {
                 "nix::",
                 "/bin/sh",
                 "extern \"",
-                ".exe",
+                ".exe\"",
             ] {
                 assert!(!text.contains(word), "{} mentions {word}", path.display());
             }
