@@ -328,6 +328,7 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
     assert_eq!(shown_b["landed"][0]["who"], expected_who, "{shown_b}");
 
     // Clone C reconciles main and records the landed event with bob's full `who`.
+    lab.ok(&c, &["status"]);
     let c_events = lab.ok(&c, &["events", "--limit", "1000"])["events"]
         .as_array()
         .unwrap()
