@@ -11,7 +11,7 @@ sees the note without asking aigit anything.
     aigit tell              write the notes now
 
 aigit runs it by itself when there are events (`aigit-tell on-event`, one
-event a line on standard input). See docs/plugins.md.
+event a line on standard input). See docs/plugins/README.md.
 """
 import json
 import os

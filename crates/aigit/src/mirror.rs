@@ -425,6 +425,7 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     let Some(_turn) = branch_lock(store, after_batch)? else {
         return Ok(());
     };
+    crate::mainhook::recover(store)?;
     let mut moved = false;
     let behind = take_in(store, &mut moved)?;
     if !follows(store) {
@@ -432,7 +433,9 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     }
     // Main has moved with no landing. It is the runner that takes main to
     // the work directories (`spread`); after a batch that is who we are.
+    // Persist `spread_owed` too so a crashed runner does not lose catch-up.
     if moved && !after_batch {
+        let _ = owe_spread(store);
         spread.set(true);
     }
     let Some((main, branch)) = behind else {
@@ -455,29 +458,59 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     }
 }
 
-/// Noted by a runner before it lands anything, and let go of once it has
-/// gone through the work directories. Still noted while no runner lives
-/// (`workdir::runner_alive`): the one that was to take main there died
-/// first, and a command that ends starts another (`workdir::kick_runner`).
+/// Noted by a runner before it lands anything (or when `align` moves main),
+/// using a monotonically increasing generation token, and cleared only once
+/// `spread` has succeeded for the latest main without a newer `owe_spread`
+/// arriving in between. Still noted while no runner lives
+/// (`workdir::runner_alive`): the one that was to take main there died first,
+/// and a command that ends starts another (`workdir::kick_runner`).
 const OWED: &str = "spread_owed";
 
 pub fn owe_spread(store: &Store) -> Result<()> {
-    store.write(|db| meta_set(db, OWED, "1"))
+    store.write(|db| {
+        let cur = aigit_core::store::meta_get(db, OWED)?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        meta_set(db, OWED, &(cur + 1).to_string())
+    })
+}
+
+pub fn spread_owed_token(store: &Store) -> Result<Option<String>> {
+    Ok(store.meta(OWED)?.filter(|v| !v.is_empty()))
 }
 
 pub fn spread_owed(store: &Store) -> bool {
-    store
-        .meta(OWED)
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.is_empty())
+    spread_owed_token(store).ok().flatten().is_some()
 }
 
-pub fn spread_paid(store: &Store) -> Result<()> {
-    if !spread_owed(store) {
+/// Clear `spread_owed` only if no newer `owe_spread` occurred since `token`
+/// was read before `spread()`, no queue work remains, and `spread_seen`
+/// matches current `refs/aigit/main` (when `aigit.follow` is on).
+pub fn spread_paid(store: &Store, token: Option<&str>) -> Result<()> {
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
         return Ok(());
-    }
-    store.write(|db| meta_set(db, OWED, ""))
+    };
+    let follow = follows(store);
+    let current_main = if follow {
+        store.git.ref_commit(MAIN)?
+    } else {
+        None
+    };
+    store.write(|db| {
+        if aigit_core::store::meta_get(db, OWED)?.as_deref() != Some(token) {
+            return Ok(());
+        }
+        if queue::has_work(db)? {
+            return Ok(());
+        }
+        if follow
+            && let Some(main) = current_main.as_deref()
+            && aigit_core::store::meta_get(db, SPREAD)?.as_deref() != Some(main)
+        {
+            return Ok(());
+        }
+        meta_set(db, OWED, "")
+    })
 }
 
 /// Bring main into one work directory. `None`: a command is running there.

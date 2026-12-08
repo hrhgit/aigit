@@ -84,6 +84,69 @@ impl Who {
         })
     }
 
+    /// Validate an optional `who` object passed in a JSON request (e.g. `revert`).
+    pub fn from_request(v: &Value) -> Result<Option<Who>> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let Some(obj) = v.as_object() else {
+            return err("usage", "请求的 who 要是一个 JSON 对象");
+        };
+        let opt_str = |k: &str| -> Result<Option<&str>> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.as_str())),
+                Some(_) => err("usage", format!("请求的 who.{k} 要是字符串")),
+            }
+        };
+        let Some(name) = opt_str("name")?.filter(|s| !s.trim().is_empty()) else {
+            return err("usage", "请求的 who.name 要是非空字符串");
+        };
+        if name.contains(['\n', '\r', '\0']) {
+            return err(
+                "bad_name",
+                format!("who.name 不能包含换行：{}", name.escape_debug()),
+            );
+        }
+        let email = opt_str("email")?.unwrap_or("");
+        if email.contains(['\n', '\r', '\0']) {
+            return err(
+                "bad_name",
+                format!("who.email 不能包含换行：{}", email.escape_debug()),
+            );
+        }
+        let machine = match opt_str("machine")? {
+            Some(raw) => check_machine_name(raw)?,
+            None => None,
+        };
+        let machine_id = match opt_str("machine_id")? {
+            Some("") | None => None,
+            Some(raw) => {
+                if raw.contains(['\n', '\r', '\0']) || raw.chars().any(char::is_whitespace) {
+                    return err(
+                        "bad_name",
+                        format!("who.machine_id 不能包含空白或换行：{}", raw.escape_debug()),
+                    );
+                }
+                Some(raw.to_string())
+            }
+        };
+        let agent = match opt_str("agent")? {
+            Some("") | None => None,
+            Some(raw) => {
+                check_agent(raw)?;
+                Some(raw.to_string())
+            }
+        };
+        Ok(Some(Who {
+            name: name.to_string(),
+            email: email.to_string(),
+            machine,
+            machine_id,
+            agent,
+        }))
+    }
+
     pub fn display(&self) -> String {
         format_parts(&self.name, self.machine.as_deref(), self.agent.as_deref())
     }
@@ -358,6 +421,11 @@ pub fn change_who(db: &Connection, change: &str) -> Result<Option<Who>> {
 
 /// The `Who` of a recorded landing (preferring what was read from the landing
 /// commit on main, falling back to the version table for pre-migration rows).
+///
+/// Transitional compat: the `LEFT JOIN versions` / `COALESCE` fallback exists
+/// only for `landings` rows written before 2026-12-08 (when `name..agent`
+/// columns were added to `landings`). Remove together with `migrate.rs` when
+/// `FORMAT` (`store.rs`) is next raised.
 pub fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
     let sql = "SELECT COALESCE(l.name, v.name), COALESCE(l.email, v.email),
                       COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),

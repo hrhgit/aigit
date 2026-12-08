@@ -8,7 +8,7 @@ mod merge;
 mod read;
 mod write;
 
-pub use exec::Out;
+pub use exec::{Out, RawOut};
 pub use merge::Merge;
 
 use crate::error::Result;

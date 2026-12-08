@@ -212,3 +212,44 @@ fn ignored_cleanup_only_runs_on_full_scan_with_reasonable_overhead() {
         "full publish took too long: {elapsed:?}"
     );
 }
+
+// 仓库里有已跟踪的被忽略文件（且不在真实索引里）时，内置 git 库下全量扫描不启动 O(N) 的 ls-tree。
+#[test]
+fn tracked_ignored_candidate_check_avoids_ls_tree_with_library() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let lab = Lab::new("ignored-no-lstree");
+    let w = lab.connect("w");
+    lab.write(&w, "local.tmp", "v1\n");
+    lab.ok(&w, &["publish"]);
+    lab.write(&w, ".gitignore", "local.tmp\n");
+    let gits = traced_gits(&lab, &w, "trace-drop", &["publish"]);
+    assert!(
+        !gits.iter().any(|g| g == "ls-tree"),
+        "HEAD lookup must use in-process gix tree lookup: {gits:?}"
+    );
+}
+
+// 被忽略的已缓存文件名不是 UTF-8 时显式报 path 错误，不把 lossy 替换字符传给 update-index。
+#[cfg(unix)]
+#[test]
+fn non_utf8_ignored_filename_is_rejected_with_path_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let lab = Lab::new("ignored-nonutf8");
+    let w = lab.connect("w");
+    let odd = std::ffi::OsStr::from_bytes(b"bad\xff.tmp");
+    fs::write(w.join(odd), "x\n").unwrap();
+    lab.write(&w, ".gitignore", "*.tmp\n");
+    // Force-add into real index so aigit-index inherits it on first snapshot.
+    let status = std::process::Command::new("git")
+        .current_dir(&w)
+        .args(["add", "-f"])
+        .arg(odd)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let r = lab.run(&w, &["publish"], &[], None);
+    assert_eq!(r.code, 1, "{} {}", r.out, r.err);
+    assert_eq!(r.json["error"], "path", "{}", r.out);
+}

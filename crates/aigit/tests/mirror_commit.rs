@@ -590,3 +590,114 @@ fn linked_worktree_on_main_shares_the_hook() {
     assert_eq!(lab.line(&wt, "f.txt", 2), "two");
     assert_eq!(lab.status(&wt), "");
 }
+
+// 连续两次 git 提交中间夹着新落地（中间没跑 aigit 命令）：两笔提交都顺序接到最新主干后面。
+#[test]
+fn consecutive_commits_with_interleaved_landings_both_rebase() {
+    let (lab, _, m1) = ahead_lab("mh-consec");
+    let repo = lab.repo();
+    let w2 = lab.connect("w2");
+    lab.write(&repo, "c1.txt", "c1\n");
+    lab.git(&repo, &["add", "c1.txt"]);
+    let (code, out, err) = git_full(&lab, &repo, &["commit", "-m", "c1"], &[]);
+    assert_eq!(code, 0, "{out} {err}");
+    let c1_rebased = lab.branch_main();
+    assert_eq!(parents(&lab, &c1_rebased), [m1.as_str()]);
+
+    // Simulate another landing M2 arriving on refs/aigit/main (parent=M1) before
+    // any aigit command runs mirror::align to take C1' into refs/aigit/main.
+    lab.write(&w2, "m2.txt", "m2\n");
+    lab.git(&w2, &["add", "m2.txt"]);
+    let m2_tree = lab.git(&w2, &["write-tree"]);
+    let m2 = lab.git(&repo, &["commit-tree", &m2_tree, "-p", &m1, "-m", "m2"]);
+    lab.git(&repo, &["update-ref", MAIN, &m2, &m1]);
+    assert_eq!(lab.main(), m2);
+
+    // Second consecutive commit on main should replay both c1 and c2 onto M2.
+    lab.write(&repo, "c2.txt", "c2\n");
+    lab.git(&repo, &["add", "c2.txt"]);
+    let (code, out, err) = git_full(&lab, &repo, &["commit", "-m", "c2"], &[]);
+    assert_eq!(code, 0, "{out} {err}");
+    let c2_rebased = lab.branch_main();
+    let c1_parent = parents(&lab, &c2_rebased);
+    assert_eq!(c1_parent.len(), 1);
+    assert_eq!(parents(&lab, &c1_parent[0]), [m2.as_str()]);
+    assert_eq!(lab.read(&repo, "m2.txt"), "m2\n");
+    assert_eq!(lab.read(&repo, "c1.txt"), "c1\n");
+    assert_eq!(lab.read(&repo, "c2.txt"), "c2\n");
+    assert_eq!(lab.status(&repo), "");
+}
+
+// 带非 UTF-8 commitEncoding（如 ISO-8859-1）的提交变基后保留编码头和原始消息字节。
+#[test]
+fn non_utf8_encoding_commit_is_rebased_preserving_raw_bytes() {
+    let (lab, _, landing) = ahead_lab("mh-encoding");
+    let repo = lab.repo();
+    lab.write(&repo, "enc.txt", "enc\n");
+    lab.git(&repo, &["add", "enc.txt"]);
+    let msg_file = lab.root.join("latin1.msg");
+    // Latin-1 "café\n" = b"caf\xe9\n" (invalid UTF-8).
+    fs::write(&msg_file, b"caf\xe9\n").unwrap();
+    let (code, out, err) = git_full(
+        &lab,
+        &repo,
+        &[
+            "-c",
+            "i18n.commitEncoding=ISO-8859-1",
+            "commit",
+            "-F",
+            msg_file.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    let rebased = lab.branch_main();
+    assert_eq!(parents(&lab, &rebased), [landing.as_str()]);
+
+    let raw = Command::new("git")
+        .current_dir(&repo)
+        .args(["cat-file", "commit", &rebased])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(
+        raw.windows(b"encoding ISO-8859-1".len())
+            .any(|w| w == b"encoding ISO-8859-1"),
+        "{:?}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(
+        raw.ends_with(b"\n\ncaf\xe9\n"),
+        "{:?}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+// main-hook 在 read-tree 之后、update-ref 之前崩溃：留下恢复日志，下一条 aigit 命令自动补完分支移动。
+#[test]
+fn main_hook_crash_before_update_ref_recovers_on_next_command() {
+    let (lab, _, landing) = ahead_lab("mh-crash");
+    let repo = lab.repo();
+    lab.write(&repo, "own.txt", "own\n");
+    lab.git(&repo, &["add", "own.txt"]);
+    let (code, out, err) = git_full(
+        &lab,
+        &repo,
+        &["commit", "-m", "own"],
+        &[("AIGIT_FAILPOINT", "main_hook_before_ref")],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(lab.data().join("mainhook.json").is_file());
+    let unmoved = lab.branch_main();
+    assert_ne!(parents(&lab, &unmoved), [landing.as_str()]);
+
+    // Running aigit in any worktree finishes the branch move and clears the journal.
+    let w2 = lab.connect("w2");
+    lab.ok(&w2, &["status"]);
+    assert!(!lab.data().join("mainhook.json").exists());
+    let recovered = lab.branch_main();
+    assert_eq!(parents(&lab, &recovered), [landing.as_str()]);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.read(&repo, "own.txt"), "own\n");
+    assert_eq!(lab.status(&repo), "");
+}

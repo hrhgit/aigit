@@ -123,21 +123,40 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     if lost.is_empty() {
         return Ok(json!({"action": "skip", "reason": "nothing_dropped"}));
     }
-    // The other directories that have taken them in.
-    let mut carriers = 0;
-    for (path, _) in mirror::worktrees(&store)? {
-        let Some(head) = store.git.at(Path::new(&path)).rev("HEAD").ok().flatten() else {
-            continue;
-        };
-        let has = |l: &String| store.git.is_ancestor(l, &head).unwrap_or(false);
-        if lost.iter().any(has) {
-            carriers += 1;
-        }
-    }
+    let carriers = carrier_dirs(&store, &lost)?;
     let files: Vec<String> = files.into_iter().collect();
     eprintln!("{}", words(lost.len(), &files, carriers, &old, &new));
     store.write(|db| meta_set(db, TOLD, &new))?;
     Ok(json!({"action": "told", "landings": lost, "carriers": carriers}))
+}
+
+/// Count worktrees carrying any landing in `lost` (in `HEAD` or an in-progress
+/// `merging.main`), used by both the `reference-transaction` hook and the
+/// fallback message (`dropped_text`) so both report the same carrier count.
+fn carrier_dirs(store: &Store, lost: &[String]) -> Result<usize> {
+    if lost.is_empty() {
+        return Ok(0);
+    }
+    let mut carriers = 0;
+    for (path, _) in mirror::worktrees(store)? {
+        let dir = Path::new(&path);
+        let mut heads = vec![];
+        if let Some(head) = store.git.at(dir).rev("HEAD").ok().flatten() {
+            heads.push(head);
+        }
+        if let Some(merging) = crate::workdir::WorkDir::glance(store, dir).and_then(|s| s.merging) {
+            heads.push(merging.main);
+        }
+        let has = |l: &String| {
+            heads
+                .iter()
+                .any(|h| store.git.is_ancestor(l, h).unwrap_or(false))
+        };
+        if lost.iter().any(has) {
+            carriers += 1;
+        }
+    }
+    Ok(carriers)
 }
 
 fn short(id: &str) -> &str {
@@ -169,11 +188,18 @@ pub fn dropped_text(store: &Store, said: &Value) -> Option<String> {
         return None;
     }
     let landings = said["landings"].as_array()?;
+    let lost_ids: Vec<String> = landings
+        .iter()
+        .filter_map(|l| l["landing"].as_str().map(str::to_string))
+        .collect();
     let paths = landings
         .iter()
         .flat_map(|l| crate::workdir::strings(&l["paths"]));
     let files: Vec<String> = paths.collect::<BTreeSet<_>>().into_iter().collect();
-    let carriers = said["carriers"].as_array().map_or(0, Vec::len);
+    let open_carriers = said["carriers"].as_array().map_or(0, Vec::len);
+    let carriers = carrier_dirs(store, &lost_ids)
+        .unwrap_or(open_carriers)
+        .max(open_carriers);
     let old = said["from"].as_str().unwrap_or("");
     Some(words(landings.len(), &files, carriers, old, main))
 }

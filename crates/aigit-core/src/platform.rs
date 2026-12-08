@@ -293,8 +293,10 @@ mod imp {
         ]
     }
     pub fn hook_command(path: &Path) -> Command {
-        // A hook without an extension is a script: run it with the sh that ships with git.
-        if path.extension().is_none() {
+        // Only .exe/.cmd/.bat are run directly on Windows; anything else
+        // (including dotted plugin scripts like `aigit-x_y.z`) is a script run
+        // with the sh that ships with git.
+        if !super::is_windows_executable(path) {
             let mut cmd = Command::new(shell());
             cmd.arg(path);
             cmd
@@ -320,5 +322,35 @@ mod imp {
             return String::from_utf16(&buf[..size as usize]).ok();
         }
         std::env::var("COMPUTERNAME").ok()
+    }
+}
+
+/// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
+/// matching `hook_candidates`. Files without one — including dotted plugin names
+/// like `aigit-x_y.z` — are treated as shell scripts on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_executable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("cmd")
+            || e.eq_ignore_ascii_case("bat")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_executable;
+    use std::path::Path;
+
+    #[test]
+    fn windows_executable_recognizes_dotted_scripts() {
+        assert!(is_windows_executable(Path::new("aigit-foo.exe")));
+        assert!(is_windows_executable(Path::new("aigit-foo.EXE")));
+        assert!(is_windows_executable(Path::new("aigit-foo.cmd")));
+        assert!(is_windows_executable(Path::new("aigit-foo.bat")));
+        assert!(is_windows_executable(Path::new("aigit-x_y.z.exe")));
+        assert!(!is_windows_executable(Path::new("pre-land")));
+        assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
+        assert!(!is_windows_executable(Path::new("aigit-v1.2")));
     }
 }

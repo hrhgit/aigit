@@ -26,7 +26,7 @@ Aigit-Agent: claude/5f3a…
 
 `Aigit-Machine` 先写随机号，空格后面整段是名字（名字里可以有空格）。没有 agent 时不写 `Aigit-Agent`。
 
-落地提交照抄它落的那一版的这两行，所以主干历史里每次落地是谁、在哪台机器、用哪个 agent 做的都看得到。撤回提交写发起撤回的那一方的。
+落地提交照抄它落的那一版的这两行，所以主干历史里每次落地是谁、在哪台机器、用哪个 agent 做的都看得到。撤回提交写发起撤回的那一方的：`{"op":"revert",...}` 可以带可选的 `who` 对象（远端撤回时由发起方传入），不写时用本机中心的身份。
 
 名字跟着提交走：版本推到服务器、拉到别的机器（见 `../plus/upstream.md`），名字都在，不用另传。
 
@@ -42,7 +42,7 @@ JSON 里加一个对象 `who`（只加不改，原来的 `name` 照旧）：
 "who": {"name": "alice", "email": "alice@example.com", "machine": "laptop", "machine_id": "7f3c9a…", "agent": "claude/5f3a…"}
 ```
 
-出现在 `show`、`ls` 的改动里，`status` 里撞上的改动里，事件里凡是带改动号的地方，给 hook 的候选输入里，落地记录里。没有的段是 `null`。
+出现在 `show`、`ls` 的改动里，`status` 里撞上的改动里，事件里凡是带改动号的地方，给 hook 的候选输入里，落地记录里。没有的段是 `null`。另外，`{"op":"main"}`、`{"op":"status",...}` 和 `aigit status --json` 的顶层字段 `machine` 随时给出本机中心的持久随机机器号（首次查询前也已可用），插件不必再从某条改动的 `show.dir.machine` 猜测。
 
 给人看的写成 `alice@laptop/claude#5f3a`（会话号取前 4 位），没有 agent 时是 `alice@laptop`。冲突提示写成“和 alice@laptop/claude#5f3a 的改动冲突”。
 

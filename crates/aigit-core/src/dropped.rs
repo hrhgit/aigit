@@ -120,9 +120,40 @@ pub(crate) fn record(
 
 /// Does the content at `tree` have what `landing` did? Taking it back from
 /// `tree` changes something (or does not go cleanly) when it does.
+/// Uses read-only merge lookup so `status` never mutates SQLite.
 fn has(store: &Store, after: &str, before: &str, tree: &str) -> Result<bool> {
-    let undone = store.merge3(after, before, tree)?;
+    let undone = store.merge3_readonly(after, before, tree)?;
     Ok(!undone.clean() || undone.tree != tree)
+}
+
+/// Recorded `dropped` landings that no longer need to be tracked because
+/// `main` already has them (by commit ancestry or content) or the commit
+/// object is gone from the repository. Checked outside the write transaction
+/// during `Store::look()` only when `dropped` is non-empty.
+pub(crate) fn resolved(store: &Store, main: &str) -> Result<Vec<String>> {
+    let landings: Vec<String> = crate::store::column(&store.db, "SELECT landing FROM dropped", [])?;
+    if landings.is_empty() {
+        return Ok(vec![]);
+    }
+    let main_tree = store.git.tree_of(main)?;
+    let mut done = vec![];
+    for landing in landings {
+        if store.git.is_ancestor(&landing, main).unwrap_or(false) {
+            done.push(landing);
+            continue;
+        }
+        let Ok(info) = store.git.commit_info(&landing) else {
+            done.push(landing); // GC'd: nothing left to bring back
+            continue;
+        };
+        let Ok(prev) = before(store, &info.parents) else {
+            continue;
+        };
+        if has(store, &info.tree, &prev, &main_tree).unwrap_or(false) {
+            done.push(landing); // content already back on main
+        }
+    }
+    Ok(done)
 }
 
 /// The landings main was put back from that a directory carries: one of
@@ -146,7 +177,9 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         if store.git.is_ancestor(&landing, main).unwrap_or(true) {
             continue;
         }
-        let info = store.git.commit_info(&landing)?;
+        let Ok(info) = store.git.commit_info(&landing) else {
+            continue;
+        };
         let before = before(store, &info.parents)?;
         if !has(store, &info.tree, &before, &store.git.tree_of(head)?)?
             || has(store, &info.tree, &before, &main_tree)?

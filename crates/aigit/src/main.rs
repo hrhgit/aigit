@@ -230,6 +230,7 @@ fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
 fn main() {
     let cli = Cli::parse();
     let requesting = matches!(cli.cmd, Cmd::Request);
+    let is_external = matches!(cli.cmd, Cmd::External(_));
     let as_json = cli.json || requesting;
     let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
     let is_hook = matches!(cli.cmd, Cmd::MainHook { .. });
@@ -246,14 +247,16 @@ fn main() {
     let result = run(cli, &common, &spread, &opened);
     let code = match result {
         Ok(o) => {
-            if as_json {
-                let mut value = o.value;
-                if let Some(map) = value.as_object_mut() {
-                    map.insert("ok".to_string(), json!(true));
+            if !is_external {
+                if as_json {
+                    let mut value = o.value;
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("ok".to_string(), json!(true));
+                    }
+                    say(&value.to_string());
+                } else if !o.text.trim().is_empty() {
+                    say(o.text.trim_end());
                 }
-                say(&value.to_string());
-            } else if !o.text.trim().is_empty() {
-                say(o.text.trim_end());
             }
             o.code
         }
@@ -281,7 +284,7 @@ fn main() {
     // Whatever this command left behind for the plugins that are told of
     // events is handed to them by a program of its own. Nobody waits for it.
     if !handing && !is_hook {
-        plugin::kick();
+        plugin::kick(opened.get());
     }
     if !queue_run
         && !is_hook
@@ -573,6 +576,10 @@ fn run(
             wait,
         } => {
             let store = center()?;
+            if wait.unwrap_or(0) > 0 {
+                // Waiting asks SQLite only; release open git pack handles while sleeping.
+                store.git.rest();
+            }
             let until = Instant::now() + Duration::from_secs(wait.unwrap_or(0));
             loop {
                 let r = ask(
@@ -630,13 +637,19 @@ fn run(
                     // With the queue worked through and let go of, main goes
                     // to the work directories nobody is at work in.
                     if r["running"] == false {
+                        let owed_token = mirror::spread_owed_token(store).ok().flatten();
                         match mirror::spread(store) {
-                            Ok(dirs) => r["brought"] = json!(dirs),
+                            Ok(dirs) => {
+                                r["brought"] = json!(dirs);
+                                // Only clear if spread succeeded and no newer main/owe arrived.
+                                if let Err(e) = mirror::spread_paid(store, owed_token.as_deref()) {
+                                    eprintln!(
+                                        "aigit: 没能记下主干已经带到各个工作目录：{}",
+                                        e.message
+                                    );
+                                }
+                            }
                             Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
-                        }
-                        // Tried: what is left out follows the next time.
-                        if let Err(e) = mirror::spread_paid(store) {
-                            eprintln!("aigit: 没能记下主干已经带到各个工作目录：{}", e.message);
                         }
                     }
                     let text = if r["running"] == true {
@@ -775,7 +788,11 @@ fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
         cmd.env("AIGIT_EXE", exe);
     }
     match cmd.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Ok(status) => Ok(Out {
+            value: Value::Null,
+            text: String::new(),
+            code: status.code().unwrap_or(1),
+        }),
         Err(e) => err("usage", format!("没能运行 {}：{e}", path.display())),
     }
 }

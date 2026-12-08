@@ -146,6 +146,12 @@ impl WorkDir {
         if out.code != 0 {
             return err("git", format!("git ls-files 失败：{}", out.stderr.trim()));
         }
+        if !out.text {
+            return err(
+                "path",
+                "aigit 现在不支持不是 UTF-8 的文件名：有这样名字的文件被改了。把它改个名字再试",
+            );
+        }
         Ok(out
             .stdout
             .split('\0')
@@ -154,25 +160,15 @@ impl WorkDir {
             .collect())
     }
 
-    /// Paths present in `HEAD`, or empty when `HEAD` has no commits yet.
-    fn head_paths(&self) -> Result<BTreeSet<String>> {
+    /// Which of `candidates` exist in `HEAD`, or empty when `HEAD` has no
+    /// commits yet. Checks only `candidates` instead of walking the whole tree.
+    fn head_paths_present(&self, candidates: &[&str]) -> Result<BTreeSet<String>> {
         let head = match self.head() {
             Ok(head) => head,
             Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
             Err(e) => return Err(e),
         };
-        let out = self
-            .git
-            .exec(&["ls-tree", "-r", "-z", "--name-only", &head], &[], None)?;
-        if out.code != 0 {
-            return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
-        }
-        Ok(out
-            .stdout
-            .split('\0')
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect())
+        self.git.tree_paths_present(&head, candidates)
     }
 
     /// Drop paths from the private index that now match ignore rules (e.g.
@@ -193,7 +189,7 @@ impl WorkDir {
         if candidates.is_empty() {
             return Ok(());
         }
-        let in_head = self.head_paths()?;
+        let in_head = self.head_paths_present(&candidates)?;
         let mut input = Vec::new();
         for path in candidates {
             if !in_head.contains(path) {

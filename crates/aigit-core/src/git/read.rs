@@ -2,6 +2,7 @@
 use super::exec::{names, unreadable_name};
 use super::{CommitInfo, Git, Logged, is_id, shared};
 use crate::error::{Result, err};
+use std::collections::BTreeSet;
 
 impl Git {
     /// Resolve a name to a commit id, or `None` if it does not exist.
@@ -79,6 +80,52 @@ impl Git {
         };
         let tree = self.fact(is_id(commit), || format!("tree {commit}"), ask)?;
         Ok(tree.unwrap_or_default())
+    }
+
+    /// Which of `paths` exist as non-tree entries in the tree of `rev`.
+    /// Checks only the asked paths rather than walking the whole tree.
+    pub fn tree_paths_present(&self, rev: &str, paths: &[&str]) -> Result<BTreeSet<String>> {
+        if paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if shared(rev)
+            && let Some(found) = self.inside(|lib| lib.tree_contains(rev, paths))
+        {
+            return Ok(found);
+        }
+        let wanted: BTreeSet<&str> = paths.iter().copied().collect();
+        let mut found = BTreeSet::new();
+        let mut i = 0;
+        while i < paths.len() {
+            // Keep argv well under Windows' 32 KiB CreateProcess command limit.
+            let mut bytes = 0usize;
+            let start = i;
+            while i < paths.len() && (i == start || bytes + paths[i].len() < 16_000) {
+                bytes += paths[i].len() + 1;
+                i += 1;
+            }
+            let mut args = vec![
+                "--literal-pathspecs",
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                rev,
+                "--",
+            ];
+            args.extend_from_slice(&paths[start..i]);
+            let out = self.exec(&args, &[], None)?;
+            if out.code != 0 {
+                return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
+            }
+            names(&out)?;
+            for p in out.stdout.split('\0').filter(|p| !p.is_empty()) {
+                if wanted.contains(p) {
+                    found.insert(p.to_string());
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {

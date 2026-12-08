@@ -28,6 +28,8 @@ pub fn run(
         if !message.is_empty() {
             req["message"] = json!(message);
         }
+        let who = aigit_core::names::local_who(store, &git)?;
+        req["who"] = who.to_json();
         ask(store, req)
     };
     let entry = match (what, to) {

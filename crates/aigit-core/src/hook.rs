@@ -187,13 +187,15 @@ pub fn run(
         cleanup();
         return Ok(Ran::Flood);
     }
-    let stdout = fs::read_to_string(&out).unwrap_or_default();
-    let stderr = fs::read_to_string(&errf).unwrap_or_default();
+    let read_lossy =
+        |p: &Path| fs::read(p).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    let stdout = read_lossy(&out);
+    let stderr = read_lossy(&errf);
     cleanup();
     Ok(Ran::Exited {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 

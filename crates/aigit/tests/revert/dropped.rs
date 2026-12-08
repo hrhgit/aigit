@@ -164,6 +164,11 @@ fn without_the_hook_the_next_command_tells() {
     assert!(!said.contains("丢下了"), "{said}");
     let r = lab.run(&repo, &["ls"], &[], None);
     assert!(r.err.contains("丢下了 1 次落地（f.txt）"), "{}", r.err);
+    assert!(
+        r.err.contains("有 2 个别的目录已经并过这些内容"),
+        "fallback carrier count must match hook: {}",
+        r.err
+    );
     assert!(r.err.contains("aigit revert --to"), "{}", r.err);
     // Once.
     let r = lab.run(&repo, &["ls"], &[], None);
@@ -240,4 +245,45 @@ fn init_writes_an_older_hook_of_ours_again() {
             .exists()
     );
     assert_eq!(lab.ok(&repo, &["init"])["main_hook"]["moved"], "existing");
+}
+
+// dropped::carried 在只读 status 下不写 merges 表；内容回到主干后 dropped 记录被自动清理。
+#[test]
+fn dropped_rows_are_pruned_and_status_does_not_mutate_merges_cache() {
+    let lab = Lab::new("dropped-prune-ro");
+    let (_w1, w2, _change, before) = landed_and_taken_in(&lab);
+    let repo = lab.repo();
+    lab.git(&repo, &["reset", "-q", "--hard", &before]);
+    lab.quiet(&repo, &["ls"]);
+
+    // Clear merges cache so carried() hits a cold cache during read-only status.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM merges", []).unwrap();
+    let dropped_before: i64 = db
+        .query_row("SELECT COUNT(*) FROM dropped", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dropped_before, 1);
+    drop(db);
+
+    let st = lab.ok(&w2, &["status"]);
+    assert_eq!(st["carried"].as_array().unwrap().len(), 1, "{st}");
+
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let merges_after_status: i64 = db
+        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        merges_after_status, 0,
+        "read-only status must not write to merges table"
+    );
+    drop(db);
+
+    // Once w2 lands and brings the dropped content back to main, dropped is pruned.
+    let r = lab.ok(&w2, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let dropped_after: i64 = db
+        .query_row("SELECT COUNT(*) FROM dropped", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dropped_after, 0, "resolved dropped row must be pruned");
 }

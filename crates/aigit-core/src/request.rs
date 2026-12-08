@@ -4,7 +4,8 @@
 //! center on another machine is all a remote transport has to do.
 use crate::conflict::{self, Latest};
 use crate::error::{Error, Result, err};
-use crate::store::{MAIN, Store, ensure_request_digest, failpoint, now, row, test_pause};
+use crate::names::Who;
+use crate::store::{MAIN, Store, failpoint, now, row, test_pause};
 use crate::{publish, queue, rollback};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -47,42 +48,214 @@ pub fn check(req: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Check if an unexpired answer is already recorded for `id`.
+fn lookup_request(db: &Connection, id: &str, digest: &str, cutoff: i64) -> Result<Option<Value>> {
+    let sql = "SELECT digest, response FROM requests WHERE id=?1 AND time>=?2";
+    if let Some((previous, response)) = row::<(String, String)>(db, sql, params![id, cutoff])? {
+        // Old rows have no original content to compare against.
+        if previous.is_empty() {
+            let text = format!("旧记录没有保存请求号 {id} 的内容，无法核对");
+            return err("request_unknown", text);
+        }
+        if previous != digest {
+            let text = format!("请求号 {id} 已用于内容不同的请求");
+            return err("request_reused", text);
+        }
+        return Ok(Some(serde_json::from_str(&response)?));
+    }
+    Ok(None)
+}
+
+enum Post {
+    None,
+    DeleteCandRefs(Vec<i64>),
+    RefreshPublish { change: String, added: bool },
+}
+
+enum PreparedWrite {
+    Publish(Box<publish::PreparedPublish>),
+    Close {
+        change: String,
+        reason: String,
+        unless_queued: bool,
+        machine: String,
+        merge_rules: String,
+    },
+    Enqueue {
+        change: String,
+        version: String,
+        message: String,
+        files: i64,
+    },
+    Rollback(rollback::PreparedRollback),
+    Revert(queue::PreparedRevert),
+    Cancel {
+        id: i64,
+    },
+    Retry {
+        id: i64,
+    },
+    Merge(Value),
+}
+
+impl PreparedWrite {
+    fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post)> {
+        match self {
+            PreparedWrite::Publish(prep) => {
+                let added = publish::commit_publish(db, prep)?;
+                let mut out =
+                    publish::status_in(db, &prep.change, &prep.machine, &prep.merge_rules)?;
+                out["added"] = json!(added);
+                Ok((
+                    out,
+                    Post::RefreshPublish {
+                        change: prep.change.clone(),
+                        added,
+                    },
+                ))
+            }
+            PreparedWrite::Close {
+                change,
+                reason,
+                unless_queued,
+                machine,
+                merge_rules,
+            } => {
+                let canceled = publish::commit_close(db, change, reason, *unless_queued)?;
+                let out = publish::status_in(db, change, machine, merge_rules)?;
+                let post = if canceled.is_empty() {
+                    Post::None
+                } else {
+                    Post::DeleteCandRefs(canceled)
+                };
+                Ok((out, post))
+            }
+            PreparedWrite::Enqueue {
+                change,
+                version,
+                message,
+                files,
+            } => {
+                let id = queue::commit_enqueue(store, db, change, version, message, *files)?;
+                let out = queue::entry_json(db, id)?
+                    .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
+                Ok((out, Post::None))
+            }
+            PreparedWrite::Rollback(prep) => {
+                let id = rollback::commit_enqueue(store, db, prep)?;
+                let out = queue::entry_json(db, id)?
+                    .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
+                Ok((out, Post::None))
+            }
+            PreparedWrite::Revert(prep) => {
+                let id = queue::commit_revert(store, db, prep)?;
+                let out = queue::entry_json(db, id)?
+                    .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
+                Ok((out, Post::None))
+            }
+            PreparedWrite::Cancel { id } => {
+                let (out, moved) = queue::commit_cancel(db, *id)?;
+                let post = if moved {
+                    Post::DeleteCandRefs(vec![*id])
+                } else {
+                    Post::None
+                };
+                Ok((out, post))
+            }
+            PreparedWrite::Retry { id } => {
+                let out = queue::commit_retry(db, *id)?;
+                Ok((out, Post::None))
+            }
+            PreparedWrite::Merge(value) => Ok((value.clone(), Post::None)),
+        }
+    }
+}
+
+enum WriteOutcome {
+    Cached(Value),
+    Fresh(Value, Post),
+}
+
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
     check(req)?;
     let request_id = req.get("request_id").and_then(Value::as_str);
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-    if let Some(id) = request_id.filter(|_| needs_answer_record(op)) {
+    if !needs_answer_record(op) {
+        return execute_read(store, req);
+    }
+    if let Some(id) = request_id {
         let digest = digest(req)?;
-        ensure_request_digest(&store.db)?;
-        let answer = |db: &Connection| {
-            db.execute("DELETE FROM requests WHERE time < ?1", [now() - 7 * 86400])?;
-            let sql = "SELECT digest, response FROM requests WHERE id=?1";
-            if let Some((previous, response)) = row::<(String, String)>(db, sql, [id])? {
-                // Old rows have no original content to compare against.
-                if previous.is_empty() {
-                    let text = format!("旧记录没有保存请求号 {id} 的内容，无法核对");
-                    return err("request_unknown", text);
-                }
-                if previous != digest {
-                    let text = format!("请求号 {id} 已用于内容不同的请求");
-                    return err("request_reused", text);
-                }
-                return Ok(serde_json::from_str(&response)?);
+        let cutoff = now() - 7 * 86400;
+        // Fast-path read-only lookup avoids reconcile/git work on replays.
+        if let Some(cached) = lookup_request(&store.db, id, &digest, cutoff)? {
+            return Ok(cached);
+        }
+        // Phase 1: all reconcile/git work runs outside SQLite's write lock so
+        // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
+        let prepared = prepare_write(store, req)?;
+        // Phase 2: atomic idempotency check + pure-SQLite state mutation + answer record.
+        let outcome = store.write(|db| {
+            let cutoff = now() - 7 * 86400;
+            db.execute("DELETE FROM requests WHERE time < ?1", [cutoff])?;
+            if let Some(cached) = lookup_request(db, id, &digest, cutoff)? {
+                return Ok(WriteOutcome::Cached(cached));
             }
             test_pause("request_checked");
-            let response = execute(store, req)?;
+            let (response, post) = prepared.commit(store, db)?;
             failpoint("request_before_record");
             db.execute(
                 "INSERT INTO requests(id, digest, response, time) VALUES(?1, ?2, ?3, ?4)",
                 params![id, digest, response.to_string(), now()],
             )?;
-            Ok(response)
-        };
-        // The version ref and merge objects can be written again: they are
-        // named by content. All database effects roll back with the answer.
-        store.write(answer)
+            Ok(WriteOutcome::Fresh(response, post))
+        })?;
+        // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
+        match outcome {
+            WriteOutcome::Cached(resp) => Ok(resp),
+            WriteOutcome::Fresh(response, post) => finish_post(store, response, post, Some(id)),
+        }
     } else {
-        execute(store, req)
+        let prepared = prepare_write(store, req)?;
+        let (response, post) = match prepared {
+            PreparedWrite::Merge(value) => (value, Post::None),
+            other => store.write(|db| other.commit(store, db))?,
+        };
+        finish_post(store, response, post, None)
+    }
+}
+
+fn finish_post(
+    store: &Store,
+    response: Value,
+    post: Post,
+    request_id: Option<&str>,
+) -> Result<Value> {
+    match post {
+        Post::None => Ok(response),
+        Post::DeleteCandRefs(ids) => {
+            for id in ids {
+                queue::delete_cand_ref(store, id);
+            }
+            Ok(response)
+        }
+        Post::RefreshPublish { change, added } => {
+            if !publish::after_publish(store, &change, added) {
+                return Ok(response);
+            }
+            let mut refreshed = publish::status(store, &change)?;
+            refreshed["added"] = json!(true);
+            if let Some(id) = request_id {
+                let text = refreshed.to_string();
+                let _ = store.write(|db| {
+                    db.execute(
+                        "UPDATE requests SET response=?2 WHERE id=?1",
+                        params![id, text],
+                    )?;
+                    Ok(())
+                });
+            }
+            Ok(refreshed)
+        }
     }
 }
 
@@ -117,7 +290,7 @@ fn needs_answer_record(op: &str) -> bool {
     )
 }
 
-fn execute(store: &Store, req: &Value) -> Result<Value> {
+fn execute_read(store: &Store, req: &Value) -> Result<Value> {
     let missing = |k: &str| Error::new("usage", format!("请求缺少字段 {k}"));
     let text = |k: &str| req.get(k).and_then(Value::as_str);
     let need = |k: &str| text(k).ok_or_else(|| missing(k));
@@ -127,21 +300,13 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
     let op = need("op")?;
 
     match op {
-        "main" => Ok(json!({"main": store.reconcile()?, "ref": MAIN, "branch": store.main_branch})),
-        "publish" => publish::publish(
-            store,
-            need("change")?,
-            need("commit")?,
-            text("previous"),
-            text("title"),
-            origin(req)?,
-        ),
-        "close" => publish::close(
-            store,
-            need("change")?,
-            text("reason").unwrap_or("closed"),
-            flag("unless_queued"),
-        ),
+        "main" => Ok(json!({
+            "main": store.reconcile()?,
+            "ref": MAIN,
+            "branch": store.main_branch,
+            "machine": store.machine_id()?,
+            "merge_rules": store.merge_rules_fingerprint()?,
+        })),
         "status" => {
             store.reconcile()?;
             publish::status(store, need("change")?)
@@ -149,38 +314,116 @@ fn execute(store: &Store, req: &Value) -> Result<Value> {
         "changes" => publish::changes(store, flag("all")),
         "show" => publish::show(store, need("id")?),
         "latest" => publish::latest(store, req.get("ids")),
-        "events" => publish::events(
-            store,
-            int("since").unwrap_or(0),
-            text("change"),
-            int("limit").unwrap_or(1000),
-            flag("on_disk"),
-        ),
-        "enqueue" => queue::enqueue(
-            store,
-            need("change")?,
-            need("version")?,
-            text("message").unwrap_or(""),
-            files(req)?,
-        ),
-        // Main put back to a commit: one request for everything after it.
-        "revert" if req.get("to").is_some_and(|to| !to.is_null()) => rollback::enqueue(
-            store,
-            text("to").ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?,
-            text("message").unwrap_or(""),
-        ),
-        "revert" => queue::revert(
-            store,
-            text("landing"),
-            text("change"),
-            text("message").unwrap_or(""),
-        ),
-        "cancel" => queue::cancel(store, entry()?),
-        "retry" => queue::retry(store, entry()?),
+        "events" => {
+            let excluded = exclude_kinds(req)?;
+            let refs: Vec<&str> = excluded.iter().map(String::as_str).collect();
+            publish::events(
+                store,
+                int("since").unwrap_or(0),
+                text("change"),
+                int("limit").unwrap_or(1000),
+                flag("on_disk"),
+                &refs,
+            )
+        }
         "queue" => queue::list(store, flag("all")),
         "entry" => queue::entry(store, entry()?),
-        "merge" => merge(store, text("change"), need("tree")?, need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
+    }
+}
+
+fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
+    let missing = |k: &str| Error::new("usage", format!("请求缺少字段 {k}"));
+    let text = |k: &str| req.get(k).and_then(Value::as_str);
+    let need = |k: &str| text(k).ok_or_else(|| missing(k));
+    let int = |k: &str| req.get(k).and_then(Value::as_i64);
+    let entry = || int("entry").ok_or_else(|| missing("entry"));
+    let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let op = need("op")?;
+
+    match op {
+        "publish" => Ok(PreparedWrite::Publish(Box::new(publish::prepare_publish(
+            store,
+            need("change")?,
+            need("commit")?,
+            text("previous"),
+            text("title"),
+            origin(req)?,
+        )?))),
+        "close" => Ok(PreparedWrite::Close {
+            change: need("change")?.to_string(),
+            reason: text("reason").unwrap_or("closed").to_string(),
+            unless_queued: flag("unless_queued"),
+            machine: store.machine_id()?,
+            merge_rules: store.merge_rules_fingerprint()?,
+        }),
+        "enqueue" => {
+            let change = need("change")?.to_string();
+            let version = need("version")?.to_string();
+            let message = text("message").unwrap_or("").to_string();
+            let files = files(req)?;
+            store.reconcile()?;
+            Ok(PreparedWrite::Enqueue {
+                change,
+                version,
+                message,
+                files,
+            })
+        }
+        // Main put back to a commit: one request for everything after it.
+        "revert" if req.get("to").is_some_and(|to| !to.is_null()) => {
+            let to = text("to").ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
+            let who = opt_who(req)?;
+            Ok(PreparedWrite::Rollback(rollback::prepare_enqueue(
+                store,
+                to,
+                text("message").unwrap_or(""),
+                who,
+            )?))
+        }
+        "revert" => {
+            let who = opt_who(req)?;
+            Ok(PreparedWrite::Revert(queue::prepare_revert(
+                store,
+                text("landing"),
+                text("change"),
+                text("message").unwrap_or(""),
+                who,
+            )?))
+        }
+        "cancel" => Ok(PreparedWrite::Cancel { id: entry()? }),
+        "retry" => Ok(PreparedWrite::Retry { id: entry()? }),
+        "merge" => Ok(PreparedWrite::Merge(merge(
+            store,
+            text("change"),
+            need("tree")?,
+            need("base")?,
+        )?)),
+        other => err("usage", format!("不认识的请求：{other}")),
+    }
+}
+
+fn opt_who(req: &Value) -> Result<Option<Who>> {
+    match req.get("who") {
+        None => Ok(None),
+        Some(v) => Who::from_request(v),
+    }
+}
+
+fn exclude_kinds(req: &Value) -> Result<Vec<String>> {
+    match req.get("exclude") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(s) = v.as_str() else {
+                    return err("usage", "请求的 exclude 要是字符串列表");
+                };
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => err("usage", "请求的 exclude 要是字符串列表"),
     }
 }
 

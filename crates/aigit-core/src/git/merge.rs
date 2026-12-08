@@ -2,6 +2,7 @@
 use super::exec::names;
 use super::{Git, Ident};
 use crate::error::{Error, Result, err};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// Result of a three-way merge of trees. With conflicts, `tree` holds conflict markers.
@@ -77,18 +78,48 @@ impl Git {
 
     /// What decides how files are merged besides the three trees: the
     /// `merge.*` configuration (drivers, `merge.default`) and the
-    /// repository's `info/attributes`, as text. Remembered merges hold while
-    /// it is the same (`merges.rs`). `None`: the library cannot say, and
-    /// `ask` is false, so no git is started for it.
+    /// repository's `info/attributes`, in a single canonical format identical
+    /// across `gix` and `git` CLI. Remembered merges hold while it is the same
+    /// (`merges.rs`). `None`: the library cannot say, and `ask` is false, so
+    /// no git is started for it.
     pub fn merge_rules(&self, ask: bool) -> Result<Option<String>> {
-        let mut rules = match self.inside(|lib| lib.config_sections("merge")) {
-            Some(text) => text,
+        let entries = match self.inside(|lib| lib.config_entries("merge")) {
+            Some(entries) => entries,
             None if ask => {
-                let out = self.exec(&["config", "--get-regexp", r"^merge\."], &[], None)?;
-                out.stdout
+                let out = self.exec(
+                    &["config", "--null", "--get-regexp", r"^merge\."],
+                    &[],
+                    None,
+                )?;
+                match out.code {
+                    0 => parse_null_config(&out.stdout),
+                    1 => vec![],
+                    _ => {
+                        return err(
+                            "git",
+                            format!(
+                                "git config --get-regexp ^merge\\. 失败：{}",
+                                out.stderr.trim()
+                            ),
+                        );
+                    }
+                }
             }
             None => return Ok(None),
         };
+        let mut effective = BTreeMap::new();
+        for (k, v) in entries {
+            effective.insert(k, v);
+        }
+        let mut rules = String::new();
+        for (k, v) in effective {
+            rules.push_str(&k);
+            if let Some(v) = v {
+                rules.push('\n');
+                rules.push_str(&v);
+            }
+            rules.push('\0');
+        }
         rules.push_str("\n--\n");
         if let Ok(bytes) = std::fs::read(self.common.join("info").join("attributes")) {
             rules.push_str(&String::from_utf8_lossy(&bytes));
@@ -104,6 +135,20 @@ impl Git {
         let parents: Vec<&str> = parent.into_iter().collect();
         self.commit_tree(tree, &parents, "aigit merge input\n", &who, 1_000_000_000)
     }
+}
+
+fn parse_null_config(stdout: &str) -> Vec<(String, Option<String>)> {
+    let trimmed = stdout.strip_suffix('\0').unwrap_or(stdout);
+    if trimmed.is_empty() {
+        return vec![];
+    }
+    trimmed
+        .split('\0')
+        .map(|entry| match entry.split_once('\n') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (entry.to_string(), None),
+        })
+        .collect()
 }
 
 /// The version of the git program, as (major, minor). Two things are done

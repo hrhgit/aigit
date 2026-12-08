@@ -235,3 +235,122 @@ fn land_run_by_the_pre_land_hook_does_not_wait_for_the_queue() {
     assert!(said.contains("\"error\":\"nested\""), "{said}");
     assert_eq!(lab.read(&lab.repo(), "other.txt"), "other\n", "{said}");
 }
+
+// pre-land hook 输出带非 UTF-8 字节的 deny / pending JSON（退出码 0）或非零 stderr 时，
+// 绝不因读成空串而 fail-open 放行，stderr 诊断文本也保留。
+#[test]
+fn non_utf8_pre_land_output_never_fails_open() {
+    let lab = Lab::new("hook-nonutf8");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let start = lab.main();
+
+    // Exit 0 with deny JSON containing invalid UTF-8 byte 0xff in reason.
+    lab.hook(r#"cat > /dev/null; printf '{"decision":"deny","reason":"bad \377 deny"}\n'; exit 0"#);
+    let denied = lab.run(&w, &["land"], &[], None);
+    assert_eq!(denied.code, 1, "{}", denied.out);
+    assert_eq!(denied.json["error"], "rejected", "{}", denied.out);
+    assert!(
+        denied.json["data"]["entry"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bad "),
+        "{}",
+        denied.out
+    );
+    assert_eq!(lab.main(), start);
+
+    // Exit 0 with pending JSON containing invalid UTF-8 byte 0xfe in reason.
+    lab.hook(
+        r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait \376 review"}\n'; exit 0"#,
+    );
+    let held = lab.run(&w, &["land"], &[], None);
+    assert_eq!(held.code, 2, "{}", held.out);
+    assert_eq!(held.json["entry"]["state"], "waiting", "{}", held.out);
+    assert!(
+        held.json["entry"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review"),
+        "{}",
+        held.out
+    );
+    assert_eq!(lab.main(), start);
+
+    // Non-zero exit with non-UTF-8 stderr preserves diagnostic text.
+    let id = held.json["entry"]["entry"].as_i64().unwrap();
+    lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
+    lab.hook(r#"cat > /dev/null; printf 'compile \377 failed\n' >&2; exit 1"#);
+    let failed = lab.run(&w, &["land"], &[], None);
+    assert_eq!(failed.code, 1, "{}", failed.out);
+    assert!(
+        failed.json["data"]["entry"]["detail"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("failed"),
+        "{}",
+        failed.out
+    );
+    assert_eq!(lab.main(), start);
+}
+
+// 崩溃恢复或取消 asking 状态条目时，残留的 refs/aigit/cand/<id> 被清理干净。
+#[test]
+fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
+    // Case 1: runner crashes after creating candidate ref, then entry is canceled before next run.
+    let lab = Lab::new("cand-cancel");
+    let (_w, _c, entry) = queued(&lab, "w1", 2, "two");
+    let id = entry["entry"].as_i64().unwrap();
+    let cand_ref = format!("refs/aigit/cand/{id}");
+    let died = lab.run(
+        &lab.repo(),
+        &["queue", "run"],
+        &[
+            ("AIGIT_FAILPOINT", "after_candidate"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        None,
+    );
+    assert_eq!(died.code, 86);
+    assert!(
+        !lab.git(&lab.repo(), &["for-each-ref", &cand_ref])
+            .is_empty()
+    );
+
+    let canceled = lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+    assert_eq!(
+        lab.git(&lab.repo(), &["for-each-ref", &cand_ref]),
+        "",
+        "cancel cleaned orphaned candidate ref"
+    );
+
+    // Case 2: runner crashes after creating candidate ref, then next queue run recovers and clears it.
+    let lab2 = Lab::new("cand-recover");
+    let (_w2, _c2, entry2) = queued(&lab2, "w1", 2, "two");
+    let id2 = entry2["entry"].as_i64().unwrap();
+    let cand_ref2 = format!("refs/aigit/cand/{id2}");
+    let died2 = lab2.run(
+        &lab2.repo(),
+        &["queue", "run"],
+        &[
+            ("AIGIT_FAILPOINT", "after_candidate"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        None,
+    );
+    assert_eq!(died2.code, 86);
+    assert!(
+        !lab2
+            .git(&lab2.repo(), &["for-each-ref", &cand_ref2])
+            .is_empty()
+    );
+
+    // Deny on recovery so step() itself does not land, verifying recovery cleaned the old ref.
+    lab2.hook("cat > /dev/null; exit 1");
+    lab2.ok(&lab2.repo(), &["queue", "run"]);
+    assert_eq!(
+        lab2.git(&lab2.repo(), &["for-each-ref", "refs/aigit/cand"]),
+        ""
+    );
+}

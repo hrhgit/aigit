@@ -16,7 +16,7 @@ use gix::bstr::{BString, ByteSlice};
 use gix::objs::Kind;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -368,21 +368,59 @@ impl Inside {
         )
     }
 
-    /// Every section named `name` (with any subsection), as git's own
-    /// configuration files write them, in the order git reads them. `None`:
-    /// what is set depends on where it is asked.
-    pub(crate) fn config_sections(&self, name: &str) -> Option<String> {
+    /// Which of `paths` exist as non-tree entries in the tree of `rev`.
+    pub(crate) fn tree_contains(&self, rev: &str, paths: &[&str]) -> Option<BTreeSet<String>> {
+        let tree_obj = self.find(rev, Kind::Tree)?;
+        let tree = tree_obj.into_tree();
+        let mut found = BTreeSet::new();
+        for &path in paths {
+            if let Ok(Some(entry)) = tree.lookup_entry_by_path(path)
+                && !entry.mode().is_tree()
+            {
+                found.insert(path.to_string());
+            }
+        }
+        Some(found)
+    }
+
+    /// Every key-value entry in sections named `name` (with any subsection),
+    /// canonicalized to match `git config --null --get-regexp`: lowercase
+    /// section and variable names, case-preserving subsection, normalized
+    /// values, in config-read order. `None` when config depends on the work
+    /// tree or a section has an implicit (valueless) key.
+    pub(crate) fn config_entries(&self, name: &str) -> Option<Vec<(String, Option<String>)>> {
         if !self.one_configuration() {
             return None;
         }
         let config = self.repo.config_snapshot();
-        let mut text = String::new();
+        let mut entries = vec![];
         if let Some(sections) = config.plumbing().sections_by_name_and_filter(name, of_git) {
             for section in sections {
-                text.push_str(&section.to_bstring().to_str_lossy());
+                let mut prefix = section.header().name().to_str().ok()?.to_ascii_lowercase();
+                prefix.push('.');
+                if let Some(sub) = section.header().subsection_name() {
+                    prefix.push_str(&sub.to_str_lossy());
+                    prefix.push('.');
+                }
+                let expected = section.body().num_values();
+                let mut seen = 0;
+                for (key, value) in section.body() {
+                    seen += 1;
+                    let val =
+                        if value.is_empty() && section.body().value_implicit(&key) == Some(None) {
+                            None
+                        } else {
+                            Some(value.to_str_lossy().into_owned())
+                        };
+                    let full_key = format!("{prefix}{}", key.to_ascii_lowercase());
+                    entries.push((full_key, val));
+                }
+                if seen != expected {
+                    return None;
+                }
             }
         }
-        Some(text)
+        Some(entries)
     }
 
     /// Whether the repository has no work tree of its own (`core.bare`).
@@ -397,9 +435,13 @@ impl Inside {
     /// The list of packed refs as it is on disk now: it is read again every
     /// time. The library would keep the one it has for as long as the file's
     /// time stamp stays the same, and two changes can fall on one time stamp.
+    /// When `packed-refs` has been deleted since it was cached, refresh via
+    /// `cached_packed_buffer` so the stale buffer is dropped.
     fn fresh(&self) -> Option<()> {
         if self.repo.refs.packed_refs_path().exists() {
             self.repo.refs.force_refresh_packed_buffer().ok()?;
+        } else {
+            self.repo.refs.cached_packed_buffer().ok()?;
         }
         Some(())
     }
@@ -436,6 +478,7 @@ impl Inside {
     /// The commit HEAD is at and the full name of the branch it is on
     /// (`None` when it is on no branch). For a work tree's own git directory.
     pub(crate) fn head(&self) -> Option<(String, Option<String>)> {
+        self.fresh()?;
         let mut head = self.repo.head().ok()?;
         let branch = head.referent_name().map(|name| name.as_bstr().to_string());
         let commit = head.peel_to_commit().ok()?;

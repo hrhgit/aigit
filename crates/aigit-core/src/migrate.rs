@@ -30,6 +30,7 @@ fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<
 /// after `SCHEMA` whenever a center was last brought up to another one.
 pub(crate) fn columns(db: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    ensure_column(&tx, "requests", "digest", "TEXT NOT NULL DEFAULT ''")?;
     for col in ["machine", "machine_id", "agent"] {
         ensure_column(&tx, "versions", col, "TEXT")?;
     }
@@ -40,23 +41,5 @@ pub(crate) fn columns(db: &Connection) -> Result<()> {
     ensure_column(&tx, "rollbacks", "who", "TEXT")?;
     ensure_column(&tx, "queue", "files", "INTEGER")?;
     tx.commit()?;
-    Ok(())
-}
-
-/// `requests.digest`, looked at by the first request with an id: a table
-/// from before it kept answers only, which are refused to be replayed.
-pub(crate) fn ensure_request_digest(db: &Connection) -> Result<()> {
-    let has_digest = |db: &Connection| -> Result<bool> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name='digest')";
-        Ok(db.query_row(sql, [], |r| r.get(0))?)
-    };
-    if !has_digest(db)? {
-        let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-        if !has_digest(&tx)? {
-            let sql = "ALTER TABLE requests ADD COLUMN digest TEXT NOT NULL DEFAULT ''";
-            tx.execute(sql, [])?;
-        }
-        tx.commit()?;
-    }
     Ok(())
 }

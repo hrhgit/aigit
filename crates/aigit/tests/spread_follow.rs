@@ -231,3 +231,57 @@ fn a_landing_whose_runner_died_still_reaches_the_directories() {
         lab.line(&w2, "f.txt", 2) == "two"
     });
 }
+
+// spread 进行中又有新的落地登记 spread_owed 时，先跑完旧主干的 runner 不会把 spread_owed 清空。
+#[test]
+fn spread_owed_survives_newer_owe_during_concurrent_spread() {
+    let lab = Lab::new("s-owed-race");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    let gate = lab.root.join("spread-gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread={}", gate.display());
+
+    std::thread::scope(|s| {
+        let runner1 = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("runner1 in spread", || {
+            gate.join("reached").exists() || runner1.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+
+        // Simulate a newer owe_spread arriving while runner1 is spreading the old main.
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.execute(
+            "INSERT INTO meta(key, value) VALUES('spread_owed', '999') ON CONFLICT(key) DO UPDATE SET value='999'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+
+        std::fs::write(gate.join("go"), "").unwrap();
+        let r1 = runner1.join().unwrap();
+        assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    });
+
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let owed: String = db
+        .query_row("SELECT value FROM meta WHERE key='spread_owed'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(owed, "999", "runner1 must not clear a newer spread_owed");
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+}

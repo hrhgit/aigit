@@ -96,7 +96,8 @@ fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
     db.execute_batch(
         "DROP TABLE requests;
-        CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);",
+        CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);
+        PRAGMA user_version=0;",
     )
     .unwrap();
     db.execute("INSERT INTO requests VALUES('old', '{}', ?1)", [unix_now()])
@@ -353,4 +354,169 @@ fn a_refused_request_does_nothing_first() {
         state, "open",
         "none of them got as far as ending the change"
     );
+}
+
+// request_id 的 publish：冲突重算在写事务外执行，重算失败不回滚已提交的版本，重发返回保存的回答。
+#[test]
+fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
+    let lab = Lab::new("req-pub-refresh");
+    let change = "0123456789abcdef0123456789abcdef";
+    let version = helper_version(
+        &lab,
+        change,
+        &lab.main(),
+        &lab.main(),
+        "request.txt",
+        "published\n",
+    );
+    let req = json!({
+        "op": "publish", "change": change, "commit": version,
+        "request_id": "pub-refresh-err"
+    });
+    let first = lab.run(
+        &lab.repo(),
+        &["request"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_TEST_ERRORPOINT", "conflict_refresh"),
+        ],
+        Some(&req.to_string()),
+    );
+    assert_eq!(first.code, 0, "{} {}", first.out, first.err);
+    assert_eq!(first.json["added"], true, "{}", first.out);
+    assert!(
+        first.err.contains("没能重算冲突：测试用冲突重算错误"),
+        "{}",
+        first.err
+    );
+    // Version is committed in DB and stale note remains for catch-up.
+    let shown = lab.ok(&lab.repo(), &["show", change]);
+    assert_eq!(shown["versions"], 1, "{shown}");
+    // Replay returns the recorded answer identically.
+    let replay = lab.request(req);
+    assert_eq!(replay.code, 0, "{}", replay.out);
+    assert_eq!(replay.json, first.json);
+
+    // With an active conflict, publish with request_id refreshes conflicts and replay matches.
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "from w1");
+    lab.quiet(&w1, &["publish"]);
+    let c2 = "fedcba9876543210fedcba9876543210";
+    let v2 = helper_version(
+        &lab,
+        c2,
+        &lab.main(),
+        &lab.main(),
+        "f.txt",
+        "1\nfrom c2\n3\n",
+    );
+    let req2 = json!({"op": "publish", "change": c2, "commit": v2, "request_id": "pub-conflict"});
+    let r2 = lab.request(req2.clone());
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    assert_eq!(
+        r2.json["conflicts"].as_array().unwrap().len(),
+        1,
+        "{}",
+        r2.out
+    );
+    assert_eq!(lab.request(req2).json, r2.json);
+}
+
+// 首次发版前，main、status 请求和 aigit status --json 都给出持久的 machine 号和统一的 merge_rules 指纹。
+#[test]
+fn main_and_status_expose_machine_and_merge_rules_before_first_publish() {
+    let lab = Lab::new("machine-and-rules");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+
+    let m1 = lab.request(json!({"op": "main"})).json;
+    let machine = m1["machine"].as_str().unwrap().to_string();
+    let rules1 = m1["merge_rules"].as_str().unwrap().to_string();
+    assert_eq!(machine.len(), 32, "{m1}");
+    assert_eq!(rules1.len(), 16, "{m1}");
+
+    let st_before = lab.ok(&w, &["status"]);
+    assert_eq!(st_before["machine"], machine.as_str(), "{st_before}");
+    assert_eq!(st_before["merge_rules"], rules1.as_str(), "{st_before}");
+
+    // Changing merge.* changes merge_rules everywhere while machine stays persistent.
+    lab.git(&repo, &["config", "merge.default", "union"]);
+    let m2 = lab.request(json!({"op": "main"})).json;
+    let rules2 = m2["merge_rules"].as_str().unwrap().to_string();
+    assert_eq!(m2["machine"], machine.as_str());
+    assert_ne!(rules2, rules1);
+
+    // After first publish, show.dir.machine and request status match the same machine & merge_rules.
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.ok(&w, &["publish"]);
+    let change = lab.change(&w);
+    let shown = lab.ok(&repo, &["show", &change]);
+    assert_eq!(shown["dir"]["machine"], machine.as_str(), "{shown}");
+    let req_st = lab.request(json!({"op": "status", "change": change})).json;
+    assert_eq!(req_st["machine"], machine.as_str(), "{req_st}");
+    assert_eq!(req_st["merge_rules"], rules2.as_str(), "{req_st}");
+}
+
+// 大量全仓 main_advanced 事件不会挤掉工作目录 status/sync 的 200 条事件窗口。
+#[test]
+fn events_exclude_prevents_main_advanced_starvation_in_report() {
+    let lab = Lab::new("events-exclude");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "mine");
+    lab.ok(&w, &["sync"]);
+    let change = lab.change(&w);
+
+    // Inject >210 durable main_advanced events followed by a change-specific event.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let mut last_seq = 0i64;
+    for i in 0..215 {
+        db.execute(
+            "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, ?2)",
+            rusqlite::params![unix_now(), format!(r#"{{"to":"m{i}"}}"#)],
+        )
+        .unwrap();
+        last_seq = db.last_insert_rowid();
+    }
+    db.execute(
+        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'conflict_found', ?2, ?3)",
+        rusqlite::params![unix_now(), &change, r#"{"paths":["f.txt"],"with":null}"#],
+    )
+    .unwrap();
+    let conflict_seq = db.last_insert_rowid();
+    // Trailing main_advanced after conflict_found.
+    db.execute(
+        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, ?2)",
+        rusqlite::params![unix_now(), r#"{"to":"m_tail"}"#],
+    )
+    .unwrap();
+    let tail_seq = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO meta(key, value) VALUES('events_durable', ?1) ON CONFLICT(key) DO UPDATE SET value=?1",
+        [tail_seq.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    assert!(conflict_seq > last_seq);
+
+    // Read-only status still sees conflict_found despite 215 preceding main_advanced events.
+    let st = lab.ok(&w, &["status"]);
+    let evs = st["events"].as_array().unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| e["kind"] == "conflict_found" && e["seq"] == conflict_seq),
+        "conflict_found must not be starved by main_advanced: {st}"
+    );
+    assert!(evs.iter().all(|e| e["kind"] != "main_advanced"));
+
+    // Direct events request with exclude advances next past trailing excluded events.
+    let direct = lab
+        .request(json!({
+            "op": "events",
+            "since": 0,
+            "change": change,
+            "limit": 50,
+            "exclude": ["main_advanced"],
+        }))
+        .json;
+    assert_eq!(direct["next"], tail_seq, "{direct}");
 }

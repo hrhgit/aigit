@@ -15,8 +15,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) use crate::migrate::ensure_request_digest;
-
 pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
@@ -157,6 +155,7 @@ pub fn now() -> i64 {
 /// Every event about a change carries `who` in `data` (using the version named
 /// in `data.version`, or the change's latest version).
 pub fn event(db: &Connection, kind: &str, change: Option<&str>, mut data: Value) -> Result<i64> {
+    let change = change.filter(|c| !c.is_empty());
     if let Some(change) = change
         && let Some(map) = data.as_object_mut()
         && !map.contains_key("who")
@@ -340,6 +339,8 @@ struct Seen {
     /// changes that have taken them in.
     lost: Vec<crate::dropped::Lost>,
     carriers: Vec<Value>,
+    /// Previously dropped landings now resolved (back in main or GC'd).
+    resolved_dropped: Vec<String>,
 }
 
 /// Main was found missing: it starts where `branch` is. Git is asked to make
@@ -445,6 +446,7 @@ impl Store {
         db.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
         meta_new(&db, "format", FORMAT)?;
         let store = Store::with(git, dir, db, branch);
+        store.machine_id()?;
         store.reconcile()?; // main starts here, where the branch is
         Ok(store)
     }
@@ -667,7 +669,10 @@ impl Store {
         test_pause("main_read");
         let main = match self.git.ref_commit(MAIN)? {
             Some(main) => main,
-            // A new center, or one made before main had a ref of its own.
+            // Start `refs/aigit/main` from `main_branch`: used on `init`, manual
+            // deletion recovery (`not-doing.md`), and transitional compat for
+            // pre-`refs/aigit/main` centers (drop that compat rationale when
+            // `FORMAT` is next raised).
             None => start_main(&self.git, &self.main_branch)?,
         };
         let mut seen = Seen {
@@ -695,6 +700,7 @@ impl Store {
             seen.lost = crate::dropped::find(self, &seen.commits, &seen.main)?;
             seen.carriers = crate::dropped::carriers(self, &seen.lost, &seen.main)?;
         }
+        seen.resolved_dropped = crate::dropped::resolved(self, &seen.main)?;
         Ok(seen)
     }
 
@@ -780,6 +786,13 @@ impl Store {
             let data = json!({"from": seen.last, "to": seen.main, "external": external, "rewritten": seen.rewritten});
             event(db, "main_advanced", None, data)?;
         }
+        for landing in &seen.resolved_dropped {
+            db.execute("DELETE FROM dropped WHERE landing=?1", [landing])?;
+        }
+        db.execute(
+            "DELETE FROM dropped WHERE created < ?1",
+            [now() - 30 * 86400],
+        )?;
         if let Some(said) = crate::dropped::record(
             db,
             &seen.lost,
@@ -796,13 +809,19 @@ impl Store {
         Ok(true)
     }
 
+    /// Record an advisory conflict-refresh failure so the caller can report it
+    /// without rolling back the committed main/version update.
+    pub(crate) fn note_refresh_error(&self, error: Error) {
+        self.refresh_errors.borrow_mut().push(error);
+    }
+
     /// A newer main was recorded: the conflicts have to be worked out again.
     fn recorded(&self, main: String) -> Result<String> {
         failpoint("after_main");
         if let Err(error) = crate::conflict::refresh(self, None) {
             // The transaction that recorded main already left an all-changes
             // stale note. The refresh only clears it when its results commit.
-            self.refresh_errors.borrow_mut().push(error);
+            self.note_refresh_error(error);
         }
         Ok(main)
     }

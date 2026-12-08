@@ -23,10 +23,23 @@ pub(crate) fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
 
-/// Ask for main to be put back to `to`, which has to be on main's
-/// first-parent line. Main as it is now is noted: what lands after that is
-/// left alone.
-pub fn enqueue(store: &Store, to: &str, message: &str) -> Result<Value> {
+/// Validated git-side facts for a `revert --to` rollback, prepared outside
+/// SQLite's write lock.
+pub(crate) struct PreparedRollback {
+    pub target: String,
+    pub main: String,
+    pub message: String,
+    pub who_text: String,
+}
+
+/// Phase 1 of `rollback::enqueue`: reconcile main, check `to` is on main's
+/// first-parent line, and resolve the initiator (`who`, defaulting to local).
+pub(crate) fn prepare_enqueue(
+    store: &Store,
+    to: &str,
+    message: &str,
+    who: Option<Who>,
+) -> Result<PreparedRollback> {
     let main = store.reconcile()?;
     let Some(target) = store.git.rev(to)? else {
         return err("not_found", format!("没有提交 {to}"));
@@ -41,16 +54,34 @@ pub fn enqueue(store: &Store, to: &str, message: &str) -> Result<Value> {
         let text = format!("{at} 不在主干的第一父提交这条线上，主干退不到那里");
         return Err(Error::new("not_on_main", text).with(json!({"to": target, "main": main})));
     }
-    let initiator = names::local_who(store, &store.git)?;
-    let who_text = initiator.to_json().to_string();
-    let id = store.write(|db| {
-        let id = add(store, db, "", "", message, 0)?;
-        let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
-        db.execute(sql, params![id, target, main, who_text])?;
-        let data = json!({"entry": id, "version": "", "to": target, "upto": main});
-        event(db, "enqueued", None, data)?;
-        Ok(id)
-    })?;
+    let initiator = match who {
+        Some(w) => w,
+        None => names::local_who(store, &store.git)?,
+    };
+    Ok(PreparedRollback {
+        target,
+        main,
+        message: message.to_string(),
+        who_text: initiator.to_json().to_string(),
+    })
+}
+
+/// Phase 2 of `rollback::enqueue`: pure-SQLite write transaction.
+pub(crate) fn commit_enqueue(store: &Store, db: &Connection, p: &PreparedRollback) -> Result<i64> {
+    let id = add(store, db, "", "", &p.message, 0)?;
+    let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
+    db.execute(sql, params![id, p.target, p.main, p.who_text])?;
+    let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main});
+    event(db, "enqueued", None, data)?;
+    Ok(id)
+}
+
+/// Ask for main to be put back to `to`, which has to be on main's
+/// first-parent line. Main as it is now is noted: what lands after that is
+/// left alone.
+pub fn enqueue(store: &Store, to: &str, message: &str, who: Option<Who>) -> Result<Value> {
+    let prep = prepare_enqueue(store, to, message, who)?;
+    let id = store.write(|db| commit_enqueue(store, db, &prep))?;
     written(store, id)
 }
 

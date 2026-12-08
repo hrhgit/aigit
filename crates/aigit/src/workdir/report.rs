@@ -87,10 +87,16 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         // the events already on the disk, and the reading one the rest.
         let ev = ask(
             store,
-            json!({"op": "events", "since": wd.state.cursor, "change": change, "limit": 200, "on_disk": !read}),
+            json!({
+                "op": "events",
+                "since": wd.state.cursor,
+                "change": change,
+                "limit": 200,
+                "on_disk": !read,
+                "exclude": ["main_advanced"],
+            }),
         )?;
         events = ev["events"].as_array().cloned().unwrap_or_default();
-        events.retain(|e| e["kind"] != "main_advanced");
         if read {
             wd.state.cursor = ev["next"].as_i64().unwrap_or(wd.state.cursor);
             noted = true;
@@ -110,6 +116,8 @@ pub fn report(store: &Store, wd: &mut WorkDir, out: Outcome, read: bool) -> Resu
         "workdir": wd.root.to_string_lossy(),
         "branch": wd.branch()?,
         "main": main,
+        "machine": store.machine_id()?,
+        "merge_rules": store.merge_rules_fingerprint()?,
         "base": base,
         // The commit HEAD is at: a plugin reads it here instead of asking git.
         "head": head,

@@ -2,7 +2,7 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::queue;
-use crate::store::{Store, column, event, failpoint, mark_stale, now, one, parsed, rows};
+use crate::store::{Store, column, event, failpoint, mark_stale, meta_get, now, one, parsed, rows};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -77,8 +77,20 @@ pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
 
 /// Everything a work directory wants to know about its change.
 pub fn status(store: &Store, change: &str) -> Result<Value> {
-    let db = &store.db;
-    let main = store.meta("last_main")?;
+    let machine = store.machine_id()?;
+    let merge_rules = store.merge_rules_fingerprint()?;
+    status_in(&store.db, change, &machine, &merge_rules)
+}
+
+/// Pure-SQLite view of `status` for use inside write transactions (no git or
+/// nested `machine_id` writes).
+pub(crate) fn status_in(
+    db: &Connection,
+    change: &str,
+    machine: &str,
+    merge_rules: &str,
+) -> Result<Value> {
+    let main = meta_get(db, "last_main")?;
     let latest = conflict::latest(db, change)?;
     let version = match &latest {
         Some(l) => version_json(db, &l.version)?,
@@ -98,6 +110,8 @@ pub fn status(store: &Store, change: &str) -> Result<Value> {
         "version": version,
         "versions": count,
         "main": main,
+        "machine": machine,
+        "merge_rules": merge_rules,
         "behind": latest.as_ref().is_some_and(|l| Some(&l.base) != main.as_ref()),
         "conflicts": conflict::of_change(db, change)?,
         "queue": queue::last_entry(db, change)?,
@@ -105,20 +119,34 @@ pub fn status(store: &Store, change: &str) -> Result<Value> {
     }))
 }
 
-/// Record `commit` as the next version of `change`.
-///
-/// The commit must have exactly one parent, the base, and the base must be
-/// in the history of main. With `previous`, the change's newest version must
-/// be exactly that one (an empty string means: no version yet). Publishing
-/// the same commit again returns the first answer.
-pub fn publish(
+/// Validated git-side facts for `publish`, prepared outside any SQLite write lock.
+pub(crate) struct PreparedPublish {
+    pub change: String,
+    pub commit: String,
+    pub base: String,
+    pub tree: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub subject: String,
+    pub who: crate::names::Who,
+    pub labels: Map<String, Value>,
+    pub previous: Option<String>,
+    pub title: Option<String>,
+    pub dir: Option<Value>,
+    pub machine: String,
+    pub merge_rules: String,
+}
+
+/// Phase 1 of `publish`: validate commit/trailers, reconcile main, and write
+/// the content-addressed version ref — all outside SQLite's write lock.
+pub(crate) fn prepare_publish(
     store: &Store,
     change: &str,
     commit: &str,
     previous: Option<&str>,
     title: Option<&str>,
     dir: Option<&Value>,
-) -> Result<Value> {
+) -> Result<PreparedPublish> {
     check_id(change)?;
     let main = store.reconcile()?;
     let info = store.git.commit_info(commit)?;
@@ -157,66 +185,134 @@ pub fn publish(
     // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
     store.git.update_ref(&version_ref, &commit, None)?;
-    let subject = info.subject().to_string();
-    let who_json = who.to_json();
-    let added = store.write(|db| {
-        let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
-        if let Some(owner) = one::<String>(db, sql, [&commit])? {
-            if owner != change {
-                return err("invalid", "这个提交已经是另一个改动的版本");
-            }
-            note_origin(db, change, dir)?;
-            return Ok(false);
+    let machine = store.machine_id()?;
+    let merge_rules = store.merge_rules_fingerprint()?;
+    Ok(PreparedPublish {
+        change: change.to_string(),
+        commit,
+        base,
+        tree: info.tree.clone(),
+        author_name: info.author.name.clone(),
+        author_email: info.author.email.clone(),
+        subject: info.subject().to_string(),
+        who,
+        labels,
+        previous: previous.map(str::to_string),
+        title: title.map(str::to_string),
+        dir: dir.cloned(),
+        machine,
+        merge_rules,
+    })
+}
+
+/// Phase 2 of `publish`: pure-SQLite write transaction recording the version.
+pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<bool> {
+    let change = p.change.as_str();
+    let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
+    if let Some(owner) = one::<String>(db, sql, [&p.commit])? {
+        if owner != change {
+            return err("invalid", "这个提交已经是另一个改动的版本");
         }
-        let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
-        match state.as_deref() {
-            None => {
-                db.execute(
-                    "INSERT INTO changes(id, title, name, created) VALUES(?1, ?2, ?3, ?4)",
-                    params![change, title.unwrap_or(&subject), info.author.name, now()],
-                )?;
-                event(
-                    db,
-                    "opened",
-                    Some(change),
-                    json!({"title": title.unwrap_or(&subject), "name": info.author.name, "who": who_json}),
-                )?;
-            }
-            Some("open") => {
-                if let Some(t) = title.filter(|t| !t.is_empty()) {
-                    db.execute("UPDATE changes SET title=?2 WHERE id=?1", [change, t])?;
-                }
-            }
-            Some(_) => return err("closed", "这个改动已经关闭，不能再发布版本"),
-        }
-        let latest = conflict::latest(db, change)?;
-        if let Some(expected) = previous {
-            let actual = latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
-            if actual != expected {
-                return Err(Error::new("stale", "这个改动已经有了更新的版本，先接上它再发布").with(json!({"latest": actual})));
-            }
-        }
-        let seq = latest.map(|l| l.seq).unwrap_or(0) + 1;
-        db.execute(
-            "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![commit, change, seq, info.tree, base, info.author.name, info.author.email, subject,
-                Value::Object(labels.clone()).to_string(), now(), who.machine, who.machine_id, who.agent],
-        )?;
-        note_origin(db, change, dir)?;
-        event(
-            db,
-            "version",
-            Some(change),
-            json!({"version": commit, "seq": seq, "base": base, "tree": info.tree, "who": who_json}),
-        )?;
-        mark_stale(db, change)?;
-        Ok(true)
-    })?;
-    if added {
-        failpoint("after_version");
-        conflict::refresh(store, Some(change))?;
+        note_origin(db, change, p.dir.as_ref())?;
+        return Ok(false);
     }
+    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+    let who_json = p.who.to_json();
+    match state.as_deref() {
+        None => {
+            let shown_title = p.title.as_deref().unwrap_or(&p.subject);
+            db.execute(
+                "INSERT INTO changes(id, title, name, created) VALUES(?1, ?2, ?3, ?4)",
+                params![change, shown_title, p.author_name, now()],
+            )?;
+            event(
+                db,
+                "opened",
+                Some(change),
+                json!({"title": shown_title, "name": p.author_name, "who": who_json}),
+            )?;
+        }
+        Some("open") => {
+            if let Some(t) = p.title.as_deref().filter(|t| !t.is_empty()) {
+                db.execute("UPDATE changes SET title=?2 WHERE id=?1", [change, t])?;
+            }
+        }
+        Some(_) => return err("closed", "这个改动已经关闭，不能再发布版本"),
+    }
+    let latest = conflict::latest(db, change)?;
+    if let Some(expected) = p.previous.as_deref() {
+        let actual = latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
+        if actual != expected {
+            return Err(
+                Error::new("stale", "这个改动已经有了更新的版本，先接上它再发布")
+                    .with(json!({"latest": actual})),
+            );
+        }
+    }
+    let seq = latest.map(|l| l.seq).unwrap_or(0) + 1;
+    db.execute(
+        "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            p.commit,
+            change,
+            seq,
+            p.tree,
+            p.base,
+            p.author_name,
+            p.author_email,
+            p.subject,
+            Value::Object(p.labels.clone()).to_string(),
+            now(),
+            p.who.machine,
+            p.who.machine_id,
+            p.who.agent,
+        ],
+    )?;
+    note_origin(db, change, p.dir.as_ref())?;
+    event(
+        db,
+        "version",
+        Some(change),
+        json!({"version": p.commit, "seq": seq, "base": p.base, "tree": p.tree, "who": who_json}),
+    )?;
+    mark_stale(db, change)?;
+    Ok(true)
+}
+
+/// Phase 3 of `publish`: advisory conflict refresh outside SQLite's write lock.
+/// Returns `true` when refresh succeeded and callers may re-read fresh conflicts.
+pub(crate) fn after_publish(store: &Store, change: &str, added: bool) -> bool {
+    if !added {
+        return false;
+    }
+    failpoint("after_version");
+    match conflict::refresh(store, Some(change)) {
+        Ok(()) => true,
+        Err(error) => {
+            store.note_refresh_error(error);
+            false
+        }
+    }
+}
+
+/// Record `commit` as the next version of `change`.
+///
+/// The commit must have exactly one parent, the base, and the base must be
+/// in the history of main. With `previous`, the change's newest version must
+/// be exactly that one (an empty string means: no version yet). Publishing
+/// the same commit again returns the first answer.
+pub fn publish(
+    store: &Store,
+    change: &str,
+    commit: &str,
+    previous: Option<&str>,
+    title: Option<&str>,
+    dir: Option<&Value>,
+) -> Result<Value> {
+    let prep = prepare_publish(store, change, commit, previous, title, dir)?;
+    let added = store.write(|db| commit_publish(db, &prep))?;
+    after_publish(store, change, added);
     let mut out = status(store, change)?;
     out["added"] = json!(added);
     Ok(out)
@@ -236,34 +332,53 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
     Ok(())
 }
 
+/// Pure-SQLite close transaction; returns ids of canceled queue entries whose
+/// candidate refs may need cleanup after commit.
+pub(crate) fn commit_close(
+    db: &Connection,
+    change: &str,
+    reason: &str,
+    unless_queued: bool,
+) -> Result<Vec<i64>> {
+    let asked = "SELECT 1 FROM queue WHERE change_id=?1
+                 AND state IN ('queued', 'asking', 'landing', 'waiting')
+                 AND id NOT IN (SELECT entry FROM reverts)";
+    if unless_queued && one::<i64>(db, asked, [change])?.is_some() {
+        return Ok(vec![]);
+    }
+    let n = db.execute(
+        "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",
+        params![change, now(), reason],
+    )?;
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    let canceled = column::<i64>(
+        db,
+        "SELECT id FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
+         AND id NOT IN (SELECT entry FROM reverts)",
+        [change],
+    )?;
+    db.execute(
+        "UPDATE queue SET state='canceled', reason='closed', updated=?2
+         WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
+         AND id NOT IN (SELECT entry FROM reverts)",
+        params![change, now()],
+    )?;
+    event(db, "closed", Some(change), json!({"reason": reason}))?;
+    conflict::purge(db)?;
+    Ok(canceled)
+}
+
 /// Close a change: nothing more will be published or landed for it.
 /// Requests to take back what it landed stay: that is in main, whatever
 /// becomes of the change. `unless_queued`: left open while a landing of it
 /// is asked for, which is then left to what comes of it.
 pub fn close(store: &Store, change: &str, reason: &str, unless_queued: bool) -> Result<Value> {
-    store.write(|db| {
-        let asked = "SELECT 1 FROM queue WHERE change_id=?1
-                     AND state IN ('queued', 'asking', 'landing', 'waiting')
-                     AND id NOT IN (SELECT entry FROM reverts)";
-        if unless_queued && one::<i64>(db, asked, [change])?.is_some() {
-            return Ok(());
-        }
-        let n = db.execute(
-            "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",
-            params![change, now(), reason],
-        )?;
-        if n > 0 {
-            db.execute(
-                "UPDATE queue SET state='canceled', reason='closed', updated=?2
-                 WHERE change_id=?1 AND state IN ('queued', 'asking', 'waiting')
-                 AND id NOT IN (SELECT entry FROM reverts)",
-                params![change, now()],
-            )?;
-            event(db, "closed", Some(change), json!({"reason": reason}))?;
-            conflict::purge(db)?;
-        }
-        Ok(())
-    })?;
+    let canceled = store.write(|db| commit_close(db, change, reason, unless_queued))?;
+    for id in canceled {
+        queue::delete_cand_ref(store, id);
+    }
     status(store, change)
 }
 
@@ -371,32 +486,68 @@ pub fn last_event(store: &Store) -> Result<i64> {
 }
 
 /// Events after `since`, in order. With `change`: that change's events plus
-/// the ones that concern everybody (main advancing). On the disk before they
-/// are handed out (`Store::durable_to`). `on_disk`: only those already on
-/// the disk, and nothing is waited for; the rest come with a later read.
+/// the ones that concern everybody (main advancing). `exclude`: event kinds to
+/// omit in SQL before `limit` (advancing `next` past trailing excluded rows
+/// when fewer than `limit` rows match). On the disk before they are handed out
+/// (`Store::durable_to`). `on_disk`: only those already on the disk, and
+/// nothing is waited for; the rest come with a later read.
 pub fn events(
     store: &Store,
     since: i64,
     change: Option<&str>,
     limit: i64,
     on_disk: bool,
+    exclude: &[&str],
 ) -> Result<Value> {
     let upto = match on_disk {
         true => store.durable_events()?,
         false => i64::MAX,
     };
-    let sql = "SELECT seq, time, kind, change_id, data FROM events
-         WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
-         ORDER BY seq LIMIT ?3";
-    let asked = params![since, change, limit.clamp(1, 100_000), upto];
+    let capped = limit.clamp(1, 100_000);
     type Event = (i64, i64, String, Option<String>, String);
-    let mut list = vec![];
-    for (seq, time, kind, change, data) in rows::<Event>(&store.db, sql, asked)? {
+    let found: Vec<Event> = if exclude.is_empty() {
+        let sql = "SELECT seq, time, kind, change_id, data FROM events
+             WHERE seq>?1 AND seq<=?4 AND (?2 IS NULL OR change_id=?2 OR change_id IS NULL)
+             ORDER BY seq LIMIT ?3";
+        rows::<Event>(&store.db, sql, params![since, change, capped, upto])?
+    } else {
+        let marks: Vec<&str> = (0..exclude.len()).map(|_| "?").collect();
+        let sql = format!(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE seq>? AND seq<=? AND (? IS NULL OR change_id=? OR change_id IS NULL)
+               AND kind NOT IN ({})
+             ORDER BY seq LIMIT ?",
+            marks.join(", ")
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(5 + exclude.len());
+        vals.push(since.into());
+        vals.push(upto.into());
+        let ch_val: rusqlite::types::Value = change.map(str::to_string).into();
+        vals.push(ch_val.clone());
+        vals.push(ch_val);
+        for &kind in exclude {
+            vals.push(kind.to_string().into());
+        }
+        vals.push(capped.into());
+        let mut stmt = store.db.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| Event::try_from(r))?;
+        iter.collect::<rusqlite::Result<_>>()?
+    };
+    let mut list = Vec::with_capacity(found.len());
+    for (seq, time, kind, change, data) in found {
         let data = parsed(data);
         list.push(json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": data}));
     }
-    let next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
-    if !list.is_empty() && !on_disk {
+    let mut next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
+    if !exclude.is_empty() && (list.len() as i64) < capped {
+        let max_seq: i64 = store.db.query_row(
+            "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
+            params![since, upto],
+            |r| r.get(0),
+        )?;
+        next = next.max(max_seq);
+    }
+    if next > since && !on_disk {
         store.durable_to(next)?;
     }
     Ok(json!({"events": list, "next": next}))

@@ -122,7 +122,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     }
     let mut told = 0;
     loop {
-        let batch = publish::events(store, at, None, BATCH, false)?;
+        let batch = publish::events(store, at, None, BATCH, false, &[])?;
         let events = batch["events"].as_array().cloned().unwrap_or_default();
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
             return Ok(Told::All(told));
@@ -233,18 +233,26 @@ pub fn run(store: &Store) -> Result<Value> {
 /// After a command: if anyone is owed events, start a program that hands
 /// them over. Nobody waits for it. While one is handing over none is
 /// started: that one looks again before it ends (`run`), and what this
-/// command left is there for it to find.
-pub fn kick() {
+/// command left is there for it to find. Reuses `opened` when available.
+pub fn kick(opened: Option<&Store>) {
     let Some(common) = TELLING.get() else {
         return;
     };
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return; // tests hand them over themselves
     }
-    let Ok(store) = Store::discover(common) else {
-        return;
+    let fallback;
+    let store = match opened.filter(|s| s.git.common == *common) {
+        Some(store) => store,
+        None => match Store::discover(common) {
+            Ok(store) => {
+                fallback = store;
+                &fallback
+            }
+            Err(_) => return,
+        },
     };
-    if !pending(&store, &BTreeSet::new()).unwrap_or(false) {
+    if !pending(store, &BTreeSet::new()).unwrap_or(false) {
         return;
     }
     // Let go at once, before the one we start asks for it.

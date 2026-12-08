@@ -433,3 +433,142 @@ fn histories_that_cross_meet_at_the_same_commit_either_way() {
     assert!(several > 0, "the histories made here do cross");
     assert_eq!(lib.started(), 0, "answered inside");
 }
+
+// merge_rules：gix 和 git CLI 对大小写、子节、多行值、覆盖、info/attributes、隐式键产出完全一致的规范指纹；
+// 坏配置文件返回错误而不是静默当空。
+#[test]
+fn merge_rules_matches_between_library_and_program() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("merge-rules-parity");
+    repo.commit("one");
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+
+    // Empty rules match with zero git spawns on lib.
+    assert_eq!(
+        lib.merge_rules(true).unwrap(),
+        program.merge_rules(true).unwrap()
+    );
+    assert_eq!(lib.started(), 0);
+
+    // Mixed casing, dotted subsection, quoted/escaped multiline values, overrides, empty value, info/attributes.
+    let cfg = repo.dir().join(".git/config");
+    let existing = fs::read_to_string(&cfg).unwrap();
+    let extra = "\n[MERGE]\n\tDefault = first\n\tconflictStyle = zdiff3\n\tverbosity =\n[merge]\n\tdefault = My.Driver\n[merge \"My.Driver\"]\n\tDriver = my-tool \"%A\" \"%O\" \"%B\"\n\tName = \"line1\\nline2\"\n";
+    fs::write(&cfg, format!("{existing}{extra}")).unwrap();
+    let attrs = repo.dir().join(".git/info/attributes");
+    fs::create_dir_all(attrs.parent().unwrap()).unwrap();
+    fs::write(&attrs, "*.lock merge=union\n").unwrap();
+    lib.rest();
+    program.rest();
+
+    let before = lib.started();
+    let lib_rules = lib.merge_rules(true).unwrap();
+    let prog_rules = program.merge_rules(true).unwrap();
+    assert_eq!(lib_rules, prog_rules);
+    assert_eq!(
+        lib.started(),
+        before,
+        "canonical merge rules read inside gix"
+    );
+
+    // Implicit valueless key falls back to git and still matches identically.
+    let cur = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, format!("{cur}\n[merge]\n\trenormalize\n")).unwrap();
+    lib.rest();
+    program.rest();
+    assert_eq!(
+        lib.merge_rules(true).unwrap(),
+        program.merge_rules(true).unwrap()
+    );
+
+    // Broken git config surfaces an error instead of silently returning empty rules.
+    fs::write(&cfg, "[merge \"unterminated\n\tdefault = x\n").unwrap();
+    lib.rest();
+    program.rest();
+    assert!(program.merge_rules(true).is_err());
+    assert!(lib.merge_rules(true).is_err());
+}
+
+// tree_paths_present：库和 git 进程按路径查 HEAD 树结果一致（含嵌套、缺失、目录名与特殊字符），库不起 git。
+#[test]
+fn tree_paths_present_matches_between_library_and_program() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("tree-paths-parity");
+    fs::create_dir_all(repo.dir().join("dir/sub")).unwrap();
+    fs::write(repo.dir().join("dir/sub/a.txt"), "a\n").unwrap();
+    fs::write(repo.dir().join("with space.txt"), "s\n").unwrap();
+    fs::write(repo.dir().join("glob[1].txt"), "g\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "seed"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+
+    let ask = [
+        "dir/sub/a.txt",
+        "dir/sub",
+        "dir",
+        "with space.txt",
+        "glob[1].txt",
+        "missing.txt",
+        "dir/sub/a.txt/nested",
+    ];
+    let ours = lib.tree_paths_present(&head, &ask).unwrap();
+    let theirs = program.tree_paths_present(&head, &ask).unwrap();
+    assert_eq!(ours, theirs);
+    assert!(ours.contains("dir/sub/a.txt"));
+    assert!(ours.contains("with space.txt"));
+    assert!(ours.contains("glob[1].txt"));
+    assert!(!ours.contains("dir"));
+    assert!(!ours.contains("dir/sub"));
+    assert!(!ours.contains("missing.txt"));
+    assert_eq!(lib.started(), 0, "answered inside gix");
+}
+
+// Inside::head 每次刷新 packed-refs（含同一秒内重写和删除 packed-refs 的情形）。
+#[test]
+fn head_in_sees_same_second_packed_refs_updates_and_deletions() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("head-packed");
+    let one = repo.commit("one");
+    let two = repo.commit("two");
+    let gitdir = repo.dir().join(".git");
+    let lib = repo.open(How::Library);
+
+    // Pack refs so main lives only in packed-refs.
+    repo.git(&["pack-refs", "--all", "--prune"]);
+    let packed = gitdir.join("packed-refs");
+    assert!(packed.is_file());
+    assert_eq!(
+        lib.head_in(&gitdir),
+        Some((two.clone(), Some("refs/heads/main".to_string())))
+    );
+
+    // Rewrite packed-refs in-place with the exact same mtime pointing main back to `one`.
+    let mtime = fs::metadata(&packed).unwrap().modified().unwrap();
+    let content = fs::read_to_string(&packed).unwrap().replace(&two, &one);
+    fs::write(&packed, content).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&packed)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(
+        lib.head_in(&gitdir),
+        Some((one.clone(), Some("refs/heads/main".to_string())))
+    );
+
+    // Restore loose ref to `two` and delete packed-refs: head_in drops stale packed cache.
+    fs::write(gitdir.join("refs/heads/main"), format!("{two}\n")).unwrap();
+    fs::remove_file(&packed).unwrap();
+    assert_eq!(
+        lib.head_in(&gitdir),
+        Some((two, Some("refs/heads/main".to_string())))
+    );
+}

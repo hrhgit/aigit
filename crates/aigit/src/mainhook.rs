@@ -8,8 +8,9 @@
 use crate::workdir::{self, WorkDir};
 use crate::{backhook, mirror};
 use aigit_core::error::{Result, err};
-use aigit_core::store::{MAIN, Store, test_pause};
+use aigit_core::store::{MAIN, Store, failpoint, test_pause};
 use aigit_core::{Git, git, platform};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -18,6 +19,59 @@ use std::path::Path;
 const HOOK_NAME: &str = "post-commit";
 const ORIG_NAME: &str = "post-commit.aigit-orig";
 const MARKER: &str = "# aigit-main-hook";
+const JOURNAL: &str = "mainhook.json";
+const MAX_CHAIN: usize = 32;
+
+#[derive(Serialize, Deserialize)]
+struct PendingMove {
+    branch: String,
+    from: String,
+    to: String,
+}
+
+fn save_journal(store: &Store, move_: &PendingMove) -> Result<()> {
+    let path = store.dir.join(JOURNAL);
+    let tmp = store.dir.join(format!("{JOURNAL}.tmp"));
+    fs::write(&tmp, serde_json::to_string(move_)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn clear_journal(store: &Store) {
+    let _ = fs::remove_file(store.dir.join(JOURNAL));
+}
+
+/// Complete a branch-ref move left unfinished if `main-hook` crashed between
+/// `read-tree -m -u` and `update-ref`. Fast no-op when no journal exists.
+pub fn recover(store: &Store) -> Result<()> {
+    let path = store.dir.join(JOURNAL);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let Ok(pending) = serde_json::from_str::<PendingMove>(&text) else {
+        clear_journal(store);
+        return Ok(());
+    };
+    if store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str()) {
+        let _ = store.git.exec(
+            &[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "aigit: main-hook",
+                &pending.branch,
+                &pending.to,
+                &pending.from,
+            ],
+            &[],
+            None,
+        )?;
+    }
+    clear_journal(store);
+    Ok(())
+}
 
 /// When `core.hooksPath` keeps our hooks out: the path, and why that matters.
 fn hooks_elsewhere(store: &Store, dir: &Path) -> Result<Option<(String, String)>> {
@@ -221,7 +275,8 @@ struct RawCommit {
     who: Vec<(String, String)>,
     encoding: Option<String>,
     signed: bool,
-    message: String,
+    /// Raw commit message bytes (preserved verbatim for non-UTF-8 `encoding`).
+    message: Vec<u8>,
 }
 
 /// `Name <email> date`, as the three variables git reads it back from.
@@ -241,20 +296,23 @@ fn parse_actor(role: &str, value: &str) -> Option<[(String, String); 3]> {
 }
 
 fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
-    let out = git.exec(&["cat-file", "commit", sha], &[], None)?;
+    let out = git.exec_bytes(&["cat-file", "commit", sha], &[], None)?;
     if out.code != 0 {
         return err("git", format!("读取提交 {sha} 失败：{}", out.stderr.trim()));
     }
-    if !out.text {
+    let (header_bytes, message) = match out.stdout.windows(2).position(|w| w == b"\n\n") {
+        Some(pos) => (&out.stdout[..pos], out.stdout[pos + 2..].to_vec()),
+        None => (out.stdout.as_slice(), vec![]),
+    };
+    let Ok(header) = std::str::from_utf8(header_bytes) else {
         return Ok(None);
-    }
-    let (header, message) = out.stdout.split_once("\n\n").unwrap_or((&out.stdout, ""));
+    };
     let (mut author, mut committer) = (None, None);
     let mut raw = RawCommit {
         who: vec![],
         encoding: None,
         signed: false,
-        message: message.to_string(),
+        message,
     };
     for line in header.lines() {
         if let Some(v) = line.strip_prefix("author ") {
@@ -286,39 +344,82 @@ fn create_commit(git: &Git, tree: &str, parent: &str, raw: &RawCommit) -> Result
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    git.run_env(&args, &envs, Some(&raw.message))
+    let out = git.exec_input(&args, &envs, Some(&raw.message))?;
+    if out.code != 0 {
+        return err(
+            "git",
+            format!("git {} 失败：{}", args.join(" "), out.stderr.trim()),
+        );
+    }
+    Ok(out.stdout.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// Whether `main` has moved strictly ahead of `parent` since the branch and
-/// main were last level (`seen`), so this single-parent commit should be
-/// replayed onto `main`.
-fn should_rebase(
+/// Find the base commit (`fork`) on `main` from which a linear chain of
+/// single-parent local commits `fork..head` should be replayed onto `main`,
+/// or `None` when nothing should be rebased.
+fn rebase_fork(
     store: &Store,
     parent: &str,
     head: &str,
     main: &str,
     seen: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if main == parent || main == head {
-        return Ok(false);
+        return Ok(None);
     }
     // Main has not moved since the last alignment: the user amended or reset
     // the branch themselves, so leave it for mirror::align's rewrite path.
     if seen == Some(main) {
-        return Ok(false);
+        return Ok(None);
     }
-    if !store.git.is_ancestor(parent, main)? {
-        return Ok(false);
+    let Some(fork) = store.git.merge_base(parent, main)? else {
+        return Ok(None);
+    };
+    if fork == main {
+        return Ok(None);
     }
-    // `parent` lies strictly before the last aligned commit: an amend or reset
-    // past `seen`, not a fresh commit sitting behind new landings.
+    // `fork` lies strictly before the last aligned commit: an amend or reset
+    // past `seen`, not fresh commits sitting behind new landings.
     if let Some(seen) = seen
-        && parent != seen
-        && store.git.is_ancestor(parent, seen)?
+        && fork != seen
+        && store.git.is_ancestor(&fork, seen)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(fork))
+}
+
+/// Walk linear single-parent commits from `head` back to `fork`, oldest first.
+/// Returns `None` if any commit in the chain is a merge commit, signed,
+/// unreadable, or the chain exceeds `MAX_CHAIN`.
+fn linear_chain(
+    store: &Store,
+    git: &Git,
+    fork: &str,
+    head: &str,
+) -> Result<Option<Vec<(String, String, RawCommit)>>> {
+    let mut chain = vec![];
+    let mut cur = head.to_string();
+    while cur != fork {
+        if chain.len() >= MAX_CHAIN {
+            return Ok(None);
+        }
+        let info = store.git.commit_info(&cur)?;
+        if info.parents.len() != 1 {
+            return Ok(None);
+        }
+        let Some(raw) = read_commit(git, &cur)? else {
+            return Ok(None);
+        };
+        if raw.signed {
+            return Ok(None);
+        }
+        let parent = info.parents[0].clone();
+        chain.push((cur, parent.clone(), raw));
+        cur = parent;
+    }
+    chain.reverse();
+    Ok(Some(chain))
 }
 
 fn replay(
@@ -326,29 +427,32 @@ fn replay(
     wd: &WorkDir,
     wanted_branch: &str,
     head: &str,
-    parent: &str,
+    fork: &str,
     main: &str,
 ) -> Result<Value> {
-    let Some(raw) = read_commit(&wd.git, head)? else {
-        return Ok(json!({"action": "skip", "reason": "unreadable_commit"}));
+    let Some(chain) = linear_chain(store, &wd.git, fork, head)? else {
+        return Ok(json!({"action": "skip", "reason": "unreplayable_chain"}));
     };
-    if raw.signed {
-        return Ok(json!({"action": "skip", "reason": "signed"}));
+    let mut onto = main.to_string();
+    let mut onto_tree = store.git.tree_of(main)?;
+    for (commit, parent, raw) in &chain {
+        let parent_tree = store.git.tree_of(parent)?;
+        let commit_tree = store.git.tree_of(commit)?;
+        let merged = store.merge3(&parent_tree, &commit_tree, &onto_tree)?;
+        if !merged.clean() {
+            let list = merged.conflicts.join("、");
+            eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
+            eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
+            return Ok(json!({"action": "conflict", "paths": merged.conflicts}));
+        }
+        onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
+        onto_tree = merged.tree;
     }
-    let parent_tree = store.git.tree_of(parent)?;
     let head_tree = store.git.tree_of(head)?;
-    let main_tree = store.git.tree_of(main)?;
-    let merged = store.merge3(&parent_tree, &head_tree, &main_tree)?;
-    if !merged.clean() {
-        let list = merged.conflicts.join("、");
-        eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
-        eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
-        return Ok(json!({"action": "conflict", "paths": merged.conflicts}));
-    }
-    let updated_tree = head_tree != merged.tree;
+    let updated_tree = head_tree != onto_tree;
     if updated_tree {
         let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
-        let ignored = wd.ignored_in_the_way(&head_tree, &merged.tree, &real_index)?;
+        let ignored = wd.ignored_in_the_way(&head_tree, &onto_tree, &real_index)?;
         if !ignored.is_empty() {
             let list = ignored.join("、");
             eprintln!(
@@ -357,19 +461,27 @@ fn replay(
             return Ok(json!({"action": "blocked", "ignored": ignored}));
         }
     }
-    let new_commit = create_commit(&wd.git, &merged.tree, main, &raw)?;
     let read_tree =
         |from: &str, to: &str| wd.git.exec(&["read-tree", "-m", "-u", from, to], &[], None);
     if updated_tree {
-        let out = read_tree(&head_tree, &merged.tree)?;
+        let out = read_tree(&head_tree, &onto_tree)?;
         if out.code != 0 {
             eprintln!(
                 "aigit: 有未提交的修改挡着要更新的文件，这次提交暂不接到主干后面，将在下次 aigit 命令时并入主干。"
             );
             return Ok(json!({"action": "blocked", "detail": out.stderr.trim()}));
         }
+        save_journal(
+            store,
+            &PendingMove {
+                branch: wanted_branch.to_string(),
+                from: head.to_string(),
+                to: onto.clone(),
+            },
+        )?;
     }
     test_pause("main_hook_move");
+    failpoint("main_hook_before_ref");
     let note = "aigit: main-hook";
     let ask = [
         "update-ref",
@@ -377,13 +489,14 @@ fn replay(
         "-m",
         note,
         wanted_branch,
-        &new_commit,
+        &onto,
         head,
     ];
     let moved = wd.git.exec(&ask, &[], None)?;
     if moved.code != 0 {
         if updated_tree {
-            let _ = read_tree(&merged.tree, &head_tree);
+            let _ = read_tree(&onto_tree, &head_tree);
+            clear_journal(store);
         }
         let name = &store.main_branch;
         if store.git.ref_commit(wanted_branch)?.as_deref() != Some(head) {
@@ -395,7 +508,10 @@ fn replay(
             format!("移动分支 {name} 失败：{}", moved.stderr.trim()),
         );
     }
-    Ok(json!({"action": "rebased", "from": head, "to": new_commit, "main": main}))
+    if updated_tree {
+        clear_journal(store);
+    }
+    Ok(json!({"action": "rebased", "from": head, "to": onto, "main": main}))
 }
 
 fn try_run(dir: &Path) -> Result<Value> {
@@ -420,6 +536,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     let Some(_branch_turn) = mirror::branch_lock(&store, false)? else {
         return Ok(json!({"action": "skip", "reason": "locked"}));
     };
+    recover(&store)?;
     let Some(wd) = WorkDir::open_if_free(&store, &root)? else {
         return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
     };
@@ -448,10 +565,10 @@ fn try_run(dir: &Path) -> Result<Value> {
         return Ok(json!({"action": "skip", "reason": "not_single_parent"}));
     }
     let parent = &info.parents[0];
-    if !should_rebase(&store, parent, &head, &main, seen.as_deref())? {
+    let Some(fork) = rebase_fork(&store, parent, &head, &main, seen.as_deref())? else {
         return Ok(json!({"action": "skip", "reason": "up_to_date"}));
-    }
-    replay(&store, &wd, &wanted_branch, &head, parent, &main)
+    };
+    replay(&store, &wd, &wanted_branch, &head, &fork, &main)
 }
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is

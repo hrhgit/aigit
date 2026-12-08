@@ -491,3 +491,85 @@ fn acceptance_151_early_version_without_machine_or_agent_trailers() {
     let shown_after = lab.ok(&repo, &["show", change]);
     assert_eq!(shown_after["landed"][0]["who"], expected, "{shown_after}");
 }
+
+// revert 和 revert --to 请求支持可选 who（远端发起方身份），省略时回退到中心本机身份；非法 who 显式拒绝。
+#[test]
+fn revert_and_rollback_requests_honor_optional_who() {
+    let lab = Lab::new("revert-who");
+    let repo = lab.repo();
+    lab.git(&repo, &["config", "user.name", "server-bot"]);
+    lab.git(&repo, &["config", "user.email", "bot@center.invalid"]);
+    lab.git(&repo, &["config", "aigit.machineName", "center-box"]);
+
+    let start = lab.main();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let l1 = lab.ok(&w1, &["land"]);
+    assert!(landed(&l1), "{l1}");
+    let landing1 = lab.main();
+
+    let remote_who = json!({
+        "name": "remote-alice",
+        "email": "alice@remote.invalid",
+        "machine": "remote-laptop",
+        "machine_id": "11112222333344445555666677778888",
+        "agent": "claude/deadbeef",
+    });
+
+    // Invalid who is rejected cleanly.
+    let bad_type = lab.request(json!({"op": "revert", "landing": landing1, "who": "nope"}));
+    assert_eq!(bad_type.code, 1);
+    assert_eq!(bad_type.json["error"], "usage", "{}", bad_type.out);
+    let bad_agent = lab.request(json!({
+        "op": "revert", "landing": landing1,
+        "who": {"name": "a", "agent": "missing-slash"}
+    }));
+    assert_eq!(bad_agent.code, 1);
+    assert_eq!(bad_agent.json["error"], "bad_name", "{}", bad_agent.out);
+
+    // Single revert with remote `who`.
+    let r1 = lab.request(json!({
+        "op": "revert", "landing": landing1, "who": remote_who
+    }));
+    assert_eq!(r1.code, 0, "{}", r1.out);
+    lab.ok(&repo, &["queue", "run"]);
+    let rev1 = lab.main();
+    assert_eq!(
+        lab.git(&repo, &["log", "-1", "--format=%an <%ae>", &rev1]),
+        "remote-alice <alice@remote.invalid>"
+    );
+    let rev1_msg = lab.git(&repo, &["log", "-1", "--format=%B", &rev1]);
+    assert_eq!(
+        trailer(&rev1_msg, "Aigit-Machine").as_deref(),
+        Some("11112222333344445555666677778888 remote-laptop"),
+        "{rev1_msg}"
+    );
+    assert_eq!(
+        trailer(&rev1_msg, "Aigit-Agent").as_deref(),
+        Some("claude/deadbeef"),
+        "{rev1_msg}"
+    );
+
+    // Rollback (`--to`) with remote `who`.
+    let r2 = lab.request(json!({
+        "op": "revert", "to": start, "who": remote_who
+    }));
+    assert_eq!(r2.code, 0, "{}", r2.out);
+    lab.ok(&repo, &["queue", "run"]);
+    let rev2 = lab.main();
+    assert_eq!(
+        lab.git(&repo, &["log", "-1", "--format=%an <%ae>", &rev2]),
+        "remote-alice <alice@remote.invalid>"
+    );
+    let rev2_msg = lab.git(&repo, &["log", "-1", "--format=%B", &rev2]);
+    assert_eq!(
+        trailer(&rev2_msg, "Aigit-Machine").as_deref(),
+        Some("11112222333344445555666677778888 remote-laptop"),
+        "{rev2_msg}"
+    );
+    assert_eq!(
+        trailer(&rev2_msg, "Aigit-Agent").as_deref(),
+        Some("claude/deadbeef"),
+        "{rev2_msg}"
+    );
+}

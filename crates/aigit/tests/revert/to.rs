@@ -201,3 +201,49 @@ fn one_landing_is_taken_back_by_its_commit_or_its_change() {
     assert!(said.contains("已撤回落地"), "{said}");
     assert_eq!(lab.main_line("f.txt", 8), "8");
 }
+
+// revert --to 退回主干不属于某个改动：排队记录与 cancel/retry 事件的 change 都是 null，不漏出 ""。
+#[test]
+fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
+    let lab = Lab::new("to-null-change");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    lab.settle();
+    let go = hold_rollbacks(&lab);
+
+    let id = ask_to(&lab, &start);
+    let queued_entry = lab.entry(id);
+    assert!(
+        queued_entry["change"].is_null(),
+        "rollback entry.change must be null: {queued_entry}"
+    );
+
+    run(&lab);
+    assert_eq!(lab.entry(id)["state"], "waiting");
+
+    let retried = lab.quiet(&lab.repo(), &["queue", "retry", &id.to_string()]);
+    assert!(retried["change"].is_null(), "{retried}");
+    let canceled = lab.quiet(&lab.repo(), &["queue", "cancel", &id.to_string()]);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+    assert!(canceled["change"].is_null(), "{canceled}");
+
+    let evs = lab.events();
+    let retry_ev = evs
+        .iter()
+        .find(|e| e["kind"] == "enqueued" && e["data"]["entry"] == id && e["data"]["retry"] == true)
+        .expect("retry enqueued event");
+    assert!(retry_ev["change"].is_null(), "{retry_ev}");
+    assert!(
+        retry_ev["data"].get("who").is_none(),
+        "must not inject bogus null who for empty change: {retry_ev}"
+    );
+
+    let cancel_ev = evs
+        .iter()
+        .find(|e| e["kind"] == "canceled" && e["data"]["entry"] == id)
+        .expect("cancel event");
+    assert!(cancel_ev["change"].is_null(), "{cancel_ev}");
+    assert!(cancel_ev["data"].get("who").is_none(), "{cancel_ev}");
+
+    drop(go);
+}

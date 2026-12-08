@@ -38,8 +38,10 @@ pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
              FROM queue WHERE id=?1",
             [id],
             |r| {
+                let change: String = r.get(1)?;
+                let change = (!change.is_empty()).then_some(change);
                 Ok(json!({
-                    "entry": r.get::<_, i64>(0)?, "change": r.get::<_, String>(1)?, "version": r.get::<_, String>(2)?,
+                    "entry": r.get::<_, i64>(0)?, "change": change, "version": r.get::<_, String>(2)?,
                     "message": r.get::<_, String>(3)?, "state": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?,
                     "detail": parsed(r.get(6)?), "candidate": r.get::<_, Option<String>>(7)?,
                     "main_at": r.get::<_, Option<String>>(8)?, "attempts": r.get::<_, i64>(9)?,
@@ -97,6 +99,73 @@ pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
     Ok(one(db, "SELECT title FROM changes WHERE id=?1", [change])?.unwrap_or_default())
 }
 
+/// Delete `refs/aigit/cand/<id>` if it exists (no git spawn when absent
+/// under `gix`).
+pub(crate) fn delete_cand_ref(store: &Store, id: i64) {
+    let name = format!("refs/aigit/cand/{id}");
+    if store.git.has_ref(&name).unwrap_or(true) {
+        store.git.delete_ref(&name);
+    }
+}
+
+/// Pure-SQLite write transaction for `enqueue`.
+pub(crate) fn commit_enqueue(
+    store: &Store,
+    db: &Connection,
+    change: &str,
+    version: &str,
+    message: &str,
+    files: i64,
+) -> Result<i64> {
+    let owner: Option<String> = one(
+        db,
+        "SELECT change_id FROM versions WHERE commit_sha=?1",
+        [version],
+    )?;
+    if owner.as_deref() != Some(change) {
+        return err("not_found", "这个改动没有这个版本");
+    }
+    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+    if state.as_deref() != Some("open") {
+        return err("closed", "这个改动已经关闭");
+    }
+    let active: Vec<(i64, String, String)> = rows(
+        db,
+        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'landing', 'waiting')
+         AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
+        [change],
+    )?;
+    if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
+        return Ok(*id); // already asked for
+    }
+    if let Some((id, old, _)) = active
+        .iter()
+        .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
+    {
+        // Not started yet: keep the place in line, land the newer version instead.
+        db.execute(
+            "UPDATE queue SET version=?2, message=?3, files=?4, state='queued', reason='',
+             detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?5 WHERE id=?1",
+            params![id, version, message, files, now()],
+        )?;
+        event(
+            db,
+            "enqueued",
+            Some(change),
+            json!({"entry": id, "version": version, "replaces": old}),
+        )?;
+        return Ok(*id);
+    }
+    let id = add(store, db, change, version, message, files)?;
+    event(
+        db,
+        "enqueued",
+        Some(change),
+        json!({"entry": id, "version": version}),
+    )?;
+    Ok(id)
+}
+
 /// Ask for one exact version to be landed. Publishing newer versions later
 /// does not change which version this entry lands.
 /// `files`: the landing's first line names up to this many of the files it
@@ -109,67 +178,127 @@ pub fn enqueue(
     files: i64,
 ) -> Result<Value> {
     store.reconcile()?;
-    let id = store.write(|db| {
-        let owner: Option<String> = one(db, "SELECT change_id FROM versions WHERE commit_sha=?1", [version])?;
-        if owner.as_deref() != Some(change) {
-            return err("not_found", "这个改动没有这个版本");
-        }
-        let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
-        if state.as_deref() != Some("open") {
-            return err("closed", "这个改动已经关闭");
-        }
-        let active: Vec<(i64, String, String)> = rows(
-            db,
-            "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN ('queued', 'asking', 'landing', 'waiting')
-             AND id NOT IN (SELECT entry FROM reverts) ORDER BY id",
-            [change],
-        )?;
-        if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
-            return Ok(*id); // already asked for
-        }
-        if let Some((id, old, _)) = active.iter().find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting")) {
-            // Not started yet: keep the place in line, land the newer version instead.
-            db.execute(
-                "UPDATE queue SET version=?2, message=?3, files=?4, state='queued', reason='',
-                 detail='null', candidate=NULL, main_at=NULL, attempts=0, updated=?5 WHERE id=?1",
-                params![id, version, message, files, now()],
-            )?;
-            event(db, "enqueued", Some(change), json!({"entry": id, "version": version, "replaces": old}))?;
-            return Ok(*id);
-        }
-        let id = add(store, db, change, version, message, files)?;
-        event(db, "enqueued", Some(change), json!({"entry": id, "version": version}))?;
-        Ok(id)
-    })?;
+    let id = store.write(|db| commit_enqueue(store, db, change, version, message, files))?;
     written(store, id)
 }
 
-/// Move entry `id` by `sql` (which is given the id and the time); when it
-/// moved, say `kind` with `data` of its change.
-fn shift(store: &Store, id: i64, sql: &str, kind: &str, data: Value) -> Result<Value> {
-    store.write(|db| {
-        if db.execute(sql, params![id, now()])? > 0 {
-            let change: Option<String> = one(db, "SELECT change_id FROM queue WHERE id=?1", [id])?;
-            event(db, kind, change.as_deref(), data)?;
-        }
-        Ok(())
-    })?;
-    entry(store, id)
+/// Inside a write transaction: move entry `id` by `sql` (which is given the id
+/// and the time); when it moved, say `kind` with `data` of its change. Returns
+/// whether the row changed.
+fn shift_in(db: &Connection, id: i64, sql: &str, kind: &str, data: Value) -> Result<bool> {
+    if db.execute(sql, params![id, now()])? > 0 {
+        let change: Option<String> = one(db, "SELECT change_id FROM queue WHERE id=?1", [id])?;
+        let change = change.as_deref().filter(|c| !c.is_empty());
+        event(db, kind, change, data)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
+    let sql = "UPDATE queue SET state='canceled', reason='canceled', updated=?2 WHERE id=?1 AND state IN ('queued', 'asking', 'waiting')";
+    let moved = shift_in(db, id, sql, "canceled", json!({"entry": id}))?;
+    let out =
+        entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
+    Ok((out, moved))
 }
 
 /// Take a request back. Possible until its landing begins; after that the
 /// entry is returned as it is, and its state says what became of it.
 pub fn cancel(store: &Store, id: i64) -> Result<Value> {
-    let sql = "UPDATE queue SET state='canceled', reason='canceled', updated=?2 WHERE id=?1 AND state IN ('queued', 'asking', 'waiting')";
-    shift(store, id, sql, "canceled", json!({"entry": id}))
+    let (out, moved) = store.write(|db| commit_cancel(db, id))?;
+    if moved {
+        delete_cand_ref(store, id);
+    }
+    Ok(out)
+}
+
+pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
+    let sql =
+        "UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'";
+    shift_in(db, id, sql, "enqueued", json!({"entry": id, "retry": true}))?;
+    entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))
 }
 
 /// Ask the hook again for an entry it told to wait.
 pub fn retry(store: &Store, id: i64) -> Result<Value> {
-    let sql =
-        "UPDATE queue SET state='queued', reason='', updated=?2 WHERE id=?1 AND state='waiting'";
-    let data = json!({"entry": id, "retry": true});
-    shift(store, id, sql, "enqueued", data)
+    store.write(|db| commit_retry(db, id))
+}
+
+/// Prepared facts for a single-landing `revert`, resolved outside SQLite's write lock.
+pub(crate) struct PreparedRevert {
+    pub landing: Option<String>,
+    pub change: Option<String>,
+    pub message: String,
+    pub who_text: String,
+}
+
+pub(crate) fn prepare_revert(
+    store: &Store,
+    landing: Option<&str>,
+    change: Option<&str>,
+    message: &str,
+    who: Option<Who>,
+) -> Result<PreparedRevert> {
+    store.reconcile()?;
+    let initiator = match who {
+        Some(w) => w,
+        None => names::local_who(store, &store.git)?,
+    };
+    Ok(PreparedRevert {
+        landing: landing.map(str::to_string),
+        change: change.map(str::to_string),
+        message: message.to_string(),
+        who_text: initiator.to_json().to_string(),
+    })
+}
+
+pub(crate) fn commit_revert(store: &Store, db: &Connection, p: &PreparedRevert) -> Result<i64> {
+    let found: Option<(String, String, String)> = match (p.landing.as_deref(), p.change.as_deref())
+    {
+        (Some(landing), _) => row(
+            db,
+            "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
+            [landing],
+        )?,
+        (None, Some(change)) => row(
+            db,
+            "SELECT main_commit, change_id, version FROM landings
+             WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
+             ORDER BY rowid DESC LIMIT 1",
+            [change],
+        )?,
+        (None, None) => return err("usage", "请求要说撤回哪一次落地：landing 或 change"),
+    };
+    let Some((landing, change, version)) = found else {
+        return err("not_found", "主干上没有这次落地");
+    };
+    let sql = "SELECT main_commit FROM reverted WHERE landing=?1";
+    if let Some(by) = one::<String>(db, sql, [&landing])? {
+        let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
+        return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
+    }
+    let asked = one(
+        db,
+        "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
+         WHERE r.landing=?1 AND q.state IN ('queued', 'asking', 'landing', 'waiting')",
+        [&landing],
+    )?;
+    if let Some(id) = asked {
+        return Ok(id); // already asked for
+    }
+    let id = add(store, db, &change, &version, &p.message, 0)?;
+    db.execute(
+        "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
+        params![id, landing, p.who_text],
+    )?;
+    event(
+        db,
+        "enqueued",
+        Some(&change),
+        json!({"entry": id, "version": version, "reverts": landing}),
+    )?;
+    Ok(id)
 }
 
 /// Ask for a landing to be taken back out of main: a new commit on main that
@@ -184,56 +313,10 @@ pub fn revert(
     landing: Option<&str>,
     change: Option<&str>,
     message: &str,
+    who: Option<Who>,
 ) -> Result<Value> {
-    store.reconcile()?;
-    let initiator = names::local_who(store, &store.git)?;
-    let who_text = initiator.to_json().to_string();
-    let id = store.write(|db| {
-        let found: Option<(String, String, String)> = match (landing, change) {
-            (Some(landing), _) => row(
-                db,
-                "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
-                [landing],
-            )?,
-            (None, Some(change)) => row(
-                db,
-                "SELECT main_commit, change_id, version FROM landings
-                 WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
-                 ORDER BY rowid DESC LIMIT 1",
-                [change],
-            )?,
-            (None, None) => return err("usage", "请求要说撤回哪一次落地：landing 或 change"),
-        };
-        let Some((landing, change, version)) = found else {
-            return err("not_found", "主干上没有这次落地");
-        };
-        let sql = "SELECT main_commit FROM reverted WHERE landing=?1";
-        if let Some(by) = one::<String>(db, sql, [&landing])? {
-            let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
-            return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
-        }
-        let asked = one(
-            db,
-            "SELECT q.id FROM queue q JOIN reverts r ON r.entry=q.id
-             WHERE r.landing=?1 AND q.state IN ('queued', 'asking', 'landing', 'waiting')",
-            [&landing],
-        )?;
-        if let Some(id) = asked {
-            return Ok(id); // already asked for
-        }
-        let id = add(store, db, &change, &version, message, 0)?;
-        db.execute(
-            "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
-            params![id, landing, who_text],
-        )?;
-        event(
-            db,
-            "enqueued",
-            Some(&change),
-            json!({"entry": id, "version": version, "reverts": landing}),
-        )?;
-        Ok(id)
-    })?;
+    let prep = prepare_revert(store, landing, change, message, who)?;
+    let id = store.write(|db| commit_revert(store, db, &prep))?;
     written(store, id)
 }
 
@@ -293,14 +376,24 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         } else {
             // We hold the lock and main has been checked, so any entry still
             // marked as being worked on belongs to a runner that died before
-            // advancing main.
-            store.write(|db| {
-                let sql =
-                    "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
-                           WHERE state IN ('asking', 'landing')";
-                db.execute(sql, [now()])?;
-                Ok(())
+            // advancing main. Clean up orphaned candidate refs outside the write.
+            let stuck: Vec<i64> = store.write(|db| {
+                let ids = crate::store::column::<i64>(
+                    db,
+                    "SELECT id FROM queue WHERE state IN ('asking', 'landing')",
+                    [],
+                )?;
+                if !ids.is_empty() {
+                    let sql =
+                        "UPDATE queue SET state='queued', candidate=NULL, main_at=NULL, updated=?1
+                               WHERE state IN ('asking', 'landing')";
+                    db.execute(sql, [now()])?;
+                }
+                Ok(ids)
             })?;
+            for id in stuck {
+                delete_cand_ref(store, id);
+            }
         }
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {

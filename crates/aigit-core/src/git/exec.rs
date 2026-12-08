@@ -6,6 +6,12 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
+pub struct RawOut {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
 pub struct Out {
     pub code: i32,
     pub stdout: String,
@@ -66,6 +72,25 @@ impl Git {
         envs: &[(&str, &str)],
         stdin: Option<&[u8]>,
     ) -> Result<Out> {
+        let raw = self.exec_bytes(args, envs, stdin)?;
+        let (stdout, text) = match String::from_utf8(raw.stdout) {
+            Ok(text) => (text, true),
+            Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
+        };
+        Ok(Out {
+            code: raw.code,
+            stdout,
+            stderr: raw.stderr,
+            text,
+        })
+    }
+
+    pub fn exec_bytes(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&[u8]>,
+    ) -> Result<RawOut> {
         if args.first() == Some(&"config") && !args.iter().any(|a| a.starts_with("--get")) {
             // The configuration changes. The library read it when it opened.
             self.lib.lock().unwrap().close();
@@ -112,15 +137,10 @@ impl Git {
         if let Some(e) = write_err {
             return Err(e.into());
         }
-        let (stdout, text) = match String::from_utf8(out.stdout) {
-            Ok(text) => (text, true),
-            Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
-        };
-        Ok(Out {
+        Ok(RawOut {
             code: out.status.code().unwrap_or(-1),
-            stdout,
+            stdout: out.stdout,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            text,
         })
     }
 

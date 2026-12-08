@@ -12,20 +12,18 @@ use rusqlite::params;
 const RULES: &str = "merge_rules";
 
 impl Store {
+    /// Stable 16-hex fingerprint of the active merge rules (`merge.*` config
+    /// and `info/attributes`), identical under `gix` and `git` CLI.
+    pub fn merge_rules_fingerprint(&self) -> Result<String> {
+        let rules = self.git.merge_rules(true)?.unwrap_or_default();
+        Ok(format!("{:016x}", fnv(rules.as_bytes())))
+    }
+
     /// The kernel's single merge, remembered: the same three trees give the
     /// same answer under the same rules.
     pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        let clean = |tree: &str| {
-            Ok(Merge {
-                tree: tree.to_string(),
-                conflicts: vec![],
-            })
-        };
-        if base == ours || ours == theirs {
-            return clean(theirs);
-        }
-        if base == theirs {
-            return clean(ours);
+        if let Some(trivial) = trivial_merge(base, ours, theirs) {
+            return Ok(trivial);
         }
         self.same_rules(true)?;
         let sql = "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3";
@@ -41,6 +39,26 @@ impl Store {
         )?
         .execute(params![base, ours, theirs, merged.tree, serde_json::to_string(&merged.conflicts)?, now()])?;
         Ok(merged)
+    }
+
+    /// Read-only three-way merge: uses the `merges` cache when its recorded
+    /// `merge_rules` matches the active rules, and computes via git on a miss
+    /// without mutating SQLite. Used on read-only paths like `status`.
+    pub(crate) fn merge3_readonly(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+        if let Some(trivial) = trivial_merge(base, ours, theirs) {
+            return Ok(trivial);
+        }
+        let mark = self.merge_rules_fingerprint()?;
+        if meta_get(&self.db, RULES)?.as_deref() == Some(mark.as_str()) {
+            let sql = "SELECT tree, conflicts FROM merges WHERE base=?1 AND ours=?2 AND theirs=?3";
+            if let Some((tree, conflicts)) =
+                row::<(String, String)>(&self.db, sql, [base, ours, theirs])?
+            {
+                let conflicts = serde_json::from_str(&conflicts)?;
+                return Ok(Merge { tree, conflicts });
+            }
+        }
+        self.git.merge3(base, ours, theirs)
     }
 
     /// Once a process: when the rules are not those the remembered merges
@@ -73,4 +91,18 @@ impl Store {
         self.rules_checked.set(true);
         Ok(())
     }
+}
+
+fn trivial_merge(base: &str, ours: &str, theirs: &str) -> Option<Merge> {
+    let clean = |tree: &str| Merge {
+        tree: tree.to_string(),
+        conflicts: vec![],
+    };
+    if base == ours || ours == theirs {
+        return Some(clean(theirs));
+    }
+    if base == theirs {
+        return Some(clean(ours));
+    }
+    None
 }
