@@ -159,8 +159,13 @@ pub fn keys_in_change(
     tip: &str,
     rule: &Rule,
 ) -> Result<ChangeKeys> {
-    let mut covered: HashSet<String> = repo.ls_files(tip, &rule.specs)?.into_iter().collect();
-    covered.extend(repo.ls_files(base, &rule.specs)?);
+    if files.is_empty() {
+        return Ok(ChangeKeys::default());
+    }
+    let covered: HashSet<String> = repo
+        .changed_files(base, tip, &rule.specs)?
+        .into_iter()
+        .collect();
     let mut ck = ChangeKeys::default();
     for f in files.iter().filter(|f| covered.contains(&f.path)) {
         if rule.by_path {
@@ -337,6 +342,33 @@ pub fn describe(h: &Hit) -> String {
         at(&h.at),
         at(&h.other_at)
     )
+}
+
+/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
+pub fn describe_for_agent(h: &Hit) -> String {
+    let at = |p: &Place| {
+        if p.line == 0 {
+            p.file.clone()
+        } else {
+            format!("{}:{}", p.file, p.line)
+        }
+    };
+    let rule = h.rule.as_deref().unwrap_or("");
+    if h.other_landed {
+        format!(
+            "编号 `{}`（规则 {rule}）和主干 `aigit/main` 重了：这里 {}，主干 {}；请先运行 `git merge aigit/main` 并换用未占用的编号",
+            h.key,
+            at(&h.at),
+            at(&h.other_at)
+        )
+    } else {
+        format!(
+            "编号 `{}`（规则 {rule}）和另一个并行工作目录重了：这里 {}，那边 {}；若对方先合入主干，这里需要换号",
+            h.key,
+            at(&h.at),
+            at(&h.other_at)
+        )
+    }
 }
 
 #[cfg(test)]

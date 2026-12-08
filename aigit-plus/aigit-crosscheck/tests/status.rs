@@ -173,23 +173,31 @@ fn tell_is_on_by_default() {
     assert_eq!(lab.active().len(), 1);
     assert_eq!(lab.status()["tell"], true);
 
-    // 不写配置就说，经 -C 切到用了被删名字的那个目录，挂在用到名字的文件上。
+    // 不写配置就说，经 -C 切到用了被删名字的那个目录，按文件分键挂在用到名字的文件上。
     let log = lab.agent_log();
     assert!(log.contains(&format!("cwd={}", b.display())), "{log}");
     assert!(
-        log.contains("args=tell --key aigit-crosscheck --path src/extra.rs --text"),
+        log.contains(
+            "args=tell --key aigit-crosscheck:note:src/extra.rs --path src/extra.rs --text"
+        ),
         "{log}"
     );
     assert!(log.contains("old_helper"), "{log}");
     assert!(!log.contains("--todo"), "删的一方还没落地，只附注：{log}");
 
-    // 删的一方落地后再查：带上 --todo 和 --path。
+    // 删的一方落地后再查：升级为 todo 键并带上 --todo 和 --path，同时撤掉旧 note 键。
     lab.land(&a);
     lab.check();
     let log = lab.agent_log();
     assert!(
-        log.contains("args=tell --key aigit-crosscheck --todo --path src/extra.rs --text"),
+        log.contains(
+            "args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --path src/extra.rs --text"
+        ),
         "另一方落地后要加 --todo：{log}"
+    );
+    assert!(
+        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --clear"),
+        "升级为 todo 后应撤掉同文件旧 note 键：{log}"
     );
 
     // 关掉开关时撤掉先前发过的提醒并清空已提醒记录，之后再查不再调用 aigit-agent。
@@ -198,7 +206,7 @@ fn tell_is_on_by_default() {
     let after_off = lab.agent_log();
     let delta = &after_off[log.len()..];
     assert!(
-        delta.contains("args=tell --key aigit-crosscheck --clear"),
+        delta.contains("args=tell --key aigit-crosscheck:todo:src/extra.rs --clear"),
         "关闭开关应撤掉旧提醒：{delta}"
     );
     assert!(!delta.contains("--text"), "{delta}");
@@ -456,14 +464,14 @@ fn doc_and_comment_mentions_do_not_hide_real_code_use() {
     let log = lab.agent_log();
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck --todo --path src/extra.rs",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --path src/extra.rs",
             b.display()
         )),
         "文档提及不能吞掉真实代码调用的 --todo：{log}"
     );
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck --todo --path src/app.c",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --todo --path src/app.c",
             c.display()
         )),
         "前置注释不能吞掉后续代码行的 --todo：{log}"

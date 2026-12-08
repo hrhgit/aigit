@@ -5,11 +5,11 @@ use crate::code::Trees;
 use crate::diff::{self, FileDiff};
 use crate::git::Repo;
 use crate::resolve::PackageMap;
-use crate::state::{self, Hit, State};
-use crate::{Result, main_uses, names, signature, unique};
+use crate::state::{self, Hit};
+use crate::{Result, main_uses, names, signature, tell, unique};
 use aigit_graph::{Graph, SignatureChange, diff_signatures};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -31,25 +31,32 @@ pub struct CheckReport {
 /// 检查一遍并记下。
 pub fn run(repo: &Repo) -> Result<CheckReport> {
     let _lock = state::lock(repo)?;
-    let mut st = state::load(repo);
-    let main = repo.main_commit()?;
-    let changes = match &main {
-        Some(_) => aigit::open_changes(repo)?,
-        None => vec![],
+    let (mut st, quarantined) = state::load(repo, true)?;
+    let has_main = repo.main_commit()?.is_some();
+    let changes = if has_main {
+        aigit::open_changes(repo)?
+    } else {
+        vec![]
     };
+    // 列出改动之后再读一次主干，避免并发落地使某个改动的起点新于 `main`。
+    let main = if has_main { repo.main_commit()? } else { None };
     let (found, problems) = match &main {
         Some(m) => find(repo, m, &changes)?,
         None => (vec![], vec![]),
     };
     let new = state::merge(&mut st, found);
+    let now = crate::now();
     st.checked_main = main.clone();
-    st.checked_at = Some(crate::now());
-    st.problems = problems.clone();
-    if repo.config_bool("aigit-crosscheck.tell", true)? {
-        tell_all(repo, &mut st, &changes);
-    } else {
-        clear_told(repo, &mut st);
+    st.checked_at = Some(now);
+    let active_problems: HashSet<&str> = problems.iter().map(String::as_str).collect();
+    st.problem_since
+        .retain(|p, _| active_problems.contains(p.as_str()));
+    for p in &problems {
+        st.problem_since.entry(p.clone()).or_insert(now);
     }
+    st.problems = problems.clone();
+    let tell_enabled = repo.config_bool("aigit-crosscheck.tell", true)?;
+    tell::sync(repo, &mut st, &changes, quarantined, tell_enabled)?;
     state::save(repo, &st)?;
     Ok(CheckReport {
         ok: true,
@@ -133,29 +140,17 @@ fn name_hits(
         .iter()
         .map(|g| diff_signatures(&g.base, &g.tip))
         .collect();
-    // 还在途的改动删掉的名字（或改了签名的定义），主干上它开始以后新写的行还在用。
-    let mut hits = Vec::new();
-    for (i, c) in changes.iter().enumerate() {
-        if let Some(md) = main_diffs.get(c.origin.as_str()) {
-            let side = main_uses::Side {
-                change: c,
-                base: &graphs[i].base,
-                tip: &graphs[i].tip,
-                diff: &diffs[i],
-            };
-            hits.extend(main_uses::check(repo, &pkgs, main, &main_graph, &side, md)?);
-            hits.extend(signature::main_user_hits(
-                repo,
-                &pkgs,
-                main,
-                &main_graph,
-                c,
-                &sigs[i],
-                &diffs[i],
-                md,
-            )?);
-        }
-    }
+    let mut hits = collect_main_user_hits(
+        repo,
+        &pkgs,
+        main,
+        &main_graph,
+        changes,
+        &graphs,
+        diffs,
+        &main_diffs,
+        &sigs,
+    )?;
     let uses: Vec<_> = diffs
         .iter()
         .zip(&graphs)
@@ -164,22 +159,82 @@ fn name_hits(
     if uses.iter().all(HashMap::is_empty) {
         return Ok(hits);
     }
-    // 每个还开着的改动整个删掉的名字。
+    hits.extend(collect_in_flight_user_hits(
+        repo,
+        &pkgs,
+        main,
+        &main_graph,
+        trees,
+        changes,
+        &graphs,
+        diffs,
+        &main_diffs,
+        &sigs,
+        &uses,
+    )?);
+    Ok(hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_main_user_hits(
+    repo: &Repo,
+    pkgs: &PackageMap,
+    main: &str,
+    main_graph: &Graph,
+    changes: &[OpenChange],
+    graphs: &[Graphs],
+    diffs: &[Vec<FileDiff>],
+    main_diffs: &HashMap<&str, Vec<FileDiff>>,
+    sigs: &[Vec<SignatureChange>],
+) -> Result<Vec<Hit>> {
+    let mut hits = Vec::new();
+    for (i, c) in changes.iter().enumerate() {
+        let Some(md) = main_diffs.get(c.origin.as_str()) else {
+            continue;
+        };
+        let side = main_uses::Side {
+            change: c,
+            base: &graphs[i].base,
+            tip: &graphs[i].tip,
+            diff: &diffs[i],
+        };
+        hits.extend(main_uses::check(repo, pkgs, main, main_graph, &side, md)?);
+        hits.extend(signature::main_user_hits(
+            repo, pkgs, main, main_graph, c, &sigs[i], &diffs[i], md,
+        )?);
+    }
+    Ok(hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_in_flight_user_hits(
+    repo: &Repo,
+    pkgs: &PackageMap,
+    main: &str,
+    main_graph: &Graph,
+    trees: &mut Trees,
+    changes: &[OpenChange],
+    graphs: &[Graphs],
+    diffs: &[Vec<FileDiff>],
+    main_diffs: &HashMap<&str, Vec<FileDiff>>,
+    sigs: &[Vec<SignatureChange>],
+    uses: &[HashMap<String, Vec<names::Use>>],
+) -> Result<Vec<Hit>> {
     let gone: Vec<_> = changes
         .iter()
         .zip(diffs)
-        .zip(&graphs)
+        .zip(graphs)
         .map(|((c, d), g)| names::gone(repo, &g.base, &g.tip, d, &c.commit))
         .collect::<Result<_>>()?;
-    // 主干从每个改动开始时的基线到现在整个删掉的名字、改了签名的定义。
     let mut main_gone: HashMap<&str, HashMap<String, names::GoneName>> = HashMap::new();
     let mut main_sigs: HashMap<&str, Vec<SignatureChange>> = HashMap::new();
-    for (origin, d) in &main_diffs {
+    for (origin, d) in main_diffs {
         let og = trees.get(origin)?;
-        main_gone.insert(origin, names::gone(repo, &og, &main_graph, d, main)?);
-        main_sigs.insert(origin, diff_signatures(&og, &main_graph));
+        main_gone.insert(origin, names::gone(repo, &og, main_graph, d, main)?);
+        main_sigs.insert(origin, diff_signatures(&og, main_graph));
     }
     let empty = HashMap::new();
+    let mut hits = Vec::new();
     for (i, u) in changes.iter().enumerate() {
         if uses[i].is_empty() {
             continue;
@@ -212,13 +267,13 @@ fn name_hits(
             origin_graph: &graphs[i].origin,
             uses: &uses[i],
         };
-        hits.extend(names::check(repo, &pkgs, &user, &deleters)?);
+        hits.extend(names::check(repo, pkgs, &user, &deleters)?);
         let user = signature::User {
             change: u,
             uses: &uses[i],
             tip: &graphs[i].tip,
         };
-        hits.extend(signature::user_hits(repo, &pkgs, main, &user, &changers)?);
+        hits.extend(signature::user_hits(repo, pkgs, main, &user, &changers)?);
     }
     Ok(hits)
 }
@@ -260,79 +315,4 @@ pub fn should_tell(h: &Hit) -> bool {
         &h.at.file
     };
     !is_doc_path(use_file)
-}
-
-/// 关闭 `aigit-crosscheck.tell` 时，撤掉先前发过且还在的提醒；
-/// 单次 `--clear` 失败且目录仍存在时保留在 `st.told` 里，留待下次重试。
-fn clear_told(repo: &Repo, st: &mut State) {
-    let mut keep = Vec::new();
-    for dir in st.told.drain(..) {
-        if !aigit::tell(repo, &dir, None) && Path::new(&dir).exists() && !keep.contains(&dir) {
-            keep.push(dir);
-        }
-    }
-    st.told = keep;
-}
-
-/// 开关打开时：每个有可提醒命中的目录说一遍（另一方已经落地就是要办的事，否则附注），
-/// 不再有命中的才撤掉；单次 `tell` 失败时不误发 `--clear` 抹掉之前有效的提醒。
-/// 同样的话再说一次不会重复送（见 `aigit agent tell`）。
-fn tell_all(repo: &Repo, st: &mut State, changes: &[OpenChange]) {
-    let prev_told: HashSet<String> = st.told.iter().cloned().collect();
-    let mut should_have_notice: HashSet<String> = HashSet::new();
-    let mut next_told: Vec<String> = Vec::new();
-    for c in changes {
-        let Some(dir) = &c.dir else { continue };
-        let mine: Vec<&Hit> = st
-            .hits
-            .iter()
-            .filter(|h| h.active && h.change == c.id && should_tell(h))
-            .collect();
-        // 先扩后收：它改了签名，别的在途改动还按旧的在用。
-        let widen = signature::widen_note(&st.hits, &c.id);
-        if mine.is_empty() && widen.is_none() {
-            continue;
-        }
-        should_have_notice.insert(dir.clone());
-        let todo = mine.iter().any(|h| h.other_landed);
-        let mut paths: BTreeSet<String> = mine
-            .iter()
-            .map(|h| h.at.file.clone())
-            .filter(|f| !f.is_empty())
-            .collect();
-        let mut text =
-            String::from("aigit-crosscheck：你的改动可能和别人的撞上了（没碰同一个文件）：");
-        for h in &mine {
-            text.push_str("\n- ");
-            text.push_str(&describe(h));
-        }
-        if let Some((note, files)) = widen {
-            text.push_str("\n- ");
-            text.push_str(&note);
-            paths.extend(files);
-        }
-        let paths: Vec<String> = paths.into_iter().collect();
-        // 话是看这个改动最新一版得出的：目录又记了新版本、这里还没重新查过时，aigit-agent 先不说。
-        let words = aigit::Words {
-            text: &text,
-            version: &c.commit,
-            todo,
-            paths: &paths,
-        };
-        if (aigit::tell(repo, dir, Some(words)) || prev_told.contains(dir))
-            && !next_told.contains(dir)
-        {
-            next_told.push(dir.clone());
-        }
-    }
-    for dir in &st.told {
-        if !should_have_notice.contains(dir)
-            && !aigit::tell(repo, dir, None)
-            && Path::new(dir).exists()
-            && !next_told.contains(dir)
-        {
-            next_told.push(dir.clone());
-        }
-    }
-    st.told = next_told;
 }

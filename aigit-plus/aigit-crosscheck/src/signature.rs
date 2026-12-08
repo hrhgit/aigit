@@ -3,7 +3,7 @@
 //! 一方改了某个定义的签名（名字还在、定义那一行变了，`aigit_graph::diff_signatures`），另一方新写的
 //! 代码还按旧的用它（图里新写的行上有对它的引用，且它那棵树里这个定义还是旧签名）：
 //! - 用的一方在途、改的一方也在途：用的一方记一条附注；改的一方在说话时另加一句警告：还有几个在途
-//!   改动在用，先把旧的留着（`widen_note`）。
+//!   改动在用，先把旧的留着（`widen_notes_for_agent`）。
 //! - 改的一方已经落地：用的一方要办（跟上主干按新的改）。
 //! - 用的一方已经落地（主干上新写了按旧签名的调用）、改的一方还在途：改的一方要办（`deletes`）。
 //!
@@ -272,9 +272,31 @@ pub fn describe(h: &Hit) -> String {
     )
 }
 
-/// 先扩后收：给改了签名、还在途的改动 `change` 的警告。别的在途改动按旧签名在用的（还开着的命中），
-/// 按名字合起来说还有几个改动在用、先把旧的留着。给出话和要挂的文件（改签名的那些文件）。
-pub fn widen_note(hits: &[Hit], change: &str) -> Option<(String, Vec<String>)> {
+/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
+pub fn describe_for_agent(h: &Hit) -> String {
+    let old = h.old_signature.as_deref().unwrap_or("");
+    let new = h.new_signature.as_deref().unwrap_or("");
+    if h.deletes {
+        return format!(
+            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，主干 `aigit/main` 新写的代码还按旧签名在用：{}:{}；请先保留旧签名，或运行 `git merge aigit/main` 把那处调用一起改掉",
+            h.key, h.at.file, h.other_at.file, h.other_at.line
+        );
+    }
+    if h.other_landed {
+        format!(
+            "主干 `aigit/main` 已经把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}，请先运行 `git merge aigit/main` 并按新签名修改",
+            h.key, h.other_at.file, h.at.file, h.at.line
+        )
+    } else {
+        format!(
+            "另一个并行工作目录正在改 `{}` 的签名（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}，对方合入主干后这里会编不过",
+            h.key, h.other_at.file, h.at.file, h.at.line
+        )
+    }
+}
+
+/// 先扩后收：给改了签名、尚未合入主干的工作目录的提醒，按改签名的文件分组（不含内部改动号与术语）。
+pub fn widen_notes_for_agent(hits: &[Hit], change: &str) -> BTreeMap<String, Vec<String>> {
     let mut by_name: BTreeMap<&str, (BTreeSet<&str>, &Hit)> = BTreeMap::new();
     for h in hits {
         if h.active
@@ -290,22 +312,19 @@ pub fn widen_note(hits: &[Hit], change: &str) -> Option<(String, Vec<String>)> {
                 .insert(&h.change);
         }
     }
-    if by_name.is_empty() {
-        return None;
-    }
-    let mut lines = Vec::new();
-    let mut paths = BTreeSet::new();
+    let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, (users, h)) in by_name {
-        let list: Vec<String> = users.iter().map(|u| short_id(u).to_string()).collect();
-        lines.push(format!(
-            "这里改了 `{name}` 的签名（在 {}）：`{}` → `{}`，还有 {} 个在途改动按旧的在用（{}）。先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等它们改完再收",
+        let line = format!(
+            "这里改了 `{name}` 的签名（在 {}）：`{}` → `{}`，还有 {} 个并行工作目录按旧签名在用。先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等对方改完再收",
             h.other_at.file,
             h.old_signature.as_deref().unwrap_or(""),
             h.new_signature.as_deref().unwrap_or(""),
             users.len(),
-            list.join("、")
-        ));
-        paths.insert(h.other_at.file.clone());
+        );
+        by_file
+            .entry(h.other_at.file.clone())
+            .or_default()
+            .push(line);
     }
-    Some((lines.join("\n- "), paths.into_iter().collect()))
+    by_file
 }

@@ -7,7 +7,7 @@
 use crate::git::Repo;
 use crate::{Result, now};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,6 +86,19 @@ impl Hit {
     }
 }
 
+/// 没能经 `aigit agent tell` 交出去的一条提醒。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldNotice {
+    pub change: String,
+    pub dir: Option<String>,
+    pub key: String,
+    pub todo: bool,
+    pub paths: Vec<String>,
+    pub text: String,
+    pub reason: String,
+    pub since: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     pub format: u32,
@@ -93,13 +106,24 @@ pub struct State {
     /// 上一次检查时的主干。
     pub checked_main: Option<String>,
     pub checked_at: Option<i64>,
-    /// 经 `aigit agent tell` 说过话、还没撤掉的目录。
+    /// 过渡兼容旧状态文件（单一键 `aigit-crosscheck` 的目录列表）：升级后发一次 `--clear` 清空。
+    /// 删除条件：所有部署完成键拆分迁移并至少跑过一次 `check`/`uninstall` 后可删除。
     #[serde(default)]
     pub told: Vec<String>,
+    /// 经 `aigit agent tell` 记过话、还没撤掉的键：目录 → 键集合。
+    #[serde(default)]
+    pub told_keys: BTreeMap<String, BTreeSet<String>>,
+    /// 上一次检查没能送出的提醒（不含远端目录 `dir_remote`）。
+    #[serde(default)]
+    pub held: Vec<HeldNotice>,
     /// 上一次检查遇到的规则问题（配置写错之类）。
     #[serde(default)]
     pub problems: Vec<String>,
-    #[serde(skip)]
+    /// 每条规则问题首次看到的时间（Unix 秒），供 `status` 输出稳定的 `alarm.since`。
+    #[serde(default)]
+    pub problem_since: BTreeMap<String, i64>,
+    /// 状态文件读不出来、从头记过。
+    #[serde(default)]
     pub recovered: bool,
 }
 
@@ -111,7 +135,10 @@ impl Default for State {
             checked_main: None,
             checked_at: None,
             told: vec![],
+            told_keys: BTreeMap::new(),
+            held: vec![],
             problems: vec![],
+            problem_since: BTreeMap::new(),
             recovered: false,
         }
     }
@@ -119,6 +146,11 @@ impl Default for State {
 
 fn path(repo: &Repo) -> std::path::PathBuf {
     repo.state_dir.join("state.json")
+}
+
+/// 状态文件是否已经存在。
+pub fn exists(repo: &Repo) -> bool {
+    path(repo).exists()
 }
 
 /// 并发无锁读与改名换上在 Windows 上可能短暂遇到共享冲突，重试几次。
@@ -134,28 +166,33 @@ fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Resu
     unreachable!()
 }
 
-/// 读状态。没有文件是空的；读不出来也是空的，但标上 `recovered`。
-pub fn load(repo: &Repo) -> State {
-    let bytes = match retry_sharing(|| fs::read(path(repo))) {
+/// 读状态：没有文件返回空；真实的 I/O 错误直接报错不洗白历史；内容损坏或格式号不对时标 `recovered`，
+/// 仅在持锁写路径（`quarantine == true`）才把坏文件挪成 `state.json.bad`，返回值第二项表示这次是否新做了损坏隔离。
+pub fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
+    let target = path(repo);
+    let bytes = match retry_sharing(|| fs::read(&target)) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return State::default(),
-        Err(_) => {
-            return State {
-                recovered: true,
-                ..State::default()
-            };
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State::default(), false)),
+        Err(e) => return Err(e.into()),
     };
     match serde_json::from_slice::<State>(&bytes) {
-        Ok(s) if s.format == FORMAT => s,
-        _ => State {
-            recovered: true,
-            ..State::default()
-        },
+        Ok(s) if s.format == FORMAT => Ok((s, false)),
+        _ => {
+            if quarantine {
+                let _ = fs::rename(&target, repo.state_dir.join("state.json.bad"));
+            }
+            Ok((
+                State {
+                    recovered: true,
+                    ..State::default()
+                },
+                quarantine,
+            ))
+        }
     }
 }
 
-/// 写状态并落盘：回答“接住了”之前要先落盘。
+/// 写状态并落盘：回答“接住了”或发外部提醒之前先落盘并同步父目录。
 pub fn save(repo: &Repo, state: &State) -> Result<()> {
     fs::create_dir_all(&repo.state_dir)?;
     let tmp = repo.state_dir.join(format!(
@@ -177,6 +214,9 @@ pub fn save(repo: &Repo, state: &State) -> Result<()> {
     if let Err(e) = retry_sharing(|| fs::rename(&tmp, &target)) {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    if let Ok(dir) = File::open(&repo.state_dir) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

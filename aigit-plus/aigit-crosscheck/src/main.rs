@@ -1,7 +1,7 @@
 //! `aigit-crosscheck` 的命令行。
 
 use aigit_crosscheck::git::Repo;
-use aigit_crosscheck::{NAME, Result, check, report};
+use aigit_crosscheck::{NAME, Result, check, report, state, tell};
 use aigit_plugin_kit::Global;
 use clap::{Parser, Subcommand};
 use std::io::Read;
@@ -48,6 +48,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
+            if !on && state::exists(&repo) {
+                let _lock = state::lock(&repo)?;
+                let (mut st, quarantined) = state::load(&repo, true)?;
+                st.held.clear();
+                tell::clear_all_told(&repo, &mut st, quarantined);
+                state::save(&repo, &st)?;
+            }
             let text = if on {
                 "aigit-crosscheck：已登记。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里并提醒 agent（aigit-crosscheck.tell 默认开）"
             } else {

@@ -55,7 +55,9 @@ fn deleter_in_flight_is_told_to_fix_main_use() {
     let log = lab.agent_log();
     assert!(log.contains(&format!("cwd={}", a.display())), "{log}");
     assert!(
-        log.contains("args=tell --key aigit-crosscheck --todo --path src/lib.rs --text"),
+        log.contains(
+            "args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --path src/lib.rs --text"
+        ),
         "{log}"
     );
     assert!(
@@ -192,7 +194,7 @@ fn main_doc_mention_does_not_hide_main_code_use() {
     let log = lab.agent_log();
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck --todo --path src/lib.rs",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/lib.rs --todo --path src/lib.rs",
             a.display()
         )),
         "主干文档提及不能吞掉删名方的 --todo：{log}"

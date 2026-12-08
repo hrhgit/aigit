@@ -13,6 +13,7 @@ pub mod report;
 pub mod resolve;
 pub mod signature;
 pub mod state;
+pub mod tell;
 pub mod unique;
 
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};

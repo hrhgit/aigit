@@ -5,7 +5,7 @@
 //! 不嵌套调用 `aigit test status`。
 
 use crate::git::{MainCommit, Repo};
-use crate::state::{self, Hit};
+use crate::state::{self, HeldNotice, Hit};
 use crate::{Result, check, short_id};
 use aigit_plugin_kit::notes;
 use serde::Serialize;
@@ -94,13 +94,13 @@ pub struct Status {
     pub rules: Vec<String>,
     pub problems: Vec<String>,
     pub alarms: Vec<AlarmView>,
-    pub held: Vec<serde_json::Value>,
+    pub held: Vec<HeldNotice>,
     pub summary: Summary,
     pub hits: Vec<HitView>,
 }
 
 pub fn collect(repo: &Repo) -> Result<Status> {
-    let st = state::load(repo);
+    let (st, _) = state::load(repo, false)?;
     let log = repo.main_log(LOG_LIMIT)?;
     let blamed_set = blamed_landings(&log);
     let mut hits = Vec::new();
@@ -120,12 +120,14 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         s.tested += v.tests.is_some() as usize;
         s.failed += (v.tests.as_deref() == Some("fail")) as usize;
         s.blamed += v.blamed as usize;
-        if let Some(bucket) = match v.hit.within.as_deref() {
-            Some("code") => Some(&mut s.by_within.code),
-            Some("comment") => Some(&mut s.by_within.comment),
-            Some("string") => Some(&mut s.by_within.string),
-            _ => None,
-        } {
+        if v.hit.kind == "name"
+            && let Some(bucket) = match v.hit.within.as_deref() {
+                Some("code") => Some(&mut s.by_within.code),
+                Some("comment") => Some(&mut s.by_within.comment),
+                Some("string") => Some(&mut s.by_within.string),
+                _ => None,
+            }
+        {
             bucket.hits += 1;
             bucket.tested += v.tests.is_some() as usize;
             bucket.blamed += v.blamed as usize;
@@ -138,15 +140,14 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         .filter(|c| blamed_set.contains(&c.commit) && !hit_landings.contains(&c.commit))
         .map(|c| c.commit.clone())
         .collect();
-    let (rules, _) = crate::unique::load_rules(repo)?;
-    let alarm_since = st.checked_at.unwrap_or_else(crate::now);
-    let alarms = st
-        .problems
+    let (rules, problems) = crate::unique::load_rules(repo)?;
+    let fallback_since = st.checked_at.unwrap_or_else(crate::now);
+    let alarms = problems
         .iter()
         .map(|p| AlarmView {
             kind: "config".to_string(),
             text: p.clone(),
-            since: alarm_since,
+            since: st.problem_since.get(p).copied().unwrap_or(fallback_since),
         })
         .collect();
     Ok(Status {
@@ -157,9 +158,9 @@ pub fn collect(repo: &Repo) -> Result<Status> {
         checked_at: st.checked_at,
         recovered: st.recovered,
         rules: rules.into_iter().map(|r| r.name).collect(),
-        problems: st.problems,
+        problems,
         alarms,
-        held: vec![],
+        held: st.held,
         summary: s,
         hits,
     })
@@ -320,6 +321,10 @@ pub fn render_text(s: &Status) -> String {
             line.push_str("，坏了怪到它");
         }
         out.push(line);
+    }
+    for h in &s.held {
+        let dir = h.dir.as_deref().unwrap_or("找不到工作目录");
+        out.push(format!("没交出去的话（{dir}，{}）：\n{}", h.reason, h.text));
     }
     out.join("\n")
 }

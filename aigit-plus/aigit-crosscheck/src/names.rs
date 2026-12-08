@@ -444,6 +444,27 @@ pub fn describe(h: &Hit) -> String {
     )
 }
 
+/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
+pub fn describe_for_agent(h: &Hit) -> String {
+    if h.deletes {
+        return format!(
+            "这里把 `{}` 整个删掉了（在 {}），但主干 `aigit/main` 新写的代码还在用：{}:{}；请先运行 `git merge aigit/main`，把那处调用一起改掉（或先保留旧符号）",
+            h.key, h.at.file, h.other_at.file, h.other_at.line
+        );
+    }
+    if h.other_landed {
+        format!(
+            "主干 `aigit/main` 已经把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}；请先运行 `git merge aigit/main` 并按最新代码修改",
+            h.key, h.other_at.file, h.at.file, h.at.line
+        )
+    } else {
+        format!(
+            "另一个并行工作目录正在把 `{}` 整个删掉（在 {}），这里还在用：{}:{}；若对方先合入主干，这里会编不过",
+            h.key, h.other_at.file, h.at.file, h.at.line
+        )
+    }
+}
+
 /// 一行太长时截短，记录里不放整段。
 pub fn clip(text: &str) -> String {
     let t = text.trim();

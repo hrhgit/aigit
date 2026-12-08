@@ -18,8 +18,8 @@ pub struct OpenChange {
     pub origin: String,
     /// 最新一版是什么时候记下的。
     pub created: i64,
-    /// 最近一次从哪个工作目录交上来（`show` 的 `dir`）；目录没了或看不出是 `None`。
-    pub dir: Option<String>,
+    /// 最近一次从哪个工作目录交上来：本机目录，或 `dir_gone`/`dir_remote`/`dir_unknown`。
+    pub dir: std::result::Result<String, &'static str>,
 }
 
 /// 跑一条 `aigit --json`，没成就报 `aigit` 错。
@@ -81,10 +81,7 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
             base: base.to_string(),
             origin: origin.to_string(),
             created: v["created"].as_i64().unwrap_or(0),
-            dir: match &show["dir"] {
-                d if d["gone"] == false => d["path"].as_str().map(str::to_string),
-                _ => None,
-            },
+            dir: aigit::parse_change_dir(&show["dir"]),
         });
     }
     Ok(res)
@@ -98,8 +95,14 @@ pub struct Words<'a> {
     pub paths: &'a [String],
 }
 
-/// 经 `aigit -C <目录> agent tell` 把话交给目录里的 agent；`words` 是 `None` 时撤掉。成功时是 true。
-pub fn tell(repo: &Repo, dir: &str, words: Option<Words>) -> bool {
+/// 经 `aigit -C <目录> agent tell --key <key>` 把话交给目录里的 agent；`words` 是 `None` 时撤掉。
+/// 失败时区分 `no_agent`（未安装 `aigit-agent`）与 `tell_failed`。
+pub fn tell(
+    repo: &Repo,
+    dir: &str,
+    key: &str,
+    words: Option<Words>,
+) -> std::result::Result<(), &'static str> {
     let mut args = vec![];
     match words {
         Some(w) => {
@@ -113,6 +116,53 @@ pub fn tell(repo: &Repo, dir: &str, words: Option<Words>) -> bool {
         }
         None => args.push("--clear"),
     }
-    let said = aigit::tell(&repo.common_dir, dir, "aigit-crosscheck", &args, None);
-    said.is_some_and(|out| out.status.success())
+    aigit::tell_result(&repo.common_dir, dir, key, &args, None)
+}
+
+/// 本机已知还存在的工作目录（`aigit dirs --json`），供损坏恢复兜底清理旧键。
+pub fn known_dirs(repo: &Repo) -> Vec<String> {
+    let Some((true, v)) = aigit::json(&repo.common_dir, &["dirs", "--json"]) else {
+        return vec![];
+    };
+    v["dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["gone"] != true)
+        .filter_map(|d| {
+            d["path"]
+                .as_str()
+                .or_else(|| d["dir"].as_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// 查 `aigit agent status --json` 里仍挂着本插件键的 `(dir, key)` 列表，供状态文件损坏恢复时清理孤儿 `--todo`。
+pub fn agent_held_keys(repo: &Repo, prefix: &str) -> Vec<(String, String)> {
+    let Some((true, v)) = aigit::json(&repo.common_dir, &["agent", "status", "--json"]) else {
+        return vec![];
+    };
+    let matches_key = |k: &str| k == prefix || k.starts_with(&format!("{prefix}:"));
+    let mut found = Vec::new();
+    let collect = |items: Option<&Vec<Value>>, fallback_dir: Option<&str>, out: &mut Vec<_>| {
+        for h in items.into_iter().flatten() {
+            let Some(key) = h["key"].as_str().filter(|k| matches_key(k)) else {
+                continue;
+            };
+            let Some(dir) = h["dir"].as_str().or(fallback_dir) else {
+                continue;
+            };
+            let pair = (dir.to_string(), key.to_string());
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    };
+    collect(v["held"].as_array(), None, &mut found);
+    for d in v["dirs"].as_array().into_iter().flatten() {
+        let dir = d["dir"].as_str().or_else(|| d["path"].as_str());
+        collect(d["held"].as_array(), dir, &mut found);
+    }
+    found
 }

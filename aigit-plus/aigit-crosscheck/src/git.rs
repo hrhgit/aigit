@@ -6,6 +6,7 @@ use aigit_plugin_kit::git::{Git, Out};
 use std::io::Write;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use aigit_plugin_kit::git::MAIN_REF;
@@ -17,6 +18,7 @@ static NEXT_GREP_TMP: AtomicU64 = AtomicU64::new(0);
 pub struct Repo {
     git: Git,
     pub state_dir: PathBuf,
+    empty_tree: OnceLock<String>,
 }
 
 impl Deref for Repo {
@@ -39,11 +41,24 @@ pub struct MainCommit {
 impl Repo {
     /// 从 `start` 找仓库（忽略环境里的 `GIT_DIR` 等定位变量，避免覆盖 `-C`）。
     pub fn discover(start: &Path) -> Result<Self> {
-        let mut git = Git::discover(start, false)?;
-        // 读不了的配置一向当作没有。
-        git.config_error = None;
+        let git = Git::discover(start, false)?;
         let state_dir = git.data_dir.join("crosscheck");
-        Ok(Self { git, state_dir })
+        Ok(Self {
+            git,
+            state_dir,
+            empty_tree: OnceLock::new(),
+        })
+    }
+
+    fn empty_tree(&self) -> Result<&str> {
+        if let Some(oid) = self.empty_tree.get() {
+            return Ok(oid.as_str());
+        }
+        let oid = self
+            .run_input(&["hash-object", "-t", "tree", "--stdin"], Some(b""))?
+            .checked(|| "计算空树对象".to_string())?
+            .text();
+        Ok(self.empty_tree.get_or_init(|| oid).as_str())
     }
 
     /// `base..tip` 的改动，不带上下文。
@@ -66,20 +81,32 @@ impl Repo {
     /// 提交里符合路径通配的文件。
     pub fn ls_files(&self, commit: &str, specs: &[String]) -> Result<Vec<String>> {
         // `ls-tree` 不认 `:(glob)`，用“空树到这个提交的 diff”列文件。
-        let empty = self.run_input(&["hash-object", "-t", "tree", "--stdin"], Some(b""))?;
-        let empty = empty.text();
+        let empty = self.empty_tree()?;
         let mut args = vec![
             "diff",
             "--name-only",
             "-z",
             "--no-renames",
-            empty.as_str(),
+            empty,
             commit,
             "--",
         ];
         args.extend(specs.iter().map(String::as_str));
         let out = self.run(&args)?;
         Ok(out.checked(|| format!("读 {commit} 的树"))?.records())
+    }
+
+    /// `base..tip` 之间变动过且符合路径通配的文件。
+    pub fn changed_files(&self, base: &str, tip: &str, specs: &[String]) -> Result<Vec<String>> {
+        if base == tip {
+            return Ok(vec![]);
+        }
+        let mut args = vec!["diff", "--name-only", "-z", "--no-renames", base, tip, "--"];
+        args.extend(specs.iter().map(String::as_str));
+        let out = self.run(&args)?;
+        Ok(out
+            .checked(|| format!("读 {base}..{tip} 变动路径"))?
+            .records())
     }
 
     /// 一次读出提交里几个文件的内容（二进制文件跳过）。
@@ -91,20 +118,31 @@ impl Repo {
         for p in paths {
             writeln!(input, "{commit}:{p}")?;
         }
-        let out = self.run_input(&["cat-file", "--batch"], Some(&input))?;
+        let out = self
+            .run_input(&["cat-file", "--batch"], Some(&input))?
+            .checked(|| format!("读 {commit} 的文件内容"))?;
         let mut res = Vec::new();
         let mut rest = &out.stdout[..];
         for p in paths {
             let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
-                break;
+                return err("git", format!("读 {commit} 的文件内容时输出提前结束"));
             };
             let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
             rest = &rest[nl + 1..];
-            let size: usize = match header.rsplit(' ').next().and_then(|s| s.parse().ok()) {
-                Some(n) if !header.ends_with("missing") => n,
-                _ => continue,
+            if header.ends_with(" missing") || header == "missing" {
+                continue;
+            }
+            let Some(size) = header
+                .rsplit(' ')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return err("git", format!("git cat-file 输出无法解析：{header}"));
             };
-            let body = &rest[..size.min(rest.len())];
+            if rest.len() < size {
+                return err("git", format!("读 {commit}:{p} 时内容被截断"));
+            }
+            let body = &rest[..size];
             rest = &rest[(size + 1).min(rest.len())..];
             if !body.contains(&0) {
                 res.push((p.clone(), String::from_utf8_lossy(body).into_owned()));
@@ -204,9 +242,12 @@ impl Repo {
             args.extend(["--", p]);
         }
         let out = self.run(&args)?;
+        if out.code != 0 {
+            return err("git", format!("git log 失败：{}", out.stderr.trim()));
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().next().unwrap_or("").trim();
-        if out.code != 0 || line.is_empty() {
+        if line.is_empty() {
             return Ok(None);
         }
         let (commit, change) = line.split_once('\x1f').unwrap_or((line, ""));
