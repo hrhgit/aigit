@@ -396,17 +396,22 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         let limits = overdue::Limits::of(store);
         overdue::reask(store, limits)?;
         overdue::raise(store, limits)?;
+        // Tests that replay one ask per step stop the runner after a single entry.
+        let one_step = std::env::var_os("AIGIT_TEST_ONE_STEP").is_some();
         let next = "SELECT MIN(id) FROM queue WHERE state='queued'";
         while let Some(id) = one::<Option<i64>>(&store.db, next, [])?.flatten() {
             if let Err(e) = step(store, id) {
                 give_up(store, id, &e)?;
             }
             processed += 1;
+            if one_step {
+                break;
+            }
         }
         drop(lock);
         after(store);
         // Someone may have enqueued meanwhile and found the lock taken.
-        if !has_work(&store.db)? {
+        if one_step || !has_work(&store.db)? {
             return Ok(json!({"running": false, "processed": processed}));
         }
     }
