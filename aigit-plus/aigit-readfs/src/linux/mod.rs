@@ -7,6 +7,7 @@
 mod fs;
 mod ops;
 
+use crate::layers::Layers;
 use crate::record::Recorder;
 use crate::{Error, Result};
 use fs::Fs;
@@ -129,10 +130,59 @@ pub fn exit_code(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
     }
 }
 
+/// 路径的原始字节（白名单文件里存的样子）。
+pub fn path_bytes(p: &Path) -> Vec<u8> {
+    p.as_os_str().as_bytes().to_vec()
+}
+
+pub fn path_from_bytes(b: &[u8]) -> PathBuf {
+    PathBuf::from(std::ffi::OsStr::from_bytes(b))
+}
+
+pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// 叫停的信号：`SIGINT`、`SIGTERM`、`SIGHUP`。
+fn stop_signals() -> libc::sigset_t {
+    // SAFETY: sigemptyset/sigaddset 只写这个本地的集合。
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        set
+    }
+}
+
+/// 挡住叫停的信号，留给 [`wait_stop_signal`] 收。要在起别的线程之前调，它们照样挡着。
+pub fn block_stop_signals() -> Result<()> {
+    let set = stop_signals();
+    // SAFETY: `set` 是合法的信号集合，不要旧的。
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    if rc != 0 {
+        return Err(Error::new("io", format!("挡不住信号：{rc}")));
+    }
+    Ok(())
+}
+
+/// 等到收到叫停的信号，返回信号号。
+pub fn wait_stop_signal() -> Result<i32> {
+    let set = stop_signals();
+    let mut sig = 0;
+    // SAFETY: `set` 合法，`sig` 可写。
+    let rc = unsafe { libc::sigwait(&set, &mut sig) };
+    if rc != 0 {
+        return Err(Error::new("io", format!("等信号失败：{rc}")));
+    }
+    Ok(sig)
+}
+
 pub struct Session(BackgroundSession);
 
-pub fn mount(source: &Path, mountpoint: &Path, recorder: Arc<Recorder>) -> Result<Session> {
-    let fs = Fs::new(source, recorder);
+pub fn mount(layers: Layers, mountpoint: &Path, recorder: Arc<Recorder>) -> Result<Session> {
+    let fs = Fs::new(layers, recorder);
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("aigit-readfs".into()),

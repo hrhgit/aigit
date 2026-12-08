@@ -1,6 +1,6 @@
 //! 内核的每种请求：照原样转给原目录里的同一个路径，顺手记一笔。
 
-use super::fs::{Fs, TTL, check_rc, cstr};
+use super::fs::{Fs, TTL, check_rc, cstr, errno};
 use crate::record::Kind;
 use fuser::{
     Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -45,8 +45,8 @@ impl Filesystem for Fs {
             Ok(rel) => rel,
             Err(e) => return reply.error(e),
         };
-        match std::fs::symlink_metadata(self.real(&rel)) {
-            Ok(meta) => {
+        match self.layers.locate(&rel) {
+            Ok((_, meta)) => {
                 if !meta.is_dir() {
                     self.rec.note(Kind::Stat, &rel);
                 }
@@ -71,11 +71,17 @@ impl Filesystem for Fs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        let meta = match fh.and_then(|fh| self.file(fh).ok()) {
-            Some(f) => f.metadata().map_err(Errno::from),
-            None => self
-                .rel(ino)
-                .and_then(|rel| std::fs::symlink_metadata(self.real(&rel)).map_err(Errno::from)),
+        // 写时复制时打开着的可能是复制上去之前的下层文件，先按路径找；删掉了才用打开着的。
+        let by_path = || {
+            self.rel(ino)
+                .and_then(|rel| self.locate(&rel))
+                .map(|(_, m)| m)
+        };
+        let open = fh.and_then(|fh| self.file(fh).ok());
+        let meta = match open {
+            Some(f) if !self.layers.is_cow() => f.metadata().map_err(errno),
+            Some(f) => by_path().or_else(|_| f.metadata().map_err(errno)),
+            None => by_path(),
         };
         answer!(reply, meta.and_then(|m| Self::attr(ino.0, &m)), |a| reply
             .attr(&TTL, &a));
@@ -107,7 +113,7 @@ impl Filesystem for Fs {
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let res = self.rel(ino).and_then(|rel| {
             self.rec.note(Kind::Read, &rel);
-            std::fs::read_link(self.real(&rel)).map_err(Errno::from)
+            std::fs::read_link(self.locate(&rel)?.0).map_err(errno)
         });
         answer!(reply, res, |t| reply.data(t.as_os_str().as_bytes()));
     }
@@ -124,7 +130,7 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, name).and_then(|rel| {
-            let real = self.real(&rel);
+            let real = self.layers.create_at(&rel).map_err(errno)?;
             let c = cstr(&real)?;
             // SAFETY: `c` 是以 0 结尾的路径。
             check_rc(unsafe { libc::mknod(c.as_ptr(), mode & !umask, libc::dev_t::from(rdev)) })?;
@@ -145,11 +151,11 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, name).and_then(|rel| {
-            let real = self.real(&rel);
+            let real = self.layers.create_at(&rel).map_err(errno)?;
             std::fs::DirBuilder::new()
                 .mode(mode)
                 .create(&real)
-                .map_err(Errno::from)?;
+                .map_err(errno)?;
             self.fix_mode(&real, mode, umask)?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
@@ -159,7 +165,7 @@ impl Filesystem for Fs {
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let res = self.child(parent, name).and_then(|rel| {
-            std::fs::remove_file(self.real(&rel)).map_err(Errno::from)?;
+            self.layers.remove_file(&rel).map_err(errno)?;
             self.nodes.remove(&rel);
             self.rec.note(Kind::Written, &rel);
             Ok(())
@@ -169,7 +175,7 @@ impl Filesystem for Fs {
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let res = self.child(parent, name).and_then(|rel| {
-            std::fs::remove_dir(self.real(&rel)).map_err(Errno::from)?;
+            self.layers.remove_dir(&rel).map_err(errno)?;
             self.nodes.remove(&rel);
             self.rec.note(Kind::Written, &rel);
             Ok(())
@@ -187,7 +193,8 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, link_name).and_then(|rel| {
-            std::os::unix::fs::symlink(target, self.real(&rel)).map_err(Errno::from)?;
+            let real = self.layers.create_at(&rel).map_err(errno)?;
+            std::os::unix::fs::symlink(target, real).map_err(errno)?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
         });
@@ -208,7 +215,15 @@ impl Filesystem for Fs {
         let res = (|| {
             let from = self.child(parent, name)?;
             let to = self.child(newparent, newname)?;
-            let (a, b) = (cstr(&self.real(&from))?, cstr(&self.real(&to))?);
+            let exchange = flags.contains(RenameFlags::RENAME_EXCHANGE);
+            let paths = if exchange {
+                self.layers.exchange_paths(&from, &to)
+            } else {
+                self.check_noreplace(&to, flags)?;
+                self.layers.rename_paths(&from, &to)
+            };
+            let (a, b) = paths.map_err(errno)?;
+            let (a, b) = (cstr(&a)?, cstr(&b)?);
             // SAFETY: 两个都是以 0 结尾的路径；renameat2 不认得的标志自己报 EINVAL。
             check_rc(unsafe {
                 libc::renameat2(
@@ -219,7 +234,10 @@ impl Filesystem for Fs {
                     flags.bits(),
                 )
             })?;
-            if flags.contains(RenameFlags::RENAME_EXCHANGE) {
+            self.layers
+                .renamed(&from, &to, exchange)
+                .map_err(errno)?;
+            if exchange {
                 self.nodes.exchange(&from, &to);
             } else {
                 self.nodes.rename(&from, &to);
@@ -242,7 +260,8 @@ impl Filesystem for Fs {
         let res = (|| {
             let from = self.rel(ino)?;
             let to = self.child(newparent, newname)?;
-            std::fs::hard_link(self.real(&from), self.real(&to)).map_err(Errno::from)?;
+            let (a, b) = self.layers.link_paths(&from, &to).map_err(errno)?;
+            std::fs::hard_link(a, b).map_err(errno)?;
             self.rec.note(Kind::Written, &to);
             Ok(to)
         })();
@@ -251,7 +270,12 @@ impl Filesystem for Fs {
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
         let res = self.rel(ino).and_then(|rel| {
-            let file = self.open_with(&self.real(&rel), flags.0, None)?;
+            let real = if Self::writes(flags.0) {
+                self.writable(&rel)?
+            } else {
+                self.locate(&rel)?.0
+            };
+            let file = self.open_with(&real, flags.0, None)?;
             self.note_open(&rel, flags.0);
             Ok(self.keep_file(file))
         });
@@ -300,7 +324,7 @@ impl Filesystem for Fs {
     ) {
         let res = self
             .file(fh)
-            .and_then(|f| f.write_all_at(data, offset).map_err(Errno::from));
+            .and_then(|f| f.write_all_at(data, offset).map_err(errno));
         answer!(reply, res, |()| reply.written(data.len() as u32));
     }
 
@@ -346,7 +370,7 @@ impl Filesystem for Fs {
             } else {
                 f.sync_all()
             }
-            .map_err(Errno::from)
+            .map_err(errno)
         });
         answer!(reply, res, |()| reply.ok());
     }
@@ -430,8 +454,12 @@ impl Filesystem for Fs {
     ) {
         let res = (|| {
             let rel = self.child(parent, name)?;
-            let real = self.real(&rel);
-            let existed = std::fs::symlink_metadata(&real).is_ok();
+            let existed = self.layers.locate(&rel).is_ok();
+            let real = if existed {
+                self.writable(&rel)?
+            } else {
+                self.layers.create_at(&rel).map_err(errno)?
+            };
             let file = self.open_with(&real, flags, Some(mode))?;
             if !existed {
                 self.fix_mode(&real, mode, umask)?;
@@ -440,7 +468,7 @@ impl Filesystem for Fs {
             self.rec.note(Kind::Written, &rel);
             let attr = Self::attr(
                 self.nodes.lookup(&rel),
-                &file.metadata().map_err(Errno::from)?,
+                &file.metadata().map_err(errno)?,
             )?;
             Ok((attr, self.keep_file(file)))
         })();

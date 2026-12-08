@@ -16,11 +16,15 @@
 //! ```
 
 // 编号表和记一笔只有真能挂的系统用得上。
+mod cow;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod layers;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod record;
 mod slots;
+mod whiteouts;
 
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
@@ -29,8 +33,10 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
+pub use cow::{Changes, changes};
 pub use record::{Kind, Record};
 
+use layers::Layers;
 use record::Recorder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +91,17 @@ pub fn clean_stale() -> Result<Vec<PathBuf>> {
     slots::clean_stale(&imp::base_dir()?)
 }
 
+/// 挡住叫停的信号（`SIGINT`、`SIGTERM`、`SIGHUP`），留给 [`wait_stop_signal`] 收。
+/// 要在挂载之前调：挂载起的线程照样挡着，信号不会把进程直接杀掉、留下残留的挂载点。
+pub fn block_stop_signals() -> Result<()> {
+    imp::block_stop_signals()
+}
+
+/// 等到收到叫停的信号，返回信号号。
+pub fn wait_stop_signal() -> Result<i32> {
+    imp::wait_stop_signal()
+}
+
 /// 卸载以后交出来的东西。
 #[derive(Debug, Clone)]
 pub struct Unmounted {
@@ -96,10 +113,13 @@ pub struct Unmounted {
 /// 一个挂着的目录。丢掉时自动卸载；要拿记录、要知道卸没卸掉，用 [`Mount::unmount`]。
 pub struct Mount {
     source: PathBuf,
+    lower: Option<PathBuf>,
     recorder: Arc<Recorder>,
     session: Option<imp::Session>,
     // 放在 `session` 后面：先卸载，再放开挂载点的锁。
     slot: slots::Slot,
+    // 写时复制时层目录的锁，最后放开。
+    _layer_lock: Option<std::fs::File>,
 }
 
 impl Mount {
@@ -115,16 +135,54 @@ impl Mount {
         slots::clean_stale(&base)?;
         let slot = slots::claim(&base, &source)?;
         let recorder = Arc::new(Recorder::default());
-        let session = imp::mount(&source, &slot.mountpoint, recorder.clone())?;
+        let layers = Layers::single(&source);
+        let session = imp::mount(layers, &slot.mountpoint, recorder.clone())?;
         Ok(Self {
             source,
+            lower: None,
             recorder,
             session: Some(session),
             slot,
+            _layer_lock: None,
         })
     }
 
-    /// 原目录（绝对路径）。
+    /// 写时复制：把层目录 `layer`（没有就建）叠在只读的下层 `lower` 上挂出来。
+    ///
+    /// 读先找层里的，再找下层；写先把文件复制到层里再写；删除在层里记白名单。下层一个字节
+    /// 都不改，几个层可以共用一个下层。同一个层每次挂到同一个地方，同时只能挂一次（`busy`）。
+    /// 记录里的 `written` 是这次挂着时改过的；层里一共改了什么见 [`changes`]。
+    pub fn cow(lower: impl AsRef<Path>, layer: impl AsRef<Path>) -> Result<Self> {
+        imp::check()?;
+        let (lower, layer, lock) = cow::claim(lower.as_ref(), layer.as_ref())?;
+        let base = imp::base_dir()?;
+        if base.starts_with(&lower) {
+            return Err(Error::new(
+                "mount",
+                format!("挂载点所在的目录 {} 在下层里面", base.display()),
+            ));
+        }
+        slots::clean_stale(&base)?;
+        let slot = slots::claim(&base, &layer)?;
+        let layers = Layers::cow(&lower, &layer).map_err(|e| slots::io_error(&layer, e))?;
+        let recorder = Arc::new(Recorder::default());
+        let session = imp::mount(layers, &slot.mountpoint, recorder.clone())?;
+        Ok(Self {
+            source: layer,
+            lower: Some(lower),
+            recorder,
+            session: Some(session),
+            slot,
+            _layer_lock: Some(lock),
+        })
+    }
+
+    /// 写时复制时的下层（绝对路径）；照穿时是 `None`。
+    pub fn lower(&self) -> Option<&Path> {
+        self.lower.as_deref()
+    }
+
+    /// 原目录（绝对路径）；写时复制时是层目录。
     pub fn source(&self) -> &Path {
         &self.source
     }
@@ -134,9 +192,12 @@ impl Mount {
         &self.slot.mountpoint
     }
 
-    /// 原目录里的一个路径在挂载点里的样子；不在原目录里时是 `None`。
+    /// 原目录（写时复制时是下层）里的一个路径在挂载点里的样子；不在里面时是 `None`。
     pub fn translate(&self, path: &Path) -> Option<PathBuf> {
-        let rel = path.strip_prefix(&self.source).ok()?;
+        let rel = match &self.lower {
+            Some(lower) => path.strip_prefix(lower).ok()?,
+            None => path.strip_prefix(&self.source).ok()?,
+        };
         Some(self.mountpoint().join(rel))
     }
 

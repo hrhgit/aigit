@@ -90,7 +90,7 @@ fn lock_path(mountpoint: &Path) -> PathBuf {
 }
 
 /// 锁上就返回文件；别人锁着返回 `None`。
-fn try_lock(path: &Path) -> Result<Option<File>> {
+pub fn try_lock(path: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

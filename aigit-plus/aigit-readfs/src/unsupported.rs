@@ -1,5 +1,6 @@
 //! 还不支持的系统：编译得过，用的时候明确说不支持，不静默。
 
+use crate::layers::Layers;
 use crate::record::Recorder;
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,29 @@ pub fn exit_code(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
     (status.code().unwrap_or(1), None)
 }
 
+pub fn path_bytes(p: &Path) -> Vec<u8> {
+    p.to_string_lossy().into_owned().into_bytes()
+}
+
+pub fn path_from_bytes(b: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(b).into_owned())
+}
+
+pub fn symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+pub fn block_stop_signals() -> Result<()> {
+    Err(unsupported())
+}
+
+pub fn wait_stop_signal() -> Result<i32> {
+    Err(unsupported())
+}
+
 pub struct Session;
 
-pub fn mount(_source: &Path, _mountpoint: &Path, _recorder: Arc<Recorder>) -> Result<Session> {
+pub fn mount(_layers: Layers, _mountpoint: &Path, _recorder: Arc<Recorder>) -> Result<Session> {
     Err(unsupported())
 }
 

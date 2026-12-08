@@ -4,6 +4,8 @@
 //! 是 126（找不到是 127）；别的（卸不掉、写不了 `--out`）是 124。命令自己也可能用这几个
 //! 数，要分清就看 JSON 的 `ok`。
 
+mod cli_cow;
+
 use aigit_readfs::{Error, Mount, Record};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -44,6 +46,11 @@ enum Cmd {
         #[arg(last = true, required = true, value_name = "命令")]
         command: Vec<String>,
     },
+    /// 写时复制：把一个层目录叠在只读的下层上挂出来
+    Cow {
+        #[command(subcommand)]
+        cmd: cli_cow::CowCmd,
+    },
     /// 卸掉被杀掉的进程留下的挂载点
     Clean,
     /// 看这台机器能不能挂
@@ -53,7 +60,11 @@ enum Cmd {
 fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
-        Cmd::Run { dir, out, command } => run(dir, out.as_deref(), &command),
+        Cmd::Run { dir, out, command } => {
+            let mount = |cwd: &Path| Mount::new(dir.as_deref().unwrap_or(cwd));
+            run(mount, out.as_deref(), &command)
+        }
+        Cmd::Cow { cmd } => cli_cow::main(cmd),
         Cmd::Clean => match aigit_readfs::clean_stale() {
             Ok(cleaned) => {
                 let cleaned: Vec<_> = cleaned.iter().map(|p| p.display().to_string()).collect();
@@ -73,12 +84,17 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run(dir: Option<PathBuf>, out: Option<&Path>, command: &[String]) -> i32 {
+/// 挂上（`mount` 拿到当前目录），在挂载点里跑命令，卸载，输出 JSON。
+fn run(
+    mount: impl FnOnce(&Path) -> Result<Mount, Error>,
+    out: Option<&Path>,
+    command: &[String],
+) -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => return fail(&Error::new("io", format!("当前目录：{e}")), out),
     };
-    let mount = match Mount::new(dir.as_deref().unwrap_or(&cwd)) {
+    let mount = match mount(&cwd) {
         Ok(mount) => mount,
         Err(e) => return fail(&e, out),
     };
@@ -87,14 +103,18 @@ fn run(dir: Option<PathBuf>, out: Option<&Path>, command: &[String]) -> i32 {
         .ok()
         .and_then(|c| mount.translate(&c))
         .unwrap_or_else(|| mount.mountpoint().to_path_buf());
-    let status = Command::new(&command[0])
-        .args(&command[1..])
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..])
         .current_dir(&here)
         .env("PWD", &here)
         .env("AIGIT_READFS_SOURCE", mount.source())
-        .env("AIGIT_READFS_MOUNT", mount.mountpoint())
-        .status();
+        .env("AIGIT_READFS_MOUNT", mount.mountpoint());
+    if let Some(lower) = mount.lower() {
+        cmd.env("AIGIT_READFS_LOWER", lower);
+    }
+    let status = cmd.status();
     let source = mount.source().display().to_string();
+    let lower = mount.lower().map(|p| p.display().to_string());
     let mountpoint = mount.mountpoint().display().to_string();
     let unmounted = mount.unmount();
     let status = match status {
@@ -123,6 +143,9 @@ fn run(dir: Option<PathBuf>, out: Option<&Path>, command: &[String]) -> i32 {
         "mountpoint": mountpoint,
         "lazy_unmount": unmounted.lazy,
     });
+    if let Some(lower) = lower {
+        res["lower"] = json!(lower);
+    }
     add_record(&mut res, &unmounted.record);
     if unmounted.lazy {
         eprintln!("aigit-readfs：命令留下的进程还在用挂载点，只能懒卸载；记录截到卸载那一刻");
@@ -140,7 +163,7 @@ fn add_record(res: &mut Value, record: &Record) {
 }
 
 /// JSON 写到 `--out`，没给就打到标准输出。
-fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
+pub(crate) fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
     match out {
         Some(path) => std::fs::write(path, format!("{value}\n"))
             .map_err(|e| Error::new("io", format!("写不了 {}：{e}", path.display()))),
@@ -152,7 +175,7 @@ fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
 }
 
 /// 出错：那句话写到标准错误，JSON 照常输出，按“挂不上”还是别的给退出码。
-fn fail(e: &Error, out: Option<&Path>) -> i32 {
+pub(crate) fn fail(e: &Error, out: Option<&Path>) -> i32 {
     eprintln!("aigit-readfs：{}", e.message);
     let value = json!({"ok": false, "error": e.code, "message": e.message, "data": null});
     if let Err(write_err) = emit(&value, out) {

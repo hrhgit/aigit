@@ -1,5 +1,6 @@
 //! 照穿的文件系统：编号对路径，打开的文件和目录，以及几个要直接调 libc 的操作。
 
+use crate::layers::Layers;
 use crate::nodes::{Nodes, ROOT};
 use crate::record::{Kind, Recorder};
 use fuser::{
@@ -27,7 +28,7 @@ pub struct DirEntry {
 }
 
 pub struct Fs {
-    pub root: PathBuf,
+    pub layers: Layers,
     pub nodes: Nodes,
     pub files: Mutex<HashMap<u64, Arc<File>>>,
     pub dirs: Mutex<HashMap<u64, Arc<Vec<DirEntry>>>>,
@@ -41,6 +42,25 @@ pub fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)
 }
 
+/// 系统给的错误照原样回；`layers.rs` 自己造的错误（只有种类、没有错误号）按种类换成错误号，
+/// 不然内核只会看到 `EIO`。
+pub fn errno(e: std::io::Error) -> Errno {
+    use std::io::ErrorKind as K;
+    if e.raw_os_error().is_some() {
+        return Errno::from(e);
+    }
+    match e.kind() {
+        K::NotFound => Errno::ENOENT,
+        K::AlreadyExists => Errno::EEXIST,
+        K::NotADirectory => Errno::ENOTDIR,
+        K::IsADirectory => Errno::EISDIR,
+        K::DirectoryNotEmpty => Errno::ENOTEMPTY,
+        K::Unsupported => Errno::EOPNOTSUPP,
+        K::PermissionDenied => Errno::EACCES,
+        _ => Errno::EIO,
+    }
+}
+
 /// libc 调用的返回值：-1 时取 errno。
 pub fn check_rc(rc: libc::c_int) -> Res<()> {
     if rc == -1 {
@@ -51,9 +71,9 @@ pub fn check_rc(rc: libc::c_int) -> Res<()> {
 }
 
 impl Fs {
-    pub fn new(root: &Path, rec: Arc<Recorder>) -> Self {
+    pub fn new(layers: Layers, rec: Arc<Recorder>) -> Self {
         Self {
-            root: root.to_path_buf(),
+            layers,
             nodes: Nodes::default(),
             files: Mutex::default(),
             dirs: Mutex::default(),
@@ -62,9 +82,14 @@ impl Fs {
         }
     }
 
-    /// 相对路径在原目录里的真实位置。以后写时复制就是在这里决定落到哪一层。
-    pub fn real(&self, rel: &Path) -> PathBuf {
-        self.root.join(rel)
+    /// 读的时候相对路径在哪一层、什么属性（见 `layers.rs`）。
+    pub fn locate(&self, rel: &Path) -> Res<(PathBuf, std::fs::Metadata)> {
+        self.layers.locate(rel).map_err(errno)
+    }
+
+    /// 要改的时候：先复制到上层，返回上层的路径。
+    pub fn writable(&self, rel: &Path) -> Res<PathBuf> {
+        self.layers.copy_up(rel).map_err(errno)
     }
 
     pub fn rel(&self, ino: INodeNo) -> Res<PathBuf> {
@@ -83,15 +108,15 @@ impl Fs {
 
     /// 新出现或刚找到的路径：发编号，回给内核。
     pub fn entry(&self, rel: &Path, reply: ReplyEntry) {
-        match std::fs::symlink_metadata(self.real(rel)) {
-            Ok(meta) => {
+        match self.locate(rel) {
+            Ok((_, meta)) => {
                 let ino = self.nodes.lookup(rel);
                 match Self::attr(ino, &meta) {
                     Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
                     Err(e) => reply.error(e),
                 }
             }
-            Err(e) => reply.error(e.into()),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -113,16 +138,32 @@ impl Fs {
         if acc != OpenAccMode::O_WRONLY {
             self.rec.note(Kind::Read, rel);
         }
-        if acc != OpenAccMode::O_RDONLY || flags & libc::O_TRUNC != 0 {
+        if Self::writes(flags) {
             self.rec.note(Kind::Written, rel);
         }
+    }
+
+    /// 这样打开会不会改文件：要写，或者要截断。
+    pub fn writes(flags: i32) -> bool {
+        OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY || flags & libc::O_TRUNC != 0
+    }
+
+    /// 写时复制时在上层改名，看不见只在下层的目标：`RENAME_NOREPLACE` 要先合起来看一眼。
+    pub fn check_noreplace(&self, to: &Path, flags: fuser::RenameFlags) -> Res<()> {
+        if self.layers.is_cow()
+            && flags.contains(fuser::RenameFlags::RENAME_NOREPLACE)
+            && self.layers.locate(to).is_ok()
+        {
+            return Err(Errno::EEXIST);
+        }
+        Ok(())
     }
 
     /// 新建的东西按调用方的 umask 定权限：我们自己进程的 umask 不该掺进来。
     pub fn fix_mode(&self, real: &Path, mode: u32, umask: u32) -> Res<()> {
         let want = mode & !umask & 0o7777;
         let perm = std::fs::Permissions::from_mode(want);
-        std::fs::set_permissions(real, perm).map_err(Errno::from)
+        std::fs::set_permissions(real, perm).map_err(errno)
     }
 
     pub fn open_with(&self, real: &Path, flags: i32, create: Option<u32>) -> Res<File> {
@@ -139,7 +180,7 @@ impl Fs {
                 opts.create(true);
             }
         }
-        opts.open(real).map_err(Errno::from)
+        opts.open(real).map_err(errno)
     }
 
     pub fn set_times(real: &Path, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> Res<()> {
@@ -189,18 +230,21 @@ impl Fs {
         mtime: Option<TimeOrNow>,
         fh: Option<FileHandle>,
     ) -> Res<FileAttr> {
-        let open = fh.and_then(|fh| self.file(fh).ok());
-        let real = || self.rel(ino).map(|r| self.real(&r));
+        // 写时复制时打开着的可能是下层的文件，不能在它上面改：一律按路径改上层。
+        let open = fh
+            .filter(|_| !self.layers.is_cow())
+            .and_then(|fh| self.file(fh).ok());
+        let real = || self.rel(ino).and_then(|r| self.writable(&r));
         if let Some(mode) = mode {
             let perm = std::fs::Permissions::from_mode(mode & 0o7777);
             match &open {
                 Some(f) => f.set_permissions(perm),
                 None => std::fs::set_permissions(real()?, perm),
             }
-            .map_err(Errno::from)?;
+            .map_err(errno)?;
         }
         if uid.is_some() || gid.is_some() {
-            std::os::unix::fs::lchown(real()?, uid, gid).map_err(Errno::from)?;
+            std::os::unix::fs::lchown(real()?, uid, gid).map_err(errno)?;
         }
         if let Some(size) = size {
             match &open {
@@ -210,7 +254,7 @@ impl Fs {
                     .open(real()?)
                     .and_then(|f| f.set_len(size)),
             }
-            .map_err(Errno::from)?;
+            .map_err(errno)?;
         }
         if atime.is_some() || mtime.is_some() {
             Self::set_times(&real()?, atime, mtime)?;
@@ -219,14 +263,13 @@ impl Fs {
             self.rec.note(Kind::Written, &rel);
         }
         let meta = match &open {
-            Some(f) => f.metadata(),
-            None => std::fs::symlink_metadata(real()?),
+            Some(f) => f.metadata().map_err(errno)?,
+            None => self.locate(&self.rel(ino)?)?.1,
         };
-        Self::attr(ino.0, &meta.map_err(Errno::from)?)
+        Self::attr(ino.0, &meta)
     }
 
     pub fn list(&self, rel: &Path) -> Res<Vec<DirEntry>> {
-        let real = self.real(rel);
         let mut out = vec![
             DirEntry {
                 ino: ROOT,
@@ -239,8 +282,7 @@ impl Fs {
                 name: "..".into(),
             },
         ];
-        for entry in std::fs::read_dir(real).map_err(Errno::from)? {
-            let entry = entry.map_err(Errno::from)?;
+        for entry in self.layers.list(rel).map_err(errno)? {
             let kind = entry
                 .file_type()
                 .ok()
@@ -256,7 +298,7 @@ impl Fs {
     }
 
     pub fn statfs_of(&self) -> Res<libc::statvfs> {
-        let c = cstr(&self.root)?;
+        let c = cstr(self.layers.upper_root())?;
         // SAFETY: 全零的 statvfs 是合法的值，`c` 以 0 结尾，`st` 可写。
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         check_rc(unsafe { libc::statvfs(c.as_ptr(), &mut st) })?;
