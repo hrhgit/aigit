@@ -1,12 +1,19 @@
 import { isRecord, nonEmptyString } from './types.js';
 import { basePayload, buildSubagentEndPayload, countActiveJobs, countActiveSubagents, createAigitMessage, inferOpenTurnStopReason, resolveCwd, subagentIdOf, summarizeToolResult, } from './payload.js';
 import { spawnHook } from './spawn.js';
-export { createAigitMessage, spawnHook, summarizeToolResult };
+import { handleWakeRequest, startWakeServer } from './wake.js';
+export { createAigitMessage, handleWakeRequest, spawnHook, startWakeServer, summarizeToolResult };
 export const name = 'aigit-agent';
-export const inject = ['tools', 'sessions'];
+export const inject = ['tools', 'sessions', 'agents'];
 export function wire(ctx, callHook) {
+    const wake = startWakeServer(ctx);
     const states = new WeakMap();
     const reportedLocalSubagentEnd = new Set();
+    async function sendHook(hook, payload, cwd, signal) {
+        const addr = await wake.getAddress();
+        const enriched = addr ? { ...payload, aigit_wake: addr } : payload;
+        return callHook(hook, enriched, cwd, signal);
+    }
     function stateOf(session) {
         if (!session) {
             return {
@@ -57,7 +64,7 @@ export function wire(ctx, callHook) {
             if (isLocal && reportedLocalSubagentEnd.delete(childId))
                 return;
             const { payload, spawnCwd } = buildSubagentEndPayload(ctx, agent, state, stateOf, info, childId);
-            await callHook('turn-end', payload, spawnCwd);
+            await sendHook('turn-end', payload, spawnCwd);
         });
     }
     ctx.on('agent/created', async (payload) => {
@@ -70,7 +77,7 @@ export function wire(ctx, callHook) {
         const cwd = resolveCwd(ctx, session, state);
         const source = typeof payload.source === 'string' ? payload.source : 'startup';
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
-        const reply = await callHook('session-start', {
+        const reply = await sendHook('session-start', {
             ...basePayload('session-start', 'agent/created', session, cwd),
             source,
         }, cwd, signal);
@@ -93,7 +100,7 @@ export function wire(ctx, callHook) {
             if (isRecord(data) && data.error !== undefined)
                 return;
             const cwd = resolveCwd(ctx, session, state);
-            const reply = await callHook('session-start', {
+            const reply = await sendHook('session-start', {
                 ...basePayload('session-start', 'compaction/end', session, cwd),
                 source: 'compact',
             }, cwd);
@@ -120,7 +127,7 @@ export function wire(ctx, callHook) {
             const agent = typeof session.id === 'string'
                 ? ctx.get?.('agents')?.get?.(session.id)
                 : undefined;
-            await callHook('turn-end', {
+            await sendHook('turn-end', {
                 ...basePayload('turn-end', 'turn/end', session, cwd),
                 ...(turn !== undefined ? { turn } : {}),
                 ...(reason !== undefined ? { stop_reason: reason } : {}),
@@ -140,7 +147,7 @@ export function wire(ctx, callHook) {
             reportedLocalSubagentEnd.delete(id);
         const state = stateOf(session);
         const cwd = resolveCwd(ctx, session, state);
-        await callHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd);
+        await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd);
     });
     ctx.on('agent/pre-step', async (payload, next) => {
         const decision = await next();
@@ -161,7 +168,7 @@ export function wire(ctx, callHook) {
         const hook = step === 1 ? 'turn-start' : 'before-model';
         const cwd = resolveCwd(ctx, session, state);
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
-        const reply = await callHook(hook, {
+        const reply = await sendHook(hook, {
             ...basePayload(hook, 'agent/pre-step', session, cwd),
             ...(turn !== undefined ? { turn } : {}),
             step,
@@ -184,7 +191,7 @@ export function wire(ctx, callHook) {
             attachSubagentTracking(agent, state);
         const cwd = resolveCwd(ctx, session, state);
         const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined;
-        const reply = await callHook('before-tool', {
+        const reply = await sendHook('before-tool', {
             ...basePayload('before-tool', 'tools/pre-execute', session, cwd),
             tool_name: exec.name,
             ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
@@ -206,7 +213,7 @@ export function wire(ctx, callHook) {
             attachSubagentTracking(agent, state);
         const cwd = resolveCwd(ctx, session, state);
         const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined;
-        const reply = await callHook('after-tool', {
+        const reply = await sendHook('after-tool', {
             ...basePayload('after-tool', 'tools/post-execute', session, cwd),
             tool_name: exec.name,
             ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
@@ -236,7 +243,7 @@ export function wire(ctx, callHook) {
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
         const stopReason = signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn);
         const cwd = resolveCwd(ctx, session, state);
-        const reply = await callHook('turn-end', {
+        const reply = await sendHook('turn-end', {
             ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
             ...(turn !== undefined ? { turn } : {}),
             stop_reason: stopReason,

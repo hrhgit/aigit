@@ -43,7 +43,7 @@
 
 TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地默认超时 30s），在 `stdin` 写入单行 JSON：
 
-- 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）。
+- 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）、`aigit_wake`（本机叫醒入口的 `{"port", "token"}`，入口未开时不带）。
 - `session-start`：附带 `source`（`"startup"` | `"resume"` | `"compact"` | `"clear"`）。
 - `turn-start` / `before-model`：附带 `turn`（正整数）、`step`（`turn-start` 为 `1`，`before-model` 为 `>= 2`）。
 - `before-tool`：附带 `tool_name`、`call_id`、`tool_input`（原始参数对象）。
@@ -104,16 +104,9 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 
 ---
 
-## 闲着时怎么叫醒
+## 叫醒
 
-仅调研记录，未实现：
-
-1. **进程内入口（同进程 Cordis 插件）**：
-   `@deepseek-ai/dsh-agent` 在 `ctx.agents` 服务上直接提供 `ctx.agents.get(sessionId)?.followup(message)`（空闲时立刻开启新一轮 `turn`，运行中则排入下一轮队列）和 `ctx.agents.resume(sessionId, ...)`。如果未来允许 `hosts/dsh/` 在进程内监听本地文件或通知管道，在任何前端里都能直接叫醒当前进程里的空闲会话。
-2. **进程外入口（按前端区分）**：
-   - **命令行 `headless`（`dsh --profile headless`）**：单次命令跑完一轮即退出进程，不存在常驻空闲态；但只要会话已落盘且当前没有活跃写锁、也未绑定 Web 专属 `agentPreset`，外部可直接运行 `dsh --profile headless --session-id <session_id> "<提示词>"` 续跑一轮。
-   - **Web 端（`dsh web`）与桌面端（Electron Desktop）**：`dsh` CLI **没有**向运行中实例发消息的子命令。宿主内部通过 `@deepseek-ai/dsh-api-session-controller` 暴露了基于 HTTP / WebSocket 的 Typert Remote RPC 方法 `session/prompt`（定时任务 `@deepseek-ai/dsh-schedule` 在进程内调的也是类似入口），但连接受每次启动随机生成的访问令牌 / 签名 Cookie 保护（子进程环境变量 `DSH_WEB_URL` 已刻意剥离 token），外部独立进程在拿不到凭据时无法直接投递。
-   - **SDK（`dsh --profile sdk` / `sdk-minimal`）与 ACP（`dsh --profile acp`）**：由父进程（调用方程序或 IDE）独占子进程的 `stdin`/`stdout` JSON-RPC 管道（分别调 `session/query` 与 `session/prompt`）；旁路进程无法往父子进程私有的匿名管道里插话。
+已接入，详见 [dsh 叫醒说明](wake.md)。桥接在 `dsh` 进程内监听 `127.0.0.1` 随机端口（带随机口令并 `unref()`），通过 hook 载荷的 `aigit_wake` 上报地址；`aigit-agent` 在会话闲着时连入该端口，桥接确认 `agent.status === 'idle'` 后在同一同步调用里 `agent.followup(...)` 开新一轮。用户只需装上桥接，无需额外配置；外部发来的话在界面上显示为折叠的 `"Execution requested"`，`dsh` 重启后旧会话需重新打开才能叫醒，`headless` 一轮结束即退出，不存在闲置态。
 
 ---
 
@@ -135,7 +128,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 2. **持久 shell 与交互式 PTY 不总有单条命令退出码（保留）**：宿主无法区分仍在运行、等待输入或已经退出的每种情况时，`tool.ok` 置 `None`。
 3. **PTC `run_code` 直接文件操作不可静态预知（保留）**：通过 `tools.*` 的操作仍有工具 hook；脚本直接调用 Node `fs` 时 `tool.writes` 为 `None`，由后续工作区扫描兜底。
 4. **`apply_patch` 提交中途失败可能部分写盘（保留）**：当前仍报告补丁声明的目标路径并将 `tool.ok` 设为 `Some(false)`；实际落地时需按工作区快照确认真实变化。
-5. **闲置会话没有免凭据的通用外部 CLI 唤醒命令（保留）**：Web / Desktop Remote RPC 需要进程内令牌，SDK / ACP 走父进程独占 stdio；本轮只调研，未加常驻监听桥接。
+5. **闲置会话外部唤醒（已解决，见 [wake.md](wake.md)）**：桥接在本机随机端口提供带随机口令的 TCP 叫醒入口，仅在 `agent.status === 'idle'` 时同步调用 `agent.followup(...)`；`dsh` 重启后旧会话需重新打开，`headless` 单轮即退出。
 6. **桌面端 GUI 与独立 IDE 扩展缺少本机实物验证（保留）**：当前依据 dsh 源码与 ACP 接口记录前端差异，未安装 Electron 客户端或运行真实 agent 会话。
 7. **同一 `TurnEnd` 的回复能力差异（已解决）**：`Host::can_reply` 接收 `&HookEvent`；`agent/turn-stopping` 可续行，事后 `turn/end` 不可续行。
 8. **子 agent 工具调用身份（已解决）**：新增 `HookEvent.subagent`；dsh bridge 从 session header 的 `origin`、`agentPreset` 和 session id 提供子 agent 信息。
@@ -153,7 +146,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
   - `src/index.ts`、`tsconfig.json`、`lib/index.js`、`lib/index.d.ts`：Cordis 事件桥接实现与预编译 ESM 产物（避免 Node 24 拒绝在 `node_modules` 内直接剥离 TS 类型及 pnpm 11 拦截 `prepare` 脚本）。
   - `README.md`：安装、离线确认、卸载命令及各前端生效情况说明。
 - 新增 `aigit-plus/aigit-agent/tests/dsh_{events,tools,reply,e2e}.rs`：覆盖全部 hook 样例的 `parse` 单元测试、`Moment × Reply` 全矩阵 `can_reply`/`render` 测试、`aigit-agent` 二进制端到端测试、真实 Node 运行 `hosts/dsh` 驱动 `aigit-agent` 的端到端测试，以及在临时 `HOME`/`DSH_HOME` 下调用 `dsh plugin add`、`--dump-config`、`--dump-config-schema`、`dsh plugin remove` 的离线插件包校验测试。
-- 新增 `docs/plus/agent/hosts/dsh.md`：本记录文档。
+- 新增 `docs/plus/agent/hosts/dsh/README.md`：本记录文档。
 
 ### 验证命令与结果
 
@@ -172,4 +165,4 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 
 - bridge 转发 `session/disposed`，adapter 记为 `SessionEnd`。端到端测试覆盖该生命周期事件，也验证子 agent session header 转换为 `HookEvent.subagent`。
 - `agent/turn-stopping` 可以带回 `Continue`，事后的 `turn/end` 不可续行。后台任务或子 agent 查询失败、缺失时传 `null`，`settled` 只在原因完成且活动计数明确为零时才为 `Some(true)`；已知未完成时为 `Some(false)`，其余为 `None`。
-- Codex 与 dsh 共用补丁路径解析。持久 shell、PTY、PTC 直接文件操作与补丁部分提交的剩余限制见本目录的 [适配对照](README.md)。
+- Codex 与 dsh 共用补丁路径解析。持久 shell、PTY、PTC 直接文件操作与补丁部分提交的剩余限制见上级目录的 [适配对照](../README.md)。

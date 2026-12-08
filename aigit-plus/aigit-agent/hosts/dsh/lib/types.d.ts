@@ -53,10 +53,23 @@ export interface DshAgent {
     };
     inject?: (message: DshUserMessage) => void;
     steer?: (message: DshUserMessage) => void;
+    followup?: (message: DshUserMessage) => void;
 }
 export interface DshContext {
     on: (event: string, listener: (...args: any[]) => unknown) => unknown;
     get?: (key: string) => any;
+    effect?: (execute: () => (() => void) | void) => unknown;
+    logger?: {
+        warn?: (format: unknown, ...params: unknown[]) => void;
+    };
+}
+export interface WakeAddress {
+    port: number;
+    token: string;
+}
+export interface WakeServer {
+    getAddress: () => Promise<WakeAddress | undefined>;
+    close: () => void;
 }
 export interface TrackedSubagent {
     id: string;

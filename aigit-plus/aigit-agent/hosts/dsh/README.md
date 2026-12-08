@@ -10,6 +10,8 @@
 - `tools/post-execute` → `aigit-agent hook dsh after-tool`
 - `agent/turn-stopping` / 异常结束的 `turn/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
 
+此外，桥接会在本机 `127.0.0.1` 随机端口开一个带随机口令的叫醒入口，供 `aigit-agent` 在会话闲着时主动开新一轮（装上本包即可，无需额外配置；`headless` 一轮结束即退出，仅常驻会话可用）。
+
 ## 前置要求
 
 - `aigit-agent` 在 `PATH` 上（也可在 profile 的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable` 指定路径）。

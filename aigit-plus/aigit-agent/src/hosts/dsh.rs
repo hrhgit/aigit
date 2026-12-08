@@ -7,11 +7,14 @@
 //! applies the JSON action printed on stdout.
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
-use crate::contract::{HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, TurnEnd};
+use crate::contract::{
+    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, TurnEnd, WakeCall,
+};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod tools;
+mod wake;
 use tools::parse_tool;
 
 pub struct Dsh;
@@ -84,6 +87,23 @@ impl Host for Dsh {
             Reply::Context { text } => Some(json!({"action": "context", "text": text})),
             Reply::Continue { reason } => Some(json!({"action": "continue", "reason": reason})),
         }
+    }
+
+    fn can_wake(&self) -> bool {
+        true
+    }
+
+    /// The bridge hands the words over only while the agent is idle.
+    fn wake_checks_idle(&self) -> bool {
+        true
+    }
+
+    fn wake_address(&self, event: &HookEvent) -> Option<String> {
+        wake::wake_address(event)
+    }
+
+    fn wake(&self, call: &WakeCall) -> Result<(), String> {
+        wake::wake(call.session, call.address, call.text)
     }
 }
 
