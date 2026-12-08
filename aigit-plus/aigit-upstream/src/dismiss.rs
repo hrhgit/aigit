@@ -19,8 +19,10 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
         "not_installed" => {
             Some("运行 aigit upstream install 把插件排到 aigit.preLand 最后后会自动清除")
         }
-        "rewound" => Some("按警报提示把本机 main 退回到服务器主干并同步后会自动清除"),
-        "main_conflict" => Some("解决主干冲突或把本机 main 退回到服务器主干并同步后会自动清除"),
+        "rewound" => Some("运行 aigit upstream reset 把本机主干对齐到服务器主干后会自动清除"),
+        "main_conflict" => {
+            Some("解决主干冲突或运行 aigit upstream reset 对齐到服务器主干后会自动清除")
+        }
         "apart" => Some("本机主干和服务器主干对齐并同步后会自动清除"),
         "protocol" => Some("两端协议版本一致并重连后会自动清除"),
         "config" => Some("修好 aigit-upstream 配置后会自动清除"),

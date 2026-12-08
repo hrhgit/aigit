@@ -55,12 +55,17 @@ impl Mail {
 }
 
 /// 打开一个 SQLite 库，几个进程同时用时等一等。
+/// 显式设 `synchronous = FULL`：取信（`take_mail`）与发请求前记 `sending` 都属于
+/// “交到外面的东西交出去之前先落盘”（见 AGENTS.md），不能因断电丢失尾部写入而重复执行或重复排队；
+/// 形式化模型里的 `Cfg.dbLoss` 因此只对应手工删库。
 pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let db = Connection::open(path)?;
-    db.execute_batch("PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL;")?;
+    db.execute_batch(
+        "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
+    )?;
     db.execute_batch(schema)?;
     Ok(db)
 }
@@ -385,6 +390,28 @@ mod tests {
         let all = mb.all().unwrap();
         assert_eq!(all.len(), 2, "审计记录必须保留");
         assert!(all[0].dismissed > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 审查“拿不准”#1：open_db 显式设 PRAGMA synchronous=FULL（数值 2），保证取信和 sending 落盘。
+    #[test]
+    fn open_db_sets_synchronous_full() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-sync-full-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let st = crate::local::State::open(&root).unwrap();
+        let mb = MailBox::open(&root).unwrap();
+        let srv = crate::server_state::ServerState::open(&root).unwrap();
+        for db in [&st.db, &mb.db] {
+            let sync: i64 = db
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sync, 2, "PRAGMA synchronous 应为 FULL(2)");
+        }
+        drop(srv);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

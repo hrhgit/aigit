@@ -260,8 +260,7 @@ impl Server {
                 let short = aigit_plugin_kit::short_id;
                 let text = format!(
                     "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
-                     要跟服务器：在检出 main 的目录里 git reset --keep refs/aigit/upstream/main\
-                     （没有目录检出 main 时 git branch -f main refs/aigit/upstream/main），下一条 aigit 命令把本机主干带过去",
+                     要跟服务器：在本机运行 aigit upstream reset",
                     short(&tip),
                     short(&main),
                     short(&commit)

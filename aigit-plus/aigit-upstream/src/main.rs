@@ -2,7 +2,7 @@
 
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Global, Result};
-use aigit_upstream::{at, daemon, dismiss, install, land, serve, status};
+use aigit_upstream::{at, daemon, dismiss, install, land, reset, serve, status};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
@@ -43,6 +43,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// 一次把本机 main、主干和已见位置对齐到上次拉回的服务器主干（用于处理 rewound / apart）
+    Reset,
     /// 在服务器上：给改动所在的目录放一条 aigit 命令
     At {
         /// 改动号（可以只写前几位）
@@ -143,6 +145,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 dismiss::dismiss_one(&git, kind.as_deref().unwrap_or(""))?
             };
             g.say(&v, dismiss::render(&v));
+        }
+        Some(Cmd::Reset) => {
+            let v = reset::reset(&git)?;
+            g.say(&v, reset::render(&v));
         }
         Some(Cmd::At { change, args }) => {
             let v = at::at(&git, change, args)?;

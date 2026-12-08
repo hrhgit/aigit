@@ -22,6 +22,7 @@ pub mod mail;
 pub mod mainline;
 pub mod pipe;
 pub mod platform;
+pub mod reset;
 pub mod run;
 pub mod serve;
 pub mod server;

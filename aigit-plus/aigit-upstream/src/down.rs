@@ -204,6 +204,7 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
     let had_closed = had.as_ref().is_some_and(|h| h.2);
     let mut added = false;
     let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
+    let state = shown["change"]["state"].as_str().unwrap_or("open");
     let mut done = true;
     if let Some(v) = to_take(m, change, shown)? {
         let (v, tmp) = (v.as_str(), taken_ref(change));
@@ -218,6 +219,9 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
                 m.state.set_imported(change, v, seq, false)?;
                 added = true;
             }
+            // 本机处在 apart/rewound 尚未跟上主干撤回时，本机中心仍认为改动已关但服务器已重开：
+            // 不记已导入，留在 down_dirty 里等本机跟上主干后补导。
+            Some("closed") if state == "open" => done = false,
             Some("closed") => m.state.set_imported(change, v, seq, true)?,
             // 基线还不在本机主干上（本机主干还没跟上）：下次再拿。
             Some("invalid") => done = false,
@@ -225,8 +229,7 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
         }
         let _ = m.run.git(&["update-ref", "-d", &tmp]);
     }
-    let state = shown["change"]["state"].as_str().unwrap_or("open");
-    if state == "open" && had_closed {
+    if done && state == "open" && had_closed {
         let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
         m.state.set_imported(change, &v, s, false)?;
     } else if state != "open" && (added || had.is_some()) {
@@ -250,14 +253,34 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     let said = link.call(json!({"op": "mail", "machine": me}))?;
     let got = crate::machine::checked(said)?;
     let mut count = 0;
+    let mut deferred_err = None;
     for v in got["mail"].as_array().cloned().unwrap_or_default() {
         let Some(mail) = Mail::from_json(&v) else {
             continue;
         };
-        if m.state.take_mail(mail.id)? {
-            let (state, result) = run_mail(m, &mail);
-            m.state.finish_mail(mail.id, state, &result)?;
-            count += 1;
+        if m.state.mail_result(mail.id)?.is_none() {
+            match check_mail_dir(&m.run, &mail) {
+                MailDir::Ready => {
+                    if m.state.take_mail(mail.id)? {
+                        let (state, result) = exec_mail(m, &mail);
+                        m.state.finish_mail(mail.id, state, &result)?;
+                        count += 1;
+                    }
+                }
+                MailDir::Gone(reason) => {
+                    if m.state.take_mail(mail.id)? {
+                        m.state.finish_mail(mail.id, "dir_gone", &reason)?;
+                        count += 1;
+                    }
+                }
+                MailDir::Retry(err) => {
+                    // 本机 `show` 瞬时失败（如锁忙）：不取信、不误报 dir_gone，留待下次同步重试。
+                    if deferred_err.is_none() {
+                        deferred_err = Some(err);
+                    }
+                    continue;
+                }
+            }
         }
         let (mut state, mut result, _) = m.state.mail_result(mail.id)?.unwrap_or_default();
         if state == "running" {
@@ -276,17 +299,45 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     let _ = m
         .state
         .prune_mail(aigit_plugin_kit::now() - crate::local::MAIL_KEEP_SECS);
+    if let Some(err) = deferred_err {
+        return Err(err);
+    }
     Ok(count)
 }
 
-/// 在信写的那个目录里跑那条 aigit 命令：目录没了是 `dir_gone`。
-fn run_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
-    let shown = m.run.request(&json!({"op": "show", "id": mail.change}));
+enum MailDir {
+    Ready,
+    Gone(String),
+    Retry(crate::Error),
+}
+
+/// 查本机中心确认信写明的目录还在不在：只有 `not_found` 或目录确实没了才算 `dir_gone`，
+/// 别的瞬时错误（锁忙、拉起失败等）留待下次重试，绝不把可执行的信判死。
+fn check_mail_dir(run: &crate::run::Runner, mail: &Mail) -> MailDir {
+    let shown = run.request(&json!({"op": "show", "id": mail.change}));
+    if shown["ok"] != true {
+        if shown["error"] == "not_found" {
+            return MailDir::Gone(format!(
+                "改动 {} 不在本机，目录 {} 已经没了",
+                aigit_plugin_kit::short_id(&mail.change),
+                mail.path
+            ));
+        }
+        let err = crate::machine::checked(shown)
+            .err()
+            .unwrap_or_else(|| crate::Error::new("aigit", "查询本机改动失败"));
+        return MailDir::Retry(err);
+    }
     let dir = &shown["dir"];
     let here = dir["path"].as_str() == Some(mail.path.as_str()) && dir["gone"] == false;
     if !here || !std::path::Path::new(&mail.path).is_dir() {
-        return ("dir_gone", format!("目录 {} 已经没了", mail.path));
+        return MailDir::Gone(format!("目录 {} 已经没了", mail.path));
     }
+    MailDir::Ready
+}
+
+/// 在已核对存在的目录里跑那条 aigit 命令。
+fn exec_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
     let runner = m.run.at(std::path::Path::new(&mail.path));
     let mut args = vec!["-C", mail.path.as_str()];
     args.extend(mail.args.iter().map(String::as_str));

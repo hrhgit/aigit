@@ -23,7 +23,7 @@ pub fn fetch_main(m: &Machine, link: &mut dyn Link) -> Result<Option<String>> {
     }
     let server = m.run.rev(UPSTREAM_MAIN)?;
     if let Some(server) = &server {
-        mainline::note_server_main(&m.run, server)?;
+        mainline::note_server_main(&m.run, server, have.as_deref())?;
     }
     Ok(server)
 }
@@ -46,8 +46,7 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         let short = aigit_plugin_kit::short_id;
         let text = format!(
             "服务器主干从 {} 退回到了 {}，本机主干 {} 还带着退掉的提交：本机主干先不送也不跟。\
-             要跟服务器：在检出 main 的目录里 git reset --keep {UPSTREAM_MAIN}（没有目录检出 main 时 \
-             git branch -f main {UPSTREAM_MAIN}），下一条 aigit 命令把本机主干带过去",
+             要跟服务器：运行 aigit upstream reset（一次把本机 main、主干和已见位置对齐到 {UPSTREAM_MAIN}）",
             short(&seen),
             short(&server),
             short(&local)
@@ -60,7 +59,17 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     let said = link.call(json!({"op": "main_in", "commit": local, "machine": id}))?;
     match answer(&said) {
         Ok(v) => {
-            m.server_main = v["main"].as_str().map(String::from);
+            if let Some(new_main) = v["main"].as_str().map(String::from) {
+                m.server_main = Some(new_main.clone());
+                // `main_in` 成功后立刻落盘 `UPSTREAM_MAIN` 与 `SEEN_MAIN`，
+                // 避免后续步骤失败未跑到 `follow_main`、期间服务器退回导致重推。
+                if m.run.rev(&new_main)?.is_some() {
+                    m.run.git_ok(&["update-ref", UPSTREAM_MAIN, &new_main])?;
+                    mainline::note_server_main(&m.run, &new_main, None)?;
+                } else {
+                    fetch_main(m, link)?;
+                }
+            }
             m.state.clear_alarm("main_conflict")?;
         }
         Err((code, msg)) if code == "rewound" => {
