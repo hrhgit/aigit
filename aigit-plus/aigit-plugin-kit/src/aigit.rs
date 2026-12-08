@@ -77,6 +77,47 @@ pub fn tell(
     run(cwd, &[&head[..], args].concat(), input)
 }
 
+/// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
+/// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
+pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {
+    let args: &[&str] = if on {
+        &["plugin", "add", name, "--on-event", "--json"]
+    } else {
+        &["plugin", "remove", name, "--on-event", "--json"]
+    };
+    let Some(out) = run(cwd, args, None) else {
+        return crate::err("aigit", "没能运行 aigit");
+    };
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if out.status.success() && value["ok"] == Value::Bool(true) {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "installed": value["installed"].as_bool().unwrap_or(on),
+            "changed": value["changed"].as_bool().unwrap_or(false),
+        }));
+    }
+    let code = match value["error"].as_str() {
+        Some("not_a_repo") => "not_a_repo",
+        Some("usage") => "usage",
+        Some("git") => "git",
+        _ => "aigit",
+    };
+    let msg = value["message"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let err = err.trim();
+            if err.is_empty() {
+                format!("aigit {} 失败", args.join(" "))
+            } else {
+                err.to_string()
+            }
+        });
+    crate::err(code, msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_change_dir;

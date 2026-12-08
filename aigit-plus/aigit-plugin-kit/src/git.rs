@@ -219,16 +219,9 @@ impl Git {
         Ok(names.iter().any(|n| n.trim() == name))
     }
 
-    /// 把插件 `name` 登记到 `aigit.onEvent`（`on`）或撤掉，给出
-    /// `{"ok", "installed", "changed"}`：`changed` 是改没改配置。
+    /// 经 `aigit plugin add|remove` 把插件 `name` 登记到 `aigit.onEvent`（`on`）或撤掉，
+    /// 给出 `{"ok", "installed", "changed"}`：`changed` 是改没改配置。
     pub fn set_on_event(&self, name: &str, on: bool) -> Result<serde_json::Value> {
-        let changed = self.on_event(name)? != on;
-        if changed && on {
-            self.ok(&["config", "--add", "aigit.onEvent", name])?;
-        } else if changed {
-            let only = format!("^{name}$");
-            self.ok(&["config", "--unset-all", "aigit.onEvent", &only])?;
-        }
-        Ok(serde_json::json!({"ok": true, "installed": on, "changed": changed}))
+        crate::aigit::set_on_event(&self.common_dir, name, on)
     }
 }
