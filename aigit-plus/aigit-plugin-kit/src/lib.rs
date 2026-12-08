@@ -6,6 +6,7 @@
 
 pub mod aigit;
 pub mod git;
+pub mod notes;
 pub mod out;
 pub mod platform;
 pub mod testing;

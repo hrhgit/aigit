@@ -281,14 +281,16 @@ impl Git {
         Ok(parse_config_pairs(records))
     }
 
-    /// 一个是非的配置项，没有或认不出时是 `default`。
+    /// 一个是非的配置项，没有时是 `default`；值非法或配置文件损坏（退出码 2 以上）按 `config_error` 报错。
     pub fn config_bool(&self, key: &str, default: bool) -> Result<bool> {
         let out = self.run(&["config", "--type=bool", "--get", key])?;
-        Ok(if out.code == 0 {
-            out.text() == "true"
-        } else {
-            default
-        })
+        match (out.code, self.config_error) {
+            (0, _) => Ok(out.text() == "true"),
+            (_, Some(code)) if out.code != 1 => {
+                err(code, format!("读配置 {key} 失败：{}", out.stderr.trim()))
+            }
+            _ => Ok(default),
+        }
     }
 
     /// 插件 `name` 登记在 `aigit.onEvent` 里没有。
@@ -464,9 +466,24 @@ mod tests {
         let err = config_regexp_in(&repo, "[").unwrap_err();
         assert_eq!(err.code, "config");
 
+        // config_bool: missing -> default, valid -> parsed, invalid bool / corrupt config -> Err("config").
+        assert!(git.config_bool("aigit-test-kit.missing", true).unwrap());
+        assert!(!git.config_bool("aigit-test-kit.missing", false).unwrap());
+        assert!(git.config_bool("aigit-test-kit.flag", false).unwrap());
+        let bad_bool = output(
+            command(&repo).args(["config", "aigit-test-kit.badbool", "not-a-bool"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_bool.code, 0);
+        let err = git.config_bool("aigit-test-kit.badbool", true).unwrap_err();
+        assert_eq!(err.code, "config");
+
         // Corrupt config file (exit code 128) also returns Err with code "config".
         std::fs::write(&cfg, "[broken\n").unwrap();
         let err = config_regexp_in(&repo, r"^aigit-test-kit\.").unwrap_err();
+        assert_eq!(err.code, "config");
+        let err = git.config_bool("aigit-test-kit.missing", true).unwrap_err();
         assert_eq!(err.code, "config");
 
         let _ = std::fs::remove_dir_all(&root);

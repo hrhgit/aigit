@@ -3,7 +3,7 @@
 use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
 use crate::state::BlockRecord;
-use aigit_plugin_kit::aigit;
+use aigit_plugin_kit::{aigit, notes};
 use serde_json::Value;
 
 pub const TELL_KEY: &str = "aigit-test";
@@ -345,24 +345,9 @@ pub fn describe_problem(
     s
 }
 
-/// The last paragraph of a note (`git notes append` puts a blank line
-/// between paragraphs; ours have none inside).
-pub fn last_paragraph(note: Option<&str>) -> Option<&str> {
-    let note = note?.trim_end();
-    Some(note.rsplit("\n\n").next().unwrap_or(note))
-}
-
-/// Whether the note `old` says the same as `new`: the same failures, or
-/// both passing (which blocks ran this time does not matter).
-pub fn same_result(old: Option<&str>, new: &str) -> bool {
-    let verdict = |s: &str| {
-        if s.starts_with("tests: pass") {
-            "tests: pass".to_string()
-        } else {
-            s.trim().to_string()
-        }
-    };
-    old.is_some_and(|old| verdict(old) == verdict(new))
+/// Whether the existing commit note's latest `tests` paragraph already says the same as `new`.
+pub fn same_result(existing_note: Option<&str>, new: &str) -> bool {
+    notes::same_tests_result(existing_note, new)
 }
 
 pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> String {
@@ -372,12 +357,10 @@ pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> Strin
             .filter(|s| s.block != "all")
             .map(|s| s.block.as_str())
             .collect();
-        if ran.is_empty() {
-            return "tests: pass".to_string();
-        }
-        return format!("tests: pass ({})", ran.join(", "));
+        return notes::format_tests_pass(&ran);
     }
-    let mut lines = vec!["tests: fail".to_string()];
+    let mut details = Vec::new();
+    let mut culprits = Vec::new();
     for b in problems {
         let culprit = b.culprit_commit.as_deref();
         let line = describe_problem(&b.display_name, &b.state, b.timed_out, culprit);
@@ -386,7 +369,12 @@ pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> Strin
         } else {
             ""
         };
-        lines.push(format!("- {line}{alarm}"));
+        details.push(format!("{line}{alarm}"));
+        if b.state != "flaky"
+            && let Some(c) = culprit
+        {
+            culprits.push(c);
+        }
     }
-    lines.join("\n")
+    notes::format_tests_fail(&details, &culprits)
 }

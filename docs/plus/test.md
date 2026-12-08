@@ -43,7 +43,7 @@
 - **“请修”只对测的那个主干成立。** `--main` 写明是在哪个主干提交上测坏的。主干前进、开始测新的主干时，先给每个说过“请修”、还坏着的目录说 `aigit -C <目录> agent tell --key aigit-test --checking`：修复可能已经落地，测完之前这句话先不说，回合结束也不交。测完，这个目录的失败变了就撤掉或带着新主干重说；没变就只给 `--main <新主干>` 确认，确认不了（话没了、没装 `aigit-agent`）就重说一遍。规则见 `agent/premise.md`；测试跑多久都行，最多等 `aigit-agent.checkWait`（默认 1800 秒，和 `aigit-test.timeout` 的默认一样）。
 - **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
-- **结果写在主干上。** 测完一个新的主干提交，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到那个提交上，`aigit status` 的 `main_note` 会显示。同一个提交重测、结果变了（失败变通过、失败的块变了）也再追加一段；结果没变不写。所以最后一段总是最新的结果。
+- **结果写在主干上。** 测完一个新的主干提交，用 `git notes --ref=aigit append` 把结果（经 `aigit-plugin-kit::notes` 组装：`tests: pass` / `tests: fail`、失败块明细，以及有确定归因时的结构化 `culprit: <完整提交号>` 行；时好时坏不写 `culprit:`）写到那个提交上，`aigit status` 的 `main_note` 会显示。同一个提交重测时按 `tests` 来源取最后一段比较（不受其他插件追加的说明影响），结果变了（失败变通过、失败的块变了）才再追加一段；结果没变不写。所以 `tests` 来源的最后一段总是最新的结果。
 
 ## 单个测试和只进不退
 

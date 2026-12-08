@@ -90,39 +90,6 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
     Ok(res)
 }
 
-/// 从 `aigit test status --json` 读取结构化的失败归因提交（`failures[].culprit.commit` 与
-/// `alarms[].culprit_commit`）；未装 `aigit-test` 或调用失败时返回空列表。
-pub fn test_blamed_commits(repo: &Repo) -> Vec<String> {
-    let Some(out) = aigit::run(&repo.common_dir, &["--json", "test", "status"], None) else {
-        return vec![];
-    };
-    if !out.status.success() {
-        return vec![];
-    }
-    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return vec![];
-    };
-    if v["ok"] != true {
-        return vec![];
-    }
-    let mut commits = Vec::new();
-    for f in v["failures"].as_array().into_iter().flatten() {
-        if f["state"].as_str() == Some("failing")
-            && let Some(c) = f["culprit"]["commit"].as_str()
-        {
-            commits.push(c.to_string());
-        }
-    }
-    for a in v["alarms"].as_array().into_iter().flatten() {
-        if a["kind"].as_str() == Some("failing")
-            && let Some(c) = a["culprit_commit"].as_str()
-        {
-            commits.push(c.to_string());
-        }
-    }
-    commits
-}
-
 /// 一句要交给目录里的 agent 的话：看的是哪一版（`--version`），是不是要办的事，挂在哪些文件上。
 pub struct Words<'a> {
     pub text: &'a str,

@@ -12,6 +12,8 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 同一个提交上的说明是往后追加的：重测了、结果变了，就再 `append` 一段，前面的不改。`append` 在段和段之间空一行；每段第一行冒号前面的是来源（`tests: pass` 的来源是 `tests`）。`latest` 按来源各取最后一段（`source`、`text`），按说的先后排；给人看的 `status` 只说这些段的第一行，旧的不再显示。所以每段第一行用 `来源: 结果` 开头，同一个插件每次用同一个来源。
 
+测试类插件（如 `aigit-test`）使用来源 `tests`：通过时第一行写 `tests: pass`（可带括号列块名），失败时第一行写 `tests: fail`，段内附给人看的明细行，并在有确定失败归因时附结构化 `culprit: <完整提交号>` 行（时好时坏不写 `culprit:`）。`aigit-plugin-kit::notes` 提供统一的按来源取末段与 `tests:` 段落读写实现，供测试插件写入、交叉检查和网页等插件直接读取（不再嵌套调 `aigit test status`）。
+
 ## 看插件的情况
 
 ```

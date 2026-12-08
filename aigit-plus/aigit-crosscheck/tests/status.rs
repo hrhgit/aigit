@@ -208,26 +208,42 @@ fn tell_is_on_by_default() {
 }
 
 #[test]
-fn blamed_from_aigit_test_status_json_without_notes() {
-    let lab = Lab::new("status-test-json");
+fn status_never_invokes_aigit_test_and_reads_notes_only() {
+    let lab = Lab::new("status-no-nested-test");
     let (_, landing) = break_main(&lab);
-    let mock = serde_json::json!({
-        "ok": true,
-        "failures": [{
-            "block": "all",
-            "state": "failing",
-            "culprit": {"commit": landing}
-        }],
-        "alarms": []
-    })
-    .to_string();
-    lab.install_mock_test(&mock);
+    // 装一个若被调用就会留下痕迹的假 aigit-test：crosscheck status 不得嵌套调用它。
+    let called = lab.root.join("test-was-called");
+    let mock_bin = lab.root.join("bin").join("aigit-test");
+    std::fs::write(
+        &mock_bin,
+        format!(
+            "#!/bin/sh\necho called > '{}'\nprintf '{{\"ok\":true,\"failures\":[{{\"state\":\"failing\",\"culprit\":{{\"commit\":\"{landing}\"}}}}],\"alarms\":[]}}'\n",
+            called.display()
+        ),
+    )
+    .unwrap();
+    let _ = std::process::Command::new("chmod")
+        .arg("+x")
+        .arg(&mock_bin)
+        .status();
+
     let st = lab.status();
-    let h = &st["hits"][0];
-    assert_eq!(
-        h["blamed"], true,
-        "应从 aigit test status --json 归因：{st}"
+    assert!(
+        !called.exists(),
+        "crosscheck status 不应嵌套调用 aigit test status"
     );
+    assert_eq!(st["hits"][0]["blamed"], false, "{st}");
+
+    // 写入结构化 culprit 行后，仅靠 refs/notes/aigit 即可归因，仍不调用 aigit-test。
+    let note = format!("tests: fail\n- all：失败\nculprit: {landing}");
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "append", "-m", &note, MAIN],
+    );
+    let st = lab.status();
+    assert!(!called.exists(), "读 notes 归因时也不得调用 aigit test");
+    assert_eq!(st["hits"][0]["tests"], "fail", "{st}");
+    assert_eq!(st["hits"][0]["blamed"], true, "{st}");
     assert_eq!(st["summary"]["blamed"], 1);
     assert_eq!(st["summary"]["blamed_landings"], 1);
     assert!(st["summary"]["missed"].as_array().unwrap().is_empty());
@@ -337,9 +353,11 @@ fn dash_c_works_even_when_git_dir_env_is_set() {
 }
 
 #[test]
-fn tests_gone_and_flaky_are_not_counted_as_blamed() {
-    let lab = Lab::new("status-tests-gone-filter");
-    let (a_landing, b_landing) = break_main(&lab);
+fn retest_pass_overrides_earlier_fail_and_ignores_flaky_without_culprit() {
+    let lab = Lab::new("status-retest-override");
+    let (_, b_landing) = break_main(&lab);
+    // 先写失败带归因，再追加另一插件的 lint: ok，结果仍按 tests 来源最后一段算 fail+blamed。
+    let fail_note = format!("tests: fail\n- all：失败\nculprit: {b_landing}");
     lab.git(
         &lab.repo(),
         &[
@@ -347,56 +365,62 @@ fn tests_gone_and_flaky_are_not_counted_as_blamed() {
             "--ref=aigit",
             "append",
             "-m",
-            "tests: pass",
+            &fail_note,
             &b_landing,
         ],
     );
-    let mock = serde_json::json!({
-        "ok": true,
-        "failures": [{
-            "block": "unit",
-            "state": "flaky",
-            "culprit": {"commit": a_landing}
-        }],
-        "alarms": [{
-            "kind": "tests_gone",
-            "text": "tests gone",
-            "since": 100,
-            "culprit_commit": b_landing
-        }]
-    })
-    .to_string();
-    lab.install_mock_test(&mock);
+    lab.git(
+        &lab.repo(),
+        &[
+            "notes",
+            "--ref=aigit",
+            "append",
+            "-m",
+            "lint: ok",
+            &b_landing,
+        ],
+    );
     let st = lab.status();
-    let h = &st["hits"][0];
-    assert_eq!(h["tests"], "pass", "{st}");
+    assert_eq!(st["hits"][0]["tests"], "fail", "{st}");
+    assert_eq!(st["hits"][0]["blamed"], true, "{st}");
+
+    // 同一提交重测通过后追加 tests: pass：不能再按早先的 tests: fail 判失败或归因。
+    lab.git(
+        &lab.repo(),
+        &[
+            "notes",
+            "--ref=aigit",
+            "append",
+            "-m",
+            "tests: pass (all)",
+            &b_landing,
+        ],
+    );
+    let st = lab.status();
+    assert_eq!(st["hits"][0]["tests"], "pass", "{st}");
     assert_eq!(
-        h["blamed"], false,
-        "tests_gone 告警与 flaky 失败不能误算成失败归因：{st}"
+        st["hits"][0]["blamed"], false,
+        "重测通过后早先失败的归因不应残留：{st}"
     );
     assert_eq!(st["summary"]["blamed"], 0, "{st}");
     assert_eq!(st["summary"]["blamed_landings"], 0, "{st}");
-    assert!(
-        st["summary"]["missed"].as_array().unwrap().is_empty(),
-        "{st}"
-    );
 
-    // 而 kind == "failing" 的告警应当计入归因。
-    let mock_failing = serde_json::json!({
-        "ok": true,
-        "failures": [],
-        "alarms": [{
-            "kind": "failing",
-            "text": "still failing",
-            "since": 100,
-            "culprit_commit": b_landing
-        }]
-    })
-    .to_string();
-    lab.install_mock_test(&mock_failing);
+    // 时好时坏（不带 culprit: 行）不计为失败归因。
+    lab.git(
+        &lab.repo(),
+        &[
+            "notes",
+            "--ref=aigit",
+            "append",
+            "-m",
+            "tests: fail\n- unit：时好时坏（不怪任何落地）",
+            &b_landing,
+        ],
+    );
     let st = lab.status();
-    assert_eq!(st["hits"][0]["blamed"], true, "{st}");
-    assert_eq!(st["summary"]["blamed_landings"], 1, "{st}");
+    assert_eq!(st["hits"][0]["tests"], "fail", "{st}");
+    assert_eq!(st["hits"][0]["blamed"], false, "flaky 不应归因：{st}");
+    assert_eq!(st["summary"]["blamed_landings"], 0, "{st}");
 }
 
 #[test]

@@ -75,6 +75,36 @@ fn fresh_reruns_without_the_cache_and_the_note_follows_the_result() {
     assert_eq!(r["passed"], true, "{r}");
     assert_eq!(runs(&lab), 3);
     assert_eq!(note(&lab, &main), text, "still passing: nothing appended");
+
+    // Another plugin appends a note from a different source: `tests` latest
+    // paragraph is still `tests: pass`, so re-running does not append a duplicate.
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref", "aigit", "append", "-m", "lint: ok", &main],
+    );
+    let with_lint = note(&lab, &main);
+    let r = lab.test_run_args(&["run", "--fresh", "--json"]);
+    assert_eq!(r["passed"], true, "{r}");
+    assert_eq!(
+        note(&lab, &main),
+        with_lint,
+        "other plugin note must not trigger duplicate tests: pass"
+    );
+
+    // Land a breaking change: failure note includes structured `culprit: <full-commit>`.
+    let w = lab.connect("break-note");
+    fs::write(lab.root.join("verdict"), "fail\n").unwrap();
+    let culprit = lab.land_file(&w, "a/broken.txt", "boom\n");
+    let r = lab.test_run(false);
+    assert_eq!(r["passed"], false, "{r}");
+    let fail_note = note(&lab, &culprit);
+    assert!(
+        fail_note.contains(&format!("culprit: {culprit}")),
+        "failing note must carry structured full culprit line: {fail_note}"
+    );
+    let parsed = aigit_plugin_kit::notes::parse_tests_note(&fail_note).unwrap();
+    assert_eq!(parsed.outcome, aigit_plugin_kit::notes::TestsOutcome::Fail);
+    assert_eq!(parsed.culprits, vec![culprit]);
 }
 
 /// A failing outcome cached before the change of how tests run is not

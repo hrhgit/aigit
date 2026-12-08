@@ -151,17 +151,16 @@ pub fn test_commit(
     if passed {
         db.set_meta("last_passed", main_commit)?;
     }
-    // The last paragraph of the note is the newest result: written for a
-    // new main, and again whenever the result on the same main changed.
+    // The latest `tests` paragraph of the note is the newest result: written
+    // for a new main, and again whenever the result on the same main changed.
     let text = notify::build_note(&summaries, &problems);
     let last = repo.note(main_commit)?;
-    let note =
-        if is_new_commit || !notify::same_result(notify::last_paragraph(last.as_deref()), &text) {
-            repo.append_note(main_commit, &text)?;
-            Some(text)
-        } else {
-            None
-        };
+    let note = if is_new_commit || !notify::same_result(last.as_deref(), &text) {
+        repo.append_note(main_commit, &text)?;
+        Some(text)
+    } else {
+        None
+    };
     Ok(RunReport {
         ok: true,
         skipped: false,

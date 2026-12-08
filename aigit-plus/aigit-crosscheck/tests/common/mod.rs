@@ -284,19 +284,6 @@ impl Lab {
         let _ = Command::new("chmod").arg("+x").arg(&path).status();
     }
 
-    /// 假的 `aigit-test`：返回指定的 `status --json` 内容。
-    pub fn install_mock_test(&self, json_body: &str) {
-        let path = self.root.join("bin").join("aigit-test");
-        let body_file = self.root.join("mock-test-status.json");
-        fs::write(&body_file, json_body).unwrap();
-        fs::write(
-            &path,
-            format!("#!/bin/sh\ncat '{}'\nexit 0\n", body_file.display()),
-        )
-        .unwrap();
-        let _ = Command::new("chmod").arg("+x").arg(&path).status();
-    }
-
     pub fn crosscheck_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
         let mut c = self.cmd(Path::new(CROSSCHECK), dir);
         c.args(args);
