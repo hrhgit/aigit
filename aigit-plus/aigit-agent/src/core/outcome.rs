@@ -216,8 +216,9 @@ fn apply_failed_outcome(
     fallback_files: impl FnOnce(&str) -> Vec<String>,
     from_turn_end: bool,
 ) -> OutcomeApplied {
+    let was_tracked = req_pos.is_some();
     let req = take_or_recover_request(state, req_pos, entry, outcome_ver, fallback_files);
-    if state_name == "canceled" && reason_code == "replaced" {
+    if state_name == "canceled" && (matches!(reason_code, "replaced" | "closed") || !was_tracked) {
         return OutcomeApplied {
             handled: true,
             env_fault: false,
