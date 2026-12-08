@@ -43,13 +43,13 @@
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
 - **结果写在主干上。** 每次测完，用 `git notes --ref=aigit append` 把结果（`tests: pass` / `tests: fail` 及失败块、源自哪次落地）写到测的那个主干提交上，`aigit status` 的 `main_note` 会显示。
 
-## 单个测试和只进不退（设计，还没做）
+## 单个测试和只进不退
 
-负责人 2026-12-07 定的。现在只看每块命令的退出码：测试坏了看得见，测试没了看不见（比如一个测试文件没挂进测试列表，从此不跑，退出码照样是 0）。
+只看每块命令的退出码时，测试坏了看得见，测试没了看不见（比如一个测试文件没挂进测试列表，从此不跑，退出码照样是 0）。配了报告后按单个测试比：
 
-- **认得单个测试。** 每块可以配一个报告文件的位置（路径通配），块命令跑完在那里留一份 JUnit XML 报告。多数测试工具都能出（pytest 的 `--junitxml`、jest 的 jest-junit、cargo nextest、go-junit-report），不按测试工具各写一套解析。没配报告的块照旧只看退出码。有了报告，“请修”也细到是哪个测试坏了。
-- **和这块上一次比。** 上次通过、这次失败：照上面的“请修”。上次通过、这次没了或被跳过：归只进不退管。这次没跑的块不比，沿用上次的结果。
-- **不挡落地，只让人知道。** 给那次落地的作者送一条附注（不是待办），列出不见了的测试，写明“是有意删的就不用管，不是就补回来”；改名会显成一删一加，两边一起列。同时记进 `aigit test status` 的警报，由 `aigit status` 汇总到总览里；保留一阵（比如两周）后不再列，不要人点确认。改动有意放松测试的照常落地，只是看得见（见上面“怎么分块”）。
+- **认得单个测试。** 每块可配 `aigit-test.block.<名字>.report`，整套可配 `aigit-test.report`（相对测试检出目录的路径通配，可多值，默认不配）。块命令跑前先清掉匹配旧文件，跑完后读匹配到的 JUnit XML 报告（认 `testsuites`、`testsuite`、`testcase` 及 `failure`、`error`、`skipped`；测试名拼成 `<classname>::<name>`，无 `classname` 时只用 `<name>`）。没配报告的块照旧只看退出码。报告缺失或解析失败时按“只看退出码”处理，不覆盖已存测试基线，在 `aigit test status` 的 `alarms` 里记 `report_error` 说明原因（下次解析正常后撤掉）。
+- **和这块上一次比。** 上次通过、这次失败：走上面的“请修”，话里和 `status` 的 `failures` 都列出失败的测试名。上次通过、这次没了或被跳过：归只进不退管（块曾失败后再被删掉或跳过也照样抓出）。这次没跑的块不比，沿用上次的结果。
+- **不挡落地，只让人知道。** 找到让测试消失或被跳过的那次落地（攒了多次落地时沿第一父提交线复用缓存二分），给作者经 `aigit agent tell` 送一条附注（不加 `--todo`，键名 `aigit-test-gone:<块名>`，挂在那次落地改过的文件和 JUnit `file` 属性上，都没有就不挂文件），列出不再存在或被跳过的测试，写明“是有意删的就不用管，不是就补回来”；改名会显成一删一加，两边一起列。同时在 `aigit test status` 的 `alarms` 里记一条 `tests_gone` 警报，由 `aigit status` 汇总到总览里；保留 `aigit-test.goneDays` 天（默认 14 天）后自动不再列，测试补回通过时也会自动撤掉，不用人确认。改动有意放松测试的照常落地，只是看得见（见上面“怎么分块”）。
 
 ## 命令
 
@@ -69,19 +69,22 @@
 |---|---|---|
 | `aigit-test.mode` | `part` | `off`（不测）/ `part`（只测受影响的块）/ `all`（每次整套跑） |
 | `aigit-test.cmd` | 无 | 整套测试命令（`sh -c`，Windows 用 git 自带 `sh.exe`） |
+| `aigit-test.report` | 无 | 整套测试的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
 | `aigit-test.block.<名字>.cmd` | 无 | 分块测试命令；只配块、不配 `aigit-test.cmd` 时，“整套跑”会依次跑全部块 |
 | `aigit-test.block.<名字>.paths` | 无 | 该块依赖的路径通配（可多值，支持 `*`、`?`、`**`、`[...]`、目录前缀） |
+| `aigit-test.block.<名字>.report` | 无 | 该块的 JUnit XML 报告路径通配（相对测试检出目录，可多值） |
 | `aigit-test.global` | 无 | 全局文件路径通配（可多值）；改动命中时触发整套跑，且纳入各块内容缓存键 |
 | `aigit-test.timeout` | `1800` | 单次测试命令超时秒数；超时算失败、注明超时，并终止整个子进程树 |
 | `aigit-test.jobs` | 核数的一半（至少 1） | 通过环境变量 `AIGIT_TEST_JOBS` 传给测试命令，插件不额外限 CPU |
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用 |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
+| `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
 
 执行测试命令时同时设置环境变量 `AIGIT_TEST_JOBS`、`AIGIT_TEST_COMMIT`、`AIGIT_TEST_BLOCK`，一次只跑一个测试命令。
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、按内容哈希（整套用树 OID，分块用匹配文件及全局文件的模式+对象号+路径）的结果缓存；若数据库损坏会移作 `state.db.bad` 并重建重算。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、按内容哈希（整套用树 OID，分块用匹配文件及全局文件的模式+对象号+路径，配了报告时纳入报告通配）的结果缓存；若数据库损坏会移作 `state.db.bad` 并重建重算。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程或 `status` 能立刻认出并接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

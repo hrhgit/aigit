@@ -17,6 +17,7 @@ pub mod runner;
 pub mod state;
 pub mod status;
 pub mod worker;
+pub mod xml;
 
 pub use aigit_plugin_kit::{Error, Result, err, now};
 

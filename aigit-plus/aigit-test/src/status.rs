@@ -128,9 +128,39 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
         untested.count = untested.commits.len();
     }
 
+    let (failures, held, alarms) = collect_state_items(db.as_ref(), &config)?;
+
+    let notice = if !configured {
+        Some("没有配测试命令".to_string())
+    } else if main.is_none() {
+        Some("主干 refs/aigit/main 尚未初始化".to_string())
+    } else {
+        None
+    };
+
+    Ok(StatusReport {
+        ok: true,
+        configured,
+        installed: repo.on_event(crate::NAME)?,
+        mode: config.mode.as_str().to_string(),
+        main,
+        last_tested,
+        last_passed,
+        running,
+        untested,
+        failures,
+        held,
+        alarms,
+        notice,
+    })
+}
+
+fn collect_state_items(
+    db: Option<&StateDb>,
+    config: &Config,
+) -> Result<(Vec<FailureInfo>, Vec<HeldInfo>, Vec<AlarmInfo>)> {
     let (mut failures, mut held, mut alarms) = (Vec::new(), Vec::new(), Vec::new());
     for b in db
-        .as_ref()
         .map(StateDb::list_blocks)
         .transpose()?
         .unwrap_or_default()
@@ -201,7 +231,6 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
     }
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     for g in db
-        .as_ref()
         .map(|db| db.list_gone_alarms(gone_cutoff))
         .transpose()?
         .unwrap_or_default()
@@ -218,30 +247,7 @@ pub fn collect(repo: &Repo) -> Result<StatusReport> {
             added_tests: g.added_tests,
         });
     }
-
-    let notice = if !configured {
-        Some("没有配测试命令".to_string())
-    } else if main.is_none() {
-        Some("主干 refs/aigit/main 尚未初始化".to_string())
-    } else {
-        None
-    };
-
-    Ok(StatusReport {
-        ok: true,
-        configured,
-        installed: repo.on_event(crate::NAME)?,
-        mode: config.mode.as_str().to_string(),
-        main,
-        last_tested,
-        last_passed,
-        running,
-        untested,
-        failures,
-        held,
-        alarms,
-        notice,
-    })
+    Ok((failures, held, alarms))
 }
 
 /// Render human-readable Chinese status text.
