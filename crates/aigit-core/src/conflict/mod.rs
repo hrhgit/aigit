@@ -2,8 +2,10 @@
 //!
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
+mod apply;
 pub(crate) mod filter;
 mod refresh;
+pub(crate) mod text;
 pub use refresh::{catch_up, refresh};
 
 use crate::error::Result;

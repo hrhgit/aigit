@@ -1,19 +1,21 @@
 //! Recomputing active conflicts outside SQLite's write lock and applying the
 //! sparse diff inside it.
-use super::filter::{Footprint, MainDiff, attr_dir, candidate_pairs, quick_pair_clean};
-use super::{Latest, announce, effective_base, latest_open};
+use super::apply::{Computed, Found, apply_computed};
+use super::filter::{Footprint, MainDiff, attr_dir, candidate_pairs};
+use super::text::TextScreen;
+use super::{Latest, effective_base, latest_open};
 use crate::error::{Result, err};
 use crate::git::{DiffEntry, DiffKind, Merge};
 use crate::merges::MergeBatch;
-use crate::store::{Store, column, meta_get, now, rows};
-use rusqlite::{Connection, params};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::store::{Store, column, meta_get};
+use rusqlite::params;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 enum OntoMain {
-    /// Not computed yet (proven independent of `main` via `MainDiff`).
-    CleanIndependent,
+    /// Not computed yet (proven clean onto `main` via `MainDiff` or disjoint text spans).
+    CleanLazy,
     /// Computed via `merge3(base_tree, latest.tree, main_tree)`.
     Merged(Merge),
     /// `merge3` failed; skip advice for pairs involving this change.
@@ -23,7 +25,7 @@ enum OntoMain {
 impl OntoMain {
     fn is_clean(&self) -> bool {
         match self {
-            OntoMain::CleanIndependent => true,
+            OntoMain::CleanLazy => true,
             OntoMain::Merged(m) => m.clean(),
             OntoMain::Failed => false,
         }
@@ -51,6 +53,7 @@ impl Shape {
         latest: Latest,
         main_tree: &str,
         main_diffs: &mut HashMap<String, MainDiff>,
+        screen: &mut TextScreen,
         batch: &mut MergeBatch,
     ) -> Option<Shape> {
         let base_tree = effective_base(store, &latest).ok()?;
@@ -85,8 +88,23 @@ impl Shape {
                 base_tree,
                 diff,
                 onto_diff: None,
-                onto_main: OntoMain::CleanIndependent,
+                onto_main: OntoMain::CleanLazy,
                 independent_of_main: true,
+                double_delete: false,
+                has_add,
+                has_del,
+                touches_attrs,
+            });
+        }
+
+        if screen.quick_pair_clean(store, &base_tree, &latest.tree, main_tree, &diff) {
+            return Some(Shape {
+                latest,
+                base_tree,
+                diff,
+                onto_diff: None,
+                onto_main: OntoMain::CleanLazy,
+                independent_of_main: false,
                 double_delete: false,
                 has_add,
                 has_del,
@@ -139,7 +157,7 @@ impl Shape {
         main_tree: &str,
         batch: &mut MergeBatch,
     ) -> Option<String> {
-        if matches!(self.onto_main, OntoMain::CleanIndependent) {
+        if matches!(self.onto_main, OntoMain::CleanLazy) {
             self.onto_main =
                 match store.merge3_batched(&self.base_tree, &self.latest.tree, main_tree, batch) {
                     Ok(m) => OntoMain::Merged(m),
@@ -174,25 +192,6 @@ fn get_main_diff<'a>(
     cache.get(base_tree)
 }
 
-struct Found {
-    a: String,
-    b: String, // empty: main
-    a_version: String,
-    b_version: String,
-    paths: Vec<String>,
-}
-
-/// Output of conflict computation outside SQLite's write lock, applied sparsely.
-#[derive(Default)]
-struct Computed {
-    active: BTreeMap<(String, String), Found>,
-    evaluated_main: HashMap<String, String>,
-    evaluated_paths: HashMap<String, String>,
-    dirty_on_main: HashSet<String>,
-    skipped_pairs: HashSet<(String, String)>,
-    batch: MergeBatch,
-}
-
 /// Recompute conflicts for one change (`scope`) or for all open changes.
 ///
 /// Whoever makes them out of date leaves a note (`mark_stale`) in the same
@@ -213,14 +212,14 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
 
 fn check_one_direction(
     store: &Store,
-    plain_text_cfg: bool,
+    screen: &mut TextScreen,
     base: &str,
     ours: &str,
     theirs: &str,
     ours_diff: &[DiffEntry],
     batch: &mut MergeBatch,
 ) -> Result<Vec<String>> {
-    if quick_pair_clean(store, plain_text_cfg, base, ours, theirs, ours_diff) {
+    if screen.quick_pair_clean(store, base, ours, theirs, ours_diff) {
         return Ok(vec![]);
     }
     Ok(store.merge3_batched(base, ours, theirs, batch)?.conflicts)
@@ -249,6 +248,7 @@ fn eval_pair_conflicts(
     main_tree: &str,
     shapes: &mut [Shape],
     main_diffs: &HashMap<String, MainDiff>,
+    screen: &mut TextScreen,
     scope_set: Option<&HashSet<&str>>,
     out: &mut Computed,
 ) {
@@ -259,10 +259,22 @@ fn eval_pair_conflicts(
     if pairs.is_empty() {
         return;
     }
-    let plain_text_cfg = store.git.plain_text_merge_only();
-    let has_custom_driver = !plain_text_cfg && store.git.has_custom_merge_driver();
+    let has_custom_driver = !screen.plain_text_cfg() && store.git.has_custom_merge_driver();
 
     for (x, y) in pairs {
+        if shapes[x].base_tree == shapes[y].base_tree
+            && screen.quick_triple_clean(
+                store,
+                &shapes[x].base_tree,
+                main_tree,
+                &shapes[x].latest.tree,
+                &shapes[y].latest.tree,
+                &shapes[x].diff,
+                &shapes[y].diff,
+            )
+        {
+            continue;
+        }
         let x_id = shapes[x].latest.change.clone();
         let y_id = shapes[y].latest.change.clone();
         let project = can_project_to_base(&shapes[x], &shapes[y], main_tree, main_diffs);
@@ -285,7 +297,7 @@ fn eval_pair_conflicts(
         // Direction 1: does `y` still merge cleanly after `x` lands?
         let dir1 = check_one_direction(
             store,
-            plain_text_cfg,
+            screen,
             &shapes[y].base_tree,
             &shapes[y].latest.tree,
             &x_theirs,
@@ -305,7 +317,7 @@ fn eval_pair_conflicts(
                 if asymmetric {
                     check_one_direction(
                         store,
-                        plain_text_cfg,
+                        screen,
                         &shapes[x].base_tree,
                         &shapes[x].latest.tree,
                         &y_theirs,
@@ -351,12 +363,13 @@ fn compute_conflicts(
     let open = latest_open(&store.db)?;
     let mut out = Computed::default();
     let mut main_diffs: HashMap<String, MainDiff> = HashMap::new();
+    let mut screen = TextScreen::new(store);
     let mut shapes: Vec<Shape> = vec![];
     let mut deferred: Vec<Latest> = vec![];
     let mut any_clean_scoped = false;
 
     // Phase 1: build scoped changes (or all changes on full refresh).
-    // Changes proven independent of `diff(base, main)` skip `onto_main` merge3.
+    // Changes proven clean via `MainDiff` or disjoint text spans skip `onto_main` merge3.
     for latest in open {
         if scope_set
             .as_ref()
@@ -367,8 +380,14 @@ fn compute_conflicts(
         }
         // A change whose version cannot be read gets no advice, and must not take
         // everyone else's away. Asking to land it says what is wrong with it.
-        let Some(s) = Shape::build(store, latest, main_tree, &mut main_diffs, &mut out.batch)
-        else {
+        let Some(s) = Shape::build(
+            store,
+            latest,
+            main_tree,
+            &mut main_diffs,
+            &mut screen,
+            &mut out.batch,
+        ) else {
             continue;
         };
         if matches!(s.onto_main, OntoMain::Failed) {
@@ -379,7 +398,7 @@ fn compute_conflicts(
         out.evaluated_main.insert(change.clone(), version.clone());
         out.evaluated_paths.insert(change.clone(), version.clone());
         match &s.onto_main {
-            OntoMain::CleanIndependent => any_clean_scoped = true,
+            OntoMain::CleanLazy => any_clean_scoped = true,
             OntoMain::Merged(onto) if onto.clean() => any_clean_scoped = true,
             OntoMain::Merged(onto) => {
                 out.dirty_on_main.insert(change.clone());
@@ -403,12 +422,18 @@ fn compute_conflicts(
         return Ok(out);
     }
 
-    // Phase 2: build non-scoped open changes. Those independent of main skip
-    // `onto_main`; those interacting with main compute `onto_diff` so cross-baseline
-    // renames are indexed before pair matching.
+    // Phase 2: build non-scoped open changes. Those clean via `MainDiff` or
+    // disjoint text spans skip `onto_main`; those interacting with main compute
+    // `onto_diff` so cross-baseline renames are indexed before pair matching.
     for latest in deferred {
-        if let Some(s) = Shape::build(store, latest, main_tree, &mut main_diffs, &mut out.batch)
-            && !matches!(s.onto_main, OntoMain::Failed)
+        if let Some(s) = Shape::build(
+            store,
+            latest,
+            main_tree,
+            &mut main_diffs,
+            &mut screen,
+            &mut out.batch,
+        ) && !matches!(s.onto_main, OntoMain::Failed)
         {
             out.evaluated_paths
                 .insert(s.latest.change.clone(), s.latest.version.clone());
@@ -426,134 +451,11 @@ fn compute_conflicts(
         main_tree,
         &mut shapes,
         &main_diffs,
+        &mut screen,
         scope_set.as_ref(),
         &mut out,
     );
     Ok(out)
-}
-
-type ExistingRow = (String, String, String, String, String);
-
-fn apply_computed(db: &Connection, scopes: &[String], computed: &Computed) -> Result<()> {
-    let scope_set: Option<HashSet<&str>> =
-        (!scopes.is_empty()).then(|| scopes.iter().map(String::as_str).collect());
-    let in_scope = |id: &str| scope_set.as_ref().is_none_or(|s| s.contains(id));
-
-    let current_open: HashMap<String, String> = latest_open(db)?
-        .into_iter()
-        .map(|l| (l.change, l.version))
-        .collect();
-    let existing: Vec<ExistingRow> = if scopes.len() == 1 {
-        rows(
-            db,
-            "SELECT a, b, a_version, b_version, paths FROM conflicts WHERE a=?1 OR b=?1",
-            [&scopes[0]],
-        )?
-    } else {
-        rows(
-            db,
-            "SELECT a, b, a_version, b_version, paths FROM conflicts",
-            [],
-        )?
-    };
-    let existing_map: HashMap<(&str, &str), (&str, &str, &str)> = existing
-        .iter()
-        .map(|(a, b, av, bv, p)| {
-            (
-                (a.as_str(), b.as_str()),
-                (av.as_str(), bv.as_str(), p.as_str()),
-            )
-        })
-        .collect();
-
-    // 1. Insert or update active conflicts (skipping unchanged rows).
-    for f in computed.active.values() {
-        if current_open.get(&f.a).map(String::as_str) != Some(f.a_version.as_str())
-            || (!f.b.is_empty()
-                && current_open.get(&f.b).map(String::as_str) != Some(f.b_version.as_str()))
-        {
-            continue; // computed from a version that has been replaced since
-        }
-        let paths = serde_json::to_string(&f.paths)?;
-        match existing_map.get(&(f.a.as_str(), f.b.as_str())) {
-            None => {
-                db.prepare_cached(
-                    "INSERT INTO conflicts(a, b, a_version, b_version, paths, since)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-                )?
-                .execute(params![
-                    f.a,
-                    f.b,
-                    f.a_version,
-                    f.b_version,
-                    paths,
-                    now()
-                ])?;
-                announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
-            }
-            Some(&(old_av, old_bv, old_paths)) => {
-                if old_av != f.a_version || old_bv != f.b_version || old_paths != paths {
-                    db.prepare_cached(
-                        "UPDATE conflicts SET a_version=?3, b_version=?4, paths=?5
-                         WHERE a=?1 AND b=?2",
-                    )?
-                    .execute(params![
-                        f.a,
-                        f.b,
-                        f.a_version,
-                        f.b_version,
-                        paths
-                    ])?;
-                    if old_paths != paths {
-                        announce(db, "conflict_found", &f.a, &f.b, &f.paths)?;
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Delete conflicts that were evaluated in scope and no longer exist, or
-    //    that involve a change no longer open (replaces trailing full-table `purge`).
-    let still = |map: &HashMap<String, String>, id: &str| -> bool {
-        current_open
-            .get(id)
-            .is_some_and(|cur| map.get(id) == Some(cur))
-    };
-    for (a, b, _, _, _) in &existing {
-        let closed =
-            !current_open.contains_key(a) || (!b.is_empty() && !current_open.contains_key(b));
-        if closed {
-            db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
-                .execute([a, b])?;
-            announce(db, "conflict_cleared", a, b, &[])?;
-            continue;
-        }
-        let key = (a.clone(), b.clone());
-        if computed.active.contains_key(&key) || computed.skipped_pairs.contains(&key) {
-            continue;
-        }
-        let clear = if b.is_empty() {
-            in_scope(a) && still(&computed.evaluated_main, a)
-        } else if in_scope(a) || in_scope(b) {
-            let a_dirty = computed.dirty_on_main.contains(a)
-                && still(&computed.evaluated_paths, a)
-                && current_open.contains_key(b);
-            let b_dirty = computed.dirty_on_main.contains(b)
-                && still(&computed.evaluated_paths, b)
-                && current_open.contains_key(a);
-            a_dirty
-                || b_dirty
-                || (still(&computed.evaluated_paths, a) && still(&computed.evaluated_paths, b))
-        } else {
-            false
-        };
-        if clear {
-            db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
-                .execute([a, b])?;
-            announce(db, "conflict_cleared", a, b, &[])?;
-        }
-    }
-    Ok(())
 }
 
 fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {

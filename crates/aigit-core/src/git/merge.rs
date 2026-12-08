@@ -200,12 +200,14 @@ impl Git {
             return false;
         }
         let has_attr_rules = |path: &std::path::Path| -> bool {
-            std::fs::read(path).is_ok_and(|bytes| {
-                bytes.split(|&b| b == b'\n').any(|line| {
+            match std::fs::read(path) {
+                Ok(bytes) => bytes.split(|&b| b == b'\n').any(|line| {
                     let t = line.trim_ascii();
                     !t.is_empty() && !t.starts_with(b"#")
-                })
-            })
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
         };
         if has_attr_rules(&self.common.join("info").join("attributes")) {
             return false;

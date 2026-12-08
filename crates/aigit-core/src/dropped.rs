@@ -164,6 +164,16 @@ fn quick_noop(
     if (0..refs.len()).all(|i| o[i].is_some() && t[i] == o[i]) {
         return Some(true);
     }
+    // 3. (#27) If some path is a regular text file modified on strictly separated
+    //    line spans by `base -> ours` and `base -> target` under plain text merge
+    //    rules, applying `base -> ours` must alter `target` (cannot be a no-op).
+    for i in 0..refs.len() {
+        if let (Some(bi), Some(oi), Some(ti)) = (&b[i], &o[i], &t[i])
+            && crate::conflict::text::quick_text_changes_target(store, target, refs[i], bi, oi, ti)
+        {
+            return Some(false);
+        }
+    }
     None
 }
 

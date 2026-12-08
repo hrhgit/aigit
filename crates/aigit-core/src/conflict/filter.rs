@@ -1,11 +1,7 @@
 //! Conflict-refresh candidate indexing, main-independence proofs, and
 //! in-process disjoint-line text checks (#4, #11, #21, #26).
 use crate::git::{DiffEntry, DiffKind};
-use crate::store::Store;
 use std::collections::{HashMap, HashSet};
-
-/// Upper bound on blob size read in-process for line-span conflict screening.
-const MAX_QUICK_BLOB: usize = 2 * 1024 * 1024;
 
 /// Ancestor directories of `path`, excluding root (`""`).
 pub(super) fn ancestor_dirs(path: &str) -> impl Iterator<Item = &str> {
@@ -372,121 +368,6 @@ pub(super) fn candidate_pairs<F: Fn(usize) -> bool>(
     pairs
 }
 
-/// Conservative changed line span `[lo, hi)` in `base` for a single-side edit
-/// `base -> side`, widening across repeated boundary lines so the result holds
-/// under every diff alignment (Myers, minimal, patience, histogram, indent heuristic).
-fn edit_span(base: &[&[u8]], side: &[&[u8]]) -> (usize, usize) {
-    let min_len = base.len().min(side.len());
-    let mut p = 0;
-    while p < min_len && base[p] == side[p] {
-        p += 1;
-    }
-    let mut s = 0;
-    while s < min_len && base[base.len() - 1 - s] == side[side.len() - 1 - s] {
-        s += 1;
-    }
-    if p + s <= min_len {
-        (p, base.len() - s)
-    } else {
-        let lo = min_len - s;
-        let hi = p + base.len().saturating_sub(side.len());
-        (lo, hi.min(base.len()))
-    }
-}
-
-/// True only when `ours` and `theirs` are non-binary text blobs whose edits
-/// relative to `base` are separated by at least one untouched, non-ambiguous
-/// line in `base`. Guarantees a clean 3-way text merge (and, when `ours != base`,
-/// a merged result different from `theirs`).
-pub(crate) fn disjoint_text_edits(base: &[u8], ours: &[u8], theirs: &[u8]) -> bool {
-    if base.contains(&0) || ours.contains(&0) || theirs.contains(&0) {
-        return false;
-    }
-    let b: Vec<&[u8]> = base.split_inclusive(|&c| c == b'\n').collect();
-    let o: Vec<&[u8]> = ours.split_inclusive(|&c| c == b'\n').collect();
-    let t: Vec<&[u8]> = theirs.split_inclusive(|&c| c == b'\n').collect();
-    let (o_lo, o_hi) = edit_span(&b, &o);
-    let (t_lo, t_hi) = edit_span(&b, &t);
-    o_hi < t_lo || t_hi < o_lo
-}
-
-/// Fast path proving `merge3(base, ours, theirs)` is clean without spawning
-/// `git merge-tree`, when `ours_diff` (`diff(base, ours)`) only modifies
-/// regular text files and every file touched by both sides has strictly
-/// separated line edits under plain default text merge rules.
-pub(super) fn quick_pair_clean(
-    store: &Store,
-    plain_text_cfg: bool,
-    base: &str,
-    ours: &str,
-    theirs: &str,
-    ours_diff: &[DiffEntry],
-) -> bool {
-    if !plain_text_cfg || ours_diff.is_empty() {
-        return false;
-    }
-    if ours_diff
-        .iter()
-        .any(|e| e.kind != DiffKind::Modified || e.link)
-    {
-        return false;
-    }
-    let paths: Vec<&str> = ours_diff.iter().map(|e| e.path.as_str()).collect();
-    let Some(b) = store.git.tree_entries_inside(base, &paths) else {
-        return false;
-    };
-    let Some(o) = store.git.tree_entries_inside(ours, &paths) else {
-        return false;
-    };
-    let Some(t) = store.git.tree_entries_inside(theirs, &paths) else {
-        return false;
-    };
-    let mut attr_paths: Vec<String> = vec![".gitattributes".to_string()];
-    let mut attr_seen: HashSet<String> = HashSet::new();
-    attr_seen.insert(".gitattributes".to_string());
-    let mut both_modified = vec![];
-    for i in 0..paths.len() {
-        let (Some((bm, bo)), Some((om, oo)), Some((tm, to))) = (&b[i], &o[i], &t[i]) else {
-            return false;
-        };
-        if bm != om || om != tm || !matches!(*bm, 0o100644 | 0o100755) {
-            return false;
-        }
-        if to != bo && to != oo {
-            for d in ancestor_dirs(paths[i]) {
-                let candidate = format!("{d}/.gitattributes");
-                if attr_seen.insert(candidate.clone()) {
-                    attr_paths.push(candidate);
-                }
-            }
-            both_modified.push((bo.as_str(), oo.as_str(), to.as_str()));
-        }
-    }
-    if both_modified.is_empty() {
-        return true;
-    }
-    let attr_refs: Vec<&str> = attr_paths.iter().map(String::as_str).collect();
-    let Some(attrs) = store.git.tree_entries_inside(theirs, &attr_refs) else {
-        return false;
-    };
-    if attrs.iter().any(Option::is_some) {
-        return false;
-    }
-    for (bo, oo, to) in both_modified {
-        let (Some(bb), Some(ob), Some(tb)) = (
-            store.git.blob_bytes_inside(bo, MAX_QUICK_BLOB),
-            store.git.blob_bytes_inside(oo, MAX_QUICK_BLOB),
-            store.git.blob_bytes_inside(to, MAX_QUICK_BLOB),
-        ) else {
-            return false;
-        };
-        if !disjoint_text_edits(&bb, &ob, &tb) {
-            return false;
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,44 +464,5 @@ mod tests {
             check(&|i| i == single);
         }
         check(&|i| i % 2 == 0);
-    }
-
-    #[test]
-    fn disjoint_text_edits_handles_boundaries_and_repeated_lines() {
-        let base = b"0\n1\n2\n3\n4\n";
-        assert!(disjoint_text_edits(
-            base,
-            b"A\n1\n2\n3\n4\n",
-            b"0\n1\nB\n3\n4\n"
-        ));
-        assert!(!disjoint_text_edits(
-            base,
-            b"A\n1\n2\n3\n4\n",
-            b"0\nB\n2\n3\n4\n"
-        ));
-        assert!(!disjoint_text_edits(
-            base,
-            b"A\n1\n2\n3\n4\n",
-            b"C\n1\n2\n3\n4\n"
-        ));
-        // Binary NUL byte rejected.
-        assert!(!disjoint_text_edits(
-            b"0\n1\n2\n\0\n4\n",
-            b"A\n1\n2\n\0\n4\n",
-            b"0\n1\n2\n\0\nB\n"
-        ));
-        // Repeated boundary lines widen conservatively.
-        assert!(!disjoint_text_edits(
-            b"x\nx\nx\ny\n",
-            b"x\nx\ny\n",
-            b"X\nx\nx\ny\n"
-        ));
-        assert!(disjoint_text_edits(
-            b"x\nx\nx\ny\nz\n",
-            b"x\nx\ny\nz\n",
-            b"x\nx\nx\ny\nZ\n"
-        ));
-        // Empty base rejected conservatively.
-        assert!(!disjoint_text_edits(b"", b"a\n", b"b\n"));
     }
 }

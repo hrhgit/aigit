@@ -166,6 +166,37 @@ fn run_case(case: &Case, no_lib: bool) -> (i64, usize) {
         &c_base,
         &format!("v1\n\nAigit-Change: {change}\n"),
     );
+    let pub_run = lab.request(serde_json::json!({
+        "op": "publish",
+        "change": change,
+        "commit": v_commit,
+        "base": c_base,
+        "title": "v1",
+    }));
+    if pub_run.code != 0 {
+        // `publish` rejects submodule (`160000`) edits; seed `versions` directly
+        // so `dropped` parity is still exercised on submodule trees.
+        assert_eq!(
+            pub_run.json["error"].as_str(),
+            Some("submodule"),
+            "{}: unexpected publish error: {}",
+            case.name,
+            pub_run.out
+        );
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO changes(id, title, name, state, created)
+             VALUES(?1, 'v1', 'aigit', 'open', 1)",
+            [change],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR IGNORE INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created)
+             VALUES(?1, ?2, 1, ?3, ?4, 'aigit', 'aigit@example.com', 'v1', '[]', 1)",
+            rusqlite::params![v_commit, change, t_land, c_base],
+        )
+        .unwrap();
+    }
     let c_land = commit_tree(
         &lab,
         &repo,
