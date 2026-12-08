@@ -2,7 +2,9 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::queue;
-use crate::store::{Store, column, event, failpoint, mark_stale, meta_get, now, one, parsed, rows};
+use crate::store::{
+    Store, column, event, failpoint, mark_stale, meta_get, now, one, parsed, rows, test_pause,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
 
@@ -540,6 +542,7 @@ pub fn events(
     }
     let mut next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
     if !exclude.is_empty() && (list.len() as i64) < capped {
+        test_pause("events_exclude_after_select");
         let max_seq: i64 = store.db.query_row(
             "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
             params![since, upto],

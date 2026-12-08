@@ -97,7 +97,7 @@ fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
     db.execute_batch(
         "DROP TABLE requests;
         CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);
-        PRAGMA user_version=0;",
+        PRAGMA user_version=1100204805;",
     )
     .unwrap();
     db.execute("INSERT INTO requests VALUES('old', '{}', ?1)", [unix_now()])
@@ -519,4 +519,93 @@ fn events_exclude_prevents_main_advanced_starvation_in_report() {
         }))
         .json;
     assert_eq!(direct["next"], tail_seq, "{direct}");
+}
+
+// publish::events 带 exclude 在并发写入下共用同一读快照，游标 next 不会越过并发事件。
+#[test]
+fn events_exclude_uses_one_snapshot_and_does_not_skip_concurrent_events() {
+    let lab = Lab::new("events-exclude-snap");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "mine");
+    lab.quiet(&w, &["publish"]);
+    let change = lab.change(&w);
+
+    // Seed a trailing excluded event so query 2 advances `next` past it.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute(
+        "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'main_advanced', NULL, '{}')",
+        [unix_now()],
+    )
+    .unwrap();
+    let before_seq = db.last_insert_rowid();
+    drop(db);
+
+    let gate = lab.root.join("events-snap-gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("events_exclude_after_select={}", gate.display());
+    let req = json!({
+        "op": "events",
+        "since": 0,
+        "change": change,
+        "limit": 50,
+        "exclude": ["main_advanced"],
+    })
+    .to_string();
+
+    let (first_res, concurrent_seq) = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["request"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                Some(&req),
+            )
+        });
+        lab.wait_until("reader paused between selects", || {
+            gate.join("reached").exists() || reader.is_finished()
+        });
+        assert!(gate.join("reached").exists(), "pause point must be hit");
+
+        // Another writer commits a non-excluded event while reader is between query 1 and query 2.
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.execute(
+            "INSERT INTO events(time, kind, change_id, data) VALUES(?1, 'conflict_found', ?2, '{\"paths\":[\"f.txt\"]}')",
+            rusqlite::params![unix_now(), &change],
+        )
+        .unwrap();
+        let concurrent_seq = db.last_insert_rowid();
+        drop(db);
+
+        std::fs::write(gate.join("go"), "").unwrap();
+        (reader.join().unwrap(), concurrent_seq)
+    });
+
+    assert_eq!(first_res.code, 0, "{} {}", first_res.out, first_res.err);
+    assert!(concurrent_seq > before_seq);
+    let next = first_res.json["next"].as_i64().unwrap();
+    assert_eq!(
+        next, before_seq,
+        "next must not jump past concurrent event {concurrent_seq}: {}",
+        first_res.out
+    );
+
+    // Next poll from `next` must observe the concurrent event.
+    let follow = lab
+        .request(json!({
+            "op": "events",
+            "since": next,
+            "change": change,
+            "limit": 50,
+            "exclude": ["main_advanced"],
+        }))
+        .json;
+    let evs = follow["events"].as_array().unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| e["seq"] == concurrent_seq && e["kind"] == "conflict_found"),
+        "concurrent event was lost: {follow}"
+    );
 }
