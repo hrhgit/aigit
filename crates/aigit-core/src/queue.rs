@@ -98,8 +98,6 @@ pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
 /// does not change which version this entry lands.
 pub fn enqueue(store: &Store, change: &str, version: &str, message: &str) -> Result<Value> {
     store.reconcile()?;
-    let initiator = names::local_who(store, &store.git)?;
-    let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         let owner: Option<String> = one(db, "SELECT change_id FROM versions WHERE commit_sha=?1", [version])?;
         if owner.as_deref() != Some(change) {
