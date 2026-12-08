@@ -601,18 +601,25 @@ pub fn spread_paid(store: &Store, token: Option<&str>) -> Result<()> {
     })
 }
 
-/// Bring main into one work directory. `None`: a command is running there.
+/// Bring main into one work directory. `None`: a command or a concurrent git
+/// ref/index update is busy there (`spread` retries within `PATIENCE`).
+/// Non-transient errors are recorded in that directory's own `catch_up_error`
+/// state instead of leaking onto the current command's stderr.
 fn carry(store: &Store, dir: &Path) -> Option<bool> {
-    let brought = match WorkDir::open_if_free(store, dir) {
+    let mut wd = match WorkDir::open_if_free(store, dir) {
         Ok(None) => return None,
-        Ok(Some(mut wd)) => workdir::catch_up(store, &mut wd),
-        Err(e) => Err(e),
+        Ok(Some(wd)) => wd,
+        Err(_) => return Some(false),
     };
-    let said = |e: aigit_core::error::Error| {
-        eprintln!("aigit: 没能把主干并进 {}：{}", dir.display(), e.message);
-        false
-    };
-    Some(brought.unwrap_or_else(said))
+    match workdir::catch_up(store, &mut wd) {
+        Ok(brought) => Some(brought),
+        Err(e) if e.code == "busy" => None,
+        Err(e) => {
+            wd.state.catch_up_error = Some(e.message);
+            let _ = wd.save();
+            Some(false)
+        }
+    }
 }
 
 /// Our side, the work directories: bring main into those nobody is at work

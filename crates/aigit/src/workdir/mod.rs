@@ -199,7 +199,7 @@ impl WorkDir {
     pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
         let (root, gitdir) = WorkDir::find(store, start)?;
         let lock = lock_file(&gitdir.join(LOCK))?;
-        Ok(WorkDir::held(store, root, gitdir, lock))
+        Ok(WorkDir::held(store, root, gitdir, lock, false))
     }
 
     /// The same, unless someone is at work in that directory: a command is
@@ -222,7 +222,7 @@ impl WorkDir {
         if hold::held(&gitdir) {
             return Ok(None);
         }
-        Ok(Some(WorkDir::held(store, root, gitdir, lock)))
+        Ok(Some(WorkDir::held(store, root, gitdir, lock, true)))
     }
 
     /// The top of the work tree around `start`, and its git directory.
@@ -235,7 +235,7 @@ impl WorkDir {
         }
     }
 
-    fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File) -> WorkDir {
+    fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File, quiet: bool) -> WorkDir {
         let mut wd = WorkDir {
             git: store.git.at(&root),
             root,
@@ -247,7 +247,7 @@ impl WorkDir {
             at: RefCell::new(None),
             ident: OnceCell::new(),
         };
-        wd.load(store);
+        wd.load(store, quiet);
         wd
     }
 
@@ -289,7 +289,7 @@ impl WorkDir {
     pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
         self.lock = Some(lock_file(&self.gitdir.join(LOCK))?);
         self.waiting = None;
-        self.load(store);
+        self.load(store, false);
         self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
     }

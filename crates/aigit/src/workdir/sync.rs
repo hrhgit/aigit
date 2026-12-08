@@ -382,7 +382,12 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     // git's index first, HEAD second, as when main is merged in: stopped in
     // between, running this again finishes it.
     wd.git.run(&["read-tree", "--reset", &main_tree])?;
-    wd.move_head(branch.as_deref(), &main, &head)?;
+    if !wd.move_head(branch.as_deref(), &main, &head)? {
+        return err(
+            "busy",
+            "这个目录的 HEAD 在放弃期间被别的 git 操作改了，再试一次",
+        );
+    }
     crate::mirror::note_branch_moved(store, branch.as_deref(), &main)?;
     let change = wd.state.change.clone();
     if let Some(change) = &change {
@@ -390,6 +395,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     }
     wd.forget();
     wd.state.last_landed = None;
+    wd.state.catch_up_error = None;
     wd.state.merging = None;
     wd.state.unresolved.clear();
     wd.save()?;

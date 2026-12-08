@@ -3,7 +3,7 @@ use super::WorkDir;
 use super::paths::{files_below, has_markers, test_edit};
 use super::state::{Merging, STATE};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{MAIN, Store, failpoint, now};
+use aigit_core::store::{MAIN, Store, failpoint, now, test_pause};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -362,20 +362,43 @@ impl WorkDir {
 
     /// Git moves it: it reads where the branch is while it holds the lock
     /// (see `Git::update_ref`), and writes the line kept of the move.
-    pub(super) fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<()> {
+    /// Returns `Ok(false)` when a concurrent git operation moved the ref or
+    /// held its lock (caller retries against the new HEAD).
+    pub(super) fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<bool> {
         if to == from {
-            return Ok(());
+            return Ok(true);
         }
         let note = "aigit sync";
-        match branch {
-            Some(b) => self.git.run(&["update-ref", "-m", note, b, to, from])?,
-            None => self
-                .git
-                .run(&["update-ref", "--no-deref", "-m", note, "HEAD", to, from])?,
-        };
-        self.at
-            .replace(Some((to.to_string(), branch.map(str::to_string))));
-        Ok(())
+        let target = branch.unwrap_or("HEAD");
+        let out = self.git.exec(
+            &["update-ref", "--no-deref", "-m", note, target, to, from],
+            &[],
+            None,
+        )?;
+        if out.code == 0 {
+            self.at
+                .replace(Some((to.to_string(), branch.map(str::to_string))));
+            return Ok(true);
+        }
+        self.at.replace(None);
+        let moved = self.head().ok().as_deref() != Some(from);
+        let locked =
+            out.stderr.contains("cannot lock ref") || out.stderr.contains("Unable to create");
+        if moved || locked {
+            return Ok(false);
+        }
+        err("git", format!("git update-ref 失败：{}", out.stderr.trim()))
+    }
+
+    fn reset_index(&self, tree: &str) -> Result<bool> {
+        let out = self.git.exec(&["read-tree", "--reset", tree], &[], None)?;
+        if out.code == 0 {
+            return Ok(true);
+        }
+        if out.stderr.contains("index.lock") || out.stderr.contains("Unable to create") {
+            return Ok(false);
+        }
+        err("git", format!("git read-tree 失败：{}", out.stderr.trim()))
     }
 
     /// The files contain `main` now; HEAD is yet to say so (`finalize`).
@@ -403,65 +426,79 @@ impl WorkDir {
         if !self.state.unresolved.is_empty() {
             return Ok(());
         }
-        // HEAD and git's index are about to be moved. Ask where HEAD is now,
-        // not where it was when this command first looked: someone may have
-        // switched branches here since.
-        self.at.replace(None);
-        let head = self.head()?;
-        if !store.git.is_ancestor(&m.head, &head)? {
-            self.state.merging = None;
-            return self.save();
-        }
-        let main = m.main;
-        let branch = self.branch()?;
-        // Where the two histories meet says which of them contains the other.
-        let fork = store.git.merge_base(&head, &main)?;
-        if fork.as_deref() == Some(main.as_str()) {
-            // HEAD already contains that commit: an earlier run moved HEAD
-            // and died before it could clear the record.
-            if note_main_branch && head == main {
-                crate::mirror::note_branch_moved(store, branch.as_deref(), &head)?;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // HEAD and git's index are about to be moved. Ask where HEAD is now,
+            // not where it was when this command first looked: someone may have
+            // committed or switched branches here since.
+            self.at.replace(None);
+            let head = self.head()?;
+            if !store.git.is_ancestor(&m.head, &head)? {
+                self.state.merging = None;
+                return self.save();
+            }
+            let main = &m.main;
+            let branch = self.branch()?;
+            // Where the two histories meet says which of them contains the other.
+            let fork = store.git.merge_base(&head, main)?;
+            if fork.as_deref() == Some(main.as_str()) {
+                // HEAD already contains that commit: an earlier run moved HEAD
+                // and died before it could clear the record.
+                if note_main_branch && head == *main {
+                    crate::mirror::note_branch_moved(store, branch.as_deref(), &head)?;
+                }
+                self.state.merging = None;
+                return self.save();
+            }
+            let new_head = if fork.as_deref() == Some(head.as_str()) {
+                main.clone()
+            } else {
+                // The directory has commits of its own: join them with main. What
+                // was committed stays committed, what was not stays uncommitted.
+                let fork = fork
+                    .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
+                let (fork, ours, theirs) = (
+                    store.git.tree_of(&fork)?,
+                    store.git.tree_of(&head)?,
+                    store.git.tree_of(main)?,
+                );
+                let committed = store.merge3(&fork, &ours, &theirs)?;
+                let joined = if committed.clean() {
+                    committed.tree
+                } else {
+                    tree.to_string()
+                };
+                let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
+                store
+                    .git
+                    .commit_tree(&joined, &[&head, main], &message, &self.ident(), now())?
+            };
+            // git's index first, HEAD second. Stopped in between, the record is
+            // still there and the next run does both again. The other order could
+            // leave an index that describes the old HEAD under the new one.
+            let new_tree = store.git.tree_of(&new_head)?;
+            if store.git.tree_of(&head)? != new_tree && !self.reset_index(&new_tree)? {
+                continue;
+            }
+            failpoint("merge_index");
+            if attempt == 0 {
+                test_pause("finalize_move_head");
+            }
+            if !self.move_head(branch.as_deref(), &new_head, &head)? {
+                continue;
+            }
+            failpoint("merge_head");
+            if note_main_branch {
+                crate::mirror::note_branch_moved(store, branch.as_deref(), &new_head)?;
             }
             self.state.merging = None;
             return self.save();
         }
-        let new_head = if fork.as_deref() == Some(head.as_str()) {
-            main.clone()
-        } else {
-            // The directory has commits of its own: join them with main. What
-            // was committed stays committed, what was not stays uncommitted.
-            let fork =
-                fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
-            let (fork, ours, theirs) = (
-                store.git.tree_of(&fork)?,
-                store.git.tree_of(&head)?,
-                store.git.tree_of(&main)?,
-            );
-            let committed = store.merge3(&fork, &ours, &theirs)?;
-            let joined = if committed.clean() {
-                committed.tree
-            } else {
-                tree.to_string()
-            };
-            let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
-            store
-                .git
-                .commit_tree(&joined, &[&head, &main], &message, &self.ident(), now())?
-        };
-        // git's index first, HEAD second. Stopped in between, the record is
-        // still there and the next run does both again. The other order could
-        // leave an index that describes the old HEAD under the new one.
-        let new_tree = store.git.tree_of(&new_head)?;
-        if store.git.tree_of(&head)? != new_tree {
-            self.git.run(&["read-tree", "--reset", &new_tree])?; // keeps the stat cache of unchanged files
-        }
-        failpoint("merge_index");
-        self.move_head(branch.as_deref(), &new_head, &head)?;
-        failpoint("merge_head");
-        if note_main_branch {
-            crate::mirror::note_branch_moved(store, branch.as_deref(), &new_head)?;
-        }
-        self.state.merging = None;
-        self.save()
+        err(
+            "busy",
+            "这个目录里有别的 git 操作正在更新引用或索引，稍后再试",
+        )
     }
 }

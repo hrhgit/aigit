@@ -47,6 +47,10 @@ pub struct State {
     /// main, kept until the next `status` or `sync` shows it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_landed: Option<LastLanded>,
+    /// Last error from automatic catch-up (`spread`), kept in this directory's
+    /// own state rather than leaking into another command's stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -138,17 +142,17 @@ impl WorkDir {
         self.save()
     }
 
-    pub(super) fn load(&mut self, store: &Store) {
+    pub(super) fn load(&mut self, store: &Store, quiet: bool) {
         let read = fs::read_to_string(self.gitdir.join(STATE));
         match read.map(|text| serde_json::from_str::<State>(&text)) {
             Ok(Ok(state)) => self.state = state,
             // None yet: a directory new to us, or one that lost it.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.state = State::default(),
-            Err(e) => self.mend(store, &e.to_string()),
-            Ok(Err(e)) => self.mend(store, &e.to_string()),
+            Err(e) => self.mend(store, &e.to_string(), quiet),
+            Ok(Err(e)) => self.mend(store, &e.to_string(), quiet),
         }
         if self.state.change.is_none() {
-            self.worked_here(store);
+            self.worked_here(store, quiet);
         }
     }
 
@@ -157,14 +161,16 @@ impl WorkDir {
     /// nothing remembered: the change worked on here is found again by
     /// `worked_here`, and the rest is worked out again as for a directory that
     /// never noted its last version (`recall`, then `adopt`).
-    fn mend(&mut self, store: &Store, why: &str) {
+    fn mend(&mut self, store: &Store, why: &str, quiet: bool) {
         let path = self.gitdir.join(STATE);
         let kept = self.gitdir.join(format!("{STATE}.bad"));
         let _ = fs::rename(&path, &kept);
         self.state = State::default();
         self.state.cursor = cursor_now(store);
-        let (path, kept) = (path.display(), kept.display());
-        eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
+        if !quiet {
+            let (path, kept) = (path.display(), kept.display());
+            eprintln!("aigit: 读不了 {path}（{why}），原文件改名留在 {kept}");
+        }
         let _ = self.save();
     }
 
@@ -172,7 +178,7 @@ impl WorkDir {
     /// put back to an older copy), while the center's `origins` notes this
     /// very directory (its id) as where an open change that was never closed
     /// is published from: that is the change worked on here.
-    fn worked_here(&mut self, store: &Store) {
+    fn worked_here(&mut self, store: &Store, quiet: bool) {
         let Some(me) = dir_id(&self.gitdir) else {
             return; // nothing was ever published from here
         };
@@ -181,7 +187,9 @@ impl WorkDir {
         let [change] = open.as_slice() else {
             return;
         };
-        eprintln!("aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {change}：接着做");
+        if !quiet {
+            eprintln!("aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {change}：接着做");
+        }
         self.state.change = Some(change.clone());
         if self.state.cursor == 0 {
             self.state.cursor = cursor_now(store);

@@ -299,6 +299,11 @@ pub(crate) fn work_text(r: &Value) -> String {
             "aigit.followCommand 被叫去把主干 {to} 并进这个目录，还没核对它做没做完：下一条 sync 或 publish 核对。"
         ));
     }
+    if let Some(why) = r["catch_up_error"].as_str() {
+        lines.push(format!(
+            "上次自动跟主干没成功：{why}。运行 aigit sync 可以再试。"
+        ));
+    }
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if !unresolved.is_empty() {
         lines.push(format!(

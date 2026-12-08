@@ -46,6 +46,9 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
         return Ok(false);
     };
     if main_now == base {
+        if wd.state.catch_up_error.take().is_some() {
+            wd.save()?;
+        }
         close_at_main(store, wd, &main_now)?;
         return Ok(false);
     }
@@ -141,6 +144,7 @@ impl WorkDir {
         note_main_branch: bool,
     ) -> Result<()> {
         self.state.caught_up_from.get_or_insert(base.to_string());
+        self.state.catch_up_error = None;
         self.save()?;
         test_pause("catch_up_before_finalize");
         self.finalize_with(store, merged, note_main_branch)?;
@@ -196,6 +200,12 @@ pub(super) fn report_with(
     if noted {
         wd.state.caught_up_from = None;
     }
+    if (read || (base == main && wd.state.merging.is_none()))
+        && wd.state.catch_up_error.take().is_some()
+    {
+        noted = true;
+    }
+    let catch_up_error = wd.state.catch_up_error.clone();
     let last_landed = if change.is_some() {
         if wd.state.last_landed.take().is_some() {
             noted = true;
@@ -279,6 +289,7 @@ pub(super) fn report_with(
             "behind": base != main,
             "merged": out.merged,
             "caught_up_from": caught_up_from,
+            "catch_up_error": catch_up_error,
             // A program asked to bring this main in (`aigit.followCommand`)
             // that nobody has yet looked at the files after.
             "following": wd.state.following.as_ref().map(|f| f.main.clone()),
