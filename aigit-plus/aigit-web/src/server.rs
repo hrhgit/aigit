@@ -8,12 +8,10 @@ use crate::config::Config;
 use crate::fetch::Source;
 use crate::http::{self, Request};
 use crate::hub::Hub;
-use crate::{Error, Result, err, platform};
+use crate::{Error, Result, act, err, guard, platform};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
-use std::collections::hash_map::RandomState;
 use std::fs::{File, TryLockError};
-use std::hash::BuildHasher;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +28,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const INDEX: &str = include_str!("page/index.html");
 const CSS: &str = include_str!("page/app.css");
 const JS: &str = include_str!("page/app.js");
+const ACT_JS: &str = include_str!("page/act.js");
 
 /// 服务在数据目录下的几个文件。
 pub struct Paths {
@@ -79,12 +78,6 @@ impl Paths {
     }
 }
 
-fn random_hex() -> String {
-    let a = RandomState::new().hash_one(std::process::id());
-    let b = RandomState::new().hash_one(Instant::now());
-    format!("{a:016x}{b:016x}")
-}
-
 fn addr_of(info: &Value) -> Option<SocketAddr> {
     info["addr"].as_str()?.parse().ok()
 }
@@ -115,7 +108,7 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     Config::load(git)?; // 配置写错了当场说，不等后台的服务说
     std::fs::create_dir_all(&paths.dir)?;
     let _ = std::fs::remove_file(&paths.failed);
-    let nonce = random_hex();
+    let nonce = crate::guard::new_token()?;
     let cwd = workdir(git, start);
     let cwd_text = cwd.to_string_lossy().into_owned();
     let aigit = aigit_plugin_kit::aigit::exe();
@@ -290,7 +283,7 @@ fn serve_inner(git: &Git, cwd: &Path, nonce: &str, paths: &Paths) -> Result<()> 
         landings: config.landings,
     };
     let (hub, cache) = Hub::new(source, config.refresh)?;
-    let token = random_hex();
+    let token = crate::guard::new_token()?;
     let info = json!({
         "nonce": nonce, "pid": std::process::id(), "addr": addr.to_string(),
         "url": format!("http://{addr}/"), "token": token, "started": crate::now(),
@@ -347,8 +340,37 @@ fn handle(hub: &Hub, mut stream: TcpStream, token: &str) -> std::io::Result<()> 
             &mut stream,
             200,
             "text/html; charset=utf-8",
-            INDEX.as_bytes(),
+            INDEX.replace("{{TOKEN}}", token).as_bytes(),
         ),
+        ("GET", "/act.js") => http::respond(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            ACT_JS.as_bytes(),
+        ),
+        ("POST", "/api/do") => {
+            let (code, body) = match guard::check_action(&req, token) {
+                Ok(()) => {
+                    let (code, body) = act::run(hub.source(), &req.body);
+                    eprintln!(
+                        "aigit-web：网页上动手 {}：{}",
+                        body["command"].as_str().unwrap_or("?"),
+                        if body["ok"] == true {
+                            "成了"
+                        } else {
+                            "没成"
+                        }
+                    );
+                    hub.poke(); // 不等事件，马上重看一遍
+                    (code, body)
+                }
+                Err((error, message)) => {
+                    let body = json!({"ok": false, "error": error, "message": message});
+                    (403, body)
+                }
+            };
+            http::respond(&mut stream, code, json_type, body.to_string().as_bytes())
+        }
         ("GET", "/app.css") => {
             http::respond(&mut stream, 200, "text/css; charset=utf-8", CSS.as_bytes())
         }
@@ -373,7 +395,7 @@ fn handle(hub: &Hub, mut stream: TcpStream, token: &str) -> std::io::Result<()> 
             hub.poke();
             http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")
         }
-        ("POST", "/api/stop") if req.header("x-aigit-web-token") == Some(token) => {
+        ("POST", "/api/stop") if req.header(guard::TOKEN_HEADER) == Some(token) => {
             http::respond(&mut stream, 200, json_type, b"{\"ok\":true}")?;
             eprintln!("aigit-web：叫停了");
             std::process::exit(0);
@@ -386,8 +408,8 @@ fn handle(hub: &Hub, mut stream: TcpStream, token: &str) -> std::io::Result<()> 
         ),
         (
             _,
-            "/" | "/app.css" | "/app.js" | "/api/state" | "/api/health" | "/api/stream"
-            | "/api/poke",
+            "/" | "/app.css" | "/app.js" | "/act.js" | "/api/state" | "/api/health" | "/api/stream"
+            | "/api/poke" | "/api/do",
         ) => http::respond(
             &mut stream,
             405,

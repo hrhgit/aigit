@@ -81,6 +81,11 @@ impl Hub {
         state
     }
 
+    /// 在哪里、怎么跑命令：动手的接口也用它。
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
     /// 现在的总览。
     pub fn state(&self) -> Arc<String> {
         self.lock().state.clone()

@@ -47,4 +47,4 @@
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
 | `upstream.md` | `aigit-upstream`：几台机器、几个人共用一个主干（第一版已做） |
-| `web.md` | `aigit-web`：网页总览，多机同步的前端（第一版只看不动手，已做；第二版还没做） |
+| `web.md` | `aigit-web`：网页总览，多机同步的前端（第一版只看、第二版能动手，都已做） |

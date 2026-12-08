@@ -23,9 +23,9 @@ pub fn aigit_bin() -> &'static Path {
         if !exe.is_file() {
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let ok = Command::new(cargo)
-                .args(["build", "--bin", "aigit"])
+                .args(["build", "-p", "aigit", "--bin", "aigit"])
                 .status()
-                .expect("cargo build --bin aigit");
+                .expect("cargo build -p aigit --bin aigit");
             assert!(ok.success(), "cargo build --bin aigit failed");
         }
         exe

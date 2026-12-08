@@ -69,3 +69,17 @@ h3 { font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600;
 @keyframes flash { from { background: color-mix(in srgb, var(--accent) 25%, transparent); } to { background: transparent; } }
 footer { padding: 4px 16px 16px; font-size: 12px; }
 a { color: var(--accent); }
+button { font: inherit; font-size: 12px; color: var(--fg); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 1px 8px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.danger { background: var(--bad); color: #fff; border-color: var(--bad); }
+.acts { margin-top: 3px; display: flex; gap: 4px; }
+dialog { background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; max-width: 560px; width: 90%; }
+dialog::backdrop { background: rgb(0 0 0 / 40%); }
+dialog h2 { font-size: 14px; margin: 0 0 8px; }
+dialog p { margin: 6px 0; }
+dialog textarea, dialog input[type=text] { width: 100%; font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+dialog .warn { color: var(--bad); font-weight: 600; }
+dialog .buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+#acts pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-all; font-size: 11px; color: var(--muted); }

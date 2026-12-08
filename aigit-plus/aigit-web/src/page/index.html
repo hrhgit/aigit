@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="aigit-web-token" content="{{TOKEN}}">
 <title>aigit 总览</title>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -37,12 +38,27 @@
     <h2>要人决定的事</h2>
     <div class="body" id="decisions"></div>
   </section>
+  <section id="sec-acts" class="card wide" hidden>
+    <h2>网页上动手的记录</h2>
+    <div class="body" id="acts"></div>
+  </section>
   <section id="sec-events" class="card wide">
     <h2>刚发生的事</h2>
     <div class="body" id="events"></div>
   </section>
 </main>
 <footer class="muted" id="footer"></footer>
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <div id="confirm-body"></div>
+    <div class="buttons">
+      <button value="cancel" type="submit">算了</button>
+      <button value="ok" type="submit" id="confirm-ok" class="primary"></button>
+    </div>
+  </form>
+</dialog>
 <script src="/app.js"></script>
+<script src="/act.js"></script>
 </body>
 </html>

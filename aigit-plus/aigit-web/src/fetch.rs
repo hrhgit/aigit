@@ -4,7 +4,7 @@ use aigit_plugin_kit::git::{Git, MAIN_REF};
 use aigit_plugin_kit::platform::on_path;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -73,37 +73,79 @@ impl Cache {
 
 /// 跑一条 aigit（`args` 后面自己加 `--json`），最多等 `timeout`。
 pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration) -> Fetched {
+    let ran = run_aigit(cwd, args, None, timeout)?;
+    if ran.ok && ran.value.is_object() && ran.value["ok"] != false {
+        return Ok(ran.value);
+    }
+    Err(format!("{}：{}", ran.what, ran.message()))
+}
+
+/// 一条 aigit 命令跑完的样子：退出码是不是 0、读成的 JSON（不是 JSON 是 `null`）、标准错误。
+pub struct Ran {
+    pub what: String,
+    pub ok: bool,
+    pub value: Value,
+    pub stderr: String,
+}
+
+impl Ran {
+    /// 没成时的那句话：命令自己的 `message`，没有就是标准错误。
+    pub fn message(&self) -> String {
+        if let Some(m) = self.value["message"].as_str() {
+            return m.to_string();
+        }
+        match self.stderr.trim() {
+            "" => "输出不是 JSON".to_string(),
+            err => err.to_string(),
+        }
+    }
+}
+
+/// 跑一条 aigit（`args` 后面自己加 `--json`），`input` 写进它的标准输入，最多等 `timeout`。
+/// 没能跑起来、超时是 `Err`；跑完了不管成没成都是 `Ok`。
+pub fn run_aigit(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Ran, String> {
     let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
     cmd.args(args).arg("--json").current_dir(cwd);
     for var in aigit_plugin_kit::git::LOCATION_VARS {
         cmd.env_remove(var);
     }
     let what = format!("aigit {}", args.join(" "));
-    let (ok, stdout, stderr) = run_timed(&mut cmd, timeout).map_err(|e| format!("{what}：{e}"))?;
-    let value: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
-    if ok && value.is_object() && value["ok"] != false {
-        return Ok(value);
-    }
-    let message = value["message"].as_str().map(str::to_string);
-    let message = message.unwrap_or_else(|| {
-        let err = String::from_utf8_lossy(&stderr).trim().to_string();
-        if err.is_empty() {
-            "输出不是 JSON".to_string()
-        } else {
-            err
-        }
-    });
-    Err(format!("{what}：{message}"))
+    let (ok, stdout, stderr) =
+        run_timed(&mut cmd, input, timeout).map_err(|e| format!("{what}：{e}"))?;
+    Ok(Ran {
+        what,
+        ok,
+        value: serde_json::from_slice(&stdout).unwrap_or(Value::Null),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
 /// 跑起来，最多等 `timeout`，过了就杀掉。退出码是不是 0、标准输出、标准错误。
-fn run_timed(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+fn run_timed(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("没能运行：{e}"))?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        // 请求很小，写得进管道；写完关上，它才知道读完了。
+        let _ = pipe.write_all(input);
+    }
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = vec![];

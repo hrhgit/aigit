@@ -137,6 +137,10 @@ pub fn local_host(host: Option<&str>) -> bool {
     )
 }
 
+/// 不让别的网页把这个页面嵌进去、骗人点上面的按钮。
+pub const NO_FRAMES: &str =
+    "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
+
 /// 写一个完整的回答，写完连接就不用了。
 pub fn respond(
     stream: &mut TcpStream,
@@ -146,7 +150,7 @@ pub fn respond(
 ) -> io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{NO_FRAMES}Connection: close\r\n\r\n",
         reason(status),
         body.len()
     );
@@ -174,17 +178,31 @@ pub fn call(
     headers: &[(&str, &str)],
     timeout: Duration,
 ) -> io::Result<(u16, String)> {
+    send(addr, method, path, headers, b"", timeout)
+}
+
+/// 和 `call` 一样，带一个请求体。`Host` 是 `127.0.0.1`。
+pub fn send(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> io::Result<(u16, String)> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
     );
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));

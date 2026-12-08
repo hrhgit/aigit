@@ -1,6 +1,6 @@
 # 网页总览（`aigit-web`）
 
-第一版（只看不动手）已做，在 `aigit-plus/aigit-web`；第二版（能动手）还没做。负责人 2026-12-07 定的：多机同步配一个网页前端，原来排在最后的“给人看的总览”一起做进去。
+第一版（只看不动手）和第二版（能动手）都已做，在 `aigit-plus/aigit-web`。负责人 2026-12-07 定的：多机同步配一个网页前端，原来排在最后的“给人看的总览”一起做进去。
 
 几台机器、几个人、几十个 agent 同时干活时，在某一台机器上敲命令看不全，也不好盯。网页把整个仓库的情况摆在一页上，有变化马上刷新。
 
@@ -29,7 +29,7 @@
 ## 先后
 
 1. 第一版只看不动手（已做）。
-2. 第二版能动手：落地、重试、撤回、给某个目录挂一句话。都调现有的命令，网页不另开后门。
+2. 第二版能动手：落地、重试、取消、撤回、给某个目录挂一句话（已做）。都调现有的命令，网页不另开后门。
 
 原来排在多机同步之后。第一版先做了：统一的 `alarms`、`held` 和名字三段有就用，没有就退回旧字段，那一块写“没有数据”。
 
@@ -40,6 +40,8 @@
 3. 服务停掉再起来：页面重连后补上中间的变化，不丢不重。
 4. 一个插件没装：页面上那一块不显示，别的照常。
 5. 第二版：网页上点落地，和命令行 `aigit land` 结果一样。
+
+第 5 条和动手的别的测试在 `aigit-plus/aigit-web/tests/act.rs`（默认级）：在两个一样的仓库里各落地一次，一个用 `aigit land`、一个从网页，主干的树、落地提交的标题、落地次数、内核记下的事件都一样。
 
 第一版的测试在 `aigit-plus/aigit-web/tests/web.rs`（默认级）：1 用一台机器上三个目录、经请求接口记进来的一个别的机器上的改动；2、4 用假的插件（改它的 `status` 输出）；3 停掉服务时记几个版本，重连后补上的序号正好是中间那些。第 1 条“两台机器”的真场景等 `aigit-upstream` 做了再补。
 
@@ -84,11 +86,13 @@
 | `GET /api/health` | `pid`、`seq`、`clients` |
 | `POST /api/poke` | 叫服务去读新事件（`on-event` 用） |
 | `POST /api/stop` | 退出；要带 `server.json` 里的口令 |
+| `POST /api/do` | 动手，见“第二版怎么做的” |
 
 `/api/state` 的字段固定，只加不改：
 
 - `seq`：总览看到第几个事件；`time`；`repo`。
 - `machines`：每台机器 `machine`（机器号，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分。
+- 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（有报警、和主干冲突或落地被挡过）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲看 `aigit agent status` 的 `idle`，旧版没有时看最近一次 hook 是不是在 2 分钟内。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中，没装是 `null`。
 - `main`：`commit`、`queue`（排队的请求）、`landings`（主干第一父提交线上最近的提交，带 `change`、`who`、`note` 和从说明里认出的 `tests`）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`unknown`，`failures` 里的 `culprit_landing` 对上落地的改动，改动还开着就是 `fixer`），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
@@ -100,6 +104,42 @@
 
 ### 还没做
 
-- 第二版的动手。
 - 开到网络上要的令牌。
 - 插件状态变了的事件出口（见上面“为什么还要隔一阵重看”）。
+
+## 第二版怎么做的
+
+### 一个动手的接口
+
+`POST /api/do`，请求体 `{"op": …}`，一套规则：只调现有的命令，命令的回答原样放在 `answer`。
+
+| `op` | 要的字段 | 跑的命令 |
+|---|---|---|
+| `land` | `change`，`version`（不给是最新一版） | `aigit request`，请求 `{"op":"enqueue","change","version","message":""}` |
+| `retry`、`cancel` | `entry` | `aigit queue retry <号>`、`aigit queue cancel <号>` |
+| `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
+| `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
+
+- 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
+- 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿问一次 `entry`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。
+- 挂话只挂本机 `aigit dirs` 列出的目录，别的机器上的目录显式拒绝。每句话一个新键，不顶掉之前挂的。没装 `aigit-agent` 时命令失败，原因照样给页面。
+- 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的请求最后的样子）、`pending`、`error`、`message`。落了、主干已有、hook 说要等算成；退回是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
+- 做完马上叫拿数据的线程重看一遍，不等事件。
+
+### 怎么防别的网页
+
+服务只听本机，可别的网页也能让浏览器往 `127.0.0.1` 发请求。只看的接口照旧只查 `Host`。`/api/do` 做任何事之前一条条查，哪条不对都回 403、什么也不做：
+
+1. `Host` 是本机的名字（防 DNS 重绑定）。
+2. 必须带 `Origin`，而且就是 `http://` 加上 `Host`。浏览器发 POST 一定带它；`ssh -L` 转发时两边一起变，照样对得上。
+3. 带了 `Sec-Fetch-Site` 的要是 `same-origin`。
+4. `Content-Type: application/json`，加口令头 `X-Aigit-Web-Token`：别的网站发这样的请求要先预检，服务不答应预检。
+5. 口令对得上。服务每次起来新生成一个（操作系统给的 128 位随机数），写进 `server.json`，放进发给页面的 HTML 的 `<meta>`。别的网站读不到这个页面，也就拿不到。`stop` 用的也是它。
+
+所有回答都带 `X-Frame-Options: DENY` 和 `frame-ancestors 'none'`，别的网页不能把总览嵌进去骗人点按钮。用 curl 动手要自己带上 `Origin` 和 `server.json` 里的口令：能读这个文件的人本来就有全部权限。
+
+### 页面上
+
+- 按钮在相关的那一行：目录那行“落地”“挂一句话”（本机、装了 `aigit-agent`），排队的请求“重试”“取消”，最近的落地“撤回”。
+- 点了先弹确认框，说清会做什么：落地哪个改动的第几版、哪个目录、有没有冲突；撤回哪次落地。撤回回不去，要先勾上“我知道这一步回不去”才能点。
+- 结果列在“网页上动手的记录”里：成没成、跑的命令、`message`，命令的回答可以展开看原样。之后的变化随事件推来，不轮询。

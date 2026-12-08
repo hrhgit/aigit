@@ -61,11 +61,12 @@ function renderWho() {
       const gone = d.gone === true ? '<span class="chip warn">目录没了</span>' : "";
       const held = d.agent && d.agent.held ? `<span class="chip warn">话 ${d.agent.held}</span>` : "";
       const meta = d.change ? `<span class="muted">${d.versions} 版 · 落地 ${d.landed} 次 · ${ago(d.updated)}</span>` : "";
+      const acts = actButtons(m, d, withAgent);
       return `<tr>
         <td class="mono">${esc(d.dir || "?")}${d.branch ? `<div class="muted">${esc(d.branch)}</div>` : ""}</td>
         <td>${esc(d.who_text || "")}</td>
         ${withAgent ? `<td>${stCell}</td>` : ""}
-        <td>${ch} ${conf}${gone}${held}<div>${meta}</div></td>
+        <td>${ch} ${conf}${gone}${held}<div>${meta}</div>${acts}</td>
         <td class="files">${files(d.files, d.files_total)}</td></tr>`;
     }).join("");
     return `<div class="machine">${esc(label)}${m.local ? ' <span class="muted">（本机）</span>' : ""} <span class="muted">${m.dirs.length} 个目录</span></div>
@@ -73,6 +74,28 @@ function renderWho() {
   });
   setCount("who", withAgent ? `${busy} 个忙着` : "");
   return parts.join("");
+}
+
+// 这一行能做的事：落地页面上看到的这一版；本机、装了 aigit-agent 的目录可以挂一句话。
+function actButtons(m, d, withAgent) {
+  const b = [];
+  if (d.change && d.version) {
+    b.push(`<button class="act" data-act="land" data-change="${esc(d.change)}" data-version="${esc(d.version)}"
+      data-seq="${esc(d.version_seq)}" data-title="${esc(d.title || "")}" data-dir="${esc(d.dir || "")}"
+      data-conflicts="${esc(d.conflicts)}">落地</button>`);
+  }
+  if (m.local && withAgent && d.dir && d.gone !== true) {
+    b.push(`<button class="act" data-act="tell" data-dir="${esc(d.dir)}">挂一句话</button>`);
+  }
+  return b.length ? `<div class="acts">${b.join("")}</div>` : "";
+}
+
+function queueButtons(e) {
+  const at = `data-entry="${esc(e.entry)}" data-what="${esc(e.change ? (e.change.title || short(e.change.change)) : e.message || "")}"`;
+  const b = [];
+  if (e.state === "waiting") b.push(`<button class="act" data-act="retry" ${at}>重试</button>`);
+  if (e.state === "waiting" || e.state === "queued") b.push(`<button class="act" data-act="cancel" ${at}>取消</button>`);
+  return b.join("");
 }
 
 function renderConflicts() {
@@ -117,14 +140,15 @@ function renderMain() {
   else html += `<table>${m.queue.map((e) => `<tr><td class="mono">#${esc(e.entry)}</td>
       <td><span class="chip ${e.state === "waiting" ? "warn" : ""}">${esc(e.state)}</span></td>
       <td>${e.change ? who(e.change) : esc(e.message)}${e.detail ? `<div class="muted">${esc(typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail))}</div>` : ""}</td>
-      <td class="muted">${ago(e.enqueued)}</td></tr>`).join("")}</table>`;
+      <td class="muted">${ago(e.enqueued)}</td><td>${queueButtons(e)}</td></tr>`).join("")}</table>`;
   html += "<h3>最近的落地</h3>";
   if (m.landings === null || m.landings === undefined) html += NO_DATA;
   else if (!m.landings.length) html += NONE("主干上还没有提交");
   else html += `<table>${m.landings.map((l) => {
       const tests = l.tests === "pass" ? '<span class="chip ok">过</span>' : l.tests === "fail" ? '<span class="chip bad">坏</span>' : "";
       const by = l.change ? esc(l.who_text || l.author) : `<span class="muted">${esc(l.author)}（不是落地）</span>`;
-      return `<tr><td class="mono">${esc(short(l.commit))}</td><td>${tests}</td><td>${esc(l.subject)}<div class="muted">${by}</div></td><td class="muted">${ago(l.time)}</td></tr>`;
+      const undo = l.change ? `<button class="act" data-act="revert" data-landing="${esc(l.commit)}" data-subject="${esc(l.subject)}">撤回</button>` : "";
+      return `<tr><td class="mono">${esc(short(l.commit))}</td><td>${tests}</td><td>${esc(l.subject)}<div class="muted">${by}</div></td><td class="muted">${ago(l.time)}</td><td>${undo}</td></tr>`;
     }).join("")}</table>`;
   setCount("main", m.queue ? `排队 ${m.queue.length}` : "");
   return html;

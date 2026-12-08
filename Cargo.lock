@@ -139,6 +139,7 @@ version = "0.1.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
+ "getrandom",
  "serde_json",
 ]
 

@@ -1,0 +1,115 @@
+// 网页上动手：先在确认框里说清会做什么，确认了才发 POST /api/do（带上服务给页面的口令），
+// 命令的结果照原样列在“网页上动手的记录”里。之后的变化随事件推来，不轮询。
+"use strict";
+
+const TOKEN = document.querySelector('meta[name="aigit-web-token"]').content;
+const acts = [];
+let busy = false;
+
+// 每种动手：确认框的标题、说明、按钮字，和要发的请求。`ds` 是按钮上的 data-*。
+const PLANS = {
+  land: (ds) => ({
+    title: "落地这个改动",
+    body: `<p>把改动 <b>${esc(ds.title || short(ds.change))}</b> <span class="mono muted">${esc(short(ds.change))}</span>
+      的第 ${esc(ds.seq)} 版 <span class="mono">${esc(short(ds.version))}</span> 落到主干。</p>
+      <p class="muted">目录 <span class="mono">${esc(ds.dir)}</span>。和在那个目录里运行 <code>aigit land</code> 发的是同一个请求，
+      只是落的是页面上看到的这一版，不先记下目录里还没记的修改，也不动那个目录里的文件。</p>
+      ${ds.conflicts > 0 ? `<p class="warn">它和别的改动或主干有 ${esc(ds.conflicts)} 处冲突，和主干冲突的会被退回。</p>` : ""}`,
+    ok: "落地",
+    req: () => ({ op: "land", change: ds.change, version: ds.version }),
+  }),
+  retry: (ds) => ({
+    title: "重试排队的请求",
+    body: `<p>让第 ${esc(ds.entry)} 号请求（${esc(ds.what)}）重新问一遍落地前的 hook（<code>aigit queue retry ${esc(ds.entry)}</code>）。</p>`,
+    ok: "重试",
+    req: () => ({ op: "retry", entry: Number(ds.entry) }),
+  }),
+  cancel: (ds) => ({
+    title: "取消排队的请求",
+    body: `<p>取消第 ${esc(ds.entry)} 号请求（${esc(ds.what)}）（<code>aigit queue cancel ${esc(ds.entry)}</code>）。改动本身还开着，之后可以再落地。</p>`,
+    ok: "取消它",
+    req: () => ({ op: "cancel", entry: Number(ds.entry) }),
+  }),
+  revert: (ds) => ({
+    title: "撤回一次落地",
+    body: `<p>撤回落地 <span class="mono">${esc(short(ds.landing))}</span>「${esc(ds.subject)}」（<code>aigit revert ${esc(short(ds.landing))}</code>）。</p>
+      <p class="warn">主干上会加一个撤回提交，各个目录跟着主干把这次的内容退掉。这一步回不去：要恢复只能再落地一次。</p>
+      <p><label><input type="checkbox" id="sure"> 我知道这一步回不去</label></p>`,
+    ok: "撤回",
+    danger: true,
+    req: () => ({ op: "revert", landing: ds.landing }),
+  }),
+  tell: (ds) => ({
+    title: "给这个目录挂一句话",
+    body: `<p>挂在 <span class="mono">${esc(ds.dir)}</span> 上，由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>aigit agent tell</code>）。</p>
+      <p><textarea id="tell-text" rows="4" placeholder="要说的话"></textarea></p>
+      <p><label><input type="checkbox" id="tell-todo" checked> 要它办的事（不挂文件时这一轮做完时交）</label></p>
+      <p><input type="text" id="tell-paths" placeholder="挂在哪些文件上，空格隔开，从仓库顶层算（可以不填）"></p>`,
+    ok: "挂上",
+    req: () => {
+      const paths = $("tell-paths").value.split(/\s+/).filter(Boolean);
+      return { op: "tell", dir: ds.dir, text: $("tell-text").value, todo: $("tell-todo").checked, paths };
+    },
+  }),
+};
+
+function ask(plan) {
+  const dlg = $("confirm");
+  $("confirm-title").textContent = plan.title;
+  $("confirm-body").innerHTML = plan.body;
+  const ok = $("confirm-ok");
+  ok.textContent = plan.ok;
+  ok.className = plan.danger ? "danger" : "primary";
+  const sure = $("sure");
+  ok.disabled = !!sure;
+  if (sure) sure.onchange = () => { ok.disabled = !sure.checked; };
+  dlg.returnValue = "";
+  return new Promise((resolve) => {
+    dlg.onclose = () => resolve(dlg.returnValue === "ok" ? plan.req() : null);
+    dlg.showModal();
+  });
+}
+
+async function act(name, ds) {
+  if (busy) return;
+  const req = await ask(PLANS[name](ds));
+  if (!req) return;
+  busy = true;
+  document.body.classList.add("acting");
+  const row = { time: Date.now() / 1000, req, out: null };
+  acts.push(row);
+  renderActs();
+  try {
+    const r = await fetch("/api/do", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Aigit-Web-Token": TOKEN },
+      body: JSON.stringify(req),
+    });
+    row.out = await r.json().catch(() => ({ ok: false, error: "http", message: `服务回答 ${r.status}` }));
+  } catch (e) {
+    row.out = { ok: false, error: "network", message: `没连上服务：${e}` };
+  }
+  busy = false;
+  document.body.classList.remove("acting");
+  renderActs();
+}
+
+function renderActs() {
+  $("sec-acts").hidden = !acts.length;
+  $("acts").innerHTML = acts.slice().reverse().map((a) => {
+    const t = new Date(a.time * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+    const o = a.out;
+    const chip = !o ? '<span class="chip">在做…</span>'
+      : o.ok ? `<span class="chip ok">${o.pending ? "排上了" : "成了"}</span>`
+      : `<span class="chip bad">没成${o.error ? `：${esc(o.error)}` : ""}</span>`;
+    const raw = o ? JSON.stringify({ answer: o.answer, entry: o.entry }, null, 1) : "";
+    return `<div class="item"><span class="muted">${t}</span> ${chip} <code>${esc(o?.command || a.req.op)}</code>
+      ${o?.message ? `<div class="text">${esc(o.message)}</div>` : ""}
+      ${o && (o.answer || o.entry) ? `<details><summary class="muted">命令的回答</summary><pre>${esc(raw)}</pre></details>` : ""}</div>`;
+  }).join("");
+}
+
+document.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-act]");
+  if (b && PLANS[b.dataset.act]) act(b.dataset.act, { ...b.dataset });
+});

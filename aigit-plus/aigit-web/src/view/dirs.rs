@@ -70,7 +70,7 @@ pub fn build(ctx: &Ctx, dirs: Option<&Value>) -> (Value, Value) {
 fn dir_row(ctx: &Ctx, change: Option<&str>, dir: Value) -> Value {
     let mut row = json!({
         "dir": dir, "branch": null, "change": change, "title": null, "who": null, "who_text": null,
-        "files": [], "files_total": 0, "conflicts": 0, "versions": 0, "landed": 0, "updated": null,
+        "version": null, "version_seq": null, "files": [], "files_total": 0, "conflicts": 0, "versions": 0, "landed": 0, "updated": null,
         "gone": false, "agent": null, "state": null,
     });
     let Some(id) = change else {
@@ -87,6 +87,8 @@ fn dir_row(ctx: &Ctx, change: Option<&str>, dir: Value) -> Value {
     }
     if let Some(show) = ctx.show(id) {
         row["updated"] = show["version"]["created"].clone();
+        row["version"] = show["version"]["commit"].clone();
+        row["version_seq"] = show["version"]["seq"].clone();
         let commit = show["version"]["commit"].as_str().unwrap_or("");
         if let Some((files, total)) = ctx.raw.files.get(commit) {
             row["files"] = json!(files);

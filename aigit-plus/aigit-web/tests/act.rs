@@ -1,0 +1,307 @@
+//! 网页上动手：`docs/plus/web.md` 要测的第 5 条，口令和来源不对时拒绝，命令失败时页面拿到原因。
+
+mod common;
+
+use common::{Lab, Sse, get, get_json};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+const SOON: Duration = Duration::from_secs(10);
+const LONG: Duration = Duration::from_secs(150);
+
+/// 页面拿口令的办法：从发给它的 HTML 里读。
+fn page_token(addr: SocketAddr) -> String {
+    let (code, html) = get(addr, "/");
+    assert_eq!(code, 200);
+    let at = html
+        .find("name=\"aigit-web-token\" content=\"")
+        .expect("页面里有口令");
+    let rest = &html[at + "name=\"aigit-web-token\" content=\"".len()..];
+    rest[..rest.find('"').unwrap()].to_string()
+}
+
+/// 像页面那样发 `POST /api/do`。
+fn act(addr: SocketAddr, token: &str, body: &Value) -> (u16, Value) {
+    let headers = [
+        ("Origin", "http://127.0.0.1"),
+        ("Content-Type", "application/json"),
+        ("X-Aigit-Web-Token", token),
+    ];
+    act_with(addr, &headers, body)
+}
+
+fn act_with(addr: SocketAddr, headers: &[(&str, &str)], body: &Value) -> (u16, Value) {
+    let text = body.to_string();
+    let (code, out) =
+        aigit_web::http::send(addr, "POST", "/api/do", headers, text.as_bytes(), LONG).unwrap();
+    (code, serde_json::from_str(&out).unwrap_or(Value::Null))
+}
+
+fn main_tree(lab: &Lab) -> String {
+    lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main^{tree}"])
+}
+
+fn main_subject(lab: &Lab) -> String {
+    lab.git(
+        &lab.repo(),
+        &["log", "-1", "--format=%s", "refs/aigit/main"],
+    )
+}
+
+/// 目录 `a` 改了 `f.txt`、加了 `new.txt`，记下一版。给出改动号和那一版。
+fn one_change(lab: &Lab) -> (std::path::PathBuf, String, String) {
+    let a = lab.connect("a");
+    lab.write(&a, "f.txt", "from a\n");
+    lab.write(&a, "new.txt", "new\n");
+    let change = lab.publish(&a);
+    let shown = lab.aigit(&lab.repo(), &["show", &change]);
+    let version = shown["version"]["commit"].as_str().unwrap().to_string();
+    (a, change, version)
+}
+
+fn last_event(lab: &Lab) -> i64 {
+    lab.aigit(&lab.repo(), &["plugin", "ls"])["last_event"]
+        .as_i64()
+        .unwrap()
+}
+
+/// 要测的 5：网页上点落地，和命令行 `aigit land` 结果一样：主干的内容、落地提交的说明、
+/// 改动落地的次数、内核记下的事件，一样。页面随事件收到落地。
+#[test]
+fn landing_from_the_page_is_the_same_as_aigit_land() {
+    let by_cli = Lab::new("land-cli");
+    let (a, change, _) = one_change(&by_cli);
+    let (ok, r) = by_cli.try_aigit(&a, &["land"], None);
+    assert!(ok, "{r}");
+    let cli_kinds = kinds(&by_cli, &change);
+
+    let by_web = Lab::new("land-web");
+    let (_, change, version) = one_change(&by_web);
+    let addr = by_web.start();
+    let token = page_token(addr);
+    let mut sse = Sse::open(addr, None);
+    sse.until(SOON, |p| p.event == "state");
+    let (code, out) = act(
+        addr,
+        &token,
+        &json!({"op": "land", "change": change, "version": version}),
+    );
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["entry"]["state"], "landed", "{out}");
+    assert_eq!(
+        out["answer"]["op"],
+        Value::Null,
+        "answer 是命令的回答原样：{out}"
+    );
+    assert_eq!(out["answer"]["entry"], out["entry"]["entry"]);
+    let (_, landed) = sse.until(SOON, |p| p.event == "aigit" && p.data["kind"] == "landed");
+    assert!(landed.is_some(), "落地随事件推到页面");
+
+    assert_eq!(main_tree(&by_web), main_tree(&by_cli), "主干的内容一样");
+    assert_eq!(
+        main_subject(&by_web),
+        main_subject(&by_cli),
+        "落地提交的说明一样"
+    );
+    let landed_count = |lab: &Lab| {
+        lab.aigit(&lab.repo(), &["show", &change_of(lab)])["landed"]
+            .as_array()
+            .map(Vec::len)
+    };
+    assert_eq!(landed_count(&by_web), landed_count(&by_cli));
+    assert_eq!(kinds(&by_web, &change), cli_kinds, "内核记下的事件一样");
+}
+
+fn change_of(lab: &Lab) -> String {
+    let all = lab.aigit(&lab.repo(), &["ls", "--all"]);
+    all["changes"][0]["id"].as_str().unwrap().to_string()
+}
+
+/// 这个改动的事件种类，按顺序；只到落地为止（命令行 land 之后还会 sync 那个目录）。
+fn kinds(lab: &Lab, change: &str) -> Vec<String> {
+    let all = lab.aigit(&lab.repo(), &["events", "--since", "0"]);
+    let mut out = vec![];
+    for e in all["events"].as_array().unwrap() {
+        if e["change"] == change {
+            let kind = e["kind"].as_str().unwrap().to_string();
+            let done = kind == "landed";
+            out.push(kind);
+            if done {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 口令或来源不对时拒绝，什么都不做：主干不动、不排队、没有新事件。
+#[test]
+fn wrong_token_or_origin_is_refused_and_nothing_happens() {
+    let lab = Lab::new("guard");
+    let (_, change, version) = one_change(&lab);
+    let addr = lab.start();
+    let token = page_token(addr);
+    let (tree, seq) = (main_tree(&lab), last_event(&lab));
+    let body = json!({"op": "land", "change": change, "version": version});
+    let ct = ("Content-Type", "application/json");
+    let origin = ("Origin", "http://127.0.0.1");
+    let good = ("X-Aigit-Web-Token", token.as_str());
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("token", vec![origin, ct]),
+        ("token", vec![origin, ct, ("X-Aigit-Web-Token", "0123")]),
+        ("origin", vec![ct, good]),
+        ("origin", vec![("Origin", "http://evil.example"), ct, good]),
+        (
+            "origin",
+            vec![origin, ct, good, ("Sec-Fetch-Site", "cross-site")],
+        ),
+        (
+            "content_type",
+            vec![origin, ("Content-Type", "text/plain"), good],
+        ),
+    ];
+    for (want, headers) in cases {
+        let (code, out) = act_with(addr, &headers, &body);
+        assert_eq!(code, 403, "{headers:?}: {out}");
+        assert_eq!(out["error"], want, "{headers:?}: {out}");
+    }
+    // 别的网站借 DNS 重绑定来：Host 是它的域名。
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    use std::io::{Read, Write};
+    let text = body.to_string();
+    let raw = format!(
+        "POST /api/do HTTP/1.1\r\nHost: evil.example:7171\r\nOrigin: http://evil.example:7171\r\n\
+         Content-Type: application/json\r\nX-Aigit-Web-Token: {token}\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    );
+    stream.write_all(raw.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    // 动手的接口只收 POST；页面不让别的网页嵌进去。
+    assert_eq!(get(addr, "/api/do").0, 405);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(main_tree(&lab), tree, "主干没动");
+    assert_eq!(last_event(&lab), seq, "没有新事件");
+    let queue = get_json(addr, "/api/state")["main"]["queue"].clone();
+    assert_eq!(queue, json!([]), "没排队");
+    // 口令对了才做。
+    let (_, out) = act(addr, &token, &body);
+    assert_eq!(out["ok"], true, "{out}");
+    assert_ne!(main_tree(&lab), tree);
+}
+
+/// 命令失败时，页面拿到原因：落地被退回（和主干冲突）、命令自己报错、请求不对。撤回也走
+/// 同一个接口，成了主干退回原来的内容。
+#[test]
+fn when_a_command_fails_the_page_gets_the_reason() {
+    let lab = Lab::new("fail");
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    let tree = main_tree(&lab);
+    lab.write(&a, "f.txt", "from a\n");
+    let ca = lab.publish(&a);
+    lab.write(&b, "f.txt", "from b\n");
+    let cb = lab.publish(&b);
+    let addr = lab.start();
+    let token = page_token(addr);
+
+    let (_, out) = act(addr, &token, &json!({"op": "land", "change": ca}));
+    assert_eq!(out["ok"], true, "没给版本就落最新的一版：{out}");
+    let landing = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+    let (code, out) = act(addr, &token, &json!({"op": "land", "change": cb}));
+    assert_eq!(code, 200);
+    assert_eq!(out["ok"], false, "{out}");
+    assert_eq!(out["error"], "rejected");
+    assert_eq!(out["entry"]["reason"], "conflict", "{out}");
+    assert!(out["message"].as_str().unwrap().contains("冲突"), "{out}");
+
+    let (_, out) = act(addr, &token, &json!({"op": "retry", "entry": 999}));
+    assert_eq!(
+        (out["ok"].clone(), out["error"].clone()),
+        (json!(false), json!("not_found")),
+        "{out}"
+    );
+    assert!(
+        out["message"].as_str().unwrap().contains("999"),
+        "命令的原话：{out}"
+    );
+    assert_eq!(out["command"], "aigit queue retry 999");
+    let (_, out) = act(addr, &token, &json!({"op": "cancel", "entry": 999}));
+    assert_eq!(out["ok"], false, "{out}");
+
+    for bad in [
+        json!({"op": "land", "change": "--to=HEAD"}),
+        json!({"op": "explode"}),
+        json!({"op": "tell", "dir": "/nowhere", "text": "hi"}),
+        json!({"op": "tell", "dir": a.to_string_lossy(), "text": "  "}),
+    ] {
+        let (code, out) = act(addr, &token, &bad);
+        assert_eq!(code, 400, "{bad}: {out}");
+        assert_eq!(out["error"], "usage");
+        assert!(out["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    // 撤回落地：成了，主干的内容回到原来。
+    let (_, out) = act(addr, &token, &json!({"op": "revert", "landing": landing}));
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["entry"]["state"], "landed", "{out}");
+    assert_eq!(main_tree(&lab), tree);
+}
+
+/// 给某个目录挂一句话：调 `aigit -C <目录> agent tell`，每句话一个新键；没装 aigit-agent
+/// 时报出原因。
+#[test]
+fn a_note_for_a_dir_goes_through_agent_tell() {
+    let lab = Lab::new("tell");
+    let a = lab.connect("a");
+    let addr = lab.start();
+    let token = page_token(addr);
+    let body = json!({"op": "tell", "dir": a.to_string_lossy(), "text": "先别动 f.txt", "paths": ["f.txt"]});
+    let (_, out) = act(addr, &token, &body);
+    assert_eq!(out["ok"], false, "没装 aigit-agent：{out}");
+    assert!(
+        out["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{out}"
+    );
+
+    let log = fake_agent(&lab);
+    let (_, out) = act(addr, &token, &body);
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["answer"]["waiting"], true);
+    let args = std::fs::read_to_string(&log).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[0], "tell");
+    assert!(args.iter().any(|a| a.starts_with("--key=web-")), "{args:?}");
+    assert!(
+        args.contains(&"--todo") && args.contains(&"--path=f.txt"),
+        "{args:?}"
+    );
+    assert!(args.contains(&"--text=aigit-web：先别动 f.txt"), "{args:?}");
+    let cwd = std::fs::read_to_string(log.with_extension("cwd")).unwrap();
+    assert_eq!(
+        Path::new(cwd.trim()).canonicalize().unwrap(),
+        a.canonicalize().unwrap()
+    );
+}
+
+/// 一个假的 `aigit-agent`：`tell` 把参数和所在目录记下来，回答成了；`status` 说没装。
+fn fake_agent(lab: &Lab) -> std::path::PathBuf {
+    let log = lab.root.join("agent-args.txt");
+    let path = lab.root.join("bin").join("aigit-agent");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\ntell) printf '%s\\n' \"$@\" > '{log}'; pwd > '{cwd}'; \
+         echo '{{\"ok\":true,\"waiting\":true}}' ;;\n*) echo '{{\"ok\":true,\"installed\":false}}' ;;\nesac\n",
+        log = log.display(),
+        cwd = log.with_extension("cwd").display()
+    );
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    log
+}
