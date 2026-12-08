@@ -39,6 +39,24 @@ pub fn aigit_bin() -> &'static Path {
     })
 }
 
+/// The `aigit-readfs` binary next to `aigit-test`, built on demand.
+pub fn readfs_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = Path::new(AIGIT_TEST).parent().expect("bin dir");
+        let exe = dir.join(format!("aigit-readfs{}", std::env::consts::EXE_SUFFIX));
+        if !exe.is_file() {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["build", "-p", "aigit-readfs", "--bin", "aigit-readfs"])
+                .status()
+                .expect("spawn cargo build -p aigit-readfs");
+            assert!(status.success(), "cargo build -p aigit-readfs failed");
+        }
+        exe
+    })
+}
+
 pub struct RunOut {
     pub code: i32,
     pub out: String,
@@ -333,6 +351,23 @@ impl Lab {
         );
         fs::write(&path, script).unwrap();
         make_executable(&path);
+    }
+
+    /// Put the real `aigit-readfs` on `PATH`. Whether it can mount here
+    /// (`aigit-readfs check`); tests that need it return when it cannot.
+    pub fn install_readfs(&self) -> bool {
+        let dst = self.root.join("bin").join("aigit-readfs");
+        if fs::hard_link(readfs_bin(), &dst).is_err() {
+            fs::copy(readfs_bin(), &dst).unwrap();
+        }
+        let ok = Command::new(&dst)
+            .arg("check")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            eprintln!("aigit-readfs cannot mount here: skipped");
+        }
+        ok
     }
 
     pub fn agent_log(&self) -> String {

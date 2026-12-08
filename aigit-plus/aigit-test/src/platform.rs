@@ -8,7 +8,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 // `own_group`: put a child in a process group of its own, so that its whole
@@ -26,6 +26,11 @@ pub fn default_jobs() -> usize {
         .map(|n| n.get() / 2)
         .unwrap_or(1)
         .max(1)
+}
+
+/// The shell test commands run in: `sh` (git's `sh.exe` on Windows).
+pub fn shell() -> PathBuf {
+    imp::shell()
 }
 
 /// Build a command that executes `script` via `sh -c` (or git's `sh.exe -c` on Windows).

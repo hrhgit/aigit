@@ -7,7 +7,7 @@ use aigit_plugin_kit::git::LOCATION_VARS;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Keep at most this many lines from the tail of test command output.
@@ -31,10 +31,11 @@ pub struct RunOutcome {
     pub report_error: Option<String>,
 }
 
-/// Run `script` via `sh -c` in `test_dir` with `AIGIT_TEST_JOBS` set and
-/// a hard `timeout_secs` limit. Kills the entire child process group on timeout.
+/// Run `cmd` (a test command: `sh -c <script>`, perhaps under
+/// `aigit-readfs`) in `test_dir` with `AIGIT_TEST_JOBS` set and a hard
+/// `timeout_secs` limit. Kills the entire child process group on timeout.
 pub fn execute_command(
-    script: &str,
+    mut cmd: Command,
     test_dir: &Path,
     state_dir: &Path,
     commit: &str,
@@ -47,7 +48,6 @@ pub fn execute_command(
     let out_file = File::create(&out_path)?;
     let err_file = out_file.try_clone()?;
 
-    let mut cmd = platform::shell_command(script);
     cmd.current_dir(test_dir)
         .stdin(Stdio::null())
         .stdout(out_file)

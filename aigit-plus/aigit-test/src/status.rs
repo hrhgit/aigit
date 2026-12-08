@@ -2,6 +2,7 @@
 
 use crate::Result;
 use crate::config::Config;
+use crate::coverage;
 use crate::engine::describe_problem;
 use crate::git::{Repo, short_id};
 use crate::notify::TELL_KEY;
@@ -65,6 +66,17 @@ pub struct AlarmInfo {
     pub skipped_tests: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added_tests: Vec<String>,
+    /// `uncovered`: the files, each with where it was found
+    /// (`read`, `graph` or `read+graph`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<UncoveredFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UncoveredFile {
+    pub path: String,
+    pub source: String,
+    pub since: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -210,6 +222,7 @@ fn collect_state_items(
                 gone_tests: Vec::new(),
                 skipped_tests: Vec::new(),
                 added_tests: Vec::new(),
+                files: Vec::new(),
             });
         }
         if let Some(err) = b.report_error {
@@ -226,8 +239,12 @@ fn collect_state_items(
                 gone_tests: Vec::new(),
                 skipped_tests: Vec::new(),
                 added_tests: Vec::new(),
+                files: Vec::new(),
             });
         }
+    }
+    if let Some(db) = db {
+        alarms.extend(uncovered_alarms(db, config)?);
     }
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     for g in db
@@ -245,9 +262,42 @@ fn collect_state_items(
             gone_tests: g.gone_tests,
             skipped_tests: g.skipped_tests,
             added_tests: g.added_tests,
+            files: Vec::new(),
         });
     }
     Ok((failures, held, alarms))
+}
+
+/// One `uncovered` alarm per configured block with files it depends on
+/// that its configuration does not cover.
+fn uncovered_alarms(db: &StateDb, config: &Config) -> Result<Vec<AlarmInfo>> {
+    let mut alarms = Vec::new();
+    for block in config.blocks.values() {
+        let files = coverage::alarm_files(db, config, block)?;
+        let Some(since) = files.iter().map(|u| u.since).min() else {
+            continue;
+        };
+        alarms.push(AlarmInfo {
+            kind: "uncovered".to_string(),
+            text: coverage::alarm_text(&block.name, &files),
+            since,
+            block: block.name.clone(),
+            subsequent_failures: 0,
+            culprit_commit: None,
+            gone_tests: Vec::new(),
+            skipped_tests: Vec::new(),
+            added_tests: Vec::new(),
+            files: files
+                .into_iter()
+                .map(|u| UncoveredFile {
+                    path: u.path,
+                    source: u.source,
+                    since: u.since,
+                })
+                .collect(),
+        });
+    }
+    Ok(alarms)
 }
 
 /// Render human-readable Chinese status text.

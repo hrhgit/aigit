@@ -116,6 +116,7 @@ dependencies = [
 name = "aigit-test"
 version = "0.1.0"
 dependencies = [
+ "aigit-graph",
  "aigit-plugin-kit",
  "clap",
  "proptest",

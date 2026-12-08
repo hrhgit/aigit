@@ -5,6 +5,7 @@
 use crate::Result;
 use crate::bisect::{BisectResult, EvalCtx, bisect_unit};
 use crate::config::{Config, TestUnit, block_key};
+use crate::coverage;
 use crate::git::{Repo, short_id, trailers};
 use crate::notify::{self, Target};
 use crate::regression;
@@ -85,6 +86,14 @@ pub fn test_commit(
     ctx.fresh = opts.fresh;
     let (summaries, changed_dirs, full_cmd_passed) =
         run_units(&mut ctx, &units, main_commit, is_new_commit)?;
+    let ran: Vec<&str> = summaries
+        .iter()
+        .filter(|s| !s.cached)
+        .map(|s| s.block.as_str())
+        .collect();
+    if let Err(e) = check_coverage(&mut ctx, &ran, last_tested.as_deref(), main_commit) {
+        eprintln!("aigit-test：核对块的配置没做成：{}", e.message);
+    }
 
     // For blocks NOT run in this cycle that are still failing, count this main test towards alarm.
     if is_new_commit && !full_cmd_passed {
@@ -209,6 +218,32 @@ fn run_units(
         }
     }
     Ok((summaries, changed_dirs, full_cmd_passed))
+}
+
+/// Check the configured blocks that ran (`ran`, by name) against their
+/// read sets and the dependency graph (`coverage.rs`).
+fn check_coverage(
+    ctx: &mut EvalCtx<'_>,
+    ran: &[&str],
+    before: Option<&str>,
+    main: &str,
+) -> Result<()> {
+    let config = ctx.config;
+    let blocks: Vec<_> = ran
+        .iter()
+        .filter_map(|name| config.blocks.get(*name))
+        .filter(|b| !b.paths.is_empty())
+        .collect();
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let tree = ctx.tree_paths(main)?;
+    let mut graphs = coverage::Graphs::new(ctx.repo, before, main);
+    for block in blocks {
+        let graphs = config.graph_check.then_some(&mut graphs);
+        coverage::check(ctx.db, config, block, &tree, graphs)?;
+    }
+    Ok(())
 }
 
 /// Who was told about the block's failure, if anyone.

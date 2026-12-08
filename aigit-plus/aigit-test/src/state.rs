@@ -468,6 +468,8 @@ fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
          PRAGMA busy_timeout = 5000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::readset::SCHEMA)?;
+    conn.execute_batch(crate::coverage::SCHEMA)?;
     migrate_columns(&conn)?;
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";

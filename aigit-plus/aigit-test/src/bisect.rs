@@ -5,9 +5,10 @@ use crate::config::{Config, TestUnit};
 use crate::git::{Repo, TreeEntry};
 use crate::hash::{push_field, sha256_hex};
 use crate::junit::{self, CaseStatus};
+use crate::readset::{self, ReadFs, Recorded};
 use crate::runner::{self, RunOutcome};
 use crate::state::{RunningInfo, StateDb};
-use crate::{Result, glob};
+use crate::{Result, glob, platform};
 use std::collections::HashMap;
 
 /// How results are made, in the cache key: a result cached by an
@@ -26,6 +27,9 @@ pub struct EvalCtx<'a> {
     pub fresh: bool,
     root_trees: HashMap<String, String>,
     ls_trees: HashMap<String, Vec<TreeEntry>>,
+    /// `aigit-readfs`, once looked for: `Some(None)` when it is off, not
+    /// installed or cannot mount here.
+    readfs: Option<Option<ReadFs>>,
 }
 
 pub struct EvalResult {
@@ -49,6 +53,7 @@ impl<'a> EvalCtx<'a> {
             fresh: false,
             root_trees,
             ls_trees,
+            readfs: None,
         }
     }
 
@@ -91,6 +96,77 @@ impl<'a> EvalCtx<'a> {
         Ok(sha256_hex(&buf))
     }
 
+    /// The paths of `commit`'s tree.
+    pub fn tree_paths(&mut self, commit: &str) -> Result<Vec<String>> {
+        if !self.ls_trees.contains_key(commit) {
+            let entries = self.repo.ls_tree(commit)?;
+            self.ls_trees.insert(commit.to_string(), entries);
+        }
+        Ok(self.ls_trees[commit]
+            .iter()
+            .map(|e| e.path.clone())
+            .collect())
+    }
+
+    fn readfs(&mut self) -> Option<ReadFs> {
+        let on = self.config.read_set;
+        self.readfs
+            .get_or_insert_with(|| on.then(ReadFs::probe).flatten())
+            .clone()
+    }
+
+    /// Run `unit`'s command on `commit` (checked out in the test directory),
+    /// under `aigit-readfs` when it can mount here, adding what it read to
+    /// the block's read set. Could it not mount after all, the command runs
+    /// again as it is, and `aigit-readfs` is not tried again this time.
+    fn run_recording(&mut self, unit: &TestUnit, commit: &str) -> Result<RunOutcome> {
+        let (dir, state) = (&self.config.dir, &self.repo.state_dir);
+        let run = |cmd| {
+            runner::execute_command(
+                cmd,
+                dir,
+                state,
+                commit,
+                &unit.name,
+                self.config.jobs,
+                self.config.timeout_secs,
+            )
+        };
+        let plain = || platform::shell_command(&unit.cmd);
+        let Some(readfs) = self.readfs() else {
+            return run(plain());
+        };
+        let out = state.join(format!("readfs-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let outcome = run(readfs.wrap(&unit.cmd, dir, &out))?;
+        let recorded = readset::read_out(&out);
+        let _ = std::fs::remove_file(&out);
+        match recorded {
+            Recorded::Touched(touched) => {
+                let tree = self.tree_paths(commit)?;
+                self.db
+                    .add_reads(&unit.key, &readset::in_tree(&touched, &tree))?;
+                Ok(outcome)
+            }
+            Recorded::NotRun(why) => {
+                eprintln!("aigit-test：aigit-readfs 挂不上（{why}），这次不记读集");
+                self.readfs = Some(None);
+                run(plain())
+            }
+            // Ran but said nothing (killed at the time-out, or it could not
+            // unmount): a pass or a time-out stands; a failure may be its
+            // own, so the command runs again as it is.
+            Recorded::Lost(why) => {
+                eprintln!("aigit-test：aigit-readfs 没给出记录（{why}）");
+                if outcome.passed || outcome.timed_out {
+                    Ok(outcome)
+                } else {
+                    run(plain())
+                }
+            }
+        }
+    }
+
     /// Remember `outcome` under `key`, with the timeout it ran under.
     fn remember(&self, key: &str, unit: &TestUnit, outcome: &RunOutcome) -> Result<()> {
         self.db
@@ -126,15 +202,7 @@ impl<'a> EvalCtx<'a> {
         })?;
         junit::clean_reports(&self.config.dir, &unit.report);
         self.repo.checkout_into(&self.config.dir, commit)?;
-        let mut outcome = runner::execute_command(
-            &unit.cmd,
-            &self.config.dir,
-            &self.repo.state_dir,
-            commit,
-            &unit.name,
-            self.config.jobs,
-            self.config.timeout_secs,
-        )?;
+        let mut outcome = self.run_recording(unit, commit)?;
         if !unit.report.is_empty() && !outcome.timed_out {
             match junit::read_reports(&self.config.dir, &unit.report) {
                 Ok(cases) => {

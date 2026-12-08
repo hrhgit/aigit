@@ -49,6 +49,10 @@ pub struct Config {
     pub dir: PathBuf,
     pub alarm_after: u32,
     pub gone_days: u32,
+    /// `aigit-test.readSet`: record what blocks read through `aigit-readfs`.
+    pub read_set: bool,
+    /// `aigit-test.graphCheck`: check blocks against the dependency graph.
+    pub graph_check: bool,
 }
 
 /// A testable unit: either the whole-repo command (`aigit-test.cmd`) or a named block.
@@ -96,6 +100,8 @@ impl Config {
             dir: repo.state_dir.join("work"),
             alarm_after: DEFAULT_ALARM_AFTER,
             gone_days: DEFAULT_GONE_DAYS,
+            read_set: true,
+            graph_check: true,
         };
         let mut block_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut block_reports: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -148,6 +154,10 @@ impl Config {
                 "aigit-test.dir" if !val.is_empty() => config.dir = repo.repo_root.join(val),
                 "aigit-test.alarmafter" => {
                     config.alarm_after = positive("aigit-test.alarmAfter")? as u32;
+                }
+                "aigit-test.readset" => config.read_set = parse_bool("aigit-test.readSet", val)?,
+                "aigit-test.graphcheck" => {
+                    config.graph_check = parse_bool("aigit-test.graphCheck", val)?;
                 }
                 "aigit-test.gonedays" => {
                     config.gone_days = positive("aigit-test.goneDays")? as u32;
@@ -236,6 +246,18 @@ impl Config {
 
 pub fn block_key(name: &str) -> String {
     format!("block:{name}")
+}
+
+/// A git config boolean (`git config --type=bool` reads the same words).
+fn parse_bool(key: &str, raw: &str) -> Result<bool> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => err(
+            "config",
+            format!("配置错误：{key} 要写 true 或 false（当前：{raw:?}）"),
+        ),
+    }
 }
 
 fn parse_mode(raw: &str) -> Result<Mode> {
