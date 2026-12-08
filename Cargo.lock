@@ -48,6 +48,7 @@ dependencies = [
 name = "aigit-core"
 version = "0.1.0"
 dependencies = [
+ "filetime",
  "gix",
  "proptest",
  "rusqlite",

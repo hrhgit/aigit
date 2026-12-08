@@ -5,8 +5,11 @@
 //! gitoxide, without starting anything. The git program stays the reference:
 //! whatever the library is not sure of (a repository it does not open, an
 //! error, a name that is not there, anything unusual) is `None` here, and the
-//! caller starts a git for it as before. Files in the work tree, the index
-//! and merges are never touched from here.
+//! caller starts a git for it as before. Files in the work tree and merges
+//! are never touched from here; an index is only read, to store its tree
+//! (`tree.rs`).
+mod tree;
+
 use crate::git::{BRANCHES_ONLY, Ident, Located, Logged, is_id};
 use crate::platform::printed_path;
 use gix::bstr::{BString, ByteSlice};

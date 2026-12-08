@@ -6,7 +6,9 @@ edition.workspace = true
 [dependencies]
 serde_json.workspace = true
 rusqlite.workspace = true
-gix.workspace = true
+# `index`: the index is read here to write its tree (`inside/tree.rs`).
+gix = { workspace = true, features = ["index"] }
+filetime = "0.2"
 
 [dev-dependencies]
 proptest = "1"

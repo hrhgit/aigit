@@ -2,6 +2,7 @@
 use super::exec::Out;
 use super::{Git, Ident};
 use crate::error::{Result, err};
+use std::path::Path;
 
 impl Git {
     pub fn commit_tree(
@@ -30,6 +31,17 @@ impl Git {
             ("GIT_COMMITTER_DATE", date.as_str()),
         ];
         self.run_env(&args, &envs, Some(message))
+    }
+
+    /// The tree that the index file `index` describes, stored, as
+    /// `git write-tree` with that index stores it. The library does it when
+    /// it can (`inside/tree.rs`); it does not write the index back. For an
+    /// index a git has just written.
+    pub fn write_tree(&self, index: &str) -> Result<String> {
+        if let Some(id) = self.inside(|lib| lib.write_tree(Path::new(index))) {
+            return Ok(id);
+        }
+        self.run_env(&["write-tree"], &[("GIT_INDEX_FILE", index)], None)
     }
 
     /// Point the ref `name` at `new`. With `old`, only if it currently points

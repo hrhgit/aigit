@@ -46,8 +46,9 @@ fn started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> {
     gits.into_iter().map(|(_, git)| git).collect()
 }
 
-// 改了一个文件之后的 publish 只起读写索引的两个 git：新版本的引用在进程里建，
-// aigit 自己装的 reference-transaction hook 说明了它只看分支，不用为它交给 git。
+// 改了一个文件之后的 publish 只起读文件、写索引的那一个 git（`git add`）：索引的树
+// 在进程里写；新版本的引用在进程里建，aigit 自己装的 reference-transaction hook
+// 说明了它只看分支，不用为它交给 git。
 #[test]
 fn publishing_one_file_starts_only_the_gits_that_read_it() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -62,7 +63,7 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     lab.ok(&w, &["publish", "--path", "f.txt"]);
     lab.set_line(&w, "f.txt", 3, "three");
     let gits = started(&lab, &w, "trace-publish", &["publish", "--path", "f.txt"]);
-    assert_eq!(gits, ["add", "write-tree"]);
+    assert_eq!(gits, ["add"]);
     // Looking starts none.
     let gits = started(&lab, &w, "trace-status", &["status"]);
     assert!(gits.is_empty(), "{gits:?}");

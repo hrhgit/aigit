@@ -108,7 +108,7 @@ impl WorkDir {
             return Ok(None);
         }
         failpoint("publish_paths_index");
-        Ok(Some(self.git.run_env(&["write-tree"], &env, None)?))
+        Ok(Some(self.git.write_tree(&index)?))
     }
 
     pub(super) fn remember_index_snapshot(
@@ -224,7 +224,7 @@ impl WorkDir {
         self.git.run_env(&["add", "-A"], &env, None)?;
         self.drop_newly_ignored(&index)?;
         failpoint("publish_full_index");
-        self.git.run_env(&["write-tree"], &env, None)
+        self.git.write_tree(&index)
     }
 
     /// The commit on main that the files are based on.
