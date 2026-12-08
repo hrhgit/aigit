@@ -52,7 +52,10 @@ pub fn execute_command(
         .env("AIGIT_TEST_BLOCK", block_name);
 
     // Clear repository/hook overrides so test commands interact cleanly with `test_dir`.
-    for var in LOCATION_VARS.iter().chain(&["AIGIT_HOOK", "AIGIT_NESTED"]) {
+    for var in LOCATION_VARS
+        .iter()
+        .chain(&["AIGIT_HOOK", "AIGIT_NESTED", "AIGIT_DIR", "AIGIT_EXE"])
+    {
         cmd.env_remove(var);
     }
 

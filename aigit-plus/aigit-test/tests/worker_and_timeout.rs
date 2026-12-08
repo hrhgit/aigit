@@ -210,3 +210,27 @@ fn corrupted_state_db_recovers_and_recomputes() {
     assert_eq!(r["passed"], true, "{r}");
     assert_eq!(lab.test_status()["last_passed"], lab.main());
 }
+
+#[test]
+fn test_command_does_not_inherit_aigit_dir_or_aigit_exe() {
+    let lab = Lab::new("strip-aigit-env");
+    let script = "if [ -n \"${AIGIT_DIR+x}\" ] || [ -n \"${AIGIT_EXE+x}\" ]; then \
+                  echo \"leaked AIGIT_DIR=${AIGIT_DIR:-} AIGIT_EXE=${AIGIT_EXE:-}\" >&2; exit 1; \
+                  fi";
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", script]);
+
+    // Trigger via `on-event` -> `_worker` explicitly sets `AIGIT_DIR` and `AIGIT_EXE`.
+    let ev = format!(
+        "{{\"seq\":1,\"time\":1,\"kind\":\"landed\",\"change\":\"x\",\"data\":{{\"main\":\"{}\"}}}}\n",
+        lab.main()
+    );
+    let (out, _) = lab.call_on_event(&ev);
+    assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+    lab.wait_tested(&lab.main());
+    let st = lab.test_status();
+    assert_eq!(
+        st["last_passed"],
+        lab.main(),
+        "worker leaked AIGIT_DIR or AIGIT_EXE into test command: {st}"
+    );
+}
