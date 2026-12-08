@@ -459,19 +459,27 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
 }
 
 /// Noted by a runner before it lands anything (or when `align` moves main),
-/// using a monotonically increasing generation token, and cleared only once
-/// `spread` has succeeded for the latest main without a newer `owe_spread`
-/// arriving in between. Still noted while no runner lives
-/// (`workdir::runner_alive`): the one that was to take main there died first,
-/// and a command that ends starts another (`workdir::kick_runner`).
+/// using a monotonically increasing generation token (`OWED_GEN`, never reset)
+/// copied to `OWED`, and cleared only once `spread` has succeeded for the
+/// latest main without a newer `owe_spread` arriving in between. Still noted
+/// while no runner lives (`workdir::runner_alive`): the one that was to take
+/// main there died first, and a command that ends starts another
+/// (`workdir::kick_runner`).
 const OWED: &str = "spread_owed";
+const OWED_GEN: &str = "spread_gen";
 
 pub fn owe_spread(store: &Store) -> Result<()> {
     store.write(|db| {
-        let cur = aigit_core::store::meta_get(db, OWED)?
+        let prev_gen = aigit_core::store::meta_get(db, OWED_GEN)?
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0);
-        meta_set(db, OWED, &(cur + 1).to_string())
+        let prev_owed = aigit_core::store::meta_get(db, OWED)?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = prev_gen.max(prev_owed) + 1;
+        let text = next.to_string();
+        meta_set(db, OWED_GEN, &text)?;
+        meta_set(db, OWED, &text)
     })
 }
 
@@ -496,6 +504,7 @@ pub fn spread_paid(store: &Store, token: Option<&str>) -> Result<()> {
     } else {
         None
     };
+    test_pause("spread_before_paid");
     store.write(|db| {
         if aigit_core::store::meta_get(db, OWED)?.as_deref() != Some(token) {
             return Ok(());

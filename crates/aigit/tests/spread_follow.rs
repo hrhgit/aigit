@@ -285,3 +285,74 @@ fn spread_owed_survives_newer_owe_during_concurrent_spread() {
     assert_eq!(owed, "999", "runner1 must not clear a newer spread_owed");
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
 }
+
+// #11: spread_owed 清空后再次 owe_spread 使用永不清零的 spread_gen，防止 ABA 竞态丢失补发。
+#[test]
+fn spread_owed_generation_is_monotonic_and_resists_aba_race() {
+    let lab = Lab::new("s-owed-aba");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    let gate = lab.root.join("aba-gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread_before_paid={}", gate.display());
+
+    std::thread::scope(|s| {
+        // Runner 1 lands M1 (spread_gen=1, spread_owed=1), spreads M1, reads current_main=M1,
+        // and pauses right before spread_paid's write transaction.
+        let runner1 = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("runner1 before spread_paid", || {
+            gate.join("reached").exists() || runner1.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+
+        // Runner 2 clears spread_owed to "" after M1 is already spread.
+        lab.quiet(&repo, &["queue", "run"]);
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        let cleared: String = db
+            .query_row("SELECT value FROM meta WHERE key='spread_owed'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(cleared, "", "runner2 cleared spread_owed");
+        drop(db);
+
+        // External git commit M2 on main -> quiet status runs mirror::align -> owe_spread.
+        // Without a persistent monotonic `spread_gen`, this would write "1" again (ABA).
+        lab.write(&repo, "m2.txt", "m2\n");
+        lab.git(&repo, &["add", "m2.txt"]);
+        lab.git(&repo, &["commit", "-q", "-m", "m2"]);
+        lab.quiet(&repo, &["status"]);
+
+        std::fs::write(gate.join("go"), "").unwrap();
+        let r1 = runner1.join().unwrap();
+        assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    });
+
+    // Runner 1 must NOT have cleared M2's spread_owed (gen=2 != token=1).
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let owed: String = db
+        .query_row("SELECT value FROM meta WHERE key='spread_owed'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(owed, "2", "ABA must not clear M2's spread_owed");
+    drop(db);
+
+    // Next normal command sees spread_owed and kicks a runner to catch up w2 to M2.
+    lab.ok(&repo, &["status"]);
+    lab.wait_until("w2 to receive M2", || w2.join("m2.txt").exists());
+    assert_eq!(lab.read(&w2, "m2.txt"), "m2\n");
+}

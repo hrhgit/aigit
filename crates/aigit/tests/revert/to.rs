@@ -212,14 +212,15 @@ fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
     let go = hold_rollbacks(&lab);
 
     let id = ask_to(&lab, &start);
-    let queued_entry = lab.entry(id);
+    let queued_entry = lab.request(json!({"op": "entry", "entry": id})).json;
     assert!(
         queued_entry["change"].is_null(),
         "rollback entry.change must be null: {queued_entry}"
     );
 
     run(&lab);
-    assert_eq!(lab.entry(id)["state"], "waiting");
+    let waiting = lab.request(json!({"op": "entry", "entry": id})).json;
+    assert_eq!(waiting["state"], "waiting", "{waiting}");
 
     let retried = lab.quiet(&lab.repo(), &["queue", "retry", &id.to_string()]);
     assert!(retried["change"].is_null(), "{retried}");
