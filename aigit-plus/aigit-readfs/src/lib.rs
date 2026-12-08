@@ -15,9 +15,10 @@
 //! # Ok::<(), aigit_readfs::Error>(())
 //! ```
 
-// 编号表只有真能挂的系统用得上。
+// 编号表和记一笔只有真能挂的系统用得上。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod record;
 mod slots;
 

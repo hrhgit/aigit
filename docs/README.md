@@ -45,5 +45,6 @@
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |
 | `graph.md` | `aigit-graph`：代码里谁引用谁，几个插件共用（第一步库和命令已做，接入各插件还没做） |
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
+| `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
 | `upstream.md` | `aigit-upstream`：几台机器、几个人共用一个主干（设计，还没做） |
 | `web.md` | `aigit-web`：网页总览，多机同步的前端（第一版只看不动手，已做；第二版还没做） |
