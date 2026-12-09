@@ -33,8 +33,8 @@ fn items(got: &Value, n: usize) -> Result<Vec<Value>> {
     Ok(items)
 }
 
-/// 兼容：服务器上的 aigit 或 aigit-upstream 还不认 `latest`，一个一个 `show`，
-/// 答成同样的样子。服务器都换成认 `latest` 的版本以后删掉。
+/// 过渡兼容（2027-03-01 后可删）：服务器上的 aigit 或 aigit-upstream 还不认 `latest`，
+/// 一个一个 `show` 答成同样的样子；确认不再兼容无 `latest` 的旧服务器后删除。
 fn old_server(link: &mut dyn Link, changes: &[String]) -> Result<Vec<Value>> {
     let mut items = Vec::with_capacity(changes.len());
     for change in changes {

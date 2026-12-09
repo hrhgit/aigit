@@ -3,11 +3,15 @@
 //! 服务器排队记录持久化保存 `request_id`（`docs/core/merge.md`），本机一律只认精确的
 //! `request_id == up/<机器>/<号>/<目标>`，不再按“版本 + 是否送过”或裸 `reverts`/`to` 猜测。
 
+mod cancel;
+mod cancel_rpc;
 mod settle;
 
-pub use settle::{
-    CancelServerOutcome, cancel_request_on_server, check_requests, late_cancel_reason,
+pub use cancel_rpc::{
+    CancelServerOutcome, CancelTarget, cancel_request_on_server, find_and_cancel_on_server,
+    late_cancel_reason, shared_cancel_reason,
 };
+pub use settle::check_requests;
 
 use super::{report_error, send_change};
 use crate::Result;
@@ -84,11 +88,6 @@ pub(super) fn request_id(
     }
 }
 
-pub(super) fn request_id_of(machine_id: &str, r: &Request) -> Option<String> {
-    (!machine_id.is_empty())
-        .then(|| request_id(machine_id, r.entry, &r.version, &r.reverts, &r.rollback_to))
-}
-
 /// 核对本机中心 `entry` 记录的目标（版本/撤回/退回）是否仍与 `state.db` 这一行一致。
 pub(super) fn local_target_matches(local: &Value, r: &Request) -> bool {
     if r.is_revert() {
@@ -112,7 +111,7 @@ fn local_entry_waiting_matches(local: &Value, r: &Request) -> bool {
 
 /// 把还没送上去的落地/撤回/退回请求送到服务器排队。本机同一改动多条待发时只发最新一版。
 pub fn send_requests(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
-    settle::forward_cancels(m, link)?;
+    cancel::forward_cancels(m, link)?;
     let pending = pick_newest_landings(m, link)?;
     let mut count = 0;
     for r in pending {
@@ -177,7 +176,7 @@ fn pick_newest_landings(m: &mut Machine, link: &mut dyn Link) -> Result<Vec<Requ
         }
     }
     if need_cancel {
-        settle::cancel_superseded(m, link)?;
+        cancel::cancel_superseded(m, link)?;
     }
     Ok(all
         .into_iter()
@@ -252,7 +251,7 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
     let req_id = request_id(&id, r.entry, &r.version, "", "");
     let expected_rid = (!id.is_empty()).then_some(req_id.as_str());
     if let Some((to, entry, landed)) =
-        already_asked_landing(link, server_shown.as_ref(), &r.version, tried, expected_rid)?
+        already_asked_landing(link, server_shown.as_ref(), &r.version, expected_rid)?
     {
         let moved = m
             .state
@@ -383,9 +382,16 @@ fn finish_send(
     match answer(&said) {
         Ok(v) => {
             let entry = v["entry"].as_i64();
-            m.state
+            let moved = m
+                .state
                 .move_request(r.entry, &r.version, "sending", "sent", entry, "")?;
-            Ok(true)
+            if !moved {
+                // S4：若并发 pre_land_cancel 刚把本行改成了 cancel_pending，把刚拿到的 server_entry 补写回去。
+                let _ = m
+                    .state
+                    .set_server_entry_if_cancel_pending(r.entry, &r.version, entry);
+            }
+            Ok(moved)
         }
         Err((code, msg)) => {
             let why = if code == "main_moved" {
@@ -403,12 +409,13 @@ fn finish_send(
 }
 
 /// 核对落地请求是否已在服务器上落地或排队：只认 `landed`（未撤回）与精确 `request_id`，
-/// 不再按“版本 + 是否送过”猜测（S1/S2/M8）。返回 `(state, server_entry, need_refresh_main)`。
+/// 不再按“版本 + 是否送过”猜测（S1/S2/M8）；即使本行处于 `new`（如删库后被内核重问重建）
+/// 也在 `shown["queue"]` 被他机压过时按精确 `request_id` 查队列，防止重复排队（S23 / upformal3 #16）。
+/// 返回 `(state, server_entry, need_refresh_main)`。
 fn already_asked_landing(
     link: &mut dyn Link,
     shown: Option<&Value>,
     version: &str,
-    tried: bool,
     expected_request_id: Option<&str>,
 ) -> Result<Option<(&'static str, Option<i64>, bool)>> {
     let Some(shown) = shown else {
@@ -429,8 +436,7 @@ fn already_asked_landing(
         let is_landed = last["state"].as_str() == Some("landed");
         return Ok(Some(("sent", last["entry"].as_i64(), is_landed)));
     }
-    if tried
-        && !last.is_null()
+    if !last.is_null()
         && let Some(se) = find_server_queue_entry_by_rid(link, rid)?
     {
         return Ok(Some(("sent", Some(se), false)));

@@ -53,14 +53,37 @@ pub fn mail_at_most_once(sim: &Sim) -> Result<(), String> {
     }
 }
 
-/// 4 的一半：同一版不会在服务器主干上落两次。
+/// 4 的一半：同一版不会在服务器主干上同时有效落地两次（允许显式 `revert` 后再次落地，L10）。
 pub fn no_double_landing(sim: &Sim) -> Result<(), String> {
-    let mut seen = HashMap::new();
-    for v in sim.w.server_landings() {
-        *seen.entry(v).or_insert(0) += 1;
+    let log = sim.w.git(
+        &sim.w.server,
+        &[
+            "log",
+            "--first-parent",
+            "--format=%H%x1f%(trailers:key=Aigit-Version,valueonly,separator=,)%x1f%(trailers:key=Aigit-Revert,valueonly,separator=,)%x00",
+            crate::common::MAIN,
+        ],
+    );
+    let mut reverted = std::collections::HashSet::new();
+    let mut active: HashMap<String, usize> = HashMap::new();
+    for rec in log.split('\0') {
+        let rec = rec.trim();
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.split('\x1f');
+        let sha = parts.next().unwrap_or("").trim();
+        let ver = parts.next().unwrap_or("").trim();
+        let revs = parts.next().unwrap_or("");
+        for rv in revs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            reverted.insert(rv.to_string());
+        }
+        if !ver.is_empty() && !sha.is_empty() && !reverted.contains(sha) {
+            *active.entry(ver.to_string()).or_insert(0) += 1;
+        }
     }
-    match seen.into_iter().find(|(_, n)| *n > 1) {
-        Some((v, n)) => Err(format!("版本 {v} 在服务器主干上落了 {n} 次")),
+    match active.into_iter().find(|(_, n)| *n > 1) {
+        Some((v, n)) => Err(format!("版本 {v} 在服务器主干上同时有效落了 {n} 次")),
         None => Ok(()),
     }
 }
@@ -132,10 +155,12 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
                     m.name, e["entry"]
                 ));
             }
-            if state == "landed" && !landed.contains(&version) {
+            if state == "landed" && !version.is_empty() && !landed.contains(&version) {
                 return Err(format!("{} 认作落了的 {version} 不在服务器主干上", m.name));
             }
-            *asked.entry((change, version)).or_insert(0) += 1;
+            if !version.is_empty() {
+                *asked.entry((change, version)).or_insert(0) += 1;
+            }
         }
         for ((change, version), n) in asked {
             let on_server = server_entries

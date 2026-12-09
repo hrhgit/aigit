@@ -54,16 +54,32 @@ pub const MERGE_RULES_KEY: &str = "merge_rules";
 pub const UPSTREAM_MERGE_RULES_KEY: &str = "upstream_merge_rules";
 
 /// 串行化本机同步、重置与取消确认的文件锁（`upstream/pass.lock`）。
+/// 锁顺序统一为：`pass.lock` -> `upstream/state.db`（短事务）-> 本机中心 CLI / 网络 RPC。
+/// `pre-land` 绝不阻塞等 `pass.lock`，只用 [`try_acquire_pass_lock`]，消除 AB-BA 死锁（S3）。
 pub(crate) fn acquire_pass_lock(data_dir: &Path) -> Result<std::fs::File> {
+    let lock = open_pass_lock(data_dir)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// 非阻塞尝试拿 `pass.lock`：已被同步进程持有时立刻返回 `Ok(None)`（S3）。
+pub(crate) fn try_acquire_pass_lock(data_dir: &Path) -> Result<Option<std::fs::File>> {
+    let lock = open_pass_lock(data_dir)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn open_pass_lock(data_dir: &Path) -> Result<std::fs::File> {
     let dir = data_dir.join("upstream");
     std::fs::create_dir_all(&dir)?;
-    let lock = std::fs::File::options()
+    Ok(std::fs::File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("pass.lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(dir.join("pass.lock"))?)
 }
 
 impl Machine {

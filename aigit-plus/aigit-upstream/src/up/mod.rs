@@ -3,8 +3,9 @@
 mod requests;
 
 pub use requests::{
-    CancelServerOutcome, cancel_request_on_server, check_requests, late_cancel_reason,
-    recover_waiting, send_requests,
+    CancelServerOutcome, CancelTarget, cancel_request_on_server, check_requests,
+    find_and_cancel_on_server, late_cancel_reason, recover_waiting, send_requests,
+    shared_cancel_reason,
 };
 
 use crate::Result;
@@ -326,7 +327,7 @@ pub fn send_change(
         m.state.clear_alarm(&format!("send:{change}"))?;
         return Ok(0);
     }
-    // 过渡兼容：旧版内核 `{"op":"main"}` 未返回 `machine` 时从本机改动的 `dir.machine` 学；
+    // 过渡兼容（2027-03-01 后可删）：旧版内核 `{"op":"main"}` 未返回 `machine` 时从本机改动的 `dir.machine` 学；
     // 确认不再兼容不返回 `main.machine` 的旧内核后可删除。
     if let Some(id) = dir["machine"].as_str()
         && m.machine_id()?.as_deref() != Some(id)
