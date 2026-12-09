@@ -13,13 +13,14 @@ fn loose_refs_skip_packed_refs_and_match_git_parity() {
     }
     let repo = Repo::new("loose-refs");
     let one = repo.commit("one");
-    let two = repo.commit("two");
     let gitdir = repo.dir().join(".git");
     repo.git(&["update-ref", "refs/aigit/main", &one]);
     repo.git(&["pack-refs", "--all", "--prune"]);
     // Move both refs forward so loose files shadow stale `packed-refs` entries.
+    let two = repo.commit("two");
     repo.git(&["update-ref", "refs/aigit/main", &two]);
-    repo.git(&["update-ref", "refs/heads/main", &two]);
+    assert!(gitdir.join("refs/heads/main").is_file());
+    assert!(gitdir.join("refs/aigit/main").is_file());
     repo.git(&["tag", "-a", "-m", "t1", "t1", &two]);
     let tag_oid = repo.git(&["rev-parse", "t1"]);
     repo.git(&["update-ref", "refs/aigit/tagged", &tag_oid]);
@@ -52,6 +53,8 @@ fn loose_refs_skip_packed_refs_and_match_git_parity() {
         );
     }
 
+    let two_tree = program.tree_of("refs/aigit/main").unwrap();
+
     // Prove loose refs bypass `fresh()` / `packed-refs` completely:
     // after opening `lib`, replace `packed-refs` with unparseable garbage so any
     // `force_refresh_packed_buffer()` call would fail and fall back to git.
@@ -65,15 +68,12 @@ fn loose_refs_skip_packed_refs_and_match_git_parity() {
         lib.ref_commit("refs/aigit/main").unwrap().as_deref(),
         Some(two.as_str())
     );
-    assert_eq!(lib.has_ref("refs/aigit/main").unwrap(), true);
+    assert!(lib.has_ref("refs/aigit/main").unwrap());
     assert_eq!(
         lib.rev("refs/aigit/main").unwrap().as_deref(),
         Some(two.as_str())
     );
-    assert_eq!(
-        lib.tree_of("refs/aigit/main").unwrap(),
-        program.tree_of("refs/aigit/main").unwrap()
-    );
+    assert_eq!(lib.tree_of("refs/aigit/main").unwrap(), two_tree);
     assert_eq!(
         lib.head_in(&gitdir),
         Some((two.clone(), Some("refs/heads/main".to_string())))
@@ -91,7 +91,7 @@ fn loose_refs_skip_packed_refs_and_match_git_parity() {
         lib.ref_commit("refs/aigit/main").unwrap().as_deref(),
         Some(one.as_str())
     );
-    assert_eq!(lib.has_ref("refs/aigit/main").unwrap(), true);
+    assert!(lib.has_ref("refs/aigit/main").unwrap());
     assert_eq!(
         lib.started(),
         before,

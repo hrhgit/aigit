@@ -17,7 +17,7 @@
   - git 库不碰会留记录（reflog）的引用：分支和工作目录的 HEAD 都由 git 移动，记录里的时间、时区、说明都是 git 自己写的。仓库设了 `core.logAllRefUpdates=always`（aigit 自己的引用也留记录）时，新建引用也交给 git。
   - 仓库里装了 git 的 `reference-transaction` hook（引用一动 git 就叫它），或者设了 `core.hooksPath`：新建引用也交给 git 做，hook 照样被叫到。aigit 自己装的这个 hook 例外：它里面有一行 `# aigit: only refs/heads/ moves are looked at`，说明它只看分支的移动，对 aigit 自己的引用什么也不做，新建引用照样由 git 库做（省掉一个 git 和 hook 里的三个 sh）。这一行在这次改动之前装的 hook 里没有，那些仓库照旧交给 git。别的 hook 写上这一行，也算它不看 aigit 自己的引用。
   - 配置在 git 库打开仓库时读一次（每条命令一次，放掉文件之后再问时重读）。命令进行中有人改了配置，这条命令看不到。
-  - git 库不记引用的位置，每次问都重读 `packed-refs`。它自己只在这个文件的修改时间变了才重读，同一秒里改两次就会读到旧的。
+  - git 库不记引用的位置。对 `refs/` 下的常驻松散引用（如 `refs/aigit/main`、`refs/heads/main`）直接读松散文件，不重读 `packed-refs`（git 的 `files` 后端规定松散引用优先于 `packed-refs`）；松散文件不存在或是符号引用时再重读 `packed-refs`（它自己只在这个文件的修改时间变了才重读，同一秒里改两次就会读到旧的），见 `performance/loose-refs.md`。
   - 环境变量 `AIGIT_NO_LIB=1` 关掉 git 库，所有询问都起 git。测试套件开着、关着各跑一遍。
   - 等落地结果、跑 hook 之前，把 git 库打开的文件放掉，不让它长时间开着仓库的包文件。
   - Windows 上直接启动 git 本体，不经 PATH 上那个只管转发的小程序。
