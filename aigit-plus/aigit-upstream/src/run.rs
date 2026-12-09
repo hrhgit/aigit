@@ -3,8 +3,9 @@
 use crate::Result;
 use aigit_plugin_kit::git::{self, Out};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// 在某个目录里跑 aigit 和 git。
 #[derive(Debug, Clone)]
@@ -51,9 +52,37 @@ impl Runner {
         self.with_envs(cmd)
     }
 
-    /// 一条 aigit，`input` 写进标准输入。
+    /// 一条 aigit，`input` 写进标准输入。启动失败时按 `"aigit"` 错误码报告实际程序名。
     pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
-        git::output(&mut self.aigit_command(args), input)
+        let mut cmd = self.aigit_command(args);
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = cmd
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| crate::Error::new("aigit", format!("无法启动 {program}：{e}")))?;
+        let writer = input.map(|data| {
+            let mut pipe = child.stdin.take().expect("piped stdin");
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            })
+        });
+        let out = child.wait_with_output()?;
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        Ok(Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
     }
 
     /// 一条 aigit 的 JSON 回答。没能运行或者答的不是 JSON 时，自己写一个出错的回答。

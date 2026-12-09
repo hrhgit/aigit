@@ -26,8 +26,12 @@ struct Session {
 }
 
 fn write_line(out: &Mutex<std::io::Stdout>, v: &Value) {
+    let Ok(mut buf) = serde_json::to_vec(v) else {
+        return;
+    };
+    buf.push(b'\n');
     let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(out, "{v}");
+    let _ = out.write_all(&buf);
     let _ = out.flush();
 }
 
@@ -82,6 +86,7 @@ pub fn serve(path: &Path) -> Result<()> {
             crate::platform::kill_pid(pid);
         }
     }
+    server.close_stream();
     res
 }
 

@@ -108,8 +108,51 @@ enum MailCmd {
     },
 }
 
+fn wants_json_from_args() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    let mut saw_json = false;
+    let mut subcmd: Option<String> = None;
+    for arg in &mut args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            saw_json = true;
+            continue;
+        }
+        if subcmd.is_none() && !arg.to_string_lossy().starts_with('-') {
+            subcmd = Some(arg.to_string_lossy().into_owned());
+        }
+    }
+    saw_json
+        && !matches!(
+            subcmd.as_deref(),
+            Some("pre-land" | "on-event" | "_daemon" | "serve")
+        )
+}
+
 fn main() {
-    let mut cli = Cli::parse();
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                e.exit();
+            }
+            if wants_json_from_args() {
+                aigit_plugin_kit::out::line(json!({
+                    "ok": false,
+                    "error": "usage",
+                    "message": e.to_string().trim(),
+                    "data": null,
+                }));
+                std::process::exit(2);
+            }
+            e.exit();
+        }
+    };
     // aigit 叫起的和后台跑的，标准输出另有用处或者没人读。
     cli.global.json &= !matches!(
         cli.cmd,

@@ -20,6 +20,8 @@ pub struct PipeLink {
     next: i64,
     pushes: Vec<Value>,
     pub timeout: Duration,
+    /// 可选整轮总截止时间（用于联网取消 15 秒总预算，约束串行多次 RPC）。
+    pub deadline: Option<Instant>,
     local: Runner,
     remote: String,
 }
@@ -82,6 +84,7 @@ impl PipeLink {
             next: 1,
             pushes: vec![],
             timeout: Duration::from_secs(120),
+            deadline: None,
             local,
             remote: config.remote()?.to_string(),
         })
@@ -154,10 +157,17 @@ impl Link for PipeLink {
             .stdin
             .as_mut()
             .ok_or_else(|| LinkError::Down("连接已关闭".into()))?;
-        writeln!(stdin, "{req}")
+        let mut buf = serde_json::to_vec(&req).map_err(|e| LinkError::Down(e.to_string()))?;
+        buf.push(b'\n');
+        stdin
+            .write_all(&buf)
             .and_then(|_| stdin.flush())
             .map_err(|e| LinkError::Down(e.to_string()))?;
-        let deadline = Instant::now() + self.timeout;
+        let per_call = Instant::now() + self.timeout;
+        let deadline = match self.deadline {
+            Some(total) => total.min(per_call),
+            None => per_call,
+        };
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {

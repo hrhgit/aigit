@@ -7,9 +7,11 @@
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// aigit 回答里的错误码，换成插件这边的（认不出的算 `aigit`）。
 fn code(said: &Value) -> &'static str {
@@ -226,13 +228,24 @@ impl std::fmt::Display for StreamBreak {
 
 impl std::error::Error for StreamBreak {}
 
+/// 子进程 stderr 尾缓冲上限（4 KiB），排空管道防阻塞并在断流时保留崩溃诊断。
+const STREAM_STDERR_CAP: usize = 4096;
+
+#[derive(Default)]
+struct StderrState {
+    bytes: Vec<u8>,
+    done: bool,
+}
+
 /// 一个开着的 `aigit request --stream`：一句请求一行写进去，一行回答读回来，整批只起
-/// 一个 aigit。丢掉它就关上输入，aigit 读到头自己退出。
+/// 一个 aigit。丢掉它就关上输入输出并限时等子进程退出，超时强杀。
 pub struct Stream {
     child: Child,
     /// 丢掉时先关上它。
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    /// 丢掉时在 `wait()` 前关上它，防止子进程写满 stdout 管道后死锁。
+    output: Option<BufReader<ChildStdout>>,
+    stderr: Arc<(Mutex<StderrState>, Condvar)>,
 }
 
 impl Stream {
@@ -260,16 +273,40 @@ impl Stream {
     pub fn open_command(mut cmd: Command) -> Result<Self> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| Error::new("aigit", format!("没能运行 aigit request --stream：{e}")))?;
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let stderr = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let shared = Arc::clone(&stderr);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match err_pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            st.bytes.extend_from_slice(&chunk[..n]);
+                            if st.bytes.len() > STREAM_STDERR_CAP {
+                                let drop_n = st.bytes.len() - STREAM_STDERR_CAP;
+                                st.bytes.drain(..drop_n);
+                            }
+                        }
+                    }
+                }
+                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                st.done = true;
+                shared.1.notify_all();
+            });
+        }
         Ok(Self {
             child,
             input: Some(input),
-            output,
+            output: Some(output),
+            stderr,
         })
     }
 
@@ -278,41 +315,79 @@ impl Stream {
         self.child.id()
     }
 
+    /// 读取子进程最近写到 stderr 的诊断文本（断流时短暂等 drainer 排完，最长 50ms）。
+    fn stderr_hint(&self) -> String {
+        let (lock, cvar) = &*self.stderr;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (guard, res) = cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&st.bytes).trim().to_string()
+    }
+
+    fn with_stderr(&self, base: String) -> String {
+        let hint = self.stderr_hint();
+        if hint.is_empty() {
+            base
+        } else {
+            format!("{base}：{hint}")
+        }
+    }
+
     /// 写一句请求、读一行原始 JSON 对象回答：原样保留 `ok: false`、精确 `error` 与 `data`
     /// （业务拒绝仍是 `Ok(v)`，不断流）；仅在进程已退出、写入或读回异常时返回 `Err(StreamBreak)`。
     pub fn raw_ask(&mut self, req: &Value) -> std::result::Result<Value, StreamBreak> {
         if let Ok(Some(status)) = self.child.try_wait() {
-            return Err(StreamBreak::BeforeSend(format!(
-                "aigit request --stream 已退出（{status}）"
-            )));
+            return Err(StreamBreak::BeforeSend(
+                self.with_stderr(format!("aigit request --stream 已退出（{status}）")),
+            ));
         }
         let Some(input) = self.input.as_mut() else {
             return Err(StreamBreak::BeforeSend(
                 "aigit request --stream 已经关闭".into(),
             ));
         };
-        if let Err(e) = writeln!(input, "{req}").and_then(|_| input.flush()) {
-            return Err(StreamBreak::BeforeSend(format!(
-                "写入 aigit request --stream 失败：{e}"
-            )));
+        let mut buf = serde_json::to_vec(req)
+            .map_err(|e| StreamBreak::BeforeSend(format!("序列化请求失败：{e}")))?;
+        buf.push(b'\n');
+        if let Err(e) = input.write_all(&buf).and_then(|_| input.flush()) {
+            return Err(StreamBreak::BeforeSend(
+                self.with_stderr(format!("写入 aigit request --stream 失败：{e}")),
+            ));
         }
+        let Some(output) = self.output.as_mut() else {
+            return Err(StreamBreak::AfterSend(
+                "aigit request --stream 输出已关闭".into(),
+            ));
+        };
         let mut line = String::new();
-        match self.output.read_line(&mut line) {
+        match output.read_line(&mut line) {
             Ok(0) => Err(StreamBreak::AfterSend(
-                "aigit request --stream 提前结束了".into(),
+                self.with_stderr("aigit request --stream 提前结束了".into()),
             )),
             Ok(_) => match serde_json::from_str::<Value>(&line) {
                 Ok(v) if v.is_object() => Ok(v),
                 Ok(_) => Err(StreamBreak::AfterSend(
-                    "aigit request --stream 返回的不是 JSON 对象".into(),
+                    self.with_stderr("aigit request --stream 返回的不是 JSON 对象".into()),
                 )),
-                Err(e) => Err(StreamBreak::AfterSend(format!(
-                    "aigit request --stream 返回了非法 JSON：{e}"
-                ))),
+                Err(e) => Err(StreamBreak::AfterSend(
+                    self.with_stderr(format!("aigit request --stream 返回了非法 JSON：{e}")),
+                )),
             },
-            Err(e) => Err(StreamBreak::AfterSend(format!(
-                "读取 aigit request --stream 失败：{e}"
-            ))),
+            Err(e) => Err(StreamBreak::AfterSend(
+                self.with_stderr(format!("读取 aigit request --stream 失败：{e}")),
+            )),
         }
     }
 
@@ -343,8 +418,20 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // 关上输入它就退出；等它，免得留下僵尸进程。
+        // 先关 stdin 和 stdout 再等子进程，避免子进程写满 stdout 管道死锁；超时强杀。
         drop(self.input.take());
+        drop(self.output.take());
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -492,5 +579,44 @@ done
             drop(s);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// 回归 S2 + L2：子进程先吐非 JSON 再写满 256 KiB stdout 管道时，Drop 关闭 stdout 并限时强杀，
+    /// 绝不死锁；子进程崩溃时保留 stderr 诊断信息。
+    #[test]
+    fn stream_drop_does_not_deadlock_on_stdout_flood_and_captures_stderr() {
+        let flood = r#"
+IFS= read -r _line
+printf 'NOT_JSON\n'
+dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\0' 'A'
+sleep 30
+"#;
+        let mut cmd = Command::new(crate::platform::shell_program());
+        cmd.args(["-c", flood]);
+        let mut s = Stream::open_command(cmd).unwrap();
+        let err = s.raw_ask(&json!({"op": "main"})).unwrap_err();
+        assert!(matches!(err, StreamBreak::AfterSend(_)), "{err:?}");
+        let t0 = std::time::Instant::now();
+        drop(s);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "Stream::drop 不得在 stdout 管道写满时死锁：{:?}",
+            t0.elapsed()
+        );
+
+        let crash = r#"
+IFS= read -r _line
+echo 'FATAL: simulated sqlite io error' >&2
+exit 1
+"#;
+        let mut cmd2 = Command::new(crate::platform::shell_program());
+        cmd2.args(["-c", crash]);
+        let mut s2 = Stream::open_command(cmd2).unwrap();
+        let err2 = s2.raw_ask(&json!({"op": "main"})).unwrap_err();
+        let msg = err2.into_message();
+        assert!(
+            msg.contains("FATAL: simulated sqlite io error"),
+            "断流报错应保留子进程 stderr：{msg}"
+        );
     }
 }

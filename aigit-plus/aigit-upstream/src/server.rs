@@ -117,8 +117,22 @@ impl Server {
     /// 经持有的 `aigit request --stream` 向中心发一句请求；流断了自动重开。
     /// 写请求在发出后断流且未带 `request_id` 时不盲目重试，只清掉断流供下次重开。
     pub fn request(&self, req: &Value) -> Value {
+        self.request_with_session(req, None)
+    }
+
+    fn request_with_session(&self, req: &Value, session_req: Option<&Value>) -> Value {
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
+            if attempt > 0
+                && let Some(orig) = session_req
+                && is_write_op(orig["op"].as_str().unwrap_or(""))
+            {
+                match self.check_session(orig) {
+                    Ok(Some(rejected)) => return rejected,
+                    Ok(None) => {}
+                    Err(e) => return e.to_json(),
+                }
+            }
             if guard.is_none() {
                 match Stream::open_command(self.run.aigit_command(&["request", "--stream"])) {
                     Ok(s) => *guard = Some(s),
@@ -143,6 +157,11 @@ impl Server {
             }
         }
         fail("aigit", "aigit request --stream 重开后仍中断")
+    }
+
+    /// 显式关闭并回收持有的 `aigit request --stream` 子进程（`serve` 退出前调用）。
+    pub fn close_stream(&self) {
+        *self.stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 当前持有的 `aigit request --stream` 子进程号（供测试核对重开）。
@@ -188,7 +207,7 @@ impl Server {
                     o.remove("session");
                     o.remove("session_machine");
                 }
-                Ok(self.request(&forwarded))
+                Ok(self.request_with_session(&forwarded, Some(req)))
             }
             _ => Ok(fail("usage", format!("服务器不认识的请求：{op}"))),
         };

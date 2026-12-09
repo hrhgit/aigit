@@ -82,7 +82,7 @@ fn serve_forwards_many_requests_over_single_stream_and_preserves_error_data() {
         .env("AIGIT_EXE", &wrap)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -232,5 +232,133 @@ fn serve_reopens_stream_when_stream_child_is_killed_mid_session() {
         q["entries"].as_array().map(Vec::len),
         Some(1),
         "重开重发不得重复排队：{q}"
+    );
+}
+
+/// 回归 S2、M4、L2：
+/// - `aigit request --stream` 吐出非 JSON 后写满 256 KiB stdout 时，`serve` 关流绝不死锁；
+/// - `serve` 在收到 stdin EOF 退出前显式关闭并回收 `aigit request --stream` 子进程；
+/// - 流子进程崩溃时保留 stderr 诊断信息在 JSON 错误 `message` 里。
+#[test]
+fn serve_closes_stream_before_exit_survives_flood_and_keeps_stderr() {
+    let w = World::new("stream-s2-m4-l2");
+
+    // 1. M4：`aigit request --stream` 在 EOF 后延迟 150ms 写标记文件，`serve` 退出时标记文件必须已存在。
+    let marker = w.root.join("stream-exited");
+    let slow_exit = w.root.join("aigit-slow-exit");
+    write_exec(
+        &slow_exit,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ]; then\n\
+               while IFS= read -r line; do\n\
+                 printf '%s\\n' \"$line\" | '{real}' request\n\
+               done\n\
+               sleep 0.1\n\
+               touch '{marker}'\n\
+               exit 0\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            real = aigit_bin().display(),
+            marker = marker.display(),
+        ),
+    );
+    let mut cmd = w.cmd(Path::new(common::UPSTREAM), &w.server);
+    cmd.args(["serve", w.server.to_str().unwrap()])
+        .env("AIGIT_EXE", &slow_exit)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let ans = rpc(&mut stdin, &mut stdout, json!({"call": 1, "op": "main"}));
+    assert_eq!(ans["ok"], true, "{ans}");
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert!(
+        marker.exists(),
+        "M4：serve 退出前必须已关闭并回收 aigit request --stream 子进程"
+    );
+
+    // 2. S2 + L2：第 2 条请求吐非 JSON + 256 KiB flood + stderr 诊断；serve 不挂死且把 stderr 带回 message。
+    let flood_flag = w.root.join("flood-once");
+    let flood_aigit = w.root.join("aigit-flood");
+    write_exec(
+        &flood_aigit,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ]; then\n\
+               while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                   *'\"op\":\"publish\"'*)\n\
+                     touch '{flag}'\n\
+                     echo 'FATAL: simulated stream boom' >&2\n\
+                     printf 'NOT_JSON\\n'\n\
+                     dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'X'\n\
+                     sleep 30\n\
+                     exit 1\n\
+                     ;;\n\
+                   *)\n\
+                     printf '%s\\n' \"$line\" | '{real}' request\n\
+                     ;;\n\
+                 esac\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            flag = flood_flag.display(),
+            real = aigit_bin().display(),
+        ),
+    );
+    let mut flood_run = runner(&w, &w.server);
+    flood_run.exe = Some(flood_aigit.into_os_string());
+    let srv = Server::open_with(&w.server, flood_run).unwrap();
+    let t0 = std::time::Instant::now();
+    // 不带 request_id 的写请求发出后断流不盲重试，直接返回错误并安全 drop 旧流。
+    let err = srv.handle(&json!({"op": "publish", "change": "0000", "commit": "1111"}));
+    assert!(flood_flag.exists());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "S2：stdout 写满后 Drop 不得死锁：{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(err["ok"], false, "{err}");
+    let msg = err["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("FATAL: simulated stream boom"),
+        "L2：流崩溃错误应保留 stderr 诊断：{err}"
+    );
+}
+
+/// 回归 L6、L8：带 `--json` 的命令行参数错输出规范 JSON；`Runner::aigit_out` 找不到程序报 `"aigit"`。
+#[test]
+fn cli_usage_errors_emit_json_and_runner_reports_aigit_code() {
+    let w = World::new("cli-l6-l8");
+
+    let bad_show = w.aigit(&w.server, &["upstream", "mail", "show", "abc", "--json"]);
+    assert_eq!(bad_show.code, 2, "{} {}", bad_show.out, bad_show.err);
+    assert_eq!(bad_show.json["ok"], false, "{}", bad_show.out);
+    assert_eq!(bad_show.json["error"], "usage", "{}", bad_show.out);
+
+    let bad_at = w.aigit(
+        &w.server,
+        &["upstream", "at", "deadbeef", "--stdin", "--json"],
+    );
+    assert_eq!(bad_at.code, 2, "{} {}", bad_at.out, bad_at.err);
+    assert_eq!(bad_at.json["ok"], false, "{}", bad_at.out);
+    assert_eq!(bad_at.json["error"], "usage", "{}", bad_at.out);
+
+    let mut bad_run = Runner::new(&w.server);
+    bad_run.exe = Some("/no/such/aigit-binary-l8".into());
+    let err = bad_run
+        .aigit_out(&["status"], None)
+        .err()
+        .expect("缺失的 aigit 应返回错误");
+    assert_eq!(err.code, "aigit", "L8：错误码应为 aigit 而非 git：{err:?}");
+    assert!(
+        err.message.contains("/no/such/aigit-binary-l8"),
+        "L8：报错应指出实际程序名：{err:?}"
     );
 }

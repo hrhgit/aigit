@@ -213,11 +213,15 @@ pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::R
     };
     let value: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     if out.status.success() && value["ok"] == Value::Bool(true) {
-        return Ok(serde_json::json!({
+        let mut res = serde_json::json!({
             "ok": true,
             "installed": value["installed"].as_bool().unwrap_or(on),
             "changed": value["changed"].as_bool().unwrap_or(false),
-        }));
+        });
+        if let Some(still) = value.get("still").filter(|v| v.is_array()) {
+            res["still"] = still.clone();
+        }
+        return Ok(res);
     }
     let code = match value["error"].as_str() {
         Some("not_a_repo") => "not_a_repo",
