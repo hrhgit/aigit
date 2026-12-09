@@ -8,7 +8,7 @@
 
 ```sh
 aigit-readfs cow connect /path/to/w2 [--name <名字>]    # 建好即挂在 /path/to/w2，status/publish/跟主干立即可用
-aigit-readfs cow unmount /path/to/w2                    # 停下后台挂载并干净卸载
+aigit-readfs cow unmount /path/to/w2 [--lazy]           # 停下后台挂载并严格卸载（遇忙报 busy；--lazy 懒卸载）
 aigit-readfs cow mount   /path/to/w2 &                  # 之后要重挂时只传工作目录路径即可
 aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且过宽限期的旧下层
 ```
