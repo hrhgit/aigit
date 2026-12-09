@@ -6,8 +6,8 @@ use crate::workdir::apply::IndexReset;
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
-use aigit_core::store::{MAIN, Store, failpoint, lock_at, test_pause, try_take};
-use std::fs::File;
+use aigit_core::locks::LockGuard;
+use aigit_core::store::{MAIN, Store, failpoint, test_pause};
 
 pub(crate) use super::state::{branch_ref, follows, seen_key};
 
@@ -83,14 +83,13 @@ pub(crate) enum AdvanceOutcome {
 }
 
 /// Take `branch.lock` (blocking when `wait`, non-blocking otherwise).
-pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
-    let lock = lock_at(&store.dir.join(LOCK))?;
+pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<LockGuard>> {
+    let path = store.dir.join(LOCK);
     if wait {
-        lock.lock()?;
-    } else if !try_take(&lock)? {
-        return Ok(None);
+        Ok(Some(LockGuard::take(&path)?))
+    } else {
+        LockGuard::try_take(&path)
     }
-    Ok(Some(lock))
 }
 
 /// Single entry point for moving `refs/heads/<main>` (with optional checkout

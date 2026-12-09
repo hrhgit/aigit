@@ -18,6 +18,9 @@ pub fn run(
     message: &str,
     wait: bool,
 ) -> Result<(Value, i32)> {
+    if wait {
+        aigit_core::locks::check_not_held(&store.dir.join("queue.lock"))?;
+    }
     // Names are read where the command is run: `HEAD~2` there is what one means.
     let git = store.git.at(dir);
     let said = |mut req: Value| {
@@ -64,14 +67,7 @@ pub fn run(
         return Ok((json!({"entry": entry}), 0));
     }
     let id = entry["entry"].as_i64().unwrap_or(0);
-    let entry = match wait::entry(
-        store,
-        id,
-        WaitOpts {
-            command: "revert",
-            ..WaitOpts::default()
-        },
-    )? {
+    let entry = match wait::entry(store, id, WaitOpts::default())? {
         WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
     };
     let main = store.git.ref_commit(aigit_core::store::MAIN)?;

@@ -80,6 +80,7 @@ impl Lab {
             "AIGIT_AGENT",
             "AIGIT_FAILPOINT",
             "AIGIT_HOOK",
+            "AIGIT_LOCKS",
             "AIGIT_NESTED",
             "AIGIT_NO_RUNNER",
             "AIGIT_TEST_EDIT",

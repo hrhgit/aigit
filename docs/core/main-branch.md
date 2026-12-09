@@ -48,17 +48,22 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 锁顺序
 
-全仓统一按以下顺序拿锁（`B`=阻塞、`T`=非阻塞、`S`=共享），绝不反向嵌套：
+全仓统一按以下顺序拿锁（`B`=阻塞、`T`=非阻塞、`S`=共享、`E`=排他），绝不反向嵌套；工作目录占位统一用 `<gitdir>/aigit-hold/<键>`（到期时间或 `pid:<进程号>`），不另设锁文件：
 
-| 路径 | 锁获取序列 |
+| 路径 | 锁获取序列与占位 |
 |---|---|
-| `queue run` 批落地 | `runner.lock(S,B)` → `queue.lock(T)` → `SQLite write` → 放 `queue.lock` → `refresh.lock(T)` → `SQLite write` |
-| `mirror::align`（未检出分支） | `branch.lock(T)` → `SQLite write`（`take_in` 调 `advance`/`reconcile` 在锁外） |
-| `mirror::align`（已检出分支） | `branch.lock(T)`（看）→ 放锁 → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch::advance` 短持 `branch.lock(T)` → 放锁后 `catch_up` / `reached_main` |
-| `spread` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(T)`（仅主检出移动分支时）→ `SQLite write` |
-| `sync` / `merge` / `land` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支或补齐 intake 时）→ `SQLite write` |
-| `status` | `aigit-work.lock(B)`（存一次性提示）→ 放锁 → SQLite 一次读（交出的序号还没落盘时才写一次） |
-| `main-hook` (`post-commit`) | `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(T)` → `SQLite write` |
+| `queue run` 批落地 | `runner.lock(S,B)` → `queue.lock(T)`（调 `pre-land` 时仍持）→ `SQLite write` → 放 `queue.lock` → `refresh.lock(T)` / `dropped.lock(B)` → `SQLite write` |
+| `mirror::align`（未检出分支） | `branch.lock(T)` → `SQLite write`（`take_in` 在 `branch.lock` 外调 `advance` / `reconcile`） |
+| `mirror::align`（已检出分支） | `branch.lock(T)`（看）→ 放锁 → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(T)` → 放锁后 `catch_up` / `reached_main` |
+| `spread` 与 `followCommand` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch.lock(T)`（仅主检出移动分支时）→ `SQLite write`；调 `aigit.followCommand` 时叠持 `runner.lock(S)` + `spread.lock(E)` + 该目录 `aigit-work.lock(E)`（从 `align` 调入时不持 `spread.lock`） |
+| `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支或补齐 intake 时）→ `SQLite write`；`land`（换版与等落地）和 `new`/`close`/`abandon`（问 `stage: "cancel"` 前）先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，问完重新拿锁并核对 |
+| `aigit hold` | 写/放占位时短持 `aigit-work.lock(B)`，不连中心；不带参数查看不拿锁 |
+| `status` | `aigit-work.lock(B)`（读状态、核对主干，不写本地文件）→ 放锁 → 问 `status` 插件 |
+| `main-hook`（`post-commit`） | `aigit-work.lock(T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(T)` → 读库并落盘 `mainhook.json` |
+| `reconcile_for_write` 补清丢弃 | `dropped.lock(B)` → `SQLite write` |
+| `plugin run` 送事件 | `event.lock(T)`（跨越整个 `on-event` 调用）→ `SQLite write` |
+
+**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land` 含 `stage: "cancel"`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `queue.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）或不拿锁的命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 
 主检出有未提交的修改挡住 `main` 跟上时属于正常状态，不是警报：每个目录的 `aigit status` 正文给一行说明（`主检出 <目录> 有没提交的修改，main 落后主干 N 次落地；在那里运行 aigit sync 跟上`），同一提交上仍按去重记一次 `branch_apart` 事件。只有真的卡住（`conflict`/`unrelated`/`bad_ref`/`apart`、一次 `sync` 或自动追平失败、`catch_up_error`、或落后满一天）才进 `警报：` 段（`alarm: true`）。mirror 状态只在一处格式化（`mirror_line`），每条命令（含 `status`/`sync`/`publish`/`land`）只输出一次，`sync`/`publish` 不出空的 `警报：` 块。
 

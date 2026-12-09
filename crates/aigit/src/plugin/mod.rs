@@ -265,10 +265,9 @@ pub fn run(store: &Store) -> Result<Value> {
     let mut told = Map::new();
     let mut skip = BTreeSet::new();
     loop {
-        let lock = lock_at(&store.dir.join(LOCK))?;
-        if !try_take(&lock)? {
+        let Some(lock) = aigit_core::locks::LockGuard::try_take(&store.dir.join(LOCK))? else {
             return Ok(json!({"running": true, "told": told}));
-        }
+        };
         // Only the one holding the lock tells: what is in `tmp/` is left
         // by one that was killed.
         hook::sweep(&store.dir, "event-", std::time::Duration::ZERO);

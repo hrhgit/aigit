@@ -8,7 +8,7 @@ use super::shape::{Context, Onto, Shape};
 use crate::error::{Result, err};
 use crate::git::MergePolicy;
 use crate::publish::{VersionSnap, latest_open};
-use crate::store::{Store, column, meta_get, test_pause, try_take};
+use crate::store::{Store, column, meta_get, test_pause};
 use rusqlite::params;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -163,13 +163,9 @@ pub fn catch_up(store: &Store) {
     }
     // Someone is refreshing right now, so they are alive. What they do not
     // cover keeps its note, and the next command looks again.
-    let lock = store.open_lock("refresh.lock");
-    if !lock
-        .as_ref()
-        .is_ok_and(|lock| matches!(try_take(lock), Ok(true)))
-    {
+    let Ok(Some(_lock)) = store.try_take_lock("refresh.lock") else {
         return;
-    }
+    };
     if owed.iter().any(String::is_empty) {
         let _ = refresh_locked(store, &[]);
     } else {

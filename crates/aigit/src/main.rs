@@ -200,7 +200,6 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             no_wait,
             describe: d,
         } => {
-            wait::guard_in_hook("land", no_wait)?;
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
@@ -223,7 +222,6 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             message,
             no_wait,
         } => {
-            wait::guard_in_hook("revert", no_wait)?;
             let store = session.prepare()?;
             let (value, code) = revert::run(
                 store,
@@ -332,9 +330,6 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
-            if matches!(cmd, QueueCmd::Wait { .. }) {
-                wait::guard_in_hook("queue wait", false)?;
-            }
             // Take the shared runner-alive lock before `session.prepare()` runs `mirror::align`
             // so callers checking `runner_alive` (and tests waiting for runners to exit)
             // see this runner for its whole lifetime, not only after `prepare()` finishes.

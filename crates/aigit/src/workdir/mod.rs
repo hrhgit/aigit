@@ -41,6 +41,7 @@ pub(crate) use worktree::git_busy;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
+use aigit_core::locks::LockGuard;
 use aigit_core::request;
 use aigit_core::store::{Store, usable_dir};
 pub(crate) use aigit_core::store::{lock_at, try_take};
@@ -48,7 +49,6 @@ use scan::has_markers;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
@@ -128,7 +128,7 @@ pub struct WorkDir {
     pub git: Git,
     pub state: State,
     pub(super) state_dirty: Cell<bool>,
-    lock: Option<File>,
+    lock: Option<LockGuard>,
     waiting: Option<hold::PidHoldGuard>,
     ident: OnceCell<Ident>,
 }
@@ -157,11 +157,10 @@ pub fn clean(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
-/// Taken and held, waiting for it if need be.
-pub(crate) fn take_lock(path: &Path) -> Result<File> {
-    let file = lock_at(path)?;
-    file.lock()?;
-    Ok(file)
+/// Taken and held, waiting for it if need be (failing fast with `nested` if
+/// already held by a live ancestor in `AIGIT_LOCKS`).
+pub(crate) fn take_lock(path: &Path) -> Result<LockGuard> {
+    LockGuard::take(path)
 }
 
 impl WorkDir {
@@ -181,10 +180,9 @@ impl WorkDir {
     /// `aigit hold` (used by `mainhook/post_commit.rs`, M-05: holds only block
     /// automatic main catch-up, not recording/replaying commits).
     pub(crate) fn try_open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<TryOpen> {
-        let lock = lock_at(&gitdir.join(LOCK))?;
-        if !try_take(&lock)? {
+        let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
             return Ok(TryOpen::CommandBusy);
-        }
+        };
         Ok(TryOpen::Free(Box::new(WorkDir::held(
             store, root, gitdir, lock, true,
         ))))
@@ -199,10 +197,9 @@ impl WorkDir {
         root: PathBuf,
         gitdir: PathBuf,
     ) -> Result<TryOpen> {
-        let lock = lock_at(&gitdir.join(LOCK))?;
-        if !try_take(&lock)? {
+        let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
             return Ok(TryOpen::CommandBusy);
-        }
+        };
         if crate::compat::legacy_wait_lock_held(&gitdir)? || hold::held(&gitdir) {
             return Ok(TryOpen::Occupied);
         }
@@ -239,7 +236,13 @@ impl WorkDir {
         Ok((usable_dir(&top)?, usable_dir(&found.gitdir)?))
     }
 
-    fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File, quiet: bool) -> WorkDir {
+    fn held(
+        store: &Store,
+        root: PathBuf,
+        gitdir: PathBuf,
+        lock: LockGuard,
+        quiet: bool,
+    ) -> WorkDir {
         let mut wd = WorkDir {
             git: store.git.for_worktree(&root, &gitdir),
             root,
@@ -255,14 +258,20 @@ impl WorkDir {
     }
 
     /// Let other commands use this directory while we wait for something
-    /// slow. Writes a PID hold under `aigit-hold/` before releasing
-    /// `aigit-work.lock` so `spread`/`align` leave this directory alone until
-    /// `resume()` or process exit.
-    pub(super) fn pause(&mut self) -> Result<()> {
-        let waiting = hold::acquire_pid_hold(&self.gitdir, "land")?;
+    /// slow (waiting on landing or asking `stage: "cancel"`). Writes a PID
+    /// hold under `aigit-hold/` before releasing `aigit-work.lock` so
+    /// `spread`/`align` leave this directory alone until `resume()` or exit.
+    pub(super) fn pause(&mut self, prefix: &str) -> Result<()> {
+        let waiting = hold::acquire_pid_hold(&self.gitdir, prefix)?;
         self.waiting = Some(waiting);
         self.lock = None;
         Ok(())
+    }
+
+    /// Drop the PID hold written by `pause()` without re-acquiring the lock
+    /// (used when returning early without touching the workdir again).
+    pub(super) fn clear_pause(&mut self) {
+        self.waiting = None;
     }
 
     /// Done moving anything here: from now on this command only reads, and

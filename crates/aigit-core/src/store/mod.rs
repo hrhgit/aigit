@@ -387,20 +387,26 @@ impl Store {
         result
     }
 
-    /// Open a lock file in the data directory without locking it yet (`try_take` / `lock`).
-    pub(crate) fn open_lock(&self, name: &str) -> Result<std::fs::File> {
-        Ok(lock_at(&self.dir.join(name))?)
+    /// Exclusively lock `name` in the data directory (blocking), failing fast
+    /// with `nested` if held by a live ancestor in `AIGIT_LOCKS`.
+    pub(crate) fn take_lock(&self, name: &str) -> Result<crate::locks::LockGuard> {
+        crate::locks::LockGuard::take(&self.dir.join(name))
     }
 
-    /// Open and exclusively lock `name` in the data directory, blocking up to
-    /// `timeout` without polling. Returns `Ok(None)` if it stayed busy.
+    /// Try to exclusively lock `name` in the data directory without blocking.
+    pub(crate) fn try_take_lock(&self, name: &str) -> Result<Option<crate::locks::LockGuard>> {
+        crate::locks::LockGuard::try_take(&self.dir.join(name))
+    }
+
+    /// Exclusively lock `name` in the data directory, blocking up to `timeout`
+    /// without polling. Returns `Ok(None)` if it stayed busy, or `Err("nested")`
+    /// if held by a live ancestor in `AIGIT_LOCKS`.
     pub(crate) fn take_lock_timeout(
         &self,
         name: &str,
         timeout: Duration,
-    ) -> Result<Option<std::fs::File>> {
-        let file = self.open_lock(name)?;
-        Ok(crate::platform::lock_timeout(file, timeout)?)
+    ) -> Result<Option<crate::locks::LockGuard>> {
+        crate::locks::LockGuard::take_timeout(&self.dir.join(name), timeout)
     }
 
     pub fn new_id(&self) -> Result<String> {

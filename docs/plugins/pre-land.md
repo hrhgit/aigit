@@ -50,7 +50,7 @@
 
 - 登记了几个程序时按配置里写的顺序一个一个问，前一个放行才问下一个。重问时从第一个重新问起，所以放行过的程序会被再问一次。
 - 运行超过 `aigit.hookTimeout` 秒（默认 3600）算不放行。输出最多收 4 MB。
-- 被问的时候 aigit 拿着队列的锁在等你。这时运行等结果的 `aigit land`、`aigit revert`、`aigit queue wait` 会被直接拒绝（错误码 `nested`）；`aigit land --no-wait`、`aigit revert --no-wait` 可以。
+- 落地前（`stage: "land"`）与取消前（`stage: "cancel"`）各持有哪些锁、回调里再调 `aigit`（`land`/`revert`/`queue wait`、`status`/`publish` 等）何时成功或立刻报 `nested`，统一见 `../core/main-branch.md` 的“锁顺序”。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
 - 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
 - **区分环境/协议故障和正常拒绝，并报中心级警报。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限、JSON 回答不符合协议，或插件在 `deny` 回答里显式带 `"infra": true` 导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer`、`infra` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或不带 `infra` 的 `{"decision":"deny"}`）不带 `infra`。每个仍在配置里的 `pre-land` 程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `overdue::alarms` 和 `aigit status`（写明程序名、故障种类、首次故障时间 `first_seen`）；同一个程序下次正常回答（放行、正常不放行、还要等都算）或移出配置后警报立即撤掉。

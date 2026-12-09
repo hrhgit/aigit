@@ -15,7 +15,7 @@ git -C <目录> config --worktree aigit.followCommand 'aigit-readfs cow follow -
 
 和 aigit 自己写文件是同一个时机、同一套判断，一条都不少：这个目录没人在用（没有 aigit 命令在跑、没有 `land` 在等、没有 `aigit hold` 占着、没有做到一半的 git 操作或并入），主干改到的文件里没有一个是这个目录自己改了的，也没有冲突。不满足就不叫，等主干下一次动。
 
-被叫时 aigit 拿着这个目录的锁，运行的目录是这个工作目录。环境照 `environment.md` 的规则准备：有 `AIGIT_EXE`、`AIGIT_DIR`，没有 `GIT_DIR` 这些指路的 git 变量。
+运行的目录是这个工作目录，环境照 `environment.md` 的规则准备（有 `AIGIT_EXE`、`AIGIT_DIR`、`AIGIT_LOCKS`，没有 `GIT_DIR` 这些指路的 git 变量）。被叫时持有哪些锁、回调里再调 `aigit` 的规则见 `../core/main-branch.md` 的“锁顺序”。
 
 只有自动跟主干时叫它。目录里自己运行 `aigit sync`、`aigit merge`、`aigit abandon` 时，文件照旧由 aigit 写（要合并、要写冲突标记，这些程序做不了）。
 

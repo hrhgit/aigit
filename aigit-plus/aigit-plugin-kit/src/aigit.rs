@@ -12,16 +12,17 @@ pub use crate::tell::{
     TellTarget, send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,
 };
 
-/// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 4 项清单）。
-/// 脱离当前调用活在后台的程序（守护进程、worker、远端 `serve` 管道）启动前统一清掉这 4 个。
-pub const HOOK_ENV_VARS: [&str; 4] = [
+/// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 5 项清单）。
+/// 脱离当前调用活在后台的程序（守护进程、worker、远端 `serve` 管道）启动前统一清掉这 5 个。
+pub const HOOK_ENV_VARS: [&str; 5] = [
     "AIGIT_DIR",
     "AIGIT_HOOK",
     "AIGIT_NESTED",
     "AIGIT_IN_PLUGIN_STATUS",
+    "AIGIT_LOCKS",
 ];
 
-/// 清掉会带偏子进程仓库定位和 hook 上下文的环境变量（7 项 `LOCATION_VARS` + 4 项 `HOOK_ENV_VARS`）。
+/// 清掉会带偏子进程仓库定位和 hook 上下文的环境变量（7 项 `LOCATION_VARS` + 5 项 `HOOK_ENV_VARS`）。
 pub fn clear_detached_env(cmd: &mut Command) {
     for var in crate::git::LOCATION_VARS {
         cmd.env_remove(var);

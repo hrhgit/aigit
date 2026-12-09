@@ -8,7 +8,7 @@ use super::{Kind, To, WORKED_ON, delete_cand_ref, shift};
 use super::{health, holders};
 use crate::error::{Error, Result};
 use crate::overdue;
-use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause, try_take};
+use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -25,10 +25,9 @@ const MAX_ATTEMPTS: i64 = 20;
 pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
     let mut processed = 0;
     loop {
-        let lock = store.open_lock("queue.lock")?;
-        if !try_take(&lock)? {
+        let Some(lock) = store.try_take_lock("queue.lock")? else {
             return Ok(json!({"running": true, "processed": processed}));
-        }
+        };
         // Only a runner asks the programs at `pre-land`, and we are it now:
         // what one left in `tmp/` is from a runner that was killed.
         crate::hook::sweep(&store.dir, "hook-", std::time::Duration::ZERO);

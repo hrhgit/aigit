@@ -56,7 +56,12 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(out)
-        .stderr(err);
+        .stderr(err)
+        .env_remove("AIGIT_DIR")
+        .env_remove(crate::queue::IN_HOOK)
+        .env_remove(crate::git::NESTED)
+        .env_remove(crate::hook::IN_PLUGIN_STATUS)
+        .env_remove(crate::locks::ENV);
     platform::detach_command(&mut cmd);
     cmd.spawn().map(|_| ())
 }

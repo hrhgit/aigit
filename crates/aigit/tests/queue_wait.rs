@@ -71,31 +71,36 @@ fn queue_wait_kicks_runner_immediately_without_two_second_delay() {
 #[test]
 fn queue_wait_inside_pre_land_hook_returns_nested_immediately() {
     let lab = Lab::new("queue-wait-nested");
-    let outside = lab.root.join("not-a-repo");
-    fs::create_dir_all(&outside).unwrap();
+    let repo = lab.repo();
+    let queue_lock = lab.data().join("queue.lock");
+    let held_env = json!([{
+        "pid": std::process::id(),
+        "path": queue_lock.to_string_lossy(),
+    }])
+    .to_string();
 
-    // Direct invocation with AIGIT_HOOK set fails before even opening a center.
+    // Direct invocation with AIGIT_LOCKS naming this center's queue.lock fails immediately.
     let start = Instant::now();
     let r = lab.run(
-        &outside,
+        &repo,
         &["queue", "wait", "1", "--timeout", "60"],
-        &[("AIGIT_HOOK", "pre-land")],
+        &[("AIGIT_LOCKS", &held_env)],
         None,
     );
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "nested", "{}", r.out);
+    let msg = r.json["message"].as_str().unwrap();
     assert!(
-        r.json["message"].as_str().unwrap().contains("AIGIT_HOOK"),
+        msg.contains("queue.lock") && msg.contains("AIGIT_LOCKS"),
         "{}",
         r.out
     );
     assert!(start.elapsed() < Duration::from_secs(5));
 
     // Real pre-land hook calling `aigit queue wait` returns `nested` instead of deadlocking.
-    lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "20"]);
+    lab.git(&repo, &["config", "aigit.hookTimeout", "20"]);
     let said = lab.root.join("hook-wait.out");
     let aigit = common::AIGIT;
-    let repo = lab.repo();
     lab.hook(&format!(
         "cat >/dev/null\n'{aigit}' -C '{}' --json queue wait 1 --timeout 15 > '{}' 2>&1\nexit 0",
         repo.display(),

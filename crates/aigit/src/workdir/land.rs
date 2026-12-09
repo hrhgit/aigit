@@ -33,6 +33,9 @@ pub fn land(
     wait_done: bool,
     describe: &Describe,
 ) -> Result<(Value, i32)> {
+    if wait_done {
+        aigit_core::locks::check_not_held(&store.dir.join("queue.lock"))?;
+    }
     let before = sync(store, wd, false, describe)?;
     let pending = strings(&before["pending"]);
     if !pending.is_empty() {
@@ -46,27 +49,29 @@ pub fn land(
     else {
         return err("nothing", "没有要落地的内容：这个目录和主干一样");
     };
+    // Release `aigit-work.lock` before `enqueue` too so an in-place replacement's
+    // `stage: "cancel"` ask cannot self-deadlock on this workdir.
+    wd.pause("land")?;
     let entry = match ask(
         store,
         json!({"op": "enqueue", "change": change, "version": version, "message": message}),
     ) {
         Ok(entry) => entry,
-        Err(e) if e.code == "held" => return Ok((e.to_json(), 2)),
-        Err(e) => return Err(e),
+        Err(e) if e.code == "held" => {
+            wd.clear_pause();
+            return Ok((e.to_json(), 2));
+        }
+        Err(e) => {
+            wd.clear_pause();
+            return Err(e);
+        }
     };
     if !wait_done {
+        wd.clear_pause();
         return Ok((json!({"entry": entry}), 0));
     }
     let id = entry["entry"].as_i64().unwrap_or(0);
-    wd.pause()?;
-    let waited = wait::entry(
-        store,
-        id,
-        WaitOpts {
-            command: "land",
-            ..WaitOpts::default()
-        },
-    );
+    let waited = wait::entry(store, id, WaitOpts::default());
     test_pause("work_landed");
     wd.resume(store)?;
     let entry = match waited? {

@@ -240,8 +240,7 @@ impl Store {
         // One at a time, and the next one waits for it: whoever had the lock
         // may have done it already. Going on without waiting would let this
         // command read `dropped` before it is pruned.
-        let lock = self.open_lock("dropped.lock")?;
-        lock.lock()?;
+        let _lock = self.take_lock("dropped.lock")?;
         let Some(pending) = self.meta("dropped_check")? else {
             return Ok(());
         };

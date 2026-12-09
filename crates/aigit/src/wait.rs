@@ -4,32 +4,10 @@
 //! shared by `land`, `revert`, and `queue wait`). Both only read; they ask
 //! SQLite, not git, while they wait.
 use crate::workdir::{self, ask, not_landed, rejection};
-use aigit_core::error::{Result, err};
-use aigit_core::{Store, queue};
+use aigit_core::error::Result;
+use aigit_core::{Store, locks, queue};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-
-/// Refuse waiting commands invoked inside a `pre-land` hook: the queue runner
-/// holds its lock waiting for the hook, so waiting for the queue would
-/// deadlock until `aigit.hookTimeout`.
-pub fn guard_in_hook(name: &str, no_wait: bool) -> Result<()> {
-    if !no_wait && std::env::var_os(queue::IN_HOOK).is_some() {
-        let hint = match name {
-            "queue wait" => {
-                "不要在 pre-land hook 里运行 aigit queue wait；放到后台、hook 结束后才运行的程序，去掉环境变量 "
-            }
-            _ => {
-                "在 hook 里用 --no-wait：请求排在后面，hook 结束之后处理。放到后台、hook 结束后才运行的程序，去掉环境变量 "
-            }
-        };
-        let text = format!(
-            "这条 aigit {name} 是从 pre-land hook 里运行的。它要等队列处理它的请求，而处理队列的程序正在等这个 hook 跑完，等不到。{hint}{}",
-            queue::IN_HOOK
-        );
-        return err("nested", text);
-    }
-    Ok(())
-}
 
 /// What `aigit events` reads.
 pub struct EventsAsk {
@@ -73,7 +51,7 @@ pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
 }
 
 /// Options for waiting on one queue entry (`entry`).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct WaitOpts {
     /// Seconds to wait at most (`None`: wait until settled).
     pub timeout: Option<u64>,
@@ -82,19 +60,6 @@ pub struct WaitOpts {
     /// Keep waiting on `waiting` when `detail.auto == true` (`queue wait`).
     /// `land` and `revert` leave this false so they return immediately with exit 0.
     pub wait_auto: bool,
-    /// Command name used in `guard_in_hook` error messages.
-    pub command: &'static str,
-}
-
-impl Default for WaitOpts {
-    fn default() -> Self {
-        Self {
-            timeout: None,
-            settled: false,
-            wait_auto: false,
-            command: "queue wait",
-        }
-    }
 }
 
 /// Outcome of `wait::entry`.
@@ -103,13 +68,13 @@ pub enum WaitOutcome {
     TimedOut(Value),
 }
 
-/// Single waiting loop for `land`, `revert`, and `queue wait`: guards against
-/// running inside a `pre-land` hook, kicks the runner (with `overdue` checks)
-/// before entering the loop and every 2 seconds while waiting, and stops once
-/// the entry leaves `queue::WORKED_ON` (and, when `settled` or `wait_auto`,
-/// leaves the relevant `waiting` state).
+/// Single waiting loop for `land`, `revert`, and `queue wait`: fails fast via
+/// `locks::check_not_held` if the caller already holds `queue.lock`, kicks the
+/// runner (with `overdue` checks) before entering the loop and every 2 seconds
+/// while waiting, and stops once the entry leaves `queue::WORKED_ON` (and, when
+/// `settled` or `wait_auto`, leaves the relevant `waiting` state).
 pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
-    guard_in_hook(opts.command, false)?;
+    locks::check_not_held(&store.dir.join("queue.lock"))?;
     workdir::kick_runner(store);
     store.git.rest(); // the wait may be long, and asks git nothing
     let until = opts
@@ -159,7 +124,6 @@ pub fn queue_wait(
             timeout,
             settled,
             wait_auto: true,
-            command: "queue wait",
         },
     )? {
         WaitOutcome::Done(found) => found,

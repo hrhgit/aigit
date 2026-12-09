@@ -236,15 +236,15 @@ impl Places {
 /// one place (`docs/plugins/environment.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Called {
-    /// Asked before a landing (or a cancel): the queue holds its lock and
-    /// waits; `GIT_DIR` is the repository, `AIGIT_HOOK` says so.
+    /// Asked before a landing (holds `queue.lock`) or cancel (`stage: "cancel"`,
+    /// releases `aigit-work.lock`); `GIT_DIR` is the repository, `AIGIT_HOOK` says so.
     PreLand,
-    /// Told of events: holds nothing of ours.
+    /// Told of events (holds `event.lock`).
     OnEvent,
-    /// Asked how it stands, for `aigit status`.
+    /// Asked how it stands, for `aigit status` (holds no locks).
     Status,
     /// Asked to bring main into a work directory's files
-    /// (`aigit.followCommand`): the directory is held, and run in.
+    /// (`aigit.followCommand`): holds `aigit-work.lock` (plus `spread.lock` via `spread`).
     Follow,
 }
 
@@ -279,7 +279,11 @@ impl Called {
         cmd.env("AIGIT_DIR", &at.data_dir)
             .env_remove(crate::queue::IN_HOOK)
             .env_remove(crate::git::NESTED)
-            .env_remove(IN_PLUGIN_STATUS);
+            .env_remove(IN_PLUGIN_STATUS)
+            .env_remove(crate::locks::ENV);
+        if let Some(locks) = crate::locks::export_env() {
+            cmd.env(crate::locks::ENV, locks);
+        }
         match self {
             Called::PreLand => {
                 cmd.env("GIT_DIR", &at.common)
@@ -515,6 +519,7 @@ mod tests {
             crate::queue::IN_HOOK.to_string(),
             crate::git::NESTED.to_string(),
             IN_PLUGIN_STATUS.to_string(),
+            crate::locks::ENV.to_string(),
         ];
         assert_eq!(
             code_hook, doc_hook,

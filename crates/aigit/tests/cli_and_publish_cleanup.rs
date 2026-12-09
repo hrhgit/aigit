@@ -257,19 +257,24 @@ fn revert_hook_guard_head_error_and_unified_text() {
     let lab = Lab::new("revert-cli-cleanup");
     let repo = lab.repo();
 
-    // `revert` without `--no-wait` under `AIGIT_HOOK` must be rejected BEFORE opening a center.
-    let outside = lab.root.join("not-a-repo");
-    fs::create_dir_all(&outside).unwrap();
+    // `revert` without `--no-wait` under `AIGIT_LOCKS` holding this center's `queue.lock`
+    // must be rejected immediately with `nested` (lock-layer guard).
+    let held_env = serde_json::json!([{
+        "pid": std::process::id(),
+        "path": lab.data().join("queue.lock").to_string_lossy(),
+    }])
+    .to_string();
     let r = lab.run(
-        &outside,
+        &repo,
         &["revert", "HEAD"],
-        &[("AIGIT_HOOK", "pre-land")],
+        &[("AIGIT_LOCKS", &held_env)],
         None,
     );
     assert_eq!(r.code, 1, "out={} err={}", r.out, r.err);
     assert_eq!(r.json["error"], "nested", "{}", r.json);
+    let msg = r.json["message"].as_str().unwrap();
     assert!(
-        r.json["message"].as_str().unwrap().contains("AIGIT_HOOK"),
+        msg.contains("queue.lock") && msg.contains("AIGIT_LOCKS"),
         "{}",
         r.json
     );

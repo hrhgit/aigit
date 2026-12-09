@@ -11,6 +11,7 @@ pub mod git;
 pub mod hook;
 mod inside;
 mod landing;
+pub mod locks;
 mod merges;
 mod message;
 pub mod names;
