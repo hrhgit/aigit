@@ -8,7 +8,6 @@ use crate::Result;
 use crate::mail::MailBox;
 use crate::server::{ConnSession, Server};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
@@ -19,15 +18,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 type StopGate = (Mutex<bool>, Condvar);
-
-/// 这条连接是谁的、从哪个事件读起、已推过哪些信。`hello` 时定。
-#[derive(Default)]
-struct Session {
-    machine: String,
-    mail_box: Option<String>,
-    since: Option<i64>,
-    told_mail: HashSet<i64>,
-}
 
 fn write_line(out: &Mutex<std::io::Stdout>, v: &Value) {
     let Ok(mut buf) = serde_json::to_vec(v) else {
@@ -42,38 +32,31 @@ fn write_line(out: &Mutex<std::io::Stdout>, v: &Value) {
 pub fn serve(path: &Path) -> Result<()> {
     let server = Arc::new(Server::open(path)?);
     let out = Arc::new(Mutex::new(std::io::stdout()));
-    let session = Arc::new(Mutex::new(Session::default()));
+    let conn = Arc::new(Mutex::new(ConnSession::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let running: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
     let (hello_tx, hello_rx) = mpsc::channel::<()>();
     let events_handle = {
-        let (server, out, session, stop, stop_gate, running) = (
+        let (server, out, conn, stop, stop_gate, running) = (
             server.clone(),
             out.clone(),
-            session.clone(),
+            conn.clone(),
             stop.clone(),
             stop_gate.clone(),
             running.clone(),
         );
         std::thread::spawn(move || {
-            watch_events(
-                &server, &out, &session, &stop, &stop_gate, &running, hello_rx,
-            )
+            watch_events(&server, &out, &conn, &stop, &stop_gate, &running, hello_rx)
         })
     };
     let mail_handle = {
-        let (server, out, session, stop_gate) = (
-            server.clone(),
-            out.clone(),
-            session.clone(),
-            stop_gate.clone(),
-        );
-        std::thread::spawn(move || watch_mail(&server, &out, &session, &stop_gate))
+        let (server, out, conn, stop_gate) =
+            (server.clone(), out.clone(), conn.clone(), stop_gate.clone());
+        std::thread::spawn(move || watch_mail(&server, &out, &conn, &stop_gate))
     };
     let mut hello_tx = Some(hello_tx);
     let stdin = std::io::stdin();
-    let mut conn = ConnSession::default();
     let res: Result<()> = (|| {
         for line in stdin.lock().lines() {
             let line = line?;
@@ -88,12 +71,12 @@ pub fn serve(path: &Path) -> Result<()> {
                     continue;
                 }
             };
-            let mut answer = server.handle_in_session(&mut conn, &req);
-            update_session(&session, &req, &answer);
-            if conn.epoch.is_some()
-                && !conn.machine.is_empty()
-                && let Some(tx) = hello_tx.take()
-            {
+            let (mut answer, has_session) = {
+                let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let ans = server.handle_in_session(&mut guard, &req);
+                (ans, guard.has_session())
+            };
+            if has_session && let Some(tx) = hello_tx.take() {
                 let _ = tx.send(());
             }
             answer["re"] = req["call"].clone();
@@ -118,77 +101,6 @@ pub fn serve(path: &Path) -> Result<()> {
     let _ = mail_handle.join();
     server.close_stream();
     res
-}
-
-/// 按刚处理完的请求更新连接监听状态：
-/// - `since` 单调往前走，同机 `hello` 带的旧序号不回拨（仅在换机或服务器事件号重置时重设）；
-/// - `told_mail` 只在换机器或换信箱时清，同连接重复 `hello` 不清；
-/// - `mail`/`mail_take` 记下客户端已取的信件号，避免 `watch_mail` 重复推送导致 0ms 重跑 `pass()`。
-fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
-    match req["op"].as_str() {
-        Some("hello") if answer["ok"] == true && answer["session"].is_i64() => {
-            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-            let new_machine = req["machine"].as_str().unwrap_or("");
-            let new_box = answer["mail_box"]
-                .as_str()
-                .filter(|b| !b.is_empty())
-                .map(String::from);
-            let switched = s.machine != new_machine;
-            if switched || s.mail_box != new_box {
-                s.told_mail.clear();
-            }
-            s.machine = new_machine.to_string();
-            s.mail_box = new_box;
-            let asked_since = req["since"]
-                .as_i64()
-                .or_else(|| answer["last_event"].as_i64())
-                .unwrap_or(0);
-            let server_rewound = s
-                .since
-                .zip(answer["last_event"].as_i64())
-                .is_some_and(|(cur, last)| last < cur);
-            s.since = Some(if switched || server_rewound {
-                asked_since
-            } else {
-                s.since.map_or(asked_since, |cur| cur.max(asked_since))
-            });
-        }
-        Some("events") if answer["ok"] == true && req.get("change").is_none() => {
-            if let Some(next) = answer["next"].as_i64() {
-                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                s.since = Some(s.since.map_or(next, |cur| cur.max(next)));
-            }
-        }
-        Some("mail") if answer["ok"] == true => {
-            let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-            let new_box = answer["mail_box"]
-                .as_str()
-                .filter(|b| !b.is_empty())
-                .map(String::from);
-            if s.mail_box != new_box {
-                s.told_mail.clear();
-                s.mail_box = new_box;
-            }
-            for item in answer["mail"].as_array().into_iter().flatten() {
-                if let Some(id) = item["id"].as_i64() {
-                    s.told_mail.insert(id);
-                }
-            }
-        }
-        Some("mail_take") if answer["ok"] == true => {
-            if let Ok(Some(id)) = crate::compat::mail_id_from_req(req) {
-                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                s.told_mail.insert(id);
-            }
-        }
-        Some("mail_done") if answer["ok"] == true => {
-            if let Ok(Some(id)) = crate::compat::mail_id_from_req(req) {
-                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                s.told_mail.remove(&id);
-            }
-        }
-        _ => {}
-    }
 }
 
 fn sleep_unless_stopped(gate: &StopGate, wait: Duration) -> bool {
@@ -250,7 +162,7 @@ fn wait_events_once(
 fn watch_events(
     server: &Server,
     out: &Mutex<std::io::Stdout>,
-    session: &Mutex<Session>,
+    conn: &Mutex<ConnSession>,
     stop: &AtomicBool,
     stop_gate: &StopGate,
     running: &Mutex<Option<u32>>,
@@ -261,7 +173,7 @@ fn watch_events(
     }
     while !stop.load(Ordering::SeqCst) {
         let (since, machine) = {
-            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            let s = conn.lock().unwrap_or_else(|e| e.into_inner());
             (s.since, s.machine.clone())
         };
         let Some(since) = since else {
@@ -282,7 +194,7 @@ fn watch_events(
         if !events.is_empty() {
             let next = got["next"].as_i64().unwrap_or(since);
             let should_push = {
-                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = conn.lock().unwrap_or_else(|e| e.into_inner());
                 let cur = s.since.unwrap_or(0);
                 let ahead = next > cur;
                 if ahead {
@@ -334,14 +246,14 @@ fn mail_db_stamp(db_path: &Path) -> Option<MailDbStamp> {
 fn watch_mail(
     server: &Server,
     out: &Mutex<std::io::Stdout>,
-    session: &Mutex<Session>,
+    conn: &Mutex<ConnSession>,
     stop_gate: &StopGate,
 ) {
     let db_path = server.git.data_dir.join("upstream").join("mail.db");
     let mut last_checked: Option<(String, Option<String>, MailDbStamp)> = None;
     loop {
         let (machine, mail_box) = {
-            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            let s = conn.lock().unwrap_or_else(|e| e.into_inner());
             (s.machine.clone(), s.mail_box.clone())
         };
         if !machine.is_empty() {
@@ -349,27 +261,30 @@ fn watch_mail(
                 None => last_checked = None,
                 Some(stamp) => {
                     let key = (machine.clone(), mail_box, stamp);
-                    if last_checked.as_ref() != Some(&key)
-                        && let Ok(Some(mb)) = MailBox::open_readonly(&server.git.data_dir)
-                        && let Ok(pending) = mb.pending(&machine)
-                    {
-                        let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut new_count = 0usize;
-                        let mut max_id = 0i64;
-                        for m in &pending {
-                            if s.told_mail.insert(m.id) {
-                                new_count += 1;
-                                max_id = max_id.max(m.id);
+                    if last_checked.as_ref() != Some(&key) {
+                        let pending = MailBox::open_readonly(&server.git.data_dir)
+                            .ok()
+                            .flatten()
+                            .and_then(|mb| mb.pending(&machine).ok());
+                        if let Some(pending) = pending {
+                            let mut s = conn.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut new_count = 0usize;
+                            let mut max_id = 0i64;
+                            for m in &pending {
+                                if s.told_mail.insert(m.id) {
+                                    new_count += 1;
+                                    max_id = max_id.max(m.id);
+                                }
                             }
+                            drop(s);
+                            if new_count > 0 {
+                                write_line(
+                                    out,
+                                    &json!({"push": "mail", "count": new_count, "max_id": max_id}),
+                                );
+                            }
+                            last_checked = Some(key);
                         }
-                        drop(s);
-                        if new_count > 0 {
-                            write_line(
-                                out,
-                                &json!({"push": "mail", "count": new_count, "max_id": max_id}),
-                            );
-                        }
-                        last_checked = Some(key);
                     }
                 }
             }
@@ -465,57 +380,5 @@ mod tests {
         assert_ne!(s2, s3, "投信写入 WAL 后 stamp 必须变化");
         drop(mb);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 回归 #41 & F-04：`since` 单调前进不被旧 `hello` 回拨，`told_mail` 同会话 `hello` 不清空、
-    /// 换信箱或换机才清，`mail` 记入已见、`mail_done` 释放。
-    #[test]
-    fn update_session_advances_since_and_clears_told_mail() {
-        let session = Mutex::new(Session::default());
-        update_session(
-            &session,
-            &json!({"op": "hello", "machine": "m1", "since": null}),
-            &json!({"ok": true, "last_event": 42, "mail_box": "b1", "session": 3}),
-        );
-        {
-            let mut s = session.lock().unwrap();
-            assert_eq!(s.machine, "m1");
-            assert_eq!(s.since, Some(42));
-            s.told_mail.insert(7);
-        }
-        update_session(
-            &session,
-            &json!({"op": "events", "since": 42, "limit": 1000}),
-            &json!({"ok": true, "events": [], "next": 50}),
-        );
-        // 同机同信箱再次 hello 且带旧 since=45：since 不得回拨，told_mail 不得清空。
-        update_session(
-            &session,
-            &json!({"op": "hello", "machine": "m1", "since": 45}),
-            &json!({"ok": true, "last_event": 50, "mail_box": "b1", "session": 4}),
-        );
-        {
-            let s = session.lock().unwrap();
-            assert_eq!(s.since, Some(50), "hello 旧 since 不得把游标拨回去");
-            assert!(
-                s.told_mail.contains(&7),
-                "同会话同信箱 hello 不得清 told_mail"
-            );
-        }
-        update_session(
-            &session,
-            &json!({"op": "mail_done", "id": 7, "state": "done"}),
-            &json!({"ok": true, "changed": true}),
-        );
-        assert!(!session.lock().unwrap().told_mail.contains(&7));
-
-        // 换信箱时清 told_mail。
-        session.lock().unwrap().told_mail.insert(9);
-        update_session(
-            &session,
-            &json!({"op": "hello", "machine": "m1", "since": 50}),
-            &json!({"ok": true, "last_event": 50, "mail_box": "b2", "session": 5}),
-        );
-        assert!(session.lock().unwrap().told_mail.is_empty());
     }
 }

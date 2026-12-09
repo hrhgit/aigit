@@ -239,7 +239,11 @@ fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
 
     let mut serve1 = ServeProc::spawn(&w, &[("AIGIT_EXE", wrap.to_str().unwrap())]);
     let h1 = serve1.rpc(json!({
-        "op": "hello", "machine": alpha_id, "since": null, "site": alpha_site,
+        "op": "hello",
+        "machine": alpha_id,
+        "since": null,
+        "site": alpha_site,
+        "instance": "alpha-inst",
     }));
     assert_eq!(h1["ok"], true, "{h1}");
     let ep1 = h1["session"].as_i64().unwrap();
@@ -282,6 +286,7 @@ fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
             "machine": alpha_id,
             "since": null,
             "site": alpha_site,
+            "instance": "alpha-inst",
             "client_alarms": [],
         }));
         hello2_done_bg.store(true, Ordering::SeqCst);
@@ -392,7 +397,8 @@ fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart()
         .unwrap();
     drop(lock);
 
-    let (_serve1, clear_ans) = t_clear.join().unwrap();
+    let (serve1, clear_ans) = t_clear.join().unwrap();
+    drop(serve1);
     assert!(
         blocked,
         "第 23 条：client_alarms 写操作必须先拿每机写锁再检查会话与写库"

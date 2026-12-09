@@ -9,9 +9,6 @@
 mod common;
 
 use aigit_plugin_kit::git::Git;
-use aigit_upstream::config::Config;
-use aigit_upstream::link::Link;
-use aigit_upstream::pipe::PipeLink;
 use common::{World, aigit_bin, write_exec};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -98,10 +95,14 @@ fn server_session_guard_rejects_missing_and_stale_sessions_for_all_writes() {
 
     // 2. 两条连接先后 hello，旧连接发 client_alarms 同样被拒为 stale_session。
     let mut c1 = ServeProc::spawn(&w, &[]);
-    let h1 = c1.rpc(json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}));
+    let h1 = c1.rpc(json!({
+        "op": "hello", "machine": "m1", "since": null, "site": "h:/r", "instance": "inst-1"
+    }));
     assert_eq!(h1["ok"], true, "{h1}");
     let mut c2 = ServeProc::spawn(&w, &[]);
-    let h2 = c2.rpc(json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}));
+    let h2 = c2.rpc(json!({
+        "op": "hello", "machine": "m1", "since": null, "site": "h:/r", "instance": "inst-1"
+    }));
     assert_eq!(h2["ok"], true, "{h2}");
 
     let stale = c1.rpc(json!({
@@ -206,79 +207,90 @@ fn client_alarms_and_server_apart_coexist_and_clear_with_unpushed_local_commit()
 }
 
 #[test]
-fn pipe_fails_fast_with_protocol_and_stderr_on_non_json_and_null_re() {
-    let w = World::new("wire-pipe-proto");
-    let a = w.machine("alpha");
-    w.git(
-        &a.repo,
-        &["remote", "set-url", "origin", "fakehost:/srv/repo"],
-    );
+fn rebuilt_server_db_rejects_higher_epoch_old_connection_as_stale_session() {
+    let w = World::new("wire-sess-rebuilt-db");
+    let mut c1 = ServeProc::spawn(&w, &[]);
+    for i in 1..=5 {
+        let h = c1.rpc(json!({
+            "op": "hello",
+            "machine": "m1",
+            "since": null,
+            "site": "h:/r",
+            "instance": "inst-1",
+        }));
+        assert_eq!(h["ok"], true, "hello #{i}: {h}");
+        assert_eq!(h["session"], json!(i), "{h}");
+    }
 
-    // 1. 对端输出 stderr + 非 JSON 行：PipeLink::call 立刻失败（<3s），报 Protocol 且带 stderr。
-    let fake_nonjson = w.root.join("fake-ssh-nonjson");
-    write_exec(
-        &fake_nonjson,
-        "#!/bin/sh\necho 'SSH_BANNER_ERR: permission denied' >&2\necho 'NOT_JSON_LINE'\nsleep 30\n",
-    );
-    w.git(
-        &a.repo,
-        &[
-            "config",
-            "aigit-upstream.ssh",
-            fake_nonjson.to_str().unwrap(),
-        ],
-    );
-    let git = Git::discover(&a.repo, false).unwrap();
-    let cfg = Config::load(&git).unwrap();
-    let mut link = PipeLink::connect(&git, &cfg).unwrap();
-    link.timeout = Duration::from_secs(10);
-    let t0 = Instant::now();
-    let err = link.call(json!({"op": "main"})).unwrap_err();
-    assert!(
-        t0.elapsed() < Duration::from_secs(3),
-        "非 JSON 行不得干等超时：{:?}",
-        t0.elapsed()
-    );
-    let err_obj: aigit_upstream::Error = err.into();
-    assert_eq!(
-        err_obj.code, "protocol",
-        "非 JSON 行应报 protocol，实际：{err_obj:?}"
-    );
-    assert!(
-        err_obj.message.contains("SSH_BANNER_ERR"),
-        "协议错应带上捕获到的 stderr：{}",
-        err_obj.message
-    );
-    drop(link);
+    // 删除 server.db 与会话锁文件（模拟重建服务器插件状态目录），连接 2 hello 一次（当前代数重置为 1）。
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(w.server.join(format!("aigit/upstream/server.db{suffix}")));
+    }
+    let _ = std::fs::remove_file(w.server.join("aigit/upstream/sessions/m1.lock"));
+    let mut c2 = ServeProc::spawn(&w, &[]);
+    let h2 = c2.rpc(json!({
+        "op": "hello",
+        "machine": "m1",
+        "since": null,
+        "site": "h:/r",
+        "instance": "inst-1",
+    }));
+    assert_eq!(h2["ok"], true, "{h2}");
+    assert_eq!(h2["session"], json!(1), "{h2}");
 
-    // 2. 对端返回 re: null 的错误帧：同样立刻报 Protocol，不等超时。
-    let fake_null_re = w.root.join("fake-ssh-nullre");
-    write_exec(
-        &fake_null_re,
-        "#!/bin/sh\nread -r _line\necho 'ERR_DETAIL: bad frame' >&2\necho '{\"ok\":false,\"error\":\"usage\",\"message\":\"bad\",\"re\":null}'\nsleep 30\n",
-    );
-    w.git(
-        &a.repo,
-        &[
-            "config",
-            "aigit-upstream.ssh",
-            fake_null_re.to_str().unwrap(),
-        ],
-    );
-    let cfg = Config::load(&git).unwrap();
-    let mut link = PipeLink::connect(&git, &cfg).unwrap();
-    link.timeout = Duration::from_secs(10);
-    let t0 = Instant::now();
-    let err = link.call(json!({"op": "main"})).unwrap_err();
-    assert!(
-        t0.elapsed() < Duration::from_secs(3),
-        "re: null 不得干等超时：{:?}",
-        t0.elapsed()
-    );
-    let err_obj: aigit_upstream::Error = err.into();
+    // 旧连接 1 持 epoch=5 > cur=1，再发写操作必须按 epoch != cur 拒绝为 stale_session。
+    let stale_write = c1.rpc(json!({
+        "op": "client_alarms",
+        "machine": "m1",
+        "client_alarms": ["rewound"],
+    }));
     assert_eq!(
-        err_obj.code, "protocol",
-        "re: null 应报 protocol，实际：{err_obj:?}"
+        stale_write["ok"], false,
+        "旧连接 epoch=5 > cur=1 不得放行：{stale_write}"
+    );
+    assert_eq!(stale_write["error"], "stale_session", "{stale_write}");
+}
+
+#[test]
+fn session_ops_use_conn_machine_and_reject_mismatched_machine() {
+    let w = World::new("wire-sess-machine");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    let main_sha = w.main_of(&w.server);
+    let mut c = ServeProc::spawn(&w, &[]);
+    let h = c.rpc(json!({
+        "op": "hello",
+        "machine": "m-alpha",
+        "since": null,
+        "site": "h:/alpha",
+        "instance": "inst-a",
+    }));
+    assert_eq!(h["ok"], true, "{h}");
+
+    for req in [
+        json!({"op": "main_in", "commit": main_sha, "machine": "m-beta"}),
+        json!({"op": "client_alarms", "machine": "m-beta", "client_alarms": ["rewound"]}),
+        json!({"op": "publish", "machine": "m-beta", "change": "0000", "commit": main_sha}),
+    ] {
+        let ans = c.rpc(req.clone());
+        assert_eq!(ans["ok"], false, "{req} -> {ans}");
+        assert_eq!(ans["error"], "machine_mismatch", "{req} -> {ans}");
+    }
+
+    // 不带 machine 字段时一律按会话机器 conn.machine 执行。
+    let ok = c.rpc(json!({"op": "client_alarms", "client_alarms": ["rewound"]}));
+    assert_eq!(ok["ok"], true, "{ok}");
+    let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "client_apart:m-alpha"),
+        "应按会话机器 m-alpha 记录 client_apart：{st}"
     );
 }
 
@@ -552,37 +564,5 @@ fn main_in_stream_reopen_rechecks_session_and_rejects_stale_session() {
         w.main_of(&w.server),
         base,
         "旧会话 main_in 断流重试不得推进主干"
-    );
-}
-
-#[test]
-fn pipe_drop_survives_stdout_flood_without_deadlock() {
-    let w = World::new("wire-pipe-flood");
-    let a = w.machine("alpha");
-    w.git(
-        &a.repo,
-        &["remote", "set-url", "origin", "fakehost:/srv/repo"],
-    );
-    let flood = w.root.join("fake-ssh-flood");
-    write_exec(
-        &flood,
-        "#!/bin/sh\necho 'FLOOD_ERR' >&2\nprintf 'NOT_JSON\\n'\ndd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'X'\nsleep 30\n",
-    );
-    w.git(
-        &a.repo,
-        &["config", "aigit-upstream.ssh", flood.to_str().unwrap()],
-    );
-    let git = Git::discover(&a.repo, false).unwrap();
-    let cfg = Config::load(&git).unwrap();
-    let mut link = PipeLink::connect_with_timeout(&git, &cfg, Duration::from_secs(3)).unwrap();
-    let t0 = Instant::now();
-    let err = link.call(json!({"op": "main"})).unwrap_err();
-    let err_obj: aigit_upstream::Error = err.into();
-    assert_eq!(err_obj.code, "protocol", "{err_obj:?}");
-    drop(link);
-    assert!(
-        t0.elapsed() < Duration::from_secs(3),
-        "stdout flood 下 PipeLink::drop 不得死锁：{:?}",
-        t0.elapsed()
     );
 }

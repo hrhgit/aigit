@@ -11,8 +11,10 @@
 mod mail;
 mod main_in;
 mod ops;
+mod session;
 
 pub use ops::{OPS, OpRoute, OpSession, OpSpec};
+pub use session::ConnSession;
 
 use crate::config::Config;
 use crate::mail::MailBox;
@@ -20,67 +22,12 @@ use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::center::{Stream, StreamBreak};
-use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
+use aigit_plugin_kit::fsutil::lock_exclusive;
 use aigit_plugin_kit::git::{ConfigWatch, Git};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use session::write_lock_path;
+use std::path::Path;
 use std::sync::Mutex;
-
-/// 一条服务器连接持有的会话状态：仅在服务器侧由 `hello` 确立并在本连接上核对。
-#[derive(Debug, Default)]
-pub struct ConnSession {
-    pub machine: String,
-    pub epoch: Option<i64>,
-    /// 本连接持有的机器会话独占锁（`<data_dir>/upstream/sessions/<machine>.lock`），
-    /// 随连接断开自动释放，用于抓住同主机名、同路径拷贝同时开着两个会话的情形。
-    session_lock: Option<FileLock>,
-}
-
-impl Clone for ConnSession {
-    /// 克隆只读会话快照（仅复制 `machine`/`epoch`，不转移连接锁），供模拟测试重放迟到写。
-    fn clone(&self) -> Self {
-        Self {
-            machine: self.machine.clone(),
-            epoch: self.epoch,
-            session_lock: None,
-        }
-    }
-}
-
-impl ConnSession {
-    /// 断开连接时释放会话排他锁，保留 `(machine, epoch)` 供模拟测试投递晚到包。
-    pub fn disconnect(&mut self) {
-        self.session_lock = None;
-    }
-}
-
-fn safe_machine_file_stem(machine_id: &str) -> String {
-    machine_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn session_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
-    data_dir
-        .join("upstream")
-        .join("sessions")
-        .join(format!("{}.lock", safe_machine_file_stem(machine_id)))
-}
-
-/// 每台机器一把跨进程阻塞写锁：把该机器的写操作（从会话检查到写完）和 `hello` 换会话串行化。
-fn write_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
-    data_dir
-        .join("upstream")
-        .join("sessions")
-        .join(format!("{}.write.lock", safe_machine_file_stem(machine_id)))
-}
 
 pub struct Server {
     pub run: Runner,
@@ -223,7 +170,7 @@ impl Server {
         }
         let needs_session = spec.requires_session();
         let _write_lock = if needs_session {
-            if conn.epoch.is_none() || conn.machine.is_empty() {
+            if !conn.has_session() {
                 return fail("stale_session", "请求缺少有效会话（请先发 hello 建立会话）");
             }
             let lock = match lock_exclusive(&write_lock_path(&self.git.data_dir, &conn.machine)) {
@@ -235,6 +182,17 @@ impl Server {
                 Ok(None) => {}
                 Err(e) => return e.to_json(),
             }
+            if let Some(asked) = req.get("machine").and_then(Value::as_str)
+                && asked != conn.machine
+            {
+                return fail(
+                    "machine_mismatch",
+                    format!(
+                        "请求里的机器号 {asked} 与当前会话的机器号 {} 不一致",
+                        conn.machine
+                    ),
+                );
+            }
             Some(lock)
         } else {
             None
@@ -245,12 +203,7 @@ impl Server {
                 "hello" => self.hello(conn, req),
                 "client_alarms" => self.report_client_alarms(conn, req),
                 "main_in" => match req["commit"].as_str() {
-                    Some(c) => self.main_in(
-                        conn,
-                        c,
-                        req["machine"].as_str().unwrap_or(&conn.machine),
-                        req["base"].as_str(),
-                    ),
+                    Some(c) => self.main_in(conn, c, &conn.machine, req["base"].as_str()),
                     None => Ok(fail("usage", "main_in 要写 commit")),
                 },
                 "mail" => self.mail(conn, req),
@@ -270,37 +223,6 @@ impl Server {
             }
         };
         answer.unwrap_or_else(|e| e.to_json())
-    }
-
-    /// 核对当前连接的会话代数：没带会话、会话记录缺失或低于该机器最新 `hello` 代数一律拒绝。
-    pub(super) fn check_session(&self, conn: &ConnSession) -> Result<Option<Value>> {
-        let (Some(epoch), false) = (conn.epoch, conn.machine.is_empty()) else {
-            return Ok(Some(fail(
-                "stale_session",
-                "写请求缺少有效会话（请先发 hello 建立会话）",
-            )));
-        };
-        let Some(st) = ServerState::open_readonly(&self.git.data_dir)? else {
-            return Ok(Some(fail(
-                "stale_session",
-                "服务器会话记录不存在，请重新 hello 建立会话",
-            )));
-        };
-        match st.current_session(&conn.machine)? {
-            Some(cur) if epoch < cur => {
-                let mut v = fail(
-                    "stale_session",
-                    format!("会话已过期（当前代数 {cur}，收到 {epoch}），旧连接的写请求已拒绝"),
-                );
-                v["data"] = json!({"session": epoch, "current": cur, "machine": conn.machine});
-                Ok(Some(v))
-            }
-            None => Ok(Some(fail(
-                "stale_session",
-                "服务器会话记录不存在，请重新 hello 建立会话",
-            ))),
-            Some(_) => Ok(None),
-        }
     }
 
     /// 读取服务器中心只读事实（`info` 与 `hello` 共用）：
@@ -385,151 +307,27 @@ impl Server {
         let _write_lock = lock_exclusive(&write_lock_path(&self.git.data_dir, client_machine))?;
         self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
         let epoch = st.next_session(client_machine, req_instance)?;
-        if conn.machine != client_machine {
-            conn.session_lock = None;
-        }
-        if let Some(lock) = new_lock {
-            conn.session_lock = Some(lock);
-        }
-        conn.machine = client_machine.to_string();
-        conn.epoch = Some(epoch);
+        let mail_box = facts["mail_box"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        conn.on_hello(
+            client_machine,
+            epoch,
+            new_lock,
+            mail_box,
+            req["since"].as_i64(),
+            facts["last_event"].as_i64(),
+        );
         facts["session"] = json!(epoch);
         Ok(facts)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_client_on_hello(
-        &self,
-        conn: &ConnSession,
-        st: &ServerState,
-        server_machine: Option<&str>,
-        client_machine: &str,
-        client_site: &str,
-        has_daemon: bool,
-        req_instance: &str,
-    ) -> Result<std::result::Result<Option<FileLock>, Value>> {
-        let short = aigit_plugin_kit::short_id(client_machine);
-        if server_machine == Some(client_machine) {
-            let srv_text = format!(
-                "机器号 {short} 与服务器中心相同（来自 {client_site}），已拒绝同步；请清理重复仓库的 .git/aigit/ 并重建中心，处理后运行 aigit upstream dismiss duplicate_machine:{client_machine}"
-            );
-            st.alarm(
-                &format!("duplicate_machine:{client_machine}"),
-                &srv_text,
-                aigit_plugin_kit::now(),
-            )?;
-            return Ok(Err(fail(
-                "duplicate_machine",
-                format!(
-                    "本机机器号 {short} 与服务器中心相同（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
-                     请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
-                ),
-            )));
-        }
-        // 并发双会话检测：同一机器号同时开着两个不同实例的活跃会话时，即使主机名和路径相同也判重号。
-        let acquired_lock = match self.acquire_or_check_session_lock(
-            conn,
-            st,
-            client_machine,
-            client_site,
-            req_instance,
-        )? {
-            Ok(lock) => lock,
-            Err(rejected) => return Ok(Err(rejected)),
-        };
-        if !client_site.is_empty()
-            && let Some(known_site) =
-                st.check_or_record_machine(client_machine, client_site, has_daemon)?
-        {
-            let srv_text = format!(
-                "机器号 {short} 在 {known_site} 和 {client_site} 之间来回切换，已拒绝同步；请清理重复仓库的 .git/aigit/ 并重建中心，处理后运行 aigit upstream dismiss duplicate_machine:{client_machine}"
-            );
-            st.alarm(
-                &format!("duplicate_machine:{client_machine}"),
-                &srv_text,
-                aigit_plugin_kit::now(),
-            )?;
-            let mut v = fail(
-                "duplicate_machine",
-                format!(
-                    "机器号 {short} 在两个仓库位置（{known_site} 与 {client_site}）之间来回切换：\
-                     两台机器不能共用同一个机器号（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
-                     请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
-                ),
-            );
-            v["data"] = json!({
-                "machine": client_machine,
-                "known_site": known_site,
-                "site": client_site,
-            });
-            return Ok(Err(v));
-        }
-        Ok(Ok(acquired_lock))
-    }
-
-    fn acquire_or_check_session_lock(
-        &self,
-        conn: &ConnSession,
-        st: &ServerState,
-        client_machine: &str,
-        client_site: &str,
-        req_instance: &str,
-    ) -> Result<std::result::Result<Option<FileLock>, Value>> {
-        if conn.machine == client_machine && conn.session_lock.is_some() {
-            return Ok(Ok(None));
-        }
-        let lock_path = session_lock_path(&self.git.data_dir, client_machine);
-        if let Some(lock) = try_lock_exclusive(&lock_path)? {
-            return Ok(Ok(Some(lock)));
-        }
-        for _ in 0..3 {
-            let holder = st.current_session_instance(client_machine)?;
-            let holder_str = holder.as_deref().unwrap_or("");
-            let same_owner = holder.is_some() && holder_str == req_instance;
-            let legacy_both_empty = holder.is_none() && req_instance.is_empty();
-            if same_owner || legacy_both_empty {
-                return Ok(Ok(None));
-            }
-            // 短等正在收尾退出的旧 `serve` 放锁（如 ssh 刚断），避免刚断开重连被误判并发双会话。
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            if let Some(lock) = try_lock_exclusive(&lock_path)? {
-                return Ok(Ok(Some(lock)));
-            }
-        }
-        let short = aigit_plugin_kit::short_id(client_machine);
-        let srv_text = format!(
-            "机器号 {short} 同时开着两个活跃会话（来自 {client_site}），疑似拷贝了 .git/aigit/，已拒绝同步；请清理重复仓库的 .git/aigit/ 并重建中心，处理后运行 aigit upstream dismiss duplicate_machine:{client_machine}"
-        );
-        st.alarm(
-            &format!("duplicate_machine:{client_machine}"),
-            &srv_text,
-            aigit_plugin_kit::now(),
-        )?;
-        let mut v = fail(
-            "duplicate_machine",
-            format!(
-                "机器号 {short} 已有另一个活跃会话连着服务器（来自 {client_site}）：\
-                 同一个机器号不能同时开两个会话（疑似拷贝了 .git/aigit/state.db），拒绝同步。\
-                 请不要跨机拷贝 .git/aigit/；在重复的仓库删掉 .git/aigit/ 后重新 git clone 并各自运行 aigit init 重建中心"
-            ),
-        );
-        v["data"] = json!({
-            "machine": client_machine,
-            "site": client_site,
-            "reason": "concurrent_session",
-        });
-        Ok(Err(v))
-    }
-
-    /// 客户端在同步末尾分叉警报集合发生变化时补报状态（受会话代数保护，不递增代数，消除 L3 滞后一轮）。
+    /// 客户端在同步末尾分叉警报集合发生变化时补报状态（只认会话机器 `conn.machine`）。
     fn report_client_alarms(&self, conn: &ConnSession, req: &Value) -> Result<Value> {
-        let client_machine = req["machine"].as_str().unwrap_or(&conn.machine);
-        if client_machine.is_empty() {
-            return Ok(fail("usage", "client_alarms 要写 machine"));
-        }
         let client_site = req["site"].as_str().unwrap_or("");
         let st = ServerState::open(&self.git.data_dir)?;
-        self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
+        self.sync_client_apart_alarm(&st, &conn.machine, client_site, req)?;
         Ok(json!({"ok": true}))
     }
 

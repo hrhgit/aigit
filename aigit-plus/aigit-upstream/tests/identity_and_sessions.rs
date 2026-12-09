@@ -484,3 +484,44 @@ fn machine_forget_aborts_unfinished_mail_and_clears_stale_alarm() {
         "注销后应转为可清除的 mail:aborted：{after}"
     );
 }
+
+#[test]
+fn empty_instance_id_connections_are_not_treated_as_same_session_owner() {
+    let w = World::new("sess-empty-inst");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+
+    // 连接 1 与连接 2 都传空 instance_id：两边 instance_id 非空且相等才算同一主人，
+    // 第二个活跃连接必须被拒为 duplicate_machine，不再命中 same_owner。
+    let id = "40000000000000000000000000000004";
+    let mut c1 = ServeConn::spawn(&w);
+    let h1 = c1.rpc(json!({
+        "op": "hello",
+        "machine": id,
+        "since": null,
+        "site": "same-host:/empty-inst",
+        "daemon": true,
+        "instance": "",
+    }));
+    assert_eq!(h1["ok"], true, "{h1}");
+
+    let mut c2 = ServeConn::spawn(&w);
+    let h2 = c2.rpc(json!({
+        "op": "hello",
+        "machine": id,
+        "since": null,
+        "site": "same-host:/empty-inst",
+        "daemon": true,
+        "instance": "",
+    }));
+    assert_eq!(
+        h2["ok"], false,
+        "两边 instance_id 均为空时不得当成同一个主人放行：{h2}"
+    );
+    assert_eq!(h2["error"], "duplicate_machine", "{h2}");
+    c2.close();
+    c1.close();
+}

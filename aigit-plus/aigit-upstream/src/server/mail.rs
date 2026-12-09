@@ -62,9 +62,9 @@ impl Server {
     }
 
     /// 给当前会话机器的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回（只读打开，不建库）。
-    pub(super) fn mail(&self, conn: &ConnSession, req: &Value) -> Result<Value> {
+    pub(super) fn mail(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
         let machine = match mail_session_machine(conn, req) {
-            Ok(m) => m,
+            Ok(m) => m.to_string(),
             Err(rejected) => return Ok(rejected),
         };
         let asked_box = req["mail_box"].as_str().filter(|s| !s.is_empty());
@@ -73,6 +73,7 @@ impl Server {
             if asked_box.is_some() {
                 return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次读信作废"));
             }
+            conn.note_mail_listed(None, std::iter::empty());
             return Ok(json!({"ok": true, "mail_box": Value::Null, "mail": []}));
         };
         let box_id = mb.box_id_opt()?;
@@ -83,15 +84,22 @@ impl Server {
         } else if asked_null && box_id.is_some() {
             return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次读信作废"));
         }
-        let list = mb.pending(machine)?;
+        let list = mb.pending(&machine)?;
+        conn.note_mail_listed(
+            box_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            list.iter().map(|m| m.id),
+        );
         let list: Vec<Value> = list.iter().map(|m| m.to_full_json()).collect();
         Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
     }
 
     /// 客户端在执行一封信前先向服务器原子登记 `taken` + `claim`，扛住本机 `state.db` 丢失。
-    pub(super) fn mail_take(&self, conn: &ConnSession, req: &Value) -> Result<Value> {
+    pub(super) fn mail_take(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
         let machine = match mail_session_machine(conn, req) {
-            Ok(m) => m,
+            Ok(m) => m.to_string(),
             Err(rejected) => return Ok(rejected),
         };
         let id = match crate::compat::mail_id_from_req(req) {
@@ -107,13 +115,14 @@ impl Server {
             Ok(pair) => pair,
             Err(rejected) => return Ok(rejected),
         };
-        let (taken, state) = mb.take_for(machine, id, claim)?;
+        let (taken, state) = mb.take_for(&machine, id, claim)?;
+        conn.note_mail_taken(id);
         Ok(json!({"ok": true, "taken": taken, "state": state, "mail_box": cur_box}))
     }
 
-    pub(super) fn mail_done(&self, conn: &ConnSession, req: &Value) -> Result<Value> {
+    pub(super) fn mail_done(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
         let machine = match mail_session_machine(conn, req) {
-            Ok(m) => m,
+            Ok(m) => m.to_string(),
             Err(rejected) => return Ok(rejected),
         };
         let id = match crate::compat::mail_id_from_req(req) {
@@ -129,7 +138,8 @@ impl Server {
             Ok(pair) => pair,
             Err(rejected) => return Ok(rejected),
         };
-        let changed = mb.done_for(machine, id, state, result)?;
+        let changed = mb.done_for(&machine, id, state, result)?;
+        conn.note_mail_done(id);
         Ok(json!({"ok": true, "changed": changed}))
     }
 }
