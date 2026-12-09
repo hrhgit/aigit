@@ -3,7 +3,7 @@
 use crate::net::{FakeLink, Faults};
 use crate::world::Sim;
 use aigit_upstream::link::{Link, LinkResult};
-use aigit_upstream::local::{Ask, State};
+use aigit_upstream::local::State;
 use serde_json::Value;
 
 fn state(sim: &Sim, i: usize) -> State {
@@ -63,10 +63,11 @@ fn s1_dropped_same_version_retry_does_not_mistake_old_rejected_entry() {
         assert!(m0.pass(&mut link).is_err(), "enqueue 应在到服务器前断掉");
     }
     assert_eq!(
-        state(&sim, 0).requests(&["sending"]).unwrap().len(),
-        1,
-        "entry=2 应停在 sending"
+        sim.w.local_entries(&sim.ms[0])[1]["state"],
+        "waiting",
+        "entry=2 应仍停在 waiting"
     );
+    assert_eq!(server_entries(&sim).len(), 1);
 
     // 恢复网络再同步：不能误认旧的 #1 (rejected)，必须排进新条目并落地。
     sim.pass(0, Faults::none(), None).unwrap();
@@ -131,18 +132,14 @@ fn s1_dropped_revert_retry_does_not_mistake_other_machines_rejected_revert() {
     );
 }
 
-// S2-A：同一改动本机多条待发时只发最新一版；以及旧本机项若曾与新版共享过 server_entry，
-// 旧本机项被取消时按 request_id 核对，绝不能误杀服务器上的新版。
+// S2-A：服务器 #1 原位顶替后 request_id 已换成新请求；本机取消旧条目时走 `if_request` 条件取消，
+// 绝不能误杀服务器上的新版。
 #[test]
 fn s2_only_newest_pending_per_change_sent_and_old_cancel_never_kills_newer_server_entry() {
     let mut sim = Sim::new("s2-newest-only", 1, 63);
     sim.pass(0, Faults::none(), None).unwrap();
 
-    // 场景 1：同一改动两版同时处在待发（模拟并发/遗留产生的双行）-> 只发最新一版 v2。
-    let v1 = sim.w.edit(&sim.ms[0], "f0.txt", 1, "v1")["published"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    sim.w.edit(&sim.ms[0], "f0.txt", 1, "v1");
     let change = sim.w.change(&sim.ms[0]);
     let v2 = sim.w.edit(&sim.ms[0], "f0.txt", 2, "v2")["published"]
         .as_str()
@@ -153,37 +150,18 @@ fn s2_only_newest_pending_per_change_sent_and_old_cancel_never_kills_newer_serve
     let real_entry = sim.w.local_entries(&sim.ms[0])[0]["entry"]
         .as_i64()
         .unwrap();
-    // 在 state.db 额外塞入一条旧版 v1 的待发行（entry = real_entry - 1 或不同号）。
-    let stale_entry = real_entry + 100;
-    state(&sim, 0)
-        .ask(Ask {
-            entry: stale_entry,
-            change: &change,
-            version: &v1,
-            reverts: "",
-            rollback_to: "",
-            who: "",
-        })
-        .unwrap();
     sim.pass(0, Faults::none(), None).unwrap();
     let entries = server_entries(&sim);
     assert_eq!(entries.len(), 1, "服务器只应收到最新一版：{entries:?}");
     assert_eq!(entries[0]["version"], v2.as_str(), "必须发最新一版 v2");
-    assert_eq!(
-        state(&sim, 0).request(stale_entry).unwrap().unwrap().state,
-        "canceled",
-        "旧版待发行应收尾，不能留到下轮再发"
-    );
 
-    // 场景 2：服务器 #1 原位顶替后 request_id 已换成新请求；假若旧请求行仍记着旧的 server_entry=1
-    // 并在本机被取消，forward_cancels 按 request_id 核对后绝不能取消服务器上的新版 #1。
+    // 服务器 #1 原位顶替后 request_id 已换成新请求；本机取消 real_entry（v2）绝不能取消服务器上的新版 #1 (v3)。
     let srv_entry = entries[0]["entry"].as_i64().unwrap();
     let v3 = sim.w.edit(&sim.ms[0], "f0.txt", 3, "v3")["published"]
         .as_str()
         .unwrap()
         .to_string();
     sim.pass(0, Faults::none(), None).unwrap();
-    // 服务器端直接用不同的 request_id 原位把 #1 顶替成 v3。
     let rep = serde_json::json!({
         "op": "enqueue",
         "change": change,
@@ -193,7 +171,6 @@ fn s2_only_newest_pending_per_change_sent_and_old_cancel_never_kills_newer_serve
     let ans = sim.server.run.request(&rep);
     assert_eq!(ans["ok"], true, "{ans}");
     assert_eq!(ans["entry"], srv_entry, "服务器应原位顶替同一个 entry");
-    // 现在本机取消 real_entry（state.db 记的是 v2, sent, server_entry=1），同步后绝不能取消服务器 #1 (v3)。
     sim.w.ok(
         &sim.ms[0].repo,
         &["queue", "cancel", &real_entry.to_string()],
@@ -300,17 +277,17 @@ fn m8_kernel_request_id_alone_recognizes_db_loss_without_server_db() {
     }
     sim.w.server_queue_run();
 
-    // 删掉服务器 7 天请求号表和整个 upstream/server.db，并让本机 state.db 丢 sending 回到 new。
+    // 删掉服务器 7 天请求号表、整个 upstream/server.db，以及整个本机 upstream/state.db。
     let srv_db = rusqlite::Connection::open(sim.w.server.join("aigit/state.db")).unwrap();
     srv_db.execute("DELETE FROM requests", []).unwrap();
     let up = sim.w.server.join("aigit/upstream");
     for name in ["server.db", "server.db-wal", "server.db-shm"] {
         let _ = std::fs::remove_file(up.join(name));
     }
-    state(&sim, 0)
-        .db
-        .execute("UPDATE requests SET state='new', server_entry=NULL", [])
-        .unwrap();
+    let cli_up = sim.ms[0].repo.join(".git/aigit/upstream");
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(cli_up.join(name));
+    }
 
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.local_queue_run(&sim.ms[0]);
@@ -401,8 +378,16 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
                     .as_str()
                     .unwrap()
                     .to_string();
-                w_ref.ok(&m0_mach.wt, &["land", "--no-wait", "-m", "msg-v2"]);
-                w_ref.local_queue_run(&m0_mach);
+                // 同步正持着 pass.lock：原位换版被非阻塞拦截（held，退出码 2）并记下 want_cancel(v1)。
+                let held = w_ref.aigit(
+                    &m0_mach.wt,
+                    &["land", "--no-wait", "-m", "msg-v2", "--json"],
+                );
+                assert_eq!(
+                    held.code, 2,
+                    "持锁时原位换版应返回 held：{} {}",
+                    held.out, held.err
+                );
                 *v2_slot.borrow_mut() = v2;
             })),
             enqueued_versions: vec![],
@@ -414,17 +399,20 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
     assert_ne!(v1, v2);
     assert!(
         enqueued.is_empty(),
-        "并发原位换版后本轮绝不能发出旧版 v1：{enqueued:?}"
+        "并发原位换版记下 want_cancel 后本轮绝不能发出旧版 v1：{enqueued:?}"
     );
     assert!(server_entries(&sim).is_empty(), "服务器上不能出现淘汰的 v1");
 
-    // 下一轮同步正常把新版 v2 连同 msg-v2 发出并落地。
+    // 下一轮提交新版 v2 并正常落地。
+    sim.w
+        .ok(&sim.ms[0].wt, &["land", "--no-wait", "-m", "msg-v2"]);
+    sim.w.local_queue_run(&sim.ms[0]);
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.server_queue_run();
     assert_eq!(sim.w.server_landings(), vec![v2]);
 
-    // 场景 2：本机请求在 show_on_server 期间被本机直接取消（state.db 还是 new，尚未跑 forward_cancels）：
-    // prepare_send 核对本机条目不再是 waiting，必须中止不发，不能把已取消请求送上服务器。
+    // 场景 2：本机请求在 show_on_server 期间并发发起取消（同步持 pass.lock -> cancel_pending 写 want_cancel）：
+    // 发送前复核见 want_cancel 必须中止不发，并当场把本机条目收成 canceled。
     let mut sim2 = Sim::new("s3-race-cancel", 1, 69);
     sim2.pass(0, Faults::none(), None).unwrap();
     edit_and_land(&sim2, 0, "f0.txt", 1, "to-cancel");
@@ -438,7 +426,13 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
         let mut link = ReplaceDuringShow {
             inner: FakeLink::new(&sim2.net, &sim2.server, m0.run.clone()),
             on_show: Some(Box::new(move || {
-                w_ref.ok(&repo, &["queue", "cancel", &e1.to_string()]);
+                let pend = w_ref.aigit(&repo, &["queue", "cancel", &e1.to_string(), "--json"]);
+                assert_ne!(
+                    pend.code, 0,
+                    "持锁并发取消应返回 cancel_pending：{}",
+                    pend.out
+                );
+                assert_eq!(pend.json["error"], "cancel_pending", "{}", pend.out);
             })),
             enqueued_versions: vec![],
         };
@@ -450,22 +444,21 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
         "并发本机取消后绝不能再把请求发往服务器：{enqueued2:?}"
     );
     assert!(server_entries(&sim2).is_empty());
+    assert_eq!(sim2.w.local_entries(&sim2.ms[0])[0]["state"], "canceled");
 }
 
-// S3-B：canceling 先查本机那条：本机已经原位换成新版 v2 时绝不取消 v2；
-// 本机已经结束（如 rejected）时直接把这一行从 canceling 收掉，不永远卡死。
+// S3-B：旧版 v1 留下的 want_cancel 在本机已原位换成 v2 时绝不误杀 v2；
+// 本机条目已结束（如 rejected）时同步自动清掉过期的 want_cancel，不永远滞留。
 #[test]
 fn s3_canceling_checks_local_version_and_closes_already_ended_entry() {
     let mut sim = Sim::new("s3-canceling", 1, 67);
     sim.pass(0, Faults::none(), None).unwrap();
+    let mid = sim.machine(0).machine_id().unwrap().unwrap();
 
-    // 场景 1：state.db 停在 (entry=1, v1, canceling)，本机已原位换成 v2（queued，尚未跑 pre-land）。
+    // 场景 1：本机已原位换成 v2，state.db 残留旧 v1 的 want_cancel -> 绝不取消 v2，正常送 v2 上服务器。
     let v1 = edit_and_land(&sim, 0, "f0.txt", 1, "v1");
     let entry1 = sim.w.local_entries(&sim.ms[0])[0]["entry"]
         .as_i64()
-        .unwrap();
-    state(&sim, 0)
-        .move_request(entry1, &v1, "new", "canceling", None, "")
         .unwrap();
     let v2 = sim.w.edit(&sim.ms[0], "f0.txt", 2, "v2")["published"]
         .as_str()
@@ -474,24 +467,21 @@ fn s3_canceling_checks_local_version_and_closes_already_ended_entry() {
     sim.w.ok(&sim.ms[0].wt, &["land", "--no-wait"]);
     assert_eq!(sim.w.local_entries(&sim.ms[0])[0]["version"], v2.as_str());
     assert_eq!(sim.w.local_entries(&sim.ms[0])[0]["state"], "queued");
+    let rid_v1 = format!("up/{mid}/{entry1}/land/{v1}");
+    state(&sim, 0).note_want_cancel(&rid_v1).unwrap();
 
-    {
-        let mut m0 = sim.machine(0);
-        let mut link = FakeLink::new(&sim.net, &sim.server, m0.run.clone());
-        aigit_upstream::up::check_requests(&mut m0, &mut link).unwrap();
-    }
+    sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(
         sim.w.local_entries(&sim.ms[0])[0]["state"],
         "queued",
-        "本机已原位换成新版 v2，canceling 绝不能误取消它"
+        "本机已原位换成新版 v2，旧 v1 的 want_cancel 绝不能误取消它"
     );
-    assert_eq!(
-        state(&sim, 0).request(entry1).unwrap().unwrap().state,
-        "canceled",
-        "旧的 canceling 行应收掉"
+    assert!(
+        !state(&sim, 0).has_want_cancel(&rid_v1).unwrap(),
+        "过期的旧 v1 want_cancel 应自动清除"
     );
 
-    // 场景 2：本机条目已处于 rejected，state.db 仍记着 canceling -> check_requests 直接收掉。
+    // 场景 2：本机条目已处于 rejected，state.db 留着该条的 want_cancel -> 同步后自动清理。
     sim.w.local_queue_run(&sim.ms[0]);
     sim.w.deny(true);
     sim.pass(0, Faults::none(), None).unwrap();
@@ -499,21 +489,12 @@ fn s3_canceling_checks_local_version_and_closes_already_ended_entry() {
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.local_queue_run(&sim.ms[0]);
     assert_eq!(sim.w.local_entries(&sim.ms[0])[0]["state"], "rejected");
-    state(&sim, 0)
-        .db
-        .execute(
-            "UPDATE requests SET state='canceling' WHERE entry=?1",
-            [entry1],
-        )
-        .unwrap();
-    {
-        let mut m0 = sim.machine(0);
-        let mut link = FakeLink::new(&sim.net, &sim.server, m0.run.clone());
-        aigit_upstream::up::check_requests(&mut m0, &mut link).unwrap();
-    }
+    let rid_v2 = format!("up/{mid}/{entry1}/land/{v2}");
+    state(&sim, 0).note_want_cancel(&rid_v2).unwrap();
+    sim.pass(0, Faults::none(), None).unwrap();
     assert!(
-        state(&sim, 0).requests(&["canceling"]).unwrap().is_empty(),
-        "本机已结束的条目不能永远停在 canceling"
+        state(&sim, 0).want_cancels().unwrap().is_empty(),
+        "本机已结束条目的 want_cancel 不能永远滞留"
     );
 }
 
@@ -532,15 +513,10 @@ fn m9_replacing_unsent_new_request_records_no_superseded_and_no_false_cancel_lat
     sim.w.server_queue_run();
     sim.pass(0, Faults::none(), None).unwrap();
 
-    // 断网下请求落 v1（new，未送出），紧接着发 v2 并原位替换。
+    // 请求落 v1（未送出），紧接着发 v2 并原位替换。
     sim.w.ok(&sim.ms[0].wt, &["land", "--no-wait"]);
     sim.w.local_queue_run(&sim.ms[0]);
     let v2 = edit_and_land(&sim, 0, "f0.txt", 2, "v2");
-    assert!(
-        state(&sim, 0).superseded().unwrap().is_empty(),
-        "未送出（new）的请求原位换版绝不能记 superseded：{:?}",
-        state(&sim, 0).superseded().unwrap()
-    );
 
     // 联网同步：不产生任何 cancel_late 警报，v2 正常落地。
     sim.pass(0, Faults::none(), None).unwrap();

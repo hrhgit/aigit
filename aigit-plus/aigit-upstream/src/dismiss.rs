@@ -157,34 +157,49 @@ pub fn render(v: &Value) -> String {
     }
 }
 
-/// 同步时自动清除主干上已经 `revert` 掉的改动对应的 `cancel_late:<改动>@<版本>` 警报。
+/// 同步时自动清除主干上已经 `revert` 掉的改动对应的 `cancel_late:<rid>` 警报
+/// （同时兼容旧格式 `cancel_late:<改动前8位>@<版本前8位>`）。
 pub fn clear_reverted_cancel_late(m: &Machine) -> Result<()> {
     for (kind, _, _) in m.state.alarms()? {
         let Some(rest) = kind.strip_prefix("cancel_late:") else {
             continue;
         };
-        let Some((c_short, v_short)) = rest.split_once('@') else {
-            continue;
-        };
-        if matches!(c_short, "revert" | "to") || c_short.is_empty() || v_short.is_empty() {
+        if let Some((entry_id, version)) = crate::up::parse_land_request_id(rest) {
+            let entry = m.local_raw(&json!({"op": "entry", "entry": entry_id}));
+            let Some(change) = entry["change"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if is_version_reverted(m, change, version, false) {
+                m.state.clear_alarm(&kind)?;
+            }
             continue;
         }
-        let shown = m.local_raw(&json!({"op": "show", "id": c_short}));
-        if shown["ok"] != true {
-            continue;
-        }
-        let landed = shown["landed"].as_array().cloned().unwrap_or_default();
-        let matching: Vec<&Value> = landed
-            .iter()
-            .filter(|l| {
-                l["version"]
-                    .as_str()
-                    .is_some_and(|ver| aigit_plugin_kit::short_id(ver) == v_short)
-            })
-            .collect();
-        if !matching.is_empty() && matching.iter().all(|l| !l["reverted"].is_null()) {
+        if let Some((c_short, v_short)) = crate::compat::parse_legacy_cancel_late_alarm(rest)
+            && is_version_reverted(m, c_short, v_short, true)
+        {
             m.state.clear_alarm(&kind)?;
         }
     }
     Ok(())
+}
+
+fn is_version_reverted(m: &Machine, change: &str, version: &str, short_match: bool) -> bool {
+    let shown = m.local_raw(&json!({"op": "show", "id": change}));
+    if shown["ok"] != true {
+        return false;
+    }
+    let landed = shown["landed"].as_array().cloned().unwrap_or_default();
+    let matching: Vec<&Value> = landed
+        .iter()
+        .filter(|l| {
+            l["version"].as_str().is_some_and(|ver| {
+                if short_match {
+                    aigit_plugin_kit::short_id(ver) == version
+                } else {
+                    ver == version
+                }
+            })
+        })
+        .collect();
+    !matching.is_empty() && matching.iter().all(|l| !l["reverted"].is_null())
 }

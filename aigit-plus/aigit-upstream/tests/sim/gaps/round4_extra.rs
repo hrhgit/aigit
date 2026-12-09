@@ -3,12 +3,7 @@
 use crate::net::{FakeLink, Faults};
 use crate::world::Sim;
 use aigit_upstream::link::{Link, LinkResult};
-use aigit_upstream::local::State;
 use serde_json::{Value, json};
-
-fn state(sim: &Sim, i: usize) -> State {
-    State::open(&sim.ms[i].repo.join(".git/aigit")).unwrap()
-}
 
 fn server_entries(sim: &Sim) -> Vec<Value> {
     let q = sim.w.ok(&sim.w.server, &["queue", "ls", "--all"]);
@@ -55,7 +50,7 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
         link.drop_req_of = Some("revert".into());
         assert!(m1.pass(&mut link).is_err());
     }
-    assert_eq!(state(&sim, 1).requests(&["sending"]).unwrap().len(), 1);
+    assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "waiting");
 
     // M0 落地 l2。
     let (_, l2) = land_on_server(&mut sim, 0, "f1.txt", 1, "second");
@@ -305,19 +300,13 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
         "服务器连接会话应记录代数：{old_sess:?}"
     );
 
-    // 本机取消 entry=1 并重连同步（推进到会话 2）：此时服务器上还没有 entry，
-    // superseded 尚未命中，绝不能立刻清掉。
+    // 本机取消 entry=1 并重连同步（推进到会话 2）：无 superseded 表，服务器队列为空。
     let entry1 = sim.w.local_entries(&sim.ms[0])[0]["entry"]
         .as_i64()
         .unwrap();
     sim.w
         .ok(&sim.ms[0].repo, &["queue", "cancel", &entry1.to_string()]);
     sim.pass(0, Faults::none(), None).unwrap();
-    assert_eq!(
-        state(&sim, 0).superseded().unwrap().len(),
-        1,
-        "服务器上未找到且可能仍在途时，不能贸然清掉 superseded"
-    );
 
     // 旧会话 1 的 enqueue 晚到服务器：必须被 stale_session 拒绝，队列保持为空。
     let late_ans = sim.server.handle_in_session(&mut old_sess, &captured);
@@ -326,9 +315,9 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
     assert!(server_entries(&sim).is_empty(), "被拒的旧请求不能进队列");
 
     // 即使旧 serve 早已派生的子进程 aigit request 在新 hello 后才落库（绕过 session 检查），
-    // 因为 superseded 没有被贸然清除，下一次同步照样按精确 request_id 把它取消掉。
+    // 下一次同步按本机前缀 `up/{id}/` 列出服务器活跃请求，发现本机已无对应等待条目，立刻补取消（兼容旧格式与新格式）。
     let id = sim.machine(0).machine_id().unwrap().unwrap();
-    let req_id = format!("up/{id}/{entry1}/{v1}");
+    let req_id = format!("up/{id}/{entry1}/land/{v1}");
     let raw = json!({
         "op": "enqueue",
         "change": change,
@@ -343,11 +332,7 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
     assert_eq!(
         server_entries(&sim)[0]["state"],
         "canceled",
-        "保留的 superseded 必须在下轮同步取消晚到的子进程入队"
-    );
-    assert!(
-        state(&sim, 0).superseded().unwrap().is_empty(),
-        "取消成功后应清理 superseded"
+        "无 superseded 表也必须在下轮同步按前缀取消晚到的子进程入队"
     );
     sim.w.server_queue_run();
     assert!(sim.w.server_landings().is_empty());

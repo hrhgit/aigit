@@ -117,6 +117,48 @@ fn server_backup_restore_smaller_seq_still_imports_new_version() {
     );
 }
 
+struct RealFetchSpy {
+    inner: SpyServerLink,
+    repo: std::path::PathBuf,
+    server_url: String,
+    env: Vec<(String, String)>,
+}
+
+impl RealFetchSpy {
+    fn git_sync(&self, subcmd: &str, refspecs: &[String]) {
+        let mut c = std::process::Command::new(aigit_plugin_kit::platform::git_program());
+        c.current_dir(&self.repo)
+            .args([subcmd, "-q", &self.server_url])
+            .args(refspecs);
+        for (k, v) in &self.env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+impl Link for RealFetchSpy {
+    fn call(&mut self, req: Value) -> LinkResult<Value> {
+        self.inner.call(req)
+    }
+    fn pushes(&mut self) -> Vec<Value> {
+        vec![]
+    }
+    fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.git_sync("push", refspecs);
+        Ok(())
+    }
+    fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.git_sync("fetch", refspecs);
+        Ok(())
+    }
+}
+
 /// F-09：改用单次 `latest(open=true)`（不走两步 `changes(all=false)`+`latest`），
 /// 且在两次 `latest` 之间新开的改动不会漏掉。
 #[test]
@@ -142,57 +184,9 @@ fn new_open_change_between_two_latest_is_not_missed() {
     let mut created_c2 = false;
     let c2_slot = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let c2_write = c2_slot.clone();
-    // 真实 git fetch/push 走本地仓库路径：直接调 `aigit upstream` 同步两次，第一次在 latest 钩子里发 c2。
     let mut m_a = Machine::open(&a.repo).unwrap();
     m_a.run.envs = w.env.clone();
     m_a.run.exe = Some(aigit_bin().into());
-    // 只测试 RPC 行为，用真实 git fetch（借 World.git 指向 server）。
-    struct RealFetchSpy {
-        inner: SpyServerLink,
-        repo: std::path::PathBuf,
-        server_url: String,
-        env: Vec<(String, String)>,
-    }
-    impl Link for RealFetchSpy {
-        fn call(&mut self, req: Value) -> LinkResult<Value> {
-            self.inner.call(req)
-        }
-        fn pushes(&mut self) -> Vec<Value> {
-            vec![]
-        }
-        fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            let mut c = std::process::Command::new(aigit_plugin_kit::platform::git_program());
-            c.current_dir(&self.repo)
-                .args(["push", "-q", &self.server_url])
-                .args(refspecs);
-            for (k, v) in &self.env {
-                c.env(k, v);
-            }
-            let out = c.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Ok(())
-        }
-        fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            let mut c = std::process::Command::new(aigit_plugin_kit::platform::git_program());
-            c.current_dir(&self.repo)
-                .args(["fetch", "-q", &self.server_url])
-                .args(refspecs);
-            for (k, v) in &self.env {
-                c.env(k, v);
-            }
-            let out = c.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Ok(())
-        }
-    }
 
     // 用闭包在第一次 latest 返回后立刻开 c2 并同步 beta。
     let w_ptr: *const World = &w;

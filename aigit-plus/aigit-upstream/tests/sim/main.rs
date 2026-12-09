@@ -63,15 +63,15 @@ fn answer_lost_after_enqueue_queues_once() {
     assert_eq!(r.map_err(|e| e.code).err().as_deref(), Some("offline"));
     assert_eq!(server_entries_for(&sim, &v), 1, "送上去了");
     // 同一个请求晚到一次。
-    let st = aigit_upstream::local::State::open(&m.git.data_dir).unwrap();
-    let req = st.requests(&["sending"]).unwrap();
-    assert_eq!(req.len(), 1, "本机记着送过、没收到回答");
+    let local = sim.w.local_entries(&sim.ms[0]);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["state"], "waiting");
     let id = m.machine_id().unwrap().unwrap();
     sim.net.borrow_mut().late.push((
         link.session.clone(),
         serde_json::json!({
-            "op": "enqueue", "change": req[0].change, "version": v,
-            "request_id": format!("up/{id}/{}/{v}", req[0].entry),
+            "op": "enqueue", "change": local[0]["change"], "version": v,
+            "request_id": format!("up/{id}/{}/land/{v}", local[0]["entry"]),
         }),
     ));
     sim.pass(0, Faults::none(), None).unwrap();

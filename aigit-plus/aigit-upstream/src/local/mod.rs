@@ -1,33 +1,29 @@
 //! 本机这一边记的事：数据目录的 `upstream/state.db`。
 //!
-//! 本机服务、一次性同步和落地前程序是不同的进程，都用这个库。每一步先记下
-//! “要做什么”，做完再记“做完了”；读事件的位置在记下要做的事之后才往前移。
-//! 所以进程在哪一步被杀掉，下一次都从库里接着做，不丢；做过的事做第二遍
-//! 也一样（请求都带请求号）。
+//! 排队请求、版本与关闭态均以两边内核为准，不再另建影子状态表；这里只记：
+//! - `meta`：机器号、服务器身份、事件等待书签、合并规则指纹与最近同步时间；
+//! - `want_cancel`：断网或抢锁失败时暂存的取消意图（本机内核对 `cancel_pending` 不另记状态）；
+//! - `denials`：本轮对账从服务器收到的拒绝原因，供下一次 `pre-land(stage="land")` 交给本机内核；
+//! - `mail`：待回报给服务器的信箱状态；
+//! - `alarms`：客户端警报。
 
 mod mail;
-mod requests;
 
 pub use mail::LocalMail;
-pub use requests::{Ask, Request, Superseded};
 
 use crate::Result;
 use crate::alarms::{Store as AlarmStore, divergence_kinds, is_dismissible_in};
-use crate::db::{has_column, open_db, open_db_readonly, write_tx};
+use crate::db::{has_column, has_table, open_db, open_db_readonly, write_tx};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::HashSet;
 use std::path::Path;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- 本机的落地/撤回/退回请求：本机队列的号、改动、版本、撤回目标、发起人，在服务器上的号和结果。
-CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
-    state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
-    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '', who TEXT NOT NULL DEFAULT '');
--- 被本机原位换掉或送出未获答复后取消、要到服务器上取消的旧排队请求。
-CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, change TEXT NOT NULL,
-    version TEXT NOT NULL, server_entry INTEGER,
-    reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '',
-    local_entry INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
+-- 断网或抢锁失败时暂存的取消意图（按确定请求号记）；联网对账完成后删除。
+CREATE TABLE IF NOT EXISTS want_cancel(request_id TEXT PRIMARY KEY);
+-- 本轮对账从服务器收到的拒绝原因，供本机重问 pre-land(stage=land) 读取；条目离开活跃队列后清理。
+CREATE TABLE IF NOT EXISTS denials(request_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
 -- 待报给服务器的信箱状态：正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
     state TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
@@ -92,6 +88,106 @@ impl State {
         Ok(self.meta(key)?.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
+    /// 记下某条排队请求的待确认取消意图（断网或抢锁失败时写，联网对账后删）。
+    pub fn note_want_cancel(&self, request_id: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO want_cancel(request_id) VALUES(?1)",
+            [request_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_want_cancel(&self, request_id: &str) -> Result<bool> {
+        if !has_table(&self.db, "want_cancel")? {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT 1 FROM want_cancel WHERE request_id=?1",
+                [request_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn clear_want_cancel(&self, request_id: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM want_cancel WHERE request_id=?1", [request_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn want_cancels(&self) -> Result<Vec<String>> {
+        if !has_table(&self.db, "want_cancel")? {
+            return Ok(vec![]);
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT request_id FROM want_cancel ORDER BY request_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 记下服务器对某条排队请求的拒绝原因，供本机重问 `pre-land(stage="land")` 读取。
+    pub fn set_denial(&self, request_id: &str, reason: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO denials(request_id, reason) VALUES(?1, ?2)
+             ON CONFLICT(request_id) DO UPDATE SET reason=excluded.reason",
+            params![request_id, reason],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn denial(&self, request_id: &str) -> Result<Option<String>> {
+        if !has_table(&self.db, "denials")? {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT reason FROM denials WHERE request_id=?1",
+                [request_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn clear_denial(&self, request_id: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM denials WHERE request_id=?1", [request_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 清理已经离开本机活跃队列的临时 `denials` 交接行。
+    pub fn prune_denials(&self, keep_rids: &HashSet<String>) -> Result<()> {
+        let existing: Vec<String> = {
+            let mut stmt = self.db.prepare("SELECT request_id FROM denials")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let stale: Vec<&str> = existing
+            .iter()
+            .filter(|rid| !keep_rids.contains(rid.as_str()))
+            .map(String::as_str)
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_tx()?;
+        for rid in stale {
+            tx.execute("DELETE FROM denials WHERE request_id=?1", [rid])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 统一作废按服务器（或本机旧中心）记下的缓存，避免身份变化后混用旧状态。
     pub fn invalidate_caches(
         &self,
@@ -100,13 +196,7 @@ impl State {
     ) -> Result<()> {
         let tx = self.write_tx()?;
         tx.execute_batch(
-            "DELETE FROM superseded;
-             UPDATE requests SET server_entry = NULL;
-             UPDATE requests SET state = 'canceling', reason = '上游服务器已更换'
-               WHERE state = 'cancel_pending';
-             UPDATE requests SET state = 'new', reason = ''
-               WHERE state IN ('sending', 'sent', 'settling', 'noop', 'canceling', 'denied')
-                 AND reason != '上游服务器已更换';
+            "DELETE FROM denials;
              DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
              DELETE FROM alarms WHERE kind = 'merge_rules_mismatch' OR kind LIKE 'server_closed:%';",
         )?;
@@ -114,6 +204,7 @@ impl State {
             tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind])?;
         }
         if clear_local_seq {
+            tx.execute("DELETE FROM want_cancel", [])?;
             tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
         }
         match keep_mail_box {

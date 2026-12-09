@@ -1,35 +1,31 @@
-//! 回归统一取消状态机与锁顺序（S3–S11、M5、M6）：
+//! 回归统一取消与锁顺序（S3–S11、M5、M6、F-01）：
 //! - S3：持有 `pass.lock` 时 `pre-land(stage="cancel")` 非阻塞立刻返回 `cancel_pending`（无 AB-BA 死锁）；
-//! - S4：`finish_send` 撞上并发 `cancel_pending` 时补写 `server_entry` 不丢号；
-//! - S5：原位换版竞争下，过时 `v1` 取消不碰 `v2`，刚换版未 `pre-land(land)` 即取消 `v2` 时把 `v1` 送进 `superseded`；
-//! - S6：每次向服务器发 `op:"cancel"` 使用唯一 `request_id`；
-//! - S7：他机同版本合单时取消被明确拒绝（同步）或记 `cancel_late`（异步），绝不谎报已取消；
-//! - S8：`cancel_pending` 本机变 `rejected` 仍取消服务器排队项，防止泄漏落地；
-//! - S9：`process_cancel_pending` 遇到本机瞬时错误时跳过重试，不静默写成 `canceled`；
-//! - S10：服务器返回 `cancel_refused`/`cancel_pending` 不拖垮整轮同步；
-//! - S11（插件侧）：删 `remote` 后仍拒绝取消已 `settling`/`landed` 行；多钩子本机 `rejected` 时转发取消服务器项；
-//! - M5：`new` 取消先进 `canceling` 而非直接 `canceled`，崩溃后 `reask` 答 `pending` 不误判为 `rejected`；
-//! - M6：缺 `machine_id` 报错不假取消；服务器 `landing` 态不提前记假 `cancel_late`。
+//! - M5：记有 `want_cancel` 的请求在重问 `pre-land(land)` 时答 `Pending` 绝不 `Deny`；
+//! - S5：原位换版竞争下，过时 `v1` 取消不碰 `v2`，旧 `v1` 在服务器残留时同步自动取消；
+//! - S6 / F-01：取消改用 `if_request` 条件取消（不再发随机 `request_id`）；
+//! - S8 / S11：多钩子本机 `rejected`（无论是否记有 `want_cancel`）同步仍取消服务器排队项；
+//! - S9 / M6：本机中心出错时 `pre-land(cancel)` 返 `InfraDeny` 且 `want_cancel` 不静默丢失；
+//! - S10 / F-01：服务器返回 `cancel_pending`/`cancel_refused`/`landing` 不拖垮同步，
+//!   异步遇到 `landing` 与 `landed` 统一记 `cancel_late:<rid>` 并清掉 `want_cancel`；
+//! - S11：误删 `remote` 仍留 `landHere false` 时保持挂起保护，卸载后才放行。
 
 mod common;
 
 use aigit_plugin_kit::git::Git;
 use aigit_upstream::land::{Decision, pre_land, pre_land_cancel_with_link};
 use aigit_upstream::link::{Link, LinkResult};
-use aigit_upstream::local::{Ask, State};
+use aigit_upstream::local::State;
 use aigit_upstream::machine::Machine;
 use aigit_upstream::run::Runner;
 use aigit_upstream::server::{ConnSession, Server};
-use aigit_upstream::up::CancelServerOutcome;
 use common::{World, write_exec};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 struct InterceptLink {
     server: Server,
-    session: ConnSession,
-    cancel_rids: Vec<String>,
+    conn: ConnSession,
+    cancel_reqs: Vec<Value>,
     override_entry_state: Option<(i64, &'static str)>,
     override_cancel_reply: Option<Value>,
 }
@@ -42,8 +38,8 @@ impl InterceptLink {
         let server = Server::open_with(&w.server, run).unwrap();
         Self {
             server,
-            session: ConnSession::default(),
-            cancel_rids: vec![],
+            conn: ConnSession::default(),
+            cancel_reqs: vec![],
             override_entry_state: None,
             override_cancel_reply: None,
         }
@@ -53,20 +49,26 @@ impl InterceptLink {
 impl Link for InterceptLink {
     fn call(&mut self, req: Value) -> LinkResult<Value> {
         if req["op"] == "cancel" {
-            if let Some(rid) = req["request_id"].as_str() {
-                self.cancel_rids.push(rid.to_string());
-            }
+            self.cancel_reqs.push(req.clone());
             if let Some(reply) = self.override_cancel_reply.clone() {
                 return Ok(reply);
             }
         }
-        let mut ans = self.server.handle_in_session(&mut self.session, &req);
-        if req["op"] == "entry"
-            && let Some((target_id, forced_state)) = self.override_entry_state
-            && req["entry"].as_i64() == Some(target_id)
+        let mut ans = self.server.handle_in_session(&mut self.conn, &req);
+        if let Some((target_id, forced_state)) = self.override_entry_state
             && ans["ok"] == true
         {
-            ans["state"] = json!(forced_state);
+            if req["op"] == "entry" && ans["entry"].as_i64() == Some(target_id) {
+                ans["state"] = json!(forced_state);
+            } else if req["op"] == "queue"
+                && let Some(entries) = ans["entries"].as_array_mut()
+            {
+                for e in entries {
+                    if e["entry"].as_i64() == Some(target_id) {
+                        e["state"] = json!(forced_state);
+                    }
+                }
+            }
         }
         Ok(ans)
     }
@@ -84,7 +86,7 @@ impl Link for InterceptLink {
     }
 }
 
-/// 回归 S3 & S4 & M5：持锁不死锁、并发补写 `server_entry`、`new` 迁 `canceling` 防重问误拒。
+/// 回归 S3 & M5：持锁不死锁、重问带 `want_cancel` 的条目答 `Pending` 不误拒。
 #[test]
 fn nonblocking_cancel_breaks_deadlock_preserves_server_entry_and_uses_canceling() {
     let w = World::new("cancel-s3-s4-m5");
@@ -115,73 +117,13 @@ fn nonblocking_cancel_breaks_deadlock_preserves_server_entry_and_uses_canceling(
         "S3: 抢不到 pass.lock 时必须立刻返回，不得阻塞死锁（耗时 {elapsed:?}）"
     );
 
-    w.sync(&a);
-    assert_eq!(w.local_entries(&a)[0]["state"], "canceled");
-    assert_eq!(
-        w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
-        "canceled"
-    );
-
-    // 2. S4：并发 cancel 把 sending 标成 cancel_pending 后，finish_send 补写 server_entry 不丢失。
-    let st = State::open(&git_a.data_dir).unwrap();
-    let ch = "c".repeat(32);
-    st.ask(Ask {
-        entry: 99,
-        change: &ch,
-        version: "v99",
-        reverts: "",
-        rollback_to: "",
-        who: "",
-    })
-    .unwrap();
-    assert!(
-        st.move_request(99, "v99", "new", "sending", None, "")
-            .unwrap()
-    );
-    st.mark_cancel_pending_exact(Ask {
-        entry: 99,
-        change: &ch,
-        version: "v99",
-        reverts: "",
-        rollback_to: "",
-        who: "",
-    })
-    .unwrap()
-    .unwrap();
-    assert!(
-        !st.move_request(99, "v99", "sending", "sent", Some(777), "")
-            .unwrap()
-    );
-    assert!(
-        st.set_server_entry_if_cancel_pending(99, "v99", Some(777))
-            .unwrap()
-    );
-    let row99 = st.request(99).unwrap().unwrap();
-    assert_eq!(row99.state, "cancel_pending");
-    assert_eq!(row99.server_entry, Some(777));
-    drop(st);
-
-    // 3. M5：`new` 走 pre-land(cancel) 迁到 `canceling`；重问 pre-land(land) 必须答 Pending，绝不 Deny。
-    w.edit(&a, "f0.txt", 2, "m5-unsent");
-    w.ok(&a.wt, &["land", "--no-wait"]);
-    w.local_queue_run(&a);
-    let e2 = w.local_entries(&a).last().unwrap().clone();
-    let e2_id = e2["entry"].as_i64().unwrap();
-    let mut cancel_in = e2.clone();
-    cancel_in["stage"] = json!("cancel");
-    assert_eq!(pre_land(&git_a, &cancel_in).unwrap(), Decision::Allow);
-    let st = State::open_readonly(&git_a.data_dir).unwrap().unwrap();
-    assert_eq!(
-        st.request(e2_id).unwrap().unwrap().state,
-        "canceling",
-        "M5: new 放行取消应先记为 canceling"
-    );
-    drop(st);
+    // 2. M5：记有 want_cancel 时被内核重问 pre-land(land) 必须答 Pending，绝不 Deny 把取消变 rejected。
+    let e1_json = w.local_entries(&a)[0].clone();
     let reask_in = json!({
         "stage": "land",
-        "entry": e2_id,
-        "change": {"id": e2["change"]},
-        "version": e2["version"],
+        "entry": e1,
+        "change": {"id": e1_json["change"]},
+        "version": e1_json["version"],
         "attempt": 2,
     });
     assert!(
@@ -189,17 +131,21 @@ fn nonblocking_cancel_breaks_deadlock_preserves_server_entry_and_uses_canceling(
             pre_land(&git_a, &reask_in).unwrap(),
             Decision::Pending { .. }
         ),
-        "M5: canceling 被重问时不得返回 Deny 把取消变成 rejected"
+        "M5: 带 want_cancel 的条目被重问时不得返回 Deny"
     );
+
     w.sync(&a);
-    assert_eq!(w.local_entries(&a).last().unwrap()["state"], "canceled");
+    assert_eq!(w.local_entries(&a)[0]["state"], "canceled");
+    assert_eq!(
+        w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
+        "canceled"
+    );
 }
 
 /// 回归 S5 + W22：
 /// - 联网原位换版时内核先问 `stage: "cancel"`，服务器旧 `v1` 当场取消；
 /// - 过时 `v1` 取消输入撞上核心已换成 `v2` 时拒绝不碰 `v2`；
-/// - 若 `state.db` 仍留着 `sent` 旧 `v1` 且内核已换成 `v2`（例如旧内核/竞态），
-///   `handle_cancel_target_mismatch` 放行 `v2` 并把旧 `v1` 送进 `superseded`；
+/// - 即使服务器残留旧 `v1` 活跃请求，同步对账也会按前缀自动取消旧 `v1`；
 /// - 旧 `v1` 在服务器无法取消（如断网）时，原位换版被内核以 `held`（退出码 2）拦下。
 #[test]
 fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old() {
@@ -251,23 +197,17 @@ fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old(
         "S5: 过时 v1 取消输入必须被拒绝：{dec:?}"
     );
     assert!(
-        link.cancel_rids.is_empty(),
+        link.cancel_reqs.is_empty(),
         "S5: 过时取消不得向服务器发 cancel"
     );
 
-    // 场景 2：模拟 state.db 仍保留旧 v1(sent)（如竞态或旧内核）而内核已换成 v2，
-    // 直接走 pre-land(cancel) -> handle_cancel_target_mismatch 放行 v2 并把旧 v1 送进 superseded。
-    {
-        let st = State::open(&git_a.data_dir).unwrap();
-        st.move_request(entry_id, &v1, "canceling", "sent", None, "")
-            .unwrap();
-    }
+    // 场景 2：新版 v2 尚未送往服务器前直接取消 -> 放行；即便服务器上另有一条本机孤立旧请求，同步照常取消。
     let mut v2_cancel = e1_v2.clone();
     v2_cancel["stage"] = json!("cancel");
     assert_eq!(
         pre_land_cancel_with_link(&git_a, &v2_cancel, &mut link).unwrap(),
         Decision::Allow,
-        "S5: 新版 v2 在 pre-land(land) 前取消应放行"
+        "S5: 新版 v2 在送出前取消应放行"
     );
     let cancel_v2 = w.aigit(
         &a.repo,
@@ -275,18 +215,41 @@ fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old(
     );
     assert_eq!(cancel_v2.code, 0, "{} {}", cancel_v2.out, cancel_v2.err);
     assert_eq!(cancel_v2.json["state"], "canceled");
-    let st = State::open_readonly(&git_a.data_dir).unwrap().unwrap();
-    assert!(
-        st.superseded().unwrap().iter().any(|s| s.version == v1),
-        "S5: 被替换的旧 v1 必须记进 superseded"
+
+    // 往服务器塞入一条孤立的本机旧请求（模拟换版竞态下残留的旧排队项），同步应按前缀自动取消。
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let orphan_rid = format!("up/{mid}/99/land/{v1}");
+    let enq = w.aigit_in(
+        &w.server,
+        &["request"],
+        Some(
+            &json!({
+                "op": "enqueue",
+                "change": e1_v1["change"],
+                "version": v1,
+                "request_id": orphan_rid,
+            })
+            .to_string(),
+        ),
     );
-    drop(st);
+    assert_eq!(enq.code, 0, "{} {}", enq.out, enq.err);
     w.sync(&a);
     let srv_q = w.ok(&w.server, &["queue", "ls", "--all"]);
-    assert_eq!(srv_q["entries"][0]["state"], "canceled", "{srv_q}");
+    assert!(
+        srv_q["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["state"] == "canceled"),
+        "孤立旧请求必须在同步时取消：{srv_q}"
+    );
 }
 
-/// 回归 S6、S10、M6：唯一 `request_id`、`cancel_pending`/`cancel_refused` 隔离、`landing` 不写假 `cancel_late`。
+/// 回归 S6/F-01、S10、M6：条件取消带 `if_request` 且不发随机 `request_id`；
+/// `cancel_pending`/`cancel_refused` 隔离不拖垮同步；异步遇到 `landing` 与 `landed` 统一记 `cancel_late`。
 #[test]
 fn fresh_cancel_rids_isolate_server_refusals_and_defer_landing_alarm() {
     let w = World::new("cancel-s6-s10-m6");
@@ -299,14 +262,14 @@ fn fresh_cancel_rids_isolate_server_refusals_and_defer_landing_alarm() {
     let b_id = b_entry["entry"].as_i64().unwrap();
     let b_ver = b_entry["version"].as_str().unwrap().to_string();
     let git_b = Git::discover(&b.repo, false).unwrap();
-    let srv_e = State::open_readonly(&git_b.data_dir)
-        .unwrap()
-        .unwrap()
-        .request(b_id)
-        .unwrap()
-        .unwrap()
-        .server_entry
+    let srv_e = w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["entry"]
+        .as_i64()
         .unwrap();
+    let mid = w.aigit(&b.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_rid = format!("up/{mid}/{b_id}/land/{b_ver}");
     let mut b_cancel_in = b_entry.clone();
     b_cancel_in["stage"] = json!("cancel");
 
@@ -325,37 +288,37 @@ fn fresh_cancel_rids_isolate_server_refusals_and_defer_landing_alarm() {
         "S10: cancel_pending 不得拖垮同步"
     );
     assert!(
-        link.cancel_rids.len() >= 2,
-        "d1={d1:?} rids={:?} row={:?}",
-        link.cancel_rids,
-        mb.state.request(b_id)
+        link.cancel_reqs.len() >= 2,
+        "d1={d1:?} reqs={:?}",
+        link.cancel_reqs
     );
-    let uniq: HashSet<&String> = link.cancel_rids.iter().collect();
-    assert_eq!(
-        uniq.len(),
-        link.cancel_rids.len(),
-        "S6: 每次取消重试必须生成新的唯一 request_id：{:?}",
-        link.cancel_rids
-    );
+    for req in &link.cancel_reqs {
+        assert_eq!(
+            req["if_request"].as_str(),
+            Some(expected_rid.as_str()),
+            "F-01: 条件取消必须带精确 if_request：{req}"
+        );
+        assert!(
+            req.get("request_id").is_none(),
+            "F-01: 取消不再生成随机 request_id：{req}"
+        );
+    }
 
-    // M6：服务器条目处于 `landing` 时，异步同步保留 cancel_pending 且绝不提前记假 cancel_late！
+    // F-01 统一结果映射（第一节第 6 条）：异步取消遇服务器 `landing` 视为取消晚了，记 `cancel_late:<rid>` 并清 want_cancel。
     link.override_cancel_reply = None;
     link.override_entry_state = Some((srv_e, "landing"));
     assert!(mb.pass(&mut link).is_ok());
-    assert_eq!(
-        mb.state.request(b_id).unwrap().unwrap().state,
-        "cancel_pending"
-    );
+    let alarm_key = format!("cancel_late:{expected_rid}");
     assert!(
-        !mb.state
-            .alarms()
-            .unwrap()
-            .iter()
-            .any(|(k, _, _)| k.starts_with("cancel_late:")),
-        "M6: 服务器还在 landing 时不得提前写假 cancel_late"
+        mb.state.has_alarm(&alarm_key).unwrap(),
+        "F-01: 服务器处于 landing 时异步取消应记 {alarm_key}：{:?}",
+        mb.state.alarms().unwrap()
     );
+    assert!(!mb.state.has_want_cancel(&expected_rid).unwrap());
 
-    // S10：服务器返回 cancel_refused 时记录告警并回退到 sent，整轮同步仍成功。
+    // S10：服务器返回 cancel_refused 时记录 cancel_late 警报并清 want_cancel，整轮同步仍成功。
+    mb.state.clear_alarm(&alarm_key).unwrap();
+    mb.state.note_want_cancel(&expected_rid).unwrap();
     link.override_entry_state = None;
     link.override_cancel_reply = Some(json!({
         "ok": false, "error": "cancel_refused", "message": "server hook refused"
@@ -364,16 +327,15 @@ fn fresh_cancel_rids_isolate_server_refusals_and_defer_landing_alarm() {
         mb.pass(&mut link).is_ok(),
         "S10: cancel_refused 不得拖垮同步"
     );
-    let row = mb.state.request(b_id).unwrap().unwrap();
-    assert_eq!(row.state, "sent");
-    assert_eq!(row.version, b_ver);
+    assert!(mb.state.has_alarm(&alarm_key).unwrap());
+    assert!(!mb.state.has_want_cancel(&expected_rid).unwrap());
+    assert_eq!(w.local_entries(&b).last().unwrap()["state"], "waiting");
 }
 
-/// 回归 S8、S9、S11（插件侧）、M6（缺 `machine_id`）：
-/// - S8/S11：多钩子本机 `rejected`（无论原态 `cancel_pending` 还是 `sent`）仍取消服务器排队项；
-/// - S11：删 `remote` 后对 `settling`/`landed` 行仍拒绝取消；
-/// - S9：本机中心暂时出错时 `process_cancel_pending` 跳过不静默写成 `canceled`；
-/// - M6：拿不到 `machine_id` 时报错绝不假取消。
+/// 回归 S8、S9、S11（插件侧）、M6：
+/// - S8/S11：多钩子本机 `rejected`（无论是否记有 `want_cancel`）仍取消服务器排队项；
+/// - S9/M6：本机中心暂时出错时 `pass` 报错不静默丢 `want_cancel`，`pre-land(cancel)` 返 `InfraDeny`；
+/// - S11：误删 `remote` 且仍设 `aigit.landHere false` 时保持挂起保护，卸载后放行。
 #[test]
 fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe() {
     let w = World::new("cancel-s8-s9-s11-m6");
@@ -418,17 +380,21 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
         );
     };
 
-    // 1. S8：cancel_pending 本机变 rejected -> 仍取消服务器排队项。
+    // 1. S8：记有 want_cancel 后本机变 rejected -> 仍取消服务器排队项。
     w.edit(&a, "f0.txt", 1, "s8-case");
     w.ok(&a.wt, &["land", "--no-wait"]);
     run_q(&["queue", "run", "--json"]);
     w.sync(&a);
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let e1 = w.local_entries(&a)[0].clone();
     let e1_id = e1["entry"].as_i64().unwrap();
     let e1_ver = e1["version"].as_str().unwrap().to_string();
     State::open(&git_a.data_dir)
         .unwrap()
-        .move_request(e1_id, &e1_ver, "sent", "cancel_pending", None, "")
+        .note_want_cancel(&format!("up/{mid}/{e1_id}/land/{e1_ver}"))
         .unwrap();
     std::fs::write(&extra_deny, "1").unwrap();
     run_q(&["queue", "retry", &e1_id.to_string(), "--json"]);
@@ -438,10 +404,10 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
         "canceled",
-        "S8: cancel_pending 本机变 rejected 后仍必须取消服务器条目"
+        "S8: 记有 want_cancel 后本机变 rejected 仍必须取消服务器条目"
     );
 
-    // 2. S11：sent 本机被他钩子拒绝 -> 仍取消服务器排队项。
+    // 2. S11：已送服务器的条目被他钩子拒绝 -> 同步仍取消服务器排队项。
     std::fs::remove_file(&extra_deny).unwrap();
     w.edit(&a, "f1.txt", 1, "s11-case");
     w.ok(&a.wt, &["land", "--no-wait"]);
@@ -458,93 +424,32 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"][1]["state"],
         "canceled",
-        "S11: sent 本机被他钩子拒绝后仍必须取消服务器条目"
+        "S11: 已送服务器的条目被他钩子拒绝后仍必须取消服务器条目"
     );
 
-    // 3. S9 & M6：指向无效目录模拟本机中心暂时出错（非 not_found）和缺 machine_id。
+    // 3. S9：指向无效目录模拟本机中心暂时出错，pass 报错且 want_cancel 保留不丢。
     let mut m_broken = Machine::from_git(git_a.clone()).unwrap();
     m_broken.run = Runner::new(&w.root.join("no-such-dir"));
-    let st = State::open(&git_a.data_dir).unwrap();
-    let ch = "a".repeat(32);
-    st.ask(Ask {
-        entry: 554,
-        change: &ch,
-        version: "v554",
-        reverts: "",
-        rollback_to: "",
-        who: "",
-    })
-    .unwrap();
-    st.move_request(554, "v554", "new", "cancel_pending", None, "")
-        .unwrap();
-    drop(st);
+    let wc_rid = format!("up/{mid}/554/land/v554");
+    m_broken.state.note_want_cancel(&wc_rid).unwrap();
     let mut link = InterceptLink::new(&w);
-    // check_requests -> forward_cancels -> process_cancel_pending 应跳过 554 保持 cancel_pending（S9）。
-    let _ = aigit_upstream::up::check_requests(&mut m_broken, &mut link);
-    assert_eq!(
+    assert!(m_broken.pass(&mut link).is_err());
+    assert!(
         State::open_readonly(&git_a.data_dir)
             .unwrap()
             .unwrap()
-            .request(554)
-            .unwrap()
-            .unwrap()
-            .state,
-        "cancel_pending",
-        "S9: 本机中心出错时不得把 cancel_pending 静默写成 canceled"
+            .has_want_cancel(&wc_rid)
+            .unwrap(),
+        "S9: 本机中心出错时不得静默丢掉 want_cancel"
     );
-    // M6：清缓存 machine 后，find_and_cancel_on_server 必须显式报错。
-    m_broken.state.delete_meta("machine").unwrap();
-    let r554 = m_broken.state.request(554).unwrap().unwrap();
-    let res: Result<CancelServerOutcome, _> = aigit_upstream::up::find_and_cancel_on_server(
-        &m_broken,
-        &mut link,
-        &aigit_upstream::up::CancelTarget::from_request(&r554),
-    );
-    assert!(
-        res.is_err(),
-        "M6: 拿不到 machine_id 时必须报错，绝不能假装已取消：{res:?}"
-    );
+    m_broken.state.clear_want_cancel(&wc_rid).unwrap();
 
-    // 4. S11：删掉 remote 后，对已 settling 行拒绝取消；对在途 sent 行，重问（stage=land）
-    //    保留 ask_cancel=true（不折成匿名 waiting），取消（stage=cancel）答 pending 不谎报已取消；
-    //    从未送出的 new 行仍放行。
-    let st = State::open(&git_a.data_dir).unwrap();
-    for (entry, ver, target_state, se) in [
-        (555, "v555", "settling", Some(88)),
-        (556, "v556", "sent", Some(89)),
-        (557, "v557", "new", None),
-    ] {
-        st.ask(Ask {
-            entry,
-            change: &ch,
-            version: ver,
-            reverts: "",
-            rollback_to: "",
-            who: "",
-        })
-        .unwrap();
-        if target_state != "new" {
-            st.move_request(entry, ver, "new", target_state, se, "")
-                .unwrap();
-        }
-    }
-    drop(st);
+    // 4. S11：误删 remote（但仍设 aigit.landHere false）时：
+    //    stage=land 返回带 ask_cancel=true 的 pending，stage=cancel 返回 pending（不谎报已取消）；
+    //    正式运行 uninstall 去掉 landHere false 后照常放行。
+    let ch = "a".repeat(32);
     w.git(&a.repo, &["config", "--unset", "aigit-upstream.remote"]);
-    let dec_cancel_settling = pre_land(
-        &git_a,
-        &json!({
-            "stage": "cancel",
-            "entry": 555,
-            "change": ch,
-            "version": "v555",
-        }),
-    )
-    .unwrap();
-    assert!(
-        matches!(dec_cancel_settling, Decision::Deny(_)),
-        "S11: 删掉 remote 后对已 settling 行仍应拒绝取消：{dec_cancel_settling:?}"
-    );
-    let dec_land_sent = pre_land(
+    let dec_land = pre_land(
         &git_a,
         &json!({
             "stage": "land",
@@ -556,15 +461,16 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     .unwrap();
     assert!(
         matches!(
-            dec_land_sent,
+            dec_land,
             Decision::Pending {
                 ask_cancel: true,
+                auto: false,
                 ..
             }
         ),
-        "S11: 删掉 remote 后重问已 sent 行必须保留 ask_cancel=true，不得放行变成匿名 waiting：{dec_land_sent:?}"
+        "S11: 误删 remote 仍设 landHere false 时应保留 ask_cancel=true：{dec_land:?}"
     );
-    let dec_cancel_sent = pre_land(
+    let dec_cancel = pre_land(
         &git_a,
         &json!({
             "stage": "cancel",
@@ -575,10 +481,11 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     )
     .unwrap();
     assert!(
-        matches!(dec_cancel_sent, Decision::Pending { .. }),
-        "S11: 删掉 remote 后取消已 sent 行不得谎报放行：{dec_cancel_sent:?}"
+        matches!(dec_cancel, Decision::Pending { .. }),
+        "S11: 误删 remote 仍设 landHere false 时取消不得谎报放行：{dec_cancel:?}"
     );
-    let dec_land_new = pre_land(
+    w.ok(&a.repo, &["upstream", "uninstall"]);
+    let dec_after_uninstall = pre_land(
         &git_a,
         &json!({
             "stage": "land",
@@ -589,8 +496,8 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     )
     .unwrap();
     assert_eq!(
-        dec_land_new,
+        dec_after_uninstall,
         Decision::Allow,
-        "从未送出的 new 行在无 remote 时应照常放行"
+        "卸载后无 remote 应照常放行"
     );
 }

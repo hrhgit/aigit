@@ -74,7 +74,8 @@ fn online_cancel_cancels_on_server_immediately_and_unsent_cancels_offline() {
     let w = World::new("cancel-immediate");
     let a = w.machine("alpha");
 
-    // 1. 从未送出（new）的请求：即使断网也立刻放行取消，不报 cancel_pending。
+    // 1. 断网取消未送出的请求：不再靠本地影子表猜“没送过”，返回 cancel_pending；
+    //    恢复网络同步一次后，确认服务器上没有这条请求，干净取消本机条目且服务器队列仍为空。
     w.edit(&a, "f0.txt", 1, "unsent");
     land(&w, &a);
     let entry1 = w.local_entries(&a)[0]["entry"].to_string();
@@ -84,13 +85,21 @@ fn online_cancel_cancels_on_server_immediately_and_unsent_cancels_offline() {
         &["config", "remote.origin.url", "/no/such/repo.git"],
     );
     let r1 = w.aigit(&a.repo, &["queue", "cancel", &entry1, "--json"]);
-    assert_eq!(
+    assert_ne!(
         r1.code, 0,
-        "未送出的请求断网也应立刻取消：{} {}",
+        "断网取消无法向服务器核对，应返回 cancel_pending：{} {}",
         r1.out, r1.err
     );
-    assert_eq!(r1.json["state"], "canceled", "{}", r1.out);
+    assert_eq!(r1.json["error"], "cancel_pending", "{}", r1.out);
+    assert_eq!(w.local_entries(&a)[0]["state"], "waiting");
     w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
+    w.sync(&a);
+    assert_eq!(w.local_entries(&a)[0]["state"], "canceled");
+    assert_eq!(
+        w.ok(&w.server, &["queue", "ls", "--all"])["entries"],
+        json!([]),
+        "未送出请求断网取消重连后绝不应排到服务器"
+    );
 
     // 2. 已送出（sent）且服务器尚未落地：在线 `aigit close` 同步取消服务器上的请求并关闭改动（无需再同步）。
     w.edit(&a, "f0.txt", 2, "sent-then-close");
@@ -215,38 +224,33 @@ fn interrupted_cancel_midway_recovers_cleanly_on_next_sync() {
         .unwrap()
         .to_string();
 
-    // 模拟在 `pre-land(stage="cancel")` 刚把 `cancel_pending` 落盘后、还没拿到服务器回答时被杀，
+    // 模拟在 `pre-land(stage="cancel")` 刚把取消意图落盘后、还没拿到服务器回答时被杀，
     // 但服务器实际上已经收到了 cancel 并把服务端条目取消了。
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let srv_entry = w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["entry"]
         .as_i64()
         .unwrap();
     w.ok(&w.server, &["queue", "cancel", &srv_entry.to_string()]);
     let st_db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(
-        st_db
-            .move_request(entry1, &v1, "sent", "cancel_pending", None, "")
-            .unwrap()
-    );
+    st_db
+        .note_want_cancel(&format!("up/{mid}/{entry1}/land/{v1}"))
+        .unwrap();
     drop(st_db);
 
-    // 下次同步应无缝收尾：服务器已是 canceled，本机自动完成 `queue cancel` 且不报警。
+    // 下次同步应无缝收尾：服务器已是 canceled，本机自动完成取消且不报警。
     w.sync(&a);
     assert_eq!(w.local_entries(&a)[0]["state"], "canceled");
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(st["alarms"], json!([]), "{st}");
     assert_eq!(st["requests"], json!([]), "{st}");
 
-    // 模拟在 `forward_cancels` 已把本机记成 `canceling`、还没跑本机 `queue cancel` 时被杀。
+    // 模拟在服务器已取消、本机还没来得及取消（也没留 want_cancel）时被杀，下次同步照样把本机收尾成 canceled。
     w.edit(&a, "f0.txt", 2, "mid-kill-2");
     land(&w, &a);
     w.sync(&a);
-    let entry2 = w.local_entries(&a).last().unwrap()["entry"]
-        .as_i64()
-        .unwrap();
-    let v2 = w.local_entries(&a).last().unwrap()["version"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let srv_entry2 = w.ok(&w.server, &["queue", "ls", "--all"])["entries"]
         .as_array()
         .unwrap()
@@ -255,13 +259,6 @@ fn interrupted_cancel_midway_recovers_cleanly_on_next_sync() {
         .as_i64()
         .unwrap();
     w.ok(&w.server, &["queue", "cancel", &srv_entry2.to_string()]);
-    let st_db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(
-        st_db
-            .move_request(entry2, &v2, "sent", "canceling", None, "")
-            .unwrap()
-    );
-    drop(st_db);
 
     w.sync(&a);
     assert_eq!(w.local_entries(&a).last().unwrap()["state"], "canceled");

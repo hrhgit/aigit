@@ -1,7 +1,7 @@
 //! 回归 #40：多机同步状态机的 5 类恢复与语义修复测试。
 
 mod common;
-use aigit_upstream::local::{Ask, State};
+use aigit_upstream::local::State;
 use aigit_upstream::mail::MailBox;
 use common::{DENY_TEXT, Mach, World};
 use rusqlite::{Connection, TransactionBehavior};
@@ -203,14 +203,7 @@ fn ask_waits_for_concurrent_writer_instead_of_immediate_sqlite_busy() {
         tx_db.commit().unwrap();
     });
     rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let res = s1.ask(Ask {
-        entry: 1,
-        change: "0123456789abcdef",
-        version: "fedcba9876543210",
-        reverts: "",
-        rollback_to: "",
-        who: "",
-    });
+    let res = s1.note_want_cancel("up/m1/1/land/fedcba9876543210");
     holder.join().unwrap();
     assert!(
         res.is_ok(),

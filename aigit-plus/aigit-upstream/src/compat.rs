@@ -73,13 +73,39 @@ pub fn learn_machine_id_from_dir(m: &Machine, dir: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧库 `superseded` 缺 `local_entry` 的行时删除）。
-/// 旧库 `superseded` 既无 `server_entry` 又无 `local_entry` 时，绝不盲猜误杀服务器队列。
-pub fn superseded_missing_local_entry_ok() -> crate::up::CancelServerOutcome {
-    crate::up::CancelServerOutcome::Canceled {
-        server_entry: None,
-        note_superseded: false,
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
+/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
+/// 留在服务器队列里时删除）。
+pub fn legacy_request_id(
+    machine_id: &str,
+    entry: i64,
+    kind: crate::up::ReqKind,
+    target: &str,
+) -> String {
+    match kind {
+        crate::up::ReqKind::Land => format!("up/{machine_id}/{entry}/{target}"),
+        crate::up::ReqKind::Revert => format!("up/rev/{machine_id}/{entry}/{target}"),
+        crate::up::ReqKind::Rollback => format!("up/rb/{machine_id}/{entry}/{target}"),
     }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认服务器不再有旧格式 `up/rev/`、`up/rb/` 活跃请求时删除）。
+/// 旧版普通落地请求号 `up/<机器>/<号>/<版本>` 已落在现行前缀 `up/<机器>/` 内，无需额外前缀。
+pub fn legacy_extra_request_prefixes(machine_id: &str) -> [String; 2] {
+    [
+        format!("up/rev/{machine_id}/"),
+        format!("up/rb/{machine_id}/"),
+    ]
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
+/// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
+pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {
+    let (c_short, v_short) = rest.split_once('@')?;
+    if matches!(c_short, "revert" | "to") || c_short.is_empty() || v_short.is_empty() {
+        return None;
+    }
+    Some((c_short, v_short))
 }
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不返回 `hello.ops` 的旧服务器时删除）。
@@ -146,10 +172,18 @@ pub fn has_legacy_server_dbs(data_dir: &Path) -> bool {
     dir.join("server.db").is_file() || dir.join("mail.db").is_file()
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含旧影子表 `sent`/`imported`/`up_dirty`/`down_dirty` 的
-/// `state.db` 时删除）。打开旧库时一次清理这四张已废弃的版本/关闭影子状态表。
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含旧影子表
+/// `sent`/`imported`/`up_dirty`/`down_dirty`/`requests`/`superseded` 的 `state.db` 时删除）。
+/// 打开旧库时一次清理这六张已废弃的影子状态表。
 pub fn drop_legacy_state_tables(db: &Connection) -> Result<()> {
-    const DROPPED: [&str; 4] = ["sent", "imported", "up_dirty", "down_dirty"];
+    const DROPPED: [&str; 6] = [
+        "sent",
+        "imported",
+        "up_dirty",
+        "down_dirty",
+        "requests",
+        "superseded",
+    ];
     let mut has_any = false;
     for table in DROPPED {
         if has_table(db, table)? {
@@ -286,7 +320,14 @@ mod tests {
         assert!(st.mail_entry("b1", 1).unwrap().is_none());
         assert_eq!(st.mail_entry("b1", 2).unwrap().unwrap().state, "taken");
         assert_eq!(st.mail_entry("b1", 3).unwrap().unwrap().state, "new");
-        for dropped in ["sent", "imported", "up_dirty", "down_dirty"] {
+        for dropped in [
+            "sent",
+            "imported",
+            "up_dirty",
+            "down_dirty",
+            "requests",
+            "superseded",
+        ] {
             assert!(
                 !crate::db::has_table(&st.db, dropped).unwrap(),
                 "{dropped} should be dropped on open"

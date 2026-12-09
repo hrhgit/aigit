@@ -39,7 +39,7 @@ fn offline_works_locally_and_lands_after_reconnect() {
     assert_eq!(w.local_entries(&a)[0]["state"], "waiting", "断网时不落地");
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(st["alarms"][0]["kind"], "offline", "{st}");
-    assert_eq!(st["requests"][0]["state"], "new", "{st}");
+    assert_eq!(st["requests"][0]["state"], "waiting", "{st}");
 
     w.git(&a.repo, &["remote", "set-url", "origin", &url]);
     w.sync(&a);

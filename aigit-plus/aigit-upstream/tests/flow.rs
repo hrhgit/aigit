@@ -190,10 +190,10 @@ fn in_place_replacement_cancels_superseded_server_entry() {
         .unwrap()
         .to_string();
     land(&w, &a);
-    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    let req = local_state.requests(&["new"]).unwrap();
-    assert_eq!(req.len(), 1);
-    assert_eq!(req[0].server_entry, None, "换版后必须清掉旧 server_entry");
+    let local_q = w.local_entries(&a);
+    assert_eq!(local_q.len(), 1);
+    assert_eq!(local_q[0]["state"], "waiting");
+    assert_eq!(local_q[0]["version"], v2.as_str());
 
     let v3 = w.edit(&a, "f0.txt", 1, "v3")["published"]
         .as_str()

@@ -270,17 +270,13 @@ fn machine_forget_clears_retired_alarms_and_apart_syncs_same_pass_and_unsynced_s
         "L3：客户端检出 rewound 当轮末尾服务器应立即出现 client_apart：{srv_st}"
     );
 
-    // upformal3 unsynced_stuck：给客户端造一条 settling 行，验证 status 说清哪条在等、原因和办法。
-    {
-        let st_db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-        st_db
-            .db
-            .execute("UPDATE requests SET state='settling' WHERE entry=1", [])
-            .unwrap();
-    }
+    // upformal3 unsynced_stuck：在 rewound 状态下有一条本机 waiting 请求，验证 status 说清哪条在等、原因和办法。
+    w.edit(&a, "f1.txt", 1, "stuck-waiting");
+    w.ok(&a.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&a);
     let stuck_json = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(
-        stuck_json["requests"][0]["state"], "settling",
+        stuck_json["requests"][0]["state"], "waiting",
         "{stuck_json}"
     );
     assert_eq!(

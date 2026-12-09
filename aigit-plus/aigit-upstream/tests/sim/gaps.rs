@@ -260,12 +260,11 @@ fn cancel_after_lost_enqueue_answer_cancels_on_server() {
     link.lose_answer_of = Some("enqueue".into());
     assert!(m.pass(&mut link).is_err(), "enqueue 回答应丢失");
     assert_eq!(server_entries(&sim).len(), 1, "服务器已经排进队列");
-    let st = state(&sim, 0);
-    let sending = st.requests(&["sending"]).unwrap();
-    assert_eq!(sending.len(), 1, "本机应记为 sending");
-    assert_eq!(sending[0].server_entry, None);
+    let local = sim.w.local_entries(&sim.ms[0]);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["state"], "waiting");
 
-    let entry = sending[0].entry.to_string();
+    let entry = local[0]["entry"].to_string();
     sim.w.ok(&sim.ms[0].repo, &["queue", "cancel", &entry]);
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(
@@ -515,13 +514,13 @@ fn db_loss_reverting_sending_to_new_does_not_queue_twice() {
     }
     sim.w.server_queue_run();
 
-    // 服务器 7 天请求号过期，且本机 state.db 丢掉 sending 写入回到 new。
+    // 服务器 7 天请求号过期，且本机 state.db 彻底丢失。
     let srv_db = rusqlite::Connection::open(sim.w.server.join("aigit/state.db")).unwrap();
     srv_db.execute("DELETE FROM requests", []).unwrap();
-    let st = state(&sim, 0);
-    st.db
-        .execute("UPDATE requests SET state='new', server_entry=NULL", [])
-        .unwrap();
+    let up = sim.ms[0].repo.join(".git/aigit/upstream");
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(up.join(name));
+    }
 
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.local_queue_run(&sim.ms[0]);

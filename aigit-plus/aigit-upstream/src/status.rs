@@ -87,23 +87,24 @@ fn collect_client_fields(
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
     let mut f = StatusFields::default();
+    let st = State::open_readonly(&git.data_dir)?;
     let mut cached_machine = None;
-    if let Some(st) = State::open_readonly(&git.data_dir)? {
+    if let Some(st) = st.as_ref() {
         for (kind, text, since) in st.alarms()? {
             alarms.push(json!({"kind": kind, "text": text, "since": since}));
         }
-        collect_local_mail_alarms(&st, alarms)?;
-        let stuck_kind = stuck_settling_reason(alarms);
-        f.requests = collect_client_requests(&st, stuck_kind)?;
+        collect_local_mail_alarms(st, alarms)?;
         cached_machine = st
             .meta(crate::machine::MACHINE_KEY)?
             .filter(|s| !s.is_empty());
-        let (l, u) = collect_merge_rules(&st, run, has_remote, alarms)?;
+        let (l, u) = collect_merge_rules(st, run, has_remote, alarms)?;
         f.local_merge_rules = l;
         f.upstream_merge_rules = u;
         f.last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
     }
     f.machine = cached_machine.or_else(|| read_live_machine_id(run));
+    let stuck_kind = stuck_settling_reason(alarms);
+    f.requests = collect_client_requests(st.as_ref(), run, f.machine.as_deref(), stuck_kind)?;
     f.upstream_main = if has_remote {
         run.rev(crate::up::UPSTREAM_MAIN)?
     } else {
@@ -147,39 +148,56 @@ fn stuck_settling_reason(alarms: &[Value]) -> Option<&'static str> {
     crate::alarms::divergence_kinds().find(|&kind| alarms.iter().any(|a| a["kind"] == kind))
 }
 
-fn collect_client_requests(state: &State, stuck_kind: Option<&'static str>) -> Result<Vec<Value>> {
-    let list = state.requests(&[
-        "new",
-        "sending",
-        "sent",
-        "cancel_pending",
-        "settling",
-        "noop",
-        "canceling",
-        "denied",
-    ])?;
-    Ok(list
-        .into_iter()
-        .map(|r| {
-            let mut obj = json!({
-                "entry": r.entry,
-                "change": r.change,
-                "version": r.version,
-                "state": r.state,
-                "server_entry": r.server_entry,
-                "reason": r.reason,
-            });
-            if r.state == "settling"
-                && let Some(why) = stuck_kind
-            {
-                obj["blocked_by"] = json!(why);
-                obj["action"] = json!(
-                    "本机主干带着服务器已退回或分叉的提交，跟不上主干，该已落地请求暂无法收尾；请运行 aigit upstream reset 对齐服务器主干后再同步"
-                );
+fn collect_client_requests(
+    state: Option<&State>,
+    run: &Runner,
+    machine_id: Option<&str>,
+    stuck_kind: Option<&'static str>,
+) -> Result<Vec<Value>> {
+    let got = run.request(&json!({"op": "queue", "all": false}));
+    if got["ok"] != true {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    for e in got["entries"].as_array().into_iter().flatten() {
+        if e["state"] != "waiting" || e["detail"]["by"] != crate::NAME {
+            continue;
+        }
+        let Ok(ask) = crate::up::LocalAsk::from_json(e) else {
+            continue;
+        };
+        let (req_state, reason) = match (state, machine_id) {
+            (Some(st), Some(mid)) => {
+                let rid = ask.request_id(mid);
+                if st.has_want_cancel(&rid)? {
+                    ("cancel_pending", String::new())
+                } else if let Some(why) = st.denial(&rid)? {
+                    ("denied", why)
+                } else {
+                    ("waiting", String::new())
+                }
             }
-            obj
-        })
-        .collect())
+            _ => ("waiting", String::new()),
+        };
+        let mut obj = json!({
+            "entry": ask.entry,
+            "kind": ask.kind.as_str(),
+            "change": ask.change,
+            "version": ask.version,
+            "reverts": ask.reverts,
+            "to": ask.to,
+            "state": req_state,
+            "reason": reason,
+        });
+        if let Some(why) = stuck_kind {
+            obj["blocked_by"] = json!(why);
+            obj["action"] = json!(
+                "本机主干带着服务器已退回或分叉的提交，跟不上主干，该请求暂无法收尾；请运行 aigit upstream reset 对齐服务器主干后再同步"
+            );
+        }
+        out.push(obj);
+    }
+    Ok(out)
 }
 
 fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<()> {
@@ -456,14 +474,10 @@ pub fn render(v: &Value) -> String {
     }
     for r in v["requests"].as_array().into_iter().flatten() {
         let state = match r["state"].as_str() {
-            Some("new") => "还没送上去",
-            Some("sending") => "送过、还没收到服务器的回答",
-            Some("sent") => "在服务器上排队",
+            Some("waiting") => "在服务器上排队",
             Some("cancel_pending") => "等待服务器确认取消",
-            Some("settling") => "服务器已落，等本机收尾",
-            Some("noop") => "服务器判定没有改动，等本机结束",
-            Some("canceling") => "服务器已取消，等本机取消",
-            _ => "服务器没落，等本机退回",
+            Some("denied") => "服务器没落，等本机退回",
+            _ => "在服务器上排队",
         };
         if let Some(why) = r["blocked_by"].as_str() {
             let action = r["action"]

@@ -2,9 +2,10 @@
 
 mod requests;
 
+pub(crate) use requests::{ALLOW_CANCEL_ENV, id, outcome};
 pub use requests::{
-    CancelServerOutcome, CancelTarget, check_requests, find_and_cancel_on_server,
-    late_cancel_reason, recover_waiting, send_requests, shared_cancel_reason,
+    LocalAsk, LocalQueue, ReqKind, cancel_late_alarm_key, kind_from_request_id, machine_prefix,
+    parse_land_request_id, read_local_queue, reconcile_requests,
 };
 
 use crate::Result;
@@ -171,13 +172,14 @@ fn pending_intermediate_versions(
     change: &str,
     latest: &str,
     was: &str,
+    local_waiting: &[LocalAsk],
 ) -> Result<Vec<String>> {
-    let wanted: Vec<String> = m
-        .state
-        .requests(&["new", "sending"])?
-        .into_iter()
-        .filter(|r| r.is_land() && r.change == change && r.version != latest && r.version != was)
-        .map(|r| r.version)
+    let wanted: Vec<&str> = local_waiting
+        .iter()
+        .filter(|r| {
+            r.kind == ReqKind::Land && r.change == change && r.version != latest && r.version != was
+        })
+        .map(|r| r.version.as_str())
         .collect();
     if wanted.is_empty() {
         return Ok(vec![]);
@@ -199,7 +201,7 @@ fn pending_intermediate_versions(
         if after.is_some_and(|w| idx <= w) || *c == latest {
             continue;
         }
-        if wanted.iter().any(|w| w == c) && !out.iter().any(|x| x == c) {
+        if wanted.contains(c) && !out.iter().any(|x| x == c) {
             out.push((*c).to_string());
         }
     }
@@ -335,6 +337,7 @@ pub fn sync_versions(
     link: &mut dyn Link,
     local_open: &[Value],
     server_open: &[Value],
+    local_waiting: &[LocalAsk],
     report: &mut Report,
 ) -> Result<Vec<(String, String)>> {
     let srv_open_map: HashMap<&str, &Value> = server_open
@@ -385,7 +388,8 @@ pub fn sync_versions(
             m.state.clear_alarm(&format!("server_closed:{cid}"))?;
             continue;
         }
-        let mut to_send = pending_intermediate_versions(m, cid, local_ver, srv_ver.unwrap_or(""))?;
+        let mut to_send =
+            pending_intermediate_versions(m, cid, local_ver, srv_ver.unwrap_or(""), local_waiting)?;
         to_send.push(local_ver.to_string());
         for v in &to_send {
             refspecs.push(version_ref(cid, v));
@@ -398,12 +402,13 @@ pub fn sync_versions(
     Ok(follow_closes)
 }
 
-/// 供 `send_landing` 在本机落地请求的某一版尚不在服务器上时临时补发一次。
+/// 供 `reconcile` 在本机落地请求的某一版尚不在服务器上时临时补发一次。
 pub(super) fn push_change_for_request(
     m: &Machine,
     link: &mut dyn Link,
     change: &str,
     server_shown: Option<&Value>,
+    local_waiting: &[LocalAsk],
 ) -> Result<()> {
     let shown = batch::local(m, &[change.to_string()])?;
     let local_item = &shown[0];
@@ -415,7 +420,7 @@ pub(super) fn push_change_for_request(
     };
     let srv_ver = server_shown.and_then(|s| s["version"]["commit"].as_str());
     let was = srv_ver.unwrap_or("");
-    let mut versions = pending_intermediate_versions(m, change, local_ver, was)?;
+    let mut versions = pending_intermediate_versions(m, change, local_ver, was, local_waiting)?;
     if local_ver != was {
         versions.push(local_ver.to_string());
     }

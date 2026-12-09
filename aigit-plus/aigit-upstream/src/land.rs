@@ -1,27 +1,25 @@
 //! 落地前与取消前被问（`aigit-upstream pre-land`）：
 //!
-//! - `stage: "land"`：不连网、不碰 `pass.lock`，记下请求并回答“还要等”+ `ask_cancel: true`
-//!   （`state.db` 缺行且内核 `attempt > 1` 时按 `sending` 重建，防删库后误走本地取消，upformal3 #20）。
+//! - `stage: "land"`：不连网、不写 `state.db`、不碰 `pass.lock`，只读检查临时交接表
+//!   `denials`/`want_cancel` 并回答“还要等”+ `auto: true` + `ask_cancel: true`；
 //! - `stage: "cancel"`：
-//!   - 严格非阻塞尝试拿 `pass.lock`（`try_acquire_pass_lock`）：抢不到就原子写 `cancel_pending`
-//!     立刻答 `pending`，彻底消除与 `Machine::pass` 的 AB-BA 死锁（S3/S4）；
-//!   - 联网确认使用统一 [`find_and_cancel_on_server`] 与 15 秒单次超时 `PipeLink::connect_with_timeout`（S3）；
-//!   - 凡放行取消（含 `new` 与在线确认成功）一律迁到 `canceling` 而非直接写 `canceled`，
-//!     防止放行后落盘前崩溃被误转为 `rejected`（M5）；
-//!   - 严格校验 `(entry, change, version, reverts, rollback_to)`，原位换版竞争下绝不误杀新版（S5）。
+//!   - 先问本机内核当前条目与本机机器号，按确定 `request_id` 核对目标（本机调不起 `aigit` 时
+//!     返环境故障 [`Decision::InfraDeny`]，绝不放行）；
+//!   - 严格非阻塞尝试拿 `pass.lock`（抢不到记 `want_cancel` 立刻答 `pending` 防死锁）；
+//!   - 联网时共用 [`Machine::handshake_for_cancel`] 与 [`PipeLink::connect_with_timeout`]，
+//!     按 `if_request` 条件取消，并经唯一映射 [`outcome::cancel_hook_decision`] 生成回答；
+//!   - 仅连不上/超时（`"offline"`）答断网 `pending`，其余错误一律按环境故障 [`Decision::InfraDeny`] 报。
 
+use crate::Result;
 use crate::config::Config;
-use crate::identity::SERVER_MACHINE_KEY;
 use crate::link::Link;
-use crate::local::{Ask, Request, State};
-use crate::machine::{Machine, try_acquire_pass_lock};
+use crate::local::State;
+use crate::machine::{MACHINE_KEY, Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
-use crate::up::{
-    CancelServerOutcome, CancelTarget, find_and_cancel_on_server, late_cancel_reason,
-    shared_cancel_reason,
-};
-use crate::{PROTOCOL, Result};
+use crate::up::ALLOW_CANCEL_ENV;
+use crate::up::id::{LocalAsk, lookup_server_entry};
+use crate::up::outcome::{CancelResult, cancel_hook_decision, cancel_on_server};
 use aigit_plugin_kit::aigit::pre_land_answer;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -37,6 +35,8 @@ pub enum Decision {
         auto: bool,
     },
     Deny(String),
+    /// 环境或插件基础设施故障：通知内核记 `infra: true` 与 `hook_infra` 警报。
+    InfraDeny(String),
 }
 
 impl Decision {
@@ -49,7 +49,7 @@ impl Decision {
         }
     }
 
-    /// 需人工介入但仍持有取消权（`auto: false, ask_cancel: true`），例如在途请求缺 `remote`。
+    /// 需人工介入但仍持有取消权（`auto: false, ask_cancel: true`），例如未卸载却删掉 `remote`。
     pub fn pending_hold(reason: impl Into<String>) -> Self {
         Self::Pending {
             reason: reason.into(),
@@ -82,6 +82,11 @@ impl Decision {
                 Some(val)
             }
             Decision::Deny(why) => Some(pre_land_answer("deny", why, &[], false)),
+            Decision::InfraDeny(why) => {
+                let mut val = pre_land_answer("deny", why, &[], false);
+                val["infra"] = Value::Bool(true);
+                Some(val)
+            }
         }
     }
 }
@@ -91,8 +96,8 @@ const CANCEL_WAITING: &str = "正在等待服务器确认取消（aigit-upstream
 const BUSY_CANCEL_PENDING: &str =
     "本机同步正在进行，已记下取消请求；本轮同步会向服务器确认取消，若服务器已落地则以主干为准";
 const OFFLINE_CANCEL_PENDING: &str = "现在连不上服务器，已记下取消请求；联网同步后会自动向服务器确认取消，若服务器已落地则以主干为准";
-const NO_REMOTE_INFLIGHT: &str = "未配置 aigit-upstream.remote，但这条请求已送到服务器或待收尾；请配回远端同步，或确认后再运行 aigit upstream uninstall";
-const NO_REMOTE_CANCEL_PENDING: &str = "未配置 aigit-upstream.remote，无法向服务器确认取消已送出的请求；请配回远端同步，或确认无在途请求后运行 aigit upstream uninstall";
+const NO_REMOTE_INFLIGHT: &str = "未配置 aigit-upstream.remote，但本仓仍由 aigit-upstream 拦住本机落地；请配回远端同步，或确认后再运行 aigit upstream uninstall";
+const NO_REMOTE_CANCEL_PENDING: &str = "未配置 aigit-upstream.remote，无法向服务器确认取消；请配回远端同步，或确认无在途请求后运行 aigit upstream uninstall";
 const REPLACED_CANCEL_DENY: &str = "这条排队请求已被更新版本顶替，本次取消已过时";
 const CANCEL_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -122,410 +127,235 @@ pub fn pre_land_cancel_with_link(
     pre_land_cancel(git, &config, input, Some(link))
 }
 
-/// `remote` 临时为空时先只读核对 `state.db`（S11）：若该 `entry` 已送到服务器或在收尾，
-/// 仍返回带 `ask_cancel: true` 的 `pending`（或对应终态拒绝），防止被内核折成匿名 `waiting`
-/// 剥离取消确认权，或误在本地重复落地；从未送出（`new`）或无记录时照常放行且不建库。
-fn decision_without_remote(git: &Git, input: &Value) -> Result<Decision> {
-    let Some(st) = State::open_readonly(&git.data_dir)? else {
-        return Ok(Decision::Allow);
-    };
-    let Some(entry) = input["entry"].as_i64() else {
-        return Ok(Decision::Allow);
-    };
-    let Some(r) = st.request(entry)? else {
-        return Ok(Decision::Allow);
-    };
-    let change = input["change"]["id"].as_str().unwrap_or("");
-    let version = input["version"].as_str().unwrap_or("");
-    let reverts = input["reverts"].as_str().unwrap_or("");
-    let rollback_to = input["to"].as_str().unwrap_or("");
-    if r.change != change
-        || r.version != version
-        || r.reverts != reverts
-        || r.rollback_to != rollback_to
-    {
-        return Ok(Decision::Allow);
-    }
-    match r.state.as_str() {
-        "denied" | "told" => Ok(Decision::Deny(r.reason)),
-        "noop" => Ok(Decision::Deny(
-            "服务器判定这次落地没有改动（noop），主干随后又有变化；请同步后按需重新请求".into(),
-        )),
-        "landed" | "settling" if !rollback_to.is_empty() => Ok(Decision::Deny(
-            "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回".into(),
-        )),
-        "landed" => Ok(Decision::Deny(
-            "服务器已落地但随后被撤回或退回，请同步后按需重新请求".into(),
-        )),
-        "canceled" => Ok(Decision::Deny("这个请求已在服务器上取消，不再落地".into())),
-        "sending" | "sent" | "cancel_pending" | "canceling" | "settling" => {
-            Ok(Decision::pending_hold(NO_REMOTE_INFLIGHT))
-        }
-        _ => Ok(Decision::Allow),
-    }
-}
-
-/// 回答一次落地前的问（普通落地、单次撤回和退回主干走同一套排队转发）。
-fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> {
-    if config.remote.is_none() {
-        return decision_without_remote(git, input);
-    }
-    let Some(entry) = input["entry"].as_i64() else {
-        return crate::err("usage", "落地前的输入里没有 entry");
-    };
-    let reverts = input["reverts"].as_str().unwrap_or("");
-    let rollback_to = input["to"].as_str().unwrap_or("");
-    let change = input["change"]["id"].as_str().unwrap_or("");
-    let version = input["version"].as_str().unwrap_or("");
-    if reverts.is_empty() && rollback_to.is_empty() && (change.is_empty() || version.is_empty()) {
-        return crate::err("usage", "落地前的输入里没有 change.id 或 version");
-    }
-    let who = if input["who"].is_object() {
-        input["who"].to_string()
-    } else {
-        String::new()
-    };
-    let attempt = input["attempt"].as_i64().unwrap_or(1);
-    let state = State::open(&git.data_dir)?;
-    let r = state.ask_with_attempt(
-        Ask {
-            entry,
-            change,
-            version,
-            reverts,
-            rollback_to,
-            who: &who,
-        },
-        attempt,
-    )?;
-    match r.state.as_str() {
-        "denied" | "told" => {
-            state.move_request(entry, version, "denied", "told", None, &r.reason)?;
-            Ok(Decision::Deny(r.reason))
-        }
-        "noop" => {
-            let why = "服务器判定这次落地没有改动（noop），主干随后又有变化；请同步后按需重新请求";
-            state.move_request(entry, version, "noop", "told", None, why)?;
-            Ok(Decision::Deny(why.to_string()))
-        }
-        "landed" | "settling" if !rollback_to.is_empty() => {
-            let why = "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回";
-            state.move_request(entry, version, &r.state, "told", None, why)?;
-            Ok(Decision::Deny(why.to_string()))
-        }
-        "landed" => {
-            let why = "服务器已落地但随后被撤回或退回，请同步后按需重新请求";
-            state.move_request(entry, version, "landed", "told", None, why)?;
-            Ok(Decision::Deny(why.to_string()))
-        }
-        "canceled" => {
-            let why = "这个请求已在服务器上取消，不再落地";
-            state.move_request(entry, version, "canceled", "told", None, why)?;
-            Ok(Decision::Deny(why.to_string()))
-        }
-        // M5：`canceling` 仍在等内核提交取消，重问时继续答 pending（不误判为 rejected）。
-        "cancel_pending" | "canceling" => Ok(Decision::pending_auto_hold(CANCEL_WAITING)),
-        _ => Ok(Decision::pending_auto_hold(WAITING)),
-    }
-}
-
-struct CancelInput<'a> {
-    entry: i64,
-    change: &'a str,
-    version: &'a str,
-    reverts: &'a str,
-    rollback_to: &'a str,
-}
-
-impl<'a> CancelInput<'a> {
-    fn parse(input: &'a Value) -> Result<Self> {
-        let Some(entry) = input["entry"].as_i64() else {
-            return crate::err("usage", "取消前的输入里没有 entry");
-        };
-        let change = input["change"]
-            .as_str()
-            .or_else(|| input["change"]["id"].as_str())
-            .unwrap_or("");
-        Ok(Self {
-            entry,
-            change,
-            version: input["version"].as_str().unwrap_or(""),
-            reverts: input["reverts"].as_str().unwrap_or(""),
-            rollback_to: input["to"].as_str().unwrap_or(""),
-        })
-    }
-
-    fn as_ask(&self) -> Ask<'a> {
-        Ask {
-            entry: self.entry,
-            change: self.change,
-            version: self.version,
-            reverts: self.reverts,
-            rollback_to: self.rollback_to,
-            who: "",
-        }
-    }
-
-    fn matches_row(&self, r: &Request) -> bool {
-        r.change == self.change
-            && r.version == self.version
-            && r.reverts == self.reverts
-            && r.rollback_to == self.rollback_to
-    }
-
-    fn matches_local_entry(&self, local: &Value) -> bool {
-        if !self.reverts.is_empty() {
-            local["reverts"].as_str() == Some(self.reverts)
-        } else if !self.rollback_to.is_empty() {
-            local["to"].as_str() == Some(self.rollback_to)
-        } else {
-            local["change"].as_str() == Some(self.change)
-                && local["version"].as_str() == Some(self.version)
-                && local["reverts"].is_null()
-                && local["to"].is_null()
-        }
-    }
-}
-
-/// 已经在本机状态机里明确可放行或必拒绝的状态，直接得出结论，不占 `pass.lock`、不连网。
-/// `new` 一律先迁到 `canceling` 而非直接写 `canceled`（M5），由同步 `finish_canceling` 统一收尾。
-fn fast_cancel_decision(state: &State, r: &Request) -> Result<Option<Decision>> {
-    match r.state.as_str() {
-        "new" => {
-            if state.move_request(r.entry, &r.version, "new", "canceling", None, "本机取消了")?
-            {
-                Ok(Some(Decision::Allow))
-            } else {
-                Ok(None)
-            }
-        }
-        "canceling" | "canceled" | "denied" | "told" | "noop" => Ok(Some(Decision::Allow)),
-        "settling" | "landed" => Ok(Some(Decision::Deny(late_cancel_reason(r, r.server_entry)))),
-        _ => Ok(None),
-    }
-}
-
-/// 在 `pre-land` 钩子内部只读查询本机队列项：`Runner` 走 kit 自动保留 `AIGIT_HOOK`，
-/// 再附加 `AIGIT_NO_RUNNER=1`，防止子 `aigit request` 递归触发 `onEvent`/拉起后台守护进程或队列执行器。
-fn read_local_entry_in_hook(git: &Git, entry: i64) -> Value {
+/// 在 `pre-land` 钩子内部只读查询本机中心：`Runner` 保留 `AIGIT_HOOK`，
+/// 附加 `AIGIT_NO_RUNNER=1` 防止子 `aigit request` 递归拉起守护或队列执行器。
+fn read_local_in_hook(git: &Git, req: Value) -> Value {
     let mut run = Runner::new(&git.common_dir);
     run.envs.push(("AIGIT_NO_RUNNER".into(), "1".into()));
-    run.request(&json!({"op": "entry", "entry": entry}))
+    run.request(&req)
 }
 
-/// 处理 `state.db` 已有 `entry` 但目标与本次 `stage: "cancel"` 输入不符的情形（S5）：
-/// - 若本机内核队列该 `entry` 已是别的目标，说明本次取消请求过时，拒绝并不碰新版；
-/// - 若内核队列该 `entry` 确实是本次输入（原位换版后尚未触发 `pre-land(land)` 即取消新版），
-///   把旧行（若曾送出）移进 `superseded`，将本行改为新版的 `canceling` 并放行。
-fn handle_cancel_target_mismatch(
+/// 只读检查交接表里的拒绝原因或 `want_cancel`（支持新旧两种请求号）。
+fn lookup_readonly_notes(git: &Git, ask: &LocalAsk) -> Result<(Option<String>, bool)> {
+    let Some(st) = State::open_readonly(&git.data_dir)? else {
+        return Ok((None, false));
+    };
+    let Some(mid) = st.meta(MACHINE_KEY)?.filter(|s| !s.is_empty()) else {
+        return Ok((None, false));
+    };
+    let rid = ask.request_id(&mid);
+    let legacy = ask.legacy_request_id(&mid);
+    let denial = match st.denial(&rid)? {
+        Some(why) => Some(why),
+        None if legacy != rid => st.denial(&legacy)?,
+        None => None,
+    };
+    let want_cancel =
+        st.has_want_cancel(&rid)? || (legacy != rid && st.has_want_cancel(&legacy)?);
+    Ok((denial, want_cancel))
+}
+
+/// `remote` 为空时的统一判定：仍由客户端拦住本机落地（如误删 `remote` 未卸载）时保留挂起保护，
+/// 已卸载或单机仓直接放行且不建库。
+fn decision_without_remote(
     git: &Git,
-    state: &State,
-    ci: &CancelInput<'_>,
+    config: &Config,
+    ask: &LocalAsk,
+    is_cancel: bool,
 ) -> Result<Decision> {
-    let local = read_local_entry_in_hook(git, ci.entry);
-    if local["ok"] == true && !ci.matches_local_entry(&local) {
-        return Ok(Decision::Deny(REPLACED_CANCEL_DENY.to_string()));
+    let (denial, want_cancel) = lookup_readonly_notes(git, ask)?;
+    if let Some(reason) = denial {
+        return Ok(if is_cancel {
+            Decision::Allow
+        } else {
+            Decision::Deny(reason)
+        });
     }
-    if local["ok"] == true {
-        state.replace_with_canceling(ci.as_ask())?;
+    let blocked = config.role.lands_here_disabled || want_cancel;
+    if !blocked {
         return Ok(Decision::Allow);
     }
-    Ok(Decision::Deny(REPLACED_CANCEL_DENY.to_string()))
+    Ok(if is_cancel {
+        Decision::pending(NO_REMOTE_CANCEL_PENDING)
+    } else {
+        Decision::pending_hold(NO_REMOTE_INFLIGHT)
+    })
 }
 
-/// 回答一次 `stage: "cancel"` 询问：绝不阻塞等 `pass.lock`（S3），统一走 [`find_and_cancel_on_server`]。
+/// 回答一次落地前的问（普通落地、单次撤回和退回主干走同一套只读路径）。
+fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> {
+    let ask = match LocalAsk::from_json(input) {
+        Ok(ask) => ask,
+        Err(e) if config.remote.is_none() => {
+            if !config.role.lands_here_disabled {
+                return Ok(Decision::Allow);
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    if config.remote.is_none() {
+        return decision_without_remote(git, config, &ask, false);
+    }
+    let (denial, want_cancel) = lookup_readonly_notes(git, &ask)?;
+    if let Some(reason) = denial {
+        return Ok(Decision::Deny(reason));
+    }
+    if want_cancel {
+        return Ok(Decision::pending_auto_hold(CANCEL_WAITING));
+    }
+    Ok(Decision::pending_auto_hold(WAITING))
+}
+
+enum LocalVerify {
+    Ready {
+        machine_id: String,
+        input_rid: String,
+    },
+    Early(Decision),
+}
+
+/// 在钩子内向本机中心核对 `entry` 与本机 `machine_id`：
+/// 调不起 `aigit` 或非 `not_found` 错误返 [`Decision::InfraDeny`]，已被原位换版返 `Deny`。
+fn verify_local_cancel_target(git: &Git, ask: &LocalAsk) -> LocalVerify {
+    let local_entry = read_local_in_hook(git, json!({"op": "entry", "entry": ask.entry}));
+    if local_entry["ok"] != true {
+        if local_entry["error"] == "not_found" {
+            return LocalVerify::Early(Decision::Allow);
+        }
+        let msg = local_entry["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("调用本机 aigit 失败");
+        return LocalVerify::Early(Decision::InfraDeny(format!(
+            "查不到本机排队记录，无法确认取消：{msg}"
+        )));
+    }
+    let local_main = read_local_in_hook(git, json!({"op": "main"}));
+    let Some(machine_id) = local_main["machine"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        let msg = local_main["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("拿不到本机机器号");
+        return LocalVerify::Early(Decision::InfraDeny(format!(
+            "拿不到本机机器号，无法确认取消：{msg}"
+        )));
+    };
+    let live_ask = match LocalAsk::from_json(&local_entry) {
+        Ok(a) => a,
+        Err(e) => return LocalVerify::Early(Decision::InfraDeny(e.message)),
+    };
+    let input_rid = ask.request_id(&machine_id);
+    if input_rid != live_ask.request_id(&machine_id) {
+        return LocalVerify::Early(Decision::Deny(REPLACED_CANCEL_DENY.to_string()));
+    }
+    LocalVerify::Ready {
+        machine_id,
+        input_rid,
+    }
+}
+
+/// 回答一次 `stage: "cancel"` 询问：按确定 `request_id` 核对本机与服务器，
+/// 仅断网/超时回答 `pending`，其余本机/身份/协议/库错误一律返 [`Decision::InfraDeny`]。
 fn pre_land_cancel(
     git: &Git,
     config: &Config,
     input: &Value,
     custom_link: Option<&mut dyn Link>,
 ) -> Result<Decision> {
-    let ci = CancelInput::parse(input)?;
+    let ask = LocalAsk::from_json(input)?;
     if config.remote.is_none() {
-        // S11：即使删了 remote，若旧 state.db 里该请求已 settling/landed 仍拒绝谎报取消；
-        // 若仍在途（sending/sent/cancel_pending）无法问服务器，答 pending 防止本地谎报已取消。
-        if let Some(st) = State::open_readonly(&git.data_dir)?
-            && let Some(r) = st.request(ci.entry)?
-            && ci.matches_row(&r)
-        {
-            if matches!(r.state.as_str(), "settling" | "landed") {
-                return Ok(Decision::Deny(late_cancel_reason(&r, r.server_entry)));
-            }
-            if matches!(r.state.as_str(), "sending" | "sent" | "cancel_pending") {
-                return Ok(Decision::pending(NO_REMOTE_CANCEL_PENDING));
-            }
-        }
+        return match decision_without_remote(git, config, &ask, true) {
+            Ok(dec) => Ok(dec),
+            Err(e) => Ok(Decision::InfraDeny(e.message)),
+        };
+    }
+
+    let (machine_id, input_rid) = match verify_local_cancel_target(git, &ask) {
+        LocalVerify::Ready {
+            machine_id,
+            input_rid,
+        } => (machine_id, input_rid),
+        LocalVerify::Early(dec) => return Ok(dec),
+    };
+
+    // 本机同步已在持有 pass.lock 时确认服务器取消，精准核对 request_id 后直接放行。
+    if std::env::var(ALLOW_CANCEL_ENV).ok().as_deref() == Some(input_rid.as_str()) {
         return Ok(Decision::Allow);
     }
 
-    let state = State::open(&git.data_dir)?;
-    // S5：先核对本机中心队列该 entry 当前目标，若已被更新版本原位顶替，立刻拒绝过时取消。
-    let local = read_local_entry_in_hook(git, ci.entry);
-    if local["ok"] == true && !ci.matches_local_entry(&local) {
-        return Ok(Decision::Deny(REPLACED_CANCEL_DENY.to_string()));
+    let state = match State::open(&git.data_dir) {
+        Ok(s) => s,
+        Err(e) => return Ok(Decision::InfraDeny(e.message)),
+    };
+    if state.denial(&input_rid)?.is_some() {
+        return Ok(Decision::Allow);
     }
-    if let Some(existing) = state.request(ci.entry)? {
-        if !ci.matches_row(&existing) {
-            return handle_cancel_target_mismatch(git, &state, &ci);
+    // 非阻塞尝试拿 pass.lock；同步正在持锁时记 want_cancel 立刻答 pending 防死锁。
+    let _lock = match try_acquire_pass_lock(&git.data_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            if let Err(e) = state.note_want_cancel(&input_rid) {
+                return Ok(Decision::InfraDeny(e.message));
+            }
+            return Ok(Decision::pending(BUSY_CANCEL_PENDING));
         }
-        if let Some(dec) = fast_cancel_decision(&state, &existing)? {
-            return Ok(dec);
+        Err(e) => return Ok(Decision::InfraDeny(e.message)),
+    };
+
+    let machine = match Machine::from_git(git.clone()) {
+        Ok(m) => m,
+        Err(e) => return Ok(Decision::InfraDeny(e.message)),
+    };
+    let res = match custom_link {
+        Some(link) => confirm_cancel_on_link(&machine, link, &machine_id, &ask),
+        None => connect_and_confirm_cancel(git, config, &machine, &machine_id, &ask),
+    };
+    match res {
+        Ok(CancelResult::Pending { reason, .. }) => {
+            if let Err(e) = state.note_want_cancel(&input_rid) {
+                return Ok(Decision::InfraDeny(e.message));
+            }
+            Ok(Decision::pending(reason))
         }
+        Ok(other) => {
+            let _ = state.clear_want_cancel(&input_rid);
+            Ok(cancel_hook_decision(ask.kind, &other))
+        }
+        Err(e) if e.code == "offline" => {
+            if let Err(se) = state.note_want_cancel(&input_rid) {
+                return Ok(Decision::InfraDeny(se.message));
+            }
+            Ok(Decision::pending(OFFLINE_CANCEL_PENDING))
+        }
+        Err(e) => Ok(Decision::InfraDeny(e.message)),
     }
-
-    // S3：非阻塞尝试拿 pass.lock；同步正在持锁时立刻落盘 cancel_pending 并答 pending，彻底防死锁。
-    let Some(_lock) = try_acquire_pass_lock(&git.data_dir)? else {
-        return mark_pending_without_lock(git, &state, &ci);
-    };
-
-    let Some(r) = state.mark_cancel_pending_exact(ci.as_ask())? else {
-        return handle_cancel_target_mismatch(git, &state, &ci);
-    };
-    if let Some(dec) = fast_cancel_decision(&state, &r)? {
-        return Ok(dec);
-    }
-    let machine = Machine::from_git(git.clone())?;
-    let outcome = match custom_link {
-        Some(link) => confirm_cancel_on_link(&machine, link, &r),
-        None => connect_and_confirm_cancel(git, config, &machine, &r),
-    };
-    apply_cancel_outcome(&state, &r, outcome)
-}
-
-fn mark_pending_without_lock(git: &Git, state: &State, ci: &CancelInput<'_>) -> Result<Decision> {
-    let Some(r) = state.mark_cancel_pending_exact(ci.as_ask())? else {
-        return handle_cancel_target_mismatch(git, state, ci);
-    };
-    if let Some(dec) = fast_cancel_decision(state, &r)? {
-        return Ok(dec);
-    }
-    Ok(Decision::pending(BUSY_CANCEL_PENDING))
 }
 
 fn connect_and_confirm_cancel(
     git: &Git,
     config: &Config,
     machine: &Machine,
-    r: &Request,
-) -> Result<CancelServerOutcome> {
+    machine_id: &str,
+    ask: &LocalAsk,
+) -> Result<CancelResult> {
     let mut pipe = PipeLink::connect_with_timeout(git, config, CANCEL_LINK_TIMEOUT)?;
-    confirm_cancel_on_link(machine, &mut pipe, r)
+    confirm_cancel_on_link(machine, &mut pipe, machine_id, ask)
 }
 
-fn apply_cancel_outcome(
-    state: &State,
-    r: &Request,
-    outcome: Result<CancelServerOutcome>,
-) -> Result<Decision> {
-    match outcome {
-        Ok(CancelServerOutcome::Canceled {
-            server_entry,
-            note_superseded,
-        }) => {
-            if note_superseded {
-                state.note_superseded(
-                    r.entry,
-                    &r.change,
-                    &r.version,
-                    &r.reverts,
-                    &r.rollback_to,
-                    None,
-                )?;
-            }
-            // M5：迁入 `canceling` 而非直接 `canceled`，防止返回后崩溃被重问误判为 rejected。
-            state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                "canceling",
-                server_entry,
-                "本机取消了",
-            )?;
-            Ok(Decision::Allow)
-        }
-        Ok(CancelServerOutcome::TooLate {
-            server_entry,
-            state: srv_state,
-        }) => {
-            let next = if srv_state == "landed" {
-                "settling"
-            } else {
-                "sent"
-            };
-            state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                next,
-                Some(server_entry),
-                "",
-            )?;
-            Ok(Decision::Deny(late_cancel_reason(r, Some(server_entry))))
-        }
-        Ok(CancelServerOutcome::SharedInLine { server_entry, .. }) => {
-            state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                "sent",
-                Some(server_entry),
-                "",
-            )?;
-            Ok(Decision::Deny(shared_cancel_reason(r, server_entry)))
-        }
-        Ok(CancelServerOutcome::Refused {
-            server_entry,
-            reason,
-        }) => {
-            state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                "sent",
-                Some(server_entry),
-                &reason,
-            )?;
-            Ok(Decision::Deny(reason))
-        }
-        Ok(CancelServerOutcome::Pending {
-            server_entry,
-            reason,
-        }) => {
-            let _ =
-                state.set_server_entry_if_cancel_pending(r.entry, &r.version, Some(server_entry));
-            Ok(Decision::pending(reason))
-        }
-        Err(_) => Ok(Decision::pending(OFFLINE_CANCEL_PENDING)),
-    }
-}
-
-/// 连上服务器做轻量 `hello`（推进会话代数、校验协议与服务器标识），再按统一入口确认取消。
 fn confirm_cancel_on_link(
     m: &Machine,
     link: &mut dyn Link,
-    r: &Request,
-) -> Result<CancelServerOutcome> {
-    let id = m.machine_id()?.unwrap_or_default();
-    if id.is_empty() {
-        return crate::err("aigit", "拿不到本机机器号，留待下次同步处理");
-    }
-    let site = crate::identity::client_site(&m.git);
-    let hello = link.call(json!({
-        "op": "hello",
-        "machine": id,
-        "since": Value::Null,
-        "site": site,
-    }))?;
-    let hello = crate::machine::checked(hello)?;
-    if hello["protocol"].as_i64() != Some(PROTOCOL) {
-        return crate::err("protocol", "协议版本不一致，留待下次同步处理");
-    }
-    let cached_srv = m.state.meta(SERVER_MACHINE_KEY)?.filter(|s| !s.is_empty());
-    let live_srv = hello["server_machine"].as_str().filter(|s| !s.is_empty());
-    if let (Some(old), Some(new)) = (cached_srv.as_deref(), live_srv)
-        && old != new
-    {
-        return crate::err("offline", "服务器标识已变化，留待下次同步处理");
-    }
-    find_and_cancel_on_server(m, link, &CancelTarget::from_request(r))
+    machine_id: &str,
+    ask: &LocalAsk,
+) -> Result<CancelResult> {
+    m.handshake_for_cancel(link, machine_id)?;
+    let Some((matched_rid, srv_e)) = lookup_server_entry(link, machine_id, ask)? else {
+        return Ok(CancelResult::Canceled);
+    };
+    cancel_on_server(link, &matched_rid, &srv_e)
 }

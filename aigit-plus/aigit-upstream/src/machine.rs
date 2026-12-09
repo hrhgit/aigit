@@ -214,16 +214,21 @@ impl Machine {
         let _server_reset = crate::identity::verify_server(self, &id, &hello)?;
         self.server_main = hello["main"].as_str().map(String::from);
         self.check_merge_rules(&hello, &local_info)?;
-        // 推下来的只当成“该去看看了”；版本与关闭直接比对两边内核，事件序号只留作等待书签。
+        // 推下来的只当成“该去看看了”；版本、关闭与排队请求直接比对两边内核，事件序号只留作等待书签。
         link.pushes();
-        up::recover_waiting(self)?;
         up::main(self, link)?;
+        let local_queue = up::read_local_queue(self, &id)?;
         let mut local_open = crate::batch::local_open(self)?;
         let server_open = crate::batch::server_open(link)?;
-        let follow_closes = up::sync_versions(self, link, &local_open, &server_open, &mut report)?;
-        report.enqueued += up::send_requests(self, link)?;
-        report.main_moved |= down::follow_main(self, link)?;
-        report.results += up::check_requests(self, link)?;
+        let follow_closes = up::sync_versions(
+            self,
+            link,
+            &local_open,
+            &server_open,
+            &local_queue.waiting,
+            &mut report,
+        )?;
+        up::reconcile_requests(self, link, &id, &local_queue, &mut report)?;
         crate::dismiss::clear_reverted_cancel_late(self)?;
         if report.main_moved {
             local_open = crate::batch::local_open(self)?;
@@ -250,6 +255,36 @@ impl Machine {
         Ok(report)
     }
 
+    /// 供 `pre-land(stage="cancel")` 复用的轻量 `hello` 握手：共用同一协议与同号校验，
+    /// 并核对服务器机器号未变（变化时返回独立错误码 `"server_changed"`，绝不伪装成 `"offline"`）。
+    pub(crate) fn handshake_for_cancel(&self, link: &mut dyn Link, id: &str) -> Result<Value> {
+        let site = crate::identity::client_site(&self.git);
+        let hello = self.send_hello(
+            link,
+            json!({
+                "op": "hello",
+                "machine": id,
+                "since": Value::Null,
+                "site": site,
+            }),
+            false,
+        )?;
+        let cached_srv = self
+            .state
+            .meta(crate::identity::SERVER_MACHINE_KEY)?
+            .filter(|s| !s.is_empty());
+        let live_srv = hello["server_machine"].as_str().filter(|s| !s.is_empty());
+        if let (Some(old), Some(new)) = (cached_srv.as_deref(), live_srv)
+            && old != new
+        {
+            return crate::err(
+                "server_changed",
+                "上游服务器标识已变化，无法确认取消，请先同步",
+            );
+        }
+        Ok(hello)
+    }
+
     fn handshake(
         &self,
         link: &mut dyn Link,
@@ -259,20 +294,30 @@ impl Machine {
         local_info: &Value,
         client_alarms: &[String],
     ) -> Result<Value> {
-        let hello = link.call(json!({
-            "op": "hello",
-            "machine": id,
-            "since": hello_since,
-            "site": site,
-            "local_main": local_info["main"],
-            "client_alarms": client_alarms,
-        }))?;
+        self.send_hello(
+            link,
+            json!({
+                "op": "hello",
+                "machine": id,
+                "since": hello_since,
+                "site": site,
+                "local_main": local_info["main"],
+                "client_alarms": client_alarms,
+            }),
+            true,
+        )
+    }
+
+    fn send_hello(&self, link: &mut dyn Link, req: Value, record_alarms: bool) -> Result<Value> {
+        let hello = link.call(req)?;
         if hello["ok"] != true && hello["error"] == "duplicate_machine" {
             let msg = hello["message"]
                 .as_str()
                 .unwrap_or("两台机器共用了同一个机器号，拒绝同步");
-            self.state
-                .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
+            if record_alarms {
+                self.state
+                    .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
+            }
             return crate::err("duplicate_machine", msg);
         }
         let hello = checked(hello)?;
@@ -281,11 +326,15 @@ impl Machine {
                 "服务器的协议版本是 {}，这里是 {PROTOCOL}",
                 hello["protocol"]
             );
-            self.state
-                .alarm("protocol", &text, aigit_plugin_kit::now())?;
+            if record_alarms {
+                self.state
+                    .alarm("protocol", &text, aigit_plugin_kit::now())?;
+            }
             return crate::err("protocol", text);
         }
-        self.state.clear_alarm("protocol")?;
+        if record_alarms {
+            self.state.clear_alarm("protocol")?;
+        }
         Ok(hello)
     }
 
