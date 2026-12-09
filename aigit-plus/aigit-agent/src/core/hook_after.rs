@@ -91,6 +91,7 @@ pub(super) fn after_tool(
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
     let call_seq = locked.state.session.hook_seq;
+    let held_before = hold::has_open_task(&locked.state, at);
     hold::on_after_tool(
         &mut locked.state,
         &call.place,
@@ -100,6 +101,7 @@ pub(super) fn after_tool(
         at,
         call_seq,
     );
+    let freed = held_before && !hold::has_open_task(&locked.state, at);
 
     let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
@@ -137,6 +139,7 @@ pub(super) fn after_tool(
         prev_agent_head.as_deref(),
         observed_head.as_deref(),
         &mut snap,
+        freed,
         || Config::load_for(&call.place),
     );
     if let Some(snap) = &snap {

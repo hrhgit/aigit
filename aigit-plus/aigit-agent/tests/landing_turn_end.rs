@@ -43,18 +43,21 @@ fn turn_end_lands_when_complete() {
 }
 
 #[test]
-fn turn_end_always_lands_even_when_unknown_or_bg_running() {
+fn turn_end_lands_when_unknown_and_waits_while_bg_running() {
     let scene = Scene::new("always-land-turn-end", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
-    // `background_tasks` missing -> still lands current version.
+    // `background_tasks` missing, no background task open -> still lands current version.
     assert!(scene.stop("a", "s1", None, false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
-    // Background work still running -> still lands current version, keeps hold & stays busy.
+    // Background work still running -> the task is open: keeps hold, stays busy, no landing.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 4; }\n");
     assert!(scene.stop("a", "s1", Some(1), false).is_null());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
     assert!(held(&scene, "a"));
     assert!(scene.agent_status("a")["idle"].is_null());
+    // The host reports no background work: the turn end lands.
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
 }
 
 #[test]

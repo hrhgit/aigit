@@ -116,7 +116,7 @@ fn foreground_post_tool_without_pre_tool_leaves_no_hold() {
 }
 
 #[test]
-fn turn_end_with_running_background_lands_silently_and_keeps_hold() {
+fn turn_end_with_running_background_keeps_hold_and_lands_when_it_ends() {
     let scene = Scene::new("bg-land-keep-hold", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
@@ -132,9 +132,13 @@ fn turn_end_with_running_background_lands_silently_and_keeps_hold() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !err.contains("后台命令还在跑"),
-        "background turn end must land silently without defer notice, got: {err}"
+        "background turn end must stay silent, got: {err}"
     );
-    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
+    assert_eq!(
+        scene.on_main("g.txt").unwrap(),
+        "g\n",
+        "nothing lands while the background task is open"
+    );
     assert!(held(&scene, "a"), "background hold must remain active");
     assert!(scene.agent_status("a")["idle"].is_null());
 
@@ -144,10 +148,11 @@ fn turn_end_with_running_background_lands_silently_and_keeps_hold() {
     let out = scene.hook_raw(&stop_done);
     assert!(out.status.success(), "{out:?}");
     wait_released(&scene, "a", "let go after settled turn end");
+    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
 }
 
 #[test]
-fn unsure_host_keeps_bg_hold_lands_and_hold_timeout_does_not_self_land() {
+fn unsure_host_keeps_bg_hold_without_landing_and_hold_timeout_does_not_self_land() {
     let scene = Scene::new("bg-hold-fallback", &["a"]);
     scene.config("aigit-agent.backgroundHold", "2");
     scene.session_start("a", "sa");
@@ -160,7 +165,11 @@ fn unsure_host_keeps_bg_hold_lands_and_hold_timeout_does_not_self_land() {
     let out = scene.hook_raw(&stop_unknown);
     assert!(out.status.success(), "{out:?}");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+    assert_eq!(
+        scene.on_main("src/lib.rs").unwrap(),
+        "pub fn x() {}\n",
+        "the kept background task is still open: no landing"
+    );
     assert!(held(&scene, "a"));
 
     // A later edit made while the hold counts down must NOT self-land on timeout alone.
@@ -172,7 +181,7 @@ fn unsure_host_keeps_bg_hold_lands_and_hold_timeout_does_not_self_land() {
         entries_before,
         "timeout must not land on its own"
     );
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
 
     let mut stop_settled = base(&scene.dir("a"), "sa", "Stop");
     stop_settled["stop_hook_active"] = json!(false);

@@ -428,8 +428,8 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
         scene.git(&a, &["status", "--porcelain"]).is_empty()
     });
 
-    // 3. Clean commit while background command holds workdir lands immediately
-    //    with its commit title while keeping the background hold.
+    // 3. Clean commit while a background command is open does not land yet;
+    //    the turn end that reports no background work lands it with its title.
     let mut bg = post_tool(
         &a,
         "s1",
@@ -445,11 +445,19 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn x() { 972; }\n"),
-        "background hold must not block clean commit landing"
+        Some("pub fn x() { 971; }\n"),
+        "an open background task keeps the commit from landing"
+    );
+    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], true);
+
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 972; }\n")
     );
     assert_eq!(main_subject(&scene), "chore: 后台期间的提交");
-    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], true);
+    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], false);
 }
 
 /// #01-7: on hosts without `TurnStart` (agy), a human commit made between turns

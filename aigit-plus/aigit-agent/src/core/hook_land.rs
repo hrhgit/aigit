@@ -4,8 +4,9 @@
 //!
 //! All six landing triggers (commit, turn end, passing check, new area, idle
 //! steps, plus any unblocked retry when main moves) share `may_land` and
-//! `land_version` -> `timing::land`. Background holds never block landing;
-//! they only keep main out of the work directory.
+//! `land_version` -> `timing::land`. While a background task is open in the
+//! directory (`hold::has_open_task`) nothing lands; a check that passed then
+//! lands when the last open task ends.
 
 use super::agents::ActorRole;
 use super::area::{self, is_new_area};
@@ -16,6 +17,7 @@ use super::hook::Call;
 use super::note::CORE;
 use super::outcome;
 use super::record::{self, Step};
+use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::timing::{self, Landing};
@@ -34,7 +36,9 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
 /// Evaluate after-tool landing triggers:
 /// - Signal 4 (new area): lands `step.before` before counting the new writes;
 /// - Signal 1 (clean commit): boundary; lands immediately and settles active rejection;
-/// - Signal 3 (passing foreground check): updates `checked_version` and lands immediately;
+/// - Signal 3 (passing check): updates `checked_version` and lands immediately, or,
+///   when another background task was still open, at the hook that closes the
+///   last one (`freed`); a failing check clears `checked_version`;
 /// - Signal 5 (idle steps): lands current version once `idle_steps >= idleSteps`.
 ///
 /// Returns paths of any newly hung/unfinished boundary `land-failed` todo so
@@ -50,6 +54,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     prev_agent_head: Option<&str>,
     head: Option<&str>,
     snap: &mut Option<Snapshot>,
+    freed: bool,
     config: impl Fn() -> &'a Config,
 ) -> Vec<String> {
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
@@ -71,7 +76,7 @@ pub(super) fn maybe_land_after_tool<'a>(
 
     count_step(state, agent, step);
 
-    let mut verified_now = false;
+    let mut check_due = false;
     if let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
         if allowed
             && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), || {
@@ -79,11 +84,15 @@ pub(super) fn maybe_land_after_tool<'a>(
             })
         {
             state.landing.checked_version = cur_snap.version.clone();
-            verified_now = cur_snap.version.is_some();
+            check_due = cur_snap.version.is_some();
         } else if step.touched || !step.files.is_empty() {
             state.landing.checked_version = None;
         }
     }
+    if is_failed_check(tool, || &config().checks) {
+        state.landing.checked_version = None;
+    }
+    check_due |= freed && state.landing.checked_version.is_some();
 
     if !allowed || blocked {
         return Vec::new();
@@ -106,8 +115,12 @@ pub(super) fn maybe_land_after_tool<'a>(
         return settle_commit_boundary(call, state, land_snap, landing);
     }
 
-    if verified_now {
-        if let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref()) {
+    if check_due {
+        ensure_snapshot(call, state, snap);
+        if let Some(land_snap) = snap.as_ref()
+            && land_snap.version.is_some()
+            && land_snap.version == state.landing.checked_version
+        {
             land_with_subject(call, state, land_snap, None);
         }
         return Vec::new();
@@ -190,19 +203,25 @@ fn maybe_land_idle<'a>(
         return;
     }
     state.landing.idle_steps = 0;
-    if snap.is_none() {
-        *snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
-        if let Some(fresh) = snap.as_ref() {
-            refresh(state, &call.place, &call.aigit, fresh);
-            record::switch(state, fresh);
-        }
-    }
+    ensure_snapshot(call, state, snap);
     if let Some(cur_snap) = snap.as_ref() {
         if cur_snap.version.is_some() {
             land_with_subject(call, state, cur_snap, None);
         } else {
             state.landing.clear_batch();
         }
+    }
+}
+
+/// Fetch the directory's status when this step has no snapshot yet.
+fn ensure_snapshot(call: &Call, state: &mut DirState, snap: &mut Option<Snapshot>) {
+    if snap.is_some() {
+        return;
+    }
+    *snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
+    if let Some(fresh) = snap.as_ref() {
+        refresh(state, &call.place, &call.aigit, fresh);
+        record::switch(state, fresh);
     }
 }
 
@@ -252,6 +271,9 @@ fn land_version(
     version: &str,
     subject: Option<&str>,
 ) -> Landing {
+    if hold::has_open_task(state, now()) {
+        return Landing::Held;
+    }
     let (place, aigit) = (&call.place, &call.aigit);
     let (message, use_files_summary) = if let Some(commit_subject) = subject {
         (commit_subject.to_string(), false)
@@ -278,6 +300,16 @@ fn land_version(
         }
     }
     landing
+}
+
+/// Whether `tool` is a check command that ran to the end and failed.
+fn is_failed_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> bool {
+    tool.ok == Some(false)
+        && tool.background != Some(true)
+        && tool
+            .command
+            .as_deref()
+            .is_some_and(|c| timing::is_check_lazy(c, checks))
 }
 
 /// Whether `tool` verified the current version:

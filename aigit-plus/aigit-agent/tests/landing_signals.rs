@@ -36,11 +36,11 @@ fn run_plugins(scene: &Scene) {
     });
 }
 
-/// Background-running TurnEnd lands current version immediately, keeps the
-/// background hold intact, blocks main from catching up into the directory,
+/// Background-running TurnEnd keeps the background hold intact, does not land
+/// while the task is open, blocks main from catching up into the directory,
 /// and leaves the session busy without continuing.
 #[test]
-fn background_turn_end_lands_keeps_hold_and_blocks_catch_up() {
+fn background_turn_end_keeps_hold_blocks_catch_up_and_does_not_land() {
     let scene = Scene::new("bg-turn-end-land", &["a", "b", "c"]);
     let a = scene.dir("a");
     scene.session_start("a", "sa");
@@ -64,18 +64,15 @@ fn background_turn_end_lands_keeps_hold_and_blocks_catch_up() {
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("先不落地"),
-        "must not defer background landing: {}",
+        "waiting for the background task stays silent: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
+    assert_ne!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn from_bg_turn() {}\n"),
-        "background TurnEnd must land current version"
+        "background TurnEnd must not land while the task is open"
     );
-    assert!(
-        held(&scene, "a"),
-        "background hold must stay active after landing"
-    );
+    assert!(held(&scene, "a"), "background hold must stay active");
     assert!(
         scene.agent_status("a")["idle"].is_null(),
         "background TurnEnd must keep session busy"

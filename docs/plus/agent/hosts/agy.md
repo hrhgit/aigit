@@ -19,6 +19,21 @@
 5. **工作目录**：主 agent、子 agent 及子 agent 的子 agent 默认共享同一工作目录；
    `swarm` 传 `workspace: "share"` / `"branch"` 时各自拥有独立工作目录。
 
+## 后台命令实测事实
+
+照 `agy 1.5.25`–`1.5.27` 的 hook 记录（`AIGIT_AGENT_LOG`）核实：
+
+1. **转后台那一刻没有 `PostToolUse`**：`run_command` 跑满 `WaitMsBeforeAsync` 转成后台任务时，
+   宿主只接着发 `PreInvocation`（之后可能是 `Stop`，`fullyIdle: false`）；工具调用在 hook 里
+   一直未闭合，插件据此升格为后台占位，这就是“转到后台”的报告。
+2. **结束时补一次 `PostToolUse`**：任务跑完，宿主补发这次调用自己的 `PostToolUse`（同一
+   `toolCall.id` 与 `stepIdx`），`result` 头部带 `Duration:` 和 `Command exited with code N`，
+   输出太长时前面多一段截断说明。内容和对话里 `Task id "…" finished with result` 消息一样；
+   那条消息本身不出现在任何 hook 输入里。插件把这次 `PostToolUse` 当作结束的报告：
+   退出码 0 算通过，别的算失败。
+3. **其余结束信号**：`manage_task` 的 `status` 报 `DONE`/`CANCELLED` 等、`kill` 成功、
+   `list` 报没有后台任务（译成 `Moment::TaskUpdate`），以及回合结束 `Stop` 报 `fullyIdle: true`。
+
 ## 1. 原生 hook 与协议要点
 
 `hooks.json` 放在插件包根目录（顶层组名 `"aigit"`），登记 5 种事件：

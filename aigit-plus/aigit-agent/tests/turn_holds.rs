@@ -204,10 +204,11 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
 }
 
 /// #02-2: when a subagent holds a confirmed background hold and main stops with
-/// `host_bg == None` (Codex / omitted `background_tasks`), main still lands the
-/// current version silently, stays busy, and KEEPS the confirmed background hold intact.
+/// `host_bg == None` (Codex / omitted `background_tasks`), main stays busy and
+/// KEEPS the confirmed background hold intact; that task is still open, so the
+/// turn end does not land until the host reports no background work.
 #[test]
-fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
+fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_waits() {
     let scene = Scene::new("c02-2-sub-bg-none", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -231,8 +232,8 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn wip() {}\n"),
-        "background hold must not block turn-end landing"
+        Some("pub fn x() {}\n"),
+        "an open background task keeps the turn end from landing"
     );
     assert!(
         held(&scene, "a"),
@@ -244,6 +245,10 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
     // the entire subtree's holds are released.
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert!(!held(&scene, "a"));
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn wip() {}\n")
+    );
 }
 
 /// #02-3: when host explicitly reports `host_bg == Some(false)` even with
@@ -330,8 +335,8 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
             .success()
     );
 
-    // `active_jobs: null, active_subagents: null` -> `host_bg == None` -> lands silently,
-    // keeps bg hold, and does NOT mark `session_ended`!
+    // `active_jobs: null, active_subagents: null` -> `host_bg == None` -> keeps bg hold,
+    // so the task stays open and nothing lands, and does NOT mark `session_ended`!
     let dsh_end_null = json!({
         "hook": "turn-end",
         "dsh_event": "subagent/end",
@@ -353,7 +358,7 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     );
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn from_dsh() {}\n")
+        Some("pub fn x() {}\n")
     );
     assert!(scene.agent_status("d")["session_ended"].is_null());
 
@@ -403,12 +408,13 @@ fn claude_standalone_subagent_end_follows_host_bg_uniformly() {
         held(&scene, "c"),
         "#02-4: Claude host_bg=None must keep bg hold"
     );
-    assert_eq!(scene.on_main("g.txt").as_deref(), Some("from claude sub\n"));
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("g\n"));
     assert!(scene.agent_status("c")["session_ended"].is_null());
 
     claude_stop_none["background_tasks"] = json!([]);
     assert!(scene.hook(&claude_stop_none).is_null());
     assert!(!held(&scene, "c"));
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("from claude sub\n"));
     assert!(scene.agent_status("c")["session_ended"].is_u64());
 }
 

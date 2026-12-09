@@ -85,7 +85,8 @@
 
 ## 4. 已知局限
 
-- 旧版 `Stop` 缺 `background_tasks` 时为 `Unverified`，回合结束照常落地，但记为未确认空闲且不主动释放已有后台占位。
+- 旧版 `Stop` 缺 `background_tasks` 时为 `Unverified`，记为未确认空闲且不主动释放已有后台占位；
+  没有确认过的后台占位时回合结束照常落地，有就等它放掉（新回合结束报空清单或 `backgroundHold` 到期）。
 - 跨会话第二行消息格式未公开，且消息进入模型前会被宿主包上来源提示框。
 - 原生 Windows 命名管道暂未接入；Desktop WSL 与云会话不加载本机插件。
   完整前端支持见 [README.md](README.md)。

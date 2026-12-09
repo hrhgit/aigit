@@ -25,6 +25,9 @@ pub enum Landing {
     Nothing,
     /// Version tree already matches main: nothing to land and prior failures cleared.
     SameAsMain,
+    /// A background task is still open in the directory: not asked; the
+    /// task's end report (or the turn end) is the next chance.
+    Held,
     /// Asked; the entry's number.
     Asked(i64),
 }

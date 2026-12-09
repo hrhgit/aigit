@@ -66,8 +66,10 @@ impl TurnPlan {
 }
 
 /// Single pure turn-end decision table for both `Lead` and `Helper`:
-/// every `Lead` turn end lands regardless of settled/background/failed status,
-/// while host facts still govern holds, idle state, and continuation.
+/// every `Lead` turn end asks to land regardless of settled/failed status,
+/// while host facts still govern holds, idle state, and continuation. The
+/// holds are updated first, so a background task still open after them keeps
+/// this turn end from landing (`hook_land::land_version`).
 fn decide_turn(input: TurnInput) -> TurnPlan {
     let holds = match input.host_bg {
         Some(true) => HoldAction::ConfirmBackground,
@@ -412,7 +414,7 @@ fn publish_and_land_at_turn_end(
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing => (active_in_kernel, false),
             Landing::SameAsMain => (None, true),
-            Landing::Blocked => (None, false),
+            Landing::Blocked | Landing::Held => (None, false),
         }
     } else if plan.can_continue {
         (active_in_kernel, false)

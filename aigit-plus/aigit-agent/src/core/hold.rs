@@ -119,6 +119,19 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
     state.session.holds.retain(|h| h.is_live(at));
 }
 
+/// Whether this directory has an open background task: a live confirmed
+/// background source of any local agent, from the host's report that the task
+/// went to the background until its report that it ended (or the turn-end hold
+/// rules let it go). Visitor holds belong to sessions working elsewhere. While
+/// a task is open, nothing lands from this directory.
+pub fn has_open_task(state: &DirState, at: u64) -> bool {
+    state
+        .session
+        .holds
+        .iter()
+        .any(|h| h.is_live(at) && h.has_confirmed_background() && !is_visitor_agent(&h.agent))
+}
+
 /// Whether `actor` or any of its local descendants currently has a live
 /// confirmed background hold (visitor holds belong to external callers).
 pub fn has_confirmed_background_in_subtree(state: &DirState, actor: &str, at: u64) -> bool {

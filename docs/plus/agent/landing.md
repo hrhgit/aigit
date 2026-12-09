@@ -11,7 +11,8 @@
 ## 六个落地时机与统一入口
 
 所有时机只是触发，统一过 `may_land(actor, event)` 和同一个落地函数
-（`hook_land.rs` → `timing::land`），不按时机各写一套规则。`Helper`（同目录子 agent）
+（`hook_land.rs` 的 `land_version` → `timing::land`），不按时机各写一套规则；
+目录里有开着的后台任务时，这个函数一律不排队（见 [holds.md](holds.md)）。`Helper`（同目录子 agent）
 永不落地；`SessionEnd` 后迟到的同会话事件在入口统一拦截，只放自身占位，不落地也不复活会话。
 独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
 与 [subagents.md](subagents.md)）。
@@ -27,13 +28,15 @@
      `"aigit: 并入主干 ..."` 标题。用 `Aigit-Catch-Up: <main>` trailer 与 `caught_up_from`
      区分纯后台自动并入（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
 2. **每次回合结束**：主 agent（或独立工作目录的 `Lead` 子 agent）的 `TurnEnd`
-   一律落当前版本，不再看 `TurnDisposition` 是否确认、有没有后台任务在跑、是不是压缩
-   停顿，也不看回合是否出错或被打断。宿主报的这些事实只用来决定三件事：占位
-   （有后台就留着后台占位，挡住主干并进工作目录）、标不标闲着、能不能续行（见 [holds.md](holds.md)）。
-3. **检查命令通过**：前台 shell 进入 `BeforeTool` 时按 `(agent, tool_id)` 记下当前版本；
-   对应 `AfterTool` 同时满足检查命令（内置列表与 `aigit-agent.check`）、执行成功
-   （`ok == Some(true)`）且版本未变（纯主干自动并入导致的基线变化除外）时，记为
-   `checked_version` 并**当场请求落地**，不等回合结束。
+   落当前版本，不看 `TurnDisposition` 是否确认、是不是压缩停顿，也不看回合是否出错
+   或被打断。宿主报的这些事实决定占位（有后台就留着后台占位）、标不标闲着、能不能续行
+   （见 [holds.md](holds.md)）；先做完占位动作，仍有开着的后台任务就不落。
+3. **检查命令通过**：shell 进入 `BeforeTool` 时按 `(agent, tool_id)` 记下当前版本；
+   命令跑完的 `AfterTool`（转到后台的命令是宿主报它结束的那一次）同时满足检查命令
+   （内置列表与 `aigit-agent.check`）、执行成功（`ok == Some(true)`）且版本未变
+   （纯主干自动并入导致的基线变化除外）时，记为 `checked_version` 并**当场请求落地**，
+   不等回合结束；这时另有后台任务还开着，就等最后一个结束的那次 hook 再落。
+   检查失败清掉 `checked_version`，不落。
 4. **转去写新的地方（信号 4）**：写入与当前批次无关的新目录或新类别（代码／文档；
    测试文件不单独算新地方，同一次 `BeforeModel` 批次内的并行多文件编辑不拆开）时，
    当场落改新地方之前的那一版（`step.before`），把新地方的改动留在后面。
@@ -44,8 +47,9 @@
 
 - **同一版本不重交**：某一版在当前主干被退回后，只要版本没变、主干也没动，
   以上全部时机都不再为它排队（`timing::land` 按内核 `last_entry.rejected_main()` 去重）。
-- **后台占位不挡落地**：后台任务占着时照样按上述时机落地；后台占位只挡主干并进工作目录
-  （内核 `aigit hold` 让 `spread` 与 `mirror::align` 跳过被占目录，不碰工作目录文件）。
+- **后台任务开着不落地**：目录里有开着的后台任务时，上述时机都不排队，后台占位同时挡住
+  主干并进工作目录（内核 `aigit hold` 让 `spread` 与 `mirror::align` 跳过被占目录）；
+  任务结束的那次 hook 再照常判。前台命令的占位只挡主干并入，不挡落地。
   自动落地的标题沿用分支上未落地的本机提交标题，没有则写 `<目录名>：<文件清单>`。
 
 ## 落地后说什么（`outcome::settle`）

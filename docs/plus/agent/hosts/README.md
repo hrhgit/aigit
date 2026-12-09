@@ -33,8 +33,22 @@
 | agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且无 `error` | `fullyIdle == false` | 非空 `error` 或非 `NO_TOOL_CALL` 原因 | 原因或 `fullyIdle` 缺失且无未完成证据 |
 | dsh | `stop_reason == "completed"`、`active_jobs == 0`、`active_subagents == 0` 且无 `error` | `has_background_work == true` 或任一活动计数 > 0 | 已知非完成原因、`aborted: true` 或非空 `error` | 原因或任一活动计数缺失且无未完成证据 |
 
-以上四档只决定三件事：保留还是释放占位、标不标闲着、能不能续行；无论处于哪一档、
-是否有后台在跑，`Lead` 回合结束一律落当前版本（见 [../landing.md](../landing.md)）。
+以上四档只决定三件事：保留还是释放占位、标不标闲着、能不能续行；`Lead` 回合结束
+都请求落当前版本，只有做完占位动作后仍有开着的后台任务时不落（见 [../holds.md](../holds.md)）。
+
+## 后台任务从开到关
+
+各家只报“转到后台”和“结束”这两个事实，开着的任务怎么挡落地、检查结果怎么判是同一条规则
+（见 [../holds.md](../holds.md)）。
+
+| 宿主 | 转到后台（任务开着） | 结束（任务关上） |
+|---|---|---|
+| Claude Code | `PostToolUse` 报后台（`run_in_background`、`Monitor`、`backgroundTaskId` 等） | 回合结束 `Stop.background_tasks` 为空数组；没有单个任务的结束报告，检查结果不判 |
+| Codex | `PostToolUse` 报后台（有 `process_id` 无 `exit_code`、`backgroundTaskId` 等） | 回合结束带明确空闲清单 |
+| agy | 可异步工具的 `PreToolUse` 跨过 `PreInvocation` 仍未闭合，或 `Stop` 报 `fullyIdle: false` | 同一工具迟到的 `PostToolUse`（带 `Duration:` 与退出码）、`manage_task` 报 `DONE`/取消/没有后台、`Stop` 报 `fullyIdle: true` |
+| dsh | `AfterTool` 的 `kind` 为 `activation`/`background`/`promoted` | 回合结束活动计数为 0 |
+
+只有 `agy` 核实过“结束”的单个报告带退出码（见 [agy.md](agy.md)），其余三家照旧在回合结束认。
 
 ## 时刻与回话能力
 
