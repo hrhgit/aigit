@@ -490,7 +490,8 @@ fn connect_emits_dir_connected_event_with_fields() {
     );
     let p2 = r2["path"].as_str().unwrap().to_string();
 
-    // 3. 失败的 connect（保留名或路径已存在）不发 dir_connected。
+    // 3. 失败的 connect（保留名或非工作树已有路径）不发 dir_connected；
+    //    已接上的目录重跑 connect 幂等返回 0 且不再重复发 dir_connected。
     let bad = lab.run(
         &repo,
         &["connect", lab.root.join("main").to_str().unwrap()],
@@ -498,8 +499,14 @@ fn connect_emits_dir_connected_event_with_fields() {
         None,
     );
     assert_eq!(bad.code, 1);
+    let plain_dir = lab.root.join("plain-not-worktree");
+    fs::create_dir_all(&plain_dir).unwrap();
+    let bad_existing = lab.run(&repo, &["connect", plain_dir.to_str().unwrap()], &[], None);
+    assert_eq!(bad_existing.code, 1, "{}", bad_existing.out);
+    assert_eq!(bad_existing.json["error"], "not_a_workdir");
     let exists = lab.run(&repo, &["connect", w1.to_str().unwrap()], &[], None);
-    assert_eq!(exists.code, 1);
+    assert_eq!(exists.code, 0, "{}", exists.out);
+    assert_eq!(exists.json["already_connected"], true);
 
     let evs = lab.ok(&repo, &["events", "--kind", "dir_connected"])["events"]
         .as_array()

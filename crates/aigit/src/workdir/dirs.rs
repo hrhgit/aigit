@@ -8,56 +8,64 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
+struct OpenCenterInfo {
+    title: String,
+    labels: Value,
+    status: Value,
+}
+
 /// The work directories of ours, each with the open change being worked on in
-/// it: for whoever has to find the directory that belongs to a change.
-/// Read without holding any of them, checked against the center's open changes
-/// so titles are filled and externally closed changes are not shown as active.
-/// With `with_status`, fetches all open changes' latest version, `queue`
-/// (`last_entry`), `last_landed`, and `conflicts` in one kernel read and
-/// attaches `status` to each directory (plus top-level `main`).
+/// it. Both `title` and `labels` come directly from the center (`op:"latest"`),
+/// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
 pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
-    let mut main = Value::Null;
-    let mut open_titles: HashMap<String, String> = HashMap::new();
-    let mut open_status: HashMap<String, Value> = HashMap::new();
-    if with_status {
-        let req = json!({"op": "latest", "open": true, "queue": true, "conflicts": true});
-        let latest = ask(store, req)?;
-        main = latest["main"].clone();
-        for item in items(&latest["changes"]) {
-            if item["ok"] != true {
-                continue;
-            }
-            let Some(id) = item["change"]["id"].as_str() else {
-                continue;
-            };
-            let title = item["change"]["title"].as_str().unwrap_or("");
-            open_titles.insert(id.to_string(), title.to_string());
+    let req = json!({
+        "op": "latest",
+        "open": true,
+        "queue": with_status,
+        "conflicts": with_status,
+    });
+    let latest = ask(store, req)?;
+    let main = latest["main"].clone();
+    let mut open_info: HashMap<String, OpenCenterInfo> = HashMap::new();
+    for item in items(&latest["changes"]) {
+        if item["ok"] != true {
+            continue;
+        }
+        let Some(id) = item["change"]["id"].as_str() else {
+            continue;
+        };
+        let title = item["change"]["title"].as_str().unwrap_or("").to_string();
+        let labels = item["version"]["labels"]
+            .as_object()
+            .map(|m| Value::Object(m.clone()))
+            .unwrap_or_else(|| json!({}));
+        let status = if with_status {
             let behind = item["version"]["base"]
                 .as_str()
                 .is_some_and(|b| Some(b) != main.as_str());
-            open_status.insert(
-                id.to_string(),
-                json!({
-                    "change": item["change"],
-                    "version": item["version"],
-                    "versions": item["versions"],
-                    "main": main,
-                    "behind": behind,
-                    "conflicts": item["conflicts"],
-                    "queue": item["queue"],
-                    "last_landed": item["last_landed"],
-                }),
-            );
-        }
-    } else {
-        let open = ask(store, json!({"op": "changes", "all": false}))?;
-        for c in items(&open["changes"]) {
-            if let Some(id) = c["id"].as_str() {
-                let title = c["title"].as_str().unwrap_or("");
-                open_titles.insert(id.to_string(), title.to_string());
-            }
-        }
+            json!({
+                "change": item["change"],
+                "version": item["version"],
+                "versions": item["versions"],
+                "main": main,
+                "behind": behind,
+                "conflicts": item["conflicts"],
+                "queue": item["queue"],
+                "last_landed": item["last_landed"],
+            })
+        } else {
+            Value::Null
+        };
+        open_info.insert(
+            id.to_string(),
+            OpenCenterInfo {
+                title,
+                labels,
+                status,
+            },
+        );
     }
+
     let mut found = vec![];
     for wt in worktree::list(store)? {
         let Some(state) = WorkDir::glance_gitdir(&wt.gitdir) else {
@@ -69,31 +77,22 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
                 .unwrap_or(&name)
                 .to_string()
         });
-        let (change, title, labels) = match state.change {
-            Some(id) => match open_titles.get(&id) {
-                Some(center_title) => {
-                    let title = if !center_title.is_empty() {
-                        Some(center_title.clone())
-                    } else {
-                        state.title
-                    };
-                    (Some(id), title, state.labels)
+        let (change, title, labels, status) = match state.change {
+            Some(id) => match open_info.get(&id) {
+                Some(info) => {
+                    let title = (!info.title.is_empty()).then(|| info.title.clone());
+                    (Some(id), title, info.labels.clone(), info.status.clone())
                 }
-                None => (None, None, Default::default()),
+                None => (None, None, json!({}), Value::Null),
             },
-            None => (None, state.title, state.labels),
+            None => (None, state.next_title, json!({}), Value::Null),
         };
         let mut entry = json!({
             "dir": dir, "branch": branch, "change": change,
             "title": title, "labels": labels,
         });
         if with_status {
-            let st = change
-                .as_deref()
-                .and_then(|id| open_status.get(id))
-                .cloned()
-                .unwrap_or(Value::Null);
-            entry["status"] = st;
+            entry["status"] = status;
         }
         found.push(entry);
     }
@@ -105,18 +104,7 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
 }
 
 /// Close the changes this machine's work directories are at work on
-/// (`origins.attached`, the record `worked_here` reads too) whose directory
-/// is gone: git no
-/// longer has the directory (`git worktree remove`, or `git worktree prune`
-/// after it was deleted), or the one there now is a later one of the same
-/// name (it has another id, or none). What a directory remembers is not
-/// asked: that may be lost, or put back to an older copy, while the
-/// directory is the same one (`worked_here`). The side that published a
-/// change ends it; a change that came from another machine (`aigit
-/// request`) is not noted here and is ended there. A change with a landing
-/// asked for is left to what comes of it, in the same write that would end
-/// it. Nothing is asked of git: one look in the database and, for each noted
-/// change, one at a file.
+/// (`origins.attached`) whose directory is gone.
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
@@ -141,7 +129,7 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
         });
         let ended = ask(store, close)?;
         if ended["change"]["state"] == "open" {
-            continue; // a landing of it is asked for
+            continue;
         }
         if ended["change"]["close_reason"] == "gone" {
             closed.push(origin.change);

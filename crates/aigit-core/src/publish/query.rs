@@ -3,7 +3,7 @@ use crate::conflict;
 use crate::error::{Result, err};
 use crate::names::{Who, opt_who, who_or_name};
 use crate::queue;
-use crate::store::{Store, column, meta_get, one, parsed, rows};
+use crate::store::{Store, column, meta_get, one, origin_json, parsed, row, rows};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
 
@@ -157,13 +157,8 @@ pub(crate) fn status_in(
         .optional()?;
     let sql = "SELECT COUNT(*) FROM versions WHERE change_id=?1";
     let count: Option<i64> = one(db, sql, [change])?;
-    // Transitional compat: the `LEFT JOIN versions` / `COALESCE` fallback handles
-    // pre-2026-12-08 `landings` rows without `name..agent`. Remove with `migrate.rs`
-    // when `FORMAT` (`store.rs`) is next raised.
     let sql = "SELECT l.version, l.main_commit, r.main_commit,
-                      COALESCE(l.name, v.name), COALESCE(l.email, v.email),
-                      COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),
-                      COALESCE(l.agent, v.agent), v.head
+                      l.name, l.email, l.machine, l.machine_id, l.agent, v.head
                FROM landings l
                LEFT JOIN reverted r ON r.landing=l.main_commit
                LEFT JOIN versions v ON v.commit_sha=l.version
@@ -309,13 +304,21 @@ pub fn show(store: &Store, id: &str) -> Result<Value> {
         .query_map([&change], |r| Ok(version_from_row(r, 0)?.json))?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
-    let dir = one(
+    type OriginCols = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let dir = row::<OriginCols>(
         &store.db,
-        "SELECT dir FROM origins WHERE change_id=?1",
+        "SELECT machine, path, git_dir, dir_id FROM origins WHERE change_id=?1",
         [&change],
-    )?;
+    )?
+    .map(|(m, p, g, id)| origin_json(m, p, g, id))
+    .unwrap_or(Value::Null);
     let mut out = status(store, &change)?;
     out["all_versions"] = json!(versions);
-    out["dir"] = dir.map(parsed).unwrap_or(Value::Null);
+    out["dir"] = dir;
     Ok(out)
 }

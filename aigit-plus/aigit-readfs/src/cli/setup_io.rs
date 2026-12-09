@@ -71,22 +71,24 @@ pub(crate) fn run_git_quiet(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(out.checked(|| format!("git {}", args.join(" ")))?.text())
 }
 
-pub(crate) fn run_aigit_sync_interruptible(
+pub(crate) fn run_aigit_connect_interruptible(
     workdir: &Path,
 ) -> std::result::Result<(Value, f64), SetupFailure> {
     check_interrupted()?;
     let start = Instant::now();
     let mut cmd = aigit::command(workdir);
-    cmd.args(["sync", "--json"])
+    cmd.arg("connect")
+        .arg(workdir)
+        .arg("--json")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
-        .map_err(|e| Error::new("aigit", format!("没能运行 aigit sync：{e}")))?;
+        .map_err(|e| Error::new("aigit", format!("没能运行 aigit connect：{e}")))?;
     let (status, stdout, stderr) =
-        wait_child_interruptible(&mut child, "aigit", "等待 aigit sync 失败")?;
-    let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
+        wait_child_interruptible(&mut child, "aigit", "等待 aigit connect 失败")?;
+    let connect_ms = start.elapsed().as_secs_f64() * 1000.0;
     let said: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
     if !status.success() || said["ok"] == Value::Bool(false) {
         let code = aigit_readfs::known_error_code(said["error"].as_str(), "aigit");
@@ -98,14 +100,14 @@ pub(crate) fn run_aigit_sync_interruptible(
                 let err = String::from_utf8_lossy(&stderr);
                 let err = err.trim();
                 if err.is_empty() {
-                    "aigit sync 失败".to_string()
+                    "aigit connect 失败".to_string()
                 } else {
                     err.to_string()
                 }
             });
         return Err(Error::new(code, msg).into());
     }
-    Ok((said, sync_ms))
+    Ok((said, connect_ms))
 }
 
 fn spawn_drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {

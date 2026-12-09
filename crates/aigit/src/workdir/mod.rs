@@ -4,6 +4,7 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
+mod adopt;
 pub(crate) mod apply;
 pub(crate) mod catch_up;
 mod connect;
@@ -18,6 +19,7 @@ mod paths;
 mod publish;
 mod report;
 mod runner;
+mod scan;
 mod snapshot;
 pub(crate) mod spread;
 mod state;
@@ -28,12 +30,12 @@ pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
 pub(crate) use done::after_main_checkout_ff;
 pub use land::{land, not_landed, rejection};
+pub use origin::tell_gone;
 pub use publish::publish_only;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub use runner::{kick_runner, run_queue, runner_lives};
 pub use state::State;
-pub use state::tell_gone;
 pub use sync::{abandon, close, new_change, sync};
 pub(crate) use worktree::git_busy;
 
@@ -42,9 +44,9 @@ use aigit_core::git::{Git, Ident};
 use aigit_core::request;
 use aigit_core::store::{Store, usable_dir};
 pub(crate) use aigit_core::store::{lock_at, try_take};
-use paths::has_markers;
+use scan::has_markers;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -127,6 +129,7 @@ pub struct WorkDir {
     pub gitdir: PathBuf,
     pub git: Git,
     pub state: State,
+    pub(super) state_dirty: Cell<bool>,
     lock: Option<File>,
     waiting: Option<File>,
     ident: OnceCell<Ident>,
@@ -235,6 +238,7 @@ impl WorkDir {
             root,
             gitdir,
             state: State::default(),
+            state_dirty: Cell::new(false),
             lock: Some(lock),
             waiting: None,
             ident: OnceCell::new(),

@@ -60,7 +60,7 @@ fn settle_pending(store: &Store, wd: &mut WorkDir) -> Result<bool> {
         && wd.state.unresolved.is_empty()
         && git_busy(&wd.gitdir).is_none()
     {
-        let tree = wd.snapshot()?;
+        let tree = wd.snapshot(store)?;
         if wd.finalize(store, &tree, Who::Follow)? == FinalizeOutcome::Done {
             reached_main(store, wd, Some(&tree), &m.main, true)?;
             progressed = true;
@@ -88,6 +88,8 @@ pub(crate) fn catch_up_outcome(
         return Ok(CatchUpOutcome::Deferred);
     }
     let progressed = settle_pending(store, wd)?;
+    wd.refresh_merging(store)?;
+    wd.save_if_dirty()?;
     let or_brought = |other: CatchUpOutcome| {
         if progressed {
             CatchUpOutcome::Brought
@@ -102,14 +104,14 @@ pub(crate) fn catch_up_outcome(
             failed: true,
         }));
     }
-    let Ok(base) = wd.base(store) else {
-        return Ok(or_brought(CatchUpOutcome::Deferred));
-    };
     let Some(main_now) = store.git.ref_commit(MAIN)? else {
         return Ok(or_brought(CatchUpOutcome::Deferred));
     };
+    let Ok(base) = wd.base_against(store, &main_now) else {
+        return Ok(or_brought(CatchUpOutcome::Deferred));
+    };
     if main_now == base {
-        if wd.state.catch_up_error.take().is_some() {
+        if wd.state.catch_up_error.clear() {
             wd.save()?;
         }
         return Ok(or_brought(CatchUpOutcome::Deferred));
@@ -149,7 +151,7 @@ fn apply_catch_up(
         }
     };
     let had_trust = wd.state.index.is_some();
-    let tree = wd.snapshot()?;
+    let tree = wd.snapshot(store)?;
     let m = ask(
         store,
         json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
@@ -203,7 +205,7 @@ fn apply_catch_up(
         return match wd.follow_by(store, &line, run)? {
             FollowOutcome::Brought => Ok(CatchUpOutcome::Brought),
             FollowOutcome::Blocked => Ok(or_brought(CatchUpOutcome::Blocked {
-                why: wd.state.catch_up_error.clone(),
+                why: wd.state.catch_up_error.message().map(str::to_string),
                 dirty: false,
                 failed: true,
             })),

@@ -7,9 +7,9 @@ mod common;
 
 use aigit_readfs::{Mount, lower};
 use common::{
-    MountCleanup, PauseGuard, Scratch, aigit, cow_connect, fuse_or_skip, git, git_env as env,
-    init_cow_repo, mounted, parse_json as json, readfs, repo_with_commits, spawn_cow_mount_opts,
-    wait_until,
+    MountCleanup, PauseGuard, Scratch, aigit, cow_connect, cow_unmount, fuse_or_skip, git,
+    git_env as env, init_cow_repo, mounted, parse_json as json, readfs, repo_with_commits,
+    spawn_cow_mount_opts, wait_until,
 };
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -466,17 +466,20 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
         "gen\n"
     );
 
-    // 2. S20：`cow connect` 追赶主干冲突时绝不吞错且完整回滚。
+    // 2. S20 + M11：`cow connect` 直接经 `aigit connect <目录>` 登记、不快进也不开改动；
+    // 关闭自动跟主干后即使登记前主干前进，仍干净建好并保持选定基线，随后 `aigit sync` 照常追平。
+    git(&lab, &repo, &["config", "aigit.follow", "false"]);
     let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let wrapper = lab.path("s20-wrap.sh");
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"sync\" ]; then\n    printf 'from-w1\\n' > '{w1}/other.txt'\n    '{real}' -C '{w1}' land --json >/dev/null || exit 1\n    out=$('{real}' \"$@\")\n    rc=$?\n    printf 'conflict-edit\\n' > ./other.txt\n    printf '%s\\n' \"$out\"\n    exit $rc\n  fi\ndone\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"connect\" ]; then\n    printf 'from-w1\\n' > '{w1}/other.txt'\n    '{real}' -C '{w1}' land --json >/dev/null || exit 1\n    exec '{real}' \"$@\"\n  fi\ndone\nexec '{real}' \"$@\"\n",
             w1 = w1.display(),
             real = real_aigit.display(),
         ),
-    ).unwrap();
+    )
+    .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
     let w3 = lab.path("w3");
     let mut conn = readfs();
@@ -484,8 +487,23 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
     env(&lab, &mut conn);
     conn.env("AIGIT_EXE", &wrapper);
     let out3 = conn.output().unwrap();
-    assert_eq!(json(&out3)["error"], "conflict", "S20：{out3:?}");
-    assert!(!mounted(&w3));
+    let j3 = json(&out3);
+    assert!(out3.status.success(), "M11：{out3:?}");
+    assert_eq!(
+        j3["base"],
+        main_gen.as_str(),
+        "不快进、保留建目录基线：{j3}"
+    );
+    assert!(mounted(&w3));
+    let w3_layer = PathBuf::from(j3["layer"].as_str().unwrap());
+    cleanup.layers.push(w3_layer.clone());
+    assert_eq!(aigit(&lab, &w3, &["status"])["behind"], true);
+    aigit(&lab, &w3, &["sync"]);
+    assert_eq!(
+        std::fs::read_to_string(w3.join("other.txt")).unwrap(),
+        "from-w1\n"
+    );
+    cow_unmount(&lab, &w3_layer);
 }
 
 /// C8 #1：并发 `setattr`（`chmod`）和 `lookup`/`stat` 与高频在线 `swap` 并发不出现 `ENOENT` 或旧下层属性错乱。

@@ -7,7 +7,7 @@ use super::query::{
 use crate::error::{Result, err};
 use crate::names::Who;
 use crate::queue;
-use crate::store::{Store, column, meta_get, parsed};
+use crate::store::{Store, column, meta_get, origin_json};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
@@ -100,7 +100,8 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
         Err(e) => return Ok(json!({"id": id, "ok": false, "error": e.code, "message": e.message})),
     };
     let sql = "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
-                      o.dir, (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
+                      o.machine, o.path, o.git_dir, o.dir_id,
+                      (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
                       v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
                       v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
                       EXISTS(SELECT 1 FROM landings l
@@ -116,11 +117,11 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
     let row = db
         .prepare_cached(sql)?
         .query_row([&change], |r| {
-            let dir: Option<String> = r.get(7)?;
-            let count: i64 = r.get(8)?;
-            let has_version = r.get::<_, Option<String>>(9)?.is_some();
+            let dir = origin_json(r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?);
+            let count: i64 = r.get(11)?;
+            let has_version = r.get::<_, Option<String>>(12)?.is_some();
             let ver = if has_version {
-                Some(version_from_row(r, 9)?)
+                Some(version_from_row(r, 12)?)
             } else {
                 None
             };
@@ -139,9 +140,9 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
                 "change": change_val,
                 "version": ver.map(|v| v.json),
                 "versions": count,
-                "dir": dir.map(parsed).unwrap_or(Value::Null),
-                "latest_landed": r.get::<_, bool>(23)?,
-                "first_base": r.get::<_, Option<String>>(24)?,
+                "dir": dir,
+                "latest_landed": r.get::<_, bool>(26)?,
+                "first_base": r.get::<_, Option<String>>(27)?,
             }))
         })
         .optional()?;

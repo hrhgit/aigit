@@ -13,7 +13,7 @@ aigit-readfs cow mount   /path/to/w2 &                  # 之后要重挂时只�
 aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且过宽限期的旧下层
 ```
 
-- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），先核对中心已初始化并取当前主干提交（`--commit` 仅接受当前主干提交，非主干显式报 `usage`）。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit-readfs.store` 可改，支持 `~` 与 bare 仓内相对路径），默认层目录 `<gitdir>/aigit-cow`。与 `init` 共用同一条建目录路径与回滚机制（见 `lifecycle.md`）：持下层共享锁直至挂载接手、`git worktree add --lock` 一步加锁、原子写 `config.worktree`（`aigit.followCommand = "aigit readfs cow follow"`、`aigit-readfs.layer`、`aigit-readfs.layerId`；仅显式传 `--store` 时写入 `aigit-readfs.store`）、独立会话起后台 `cow mount`、`git reset` 建索引、`aigit sync` 认领并用统一换下层规划追赶主干。输出兼容 `aigit connect --json`（`ok`、`path`、`workdir`、`branch`、`base`、`commit`），另带 `layer`、`layer_id`、`lower`、`store`、`pid` 和各步耗时。
+- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），先核对中心已初始化；未传 `--commit` 取当前主干，传入 `--commit` 时直接解析该提交（支持非主干基线）。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit-readfs.store` 可改，支持 `~` 与 bare 仓内相对路径），默认层目录 `<gitdir>/aigit-cow`。与 `init` 共用同一条建目录路径与回滚机制（见 `lifecycle.md`）：持下层共享锁直至挂载接手、`git worktree add --lock` 一步加锁、原子写 `config.worktree`（`aigit.followCommand = "aigit readfs cow follow"`、`aigit-readfs.layer`、`aigit-readfs.layerId`；仅显式传 `--store` 时写入 `aigit-readfs.store`）、独立会话起后台 `cow mount`、`git reset` 建索引，最后直接调 `aigit connect <目录>` 登记（不快进、不开改动，发出 `dir_connected`，后续 `aigit sync` 照常追平）。输出兼容 `aigit connect --json`（`ok`、`path`、`workdir`、`branch`、`base`、`commit`），另带 `layer`、`layer_id`、`lower`、`store`、`pid` 和各步耗时（含 `connect_ms` 与向后兼容的 `sync_ms`）。
 - `unmount`：按 `--layer` 或工作目录路径找到层并核对层身份，走统一 `teardown` 发 `stop` 默认严格卸载（遇占用报 `busy` 并列出占用进程，保持挂载存活；加 `--lazy` 才懒卸载，无 `--force` 别名）；控制端不可达但挂载或层锁仍活时明确报错；守护已死则清理属于本层的残留挂载与活记录（见 `lifecycle.md`）。
 - `init`：底层分步入口，与 `connect` 共用同一建目录函数与回滚（`SetupMode::Init`），只在进程内挂上建完索引即卸载，输出统一包含 `workdir`/`path`、`commit`/`base`、`layer_id`、`store`。
 - `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`（可省 `--store`）。给了 `--from <提交>` 而库里有那一份时，持 `from` 共享锁把没变的文件硬链接过来，只流式写变了的；不支持硬链接时退化为全量复制并在 stderr 告警、JSON 带 `link_warning`。已存在直接复用（`reused`）。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
@@ -43,7 +43,7 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 
 ### 3. 换下层（一个规划函数、一个事务）
 
-- **统一规划函数**：`cow follow`、`cow swap` 与 `cow connect` 追赶主干共用 `cli::swap::swap_to_commit`，对称执行两次 `git check-ignore`（拦截主干 `git add -f` 被忽略文件与挡路的上层被忽略文件；两次调用非 0/1 错误均向上报错）。规划区分 `must_update`（`old_main..new_main`）与 `rebase_only`（`current..old_main`）：
+- **统一规划函数**：`cow follow` 与 `cow swap` 共用 `cli::swap::swap_to_commit`，对称执行两次 `git check-ignore`（拦截主干 `git add -f` 被忽略文件与挡路的上层被忽略文件；两次调用非 0/1 错误均向上报错）。规划区分 `must_update`（`old_main..new_main`）与 `rebase_only`（`current..old_main`）：
   - `must_update` 上层非目录副本：有活跃上层写句柄拒换；否则比对类型、权限位与 64 KiB 流式内容，与旧或新下层一致则扔掉并清残留白名单，不一致报冲突。
   - `must_update` 精准白名单：新下层已无或旧无新有则清白名单，两边都有报冲突。祖先为非目录或有效目录白名单时拒换，僵尸目录白名单顺手清掉。
   - `rebase_only`：只扔掉与新下层一致且无活跃写的冗余副本和僵尸白名单；上层未盖住且现下层与新下层不同时报冲突。
@@ -68,6 +68,6 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 ## 没做的
 
 - 没挂着的时候挂载点是空的，`.git` 文件在上层里：git 和 aigit 都不认它是工作树，自动跟主干也跳过它，挂上以后再跟。
-- 普通 `aigit connect <路径>` 仍建普通目录；写时复制目录用 `aigit-readfs cow connect <路径>`。
-- **留待内核协作**：① `settle` 对主干中 `git add -f` 被忽略文件的直接入索引支持（目前插件侧换前拦截转交 `aigit sync`）；② 扩展 `followCommand` 契约以彻底消除换完到 `settle` 之间外部并发写 `paths` 的脱节窗口；③ `follow_by` 路径补齐内核级 `ignored_in_the_way` 检查；④ 内核 `aigit connect` 补齐“接上已有目录”后，由内核下一轮将 `cow connect` 改为调新接口并支持 `--commit <非主干>`。
+- 普通 `aigit connect <路径>` 可建普通目录或接上已有工作树；写时复制目录用 `aigit-readfs cow connect <路径>`（内部建好挂好后再调 `aigit connect <路径>` 登记）。
+- **留待内核协作**：① `settle` 对主干中 `git add -f` 被忽略文件的直接入索引支持（目前插件侧换前拦截转交 `aigit sync`）；② 扩展 `followCommand` 契约以彻底消除换完到 `settle` 之间外部并发写 `paths` 的脱节窗口；③ `follow_by` 路径已具备内核级 `ignored_in_the_way` 检查。
 - **多仓共用同一 `aigit-readfs.store`**：当前引用根集按单仓扫描，不要让多个仓库共用同一个下层库。

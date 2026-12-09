@@ -319,7 +319,7 @@ fn answer(store: &Store, req: &Value) -> Result<Value> {
         // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
         let prepared = prepare_write(store, req)?;
         // Phase 2: atomic idempotency check + pure-SQLite state mutation + answer record.
-        let outcome = store.write(|db| {
+        let outcome = match store.write(|db| {
             let cutoff = now() - 7 * 86400;
             db.execute("DELETE FROM requests WHERE time < ?1", [cutoff])?;
             if let Some(cached) = lookup_request(db, id, &digest, cutoff)? {
@@ -346,7 +346,13 @@ fn answer(store: &Store, req: &Value) -> Result<Value> {
                 )?;
             }
             Ok(WriteOutcome::Fresh(response, post))
-        })?;
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                cleanup_failed_prepare(store, &prepared);
+                return Err(error);
+            }
+        };
         // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
         match outcome {
             WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, resp),
@@ -356,12 +362,25 @@ fn answer(store: &Store, req: &Value) -> Result<Value> {
         let prepared = prepare_write(store, req)?;
         let (response, post) = match prepared {
             PreparedWrite::Ready(value) => (value, Post::None),
-            other => {
-                let (answer, post, _) = store.write(|db| other.commit(store, db))?;
-                (answer, post)
-            }
+            other => match store.write(|db| other.commit(store, db)) {
+                Ok((answer, post, _)) => (answer, post),
+                Err(error) => {
+                    cleanup_failed_prepare(store, &other);
+                    return Err(error);
+                }
+            },
         };
         finish_post(store, response, post)
+    }
+}
+
+/// Remove a freshly created version ref if `commit_publish` rejected the write
+/// (e.g. raced `closed`, `stale`, `invalid`), leaving no orphan ref behind.
+fn cleanup_failed_prepare(store: &Store, prepared: &PreparedWrite) {
+    if let PreparedWrite::Publish(prep) = prepared
+        && prep.created_ref
+    {
+        store.git.delete_ref(&prep.version_ref);
     }
 }
 

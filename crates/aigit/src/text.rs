@@ -323,6 +323,24 @@ fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
             "上次自动跟主干没成功：{why}。运行 aigit sync 可以再试。"
         ));
     }
+    if let Some(under) = r["commits_under_catch_up"].as_object()
+        && let (Some(first), Some(count)) = (
+            under.get("first").and_then(Value::as_str),
+            under.get("count").and_then(Value::as_u64),
+        )
+        && count > 0
+    {
+        let short_sha: String = first.chars().take(7).collect();
+        if count == 1 {
+            lines.push(format!(
+                "你的提交 {short_sha} 在并入主干之下（git log --first-parent 可见）。"
+            ));
+        } else {
+            lines.push(format!(
+                "你的提交 {short_sha} 等 {count} 个在并入主干之下（git log --first-parent 可见）。"
+            ));
+        }
+    }
     lines
 }
 

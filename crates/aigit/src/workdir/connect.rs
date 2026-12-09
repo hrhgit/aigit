@@ -1,11 +1,14 @@
-//! Creating a center (`aigit init`) and adding work directories (`aigit connect`).
+//! Creating a center (`aigit init`) and connecting new or existing work
+//! directories (`aigit connect`).
 use super::WorkDir;
+use super::worktree::{self, Worktree};
 use crate::{githook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store};
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// `aigit init [--main <branch>]`: initialize git if needed, create the center,
@@ -38,13 +41,66 @@ pub fn init_command(
         text.push('\n');
         text.push_str(note);
     }
-    // `main` is the branch, as it always was; `ref` is where main is kept.
     let value = json!({"main": branch, "ref": MAIN, "dir": data, "main_hook": hook});
     Ok((value, text))
 }
 
-/// `aigit connect <path> [--name <name>]`: create a new linked worktree on
-/// `aigit/<name>` and enlist it in aigit.
+/// Find `path` among live worktrees of THIS repository (including main checkout).
+fn find_existing_worktree(store: &Store, path: &Path) -> Result<Option<Worktree>> {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return Ok(None);
+    };
+    for wt in worktree::list(store)? {
+        if fs::canonicalize(&wt.root).ok().as_deref() == Some(canon.as_path()) {
+            return Ok(Some(wt));
+        }
+    }
+    Ok(None)
+}
+
+/// Enlist an existing worktree of this repository (main checkout or linked
+/// worktree): records `aigit-work.json` without fast-forwarding or opening a
+/// change, using its current HEAD as baseline, and emits `dir_connected`.
+/// Re-running on an already enlisted worktree is an idempotent no-op.
+fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
+    let wd = WorkDir::open_at(store, wt.root, wt.gitdir)?;
+    let target = wd.root.to_string_lossy().into_owned();
+    let (head, branch_full) = wd.position()?;
+    let branch = branch_full
+        .as_deref()
+        .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+    if wd.is_enlisted() {
+        let value = json!({
+            "path": target,
+            "branch": branch,
+            "base": head,
+            "existing": true,
+            "already_connected": true,
+        });
+        let text = format!("工作目录 {target} 已接上");
+        return Ok((value, text));
+    }
+    wd.enlist()?;
+    store.record_dir_connected(&target, branch.as_deref())?;
+    let value = json!({
+        "path": target,
+        "branch": branch,
+        "base": head,
+        "existing": true,
+        "already_connected": false,
+    });
+    let text = match &branch {
+        Some(b) => format!("已接上已有工作目录 {target}（分支 {b}）"),
+        None => format!("已接上已有工作目录 {target}"),
+    };
+    Ok((value, text))
+}
+
+/// `aigit connect <path> [--name <name>]`:
+/// - If `<path>` already exists as a worktree of this repo (including the main
+///   checkout), enlist it without moving HEAD or opening a change.
+/// - If `<path>` exists and is not a worktree of this repo, return a clear error.
+/// - Otherwise, create a new linked worktree on `aigit/<name>` and enlist it.
 pub fn connect_command(
     store: &Store,
     dir: &Path,
@@ -52,13 +108,21 @@ pub fn connect_command(
     name: Option<String>,
 ) -> Result<(Value, String)> {
     let path = std::path::absolute(dir.join(path))?;
+    if fs::symlink_metadata(&path).is_ok() {
+        if let Some(wt) = find_existing_worktree(store, &path)? {
+            return connect_existing(store, wt);
+        }
+        return err(
+            "not_a_workdir",
+            format!(
+                "路径 {} 已存在，但不是这个仓库的工作目录；不会自动转换它",
+                path.display()
+            ),
+        );
+    }
     let name = name
         .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    // Its branch is `aigit/<name>`, and git writes `refs/aigit/<…>`
-    // the same way for short. Where file names do not tell the two
-    // cases of a letter apart, git finds `aigit/Main` under
-    // `aigit/main` as well.
     let first = name.split('/').next().unwrap_or_default();
     let ours = ["main", "v", "cand", "abandoned"];
     if ours.iter().any(|own| first.eq_ignore_ascii_case(own)) {
@@ -72,10 +136,8 @@ pub fn connect_command(
     let target = path.to_string_lossy().into_owned();
     let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
     store.git.at(dir).run(&add)?;
-    let (root, gitdir) = super::worktree::locate_from_root(store, &path)?;
+    let (root, gitdir) = worktree::locate_from_root(store, &path)?;
     let target = root.to_string_lossy().into_owned();
-    // A work directory of ours from the start: main is brought into it
-    // as it moves.
     WorkDir::open_at(store, root, gitdir)?.enlist()?;
     store.record_dir_connected(&target, Some(&branch))?;
     let value = json!({"path": target, "branch": branch, "base": main});

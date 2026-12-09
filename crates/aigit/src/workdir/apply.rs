@@ -1,6 +1,6 @@
 //! Applying merged trees to worktree files, guarding ignored files, and resetting the git index.
 use super::WorkDir;
-use super::paths::{files_below, test_edit};
+use super::scan::{files_below, test_edit};
 use super::snapshot::INDEX;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::failpoint;

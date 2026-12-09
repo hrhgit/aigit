@@ -36,7 +36,8 @@ pub fn answer(store: &Store, req: &Value, spread: &Cell<bool>) -> Result<Value> 
         }
     }
     if req["op"] == "main" {
-        r["mirror"] = crate::mirror::state(store)?;
+        let main = r["main"].as_str().map(str::to_string);
+        r["mirror"] = crate::mirror::state_at(store, main.as_deref())?;
     }
     if req["op"] == "show" {
         tell_gone(store, &mut r);
@@ -100,6 +101,7 @@ pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>, spread: &Cell<bool>) -
                 crate::plugin::kick(Some(store));
             }
             store.git.rest(); // the next line may be long in coming
+            store.clear_reconcile_cache();
             r
         });
         let mut value = match said {

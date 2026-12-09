@@ -136,7 +136,9 @@ fn follow_via_catch_up(
         Err(e) => {
             let transient = e.code == "worktree_missing";
             let msg = e.message.clone();
-            wd.state.catch_up_error = Some(msg.clone());
+            wd.state
+                .catch_up_error
+                .set(msg.clone(), target.main.to_string());
             let _ = wd.save();
             if !transient {
                 record_blocked(store, wd, target, &msg, false, true)?;
@@ -188,7 +190,9 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
                 return Ok(AlignResult::default());
             }
             if let Err(e) = after_main_checkout_ff(store, &mut wd, target.branch, target.main) {
-                wd.state.catch_up_error = Some(e.message);
+                wd.state
+                    .catch_up_error
+                    .set(e.message, target.main.to_string());
                 let _ = wd.save();
             }
             Ok(AlignResult {

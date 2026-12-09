@@ -36,7 +36,7 @@
 
 围绕多工作目录的三件事：
 
-- **新工作目录自动接入**：非裸仓库含 `agent` 时，`aigit setup` 把自己登记到 `aigit.onEvent` 和 `aigit.status`。之后每次 `aigit connect` 建好新工作目录、内核发出 `dir_connected` 事件时，`aigit-setup on-event` 按本仓库的 `aigit-setup.*` 配置给新目录装上项目级宿主 hook（若宿主已装在用户全局则跳过）。失败不挡 `aigit connect`，按 `on-event` 规矩返回非 0 以便重试，并记入 `<数据目录>/setup/alarms.json` 经 `aigit setup status --json` 汇总进 `aigit status` 的警报。`aigit setup --remove` 撤掉登记并清理警报。
+- **新工作目录自动接入**：非裸仓库含 `agent` 时，`aigit setup` 把自己登记到 `aigit.onEvent` 和 `aigit.status`。之后每次 `aigit connect` 新建或首次接上已有工作目录、内核发出 `dir_connected` 事件时，`aigit-setup on-event` 按本仓库的 `aigit-setup.*` 配置给该目录装上项目级宿主 hook（若宿主已装在用户全局则跳过）。失败不挡 `aigit connect`，按 `on-event` 规矩返回非 0 以便重试，并记入 `<数据目录>/setup/alarms.json` 经 `aigit setup status --json` 汇总进 `aigit status` 的警报。`aigit setup --remove` 撤掉登记并清理警报。
 - **已有工作目录补装与检查**：`aigit setup` 重跑时，对当前工作目录和 `aigit dirs --json` 列出的每个本机目录逐个补装项目级 hook（已装好跳过）；`--check` 也逐个目录检查，缺少或版本漂移的目录全部列出并退出 1；`--remove` 同步清理所有本机目录里的项目级 hook。
 - **忽略未跟踪目录**：项目级安装时，把 `.claude/`、`.agents/` 写入 `$(git rev-parse --git-common-dir)/info/exclude`（所有工作目录共用，不改仓库里的 `.gitignore`），用 `# aigit-setup start` / `# aigit-setup end` 注释行标出；已在 `info/exclude` 或已被 git 跟踪的条目不动。`--remove` 只撤掉标记块内自己加的行。
 

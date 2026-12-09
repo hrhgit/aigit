@@ -3,7 +3,7 @@
 //! remote/container filesystem).
 use super::WorkDir;
 use super::finalize::FinalizeOutcome;
-use super::snapshot::INDEX;
+use super::snapshot::{INDEX, SnapshotScope};
 use super::state::{Following, Merging, recorded_branch_matches};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
@@ -51,13 +51,14 @@ impl WorkDir {
         self.ensure_worktree()?;
         let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
         let lost = self.ignored_in_the_way(&run.from, &run.to, &index)?;
+        let run_main = run.main.clone();
         if !lost.is_empty() {
             let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
             let msg = format!(
                 "没有运行 {KEY}：有被 git 忽略的文件挡着主干的新文件（{}）。把它们挪走或者删掉后再试",
                 named.join("、")
             );
-            self.state.catch_up_error = Some(msg);
+            self.state.catch_up_error.set(msg, run_main);
             self.save()?;
             return Ok(FollowOutcome::Blocked);
         }
@@ -94,7 +95,7 @@ impl WorkDir {
                 Some(why) => format!("{KEY} 没有把主干并进这个目录：{why}"),
                 None => format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上"),
             };
-            self.state.catch_up_error = Some(msg);
+            self.state.catch_up_error.set(msg, run_main);
             self.save()?;
         }
         Ok(outcome)
@@ -135,8 +136,11 @@ impl WorkDir {
             return Ok(FollowOutcome::Aborted);
         }
         let now = match named {
-            Some(paths) => self.snapshot_named(paths)?,
-            None => self.snapshot()?,
+            Some(paths) => {
+                self.snapshot_scope(store, SnapshotScope::Named(paths))?
+                    .tree
+            }
+            None => self.snapshot(store)?,
         };
         let paths: HashSet<String> = store
             .changed_paths(&run.from, &run.to)?

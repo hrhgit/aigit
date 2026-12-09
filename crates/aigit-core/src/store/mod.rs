@@ -2,17 +2,20 @@
 //!
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
+mod compat;
 mod db;
 mod origins;
 mod reconcile;
 mod schema;
 
+pub use compat::{DIR_META_MIGRATED, LegacyOrigin};
 pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
-pub use origins::{LegacyOrigin, LocalOrigin};
+pub use origins::LocalOrigin;
 
 pub(crate) use db::{
-    column, event, fnv, fnv_more, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
+    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
+pub(crate) use origins::origin_json;
 pub(crate) use reconcile::landed_candidate;
 pub(crate) use schema::schema_mark;
 use schema::{FORMAT, connect, ensure_schema};
@@ -45,6 +48,10 @@ pub struct Store {
     pub(crate) rules_checked: RefCell<Option<String>>,
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
+    /// The `refs/aigit/main` commit this process has already reconciled (with
+    /// clean conflict refresh and no deferred dropped check). Cleared when main
+    /// moves or `clear_reconcile_cache()` is called.
+    reconciled_main: RefCell<Option<String>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror.rs` there).
@@ -136,8 +143,15 @@ impl Store {
             hand_out_pending: Cell::default(),
             rules_checked: RefCell::default(),
             machine_id: OnceCell::new(),
+            reconciled_main: RefCell::default(),
             main_branch,
         }
+    }
+
+    /// Forget which main commit this process already reconciled (for long-lived
+    /// callers such as `aigit request --stream` between requests).
+    pub fn clear_reconcile_cache(&self) {
+        self.reconciled_main.borrow_mut().take();
     }
 
     pub fn open(common: &Path) -> Result<Store> {

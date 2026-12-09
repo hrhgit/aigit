@@ -1,34 +1,109 @@
-//! The private index (`aigit-index`), full/path-scoped/named snapshots, and base lookup.
+//! Unified worktree snapshot entry point (`snapshot_scope`), atomic temporary
+//! private index (`TempIndex`), and newly-ignored cleanup (W14).
 use super::WorkDir;
-use super::paths::has_markers;
 use super::state::STATE;
-use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{MAIN, Store, failpoint};
+use aigit_core::error::{Result, err};
+use aigit_core::store::{Store, failpoint};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) const INDEX: &str = "aigit-index";
 
-/// Start our own index as a copy of git's, to inherit what it knows about
-/// unchanged files so they are not all read again. From then on our index is
-/// kept and only git writes it.
-///
-/// The copy must carry the time of the original. Git compares file times by
-/// the second; a file changed within the second its index was written, without
-/// changing size, is told apart only because the index is no newer than the
-/// file. A copy with a fresh time would hide exactly those edits.
-fn seed_index(real: &Path, index: &Path) {
-    let copy = || -> std::io::Result<()> {
-        let modified = fs::metadata(real)?.modified()?;
-        let tmp = index.with_extension("tmp");
-        fs::copy(real, &tmp)?;
-        let copied = File::options().write(true).open(&tmp)?;
-        copied.set_modified(modified)?;
-        fs::rename(&tmp, index)
-    };
-    if copy().is_err() {
-        let _ = fs::remove_file(index); // without it git reads every file once: slower, never wrong
+/// What a snapshot scans.
+pub(super) enum SnapshotScope<'a> {
+    /// Full worktree scan (`sync`, `abandon`, `publish` without `--path`).
+    Full,
+    /// User-supplied `--path` arguments (`publish --path ...`).
+    UserPaths {
+        paths: &'a [PathBuf],
+        current_dir: &'a Path,
+        base: &'a str,
+        head: &'a str,
+    },
+    /// Known repo-relative paths written by `followCommand` (`follow.rs`).
+    Named(&'a [String]),
+}
+
+/// Result of `WorkDir::snapshot_scope`.
+pub(super) struct Snapshot {
+    pub tree: String,
+    pub mode: &'static str,
+}
+
+/// Copy `src` to `dst` preserving its modification timestamp so git's
+/// second-granularity racy-git stat check remains accurate.
+fn copy_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let modified = fs::metadata(src)?.modified()?;
+    fs::copy(src, dst)?;
+    let copied = File::options().write(true).open(dst)?;
+    copied.set_modified(modified)
+}
+
+/// Scoped temporary private index (`aigit-index.tmp.<pid>`).
+/// Atomically renames onto `aigit-index` only after the snapshot succeeds and
+/// the worktree is verified live; cleans itself up on drop otherwise so no
+/// half-written or mid-unmount index is ever left behind.
+struct TempIndex {
+    final_path: PathBuf,
+    tmp_path: PathBuf,
+    committed: bool,
+}
+
+impl TempIndex {
+    fn prepare(gitdir: &Path) -> Self {
+        let final_path = gitdir.join(INDEX);
+        let tmp_path = gitdir.join(format!("{INDEX}.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(format!("{}.lock", tmp_path.display()));
+        let _ = fs::remove_file(gitdir.join(format!("{INDEX}.lock")));
+        let seed = if final_path.is_file() {
+            final_path.as_path()
+        } else {
+            &gitdir.join("index")
+        };
+        if seed.is_file() && copy_preserving_mtime(seed, &tmp_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Self {
+            final_path,
+            tmp_path,
+            committed: false,
+        }
+    }
+
+    fn path_str(&self) -> String {
+        self.tmp_path.to_string_lossy().into_owned()
+    }
+
+    fn commit(mut self) -> Result<()> {
+        fs::rename(&self.tmp_path, &self.final_path)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(format!("{}.lock", self.tmp_path.display()));
+        }
+    }
+}
+
+/// Run `op`; if it fails and the worktree vanished mid-command, report
+/// `worktree_missing` instead of a generic git error.
+fn check_wt_on_err<T>(wd: &WorkDir, res: Result<T>) -> Result<T> {
+    match res {
+        Ok(v) => {
+            wd.ensure_worktree()?;
+            Ok(v)
+        }
+        Err(e) => {
+            wd.ensure_worktree()?;
+            Err(e)
+        }
     }
 }
 
@@ -40,100 +115,197 @@ impl WorkDir {
         Ok(())
     }
 
-    /// If the worktree vanished while `git add` was scanning it, drop `aigit-index`
-    /// so bogus deletions recorded mid-unmount never persist once the worktree returns.
-    fn verify_worktree_after_add(&self) -> Result<()> {
-        if let Err(e) = self.ensure_worktree() {
-            let _ = fs::remove_file(self.gitdir.join(INDEX));
-            return Err(e);
+    fn index_trusted(&self, base: &str, head: &str) -> bool {
+        let Some(trust) = self.state.index.get() else {
+            return false;
+        };
+        self.state.change.is_some()
+            && self.state.last_version.is_some()
+            && self.state.last_tree.as_deref() == Some(trust.tree.as_str())
+            && self.state.last_base.as_deref() == Some(base)
+            && trust.head == head
+            && trust.base == base
+            && self.gitdir.join(INDEX).is_file()
+    }
+
+    /// Reject `--path` arguments that point directly to an entire git-ignored
+    /// directory instead of silently falling back to a full scan (W14 #2).
+    fn reject_ignored_dirs(&self, specs: &[(Vec<u8>, PathBuf)]) -> Result<()> {
+        let dir_specs: Vec<&[u8]> = specs
+            .iter()
+            .filter(|(bytes, rel)| {
+                bytes.as_slice() != b"."
+                    && fs::symlink_metadata(self.root.join(rel))
+                        .is_ok_and(|m| m.file_type().is_dir())
+            })
+            .map(|(bytes, _)| bytes.as_slice())
+            .collect();
+        if dir_specs.is_empty() {
+            return Ok(());
+        }
+        let mut input = Vec::new();
+        for spec in &dir_specs {
+            input.extend_from_slice(spec);
+            input.push(0);
+        }
+        let out = self
+            .git
+            .exec_input(&["check-ignore", "-z", "--stdin"], &[], Some(&input))?;
+        self.ensure_worktree()?;
+        if out.code == 0 && !out.stdout.is_empty() {
+            let first = out.stdout.split('\0').find(|s| !s.is_empty()).unwrap_or("");
+            return err("path", format!("路径指向被 git 忽略的目录：{first}"));
         }
         Ok(())
     }
 
-    fn private_index(&self) -> Result<String> {
-        let index = self.gitdir.join(INDEX);
-        let _ = fs::remove_file(self.gitdir.join(format!("{INDEX}.lock")));
-        if !index.is_file() {
-            seed_index(&self.gitdir.join("index"), &index);
+    /// Single snapshot entry point for full scans, `--path` scans, and
+    /// `followCommand` named-path verification (W14).
+    pub(super) fn snapshot_scope(
+        &mut self,
+        store: &Store,
+        scope: SnapshotScope<'_>,
+    ) -> Result<Snapshot> {
+        self.ensure_worktree()?;
+        match scope {
+            SnapshotScope::Full => {
+                let tree = self
+                    .run_snapshot(None, Some("publish_full_index"))?
+                    .unwrap();
+                Ok(Snapshot { tree, mode: "full" })
+            }
+            SnapshotScope::Named(paths) => {
+                let raw: Vec<Vec<u8>> = paths.iter().map(|p| p.as_bytes().to_vec()).collect();
+                if let Some(tree) = self.run_snapshot(Some(&raw), None)? {
+                    return Ok(Snapshot {
+                        tree,
+                        mode: "paths",
+                    });
+                }
+                let tree = self.run_snapshot(None, None)?.unwrap();
+                Ok(Snapshot { tree, mode: "full" })
+            }
+            SnapshotScope::UserPaths {
+                paths,
+                current_dir,
+                base,
+                head,
+            } => {
+                let specs = self.pathspecs(store, paths, current_dir)?;
+                self.reject_ignored_dirs(&specs)?;
+                let rules = [".gitignore", ".gitattributes"];
+                let touches_rules = specs.iter().any(|(_, rel)| {
+                    rel.components().any(|part| {
+                        matches!(part, Component::Normal(name)
+                            if rules.iter().any(|r| name.eq_ignore_ascii_case(r)))
+                    })
+                });
+                if !touches_rules && self.index_trusted(base, head) {
+                    let raw: Vec<Vec<u8>> = specs.into_iter().map(|(b, _)| b).collect();
+                    if let Some(tree) =
+                        self.run_snapshot(Some(&raw), Some("publish_paths_index"))?
+                    {
+                        return Ok(Snapshot {
+                            tree,
+                            mode: "paths",
+                        });
+                    }
+                }
+                let tree = self
+                    .run_snapshot(None, Some("publish_full_index"))?
+                    .unwrap();
+                Ok(Snapshot { tree, mode: "full" })
+            }
         }
-        Ok(index.to_string_lossy().into_owned())
     }
 
-    /// Use named paths only when the private index still describes the last
-    /// version this directory recorded on the same base and HEAD.
-    pub(super) fn snapshot_paths(
-        &mut self,
-        paths: &[PathBuf],
-        current_dir: &Path,
-        base: &str,
-        head: &str,
-    ) -> Result<Option<String>> {
-        self.ensure_worktree()?;
-        let paths = self.pathspecs(paths, current_dir)?;
-        let rules = [".gitignore", ".gitattributes"];
-        let says_how = |part: Component| {
-            let name = part.as_os_str();
-            rules.iter().any(|r| name.eq_ignore_ascii_case(r))
-        };
-        if paths.iter().any(|(_, at)| at.components().any(says_how)) {
-            return Ok(None);
-        }
-        let Some(trust) = self.state.index.get() else {
-            return Ok(None);
-        };
-        if self.state.change.is_none()
-            || self.state.last_version.is_none()
-            || self.state.last_tree.as_deref() != Some(trust.tree.as_str())
-            || self.state.last_base.as_deref() != Some(base)
-            || trust.head != head
-            || trust.base != base
-        {
-            return Ok(None);
-        }
+    /// Convenience wrapper for full worktree snapshot.
+    pub(super) fn snapshot(&mut self, store: &Store) -> Result<String> {
+        Ok(self.snapshot_scope(store, SnapshotScope::Full)?.tree)
+    }
 
-        if !self.gitdir.join(INDEX).is_file() {
-            return Ok(None);
-        }
-        let dir_specs: Vec<Vec<u8>> = paths
-            .iter()
-            .filter(|(bytes, rel)| {
-                bytes == b"."
-                    || fs::symlink_metadata(self.root.join(rel))
-                        .is_ok_and(|m| m.file_type().is_dir())
-            })
-            .map(|(bytes, _)| bytes.clone())
-            .collect();
-        let index = self.private_index()?;
+    /// Execute one atomic snapshot pass into a `TempIndex`.
+    /// Returns `Ok(None)` only when a scoped `git add -A` exited non-zero on a
+    /// live worktree so the caller may fall back to a full scan.
+    fn run_snapshot(
+        &mut self,
+        scoped: Option<&[Vec<u8>]>,
+        fp: Option<&str>,
+    ) -> Result<Option<String>> {
         self.clear_index_snapshot()?;
-        // Each path as git spells it, and a NUL after it.
-        let input: Vec<u8> = paths
-            .into_iter()
-            .flat_map(|(path, _)| path.into_iter().chain([0]))
-            .collect();
+        let tmp = TempIndex::prepare(&self.gitdir);
+        let index = tmp.path_str();
         let env = [("GIT_INDEX_FILE", index.as_str())];
-        let add = [
-            "--literal-pathspecs",
-            "add",
-            "-A",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
-        let out = self.git.exec_input(&add, &env, Some(&input))?;
-        self.verify_worktree_after_add()?;
-        if out.code != 0 {
-            return Ok(None);
+        match scoped {
+            None => {
+                check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
+                check_wt_on_err(self, self.drop_newly_ignored(&index, None))?;
+            }
+            Some(specs) => {
+                let input: Vec<u8> = specs
+                    .iter()
+                    .flat_map(|p| p.iter().copied().chain([0]))
+                    .collect();
+                let add = [
+                    "--literal-pathspecs",
+                    "add",
+                    "-A",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ];
+                let out = check_wt_on_err(self, self.git.exec_input(&add, &env, Some(&input)))?;
+                if out.code != 0 {
+                    return Ok(None);
+                }
+                check_wt_on_err(self, self.drop_newly_ignored_scoped(&index, specs))?;
+            }
         }
-        // Directory pathspecs (including `.`) may contain a new/edited `.gitignore`
-        // (even one that is itself ignored), or follow changes in a parent `.gitignore`,
-        // `.git/info/exclude`, `core.excludesFile`, or `git rm --cached`: prune newly
-        // ignored cached entries under those directories before writing the tree.
-        // Pure file pathspecs skip this and start no extra git process.
-        if !dir_specs.is_empty() {
-            self.drop_newly_ignored(&index, Some(&dir_specs))?;
-            self.verify_worktree_after_add()?;
+        let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
+        tmp.commit()?;
+        if let Some(name) = fp {
+            failpoint(name);
         }
-        failpoint("publish_paths_index");
-        Ok(Some(self.git.write_tree(&index)?))
+        Ok(Some(tree))
+    }
+
+    /// Prune newly ignored cached entries for scoped paths (both directories
+    /// and single files, fixing W14 #1). Non-directory UTF-8 files that are
+    /// tracked in `HEAD` cannot be dropped by `drop_newly_ignored` and are
+    /// filtered out in-process so tracked single-file `publish --path` starts
+    /// zero extra git subprocesses.
+    fn drop_newly_ignored_scoped(&self, index: &str, specs: &[Vec<u8>]) -> Result<()> {
+        let touches_rules = specs.iter().any(|s| {
+            let base = s.rsplit(|&b| b == b'/').next().unwrap_or(s);
+            base.eq_ignore_ascii_case(b".gitignore") || base.eq_ignore_ascii_case(b".gitattributes")
+        });
+        if specs.iter().any(|s| s.as_slice() == b".") || touches_rules {
+            return self.drop_newly_ignored(index, None);
+        }
+        let mut must_check: Vec<Vec<u8>> = Vec::new();
+        let mut utf8_files: Vec<&str> = Vec::new();
+        for spec in specs {
+            let Ok(s) = std::str::from_utf8(spec) else {
+                must_check.push(spec.clone());
+                continue;
+            };
+            if fs::symlink_metadata(self.root.join(s)).is_ok_and(|m| m.file_type().is_dir()) {
+                must_check.push(spec.clone());
+            } else {
+                utf8_files.push(s);
+            }
+        }
+        if !utf8_files.is_empty() {
+            let in_head = self.head_paths_present(&utf8_files)?;
+            for file in utf8_files {
+                if !in_head.contains(file) {
+                    must_check.push(file.as_bytes().to_vec());
+                }
+            }
+        }
+        if must_check.is_empty() {
+            return Ok(());
+        }
+        self.drop_newly_ignored(index, Some(&must_check))
     }
 
     pub(super) fn remember_index_snapshot(
@@ -152,10 +324,6 @@ impl WorkDir {
         Ok(())
     }
 
-    /// Paths cached in the index given by `env` (or git's real index when empty)
-    /// that match standard ignore rules (`.gitignore`, `.git/info/exclude`, etc.).
-    /// Kept as raw bytes so non-UTF-8 untracked entries can still be cleaned up
-    /// after being ignored instead of deadlocking.
     fn cached_ignored(
         &self,
         env: &[(&str, &str)],
@@ -210,8 +378,6 @@ impl WorkDir {
         Ok(paths)
     }
 
-    /// Which of `candidates` exist in `HEAD`, or empty when `HEAD` has no
-    /// commits yet. Checks only `candidates` instead of walking the whole tree.
     fn head_paths_present(&self, candidates: &[&str]) -> Result<BTreeSet<String>> {
         let head = match self.head() {
             Ok(head) => head,
@@ -221,8 +387,6 @@ impl WorkDir {
         self.git.tree_paths_present(&head, candidates)
     }
 
-    /// Raw-byte paths present in `HEAD`, used only when a non-UTF-8 ignored
-    /// candidate is not in git's real index.
     fn head_raw_paths_present(&self) -> Result<BTreeSet<Vec<u8>>> {
         let head = match self.head() {
             Ok(head) => head,
@@ -243,18 +407,14 @@ impl WorkDir {
             .collect())
     }
 
-    /// Drop paths from the private index that now match ignore rules (e.g.
-    /// added to `.gitignore` or `git rm --cached`), unless still tracked in
-    /// `HEAD` or the user's real index (`git add -f`). When `scope` is `Some`,
-    /// checks only cached entries under those directories.
+    /// Drop paths from the private index that now match ignore rules, unless
+    /// still tracked in `HEAD` or the user's real index (`git add -f`).
     fn drop_newly_ignored(&self, index: &str, scope: Option<&[Vec<u8>]>) -> Result<()> {
         let env = [("GIT_INDEX_FILE", index)];
         let ignored = self.cached_ignored(&env, scope)?;
         if ignored.is_empty() {
             return Ok(());
         }
-        // Check `HEAD` first (in-process `gix`, zero subprocesses): repositories with
-        // committed UTF-8 files matching `.gitignore` short-circuit without a second `git ls-files`.
         let utf8_all: Vec<&str> = ignored
             .iter()
             .filter_map(|p| std::str::from_utf8(p).ok())
@@ -301,77 +461,5 @@ impl WorkDir {
             );
         }
         Ok(())
-    }
-
-    /// Everything in the directory as a tree: committed or not, staged or not,
-    /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
-    pub(super) fn snapshot(&mut self) -> Result<String> {
-        self.ensure_worktree()?;
-        self.clear_index_snapshot()?;
-        let index = self.private_index()?;
-        let env = [("GIT_INDEX_FILE", index.as_str())];
-        let added = self.git.run_env(&["add", "-A"], &env, None);
-        self.verify_worktree_after_add()?;
-        added?;
-        self.drop_newly_ignored(&index, None)?;
-        self.verify_worktree_after_add()?;
-        failpoint("publish_full_index");
-        self.git.write_tree(&index)
-    }
-
-    /// The same, when only `paths` can have changed since the last one (a
-    /// program from outside was asked to write just these, `follow.rs`):
-    /// only they are read again. A full one if git will not.
-    pub(super) fn snapshot_named(&mut self, paths: &[String]) -> Result<String> {
-        self.ensure_worktree()?;
-        self.clear_index_snapshot()?;
-        let index = self.private_index()?;
-        let env = [("GIT_INDEX_FILE", index.as_str())];
-        let input: Vec<u8> = paths.iter().flat_map(|p| p.bytes().chain([0])).collect();
-        let add = [
-            "--literal-pathspecs",
-            "add",
-            "-A",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ];
-        let out = self.git.exec_input(&add, &env, Some(&input))?;
-        self.verify_worktree_after_add()?;
-        if out.code != 0 {
-            return self.snapshot();
-        }
-        self.git.write_tree(&index)
-    }
-
-    /// The commit on main that the files are based on.
-    pub(super) fn base(&mut self, store: &Store) -> Result<String> {
-        let head = self.head()?;
-        if let Some(m) = &self.state.merging {
-            if store.git.is_ancestor(&m.head, &head)? {
-                return Ok(m.main.clone());
-            }
-            if matches!(
-                super::worktree::locate_at(&self.git, &self.root, &self.gitdir),
-                super::worktree::Location::Live { .. }
-            ) {
-                self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
-                let mut left = vec![];
-                for p in &self.state.unresolved {
-                    if has_markers(&self.root.join(p)).unwrap_or(true) {
-                        left.push(p.clone());
-                    }
-                }
-                self.state.unresolved = left;
-                self.save()?;
-            }
-        }
-        let main = store
-            .git
-            .ref_commit(MAIN)?
-            .ok_or_else(|| Error::new("no_main", "主干不存在"))?;
-        store
-            .git
-            .merge_base(&head, &main)?
-            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))
     }
 }

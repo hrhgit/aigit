@@ -118,7 +118,9 @@ fn validate_name(path: &Path, explicit: Option<&str>) -> Result<String> {
     Ok(name)
 }
 
-/// M11：先核对中心已初始化并取当前主干；若传入 `--commit` 与主干不同，显式拒绝而不静默快进或误开改动。
+/// 核对中心已初始化并解析建目录所用的提交：未传 `--commit` 时取当前主干；
+/// 传入 `--commit` 时直接解析该提交（`aigit connect <目录>` 会按其当前 HEAD 登记，
+/// 不快进、不开改动，后续 `aigit sync` 再按需追平）。
 fn resolve_connect_commit(ctx: &RepoCtx, repo: &Path, commit: Option<&str>) -> Result<String> {
     let said = center::request(repo, &json!({"op": "main"}))?;
     let main = said["main"]
@@ -126,20 +128,10 @@ fn resolve_connect_commit(ctx: &RepoCtx, repo: &Path, commit: Option<&str>) -> R
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .ok_or_else(|| Error::new("no_main", "中心还没有主干提交，请先 aigit init"))?;
-    if let Some(requested) = commit {
-        let resolved = lower::resolve(&ctx.common_dir, requested)?;
-        if resolved != main {
-            return Err(Error::new(
-                "usage",
-                format!(
-                    "cow connect 只能从当前主干提交（{}）建目录，不能用非主干提交 {}（内核尚无不自动合并主干的认领接口，直接 aigit sync 会把祖先快进回主干或对分叉提交误开改动；要从指定提交建工作树请改用 cow init --commit）",
-                    &main[..8.min(main.len())],
-                    &resolved[..8.min(resolved.len())],
-                ),
-            ));
-        }
+    match commit {
+        Some(requested) => lower::resolve(&ctx.common_dir, requested),
+        None => Ok(main),
     }
-    Ok(main)
 }
 
 fn connect_inner(ask: &Connect) -> std::result::Result<Value, SetupFailure> {
@@ -179,7 +171,8 @@ fn connect_inner(ask: &Connect) -> std::result::Result<Value, SetupFailure> {
         "lower_ms": done.lower_ms,
         "mount_ms": done.mount_ms,
         "index_ms": done.index_ms,
-        "sync_ms": done.sync_ms,
+        "connect_ms": done.connect_ms,
+        "sync_ms": done.connect_ms,
         "ms": done.total_ms,
     }))
 }

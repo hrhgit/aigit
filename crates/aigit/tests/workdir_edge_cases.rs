@@ -260,10 +260,12 @@ fn legacy_dir_meta_migrates_into_origins_and_clears_meta() {
         .trim()
         .to_string();
 
-    // Simulate an old center: clear `origins` and insert both legacy `meta["dir:*"]` formats
-    // plus an orphan row for a nonexistent change.
+    // Simulate an old center: clear `origins` and `dir_meta_migrated` and insert both
+    // legacy `meta["dir:*"]` formats plus an orphan row for a nonexistent change.
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
     db.execute("DELETE FROM origins", []).unwrap();
+    db.execute("DELETE FROM meta WHERE key='dir_meta_migrated'", [])
+        .unwrap();
     db.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         rusqlite::params![

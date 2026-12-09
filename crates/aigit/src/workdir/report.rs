@@ -1,29 +1,43 @@
 //! Reporting work-directory state for `aigit status`, `sync`, `land`, and `publish`.
+//!
+//! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
+//! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
 use super::{Outcome, WorkDir, ask, items};
-use crate::{githook, mirror, notes, plugin_status};
+use crate::{compat, githook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
+use aigit_core::git::trailers;
 use aigit_core::overdue;
 use aigit_core::store::{Store, test_pause};
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// How `report_with` reads events and updates local one-shot state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportMode {
+    /// `aigit status`: strictly read-only on `aigit-work.json`.
+    Status,
+    /// `aigit publish`: persists dirty local state; reads only already-flushed events.
+    Publish,
+    /// `aigit sync` / `aigit land`: advances cursor, clears `caught_up_from` & `catch_up_error`, consumes `last_landed`.
+    Sync,
+}
 
 /// `aigit status [--no-plugins]`: gather workdir, mirror, hook, notes, overdue
 /// queue alarms, and (after releasing the workdir lock) plugin status reports.
 pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Value> {
     let (mut r, wd_root) = {
         let mut wd = WorkDir::open(store, dir)?;
-        let mut r = report_with(store, &mut wd, Outcome::default(), false, false)?;
-        r["mirror"] = mirror::state(store)?;
+        let mut r = report_with(store, &mut wd, Outcome::default(), ReportMode::Status)?;
+        let main = r["main"].as_str().map(str::to_string);
+        r["mirror"] = mirror::state_at(store, main.as_deref())?;
         if let Some(hook) = githook::status(store, &wd.root)? {
             r["main_hook"] = hook;
         }
         (r, wd.root.clone())
     };
-    // Only words for people: not being able to read them fails nothing.
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
         notes::on_main(store, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
-    // Requests in line too long, as they are now (`overdue.rs`).
     let limits = overdue::Limits::of(store);
     r["queue_alarms"] = json!(overdue::alarms(store, limits)?);
     // Release the workdir lock before invoking plugins so any plugin
@@ -36,58 +50,92 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
     Ok(r)
 }
 
-struct OneShotNotes {
+struct ReportNotes {
     caught_up_from: Option<String>,
     catch_up_error: Option<String>,
     last_landed: Value,
-    dirty: bool,
 }
 
-fn take_one_shot_notes(
+fn compute_notes(
     wd: &mut WorkDir,
     has_change: bool,
+    main: &str,
     at_main: bool,
-    read: bool,
-    on_disk: bool,
-) -> OneShotNotes {
-    // Said by every report until one that reads (`sync`, `land`) has said it.
-    let caught_up_from = wd.state.caught_up_from.clone();
-    let mut dirty = read && caught_up_from.is_some();
-    if dirty {
-        wd.state.caught_up_from = None;
-    }
-    if (read || (at_main && wd.state.merging.is_none())) && wd.state.catch_up_error.take().is_some()
-    {
-        dirty = true;
-    }
-    let catch_up_error = wd.state.catch_up_error.clone();
-    let last_landed = if has_change {
-        if wd.state.last_landed.take().is_some() {
-            dirty = true;
+    mode: ReportMode,
+) -> ReportNotes {
+    let merging = wd.state.merging.is_some();
+    match mode {
+        ReportMode::Status => ReportNotes {
+            caught_up_from: wd.state.caught_up_from.clone(),
+            catch_up_error: wd
+                .state
+                .catch_up_error
+                .visible(main, at_main, merging)
+                .map(str::to_string),
+            last_landed: if has_change {
+                Value::Null
+            } else {
+                json!(wd.state.last_landed)
+            },
+        },
+        ReportMode::Publish => {
+            if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
+                && wd.state.catch_up_error.clear()
+            {
+                wd.state_dirty.set(true);
+            }
+            let last_landed = if has_change {
+                if wd.state.last_landed.take().is_some() {
+                    wd.state_dirty.set(true);
+                }
+                Value::Null
+            } else {
+                // No-op background `publish` (no edits, no new change) leaves
+                // `last_landed` intact until `sync`/`land` or a new change replaces it.
+                json!(wd.state.last_landed)
+            };
+            ReportNotes {
+                caught_up_from: wd.state.caught_up_from.clone(),
+                catch_up_error: wd
+                    .state
+                    .catch_up_error
+                    .visible(main, at_main, merging)
+                    .map(str::to_string),
+                last_landed,
+            }
         }
-        Value::Null
-    } else if !on_disk {
-        let taken = wd.state.last_landed.take();
-        if taken.is_some() {
-            dirty = true;
+        ReportMode::Sync => {
+            let caught_up_from = wd.state.caught_up_from.take();
+            if caught_up_from.is_some() {
+                wd.state_dirty.set(true);
+            }
+            if wd.state.catch_up_error.clear() {
+                wd.state_dirty.set(true);
+            }
+            let last_landed = if has_change {
+                if wd.state.last_landed.take().is_some() {
+                    wd.state_dirty.set(true);
+                }
+                Value::Null
+            } else {
+                let taken = wd.state.last_landed.take();
+                if taken.is_some() {
+                    wd.state_dirty.set(true);
+                }
+                json!(taken)
+            };
+            ReportNotes {
+                caught_up_from,
+                catch_up_error: None,
+                last_landed,
+            }
         }
-        json!(taken)
-    } else {
-        json!(wd.state.last_landed)
-    };
-    OneShotNotes {
-        caught_up_from,
-        catch_up_error,
-        last_landed,
-        dirty,
     }
 }
 
 /// Whether a `rejected` event should still be shown for a change whose status
 /// is `status`: only when the change's latest landing request (`last_entry`)
-/// is itself `rejected` (and matches this event's entry when known), never by
-/// scanning a bounded event window. Non-`land` (`revert`/`rollback`)
-/// rejections are kept.
+/// is itself `rejected` (and matches this event's entry when known).
 pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
     if matches!(event["data"]["kind"].as_str(), Some("revert" | "rollback")) {
         return true;
@@ -107,21 +155,16 @@ pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
     }
 }
 
-/// The change and its events after this directory's place, from one
-/// kernel read (`status` with `events`: one snapshot, so the two never
-/// disagree). Only `sync` and `land` (`read`) move the place: the others
-/// (`status`, `publish`) show what is new since without taking it as seen,
-/// and `publish` (`on_disk`) only what is already on the disk, waiting on
-/// none. A landing rejection is shown only while the change's latest landing
-/// request (`last_entry`) is still `rejected` (`show_rejection`).
+/// The change and its events after this directory's cursor, from one kernel
+/// `op:"status"` read. Only `ReportMode::Sync` advances the cursor.
 fn change_report(
     store: &Store,
     wd: &mut WorkDir,
     change: &str,
-    read: bool,
-    on_disk: bool,
+    mode: ReportMode,
 ) -> Result<(Value, Vec<Value>)> {
     let since = wd.state.cursor;
+    let on_disk = mode == ReportMode::Publish;
     let req = json!({
         "op": "status", "change": change,
         "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
@@ -130,8 +173,12 @@ fn change_report(
     let events = match status.as_object_mut() {
         Some(map) => {
             let next = map.remove("next").and_then(|n| n.as_i64());
-            if read && let Some(next) = next {
-                wd.state.cursor = next.max(since);
+            if mode == ReportMode::Sync
+                && let Some(next) = next
+                && next > since
+            {
+                wd.state.cursor = next;
+                wd.state_dirty.set(true);
             }
             map.remove("events").unwrap_or_default()
         }
@@ -144,81 +191,113 @@ fn change_report(
     Ok((status, news))
 }
 
-/// What the directory and its change look like now.
-/// `read`: advance the event cursor and clear `caught_up_from` (`sync`/`land`).
-/// `on_disk`: read only already-flushed events without fsync (`publish`).
-/// Neither (`status`): reads only; the directory is let go before the center
-/// is asked, so making the numbers it hands out durable holds nobody up.
+/// If `head` is an `Aigit-Catch-Up` merge commit, compute the newest own commit
+/// and total count of own commits on the first-parent line above `main`
+/// (computed on the fly from trailer + `HEAD^1`, never persisted).
+fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value> {
+    if head == main {
+        return Ok(Value::Null);
+    }
+    let info = store.git.commit_info(head)?;
+    if info.parents.len() < 2 || info.trailers(aigit_core::trailers::CATCH_UP).is_empty() {
+        return Ok(Value::Null);
+    }
+    let commits = store.git.log_first_parent(Some(main), head)?;
+    let own: Vec<&str> = commits
+        .iter()
+        .filter(|c| trailers(&c.message, aigit_core::trailers::CATCH_UP).is_empty())
+        .map(|c| c.id.as_str())
+        .collect();
+    let Some(first) = own.last().copied() else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({
+        "first": first,
+        "count": own.len(),
+    }))
+}
+
+/// Build the unified work report for `status`, `publish`, `sync`, and `land`.
 pub(super) fn report_with(
     store: &Store,
     wd: &mut WorkDir,
     out: Outcome,
-    read: bool,
-    on_disk: bool,
+    mode: ReportMode,
 ) -> Result<Value> {
     test_pause("report");
-    let main = store.reconcile()?;
-    let base = wd.base(store)?;
     let change = wd
         .state
         .change
         .clone()
         .or(out.closed.as_ref().map(|c| c.0.clone()));
-    let notes = take_one_shot_notes(wd, change.is_some(), base == main, read, on_disk);
-    if notes.dirty {
-        wd.save()?;
-    }
-    if !read && !on_disk {
+    if mode == ReportMode::Status {
         wd.let_go();
     }
-    let (status, events) = match &change {
+    let (status, events, main, machine, merge_rules) = match &change {
         Some(change) => {
-            let cursor = wd.state.cursor;
-            let (st, ev) = change_report(store, wd, change, read, on_disk)?;
-            if wd.state.cursor != cursor {
-                wd.save()?;
-            }
-            (st, ev)
+            let (st, ev) = change_report(store, wd, change, mode)?;
+            let main = match st["main"].as_str() {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => store.reconcile()?,
+            };
+            let machine = match st["machine"].as_str() {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => store.machine_id()?,
+            };
+            let merge_rules = match st["merge_rules"].as_str() {
+                Some(m) if !m.is_empty() => m.to_string(),
+                _ => store.merge_rules_fingerprint()?,
+            };
+            (st, ev, main, machine, merge_rules)
         }
-        None => (Value::Null, vec![]),
+        None => (
+            Value::Null,
+            vec![],
+            store.reconcile()?,
+            store.machine_id()?,
+            store.merge_rules_fingerprint()?,
+        ),
     };
-    // Landings main was put back from with git that this directory took in
-    // (HEAD, or a main it is part way through taking in): its next landing
-    // brings them back.
+    let base = wd.base_against(store, &main)?;
+    let notes = compute_notes(wd, change.is_some(), &main, base == main, mode);
+    if mode != ReportMode::Status {
+        wd.save_if_dirty()?;
+    }
     let (head, branch) = wd.position()?;
     let mut heads = vec![head.clone()];
     heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
     let carried = aigit_core::dropped::carried(store, &heads, &main)?;
-    Ok(json!({
+    let under_catch_up = if mode == ReportMode::Publish {
+        Value::Null
+    } else {
+        commits_under_catch_up(store, &head, &main)?
+    };
+    let mut value = json!({
         "workdir": wd.root.to_string_lossy(),
         "branch": branch,
         "main": main,
-        "machine": store.machine_id()?,
-        "merge_rules": store.merge_rules_fingerprint()?,
+        "machine": machine,
+        "merge_rules": merge_rules,
         "base": base,
-        // The commit HEAD is at: a plugin reads it here instead of asking git.
         "head": head,
         "behind": base != main,
         "merged": out.merged,
         "caught_up_from": notes.caught_up_from,
         "catch_up_error": notes.catch_up_error,
-        // A program asked to bring this main in (`aigit.followCommand`)
-        // that nobody has yet looked at the files after.
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
-        // Main already written into the files (`aigit merge` / interrupted sync),
-        // waiting for HEAD and git's index to finish catching up.
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
         "published": out.published,
         "pending": out.pending,
         "unresolved": wd.state.unresolved,
         "closed": out.closed.map(|c| c.1),
         "last_landed": notes.last_landed,
+        "commits_under_catch_up": under_catch_up,
         "status": status,
         "events": events,
         "carried": carried,
-        // From when the center took a directory off the branch main. It no
-        // longer does; kept for programs that read it. Can go when the
-        // output is next given a new version.
-        "parked": false,
-    }))
+    });
+    if let Some(map) = value.as_object_mut() {
+        compat::add_legacy_report_fields(map);
+    }
+    Ok(value)
 }

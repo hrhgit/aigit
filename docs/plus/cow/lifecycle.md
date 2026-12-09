@@ -10,7 +10,7 @@
 
 ## 2. 统一建目录与统一收场
 
-- **建目录只走一条路**：`cow connect` 与 `cow init` 共用 `cli::setup::setup_cow_worktree`（`SetupMode::{Init, Connect}`）与同一套 `Rollback`。前置校验、硬链接复用前驱下层、bare 仓写 `core.bare = false`、兼容 `worktree.useRelativePaths`、`git worktree add --lock` 一步加锁、零子进程原子写 `config.worktree` 与 `aigit.followCommand = "aigit readfs cow follow"` 全部统一。进入前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP`，工作树建立、`aigit sync`（独立线程排空 stdout/stderr 防管道死锁）与后台守护握手均轮询中断信号（注：`lower::build` 里的 `git ls-tree`/`cat-file --batch` 同步执行，强杀后的 `.tmp-*` 由回滚与 `prune` 清理）。`cow connect --commit` 先核对中心已初始化，非当前主干提交显式报 `usage` 拒绝；追赶主干复用统一换下层规划 `cli::swap::swap_to_commit`。
+- **建目录只走一条路**：`cow connect` 与 `cow init` 共用 `cli::setup::setup_cow_worktree`（`SetupMode::{Init, Connect}`）与同一套 `Rollback`。前置校验、硬链接复用前驱下层、bare 仓写 `core.bare = false`、兼容 `worktree.useRelativePaths`、`git worktree add --lock` 一步加锁、零子进程原子写 `config.worktree` 与 `aigit.followCommand = "aigit readfs cow follow"` 全部统一。进入前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP`，工作树建立、`aigit connect <目录>`（独立线程排空 stdout/stderr 防管道死锁）与后台守护握手均轮询中断信号（注：`lower::build` 里的 `git ls-tree`/`cat-file --batch` 同步执行，强杀后的 `.tmp-*` 由回滚与 `prune` 清理）。`cow connect --commit` 核对中心已初始化后直接按目标提交建目录，再调 `aigit connect <目录>` 登记，支持非主干基线（不快进、不开改动，后续 `aigit sync` 照常追平）。
 - **一个收场函数**：`teardown::teardown(target, How::{Polite, Lazy})` 负责卸载 FUSE、停守护、删 `<layer>/control`、套接字与 `run/ctl`。控制端 `stop`、`Session::unmount`（信号与 `Drop`）、`cow unmount` 全部卸载分支、`Rollback`、`terminate_failed_daemon` 与 `clean` 六条路径全部调它；控制端 `swap` 与 `stop` 共用统一 `control_call`（交接期统一等待 `CONTROL_HANDOFF = 2s`）。
 - **遇忙只有一套规则**：
   - `How::Polite` 遇 `EBUSY` 直接报 `busy`（退出码 125）并列出 `data.holders`，保持挂载与守护存活、绝不降成懒卸载，也不做空 `holders` 5×40ms 重试。`holders.rs` 按挂载 `st_dev` 认占用者并反解 `/proc/<pid>/maps` 八进制转义；若 `EBUSY` 而读不到任何占用者，明确提示“可能有读不到的进程（别的用户或权限限制）”。

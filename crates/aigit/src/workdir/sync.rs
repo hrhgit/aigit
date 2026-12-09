@@ -1,7 +1,7 @@
 //! Work-directory commands: `sync`, `new`, `close`, and `abandon`.
+use super::adopt::Adopt;
 use super::done::reached_main;
-use super::publish::Adopt;
-use super::report::report_with;
+use super::report::{ReportMode, report_with};
 use super::snapshot::INDEX;
 use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
@@ -26,7 +26,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
     let mut main = store.reconcile()?;
     // The files are read once. After that, what they contain changes only
     // by what this command itself puts into them, and that it knows.
-    let mut tree = wd.snapshot()?;
+    let mut tree = wd.snapshot(store)?;
     let mut round = 0;
     let base = loop {
         round += 1;
@@ -34,7 +34,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
             return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
         wd.finalize(store, &tree, Who::User)?;
-        let base = wd.base(store)?;
+        let base = wd.base_against(store, &main)?;
         match wd.adopt(store, &tree, &base, markers)? {
             Adopt::No => {}
             Adopt::Conflict(paths) => {
@@ -50,14 +50,14 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
                 continue;
             }
         }
-        // Empty-version guard lives in one place (`WorkDir::publish`).
+        // Empty-version guard and `closed` retry live in one place (`WorkDir::publish`).
         match wd.publish(store, &tree, &base, describe, None) {
             Ok(Some(version)) => {
                 out.published = Some(version);
                 describe = &empty;
             }
             Ok(None) => {}
-            Err(e) if e.code == "stale" || e.code == "closed" => continue,
+            Err(e) if e.code == "stale" => continue,
             Err(e) => return Err(e),
         }
         if base == main {
@@ -95,7 +95,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
     {
         out.closed = Some((ended.change, ended.reason));
     }
-    report_with(store, wd, out, true, false)
+    report_with(store, wd, out, ReportMode::Sync)
 }
 
 /// Ask the center to close `change`, saying why.
@@ -114,9 +114,9 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
     }
     wd.forget();
     wd.state.last_landed = None;
-    wd.state.title = title.map(clean).filter(|t| !t.is_empty());
+    wd.state.next_title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
-    Ok(json!({"closed": old, "title": wd.state.title}))
+    Ok(json!({"closed": old, "title": wd.state.next_title}))
 }
 
 /// `aigit close`: close this directory's change, or any change by id. Files stay as they are.
@@ -152,7 +152,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.settle_follow(store, Who::User)?;
     wd.ensure_worktree()?;
     let main = store.reconcile()?;
-    let tree = wd.snapshot()?;
+    let tree = wd.snapshot(store)?;
     let main_tree = store.git.tree_of(&main)?;
     let (head, branch) = wd.position()?;
     // Guard ignored files before closing the change so a blocked abandon leaves state untouched.
@@ -178,7 +178,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.reset_head_and_index(store, branch.as_deref(), &head, &main)?;
     wd.forget();
     wd.state.last_landed = None;
-    wd.state.catch_up_error = None;
+    wd.state.catch_up_error.clear();
     wd.state.merging = None;
     wd.state.unresolved.clear();
     wd.save()?;

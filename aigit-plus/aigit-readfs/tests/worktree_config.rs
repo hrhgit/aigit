@@ -440,34 +440,53 @@ fn connect_commit_validation_and_large_sync_output_no_deadlock() {
         "not_initialized"
     );
 
-    // 让 aigit 先同步主干到 `c1`，确保 `c0` 确定不是当前主干提交。
+    // 让 aigit 先同步主干到 `c1`，确保 `c0` 不是当前主干提交。
     aigit(&lab, &repo, &["status"]);
     let main_now = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
     assert_eq!(main_now, c1);
+    let mut cleanup = MountCleanup::new(lab.root.clone());
+    // 新版 `aigit connect <已有目录>` 支持非主干基线：不快进、不开改动，后续 `aigit sync` 正常追平。
+    let wt_old = lab.path("wt-old");
     let mut cmd_old = readfs();
     cmd_old
         .current_dir(&repo)
         .args(["cow", "connect"])
-        .arg(lab.path("wt-old"))
+        .arg(&wt_old)
         .args(["--commit", &c0]);
-    assert_eq!(
-        json(&env(&lab, &mut cmd_old).output().unwrap())["error"],
-        "usage"
+    let out_old = env(&lab, &mut cmd_old).output().unwrap();
+    assert!(
+        out_old.status.success(),
+        "cow connect --commit <非主干> 应成功登记：{out_old:?}"
     );
+    let old_json = json(&out_old);
+    cleanup
+        .layers
+        .push(PathBuf::from(old_json["layer"].as_str().unwrap()));
+    assert_eq!(old_json["base"], c0);
+    assert_eq!(git(&lab, &wt_old, &["rev-parse", "HEAD"]), c0);
+    let st_old = aigit(&lab, &wt_old, &["status"]);
+    assert!(
+        st_old["status"].is_null(),
+        "登记已有目录不应开改动：{st_old}"
+    );
+    assert_eq!(st_old["behind"], true, "{st_old}");
+    let synced_old = aigit(&lab, &wt_old, &["sync"]);
+    assert_eq!(synced_old["base"], c1, "{synced_old}");
+    assert_eq!(synced_old["behind"], false, "{synced_old}");
+    assert_eq!(git(&lab, &wt_old, &["rev-parse", "HEAD"]), c1);
 
-    // C9 #3 端到端：`aigit sync --json` 输出 >128 KiB JSON 时不死锁并顺利建目录。
+    // C9 #3 端到端：`aigit connect --json` 输出 >128 KiB JSON 时不死锁并顺利建目录。
     let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
-    let big_wrapper = lab.path("big-sync.sh");
+    let big_wrapper = lab.path("big-connect.sh");
     std::fs::write(
         &big_wrapper,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"sync\" ]; then\n    '{real}' \"$@\" >/dev/null || exit 1\n    pad=$(head -c 131072 /dev/zero | tr '\\0' 'x')\n    printf '{{\"ok\":true,\"base\":\"{main_now}\",\"pad\":\"%s\"}}\\n' \"$pad\"\n    exit 0\n  fi\ndone\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"connect\" ]; then\n    '{real}' \"$@\" >/dev/null || exit 1\n    pad=$(head -c 131072 /dev/zero | tr '\\0' 'x')\n    printf '{{\"ok\":true,\"base\":\"{main_now}\",\"pad\":\"%s\"}}\\n' \"$pad\"\n    exit 0\n  fi\ndone\nexec '{real}' \"$@\"\n",
             real = real_aigit.display(),
         ),
     )
     .unwrap();
     std::fs::set_permissions(&big_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cleanup = MountCleanup::new(lab.root.clone());
     let wt_big = lab.path("wt-big");
     let mut cmd_big = readfs();
     cmd_big

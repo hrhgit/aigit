@@ -13,7 +13,6 @@ mod inside;
 mod landing;
 mod merges;
 mod message;
-mod migrate;
 pub mod names;
 pub mod overdue;
 pub mod platform;

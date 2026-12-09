@@ -174,12 +174,22 @@ impl Store {
     /// of its history is read again: a landing that is no longer in main is no
     /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
+        let cached = self.reconciled_main.borrow().clone();
+        if let Some(cached) = cached {
+            if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
+                return Ok(cached);
+            }
+            self.reconciled_main.borrow_mut().take();
+        }
         let (main, news) = self.record_main()?;
         if news {
             return self.recorded(main);
         }
         self.prune_deferred_dropped(&main)?;
         crate::conflict::catch_up(self); // a refresh that was cut short
+        if self.refresh_errors.borrow().is_empty() && self.meta("dropped_check")?.is_none() {
+            *self.reconciled_main.borrow_mut() = Some(main.clone());
+        }
         Ok(main)
     }
 
@@ -234,6 +244,7 @@ impl Store {
                 return Ok((seen.main, false));
             }
             if self.write(|db| self.record(db, &seen))? {
+                self.reconciled_main.borrow_mut().take();
                 failpoint("after_main");
                 return Ok((seen.main, true));
             }
@@ -250,6 +261,7 @@ impl Store {
             Ok((seen.main, news))
         })?;
         if news {
+            self.reconciled_main.borrow_mut().take();
             failpoint("after_main");
         }
         Ok((main, news))
@@ -264,10 +276,8 @@ impl Store {
         test_pause("main_read");
         let main = match self.git.ref_commit(MAIN)? {
             Some(main) => main,
-            // Start `refs/aigit/main` from `main_branch`: used on `init`, manual
-            // deletion recovery (`not-doing.md`), and transitional compat for
-            // pre-`refs/aigit/main` centers (drop that compat rationale when
-            // `FORMAT` is next raised).
+            // Start `refs/aigit/main` from `main_branch` (on `init` or manual
+            // deletion recovery, `not-doing.md`).
             None => start_main(&self.git, &self.main_branch)?,
         };
         let mut seen = Seen {
@@ -385,6 +395,8 @@ impl Store {
             // The transaction that recorded main already left an all-changes
             // stale note. The refresh only clears it when its results commit.
             self.note_refresh_error(error);
+        } else if self.refresh_errors.borrow().is_empty() && self.meta("dropped_check")?.is_none() {
+            *self.reconciled_main.borrow_mut() = Some(main.clone());
         }
         Ok(main)
     }

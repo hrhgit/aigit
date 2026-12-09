@@ -132,6 +132,12 @@ pub(crate) fn finish_seen(store: &Store, seen: Option<&str>, to: &str, sync_seen
 /// sync or catch-up, or blocked for at least 24 hours). Normal uncommitted edits in the
 /// main checkout have `state: "blocked"`, `dirty: true`, `alarm: false`.
 pub fn state(store: &Store) -> Result<Value> {
+    state_at(store, None)
+}
+
+/// Same as `state`, reusing an already-known `refs/aigit/main` commit when
+/// provided so `status`/`sync`/`publish` stay on a single main snapshot.
+pub fn state_at(store: &Store, known_main: Option<&str>) -> Result<Value> {
     let mut said = json!({
         "branch": store.main_branch,
         "follow": follows(store),
@@ -149,7 +155,10 @@ pub fn state(store: &Store) -> Result<Value> {
         }
         Err(e) => return Err(e),
     };
-    let main = store.git.ref_commit(MAIN)?.unwrap_or_default();
+    let main = match known_main {
+        Some(m) => m.to_string(),
+        None => store.git.ref_commit(MAIN)?.unwrap_or_default(),
+    };
     said["at"] = json!(branch);
     said["state"] = json!("level");
     if main == branch {
@@ -166,12 +175,12 @@ pub fn state(store: &Store) -> Result<Value> {
         said["behind_count"] = json!(count);
     }
     if let Some(note) = note_for(store, &main, &branch) {
-        apply_note_to_state(store, &mut said, &note);
+        apply_note_to_state(store, &main, &mut said, &note);
     }
     Ok(said)
 }
 
-fn apply_note_to_state(store: &Store, said: &mut Value, note: &Value) {
+fn apply_note_to_state(store: &Store, main: &str, said: &mut Value, note: &Value) {
     let kind = note["kind"].as_str().unwrap_or("");
     if !kind.is_empty() {
         said["state"] = json!(kind);
@@ -192,7 +201,7 @@ fn apply_note_to_state(store: &Store, said: &mut Value, note: &Value) {
     let mut failed = note["failed"].as_bool().unwrap_or(!dirty);
     if !failed
         && let Ok(CheckedOut::Live(wt)) = worktree::checked_out(store, &branch_ref(store))
-        && WorkDir::glance_gitdir(&wt.gitdir).is_some_and(|st| st.catch_up_error.is_some())
+        && WorkDir::glance_gitdir(&wt.gitdir).is_some_and(|st| st.catch_up_error.matches_main(main))
     {
         failed = true;
     }

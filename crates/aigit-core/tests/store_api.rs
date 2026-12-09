@@ -240,3 +240,145 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     assert_eq!(shown["landed"][0]["main"], cand.as_str(), "{shown}");
     assert_eq!(shown["landed"][0]["reverted"], r1.as_str(), "{shown}");
 }
+
+#[test]
+fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
+    let repo = Repo::new("reconcile-cache");
+    let _ = repo.commit("base");
+    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+    let m0 = store.reconcile().unwrap();
+    assert_eq!(store.reconcile().unwrap(), m0);
+
+    // Move `refs/aigit/main` externally: cache misses immediately and reconciles to `m1`.
+    let tree = store.git.tree_of(&m0).unwrap();
+    let m1 = store
+        .git
+        .commit_tree(&tree, &[&m0], "next\n", &store.git.ident(), 1_700_000_020)
+        .unwrap();
+    assert!(
+        store
+            .git
+            .update_ref(MAIN, &m1, Some(&m0), None)
+            .unwrap()
+            .is_at_target()
+    );
+    assert_eq!(store.reconcile().unwrap(), m1);
+    assert_eq!(
+        store.meta("last_main").unwrap().as_deref(),
+        Some(m1.as_str())
+    );
+
+    // Explicit invalidation (e.g. `request --stream` between lines) forces fresh check.
+    store.clear_reconcile_cache();
+    assert_eq!(store.reconcile().unwrap(), m1);
+}
+
+#[test]
+fn attached_origins_and_closed_idempotent_publish() {
+    let repo_a = Repo::new("center-a-attached");
+    let _ = repo_a.commit("base");
+    let store_a = Store::init(&repo_a.dir().join(".git"), &repo_a.dir(), Some("main")).unwrap();
+
+    // Publish one change with `dir` in center A, then verify `attached_on`, `attached_to`, `change_state`.
+    let base_a = store_a.reconcile().unwrap();
+    let tree_a = store_a.git.tree_of(&base_a).unwrap();
+    let c1 = "aaaa1111bbbb2222cccc3333dddd4444";
+    let v1 = store_a
+        .git
+        .commit_tree(
+            &tree_a,
+            &[&base_a],
+            &format!("t1\n\nAigit-Change: {c1}\n"),
+            &store_a.git.ident(),
+            1_700_000_030,
+        )
+        .unwrap();
+    let machine_a = store_a.machine_id().unwrap();
+    let dir_obj =
+        json!({"machine": machine_a, "path": "/wt/a", "git_dir": "worktrees/a", "id": "da"});
+    request::handle(
+        &store_a,
+        &json!({"op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
+    )
+    .unwrap();
+    assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("open"));
+    assert_eq!(store_a.attached_to(&machine_a, "da").unwrap(), vec![c1]);
+    assert_eq!(store_a.attached_on(&machine_a).unwrap().len(), 1);
+
+    // Closing detaches; idempotent republish on closed rejects with `closed` and never re-attaches.
+    request::handle(
+        &store_a,
+        &json!({"op": "close", "change": c1, "reason": "done"}),
+    )
+    .unwrap();
+    assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("closed"));
+    assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
+    let err = request::handle(
+        &store_a,
+        &json!({"op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "closed");
+    assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
+}
+
+#[test]
+fn per_center_dir_meta_migration_runs_for_each_center() {
+    let repo_a = Repo::new("center-a-dirmeta");
+    let _ = repo_a.commit("base");
+    let repo_b = Repo::new("center-b-dirmeta");
+    let _ = repo_b.commit("base");
+    let store_a = Store::init(&repo_a.dir().join(".git"), &repo_a.dir(), Some("main")).unwrap();
+    let store_b = Store::init(&repo_b.dir().join(".git"), &repo_b.dir(), Some("main")).unwrap();
+
+    // W20 #2: per-center `dir_meta_migrated` migrates BOTH centers sequentially on one thread.
+    let c1 = "aaaa1111bbbb2222cccc3333dddd4444";
+    let c2 = "bbbb1111cccc2222dddd3333eeee4444";
+    for (st, cid, ts) in [(&store_a, c1, 1_700_000_030), (&store_b, c2, 1_700_000_040)] {
+        let base = st.reconcile().unwrap();
+        let tree = st.git.tree_of(&base).unwrap();
+        let ver = st
+            .git
+            .commit_tree(
+                &tree,
+                &[&base],
+                &format!("t\n\nAigit-Change: {cid}\n"),
+                &st.git.ident(),
+                ts,
+            )
+            .unwrap();
+        request::handle(st, &json!({"op": "publish", "change": cid, "commit": ver})).unwrap();
+        assert!(st.dir_meta_migrated().unwrap());
+        st.delete_metas(&[aigit_core::store::DIR_META_MIGRATED])
+            .unwrap();
+    }
+    store_a
+        .set_meta(&format!("dir:{c1}"), r#"{"dir":"worktrees/a","id":"da"}"#)
+        .unwrap();
+    store_b
+        .set_meta(&format!("dir:{c2}"), r#"{"dir":"worktrees/b","id":"db"}"#)
+        .unwrap();
+    let machine_a = store_a.machine_id().unwrap();
+    let machine_b = store_b.machine_id().unwrap();
+    for (st, cid, mach, gd, id) in [
+        (&store_a, c1, &machine_a, "worktrees/a", "da"),
+        (&store_b, c2, &machine_b, "worktrees/b", "db"),
+    ] {
+        assert!(!st.dir_meta_migrated().unwrap());
+        let rows = st.legacy_dir_metas().unwrap();
+        assert_eq!(rows.len(), 1);
+        st.apply_legacy_dir_origins(&[aigit_core::store::LegacyOrigin {
+            key: rows[0].0.clone(),
+            change: cid.to_string(),
+            machine: mach.clone(),
+            path: Some(format!("/wt/{id}")),
+            git_dir: gd.to_string(),
+            id: Some(id.to_string()),
+        }])
+        .unwrap();
+        assert!(st.dir_meta_migrated().unwrap());
+        assert!(st.legacy_dir_metas().unwrap().is_empty());
+    }
+    assert_eq!(store_a.attached_to(&machine_a, "da").unwrap(), vec![c1]);
+    assert_eq!(store_b.attached_to(&machine_b, "db").unwrap(), vec![c2]);
+}

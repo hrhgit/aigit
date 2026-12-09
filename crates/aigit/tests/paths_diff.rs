@@ -178,15 +178,7 @@ fn path_publish_matches_full_scans_across_file_operations() {
                 fs::create_dir_all(&nested_full).unwrap();
                 lab.git(&nested, &["init", "-q", "-b", "main"]);
                 lab.git(&nested_full, &["init", "-q", "-b", "main"]);
-                (
-                    vec![
-                        path,
-                        ignored,
-                        "absent/path.txt".to_string(),
-                        "nested".to_string(),
-                    ],
-                    false,
-                )
+                (vec![path, ignored, "absent/path.txt".to_string()], false)
             }
         };
 

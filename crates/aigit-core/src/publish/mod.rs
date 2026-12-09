@@ -91,6 +91,8 @@ pub(crate) struct PreparedPublish {
     pub title: Option<String>,
     pub dir: Option<Value>,
     pub head: Option<String>,
+    pub version_ref: String,
+    pub created_ref: bool,
 }
 
 /// Phase 1 of `publish`: validate commit/trailers, reconcile main, and write
@@ -143,8 +145,18 @@ pub(crate) fn prepare_publish(
         };
         labels.insert(k.to_string(), json!(v));
     }
-    // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
+    // Reject already-closed changes before writing a version ref so a stale
+    // caller does not leave an orphan `refs/aigit/v/<change>/<commit>` behind.
+    if one::<String>(&store.db, "SELECT state FROM changes WHERE id=?1", [change])?
+        .is_some_and(|s| s != "open")
+    {
+        return err("closed", "这个改动已经关闭，不能再发布版本");
+    }
+    // The ref first: a ref without a row is harmless, a row without a ref could
+    // lose its commit. If the write transaction fails (e.g. raced `closed` or
+    // `stale`), `request::answer` deletes `version_ref` when `created_ref` is true.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
+    let created_ref = !store.git.has_ref(&version_ref)?;
     store
         .git
         .update_ref(&version_ref, &commit, None, None)?
@@ -163,6 +175,8 @@ pub(crate) fn prepare_publish(
         title: title.map(str::to_string),
         dir: dir.cloned(),
         head: head.filter(|h| !h.is_empty()).map(str::to_string),
+        version_ref,
+        created_ref,
     })
 }
 
@@ -174,11 +188,14 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
         if owner != change {
             return err("invalid", "这个提交已经是另一个改动的版本");
         }
+        let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+        if state.as_deref() != Some("open") {
+            return err("closed", "这个改动已经关闭，不能再发布版本");
+        }
         if let Some(head) = p.head.as_deref() {
             db.execute(
                 "UPDATE versions SET head=?2 WHERE commit_sha=?1 AND change_id=?3
-                 AND seq=(SELECT MAX(seq) FROM versions WHERE change_id=?3)
-                 AND EXISTS(SELECT 1 FROM changes WHERE id=?3 AND state='open')",
+                 AND seq=(SELECT MAX(seq) FROM versions WHERE change_id=?3)",
                 params![p.commit, head, change],
             )?;
         }
@@ -312,17 +329,17 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
     };
     let field = |k: &str| dir.get(k).and_then(Value::as_str);
     db.prepare_cached(
-        "INSERT INTO origins(change_id, dir, time, machine, dir_id, git_dir, attached)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1)
-         ON CONFLICT(change_id) DO UPDATE SET dir=excluded.dir, time=excluded.time,
-           machine=excluded.machine, dir_id=excluded.dir_id, git_dir=excluded.git_dir,
-           attached=1",
+        "INSERT INTO origins(change_id, dir, time, machine, path, dir_id, git_dir, attached)
+         VALUES(?1, '', ?2, ?3, ?4, ?5, ?6, 1)
+         ON CONFLICT(change_id) DO UPDATE SET dir='', time=excluded.time,
+           machine=excluded.machine, path=excluded.path, dir_id=excluded.dir_id,
+           git_dir=excluded.git_dir, attached=1",
     )?
     .execute(params![
         change,
-        dir.to_string(),
         now(),
         field("machine"),
+        field("path"),
         field("id"),
         field("git_dir"),
     ])?;
@@ -349,6 +366,12 @@ pub(crate) fn commit_close(
         params![change, now(), reason],
     )?;
     if n == 0 {
+        // Idempotent cleanup: ensure an already-closed change never stays attached.
+        db.execute(
+            "UPDATE origins SET attached=0
+             WHERE change_id=?1 AND EXISTS(SELECT 1 FROM changes WHERE id=?1 AND state<>'open')",
+            [change],
+        )?;
         return Ok(vec![]);
     }
     // Nobody is at work on it any more, wherever it was published from.

@@ -1,6 +1,7 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
 mod cli;
+mod compat;
 mod githook;
 mod mirror;
 mod notes;
@@ -246,7 +247,8 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::sync(store, &mut wd, markers, &desc)?;
-            r["mirror"] = mirror::state(store)?;
+            let main = r["main"].as_str().map(str::to_string);
+            r["mirror"] = mirror::state_at(store, main.as_deref())?;
             told(r, work_text)
         }
         Cmd::Land {
@@ -342,7 +344,8 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &dir)?;
-            r["mirror"] = mirror::state(store)?;
+            let main = r["main"].as_str().map(str::to_string);
+            r["mirror"] = mirror::state_at(store, main.as_deref())?;
             told(r, work_text)
         }
         Cmd::Events {

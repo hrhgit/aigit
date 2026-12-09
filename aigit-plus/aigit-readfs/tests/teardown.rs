@@ -378,13 +378,13 @@ fn connect_protects_live_layer_and_rolls_back_on_failure_or_sigterm() {
     assert_eq!(log_after, "KEEP-LOG\n");
     assert!(!polluted);
 
-    // S19b：sync 注入失败时回滚清干净自定义 `--layer`。
+    // S19b：`aigit connect` 注入失败时回滚清干净自定义 `--layer`。
     let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let fake_fail = lab.path("fake-fail.sh");
     std::fs::write(
         &fake_fail,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"sync\" ]; then\n    echo '{{\"ok\":false,\"error\":\"conflict\",\"message\":\"injected\"}}'\n    exit 1\n  fi\ndone\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"connect\" ]; then\n    echo '{{\"ok\":false,\"error\":\"conflict\",\"message\":\"injected\"}}'\n    exit 1\n  fi\ndone\nexec '{}' \"$@\"\n",
             real_aigit.display()
         ),
     )
@@ -409,12 +409,12 @@ fn connect_protects_live_layer_and_rolls_back_on_failure_or_sigterm() {
     assert!(!mounted(&wt_fail));
 
     // M10：中途 SIGTERM 立刻回滚，同路径重跑成功。
-    let arrived = lab.path("sync-arrived");
+    let arrived = lab.path("connect-arrived");
     let slow = lab.path("slow-aigit.sh");
     std::fs::write(
         &slow,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"sync\" ]; then\n    touch '{}'\n    sleep 30\n    exit 0\n  fi\ndone\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"connect\" ]; then\n    touch '{}'\n    sleep 30\n    exit 0\n  fi\ndone\nexec '{}' \"$@\"\n",
             arrived.display(),
             real_aigit.display()
         ),
@@ -434,7 +434,7 @@ fn connect_protects_live_layer_and_rolls_back_on_failure_or_sigterm() {
     cmd_sig.env("AIGIT_EXE", &slow);
     let child = cmd_sig.spawn().unwrap();
     let pid = child.id();
-    wait_for_file(&arrived, "reached sync stage");
+    wait_for_file(&arrived, "reached connect stage");
     send_sig(pid, "-TERM");
     let out_sig = child.wait_with_output().unwrap();
     assert_eq!(out_sig.status.code(), Some(143));

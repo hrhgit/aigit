@@ -5,15 +5,14 @@
 //!   `git worktree add --lock` 一次原子加锁、零子进程原子写 `<wt_gitdir>/config.worktree`；
 //! - `aigit.followCommand` 固定写 `"aigit readfs cow follow"`，工作树配置只写 `aigit-readfs.layer`、
 //!   `aigit-readfs.layerId`（仅在显式传 `--store` 时另记 `aigit-readfs.store`）；
-//! - 追赶主干走统一的 `cli::swap::swap_to_commit`（含 `check-ignore` 拦截与错误传播，S20 / C8）。
+//! - 建好并挂好工作树后直接调 `aigit connect <目录>` 登记，不快进、不开改动。
 
 use crate::cli::canon;
 pub(crate) use crate::cli::setup_io::{SetupFailure, emit_setup_failure};
 use crate::cli::setup_io::{
-    attach_log_on_err, check_custom_layer_unused, check_interrupted, run_aigit_sync_interruptible,
-    run_git_interruptible, run_git_quiet, spawn_mount_daemon,
+    attach_log_on_err, check_custom_layer_unused, check_interrupted,
+    run_aigit_connect_interruptible, run_git_interruptible, run_git_quiet, spawn_mount_daemon,
 };
-use crate::cli::swap::{CommitSwap, swap_to_commit};
 use aigit_readfs::config::{
     FOLLOW_COMMAND_VALUE, RepoCtx, resolve_gitdir_pointer, write_worktree_config,
 };
@@ -29,7 +28,7 @@ use std::time::Instant;
 pub(crate) enum SetupMode {
     /// `cow init`：建工作树并刷新 git 索引后即卸载。
     Init,
-    /// `cow connect`：起后台 `cow mount` 守护，刷新索引后调 `aigit sync` 认领并追赶主干。
+    /// `cow connect`：起后台 `cow mount` 守护，刷新索引后调 `aigit connect <目录>` 登记。
     Connect,
 }
 
@@ -61,7 +60,7 @@ pub(crate) struct SetupDone {
     pub lower_ms: f64,
     pub mount_ms: Option<Value>,
     pub index_ms: f64,
-    pub sync_ms: Option<f64>,
+    pub connect_ms: Option<f64>,
     pub total_ms: f64,
 }
 
@@ -220,41 +219,8 @@ fn configure_worktree(
     Ok(FOLLOW_COMMAND_VALUE.to_string())
 }
 
-fn enlist_and_catch_up(
-    ctx: &RepoCtx,
-    wt_gitdir: &Path,
-    workdir: &Path,
-    layer: &Path,
-    store: &Path,
-    built_commit: &str,
-    built_lower: &Path,
-) -> std::result::Result<(String, PathBuf, f64), SetupFailure> {
-    let (said, sync_ms) = run_aigit_sync_interruptible(workdir)?;
-    check_interrupted()?;
-    // 若建目录间隙主干前进，走统一的 `swap_to_commit`（含 `check-ignore` 拦截与严格错误传播，S20 / C8）。
-    if let Some(new_base) = said["base"].as_str()
-        && !new_base.is_empty()
-        && new_base != built_commit
-    {
-        let mut wt_ctx = ctx.clone();
-        wt_ctx.git_dir = wt_gitdir.to_path_buf();
-        let done = swap_to_commit(&CommitSwap {
-            ctx: &wt_ctx,
-            workdir,
-            layer,
-            store,
-            old_main: built_commit,
-            new_main: new_base,
-            told_paths: None,
-        })?;
-        return Ok((done.built.commit, done.built.lower, sync_ms));
-    }
-    Ok((built_commit.to_string(), built_lower.to_path_buf(), sync_ms))
-}
-
 struct PreparedWorktree {
     workdir: PathBuf,
-    gitdir: PathBuf,
     layer: PathBuf,
     layer_id: String,
     store: PathBuf,
@@ -335,7 +301,6 @@ fn prepare_worktree_and_layer(
         configure_worktree(ask.ctx, &gitdir_path, &layer, &layer_id, explicit_store)?;
     Ok(PreparedWorktree {
         workdir,
-        gitdir: gitdir_path,
         layer,
         layer_id,
         store,
@@ -401,32 +366,25 @@ fn finish_connect_setup(
         .map_err(|f| attach_log_on_err(f, &prep.layer))?;
     let index_ms = index_start.elapsed().as_secs_f64() * 1000.0;
 
-    let (final_commit, final_lower, sync_ms) = enlist_and_catch_up(
-        ask.ctx,
-        &prep.gitdir,
-        &prep.workdir,
-        &prep.layer,
-        &prep.store,
-        &built.commit,
-        &built.lower,
-    )
-    .map_err(|f| attach_log_on_err(f, &prep.layer))?;
+    let (_, connect_ms) = run_aigit_connect_interruptible(&prep.workdir)
+        .map_err(|f| attach_log_on_err(f, &prep.layer))?;
+    check_interrupted()?;
 
     rollback.disarm();
     Ok(SetupDone {
         path: prep.workdir,
         branch: ask.branch.to_string(),
-        commit: final_commit,
+        commit: built.commit,
         layer: prep.layer,
         layer_id: prep.layer_id,
-        lower: final_lower,
+        lower: built.lower,
         store: prep.store,
         pid: Some(pid),
         follow_command: prep.follow_command,
         lower_ms: prep.lower_ms,
         mount_ms: Some(ready["mount_ms"].clone()),
         index_ms,
-        sync_ms: Some(sync_ms),
+        connect_ms: Some(connect_ms),
         total_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -463,7 +421,7 @@ fn finish_init_setup(
         lower_ms: prep.lower_ms,
         mount_ms: None,
         index_ms,
-        sync_ms: None,
+        connect_ms: None,
         total_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

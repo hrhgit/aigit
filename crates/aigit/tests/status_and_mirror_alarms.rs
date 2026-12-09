@@ -71,10 +71,10 @@ fn status_shows_landed_immediately_without_sync() {
     );
 }
 
-// #30: 最后一次落地、`catch_up` 跟上主干后自动关改动；关了以后第一次 `status` 说“没有进行中的改动”
-// 并一次性带上“上一个改动 … 已落地”，第二次 `status` 不再重复。
+// #30 + W04: 最后一次落地、`catch_up` 跟上主干后自动关改动；关了以后 `status` 只读展示
+// “没有进行中的改动”并带上“上一个改动 … 已落地”（不写盘清除），直到下一条会写的命令（如 `sync`）清除。
 #[test]
-fn catch_up_auto_closes_and_status_shows_last_landed_once() {
+fn catch_up_auto_closes_and_status_shows_last_landed_until_write() {
     let lab = Lab::new("catchup-autoclose");
     let a = lab.connect("a");
     lab.set_line(&a, "f.txt", 2, "two");
@@ -100,34 +100,38 @@ fn catch_up_auto_closes_and_status_shows_last_landed_once() {
     assert_eq!(shown["change"]["state"], "closed", "{shown}");
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
 
-    // Background `publish` with no edits does not consume the one-time notice.
+    // Background `publish` with no edits does not consume the notice.
     let p = lab.ok(&a, &["publish"]);
     assert_eq!(p["last_landed"]["change"], change.as_str(), "{p}");
 
-    // First `status` (text) says no active change + one-time "上一个改动 … 已落地".
-    let first_text = lab.text(&a, &["status"]);
-    assert!(
-        first_text.contains("这个目录没有进行中的改动。"),
-        "{first_text}"
-    );
-    assert!(
-        first_text.contains("上一个改动") && first_text.contains(&change[..8]),
-        "first status must mention last landed change: {first_text}"
-    );
-    assert!(
-        first_text.contains("已落地") && first_text.contains(&main[..8]),
-        "first status must mention landed main commit: {first_text}"
-    );
+    // First and second `status` (read-only) both show "上一个改动 … 已落地".
+    for label in ["first", "second"] {
+        let text = lab.text(&a, &["status"]);
+        assert!(
+            text.contains("这个目录没有进行中的改动。"),
+            "{label}: {text}"
+        );
+        assert!(
+            text.contains("上一个改动") && text.contains(&change[..8]),
+            "{label} status must mention last landed change: {text}"
+        );
+        assert!(
+            text.contains("已落地") && text.contains(&main[..8]),
+            "{label} status must mention landed main commit: {text}"
+        );
+    }
 
-    // Second `status` no longer repeats the one-time notice.
-    let second_text = lab.text(&a, &["status"]);
-    assert!(second_text.contains("这个目录没有进行中的改动。"));
+    // Next writing command (`sync`) consumes `last_landed`; subsequent `status` no longer repeats it.
+    let synced = lab.ok(&a, &["sync"]);
+    assert_eq!(synced["last_landed"]["change"], change.as_str(), "{synced}");
+    let after_text = lab.text(&a, &["status"]);
+    assert!(after_text.contains("这个目录没有进行中的改动。"));
     assert!(
-        !second_text.contains("上一个改动"),
-        "second status must not repeat last_landed: {second_text}"
+        !after_text.contains("上一个改动"),
+        "status after sync must not repeat last_landed: {after_text}"
     );
-    let second_json = lab.ok(&a, &["status"]);
-    assert!(second_json["last_landed"].is_null(), "{second_json}");
+    let after_json = lab.ok(&a, &["status"]);
+    assert!(after_json["last_landed"].is_null(), "{after_json}");
 }
 
 // #40: `behind > 0` 标明较早的主干提交（非当前主干）；每个来源各自往回找，别的插件的 note 不能盖掉 `tests:`。

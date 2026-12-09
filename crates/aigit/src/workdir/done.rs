@@ -38,8 +38,7 @@ fn end_if_done(
     }
     let st = ask(store, json!({"op": "status", "change": change}))?;
     if st["change"]["state"] != "open" {
-        wd.forget();
-        wd.save()?;
+        // Binding alignment lives in `WorkDir::load` and `WorkDir::publish`.
         return Ok(None);
     }
     let qstate = st["queue"]["state"].as_str().unwrap_or("");
@@ -99,7 +98,7 @@ pub(super) fn reached_main(
     if wd.state.change.is_none()
         || wd.state.merging.is_some()
         || !wd.state.unresolved.is_empty()
-        || wd.base(store).ok().as_deref() != Some(main)
+        || wd.base_against(store, main).ok().as_deref() != Some(main)
     {
         return Ok(None);
     }
@@ -107,7 +106,7 @@ pub(super) fn reached_main(
     let tree = match tree {
         Some(t) => t,
         None => {
-            owned_tree = wd.snapshot()?;
+            owned_tree = wd.snapshot(store)?;
             &owned_tree
         }
     };
@@ -140,7 +139,7 @@ impl WorkDir {
     ) -> Result<FinalizeOutcome> {
         let prev_caught = self.state.caught_up_from.clone();
         self.state.caught_up_from.get_or_insert(base.to_string());
-        self.state.catch_up_error = None;
+        self.state.catch_up_error.clear();
         self.save()?;
         test_pause("catch_up_before_finalize");
         let outcome = self.finalize(store, merged, Who::Follow)?;
@@ -164,7 +163,7 @@ pub(crate) fn after_main_checkout_ff(
     main: &str,
 ) -> Result<()> {
     wd.state.caught_up_from.get_or_insert(from.to_string());
-    wd.state.catch_up_error = None;
+    wd.state.catch_up_error.clear();
     wd.save()?;
     if wd.state.change.is_none() {
         return Ok(());

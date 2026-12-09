@@ -82,7 +82,7 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
             ) => {}
             Err(e) if e.code == "busy" => {}
             Err(e) => {
-                wd.state.catch_up_error = Some(e.message);
+                wd.state.catch_up_error.set(e.message, main.clone());
                 let _ = wd.save();
             }
         }

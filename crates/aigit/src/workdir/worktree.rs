@@ -4,7 +4,7 @@
 //! Every caller that asks whether a worktree exists, where its root lives,
 //! whether `<root>/.git` still points back to its gitdir, or whether git is
 //! halfway through an operation goes through this module.
-use super::state::DIR_ID;
+use super::origin::DIR_ID;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
 use aigit_core::store::{Store, usable_dir};

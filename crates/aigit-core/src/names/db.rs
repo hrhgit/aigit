@@ -72,18 +72,10 @@ pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
     })
 }
 
-/// The `Who` of a recorded landing (preferring what was read from the landing
-/// commit on main, falling back to the version table for pre-migration rows).
-///
-/// Transitional compat: the `LEFT JOIN versions` / `COALESCE` fallback exists
-/// only for `landings` rows written before 2026-12-08 (when `name..agent`
-/// columns were added to `landings`). Remove together with `migrate.rs` when
-/// `FORMAT` (`store/mod.rs`) is next raised.
+/// The `Who` of a recorded landing (backfilled for pre-2026-12-08 rows in
+/// `store/compat.rs`).
 pub(crate) fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
-    let sql = "SELECT COALESCE(l.name, v.name), COALESCE(l.email, v.email),
-                      COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),
-                      COALESCE(l.agent, v.agent)
-               FROM landings l LEFT JOIN versions v ON v.commit_sha=l.version
-               WHERE l.main_commit=?1";
+    let sql = "SELECT name, email, machine, machine_id, agent
+               FROM landings WHERE main_commit=?1";
     Ok(row::<OptWhoRow>(db, sql, [landing])?.and_then(opt_who))
 }

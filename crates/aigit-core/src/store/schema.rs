@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Raised only for a change an older program must not read; then the
-/// steps in `migrate.rs` go.
+/// transitional steps in `store/compat.rs` go.
 pub(super) const FORMAT: &str = "1";
 
 pub(crate) const SCHEMA: &str = "
@@ -74,8 +74,8 @@ CREATE TABLE IF NOT EXISTS merges(
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
   PRIMARY KEY(rules, base, ours, theirs));
 CREATE TABLE IF NOT EXISTS origins(
-  change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL,
-  machine TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
+  change_id TEXT PRIMARY KEY, dir TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL,
+  machine TEXT, path TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
@@ -85,17 +85,17 @@ CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
-/// Indexes over columns an older center gains only in `migrate.rs`: made
+/// Indexes over columns an older center gains only in `store/compat.rs`: made
 /// after the migration steps, so that an older center has those columns.
 pub(crate) const LATE_INDEXES: &str = "
 CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
 ";
 
-/// What `SCHEMA` and the migration steps (`migrate.rs`) together are, in the
-/// 31 bits SQLite keeps for it (`user_version`).
+/// What `SCHEMA` and the migration steps (`store/compat.rs`) together are, in
+/// the 31 bits SQLite keeps for it (`user_version`).
 pub(crate) fn schema_mark() -> i64 {
     let h = fnv_more(fnv(SCHEMA.as_bytes()), b"\0");
-    let h = crate::migrate::hash_steps(h);
+    let h = super::compat::hash_steps(h);
     let h = fnv_more(fnv_more(h, LATE_INDEXES.as_bytes()), b"\0");
     (h & 0x7fff_ffff) as i64
 }
@@ -107,7 +107,8 @@ pub(crate) fn schema_mark() -> i64 {
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
-    crate::migrate::apply(&tx)?;
+    super::compat::apply(&tx)?;
+    super::compat::mark_dir_meta_migrated_if_clean(&tx)?;
     tx.execute_batch(LATE_INDEXES)?;
     tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     if write_format {
