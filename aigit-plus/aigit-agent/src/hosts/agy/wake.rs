@@ -8,8 +8,10 @@
 //! send a `SendUserCascadeMessage` POST with the CSRF token the user passed
 //! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
+use crate::contract::{HookEvent, Moment};
 use crate::hosts::util::{LocalTcpError, scan_dir_sorted, send_local_tcp};
 use crate::platform;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -28,6 +30,46 @@ const MAX_ERROR_BODY: usize = 512;
 const PORT_MARKER: &str = "Language server listening on random port at ";
 const ENDPOINT: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
 
+/// Opaque JSON address stored in `session.wake_to` for agy: caches both
+/// `<app_data_dir>` (when non-default) and the discovered HTTP listening port
+/// so later wakes connect directly without re-scanning logs unless unreachable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WakeAddress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) app_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) port: Option<u16>,
+}
+
+pub(crate) fn parse_address(raw: Option<&str>) -> WakeAddress {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WakeAddress::default();
+    };
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<WakeAddress>(trimmed)
+    {
+        return WakeAddress {
+            app_dir: parsed
+                .app_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            port: parsed.port.filter(|p| *p > 0),
+        };
+    }
+    WakeAddress {
+        app_dir: Some(trimmed.to_string()),
+        port: None,
+    }
+}
+
+pub(crate) fn encode_address(addr: &WakeAddress) -> Option<String> {
+    if addr.port.is_some() {
+        serde_json::to_string(addr).ok()
+    } else {
+        addr.app_dir.clone()
+    }
+}
+
 /// Derive agy's `<app_data_dir>` from `artifactDirectoryPath` or
 /// `transcriptPath` in a hook payload (parent of the `brain` directory), so
 /// non-default app data directories (IDE / desktop / custom CLI) locate their
@@ -44,6 +86,31 @@ pub(super) fn wake_address(raw: &Value) -> Option<String> {
     None
 }
 
+/// Resolve agy's `wake_to`, caching the discovered HTTP port once per session
+/// on `SessionStart`/`TurnEnd` without rescanning logs on hot tool hooks or
+/// overwriting an already-cached port.
+pub(super) fn wake_address_with_prev(event: &HookEvent, prev: Option<&str>) -> Option<String> {
+    let prev_addr = parse_address(prev);
+    let event_app_dir = wake_address(&event.raw);
+    let app_dir = event_app_dir.clone().or(prev_addr.app_dir.clone());
+    let app_dir_changed = event_app_dir.is_some() && event_app_dir != prev_addr.app_dir;
+    if prev_addr.port.is_some() && !app_dir_changed {
+        return None;
+    }
+    let mut port = None;
+    if matches!(event.moment, Moment::SessionStart | Moment::TurnEnd)
+        && let Some(session) = event.session.as_deref().filter(|s| !s.is_empty())
+        && let Ok((log_dir, cli_only)) = resolve_log_dir(app_dir.as_deref())
+    {
+        port = find_port_in_dir_filtered(&log_dir, session, cli_only).ok();
+    }
+    let next = WakeAddress { app_dir, port };
+    if next == prev_addr {
+        return None;
+    }
+    encode_address(&next)
+}
+
 pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
     let mut prefix = PathBuf::new();
     for comp in path.components() {
@@ -55,7 +122,15 @@ pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
+enum PostOutcome {
+    Ok,
+    ConnectFailed(String),
+    OtherError(String),
+}
+
 /// Wake an idle agy session by posting `text` to its local HTTP server.
+/// Uses the cached port from `address` first; only rescans `log/` if the
+/// cached port is missing or unreachable.
 pub(super) fn wake(
     session: &str,
     address: Option<&str>,
@@ -66,7 +141,27 @@ pub(super) fn wake(
     if token.contains(['\r', '\n']) {
         return Err("叫醒口令格式不对".into());
     }
-    let (log_dir, cli_only) = resolve_log_dir(address)?;
+    let addr = parse_address(address);
+    if let Some(cached_port) = addr.port {
+        match post_message_classified(cached_port, session, token, text) {
+            PostOutcome::Ok => return Ok(()),
+            PostOutcome::OtherError(e) => return Err(e),
+            PostOutcome::ConnectFailed(connect_err) => {
+                // Cached port is unreachable (e.g. agy restarted): fall back to log scan.
+                let Ok((log_dir, cli_only)) = resolve_log_dir(addr.app_dir.as_deref()) else {
+                    return Err(connect_err);
+                };
+                let Ok(fresh_port) = find_port_in_dir_filtered(&log_dir, session, cli_only) else {
+                    return Err(connect_err);
+                };
+                if fresh_port == cached_port {
+                    return Err(connect_err);
+                }
+                return post_message(fresh_port, session, token, text);
+            }
+        }
+    }
+    let (log_dir, cli_only) = resolve_log_dir(addr.app_dir.as_deref())?;
     let port = find_port_in_dir_filtered(&log_dir, session, cli_only)?;
     post_message(port, session, token, text)
 }
@@ -203,6 +298,13 @@ fn scan_log_bounded(path: &Path, session: &str, budget: &mut u64) -> Option<u16>
 }
 
 fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(), String> {
+    match post_message_classified(port, session, token, text) {
+        PostOutcome::Ok => Ok(()),
+        PostOutcome::ConnectFailed(e) | PostOutcome::OtherError(e) => Err(e),
+    }
+}
+
+fn post_message_classified(port: u16, session: &str, token: &str, text: &str) -> PostOutcome {
     let body = json!({
         "cascadeId": session,
         "items": [{"text": text}],
@@ -221,12 +323,20 @@ fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(),
          {body}",
         body.len()
     );
-    let stream = send_local_tcp(port, request.as_bytes()).map_err(|e| match e {
-        LocalTcpError::Connect(err) => format!("连不上本机 agy 端口 {port}：{err}"),
-        LocalTcpError::Write(err) => format!("往 agy 发消息失败：{err}"),
-    })?;
+    let stream = match send_local_tcp(port, request.as_bytes()) {
+        Ok(stream) => stream,
+        Err(LocalTcpError::Connect(err)) => {
+            return PostOutcome::ConnectFailed(format!("连不上本机 agy 端口 {port}：{err}"));
+        }
+        Err(LocalTcpError::Write(err)) => {
+            return PostOutcome::OtherError(format!("往 agy 发消息失败：{err}"));
+        }
+    };
 
-    read_status(stream)
+    match read_status(stream) {
+        Ok(()) => PostOutcome::Ok,
+        Err(e) => PostOutcome::OtherError(e),
+    }
 }
 
 fn read_status(stream: TcpStream) -> Result<(), String> {

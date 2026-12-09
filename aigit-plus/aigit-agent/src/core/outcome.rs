@@ -7,7 +7,6 @@
 //! words on active `land` rejections and withdrawing stale words/alarms when
 //! requests land, noop, cancel, get superseded, or the change switches/closes.
 
-use super::alarms;
 use super::look::{LandingView, QueueEntry};
 use super::place::Place;
 use super::state::DirState;
@@ -89,10 +88,35 @@ pub fn withdraw_queue_alarms(state: &mut DirState) {
         .retain(|w| !(w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX)));
 }
 
-/// Clear all landing-failure words and the `land_env` alarm word.
+/// Clear all landing-failure words.
 pub fn clear_landing_failures(state: &mut DirState) {
-    state.withdraw(CORE, alarms::LAND_ENV_ALARM);
     withdraw_landing_words(state);
+}
+
+/// Active environment/hook-infra landing rejection on `view`: the current open
+/// change's latest entry is a `detail.infra: true` `land` rejection for an
+/// unlanded version, with no newer entry or landing superseding it.
+pub fn active_env_fault(view: &LandingView) -> Option<&QueueEntry> {
+    view.change.as_ref()?;
+    let current_already_landed = view
+        .version
+        .as_deref()
+        .is_some_and(|v| view.last_landed.as_ref().is_some_and(|ll| ll.version == v));
+    if current_already_landed {
+        return None;
+    }
+    let entry = view.last_entry.as_ref()?;
+    if entry.kind != "land" || entry.state != "rejected" || entry.version.is_empty() {
+        return None;
+    }
+    if view
+        .last_landed
+        .as_ref()
+        .is_some_and(|ll| ll.version == entry.version)
+    {
+        return None;
+    }
+    entry.is_infra().then_some(entry)
 }
 
 /// Reconcile landing failure words, `land_env` alarm, and `queue-alarm:*` notes
@@ -215,7 +239,6 @@ fn apply_env_fault(
     shown: String,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
-    state.put_alarm_word(alarms::LAND_ENV_ALARM, words::alarm_land_env(&shown));
     let key = land_env_key(entry.entry);
     retain_only_landing_key(state, &key);
     if state.landing.reported_env_entry == Some(entry.entry) {
@@ -242,7 +265,6 @@ fn apply_land_failed(
     shown: &str,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) {
-    state.withdraw(CORE, alarms::LAND_ENV_ALARM);
     let key = land_failed_key(entry.entry);
     retain_only_landing_key(state, &key);
     if state.word(CORE, &key).is_none() {
@@ -346,6 +368,7 @@ fn why_parts(reason: &str, detail: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::alarms;
     use crate::core::look::LastLanded;
     use serde_json::json;
     use std::path::PathBuf;
@@ -364,6 +387,7 @@ mod tests {
             main_at: Some("m1".into()),
             detail,
             head: Some("h1".into()),
+            updated: 1_700_000_000,
         }
     }
 
@@ -457,16 +481,32 @@ mod tests {
                 "v1",
                 json!({"message": "custom infra crash", "paths": ["b.rs"], "infra": true}),
             )),
-            ..no_infra
+            ..no_infra.clone()
         };
         let res2 = settle(&mut st, &place, &with_infra);
         assert_eq!(res2.env_fault.as_ref().map(|e| e.entry), Some(2));
         assert!(st.word(CORE, "land-failed:1").is_none());
+        assert!(st.word(CORE, "land-env-alarm").is_none());
         assert_eq!(st.word(CORE, "land-env:2").unwrap().paths, vec!["b.rs"]);
+        // Without kernel view (hook hot path), `land_env` is omitted.
         assert!(
             alarms::compute(&st, None, super::super::run::now(), || 1800)
                 .iter()
-                .any(|a| a.kind == "land_env")
+                .all(|a| a.kind != "land_env")
+        );
+        // With live kernel view, `land_env` is derived directly from `last_entry`.
+        let computed = alarms::compute(&st, Some(&with_infra), super::super::run::now(), || 1800);
+        let env_alarm = computed
+            .iter()
+            .find(|a| a.kind == "land_env")
+            .expect("land_env alarm computed from kernel view");
+        assert_eq!(env_alarm.since, 1_700_000_000);
+        assert!(env_alarm.text.contains("custom infra crash"));
+        // Non-infra rejection never produces `land_env`.
+        assert!(
+            alarms::compute(&st, Some(&no_infra), super::super::run::now(), || 1800)
+                .iter()
+                .all(|a| a.kind != "land_env")
         );
     }
 

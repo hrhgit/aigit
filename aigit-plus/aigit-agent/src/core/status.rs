@@ -10,6 +10,7 @@ use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::look::LandingView;
+use super::outcome;
 use super::place::{self, Place};
 use super::run::now;
 use super::state::{self, DirState, ReadResult};
@@ -199,7 +200,14 @@ fn fetch_kernel_views(
             if s.repo.change.is_none() {
                 return false;
             }
-            if s.session.ended.is_some() || s.session.idle.is_idle() {
+            if s.session.ended.is_some()
+                || s.session.idle.is_idle()
+                || s.landing.reported_env_entry.is_some()
+                || s.inbox
+                    .words
+                    .iter()
+                    .any(|w| w.from == CORE && outcome::is_land_env_key(&w.key))
+            {
                 return true;
             }
             let has_caught_up = s

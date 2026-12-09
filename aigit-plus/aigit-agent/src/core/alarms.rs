@@ -2,9 +2,9 @@
 //!
 //! No alarm list is persisted in `DirState`: every alarm is derived on demand
 //! from current words (`conflict` from `main-conflict`'s `blocked` count,
-//! `land_env` from the `land-env` / `land-env-alarm` word, `wake_failed` from
-//! the `wake-failed` word) and session/change state (`session_ended`,
-//! `waiting`, `unlanded`).
+//! `wake_failed` from the `wake-failed` word), live kernel landing state
+//! (`land_env` from `LandingView::last_entry` when `detail.infra == true`),
+//! and session/change state (`session_ended`, `waiting`, `unlanded`).
 
 use super::conflict;
 use super::look::LandingView;
@@ -16,17 +16,9 @@ use super::words;
 /// Key of the kept finished core word recording repeated wake exhaustion.
 pub const WAKE_FAILED: &str = "wake-failed";
 
-/// Key of the kept finished core word holding the active `land_env` alarm
-/// (maintained by `outcome::settle` alongside optional per-file `land-env:<entry>` notes).
-pub const LAND_ENV_ALARM: &str = "land-env-alarm";
-
 /// Whether `word` backs a computed alarm and must not be evicted by `trim_kept_done`.
 pub fn is_alarm_backing_word(word: &Word) -> bool {
-    word.from == CORE
-        && (word.key == conflict::FIRST
-            || word.key == LAND_ENV_ALARM
-            || word.key == WAKE_FAILED
-            || outcome::is_land_env_key(&word.key))
+    word.from == CORE && (word.key == conflict::FIRST || word.key == WAKE_FAILED)
 }
 
 /// One computed alarm ready for `status` or hook inspection.
@@ -57,17 +49,12 @@ pub fn compute(
         });
     }
 
-    if let Some(w) = state.word(CORE, LAND_ENV_ALARM).or_else(|| {
-        state
-            .inbox
-            .words
-            .iter()
-            .find(|w| w.from == CORE && outcome::is_land_env_key(&w.key))
-    }) {
+    if let Some(entry) = view.and_then(outcome::active_env_fault) {
+        let shown = outcome::why_entry(entry);
         out.push(ComputedAlarm {
             kind: "land_env",
-            text: w.text.clone(),
-            since: w.since,
+            text: words::alarm_land_env(&shown),
+            since: entry.updated,
         });
     }
 

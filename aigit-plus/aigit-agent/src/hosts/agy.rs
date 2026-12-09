@@ -88,6 +88,10 @@ impl Host for Agy {
         wake::wake_address(&event.raw)
     }
 
+    fn wake_address_with_prev(&self, event: &HookEvent, prev: Option<&str>) -> Option<String> {
+        wake::wake_address_with_prev(event, prev)
+    }
+
     fn wake(&self, call: &WakeCall) -> Result<(), String> {
         wake::wake(call.session, call.address, call.token, call.text)
     }
@@ -214,7 +218,7 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     Ok(Tool {
         id: opt_str(call, "id")?,
         writes: classify_tool_writes(&name, args),
-        reads: read_paths(&name, args),
+        reads: read_paths(&name, args, obj, after),
         looks: look_paths(&name, args),
         command,
         ok: after
@@ -226,32 +230,67 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     })
 }
 
+/// Classify an agy `read_file` / `view_file` `PostToolUse` string result header:
+/// - `"Partial read..."` (byte-truncated) -> `Some(false)` (never a whole read)
+/// - `"File is empty"` -> `Some(true)`
+/// - `"Showing lines <start>-<end> of <total>"` -> `Some(start == 1 && end >= total && total > 0)`
+/// - anything else (mock/empty) -> `None` (fall back to args).
+fn classify_agy_read_result(result: &str) -> Option<bool> {
+    let first = result.lines().next()?.trim();
+    if first.starts_with("Partial read") {
+        return Some(false);
+    }
+    if first == "File is empty" {
+        return Some(true);
+    }
+    let rest = first.strip_prefix("Showing lines ")?;
+    let (range, total_str) = rest.split_once(" of ")?;
+    let (start_str, end_str) = range.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    let total: u64 = total_str.trim().parse().ok()?;
+    Some(start == 1 && end >= total && total > 0)
+}
+
 /// The file a reading tool reads whole. Outlines, code items, searches, and
 /// partial-range reads (`StartLine`/`EndLine`/`ByteOffset`) do not count as
-/// having read the file whole (S-12).
-fn read_paths(name: &str, args: &Obj) -> Vec<PathBuf> {
+/// having read the file whole (S-12), unless `PostToolUse.result` explicitly
+/// shows the entire file (`Showing lines 1-N of N` / `File is empty`); a
+/// byte-truncated `Partial read` never counts as a whole read.
+fn read_paths(name: &str, args: &Obj, obj: &Obj, after: bool) -> Vec<PathBuf> {
     if !matches!(name, "read_file" | "view_file") {
         return Vec::new();
     }
-    if super::has_range_arg(
-        args,
-        &[
-            "StartLine",
-            "EndLine",
-            "ByteOffset",
-            "start_line",
-            "end_line",
-            "byte_offset",
-            "offset",
-            "limit",
-        ],
-    ) {
+    let whole_from_result = if after {
+        obj.get("result")
+            .and_then(Value::as_str)
+            .and_then(classify_agy_read_result)
+    } else {
+        None
+    };
+    let is_whole = match whole_from_result {
+        Some(whole) => whole,
+        None => !super::has_range_arg(
+            args,
+            &[
+                "StartLine",
+                "EndLine",
+                "ByteOffset",
+                "start_line",
+                "end_line",
+                "byte_offset",
+                "offset",
+                "limit",
+            ],
+        ),
+    };
+    if !is_whole {
         return Vec::new();
     }
     let given = args.get("AbsolutePath").and_then(Value::as_str);
     given
-        .filter(|s| !s.is_empty())
-        .or_else(|| first_path_in_map(args))
+        .and_then(trim_non_empty)
+        .or_else(|| first_path_in_map(args).map(str::to_string))
         .map(|s| vec![PathBuf::from(s)])
         .unwrap_or_default()
 }

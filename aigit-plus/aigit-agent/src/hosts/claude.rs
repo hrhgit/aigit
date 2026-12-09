@@ -132,9 +132,23 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         _ => None,
     };
     // `Read` is the one built-in tool whose purpose is reading a whole file;
-    // partial-range reads (`offset`/`limit`/`pages`) stay in `looks` only (S-12).
-    let partial_read =
-        input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
+    // partial-range reads (`offset`/`limit`/`pages`) stay in `looks` only (S-12)
+    // unless `PostToolUse` `tool_response.file` confirms lines 1..=totalLines.
+    let response = obj.get("tool_response");
+    let has_pages = input.is_some_and(|m| super::has_range_arg(m, &["pages"]));
+    let whole_from_response = !has_pages
+        && after == Some(false)
+        && response
+            .and_then(|v| v.get("file"))
+            .and_then(Value::as_object)
+            .is_some_and(|f| {
+                let start = f.get("startLine").and_then(Value::as_u64);
+                let num = f.get("numLines").and_then(Value::as_u64);
+                let total = f.get("totalLines").and_then(Value::as_u64);
+                matches!((start, num, total), (Some(1), Some(n), Some(t)) if t > 0 && n >= t)
+            });
+    let partial_read = !whole_from_response
+        && input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
     let reads = match name.as_str() {
         "Read" if !partial_read => file("file_path")?.unwrap_or_default(),
         _ => Vec::new(),
@@ -156,7 +170,6 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         Some(input) => opt_bool(input, "run_in_background")?.unwrap_or(false),
         None => false,
     };
-    let response = obj.get("tool_response");
     let background = match after {
         None => input_bg || name == "Monitor",
         Some(true) => false,

@@ -8,6 +8,7 @@
 //! The design is in docs/plus/agent/README.md.
 
 mod agents;
+mod agents_seen;
 pub mod alarms;
 mod brought;
 mod caught_up;
@@ -23,6 +24,7 @@ mod handover;
 mod hold;
 mod hold_events;
 mod hook;
+mod hook_after;
 mod hook_before;
 mod hook_land;
 mod look;

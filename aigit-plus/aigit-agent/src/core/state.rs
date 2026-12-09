@@ -346,6 +346,7 @@ impl Session {
     pub fn clear_on_end(&mut self, at: u64) {
         self.ended = Some(at);
         self.idle = IdleState::Busy;
+        self.wake_to = None;
         self.reset_session_generation();
     }
 }
@@ -532,7 +533,6 @@ impl DirState {
         self.landing.checked_version = None;
         self.landing.check_starts.clear();
         self.landing.reported_env_entry = None;
-        self.withdraw(CORE, alarms::LAND_ENV_ALARM);
         self.withdraw(CORE, conflict::FIRST);
         self.withdraw(CORE, conflict::AGAIN);
         outcome::withdraw_landing_words(self);

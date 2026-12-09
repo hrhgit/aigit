@@ -325,3 +325,124 @@ fn ended_or_finished_idle_dir_does_not_show_caught_up_in_status() {
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nb edit\n"));
     assert!(said.contains(TOLD), "{said}");
 }
+
+#[test]
+fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_sync() {
+    let scene = Scene::new("caught-agy-range-full", &["a", "b"]);
+    let b_dir = scene.dir("b");
+    let g_path = b_dir.join("g.txt");
+    let agy_call = |hook: &str, payload: serde_json::Value| -> String {
+        let out = scene.host_hook("agy", hook, &payload);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. b reads g.txt before main moves.
+    agy_call(
+        "SessionStart",
+        serde_json::json!({"hookEventName": "SessionStart", "conversationId": "cb", "cwd": b_dir}),
+    );
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": "r0", "name": "read_file", "args": {"Path": g_path}},
+            "result": "Showing lines 1-1 of 1\n1: initial\n"
+        }),
+    );
+
+    // 2. a lands a change to g.txt and main merges into b.
+    scene.edit("a", "sa", "g.txt", "line1-from-a\nline2-from-a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "g.txt", "line1-from-a\nline2-from-a\n");
+
+    // 3. b re-reads g.txt with explicit StartLine=1, EndLine=100 covering the ENTIRE 2-line file.
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {
+                "id": "r1",
+                "name": "read_file",
+                "args": {"Path": g_path, "StartLine": 1, "EndLine": 100}
+            },
+            "result": "Showing lines 1-2 of 2\n1: line1-from-a\n2: line2-from-a\n"
+        }),
+    );
+
+    // 4. b runs `aigit sync`, then edits g.txt -> must NOT warn "请重新读一下"!
+    scene.aigit(&b_dir, &["sync"]);
+    scene.write("b", "g.txt", "line1-from-a\nline2-from-b\n");
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": g_path}},
+            "result": "Edited"
+        }),
+    );
+    let pre_out = agy_call(
+        "PreInvocation",
+        serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
+    );
+    assert!(
+        !pre_out.contains("请重新读"),
+        "full read covering 1-2 of 2 must clear caught-up across sync: {pre_out}"
+    );
+
+    // 5. Contrast: byte-truncated `Partial read` without range args must NOT clear caught-up!
+    scene.edit("a", "sa", "f.txt", "big-from-a\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "f.txt", "big-from-a\n");
+    let f_path = b_dir.join("f.txt");
+    // Seed f.txt as previously seen before a second main update.
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": "rf0", "name": "read_file", "args": {"Path": f_path}},
+            "result": "Showing lines 1-1 of 1\n1: big-from-a\n"
+        }),
+    );
+    scene.edit("a", "sa", "f.txt", "big-from-a-v2\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    brought(&scene, "b", "f.txt", "big-from-a-v2\n");
+    // Byte-truncated read with NO StartLine/EndLine args -> must NOT count as full read!
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": "rf1", "name": "read_file", "args": {"Path": f_path}},
+            "result": "Partial read (showing lines 1-1 of 500, truncated at 46080 bytes)\n1: big-from-a-v2\n"
+        }),
+    );
+    scene.write("b", "f.txt", "big-from-b\n");
+    agy_call(
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": "ef1", "name": "edit_file", "args": {"Path": f_path}},
+            "result": "Edited"
+        }),
+    );
+    let pre_out2 = agy_call(
+        "PreInvocation",
+        serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
+    );
+    assert!(
+        pre_out2.contains("请重新读"),
+        "byte-truncated Partial read must NOT clear caught-up: {pre_out2}"
+    );
+}

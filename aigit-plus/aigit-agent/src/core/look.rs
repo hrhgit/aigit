@@ -25,6 +25,7 @@ pub struct QueueEntry {
     pub main_at: Option<String>,
     pub detail: Value,
     pub head: Option<String>,
+    pub updated: u64,
 }
 
 impl QueueEntry {
@@ -32,6 +33,10 @@ impl QueueEntry {
         let entry = value["entry"].as_i64()?;
         let state = value["state"].as_str()?.to_string();
         let kind = value["kind"].as_str().unwrap_or("land").to_string();
+        let updated = value["updated"]
+            .as_u64()
+            .or_else(|| value["enqueued"].as_u64())
+            .unwrap_or(0);
         Some(QueueEntry {
             entry,
             kind,
@@ -41,6 +46,7 @@ impl QueueEntry {
             main_at: text(&value["main_at"]),
             detail: value.get("detail").cloned().unwrap_or(Value::Null),
             head: text(&value["head"]),
+            updated,
         })
     }
 

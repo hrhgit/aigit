@@ -32,8 +32,7 @@ pub(super) fn wake_address(event: &HookEvent) -> Option<String> {
 
 /// Queue `call.text` into an alive Codex session via `codex queue`.
 pub(super) fn wake(call: &WakeCall) -> Result<(), String> {
-    let env_home = std::env::var_os("CODEX_HOME");
-    let codex_home = resolve_codex_home(call.address, env_home.as_deref(), platform::home_dir())?;
+    let codex_home = resolve_codex_home(call.address)?;
     check_session_alive(&codex_home, call.session)?;
     let args = build_queue_args(&codex_home, call.session, call.text);
     run_codex_queue(
@@ -66,23 +65,15 @@ pub(crate) fn codex_home_from_transcript(transcript_path: &str) -> Option<PathBu
     None
 }
 
-/// Pick `$CODEX_HOME`: recorded `wake_address`, then `CODEX_HOME` env, then
-/// `$HOME/.codex`.
-pub(crate) fn resolve_codex_home(
-    address: Option<&str>,
-    env_codex_home: Option<&OsStr>,
-    home_dir: Option<PathBuf>,
-) -> Result<PathBuf, String> {
+/// Resolve `$CODEX_HOME` solely from the session's recorded `wake_address`
+/// (`transcript_path` under `<codex_home>/sessions/...`). Ephemeral sessions
+/// (`--ephemeral`) or sessions without a `sessions/` transcript cannot be woken
+/// safely and must never fall back to the caller's `CODEX_HOME` or `$HOME/.codex`.
+pub(crate) fn resolve_codex_home(address: Option<&str>) -> Result<PathBuf, String> {
     if let Some(addr) = address.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(PathBuf::from(addr));
     }
-    if let Some(env) = env_codex_home.filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(env));
-    }
-    if let Some(home) = home_dir {
-        return Ok(home.join(".codex"));
-    }
-    Err("找不到 CODEX_HOME，没法检查 Codex 会话状态".into())
+    Err("这个 Codex 会话没有持久化的 sessions 目录（如 --ephemeral），叫不醒".into())
 }
 
 /// Verify that a live Codex process holds an exclusive writer lock on
@@ -340,32 +331,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_codex_home_prefers_address_then_env_then_home() {
-        let addr = resolve_codex_home(
-            Some("/from/address"),
-            Some(OsStr::new("/from/env")),
-            Some(PathBuf::from("/from/home")),
-        )
-        .unwrap();
+    fn resolve_codex_home_requires_recorded_address_and_refuses_ephemeral() {
+        let addr = resolve_codex_home(Some("/from/address")).unwrap();
         assert_eq!(addr, PathBuf::from("/from/address"));
 
-        let from_env = resolve_codex_home(
-            Some("   "),
-            Some(OsStr::new("/from/env")),
-            Some(PathBuf::from("/from/home")),
-        )
-        .unwrap();
-        assert_eq!(from_env, PathBuf::from("/from/env"));
+        let err_blank = resolve_codex_home(Some("   ")).unwrap_err();
+        assert!(err_blank.contains("叫不醒"), "{err_blank}");
 
-        let from_home = resolve_codex_home(
-            None,
-            Some(OsStr::new("")),
-            Some(PathBuf::from("/from/home")),
-        )
-        .unwrap();
-        assert_eq!(from_home, PathBuf::from("/from/home/.codex"));
-
-        assert!(resolve_codex_home(None, None, None).is_err());
+        let err_none = resolve_codex_home(None).unwrap_err();
+        assert!(err_none.contains("叫不醒"), "{err_none}");
     }
 
     #[test]

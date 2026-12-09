@@ -521,11 +521,11 @@ fn busy_codex_session_does_not_wake() {
 }
 
 #[test]
-fn codex_home_falls_back_to_home_dot_codex_when_transcript_unusable() {
-    let scene = Scene::new("codex-wake-fallback", &["a"]);
+fn ephemeral_or_missing_sessions_transcript_refuses_wake_without_home_fallback() {
+    let scene = Scene::new("codex-wake-ephemeral", &["a"]);
     let fake = FakeCodex::in_scene(&scene);
     let default_home = scene.home.join(".codex");
-    let session = "thr-fallback-1";
+    let session = "thr-ephemeral-1";
     let _lock = hold_writer_lock(&default_home, session);
 
     codex_session_start(&scene, "a", session, Path::new("/tmp/rollout.jsonl"));
@@ -535,11 +535,17 @@ fn codex_home_falls_back_to_home_dot_codex_when_transcript_unusable() {
         &scene,
         &fake,
         "a",
-        &["--key", "k1", "--todo", "--text", "aigit-test：默认目录"],
+        &["--key", "k1", "--todo", "--text", "aigit-test：临时会话"],
     );
     assert_eq!(code, 0, "{told}");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].codex_home, default_home.to_string_lossy());
-    assert_eq!(scene.agent_status("a")["woken"]["ok"], true);
+    assert!(
+        fake.calls().is_empty(),
+        "ephemeral Codex session must never fall back to $HOME/.codex or CODEX_HOME"
+    );
+    let st = scene.agent_status("a");
+    assert_eq!(st["woken"]["ok"], false, "{st}");
+    assert!(
+        st["woken"]["why"].as_str().unwrap().contains("叫不醒"),
+        "{st}"
+    );
 }

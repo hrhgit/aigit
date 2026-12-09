@@ -424,6 +424,13 @@ pub trait Host {
         None
     }
 
+    /// Update the stored `wake_to` address given the previous value (allows
+    /// hosts like `agy` to merge/cache discovered port info without rescanning
+    /// logs on hot tool hooks). Defaults to [`Self::wake_address`].
+    fn wake_address_with_prev(&self, event: &HookEvent, _prev: Option<&str>) -> Option<String> {
+        self.wake_address(event)
+    }
+
     /// Start a new turn for an idle session from outside, handing `call.text`
     /// over as a user message. Returns `Err(reason)` when the host cannot do it
     /// or the call fails.
