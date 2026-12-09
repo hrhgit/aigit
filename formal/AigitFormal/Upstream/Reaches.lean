@@ -69,7 +69,7 @@ def DenFrom (s s' : St) : Prop :=
     s.den m e = some .rejected ∨ ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.st = .rejected
 
 theorem denFrom_same {s s' : St} (h : s'.den = s.den) : DenFrom s s' :=
-  fun m e hd => Or.inl (h ▸ hd)
+  fun _ _ hd => Or.inl (h ▸ hd)
 
 theorem denFrom_setN {s s' : St} {m e : Nat} {o : Option Why} (ho : o ≠ some .rejected)
     (h : s'.den = setN s m e o) : DenFrom s s' := by
