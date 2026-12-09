@@ -90,7 +90,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 报警并停下，不自动处理。
 
-- 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`（客户端不再写 `apart`；服务器汇总到 `apart:<机器>` / `client_apart:<机器>`），说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，同步前本机 `take_in` 不会直接收进本机主干，到下一次同步时 `up::main` 查到本机 `main` 分支头（`{"op":"main"}` 的 `mirror.at`）在本机主干之后且带着服务器主干的新提交，便以 `landings_from: "refs/aigit/upstream/main"` 担保调用本机 `advance` 让本机主干前进，再送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），原样把内核错误放进 `main_conflict` 警报、不重试。
+- 和服务器主干冲突：`main_in` 回答 `conflict`（含冲突文件）、`landing_outside` 或 `unrelated`，本机记唯一一格分叉警报 `main_conflict`（客户端分叉警报只有 `rewound`/`main_conflict` 两个名字、同一时间最多一条，接上已分叉仓库的 `install` 也记 `main_conflict`，不再写 `apart`，读写只经 `State` 三函数，仅在本机主干成为服务器主干祖先或 `reset` 时清除；服务器仍汇总到 `apart:<机器>` / `client_apart:<机器>`），说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，同步前本机 `take_in` 不会直接收进本机主干，到下一次同步时 `up::main` 查到本机 `main` 分支头（`{"op":"main"}` 的 `mirror.at`）在本机主干之后且带着服务器主干的新提交，便以 `landings_from: "refs/aigit/upstream/main"` 担保调用本机 `advance` 让本机主干前进，再送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），原样把内核错误放进 `main_conflict` 警报、不重试。
 - 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。本机 `main` 分支上手写的说明行会先被本机 `take_in`（内核 `advance`，`landings: false`）当场拒收，本机主干不动、`mirror` 记 `state: "apart"` / `reason: "landing_outside"`，`aigit-upstream` 不会把它送上服务器；若分支上既有服务器主干真落地又有手写假说明行，上面 `landings_from` 也只担保服务器主干能到的提交，照样拒收假的那条并记 `main_conflict`。服务器的 `main_in` 同样经内核 `advance`（不带 `landings`）兜底拦截（如有人关掉 `aigit.landHere` 在本机自己落了地）。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再运行 `aigit upstream reset` 对齐服务器主干，重新请求落地。
 
 **风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，且客户端 `install` 已启用 `aigit.landHere false` 从根源杜绝本机中心自己落地。仅当用户手工改回 `aigit.landHere true` 或在本机 `main` 分支手写本机已有版本的落地说明行时，本机才会误认落地并被服务器 `main_in` 以 `landing_outside` 拒收，直到人按上面步骤处理。
@@ -100,6 +100,8 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 **定了：** 报警并停下。两道防线：
 - 本机只记一个引用 `refs/aigit/upstream/main`（见过的最新服务器主干；旧版遗留 `refs/aigit/upstream/seen` 升级时自动清掉），`main_in` 成功后立刻落盘。每次 `fetch_main` 先拉取服务器对象而不覆盖旧 `UPSTREAM_MAIN`：若新服务器主干不包含旧 `UPSTREAM_MAIN` 且本机主干经 `git merge-base --all`（覆盖 criss-cross 多父合并，git 出错直接往上报不吞成 `false`）仍带着被退掉的提交，先落盘 `rewound` 警报（`synchronous=FULL`），再推进 `UPSTREAM_MAIN`；`up::main` 只要见到 `rewound` 警报且本机主干还未对齐到服务器主干，就拒绝再送 `main_in`（对应 `formal/README.md` 第 14 条，覆盖连续退回两次或手工 `reset` 后再退回）。本机不带着被退掉的提交时直接接受退回后的主干。人直接运行 `aigit upstream reset` 一次把本机 `main` 分支与本机主干对齐到 `refs/aigit/upstream/main` 并清警报，之后接着同步。
 - 服务器也在 `upstream/server.db` 记着历次被 git 退回掉的旧主干 tip（由 `main_advanced(rewritten=true)` 正向事件与上次 `main_in` 位置维护；内核 `dropped` 表只记带落地说明行的落地提交，不记经 `main_in` 并入的普通 git 提交，因此仍需保留 `rewound_tips`）：即使某台机器把提交推上去、回答丢了、还没拉回就被服务器退回（本机从未见过），下次 `main_in` 再送回去时服务器同样拒收并回答 `rewound`，本机记 `rewound` 警报。
+  - 对象被 `git gc` 回收不卡死：`carries_rewound` 查不到某个退回尖端对象（`rev` 为空）时跳过且不删记录，不对其跑 `merge-base`；客户端推上来带着该尖端的提交时对象随 `push` 回来，`rev` 重新找到后照样按 `rewound` 拦住。
+  - 内核库重建不失明与防截断：`main_in` 调 `op:"main"` 非 `ok` 直接回 `aigit`（不退回去用 `git rev-parse`）；`sync_rewound` 见 `last_event < rewound_seq` 时游标归零重扫，读 `events` 失败回 `aigit`（一时的，下轮再来），扫到页数上限仍未追平 `last_event` 时落盘进度并回 `busy`（没追上之前不并入，下轮接着扫）。
 
 **为什么：** 不这样，本机会把带着的那些提交当成“本机 `main` 分支上的提交”送回去，服务器主干在它们的第一父提交线上，直接前进，退回就被悄悄撤销了。
 

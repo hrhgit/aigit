@@ -20,7 +20,7 @@
 
 ## 怎么连
 
-照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，只看配置不看库文件，矛盾时各入口统一报 `role_conflict`）区分客户端与服务器角色。`aigit upstream install` 没配 `remote` 时照 git 选远端（非裸仓有 `origin` 用 `origin`，无 `origin` 且唯一远端用它并写入配置，否则停下列出现有远端并说明怎么配）；写客户端配置前先查 `remote.<名>.url` 并做一次 `hello` 往返确认连得上，不通不关本机落地也不写角色；支持在 `client`/`server` 之间直接换角色并可中断重跑；接上时若本机主干已和服务器分叉或曾在单机落过地，会记 `apart` 并说明用 `aigit upstream reset` 接回去。未配 `remote` 且未装客户端钩子时不同步，只在本机；停用客户端运行 `aigit upstream uninstall`（连同 `install` 自动写入的 `remote` 一起撤掉，保留手工配的 `remote`）。
+照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，只看配置不看库文件，矛盾时各入口统一报 `role_conflict`）区分客户端与服务器角色。`aigit upstream install` 没配 `remote` 时照 git 选远端（非裸仓有 `origin` 用 `origin`，无 `origin` 且唯一远端用它并写入配置，否则停下列出现有远端并说明怎么配）；写客户端配置前先查 `remote.<名>.url` 并做一次 `hello` 往返确认连得上，不通不关本机落地也不写角色；支持在 `client`/`server` 之间直接换角色并可中断重跑；接上时若本机主干已和服务器分叉或曾在单机落过地，会记 `main_conflict` 并说明用 `aigit upstream reset` 接回去。未配 `remote` 且未装客户端钩子时不同步，只在本机；停用客户端运行 `aigit upstream uninstall`（连同 `install` 自动写入的 `remote` 一起撤掉，保留手工配的 `remote`）。
 
 - **git 对象**（版本提交、主干）用 git 自己的推送和拉取传，走 git 的 ssh 设置。
 - **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
@@ -116,8 +116,8 @@
 
 | 词 | 意思 |
 |---|---|
-| `apart` | 服务器对某台机器的主干分叉汇总：`main_in` 查出来的记 `apart:<机器>`，客户端经 `hello`/`client_alarms` 上报的记 `client_apart:<机器>`，两键互不覆盖。客户端自身同步按原因分别记 `rewound` 与 `main_conflict`，接上已分叉旧仓库时 `install` 记 `apart`（注：内核 `aigit status` 的 `mirror.state = "apart"` 指单机本地 `main` 分支和 `refs/aigit/main` 分开，与此不同） |
-| `rewound` / `main_conflict` | 客户端主干分叉警报：`rewound` 指服务器主干被 git 退回且本机主干仍带着被退掉的提交；`main_conflict` 指本机 `main` 分支提交与服务器主干冲突、带非法落地说明行或双方分叉 |
+| `apart` | 服务器对某台机器的主干分叉汇总：`main_in` 查出来的记 `apart:<机器>`，客户端经 `hello`/`client_alarms` 上报的记 `client_apart:<机器>`，两键互不覆盖。客户端分叉警报只有一格、只有 `rewound` 与 `main_conflict` 两个名字，不再写 `apart`（接上已分叉旧仓库时 `install` 也记 `main_conflict`；注：内核 `aigit status` 的 `mirror.state = "apart"` 指单机本地 `main` 分支和 `refs/aigit/main` 分开，与此不同） |
+| `rewound` / `main_conflict` | 客户端唯一一格主干分叉警报（同一时间最多一条）：`rewound` 指服务器主干被 git 退回且本机主干仍带着被退掉的提交；`main_conflict` 指本机 `main` 分支提交与服务器主干冲突、无共同祖先、带非法落地说明行或接上时已分叉 |
 | 信箱状态（`MailState`） | 两端与 `aigit-plugin-kit` 统一一套：`new`（待领）、`taken`（本机已领在跑，带口令）、`done`（跑成）、`failed`（失败）、`aborted`（中断不再重跑）、`dir_gone`（目录已删）。以服务器 `mail.db` 为准，客户端只留待报结果，确认即删 |
 | 退回主干 vs 主干被退回 | `revert --to`（`rollback`）是经队列提交的有序退回；`rewound` 是主干被人用 git `reset`/强推改写 |
 
