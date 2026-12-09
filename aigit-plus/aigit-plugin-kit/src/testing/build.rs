@@ -9,10 +9,20 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 /// 和 `plugin_bin`（通常是 `env!("CARGO_BIN_EXE_<插件>")`）在同一个构建目录里的 `aigit`。
-/// 每个测试进程第一次用到时检查它是否已比工作区源码新，过期才跑 `cargo build -q -p aigit --bin aigit`。
+/// 每个测试进程第一次用到时检查它是否已比工作区源码新，过期才跑 `cargo build -q -p aigit --bin aigit`，
+/// 同时通过 [`crate::aigit::set_default_exe`] 登记为本测试进程内调 `aigit` 的默认路径。
 pub fn aigit_bin(plugin_bin: impl AsRef<Path>) -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin(plugin_bin.as_ref(), "aigit", "aigit"))
+    BIN.get_or_init(|| {
+        let exe = build_bin(plugin_bin.as_ref(), "aigit", "aigit");
+        crate::aigit::set_default_exe(&exe);
+        exe
+    })
+}
+
+/// 把本测试进程内经 `aigit-plugin-kit` 调 `aigit` 的默认路径指向本次编出的 `aigit` 并返回其路径。
+pub fn use_built_aigit(plugin_bin: impl AsRef<Path>) -> &'static Path {
+    aigit_bin(plugin_bin)
 }
 
 /// 按源码变化构建工作区里的某个可执行程序，返回与 `plugin_bin` 同目录下的路径。

@@ -10,24 +10,49 @@ use std::time::{Duration, Instant};
 /// 并发扫描/批量处理的工作线程上限。
 pub const MAX_WORKERS: usize = 8;
 
+/// 流式 64 位 FNV-1a 散列器（初值 `0xcbf2_9ce4_8422_2325`，乘数 `0x0100_0000_01b3`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    pub const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    pub const PRIME: u64 = 0x0100_0000_01b3;
+
+    pub const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+        self
+    }
+
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 64 位 FNV-1a 散列。
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    let mut h = Fnv1a64::new();
+    h.update(bytes);
+    h.finish()
 }
 
 /// 两段字符串以 NUL 分隔后的 64 位 FNV-1a 散列（避免 `("ab","c")` 与 `("a","bc")` 相撞）。
 pub fn fnv1a64_pair(a: &str, b: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in a.as_bytes().iter().chain(b"\0").chain(b.as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    let mut h = Fnv1a64::new();
+    h.update(a.as_bytes()).update(b"\0").update(b.as_bytes());
+    h.finish()
 }
 
 /// `path` 是否位于目录前缀 `dir` 之下（按 `/` 分段匹配，不把 `ab/x` 误判在 `a` 下）。
@@ -166,6 +191,9 @@ mod tests {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+        let mut streamed = Fnv1a64::new();
+        streamed.update(b"foo").update(b"bar");
+        assert_eq!(streamed.finish(), fnv1a64(b"foobar"));
         assert_ne!(fnv1a64_pair("ab", "c"), fnv1a64_pair("a", "bc"));
         assert_eq!(fnv1a64_pair("a", "b"), fnv1a64_pair("a", "b"));
     }

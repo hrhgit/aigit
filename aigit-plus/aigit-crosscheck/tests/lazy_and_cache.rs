@@ -355,3 +355,23 @@ fn name_hits_skips_origin_and_non_graph_builds_when_unused() {
         "base == main 且 uses 为空时只建 main + tip，不应构建 origin 图"
     );
 }
+
+#[test]
+fn in_process_check_run_uses_built_aigit_even_without_aigit_on_path() {
+    let lab = Lab::new("inproc-aigit-exe");
+    let w = lab.connect("caller");
+    lab.write(&w, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&w);
+
+    let repo = Repo::discover(&lab.repo()).unwrap();
+    let report = check::run(&repo).expect("进程内 check::run 必须用本次编出的 aigit");
+    assert_eq!(
+        report.changes, 1,
+        "应经本次编出的 aigit 查到 1 个在途改动：{report:?}"
+    );
+    assert_eq!(
+        aigit_plugin_kit::aigit::exe(),
+        lab.aigit.as_os_str(),
+        "进程内 aigit::exe() 必须指向本次编出的 aigit"
+    );
+}

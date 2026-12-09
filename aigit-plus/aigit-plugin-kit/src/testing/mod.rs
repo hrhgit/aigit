@@ -10,7 +10,7 @@
 mod build;
 mod repo;
 
-pub use build::{aigit_bin, build_bin, is_bin_fresh};
+pub use build::{aigit_bin, build_bin, is_bin_fresh, use_built_aigit};
 pub use repo::{MAIN_REF, RunOut, TestRepo};
 
 use std::ffi::OsString;

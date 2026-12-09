@@ -325,8 +325,15 @@ fn invalid_config_and_lock_timeout_and_readonly_scan_cache() {
     );
     fs::remove_dir(&cache_path).unwrap();
 
-    // 3. 状态锁超时显式返回 busy 错误。
+    // 3. 状态锁超时显式返回 busy 错误；同时验证进程内 `status::collect` 使用本次编出的 `aigit`。
     let repo = aigit_bigfile::git::Repo::discover(&lab.repo()).unwrap();
+    let inproc_st = aigit_bigfile::status::collect(&repo).unwrap();
+    assert_eq!(inproc_st["ok"], true, "{inproc_st}");
+    assert_eq!(
+        aigit_plugin_kit::aigit::exe(),
+        lab.aigit.as_os_str(),
+        "进程内 aigit::exe() 必须指向本次编出的 aigit"
+    );
     let _held_lock = aigit_bigfile::state::lock(&repo).unwrap();
     let err = aigit_bigfile::state::lock_with_timeout(&repo, Duration::from_millis(60))
         .err()

@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 pub use crate::tell::{
     MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget,
@@ -30,11 +31,22 @@ pub fn clear_detached_env(cmd: &mut Command) {
     }
 }
 
-/// 叫起我们的那个 aigit（`AIGIT_EXE`）；没有就用 PATH 上的。
+static DEFAULT_EXE: OnceLock<OsString> = OnceLock::new();
+
+/// 登记进程内默认的 `aigit` 路径（仅在 `AIGIT_EXE` 环境变量未设时生效，
+/// 供测试辅助一次性指向本次编出的 `aigit`，避免多线程测试中并发修改进程环境变量）。
+pub fn set_default_exe(path: impl Into<OsString>) {
+    let _ = DEFAULT_EXE.set(path.into());
+}
+
+/// 叫起我们的那个 aigit（优先读 `AIGIT_EXE`；未设时取进程内登记的默认路径，再没有才用 PATH 上的）。
 pub fn exe() -> OsString {
     match std::env::var_os("AIGIT_EXE") {
         Some(v) if !v.is_empty() => v,
-        _ => OsString::from("aigit"),
+        _ => DEFAULT_EXE
+            .get()
+            .cloned()
+            .unwrap_or_else(|| OsString::from("aigit")),
     }
 }
 
@@ -481,5 +493,50 @@ mod tests {
         );
         assert!(out.status.success(), "child failed: {text}");
         assert!(text.contains("1 passed"), "child did not run test: {text}");
+    }
+
+    #[test]
+    fn default_exe_is_used_when_env_unset_and_overridden_by_aigit_exe() {
+        const CHILD: &str = "AIGIT_KIT_DEFAULT_EXE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            super::set_default_exe("/built/target/debug/aigit");
+            match mode.as_str() {
+                "unset" => assert_eq!(
+                    super::exe(),
+                    std::ffi::OsStr::new("/built/target/debug/aigit")
+                ),
+                "override" => assert_eq!(super::exe(), std::ffi::OsStr::new("/explicit/aigit")),
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let run = |mode: &str, env_val: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "aigit::tests::default_exe_is_used_when_env_unset_and_overridden_by_aigit_exe",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, mode);
+            match env_val {
+                Some(v) => {
+                    cmd.env("AIGIT_EXE", v);
+                }
+                None => {
+                    cmd.env_remove("AIGIT_EXE");
+                }
+            }
+            let out = cmd.output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "mode {mode} failed: {text}");
+            assert!(text.contains("1 passed"), "child did not run: {text}");
+        };
+        run("unset", None);
+        run("override", Some("/explicit/aigit"));
     }
 }

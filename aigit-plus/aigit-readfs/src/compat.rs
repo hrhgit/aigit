@@ -124,12 +124,7 @@ pub(crate) fn legacy_control_socket(base: &Path, layer: &Path) -> PathBuf {
 }
 
 fn fnv1a_path(path: &Path) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in imp::path_bytes(path) {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    aigit_plugin_kit::util::fnv1a64(&imp::path_bytes(path))
 }
 
 #[cfg(test)]
@@ -171,5 +166,16 @@ mod tests {
         );
         assert_eq!(parse_legacy_control_line(b"{\"socket\":\"/a\"}\n"), None);
         assert_eq!(parse_legacy_control_line(b""), None);
+    }
+
+    #[test]
+    fn legacy_control_socket_pins_pre_migration_fnv_hashes() {
+        assert_eq!(fnv1a_path(Path::new("")), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_path(Path::new("/a/b")), 0x363e_289c_b38e_e0cc);
+        assert_eq!(fnv1a_path(Path::new("/tmp/layer-1")), 0x0aee_9ad2_7835_0f17);
+        assert_eq!(
+            legacy_control_socket(Path::new("/tmp/base"), Path::new("/tmp/layer-1")),
+            PathBuf::from("/tmp/base/0aee9ad278350f17.ctl")
+        );
     }
 }

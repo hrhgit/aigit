@@ -173,14 +173,11 @@ pub fn key(path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> String {
     } else {
         (theirs, ours)
     };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = aigit_plugin_kit::util::Fnv1a64::new();
     for part in [path.as_bytes(), base, one, two] {
-        for b in (part.len() as u64).to_le_bytes().iter().chain(part) {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        h.update(&(part.len() as u64).to_le_bytes()).update(part);
     }
-    format!("{h:016x}")
+    format!("{:016x}", h.finish())
 }
 
 #[cfg(test)]
@@ -389,5 +386,22 @@ mod tests {
         assert!(content.contains("\"path\":\"after.txt\""), "{content}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn key_pins_pre_migration_fnv_values_and_side_symmetry() {
+        assert_eq!(
+            key("src/lib.rs", b"a\n", b"a\nb\n", b"a\nc\n"),
+            "9d2a64e8d1c61370"
+        );
+        assert_eq!(
+            key("src/lib.rs", b"a\n", b"a\nc\n", b"a\nb\n"),
+            "9d2a64e8d1c61370"
+        );
+        assert_eq!(key("empty.txt", b"", b"", b""), "e3d03c4443a85c5b");
+        assert_eq!(
+            key("dir/sub/f.txt", b"base", b"ours", b"theirs"),
+            "3c7c81b2e769bb50"
+        );
     }
 }

@@ -429,14 +429,9 @@ fn name_of(source: &Path) -> String {
         .collect()
 }
 
-/// FNV-1a：稳定、不依赖别的包，够用来分开不同的目录。
+/// 64 位 FNV-1a（经 `aigit-plugin-kit` 共用实现），用来分开不同的目录。
 fn fnv(path: &Path) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in path.as_os_str().as_encoded_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    aigit_plugin_kit::util::fnv1a64(path.as_os_str().as_encoded_bytes())
 }
 
 pub fn io_error(path: &Path, e: std::io::Error) -> Error {
@@ -452,6 +447,18 @@ mod tests {
         assert_eq!(name_of(Path::new("/a/my dir!")), "my_dir_");
         assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
         assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
+    }
+
+    #[test]
+    fn fnv_pins_pre_migration_slot_and_clean_lock_hashes() {
+        assert_eq!(fnv(Path::new("")), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv(Path::new("/a/b")), 0x363e_289c_b38e_e0cc);
+        assert_eq!(fnv(Path::new("/a/c")), 0x363e_299c_b38e_e27f);
+        assert_eq!(fnv(Path::new("/home/user/repo")), 0x96e5_ae60_e8ca_f52a);
+        assert_eq!(
+            first_mountpoint(Path::new("/tmp/base"), Path::new("/home/user/repo")),
+            PathBuf::from("/tmp/base/repo-96e5ae60e8caf52a-0")
+        );
     }
 
     #[test]

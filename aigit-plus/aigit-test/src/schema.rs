@@ -133,14 +133,13 @@ DROP TABLE IF EXISTS change_dirs;
 /// Stable 31-bit fingerprint of the current SQLite schema and migration logic
 /// stored in `PRAGMA user_version`.
 pub fn schema_mark() -> i64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in MIGRATION_VERSION.to_le_bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    for &b in SCHEMA.as_bytes() {
-        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    (h & 0x7fff_ffff) as i64
+    schema_mark_for(MIGRATION_VERSION, SCHEMA)
+}
+
+fn schema_mark_for(version: u64, schema: &str) -> i64 {
+    let mut h = aigit_plugin_kit::util::Fnv1a64::new();
+    h.update(&version.to_le_bytes()).update(schema.as_bytes());
+    (h.finish() & 0x7fff_ffff) as i64
 }
 
 /// Initialize or migrate `conn` atomically under `BEGIN IMMEDIATE` when
@@ -437,5 +436,19 @@ mod tests {
         assert!(!shm_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_mark_pins_pre_migration_fnv_values() {
+        assert_eq!(schema_mark_for(1, ""), 0x1d2a_efa4);
+        assert_eq!(
+            schema_mark_for(1, "CREATE TABLE t(id INTEGER);"),
+            0x4583_1cf3
+        );
+        assert_eq!(
+            schema_mark_for(2, "CREATE TABLE t(id INTEGER);"),
+            0x5e8f_0ba2
+        );
+        assert_eq!(schema_mark(), 0x0e8e_202a);
     }
 }
