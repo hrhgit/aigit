@@ -43,47 +43,7 @@ pub fn check(
     if removed_at.is_empty() {
         return Ok(vec![]);
     }
-    let touched: HashSet<&str> = diff.iter().map(|f| f.path.as_str()).collect();
-    let deleted_defs: HashMap<&str, Vec<_>> = removed_at
-        .keys()
-        .map(|n| (n.as_str(), deleted_defs_in(side.base, &touched, n)))
-        .collect();
-    let removed_lines: HashSet<(&str, &str)> = diff
-        .iter()
-        .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
-        .collect();
-    // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉且与被删定义相容的。
-    let mut main_lines: HashMap<String, HashSet<(&str, &str)>> = HashMap::new();
-    let mut live: BTreeMap<String, (u8, &str, u32, &str, &'static str)> = BTreeMap::new();
-    for f in main_diff {
-        for (line, t, names) in code::added_names(main_graph, f, false) {
-            for n in names {
-                let Some(defs) = deleted_defs.get(n.name.as_str()) else {
-                    continue;
-                };
-                main_lines
-                    .entry(n.name.clone())
-                    .or_default()
-                    .insert((&f.path, t));
-                if !removed_lines.contains(&(f.path.as_str(), t)) {
-                    let rinfo = RefInfo {
-                        path: &f.path,
-                        kind: n.kind,
-                        form: n.form,
-                        qualifier: n.qualifier.as_deref(),
-                    };
-                    if !matches_deleted_defs(pkgs, side.base, &n.name, defs, &rinfo) {
-                        continue;
-                    }
-                    let rank = use_rank(&f.path, n.within, n.kind);
-                    let replace = live.get(&n.name).is_none_or(|cur| rank > cur.0);
-                    if replace {
-                        live.insert(n.name, (rank, &f.path, line, t, n.within));
-                    }
-                }
-            }
-        }
-    }
+    let (main_lines, live) = collect_main_uses(pkgs, main_graph, side, main_diff, &removed_at);
     if live.is_empty() {
         return Ok(vec![]);
     }
@@ -134,4 +94,59 @@ pub fn check(
         });
     }
     Ok(hits)
+}
+
+type MainLines<'a> = HashMap<String, HashSet<(&'a str, &'a str)>>;
+type LiveUses<'a> = BTreeMap<String, (u8, &'a str, u32, &'a str, &'static str)>;
+
+fn collect_main_uses<'a>(
+    pkgs: &PackageMap,
+    main_graph: &Graph,
+    side: &Side,
+    main_diff: &'a [FileDiff],
+    removed_at: &HashMap<String, Place>,
+) -> (MainLines<'a>, LiveUses<'a>) {
+    let diff = side.diff;
+    let touched: HashSet<&str> = diff.iter().map(|f| f.path.as_str()).collect();
+    let deleted_defs: HashMap<&str, Vec<_>> = removed_at
+        .keys()
+        .map(|n| (n.as_str(), deleted_defs_in(side.base, &touched, n)))
+        .collect();
+    let removed_lines: HashSet<(&str, &str)> = diff
+        .iter()
+        .flat_map(|f| f.removed.iter().map(|t| (f.path.as_str(), t.as_str())))
+        .collect();
+    // 主干新写的行里用到这些名字的：每个名字的这些行，和其中这个改动没删掉且与被删定义相容的。
+    let mut main_lines: MainLines<'a> = HashMap::new();
+    let mut live: LiveUses<'a> = BTreeMap::new();
+    for f in main_diff {
+        for (line, t, names) in code::added_names(main_graph, f, false) {
+            for n in names {
+                let Some(defs) = deleted_defs.get(n.name.as_str()) else {
+                    continue;
+                };
+                main_lines
+                    .entry(n.name.clone())
+                    .or_default()
+                    .insert((&f.path, t));
+                if !removed_lines.contains(&(f.path.as_str(), t)) {
+                    let rinfo = RefInfo {
+                        path: &f.path,
+                        kind: n.kind,
+                        form: n.form,
+                        qualifier: n.qualifier.as_deref(),
+                    };
+                    if !matches_deleted_defs(pkgs, side.base, &n.name, defs, &rinfo) {
+                        continue;
+                    }
+                    let rank = use_rank(&f.path, n.within, n.kind);
+                    let replace = live.get(&n.name).is_none_or(|cur| rank > cur.0);
+                    if replace {
+                        live.insert(n.name, (rank, &f.path, line, t, n.within));
+                    }
+                }
+            }
+        }
+    }
+    (main_lines, live)
 }
