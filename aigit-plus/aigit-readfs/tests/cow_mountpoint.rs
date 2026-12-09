@@ -262,11 +262,11 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(mounted(&mp_canon), "SIGKILL 后残留挂载点应在");
-        mp_canon
+        (guard, mp_canon)
     };
 
-    // 第一次：由 `aigit-readfs clean` 清理。
-    let mp_canon = spawn_and_kill();
+    // 第一次：由 `aigit-readfs clean` 清理（保持 `guard` 存活到清理验证之后，避免 `Drop` 抢先清掉）。
+    let (guard1, mp_canon) = spawn_and_kill();
     let out = readfs().arg("clean").output().unwrap();
     assert!(
         out.status.success(),
@@ -283,9 +283,10 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
         "clean 应卸掉指定路径上的残留挂载：{cleaned}"
     );
     assert!(!mounted(&mp_canon));
+    drop(guard1);
 
     // 第二次：直接重挂自动清残留。
-    let _ = spawn_and_kill();
+    let (_guard2, _) = spawn_and_kill();
     aigit_plugin_kit::testing::wait_until(
         "dead fuse returns error",
         Duration::from_secs(5),
