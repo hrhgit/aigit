@@ -49,13 +49,17 @@ fn turn_end_gives_up_waiting_and_says_it_later() {
         "waited about the configured time"
     );
     let entry = scene.queue()[0]["entry"].as_i64().unwrap();
-    // The result arrives later: said when the agent changes those files.
+    // The result arrives later: held while v1 is still latest, quiet on prompt/read,
+    // handed over at the next turn end if no newer version supersedes v1.
     std::fs::write(&flag, "").unwrap();
     scene.aigit(&scene.repo, &["queue", "retry", &entry.to_string()]);
     scene.settle();
     assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
-    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
-    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 22; }\n"));
+    assert_eq!(
+        scene.agent_status("a")["held"][0]["paths"],
+        serde_json::json!(["src/lib.rs"])
+    );
+    let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(
         said.contains("没能进主干") && said.contains("not good"),
         "{said}"
@@ -73,9 +77,9 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     scene.bash("a", "s1", "git commit -am 'mid-turn commit'");
     assert!(started.elapsed().as_secs() < 5);
     scene.settle();
-    // Not said when the agent only reads, nor when it changes another file.
+    // Not said when the agent only reads; held as a todo on src/lib.rs while v1 is latest.
     assert!(Scene::said(&scene.read_file("a", "s1", "src/lib.rs")).is_empty());
-    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f\n")).is_empty());
+    scene.prompt("a", "s1");
     let held = &scene.agent_status("a")["held"];
     assert_eq!(
         held[0]["paths"],
@@ -83,13 +87,13 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
         "{held}"
     );
     assert_eq!(held[0]["todo"], true, "{held}");
-    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 33; }\n"));
+    // Handed over at turn end while v1 is still the latest version.
+    let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(said.starts_with("aigit："), "a todo: {said}");
     assert!(said.contains("前面的修改没能进主干"), "{said}");
     assert!(said.contains("lint: trailing space"), "{said}");
     // Said once.
-    let said = Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 34; }\n"));
-    assert!(!said.contains("没能进主干"), "{said}");
+    assert!(scene.stop("a", "s1", Some(0), true).is_null());
 }
 
 #[test]

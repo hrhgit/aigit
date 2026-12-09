@@ -19,7 +19,6 @@ use super::word::CORE;
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::Path;
 
 /// Set by `aigit status` when collecting plugin alarms and held words
@@ -49,6 +48,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     // (their unlanded work belongs to kernel `aigit status`).
     let mut states = Vec::new();
     let mut corrupt = 0usize;
+    let mut corrupt_since: Option<u64> = None;
     for entry in state::scan_all(&data) {
         match entry.result {
             Ok(ReadResult::Ok(st)) => {
@@ -56,8 +56,14 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
                     states.push(*st);
                 }
             }
-            Ok(ReadResult::Missing | ReadResult::OldFormat { .. }) => {}
-            Ok(ReadResult::Corrupt { .. }) | Err(_) => corrupt += 1,
+            Ok(ReadResult::Missing) => {}
+            Ok(ReadResult::Corrupt { mtime, .. }) => {
+                corrupt += 1;
+                if let Some(t) = mtime {
+                    corrupt_since = Some(corrupt_since.map_or(t, |cur| cur.min(t)));
+                }
+            }
+            Err(_) => corrupt += 1,
         }
     }
     states.sort_by(|a, b| a.dir.cmp(&b.dir));
@@ -78,11 +84,10 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .map(|(s, f)| dir_json(&place, s, view_of(s), Some(f)))
             .collect()
     };
-    let labels = dir_labels(&dirs);
     let mut order: Vec<usize> = (0..dirs.len()).collect();
     // Place the caller's own work directory first in top-level `alarms`/`held`
     // so `aigit status` (which caps displayed alarms) always shows local alarms
-    // before sibling worktrees (followups #101).
+    // before sibling worktrees.
     if dirs.len() > 1
         && dirs.iter().any(|d| {
             d["alarms"].as_array().is_some_and(|a| !a.is_empty())
@@ -101,16 +106,10 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     for i in order {
         let dir = &dirs[i];
         let dir_path = dir["dir"].clone();
-        let label = &labels[i];
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             let mut item = alarm.clone();
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("dir".to_string(), dir_path.clone());
-                if !label.is_empty()
-                    && let Some(text) = obj.get("text").and_then(Value::as_str)
-                {
-                    obj.insert("text".to_string(), json!(format!("目录 {label}：{text}")));
-                }
             }
             all_alarms.push(item);
         }
@@ -122,6 +121,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         all_alarms.push(json!({
             "kind": "corrupt_state",
             "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
+            "since": corrupt_since.unwrap_or_else(now),
         }));
     }
     json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_held})
@@ -156,36 +156,11 @@ fn is_installed(place: &Place) -> Result<bool, String> {
     Ok(has_on_event && has_status)
 }
 
-/// Concise label for each directory in `dirs`: basename when unique across all
-/// entries, otherwise the full path (followups #101).
-fn dir_labels(dirs: &[Value]) -> Vec<String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let bases: Vec<Option<String>> = dirs
-        .iter()
-        .map(|d| {
-            let p = d["dir"].as_str()?;
-            let name = Path::new(p).file_name()?.to_string_lossy().into_owned();
-            if name.is_empty() {
-                None
-            } else {
-                *counts.entry(name.clone()).or_default() += 1;
-                Some(name)
-            }
-        })
-        .collect();
-    dirs.iter()
-        .zip(bases)
-        .map(|(d, base)| match base {
-            Some(name) if counts.get(&name).copied().unwrap_or(0) == 1 => name,
-            _ => d["dir"].as_str().unwrap_or("").to_string(),
-        })
-        .collect()
-}
-
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
 /// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
-/// directory with an open change is ended, idle, or has a dormant caught-up
-/// candidate so active worktrees stay O(0) git subprocesses.
+/// directory with an open change is ended, idle, has a pending landing-failure
+/// word, or has a dormant caught-up candidate so active worktrees stay O(0)
+/// git subprocesses.
 fn fetch_kernel_views(
     place: &Place,
     states: &[DirState],
@@ -197,16 +172,19 @@ fn fetch_kernel_views(
     if fast_plugin {
         let t = now();
         let needs_check = states.iter().any(|s| {
+            if s.inbox
+                .words
+                .iter()
+                .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key))
+            {
+                return true;
+            }
             if s.repo.change.is_none() {
                 return false;
             }
             if s.session.ended.is_some()
                 || s.session.idle.is_idle()
                 || s.landing.reported_env_entry.is_some()
-                || s.inbox
-                    .words
-                    .iter()
-                    .any(|w| w.from == CORE && outcome::is_land_env_key(&w.key))
             {
                 return true;
             }
@@ -253,7 +231,9 @@ fn held(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Vec<
         .words
         .iter()
         .filter(|w| {
-            !w.finished() && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
+            !w.finished()
+                && !outcome::is_stale_landing_word(w, view)
+                && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
         })
         .map(|w| {
             let reason = if s.is_unconfirmed(w, wait, t) {

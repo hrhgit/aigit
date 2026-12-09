@@ -8,8 +8,9 @@ use super::conflict;
 use super::look::Look;
 use super::outcome;
 use super::place::Place;
-use super::run::{Aigit, MAIN_REF};
+use super::run::MAIN_REF;
 use super::state::DirState;
+use aigit_plugin_kit::center::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -38,7 +39,7 @@ const LANDED_FILES: i64 = 3;
 pub fn land(
     state: &mut DirState,
     place: &Place,
-    aigit: &Aigit,
+    aigit: &Client,
     look: &Look,
     version: &str,
     message: &str,
@@ -137,7 +138,7 @@ fn same_as_main(state: &mut DirState, place: &Place, look: &Look, version: &str)
 /// Wait up to `limit` for a landing to finish in a single `aigit queue wait`
 /// subprocess, returning the latest entry JSON so callers avoid a second
 /// `request entry` subprocess (M-22).
-pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
+pub fn wait(aigit: &Client, entry: i64, limit: Duration) -> Option<Value> {
     let timeout = if limit.is_zero() {
         0
     } else {

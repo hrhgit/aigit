@@ -166,15 +166,14 @@ fn run_codex_queue(
     args: &[String],
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut child = match Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(dir)
         .env("CODEX_HOME", codex_home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    let mut child = match platform::ProcessGroupChild::spawn(&mut cmd) {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err("找不到 codex 命令（不在 PATH 上）".into());
@@ -183,7 +182,7 @@ fn run_codex_queue(
     };
 
     // Drain stderr on a helper thread so a noisy failure never blocks on pipe capacity.
-    let stderr_thread = child.stderr.take().map(|mut pipe| {
+    let stderr_thread = child.take_stderr().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut captured = Vec::new();
             let mut buf = [0u8; 1024];
@@ -206,8 +205,7 @@ fn run_codex_queue(
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.kill_tree();
                 break None;
             }
             Ok(None) => {
@@ -216,8 +214,7 @@ fn run_codex_queue(
                 poll = (poll * 2).min(MAX_POLL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.kill_tree();
                 return Err(format!("等待 codex queue 结束失败：{e}"));
             }
         }
@@ -442,5 +439,32 @@ mod tests {
         let err =
             run_codex_queue(&prog, &tmp.0, &tmp.0, &args, Duration::from_millis(150)).unwrap_err();
         assert!(err.contains("超时"), "{err}");
+    }
+
+    #[test]
+    fn run_codex_queue_timeout_kills_descendant_process_tree() {
+        let tmp = TestTempDir::new("codex-wake-tree");
+        let pid_file = tmp.0.join("grandchild.pid");
+        let Some((prog, args)) = platform::grandchild_sleep_command(&pid_file, 30) else {
+            return;
+        };
+        let err =
+            run_codex_queue(&prog, &tmp.0, &tmp.0, &args, Duration::from_millis(250)).unwrap_err();
+        assert!(err.contains("超时"), "{err}");
+
+        let pid_text = fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+        let pid: u32 = pid_text.trim().parse().expect("numeric pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while platform::is_process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = platform::is_process_alive(pid);
+        if alive {
+            let _ = platform::kill_pid(pid);
+        }
+        assert!(
+            !alive,
+            "grandchild pid {pid} must be terminated when codex queue times out"
+        );
     }
 }

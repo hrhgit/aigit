@@ -68,7 +68,11 @@ pub fn compute(
 
     let has_unlanded = state.has_unlanded_work(view);
     let has_active = DirState::has_active_landing(view);
-    let has_unfinished_todo = state.inbox.words.iter().any(|w| w.todo && !w.finished());
+    let has_unfinished_todo = state
+        .inbox
+        .words
+        .iter()
+        .any(|w| w.todo && !w.finished() && !outcome::is_stale_landing_word(w, view));
     let unfinished =
         has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
     if let Some(ended) = state.session.ended
@@ -86,7 +90,7 @@ pub fn compute(
         .inbox
         .words
         .iter()
-        .filter(|w| w.todo && !w.finished())
+        .filter(|w| w.todo && !w.finished() && !outcome::is_stale_landing_word(w, view))
         .map(|w| w.since)
         .min();
     if let Some(since) = oldest_todo {

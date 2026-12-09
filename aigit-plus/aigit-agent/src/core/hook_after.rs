@@ -6,7 +6,7 @@ use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold;
-use super::hook::{Call, record_agent_head};
+use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::hook_land::maybe_land_after_tool;
 use super::look::Look;
 use super::readlog;
@@ -79,7 +79,7 @@ pub(super) fn after_tool(
     if need_seen_for_after_tool(&locked.state, &reads, &step) {
         locked.ensure_seen_loaded()?;
     }
-    note_looks(call, &mut locked.state, tool);
+    note_looks(call, &mut locked.state, &agent, tool);
 
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
@@ -171,7 +171,9 @@ fn resolve_after_tool_look(
                     .any(|p| seen.get(p).is_some_and(|old| old != h))
             })
         });
-    if look.is_none() && (state.inbox.stirred.is_some() || reread_after_move) {
+    if look.is_none()
+        && (state.inbox.stirred.is_some() || reread_after_move || has_due_landing_failure(state))
+    {
         look = call.aigit.status().ok().map(|v| Look::from(&v));
     }
     if let Some(look) = &look {
@@ -211,7 +213,7 @@ fn record_seen(
 /// Record what a reading or searching tool looked in, relative to the work
 /// directory; paths outside it, and the whole directory, are not recorded.
 /// A call that failed read nothing.
-fn note_looks(call: &Call, state: &mut DirState, tool: &Tool) {
+fn note_looks(call: &Call, state: &mut DirState, agent: &str, tool: &Tool) {
     if tool.ok == Some(false) {
         return;
     }
@@ -220,6 +222,12 @@ fn note_looks(call: &Call, state: &mut DirState, tool: &Tool) {
         .iter()
         .filter_map(|p| call.place.relative(p))
         .collect();
+    if looks.is_empty() {
+        return;
+    }
+    if state.session.id.is_none() && !agent.is_empty() {
+        state.session.look_agent = Some(agent.to_string());
+    }
     if let Err(e) = readlog::record(&call.place.data(), state, &looks) {
         eprintln!("aigit-agent: {e}");
     }

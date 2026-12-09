@@ -10,10 +10,11 @@
 //!   change, only for the side that started later.
 
 use super::look::Look;
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::{DirState, MainConflict};
 use super::word::{CORE, MAIN, Word};
 use super::words;
+use aigit_plugin_kit::center::Client;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -109,7 +110,7 @@ pub fn blocked(state: &mut DirState) -> bool {
 /// The agent changed `files`: for each other change it conflicts with on
 /// one of them, a note on all the files they share, if this change started
 /// later. Notes on conflicts that went away are taken back.
-pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String]) {
+pub fn peers(state: &mut DirState, aigit: &Client, look: &Look, files: &[String]) {
     let keep: Vec<String> = look
         .peers
         .iter()
@@ -179,7 +180,7 @@ fn started_later(state: &DirState, own: &str, other: &str) -> bool {
 
 fn fetch_opened_batch(
     state: &mut DirState,
-    aigit: &Aigit,
+    aigit: &Client,
     ids: &[&str],
 ) -> aigit_plugin_kit::Result<()> {
     let out = aigit.latest(ids, false)?;

@@ -101,7 +101,8 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         return Ok(false);
     }
     let file = path(data, &state.dir);
-    let expected = header_line(state.session.session_gen, state.session.id.as_deref());
+    let tag = state.session.looklog_tag();
+    let expected = header_line(state.session.session_gen, tag.as_deref());
     let header = format!("{expected}\n");
     let mut text = String::new();
     for p in &paths {

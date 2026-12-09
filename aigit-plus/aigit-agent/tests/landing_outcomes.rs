@@ -159,20 +159,41 @@ fn rejected_detail_paths_narrow_land_failed_to_blamed_files() {
 
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "good change\n");
-    scene.edit("a", "sa", "g.txt", "bad change\n");
-    scene.read("a", "sa");
+    let sub_g = common::Sub {
+        id: "sub-g",
+        parent: None,
+    };
+    scene.sub_edit("a", "sa", sub_g, "g.txt", "bad change\n");
+    let mut sub_read = common::post_tool(
+        &scene.dir("a"),
+        "sa",
+        "Read",
+        json!({"file_path": scene.dir("a").join("g.txt")}),
+    );
+    sub_read["tool_response"] = json!({"ok": true});
+    scene.hook(&scene.sent_by(sub_read, sub_g));
     let _ = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
     scene.settle();
+    scene.prompt("a", "sa");
 
-    let on_f = Scene::said(&scene.edit("a", "sa", "f.txt", "good change 2\n"));
-    assert!(
-        !on_f.contains("g.txt needs fix"),
-        "unblamed f.txt must stay quiet: {on_f:?}"
+    let held = scene.agent_status("a")["held"].clone();
+    assert_eq!(
+        held[0]["paths"],
+        json!(["g.txt"]),
+        "detail.paths must narrow land-failed to blamed g.txt only: {held}"
     );
-    let on_g = Scene::said(&scene.edit("a", "sa", "g.txt", "fixed g\n"));
+    assert_eq!(
+        held[0]["owner"], "sub-g",
+        "blamed g.txt must attribute ownership to sub-g, not main who edited f.txt: {held}"
+    );
+    let mut sub_stop = base(&scene.dir("a"), "sa", "SubagentStop");
+    sub_stop["stop_hook_active"] = json!(false);
+    sub_stop["background_tasks"] = json!([]);
+    let sub_stop = scene.sent_by(sub_stop, sub_g);
+    let on_sub = Scene::said(&scene.hook(&sub_stop));
     assert!(
-        on_g.contains("g.txt needs fix"),
-        "blamed g.txt must deliver land-failed: {on_g:?}"
+        on_sub.contains("g.txt needs fix"),
+        "sub-g turn end must receive blamed g.txt rejection: {on_sub:?}"
     );
 }
 
@@ -301,7 +322,8 @@ fn change_switch_closes_old_change_first_and_keeps_new_rejection() {
         has_key_prefix(&st, "land-failed:"),
         "#03-2: change switch C1->C2 must keep C2 rejection: {st}"
     );
-    let said = Scene::said(&scene.edit("a", "s1", "g.txt", "c2 edit 2\n"));
+    // While v1 is still latest, turn end hands over C2's rejection.
+    let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(said.contains("c2 rejected"), "{said}");
 }
 
@@ -469,5 +491,60 @@ fn repeated_env_fault_entries_print_stderr_once_per_entry_even_with_on_event() {
         String::from_utf8_lossy(&out2.stderr).contains("环境故障"),
         "#03-8: second env-fault entry must still print stderr notice once: {}",
         String::from_utf8_lossy(&out2.stderr)
+    );
+}
+
+#[test]
+fn stale_rejection_clears_when_newer_version_is_published() {
+    let scene = Scene::new("stale-rej-newer-ver", &["a"]);
+    let a = scene.dir("a");
+    scene.pre_land(
+        "cand=$(python3 -c 'import json,sys; print(json.load(sys.stdin)[\"candidate\"])')\n\
+         if git show \"$cand:src/lib.rs\" | grep -q BADFMT; then \
+           echo '这些文件没按 rustfmt 格式化：src/lib.rs' >&2; exit 1; \
+         fi",
+    );
+
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { /* BADFMT */ }\n");
+    scene.read("a", "s1");
+    // Mid-turn rejection on v1 (#539/#540 style): v1 is rejected while still latest.
+    let _ = scene.aigit(&a, &["land", "--no-wait"]);
+    scene.settle();
+    scene.prompt("a", "s1");
+    assert!(
+        has_key_prefix(&scene.agent_status("a"), "land-failed:"),
+        "v1 rejection must show while v1 is still the latest version"
+    );
+
+    // Fix src/lib.rs -> hook publishes v2: old v1 rejection must NOT be injected
+    // into the tool result and must NOT appear in `aigit-agent status`.
+    let fix_reply = scene.edit("a", "s1", "src/lib.rs", "pub fn x() {\n    1;\n}\n");
+    assert!(
+        !Scene::said(&fix_reply).contains("没能进主干"),
+        "fixing and publishing v2 must not deliver stale v1 rejection: {fix_reply}"
+    );
+    assert!(
+        !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
+        "status must clear stale v1 rejection once v2 is published: {}",
+        scene.agent_status("a")
+    );
+
+    // Part 2 ([7714] style): v3 is rejected, then an external `aigit publish` records v4
+    // without running any hook -> `aigit-agent status` (including plugin fast mode) drops it.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { /* BADFMT */ }\n");
+    scene.read("a", "s1");
+    let _ = scene.aigit(&a, &["land", "--no-wait"]);
+    scene.settle();
+    scene.prompt("a", "s1");
+    assert!(has_key_prefix(&scene.agent_status("a"), "land-failed:"));
+
+    scene.write("a", "src/lib.rs", "pub fn x() {\n    2;\n}\n");
+    let pub_out = scene.aigit(&a, &["publish"]);
+    assert_eq!(pub_out["ok"], true, "{pub_out}");
+    assert!(
+        !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
+        "external publish of v4 must hide stale v3 rejection in status: {}",
+        scene.agent_status("a")
     );
 }

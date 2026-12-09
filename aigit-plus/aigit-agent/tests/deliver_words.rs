@@ -273,3 +273,72 @@ fn l10_codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
         "long-idle workdir with unlanded changes must surface unlanded alarm: {st}"
     );
 }
+
+#[test]
+fn main_checkout_warning_caps_listed_paths_at_eight_and_queues_on_agy() {
+    let scene = Scene::new("main-warn-cap8", &["a"]);
+    let a = scene.dir("a");
+    let mut paths = Vec::new();
+    for i in 1..=10 {
+        let p = scene.repo.join(format!("m{i:02}.txt"));
+        fs::write(&p, format!("dirty {i}\n")).unwrap();
+        paths.push(p);
+    }
+
+    // Codex `apply_patch` writing 10 files into main checkout: lists 8 paths + `等 10 个`.
+    let patch: String = paths
+        .iter()
+        .map(|p| format!("*** Update File: {}\n@@\n+x\n", p.display()))
+        .collect::<Vec<_>>()
+        .join("");
+    let codex_post = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "s1",
+        "cwd": a,
+        "tool_name": "apply_patch",
+        "tool_input": {"input": format!("*** Begin Patch\n{patch}*** End Patch\n")},
+        "tool_response": {"ok": true}
+    });
+    let out = scene.host_hook("codex", "PostToolUse", &codex_post);
+    assert!(out.status.success(), "{out:?}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let said = Scene::said(&reply);
+    assert!(
+        said.contains("`m01.txt`") && said.contains("`m08.txt`") && !said.contains("`m09.txt`"),
+        "must list at most 8 paths: {said}"
+    );
+    assert!(
+        said.contains("等 10 个"),
+        "must say 等 10 个 for 10 paths: {said}"
+    );
+
+    // agy silent PostToolUse queues the warning into inbox and delivers at PreInvocation.
+    let agy_post = json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "c-agy-main",
+        "rootConversationId": "c-agy-main",
+        "cwd": a,
+        "toolCall": {"id": "t1", "name": "edit_file", "args": {"Path": paths[0]}},
+        "result": "ok",
+        "error": ""
+    });
+    let out = scene.host_hook("agy", "PostToolUse", &agy_post);
+    assert!(out.status.success(), "{out:?}");
+    let pre = scene.host_hook(
+        "agy",
+        "PreInvocation",
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-agy-main",
+            "rootConversationId": "c-agy-main",
+            "cwd": a,
+            "invocationNum": 2
+        }),
+    );
+    assert!(pre.status.success(), "{pre:?}");
+    let pre_txt = String::from_utf8_lossy(&pre.stdout);
+    assert!(
+        pre_txt.contains("改到了主检出") && pre_txt.contains("`m01.txt`"),
+        "agy must deliver queued main-checkout warning at PreInvocation: {pre_txt}"
+    );
+}

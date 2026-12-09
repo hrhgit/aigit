@@ -245,3 +245,41 @@ fn resolve_program_locates_git() {
         "应能定位 git 可执行文件：{git:?} -> {resolved:?}"
     );
 }
+
+#[test]
+fn process_group_child_kill_tree_terminates_grandchild() {
+    let root = temp_root("pgroup");
+    let pid_file = root.join("grandchild.pid");
+    let Some((prog, args)) = platform::grandchild_sleep_command(&pid_file, 30) else {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    let mut child = platform::ProcessGroupChild::spawn(&mut cmd).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let pid: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for grandchild pid file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(platform::is_process_alive(pid));
+    child.kill_tree().unwrap();
+    let dead_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while platform::is_process_alive(pid) && std::time::Instant::now() < dead_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let alive = platform::is_process_alive(pid);
+    if alive {
+        let _ = platform::kill_pid(pid);
+    }
+    let _ = fs::remove_dir_all(&root);
+    assert!(!alive, "kill_tree must terminate grandchild pid {pid}");
+}

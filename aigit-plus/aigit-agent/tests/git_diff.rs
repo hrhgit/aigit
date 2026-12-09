@@ -4,8 +4,6 @@
 
 mod common;
 
-#[cfg(unix)]
-use common::post_tool;
 use common::{Scene, wait_for};
 use serde_json::{Value, json};
 use std::fs;
@@ -158,15 +156,14 @@ fn catch_up_batches_markdown_cat_file_and_merges_diff_subprocesses() {
     assert!(held.contains("「Gamma」"), "{held}");
 }
 
-/// Regression for #11 inconsistency #5: `detail.paths` containing `./` or `\`
-/// from a pre-land hook is normalized on ingest so editing the matching file
-/// actually delivers the rejection todo.
+/// Regression: `detail.paths` containing `./` or `\` from a pre-land hook is
+/// normalized on ingest so `status` and writer-based ownership match cleanly.
 #[cfg(unix)]
 #[test]
-fn rejected_detail_paths_are_normalized_and_deliver_on_edit() {
+fn rejected_detail_paths_are_normalized_on_ingest() {
     let scene = Scene::new("detail-paths-norm", &["a"]);
     scene.pre_land(
-        r#"printf '{"decision":"deny","reason":"lint failed","paths":["./src/lib.rs",".\\f.txt"]}\n'"#,
+        r#"printf '%s\n' '{"decision":"deny","reason":"lint failed","paths":["./src/lib.rs",".\\f.txt"]}'"#,
     );
 
     scene.session_start("a", "sa");
@@ -178,15 +175,16 @@ fn rejected_detail_paths_are_normalized_and_deliver_on_edit() {
         scene.queue().iter().any(|e| e["state"] == "rejected")
     });
 
-    // Editing `src/lib.rs` must match the normalized `./src/lib.rs` path and deliver.
-    let path = scene.write("a", "src/lib.rs", "pub fn x() { 2; }\n");
-    let ev = post_tool(&scene.dir("a"), "sa", "Edit", json!({"file_path": path}));
-    let out = scene.hook_raw(&ev);
-    assert!(out.status.success(), "{out:?}");
-    let reply: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    let said = Scene::said(&reply);
+    scene.prompt("a", "sa");
+    let held = &scene.agent_status("a")["held"];
+    assert_eq!(
+        held[0]["paths"],
+        json!(["f.txt", "src/lib.rs"]),
+        "normalized ./src/lib.rs and .\\f.txt must be stored cleanly: {held}"
+    );
+    let stop = scene.stop("a", "sa", Some(0), false);
     assert!(
-        said.contains("lint failed"),
-        "normalized ./src/lib.rs must deliver rejection on Edit of src/lib.rs: {said}"
+        Scene::said(&stop).contains("lint failed"),
+        "rejection on latest version must hand over at turn end: {stop}"
     );
 }

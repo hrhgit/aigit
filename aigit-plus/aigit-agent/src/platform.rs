@@ -2,8 +2,10 @@
 //! 避免重复维护两份 OS 专有实现。
 
 pub use aigit_plugin_kit::platform::{
-    home_dir, local_socket_connectable, send_local_socket, system_git_config,
+    ProcessGroupChild, home_dir, local_socket_connectable, send_local_socket, system_git_config,
 };
 
 #[cfg(test)]
-pub(crate) use aigit_plugin_kit::platform::{bind_test_local_socket, sleep_command};
+pub(crate) use aigit_plugin_kit::platform::{
+    bind_test_local_socket, grandchild_sleep_command, is_process_alive, kill_pid, sleep_command,
+};

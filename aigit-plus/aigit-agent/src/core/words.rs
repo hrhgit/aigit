@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 
 /// The most files named in one sentence.
 const MAX_FILES: usize = 12;
+/// The most paths listed in a main-checkout write warning.
+const MAX_MAIN_CHECKOUT_FILES: usize = 8;
 
 /// `a.rs`、`b.rs` and, past the limit, how many more.
 pub fn files(paths: &[String]) -> String {
@@ -75,10 +77,20 @@ pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
 }
 
 /// Warning when a tool writes outside the session's `cwd` into the main checkout.
+/// Lists at most 8 paths and summarizes overflow with `等 N 个`.
 pub fn wrote_main_checkout(main_dir: &str, branch: &str, paths: &[String]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(MAX_MAIN_CHECKOUT_FILES)
+        .map(|p| format!("`{p}`"))
+        .collect();
+    let list = if paths.len() > MAX_MAIN_CHECKOUT_FILES {
+        format!("{} 等 {} 个", shown.join("、"), paths.len())
+    } else {
+        shown.join("、")
+    };
     format!(
-        "这次写入的 {} 不在当前工作目录里，改到了主检出（`{main_dir}`，分支 `{branch}`），可能挡住主干同步。请确认是否改错了目录。",
-        files(paths)
+        "这次写入的 {list} 不在当前工作目录里，改到了主检出（`{main_dir}`，分支 `{branch}`），可能挡住主干同步。请确认是否改错了目录。"
     )
 }
 
@@ -297,5 +309,22 @@ mod tests {
         let behind = queue_alarm(8, 3660, "queued", 2, None, None);
         assert!(behind.contains("1 小时 1 分钟"), "{behind}");
         assert!(behind.contains("前面还有 2 项"), "{behind}");
+    }
+
+    #[test]
+    fn wrote_main_checkout_lists_up_to_eight_paths_then_counts_total() {
+        let eight: Vec<String> = (1..=8).map(|i| format!("f{i}.rs")).collect();
+        let msg8 = wrote_main_checkout("/repo", "main", &eight);
+        assert!(msg8.contains("`f8.rs`") && !msg8.contains("等"), "{msg8}");
+
+        let ten: Vec<String> = (1..=10).map(|i| format!("f{i}.rs")).collect();
+        let msg10 = wrote_main_checkout("/repo", "main", &ten);
+        assert!(
+            msg10.contains("`f1.rs`")
+                && msg10.contains("`f8.rs`")
+                && !msg10.contains("`f9.rs`")
+                && msg10.contains("等 10 个"),
+            "{msg10}"
+        );
     }
 }

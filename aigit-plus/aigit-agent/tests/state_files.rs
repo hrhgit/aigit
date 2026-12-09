@@ -35,8 +35,8 @@ fn run_on_event(scene: &Scene, jsonl: &str) {
 }
 
 #[test]
-fn old_format_is_not_corrupt_and_status_text_renders_corrupt_alarm() {
-    let scene = Scene::new("old-fmt-vs-corrupt", &["a"]);
+fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
+    let scene = Scene::new("wrong-fmt-corrupt", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "edited by main\n");
 
@@ -49,7 +49,7 @@ fn old_format_is_not_corrupt_and_status_text_renders_corrupt_alarm() {
     let raw_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(raw_state["session"].get("writers").is_none());
 
-    // Legacy formats 3/4/5/6 must NOT count as corrupt in `status` JSON or text.
+    // Wrong formats 3/4/5/6 count as corrupt in `status` JSON (with `since`) and text.
     let dirs_home = scene.data().join("agent/dirs");
     for fmt in [3u32, 4, 5, 6] {
         let p = dirs_home.join(format!("legacy000000000{fmt}.json"));
@@ -60,17 +60,17 @@ fn old_format_is_not_corrupt_and_status_text_renders_corrupt_alarm() {
         .unwrap();
     }
     let st = scene.agent(&scene.repo, &["status", "--json"]);
+    let alarm = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .expect("wrong formats must trigger corrupt_state alarm");
+    assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
     assert!(
-        !st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "old formats must not trigger corrupt_state alarm: {st}"
-    );
-    assert!(
-        !status_text(&scene).contains("损坏"),
-        "old formats must not print corrupt alarm in status text"
+        status_text(&scene).contains("警报：4 个状态文件损坏"),
+        "wrong formats must print corrupt alarm in status text: {}",
+        status_text(&scene)
     );
 
     // Format 5 on a live directory rebuilds cleanly on next lock/hook.
@@ -87,20 +87,19 @@ fn old_format_is_not_corrupt_and_status_text_renders_corrupt_alarm() {
     let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(rebuilt["format"], aigit_agent::core::state::FORMAT);
 
-    // Genuine unparseable JSON raises `corrupt_state` in BOTH JSON and text output.
+    // Unparseable JSON also increments `corrupt_state` in BOTH JSON and text output.
     fs::write(dirs_home.join("deadbeef00000000.json"), b"{corrupt json").unwrap();
     let st = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "corrupt file must surface corrupt_state alarm: {st}"
-    );
+    let alarm2 = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .expect("corrupt file must surface corrupt_state alarm");
+    assert!(alarm2["since"].as_u64().is_some_and(|t| t > 0), "{alarm2}");
     let txt = status_text(&scene);
     assert!(
-        txt.contains("警报：1 个状态文件损坏"),
+        txt.contains("警报：5 个状态文件损坏"),
         "status text must display top-level corrupt_state alarm: {txt}"
     );
 }
@@ -515,4 +514,106 @@ fn l10_single_file_read_does_not_rewrite_sidecar_and_save_clears_dirty() {
     assert!(locked.state.session.seen_dirty);
     locked.save(false).unwrap();
     assert!(!locked.state.session.seen_dirty);
+}
+
+#[test]
+fn standalone_subagent_readlog_tracks_agent_identity_and_resets_across_agents() {
+    let scene = Scene::new("readlog-subagent-id", &["a"]);
+    let a = scene.dir("a");
+
+    let read_as = |sub_id: &str, file: &str| {
+        let mut ev = common::post_tool(&a, "s-root", "Read", json!({"file_path": a.join(file)}));
+        ev["agent_id"] = json!(sub_id);
+        ev["tool_response"] = json!({"ok": true});
+        scene.hook(&ev);
+    };
+
+    read_as("sub-a", "f.txt");
+    assert_eq!(scene.agent_status("a")["read"], json!(["f.txt"]));
+
+    // Different standalone subagent in the same worktree starts a fresh looklog.
+    read_as("sub-b", "g.txt");
+    assert_eq!(
+        scene.agent_status("a")["read"],
+        json!(["g.txt"]),
+        "switching standalone subagent must reset readlog"
+    );
+
+    // Mid-session main-agent attach retags the existing subagent readlog cleanly.
+    let ev_main = common::post_tool(&a, "s-main", "Bash", json!({"command": "true"}));
+    scene.hook(&ev_main);
+    assert_eq!(
+        scene.agent_status("a")["read"],
+        json!(["g.txt"]),
+        "is_attach must preserve reads after retagging from agent:sub-b to s-main"
+    );
+}
+
+#[test]
+fn wrong_format_counts_as_corrupt_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
+    let scene = Scene::new("corrupt-wrong-fmt-clear", &["a", "b"]);
+    scene.session_start("a", "sa");
+    scene.session_start("b", "sb");
+
+    // Corrupt inactive live worktree `b` with an old format (format 3, like /srv/aigit).
+    let state_b = scene.state_file("b");
+    let dir_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
+    fs::write(&state_b, format!(r#"{{"format":3,"dir":"{dir_b}"}}"#)).unwrap();
+
+    let st = scene.agent(&scene.repo, &["status", "--json"]);
+    let corrupt_alarm = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .cloned()
+        .expect("wrong-format file must raise corrupt_state alarm");
+    assert!(
+        corrupt_alarm["since"].as_u64().is_some_and(|t| t > 0),
+        "corrupt_state alarm must include non-zero since: {corrupt_alarm}"
+    );
+    assert!(
+        status_text(&scene).contains("警报：1 个状态文件损坏"),
+        "status text must display corrupt_state alarm"
+    );
+
+    // Next SessionStart hook in active worktree `a` must clean up `b`'s corrupt file
+    // so `corrupt_state` actually clears instead of lingering forever.
+    scene.session_start("a", "sa2");
+    let st_after = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !st_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "corrupt_state must clear after next hook: {st_after}"
+    );
+
+    // Also verify `on-event` clears a corrupt file in an inactive worktree.
+    fs::write(&state_b, b"{broken").unwrap();
+    let st_bad = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        st_bad["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state")
+    );
+    run_on_event(
+        &scene,
+        &format!(
+            "{}\n",
+            json!({"seq": 1, "kind": "main_advanced", "to": "abc"})
+        ),
+    );
+    let st_after_ev = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !st_after_ev["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "on-event must clear corrupt_state for inactive worktrees: {st_after_ev}"
+    );
 }

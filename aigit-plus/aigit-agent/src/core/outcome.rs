@@ -93,30 +93,51 @@ pub fn clear_landing_failures(state: &mut DirState) {
     withdraw_landing_words(state);
 }
 
-/// Active environment/hook-infra landing rejection on `view`: the current open
-/// change's latest entry is a `detail.infra: true` `land` rejection for an
-/// unlanded version, with no newer entry or landing superseding it.
-pub fn active_env_fault(view: &LandingView) -> Option<&QueueEntry> {
+/// Active `land` rejection on `view`: the current open change's latest entry is
+/// a `land` rejection for the change's CURRENT latest version (`view.version ==
+/// Some(entry.version)`), and that version has not landed.
+pub fn active_rejection(view: &LandingView) -> Option<&QueueEntry> {
     view.change.as_ref()?;
-    let current_already_landed = view
-        .version
-        .as_deref()
-        .is_some_and(|v| view.last_landed.as_ref().is_some_and(|ll| ll.version == v));
-    if current_already_landed {
-        return None;
-    }
-    let entry = view.last_entry.as_ref()?;
-    if entry.kind != "land" || entry.state != "rejected" || entry.version.is_empty() {
-        return None;
-    }
+    let cur_version = view.version.as_deref().filter(|v| !v.is_empty())?;
     if view
         .last_landed
         .as_ref()
-        .is_some_and(|ll| ll.version == entry.version)
+        .is_some_and(|ll| ll.version == cur_version)
     {
         return None;
     }
-    entry.is_infra().then_some(entry)
+    let entry = view.last_entry.as_ref()?;
+    if entry.kind != "land" || entry.state != "rejected" || entry.version != cur_version {
+        return None;
+    }
+    Some(entry)
+}
+
+/// Active environment/hook-infra landing rejection on `view`: an active `land`
+/// rejection with `detail.infra: true`.
+pub fn active_env_fault(view: &LandingView) -> Option<&QueueEntry> {
+    active_rejection(view).filter(|e| e.is_infra())
+}
+
+/// Whether `word` is a core landing-failure word (`land-failed:*`/`land-env:*`)
+/// that is no longer active against the live kernel `view` (newer version
+/// published, change landed/closed, or superseded by a newer entry).
+pub fn is_stale_landing_word(word: &Word, view: Option<&LandingView>) -> bool {
+    if word.from != CORE || !is_landing_failure_key(&word.key) {
+        return false;
+    }
+    let Some(view) = view else {
+        return false;
+    };
+    let Some(entry) = active_rejection(view) else {
+        return true;
+    };
+    let expected = if entry.is_infra() {
+        land_env_key(entry.entry)
+    } else {
+        land_failed_key(entry.entry)
+    };
+    word.key != expected
 }
 
 /// Reconcile landing failure words, `land_env` alarm, and `queue-alarm:*` notes
@@ -131,10 +152,7 @@ pub fn settle(state: &mut DirState, place: &Place, view: &LandingView) -> Settle
 /// Precompute rejection failure files outside a directory lock so
 /// [`settle_precomputed`] performs zero `git` calls while holding the lock.
 pub fn prefetch_failure_files(place: &Place, view: &LandingView) -> Option<Vec<String>> {
-    let entry = view.last_entry.as_ref()?;
-    if view.change.is_none() || entry.kind != "land" || entry.state != "rejected" {
-        return None;
-    }
+    let entry = active_rejection(view)?;
     let paths = entry.detail_paths();
     if !paths.is_empty() {
         return Some(paths);
@@ -202,27 +220,16 @@ fn settle_with_resolver(
         clear_landing_failures(state);
         return Settled::default();
     };
-    if entry.kind != "land" {
-        clear_landing_failures(state);
-        return Settled::default();
-    }
-    if entry.state != "rejected" || entry.version.is_empty() {
-        if matches!(entry.state.as_str(), "landed" | "noop")
-            && state.landing.checked_version.as_deref() == Some(entry.version.as_str())
-        {
-            state.landing.checked_version = None;
-        }
-        clear_landing_failures(state);
-        return Settled::default();
-    }
-    if view
-        .last_landed
-        .as_ref()
-        .is_some_and(|ll| ll.version == entry.version)
+    if entry.kind == "land"
+        && matches!(entry.state.as_str(), "landed" | "noop")
+        && state.landing.checked_version.as_deref() == Some(entry.version.as_str())
     {
+        state.landing.checked_version = None;
+    }
+    let Some(entry) = active_rejection(view) else {
         clear_landing_failures(state);
         return Settled::default();
-    }
+    };
 
     let shown = why_entry(entry);
     if entry.is_infra() {

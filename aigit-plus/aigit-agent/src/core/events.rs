@@ -67,7 +67,7 @@ pub fn on_event() -> i32 {
 
     // Clean up deleted worktrees (and stale temps / legacy holds) in one pass
     // and reuse the live directory list for target resolution.
-    let live = state::prune_missing(&data);
+    let live = state::prune_missing(&data, None);
     let (targets, change_dirs, current_open) = match resolve_targets(&cwd, live, &events) {
         Ok(resolved) => resolved,
         Err(e) => {
@@ -169,8 +169,8 @@ fn needs_writers_for_dir(
 ) -> bool {
     let view_has_rejection = views
         .and_then(|m| m.get(Path::new(dir)))
-        .and_then(|v| v.last_entry.as_ref())
-        .is_some_and(|e| e.kind == "land" && e.state == "rejected");
+        .and_then(outcome::active_rejection)
+        .is_some();
     events.iter().any(|ev| {
         let seq = ev["seq"].as_i64().unwrap_or(0);
         if seq > 0 && seq <= state.inbox.event_seq {

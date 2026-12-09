@@ -4,9 +4,9 @@
 
 use super::look::Look;
 use super::place::Place;
-use super::run::Aigit;
 use super::state::DirState;
 use crate::contract::Tool;
+use aigit_plugin_kit::center::Client;
 use std::path::PathBuf;
 
 /// What one tool call did, as far as landing is concerned.
@@ -29,7 +29,7 @@ pub struct Step {
 }
 
 /// Record the version after `tool` and work out what it changed.
-pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -> Step {
+pub fn after_tool(state: &DirState, place: &Place, aigit: &Client, tool: &Tool) -> Step {
     let mut step = Step::default();
     let paths: Option<Vec<PathBuf>> = tool.writes.as_ref().map(|writes| {
         writes

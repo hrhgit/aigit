@@ -4,11 +4,6 @@
 
 pub use aigit_plugin_kit::git::{MAIN_REF, RepoDirs};
 
-/// 过渡别名：`aigit-agent` 调 `aigit` 统一只走 `aigit_plugin_kit::center::Client`。
-/// 留此别名仅为让并发改动中的 `hook.rs` 等调用方本轮免改；下一轮收口后直接引用
-/// `aigit_plugin_kit::center::Client` 并删掉此别名。
-pub type Aigit = aigit_plugin_kit::center::Client;
-
 /// `git` bound to discovered [`RepoDirs`] with explicit `--git-dir` / `--work-tree`.
 pub fn git_at(dirs: &RepoDirs, args: &[&str]) -> Result<String, String> {
     let mut cmd = aigit_plugin_kit::git::command_for(dirs);

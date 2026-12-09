@@ -18,15 +18,16 @@ use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::DirState;
 use super::word::{CORE, TELL, Word, path_matches};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
+use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
 /// Bring what is to be said up to date with the directory as it is now.
-pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Aigit, look: &Look) {
+pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Client, look: &Look) {
     if look.main.is_some() {
         state.repo.main = look.main.clone();
     }
@@ -58,7 +59,7 @@ pub fn prepare_stirred(
         return None;
     }
     let dir_place = Place::locate_at(dir)?;
-    let aigit = Aigit::new(&dir_place.root);
+    let aigit = Client::new(&dir_place.root);
     let out = aigit.status().ok()?;
     let look = Look::from(&out);
     let head = record::head_of(&dir_place, &look);

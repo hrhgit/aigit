@@ -491,3 +491,49 @@ fn standalone_subagent_releases_descendant_holds_before_enqueue() {
         "#02-5: descendant hold must already be released BEFORE enqueue/pre-land: {recorded}"
     );
 }
+
+#[test]
+fn main_turn_end_releases_holds_before_waiting_for_landing() {
+    let scene = Scene::new("turn-end-hold-order", &["a", "b"]);
+    let dir_a = scene.dir("a");
+    let hold_check_file = scene.root.join("main-holds-at-pre-land.txt");
+    let bin = common::bin_dir().join("aigit");
+    scene.pre_land(&format!(
+        "if [ ! -e '{}' ]; then '{}' -C '{}' hold --list --json > '{}' 2>&1 || true; fi\nexit 0",
+        hold_check_file.display(),
+        bin.display(),
+        dir_a.display(),
+        hold_check_file.display()
+    ));
+
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "src/lib.rs", "pub fn main_turn() {}\n");
+    // Acquire both a foreground tool hold and a confirmed background hold during the turn.
+    let mut pre = base(&dir_a, "sa", "PreToolUse");
+    pre["tool_name"] = json!("Bash");
+    pre["tool_use_id"] = json!("fg-1");
+    pre["tool_input"] = json!({"command": "cargo check"});
+    scene.hook(&pre);
+    let mut bg = post_tool(
+        &dir_a,
+        "sa",
+        "Bash",
+        json!({"command": "sleep 60", "run_in_background": true}),
+    );
+    bg["tool_response"] = json!({"backgroundTaskId": "bg-1"});
+    scene.hook(&bg);
+    assert!(held(&scene, "a"));
+
+    // Turn ends with no background tasks left: holds must be released BEFORE publish/enqueue/wait.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn main_turn() {}\n")
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&hold_check_file).unwrap()).unwrap();
+    assert_eq!(
+        recorded["held"], false,
+        "turn holds must already be released before waiting for landing: {recorded}"
+    );
+}

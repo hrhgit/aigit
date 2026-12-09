@@ -32,6 +32,7 @@ mod outcome;
 pub mod place;
 mod place_find;
 pub mod premise;
+mod prune;
 mod readlog;
 mod record;
 mod run;

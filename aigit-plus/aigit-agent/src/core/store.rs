@@ -1,4 +1,4 @@
-//! On-disk persistence, single-schema reading, pruning, and OS file locking for
+//! On-disk persistence, single-schema reading, and OS file locking for
 //! per-directory [`DirState`].
 //!
 //! Each directory has two data files under `<data>/agent/dirs/`:
@@ -14,11 +14,10 @@ use super::seen_store;
 use super::state::{DirState, FORMAT, Session};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use serde::Deserialize;
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 pub use aigit_plugin_kit::fsutil::{
     STALE_TMP_AGE, prune_stale_temps, rename_with_retry, temp_path,
@@ -34,10 +33,12 @@ pub enum ReadResult {
     Ok(Box<DirState>),
     /// File does not exist (including concurrent deletion).
     Missing,
-    /// Valid JSON from an older/other schema version (rebuilt on next hook, not an alarm).
-    OldFormat { format: u32, dir: Option<String> },
-    /// Unparseable JSON, missing required header fields, or mismatched directory path.
-    Corrupt { reason: String, dir: Option<String> },
+    /// Unparseable JSON, wrong format version, missing required fields, or mismatched directory.
+    Corrupt {
+        reason: String,
+        dir: Option<String>,
+        mtime: Option<u64>,
+    },
 }
 
 /// One entry discovered while scanning `<data>/agent/dirs/*.json`.
@@ -48,12 +49,10 @@ pub struct ScannedEntry {
     pub result: Result<ReadResult, String>,
 }
 
-/// Minimal header probe used only when full [`DirState`] deserialization fails,
-/// so older formats (such as format 3 with string `session`) are classified as
-/// [`ReadResult::OldFormat`] instead of [`ReadResult::Corrupt`].
+/// Minimal header probe used when full [`DirState`] deserialization fails so
+/// pruning can still distinguish deleted vs live worktrees.
 #[derive(Deserialize)]
-struct FormatProbe {
-    format: Option<u32>,
+struct DirProbe {
     dir: Option<String>,
 }
 
@@ -190,7 +189,7 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             }
             (s, true)
         }
-        ReadResult::OldFormat { .. } | ReadResult::Corrupt { .. } => {
+        ReadResult::Corrupt { .. } => {
             let mut s = DirState {
                 recovered: true,
                 ..DirState::fresh(dir)
@@ -219,12 +218,22 @@ pub fn read(data: &Path, dir: &str) -> Result<ReadResult, String> {
     read_path(&state_path(data, dir), Some(dir))
 }
 
+fn file_mtime(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
 /// Single read path for a `<hash>.json` file at `path`.
 ///
 /// Only non-`NotFound` IO errors return `Err`. Missing files (including
-/// concurrent removal) return [`ReadResult::Missing`]; valid JSON with a
-/// different positive `format` returns [`ReadResult::OldFormat`]; anything else
-/// unparseable or missing `format`/`dir` returns [`ReadResult::Corrupt`].
+/// concurrent removal) return [`ReadResult::Missing`]; anything unparseable,
+/// wrong `format`, missing `dir`, or mismatched `expected_dir` returns
+/// [`ReadResult::Corrupt`].
 pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -239,35 +248,30 @@ pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, 
                 return Ok(ReadResult::Corrupt {
                     reason: format!("目录路径不匹配（期望 {dir}，文件里是 {}）", state.dir),
                     dir: Some(state.dir),
+                    mtime: file_mtime(path),
                 });
             }
             Ok(ReadResult::Ok(Box::new(state)))
         }
-        Ok(state) if state.format > 0 && state.format != FORMAT => Ok(ReadResult::OldFormat {
-            format: state.format,
+        Ok(state) if state.format != FORMAT => Ok(ReadResult::Corrupt {
+            reason: format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format),
             dir: (!state.dir.is_empty()).then_some(state.dir),
+            mtime: file_mtime(path),
         }),
         Ok(state) => Ok(ReadResult::Corrupt {
-            reason: "缺少有效的 format 或 dir 字段".into(),
+            reason: "缺少有效的 dir 字段".into(),
             dir: (!state.dir.is_empty()).then_some(state.dir),
+            mtime: file_mtime(path),
         }),
         Err(err) => {
-            if let Ok(probe) = serde_json::from_slice::<FormatProbe>(&bytes) {
-                let dir = probe.dir.filter(|s| !s.is_empty());
-                if let Some(fmt) = probe.format
-                    && fmt > 0
-                    && fmt != FORMAT
-                {
-                    return Ok(ReadResult::OldFormat { format: fmt, dir });
-                }
-                return Ok(ReadResult::Corrupt {
-                    reason: err.to_string(),
-                    dir,
-                });
-            }
+            let dir = serde_json::from_slice::<DirProbe>(&bytes)
+                .ok()
+                .and_then(|p| p.dir)
+                .filter(|s| !s.is_empty());
             Ok(ReadResult::Corrupt {
                 reason: err.to_string(),
-                dir: None,
+                dir,
+                mtime: file_mtime(path),
             })
         }
     }
@@ -294,229 +298,6 @@ pub fn scan_all(data: &Path) -> Vec<ScannedEntry> {
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
-}
-
-/// Prune stale temps, legacy `*.hold` files, and all files belonging to deleted
-/// work directories (current, old-format, corrupt, orphan sidecars/logs/locks),
-/// returning the live [`DirState`] entries sorted by directory path.
-pub fn prune_missing(data: &Path) -> Vec<DirState> {
-    let agent_home = home(data);
-    let dirs_dir = agent_home.join("dirs");
-    let reads_dir = agent_home.join("reads");
-    prune_stale_temps(&agent_home, STALE_TMP_AGE);
-    prune_stale_temps(&dirs_dir, STALE_TMP_AGE);
-    prune_stale_temps(&reads_dir, STALE_TMP_AGE);
-    prune_legacy_holds(&dirs_dir);
-
-    let mut live_keys = live_worktree_keys(data);
-    let mut live_states = Vec::new();
-    let mut dead_keys: Vec<(String, Option<String>)> = Vec::new();
-
-    for entry in scan_all(data) {
-        match entry.result {
-            Ok(ReadResult::Ok(st)) => {
-                if Path::new(&st.dir).is_dir() {
-                    live_keys.insert(entry.key);
-                    live_states.push(*st);
-                } else {
-                    dead_keys.push((entry.key, Some(st.dir)));
-                }
-            }
-            Ok(ReadResult::OldFormat { dir, .. }) | Ok(ReadResult::Corrupt { dir, .. }) => {
-                if dir.as_deref().is_some_and(|d| Path::new(d).is_dir()) {
-                    live_keys.insert(entry.key);
-                } else if dir.is_none() && live_keys.contains(&entry.key) {
-                    // Corrupt file belonging to an existing worktree: leave for status/next hook.
-                } else {
-                    dead_keys.push((entry.key, dir));
-                }
-            }
-            Ok(ReadResult::Missing) | Err(_) => {}
-        }
-    }
-
-    for (dead_key, expected_dir) in dead_keys {
-        remove_dead_key(data, &dead_key, expected_dir.as_deref());
-    }
-    prune_orphan_aux_files(data, &live_keys);
-
-    live_states.sort_by(|a, b| a.dir.cmp(&b.dir));
-    live_states
-}
-
-/// 兼容清理：删除旧版占位机制留下的 `dirs/*.hold` 文件。
-/// 删除条件：各使用仓库的 `<common>/aigit/agent/dirs/` 下不再存在 `*.hold` 后可删除此函数。
-fn prune_legacy_holds(dirs_dir: &Path) {
-    let Ok(entries) = fs::read_dir(dirs_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "hold") {
-            let _ = fsutil::remove_file_with_retry(&path);
-        }
-    }
-}
-
-/// Keys of existing git worktrees belonging to the repository owning `data`.
-fn live_worktree_keys(data: &Path) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    let Some(common) = data.parent() else {
-        return keys;
-    };
-    if let Some(main_wt) = common.parent()
-        && common.join("HEAD").is_file()
-        && main_wt.is_dir()
-    {
-        insert_path_keys(&mut keys, main_wt);
-    }
-    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
-        return keys;
-    };
-    for entry in entries.flatten() {
-        let wt_meta = entry.path();
-        let Ok(raw) = fs::read_to_string(wt_meta.join("gitdir")) else {
-            continue;
-        };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let gitdir = Path::new(trimmed);
-        let resolved = if gitdir.is_absolute() {
-            gitdir.to_path_buf()
-        } else {
-            wt_meta.join(gitdir)
-        };
-        if let Some(wt_dir) = resolved.parent()
-            && wt_dir.is_dir()
-        {
-            insert_path_keys(&mut keys, wt_dir);
-        }
-    }
-    keys
-}
-
-fn insert_path_keys(keys: &mut HashSet<String>, dir: &Path) {
-    keys.insert(key(&dir.to_string_lossy()));
-    if let Ok(canon) = dir.canonicalize() {
-        keys.insert(key(&canon.to_string_lossy()));
-    }
-}
-
-/// Delete orphan `.seen.json`, `.lock`, `.wake.lock`, and `reads/<key>.log`
-/// files whose key no longer matches any live directory or worktree.
-fn prune_orphan_aux_files(data: &Path, live_keys: &HashSet<String>) {
-    let mut orphans = HashSet::new();
-    let dirs_dir = home(data).join("dirs");
-    if let Ok(entries) = fs::read_dir(&dirs_dir) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let stem = name
-                .strip_suffix(".seen.json")
-                .or_else(|| name.strip_suffix(".wake.lock"))
-                .or_else(|| name.strip_suffix(".lock"));
-            if let Some(k) = stem
-                && !k.is_empty()
-                && !live_keys.contains(k)
-            {
-                orphans.insert(k.to_string());
-            }
-        }
-    }
-    let reads_dir = home(data).join("reads");
-    if let Ok(entries) = fs::read_dir(&reads_dir) {
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if let Some(k) = name.strip_suffix(".log")
-                && !k.is_empty()
-                && !live_keys.contains(k)
-            {
-                orphans.insert(k.to_string());
-            }
-        }
-    }
-    for k in orphans {
-        remove_dead_key(data, &k, None);
-    }
-}
-
-/// Remove every file belonging to a deleted directory key while holding its
-/// directory lock (and wake lock if present), avoiding races with active hooks.
-fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
-    let dirs_dir = home(data).join("dirs");
-    let reads_dir = home(data).join("reads");
-    let lock_path = dirs_dir.join(format!("{dead_key}.lock"));
-    let wake_lock_path = dirs_dir.join(format!("{dead_key}.wake.lock"));
-    let state_file = dirs_dir.join(format!("{dead_key}.json"));
-    let sidecar = dirs_dir.join(format!("{dead_key}.seen.json"));
-    let read_log = reads_dir.join(format!("{dead_key}.log"));
-
-    let Ok(Some(lock)) = fsutil::try_lock_exclusive_checked(&lock_path) else {
-        return;
-    };
-    let wake_lock = if wake_lock_path.exists() {
-        match fsutil::try_lock_exclusive_checked(&wake_lock_path) {
-            Ok(Some(wl)) => Some(wl),
-            _ => return,
-        }
-    } else {
-        None
-    };
-
-    if expected_dir.is_some_and(|d| Path::new(d).is_dir()) {
-        return;
-    }
-    if expected_dir.is_none()
-        && let Ok(ReadResult::Ok(st)) = read_path(&state_file, None)
-        && Path::new(&st.dir).is_dir()
-    {
-        return;
-    }
-
-    let _ = fsutil::remove_file_with_retry(&sidecar);
-    let _ = fsutil::remove_file_with_retry(&state_file);
-    let _ = fsutil::remove_file_with_retry(&read_log);
-    remove_key_temps(&dirs_dir, dead_key);
-    remove_key_temps(&reads_dir, dead_key);
-
-    if let Some(wl) = wake_lock {
-        remove_locked_file(&wake_lock_path, wl);
-    }
-    remove_locked_file(&lock_path, lock);
-}
-
-fn remove_locked_file(path: &Path, lock: FileLock) {
-    // On Unix unlinking before dropping keeps inode checking atomic; if a
-    // platform refuses unlink while open (Windows), drop the handle and retry.
-    if fsutil::remove_file_with_retry(path).is_err() {
-        drop(lock);
-        let _ = fsutil::remove_file_with_retry(path);
-    } else {
-        drop(lock);
-    }
-}
-
-fn remove_key_temps(dir: &Path, dead_key: &str) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let prefix = format!("{dead_key}.");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "tmp")
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(&prefix))
-        {
-            let _ = fsutil::remove_file_with_retry(&path);
-        }
-    }
 }
 
 fn write_atomic(
@@ -582,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn read_path_distinguishes_missing_old_format_and_corrupt() {
+    fn read_path_counts_wrong_format_and_bad_json_as_corrupt() {
         let root =
             std::env::temp_dir().join(format!("aigit-agent-read-path-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -597,7 +378,11 @@ mod tests {
         fs::write(&fmt3, r#"{"format":3,"dir":"/gone","session":"s1"}"#).unwrap();
         assert!(matches!(
             read_path(&fmt3, None).unwrap(),
-            ReadResult::OldFormat { format: 3, .. }
+            ReadResult::Corrupt {
+                dir: Some(_),
+                mtime: Some(_),
+                ..
+            }
         ));
 
         let empty_obj = root.join("empty.json");

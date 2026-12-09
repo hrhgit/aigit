@@ -12,13 +12,14 @@ use super::place::Place;
 use super::premise::Wait;
 use super::readlog;
 use super::record;
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::{self, DirState, IdleState, Locked};
 use super::turn;
 use super::where_dir::{self, Target};
 use super::word::{CORE, agent_of};
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply};
+use aigit_plugin_kit::center::Client;
 
 pub use super::hook_land::{land_now, may_land};
 
@@ -27,7 +28,7 @@ pub struct Call<'a> {
     pub host: &'a dyn Host,
     pub event: &'a HookEvent,
     pub place: Place,
-    pub aigit: Aigit,
+    pub aigit: Client,
 }
 
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
@@ -61,13 +62,14 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     let mut call = Call {
         host,
         event,
-        aigit: Aigit::new(&place.root),
+        aigit: Client::new(&place.root),
         place,
     };
-    if event.moment == Moment::SessionStart {
-        let _ = state::prune_missing(&call.place.data());
-    }
     let dir = call.place.root.to_string_lossy().into_owned();
+    if event.moment == Moment::SessionStart {
+        let cur_key = state::key(&dir);
+        let _ = state::prune_missing(&call.place.data(), Some(&cur_key));
+    }
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers` (M-24).
     let mut locked = match state::lock_light(&call.place.data(), &dir) {
@@ -267,8 +269,19 @@ pub(super) fn seen(
     }
     if event.subagent.is_some() {
         // Multi-turn standalone worktree subagent resuming after an earlier exit:
-        // reopen `session.ended` only when no main session owns this directory (S-06).
+        // reopen `session.ended` only when no main session owns this directory.
+        // If a different standalone subagent takes over an ended directory,
+        // reset the read log so the prior subagent's reads do not carry over.
         if state.session.id.is_none() && !event.is_subagent_end() {
+            let id = agent_of(event);
+            if state.session.ended.is_some()
+                && !id.is_empty()
+                && state.session.look_agent.as_deref() != Some(id.as_str())
+            {
+                state.session.look_agent = Some(id);
+                state.session.read_log = 0;
+                state.session.readlog_reset = true;
+            }
             state.session.ended = None;
         }
         return Ok(());
@@ -293,8 +306,15 @@ pub(super) fn seen(
             && event.moment != Moment::SessionStart;
         if is_attach {
             locked.ensure_seen_loaded()?;
-            readlog::retag(&place.data(), &mut locked.state, None, Some(new_id))?;
+            let old_tag = locked.state.session.looklog_tag();
+            readlog::retag(
+                &place.data(),
+                &mut locked.state,
+                old_tag.as_deref(),
+                Some(new_id),
+            )?;
             locked.state.session.id = Some(new_id.clone());
+            locked.state.session.look_agent = None;
             if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
                 locked.state.session.seen_dirty = true;
             }
@@ -390,7 +410,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     ))
 }
 
-fn has_due_landing_failure(state: &DirState) -> bool {
+pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
     state
         .inbox
         .words

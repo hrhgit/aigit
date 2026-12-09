@@ -153,7 +153,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
                 &data,
                 &s.dir,
                 s.session.session_gen,
-                s.session.id.as_deref(),
+                s.session.looklog_tag().as_deref(),
             ),
             wrote: match change {
                 Err(e) => Err(e),

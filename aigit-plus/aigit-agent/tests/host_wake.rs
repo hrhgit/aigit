@@ -12,6 +12,7 @@ use common::wake::{
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Stdio};
 

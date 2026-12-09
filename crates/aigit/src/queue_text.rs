@@ -252,14 +252,7 @@ impl Whose {
             }
             _ => dir.to_string(),
         };
-        let said = format!("目录 {name}：");
-        // Transition: aigit-agent (`src/core/status.rs`) still puts `目录 {label}：`
-        // into top-level `alarms[*].text` (followups 126). Can go once aigit-agent
-        // leaves `text` plain and `core_status_dir.rs` is updated.
-        match text.starts_with(&said) {
-            true => text.to_string(),
-            false => format!("{said}{text}"),
-        }
+        format!("目录 {name}：{text}")
     }
 }
 
@@ -304,7 +297,7 @@ mod tests {
         let r = json!({"workdir": "/no/such/repo/w1", "plugins": [{"name": "agent", "ok": true,
         "alarms": [
             {"kind": "k", "text": "别处的", "dir": "/no/such/repo/w2"},
-            {"kind": "k", "text": "目录 w3：说过了", "dir": "/no/such/repo/w3"},
+            {"kind": "k", "text": "说过了", "dir": "/no/such/repo/w3"},
             {"kind": "k", "text": "同名", "dir": "/no/such/other/w2"},
             {"kind": "k", "text": "这里的", "dir": "/no/such/repo/w1"},
             {"kind": "k", "text": "整个仓库的"},

@@ -33,14 +33,20 @@ fn followups_101_status_top_level_alarms_label_directory_and_prioritize_current_
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
     let top_alarms = val["alarms"].as_array().unwrap();
     assert_eq!(top_alarms.len(), 1, "{val}");
+    let b_canon = fs::canonicalize(scene.dir("b")).unwrap();
+    let a_canon = fs::canonicalize(scene.dir("a")).unwrap();
     let top_text = top_alarms[0]["text"].as_str().unwrap();
     assert!(
-        top_text.contains("目录 b："),
-        "#101: top-level alarm text must identify directory b: {top_text}"
+        !top_text.starts_with("目录 "),
+        "top-level alarm text must stay plain (kernel adds directory prefix): {top_text}"
+    );
+    assert_eq!(
+        fs::canonicalize(top_alarms[0]["dir"].as_str().unwrap()).unwrap(),
+        b_canon,
+        "top-level alarm must identify directory via `dir` field: {top_alarms:?}"
     );
 
     // Per-directory `dirs` entry for `b` keeps clean text without duplicate prefix.
-    let b_canon = fs::canonicalize(scene.dir("b")).unwrap();
     let b_dir = val["dirs"]
         .as_array()
         .unwrap()
@@ -58,7 +64,7 @@ fn followups_101_status_top_level_alarms_label_directory_and_prioritize_current_
             .as_str()
             .unwrap()
             .starts_with("目录 b："),
-        "#101: dirs[i].alarms should stay clean without redundant prefix: {b_dir}"
+        "dirs[i].alarms should stay clean without redundant prefix: {b_dir}"
     );
 
     // Running real `aigit status` text output in `a` clearly shows `目录 b：`.
@@ -70,7 +76,7 @@ fn followups_101_status_top_level_alarms_label_directory_and_prioritize_current_
     let st_text = String::from_utf8_lossy(&st_out.stdout);
     assert!(
         st_text.contains("目录 b："),
-        "#101: `aigit status` in `a` must show `目录 b：` for `b`'s alarm:\n{st_text}"
+        "`aigit status` in `a` must show `目录 b：` for `b`'s alarm:\n{st_text}"
     );
 
     // When `a` ALSO has an alarm, querying from `a` puts `a`'s alarm first!
@@ -86,12 +92,20 @@ fn followups_101_status_top_level_alarms_label_directory_and_prioritize_current_
     let val2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     let alarms2 = val2["alarms"].as_array().unwrap();
     assert_eq!(alarms2.len(), 2, "{val2}");
-    assert!(
-        alarms2[0]["text"].as_str().unwrap().contains("目录 a："),
-        "#101: current directory's alarm must appear first: {alarms2:?}"
+    assert_eq!(
+        fs::canonicalize(alarms2[0]["dir"].as_str().unwrap()).unwrap(),
+        a_canon,
+        "current directory's alarm must appear first: {alarms2:?}"
     );
-    assert!(
-        alarms2[1]["text"].as_str().unwrap().contains("目录 b："),
-        "#101: other directory's alarm follows: {alarms2:?}"
+    assert_eq!(
+        fs::canonicalize(alarms2[1]["dir"].as_str().unwrap()).unwrap(),
+        b_canon,
+        "other directory's alarm follows: {alarms2:?}"
     );
+    for a in alarms2 {
+        assert!(
+            !a["text"].as_str().unwrap().starts_with("目录 "),
+            "top-level alarm text must stay plain: {a}"
+        );
+    }
 }

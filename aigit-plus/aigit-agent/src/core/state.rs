@@ -23,8 +23,9 @@ use super::word::{CORE, Word};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use super::prune::prune_missing;
 pub use super::store::{
-    Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light, prune_missing,
+    Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light,
     prune_stale_temps, read, read_path, rename_with_retry, scan_all, state_path, sync_dirs,
     temp_path, try_lock_wake,
 };
@@ -277,6 +278,9 @@ pub struct Session {
     pub reminded: Option<String>,
     /// Size of the record of what was read (`readlog.rs`) after last rewrite.
     pub read_log: u64,
+    /// Active standalone subagent identity for `readlog` when `session.id` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_agent: Option<String>,
     /// Who last changed each file in this session: `""` main agent, else subagent.
     /// Persisted compactly in `<key>.seen.json` (`seen_store.rs`).
     #[serde(skip)]
@@ -311,11 +315,22 @@ pub struct Session {
 }
 
 impl Session {
+    /// Identity tag written to the read-log header: the main session id when
+    /// present, otherwise `agent:<id>` for a standalone subagent.
+    pub fn looklog_tag(&self) -> Option<String> {
+        if let Some(id) = self.id.as_deref() {
+            Some(id.to_string())
+        } else {
+            self.look_agent.as_deref().map(|a| format!("agent:{a}"))
+        }
+    }
+
     /// Unified new-session / session-end reset for main state, sidecar
     /// (`<key>.seen.json`), and read log (`reads/<key>.log`).
     pub(crate) fn reset_session_generation(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.read_log = 0;
+        self.look_agent = None;
         self.readlog_reset = true;
         // Preserve cross-directory visitor holds when the local session resets.
         self.holds
