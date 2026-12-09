@@ -471,6 +471,7 @@ fn def_kind_to_u8(k: DefKind) -> u8 {
         DefKind::Var => 11,
         DefKind::Mod => 12,
         DefKind::Macro => 13,
+        DefKind::Variant => 14,
     }
 }
 
@@ -490,6 +491,7 @@ fn u8_to_def_kind(v: u8) -> Option<DefKind> {
         11 => DefKind::Var,
         12 => DefKind::Mod,
         13 => DefKind::Macro,
+        14 => DefKind::Variant,
         _ => return None,
     })
 }

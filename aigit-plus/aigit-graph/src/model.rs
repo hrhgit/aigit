@@ -62,6 +62,7 @@ pub enum DefKind {
     Var,
     Mod,
     Macro,
+    Variant,
 }
 
 /// 文件里的一个定义。

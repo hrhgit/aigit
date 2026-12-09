@@ -79,7 +79,11 @@ pub(super) fn handle_macro_call(node: Node, src: &str, out: &mut Collector, scop
 
 pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let mut path_segs: Vec<&str> = Vec::new();
+    let mut after_dot = false;
+    let mut after_colon = false;
+    for (idx, &child) in children.iter().enumerate() {
         match child.kind() {
             "line_comment"
             | "block_comment"
@@ -88,14 +92,79 @@ pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope:
             | "char_literal"
             | "byte_string_literal"
             | "byte_literal" => {}
-            "token_tree" | "token_repetition" => walk_token_tree(child, src, out, scope),
-            "identifier" => {
-                let name = node_text(child, src);
-                if !SKIP_IDENTS.contains(&name) && !scope.is_local(name) {
-                    out.add_ref(name, RefKind::Value, line_of(child));
-                }
+            "token_tree" | "token_repetition" => {
+                walk_token_tree(child, src, out, scope);
+                path_segs.clear();
+                after_dot = false;
+                after_colon = false;
             }
-            _ => {}
+            "." => {
+                path_segs.clear();
+                after_dot = true;
+                after_colon = false;
+            }
+            "::" => {
+                after_dot = false;
+                after_colon = true;
+            }
+            "identifier" | "crate" | "self" | "super" => {
+                let name = node_text(child, src);
+                let next_kind = children.get(idx + 1).map(Node::kind);
+                let next_is_colon = next_kind == Some("::");
+                let next_is_call = children.get(idx + 1).is_some_and(|n| {
+                    n.kind() == "token_tree" && node_text(*n, src).starts_with('(')
+                });
+                if after_dot {
+                    if next_is_call && child.kind() == "identifier" {
+                        out.add_ref_full(
+                            name,
+                            RefKind::Call,
+                            line_of(child),
+                            Some(RefForm::Method),
+                            None,
+                        );
+                    }
+                    path_segs.clear();
+                } else {
+                    if !after_colon {
+                        path_segs.clear();
+                    }
+                    let qualifier = (!path_segs.is_empty()).then(|| path_segs.join("::"));
+                    if child.kind() == "identifier"
+                        && !SKIP_IDENTS.contains(&name)
+                        && (qualifier.is_some() || !scope.is_local(name))
+                    {
+                        if next_is_call {
+                            let form = if qualifier.is_some() {
+                                call_form_for_path(None, qualifier.as_deref())
+                            } else {
+                                RefForm::Free
+                            };
+                            out.add_ref_full(
+                                name,
+                                RefKind::Call,
+                                line_of(child),
+                                Some(form),
+                                qualifier,
+                            );
+                        } else {
+                            out.add_ref_full(name, RefKind::Value, line_of(child), None, qualifier);
+                        }
+                    }
+                    if next_is_colon {
+                        path_segs.push(name);
+                    } else {
+                        path_segs.clear();
+                    }
+                }
+                after_dot = false;
+                after_colon = false;
+            }
+            _ => {
+                path_segs.clear();
+                after_dot = false;
+                after_colon = false;
+            }
         }
     }
 }
@@ -307,7 +376,12 @@ pub(super) fn bind_pattern(node: Node, src: &str, out: &mut Collector, scope: &m
         "scoped_identifier" => handle_scoped_ident(node, src, out, scope, RefKind::Value),
         "tuple_struct_pattern" | "struct_pattern" => {
             if let Some(ty) = node.child_by_field_name("type") {
-                walk_path_prefix(ty, src, out, scope);
+                match ty.kind() {
+                    "scoped_identifier" | "scoped_type_identifier" => {
+                        handle_scoped_ident(ty, src, out, scope, RefKind::Type);
+                    }
+                    _ => walk_path_prefix(ty, src, out, scope),
+                }
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {

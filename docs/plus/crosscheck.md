@@ -18,7 +18,7 @@
 
 **名字怎么切。** 看依赖图（`graph.md`，库 `aigit-graph` 编进这个插件，缓存和别的插件共用）：图知道的文件（Rust、Python、TypeScript / JavaScript / TSX / JSX），名字是图里这一行上的定义和引用（带调用形态 `form` 与限定路径 `qualifier`），注释、字符串里碰巧同名的不算。图说“不知道”的文件（不支持的语言、二进制、解析不了）照旧按文本切：字母或下划线开头，后面字母、数字、下划线，至少 3 个字符，注释、字符串里的也算。图里的名字也是至少 3 个字符。一次检查建一次主干的图，别的提交（各改动的基线、最新一版、开始时的基线）只在需要时从主干或就近基线图按 `git diff-tree` 增量算。
 
-**分清是不是同一个定义（符号消歧）。** 名字检查和签名检查在比对图知道的文件时，先过滤明显不可能指向同一个定义的引用：语言家族不同（按 `Lang::family`，TS/TSX 与 JS/JSX 互通）不匹配；实例方法调用（如 Rust `f.try_lock()`、Python `self.run()`、TS `this.run()`）只匹配方法定义，自由/模块路径调用不匹配方法定义，类型关联调用（如 `File::try_lock()`）不匹配自由函数且核对容器类型；Rust 仓库按需读各 `Cargo.toml` 依赖闭包（按各 `Cargo.toml` 的 blob 缓存在 `<数据目录>/crosscheck/pkgmap.json`），跨 crate 仅匹配存在依赖关系且对外 `pub` 的定义，带 `std::`/`core::`/`alloc::` 或第三方外部依赖前缀的不匹配仓内定义，`crate::`/`self::`/`super::` 限定同包，显式工作区 crate 前缀按对应包（及其传递重导出）匹配。
+**分清是不是同一个定义（符号消歧）。** 名字检查和签名检查在比对图知道的文件时，先过滤明显不可能指向同一个定义的引用：整词匹配（标识符边界，连同主干归因的 `git log --pickaxe-regex -S`）；语言家族不同（按 `Lang::family`，TS/TSX 与 JS/JSX 互通）不匹配；实例方法调用（如 Rust `f.try_lock()`、Python `self.run()`、TS `this.run()`）只匹配方法定义，自由/模块路径调用不匹配方法定义，类型关联调用（如 `File::try_lock()`）不匹配自由函数；Rust 仓库按需读各 `Cargo.toml` 依赖闭包（按各 `Cargo.toml` 的 blob 缓存在 `<数据目录>/crosscheck/pkgmap.json`），按可见性定范围——私有（及私有枚举变体）只在定义所在模块（文件及子模块）内匹配，`pub(super)` 在父模块子树内匹配，`pub(crate)` 只在同包内匹配，`pub` 在同包及依赖此包的包内匹配；写成限定路径 `A::B`（如 `ChildOutcome::Skipped`、`Foo::new`、`alpha::helper`）时，前缀 `A` 必须能对上符号所属的类型名、模块名或包名（或其重导出祖先），带 `std::`/`core::`/`alloc::` 或第三方外部依赖前缀的不匹配仓内定义，`crate::`/`self::`/`super::` 限定同包，只写 `B` 的照整词和可见性规则算。
 
 **名字交叉检查，定成这样：**
 

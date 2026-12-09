@@ -265,6 +265,31 @@ impl Repo {
         path: Option<&str>,
         me: &str,
     ) -> Result<Option<Option<String>>> {
+        self.who_on_main_except_raw(from, to, needle, false, path, me)
+    }
+
+    /// 同 `who_on_main_except`，按标识符整词匹配（`note_seen` 不算 `seen`）。
+    pub fn who_on_main_ident_except(
+        &self,
+        from: &str,
+        to: &str,
+        ident: &str,
+        path: Option<&str>,
+        me: &str,
+    ) -> Result<Option<Option<String>>> {
+        let pattern = format!("(^|[^A-Za-z0-9_]){ident}([^A-Za-z0-9_]|$)");
+        self.who_on_main_except_raw(from, to, Some(&pattern), true, path, me)
+    }
+
+    fn who_on_main_except_raw(
+        &self,
+        from: &str,
+        to: &str,
+        needle: Option<&str>,
+        pickaxe_regex: bool,
+        path: Option<&str>,
+        me: &str,
+    ) -> Result<Option<Option<String>>> {
         let range = format!("{from}..{to}");
         let s_arg = needle.map(|n| format!("-S{n}"));
         let mut args = vec![
@@ -274,6 +299,9 @@ impl Repo {
             "--no-patch",
             "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
         ];
+        if pickaxe_regex && s_arg.is_some() {
+            args.push("--pickaxe-regex");
+        }
         if let Some(s) = &s_arg {
             args.push(s);
         }

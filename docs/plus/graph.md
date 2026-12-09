@@ -6,7 +6,7 @@
 
 ## 抽什么
 
-- 每个文件定义了哪些名字（函数、方法、结构体、枚举、trait、类、接口、类型别名、常量、变量、模块、宏），带种类 `kind`、行号 `line`、签名 `signature`（定义那一行，去掉函数/类体并把空白规整成单空格）和所属容器 `container`（如 `impl Foo`、`trait Bar`、`class Baz`，顶层定义省略）。
+- 每个文件定义了哪些名字（函数、方法、结构体、枚举及变体、trait、类、接口、类型别名、常量、变量、模块、宏），带种类 `kind`、行号 `line`、签名 `signature`（定义那一行，去掉函数/类体并把空白规整成单空格）和所属容器 `container`（如 `impl Foo`、`enum Carry`、`trait Bar`、`class Baz`，顶层定义省略）。
 - 每个文件引用了哪些名字（`call` 调用、`type` 用到的类型、`import` 导入、`value` 表达式里的值引用），带行号列表 `lines`、可选调用形态 `form`（`free` 自由/模块路径调用、`method` 实例方法调用、`member` 成员调用、`assoc` 类型关联调用）与源码直接可见的限定路径前缀 `qualifier`（如 `crate::slots`、`std::fs::File`）；注释、字符串和局部绑定不计入引用。
 - 引用按名字对上定义，只匹配同一语言家族（`Lang::family`，TS/TSX 与 JS/JSX 互通，其余语言互不相连），不做类型推断：同家族内同名的定义都算上。有误差，所以只拿来提示和挑范围，不挡落地。
 - 语言先做 Rust（`.rs`）、Python（`.py`、`.pyi`）、TypeScript / JavaScript / TSX / JSX（`.ts`、`.mts`、`.cts`、`.tsx`、`.js`、`.mjs`、`.cjs`、`.jsx`），用 tree-sitter。别的语言退回 `aigit-crosscheck` 按文本切名字的做法。

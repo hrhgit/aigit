@@ -1,6 +1,8 @@
 //! Rust 语法树提取器：顶层分发与各类定义（函数、结构体、枚举、trait、类型、常量、模块、宏、impl）。
 
 mod expr;
+#[cfg(test)]
+mod tests;
 
 use crate::model::{DefKind, RefKind};
 use crate::parse::{Collector, Scope, header_sig, line_of, line_sig, node_text, normalize_sig};
@@ -62,6 +64,10 @@ pub(super) fn walk(
         "call_expression" => return handle_call(node, src, out, scope),
         "macro_invocation" => return handle_macro_call(node, src, out, scope),
         "scoped_identifier" => return handle_scoped_ident(node, src, out, scope, RefKind::Value),
+        "scoped_type_identifier" => {
+            return handle_scoped_ident(node, src, out, scope, RefKind::Type);
+        }
+        "enum_variant" => return handle_enum_variant(node, src, out, scope),
         "type_identifier" => {
             let name = node_text(node, src);
             if !scope.is_local(name) {
@@ -267,11 +273,14 @@ fn handle_type_item(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
         "union_item" => DefKind::Union,
         _ => DefKind::Trait,
     };
-    let trait_name = if node.kind() == "trait_item" {
-        node.child_by_field_name("name")
-            .map(|n| format!("trait {}", node_text(n, src)))
-    } else {
-        None
+    let container = match node.kind() {
+        "trait_item" => node
+            .child_by_field_name("name")
+            .map(|n| format!("trait {}", node_text(n, src))),
+        "enum_item" => node
+            .child_by_field_name("name")
+            .map(|n| format!("enum {}", node_text(n, src))),
+        _ => None,
     };
     if let Some(name) = node.child_by_field_name("name") {
         let sig = header_sig(src, node.start_byte(), node.end_byte(), body);
@@ -286,15 +295,29 @@ fn handle_type_item(node: Node, src: &str, out: &mut Collector, scope: &mut Scop
     }
     walk_where_clause(node, src, out, scope);
     if let Some(b) = body {
-        if let Some(c) = trait_name {
+        let in_trait = node.kind() == "trait_item";
+        if let Some(c) = container {
             out.push_container(c);
-            walk(b, src, out, scope, true);
+            walk(b, src, out, scope, in_trait);
             out.pop_container();
         } else {
             walk(b, src, out, scope, false);
         }
     }
     scope.pop();
+}
+
+fn handle_enum_variant(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+    if let Some(name) = node.child_by_field_name("name") {
+        let sig = normalize_sig(node_text(node, src));
+        out.add_def(node_text(name, src), DefKind::Variant, line_of(name), sig);
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        walk(body, src, out, scope, false);
+    }
+    if let Some(val) = node.child_by_field_name("value") {
+        walk(val, src, out, scope, false);
+    }
 }
 
 fn handle_type_alias(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {

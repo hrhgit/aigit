@@ -290,6 +290,7 @@ pub(crate) fn deleted_defs_in(
 pub(crate) fn matches_deleted_defs(
     pkgs: &PackageMap,
     graph: &Graph,
+    name: &str,
     defs: &[DeletedDef],
     usage: &RefInfo<'_>,
 ) -> bool {
@@ -298,6 +299,7 @@ pub(crate) fn matches_deleted_defs(
     }
     defs.iter().any(|d| {
         let info = DefInfo {
+            name,
             path: &d.path,
             kind: d.kind,
             signature: &d.signature,
@@ -405,7 +407,7 @@ pub fn check(
                     form: u.form,
                     qualifier: u.qualifier.as_deref(),
                 };
-                matches_deleted_defs(pkgs, user.origin_graph, &gone.defs, &rinfo)
+                matches_deleted_defs(pkgs, user.origin_graph, n, &gone.defs, &rinfo)
             });
             if let Some(u) = matched {
                 pairs.push((d, n, u));
@@ -426,7 +428,7 @@ pub fn check(
             (Some(c), _) => (Some(c.to_string()), false),
             (None, Some((from, to))) => {
                 // 是这个改动自己早先落地的版本删的：不算别人的改动。
-                match repo.who_on_main_except(from, to, Some(n), None, user.change)? {
+                match repo.who_on_main_ident_except(from, to, n, None, user.change)? {
                     Some(who) => (who, true),
                     None => continue,
                 }
@@ -505,95 +507,5 @@ pub fn clip(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_skip_short_and_digits() {
-        let v: Vec<&str> = names_in("let id = old_helper(x, 42) + Foo2;").collect();
-        assert_eq!(v, vec!["let", "old_helper", "Foo2"]);
-    }
-
-    #[test]
-    fn within_classifies_code_comments_and_strings() {
-        assert_eq!(within("    old_helper();", "old_helper"), "code");
-        assert_eq!(within("    // call old_helper()", "old_helper"), "comment");
-        assert_eq!(within("x(); // old_helper", "old_helper"), "comment");
-        assert_eq!(within("# old_helper", "old_helper"), "comment");
-        assert_eq!(within("x = 1 # old_helper", "old_helper"), "comment");
-        assert_eq!(within("#说明 old_helper", "old_helper"), "comment");
-
-        // `#` 后紧跟 ASCII 字母、`[`、`!` 不当成注释。
-        assert_eq!(within("#[derive(old_helper)]", "old_helper"), "code");
-        assert_eq!(within("#![allow(old_helper)]", "old_helper"), "code");
-        assert_eq!(within("#define FOO old_helper", "old_helper"), "code");
-        assert_eq!(within(r#"#include "old_helper.h""#, "old_helper"), "string");
-
-        // `--` 后跟空白才算注释，自减不算。
-        assert_eq!(within("-- old_helper", "old_helper"), "comment");
-        assert_eq!(within("SELECT 1 --\told_helper", "old_helper"), "comment");
-        assert_eq!(within("--old_helper;", "old_helper"), "code");
-
-        // 块注释、HTML 注释及块注释中间行。
-        assert_eq!(within("/* old_helper */", "old_helper"), "comment");
-        assert_eq!(within("/* note */ old_helper()", "old_helper"), "code");
-        assert_eq!(within("<!-- old_helper -->", "old_helper"), "comment");
-        assert_eq!(within("<!-- note --> old_helper", "old_helper"), "code");
-        assert_eq!(within(" * old_helper", "old_helper"), "comment");
-        assert_eq!(within("* old_helper", "old_helper"), "comment");
-
-        // 字符串与转义。
-        assert_eq!(within(r#"let s = "old_helper";"#, "old_helper"), "string");
-        assert_eq!(
-            within(r#"let s = "say \"old_helper\"";"#, "old_helper"),
-            "string"
-        );
-        assert_eq!(
-            within(r#"let s = "escaped \\"; old_helper();"#, "old_helper"),
-            "code"
-        );
-        assert_eq!(within("let s = 'old_helper';", "old_helper"), "string");
-        assert_eq!(
-            within(r"let s = 'it\'s old_helper';", "old_helper"),
-            "string"
-        );
-        assert_eq!(within("let s = `old_helper`;", "old_helper"), "string");
-
-        // 字符串里的注释符号不算注释；注释里的引号不算字符串。
-        assert_eq!(
-            within(r#"let u = "http://old_helper";"#, "old_helper"),
-            "string"
-        );
-        assert_eq!(
-            within(r#"let s = "a // b"; old_helper();"#, "old_helper"),
-            "code"
-        );
-        assert_eq!(
-            within(r#"let s = "a # b"; old_helper();"#, "old_helper"),
-            "code"
-        );
-        assert_eq!(within(r#"// "old_helper""#, "old_helper"), "comment");
-        assert_eq!(within(r#"/* "old_helper" */"#, "old_helper"), "comment");
-
-        // 只看第一次出现的完整标识符。
-        assert_eq!(
-            within(r#"let old_helper_v2 = "old_helper";"#, "old_helper"),
-            "string"
-        );
-        assert_eq!(within("old_helper(); // old_helper", "old_helper"), "code");
-        assert_eq!(
-            within(r#"let s = "old_helper"; old_helper();"#, "old_helper"),
-            "string"
-        );
-    }
-
-    #[test]
-    fn uses_classifies_unclipped_long_line() {
-        let padding = "x".repeat(180);
-        let line = format!("let _ = \"{padding}\"; // old_helper");
-        // 按文本切的名字判断位置时看的是整行，不是截短后的。
-        let pos = line.find("old_helper").unwrap();
-        assert_eq!(within_at(&line, pos), "comment");
-        assert!(clip(&line).len() < line.len());
-    }
-}
+#[path = "names_tests.rs"]
+mod tests;

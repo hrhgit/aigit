@@ -135,6 +135,11 @@ impl PackageMap {
         self.dir_by_crate_ident.get(ident).map(String::as_str)
     }
 
+    /// 已知工作区包目录对应的 Rust crate 标识符（`[lib] name` 或把 `-` 换成 `_` 的包名）。
+    pub fn crate_ident_of(&self, pkg_dir: &str) -> Option<&str> {
+        self.cargo_pkgs.get(pkg_dir).map(|p| p.crate_ident.as_str())
+    }
+
     /// `ident` 是否是 `pkg_dir` 在 `Cargo.toml` 里声明的外部（非工作区）依赖名。
     pub(crate) fn is_external_dep_ident(&self, pkg_dir: &str, ident: &str) -> bool {
         if self.dir_by_crate_ident.contains_key(ident) {

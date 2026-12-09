@@ -72,7 +72,7 @@ pub fn check(
                         form: n.form,
                         qualifier: n.qualifier.as_deref(),
                     };
-                    if !matches_deleted_defs(pkgs, side.base, defs, &rinfo) {
+                    if !matches_deleted_defs(pkgs, side.base, &n.name, defs, &rinfo) {
                         continue;
                     }
                     let rank = use_rank(&f.path, n.within, n.kind);
@@ -107,7 +107,7 @@ pub fn check(
         }
         // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
         let Some(other) =
-            repo.who_on_main_except(&change.origin, main, Some(&n), Some(path), &change.id)?
+            repo.who_on_main_ident_except(&change.origin, main, &n, Some(path), &change.id)?
         else {
             continue;
         };

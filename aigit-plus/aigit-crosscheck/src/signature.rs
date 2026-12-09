@@ -35,6 +35,7 @@ fn still_old(pkgs: &PackageMap, g: &Graph, sc: &SignatureChange, usage: &RefInfo
         return false;
     }
     let sc_def = DefInfo {
+        name: &sc.name,
         path: &sc.path,
         kind: sc.kind,
         signature: &sc.old_signature,
@@ -52,6 +53,7 @@ fn still_old(pkgs: &PackageMap, g: &Graph, sc: &SignatureChange, usage: &RefInfo
                     pkgs,
                     g,
                     &DefInfo {
+                        name: &sc.name,
                         path: &d.path,
                         kind: d.kind,
                         signature: &d.signature,
@@ -221,7 +223,7 @@ pub fn main_user_hits(
     for (name, (sc, path, line, text)) in live {
         // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
         let Some(other) =
-            repo.who_on_main_except(&change.origin, main, Some(name), Some(path), &change.id)?
+            repo.who_on_main_ident_except(&change.origin, main, name, Some(path), &change.id)?
         else {
             continue;
         };

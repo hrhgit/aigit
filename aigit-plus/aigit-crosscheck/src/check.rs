@@ -508,7 +508,7 @@ fn removed_mentions_any(files: &[FileDiff], wanted: &HashSet<&str>) -> bool {
     files.iter().any(|f| {
         f.removed
             .iter()
-            .any(|line| wanted.iter().any(|n| line.contains(n)))
+            .any(|line| names::names_in(line).any(|tok| wanted.contains(tok)))
     })
 }
 
