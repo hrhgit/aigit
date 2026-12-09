@@ -61,7 +61,24 @@ fn install_and_uninstall_are_idempotent() {
     assert_eq!(again["changed"], false);
     let listed = lab.git(&lab.repo(), &["config", "--get-all", "aigit.onEvent"]);
     assert_eq!(listed, "bigfile");
+    let listed_status = lab.git(&lab.repo(), &["config", "--get-all", "aigit.status"]);
+    assert_eq!(listed_status, "bigfile");
     assert_eq!(lab.status()["installed"], true);
+
+    let off_text = lab.bigfile(&["uninstall"]);
+    assert_eq!(off_text.code, 0, "{}", off_text.err);
+    assert!(
+        off_text.out.contains("aigit.onEvent") && off_text.out.contains("aigit.status"),
+        "uninstall output should mention both points: {}",
+        off_text.out
+    );
+    let on_text = lab.bigfile(&["install"]);
+    assert_eq!(on_text.code, 0, "{}", on_text.err);
+    assert!(
+        on_text.out.contains("aigit.onEvent") && on_text.out.contains("aigit.status"),
+        "install output should mention both points: {}",
+        on_text.out
+    );
 
     let off = lab.bigfile(&["uninstall", "--json"]).json;
     // Fields are only ever added to JSON output: check the ones that matter.

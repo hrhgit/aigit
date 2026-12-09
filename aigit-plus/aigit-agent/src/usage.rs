@@ -2,6 +2,37 @@
 //! nothing else when asked for help (`--help` or `-h` where an option may
 //! stand, or `help` as the command).
 
+const PROGRAM_HELP: &str = "\
+接各家 agent 宿主：按时机记版本、送话、落地与叫醒
+
+用法：aigit-agent [选项] <子命令>
+
+子命令：
+  install     登记到 aigit.onEvent 和 aigit.status
+  uninstall   从 aigit.onEvent 和 aigit.status 撤掉登记
+  status      查看各目录没送的话、警报、读过和改过的路径
+  tell        给工作目录里的 agent 挂话、确认前提或撤回
+  wake-token  打印叫醒闲着会话用的令牌（没有就新建）
+  hosts       列出支持的 agent 宿主
+  hook        由宿主 hook 调用，从标准输入读事件 JSON
+  on-event    由 aigit 调用：标准输入一行一个事件
+  help        显示帮助信息或指定子命令的用法
+
+选项：
+      --json     输出 JSON
+  -h, --help     显示帮助信息
+  -V, --version  显示版本号（可加 --json）";
+
+/// The subcommand whose help is being asked, or `None` for the whole program.
+pub fn help_target(args: &[String]) -> Option<&str> {
+    let first = args.first()?.as_str();
+    if first == "help" {
+        args.get(1).map(String::as_str)
+    } else {
+        Some(first)
+    }
+}
+
 /// The usage of `command`, or of the whole program for `None` or a command
 /// it does not have.
 pub fn text(command: Option<&str>) -> String {
@@ -22,9 +53,7 @@ pub fn text(command: Option<&str>) -> String {
             "用法：aigit agent uninstall [--json]：从 aigit.onEvent 和 aigit.status 撤掉登记"
         }
         Some("on-event") => "aigit-agent on-event：由 aigit 调用，标准输入一行一个事件",
-        _ => {
-            "usage: aigit-agent hook <host> [<hook>] | hosts | tell | status | wake-token | install | uninstall | on-event"
-        }
+        _ => PROGRAM_HELP,
     };
     line.to_string()
 }

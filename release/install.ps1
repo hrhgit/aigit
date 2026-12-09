@@ -78,7 +78,7 @@ function Strip-LeadingV {
 
 function Parse-SemVer {
     param([string]$Ver)
-    if ($Ver -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$') { return $null }
+    if (-not ($Ver -match '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$')) { return $null }
     $pre = if ($Matches.ContainsKey(4) -and $Matches[4]) { [string]$Matches[4] } else { "" }
     return @{ Major = [int64]$Matches[1]; Minor = [int64]$Matches[2]; Patch = [int64]$Matches[3]; Pre = $pre }
 }
@@ -120,12 +120,14 @@ function Find-LatestLocalArchive {
     $best = $null
     $candidates = New-Object System.Collections.Generic.List[object]
     foreach ($d in @(Get-ChildItem -LiteralPath $Dir -Directory -ErrorAction SilentlyContinue)) {
+        if (-not $d) { continue }
         $ver = Strip-LeadingV $d.Name
         $cand = Join-Path $d.FullName "aigit-$ver-$Plat.zip"
         if (Test-Path -LiteralPath $cand -PathType Leaf) { $candidates.Add(@{ Ver = $ver; Prio = 1; Path = $cand }) }
     }
     $suffix = "-$Plat.zip"
     foreach ($f in @(Get-ChildItem -LiteralPath $Dir -File -Filter "aigit-*$suffix" -ErrorAction SilentlyContinue)) {
+        if (-not $f) { continue }
         $ver = Strip-LeadingV $f.Name.Substring(6, $f.Name.Length - 6 - $suffix.Length)
         $candidates.Add(@{ Ver = $ver; Prio = 0; Path = $f.FullName })
     }
@@ -347,7 +349,7 @@ if (-not $InstallDir) {
     $InstallDir = if ($env:AIGIT_INSTALL_ROOT) { $env:AIGIT_INSTALL_ROOT } else { Join-Path $HOME ".local\aigit" }
 }
 $ReleaseDir = if ($env:AIGIT_RELEASE_DIR) { $env:AIGIT_RELEASE_DIR } else { Join-Path $HOME "aigit-releases" }
-if ($ReleaseDir.Length -gt 1) { $ReleaseDir = $ReleaseDir.TrimEnd('\', '/') }
+if ($ReleaseDir.Length -gt 1 -and $ReleaseDir -notmatch '^[A-Za-z]:[\\/]?$') { $ReleaseDir = $ReleaseDir.TrimEnd('\', '/') }
 if (-not $BaseUrl -and $env:AIGIT_RELEASE_URL) { $BaseUrl = $env:AIGIT_RELEASE_URL }
 $BaseUrl = $BaseUrl.TrimEnd('/')
 $ReqVersion = Strip-LeadingV $Version

@@ -15,7 +15,7 @@ fn main() {
     let args = &raw_args[start..];
     // Asked for help: say how to use it and do nothing else.
     if usage::asked(args) {
-        let command = args.first().map(String::as_str);
+        let command = usage::help_target(args);
         line(usage::text(command));
         return;
     }

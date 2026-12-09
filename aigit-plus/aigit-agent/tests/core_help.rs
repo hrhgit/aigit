@@ -32,6 +32,38 @@ fn help_prints_usage_and_runs_nothing() {
             assert!(text.contains(command), "{command} {flag}: {text}");
         }
     }
+    // Top-level help prints Chinese summary, each subcommand on its own line, and --version.
+    for args in [&["--help"][..], &["-h"][..], &["help"][..]] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        cmd.args(args).current_dir(&dir).stdin(Stdio::null());
+        scene.env(&mut cmd);
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            text.contains("用法：") && text.contains("子命令：") && text.contains("--version"),
+            "{args:?}: {text}"
+        );
+        assert!(!text.contains("usage:"), "{args:?}: {text}");
+        for sub in commands {
+            assert!(
+                text.lines().any(|l| l.trim_start().starts_with(sub)),
+                "{args:?} missing line for {sub}: {text}"
+            );
+        }
+    }
+    let mut help_sub = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    help_sub
+        .args(["help", "status"])
+        .current_dir(&dir)
+        .stdin(Stdio::null());
+    scene.env(&mut help_sub);
+    let out = help_sub.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("aigit agent status"),
+        "{out:?}"
+    );
     // Through aigit, as people run it.
     let mut cmd = Command::new(common::bin_dir().join("aigit"));
     cmd.args(["agent", "install", "--help"]).current_dir(&dir);

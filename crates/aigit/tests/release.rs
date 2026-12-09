@@ -138,22 +138,33 @@ mod unix_install_tests {
         (archive, sha_file)
     }
 
-    fn run_install(home: &Path, args: &[&str]) -> (i32, String, String) {
+    fn run_install_with_env(
+        home: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> (i32, String, String) {
         let script = repo_root().join("release/install.sh");
-        let out = Command::new("sh")
-            .arg(&script)
+        let mut cmd = Command::new("sh");
+        cmd.arg(&script)
             .args(args)
             .env("HOME", home)
             .env("SHELL", "/bin/bash")
             .env_remove("AIGIT_INSTALL_ROOT")
             .env_remove("AIGIT_RELEASE_URL")
-            .output()
-            .unwrap();
+            .env_remove("AIGIT_RELEASE_DIR");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
+    }
+
+    fn run_install(home: &Path, args: &[&str]) -> (i32, String, String) {
+        run_install_with_env(home, args, &[])
     }
 
     fn installed_version_out(home: &Path) -> String {
@@ -175,22 +186,25 @@ mod unix_install_tests {
         fs::create_dir_all(&home).unwrap();
         let root = home.join(".local/aigit");
         let bashrc = home.join(".bashrc");
+        let profile = home.join(".profile");
 
-        // 1. --dry-run 不落盘、不改启动文件
+        // 1. --dry-run 不落盘、不改启动文件（明示 .bashrc 与 .profile）
         let (code, out, err) = run_install(&home, &["--dry-run", "--from", v1.to_str().unwrap()]);
         assert_eq!(code, 0, "out={out} err={err}");
         assert!(
-            out.contains("[dry-run]") && out.contains(".bashrc"),
+            out.contains("[dry-run]") && out.contains(".bashrc") && out.contains(".profile"),
             "{out}"
         );
-        assert!(!root.exists() && !bashrc.exists());
+        assert!(!root.exists() && !bashrc.exists() && !profile.exists());
 
-        // 2. 装 v1，校验 symlink、hosts 与 PATH 明示写入
+        // 2. 装 v1，校验 symlink、hosts 与 PATH 同时写入 .bashrc 和 .profile
         let (code, out, err) = run_install(&home, &["--from", v1.to_str().unwrap()]);
         assert_eq!(code, 0, "out={out} err={err}");
         assert!(
-            out.contains(".bashrc") && out.contains(".local/aigit/current/bin"),
-            "must announce rc file and added PATH line: {out}"
+            out.contains(".bashrc")
+                && out.contains(".profile")
+                && out.contains(".local/aigit/current/bin"),
+            "must announce both rc and .profile with added PATH line: {out}"
         );
         assert_eq!(
             fs::read_link(root.join("current")).unwrap(),
@@ -199,9 +213,11 @@ mod unix_install_tests {
         assert_eq!(installed_version_out(&home), "aigit 0.1.0 (deadbeef)");
         assert!(root.join("current/hosts/claude/README.md").is_file());
         let rc_after_v1 = fs::read_to_string(&bashrc).unwrap();
+        let prof_after_v1 = fs::read_to_string(&profile).unwrap();
         assert_eq!(rc_after_v1.matches(".local/aigit/current/bin").count(), 1);
+        assert_eq!(prof_after_v1.matches(".local/aigit/current/bin").count(), 1);
 
-        // 3. 重跑同一版本：不覆盖目录内容、PATH 不重复加
+        // 3. 重跑同一版本：不覆盖目录内容、两处 PATH 都不重复加
         let marker = root.join("0.1.0/.keep-marker");
         fs::write(&marker, "untouched").unwrap();
         let (code, out, err) = run_install(&home, &["--from", v1.to_str().unwrap()]);
@@ -209,8 +225,9 @@ mod unix_install_tests {
         assert!(out.contains("无需改动"), "out={out}");
         assert!(marker.is_file(), "rerun same version must not overwrite");
         assert_eq!(fs::read_to_string(&bashrc).unwrap(), rc_after_v1);
+        assert_eq!(fs::read_to_string(&profile).unwrap(), prof_after_v1);
 
-        // 4. 装 v2：current 切到 0.2.0，v1 保留，PATH 不重复加
+        // 4. 装 v2：current 切到 0.2.0，v1 保留，两处 PATH 都不重复加
         let (code, out, err) = run_install(&home, &["--from", v2.to_str().unwrap()]);
         assert_eq!(code, 0, "out={out} err={err}");
         assert_eq!(
@@ -221,6 +238,13 @@ mod unix_install_tests {
         assert!(root.join("0.1.0/bin/aigit").is_file());
         assert_eq!(
             fs::read_to_string(&bashrc)
+                .unwrap()
+                .matches(".local/aigit/current/bin")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(&profile)
                 .unwrap()
                 .matches(".local/aigit/current/bin")
                 .count(),
@@ -264,8 +288,8 @@ mod unix_install_tests {
             assert_eq!(code, 0, "src={src} out={out} err={err}");
         }
         assert!(
-            !home.join(".bashrc").exists(),
-            "--no-modify-path touched rc"
+            !home.join(".bashrc").exists() && !home.join(".profile").exists(),
+            "--no-modify-path touched rc or .profile"
         );
         assert_eq!(installed_version_out(&home), "aigit 0.4.0 (deadbeef)");
         assert!(root.join("0.4.0").is_dir() && root.join("0.3.0").is_dir());
@@ -297,6 +321,162 @@ mod unix_install_tests {
             run_install(&home, &["--no-modify-path", "--from", v5.to_str().unwrap()]);
         assert_ne!(code, 0);
         assert!(err.contains("获取 sha256"), "err={err}");
+    }
+
+    fn assert_missing_local(err: &str, dir: &Path) {
+        assert!(
+            err.contains(dir.to_str().unwrap()) && err.contains("release/package.sh"),
+            "err={err}"
+        );
+        assert!(
+            !err.contains("http://") && !err.contains("https://"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn install_script_local_releases_semver_and_missing_errors() {
+        let lab = Lab::empty("install-local-rel");
+        let home = lab.root.join("home");
+        let rel = home.join("aigit-releases");
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. ~/aigit-releases 不存在、仅有别的平台包、或指定版本缺失：报错说清且无默认网址
+        let (code, _, err) = run_install(&home, &[]);
+        assert_ne!(code, 0);
+        assert_missing_local(&err, &rel);
+
+        fs::create_dir_all(rel.join("9.9.9")).unwrap();
+        fs::write(
+            rel.join("9.9.9/aigit-9.9.9-x86_64-pc-windows-gnu.zip"),
+            b"z",
+        )
+        .unwrap();
+        let (code, _, err) = run_install(&home, &[]);
+        assert_ne!(code, 0);
+        assert_missing_local(&err, &rel);
+        let (code, _, err) = run_install(&home, &["--version", "0.9.9"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("0.9.9"), "err={err}");
+        assert_missing_local(&err, &rel);
+
+        // 2. 多版本按 SemVer 挑 0.10.0（不按目录时间、不按字典序、高于 rc、忽略非版本目录）
+        for ver in ["0.10.0-rc.2", "0.10.0", "0.2.0", "0.1.0"] {
+            let vdir = rel.join(ver);
+            fs::create_dir_all(&vdir).unwrap();
+            make_fake_archive(&vdir, ver);
+        }
+        fs::create_dir_all(rel.join("notes")).unwrap();
+
+        let (code, out, err) = run_install(&home, &[]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert_eq!(installed_version_out(&home), "aigit 0.10.0 (deadbeef)");
+        assert_eq!(
+            fs::read_to_string(home.join(".profile"))
+                .unwrap()
+                .matches(".local/aigit/current/bin")
+                .count(),
+            1
+        );
+
+        // --version 挑指定版本（从 ~/aigit-releases/0.2.0 装）
+        let (code, out, err) = run_install(&home, &["--version", "0.2.0"]);
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert_eq!(installed_version_out(&home), "aigit 0.2.0 (deadbeef)");
+
+        // 3. AIGIT_RELEASE_DIR 覆盖目录，且预发行版按数字比（rc.10 > rc.2）
+        let alt_rel = lab.root.join("alt-releases");
+        for ver in ["0.3.0-rc.10", "0.3.0-rc.2"] {
+            let vdir = alt_rel.join(ver);
+            fs::create_dir_all(&vdir).unwrap();
+            make_fake_archive(&vdir, ver);
+        }
+        let (code, out, err) = run_install_with_env(
+            &home,
+            &["--no-modify-path"],
+            &[("AIGIT_RELEASE_DIR", alt_rel.to_str().unwrap())],
+        );
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert_eq!(installed_version_out(&home), "aigit 0.3.0-rc.10 (deadbeef)");
+    }
+
+    #[test]
+    fn install_script_explicit_url_profile_and_no_hardcoded_urls() {
+        let lab = Lab::empty("install-url-profile");
+        let home = lab.root.join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. 显式 --base-url / AIGIT_RELEASE_URL 走网络（file:// 模拟），无 --version 时报错
+        let (code, _, err) = run_install(&home, &["--base-url", "file:///nonexistent"]);
+        assert_ne!(code, 0);
+        assert!(err.contains("--version"), "err={err}");
+        let mirror = lab.root.join("mirror");
+        let m_v4 = mirror.join("v0.4.0");
+        fs::create_dir_all(&m_v4).unwrap();
+        make_fake_archive(&m_v4, "0.4.0");
+        let mirror_url = format!("file://{}", mirror.display());
+        let (code, out, err) = run_install_with_env(
+            &home,
+            &["--no-modify-path", "--version", "0.4.0"],
+            &[("AIGIT_RELEASE_URL", &mirror_url)],
+        );
+        assert_eq!(code, 0, "out={out} err={err}");
+        assert_eq!(installed_version_out(&home), "aigit 0.4.0 (deadbeef)");
+
+        // 2. fish 与 sh 下 ~/.profile 均写入 POSIX 语法且不重复
+        for (shell, label) in [("/usr/bin/fish", "fish-home"), ("/bin/sh", "sh-home")] {
+            let shome = lab.root.join(label);
+            let srel = shome.join("aigit-releases/0.1.0");
+            fs::create_dir_all(&srel).unwrap();
+            make_fake_archive(&srel, "0.1.0");
+            for _ in 0..2 {
+                let (code, out, err) = run_install_with_env(&shome, &[], &[("SHELL", shell)]);
+                assert_eq!(code, 0, "shell={shell} out={out} err={err}");
+            }
+            let prof = fs::read_to_string(shome.join(".profile")).unwrap();
+            assert_eq!(prof.matches("export PATH=").count(), 1, "{shell}: {prof}");
+            assert!(!prof.contains("fish_add_path"), "{prof}");
+            if shell.ends_with("fish") {
+                let cfg = fs::read_to_string(shome.join(".config/fish/conf.d/aigit.fish")).unwrap();
+                assert_eq!(cfg.matches("fish_add_path").count(), 1, "{cfg}");
+            }
+        }
+
+        // 3. 脚本与文档不含具体网址，package.sh --dry-run 默认输出到 <rel>/<版本>/
+        for rel_path in [
+            "release/install.sh",
+            "release/install.ps1",
+            "docs/release.md",
+        ] {
+            let body = fs::read_to_string(repo_root().join(rel_path)).unwrap();
+            for line in body.lines() {
+                if line.contains("http://*") || line.contains("(https?|file)://") {
+                    continue;
+                }
+                assert!(
+                    !line.contains("http://") && !line.contains("https://"),
+                    "{rel_path} must not contain concrete URL: {line}"
+                );
+            }
+        }
+        let dry_rel = lab.root.join("dry-rel");
+        let dry = Command::new("bash")
+            .arg(repo_root().join("release/package.sh"))
+            .arg("--dry-run")
+            .env("AIGIT_RELEASE_DIR", &dry_rel)
+            .output()
+            .unwrap();
+        assert!(
+            dry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let dry_out = String::from_utf8(dry.stdout).unwrap();
+        let ver = env!("CARGO_PKG_VERSION");
+        assert!(
+            dry_out.contains(&format!("{}/{ver}/aigit-{ver}-", dry_rel.display())),
+            "dry_out={dry_out}"
+        );
     }
 
     #[test]

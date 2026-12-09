@@ -25,9 +25,9 @@ struct Cli {
 enum Cmd {
     /// 打印给 agent 看的规范，数字按配置的上限填
     Rules,
-    /// 登记到 aigit.onEvent，开始提醒和数热度
+    /// 登记到 aigit.onEvent 和 aigit.status，开始提醒和数热度
     Install,
-    /// 从 aigit.onEvent 撤掉登记
+    /// 从 aigit.onEvent 和 aigit.status 撤掉登记
     Uninstall,
     /// 热点文件、现在适不适合拆、没交出去的话
     Status,
@@ -60,9 +60,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
             let text = if on {
-                "aigit-bigfile：已登记到 aigit.onEvent，agent 把文件撑过上限时会提醒它"
+                "aigit-bigfile：已登记到 aigit.onEvent 和 aigit.status，agent 把文件撑过上限时会提醒它"
             } else {
-                "aigit-bigfile：已从 aigit.onEvent 撤掉登记"
+                "aigit-bigfile：已从 aigit.onEvent 和 aigit.status 撤掉登记"
             };
             (
                 repo.set_points(NAME, &["--on-event", "--status"], on)?,
