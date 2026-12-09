@@ -3,72 +3,189 @@ import AigitFormal.Upstream.Model
 /-!
 # Concrete runs
 
-Checked by evaluation (`decide`).
+Checked by evaluation (`decide`). Each pair runs the same actions with the plugin before a
+fix (`Cfg` with an `old…`/`no…` switch on) and as it is now (the switch off).
 
-* `rewind_undone_by_code_seen`: with the plugin's rule as it is (`Cfg.codeSeen`: `seen` moves
-  only to a server main that contains it, `mainline.rs` `note_server_main`), a sync that stops
-  between fetching the server main and following it leaves `seen` behind for good; a later
-  rewind of commits the machine fetched and followed is then sent back and silently undone.
-* `rewind_kept`: the same run with the rule `gaps.md` 9 states (a rewound main is accepted as
-  seen when the local main carries none of what it dropped) keeps the rewind.
-* `rewind_undone_if_unseen`: a machine that pushed a commit and lost the answer has not seen
-  it on the server; when the server drops it, the machine sends it again. `no_push_dropped`
-  covers only commits the machine has seen.
-* `local_landing_refused`: a local center that lands by itself (`aigit.preLand` not set up)
-  has a landing commit in its main; the server does not take it (`landing_outside`).
-* `queued_twice_after_db_loss`: `gaps.md` 5 says a request that falls back from `sending` to
-  `new` (state.db lost its last writes) is taken back by `gaps.md` 2; but a `new` entry does
-  not take a finished request, so one the server already rejected is queued again.
-* `mail_aborted_not_run`, `mail_aborted_ran`: killed after recording the start, a mail is
-  reported aborted whether or not it ran; it never runs a second time.
+* S1 (`s1_old_takes_rejected`, `s1_fixed`): the first request of a version is rejected; the
+  same version is asked again, written `sending` and the call lost. Taking the change's last
+  request of that version as this one (before upfix4) turns the new request down with the old
+  answer, never queued; by exact request id it is queued.
+* S5 (`s5_undone_without_base`, `s5_kept_by_base`): a machine fetched `git 1 0`, the server
+  drops it, the machine pushes. Without `base` the push brings it back; with it the server
+  refuses (the server's rewound tips are off in both, to see `base` alone).
+* `unseen_undone_without_tips`, `unseen_kept_by_tips`: pushed, the answer lost, dropped before
+  the machine fetched it: the machine never saw it; the server's rewound tips refuse it.
+* `rewind_undone_by_old_seen`, `rewind_kept_by_seen` (`README` 14): a sync that stops between
+  fetching and following leaves the old `seen` behind; a second rewind is then undone. The
+  `seen` rule as it is now keeps it (`base` and tips off in both).
+* `git_reset_undone_by_old_seen`, `git_reset_kept_by_seen` (S4): after a plain `git reset` to
+  the fetched main, a second rewind before the next sync. The fetched main before (`prev`)
+  catches it now.
+* S7 (`s7_stuck_without_settle`, `s7_ends_and_retries`, `s7_rewound_ends`): landed on the
+  server, then reverted (or rewound) before the machine synced. Before upfix4 the local entry
+  waits forever and the same version cannot be asked again; now it is turned down and asked
+  again it is a new request.
+* `db_loss_old_queued_twice`, `db_loss_recognized` (`README` 15): `state.db` loses the
+  `sending` write after the server rejected the request; by exact request id it is not queued
+  again.
+* `db_loss_queued_twice_overtaken`: what is left of 15. A `new` row only looks at the change's
+  last request; another machine asked for the same change since, so the server's last request
+  is not this one, and it is queued a second time (the core's 7-day request-id cache, not
+  modelled, catches it if it has not expired).
+* `lost_answer_merged_requeued`: machine 0 asks for the version machine 1 already has in line,
+  the server lists it on machine 1's entry and the answer is lost; the entry is rejected; on
+  asking again, neither the change's last entry nor an entry under machine 0's id is its own,
+  so it is put in line again. The core's 7-day request answer record (not modelled) answers
+  the old entry instead, so this needs the answer lost for 7 days.
+* `local_landing_refused`, `forged_landing_counts`: a local center that lands by itself, or a
+  hand-written landing trailer of a version the local center has: the local center counts it
+  as landed, the server never takes it.
+* `mail_aborted_not_run`, `mail_aborted_ran`, `mail_db_lost_not_rerun`: killed after taking
+  a mail, or `state.db` lost what it recorded: the mail is reported aborted, never run twice.
 -/
 
 namespace Upstream
+
+def s1Run : List Act :=
+  [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .reject ⟨0, 0⟩, .query 0 0, .preLand 0 0,
+   .request 0 0 5, .preLand 0 1, .markSending 0 1, .sendEnq 0 1 true, .query 0 1]
+
+theorem s1_old_takes_rejected :
+    let s := run { oldAsk := true } St.init s1Run
+    s.db 0 1 = some ⟨0, 5, .denied .rejected⟩ ∧ s.tab.length = 1 := by
+  decide
+
+theorem s1_fixed :
+    let s := run {} St.init s1Run
+    s.db 0 1 = some ⟨0, 5, .sent ⟨0, 1⟩⟩ ∧ s.tab.length = 2 := by
+  decide
+
+def s5Run : List Act :=
+  [.gitCommit 1 0, .pushMain 1 true, .fetchMain 0, .follow 0, .gitCommit 0 0, .rewind 0,
+   .pushMain 0 true]
+
+theorem s5_undone_without_base :
+    (run { noBase := true, noTips := true } St.init s5Run).main = [.git 1 0, .git 0 0] := by
+  decide
+
+theorem s5_kept_by_base : (run { noTips := true } St.init s5Run).main = [] := by
+  decide
+
+def unseenRun : List Act :=
+  [.gitCommit 0 0, .pushMain 0 false, .rewind 0, .fetchMain 0, .pushMain 0 true]
+
+theorem unseen_undone_without_tips :
+    (run { noTips := true } St.init unseenRun).main = [.git 0 0] := by
+  decide
+
+theorem unseen_kept_by_tips : (run {} St.init unseenRun).main = [] := by
+  decide
 
 /-- Machine 1 makes `git 1 0`; machine 0 fetches it, the sync stops before following; the
 server rewinds; machine 2 adds `git 2 0`, which machine 0 fetches and follows; the server
 rewinds again; machine 0 pushes. -/
 def rewindRun : List Act :=
-  [.gitCommit 1 0, .pushMain 1, .fetchMain 0, .rewind 0, .fetchMain 0,
-   .gitCommit 2 0, .pushMain 2, .fetchMain 0, .follow 0, .rewind 0, .fetchMain 0, .pushMain 0]
+  [.gitCommit 1 0, .pushMain 1 true, .fetchMain 0, .rewind 0, .fetchMain 0,
+   .gitCommit 2 0, .pushMain 2 true, .fetchMain 0, .follow 0, .rewind 0, .fetchMain 0,
+   .pushMain 0 true]
 
-theorem rewind_undone_by_code_seen :
-    (run ⟨false, true, false⟩ St.init rewindRun).main = [.git 2 0] := by
+theorem rewind_undone_by_old_seen :
+    (run { oldSeen := true, noBase := true, noTips := true } St.init rewindRun).main =
+      [.git 2 0] := by
   decide
 
-theorem rewind_kept :
-    (run ⟨false, false, false⟩ St.init rewindRun).main = [] := by
+theorem rewind_kept_by_seen :
+    (run { noBase := true, noTips := true } St.init rewindRun).main = [] := by
   decide
 
-theorem rewind_undone_if_unseen :
-    (run ⟨false, false, false⟩ St.init
-      [.gitCommit 0 0, .pushMain 0, .rewind 0, .fetchMain 0, .pushMain 0]).main = [.git 0 0] := by
+def gitResetRun : List Act :=
+  [.gitCommit 1 0, .pushMain 1 true, .fetchMain 0, .follow 0, .rewind 0, .gitCommit 2 0,
+   .pushMain 2 true, .fetchMain 0, .gitReset 0, .rewind 0, .fetchMain 0, .pushMain 0 true]
+
+theorem git_reset_undone_by_old_seen :
+    (run { oldSeen := true, noBase := true, noTips := true } St.init gitResetRun).main =
+      [.git 2 0] := by
+  decide
+
+theorem git_reset_kept_by_seen :
+    (run { noBase := true, noTips := true } St.init gitResetRun).main = [] := by
+  decide
+
+def s7Run (undo : Act) : List Act :=
+  [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .land ⟨0, 0⟩, undo, .fetchMain 0,
+   .follow 0, .query 0 0, .settle 0 0, .preLand 0 0, .request 0 0 5]
+
+theorem s7_stuck_without_settle :
+    let s := run { noSettle := true } St.init (s7Run (.revert ⟨0, 0⟩))
+    s.lq 0 0 = some ⟨0, 5, .waiting⟩ ∧ s.next 0 = 1 := by
+  decide
+
+theorem s7_ends_and_retries :
+    let s := run {} St.init (s7Run (.revert ⟨0, 0⟩))
+    s.lq 0 0 = some ⟨0, 5, .denied⟩ ∧ s.db 0 0 = some ⟨0, 5, .told .reverted⟩ ∧
+      s.lq 0 1 = some ⟨0, 5, .waiting⟩ := by
+  decide
+
+theorem s7_rewound_ends :
+    let s := run {} St.init (s7Run (.rewind 0))
+    s.lq 0 0 = some ⟨0, 5, .denied⟩ ∧ s.lq 0 1 = some ⟨0, 5, .waiting⟩ := by
+  decide
+
+def dbLossRun : List Act :=
+  [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 false, .reject ⟨0, 0⟩, .lose 0 0 false,
+   .sendEnq 0 0 true]
+
+theorem db_loss_old_queued_twice :
+    ((run { dbLoss := true, oldAsk := true } St.init dbLossRun).tab.filter
+      (·.rid == ⟨0, 0⟩)).length = 2 := by
+  decide
+
+theorem db_loss_recognized :
+    let s := run { dbLoss := true } St.init dbLossRun
+    (s.tab.filter (·.rid == ⟨0, 0⟩)).length = 1 ∧ s.db 0 0 = some ⟨0, 5, .sent ⟨0, 0⟩⟩ := by
+  decide
+
+theorem db_loss_queued_twice_overtaken :
+    ((run { dbLoss := true } St.init
+      [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 false, .reject ⟨0, 0⟩,
+       .request 1 0 6, .preLand 1 0, .sendEnq 1 0 true, .reject ⟨1, 0⟩,
+       .lose 0 0 false, .sendEnq 0 0 true]).tab.filter (·.rid == ⟨0, 0⟩)).length = 2 := by
+  decide
+
+theorem lost_answer_merged_requeued :
+    let s := run {} St.init
+      [.request 1 0 5, .preLand 1 0, .sendEnq 1 0 true, .request 0 0 5, .preLand 0 0,
+       .sendEnq 0 0 false, .reject ⟨1, 0⟩, .sendEnq 0 0 true]
+    (s.tab.filter (fun y => decide ((⟨0, 0⟩ : Rid) ∈ y.who))).length = 2 := by
   decide
 
 theorem local_landing_refused :
-    let s := run ⟨true, false, false⟩ St.init [.request 0 0 7, .localLand 0 0, .pushMain 0]
+    let s := run { localLand := true } St.init [.request 0 0 7, .localLand 0 0, .pushMain 0 true]
     s.lmain 0 = [.loc ⟨0, 0⟩ 7] ∧ s.main = [] := by
   decide
 
+theorem forged_landing_counts :
+    let s := run { forge := true } St.init [.request 0 0 7, .forge 0 0 7, .pushMain 0 true]
+    s.lq 0 0 = some ⟨0, 7, .landed⟩ ∧ s.landings = [] ∧ s.main = [] := by
+  decide
+
 theorem mail_aborted_not_run :
-    let s := run ⟨false, false, false⟩ St.init
+    let s := run {} St.init
       [.post 0 0, .fetchMail 0 0, .crash 0, .fetchMail 0 0, .exec 0 0, .report 0 0]
     ((s.mail 0).execd).count 0 = 0 ∧ (s.mail 0).alarm = [0] ∧ (s.mail 0).box = [] := by
   decide
 
 theorem mail_aborted_ran :
-    let s := run ⟨false, false, false⟩ St.init
+    let s := run {} St.init
       [.post 0 0, .fetchMail 0 0, .exec 0 0, .crash 0, .fetchMail 0 0, .finish 0 0, .report 0 0]
     ((s.mail 0).execd).count 0 = 1 ∧ (s.mail 0).alarm = [0] ∧ (s.mail 0).box = [] := by
   decide
 
-/-- A request is sent and its answer lost (`sending`); the server rejects it; `state.db`
-loses the `sending` write; the entry, `new` again, does not take the finished request and is
-queued a second time. -/
-theorem queued_twice_after_db_loss :
-    ((run ⟨false, false, true⟩ St.init
-      [.request 0 0 5, .sendEnq 0 0 false, .reject, .lose 0 0, .sendEnq 0 0 true]).enqLog).count
-      ⟨0, 0⟩ = 2 := by
+theorem mail_db_lost_not_rerun :
+    let s := run { dbLoss := true } St.init
+      [.post 0 0, .fetchMail 0 0, .exec 0 0, .finish 0 0, .loseMail 0 0, .crash 0,
+       .fetchMail 0 0, .exec 0 0, .report 0 0]
+    ((s.mail 0).execd).count 0 = 1 ∧ (s.mail 0).alarm = [0] ∧ (s.mail 0).box = [] := by
   decide
 
 end Upstream

@@ -2,51 +2,42 @@
 # Multi-machine sync (`docs/plus/upstream/`): the model
 
 One server center and any number of machines (`Nat`-numbered). Each machine has a local
-center (on disk) and `aigit-upstream` (its state database on disk, its running mails in
-memory).
+center (on disk: its main and its queue), `aigit-upstream`'s `state.db` (one row per local
+request, the mails it took) and refs (the fetched and the seen server main), and the mails it
+is running (in memory).
 
 Every exchange is a call the machine makes (the plugin's `link.call`; what the server pushes
 down is only a hint and is not modelled): the server does its part in one step, and the
 answer may be lost. A lost request is a step not taken; a lost answer is a call whose local
-half is skipped (`sendEnq … false`), or whose local half is a later, separate step (`pushMain`
-learns nothing; the machine learns the server's main by `fetchMain`). Calls can be repeated
-any number of times, in any order, interleaved with anything else, and the service can be
-killed (`crash`) between any two steps. git fetch and push are calls too: they read or write
-the server's current state.
+half is skipped (`sendEnq … false`, `pushMain … false`). Calls can be repeated any number of
+times, in any order, interleaved with anything else, and the service can be killed (`crash`)
+between any two steps. git fetch and push are calls too: they read or write the server's
+current state.
 
 What the model keeps:
 
-* server center: main (as the list of commits in it), the queue, rejected requests, for each
-  change the last request (what `show` answers as `queue`), the mailbox of every machine and
-  the mails reported aborted (`alarm`);
-* local center: its main, its queue entries (entry number ↦ change, version, state) and the
-  next entry number;
-* `aigit-upstream` on disk (`state.db` and refs): the server main it last fetched
-  (`refs/aigit/upstream/main`), the server main it has seen (`refs/aigit/upstream/seen`), the
-  mails it started, finished, recorded as aborted;
-* `aigit-upstream` in memory: mails started and not yet run, mails run and not yet recorded.
+* server center: main (the list of commits in it), its queue table (`tab`: every request put
+  in, with the request id the core keeps for it, `queue.request_id`, and its state), the
+  commits git rewinds dropped from main (`dropped`, the plugin's `rewound_tips`), and for every
+  machine its mailbox, the mails taken (`mail_take`), done and reported aborted;
+* local center: its main, its queue entries (number ↦ change, version, state), the next number;
+* `aigit-upstream`: `state.db` rows (`db`: number ↦ change, version, state, server entry),
+  the server main it last fetched (`refs/aigit/upstream/main`) and has seen
+  (`refs/aigit/upstream/seen`), the mails it took, finished, recorded as aborted; in memory the
+  mails it started and has not run, ran and has not recorded.
 
-Ghost fields are never read by a step: `landings` (every landing commit the server made),
-`enqLog` (every time a request was put into the server's queue), `posted` (every mail put in
-a mailbox), `execd` (every run of a mail), `known` (every commit machine `m` has recorded as
-seen on the server), `made` (every commit made with git, so a new one is new).
+A request id is the machine and the local entry number (`up/<machine>/<entry>/<version>`: the
+version never changes in the model, so it adds nothing). A server entry is named by the id it
+was created with; requests whose version was already in line there get that entry back and
+are listed in its `who` (a ghost field).
 
-Every action is a total function: an action that is not enabled does nothing.
+Ghost fields are never read by a step: `landings` (every landing and revert commit the server
+made), `who`, `posted` and `execd` (every mail put in a box, every run of a mail). `made` (every
+commit made with git) only makes a new commit new.
 
-Premises, as the design states them or as the model fixes them:
-
-* the local center does not land by itself (`aigit-upstream` last in `aigit.preLand`) unless
-  `Cfg.localLand`: then it may land any request of its own (`localLand`), as when `preLand` is
-  not set up; the server then refuses that landing commit (`gaps.md` 7, 8);
-* the core keeps at most one open queue entry per change and does not change an entry's
-  version (an in-place new version is another request, `gaps.md` 3);
-* the server does not lose what it has answered for, so a server crash is a pause; its
-  request ids are not modelled at all (`gaps.md` 2: they are not relied on);
-* the server's main can be moved back by git to any earlier point (`rewind`, `gaps.md` 9);
-* `state.db` keeps what it wrote (`Cfg.dbLoss` lets a sent request fall back to `new`, as
-  after losing the last writes, `gaps.md` 5; `Counter.lean` shows what that does);
-* `reset` is the person following the `rewound` alarm (`git reset --keep` to the fetched
-  server main); the model also records that main as seen, which the next sync does.
+Every action is a total function: an action that is not enabled does nothing. `Cfg` turns on
+what the design allows to go wrong (`localLand`, `forge`, `dbLoss`) or puts back what the
+plugin did before a fix (`old…`, `no…`), so `Counter.lean` can show the run each fix stops.
 -/
 
 namespace Upstream
@@ -68,10 +59,14 @@ structure Rid where
 deriving DecidableEq, Repr
 
 inductive Commit where
-  /-- a landing commit, made by the server center for request `r` and version `v` -/
+  /-- a landing commit, made by the server center for its entry `r` and version `v` -/
   | land (r : Rid) (v : Nat)
+  /-- a revert commit, made by the server center, taking back `land r v` -/
+  | rev (r : Rid) (v : Nat)
   /-- a commit made with git on machine `m`'s `main` branch -/
   | git (m n : Nat)
+  /-- the same, with hand-written landing trailers of version `v` (only with `Cfg.forge`) -/
+  | forged (m n v : Nat)
   /-- a landing commit made by machine `r.m`'s own center (only with `Cfg.localLand`) -/
   | loc (r : Rid) (v : Nat)
 deriving DecidableEq, Repr
@@ -79,44 +74,98 @@ deriving DecidableEq, Repr
 /-- Whether a commit is a landing of version `v` (the core reads `Aigit-Version`). -/
 def Commit.lands (v : Nat) : Commit → Bool
   | .land _ v' => v' == v
-  | .git _ _ => false
+  | .forged _ _ v' => v' == v
   | .loc _ v' => v' == v
+  | _ => false
 
-/-- Whether a commit carries landing trailers (`Aigit-Change`, `Aigit-Version`, …). -/
+/-- Whether a commit carries landing trailers (`Aigit-Change`, `Aigit-Revert`, …). -/
 def Commit.isLand : Commit → Bool
   | .git _ _ => false
   | _ => true
 
-inductive EState where
-  /-- `new`: not sent yet; `sending`: written before the `enqueue` call -/
-  | new | sending | sent | landed | rejected
+/-- Version `v` is landed in main `h`: `h` has a landing of it that `h` has not reverted. -/
+def landedIn (h : List Commit) (v : Nat) : Bool :=
+  h.any fun c => c.lands v && match c with
+    | .land r _ => !h.contains (.rev r v)
+    | _ => true
+
+/-- `a` is contained in `b` (git: `a` is an ancestor of `b`). -/
+def sub (a b : List Commit) : Bool := a.all (· ∈ b)
+
+/-- The local main `l` still has a commit of `seen` that `h` no longer has. -/
+def carries (l seen h : List Commit) : Bool := l.any (fun c => c ∈ seen ∧ c ∉ h)
+
+inductive SSt where
+  /-- `gone`: a newer version of the change took its place in line -/
+  | queued | landed | rejected | gone
 deriving DecidableEq, Repr
 
-def EState.isOpen : EState → Bool
-  | .landed | .rejected => false
-  | _ => true
+structure SEnt where
+  rid : Rid
+  ch  : Nat
+  v   : Nat
+  st  : SSt
+  who : List Rid
+deriving DecidableEq, Repr
 
-structure Entry where
+/-- A local center's queue entry. -/
+inductive LSt where
+  | waiting | landed | denied | canceled
+deriving DecidableEq, Repr
+
+structure LEnt where
   ch : Nat
   v  : Nat
-  st : EState
+  st : LSt
+deriving DecidableEq, Repr
+
+/-- Why `aigit-upstream` turns a request down: the server rejected it, it landed and was then
+taken back (reverted or rewound, S7), the server holds a newer version of the change. -/
+inductive Why where
+  | rejected | reverted | older
+deriving DecidableEq, Repr
+
+/-- A `state.db` row (`aigit-plus/aigit-upstream/src/local/`). -/
+inductive DSt where
+  | new | sending | sent (i : Rid) | settling | canceling | denied (w : Why) | told (w : Why)
+  | landed | canceled
+deriving DecidableEq, Repr
+
+structure Row where
+  ch : Nat
+  v  : Nat
+  st : DSt
 deriving DecidableEq, Repr
 
 structure Cfg where
   /-- the local center may land by itself (`aigit.preLand` not set up) -/
-  localLand : Bool
-  /-- `seen` follows the plugin as it is: it moves only to a main that contains it -/
-  codeSeen  : Bool
-  /-- `state.db` may lose its last writes (power loss): a sent request goes back to `new` -/
-  dbLoss    : Bool
+  localLand : Bool := false
+  /-- a person writes landing trailers of a version the local center has (`gaps.md` 8) -/
+  forge     : Bool := false
+  /-- `state.db` may lose its last writes, or all of them (power loss, deleted) -/
+  dbLoss    : Bool := false
+  /-- before upfix2: `seen` moves only to a main that contains it, `git reset` does not move it -/
+  oldSeen   : Bool := false
+  /-- before kiface-b: `main_in` does not send the server main it saw (`base`, S5) -/
+  noBase    : Bool := false
+  /-- before upfix2: the server does not remember what rewinds dropped (`rewound_tips`) -/
+  noTips    : Bool := false
+  /-- before upfix4: a request is taken as the change's last one of the same version (S1) -/
+  oldAsk    : Bool := false
+  /-- before upfix4: a landed answer is final, the local entry is not checked again (S7) -/
+  noSettle  : Bool := false
+deriving DecidableEq, Repr
 
-/-- One machine's mail, both ends: its mailbox and aborted mails on the server, what
-`aigit-upstream` recorded on disk (`taken` started, `fin` finished, `abt` aborted), what it has
-in memory (`running` started and not run, `ran` run and not recorded), and two ghost fields
-(`posted` every mail put in the box, `execd` every run). -/
+/-- One machine's mail, both ends: on the server its mailbox, the mails taken (`staken`), done
+(`sdone`) and reported aborted (`alarm`); `aigit-upstream` on disk (`taken` started, `fin`
+finished, `abt` aborted); in memory (`running` started and not run, `ran` run and not
+recorded); two ghost fields (`posted` every mail put in the box, `execd` every run).
+A mail number stands for the pair `(mail_box, id)` the plugin keys on, so it is never reused. -/
 structure MailSt where
   box     : List Nat
   alarm   : List Nat
+  staken  : List Nat
+  sdone   : List Nat
   taken   : List Nat
   fin     : List Nat
   abt     : List Nat
@@ -126,20 +175,21 @@ structure MailSt where
   execd   : List Nat
 deriving DecidableEq, Repr
 
-def MailSt.init : MailSt := ⟨[], [], [], [], [], [], [], [], []⟩
+def MailSt.init : MailSt := ⟨[], [], [], [], [], [], [], [], [], [], []⟩
 
 namespace MailSt
 
 def post (k : Nat) (s : MailSt) : MailSt :=
   if k ∈ s.posted then s else { s with box := s.box ++ [k], posted := s.posted ++ [k] }
 
-/-- The service fetched mail `k`: start it, or record it as aborted if it was started before
-and is not running now, or leave it (running, or already finished or aborted). -/
+/-- The service fetched mail `k`: leave it if it is running or recorded; record it as aborted
+if it was taken before (here, or on the server: `state.db` was lost) and is not running now;
+otherwise take it on both ends (`mail_take`) and start it. -/
 def fetch (k : Nat) (s : MailSt) : MailSt :=
   if k ∈ s.box then
     if k ∈ s.running ∨ k ∈ s.ran ∨ k ∈ s.fin ∨ k ∈ s.abt then s
-    else if k ∈ s.taken then { s with abt := s.abt ++ [k] }
-    else { s with taken := s.taken ++ [k], running := s.running ++ [k] }
+    else if k ∈ s.taken ∨ k ∈ s.staken then { s with abt := s.abt ++ [k] }
+    else { s with taken := s.taken ++ [k], staken := s.staken ++ [k], running := s.running ++ [k] }
   else s
 
 def exec (k : Nat) (s : MailSt) : MailSt :=
@@ -150,190 +200,313 @@ def exec (k : Nat) (s : MailSt) : MailSt :=
 def finish (k : Nat) (s : MailSt) : MailSt :=
   if k ∈ s.ran then { s with ran := s.ran.filter (· ≠ k), fin := s.fin ++ [k] } else s
 
-/-- `mail_done`: the server deletes a finished mail, and keeps an aborted one as an alarm. -/
+/-- `mail_done`: the server records a finished mail as done, an aborted one as an alarm. -/
 def report (k : Nat) (s : MailSt) : MailSt :=
-  if k ∈ s.fin then { s with box := s.box.filter (· ≠ k) }
+  if k ∈ s.fin then { s with box := s.box.filter (· ≠ k), sdone := s.sdone ++ [k] }
   else if k ∈ s.abt then
     { s with box := s.box.filter (· ≠ k), alarm := s.alarm ++ [k] }
   else s
 
 def crash (s : MailSt) : MailSt := { s with running := [], ran := [] }
 
+/-- `state.db` lost what it recorded of mail `k`. -/
+def lose (k : Nat) (s : MailSt) : MailSt :=
+  { s with taken := s.taken.filter (· ≠ k), fin := s.fin.filter (· ≠ k),
+           abt := s.abt.filter (· ≠ k) }
+
 end MailSt
 
 structure St where
   -- server
   main     : List Commit
-  queue    : List (Rid × Nat × Nat)
-  rejected : List Rid
-  last     : Nat → Nat → Option (Rid × Nat)
+  tab      : List SEnt
+  dropped  : List Commit
   -- machine: local center
   lmain    : Nat → List Commit
   next     : Nat → Nat
-  lq       : Nat → Nat → Option Entry
+  lq       : Nat → Nat → Option LEnt
   -- machine: aigit-upstream on disk
+  db       : Nat → Nat → Option Row
   smain    : Nat → List Commit
   seen     : Nat → List Commit
   -- mail, both ends
   mail     : Nat → MailSt
   -- ghost
   landings : List Commit
-  enqLog   : List Rid
-  known    : Nat → List Commit
   made     : List Commit
 
 def St.init : St where
-  main := []; queue := []; rejected := []; last := fun _ _ => none
+  main := []; tab := []; dropped := []
   lmain := fun _ => []; next := fun _ => 0; lq := fun _ _ => none
-  smain := fun _ => []; seen := fun _ => []
+  db := fun _ _ => none; smain := fun _ => []; seen := fun _ => []
   mail := fun _ => MailSt.init
-  landings := []; enqLog := []
-  known := fun _ => []; made := []
+  landings := []; made := []
 
 inductive Act where
   -- server center
-  | land
-  | reject
+  | land (r : Rid)
+  | reject (r : Rid)
+  | revert (r : Rid)
   | rewind (n : Nat)
   | post (m k : Nat)
   -- machine `m`: its local center and the person at it
   | request (m ch v : Nat)
   | gitCommit (m n : Nat)
+  | forge (m n v : Nat)
   | localLand (m e : Nat)
   | reset (m : Nat)
+  | gitReset (m : Nat)
+  -- the local center asks `aigit-upstream` (`pre-land`, again after `reaskAfter` or `retry`)
+  | preLand (m e : Nat)
   -- machine `m`: aigit-upstream
   | markSending (m e : Nat)
   | sendEnq (m e : Nat) (got : Bool)
   | query (m e : Nat)
+  | settle (m e : Nat)
   | fetchMain (m : Nat)
   | follow (m : Nat)
-  | pushMain (m : Nat)
+  | pushMain (m : Nat) (got : Bool)
   | fetchMail (m k : Nat)
   | exec (m k : Nat)
   | finish (m k : Nat)
   | report (m k : Nat)
   | crash (m : Nat)
-  | lose (m e : Nat)
+  -- `state.db` losing writes, and finding lost rows again (`recover_waiting`)
+  | lose (m e : Nat) (all : Bool)
+  | recover (m e : Nat)
+  | loseMail (m k : Nat)
 deriving DecidableEq, Repr
 
-/-- `a` is contained in `b` (git: `a` is an ancestor of `b`). -/
-def sub (a b : List Commit) : Bool := a.all (· ∈ b)
-
-/-- The local main `l` still has a commit of the seen server main that `h` no longer has. -/
-def carries (l seen h : List Commit) : Bool := l.any (fun c => c ∈ seen ∧ c ∉ h)
-
-/-- Machine `m` has no open entry for change `ch` (the core's one entry per change). -/
+/-- Machine `m` has no waiting queue entry for change `ch` (premise: the core keeps one per
+change and the model does not change an entry's version in place). -/
 def free (s : St) (m ch : Nat) : Bool :=
   (List.range (s.next m)).all fun e =>
     match s.lq m e with
-    | some x => x.ch ≠ ch || !x.st.isOpen
+    | some x => x.ch ≠ ch || x.st ≠ .waiting
     | none => true
 
-/-- The local center reads its new main: open entries whose version landed are landed. -/
-def recon (h : List Commit) (q : Nat → Option Entry) : Nat → Option Entry := fun e =>
+/-- The local center reads its new main: waiting entries whose version landed are landed
+(the core counts only versions it has, kiface-b; an entry's version is one it has). -/
+def recon (h : List Commit) (q : Nat → Option LEnt) : Nat → Option LEnt := fun e =>
   match q e with
-  | some x => if x.st.isOpen && h.any (Commit.lands x.v) then some { x with st := .landed } else q e
+  | some x => if x.st = .waiting && landedIn h x.v then some { x with st := .landed } else q e
   | none => none
 
-/-- What the server's `show` of the change says about entry `x` of machine `m`: landed,
-the last request is this version (taken as this entry's), or nothing (queue it). A `new`
-entry takes the last request only while it waits; a `sending` one takes it whatever its
-result (`gaps.md` 2). -/
-def asked (s : St) (m : Nat) (x : Entry) : Option EState :=
-  if s.main.any (Commit.lands x.v) then some .landed
-  else match s.last m x.ch with
-    | some (r, v) =>
-      if v = x.v ∧ (x.st = .sending ∨ r ∈ s.queue.map (·.1)) then some .sent else none
-    | none => none
+/-- The change's last entry on the server (`show`'s `queue`). -/
+def lastOf (tab : List SEnt) (ch : Nat) : Option SEnt := (tab.filter (·.ch == ch)).getLast?
 
-def setE (s : St) (m e : Nat) (x : Option Entry) : Nat → Nat → Option Entry :=
+def findR (tab : List SEnt) (i : Rid) : Option SEnt := tab.find? (·.rid == i)
+
+/-- What `send_landing` learns before it sends row `x` of entry `(m, e)`: the version landed
+and was not taken back (`settling`); the server holds this request (`sent`), found as the
+change's last entry, or, after a `sending` row, anywhere by its exact id. -/
+def asked (cfg : Cfg) (s : St) (m e : Nat) (x : Row) : Option DSt :=
+  if landedIn s.main x.v then some .settling
+  else match lastOf s.tab x.ch with
+    | none => none
+    | some y =>
+      if cfg.oldAsk then
+        if y.v = x.v ∧ (x.st = .sending ∨ y.st = .queued) then some (.sent y.rid) else none
+      else if y.rid = ⟨m, e⟩ then some (.sent y.rid)
+      else if x.st = .sending ∧ s.tab.any (·.rid == ⟨m, e⟩) then some (.sent ⟨m, e⟩)
+      else none
+
+/-- The server's answer to `enqueue`. -/
+inductive Ans where
+  | entry (i : Rid) | older
+
+/-- The core's `enqueue` on the server's queue table (`queue/ops.rs` `commit_enqueue`): the
+same version in line is that request; a version older than one in line is refused; otherwise
+the request goes in line and an older version in line leaves it (`gone`). -/
+def enq (tab : List SEnt) (r : Rid) (ch v : Nat) : List SEnt × Ans :=
+  match tab.find? (fun y => y.ch == ch && y.st == .queued && y.v == v) with
+  | some y => (tab.map fun z => if z.rid = y.rid then { z with who := z.who ++ [r] } else z, .entry y.rid)
+  | none =>
+    if tab.any (fun y => y.ch == ch && y.st == .queued && v < y.v) then (tab, .older)
+    else (tab.map (fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y)
+            ++ [⟨r, ch, v, .queued, [r]⟩], .entry r)
+
+/-- The row's state after the `enqueue` call: the answer, or `sending` if it was lost. -/
+def ansSt (got : Bool) : Ans → DSt
+  | .entry i => if got then .sent i else .sending
+  | .older => if got then .denied .older else .sending
+
+/-- The server moves its queued entry `r` to `st`. -/
+def mark (tab : List SEnt) (r : Rid) (st : SSt) : List SEnt :=
+  tab.map fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y
+
+def setL (s : St) (m e : Nat) (x : Option LEnt) : Nat → Nat → Option LEnt :=
   upd s.lq m (upd (s.lq m) e x)
 
+def setD (s : St) (m e : Nat) (x : Option Row) : Nat → Nat → Option Row :=
+  upd s.db m (upd (s.db m) e x)
+
+/-- The seen server main after fetching `h` (`mainline.rs` `note_server_main`): kept while the
+local main carries what `h` dropped of it; else the fetched main before (`prev`) if the local
+main carries what `h` dropped of that (a plain `git reset` since); else `h`. -/
+def noteSeen (cfg : Cfg) (l seen prev h : List Commit) : List Commit :=
+  if cfg.oldSeen then (if sub seen h then h else seen)
+  else if !sub seen h && carries l seen h then seen
+  else if !sub prev h && carries l prev h then prev
+  else h
+
 def step (cfg : Cfg) (s : St) : Act → St
-  | .land =>
-    match s.queue with
-    | [] => s
-    | (r, _, v) :: rest =>
-      { s with queue := rest, main := s.main ++ [.land r v], landings := s.landings ++ [.land r v] }
-  | .reject =>
-    match s.queue with
-    | [] => s
-    | (r, _, _) :: rest => { s with queue := rest, rejected := s.rejected ++ [r] }
-  | .rewind n => { s with main := s.main.take n }
+  | .land r =>
+    match findR s.tab r with
+    | some y =>
+      if y.st = .queued then
+        { s with tab := mark s.tab r .landed, main := s.main ++ [.land r y.v],
+                 landings := s.landings ++ [.land r y.v] }
+      else s
+    | none => s
+  | .reject r => { s with tab := mark s.tab r .rejected }
+  | .revert r =>
+    match findR s.tab r with
+    | some y =>
+      if Commit.land r y.v ∈ s.main ∧ Commit.rev r y.v ∉ s.main then
+        { s with main := s.main ++ [.rev r y.v], landings := s.landings ++ [.rev r y.v] }
+      else s
+    | none => s
+  -- dropped: what the old main had and the new one lacks (reachable from a `rewound_tips` tip,
+  -- not from the new main)
+  | .rewind n =>
+    { s with main := s.main.take n,
+             dropped := s.dropped ++ (s.main.drop n).filter (· ∉ s.main.take n) }
   | .post m k => { s with mail := upd s.mail m ((s.mail m).post k) }
   | .request m ch v =>
-    if free s m ch then
-      { s with lq := setE s m (s.next m) (some ⟨ch, v, .new⟩), next := upd s.next m (s.next m + 1) }
+    if free s m ch && !landedIn (s.lmain m) v then
+      { s with lq := setL s m (s.next m) (some ⟨ch, v, .waiting⟩), next := upd s.next m (s.next m + 1) }
     else s
   | .gitCommit m n =>
     if Commit.git m n ∈ s.made then s
     else { s with lmain := upd s.lmain m (s.lmain m ++ [.git m n]), made := s.made ++ [.git m n] }
+  | .forge m n v =>
+    if cfg.forge ∧ Commit.forged m n v ∉ s.made then
+      { s with lmain := upd s.lmain m (s.lmain m ++ [.forged m n v]),
+               lq := upd s.lq m (recon (s.lmain m ++ [.forged m n v]) (s.lq m)),
+               made := s.made ++ [.forged m n v] }
+    else s
   | .localLand m e =>
     match s.lq m e with
     | some x =>
-      if cfg.localLand ∧ x.st.isOpen then
+      if cfg.localLand ∧ x.st = .waiting then
         { s with lmain := upd s.lmain m (s.lmain m ++ [.loc ⟨m, e⟩ x.v]),
-                 lq := setE s m e (some { x with st := .landed }) }
+                 lq := setL s m e (some { x with st := .landed }) }
       else s
     | none => s
   | .reset m =>
-    { s with lmain := upd s.lmain m (s.smain m), seen := upd s.seen m (s.smain m),
-             known := upd s.known m (s.known m ++ s.smain m) }
-  | .markSending m e =>
+    { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)),
+             seen := upd s.seen m (if cfg.oldSeen then s.seen m else s.smain m) }
+  | .gitReset m =>
+    { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)) }
+  | .preLand m e =>
     match s.lq m e with
-    | some x => if x.st = .new then { s with lq := setE s m e (some { x with st := .sending }) } else s
-    | none => s
-  | .sendEnq m e got =>
-    match s.lq m e with
-    | some x =>
-      if x.st = .new ∨ x.st = .sending then
-        match asked s m x with
-        | some st => { s with lq := setE s m e (some { x with st := st }) }
-        | none =>
-          { s with queue := s.queue ++ [(⟨m, e⟩, x.ch, x.v)], enqLog := s.enqLog ++ [⟨m, e⟩],
-                   last := upd s.last m (upd (s.last m) x.ch (some (⟨m, e⟩, x.v))),
-                   lq := setE s m e (some { x with st := if got then .sent else .sending }) }
+    | some l =>
+      if l.st = .waiting then
+        match s.db m e with
+        | none => { s with db := setD s m e (some ⟨l.ch, l.v, .new⟩) }
+        | some x =>
+          match x.st with
+          | .denied w =>
+            { s with lq := setL s m e (some { l with st := .denied }),
+                     db := setD s m e (some { x with st := .told w }) }
+          | .told _ => { s with lq := setL s m e (some { l with st := .denied }) }
+          | .landed =>
+            if cfg.noSettle then s
+            else { s with lq := setL s m e (some { l with st := .denied }),
+                          db := setD s m e (some { x with st := .told .reverted }) }
+          | _ => s
       else s
     | none => s
-  | .query m e =>
-    match s.lq m e with
-    | some x =>
-      match s.last m x.ch with
-      | some (r, v) =>
-        if x.st = .sent ∧ v = x.v ∧ r ∈ s.rejected then
-          { s with lq := setE s m e (some { x with st := .rejected }) }
-        else s
-      | none => s
+  | .markSending m e =>
+    match s.db m e with
+    | some x => if x.st = .new then { s with db := setD s m e (some { x with st := .sending }) } else s
     | none => s
+  | .sendEnq m e got =>
+    match s.db m e, s.lq m e with
+    | some x, some l =>
+      if (x.st = .new ∨ x.st = .sending) ∧ l.st = .waiting then
+        match asked cfg s m e x with
+        | some st => { s with db := setD s m e (some { x with st := st }) }
+        | none =>
+          { s with tab := (enq s.tab ⟨m, e⟩ x.ch x.v).1,
+                   db := setD s m e (some { x with st := ansSt got (enq s.tab ⟨m, e⟩ x.ch x.v).2 }) }
+      else s
+    | _, _ => s
+  | .query m e =>
+    match s.db m e with
+    | some x =>
+      match x.st with
+      | .sent i =>
+        match findR s.tab i with
+        | some y =>
+          if y.ch ≠ x.ch ∨ y.v ≠ x.v ∨ y.st = .gone then
+            { s with db := setD s m e (some { x with st := .canceling }) }
+          else if y.st = .landed then
+            { s with db := setD s m e (some { x with st := if cfg.noSettle then .landed else .settling }) }
+          else if y.st = .rejected then
+            { s with db := setD s m e (some { x with st := .denied .rejected }) }
+          else s
+        | none => s
+      | _ => s
+    | none => s
+  | .settle m e =>
+    match s.db m e, s.lq m e with
+    | some x, some l =>
+      match x.st with
+      | .settling =>
+        if l.st ≠ .waiting then { s with db := setD s m e (some { x with st := .landed }) }
+        else if sub s.main (s.lmain m) then
+          { s with db := setD s m e (some { x with st := .denied .reverted }) }
+        else s
+      | .canceling =>
+        if l.st = .waiting then
+          { s with lq := setL s m e (some { l with st := .canceled }),
+                   db := setD s m e (some { x with st := .canceled }) }
+        else { s with db := setD s m e (some { x with st := .canceled }) }
+      | _ => s
+    | _, _ => s
   | .fetchMain m =>
-    if sub (s.seen m) s.main ∨ (!cfg.codeSeen ∧ !carries (s.lmain m) (s.seen m) s.main) then
-      { s with smain := upd s.smain m s.main, seen := upd s.seen m s.main,
-               known := upd s.known m (s.known m ++ s.main) }
-    else { s with smain := upd s.smain m s.main }
+    { s with smain := upd s.smain m s.main,
+             seen := upd s.seen m (noteSeen cfg (s.lmain m) (s.seen m) (s.smain m) s.main) }
   | .follow m =>
     if sub (s.lmain m) (s.smain m) then
       { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)) }
     else s
-  | .pushMain m =>
+  | .pushMain m got =>
     if sub (s.lmain m) (s.smain m) ∨ carries (s.lmain m) (s.seen m) (s.smain m) then s
     else
-      let s := if cfg.codeSeen then
-          { s with seen := upd s.seen m (s.smain m), known := upd s.known m (s.known m ++ s.smain m) }
-        else s
+      let seen1 := if cfg.oldSeen then upd s.seen m (s.smain m) else s.seen
       let new := (s.lmain m).filter (· ∉ s.main)
-      if new.any Commit.isLand then s else { s with main := s.main ++ new }
+      if (!cfg.noBase && !sub (s.smain m) s.main) || (!cfg.noTips && new.any (· ∈ s.dropped))
+          || new.any Commit.isLand then { s with seen := seen1 }
+      else if got then
+        { s with main := s.main ++ new, smain := upd s.smain m (s.main ++ new),
+                 seen := upd seen1 m (s.main ++ new) }
+      else { s with main := s.main ++ new, seen := seen1 }
   | .fetchMail m k => { s with mail := upd s.mail m ((s.mail m).fetch k) }
   | .exec m k => { s with mail := upd s.mail m ((s.mail m).exec k) }
   | .finish m k => { s with mail := upd s.mail m ((s.mail m).finish k) }
   | .report m k => { s with mail := upd s.mail m ((s.mail m).report k) }
   | .crash m => { s with mail := upd s.mail m (s.mail m).crash }
-  | .lose m e =>
-    match s.lq m e with
-    | some x =>
-      if cfg.dbLoss ∧ (x.st = .sending ∨ x.st = .sent) then
-        { s with lq := setE s m e (some { x with st := .new }) }
-      else s
-    | none => s
+  | .lose m e all =>
+    if cfg.dbLoss then
+      match s.db m e with
+      | some x =>
+        if all then { s with db := setD s m e none }
+        else match x.st with
+          | .sending => { s with db := setD s m e (some { x with st := .new }) }
+          | .sent _ => { s with db := setD s m e (some { x with st := .sending }) }
+          | _ => s
+      | none => s
+    else s
+  | .recover m e =>
+    match s.lq m e, s.db m e with
+    | some l, none =>
+      if l.st = .waiting then { s with db := setD s m e (some ⟨l.ch, l.v, .sending⟩) } else s
+    | _, _ => s
+  | .loseMail m k =>
+    if cfg.dbLoss then { s with mail := upd s.mail m ((s.mail m).lose k) } else s
 
 def run (cfg : Cfg) (s : St) (as : List Act) : St := as.foldl (step cfg) s
 

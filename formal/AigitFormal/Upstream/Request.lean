@@ -1,372 +1,252 @@
 import AigitFormal.Upstream.Landed
+import AigitFormal.Upstream.Tab
 
 /-!
-# (d) A landing request is neither lost nor queued twice, without request ids
+# (d) A landing request is recognized by its exact request id
 
-The machine sends each local request that is still open (`up.rs` `send_requests`). It first
-asks the server's `show` of the change: the version landed, or the change's last request is
-this version (a `new` entry takes it only while it waits; a `sending` one whatever its result),
-and the entry takes that answer (`asked`). Otherwise it records the entry as `sending` and
-calls `enqueue`; the answer may be lost, leaving it `sending`. The server's request ids are
-not modelled: they expire after 7 days and nothing here relies on them (`gaps.md` 2).
+The local center asks `aigit-upstream` before it lands (`pre-land`): the plugin writes a
+`state.db` row `new` for the entry and answers that it waits. The service sends each row that
+is `new` or `sending` (`up/requests/mod.rs` `send_landing`): it first asks the server's `show`
+of the change; the version landed and was not taken back (`settling`), or the change's last
+request has this request's exact id, or (a row that is `sending`) an entry anywhere in the
+server's queue has it: the row takes that entry (`sent`). Otherwise it writes `sending` and
+calls `enqueue`; the answer may be lost, leaving it `sending`. The core keeps each entry's
+request id for good (`queue.request_id`), so nothing here depends on its 7-day request cache.
+The results (`up/requests/settle.rs` `check_requests`) are read back by the entry's number.
 
-Premise: the core keeps at most one open queue entry per change (`free`), so while an entry
-is open, nothing else changes its change's last request on the server.
+These hold with `Cfg.oldAsk` off (the plugin before upfix4 took the change's last request of
+the same version as this one, `Counter.lean` `s1_old_takes_rejected`), and need nothing else:
 
-* `enqueued_once`: every request is put into the server's queue at most once, however often
-  answers were lost, calls repeated, the service killed.
-* `lands_once`: every request lands at most once.
-* `request_kept`: nothing (a crash of the service included) removes a local request or changes
-  its change or version.
-* `request_reaches`: an open entry that is sent and gets its answer is `sent` or `landed`.
+* `request_kept`: nothing (a crash of the service, `state.db` losing writes included) removes
+  a local queue entry or changes its change or version.
+* `request_reaches`: a row that is `new` or `sending`, sent while its entry waits, with the
+  answer received, ends up `sent` to a server entry of the same change and version that this
+  request was put into (its own, or the one of the same version already in line), `settling`
+  because the version landed on the server, or `denied` because a newer version is in line.
+* `rejected_by_server`: a row turned down as rejected (`denied` or `told`) is so because the
+  server rejected an entry of the same change and version this request was put into.
 -/
 
 set_option linter.unusedSimpArgs false
 
 namespace Upstream
 
-/-- The request of each landing commit the server made. -/
-def landRids : List Commit → List Rid
-  | [] => []
-  | .land r _ :: cs => r :: landRids cs
-  | _ :: cs => landRids cs
-
-theorem landRids_append (a b : List Commit) : landRids (a ++ b) = landRids a ++ landRids b := by
-  induction a with
-  | nil => rfl
-  | cons c cs ih => cases c <;> simp [landRids, ih]
-
-structure InvD (s : St) : Prop where
+/-- Local facts with no premise: entries are numbered below `next`; a `state.db` row is for a
+local entry of the same change and version. -/
+structure InvB (s : St) : Prop where
   bound : ∀ m e x, s.lq m e = some x → e < s.next m
-  one   : ∀ m e e' x x', s.lq m e = some x → s.lq m e' = some x' → x.st.isOpen → x'.st.isOpen →
-            x.ch = x'.ch → e = e'
-  nd    : s.enqLog.Nodup
-  acc   : ∀ r, (s.queue.map (·.1)).count r + (landRids s.landings).count r + s.rejected.count r
-            = s.enqLog.count r
-  sent  : ∀ r ∈ s.enqLog, ∃ x, s.lq r.m r.e = some x ∧ x.st ≠ .new ∧
-            (x.st = .sending → s.last r.m x.ch = some (r, x.v))
+  row   : ∀ m e x, s.db m e = some x → ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v
 
-theorem invD_init : InvD St.init := by
-  constructor <;> simp [St.init, landRids]
-
-/-- Changing only the state of one existing entry. -/
-theorem InvD.relabel {s : St} (hs : InvD s) {m e : Nat} {x : Entry} (hx : s.lq m e = some x)
-    (st : EState) (hopen : st.isOpen → x.st.isOpen)
-    (hsent : ⟨m, e⟩ ∈ s.enqLog → st ≠ .new ∧ (st = .sending → s.last m x.ch = some (⟨m, e⟩, x.v))) :
-    InvD { s with lq := setE s m e (some { x with st := st }) } := by
-  have get : ∀ m' e' y, setE s m e (some { x with st := st }) m' e' = some y →
-      (m' = m ∧ e' = e ∧ y = { x with st := st }) ∨ ((m' ≠ m ∨ e' ≠ e) ∧ s.lq m' e' = some y) := by
-    intro m' e' y h; rw [setE_apply] at h; split at h
-    · next hme => cases h; exact Or.inl ⟨hme.1, hme.2, rfl⟩
-    · next hme => exact Or.inr ⟨by omega, h⟩
-  refine ⟨fun m' e' y hy => ?_, fun m' e1 e2 y1 y2 h1 h2 o1 o2 hc => ?_, hs.nd, hs.acc,
-    fun r hr => ?_⟩
-  · rcases get m' e' y hy with ⟨rfl, rfl, rfl⟩ | ⟨_, hy⟩
-    · exact hs.bound _ _ _ hx
-    · exact hs.bound _ _ _ hy
-  · rcases get m' e1 y1 h1 with ⟨hm1, he1, hy1⟩ | ⟨hne1, h1'⟩ <;>
-      rcases get m' e2 y2 h2 with ⟨hm2, he2, hy2⟩ | ⟨hne2, h2'⟩
-    · omega
-    · subst hm1 he1 hy1; exact hs.one _ _ _ _ _ hx h2' (hopen o1) o2 hc
-    · subst hm2 he2 hy2; exact hs.one _ _ _ _ _ h1' hx o1 (hopen o2) hc
-    · exact hs.one _ _ _ _ _ h1' h2' o1 o2 hc
-  · obtain ⟨y, hy, hn, hl⟩ := hs.sent r hr
-    simp only [setE_apply]
-    split
-    · next hme =>
-      obtain ⟨hm, he⟩ := hme
-      have hr' : r = ⟨m, e⟩ := by cases r; simp_all
-      subst hr'
-      rw [hx] at hy; cases hy
-      obtain ⟨h1, h2⟩ := hsent hr
-      exact ⟨_, rfl, h1, h2⟩
-    · exact ⟨y, hy, hn, hl⟩
-
-theorem recon_cases {h : List Commit} {q : Nat → Option Entry} {e : Nat} {y : Entry}
-    (hr : recon h q e = some y) :
-    q e = some y ∨ ∃ x, q e = some x ∧ y = { x with st := .landed } := by
-  unfold recon at hr
-  split at hr
-  · next x hx =>
-    split at hr
-    · cases hr; exact Or.inr ⟨x, hx, rfl⟩
-    · left; rw [hx] at hr ⊢; exact hr
+theorem recon_some {h : List Commit} {q : Nat → Option LEnt} {e : Nat} {y : LEnt}
+    (hr : recon h q e = some y) : ∃ x, q e = some x ∧ y.ch = x.ch ∧ y.v = x.v := by
+  unfold recon at hr; split at hr
+  · next x hx => split at hr
+                 · cases hr; exact ⟨x, hx, rfl, rfl⟩
+                 · rw [hx] at hr; cases hr; exact ⟨_, hx, rfl, rfl⟩
   · cases hr
 
-theorem recon_none {h : List Commit} {q : Nat → Option Entry} {e : Nat} :
-    recon h q e = none ↔ q e = none := by
-  unfold recon; split
-  · next x hx => split <;> simp [hx]
-  · next hx => simp [hx]
+theorem recon_of {h : List Commit} {q : Nat → Option LEnt} {e : Nat} {x : LEnt}
+    (hx : q e = some x) : ∃ y, recon h q e = some y ∧ y.ch = x.ch ∧ y.v = x.v := by
+  unfold recon; simp only [hx]; split
+  · exact ⟨_, rfl, rfl, rfl⟩
+  · exact ⟨x, rfl, rfl, rfl⟩
 
-theorem invD_step {cfg : Cfg} (hd : cfg.dbLoss = false) {s : St} (hs : InvD s) (a : Act) :
-    InvD (step cfg s a) := by
+/-- The local queue after an action: every entry is still there with its change and version,
+and an entry that is there now was there before, or is the new one at `next`. -/
+def KeepQ (s s' : St) : Prop :=
+  (∀ m e x, s.lq m e = some x → ∃ y, s'.lq m e = some y ∧ y.ch = x.ch ∧ y.v = x.v) ∧
+  (∀ m e y, s'.lq m e = some y →
+    (∃ x, s.lq m e = some x ∧ y.ch = x.ch ∧ y.v = x.v) ∨ (s.lq m e = none ∧ e < s'.next m)) ∧
+  (∀ m, s.next m ≤ s'.next m)
+
+theorem keepQ_same {s s' : St} (h1 : s'.lq = s.lq) (h2 : s'.next = s.next) : KeepQ s s' := by
+  refine ⟨fun m e x hx => ⟨x, by rw [h1]; exact hx, rfl, rfl⟩,
+    fun m e y hy => Or.inl ⟨y, by rw [h1] at hy; exact hy, rfl, rfl⟩, fun m => Nat.le_of_eq (by rw [h2])⟩
+
+theorem keepQ_setL {s s' : St} {m e : Nat} {x : LEnt} (hx : s.lq m e = some x) (st : LSt)
+    (h1 : s'.lq = setL s m e (some { x with st := st })) (h2 : s'.next = s.next) : KeepQ s s' := by
+  refine ⟨fun m' e' y hy => ?_, fun m' e' y hy => ?_, fun m => Nat.le_of_eq (by rw [h2])⟩
+  · rw [h1, setL_apply]; split
+    · next he => obtain ⟨rfl, rfl⟩ := he; rw [hx] at hy; cases hy; exact ⟨_, rfl, rfl, rfl⟩
+    · exact ⟨y, hy, rfl, rfl⟩
+  · rw [h1, setL_apply] at hy; split at hy
+    · next he => obtain ⟨rfl, rfl⟩ := he; cases hy; exact Or.inl ⟨x, hx, rfl, rfl⟩
+    · exact Or.inl ⟨y, hy, rfl, rfl⟩
+
+theorem keepQ_recon {s s' : St} {m : Nat} (h : List Commit)
+    (h1 : s'.lq = upd s.lq m (recon h (s.lq m))) (h2 : s'.next = s.next) : KeepQ s s' := by
+  refine ⟨fun m' e y hy => ?_, fun m' e y hy => ?_, fun m => Nat.le_of_eq (by rw [h2])⟩
+  · rw [h1, upd_apply]; split
+    · subst_vars; exact recon_of hy
+    · exact ⟨y, hy, rfl, rfl⟩
+  · rw [h1, upd_apply] at hy; split at hy
+    · subst_vars; exact Or.inl (recon_some hy)
+    · exact Or.inl ⟨y, hy, rfl, rfl⟩
+
+theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e < s.next m)
+    (a : Act) : KeepQ s (step cfg s a) := by
   cases a with
-  | lose m e => simp only [step, hd]; split <;> simp_all
-  | land =>
-    simp only [step]; split
-    · exact hs
-    · next r ch v rest hq =>
-      refine ⟨hs.bound, hs.one, hs.nd, fun r' => ?_, hs.sent⟩
-      have := hs.acc r'
-      rw [hq] at this
-      simp only [List.map_cons, List.count_cons, landRids_append, landRids,
-        List.count_append] at this ⊢
-      simp at this ⊢; omega
-  | reject =>
-    simp only [step]; split
-    · exact hs
-    · next r ch v rest hq =>
-      refine ⟨hs.bound, hs.one, hs.nd, fun r' => ?_, hs.sent⟩
-      have := hs.acc r'
-      rw [hq] at this
-      simp only [List.map_cons, List.count_cons, List.count_append] at this ⊢
-      simp at this ⊢; omega
   | request m ch v =>
     simp only [step]; split
-    · next hfree =>
-      have hnone : s.lq m (s.next m) = none := by
+    · have hnone : s.lq m (s.next m) = none := by
         cases h : s.lq m (s.next m) with
         | none => rfl
-        | some x => exact absurd (hs.bound _ _ _ h) (Nat.lt_irrefl _)
-      have get : ∀ m' e' y, setE s m (s.next m) (some ⟨ch, v, .new⟩) m' e' = some y →
-          (m' = m ∧ e' = s.next m ∧ y = ⟨ch, v, .new⟩) ∨ ((m' ≠ m ∨ e' ≠ s.next m) ∧ s.lq m' e' = some y) := by
-        intro m' e' y h; rw [setE_apply] at h; split at h
-        · next hme => cases h; exact Or.inl ⟨hme.1, hme.2, rfl⟩
-        · next hme => exact Or.inr ⟨by omega, h⟩
-      refine ⟨fun m' e' y hy => ?_, fun m' e1 e2 y1 y2 h1 h2 o1 o2 hc => ?_, hs.nd, hs.acc,
-        fun r hr => ?_⟩
-      · rcases get m' e' y hy with ⟨rfl, rfl, rfl⟩ | ⟨_, hy⟩
-        · simp [upd_apply]
-        · have := hs.bound _ _ _ hy; simp only [upd_apply]; split <;> (try subst_vars) <;> omega
-      · have other : ∀ e' y', s.lq m e' = some y' → y'.st.isOpen → y'.ch ≠ ch := by
-          intro e' y' hy' ho hch
-          have hlt := hs.bound _ _ _ hy'
-          simp only [free, List.all_eq_true, List.mem_range] at hfree
-          have := hfree e' hlt
-          rw [hy'] at this; simp_all
-        rcases get m' e1 y1 h1 with ⟨hm1, he1, hy1⟩ | ⟨hne1, h1'⟩ <;>
-          rcases get m' e2 y2 h2 with ⟨hm2, he2, hy2⟩ | ⟨hne2, h2'⟩
-        · omega
-        · subst hm1 hy1; exact absurd hc.symm (other _ _ h2' o2)
-        · subst hm2 hy2; exact absurd hc (other _ _ h1' o1)
-        · exact hs.one _ _ _ _ _ h1' h2' o1 o2 hc
-      · obtain ⟨y, hy, hn, hl⟩ := hs.sent r hr
-        refine ⟨y, ?_, hn, hl⟩
-        dsimp only; rw [setE_apply]; split
-        · next hme => obtain ⟨h1, h2⟩ := hme; rw [h1, h2, hnone] at hy; cases hy
-        · exact hy
-    · exact hs
-  | markSending m e =>
+        | some x => exact absurd (hb _ _ _ h) (Nat.lt_irrefl _)
+      refine ⟨fun m' e x hx => ?_, fun m' e y hy => ?_, fun m' => ?_⟩
+      · dsimp only; rw [setL_apply]; split
+        · next he => obtain ⟨rfl, rfl⟩ := he; rw [hnone] at hx; cases hx
+        · exact ⟨x, hx, rfl, rfl⟩
+      · dsimp only at hy; rw [setL_apply] at hy; split at hy
+        · next he => obtain ⟨rfl, rfl⟩ := he; exact Or.inr ⟨hnone, by simp⟩
+        · exact Or.inl ⟨y, hy, rfl, rfl⟩
+      · dsimp only; simp only [upd_apply]; split <;> (try subst_vars) <;> omega
+    · exact keepQ_same rfl rfl
+  | forge m n v =>
     simp only [step]; split
-    · next x hx =>
-      split
-      · next hn =>
-        refine hs.relabel hx _ (fun _ => by rw [hn]; rfl) (fun hr => ?_)
-        obtain ⟨y, hy, hn', _⟩ := hs.sent _ hr
-        simp only at hy; rw [hx] at hy; cases hy; exact absurd hn hn'
-      · exact hs
-    · exact hs
+    · exact keepQ_recon _ rfl rfl
+    · exact keepQ_same rfl rfl
   | localLand m e =>
     simp only [step]; split
-    · next x hx =>
-      split
-      · exact { hs.relabel hx .landed (by simp [EState.isOpen]) (fun _ => by simp) with }
-      · exact hs
-    · exact hs
-  | query m e =>
-    simp only [step]; split
-    · next x hx =>
-      split
-      · split
-        · exact hs.relabel hx .rejected (by simp [EState.isOpen]) (fun _ => by simp)
-        · exact hs
-      · exact hs
-    · exact hs
-  | sendEnq m e g =>
-    simp only [step]; split
-    · next x hx =>
-      split
-      · next hopen =>
-        split
-        · next st hst =>
-          refine hs.relabel hx st (fun _ => by rcases hopen with h | h <;> simp [h, EState.isOpen])
-            (fun _ => ?_)
-          unfold asked at hst; split at hst
-          · cases hst; simp
-          · split at hst
-            · split at hst
-              · cases hst; simp
-              · cases hst
-            · cases hst
-        · next hnone =>
-          have hnot : (⟨m, e⟩ : Rid) ∉ s.enqLog := by
-            intro hr
-            obtain ⟨y, hy, hn, hl⟩ := hs.sent _ hr
-            simp only at hy; rw [hx] at hy; cases hy
-            have hsd : x.st = .sending := by rcases hopen with h | h <;> simp_all
-            have := hl hsd
-            unfold asked at hnone; split at hnone
-            · cases hnone
-            · rw [this] at hnone; simp [hsd] at hnone
-          have hrel := hs.relabel hx (if g then .sent else .sending)
-            (fun _ => by rcases hopen with h | h <;> simp [h, EState.isOpen])
-            (fun hr => absurd hr hnot)
-          refine ⟨hrel.bound, hrel.one, ?_, fun r => ?_, fun r hr => ?_⟩
-          · rw [List.nodup_append]
-            exact ⟨hs.nd, by simp, fun a ha b hb => by
-              simp at hb; subst hb; intro h; subst h; exact hnot ha⟩
-          · have := hs.acc r
-            simp only [List.map_append, List.count_append] at this ⊢
-            simp at this ⊢; omega
-          · simp only [List.mem_append, List.mem_singleton] at hr
-            have hlast : ∀ m' c, upd s.last m (upd (s.last m) x.ch (some (⟨m, e⟩, x.v))) m' c =
-                if m' = m ∧ c = x.ch then some (⟨m, e⟩, x.v) else s.last m' c := by
-              intro m' c; simp only [upd_apply]; by_cases h1 : m' = m <;> by_cases h2 : c = x.ch <;>
-                simp_all [upd_apply]
-            rcases hr with hr | rfl
-            · obtain ⟨y, hy, hn, hl⟩ := hrel.sent r hr
-              refine ⟨y, hy, hn, fun hsd => ?_⟩
-              dsimp only; rw [hlast]; split
-              · next hme =>
-                obtain ⟨hm, hc⟩ := hme
-                -- `r`'s entry and `(m, e)` are both open for the same change: the same entry.
-                have hy' : s.lq r.m r.e = some y ∨ (r.m = m ∧ r.e = e) := by
-                  simp only [setE_apply] at hy; split at hy
-                  · next h => exact Or.inr h
-                  · exact Or.inl hy
-                rcases hy' with hy' | ⟨h1, h2⟩
-                · have := hs.one m r.e e y x (hm ▸ hy') hx (by simp [hsd, EState.isOpen])
-                    (by rcases hopen with h | h <;> simp [h, EState.isOpen]) hc
-                  have hr' : r = ⟨m, e⟩ := by cases r; simp_all
-                  exact absurd (hr' ▸ hr) hnot
-                · have hr' : r = ⟨m, e⟩ := by cases r; simp_all
-                  exact absurd (hr' ▸ hr) hnot
-              · exact hl hsd
-            · refine ⟨{ x with st := if g then .sent else .sending }, by simp [setE_apply], ?_,
-                fun _ => by simp [hlast]⟩
-              split <;> simp
-      · exact hs
-    · exact hs
+    · next x hx => split
+                   · exact keepQ_setL hx _ rfl rfl
+                   · exact keepQ_same rfl rfl
+    · exact keepQ_same rfl rfl
+  | reset m => exact keepQ_recon _ rfl rfl
+  | gitReset m => exact keepQ_recon _ rfl rfl
   | follow m =>
     simp only [step]; split
-    · have get : ∀ m' e' y, upd s.lq m (recon (s.smain m) (s.lq m)) m' e' = some y →
-          s.lq m' e' = some y ∨ ∃ x, s.lq m' e' = some x ∧ y = { x with st := .landed } := by
-        intro m' e' y h; simp only [upd_apply] at h; split at h
-        · subst_vars; exact recon_cases h
-        · exact Or.inl h
-      refine ⟨fun m' e' y hy => ?_, fun m' e1 e2 y1 y2 h1 h2 o1 o2 hc => ?_, hs.nd, hs.acc,
-        fun r hr => ?_⟩
-      · rcases get m' e' y hy with h | ⟨x, h, _⟩ <;> exact hs.bound _ _ _ h
-      · rcases get m' e1 y1 h1 with h1 | ⟨x1, h1, rfl⟩
-        · rcases get m' e2 y2 h2 with h2 | ⟨x2, h2, rfl⟩
-          · exact hs.one _ _ _ _ _ h1 h2 o1 o2 hc
-          · simp [EState.isOpen] at o2
-        · simp [EState.isOpen] at o1
-      · obtain ⟨y, hy, hn, hl⟩ := hs.sent r hr
-        simp only [upd_apply]; split
-        · subst_vars
-          unfold recon; simp only [hy]; split
-          · exact ⟨_, rfl, by simp, by simp⟩
-          · exact ⟨y, rfl, hn, hl⟩
-        · exact ⟨y, hy, hn, hl⟩
-    · exact hs
-  | _ => simp only [step]; (repeat' split) <;> exact ⟨hs.1, hs.2, hs.3, hs.4, hs.5⟩
+    · exact keepQ_recon _ rfl rfl
+    · exact keepQ_same rfl rfl
+  | preLand m e =>
+    simp only [step]; split
+    · next l hl =>
+      split
+      · split
+        · exact keepQ_same rfl rfl
+        · split
+          · exact keepQ_setL hl _ rfl rfl
+          · exact keepQ_setL hl _ rfl rfl
+          · split
+            · exact keepQ_same rfl rfl
+            · exact keepQ_setL hl _ rfl rfl
+          · exact keepQ_same rfl rfl
+      · exact keepQ_same rfl rfl
+    · exact keepQ_same rfl rfl
+  | settle m e =>
+    simp only [step]; split
+    · next x l hx hl =>
+      split
+      · (repeat' split) <;> exact keepQ_same rfl rfl
+      · split
+        · exact keepQ_setL hl _ rfl rfl
+        · exact keepQ_same rfl rfl
+      · exact keepQ_same rfl rfl
+    · exact keepQ_same rfl rfl
+  | _ => simp only [step]; (repeat' split) <;> exact keepQ_same rfl rfl
 
-theorem invD_reach {cfg : Cfg} (hd : cfg.dbLoss = false) {s : St} (h : Reach cfg s) : InvD s := by
-  induction h with
-  | init => exact invD_init
-  | step a _ ih => exact invD_step hd ih a
+theorem fromSetD {s : St} {m e m' e' : Nat} {o : Option Row} {x : Row}
+    (hrow : ∀ m e x, s.db m e = some x → ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v)
+    (hx : setD s m e o m' e' = some x)
+    (ho : ∀ y, o = some y → ∃ l, s.lq m e = some l ∧ l.ch = y.ch ∧ l.v = y.v) :
+    ∃ l, s.lq m' e' = some l ∧ l.ch = x.ch ∧ l.v = x.v := by
+  rw [setD_apply] at hx; split at hx
+  · next he => obtain ⟨rfl, rfl⟩ := he; exact ho x hx
+  · exact hrow _ _ _ hx
 
-theorem enqueued_once {cfg : Cfg} (hd : cfg.dbLoss = false) {s : St} (hr : Reach cfg s)
-    (r : Rid) : s.enqLog.count r ≤ 1 := by
-  rw [List.Nodup.count (invD_reach hd hr).nd]; split <;> omega
-
-theorem lands_once {cfg : Cfg} (hd : cfg.dbLoss = false) {s : St} (hr : Reach cfg s) (r : Rid) :
-    (landRids s.landings).count r ≤ 1 := by
-  have := (invD_reach hd hr).acc r
-  have := enqueued_once hd hr r
-  omega
-
-theorem setE_kept {s : St} {m e m' e' : Nat} {x x' : Entry} (h : s.lq m e = some x)
-    (h' : s.lq m' e' = some x') (st : EState) :
-    ∃ st2, setE s m' e' (some { x' with st := st }) m e = some { x with st := st2 } := by
-  rw [setE_apply]; split
-  · next hme => obtain ⟨rfl, rfl⟩ := hme; rw [h] at h'; cases h'; exact ⟨st, rfl⟩
-  · exact ⟨x.st, by simp [h]⟩
-
-theorem request_kept {cfg : Cfg} (hd : cfg.dbLoss = false) {s : St} (hr : Reach cfg s) (a : Act) {m e : Nat} {x : Entry}
-    (h : s.lq m e = some x) : ∃ st, (step cfg s a).lq m e = some { x with st := st } := by
-  have keep : ∃ st, s.lq m e = some { x with st := st } := ⟨x.st, by simp [h]⟩
+/-- After any action, a `state.db` row is for an entry the local queue had before. -/
+theorem row_old {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) {m e : Nat} {x : Row}
+    (hx : (step cfg s a).db m e = some x) : ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v := by
+  have same := fun {m e : Nat} {x : Row} (h : s.db m e = some x) => hs.row m e x h
+  have rowOf : ∀ {m e : Nat} {x : Row} (st : DSt), s.db m e = some x → ∀ y,
+      some ({ x with st := st } : Row) = some y → ∃ l, s.lq m e = some l ∧ l.ch = y.ch ∧ l.v = y.v := by
+    intro m e x st hx y hy; cases hy
+    obtain ⟨l, hl, h1, h2⟩ := hs.row _ _ _ hx; exact ⟨l, hl, h1, h2⟩
   cases a with
-  | request m' ch v =>
-    simp only [step]; split
-    · dsimp only; rw [setE_apply]; split
-      · next hme =>
-        obtain ⟨rfl, rfl⟩ := hme
-        exact absurd ((invD_reach hd hr).bound _ _ _ h) (Nat.lt_irrefl _)
-      · exact keep
-    · exact keep
-  | follow m' =>
-    simp only [step]; split
-    · simp only [upd_apply]; split
-      · subst_vars; unfold recon; simp only [h]; split
-        · exact ⟨_, rfl⟩
-        · exact ⟨x.st, rfl⟩
-      · exact keep
-    · exact keep
-  | localLand m' e' =>
-    simp only [step]; split
-    · next x' hx' => split
-                     · exact setE_kept h hx' _
-                     · exact keep
-    · exact keep
+  | preLand m' e' =>
+    simp only [step] at hx; split at hx
+    · next l hl =>
+      split at hx
+      · split at hx
+        · exact fromSetD hs.row hx (fun y h => by cases h; exact ⟨l, hl, rfl, rfl⟩)
+        · next x' hx' =>
+          split at hx
+          · exact fromSetD hs.row hx (rowOf _ hx')
+          · exact same hx
+          · split at hx
+            · exact same hx
+            · exact fromSetD hs.row hx (rowOf _ hx')
+          · exact same hx
+      · exact same hx
+    · exact same hx
   | markSending m' e' =>
-    simp only [step]; split
-    · next x' hx' => split
-                     · exact setE_kept h hx' _
-                     · exact keep
-    · exact keep
-  | sendEnq m' e' g =>
-    simp only [step]; split
-    · next x' hx' => split
-                     · split
-                       · exact setE_kept h hx' _
-                       · exact setE_kept h hx' _
-                     · exact keep
-    · exact keep
+    simp only [step] at hx; split at hx
+    · next x' hx' => split at hx
+                     · exact fromSetD hs.row hx (rowOf _ hx')
+                     · exact same hx
+    · exact same hx
+  | sendEnq m' e' got =>
+    simp only [step] at hx; split at hx
+    · next x' l hx' hl =>
+      split at hx
+      · split at hx
+        · exact fromSetD hs.row hx (rowOf _ hx')
+        · exact fromSetD hs.row hx (rowOf _ hx')
+      · exact same hx
+    · exact same hx
   | query m' e' =>
-    simp only [step]; split
-    · next x' hx' => split
-                     · split
-                       · exact setE_kept h hx' _
-                       · exact keep
-                     · exact keep
-    · exact keep
-  | lose m' e' =>
-    simp only [step]; split
-    · next x' hx' => split
-                     · exact setE_kept h hx' _
-                     · exact keep
-    · exact keep
-  | _ => simp only [step]; (repeat' split) <;> exact keep
+    simp only [step] at hx; split at hx
+    · next x' hx' =>
+      (repeat' split at hx) <;>
+        first
+        | exact same hx
+        | exact fromSetD hs.row hx (rowOf _ hx')
+    · exact same hx
+  | settle m' e' =>
+    simp only [step] at hx; split at hx
+    · next x' l hx' hl =>
+      (repeat' split at hx) <;>
+        first
+        | exact same hx
+        | exact fromSetD hs.row hx (rowOf _ hx')
+    · exact same hx
+  | lose m' e' all =>
+    simp only [step] at hx; split at hx
+    · split at hx
+      · next x' hx' =>
+        (repeat' split at hx) <;>
+          first
+          | exact same hx
+          | exact fromSetD hs.row hx (rowOf _ hx')
+          | exact fromSetD hs.row hx (fun _ h => by cases h)
+      · exact same hx
+    · exact same hx
+  | recover m' e' =>
+    simp only [step] at hx; split at hx
+    · next l hl _ =>
+      split at hx
+      · exact fromSetD hs.row hx (fun y h => by cases h; exact ⟨l, hl, rfl, rfl⟩)
+      · exact same hx
+    · exact same hx
+  | _ => simp only [step] at hx; (repeat' split at hx) <;> exact same hx
 
-theorem request_reaches {cfg : Cfg} {s : St} {m e : Nat} {x : Entry} (h : s.lq m e = some x)
-    (hx : x.st = .new ∨ x.st = .sending) :
-    ∃ y, (step cfg s (.sendEnq m e true)).lq m e = some y ∧ (y.st = .sent ∨ y.st = .landed) := by
-  simp only [step, h, hx]
-  split
-  · split
-    · next st hst =>
-      refine ⟨{ x with st := st }, by simp [setE_apply], ?_⟩
-      unfold asked at hst; split at hst
-      · cases hst; simp
-      · split at hst
-        · split at hst
-          · cases hst; simp
-          · cases hst
-        · cases hst
-    · exact ⟨{ x with st := .sent }, by simp [setE_apply], by simp⟩
-  · simp_all
+theorem invB_step {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) : InvB (step cfg s a) := by
+  have hq := keepQ_step (cfg := cfg) hs.bound a
+  refine ⟨fun m e y hy => ?_, fun m e x hx => ?_⟩
+  · rcases hq.2.1 m e y hy with ⟨x, hx, _⟩ | ⟨_, h⟩
+    · exact Nat.lt_of_lt_of_le (hs.bound _ _ _ hx) (hq.2.2 m)
+    · exact h
+  · obtain ⟨l, hl, h1, h2⟩ := row_old hs a hx
+    obtain ⟨y, hy, h3, h4⟩ := hq.1 _ _ _ hl
+    exact ⟨y, hy, h3.trans h1, h4.trans h2⟩
+
+theorem invB_reach {cfg : Cfg} {s : St} (h : Reach cfg s) : InvB s := by
+  induction h with
+  | init => constructor <;> simp [St.init]
+  | step a _ ih => exact invB_step ih a
+
+theorem request_kept {cfg : Cfg} {s : St} (hr : Reach cfg s) (a : Act) {m e : Nat} {x : LEnt}
+    (h : s.lq m e = some x) :
+    ∃ y, (step cfg s a).lq m e = some y ∧ y.ch = x.ch ∧ y.v = x.v :=
+  (keepQ_step (invB_reach hr).bound a).1 m e x h
 
 end Upstream

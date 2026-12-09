@@ -1,226 +1,209 @@
-import AigitFormal.Upstream.Model
+import AigitFormal.Upstream.Tab
 
 /-!
-# (e) A rewound server main is not silently undone
+# (e) A rewound server main is not silently undone; a push keeps what the pusher saw
 
-The server's main can be moved back by git to any earlier point (`rewind`). Each machine
-records the server main it has seen (`seen`, `refs/aigit/upstream/seen`). When it fetches the
-server main: if that main contains `seen`, or the local main carries none of the commits of
-`seen` it lacks, the fetched main becomes `seen`; otherwise the machine is `rewound`: it
-neither follows the server (its main is not contained in the fetched one) nor pushes
-(`gaps.md` 9). The person then resets the local main to the fetched server main (`reset`).
+The server's main can be moved back by git to any earlier point (`rewind`). The server keeps
+the tips a rewind dropped (`rewound_tips`, here `dropped`: the commits the old main had and the
+new one lacks), and `main_in` sends the server main the push was made against (`base`).
+`pushMain` is refused when that base is not in the server's main (`rewound`, S5) or when the
+push would bring back a dropped commit (upfix2); landings (`aigit:landing`-trailer commits,
+forged ones included) are never pushed (kiface-b).
 
-This is the rule `gaps.md` 9 states; `Cfg.codeSeen` is the plugin as it is, where `seen` moves
-only to a main that contains it, and `Counter.lean` shows it undoing a rewind.
-
-* `no_push_dropped`: with that rule, a push by machine `m` adds to the server's main only
-  commits `m` never recorded as seen, or commits the server main `m` last fetched still has.
-  So a commit `m` saw on the server and then saw dropped by a rewind is never sent back by
-  `m`, however the steps interleave and however often the main is rewound. A commit the
-  machine never saw (it pushed it and lost the answer) can come back:
-  `rewind_undone_if_unseen`.
+* `no_push_dropped`: a push never adds to the server main a commit a rewind dropped.
+* `dropped_stays_out`: stronger, about the server's current main: in every reachable state, a
+  commit the server's main has that some rewind dropped is a revert the server made again
+  (`revert` after its earlier revert was rewound away). Nothing a machine pushes, and no
+  landing, comes back after a rewind, however steps interleave and whatever each machine's
+  `seen` holds. Without `rewound_tips` (`Cfg.noTips`) `Counter.lean` shows a dropped commit
+  coming back.
+* `push_keeps_base`: a push that changes the server main was made against a server main
+  that the current one still contains: what the pusher last fetched is not undone (S5;
+  `Counter.s5_undone_without_base` without the base check).
 -/
 
 set_option linter.unusedSimpArgs false
 
 namespace Upstream
 
-def Commit.isLoc : Commit → Bool
-  | .loc _ _ => true
-  | _ => false
+structure InvT (s : St) : Prop where
+  land : ∀ r v, (Commit.land r v ∈ s.main ∨ Commit.land r v ∈ s.dropped) →
+           ∃ y, findR s.tab r = some y ∧ y.st ≠ .queued
+  back : ∀ c ∈ s.main, c ∈ s.dropped → ∃ r v, c = .rev r v
 
-/-- Made with git and recorded, or the server's landing: never a local landing. -/
-def Good (s : St) (c : Commit) : Prop := (∀ m n, c = .git m n → c ∈ s.made) ∧ c.isLoc = false
+/-- A table change entry by entry that keeps ids and never makes an entry queued again, plus
+new entries at the end. -/
+theorem InvT.tab {s s' : St} (hs : InvT s) (f : SEnt → SEnt) (hf : ∀ y, (f y).rid = y.rid)
+    (hq : ∀ y, y.st ≠ .queued → (f y).st ≠ .queued) (t : List SEnt) (htab : s'.tab = s.tab.map f ++ t)
+    (hm : s'.main = s.main) (hd : s'.dropped = s.dropped) : InvT s' := by
+  refine ⟨fun r v h => ?_, fun c h1 h2 => ?_⟩
+  · rw [hm, hd] at h
+    obtain ⟨y, hy, hn⟩ := hs.land r v h
+    refine ⟨f y, ?_, hq y hn⟩
+    rw [htab]; apply findR_append; rw [findR_map f hf, hy]; rfl
+  · rw [hm] at h1; rw [hd] at h2; exact hs.back c h1 h2
 
-structure InvR (s : St) : Prop where
-  main  : ∀ c ∈ s.main, Good s c
-  smain : ∀ m, ∀ c ∈ s.smain m, Good s c
-  known : ∀ m, ∀ c ∈ s.known m, Good s c
-  lgit  : ∀ m, ∀ c ∈ s.lmain m, ∀ m' n, c = .git m' n → c ∈ s.made
-  seen  : ∀ m, ∀ c ∈ s.lmain m, c ∈ s.known m → c ∈ s.seen m
-  cover : ∀ m, (∀ c ∈ s.smain m, c ∈ s.seen m) ∨ (∃ c ∈ s.lmain m, c ∈ s.seen m ∧ c ∉ s.smain m)
+theorem InvT.enq {s s' : St} (hs : InvT s) {r : Rid} {ch v : Nat}
+    (h1 : s'.tab = (enq s.tab r ch v).1) (h2 : s'.main = s.main) (h3 : s'.dropped = s.dropped) :
+    InvT s' := by
+  rcases enq_spec s.tab r ch v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he <;>
+    rw [he] at h1
+  · exact hs.tab (fun z => if z.rid = y.rid then { z with who := z.who ++ [r] } else z)
+      (fun z => by split <;> rfl) (fun z h => by split <;> exact h) [] (by simpa using h1) h2 h3
+  · exact hs.tab id (fun _ => rfl) (fun _ h => h) [] (by simpa using h1) h2 h3
+  · exact hs.tab (fun z => if z.ch = ch ∧ z.st = .queued then { z with st := .gone } else z)
+      (fun z => by split <;> rfl) (fun z hz => by split <;> simp_all) _ h1 h2 h3
 
-theorem Good.mono {s s' : St} {c : Commit} (h : Good s c) (hm : ∀ c, c ∈ s.made → c ∈ s'.made) :
-    Good s' c := ⟨fun m n hc => hm _ (h.1 m n hc), h.2⟩
+theorem InvT.same {s s' : St} (hs : InvT s) (h1 : s'.tab = s.tab) (h2 : s'.main = s.main)
+    (h3 : s'.dropped = s.dropped) : InvT s' :=
+  hs.tab id (fun _ => rfl) (fun _ h => h) [] (by simp [h1]) h2 h3
 
-theorem invR_init : InvR St.init := by
-  constructor <;> simp [St.init]
+def markF (r : Rid) (st : SSt) (y : SEnt) : SEnt :=
+  if y.rid = r ∧ y.st = .queued then { y with st := st } else y
 
-theorem upd_mem {α : Type} {f : Nat → List α} {m m' : Nat} {l : List α} {c : α}
-    (h : c ∈ upd f m l m') : (m' = m ∧ c ∈ l) ∨ (m' ≠ m ∧ c ∈ f m') := by
-  simp only [upd_apply] at h; split at h
-  · exact Or.inl ⟨by assumption, h⟩
-  · exact Or.inr ⟨by assumption, h⟩
+theorem markF_rid (r : Rid) (st : SSt) (y : SEnt) : (markF r st y).rid = y.rid := by
+  unfold markF; split <;> rfl
 
-theorem invR_step {cfg : Cfg} (hc : cfg.codeSeen = false) {s : St} (hs : InvR s) (a : Act) :
-    InvR (step cfg s a) := by
+theorem mark_tab (r : Rid) (st : SSt) {s s' : St} (hs : InvT s) (h1 : s'.tab = mark s.tab r st)
+    (h2 : s'.main = s.main) (h3 : s'.dropped = s.dropped) : InvT s' :=
+  hs.tab (markF r st) (markF_rid r st) (fun y hy => by unfold markF; split <;> simp_all) []
+    (by rw [h1]; simp [mark, markF]) h2 h3
+
+theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (a : Act) :
+    InvT (step cfg s a) := by
   cases a with
-  | land =>
+  | land r =>
+    simp only [step]; split
+    · next y hy =>
+      split
+      · next hq =>
+        have h2 : InvT { s with tab := mark s.tab r .landed } := mark_tab r .landed hs rfl rfl rfl
+        have hf : findR (mark s.tab r .landed) r = some { y with st := .landed } := by
+          have : mark s.tab r .landed = s.tab.map (markF r .landed) := by simp [mark, markF]
+          rw [this, findR_map _ (markF_rid r .landed), hy]
+          simp [markF, (findR_mem hy).2, hq]
+        have hnot : Commit.land r y.v ∉ s.main ∧ Commit.land r y.v ∉ s.dropped := by
+          constructor <;> intro h
+          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inl h); rw [hy] at hz; cases hz; exact hn hq
+          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inr h); rw [hy] at hz; cases hz; exact hn hq
+        refine ⟨fun r' v h => ?_, fun c h1 h2 => ?_⟩
+        · simp only [List.mem_append, List.mem_singleton] at h
+          rcases h with (h | h) | h
+          · exact h2.land r' v (Or.inl h)
+          · cases h; exact ⟨_, hf, by simp⟩
+          · exact h2.land r' v (Or.inr h)
+        · simp only [List.mem_append, List.mem_singleton] at h1
+          rcases h1 with h1 | rfl
+          · exact hs.back c h1 h2
+          · exact absurd h2 hnot.2
+      · exact hs
+    · exact hs
+  | reject r => exact mark_tab r .rejected hs rfl rfl rfl
+  | revert r =>
+    simp only [step]; split
+    · split
+      · refine ⟨fun r' v h => ?_, fun c h1 h2 => ?_⟩
+        · simp only [List.mem_append, List.mem_singleton, reduceCtorEq, or_false] at h
+          exact hs.land r' v h
+        · simp only [List.mem_append, List.mem_singleton] at h1
+          rcases h1 with h1 | rfl
+          · exact hs.back c h1 h2
+          · exact ⟨_, _, rfl⟩
+      · exact hs
+    · exact hs
+  | rewind n =>
+    refine ⟨fun r v h => ?_, fun c h1 h2 => ?_⟩
+    · apply hs.land r v
+      simp only [step, List.mem_append, List.mem_filter] at h
+      rcases h with h | h | ⟨h, -⟩
+      · exact Or.inl (List.mem_of_mem_take h)
+      · exact Or.inr h
+      · exact Or.inl (List.mem_of_mem_drop h)
+    · simp only [step, List.mem_append, List.mem_filter, decide_eq_true_eq] at h1 h2
+      rcases h2 with h2 | ⟨-, h2⟩
+      · exact hs.back c (List.mem_of_mem_take h1) h2
+      · exact absurd h1 h2
+  | pushMain m got =>
     simp only [step]; split
     · exact hs
-    · refine { hs with main := fun c h => ?_ }
-      simp at h; rcases h with h | rfl
-      · exact hs.main c h
-      · exact ⟨by simp, rfl⟩
-  | rewind n => exact { hs with main := fun c h => hs.main c (List.mem_of_mem_take h) }
-  | gitCommit m n =>
-    simp only [step]; split
-    · exact hs
-    · next hn =>
-      have mono : ∀ c, c ∈ s.made → c ∈ s.made ++ [.git m n] := fun c h => by simp [h]
-      refine ⟨fun c h => (hs.main c h).mono mono, fun m' c h => (hs.smain m' c h).mono mono,
-        fun m' c h => (hs.known m' c h).mono mono, fun m' c h m'' n' he => ?_,
-        fun m' c h hk => ?_, fun m' => ?_⟩
-      · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-        · simp at h; rcases h with h | rfl
-          · exact mono _ (hs.lgit _ c h m'' n' he)
-          · simp
-        · exact mono _ (hs.lgit _ c h m'' n' he)
-      · rcases upd_mem h with ⟨rfl, h⟩ | ⟨_, h⟩
-        · simp at h; rcases h with h | rfl
-          · exact hs.seen _ c h hk
-          · exact absurd ((hs.known _ _ hk).1 _ _ rfl) hn
-        · exact hs.seen _ c h hk
-      · simp only [upd_apply]; split
-        · subst_vars; rcases hs.cover m' with h | ⟨c, hc, h⟩
+    · split
+      · exact hs.same rfl rfl rfl
+      · next hc =>
+        simp only [ht, Bool.not_false, Bool.true_and, Bool.or_eq_true, not_or,
+          Bool.not_eq_true, List.any_eq_false] at hc
+        obtain ⟨⟨-, hd⟩, hl⟩ := hc
+        have add : ∀ c ∈ s.main ++ (s.lmain m).filter (· ∉ s.main), c ∈ s.main ∨
+            (c ∉ s.dropped ∧ c.isLand = false) := by
+          intro c h
+          simp only [List.mem_append] at h
+          rcases h with h | h
           · exact Or.inl h
-          · exact Or.inr ⟨c, by simp [hc], h⟩
-        · exact hs.cover m'
-  | localLand m e =>
+          · exact Or.inr ⟨by simpa using hd c h, by simpa using hl c h⟩
+        have go : ∀ s' : St, s'.tab = s.tab → s'.dropped = s.dropped →
+            (∀ c ∈ s'.main, c ∈ s.main ∨ (c ∉ s.dropped ∧ c.isLand = false)) → InvT s' := by
+          intro s' ht hd' hm
+          refine ⟨fun r v h => ?_, fun c h1 h2 => ?_⟩
+          · rw [ht]; rw [hd'] at h
+            rcases h with h | h
+            · rcases hm _ h with h | ⟨-, h⟩
+              · exact hs.land r v (Or.inl h)
+              · cases h
+            · exact hs.land r v (Or.inr h)
+          · rw [hd'] at h2
+            rcases hm c h1 with h1 | ⟨h1, -⟩
+            · exact hs.back c h1 h2
+            · exact absurd h2 h1
+        split
+        · exact go _ rfl rfl add
+        · exact go _ rfl rfl add
+  | sendEnq m e got =>
     simp only [step]; split
     · split
-      · refine { hs with lgit := fun m' c h m'' n' he => ?_, seen := fun m' c h hk => ?_,
-                         cover := fun m' => ?_ }
-        · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-          · simp at h; rcases h with h | rfl
-            · exact hs.lgit _ c h m'' n' he
-            · cases he
-          · exact hs.lgit _ c h m'' n' he
-        · rcases upd_mem h with ⟨rfl, h⟩ | ⟨_, h⟩
-          · simp at h; rcases h with h | rfl
-            · exact hs.seen _ c h hk
-            · exact absurd (hs.known _ _ hk).2 (by simp [Commit.isLoc])
-          · exact hs.seen _ c h hk
-        · simp only [upd_apply]; split
-          · subst_vars; rcases hs.cover m' with h | ⟨c, hc, h⟩
-            · exact Or.inl h
-            · exact Or.inr ⟨c, by simp [hc], h⟩
-          · exact hs.cover m'
+      · split
+        · exact hs.same rfl rfl rfl
+        · exact hs.enq rfl rfl rfl
       · exact hs
-    · exact hs
-  | reset m =>
-    simp only [step]
-    refine { hs with known := fun m' c h => ?_, lgit := fun m' c h => ?_,
-                     seen := fun m' c h hk => ?_, cover := fun m' => ?_ }
-    · rcases upd_mem h with ⟨rfl, h⟩ | ⟨_, h⟩
-      · simp at h; rcases h with h | h
-        · exact hs.known _ c h
-        · exact hs.smain _ c h
-      · exact hs.known _ c h
-    · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-      · exact fun m'' n' he => (hs.smain _ c h).1 m'' n' he
-      · exact hs.lgit _ c h
-    · rcases upd_mem h with ⟨rfl, h⟩ | ⟨hne, h⟩
-      · simp [h]
-      · simp only [upd_apply, hne, ite_false] at hk ⊢
-        exact hs.seen _ c h hk
-    · simp only [upd_apply]; split
-      · subst_vars; exact Or.inl (fun c h => h)
-      · exact hs.cover m'
-  | fetchMain m =>
-    simp only [step, hc]; split
-    · next hcond =>
-      refine { hs with smain := fun m' c h => ?_, known := fun m' c h => ?_,
-                       seen := fun m' c h hk => ?_, cover := fun m' => ?_ }
-      · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-        · exact hs.main c h
-        · exact hs.smain _ c h
-      · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-        · simp at h; rcases h with h | h
-          · exact hs.known _ c h
-          · exact hs.main c h
-        · exact hs.known _ c h
-      · simp only [upd_apply] at hk ⊢; split
-        · next hm =>
-          subst hm; simp at hk
-          rcases hk with hk | hk
-          · have hseen := hs.seen _ c h hk
-            simp [sub, carries, List.all_eq_true, List.any_eq_true] at hcond
-            rcases hcond with h1 | h1
-            · exact h1 c hseen
-            · exact h1 c h hseen
-          · exact hk
-        · next hm => simp [hm] at hk; exact hs.seen _ c h hk
-      · simp only [upd_apply]; split
-        · subst_vars; exact Or.inl (fun c h => h)
-        · exact hs.cover m'
-    · next hcond =>
-      refine { hs with smain := fun m' c h => ?_, cover := fun m' => ?_ }
-      · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-        · exact hs.main c h
-        · exact hs.smain _ c h
-      · simp only [upd_apply]; split
-        · subst_vars
-          simp [sub, carries, List.all_eq_true, List.any_eq_true] at hcond
-          obtain ⟨_, c, hc, h1, h2⟩ := hcond
-          exact Or.inr ⟨c, hc, h1, h2⟩
-        · exact hs.cover m'
-  | follow m =>
-    simp only [step]; split
-    · next hsub =>
-      have hcov : ∀ c ∈ s.smain m, c ∈ s.seen m := by
-        rcases hs.cover m with h | ⟨c, hc, h1, h2⟩
-        · exact h
-        · simp [sub, List.all_eq_true] at hsub; exact absurd (hsub c hc) h2
-      refine { hs with lgit := fun m' c h => ?_, seen := fun m' c h hk => ?_,
-                       cover := fun m' => ?_ }
-      · rcases upd_mem h with ⟨_, h⟩ | ⟨_, h⟩
-        · exact fun m'' n' he => (hs.smain _ c h).1 m'' n' he
-        · exact hs.lgit _ c h
-      · rcases upd_mem h with ⟨rfl, h⟩ | ⟨_, h⟩
-        · exact hcov c h
-        · exact hs.seen _ c h hk
-      · simp only [upd_apply]; split
-        · subst_vars; exact Or.inl hcov
-        · exact hs.cover m'
-    · exact hs
-  | pushMain m =>
-    simp only [step, hc, Bool.false_eq_true, ite_false]; split
-    · exact hs
-    · split
-      · exact hs
-      · next hl =>
-        refine { hs with main := fun c h => ?_ }
-        simp at h; rcases h with h | ⟨h, _⟩
-        · exact hs.main c h
-        · have hnl : c.isLand = false := by
-            simp [List.any_eq_true, List.mem_filter] at hl
-            cases hc' : c.isLand
-            · rfl
-            · exact absurd hc' (by simpa using hl c h ‹_›)
-          refine ⟨hs.lgit _ c h, ?_⟩
-          cases c <;> simp_all [Commit.isLand, Commit.isLoc]
-  | _ => simp only [step]; (repeat' split) <;> exact ⟨hs.1, hs.2, hs.3, hs.4, hs.5, hs.6⟩
+    all_goals exact hs
+  | _ =>
+    exact hs.same (by simp only [step]; try ((repeat' split) <;> rfl))
+      (by simp only [step]; try ((repeat' split) <;> rfl))
+      (by simp only [step]; try ((repeat' split) <;> rfl))
 
-theorem invR_reach {cfg : Cfg} (hc : cfg.codeSeen = false) {s : St} (h : Reach cfg s) :
-    InvR s := by
+theorem invT_reach {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (h : Reach cfg s) : InvT s := by
   induction h with
-  | init => exact invR_init
-  | step a _ ih => exact invR_step hc ih a
+  | init => constructor <;> simp [St.init]
+  | step a _ ih => exact invT_step ht ih a
 
-theorem no_push_dropped {cfg : Cfg} (hc : cfg.codeSeen = false) {s : St} (hr : Reach cfg s)
-    {m : Nat} {c : Commit} (h : c ∈ (step cfg s (.pushMain m)).main) (hnew : c ∉ s.main)
-    (hk : c ∈ s.known m) : c ∈ s.smain m := by
-  have hi := invR_reach hc hr
-  simp only [step, hc, Bool.false_eq_true, ite_false] at h; split at h
-  · exact absurd h hnew
-  · next hguard =>
-    split at h
-    · exact absurd h hnew
-    · simp at h; rcases h with h | ⟨h, _⟩
-      · exact absurd h hnew
-      · have hseen := hi.seen m c h hk
-        simp [carries, List.any_eq_true] at hguard
-        exact hguard.2 c h hseen
+theorem dropped_stays_out {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hr : Reach cfg s)
+    {c : Commit} (hm : c ∈ s.main) (hd : c ∈ s.dropped) : ∃ r v, c = .rev r v :=
+  (invT_reach ht hr).back c hm hd
+
+theorem no_push_dropped {cfg : Cfg} (ht : cfg.noTips = false) (s : St) (m : Nat) (got : Bool)
+    {c : Commit} (h : c ∈ (step cfg s (.pushMain m got)).main) (hn : c ∉ s.main) :
+    c ∉ s.dropped := by
+  simp only [step] at h; split at h
+  · exact absurd h hn
+  · split at h
+    · exact absurd h hn
+    · next hc =>
+      simp only [ht, Bool.not_false, Bool.true_and, Bool.or_eq_true, not_or,
+        Bool.not_eq_true, List.any_eq_false] at hc
+      have : c ∈ s.main ++ (s.lmain m).filter (· ∉ s.main) := by split at h <;> exact h
+      simp only [List.mem_append] at this
+      rcases this with h' | h'
+      · exact absurd h' hn
+      · simpa using hc.1.2 c h'
+
+theorem push_keeps_base {cfg : Cfg} (hb : cfg.noBase = false) (s : St) (m : Nat) (got : Bool)
+    (h : (step cfg s (.pushMain m got)).main ≠ s.main) : ∀ c ∈ s.smain m, c ∈ s.main := by
+  simp only [step] at h; split at h
+  · exact absurd rfl h
+  · split at h
+    · exact absurd rfl h
+    · next hc =>
+      simp only [hb, Bool.not_false, Bool.true_and, Bool.or_eq_true, not_or,
+        Bool.not_eq_true] at hc
+      have := hc.1.1
+      simpa [sub] using this
 
 end Upstream
