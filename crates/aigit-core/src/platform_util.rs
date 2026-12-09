@@ -18,6 +18,28 @@ pub fn username() -> Option<String> {
         .find(|v| !v.trim().is_empty())
 }
 
+/// This machine's hostname, if the operating system gives a usable one.
+pub fn hostname() -> Option<String> {
+    platform::raw_hostname()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+}
+
+/// The command that runs a command line written in the configuration (as
+/// git runs `core.editor` or `core.sshCommand`): through `sh -c`, the sh
+/// that ships with git on Windows.
+pub fn shell_command(line: &str) -> Command {
+    let mut cmd = platform::sh_command();
+    cmd.arg("-c").arg(line);
+    cmd
+}
+
+/// A path written for git's `sh` (forward slashes on Windows, no line breaks).
+pub fn shell_path(path: &Path) -> Option<String> {
+    let text = platform::printed_path(path)?;
+    (!text.contains(['\n', '\r', '\0'])).then_some(text)
+}
+
 /// Start `exe args…` so that it keeps running after the caller exits or is killed.
 /// Its output is appended to `log`, which is emptied first when it has
 /// grown long: a few lines are added by every start, for as long as the

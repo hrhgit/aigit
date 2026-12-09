@@ -266,13 +266,18 @@ impl WorkDir {
 }
 
 /// `aigit publish`: record the current version and nothing else. No file is touched.
+/// Any `--release-hold <key>` keys are released under `aigit-work.lock` once publishing finishes.
 pub fn publish_only(
     store: &Store,
     wd: &mut WorkDir,
     describe: &Describe,
     paths: &[PathBuf],
+    release_holds: &[String],
     current_dir: &Path,
 ) -> Result<Value> {
+    for key in release_holds {
+        aigit_core::hook::check_plain("占位键", key)?;
+    }
     wd.check_idle()?;
     if wd.settle_follow(store, Who::User)? == FollowOutcome::Aborted {
         return err(
@@ -321,6 +326,9 @@ pub fn publish_only(
         out.published = wd.publish(store, &tree, &base, describe, Some(&head))?;
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
+    for key in release_holds {
+        super::hold::release_locked(&wd.gitdir, key)?;
+    }
     let mut result = report_with(store, wd, out, ReportMode::Publish)?;
     result["snapshot"] = json!(scan);
     Ok(result)

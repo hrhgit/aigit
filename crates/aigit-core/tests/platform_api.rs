@@ -85,3 +85,43 @@ fn lock_timeout_waits_for_release_and_times_out_when_held() {
     t.join().unwrap();
     let _ = fs::remove_file(&path);
 }
+
+#[cfg(unix)]
+#[test]
+fn write_shell_script_sets_exec_bits_matching_read_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!(
+        "aigit-platform-chmod-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    platform::write_shell_script(&path, "exit 0\n").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    platform::write_shell_script(&path, "exit 0\n").unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn process_alive_tracks_current_and_exited_child() {
+    assert!(!platform::process_alive(0));
+    assert!(platform::process_alive(std::process::id()));
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(platform::process_alive(pid));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!platform::process_alive(pid));
+}

@@ -256,18 +256,19 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         }
         Cmd::Hold {
             key,
+            key_flag,
             secs,
             release,
             list,
         } => {
-            let store = session.prepare()?;
-            let secs = (!list && !release).then(|| secs.unwrap_or(workdir::hold::DEFAULT_SECS));
+            let key = key.or(key_flag);
             let ask = workdir::hold::Ask {
-                key: &key,
+                key: key.as_deref(),
                 secs,
                 release,
+                list,
             };
-            let r = workdir::hold::hold(store, &dir, &ask)?;
+            let r = workdir::hold::hold(&dir, &ask)?;
             let text = workdir::hold::text(&r);
             out(r, text)
         }
@@ -283,11 +284,15 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 ),
             )
         }
-        Cmd::Publish { paths, describe: d } => {
+        Cmd::Publish {
+            paths,
+            release_holds,
+            describe: d,
+        } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &dir)?;
+            let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &release_holds, &dir)?;
             let main = r["main"].as_str().map(str::to_string);
             r["mirror"] = mirror::state_at(store, main.as_deref())?;
             told(r, work_text)

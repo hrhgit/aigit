@@ -3,7 +3,8 @@
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
 pub use crate::platform_util::{
-    find_hook, find_program, kill_tree, lock_timeout, spawn_detached, username,
+    find_hook, find_program, hostname, kill_tree, lock_timeout, shell_command, shell_path,
+    spawn_detached, username,
 };
 use std::ffi::OsStr;
 use std::io;
@@ -105,11 +106,17 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
     imp::file_stamp(path)
 }
 
-/// This machine's hostname, if the operating system gives a usable one.
-pub fn hostname() -> Option<String> {
+/// Whether process `pid` currently exists and has not exited (treats zombies as gone).
+pub fn process_alive(pid: u32) -> bool {
+    pid != 0 && imp::process_alive(pid)
+}
+
+pub(crate) fn raw_hostname() -> Option<String> {
     imp::hostname()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+}
+
+pub(crate) fn sh_command() -> Command {
+    imp::sh()
 }
 
 pub(crate) fn detach_command(cmd: &mut Command) {
@@ -139,15 +146,6 @@ pub fn hook_command(path: &Path) -> Command {
     imp::hook_command(path)
 }
 
-/// The command that runs a command line written in the configuration (as
-/// git runs `core.editor` or `core.sshCommand`): through `sh -c`, the sh
-/// that ships with git on Windows.
-pub fn shell_command(line: &str) -> Command {
-    let mut cmd = imp::sh();
-    cmd.arg("-c").arg(line);
-    cmd
-}
-
 /// Encode one path component the way git expects paths from its work tree.
 pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
     imp::path_bytes(path)
@@ -166,12 +164,6 @@ pub(crate) fn printed_path(path: &Path) -> Option<String> {
         None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
     };
     Some(text.replace('\\', "/"))
-}
-
-/// A path written for git's `sh` (forward slashes on Windows, no line breaks).
-pub fn shell_path(path: &Path) -> Option<String> {
-    let text = printed_path(path)?;
-    (!text.contains(['\n', '\r', '\0'])).then_some(text)
 }
 
 /// Write a POSIX shell script (`#!/bin/sh`) and mark it executable where the
@@ -278,6 +270,27 @@ mod imp {
             modified,
         })
     }
+    pub fn process_alive(pid: u32) -> bool {
+        let Ok(p) = std::ffi::c_int::try_from(pid) else {
+            return false;
+        };
+        if p <= 0 {
+            return false;
+        }
+        // SAFETY: `p > 0`, signal 0 checks process existence without delivering a signal.
+        let rc = unsafe { kill(p, 0) };
+        if rc == 0 {
+            // On Linux, a zombie still answers `kill(pid, 0) == 0`; treat 'Z' as dead.
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.trim_start())
+                && rest.starts_with('Z')
+            {
+                return false;
+            }
+            return true;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+    }
 }
 
 #[cfg(windows)]
@@ -347,6 +360,8 @@ mod imp {
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
 
     #[repr(C)]
     struct FileTime {
@@ -385,6 +400,8 @@ mod imp {
             handle: *mut std::ffi::c_void,
             info: *mut ByHandleFileInformation,
         ) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn GetExitCodeProcess(handle: *mut std::ffi::c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 
@@ -527,6 +544,20 @@ mod imp {
             modified: u128::from(mtime),
         })
     }
+    pub fn process_alive(pid: u32) -> bool {
+        // SAFETY: standard Win32 handle query closed before returning.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied;
+        }
+        let mut code = 0u32;
+        // SAFETY: `handle` is valid and `code` is writable.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && code == STILL_ACTIVE
+    }
 }
 
 /// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
@@ -556,27 +587,6 @@ mod tests {
         assert!(!is_windows_executable(Path::new("pre-land")));
         assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
         assert!(!is_windows_executable(Path::new("aigit-v1.2")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn make_executable_respects_existing_read_bits() {
-        use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!(
-            "aigit-platform-chmod-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        super::imp::make_executable(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        super::imp::make_executable(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o750);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]

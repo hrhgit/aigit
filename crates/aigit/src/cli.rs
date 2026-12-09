@@ -93,6 +93,9 @@ pub(crate) enum Cmd {
         /// 只更新这些相对或绝对路径，可以写多个
         #[arg(long = "path", value_name = "路径")]
         paths: Vec<PathBuf>,
+        /// 记完版本后顺带放开这个占位键，可以写多个
+        #[arg(long = "release-hold", value_name = "键")]
+        release_holds: Vec<String>,
         #[command(flatten)]
         describe: Describe,
     },
@@ -134,18 +137,21 @@ pub(crate) enum Cmd {
         #[arg(long)]
         status: bool,
     },
-    /// 占着这个目录一阵：这期间主干的新内容不自动并进来（后台命令、构建、测试在用它时）
+    /// 查看或占着这个目录一阵：不带键时列出占位，带键时占着（这期间主干的新内容不自动并进来）
     Hold {
-        /// 谁占着（几个可以同时占，各放各的）
-        #[arg(long, default_value = "default")]
-        key: String,
+        /// 谁占着（不写时只看；几个可以同时占，各放各的）
+        #[arg(value_name = "键", conflicts_with = "key_flag")]
+        key: Option<String>,
+        /// 同位置参数 `<键>`（保留兼容旧调用）
+        #[arg(long = "key", value_name = "键")]
+        key_flag: Option<String>,
         /// 占这么多秒，到时自动放开（默认 600）
         #[arg(long = "for", value_name = "秒")]
         secs: Option<u64>,
-        /// 放开这个 key 的占用
+        /// 放开这个键的占用
         #[arg(long, conflicts_with = "secs")]
         release: bool,
-        /// 只看谁占着，不占
+        /// 只看谁占着，不占（和不带参数相同）
         #[arg(long, conflicts_with_all = ["secs", "release"])]
         list: bool,
     },

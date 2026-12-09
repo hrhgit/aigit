@@ -52,8 +52,6 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
-/// Held, shared, by a command that waits in the directory for its landing.
-const WAIT: &str = "aigit-wait.lock";
 
 /// Explicit `--title` / `--label` flags passed to the current command.
 /// Parsed at the command entry and applied only when a version is actually
@@ -120,7 +118,7 @@ pub enum TryOpen {
     Free(Box<WorkDir>),
     /// A short-lived aigit command holds `aigit-work.lock` (worth retrying briefly in `spread`).
     CommandBusy,
-    /// Occupied for the long term by `aigit hold` or a waiting `land` (`aigit-wait.lock`).
+    /// Occupied for the long term by `aigit hold` (including `land` PID holds).
     Occupied,
 }
 
@@ -131,7 +129,7 @@ pub struct WorkDir {
     pub state: State,
     pub(super) state_dirty: Cell<bool>,
     lock: Option<File>,
-    waiting: Option<File>,
+    waiting: Option<hold::PidHoldGuard>,
     ident: OnceCell<Ident>,
 }
 
@@ -179,10 +177,23 @@ impl WorkDir {
         Ok(WorkDir::held(store, root, gitdir, lock, false))
     }
 
+    /// Open a work directory without blocking on `aigit-work.lock`, ignoring
+    /// `aigit hold` (used by `mainhook/post_commit.rs`, M-05: holds only block
+    /// automatic main catch-up, not recording/replaying commits).
+    pub(crate) fn try_open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<TryOpen> {
+        let lock = lock_at(&gitdir.join(LOCK))?;
+        if !try_take(&lock)? {
+            return Ok(TryOpen::CommandBusy);
+        }
+        Ok(TryOpen::Free(Box::new(WorkDir::held(
+            store, root, gitdir, lock, true,
+        ))))
+    }
+
     /// Open a work directory whose `(root, gitdir)` are already resolved, unless
     /// someone is at work in that directory: a command is running there
-    /// (`CommandBusy`), or one waits there for its landing (`aigit-wait.lock`)
-    /// or holds it (`aigit hold`) (`Occupied`).
+    /// (`CommandBusy`), or one holds it (`aigit hold`, including waiting `land`
+    /// PID holds or legacy `aigit-wait.lock` during rolling upgrade) (`Occupied`).
     pub(crate) fn open_if_free_at(
         store: &Store,
         root: PathBuf,
@@ -192,15 +203,7 @@ impl WorkDir {
         if !try_take(&lock)? {
             return Ok(TryOpen::CommandBusy);
         }
-        // With the directory held nobody can begin to wait in it: whoever
-        // does holds it until it waits. No such file: nobody ever waited here.
-        if let Ok(waiting) = File::open(gitdir.join(WAIT))
-            && !try_take(&waiting)?
-        {
-            return Ok(TryOpen::Occupied);
-        }
-        // Someone at work here who is not a command of ours (`hold.rs`).
-        if hold::held(&gitdir) {
+        if crate::compat::legacy_wait_lock_held(&gitdir)? || hold::held(&gitdir) {
             return Ok(TryOpen::Occupied);
         }
         Ok(TryOpen::Free(Box::new(WorkDir::held(
@@ -210,7 +213,11 @@ impl WorkDir {
 
     /// The top of the work tree around `start`, and its git directory.
     pub(crate) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
-        let git = store.git.at(start);
+        WorkDir::find_at(&store.git.at(start), start)
+    }
+
+    /// Locate a work directory without opening the center (`Store`).
+    pub(crate) fn find_at(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
         let Some(found) = git.discover_repo()? else {
             return err(
                 "not_a_workdir",
@@ -248,11 +255,11 @@ impl WorkDir {
     }
 
     /// Let other commands use this directory while we wait for something
-    /// slow. Whoever comes from outside to move the files finds it taken all
-    /// the same (`open_if_free`): a command is at work here.
+    /// slow. Writes a PID hold under `aigit-hold/` before releasing
+    /// `aigit-work.lock` so `spread`/`align` leave this directory alone until
+    /// `resume()` or process exit.
     pub(super) fn pause(&mut self) -> Result<()> {
-        let waiting = lock_at(&self.gitdir.join(WAIT))?;
-        waiting.lock_shared()?; // shared: a second command may come to wait here too
+        let waiting = hold::acquire_pid_hold(&self.gitdir, "land")?;
         self.waiting = Some(waiting);
         self.lock = None;
         Ok(())

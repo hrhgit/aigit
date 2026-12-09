@@ -16,10 +16,16 @@
 //! 4. `legacy_hook_chained`: detects pre-`aigit.mainHookChained` chained main
 //!    hooks by scanning the installed script body for `orig="$hook_dir/"`.
 //!    Delete when `FORMAT` (`crates/aigit-core/src/store/schema.rs`) is next raised.
+//! 5. `legacy_wait_lock_held`: read-side compatibility for `aigit-wait.lock`
+//!    held by an older `aigit` binary during rolling upgrade (`land` now writes
+//!    a PID hold under `aigit-hold/`).
+//!    Delete after the next stable release once pre-W19 binaries are retired.
 use crate::workdir::worktree::derive_root_string;
 use aigit_core::error::Result;
-use aigit_core::store::{LegacyOrigin, Store};
+use aigit_core::store::{LegacyOrigin, Store, try_take};
 use serde_json::{Map, Value, json};
+use std::fs::File;
+use std::path::Path;
 
 /// Migrate legacy `meta["dir:<change>"]` rows written by older CLIs (both
 /// `{"dir","id"}` JSON and pre-`a7409bf` raw paths) into the kernel's `origins`
@@ -83,4 +89,17 @@ pub(crate) fn add_legacy_report_fields(map: &mut Map<String, Value>) {
 pub(crate) fn legacy_hook_chained(bytes: &[u8]) -> bool {
     const MARKER: &[u8] = b"orig=\"$hook_dir/\"";
     bytes.windows(MARKER.len()).any(|window| window == MARKER)
+}
+
+/// Transitional read-side compatibility for `aigit-wait.lock` held by an older
+/// `aigit` binary during rolling upgrade (`land` now uses a PID hold under
+/// `aigit-hold/`).
+///
+/// Deletion condition: remove after the next stable release once pre-W19
+/// binaries are no longer upgraded in place.
+pub(crate) fn legacy_wait_lock_held(gitdir: &Path) -> Result<bool> {
+    let Ok(waiting) = File::open(gitdir.join("aigit-wait.lock")) else {
+        return Ok(false);
+    };
+    Ok(!try_take(&waiting)?)
 }

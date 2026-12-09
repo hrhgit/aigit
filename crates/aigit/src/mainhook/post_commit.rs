@@ -274,7 +274,8 @@ fn try_run(dir: &Path) -> Result<Value> {
         return Ok(json!({"action": "skip", "reason": "other_branch"}));
     }
     // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
-    let TryOpen::Free(wd) = WorkDir::open_if_free_at(&store, root, gitdir)? else {
+    // Foreground `aigit hold` only blocks automatic main catch-up, not post-commit (M-05).
+    let TryOpen::Free(wd) = WorkDir::try_open_at(&store, root, gitdir)? else {
         return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
     };
     let Some(_branch_turn) = branch::branch_lock(&store, false)? else {

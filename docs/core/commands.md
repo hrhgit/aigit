@@ -11,12 +11,13 @@
 | 命令 | 常用参数 | 退出码 |
 |---|---|---|
 | `init` / `connect` | `init [--main <分支>]`；`connect <路径> [--name <名字>]`（路径已是本仓库工作树含主检出时直接登记、不快进不开改动、重跑提示已接上；非本仓库工作树已有路径报 `not_a_workdir`） | 0 成功，1 失败 |
-| `sync` / `merge` / `publish` | `[--title <标题>] [--label <键=值>…]`；`publish` 另有 `[--path <路径>…]` | 0 成功，1 失败 |
+| `sync` / `merge` / `publish` | `[--title <标题>] [--label <键=值>…]`；`publish` 另有 `[--path <路径>…] [--release-hold <键>…]` | 0 成功，1 失败 |
 | `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被退回/失败，2 需人工处理的还要等或上一版被插件拿着（`held`） |
 | `status` | `[--no-plugins]` | 0 成功，1 失败 |
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |
 | `queue cancel` / `retry` | `cancel <号>`；`retry <号>` | `cancel` 未取消成返回 1；`retry` 不在等仍返回 0 |
 | `queue wait` | `<号> [--timeout 秒] [--settled]` | 0 落了或已在主干里，1 被退回、取消或出错，2 需人工处理的还要等（带 `auto: true` 会接着等），3 到时限还在排 |
+| `hold` | `[<键> \| --key <键>] [--for <秒>] [--release] [--list]`（不带参数或 `--list` 只看不写；不连中心） | 0 成功，1 失败 |
 | `plugin add` / `remove` | `<名字> [--on-event [--events <种类>…]] [--pre-land] [--status]` | 0 成功，1 失败 |
 | `request` | `[--stream]` | 0（`--stream` 时每行各自说成没成） |
 
