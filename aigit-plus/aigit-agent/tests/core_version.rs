@@ -4,7 +4,7 @@
 mod common;
 
 use common::wake::tell_cmd;
-use common::{Scene, tell as tell_dir, undelivered, wait_for, wait_hook_seq_after};
+use common::{Scene, tell as tell_dir, undelivered, wait_for_ok, wait_hook_seq_after};
 use serde_json::Value;
 use std::fs;
 
@@ -136,13 +136,19 @@ fn a_version_recorded_with_the_same_files_needs_no_confirmation() {
 #[test]
 fn never_confirmed_it_is_said_after_the_wait_marked_as_maybe_stale() {
     let (scene, v1) = scene_with_version("version-never");
-    scene.config("aigit-agent.confirmWait", "1");
+    // Hold confirmWait wide across `edit` so heavy load / Unix second boundaries
+    // cannot expire the wait before `edit` returns (Rule 3), then shorten to 1s.
+    scene.config("aigit-agent.confirmWait", "60");
     note(&scene, &v1);
     assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "fixed\n")).is_empty());
-    wait_for("confirmWait expires", || {
-        undelivered(&scene, "a")
-            .first()
-            .is_some_and(|h| h["reason"] == "waiting")
+    scene.config("aigit-agent.confirmWait", "1");
+    wait_for_ok("confirmWait expires", || {
+        let held = undelivered(&scene, "a");
+        if held.first().is_some_and(|h| h["reason"] == "waiting") {
+            Ok(())
+        } else {
+            Err(format!("held={held:?}"))
+        }
     });
     let said = Scene::said(&scene.read("a", "s1"));
     assert!(said.starts_with("（aigit 转交）aigit-crosscheck：f.txt 和别人撞上了"));

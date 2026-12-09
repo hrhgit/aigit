@@ -64,10 +64,15 @@ pub fn readfs() -> Command {
 }
 
 /// `aigit-readfs run --dir <dir> --out <out> -- <args>`，返回退出码和 JSON。
+/// 隔离 `TMPDIR` 防止并行测试或宿主机上其他 `aigit-readfs` 扫描共享槽位目录干扰严格卸载（规则 3）。
 pub fn run_in(dir: &Path, args: &[&str]) -> (i32, Value, Output) {
     let out = dir.with_extension("json");
+    let tmpdir = dir.with_extension("tmpdir");
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    std::fs::create_dir_all(&tmpdir).unwrap();
     let mut cmd = readfs();
-    cmd.arg("run")
+    cmd.env("TMPDIR", &tmpdir)
+        .arg("run")
         .arg("--dir")
         .arg(dir)
         .arg("--out")
@@ -77,6 +82,7 @@ pub fn run_in(dir: &Path, args: &[&str]) -> (i32, Value, Output) {
     let output = run_timeout("aigit-readfs run", &mut cmd);
     let text = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_dir_all(&tmpdir);
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
     (output.status.code().unwrap_or(-1), json, output)
 }
