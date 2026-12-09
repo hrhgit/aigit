@@ -1,10 +1,11 @@
 import AigitFormal.Upstream.Model
 
 /-!
-# The server's queue table: lookups and the core's `enqueue`
+# The server's queue table: lookups, `enqueue`, withdrawing
 
-Facts about `findR` (an entry by its request id), `lastOf` (the change's last entry, `show`'s
-`queue`), `mark` and `enq` that the request results use.
+Facts about `findR` (an entry by the request that created it), `entryOf` (by any request that
+got it), `enq`/`enqR`, `withdraw`, and the shape of the client's cancel helpers, that the
+results use.
 -/
 
 set_option linter.unusedSimpArgs false
@@ -33,41 +34,51 @@ theorem findR_append {tab t : List SEnt} {i : Rid} {y : SEnt} (h : findR tab i =
     findR (tab ++ t) i = some y := by
   unfold findR at h ⊢; rw [List.find?_append, h]; rfl
 
-theorem lastOf_mem {tab : List SEnt} {ch : Nat} {y : SEnt} (h : lastOf tab ch = some y) :
-    y ∈ tab := by
-  unfold lastOf at h
-  have := List.mem_of_getLast? h
-  exact (List.mem_filter.1 this).1
-
-theorem lastOf_of_mem {tab : List SEnt} {ch : Nat} {y : SEnt} (hy : y ∈ tab) (hc : y.ch = ch) :
-    ∃ z, lastOf tab ch = some z := by
-  unfold lastOf
-  cases h : (tab.filter (·.ch == ch)).getLast? with
-  | some z => exact ⟨z, rfl⟩
-  | none =>
-    rw [List.getLast?_eq_none_iff, List.filter_eq_nil_iff] at h
-    exact absurd (by simpa using hc) (h y hy)
-
-/-- An entry's request id, its change and version stay: only its state and `who` change. -/
+/-- An entry's creating request, its change and version stay: only its state, its requesters
+and withdrawals change. -/
 def Keeps (f : SEnt → SEnt) : Prop := ∀ y, (f y).rid = y.rid ∧ (f y).ch = y.ch ∧ (f y).v = y.v
 
 theorem mark_keeps (r : Rid) (st : SSt) :
     Keeps fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y := by
   intro y; dsimp only; split <;> simp
 
-theorem cancelE_keeps (r : Rid) :
-    Keeps fun y => if y.rid = r ∧ y.st = .queued then { y with st := .canceled } else y := by
+theorem who_keeps (i r : Rid) :
+    Keeps fun z => if z.rid = i then { z with who := z.who ++ [r] } else z := by
   intro y; dsimp only; split <;> simp
 
-/-- What `enqueue` does: the same version in line takes the request into its `who`; a newer one
-in line refuses it; otherwise the change's queued entries are `gone` and it goes in line. -/
+theorem gone_keeps (ch : Nat) :
+    Keeps fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y := by
+  intro y; dsimp only; split <;> simp
+
+def whoF (i r : Rid) (z : SEnt) : SEnt := if z.rid = i then { z with who := z.who ++ [r] } else z
+
+def goneF (ch : Nat) (y : SEnt) : SEnt :=
+  if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y
+
+def wdrawF (i r : Rid) (c : Bool) (z : SEnt) : SEnt :=
+  if z.rid = i ∧ z.st = .queued then
+    { z with wd := z.wd ++ [r], st := if c then .canceled else z.st } else z
+
+theorem wdraw_eq (tab : List SEnt) (i r : Rid) (c : Bool) : wdraw tab i r c = tab.map (wdrawF i r c) := rfl
+
+theorem wdraw_keeps (i r : Rid) (c : Bool) : Keeps (wdrawF i r c) := by
+  intro y; unfold wdrawF; split <;> simp
+
+theorem mem_map_keeps {tab : List SEnt} {f : SEnt → SEnt} (hf : Keeps f) {y : SEnt}
+    (hy : y ∈ tab.map f) : ∃ z ∈ tab, y = f z ∧ y.rid = z.rid ∧ y.ch = z.ch ∧ y.v = z.v := by
+  obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
+  exact ⟨z, hz, rfl, hf z⟩
+
+/-- What `enqueue` does: the same version in line takes the request among its requesters; a
+newer one in line refuses it; otherwise the change's queued entries are `gone` and it goes in
+line. -/
 theorem enq_spec (tab : List SEnt) (r : Rid) (ch v : Nat) :
     (∃ y ∈ tab, y.ch = ch ∧ y.st.inLine ∧ y.v = v ∧
       enq tab r ch v = (tab.map fun z => if z.rid = y.rid then { z with who := z.who ++ [r] } else z,
         .entry y.rid)) ∨
     (∃ y ∈ tab, y.ch = ch ∧ y.st.inLine ∧ v < y.v ∧ enq tab r ch v = (tab, .older)) ∨
     enq tab r ch v = (tab.map (fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y)
-      ++ [⟨r, ch, v, .queued, [r]⟩], .entry r) := by
+      ++ [⟨r, ch, v, .queued, [r], []⟩], .entry r) := by
   unfold enq
   split
   · next y hy =>
@@ -82,17 +93,17 @@ theorem enq_spec (tab : List SEnt) (r : Rid) (ch v : Nat) :
       exact Or.inr (Or.inl ⟨y, hy, h1, h2, h3, rfl⟩)
     · exact Or.inr (Or.inr rfl)
 
-/-- `enqueue` with the answer record: a recorded request is given its entry again and nothing
-changes; otherwise it is `enq`, and the record may grow by an entry answer. -/
-theorem enqR_spec (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
-    (∃ i, recOf rec r = some i ∧ enqR rec tab r ch v = (tab, .entry i, rec)) ∨
-    (recOf rec r = none ∧ (enqR rec tab r ch v).1 = (enq tab r ch v).1 ∧
-      (enqR rec tab r ch v).2.1 = (enq tab r ch v).2 ∧
-      ((enqR rec tab r ch v).2.2 = rec ∨
-        ∃ i, (enq tab r ch v).2 = .entry i ∧ (enqR rec tab r ch v).2.2 = rec ++ [(r, i)])) := by
+/-- `enqueue` with the request's id: a request the core finds is given its entry again and
+nothing changes; otherwise it is `enq`, and the record may grow by an entry answer. -/
+theorem enqR_spec (cfg : Cfg) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
+    (∃ y, entryOf cfg tab rec r = some y ∧ enqR cfg rec tab r ch v = (tab, .entry y.rid, rec)) ∨
+    (entryOf cfg tab rec r = none ∧ (enqR cfg rec tab r ch v).1 = (enq tab r ch v).1 ∧
+      (enqR cfg rec tab r ch v).2.1 = (enq tab r ch v).2 ∧
+      ((enqR cfg rec tab r ch v).2.2 = rec ∨
+        ∃ i, (enq tab r ch v).2 = .entry i ∧ (enqR cfg rec tab r ch v).2.2 = rec ++ [(r, i)])) := by
   unfold enqR
-  cases h : recOf rec r with
-  | some i => exact Or.inl ⟨i, rfl, rfl⟩
+  cases h : entryOf cfg tab rec r with
+  | some y => exact Or.inl ⟨y, rfl, rfl⟩
   | none =>
     right; refine ⟨rfl, ?_⟩
     rcases hq : enq tab r ch v with ⟨t, a⟩
@@ -112,24 +123,146 @@ theorem recOf_some {rec : List (Rid × Rid)} {r i : Rid} (h : recOf rec r = some
     simp only [beq_iff_eq] at hp
     obtain ⟨a, b⟩ := p; simp at hp h; subst hp; subst h; exact hm
 
-theorem who_keeps (i r : Rid) :
-    Keeps fun z => if z.rid = i then { z with who := z.who ++ [r] } else z := by
-  intro y; dsimp only; split <;> simp
+/-- The entry found by a request's id is in the table, and the request got it: it is among the
+requesters, or created it (`firstOnly`), or the answer record gave it. -/
+theorem entryOf_some {cfg : Cfg} {tab : List SEnt} {rec : List (Rid × Rid)} {r : Rid} {y : SEnt}
+    (h : entryOf cfg tab rec r = some y) :
+    y ∈ tab ∧ (holds cfg r y = true ∨ (r, y.rid) ∈ rec) := by
+  unfold entryOf at h
+  split at h
+  · next z hz =>
+    cases h; exact ⟨List.mem_of_find?_eq_some hz, Or.inl (List.find?_some hz)⟩
+  · split at h
+    · next i hi =>
+      obtain ⟨hm, hr⟩ := findR_mem h
+      exact ⟨hm, Or.inr (hr ▸ recOf_some hi)⟩
+    · cases h
 
-theorem gone_keeps (ch : Nat) :
-    Keeps fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y := by
-  intro y; dsimp only; split <;> simp
+/-- Not found by its id: no entry holds the request (and the answer record has none). -/
+theorem entryOf_none {cfg : Cfg} {tab : List SEnt} {rec : List (Rid × Rid)} {r : Rid}
+    (h : entryOf cfg tab rec r = none) : ∀ y ∈ tab, holds cfg r y = false := by
+  unfold entryOf at h
+  split at h
+  · cases h
+  · next hn =>
+    intro y hy
+    rw [List.find?_eq_none] at hn
+    simpa using hn y hy
 
-theorem mem_map_keeps {tab : List SEnt} {f : SEnt → SEnt} (hf : Keeps f) {y : SEnt}
-    (hy : y ∈ tab.map f) : ∃ z ∈ tab, y = f z ∧ y.rid = z.rid ∧ y.ch = z.ch ∧ y.v = z.v := by
-  obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
-  exact ⟨z, hz, rfl, hf z⟩
+/-- Request `r` is among an entry's requesters: without `firstOnly`, the core finds it by `r`. -/
+theorem entryOf_of_who {cfg : Cfg} (hf : cfg.firstOnly = false) {tab : List SEnt}
+    {rec : List (Rid × Rid)} {r : Rid} {y : SEnt} (hy : y ∈ tab) (hr : r ∈ y.who) :
+    ∃ z, entryOf cfg tab rec r = some z := by
+  cases h : entryOf cfg tab rec r with
+  | some z => exact ⟨z, rfl⟩
+  | none =>
+    have := entryOf_none h y hy
+    simp [holds, hf, hr] at this
 
-theorem rids_map_keeps (tab : List SEnt) {f : SEnt → SEnt} (hf : Keeps f) :
-    (tab.map f).map (·.rid) = tab.map (·.rid) := by
-  simp only [List.map_map]; congr 1; funext y; exact (hf y).1
+theorem active_some {cfg : Cfg} {tab : List SEnt} {r : Rid} {y : SEnt}
+    (h : active cfg tab r = some y) :
+    y ∈ tab ∧ holds cfg r y = true ∧ y.st.inLine = true ∧ r ∉ y.wd := by
+  unfold active at h
+  have hm := List.mem_of_find?_eq_some h
+  have hp := List.find?_some h
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+    decide_eq_false_iff_not] at hp
+  exact ⟨hm, hp.1.1, hp.1.2, hp.2⟩
 
-/-- Two entries of a table whose request ids are all different, with one id, are one entry. -/
+theorem active_none {cfg : Cfg} {tab : List SEnt} {r : Rid} (h : active cfg tab r = none) :
+    ∀ y ∈ tab, holds cfg r y = true → y.st.inLine = true → r ∈ y.wd := by
+  intro y hy h1 h2
+  unfold active at h
+  rw [List.find?_eq_none] at h
+  have := h y hy
+  simp only [h1, h2, Bool.true_and, Bool.not_eq_true', List.contains_eq_mem,
+    decide_eq_false_iff_not, Classical.not_not, Bool.not_eq_eq_eq_not, Bool.not_true] at this
+  simpa using this
+
+/-- What withdrawing does to the table: nothing, or `wdraw` of the entry itself. -/
+theorem withdraw_spec (tab : List SEnt) (y : SEnt) (r : Rid) :
+    (withdraw tab y r = .late ∧ (y.st = .landing ∨ y.st = .landed)) ∨
+    (withdraw tab y r = .done tab ∧ y.st ≠ .landing ∧ y.st ≠ .landed ∧ (y.st ≠ .queued ∨ r ∈ y.wd)) ∨
+    (withdraw tab y r = .done (wdraw tab y.rid r !(others y r)) ∧ y.st = .queued ∧ r ∉ y.wd) := by
+  unfold withdraw
+  by_cases h1 : y.st = .landing ∨ y.st = .landed
+  · exact Or.inl ⟨by simp [h1], h1⟩
+  · simp only [h1, ite_false]
+    have ha : y.st ≠ .landing := fun h => h1 (Or.inl h)
+    have hb : y.st ≠ .landed := fun h => h1 (Or.inr h)
+    by_cases h2 : y.st ≠ .queued ∨ r ∈ y.wd
+    · exact Or.inr (Or.inl ⟨by simp [h2], ha, hb, h2⟩)
+    · simp only [h2, ite_false]
+      have hq : y.st = .queued := Classical.byContradiction fun h => h2 (Or.inl h)
+      have hw : r ∉ y.wd := fun h => h2 (Or.inr h)
+      exact Or.inr (Or.inr ⟨by simp, hq, hw⟩)
+
+theorem cancelNet_tab (cfg : Cfg) (s : St) (r : Rid) :
+    (cancelNet cfg s r).1 = s.tab ∨
+      ∃ y, entryOf cfg s.tab s.answers r = some y ∧ y.st = .queued ∧ r ∉ y.wd ∧
+        (cancelNet cfg s r).1 = wdraw s.tab y.rid r !(others y r) := by
+  unfold cancelNet
+  split
+  · exact Or.inl rfl
+  · next y hy =>
+    rcases withdraw_spec s.tab y r with ⟨h, -⟩ | ⟨h, -⟩ | ⟨h, h1, h2⟩ <;> rw [h]
+    · exact Or.inl rfl
+    · exact Or.inl rfl
+    · exact Or.inr ⟨y, hy, h1, h2, rfl⟩
+
+/-! ## The shape of the client's cancel helpers -/
+
+/-- `cancelAsk` changes only the session, the table, the local queue, `want_cancel` and `late`;
+the table only by canceling on the server, the queue only by canceling entry `e`, `late` only by
+adding the request. -/
+theorem cancelAsk_shape (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
+    ∃ ep tab lq want late, (cancelAsk cfg s m e reach got).1 =
+      { s with ep := ep, tab := tab, lq := lq, want := want, late := late } ∧
+      (tab = s.tab ∨ tab = (cancelNet cfg s ⟨m, e⟩).1) ∧ (lq = s.lq ∨ lq = cancelL s m e) ∧
+      (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) := by
+  unfold cancelAsk
+  repeat' split
+  all_goals first
+    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inr rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, rfl, Or.inr rfl, Or.inl rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, rfl, Or.inr rfl, Or.inr rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl⟩
+
+theorem cancelA_shape (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    ∃ tab lq want late, cancelA s m e y got = { s with tab := tab, lq := lq, want := want, late := late } ∧
+      (tab = s.tab ∨ ∃ t, withdraw s.tab y ⟨m, e⟩ = .done t ∧ tab = t) ∧
+      (lq = s.lq ∨ lq = cancelL s m e) ∧ (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) := by
+  unfold cancelA
+  split
+  · next t ht =>
+    split
+    · unfold cancelDone
+      simp only [Bool.false_eq_true, ite_false]
+      refine ⟨_, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, ?_, Or.inl rfl⟩
+      split
+      · split
+        · exact Or.inr rfl
+        · exact Or.inl rfl
+      · exact Or.inl rfl
+    · exact ⟨_, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, Or.inl rfl, Or.inl rfl⟩
+  · split
+    · unfold cancelDone
+      simp only [ite_true]
+      exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl⟩
+    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+
+theorem cancelL_apply (s : St) (m e m' e' : Nat) :
+    cancelL s m e m' e' = if m' = m ∧ e' = e then (s.lq m e).map (fun l => { l with st := .canceled })
+      else s.lq m' e' := by
+  unfold cancelL
+  cases hl : s.lq m e with
+  | some l =>
+    simp only [setL, upd_apply]
+    by_cases h1 : m' = m <;> by_cases h2 : e' = e <;> simp_all [upd_apply]
+  | none => by_cases h1 : m' = m <;> by_cases h2 : e' = e <;> simp_all
+
+/-- Two entries of a table whose creating requests are all different, with one, are one. -/
 theorem nodup_rid {tab : List SEnt} (h : (tab.map (·.rid)).Nodup) {y z : SEnt} (hy : y ∈ tab)
     (hz : z ∈ tab) (he : y.rid = z.rid) : y = z := by
   induction tab with

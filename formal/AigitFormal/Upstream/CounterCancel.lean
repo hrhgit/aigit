@@ -1,106 +1,116 @@
 import AigitFormal.Upstream.Model
 
 /-!
-# Runs of canceling a request
+# Runs of canceling a request, and of late writes
 
-Checked by `decide`, each on `run cfg St.init`. These follow `pre_land_cancel`,
-`confirm_cancel_on_link`, `cancel_request_on_server`, `process_cancel_pending`,
-`forward_cancels` and `cancel_superseded` (`SUPERSEDED_KEEP_SECS = 600`).
+Checked by `decide`, each on `run cfg St.init`. These follow `pre_land_cancel` (`land.rs`),
+`cancel_on_server`/`settle_action` (`up/requests/outcome.rs`), the reconciling phases
+(`up/requests/reconcile.rs`), the core's `asked` table (`check_cancel`, `mark_withdrawn`) and
+the server's session check (`Server::handle_in_session`).
 
 * `cancel_late_told`: the request lands before the cancel reaches the server; the server says
-  so, the row goes back to `settling` and `cancel_late` is raised. Nothing is lost.
-* `stale_write_refused`, `stale_write_lands_without_session`: a request is sent, the service
-  restarts before the answer and the user cancels. Canceling says `hello`, so the late send
-  belongs to an old session: `check_session` refuses it. Without sessions (`noSession`) it is
-  put in line after the cancel and lands with the local entry canceled and nobody told (the
-  grace period does not help: the send had not been let in when `superseded` was looked at).
-* `late_write_lands_without_grace`, `late_write_caught_by_grace`: sessions do not cover a send
-  that passed `check_session` before the cancel's `hello` and is written after it
-  (check-then-act). The cancel did not find it, so the request is kept in `superseded`; while
-  a send is still possible the 600 s grace keeps it, and a later pass cancels it or raises
-  `cancel_late`. Without the grace it is dropped at once and the late write lands unseen.
-* `merged_cancel_lands`, `merged_cancel_refused` (`README` 19): machine 0 asks for the version
-  machine 1 already has in line, so it is listed on machine 1's entry. Before upstream4
-  (`oldMergedCancel`), canceling saw an entry whose request id was not its own and treated it as
-  canceled, so the entry landed while machine 0 stayed `canceled`. Now canceling refuses/raises
-  `late`, keeps the row on machine 1's entry, and settles it as `landed` when the entry lands.
-* `db_loss_new_cancel_lands`, `db_loss_rebuild_sending_cancels` (`README` 20): `state.db` is
-  deleted after the request is put in line and the core asks again (`attempt > 1`). Before
-  upstream4 (`oldRebuildNew`), the row was rebuilt `new` and canceling stayed local only, so the
-  server's entry landed. Now `pre-land` rebuilds it `sending` on re-ask, so canceling asks the
-  server and cancels the server entry before ending the local entry.
+  so and the cancel is refused (`late`). Nothing is lost.
+* `stale_write_refused`, `stale_write_lands_without_session`: a request is sent, the answer is
+  lost, the user cancels. Canceling says `hello`, so the late send belongs to an old session:
+  `check_session` refuses it. Without sessions (`noSession`) it is put in line after the
+  cancel and lands with the local entry canceled and nobody told.
+* `merged_cancel_keeps_other`, `merged_all_withdraw_cancels`: machine 0 asks for the version
+  machine 1 has in line and is added to its entry. Machine 0 canceling withdraws only itself:
+  the entry stays in line for machine 1 and lands; when both withdraw, it is canceled.
+* `late_write_lands_unseen` (`no_unwanted_landing` refuted): a send that passed the session
+  check before the cancel's `hello` is written after it (check, then write: two steps). The
+  cancel found nothing, so `pre-land` allowed it and the local entry is canceled; the late write
+  puts the request in line and it lands. A sync before the landing catches it (phase A cancels
+  an active request whose local entry is not in line, `late_write_caught_by_sync`), but a
+  landing first is never told: the request is no longer active, phase A lists only active
+  requests, and nothing is left that remembers the cancel (the grace period is gone, upreq).
+* `older_resent_lands_denied` (`no_unwanted_landing` refuted, second way): the server refused a
+  request as older than machine 1's version in line and the denial `older` is written; machine 1's
+  entry is then rejected, and the next sync's phase B sends the request again (it does not
+  look at `denials`): it goes in line, `pre-land` denies the local entry (`older`), and the
+  server lands it anyway.
+* `stale_alarm_clear_run`, `alarm_clear_wipes_new_alarm`: a `client_alarms` with no alarms
+  (it clears `apart:<m>` and `client_apart:<m>`) that waited past a newer `hello` is refused by
+  the session check; one that passed the check before the `hello` is written after it and
+  clears an `apart:<m>` that a push refused in between had just raised.
 -/
 
 namespace Upstream
 
-def view (s : St) : Option LSt × Option DSt × List Rid :=
-  ((s.lq 0 0).map (·.st), (s.db 0 0).map (·.st), s.late)
+def view (s : St) : Option LSt × List Rid := ((s.lq 0 0).map (·.st), s.late)
 
 theorem cancel_late_told :
     let s := run {} St.init
-      [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .askCancel 0 0, .land ⟨0, 0⟩,
-       .cancelSrv 0 0 true]
-    view s = (some .waiting, some .settling, [⟨0, 0⟩]) := by
+      [.request 0 0 5, .phB 0 0 true, .land ⟨0, 0⟩, .askCancel 0 0 true true]
+    view s = (some .waiting, [⟨0, 0⟩]) ∧ s.want 0 0 = false := by
   decide
 
-/-- Sent from the old session, then canceled; the cancel finds nothing on the server. -/
+/-- Sent, the answer lost, then canceled; the cancel finds nothing on the server. -/
 def staleRun : List Act :=
-  [.request 0 0 5, .preLand 0 0, .markSending 0 0, .sendLate 0 0, .askCancel 0 0,
-   .cancelSrv 0 0 true, .settle 0 0, .cancelSup 0 0, .checkFly 0, .commitFly 0, .land ⟨0, 0⟩]
+  [.request 0 0 5, .sendLate 0 0, .askCancel 0 0 true true, .checkFly 0, .commitFly 0,
+   .land ⟨0, 0⟩]
 
 theorem stale_write_refused :
     let s := run {} St.init staleRun
-    s.tab = [] ∧ view s = (some .canceled, some .canceled, []) := by
+    s.tab = [] ∧ view s = (some .canceled, []) := by
   decide
 
 theorem stale_write_lands_without_session :
     let s := run { noSession := true } St.init staleRun
-    landedIn s.main 5 = true ∧ view s = (some .canceled, some .canceled, []) ∧ s.sup 0 = [] := by
+    landedIn s.main 5 = true ∧ view s = (some .canceled, []) := by
   decide
 
-/-- The send passes `check_session` before the cancel; the write comes after it. -/
+def mergedCancel : List Act :=
+  [.request 1 0 5, .phB 1 0 true, .request 0 0 5, .phB 0 0 true, .askCancel 0 0 true true]
+
+theorem merged_cancel_keeps_other :
+    let s := run {} St.init (mergedCancel ++ [.land ⟨1, 0⟩])
+    view s = (some .canceled, []) ∧ landedIn s.main 5 = true ∧
+      s.tab.map (·.st) = [.landed] := by
+  decide
+
+theorem merged_all_withdraw_cancels :
+    let s := run {} St.init (mergedCancel ++ [.askCancel 1 0 true true, .land ⟨1, 0⟩])
+    s.tab.map (·.st) = [.canceled] ∧ s.main = [] := by
+  decide
+
+/-- The send passes the session check, then the cancel says `hello` and finds nothing. -/
 def lateRun : List Act :=
-  [.request 0 0 5, .preLand 0 0, .markSending 0 0, .sendLate 0 0, .checkFly 0, .askCancel 0 0,
-   .cancelSrv 0 0 true, .settle 0 0, .cancelSup 0 0, .commitFly 0, .land ⟨0, 0⟩]
+  [.request 0 0 5, .sendLate 0 0, .checkFly 0, .askCancel 0 0 true true, .commitFly 0]
 
-theorem late_write_lands_without_grace :
-    let s := run { noGrace := true } St.init lateRun
-    landedIn s.main 5 = true ∧ view s = (some .canceled, some .canceled, []) ∧ s.sup 0 = [] := by
+theorem late_write_lands_unseen :
+    let s := run {} St.init (lateRun ++ [.land ⟨0, 0⟩, .phA 0 0 true, .phB 0 0 true, .phC 0 0])
+    landedIn s.main 5 = true ∧ view s = (some .canceled, []) := by
   decide
 
-theorem late_write_caught_by_grace :
-    (run {} St.init lateRun).sup 0 = [0] ∧
-      view (run {} St.init (lateRun ++ [.cancelSup 0 0])) =
-        (some .canceled, some .canceled, [⟨0, 0⟩]) := by
+theorem late_write_caught_by_sync :
+    let s := run {} St.init (lateRun ++ [.phA 0 0 true, .land ⟨0, 0⟩])
+    s.main = [] ∧ s.tab.map (·.st) = [.canceled] ∧ view s = (some .canceled, []) := by
   decide
 
-theorem merged_cancel_lands :
-    let s := run { oldMergedCancel := true } St.init
-      [.request 1 0 5, .preLand 1 0, .sendEnq 1 0 true, .request 0 0 5, .preLand 0 0,
-       .sendEnq 0 0 true, .askCancel 0 0, .cancelSrv 0 0 true, .settle 0 0, .land ⟨1, 0⟩]
-    landedIn s.main 5 = true ∧ view s = (some .canceled, some .canceled, []) := by
+def olderRun : List Act :=
+  [.request 1 0 6, .phB 1 0 true, .request 0 0 5, .phB 0 0 true, .reject ⟨1, 0⟩,
+   .phB 0 0 true, .preLand 0 0, .land ⟨0, 0⟩]
+
+theorem older_resent_lands_denied :
+    let s := run {} St.init olderRun
+    s.den 0 0 = some .older ∧ view s = (some .denied, []) ∧ landedIn s.main 5 = true := by
   decide
 
-theorem merged_cancel_refused :
-    let s := run {} St.init
-      [.request 1 0 5, .preLand 1 0, .sendEnq 1 0 true, .request 0 0 5, .preLand 0 0,
-       .sendEnq 0 0 true, .askCancel 0 0, .cancelSrv 0 0 true, .land ⟨1, 0⟩,
-       .query 0 0, .fetchMain 0, .follow 0, .settle 0 0]
-    landedIn s.main 5 = true ∧ view s = (some .landed, some .landed, [⟨0, 0⟩]) := by
+/-- Machine 0 pushed `git 0 0`; the server rewinds it away; machine 0 reports no alarms; its
+next push (made against the old server main, answer lost) is refused and raises `apart:0`. -/
+def alarmRun (check : List Act) (rest : List Act) : List Act :=
+  [.gitCommit 0 0, .pushMain 0 true, .rewind 0, .reportAlarms 0] ++ check ++
+  [.hello 0, .gitCommit 0 1, .pushMain 0 false] ++ rest ++ [.commitFly 0]
+
+theorem stale_alarm_clear_run :
+    let s := run {} St.init (alarmRun [] [.checkFly 0])
+    s.apart 0 = true ∧ s.fly = [] ∧ s.main = [] := by
   decide
 
-theorem db_loss_new_cancel_lands :
-    let s := run { dbLoss := true, oldRebuildNew := true } St.init
-      [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .lose 0 0 true, .preLand 0 0,
-       .askCancel 0 0, .fwdCancel 0 0, .land ⟨0, 0⟩]
-    landedIn s.main 5 = true ∧ view s = (some .canceled, some .canceled, []) := by
-  decide
-
-theorem db_loss_rebuild_sending_cancels :
-    let s := run { dbLoss := true } St.init
-      [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .lose 0 0 true, .preLand 0 0,
-       .askCancel 0 0, .cancelSrv 0 0 true, .settle 0 0, .land ⟨0, 0⟩]
-    landedIn s.main 5 = false ∧ view s = (some .canceled, some .canceled, []) := by
+theorem alarm_clear_wipes_new_alarm :
+    let s := run {} St.init (alarmRun [.checkFly 0] [])
+    s.apart 0 = false ∧ s.fly = [] ∧ s.main = [] := by
   decide
 
 end Upstream

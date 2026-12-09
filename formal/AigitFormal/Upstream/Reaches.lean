@@ -1,14 +1,21 @@
 import AigitFormal.Upstream.Request
 
 /-!
-# (d) A request reaches the server entry it was put into; a rejection is the server's
+# (d) Who asked for each server entry: the invariant `InvW`
 
-`request_reaches` and `rejected_by_server` (see `Request.lean`), from one invariant `InvW`:
-every server entry lists its own request id among the requests put into it, is for the change
-and version of the local entry its id names; a row that is `sent` (or turned down as
-rejected) names an entry, of its change and version, that its request was put into; the core's
-answer record gives a request an entry it was put into; a write on its way is for the change
-and version of its local entry.
+The core keeps, for good, every request that got an entry (`asked`), so a request is found by
+its id however late it is sent or looked up again. `InvW` (without `Cfg.firstOnly`, which puts
+back keeping only the first request id):
+
+* every entry lists the request that created it among its requesters; every requester is a
+  local entry of the entry's change and version; requests that withdrew are requesters;
+* entries are named by different requests, and a request is a requester of at most one entry
+  (`one`: what `db_loss_queued_once` reads off);
+* the 7-day answer record gives a request an entry it is a requester of;
+* a write on its way is for the change and version of its local entry;
+* a denial `rejected` in `state.db` is for a request of an entry the server rejected.
+
+`ReachesStep.lean` shows every step keeps it.
 -/
 
 set_option linter.unusedSimpArgs false
@@ -17,258 +24,299 @@ namespace Upstream
 
 structure InvW (s : St) : Prop where
   own  : ∀ y ∈ s.tab, y.rid ∈ y.who
-  idx  : ∀ y ∈ s.tab, ∃ l, s.lq y.rid.m y.rid.e = some l ∧ l.ch = y.ch ∧ l.v = y.v
-  sent : ∀ m e x i, s.db m e = some x → x.st = .sent i →
-           ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v
-  cp   : ∀ m e x i, s.db m e = some x → x.st = .cancelPending (some i) →
-           ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v
-  rej  : ∀ m e x, s.db m e = some x → (x.st = .denied .rejected ∨ x.st = .told .rejected) →
-           ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v ∧ y.st = .rejected
-  ans  : ∀ r i, (r, i) ∈ s.answers → ∃ y, findR s.tab i = some y ∧ r ∈ y.who ∧
-           ∃ l, s.lq r.m r.e = some l ∧ l.ch = y.ch ∧ l.v = y.v
-  fly  : ∀ f ∈ s.fly, ∃ l, s.lq f.r.m f.r.e = some l ∧ l.ch = f.ch ∧ l.v = f.v
+  idx  : ∀ y ∈ s.tab, ∀ r ∈ y.who, ∃ l, s.lq r.m r.e = some l ∧ l.ch = y.ch ∧ l.v = y.v
+  nd   : (s.tab.map (·.rid)).Nodup
+  one  : ∀ y ∈ s.tab, ∀ z ∈ s.tab, ∀ r, r ∈ y.who → r ∈ z.who → y.rid = z.rid
+  wd   : ∀ y ∈ s.tab, ∀ r ∈ y.wd, r ∈ y.who
+  ans  : ∀ r i, (r, i) ∈ s.answers → ∃ y, findR s.tab i = some y ∧ r ∈ y.who
+  fly  : ∀ f ∈ s.fly, ∀ r ch v, f.w = .enq r ch v →
+           ∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v
+  rej  : ∀ m e, s.den m e = some .rejected →
+           ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.st = .rejected
 
-/-- The writes on their way after a step are ones that were (`checkFly` only marks them). -/
-def FlyFrom (s s' : St) : Prop := ∀ f ∈ s'.fly, ∃ g ∈ s.fly, f.r = g.r ∧ f.ch = g.ch ∧ f.v = g.v
+/-- What the core finds by a request's id is an entry it is a requester of. -/
+theorem entryOf_who {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hw : InvW s) {r : Rid}
+    {y : SEnt} (h : entryOf cfg s.tab s.answers r = some y) : y ∈ s.tab ∧ r ∈ y.who := by
+  obtain ⟨hy, h1 | h1⟩ := entryOf_some h
+  · simp [holds, hf] at h1; exact ⟨hy, h1⟩
+  · obtain ⟨z, hz, hrz⟩ := hw.ans _ _ h1
+    obtain ⟨hzm, hzr⟩ := findR_mem hz
+    exact ⟨hy, nodup_rid hw.nd hzm hy hzr ▸ hrz⟩
+
+theorem entryOf_none_who {cfg : Cfg} (hf : cfg.firstOnly = false) {tab : List SEnt}
+    {rec : List (Rid × Rid)} {r : Rid} (h : entryOf cfg tab rec r = none) :
+    ∀ y ∈ tab, r ∉ y.who := by
+  intro y hy hr
+  have := entryOf_none h y hy
+  simp [holds, hf, hr] at this
+
+/-- Active: found among the requesters, in line, not withdrawn. -/
+theorem active_who {cfg : Cfg} (hf : cfg.firstOnly = false) {tab : List SEnt} {r : Rid} {y : SEnt}
+    (h : active cfg tab r = some y) : y ∈ tab ∧ r ∈ y.who ∧ y.st.inLine = true ∧ r ∉ y.wd := by
+  obtain ⟨h1, h2, h3, h4⟩ := active_some h
+  simp [holds, hf] at h2; exact ⟨h1, h2, h3, h4⟩
+
+/-- The writes on their way after a step: `enqueue`s that were on their way before, or new ones
+for a local entry's change and version. -/
+def FlyFrom (s s' : St) : Prop :=
+  ∀ f ∈ s'.fly, ∀ r ch v, f.w = .enq r ch v →
+    (∃ g ∈ s.fly, g.w = .enq r ch v) ∨ ∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v
+
+/-- The `rejected` denials after a step: old ones, or new ones for a requester of an entry the
+server rejected. -/
+def DenFrom (s s' : St) : Prop :=
+  ∀ m e, s'.den m e = some .rejected →
+    s.den m e = some .rejected ∨ ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.st = .rejected
+
+theorem denFrom_same {s s' : St} (h : s'.den = s.den) : DenFrom s s' :=
+  fun m e hd => Or.inl (h ▸ hd)
+
+theorem denFrom_setN {s s' : St} {m e : Nat} {o : Option Why} (ho : o ≠ some .rejected)
+    (h : s'.den = setN s m e o) : DenFrom s s' := by
+  intro m' e' hd; rw [h, setN_apply] at hd; split at hd
+  · exact absurd hd ho
+  · exact Or.inl hd
+
+/-- A table change entry by entry that keeps what an entry is for and who asked for it, adds
+withdrawals only of requesters, and leaves rejected entries rejected; with the local queue kept,
+answers only forgotten, no new writes and no new `rejected` denial, `InvW` stays. -/
+theorem InvW.map {s s' : St} (hs : InvW s) (f : SEnt → SEnt) (hk : Keeps f)
+    (hw : ∀ y, (f y).who = y.who) (hd : ∀ y ∈ s.tab, ∀ r ∈ (f y).wd, r ∈ y.who)
+    (hr : ∀ y, y.st = .rejected → (f y).st = .rejected)
+    (htab : s'.tab = s.tab.map f) (hq : KeepQ s s') (hans : ∀ p ∈ s'.answers, p ∈ s.answers)
+    (hfly : FlyFrom s s') (hden : DenFrom s s') :
+    InvW s' := by
+  have kq : ∀ (r : Rid) (ch v : Nat), (∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v) →
+      ∃ l, s'.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v := by
+    intro r ch v ⟨l, hl, h1, h2⟩
+    obtain ⟨l', hl', h3, h4⟩ := hq.1 _ _ _ hl
+    exact ⟨l', hl', h3.trans h1, h4.trans h2⟩
+  refine ⟨fun y hy => ?_, fun y hy r hr' => ?_, ?_, fun y hy z hz r h1 h2 => ?_,
+    fun y hy r h => ?_, fun r i h => ?_, fun g hg r ch v he => ?_, fun m e h => ?_⟩
+  · rw [htab] at hy; obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
+    rw [hw, (hk z).1]; exact hs.own z hz
+  · rw [htab] at hy; obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
+    rw [hw] at hr'; rw [(hk z).2.1, (hk z).2.2]; exact kq _ _ _ (hs.idx z hz r hr')
+  · rw [htab, List.map_map]
+    have : ((·.rid) ∘ f) = (·.rid : SEnt → Rid) := funext fun y => (hk y).1
+    rw [this]; exact hs.nd
+  · rw [htab] at hy hz
+    obtain ⟨y', hy', rfl⟩ := List.mem_map.1 hy
+    obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+    rw [hw] at h1 h2; rw [(hk y').1, (hk z').1]; exact hs.one y' hy' z' hz' r h1 h2
+  · rw [htab] at hy; obtain ⟨z, hz, rfl⟩ := List.mem_map.1 hy
+    rw [hw]; exact hd z hz r h
+  · obtain ⟨y, hy, hry⟩ := hs.ans r i (hans _ h)
+    refine ⟨f y, ?_, by rw [hw]; exact hry⟩
+    rw [htab, findR_map f (fun y => (hk y).1), hy]; rfl
+  · rcases hfly g hg r ch v he with ⟨g', hg', he'⟩ | hl
+    · exact kq _ _ _ (hs.fly g' hg' r ch v he')
+    · exact kq _ _ _ hl
+  · obtain ⟨y, hy, h1, h2⟩ := (hden m e h).elim (hs.rej m e) id
+    exact ⟨f y, by rw [htab]; exact List.mem_map_of_mem hy, by rw [hw]; exact h1, hr y h2⟩
+
+theorem InvW.same {s s' : St} (hs : InvW s) (htab : s'.tab = s.tab) (hq : KeepQ s s')
+    (hans : ∀ p ∈ s'.answers, p ∈ s.answers) (hfly : FlyFrom s s')
+    (hden : DenFrom s s') : InvW s' :=
+  hs.map id (fun _ => ⟨rfl, rfl, rfl⟩) (fun _ => rfl) (fun y hy r h => hs.wd y hy r h)
+    (fun _ h => h) (by simp [htab]) hq hans hfly hden
 
 theorem flyFrom_same {s s' : St} (h : s'.fly = s.fly) : FlyFrom s s' :=
-  fun f hf => ⟨f, h ▸ hf, rfl, rfl, rfl⟩
+  fun f hf _ _ _ he => Or.inl ⟨f, h ▸ hf, he⟩
 
 theorem flyFrom_erase {s s' : St} (k : Nat) (h : s'.fly = s.fly.eraseIdx k) : FlyFrom s s' :=
-  fun f hf => ⟨f, by rw [h] at hf; exact List.mem_of_mem_eraseIdx hf, rfl, rfl, rfl⟩
+  fun f hf _ _ _ he => Or.inl ⟨f, by rw [h] at hf; exact List.mem_of_mem_eraseIdx hf, he⟩
 
-/-- The server's table changes entry by entry (`mark`, `cancelE`, the `who` of `enqueue`,
-`gone`), keeping ids, changes, versions, `who` and rejections, and may get new entries at the
-end; the answer record and the writes on their way only lose items. -/
-theorem InvW.tab {s s' : St} (hs : InvW s) (f : SEnt → SEnt) (hk : Keeps f)
-    (hw : ∀ y, ∀ r ∈ y.who, r ∈ (f y).who) (hr : ∀ y, y.st = .rejected → (f y).st = .rejected)
-    (t : List SEnt) (ht1 : ∀ y ∈ t, y.rid ∈ y.who)
-    (ht2 : ∀ y ∈ t, ∃ l, s.lq y.rid.m y.rid.e = some l ∧ l.ch = y.ch ∧ l.v = y.v)
-    (htab : s'.tab = s.tab.map f ++ t) (hdb : s'.db = s.db) (hlq : s'.lq = s.lq)
-    (hans : ∀ p ∈ s'.answers, p ∈ s.answers) (hfly : FlyFrom s s') : InvW s' := by
-  have mem : ∀ y ∈ s.tab, f y ∈ s'.tab := fun y hy => by rw [htab]; simp; exact Or.inl ⟨y, hy, rfl⟩
-  have find : ∀ {i y}, findR s.tab i = some y → findR s'.tab i = some (f y) := fun hy => by
-    rw [htab]; exact findR_append (by rw [findR_map f (fun y => (hk y).1), hy]; rfl)
-  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x i hx hi => ?_,
-    fun m e x hx hi => ?_, fun r i hp => ?_, fun g hg => ?_⟩
-  · rw [htab] at hy; simp only [List.mem_append] at hy
-    rcases hy with hy | hy
-    · obtain ⟨z, hz, rfl, h1, -⟩ := mem_map_keeps hk hy
-      exact h1 ▸ hw z _ (hs.own z hz)
-    · exact ht1 y hy
-  · rw [htab] at hy; simp only [List.mem_append] at hy; rw [hlq]
-    rcases hy with hy | hy
-    · obtain ⟨z, hz, rfl, h1, h2, h3⟩ := mem_map_keeps hk hy
-      rw [h1, h2, h3]; exact hs.idx z hz
-    · exact ht2 y hy
-  · rw [hdb] at hx
-    obtain ⟨y, hy, h1, h2, h3⟩ := hs.sent m e x i hx hi
-    exact ⟨f y, find hy, hw y _ h1, (hk y).2.1.trans h2, (hk y).2.2.trans h3⟩
-  · rw [hdb] at hx
-    obtain ⟨y, hy, h1, h2, h3⟩ := hs.cp m e x i hx hi
-    exact ⟨f y, find hy, hw y _ h1, (hk y).2.1.trans h2, (hk y).2.2.trans h3⟩
-  · rw [hdb] at hx
-    obtain ⟨y, hy, h1, h2, h3, h4⟩ := hs.rej m e x hx hi
-    exact ⟨f y, mem y hy, hw y _ h1, (hk y).2.1.trans h2, (hk y).2.2.trans h3, hr y h4⟩
-  · obtain ⟨y, hy, h1, l, hl, h2, h3⟩ := hs.ans r i (hans _ hp)
-    exact ⟨f y, find hy, hw y _ h1, l, hlq ▸ hl, h2.trans (hk y).2.1.symm, h3.trans (hk y).2.2.symm⟩
-  · obtain ⟨g', hg', h1, h2, h3⟩ := hfly g hg
-    obtain ⟨l, hl, h4, h5⟩ := hs.fly g' hg'
-    exact ⟨l, by rw [hlq, h1]; exact hl, h4.trans h2.symm, h5.trans h3.symm⟩
+theorem markF_spec (r : Rid) (st : SSt) :
+    let f := fun y : SEnt => if y.rid = r ∧ y.st.inLine then { y with st := st } else y
+    Keeps f ∧ (∀ y, (f y).who = y.who) ∧ (∀ y, (f y).wd = y.wd) ∧
+      (∀ y, y.st = .rejected → (f y).st = .rejected) := by
+  refine ⟨mark_keeps r st, fun y => by dsimp only; split <;> rfl,
+    fun y => by dsimp only; split <;> rfl, fun y hy => ?_⟩
+  dsimp only; split
+  · next h => rw [hy] at h; simp [SSt.inLine] at h
+  · exact hy
 
-theorem InvW.keep {s s' : St} (hs : InvW s) (h1 : s'.tab = s.tab) (h2 : s'.db = s.db)
-    (h3 : s'.lq = s.lq) (h4 : ∀ p ∈ s'.answers, p ∈ s.answers) (h5 : FlyFrom s s') : InvW s' :=
-  hs.tab id (fun _ => ⟨rfl, rfl, rfl⟩) (fun _ _ h => h) (fun _ h => h) [] (by simp) (by simp)
-    (by simp [h1]) h2 h3 h4 h5
+/-- Withdrawing a requester (`wdraw`). -/
+theorem wdrawF_spec (i r : Rid) (c : Bool) :
+    Keeps (wdrawF i r c) ∧ (∀ y, (wdrawF i r c y).who = y.who) ∧
+      (∀ y, ∀ r' ∈ (wdrawF i r c y).wd, r' ∈ y.wd ∨ (y.rid = i ∧ r' = r)) ∧
+      (∀ y, y.st = .rejected → (wdrawF i r c y).st = .rejected) := by
+  refine ⟨wdraw_keeps i r c, fun y => by unfold wdrawF; split <;> rfl, fun y r' h => ?_,
+    fun y hy => ?_⟩
+  · unfold wdrawF at h; split at h
+    · next hc => simp only [List.mem_append, List.mem_singleton] at h
+                 rcases h with h | h
+                 · exact Or.inl h
+                 · exact Or.inr ⟨hc.1, h⟩
+    · exact Or.inl h
+  · unfold wdrawF; split
+    · next hc => rw [hy] at hc; simp at hc
+    · exact hy
 
-/-- The local queue changes as `KeepQ` allows; the table, rows, record and writes stay. -/
-theorem InvW.lq {s s' : St} (hs : InvW s) (hq : KeepQ s s') (htab : s'.tab = s.tab)
-    (hdb : s'.db = s.db) (hans : s'.answers = s.answers) (hfly : s'.fly = s.fly) : InvW s' := by
-  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x i hx hi => ?_,
-    fun m e x hx hi => ?_, fun r i hp => ?_, fun g hg => ?_⟩
-  · rw [htab] at hy; exact hs.own y hy
-  · rw [htab] at hy
-    obtain ⟨l, hl, h1, h2⟩ := hs.idx y hy
+/-- `InvW` after request `r` withdraws from the entry the core finds for it. -/
+theorem InvW.wdraw {s s' : St} (hs : InvW s) {r : Rid}
+    {y : SEnt} (hym : y ∈ s.tab) (hry : r ∈ y.who) (c : Bool)
+    (htab : s'.tab = wdraw s.tab y.rid r c) (hq : KeepQ s s')
+    (hans : ∀ p ∈ s'.answers, p ∈ s.answers) (hfly : FlyFrom s s')
+    (hden : DenFrom s s') : InvW s' := by
+  obtain ⟨hk, hw, hd, hr⟩ := wdrawF_spec y.rid r c
+  refine hs.map _ hk hw (fun z hz r' h => ?_) hr htab hq hans hfly hden
+  rcases hd z r' h with h | ⟨h1, rfl⟩
+  · exact hs.wd z hz r' h
+  · rw [nodup_rid hs.nd hz hym h1]; exact hry
+
+/-- `InvW` after `enqueue` of request `r` for its local entry's change and version. -/
+theorem InvW.enqR {cfg : Cfg} (hf : cfg.firstOnly = false) {s s' : St} (hs : InvW s) {r : Rid}
+    {ch v : Nat} (hl : ∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v)
+    (htab : s'.tab = (Upstream.enqR cfg s.answers s.tab r ch v).1)
+    (hans : s'.answers = (Upstream.enqR cfg s.answers s.tab r ch v).2.2) (hq : KeepQ s s')
+    (hfly : FlyFrom s s') (hden : DenFrom s s') :
+    InvW s' := by
+  have kq : ∀ (r : Rid) (ch v : Nat), (∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v) →
+      ∃ l, s'.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v := by
+    intro r ch v ⟨l, hl, h1, h2⟩
     obtain ⟨l', hl', h3, h4⟩ := hq.1 _ _ _ hl
     exact ⟨l', hl', h3.trans h1, h4.trans h2⟩
-  · rw [hdb] at hx; rw [htab]; exact hs.sent m e x i hx hi
-  · rw [hdb] at hx; rw [htab]; exact hs.cp m e x i hx hi
-  · rw [hdb] at hx; rw [htab]; exact hs.rej m e x hx hi
-  · rw [hans] at hp; rw [htab]
-    obtain ⟨y, hy, h1, l, hl, h2, h3⟩ := hs.ans r i hp
-    obtain ⟨l', hl', h4, h5⟩ := hq.1 _ _ _ hl
-    exact ⟨y, hy, h1, l', hl', h4.trans h2, h5.trans h3⟩
-  · rw [hfly] at hg
-    obtain ⟨l, hl, h1, h2⟩ := hs.fly g hg
-    obtain ⟨l', hl', h3, h4⟩ := hq.1 _ _ _ hl
-    exact ⟨l', hl', h3.trans h1, h4.trans h2⟩
-
-/-- One row is set; the local queue changes as `KeepQ` allows; the table, record and writes
-stay. -/
-theorem InvW.setD {s s' : St} (hs : InvW s) (hq : KeepQ s s') (htab : s'.tab = s.tab)
-    {m e : Nat} {o : Option Row} (hdb : s'.db = setD s m e o)
-    (hsent : ∀ x i, o = some x → (x.st = .sent i ∨ x.st = .cancelPending (some i)) →
-      ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v)
-    (hrej : ∀ x, o = some x → (x.st = .denied .rejected ∨ x.st = .told .rejected) →
-      ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v ∧ y.st = .rejected)
-    (hans : s'.answers = s.answers) (hfly : s'.fly = s.fly) : InvW s' := by
-  have h0 : InvW { s' with db := s.db } := hs.lq hq htab rfl hans hfly
-  refine ⟨h0.own, h0.idx, fun m' e' x i hx hi => ?_, fun m' e' x i hx hi => ?_,
-    fun m' e' x hx hi => ?_, h0.ans, h0.fly⟩
-  · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
-    · next he => obtain ⟨rfl, rfl⟩ := he; exact hsent x i hx (Or.inl hi)
-    · exact hs.sent m' e' x i hx hi
-  · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
-    · next he => obtain ⟨rfl, rfl⟩ := he; exact hsent x i hx (Or.inr hi)
-    · exact hs.cp m' e' x i hx hi
-  · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
-    · next he => obtain ⟨rfl, rfl⟩ := he; exact hrej x hx hi
-    · exact hs.rej m' e' x hx hi
-
-/-- What `asked` finds, when it finds something. -/
-theorem asked_some {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} {m e : Nat} {x : Row}
-    {st : DSt} (h : asked cfg s m e x = some st) :
-    (st = .settling ∧ landedIn s.main x.v) ∨ (st = .sent ⟨m, e⟩ ∧ ∃ z ∈ s.tab, z.rid = ⟨m, e⟩) := by
-  unfold asked at h; simp only [ho] at h
-  split at h
-  · next hl => cases h; exact Or.inl ⟨rfl, hl⟩
-  · split at h
-    · cases h
-    · next y hy =>
-      simp only [Bool.false_eq_true, ite_false] at h
-      split at h
-      · next hr => cases h; exact Or.inr ⟨by rw [hr], y, lastOf_mem hy, hr⟩
-      · split at h
-        · next hc =>
-          cases h
-          simp only [List.any_eq_true, beq_iff_eq] at hc
-          exact Or.inr ⟨rfl, hc.2⟩
-        · cases h
-
-/-- The entry a request is found under by its own id lists it, for its change and version. -/
-theorem own_entry {s : St} (hw : InvW s) {m e : Nat} {l : LEnt} (hl : s.lq m e = some l)
-    {z : SEnt} (hz : z ∈ s.tab) (hr : z.rid = ⟨m, e⟩) :
-    ∃ y, findR s.tab ⟨m, e⟩ = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = l.ch ∧ y.v = l.v := by
-  obtain ⟨y, hy⟩ := findR_of_mem hz hr
-  obtain ⟨hym, hyr⟩ := findR_mem hy
-  obtain ⟨l', hl', h1, h2⟩ := hw.idx y hym
-  rw [hyr] at hl'; rw [hl] at hl'; cases hl'
-  exact ⟨y, hy, hyr ▸ hw.own y hym, h1.symm, h2.symm⟩
-
-/-- The core's `enqueue` (without the answer record) for request `r` of local entry `l`: the
-table after it, and where its answer points. -/
-theorem enq_result {s : St} (hw : InvW s) {r : Rid} {l : LEnt}
-    (hl : s.lq r.m r.e = some l) :
-    let p := enq s.tab r l.ch l.v
-    (∃ f t, Keeps f ∧ (∀ y, ∀ r ∈ y.who, r ∈ (f y).who) ∧ (∀ y, y.st = .rejected → (f y).st = .rejected) ∧
-      (∀ y ∈ t, y.rid ∈ y.who) ∧ (∀ y ∈ t, ∃ l, s.lq y.rid.m y.rid.e = some l ∧ l.ch = y.ch ∧ l.v = y.v) ∧
-      p.1 = s.tab.map f ++ t) ∧
-    (∀ i, p.2 = .entry i → ∃ y, findR p.1 i = some y ∧ r ∈ y.who ∧ y.ch = l.ch ∧ y.v = l.v) ∧
-    (p.2 = .older → ∃ z ∈ s.tab, z.ch = l.ch ∧ z.st.inLine ∧ l.v < z.v) := by
-  rcases enq_spec s.tab r l.ch l.v with ⟨y, hy, h1, h2, h3, he⟩ | ⟨y, hy, h1, h2, h3, he⟩ | he
-  · simp only [he]
-    have hk := who_keeps y.rid r
-    refine ⟨⟨_, [], hk, fun z r h => by split <;> simp [h], fun z h => by split <;> simp [h],
-      by simp, by simp, by simp⟩, fun i hi => ?_, fun h => by cases h⟩
-    cases hi
-    obtain ⟨z, hz⟩ := findR_of_mem hy rfl
-    obtain ⟨hzm, hzr⟩ := findR_mem hz
-    obtain ⟨ly, hly, hy1, hy2⟩ := hw.idx y hy
-    obtain ⟨lz, hlz, hz1, hz2⟩ := hw.idx z hzm
-    rw [hzr] at hlz; rw [hly] at hlz; cases hlz
-    refine ⟨_, by rw [findR_map _ (fun y => (hk y).1), hz]; rfl, ?_, ?_, ?_⟩
-    · simp [hzr]
-    · exact (hk z).2.1.trans (hz1.symm.trans (hy1.trans h1))
-    · exact (hk z).2.2.trans (hz2.symm.trans (hy2.trans h3))
-  · simp only [he]
-    exact ⟨⟨id, [], fun _ => ⟨rfl, rfl, rfl⟩, fun _ _ h => h, fun _ h => h, by simp, by simp,
-      by simp⟩, (fun i hi => by cases hi), fun _ => ⟨y, hy, h1, h2, h3⟩⟩
-  · simp only [he]
-    have hk := gone_keeps l.ch
-    refine ⟨⟨_, _, hk, fun y r h => by split <;> exact h, fun y h => by split <;> simp_all,
-      by simp, by simp; exact ⟨l, hl, rfl, rfl⟩, rfl⟩, fun i hi => ?_, fun h => by cases h⟩
-    cases hi
-    by_cases hin : ∃ z ∈ s.tab, z.rid = r
-    · obtain ⟨z, hz, hzr⟩ := hin
-      obtain ⟨y, hy, hy1, hy2, hy3⟩ := own_entry hw hl hz hzr
-      refine ⟨_, findR_append (by rw [findR_map _ (fun y => (hk y).1), hy]; rfl), ?_, ?_, ?_⟩
-      · show _ ∈ (if _ then _ else _ : SEnt).who
-        split <;> exact hy1
-      · exact (hk y).2.1.trans hy2
-      · exact (hk y).2.2.trans hy3
-    · have hnone : findR (s.tab.map fun y => if y.ch = l.ch ∧ y.st = .queued then
-          { y with st := .gone } else y) r = none := by
-        rw [findR_map _ (fun y => (hk y).1)]
-        cases h : findR s.tab r with
-        | none => rfl
-        | some z => exact absurd ⟨z, (findR_mem h).1, (findR_mem h).2⟩ hin
-      refine ⟨⟨r, l.ch, l.v, .queued, [r]⟩, ?_, by simp, rfl, rfl⟩
-      unfold findR at hnone ⊢; rw [List.find?_append, hnone]; simp
-
-/-- `enqueue` with the answer record, for request `r` of local entry `l`. -/
-theorem enqR_result {s : St} (hw : InvW s) {r : Rid} {l : LEnt}
-    (hl : s.lq r.m r.e = some l) :
-    let p := enqR s.answers s.tab r l.ch l.v
-    (∀ s' : St, s'.tab = p.1 → s'.answers = p.2.2 → s'.db = s.db → s'.lq = s.lq →
-      FlyFrom s s' → InvW s') ∧
-    (∀ i, p.2.1 = .entry i → ∃ y, findR p.1 i = some y ∧ r ∈ y.who ∧ y.ch = l.ch ∧ y.v = l.v) ∧
-    (p.2.1 = .older → ∃ z ∈ s.tab, z.ch = l.ch ∧ z.st.inLine ∧ l.v < z.v) := by
-  obtain ⟨⟨f, t, hk, hwho, hrj, ht1, ht2, hp⟩, hentry, holder⟩ := enq_result hw hl
-  rcases enqR_spec s.answers s.tab r l.ch l.v with ⟨i, hi, he⟩ | ⟨hn, h1, h2, h3⟩
-  · simp only [he]
-    obtain ⟨y, hy, hyw, l', hl', h4, h5⟩ := hw.ans r i (recOf_some hi)
-    rw [hl] at hl'; cases hl'
-    refine ⟨fun s' ht ha hd hq hf => hw.keep ht hd hq (by rw [ha]; exact fun p hp => hp) hf,
-      fun j hj => ?_, fun h => by cases h⟩
-    cases hj; exact ⟨y, hy, hyw, h4.symm, h5.symm⟩
-  · simp only [h1, h2]
-    refine ⟨fun s' ht ha hd hq hf => ?_, hentry, holder⟩
-    have hw1 : InvW { s' with answers := s.answers } :=
-      hw.tab f hk hwho hrj t ht1 ht2 (by rw [ht, hp]) hd hq (fun p hp => hp) hf
-    refine ⟨hw1.own, hw1.idx, hw1.sent, hw1.cp, hw1.rej, fun r' j hp' => ?_, hw1.fly⟩
-    rw [ha] at hp'
-    rcases h3 with h3 | ⟨i, hi, h3⟩
-    · rw [h3] at hp'; exact hw1.ans r' j hp'
-    · rw [h3] at hp'; simp only [List.mem_append, List.mem_singleton] at hp'
-      rcases hp' with hp' | hp'
-      · exact hw1.ans r' j hp'
-      · simp only [Prod.mk.injEq] at hp'; obtain ⟨rfl, rfl⟩ := hp'
-        obtain ⟨y, hy, hyw, h4, h5⟩ := hentry _ hi
-        exact ⟨y, by rw [ht]; exact hy, hyw, l, by rw [hq]; exact hl, h4.symm, h5.symm⟩
-
-theorem mark_eq (tab : List SEnt) (r : Rid) (st : SSt) :
-    mark tab r st = tab.map (fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y)
-      ++ [] := by
-  simp [mark]
-
-theorem cancelE_eq (tab : List SEnt) (r : Rid) :
-    cancelE tab r = tab.map (fun y => if y.rid = r ∧ y.st = .queued then
-      { y with st := .canceled } else y) ++ [] := by
-  simp [cancelE]
-
-/-- The table after a server step that moves entries out of line or into `landing`. -/
-theorem InvW.mapSt {s s' : St} (hs : InvW s) (g : SEnt → Prop) [DecidablePred g] (st : SSt)
-    (hg : ∀ y, g y → y.st ≠ .rejected)
-    (htab : s'.tab = s.tab.map fun y => if g y then { y with st := st } else y)
-    (hdb : s'.db = s.db) (hlq : s'.lq = s.lq) (ha : s'.answers = s.answers) (hf : s'.fly = s.fly) :
-    InvW s' :=
-  hs.tab (fun y => if g y then { y with st := st } else y) (fun y => by dsimp only; split <;> simp)
-    (fun y r h => by split <;> exact h)
-    (fun y h => by split
-                   · next hy => exact absurd h (hg y hy)
-                   · exact h) [] (by simp) (by simp) (by simp [htab]) hdb hlq
-    (by rw [ha]; exact fun p hp => hp) (flyFrom_same hf)
-
-theorem cancelOn_tab (cfg : Cfg) (tab : List SEnt) (me : Rid) (ch v : Nat) (io : Option Rid)
-    {t : List SEnt} {b : Bool} (h : cancelOn cfg tab me ch v io = .done t b) :
-    t = tab ∨ t = cancelE tab me := by
-  unfold cancelOn at h
-  split at h
-  · cases h; exact Or.inl rfl
-  · split at h
-    · split at h
-      · cases h
-      · cases h; exact Or.inl rfl
-    · split at h <;> cases h <;> simp
+  rcases enqR_spec cfg s.answers s.tab r ch v with ⟨y, -, he⟩ | ⟨hn, he1, he2, he3⟩
+  · rw [he] at htab hans
+    exact hs.same htab hq (fun p h => by rw [hans] at h; exact h) hfly hden
+  have nw := entryOf_none_who hf hn
+  -- the new answer, if any, names an entry `r` is a requester of in the new table
+  have ansOK : (∀ i, (enq s.tab r ch v).2 = .entry i → ∃ y, findR s'.tab i = some y ∧ r ∈ y.who) →
+      ∀ r' i, (r', i) ∈ s'.answers → (∀ y, findR s.tab i = some y → r' ∈ y.who →
+        ∃ y', findR s'.tab i = some y' ∧ r' ∈ y'.who) → ∃ y, findR s'.tab i = some y ∧ r' ∈ y.who := by
+    intro hnew r' i hm hold
+    rw [hans] at hm
+    rcases he3 with h | ⟨i', hi', h⟩ <;> rw [h] at hm
+    · obtain ⟨y, hy, hr⟩ := hs.ans r' i hm; exact hold y hy hr
+    · simp only [List.mem_append, List.mem_singleton, Prod.mk.injEq] at hm
+      rcases hm with hm | ⟨rfl, rfl⟩
+      · obtain ⟨y, hy, hr⟩ := hs.ans r' i hm; exact hold y hy hr
+      · exact hnew i hi'
+  rw [he1] at htab
+  rcases enq_spec s.tab r ch v with ⟨y, hy, hc, hil, hv, hq'⟩ | ⟨y, -, -, -, -, hq'⟩ | hq'
+  · -- merged: `r` joins the requesters of `y`
+    rw [hq'] at htab
+    change s'.tab = s.tab.map (whoF y.rid r) at htab
+    let f := whoF y.rid r
+    have hfd : f = whoF y.rid r := rfl
+    have frid : ∀ z, (f z).rid = z.rid := fun z => by simp only [hfd, whoF]; split <;> rfl
+    have fwho : ∀ z r', r' ∈ (f z).who → r' ∈ z.who ∨ (z.rid = y.rid ∧ r' = r) := by
+      intro z r' h; simp only [hfd, whoF] at h; split at h
+      · next hz => simp only [List.mem_append, List.mem_singleton] at h
+                   rcases h with h | h
+                   · exact Or.inl h
+                   · exact Or.inr ⟨hz, h⟩
+      · exact Or.inl h
+    have fsub : ∀ z, ∀ r' ∈ z.who, r' ∈ (f z).who := fun z r' h => by
+      simp only [hfd, whoF]; split
+      · simp [h]
+      · exact h
+    have fk : Keeps f := who_keeps y.rid r
+    refine ⟨fun z hz => ?_, fun z hz r' hr' => ?_, ?_, fun z hz w hw r' h1 h2 => ?_,
+      fun z hz r' h => ?_, fun r' i h => ?_, fun g hg r'' ch' v' he => ?_, fun m e h => ?_⟩
+    · rw [htab] at hz; obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+      rw [frid]; exact fsub z' _ (hs.own z' hz')
+    · rw [htab] at hz; obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+      rw [(fk z').2.1, (fk z').2.2]
+      rcases fwho z' r' hr' with h | ⟨h1, rfl⟩
+      · exact kq _ _ _ (hs.idx z' hz' r' h)
+      · rw [nodup_rid hs.nd hz' hy h1, hc, hv]; exact kq _ _ _ hl
+    · rw [htab, List.map_map]
+      have : ((·.rid) ∘ f) = (·.rid : SEnt → Rid) := funext frid
+      rw [this]; exact hs.nd
+    · rw [htab] at hz hw
+      obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+      obtain ⟨w', hw', rfl⟩ := List.mem_map.1 hw
+      rw [frid, frid]
+      rcases fwho z' r' h1 with a1 | ⟨e1, a1⟩ <;> rcases fwho w' r' h2 with a2 | ⟨e2, a2⟩
+      · exact hs.one z' hz' w' hw' r' a1 a2
+      · subst a2; exact absurd a1 (nw z' hz')
+      · subst a1; exact absurd a2 (nw w' hw')
+      · rw [e1, e2]
+    · rw [htab] at hz; obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+      have hw' : (f z').wd = z'.wd := by simp only [hfd, whoF]; split <;> rfl
+      rw [hw'] at h; exact fsub z' _ (hs.wd z' hz' r' h)
+    · refine ansOK (fun i hi => ?_) r' i h (fun z hz hr => ⟨f z, ?_, fsub z _ hr⟩)
+      · rw [hq'] at hi; cases hi
+        refine ⟨f y, ?_, ?_⟩
+        · rw [htab, findR_map f frid]
+          obtain ⟨z, hz⟩ := findR_of_mem hy rfl
+          rw [hz, nodup_rid hs.nd (findR_mem hz).1 hy (findR_mem hz).2]; rfl
+        · simp [hfd, whoF]
+      · rw [htab, findR_map f frid, hz]; rfl
+    · rcases hfly g hg r'' ch' v' he with ⟨g', hg', he'⟩ | hl
+      · exact kq _ _ _ (hs.fly g' hg' r'' ch' v' he')
+      · exact kq _ _ _ hl
+    · obtain ⟨z, hz, h1, h2⟩ := (hden m e h).elim (hs.rej m e) id
+      refine ⟨f z, by rw [htab]; exact List.mem_map_of_mem hz, fsub z _ h1, ?_⟩
+      simp only [hfd, whoF]; split <;> exact h2
+  · -- refused: nothing changes
+    rw [hq'] at htab
+    have ha : s'.answers = s.answers := by
+      rw [hans]; rcases he3 with h | ⟨i, hi, _⟩
+      · exact h
+      · rw [hq'] at hi; cases hi
+    exact hs.same htab hq (fun p h => ha ▸ h) hfly hden
+  · -- a new entry of `r`; the change's queued entries are `gone`
+    rw [hq'] at htab
+    change s'.tab = s.tab.map (goneF ch) ++ _ at htab
+    let g := goneF ch
+    have hk : Keeps g := gone_keeps ch
+    have gw : ∀ y, (g y).who = y.who := fun y => by simp only [g, goneF]; split <;> rfl
+    have hwd : ∀ y, (g y).wd = y.wd := fun y => by simp only [g, goneF]; split <;> rfl
+    have hrj : ∀ y : SEnt, y.st = .rejected → (g y).st = .rejected := fun y hy => by
+      simp only [g, goneF]; split
+      · next h => rw [hy] at h; simp at h
+      · exact hy
+    have nr : ∀ z ∈ s.tab, z.rid ≠ r := fun z hz he => nw z hz (he ▸ hs.own z hz)
+    refine ⟨fun z hz => ?_, fun z hz r' hr' => ?_, ?_, fun z hz w hw r' h1 h2 => ?_,
+      fun z hz r' h => ?_, fun r' i h => ?_, fun f hfm r'' ch' v' he => ?_, fun m e h => ?_⟩
+    · rw [htab] at hz; simp only [List.mem_append, List.mem_singleton] at hz
+      rcases hz with hz | rfl
+      · obtain ⟨z0, hz0, rfl⟩ := List.mem_map.1 hz; rw [gw, (hk z0).1]; exact hs.own z0 hz0
+      · simp
+    · rw [htab] at hz; simp only [List.mem_append, List.mem_singleton] at hz
+      rcases hz with hz | rfl
+      · obtain ⟨z0, hz0, rfl⟩ := List.mem_map.1 hz
+        rw [gw] at hr'; rw [(hk z0).2.1, (hk z0).2.2]; exact kq _ _ _ (hs.idx z0 hz0 r' hr')
+      · simp at hr'; subst hr'; exact kq _ _ _ hl
+    · rw [htab, List.map_append, List.map_map]
+      have : ((·.rid) ∘ g) = (·.rid : SEnt → Rid) := funext fun y => (hk y).1
+      rw [this, List.nodup_append]
+      refine ⟨hs.nd, by simp, fun a ha b hb => ?_⟩
+      simp at hb; subst hb
+      obtain ⟨z, hz, rfl⟩ := List.mem_map.1 ha
+      exact nr z hz
+    · rw [htab] at hz hw; simp only [List.mem_append, List.mem_singleton] at hz hw
+      rcases hz with hz | rfl <;> rcases hw with hw | rfl
+      · obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+        obtain ⟨w', hw', rfl⟩ := List.mem_map.1 hw
+        rw [gw] at h1 h2; rw [(hk z').1, (hk w').1]; exact hs.one z' hz' w' hw' r' h1 h2
+      · obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+        simp at h2; subst h2; rw [gw] at h1; exact absurd h1 (nw z' hz')
+      · obtain ⟨w', hw', rfl⟩ := List.mem_map.1 hw
+        simp at h1; subst h1; rw [gw] at h2; exact absurd h2 (nw w' hw')
+      · rfl
+    · rw [htab] at hz; simp only [List.mem_append, List.mem_singleton] at hz
+      rcases hz with hz | rfl
+      · obtain ⟨z0, hz0, rfl⟩ := List.mem_map.1 hz; rw [gw]; rw [hwd] at h; exact hs.wd z0 hz0 r' h
+      · simp at h
+    · have fnew : findR s'.tab r = some ⟨r, ch, v, .queued, [r], []⟩ := by
+        rw [htab]; unfold findR
+        rw [List.find?_append, List.find?_eq_none.2 (fun z hz => by
+          obtain ⟨z', hz', rfl⟩ := List.mem_map.1 hz
+          have := nr z' hz'; have e := (hk z').1; simp only [g] at e; simp [e, this])]
+        simp
+      refine ansOK (fun i hi => ?_) r' i h (fun z hz hr => ⟨g z, ?_, by rw [gw]; exact hr⟩)
+      · rw [hq'] at hi; cases hi; exact ⟨_, fnew, by simp⟩
+      · rw [htab]; apply findR_append; rw [findR_map g (fun y => (hk y).1), hz]; rfl
+    · rcases hfly f hfm r'' ch' v' he with ⟨g', hg', he'⟩ | hl
+      · exact kq _ _ _ (hs.fly g' hg' r'' ch' v' he')
+      · exact kq _ _ _ hl
+    · obtain ⟨z, hz, h1, h2⟩ := (hden m e h).elim (hs.rej m e) id
+      refine ⟨g z, by rw [htab]; exact List.mem_append_left _ (List.mem_map_of_mem hz),
+        by rw [gw]; exact h1, hrj z h2⟩
 
 end Upstream

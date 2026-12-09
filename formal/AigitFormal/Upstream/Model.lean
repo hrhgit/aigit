@@ -4,54 +4,59 @@ import AigitFormal.Upstream.Types
 # Multi-machine sync (`docs/plus/upstream/`): the model
 
 One server center and any number of machines (`Nat`-numbered). Each machine has a local
-center (on disk: its main and its queue), `aigit-upstream`'s `state.db` (one row per local
-request, the `superseded` table, the mails it took) and refs (the fetched and the seen server
-main), and the mails it is running (in memory). The types are in `Types.lean`.
+center (on disk: its main and its queue), `aigit-upstream`'s `state.db` (only the two
+hand-over tables `want_cancel` and `denials`, its alarms, the mails it has not reported), one
+ref (`refs/aigit/upstream/main`, the server main last fetched), and the mails it is running (in
+memory). The types are in `Types.lean`.
 
-Every exchange is a call the machine makes (the plugin's `link.call`; what the server pushes
-down is only a hint and is not modelled): the server does its part in one step, and the
-answer may be lost. A lost request is a step not taken; a lost answer is a call whose local
-half is skipped (`sendEnq … false`, `pushMain … false`, `cancelSrv … false`). Calls can be
-repeated any number of times, in any order, interleaved with anything else, and the service
-can be killed (`crash`) between any two steps. git fetch and push are calls too: they read or
-write the server's current state.
+The client keeps no row per request (upreq): each sync reads both cores as they are now and
+reconciles (`up/requests/reconcile.rs`). Here every part of that is its own action for one
+local entry, so the parts interleave with anything else, any number of times:
 
-A write can also arrive late (`sendLate`): `serve` checks the session of a write
-(`check_session`) and then hands it to its `aigit request --stream` child, so the check and
-the core's write are two steps (`checkFly`, `commitFly`); a write that waited past a newer
-`hello` of its machine fails the check (`stale_session`, `Cfg.noSession` turns that off), one
-that passed it can still be written after any number of other steps. Every `hello` bumps the
-machine's session (`ep`): the plugin's syncs start with one, and so do its cancels
-(`cancelSrv`, `cancelSup`).
+* `phA`: the server lists this machine's requests still active (in line, not withdrawn); one
+  whose local entry is no longer in line, or that the machine wants canceled, is canceled with
+  `if_request`; a wanted one not listed is looked up by its id and canceled, or, not found, the
+  local entry is canceled.
+* `phB`: a waiting local entry not listed is looked up by its id (`entry` with `request_id`);
+  found, it is left for `phC`; not found, it is sent (`enqueue`) unless the version is landed
+  on the server or a cancel is wanted.
+* `phC`: a waiting local entry whose request is found and done on the server is settled by
+  `outcome::settle_action`: canceled or withdrawn or replaced → the local entry is canceled;
+  rejected, noop, or landed and no longer live once the local main caught up → a denial is
+  written for `pre-land` to say; in line, or landed and live → wait (following the server main
+  lands it locally). A local entry not in line drops its denial (`prune_denials`).
 
-What the model keeps:
+`pre-land` (`land.rs`): `stage: "land"` (`preLand`) only reads `denials` and answers deny or
+pending. `stage: "cancel"` (`askCancel`, and before the core changes an entry's version in
+place, `replace`) is allowed at once when there is a denial; offline (`reach` false) or with
+the answer lost (`got` false) it notes `want_cancel` and answers pending; otherwise it says
+`hello` and cancels on the server by the request id: not found or withdrawn/canceled → allowed
+(the local entry is canceled), being landed or landed → denied (`cancel_refused`, in `late`).
 
-* server center: main (the list of commits in it), its queue table (`tab`: every request put
-  in, with the request id the core keeps for it, `queue.request_id`, and its state), the core's
-  answer record (`answers`, `requests`: 7 days, `expire` ends it), the commits git rewinds dropped
-  from main (`dropped`, the plugin's `rewound_tips`), each machine's session, the writes on
-  their way, and for every machine its mailbox, the mails taken (`mail_take`), done and
-  reported aborted;
-* local center: its main, its queue entries (number ↦ change, version, state), the next number;
-* `aigit-upstream`: `state.db` rows (`db`: number ↦ change, version, state, server entry),
-  `superseded` (`sup`), the server main it last fetched (`refs/aigit/upstream/main`) and has
-  seen (`refs/aigit/upstream/seen`), the mails it took, finished, recorded as aborted; in memory
-  the mails it started and has not run, ran and has not recorded.
+Every exchange is a call the machine makes (the plugin's `link.call`): the server does its part
+in one step, and the answer may be lost (`got`). A write can also arrive late: the server
+checks the session of a write when it comes in (`Server::handle_in_session`) and only then
+writes, so the check and the write are two steps (`checkFly`, `commitFly`), with any number of
+other steps in between; a write that waited past a newer `hello` of its machine fails the check
+(`stale_session`, `Cfg.noSession` turns that off). `sendLate` is an `enqueue` taking that path,
+`reportAlarms` a `client_alarms`. Every `hello` bumps the machine's session (`ep`): each sync
+starts with one, and so does each cancel that reaches the server. The sync's `hello` carries
+the machine's divergence alarms (`client_alarms`), like `reportAlarms`.
 
-A request id is the machine and the local entry number (`up/<machine>/<entry>/<version>`: an
-entry's version never changes in the model, so it adds nothing; the core's in-place change of
-version is a new entry here, `replace`). A server entry is named by the id it was created with;
-requests whose version was already in line there get that entry back and are listed in its
-`who` (a ghost field).
+What the server keeps: main (the list of commits in it), its queue table (`tab`: every entry,
+with the request that created it, every request that got it and those that withdrew, `asked`,
+kept for good), the core's 7-day answer record (`answers`, `expire` ends it), the commits git
+rewinds dropped (`dropped`, `rewound_tips`), each machine's session, the writes on their way,
+the alarms `apart:<m>` and `client_apart:<m>`, and every machine's mailbox.
 
 Ghost fields are never read by a step: `landings` (every landing, revert and rollback commit
-the server made), `who`, `late`, `posted` and `execd` (every mail put in a box, every run of a
-mail). `made` (every commit made with git) only makes a new commit new.
+the server made), `late`, `posted`, `cur` and `execd`. `made` (every commit made with git) only
+makes a new commit new.
 
 Every action is a total function: an action that is not enabled does nothing. `Cfg` turns on
-what the design allows to go wrong (`localLand`, `forge`, `dbLoss`), puts back what the plugin
-did before a fix (`old…`, `no…`), or turns on a proposed fix (`settleCheck`, `newById`), so
-`Counter.lean` can show the run each fix stops.
+what the design allows to go wrong (`localLand`, `forge`, `dbLoss`), or puts back what the code
+did before a fix or another order of two writes (`noBase`, `noTips`, `noSession`, `firstOnly`,
+`refFirst`), so `Counter.lean` and `CounterCancel.lean` can show the run each one lets through.
 -/
 
 namespace Upstream
@@ -71,131 +76,150 @@ def recon (h : List Commit) (q : Nat → Option LEnt) : Nat → Option LEnt := f
   | some x => if x.st = .waiting && landedIn h x.v then some { x with st := .landed } else q e
   | none => none
 
-/-- The change's last entry on the server (`show`'s `queue`). -/
-def lastOf (tab : List SEnt) (ch : Nat) : Option SEnt := (tab.filter (·.ch == ch)).getLast?
-
 def findR (tab : List SEnt) (i : Rid) : Option SEnt := tab.find? (·.rid == i)
 
-/-- What `send_landing` learns before it sends row `x` of entry `(m, e)`: the version landed
-and was not taken back (`settling`); the server holds this request (`sent`), found as the
-change's last entry, or, after a `sending` row (any row with `Cfg.newById`), anywhere by its
-exact id. -/
-def asked (cfg : Cfg) (s : St) (m e : Nat) (x : Row) : Option DSt :=
-  if landedIn s.main x.v then some .settling
-  else match lastOf s.tab x.ch with
+/-- Request `r` got entry `y`, as the core can tell by `r`: it is among those who asked
+(`asked`); with `Cfg.firstOnly`, only if it created the entry. -/
+def holds (cfg : Cfg) (r : Rid) (y : SEnt) : Bool :=
+  if cfg.firstOnly then y.rid == r else y.who.contains r
+
+/-- The entry the core's 7-day answer record gives request `r`, if it is still kept. -/
+def recOf (rec : List (Rid × Rid)) (r : Rid) : Option Rid := (rec.find? (·.1 == r)).map (·.2)
+
+/-- The entry request `r` got, found by its id (`asked::lookup`, `entry` with `request_id`):
+among the requesters first, else in the answer record (`README` 17). -/
+def entryOf (cfg : Cfg) (tab : List SEnt) (rec : List (Rid × Rid)) (r : Rid) : Option SEnt :=
+  match tab.find? (holds cfg r) with
+  | some y => some y
+  | none =>
+    match recOf rec r with
+    | some i => findR tab i
     | none => none
-    | some y =>
-      if cfg.oldAsk then
-        if y.v = x.v ∧ (x.st = .sending ∨ y.st = .queued) then some (.sent y.rid) else none
-      else if y.rid = ⟨m, e⟩ then some (.sent y.rid)
-      else if (x.st = .sending ∨ cfg.newById) ∧ s.tab.any (·.rid == ⟨m, e⟩) then
-        some (.sent ⟨m, e⟩)
-      else none
+
+/-- `queue` with `request_prefix` lists request `r` while its entry is in line and `r` has not
+withdrawn (a replaced entry is `gone` here). -/
+def active (cfg : Cfg) (tab : List SEnt) (r : Rid) : Option SEnt :=
+  tab.find? fun y => holds cfg r y && y.st.inLine && !y.wd.contains r
 
 /-- The server's answer to `enqueue`. -/
 inductive Ans where
   | entry (i : Rid) | older
 
 /-- The core's `enqueue` on the server's queue table (`queue/ops.rs` `commit_enqueue`): the
-same version in line is that request; a version older than one in line is refused; otherwise
-the request goes in line, and an older version that is only queued leaves it (`gone`: the core
-puts the new version in its place). One being landed stays. -/
+same version in line is that request (it is added to the requesters); a version older than one
+in line is refused; otherwise the request goes in line, and an older version that is only
+queued leaves it (`gone`: the core puts the new version in its place). One being landed stays. -/
 def enq (tab : List SEnt) (r : Rid) (ch v : Nat) : List SEnt × Ans :=
   match tab.find? (fun y => y.ch == ch && y.st.inLine && y.v == v) with
   | some y => (tab.map fun z => if z.rid = y.rid then { z with who := z.who ++ [r] } else z, .entry y.rid)
   | none =>
     if tab.any (fun y => y.ch == ch && y.st.inLine && v < y.v) then (tab, .older)
     else (tab.map (fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y)
-            ++ [⟨r, ch, v, .queued, [r]⟩], .entry r)
+            ++ [⟨r, ch, v, .queued, [r], []⟩], .entry r)
 
-/-- The entry the core's answer record gives request `r`, if it is still kept. -/
-def recOf (rec : List (Rid × Rid)) (r : Rid) : Option Rid := (rec.find? (·.1 == r)).map (·.2)
-
-/-- `enqueue` with the answer record (`request.rs`): a request answered before is given the
-same entry again and nothing changes; otherwise `enq`, and an entry answer is recorded (a
-refusal is an error, not recorded). -/
-def enqR (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
+/-- `enqueue` with the request's id (`request/mod.rs`): a request that got an entry before is
+given it again and nothing changes; otherwise `enq`, and an entry answer is recorded (a refusal
+is an error, not recorded). -/
+def enqR (cfg : Cfg) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
     List SEnt × Ans × List (Rid × Rid) :=
-  match recOf rec r with
-  | some i => (tab, .entry i, rec)
+  match entryOf cfg tab rec r with
+  | some y => (tab, .entry y.rid, rec)
   | none =>
     match enq tab r ch v with
     | (t, .entry i) => (t, .entry i, rec ++ [(r, i)])
     | (t, .older) => (t, .older, rec)
 
-/-- The row's state after the `enqueue` call: the answer, or `sending` if it was lost. -/
-def ansSt (got : Bool) : Ans → DSt
-  | .entry i => if got then .sent i else .sending
-  | .older => if got then .denied .older else .sending
-
 /-- The server moves its entry `r` that is in line to `st`. -/
 def mark (tab : List SEnt) (r : Rid) (st : SSt) : List SEnt :=
   tab.map fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y
 
-/-- The server's `cancel` of entry `r`: only one not started (`UNSTARTED`). -/
-def cancelE (tab : List SEnt) (r : Rid) : List SEnt :=
-  tab.map fun y => if y.rid = r ∧ y.st = .queued then { y with st := .canceled } else y
+/-- Request `r` withdraws from queued entry `i`; the entry is canceled with it when `cancel`. -/
+def wdraw (tab : List SEnt) (i r : Rid) (cancel : Bool) : List SEnt :=
+  tab.map fun z => if z.rid = i ∧ z.st = .queued then
+    { z with wd := z.wd ++ [r], st := if cancel then .canceled else z.st } else z
 
-/-- What a cancel on the server says (`CancelServerOutcome`): done, with the table after it and
-whether to note the request in `superseded`; or too late (being landed or landed). -/
+/-- What a cancel on the server says: done (the table after it), or too late. -/
 inductive CRes where
-  | done (tab : List SEnt) (sup : Bool)
+  | done (tab : List SEnt)
   | late
 
-/-- `cancel_request_on_server` (`find_and_cancel_on_server`) for request `me`: by the server
-entry the row knows, or else by its exact id. An entry whose id is not `me` is left alone: if it
-was replaced by another change/version it is done; if it is still the same change and version in
-line or landed (merged onto another machine's entry, `README` 19), canceling is refused/late
-(`oldMergedCancel` puts back the old behavior). Not found at all by id, the request may still be
-on its way, so it goes to `superseded`. -/
-def cancelOn (cfg : Cfg) (tab : List SEnt) (me : Rid) (ch v : Nat) (io : Option Rid) : CRes :=
-  match (match io with | some i => findR tab i | none => findR tab me) with
-  | none => .done tab io.isNone
+/-- Someone other than `r` who got entry `y` has not withdrawn. -/
+def others (y : SEnt) (r : Rid) : Bool := y.who.any fun r' => r' ≠ r ∧ r' ∉ y.wd
+
+/-- Request `r` cancels entry `y` it got (`outcome::cancel_on_server`, the core's
+`commit_cancel_request`): being landed or landed is too late; ended, or `r` withdrew before,
+is done with nothing to do; otherwise `r` withdraws, and the entry is canceled only when no
+other requester is left. -/
+def withdraw (tab : List SEnt) (y : SEnt) (r : Rid) : CRes :=
+  if y.st = .landing ∨ y.st = .landed then .late
+  else if y.st ≠ .queued ∨ r ∈ y.wd then .done tab
+  else .done (wdraw tab y.rid r !(others y r))
+
+/-- The network half of canceling request `r` by its id: found, `withdraw`; not found, done.
+The table after it and whether it came too late. -/
+def cancelNet (cfg : Cfg) (s : St) (r : Rid) : List SEnt × Bool :=
+  match entryOf cfg s.tab s.answers r with
+  | none => (s.tab, false)
   | some y =>
-    if y.rid ≠ me then
-      if !cfg.oldMergedCancel && y.ch == ch && y.v == v && (y.st.inLine || y.st == .landed) then .late
-      else .done tab false
-    else match y.st with
-      | .queued => .done (cancelE tab me) false
-      | .landing | .landed => .late
-      | .gone => .done tab io.isNone
-      | _ => .done tab false
+    match withdraw s.tab y r with
+    | .done t => (t, false)
+    | .late => (s.tab, true)
 
 def setL (s : St) (m e : Nat) (x : Option LEnt) : Nat → Nat → Option LEnt :=
   upd s.lq m (upd (s.lq m) e x)
 
-def setD (s : St) (m e : Nat) (x : Option Row) : Nat → Nat → Option Row :=
-  upd s.db m (upd (s.db m) e x)
+def setW (s : St) (m e : Nat) (b : Bool) : Nat → Nat → Bool :=
+  upd s.want m (upd (s.want m) e b)
 
-def setA (s : St) (m e : Nat) : Nat → Nat → Bool :=
-  upd s.asked m (upd (s.asked m) e true)
-
-/-- The seen server main after fetching `h` (`mainline.rs` `note_server_main`): kept while the
-local main carries what `h` dropped of it; else the fetched main before (`prev`) if the local
-main carries what `h` dropped of that (a plain `git reset` since); else `h`. -/
-def noteSeen (cfg : Cfg) (l seen prev h : List Commit) : List Commit :=
-  if cfg.oldSeen then (if sub seen h then h else seen)
-  else if !sub seen h && carries l seen h then seen
-  else if !sub prev h && carries l prev h then prev
-  else h
-
-/-- A `superseded` row for entry `e` of machine `m` may be dropped though the server does not
-have the request: the 600 s grace is over. Premise of the model: a write that passed the
-session check is in the core within the grace (it is one `aigit request` child's write); one
-that did not is refused, since the cancel's own `hello` came after it. -/
-def graceOver (cfg : Cfg) (s : St) (me : Rid) : Bool :=
-  cfg.noGrace || !(s.fly.any fun f => f.r == me && f.ok)
-
-/-- The row after a cancel came too late (or the entry is shared in line with another machine):
-the local entry has ended already, so has the row; else it waits for the landing (`settling`), or
-stays `sent` to the server entry (`io.getD me`). -/
-def lateSt (tab : List SEnt) (l : LEnt) (me : Rid) (io : Option Rid) : DSt :=
-  if l.st ≠ .waiting then .canceled
-  else match findR tab (io.getD me) with
-    | some y => if y.st = .landed then .settling else .sent (io.getD me)
-    | none => .settling
+def setN (s : St) (m e : Nat) (o : Option Why) : Nat → Nat → Option Why :=
+  upd s.den m (upd (s.den m) e o)
 
 def bump (s : St) (m : Nat) : Nat → Nat := upd s.ep m (s.ep m + 1)
+
+/-- Local entry `e` of machine `m` canceled (`cancel_local_entry`, or `pre-land` allowing it). -/
+def cancelL (s : St) (m e : Nat) : Nat → Nat → Option LEnt :=
+  match s.lq m e with
+  | some l => setL s m e (some { l with st := .canceled })
+  | none => s.lq
+
+/-- `pre-land` with `stage: "cancel"` (`land.rs` `pre_land_cancel`), and whether it allowed the
+cancel. -/
+def cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) : St × Bool :=
+  match s.lq m e with
+  | some l =>
+    if l.st = .waiting then
+      if (s.den m e).isSome then ({ s with lq := cancelL s m e }, true)
+      else if !reach then ({ s with want := setW s m e true }, false)
+      else if !got then
+        ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, want := setW s m e true }, false)
+      else if (cancelNet cfg s ⟨m, e⟩).2 then
+        ({ s with ep := bump s m, late := s.late ++ [⟨m, e⟩], want := setW s m e false }, false)
+      else
+        ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, lq := cancelL s m e,
+                  want := setW s m e false }, true)
+    else (s, false)
+  | none => (s, false)
+
+/-- The rest of an asynchronous cancel once the server answered (`apply_async_cancel`): done →
+the local entry, if it still waits, is canceled; too late → a `cancel_late` alarm. Either way
+`want_cancel` is cleared. -/
+def cancelDone (s : St) (m e : Nat) (t : List SEnt) (late : Bool) : St :=
+  if late then { s with late := s.late ++ [⟨m, e⟩], want := setW s m e false }
+  else { s with tab := t, want := setW s m e false,
+                lq := match s.lq m e with
+                  | some l => if l.st = .waiting then cancelL s m e else s.lq
+                  | none => s.lq }
+
+/-- A cancel on the server for request `⟨m, e⟩` of entry `y`, answer received or not. -/
+def cancelA (s : St) (m e : Nat) (y : SEnt) (got : Bool) : St :=
+  match withdraw s.tab y ⟨m, e⟩ with
+  | .done t => if got then cancelDone s m e t false else { s with tab := t }
+  | .late => if got then cancelDone s m e s.tab true else s
+
+def Fly.isFor (f : Fly) (r : Rid) : Bool :=
+  match f.w with
+  | .enq r' _ _ => r' == r
+  | .alarms _ => false
 
 def step (cfg : Cfg) (s : St) : Act → St
   | .start r =>
@@ -233,37 +257,46 @@ def step (cfg : Cfg) (s : St) : Act → St
     { s with main := s.main.take n,
              dropped := s.dropped ++ (s.main.drop n).filter (· ∉ s.main.take n) }
   | .post m k => { s with mail := upd s.mail m ((s.mail m).post k) }
+  | .newBox m => { s with mail := upd s.mail m (s.mail m).newBox }
   -- premise: a write in flight is written (or refused) long before its answer record expires
   | .expire r =>
-    if s.fly.any (·.r == r) then s else { s with answers := s.answers.filter (·.1 ≠ r) }
+    if s.fly.any (·.isFor r) then s else { s with answers := s.answers.filter (·.1 ≠ r) }
   | .checkFly k =>
     match s.fly[k]? with
     | some f =>
       if f.ok then s
-      else if !cfg.noSession && f.ep < s.ep f.r.m then { s with fly := s.fly.eraseIdx k }
+      else if !cfg.noSession && f.ep < s.ep f.m then { s with fly := s.fly.eraseIdx k }
       else { s with fly := s.fly.set k { f with ok := true } }
     | none => s
   | .commitFly k =>
     match s.fly[k]? with
     | some f =>
       if f.ok then
-        { s with tab := (enqR s.answers s.tab f.r f.ch f.v).1, answers := (enqR s.answers s.tab f.r f.ch f.v).2.2,
-                 fly := s.fly.eraseIdx k }
+        match f.w with
+        | .enq r ch v =>
+          { s with tab := (enqR cfg s.answers s.tab r ch v).1,
+                   answers := (enqR cfg s.answers s.tab r ch v).2.2, fly := s.fly.eraseIdx k }
+        | .alarms on =>
+          if on then { s with capart := upd s.capart f.m true, fly := s.fly.eraseIdx k }
+          else { s with capart := upd s.capart f.m false, apart := upd s.apart f.m false,
+                        fly := s.fly.eraseIdx k }
       else s
     | none => s
   | .request m ch v =>
     if free s m ch && !landedIn (s.lmain m) v then
       { s with lq := setL s m (s.next m) (some ⟨ch, v, .waiting⟩), next := upd s.next m (s.next m + 1) }
     else s
-  -- the core changes a waiting entry's version in place without asking the plugin; here the
-  -- old request ends and the new version is a new entry
-  | .replace m e v =>
+  -- the core changes a waiting entry's version in place once the plugin allows the old one's
+  -- cancel (`ask_replace_holders`); here the old request ends and the new version is a new entry
+  | .replace m e v reach got =>
     match s.lq m e with
     | some l =>
-      if l.st = .waiting ∧ l.v < v ∧ !landedIn (s.lmain m) v then
-        { s with lq := upd (setL s m e (some { l with st := .canceled })) m
-                   (upd (setL s m e (some { l with st := .canceled }) m) (s.next m) (some ⟨l.ch, v, .waiting⟩)),
-                 next := upd s.next m (s.next m + 1) }
+      if l.v < v ∧ !landedIn (s.lmain m) v then
+        match cancelAsk cfg s m e reach got with
+        | (s1, true) =>
+          { s1 with lq := upd s1.lq m (upd (s1.lq m) (s1.next m) (some ⟨l.ch, v, .waiting⟩)),
+                    next := upd s1.next m (s1.next m + 1) }
+        | (s1, false) => s1
       else s
     | none => s
   | .gitCommit m n =>
@@ -283,210 +316,111 @@ def step (cfg : Cfg) (s : St) : Act → St
                  lq := setL s m e (some { x with st := .landed }) }
       else s
     | none => s
+  -- `aigit upstream reset`: local main to the fetched server main, divergence alarms cleared
   | .reset m =>
     { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)),
-             seen := upd s.seen m (if cfg.oldSeen then s.seen m else s.smain m) }
+             rew := upd s.rew m false }
   | .gitReset m =>
     { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)) }
   | .preLand m e =>
     match s.lq m e with
     | some l =>
-      if l.st = .waiting then
-        match s.db m e with
-        | none =>
-          { s with db := setD s m e (some ⟨l.ch, l.v, if !cfg.oldRebuildNew && s.asked m e then .sending else .new⟩),
-                   asked := setA s m e }
-        | some x =>
-          match x.st with
-          | .denied w =>
-            { s with lq := setL s m e (some { l with st := .denied }),
-                     db := setD s m e (some { x with st := .told w }) }
-          | .told _ => { s with lq := setL s m e (some { l with st := .denied }) }
-          | .noop =>
-            { s with lq := setL s m e (some { l with st := .denied }),
-                     db := setD s m e (some { x with st := .told .noop }) }
-          | .landed =>
-            if cfg.noSettle then s
-            else { s with lq := setL s m e (some { l with st := .denied }),
-                          db := setD s m e (some { x with st := .told .reverted }) }
-          | _ => s
+      if l.st = .waiting ∧ (s.den m e).isSome then { s with lq := setL s m e (some { l with st := .denied }) }
       else s
     | none => s
-  -- `stage: "cancel"`, the part before the network (`land.rs` `pre_land_cancel`)
-  | .askCancel m e =>
+  | .askCancel m e reach got => (cancelAsk cfg s m e reach got).1
+  | .hello m =>
+    { s with ep := bump s m, capart := upd s.capart m (s.rew m),
+             apart := if s.rew m then s.apart else upd s.apart m false }
+  | .phA m e got =>
     match s.lq m e with
     | some l =>
-      if l.st = .waiting then
-        match s.db m e with
-        | none => { s with db := setD s m e (some ⟨l.ch, l.v, .cancelPending none⟩) }
-        | some x =>
-          match x.st with
-          | .new => { s with lq := setL s m e (some { l with st := .canceled }),
-                             db := setD s m e (some { x with st := .canceled }) }
-          | .sending => { s with db := setD s m e (some { x with st := .cancelPending none }) }
-          | .sent i => { s with db := setD s m e (some { x with st := .cancelPending (some i) }) }
-          | .cancelPending _ => s
-          | .settling | .landed => { s with late := s.late ++ [⟨m, e⟩] }
-          | _ => { s with lq := setL s m e (some { l with st := .canceled }) }
-      else s
-    | none => s
-  | .hello m => { s with ep := bump s m }
-  | .markSending m e =>
-    match s.db m e with
-    | some x => if x.st = .new then { s with db := setD s m e (some { x with st := .sending }) } else s
-    | none => s
-  | .sendEnq m e got =>
-    match s.db m e, s.lq m e with
-    | some x, some l =>
-      if (x.st = .new ∨ x.st = .sending) ∧ l.st = .waiting then
-        match asked cfg s m e x with
-        | some st => { s with db := setD s m e (some { x with st := st }) }
-        | none =>
-          { s with tab := (enqR s.answers s.tab ⟨m, e⟩ x.ch x.v).1,
-                   answers := (enqR s.answers s.tab ⟨m, e⟩ x.ch x.v).2.2,
-                   db := setD s m e (some { x with st := ansSt got (enqR s.answers s.tab ⟨m, e⟩ x.ch x.v).2.1 }) }
-      else s
-    | _, _ => s
-  | .sendLate m e =>
-    match s.db m e, s.lq m e with
-    | some x, some l =>
-      if (x.st = .new ∨ x.st = .sending) ∧ l.st = .waiting ∧ asked cfg s m e x = none then
-        { s with db := setD s m e (some { x with st := .sending }),
-                 fly := s.fly ++ [⟨⟨m, e⟩, x.ch, x.v, s.ep m, false⟩] }
-      else s
-    | _, _ => s
-  | .query m e =>
-    match s.db m e with
-    | some x =>
-      match x.st with
-      | .sent i =>
-        match findR s.tab i with
-        | some y =>
-          if y.ch ≠ x.ch ∨ y.v ≠ x.v ∨ y.st = .gone ∨ y.st = .canceled then
-            { s with db := setD s m e (some { x with st := .canceling }) }
-          else if y.st = .landed then
-            { s with db := setD s m e (some { x with st := if cfg.noSettle then .landed else .settling }) }
-          else if y.st = .rejected then
-            { s with db := setD s m e (some { x with st := .denied .rejected }) }
-          else if y.st = .noop then
-            { s with db := setD s m e (some { x with st := .noop }) }
-          else s
-        | none => s
-      | _ => s
-    | none => s
-  | .settle m e =>
-    match s.db m e, s.lq m e with
-    | some x, some l =>
-      match x.st with
-      | .settling =>
-        if l.st ≠ .waiting then { s with db := setD s m e (some { x with st := .landed }) }
-        else if sub (s.smain m) (s.lmain m) && (!cfg.settleCheck || !landedIn (s.smain m) x.v) then
-          { s with db := setD s m e (some { x with st := .denied .reverted }) }
-        else s
-      | .canceling =>
-        if l.st = .waiting then
-          { s with lq := setL s m e (some { l with st := .canceled }),
-                   db := setD s m e (some { x with st := .canceled }) }
-        else { s with db := setD s m e (some { x with st := .canceled }) }
-      | _ => s
-    | _, _ => s
-  -- the cancel on the server, after `hello` (`confirm_cancel_on_link`, `process_cancel_pending`)
-  | .cancelSrv m e got =>
-    match s.db m e, s.lq m e with
-    | some x, some l =>
-      match x.st with
-      | .cancelPending io =>
-        match cancelOn cfg s.tab ⟨m, e⟩ x.ch x.v io with
-        | .done t sp =>
-          if got then
-            { s with ep := bump s m, tab := t,
-                     db := setD s m e (some { x with st := if l.st = .waiting then .canceling else .canceled }),
-                     sup := if sp then upd s.sup m (s.sup m ++ [e]) else s.sup }
-          else { s with ep := bump s m, tab := t }
-        | .late =>
-          if got then
-            { s with ep := bump s m, late := s.late ++ [⟨m, e⟩],
-                     db := setD s m e (some { x with st := lateSt s.tab l ⟨m, e⟩ io }) }
-          else { s with ep := bump s m }
-      | _ => s
-    | _, _ => s
-  -- `forward_cancels`: the local entry was canceled (or its version replaced) without asking
-  | .fwdCancel m e =>
-    match s.db m e, s.lq m e with
-    | some x, some l =>
-      if l.st = .canceled then
-        match x.st with
-        | .new => { s with db := setD s m e (some { x with st := .canceled }) }
-        | .sending => { s with db := setD s m e (some { x with st := .canceled }),
-                               sup := upd s.sup m (s.sup m ++ [e]) }
-        | .sent i =>
-          match findR s.tab i with
-          | some y =>
-            if y.rid = ⟨m, e⟩ ∧ y.st = .queued then
-              { s with tab := cancelE s.tab ⟨m, e⟩, db := setD s m e (some { x with st := .canceled }) }
-            else if (y.rid = ⟨m, e⟩ ∧ (y.st = .landing ∨ y.st = .landed)) ∨
-                (!cfg.oldMergedCancel ∧ y.ch = x.ch ∧ y.v = x.v ∧ (y.st.inLine ∨ y.st = .landed)) then
-              { s with late := s.late ++ [⟨m, e⟩], db := setD s m e (some { x with st := .canceled }) }
-            else { s with db := setD s m e (some { x with st := .canceled }) }
-          | none => { s with db := setD s m e (some { x with st := .canceled }) }
-        | _ => s
-      else s
-    | _, _ => s
-  -- `cancel_superseded` for one row, after the sync's `hello`
-  | .cancelSup m e =>
-    if e ∈ s.sup m then
-      match findR s.tab ⟨m, e⟩ with
-      | some y =>
-        if y.st ≠ .gone then
-          { s with ep := bump s m, tab := cancelE s.tab ⟨m, e⟩, sup := upd s.sup m ((s.sup m).erase e),
-                   late := if y.st = .landing ∨ y.st = .landed then s.late ++ [⟨m, e⟩] else s.late }
-        else if graceOver cfg s ⟨m, e⟩ then
-          { s with ep := bump s m, sup := upd s.sup m ((s.sup m).erase e) }
-        else { s with ep := bump s m }
+      match active cfg s.tab ⟨m, e⟩ with
+      | some y => if l.st ≠ .waiting ∨ s.want m e = true then cancelA s m e y got else s
       | none =>
-        if graceOver cfg s ⟨m, e⟩ then
-          { s with ep := bump s m, sup := upd s.sup m ((s.sup m).erase e) }
-        else { s with ep := bump s m }
-    else s
-  | .fetchMain m =>
-    { s with smain := upd s.smain m s.main,
-             seen := upd s.seen m (noteSeen cfg (s.lmain m) (s.seen m) (s.smain m) s.main) }
+        if s.want m e then
+          if l.st ≠ .waiting then { s with want := setW s m e false }
+          else match entryOf cfg s.tab s.answers ⟨m, e⟩ with
+            | none => if got then { s with want := setW s m e false, lq := cancelL s m e } else s
+            | some y => cancelA s m e y got
+        else s
+    | none => s
+  | .phB m e got =>
+    match s.lq m e with
+    | some l =>
+      if l.st = .waiting ∧ active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none
+          ∧ !landedIn s.main l.v then
+        if s.want m e then { s with want := setW s m e false, lq := cancelL s m e }
+        else
+          { s with tab := (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).1,
+                   answers := (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).2.2,
+                   den := match (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).2.1 with
+                     | .older => if got then setN s m e (some .older) else s.den
+                     | .entry _ => s.den }
+      else s
+    | none => s
+  | .phC m e =>
+    match s.lq m e with
+    | some l =>
+      if l.st ≠ .waiting then { s with den := setN s m e none }
+      else match entryOf cfg s.tab s.answers ⟨m, e⟩ with
+        | none => s
+        | some y =>
+          if (⟨m, e⟩ : Rid) ∈ y.wd ∨ y.st = .gone ∨ y.st = .canceled then { s with lq := cancelL s m e }
+          else if y.st = .rejected then { s with den := setN s m e (some .rejected) }
+          else if y.st = .noop then { s with den := setN s m e (some .noop) }
+          else if y.st = .landed ∧ !landedIn s.main y.v ∧ sub (s.smain m) (s.lmain m) then
+            { s with den := setN s m e (some .reverted) }
+          else s
+    | none => s
+  | .sendLate m e =>
+    match s.lq m e with
+    | some l =>
+      if l.st = .waiting ∧ active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none
+          ∧ !landedIn s.main l.v ∧ s.want m e = false then
+        { s with fly := s.fly ++ [⟨m, s.ep m, false, .enq ⟨m, e⟩ l.ch l.v⟩] }
+      else s
+    | none => s
+  | .reportAlarms m => { s with fly := s.fly ++ [⟨m, s.ep m, false, .alarms (s.rew m)⟩] }
+  -- `up::fetch_main`: the `rewound` alarm when the new server main dropped what the old ref had
+  -- and the local main carries it; written before the ref moves (`refFirst`: after); `crash`:
+  -- the service is killed between the two writes
+  | .fetchMain m crash =>
+    let al := !sub (s.smain m) s.main && carries (s.lmain m) (s.smain m) s.main
+    let rew1 := upd s.rew m (s.rew m || al)
+    if cfg.refFirst then
+      if crash then { s with smain := upd s.smain m s.main }
+      else { s with smain := upd s.smain m s.main, rew := rew1 }
+    else
+      if crash then { s with rew := rew1 }
+      else { s with smain := upd s.smain m s.main, rew := rew1 }
   | .follow m =>
     if sub (s.lmain m) (s.smain m) then
       { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)) }
     else s
+  -- `up::main`: nothing to push clears the `rewound` alarm; with it on nothing is sent
   | .pushMain m got =>
-    if sub (s.lmain m) (s.smain m) ∨ carries (s.lmain m) (s.seen m) (s.smain m) then s
+    if sub (s.lmain m) (s.smain m) then { s with rew := upd s.rew m false }
+    else if s.rew m then s
     else
-      let seen1 := if cfg.oldSeen then upd s.seen m (s.smain m) else s.seen
       let new := (s.lmain m).filter (· ∉ s.main)
-      if (!cfg.noBase && !sub (s.smain m) s.main) || (!cfg.noTips && new.any (· ∈ s.dropped))
-          || new.any Commit.isLand then { s with seen := seen1 }
+      if (!cfg.noBase && !sub (s.smain m) s.main) || (!cfg.noTips && new.any (· ∈ s.dropped)) then
+        { s with apart := upd s.apart m true, rew := if got then upd s.rew m true else s.rew }
+      else if new.any Commit.isLand then { s with apart := upd s.apart m true }
       else if got then
         { s with main := s.main ++ new, smain := upd s.smain m (s.main ++ new),
-                 seen := upd seen1 m (s.main ++ new) }
-      else { s with main := s.main ++ new, seen := seen1 }
+                 apart := upd s.apart m false }
+      else { s with main := s.main ++ new, apart := upd s.apart m false }
   | .fetchMail m k => { s with mail := upd s.mail m ((s.mail m).fetch k) }
   | .exec m k => { s with mail := upd s.mail m ((s.mail m).exec k) }
   | .finish m k => { s with mail := upd s.mail m ((s.mail m).finish k) }
-  | .report m k => { s with mail := upd s.mail m ((s.mail m).report k) }
+  | .report m k got => { s with mail := upd s.mail m ((s.mail m).report k got) }
   | .crash m => { s with mail := upd s.mail m (s.mail m).crash }
-  | .lose m e all =>
+  | .lose m e w d =>
     if cfg.dbLoss then
-      match s.db m e with
-      | some x =>
-        if all then { s with db := setD s m e none, sup := upd s.sup m ((s.sup m).erase e) }
-        else match x.st with
-          | .sending => { s with db := setD s m e (some { x with st := .new }) }
-          | .sent _ => { s with db := setD s m e (some { x with st := .sending }) }
-          | _ => s
-      | none => s
+      { s with want := if w then setW s m e false else s.want,
+               den := if d then setN s m e none else s.den }
     else s
-  | .recover m e =>
-    match s.lq m e, s.db m e with
-    | some l, none =>
-      if l.st = .waiting then { s with db := setD s m e (some ⟨l.ch, l.v, .sending⟩) } else s
-    | _, _ => s
   | .loseMail m k =>
     if cfg.dbLoss then { s with mail := upd s.mail m ((s.mail m).lose k) } else s
 
@@ -498,7 +432,8 @@ inductive Reach (cfg : Cfg) : St → Prop
   | step {s : St} (a : Act) : Reach cfg s → Reach cfg (step cfg s a)
 
 theorem Reach.run {cfg : Cfg} {s : St} (h : Reach cfg s) :
-    ∀ as : List Act, Reach cfg (run cfg s as)
+    ∀ as : List Act, Reach cfg (run cfg s as) :=
+  fun as => match as with
   | [] => h
   | a :: as => Reach.run (Reach.step a h) as
 

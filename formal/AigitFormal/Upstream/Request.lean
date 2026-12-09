@@ -1,41 +1,24 @@
 import AigitFormal.Upstream.Landed
-import AigitFormal.Upstream.Tab
 
 /-!
-# (d) A landing request is recognized by its exact request id
+# (d) The local queue keeps every request
 
-The local center asks `aigit-upstream` before it lands (`pre-land`): the plugin writes a
-`state.db` row `new` for the entry and answers that it waits. The service sends each row that
-is `new` or `sending` (`up/requests/mod.rs` `send_landing`): it first asks the server's `show`
-of the change; the version landed and was not taken back (`settling`), or the change's last
-request has this request's exact id, or (a row that is `sending`) an entry anywhere in the
-server's queue has it: the row takes that entry (`sent`). Otherwise it writes `sending` and
-calls `enqueue`; the answer may be lost, leaving it `sending`. The core keeps each entry's
-request id for good (`queue.request_id`), so nothing here depends on its 7-day request cache.
-The results (`up/requests/settle.rs` `check_requests`) are read back by the entry's number.
+The local center's queue entries are the requests: `aigit-upstream` keeps no row of its own per
+request (upreq), it reconciles against the local queue each time. So nothing must take an entry
+away or change what it asks for:
 
-These hold with `Cfg.oldAsk` off (the plugin before upfix4 took the change's last request of
-the same version as this one, `Counter.lean` `s1_old_takes_rejected`), and need nothing else:
-
-* `request_kept`: nothing (a crash of the service, `state.db` losing writes included) removes
-  a local queue entry or changes its change or version.
-* `request_reaches`: a row that is `new` or `sending`, sent while its entry waits, with the
-  answer received, ends up `sent` to a server entry of the same change and version that this
-  request was put into (its own, or the one of the same version already in line), `settling`
-  because the version landed on the server, or `denied` because a newer version is in line.
-* `rejected_by_server`: a row turned down as rejected (`denied` or `told`) is so because the
-  server rejected an entry of the same change and version this request was put into.
+* `request_kept`: nothing (a crash of the service, `state.db` losing writes, any cancel or
+  reconciling step included) removes a local queue entry or changes its change or version; only
+  its state changes.
 -/
 
 set_option linter.unusedSimpArgs false
 
 namespace Upstream
 
-/-- Local facts with no premise: entries are numbered below `next`; a `state.db` row is for a
-local entry of the same change and version. -/
+/-- Local facts with no premise: entries are numbered below `next`. -/
 structure InvB (s : St) : Prop where
   bound : ∀ m e x, s.lq m e = some x → e < s.next m
-  row   : ∀ m e x, s.db m e = some x → ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v
 
 theorem recon_some {h : List Commit} {q : Nat → Option LEnt} {e : Nat} {y : LEnt}
     (hr : recon h q e = some y) : ∃ x, q e = some x ∧ y.ch = x.ch ∧ y.v = x.v := by
@@ -111,6 +94,19 @@ theorem keepQ_new {s s' : St} {m : Nat} (hb : ∀ m e x, s.lq m e = some x → e
         rw [h2]; simp only [upd_apply]; dsimp only at h'; split <;> (try subst_vars) <;> omega
   · rw [h2]; simp only [upd_apply]; split <;> (try subst_vars) <;> omega
 
+theorem keepQ_cancelL {s s' : St} {m e : Nat} (h1 : s'.lq = cancelL s m e) (h2 : s'.next = s.next) :
+    KeepQ s s' := by
+  unfold cancelL at h1
+  split at h1
+  · next l hl => exact keepQ_setL hl .canceled h1 h2
+  · exact keepQ_same h1 h2
+
+theorem cancelA_keepQ (s : St) (m e : Nat) (y : SEnt) (got : Bool) : KeepQ s (cancelA s m e y got) := by
+  obtain ⟨_, lq, _, _, h, -, hlq, -⟩ := cancelA_shape s m e y got
+  rw [h]; rcases hlq with rfl | rfl
+  · exact keepQ_same rfl rfl
+  · exact keepQ_cancelL rfl rfl
+
 theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e < s.next m)
     (a : Act) : KeepQ s (step cfg s a) := by
   cases a with
@@ -118,13 +114,32 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
     simp only [step]; split
     · exact keepQ_new hb (q := s.lq) ⟨ch, v, .waiting⟩ rfl rfl (keepQ_same rfl rfl)
     · exact keepQ_same rfl rfl
-  | replace m e v =>
+  | replace m e v reach got =>
     simp only [step]; split
     · next l hl =>
       split
-      · exact keepQ_new hb _ rfl rfl (keepQ_setL hl .canceled rfl rfl)
+      · split
+        · next s1 h =>
+          obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+          rw [h] at hs1; subst hs1
+          refine keepQ_new hb (q := lq) _ rfl rfl ?_
+          rcases hlq with rfl | rfl
+          · exact keepQ_same rfl rfl
+          · exact keepQ_cancelL rfl rfl
+        · next s1 h =>
+          obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+          rw [h] at hs1; simp only at hs1; rw [hs1]
+          rcases hlq with rfl | rfl
+          · exact keepQ_same rfl rfl
+          · exact keepQ_cancelL rfl rfl
       · exact keepQ_same rfl rfl
     · exact keepQ_same rfl rfl
+  | askCancel m e reach got =>
+    obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+    simp only [step]; rw [hs1]
+    rcases hlq with rfl | rfl
+    · exact keepQ_same rfl rfl
+    · exact keepQ_cancelL rfl rfl
   | forge m n v =>
     simp only [step]; split
     · exact keepQ_recon _ rfl rfl
@@ -140,47 +155,19 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
       first
       | exact keepQ_same rfl rfl
       | exact keepQ_setL (by assumption) _ rfl rfl
-
-theorem fromSetD {s : St} {m e m' e' : Nat} {o : Option Row} {x : Row}
-    (hrow : ∀ m e x, s.db m e = some x → ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v)
-    (hx : setD s m e o m' e' = some x)
-    (ho : ∀ y, o = some y → ∃ l, s.lq m e = some l ∧ l.ch = y.ch ∧ l.v = y.v) :
-    ∃ l, s.lq m' e' = some l ∧ l.ch = x.ch ∧ l.v = x.v := by
-  rw [setD_apply] at hx; split at hx
-  · next he => obtain ⟨rfl, rfl⟩ := he; exact ho x hx
-  · exact hrow _ _ _ hx
-
-/-- After any action, a `state.db` row is for an entry the local queue had before. -/
-theorem row_old {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) {m e : Nat} {x : Row}
-    (hx : (step cfg s a).db m e = some x) : ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v := by
-  have same := fun {m e : Nat} {x : Row} (h : s.db m e = some x) => hs.row m e x h
-  have rowOf : ∀ {m e : Nat} {x : Row} (st : DSt), s.db m e = some x → ∀ y,
-      some ({ x with st := st } : Row) = some y → ∃ l, s.lq m e = some l ∧ l.ch = y.ch ∧ l.v = y.v := by
-    intro m e x st hx y hy; cases hy
-    obtain ⟨l, hl, h1, h2⟩ := hs.row _ _ _ hx; exact ⟨l, hl, h1, h2⟩
-  have fromL : ∀ {m e : Nat} {l : LEnt} (st : DSt), s.lq m e = some l → ∀ y,
-      some (⟨l.ch, l.v, st⟩ : Row) = some y → ∃ l', s.lq m e = some l' ∧ l'.ch = y.ch ∧ l'.v = y.v := by
-    intro m e l st hl y hy; cases hy; exact ⟨l, hl, rfl, rfl⟩
-  cases a <;> simp only [step] at hx <;> (repeat' split at hx) <;>
-    first
-    | exact same hx
-    | exact fromSetD hs.row hx (rowOf _ (by assumption))
-    | exact fromSetD hs.row hx (fromL _ (by assumption))
-    | exact fromSetD hs.row hx (fun _ h => by cases h)
+      | exact keepQ_cancelL rfl rfl
+      | exact cancelA_keepQ _ _ _ _ _
 
 theorem invB_step {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) : InvB (step cfg s a) := by
   have hq := keepQ_step (cfg := cfg) hs.bound a
-  refine ⟨fun m e y hy => ?_, fun m e x hx => ?_⟩
-  · rcases hq.2.1 m e y hy with ⟨x, hx, _⟩ | ⟨_, h⟩
-    · exact Nat.lt_of_lt_of_le (hs.bound _ _ _ hx) (hq.2.2 m)
-    · exact h
-  · obtain ⟨l, hl, h1, h2⟩ := row_old hs a hx
-    obtain ⟨y, hy, h3, h4⟩ := hq.1 _ _ _ hl
-    exact ⟨y, hy, h3.trans h1, h4.trans h2⟩
+  refine ⟨fun m e y hy => ?_⟩
+  rcases hq.2.1 m e y hy with ⟨x, hx, _⟩ | ⟨_, h⟩
+  · exact Nat.lt_of_lt_of_le (hs.bound _ _ _ hx) (hq.2.2 m)
+  · exact h
 
 theorem invB_reach {cfg : Cfg} {s : St} (h : Reach cfg s) : InvB s := by
   induction h with
-  | init => constructor <;> simp [St.init]
+  | init => constructor; simp [St.init]
   | step a _ ih => exact invB_step ih a
 
 theorem request_kept {cfg : Cfg} {s : St} (hr : Reach cfg s) (a : Act) {m e : Nat} {x : LEnt}
