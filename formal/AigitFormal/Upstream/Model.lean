@@ -101,9 +101,10 @@ withdrawn (a replaced entry is `gone` here). -/
 def active (cfg : Cfg) (tab : List SEnt) (r : Rid) : Option SEnt :=
   tab.find? fun y => holds cfg r y && y.st.inLine && !y.wd.contains r
 
-/-- The server's answer to `enqueue`. -/
+/-- The server's answer to `enqueue`: an entry, refused as older, or refused because the request
+was withdrawn before it got an entry (`withdrawn`, upfence). -/
 inductive Ans where
-  | entry (i : Rid) | older
+  | entry (i : Rid) | older | withdrawn
 
 /-- The core's `enqueue` on the server's queue table (`queue/ops.rs` `commit_enqueue`): the
 same version in line is that request (it is added to the requesters); a version older than one
@@ -118,16 +119,18 @@ def enq (tab : List SEnt) (r : Rid) (ch v : Nat) : List SEnt × Ans :=
             ++ [⟨r, ch, v, .queued, [r], []⟩], .entry r)
 
 /-- `enqueue` with the request's id (`request/mod.rs`): a request that got an entry before is
-given it again and nothing changes; otherwise `enq`, and an entry answer is recorded (a refusal
-is an error, not recorded). -/
-def enqR (cfg : Cfg) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
-    List SEnt × Ans × List (Rid × Rid) :=
+given it again and nothing changes; one in `withdrawn_requests` (`wdn`) is refused
+(`asked::lookup`, upfence); otherwise `enq`, and an entry answer is recorded (a refusal is an
+error, not recorded). -/
+def enqR (cfg : Cfg) (wdn : List Rid) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid)
+    (ch v : Nat) : List SEnt × Ans × List (Rid × Rid) :=
   match entryOf cfg tab rec r with
   | some y => (tab, .entry y.rid, rec)
   | none =>
-    match enq tab r ch v with
+    if r ∈ wdn then (tab, .withdrawn, rec)
+    else match enq tab r ch v with
     | (t, .entry i) => (t, .entry i, rec ++ [(r, i)])
-    | (t, .older) => (t, .older, rec)
+    | (t, _) => (t, .older, rec)
 
 /-- The server moves its entry `r` that is in line to `st`. -/
 def mark (tab : List SEnt) (r : Rid) (st : SSt) : List SEnt :=
@@ -165,6 +168,12 @@ def cancelNet (cfg : Cfg) (s : St) (r : Rid) : List SEnt × Bool :=
     | .done t => (t, false)
     | .late => (s.tab, true)
 
+/-- `withdrawn_requests` after canceling request `r` by its id (`cancel` with only
+`if_request`): the core records an id that never got an entry (`mark_withdrawn_unqueued`);
+`Cfg.noFence` puts back recording nothing. -/
+def cancelW (cfg : Cfg) (s : St) (r : Rid) : List Rid :=
+  if !cfg.noFence && (entryOf cfg s.tab s.answers r).isNone then s.wdn ++ [r] else s.wdn
+
 def setL (s : St) (m e : Nat) (x : Option LEnt) : Nat → Nat → Option LEnt :=
   upd s.lq m (upd (s.lq m) e x)
 
@@ -182,43 +191,81 @@ def cancelL (s : St) (m e : Nat) : Nat → Nat → Option LEnt :=
   | some l => setL s m e (some { l with st := .canceled })
   | none => s.lq
 
+/-- The server part of `pre-land` with `stage: "cancel"` once it holds `pass.lock`: offline or
+busy (`reach` false) it notes `want_cancel` and answers pending; otherwise `hello` and `cancel`
+with only `if_request` (`confirm_cancel_on_link`), and whether it allowed the cancel. -/
+def cancelSrv (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) : St × Bool :=
+  if !reach then ({ s with want := setW s m e true }, false)
+  else if !got then
+    ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, wdn := cancelW cfg s ⟨m, e⟩,
+              want := setW s m e true }, false)
+  else if (cancelNet cfg s ⟨m, e⟩).2 then
+    ({ s with ep := bump s m, late := s.late ++ [⟨m, e⟩], want := setW s m e false }, false)
+  else
+    ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, wdn := cancelW cfg s ⟨m, e⟩,
+              lq := cancelL s m e, want := setW s m e false }, true)
+
 /-- `pre-land` with `stage: "cancel"` (`land.rs` `pre_land_cancel`), and whether it allowed the
-cancel. -/
+cancel: with a denial (`denial_for`) at once, else `cancelSrv`. -/
 def cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) : St × Bool :=
   match s.lq m e with
   | some l =>
     if l.st = .waiting then
       if (s.den m e).isSome then ({ s with lq := cancelL s m e }, true)
-      else if !reach then ({ s with want := setW s m e true }, false)
-      else if !got then
-        ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, want := setW s m e true }, false)
-      else if (cancelNet cfg s ⟨m, e⟩).2 then
-        ({ s with ep := bump s m, late := s.late ++ [⟨m, e⟩], want := setW s m e false }, false)
-      else
-        ({ s with ep := bump s m, tab := (cancelNet cfg s ⟨m, e⟩).1, lq := cancelL s m e,
-                  want := setW s m e false }, true)
+      else cancelSrv cfg s m e reach got
     else (s, false)
   | none => (s, false)
 
+/-- The sync ends local entry `e` once the server confirmed it is withdrawn (or replaced): a
+process started with `AIGIT_UPSTREAM_ALLOW_CANCEL` cancels it (`cancel_local_entry`); with
+`Cfg.denyCancel` (upreq2) the denial `canceled` is written first, and the local cancel through
+the local link is the next `pre-land` (`askCancel` allows on the denial; `preLand` denies). -/
+def endL (cfg : Cfg) (s : St) (m e : Nat) : St :=
+  if cfg.denyCancel then { s with den := setN s m e (some .canceled) }
+  else { s with lq := cancelL s m e }
+
 /-- The rest of an asynchronous cancel once the server answered (`apply_async_cancel`): done →
-the local entry, if it still waits, is canceled; too late → a `cancel_late` alarm. Either way
-`want_cancel` is cleared. -/
-def cancelDone (s : St) (m e : Nat) (t : List SEnt) (late : Bool) : St :=
+the local entry, if it still waits, is ended (`endL`); too late → a `cancel_late` alarm. Either
+way `want_cancel` is cleared. -/
+def cancelDone (cfg : Cfg) (s : St) (m e : Nat) (t : List SEnt) (late : Bool) : St :=
   if late then { s with late := s.late ++ [⟨m, e⟩], want := setW s m e false }
-  else { s with tab := t, want := setW s m e false,
-                lq := match s.lq m e with
-                  | some l => if l.st = .waiting then cancelL s m e else s.lq
-                  | none => s.lq }
+  else
+    match s.lq m e with
+    | some l =>
+      if l.st = .waiting then endL cfg { s with tab := t, want := setW s m e false } m e
+      else { s with tab := t, want := setW s m e false }
+    | none => { s with tab := t, want := setW s m e false }
 
 /-- A cancel on the server for request `⟨m, e⟩` of entry `y`, answer received or not. -/
-def cancelA (s : St) (m e : Nat) (y : SEnt) (got : Bool) : St :=
+def cancelA (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) : St :=
   match withdraw s.tab y ⟨m, e⟩ with
-  | .done t => if got then cancelDone s m e t false else { s with tab := t }
-  | .late => if got then cancelDone s m e s.tab true else s
+  | .done t => if got then cancelDone cfg s m e t false else { s with tab := t }
+  | .late => if got then cancelDone cfg s m e s.tab true else s
 
 def Fly.isFor (f : Fly) (r : Rid) : Bool :=
   match f.w with
   | .enq r' _ _ => r' == r
+  | .alarms _ => false
+
+/-- The server's session check refuses write `f` (`Server::check_session`): no session record
+(`ep` 0: before any `hello`, or `server.db` lost), or an older session (`Cfg.sessNe`: any other
+one). `Cfg.noSession` checks nothing. -/
+def refused (cfg : Cfg) (s : St) (f : Fly) : Bool :=
+  !cfg.noSession && (s.ep f.m == 0 || if cfg.sessNe then f.ep != s.ep f.m else f.ep < s.ep f.m)
+
+/-- The server writes write `k` (`f`, past the session check) and it is off the wire. -/
+def commitF (cfg : Cfg) (s : St) (k : Nat) (f : Fly) : St :=
+  match f.w with
+  | .enq r ch v =>
+    { s with tab := (enqR cfg s.wdn s.answers s.tab r ch v).1,
+             answers := (enqR cfg s.wdn s.answers s.tab r ch v).2.2, fly := s.fly.eraseIdx k }
+  | .alarms on =>
+    if on then { s with capart := upd s.capart f.m true, fly := s.fly.eraseIdx k }
+    else { s with capart := upd s.capart f.m false, apart := upd s.apart f.m false,
+                  fly := s.fly.eraseIdx k }
+
+def Wr.isEnq : Wr → Bool
+  | .enq _ _ _ => true
   | .alarms _ => false
 
 def step (cfg : Cfg) (s : St) : Act → St
@@ -261,27 +308,33 @@ def step (cfg : Cfg) (s : St) : Act → St
   -- premise: a write in flight is written (or refused) long before its answer record expires
   | .expire r =>
     if s.fly.any (·.isFor r) then s else { s with answers := s.answers.filter (·.1 ≠ r) }
+  -- with the write lock (upfence) the check and the write are one step: a `hello` of the machine
+  -- waits for the lock; `Cfg.noLock` puts back the two steps
   | .checkFly k =>
     match s.fly[k]? with
     | some f =>
       if f.ok then s
-      else if !cfg.noSession && f.ep < s.ep f.m then { s with fly := s.fly.eraseIdx k }
-      else { s with fly := s.fly.set k { f with ok := true } }
+      else if refused cfg s f then { s with fly := s.fly.eraseIdx k }
+      else if cfg.noLock then { s with fly := s.fly.set k { f with ok := true } }
+      else commitF cfg s k f
     | none => s
   | .commitFly k =>
     match s.fly[k]? with
+    | some f => if f.ok then commitF cfg s k f else s
+    | none => s
+  -- `serve` killed while it holds the lock for `enqueue` `k`, past the check: the lock is gone,
+  -- the child still writes the line (`commitFly`, any time later)
+  | .killServe k =>
+    match s.fly[k]? with
     | some f =>
-      if f.ok then
-        match f.w with
-        | .enq r ch v =>
-          { s with tab := (enqR cfg s.answers s.tab r ch v).1,
-                   answers := (enqR cfg s.answers s.tab r ch v).2.2, fly := s.fly.eraseIdx k }
-        | .alarms on =>
-          if on then { s with capart := upd s.capart f.m true, fly := s.fly.eraseIdx k }
-          else { s with capart := upd s.capart f.m false, apart := upd s.apart f.m false,
-                        fly := s.fly.eraseIdx k }
+      if cfg.kill ∧ !cfg.noLock ∧ !f.ok ∧ f.w.isEnq ∧ !refused cfg s f then
+        { s with fly := s.fly.set k { f with ok := true } }
       else s
     | none => s
+  -- `server.db` deleted or lost: no session record, no alarms; the next `hello` starts at 1
+  | .srvLoss =>
+    if cfg.srvLoss then { s with ep := fun _ => 0, apart := fun _ => false, capart := fun _ => false }
+    else s
   | .request m ch v =>
     if free s m ch && !landedIn (s.lmain m) v then
       { s with lq := setL s m (s.next m) (some ⟨ch, v, .waiting⟩), next := upd s.next m (s.next m + 1) }
@@ -329,6 +382,10 @@ def step (cfg : Cfg) (s : St) : Act → St
       else s
     | none => s
   | .askCancel m e reach got => (cancelAsk cfg s m e reach got).1
+  | .askRace m e got =>
+    match s.lq m e with
+    | some l => if l.st = .waiting then (cancelSrv cfg s m e true got).1 else s
+    | none => s
   | .hello m =>
     { s with ep := bump s m, capart := upd s.capart m (s.rew m),
              apart := if s.rew m then s.apart else upd s.apart m false }
@@ -336,29 +393,37 @@ def step (cfg : Cfg) (s : St) : Act → St
     match s.lq m e with
     | some l =>
       match active cfg s.tab ⟨m, e⟩ with
-      | some y => if l.st ≠ .waiting ∨ s.want m e = true then cancelA s m e y got else s
+      | some y => if l.st ≠ .waiting ∨ s.want m e = true then cancelA cfg s m e y got else s
       | none =>
         if s.want m e then
           if l.st ≠ .waiting then { s with want := setW s m e false }
           else match entryOf cfg s.tab s.answers ⟨m, e⟩ with
-            | none => if got then { s with want := setW s m e false, lq := cancelL s m e } else s
-            | some y => cancelA s m e y got
+            | none =>
+              if got then endL cfg { s with want := setW s m e false, wdn := cancelW cfg s ⟨m, e⟩ } m e
+              else { s with wdn := cancelW cfg s ⟨m, e⟩ }
+            | some y => cancelA cfg s m e y got
         else s
     | none => s
+  -- every sync starts with a `hello` (`ep` bumped here): a write of an earlier session still on
+  -- its way is stale. With a denial (`denial_for`) it sends nothing (`Cfg.resendDenied`: before
+  -- upfence it did); `withdrawn` ends the local entry (`send_one`); a cancel wanted is done
+  -- locally (`still_waiting_and_unwanted`)
   | .phB m e got =>
     match s.lq m e with
     | some l =>
       if l.st = .waiting ∧ active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none
-          ∧ !landedIn s.main l.v then
-        if s.want m e then { s with want := setW s m e false, lq := cancelL s m e }
+          ∧ !landedIn s.main l.v ∧ (cfg.resendDenied ∨ s.den m e = none) then
+        if s.want m e then { s with ep := bump s m, want := setW s m e false, lq := cancelL s m e }
         else
-          { s with tab := (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).1,
-                   answers := (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).2.2,
-                   den := match (enqR cfg s.answers s.tab ⟨m, e⟩ l.ch l.v).2.1 with
-                     | .older => if got then setN s m e (some .older) else s.den
-                     | .entry _ => s.den }
-      else s
-    | none => s
+          match enqR cfg s.wdn s.answers s.tab ⟨m, e⟩ l.ch l.v with
+          | (t, .entry _, rec) => { s with ep := bump s m, tab := t, answers := rec }
+          | (_, .older, _) =>
+            { s with ep := bump s m, den := if got then setN s m e (some .older) else s.den }
+          | (_, .withdrawn, _) =>
+            if got then endL cfg { s with ep := bump s m, want := setW s m e false } m e
+            else { s with ep := bump s m }
+      else { s with ep := bump s m }
+    | none => { s with ep := bump s m }
   | .phC m e =>
     match s.lq m e with
     | some l =>
@@ -366,7 +431,7 @@ def step (cfg : Cfg) (s : St) : Act → St
       else match entryOf cfg s.tab s.answers ⟨m, e⟩ with
         | none => s
         | some y =>
-          if (⟨m, e⟩ : Rid) ∈ y.wd ∨ y.st = .gone ∨ y.st = .canceled then { s with lq := cancelL s m e }
+          if (⟨m, e⟩ : Rid) ∈ y.wd ∨ y.st = .gone ∨ y.st = .canceled then endL cfg s m e
           else if y.st = .rejected then { s with den := setN s m e (some .rejected) }
           else if y.st = .noop then { s with den := setN s m e (some .noop) }
           else if y.st = .landed ∧ !landedIn s.main y.v ∧ sub (s.smain m) (s.lmain m) then
@@ -377,7 +442,7 @@ def step (cfg : Cfg) (s : St) : Act → St
     match s.lq m e with
     | some l =>
       if l.st = .waiting ∧ active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none
-          ∧ !landedIn s.main l.v ∧ s.want m e = false then
+          ∧ !landedIn s.main l.v ∧ s.want m e = false ∧ (cfg.resendDenied ∨ s.den m e = none) then
         { s with fly := s.fly ++ [⟨m, s.ep m, false, .enq ⟨m, e⟩ l.ch l.v⟩] }
       else s
     | none => s
@@ -398,19 +463,21 @@ def step (cfg : Cfg) (s : St) : Act → St
     if sub (s.lmain m) (s.smain m) then
       { s with lmain := upd s.lmain m (s.smain m), lq := upd s.lq m (recon (s.smain m) (s.lq m)) }
     else s
-  -- `up::main`: nothing to push clears the `rewound` alarm; with it on nothing is sent
+  -- `up::main`: nothing to push clears the `rewound` alarm; with it on nothing is sent; `main_in`
+  -- is sent in a sync, after its `hello` (`ep` bumped)
   | .pushMain m got =>
     if sub (s.lmain m) (s.smain m) then { s with rew := upd s.rew m false }
     else if s.rew m then s
     else
       let new := (s.lmain m).filter (· ∉ s.main)
       if (!cfg.noBase && !sub (s.smain m) s.main) || (!cfg.noTips && new.any (· ∈ s.dropped)) then
-        { s with apart := upd s.apart m true, rew := if got then upd s.rew m true else s.rew }
-      else if new.any Commit.isLand then { s with apart := upd s.apart m true }
+        { s with ep := bump s m, apart := upd s.apart m true,
+                 rew := if got then upd s.rew m true else s.rew }
+      else if new.any Commit.isLand then { s with ep := bump s m, apart := upd s.apart m true }
       else if got then
-        { s with main := s.main ++ new, smain := upd s.smain m (s.main ++ new),
+        { s with ep := bump s m, main := s.main ++ new, smain := upd s.smain m (s.main ++ new),
                  apart := upd s.apart m false }
-      else { s with main := s.main ++ new, apart := upd s.apart m false }
+      else { s with ep := bump s m, main := s.main ++ new, apart := upd s.apart m false }
   | .fetchMail m k => { s with mail := upd s.mail m ((s.mail m).fetch k) }
   | .exec m k => { s with mail := upd s.mail m ((s.mail m).exec k) }
   | .finish m k => { s with mail := upd s.mail m ((s.mail m).finish k) }

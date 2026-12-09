@@ -90,23 +90,24 @@ theorem cancel_ends_request {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (h
 `withdraw` of an entry the request got. -/
 theorem cancel_tab {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hs : InvW s) {m e : Nat}
     {a : Act} (ha : (∃ reach got, a = .askCancel m e reach got) ∨
-      (∃ v reach got, a = .replace m e v reach got) ∨ (∃ got, a = .phA m e got)) :
+      (∃ v reach got, a = .replace m e v reach got) ∨ (∃ got, a = .phA m e got) ∨
+      (∃ got, a = .askRace m e got)) :
     (step cfg s a).tab = s.tab ∨ (step cfg s a).tab = (cancelNet cfg s ⟨m, e⟩).1 ∨
       ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ withdraw s.tab y ⟨m, e⟩ = .done (step cfg s a).tab := by
   have ofAsk : ∀ reach got, (cancelAsk cfg s m e reach got).1.tab = s.tab ∨
       (cancelAsk cfg s m e reach got).1.tab = (cancelNet cfg s ⟨m, e⟩).1 := fun reach got => by
-    obtain ⟨_, _, _, _, _, h, ht, -⟩ := cancelAsk_shape cfg s m e reach got
+    obtain ⟨_, _, _, _, _, _, h, ht, -⟩ := cancelAsk_shape cfg s m e reach got
     rw [h]; exact ht
-  have ofA : ∀ y got, y ∈ s.tab → (⟨m, e⟩ : Rid) ∈ y.who → (cancelA s m e y got).tab = s.tab ∨
-      (cancelA s m e y got).tab = (cancelNet cfg s ⟨m, e⟩).1 ∨
+  have ofA : ∀ y got, y ∈ s.tab → (⟨m, e⟩ : Rid) ∈ y.who → (cancelA cfg s m e y got).tab = s.tab ∨
+      (cancelA cfg s m e y got).tab = (cancelNet cfg s ⟨m, e⟩).1 ∨
       ∃ y' ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y'.who ∧
-        withdraw s.tab y' ⟨m, e⟩ = .done (cancelA s m e y got).tab := by
+        withdraw s.tab y' ⟨m, e⟩ = .done (cancelA cfg s m e y got).tab := by
     intro y got hy hr
-    obtain ⟨_, _, _, _, h, ht, -⟩ := cancelA_shape s m e y got
+    obtain ⟨_, _, _, _, _, h, ht, -⟩ := cancelA_shape cfg s m e y got
     rw [h]; rcases ht with ht | ⟨t, ht, rfl⟩
     · exact Or.inl ht
     · exact Or.inr (Or.inr ⟨y, hy, hr, ht⟩)
-  rcases ha with ⟨reach, got, rfl⟩ | ⟨v, reach, got, rfl⟩ | ⟨got, rfl⟩
+  rcases ha with ⟨reach, got, rfl⟩ | ⟨v, reach, got, rfl⟩ | ⟨got, rfl⟩ | ⟨got, rfl⟩
   · rcases ofAsk reach got with h | h
     · exact Or.inl h
     · exact Or.inr (Or.inl h)
@@ -136,18 +137,23 @@ theorem cancel_tab {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hs : InvW 
         · split
           · exact Or.inl rfl
           · split
-            · split <;> exact Or.inl rfl
+            · split <;> simp
             · next y hy =>
               obtain ⟨hym, hry⟩ := entryOf_who hf hs hy
               exact ofA y got hym hry
         · exact Or.inl rfl
     · exact Or.inl rfl
+  · obtain ⟨_, _, _, _, _, _, h, ht, -⟩ := askRace_shape cfg s m e got
+    rw [h]; rcases ht with ht | ht
+    · exact Or.inl ht
+    · exact Or.inr (Or.inl ht)
 
 /-- Every client step that cancels request `r = ⟨m, e⟩` leaves each other requester that had
 not withdrawn on its entry, in the same state. -/
 theorem cancel_keeps_others {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hr : Reach cfg s)
     {m e : Nat} {a : Act} (ha : (∃ reach got, a = .askCancel m e reach got) ∨
-      (∃ v reach got, a = .replace m e v reach got) ∨ (∃ got, a = .phA m e got))
+      (∃ v reach got, a = .replace m e v reach got) ∨ (∃ got, a = .phA m e got) ∨
+      (∃ got, a = .askRace m e got))
     {y : SEnt} (hy : y ∈ s.tab) {r' : Rid} (h1 : r' ∈ y.who) (h2 : r' ≠ ⟨m, e⟩)
     (h3 : r' ∉ y.wd) :
     ∃ z ∈ (step cfg s a).tab, z.rid = y.rid ∧ z.st = y.st ∧ r' ∈ z.who ∧ r' ∉ z.wd := by
@@ -170,6 +176,11 @@ before the `hello` still can). -/
 theorem stale_alarm_clear_refused {cfg : Cfg} (hn : cfg.noSession = false) (s : St) (k : Nat)
     {f : Fly} (hf : s.fly[k]? = some f) (hok : f.ok = false) (hep : f.ep < s.ep f.m) :
     (step cfg s (.checkFly k)).fly = s.fly.eraseIdx k := by
-  simp [step, hf, hok, hn, hep]
+  have : refused cfg s f = true := by
+    simp only [refused, hn, Bool.not_false, Bool.true_and, Bool.or_eq_true, beq_iff_eq]
+    right; split
+    · simp; omega
+    · simpa using hep
+  simp [step, hf, hok, this]
 
 end Upstream

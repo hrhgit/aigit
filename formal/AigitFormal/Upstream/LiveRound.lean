@@ -22,12 +22,26 @@ theorem final_cancel (hl : s.lq m e = some l) : Final { s with lq := cancelL s m
   show cancelL s m e m e = _
   unfold cancelL; rw [hl]; dsimp only; rw [setL_apply]; simp
 
+theorem final_endL_self (hl : s.lq m e = some l) (t : St) (ht : t.lq = s.lq) :
+    Final (endL cfg t m e) m e ∨ ((endL cfg t m e).lq m e = some l ∧
+      ((endL cfg t m e).den m e).isSome = true) := by
+  unfold endL; split
+  · right; exact ⟨by rw [ht]; exact hl, by simp [setN_apply]⟩
+  · left
+    have : t.lq m e = some l := by rw [ht]; exact hl
+    refine ⟨{ l with st := .canceled }, ?_, by simp⟩
+    show cancelL t m e m e = _
+    unfold cancelL; rw [this]; dsimp only; rw [setL_apply]; simp
+
 theorem cancelA_res (hl : s.lq m e = some l) (hw : l.st = .waiting) (y : SEnt) :
-    Final (cancelA s m e y true) m e ∨
-      ((cancelA s m e y true).lq m e = some l ∧ (cancelA s m e y true).want m e = false) := by
+    Final (cancelA cfg s m e y true) m e ∨
+      ((cancelA cfg s m e y true).lq m e = some l ∧ (cancelA cfg s m e y true).want m e = false) := by
   unfold cancelA; split
-  · left; unfold cancelDone; simp only [Bool.false_eq_true, ite_false, hl, hw, ite_true]
-    exact final_cancel hl
+  · unfold cancelDone; simp only [Bool.false_eq_true, ite_false, hl, hw, ite_true]
+    rcases final_endL_self (cfg := cfg) hl { s with tab := _, want := setW s m e false } rfl with
+      h | ⟨h, -⟩
+    · exact Or.inl h
+    · exact Or.inr ⟨h, by simp [setW, upd_apply]⟩
   · right; unfold cancelDone; simp only [ite_true]
     exact ⟨hl, by simp [setW, upd_apply]⟩
 
@@ -47,39 +61,89 @@ theorem phA_res (hl : s.lq m e = some l) (hw : l.st = .waiting) :
     · split
       · next hc => exact absurd hw hc
       · split
-        · left; simp only [ite_true]; exact final_cancel (s := { s with want := _ }) hl
+        · simp only [ite_true]
+          rcases final_endL_self (cfg := cfg) hl
+            { s with want := setW s m e false, wdn := cancelW cfg s ⟨m, e⟩ } rfl with h | ⟨h, -⟩
+          · exact Or.inl h
+          · exact Or.inr ⟨h, by simp [setW, upd_apply]⟩
         · exact cancelA_res hl hw _
     · next hwant => exact Or.inr ⟨hl, by simpa using hwant⟩
 
+/-- Phase B with a denial: the entry ends, or it still waits with a denial. -/
+theorem phB_den (hl : s.lq m e = some l) (hd : (s.den m e).isSome = true) :
+    Final (step cfg s (.phB m e true)) m e ∨
+      ((step cfg s (.phB m e true)).lq m e = some l ∧
+        ((step cfg s (.phB m e true)).den m e).isSome = true) := by
+  simp only [step, hl]
+  split
+  · split
+    · exact Or.inl (final_cancel (s := { s with ep := _ }) hl)
+    · split
+      · exact Or.inr ⟨hl, hd⟩
+      · exact Or.inr ⟨hl, by simp [setN_apply]⟩
+      · simp only [ite_true]
+        exact final_endL_self hl { s with ep := _, want := _ } rfl
+  · exact Or.inr ⟨hl, hd⟩
+
 /-- Phase B sends the request unless the server knows it or has its version: afterwards the
-version is on the server main, or the server finds an entry for the request, or a denial
-`older` is written. -/
+entry ended or waits with a denial (`withdrawn`, `older`), or the version is on the server
+main, or the server finds an entry for the request. -/
 theorem phB_res (hf : cfg.firstOnly = false) (hr : Reach cfg s) (hl : s.lq m e = some l)
-    (hw : l.st = .waiting) (hwant : s.want m e = false) :
-    (step cfg s (.phB m e true)).lq = s.lq ∧ (step cfg s (.phB m e true)).want = s.want ∧
-      SameMains s (step cfg s (.phB m e true)) ∧
-      (landedIn s.main l.v = true ∨
-        (∃ y, entryOf cfg (step cfg s (.phB m e true)).tab (step cfg s (.phB m e true)).answers
-          ⟨m, e⟩ = some y) ∨
-        (step cfg s (.phB m e true)).den m e = some .older) := by
+    (hw : l.st = .waiting) (hwant : s.want m e = false) (hd0 : s.den m e = none) :
+    SameMains s (step cfg s (.phB m e true)) ∧
+      (Final (step cfg s (.phB m e true)) m e ∨
+        ((step cfg s (.phB m e true)).lq m e = some l ∧
+          ((step cfg s (.phB m e true)).den m e).isSome = true) ∨
+        ((step cfg s (.phB m e true)).lq = s.lq ∧ (step cfg s (.phB m e true)).den = s.den ∧
+          (landedIn s.main l.v = true ∨
+            ∃ y, entryOf cfg (step cfg s (.phB m e true)).tab (step cfg s (.phB m e true)).answers
+              ⟨m, e⟩ = some y))) := by
   have hsm : SameMains s (step cfg s (.phB m e true)) := sameMains_step cfg s _ rfl
-  have hq : (step cfg s (.phB m e true)).lq = s.lq ∧ (step cfg s (.phB m e true)).want = s.want := by
-    simp only [step, hl]; (repeat' split) <;> simp_all
-  refine ⟨hq.1, hq.2, hsm, ?_⟩
+  refine ⟨hsm, ?_⟩
   by_cases hc : active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none ∧
       landedIn s.main l.v = false
   · obtain ⟨ha, hn, hm⟩ := hc
-    rcases request_reaches hf hr hl hw ha hn hm hwant with ⟨y, hy, -⟩ | ⟨hd, -⟩
-    · exact Or.inr (Or.inl ⟨y, hy⟩)
-    · exact Or.inr (Or.inr hd)
-  · have same : step cfg s (.phB m e true) = s := by
+    have hwd : (⟨m, e⟩ : Rid) ∈ s.wdn ∨ (⟨m, e⟩ : Rid) ∉ s.wdn := Classical.em _
+    rcases hq : enqR cfg s.wdn s.answers s.tab ⟨m, e⟩ l.ch l.v with ⟨t, a, rec⟩
+    cases a with
+    | entry i =>
+      have hst : step cfg s (.phB m e true) = { s with ep := bump s m, tab := t, answers := rec } := by
+        simp [step, hl, hw, ha, hn, hm, hd0, hwant, hq]
+      right; right
+      refine ⟨by rw [hst], by rw [hst], Or.inr ?_⟩
+      rcases request_reaches hf hr hl hw ha hn hm hwant hd0 (by
+        intro hw'
+        rcases enqR_spec cfg s.wdn s.answers s.tab ⟨m, e⟩ l.ch l.v with
+          ⟨y, hy, -⟩ | ⟨-, -, he⟩ | ⟨-, hn', -⟩
+        · rw [hy] at hn; cases hn
+        · rw [hq] at he; cases he
+        · exact hn' hw') with ⟨y, hy, -⟩ | ⟨hd, -⟩
+      · exact ⟨y, hy⟩
+      · rw [hst] at hd; simp [hd0] at hd
+    | older =>
+      have hst : step cfg s (.phB m e true) =
+          { s with ep := bump s m, den := setN s m e (some .older) } := by
+        simp [step, hl, hw, ha, hn, hm, hd0, hwant, hq]
+      right; left; rw [hst]; exact ⟨hl, by simp [setN_apply]⟩
+    | withdrawn =>
+      have hst : step cfg s (.phB m e true) =
+          endL cfg { s with ep := bump s m, want := setW s m e false } m e := by
+        simp [step, hl, hw, ha, hn, hm, hd0, hwant, hq]
+      rw [hst]
+      rcases final_endL_self (cfg := cfg) hl { s with ep := bump s m, want := setW s m e false } rfl with
+        h | h
+      · exact Or.inl h
+      · exact Or.inr (Or.inl h)
+  · have same : step cfg s (.phB m e true) = { s with ep := bump s m } := by
       simp only [step, hl]; split
-      · next h => exact absurd ⟨h.2.1, h.2.2.1, by simpa using h.2.2.2⟩ hc
+      · next h => exact absurd ⟨h.2.1, h.2.2.1, by simpa using h.2.2.2.1⟩ hc
       · rfl
     rw [same]
+    right; right
+    refine ⟨rfl, rfl, ?_⟩
     by_cases hm : landedIn s.main l.v = true
     · exact Or.inl hm
-    · right; left
+    · right
       cases hn : entryOf cfg s.tab s.answers ⟨m, e⟩ with
       | some y => exact ⟨y, rfl⟩
       | none =>
@@ -134,7 +198,9 @@ theorem phC_res (hf : cfg.firstOnly = false) (hs : InvW s) (hl : s.lq m e = some
     obtain ⟨l', hl', -, hv⟩ := hs.idx y hym _ hry
     rw [hl] at hl'; cases hl'
     split
-    · exact Or.inl (final_cancel hl)
+    · rcases final_endL_self (cfg := cfg) hl s rfl with h | ⟨h1, h2⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨h1, Or.inl h2⟩
     · split
       · exact Or.inr ⟨hl, Or.inl (by simp [setN_apply])⟩
       · split
@@ -167,6 +233,37 @@ theorem synced_req {cfg : Cfg} {t : St} {m : Nat} (a : Act) (ha : a.req = true) 
   have := sameMains_step cfg t a ha
   simp only [Synced, this.1, this.2.1]; exact h
 
+/-- The rest of a round after phase B, for a waiting entry with a denial: `pre-land` ends it. -/
+theorem den_rest {cfg : Cfg} (hf : cfg.firstOnly = false) {t : St} (hr : Reach cfg t)
+    {m e : Nat} {l : LEnt} (hl : t.lq m e = some l) (hw : l.st = .waiting) (hsync : Synced t m)
+    (hd : (t.den m e).isSome = true) :
+    Final (run cfg t [.fetchMain m false, .follow m, .phC m e, .preLand m e]) m e := by
+  have r4 := hr.run [.fetchMain m false, .follow m]
+  have hF := fetch_follow (cfg := cfg) hsync
+  generalize hs4 : run cfg t [.fetchMain m false, .follow m] = s4 at r4 hF
+  obtain ⟨f1, f2, f3, f4, -, -, f7, -⟩ := hF
+  have he : run cfg t [.fetchMain m false, .follow m, .phC m e, .preLand m e] =
+      run cfg s4 [.phC m e, .preLand m e] := by
+    rw [← hs4]; rfl
+  rw [he]
+  by_cases hm : landedIn t.main l.v = true
+  · apply final_run r4
+    refine ⟨{ l with st := .landed }, ?_, by simp⟩
+    rw [f4, upd_self]; unfold recon; rw [hl]; simp [hw, hm]
+  have hm' : landedIn t.main l.v = false := by simpa using hm
+  have hl4 : s4.lq m e = some l := by
+    rw [f4, upd_self]; unfold recon; rw [hl]; simp [hw, hm']
+  have hsm4 : sub (s4.smain m) (s4.lmain m) = true := by rw [f1, f2]; exact sub_self _
+  have hnl4 : landedIn s4.main l.v = false := by rw [f3]; exact hm'
+  have hd4 : (s4.den m e).isSome = true := by rw [f7]; exact hd
+  have r5 := r4.step (.phC m e)
+  rcases phC_res hf (invW_reach hf r4) hl4 hw hsm4 hnl4 with h | ⟨hl5, hc⟩
+  · exact final_run r5 h [.preLand m e]
+  rcases hc with hd5 | ⟨e5, -⟩
+  · exact preLand_res (cfg := cfg) hl5 hw hd5
+  · show Final (step cfg (step cfg s4 (.phC m e)) (.preLand m e)) m e
+    rw [e5] at hl5 ⊢; exact preLand_res (cfg := cfg) hl5 hw hd4
+
 /-- One round ends a waiting entry of a synced machine, or leaves its request in an entry in
 line that it has not withdrawn from; the machine is still synced. -/
 theorem round_res {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hr : Reach cfg s)
@@ -174,46 +271,65 @@ theorem round_res {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hr : Reach 
     (hsync : Synced s m) :
     Synced (run cfg s (round m e)) m ∧ (Final (run cfg s (round m e)) m e ∨
       (InLine cfg (run cfg s (round m e)) m e ∧ (run cfg s (round m e)).lq m e = some l)) := by
+  have hround : round m e = .phA m e true :: .phB m e true ::
+      [.fetchMain m false, .follow m, .phC m e, .preLand m e] := rfl
+  have syR : Synced (run cfg s (round m e)) m := by
+    unfold Synced
+    have := sameMains_step cfg s (.phA m e true) rfl
+    simp only [run, round, List.foldl]
+    have h1 := sameMains_step cfg s (.phA m e true) rfl
+    generalize step cfg s (.phA m e true) = s1 at h1
+    have h2 := sameMains_step cfg s1 (.phB m e true) rfl
+    generalize step cfg s1 (.phB m e true) = s2 at h2
+    have hs2 : Synced s2 m := by unfold Synced; rw [h2.1, h2.2.1, h1.1, h1.2.1]; exact hsync
+    have hF := fetch_follow (cfg := cfg) hs2
+    simp only [run, List.foldl] at hF
+    generalize step cfg (step cfg s2 (.fetchMain m false)) (.follow m) = s4 at hF
+    obtain ⟨f1, -, f3, -⟩ := hF
+    have h5 := sameMains_step cfg s4 (.phC m e) rfl
+    have h6 := sameMains_step cfg (step cfg s4 (.phC m e)) (.preLand m e) rfl
+    rw [h6.1, h6.2.1, h5.1, h5.2.1, f1, f3]; exact sub_self _
+  refine ⟨syR, ?_⟩
   have r1 := hr.step (.phA m e true)
   have hA := phA_res (cfg := cfg) hl hw
   have sy1 := synced_req (cfg := cfg) (.phA m e true) rfl hsync
   generalize hs1 : step cfg s (.phA m e true) = s1 at r1 hA sy1
+  have he1 : run cfg s (round m e) = run cfg s1 (round m e).tail := by
+    rw [hround, ← hs1]; rfl
+  rw [he1]
+  rcases hA with h | ⟨hl1, hw1⟩
+  · exact Or.inl (final_run r1 h _)
+  -- a denial after phase A: phase B keeps it, `pre-land` ends the entry
+  cases hd1 : s1.den m e with
+  | some w =>
+    left
+    have r2 := r1.step (.phB m e true)
+    have sy2 := synced_req (cfg := cfg) (.phB m e true) rfl sy1
+    rcases phB_den (cfg := cfg) hl1 (by simp [hd1]) with h | ⟨hl2, hd2⟩
+    · exact final_run r2 h _
+    · exact den_rest hf r2 hl2 hw sy2 hd2
+  | none =>
   have r2 := r1.step (.phB m e true)
   have sy2 := synced_req (cfg := cfg) (.phB m e true) rfl sy1
-  generalize hs2 : step cfg s1 (.phB m e true) = s2 at r2 sy2
+  obtain ⟨sm2, hB⟩ := phB_res hf r1 hl1 hw hw1 hd1
+  generalize hs2 : step cfg s1 (.phB m e true) = s2 at r2 sy2 sm2 hB
+  have he2 : run cfg s1 (round m e).tail = run cfg s2 [.fetchMain m false, .follow m, .phC m e,
+      .preLand m e] := by rw [hround, ← hs2]; rfl
+  rw [he2]
+  rcases hB with h | ⟨hl2, hd2⟩ | ⟨q2, d2, hb⟩
+  · exact Or.inl (final_run r2 h _)
+  · exact Or.inl (den_rest hf r2 hl2 hw sy2 hd2)
+  have hl2 : s2.lq m e = some l := by rw [q2]; exact hl1
   have r4 := r2.run [.fetchMain m false, .follow m]
   have hF := fetch_follow (cfg := cfg) sy2
   generalize hs4 : run cfg s2 [.fetchMain m false, .follow m] = s4 at r4 hF
   obtain ⟨f1, f2, f3, f4, f5, f6, f7, -⟩ := hF
-  have sy4 : Synced s4 m := by unfold Synced; rw [f1, f3]; exact sub_self _
-  have r5 := r4.step (.phC m e)
-  have sy5 := synced_req (cfg := cfg) (.phC m e) rfl sy4
-  generalize hs5 : step cfg s4 (.phC m e) = s5 at r5 sy5
-  have sy6 := synced_req (cfg := cfg) (.preLand m e) rfl sy5
-  generalize hs6 : step cfg s5 (.preLand m e) = s6 at sy6
-  have he : run cfg s (round m e) = s6 := by
-    rw [← hs6, ← hs5, ← hs4, ← hs2, ← hs1]; rfl
-  rw [he]
-  refine ⟨sy6, ?_⟩
-  -- ended at some point: it stays ended
-  have fin1 : Final s1 m e → Final s6 m e := fun h => by
-    have := final_run r1 h [.phB m e true, .fetchMain m false, .follow m, .phC m e, .preLand m e]
-    rw [← hs6, ← hs5, ← hs4, ← hs2]; exact this
-  have fin4 : Final s4 m e → Final s6 m e := fun h => by
-    have := final_run r4 h [.phC m e, .preLand m e]
-    rw [← hs6, ← hs5]; exact this
-  have fin5 : Final s5 m e → Final s6 m e := fun h => by
-    have := final_run r5 h [.preLand m e]
-    rw [← hs6]; exact this
-  rcases hA with h | ⟨hl1, hw1⟩
-  · exact Or.inl (fin1 h)
-  have hB := phB_res hf r1 hl1 hw hw1
-  rw [hs2] at hB
-  obtain ⟨q2, -, sm2, hb⟩ := hB
-  have hl2 : s2.lq m e = some l := by rw [q2]; exact hl1
+  have he4 : run cfg s2 [.fetchMain m false, .follow m, .phC m e, .preLand m e] =
+      run cfg s4 [.phC m e, .preLand m e] := by rw [← hs4]; rfl
+  rw [he4]
   -- following lands it locally when its version is on the server main
   by_cases hm : landedIn s2.main l.v = true
-  · left; apply fin4
+  · left; apply final_run r4
     refine ⟨{ l with st := .landed }, ?_, by simp⟩
     rw [f4, upd_self]; unfold recon; rw [hl2]; simp [hw, hm]
   have hm' : landedIn s2.main l.v = false := by simpa using hm
@@ -221,25 +337,27 @@ theorem round_res {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hr : Reach 
     rw [f4, upd_self]; unfold recon; rw [hl2]; simp [hw, hm']
   have hsm4 : sub (s4.smain m) (s4.lmain m) = true := by rw [f1, f2]; exact sub_self _
   have hnl4 : landedIn s4.main l.v = false := by rw [f3]; exact hm'
+  have r5 := r4.step (.phC m e)
   have hC := phC_res hf (invW_reach hf r4) hl4 hw hsm4 hnl4
-  rw [hs5] at hC
+  generalize hs5 : step cfg s4 (.phC m e) = s5 at r5 hC
+  have he5 : run cfg s4 [.phC m e, .preLand m e] = step cfg s5 (.preLand m e) := by
+    rw [← hs5]; rfl
+  rw [he5]
   rcases hC with h | ⟨hl5, hc⟩
-  · exact Or.inl (fin5 h)
+  · exact Or.inl (final_run r5 h [.preLand m e])
   rcases hc with hd | ⟨e5, hc⟩
-  · exact Or.inl (hs6 ▸ preLand_res hl5 hw hd)
+  · exact Or.inl (preLand_res hl5 hw hd)
   -- phase C left everything as it was
-  rw [e5] at hl5 hs6
+  rw [e5] at hl5 ⊢
   rcases hc with hn | hin
-  · -- found nowhere: phase B wrote the denial `older` (it found no entry, nor the version)
-    rcases hb with h | h | h
+  · -- found nowhere: phase B found an entry, or the version is on the server main
+    rcases hb with h | ⟨y, hy⟩
     · exact absurd h (by rw [← sm2.1]; exact hm)
-    · obtain ⟨y, hy⟩ := h; rw [← f5, ← f6, hn] at hy; cases hy
-    · left; refine hs6 ▸ preLand_res hl5 hw ?_
-      rw [f7, h]; rfl
+    · rw [← f5, ← f6, hn] at hy; cases hy
   · cases hd : s4.den m e with
-    | some w => exact Or.inl (hs6 ▸ preLand_res hl5 hw (by simp [hd]))
+    | some w => exact Or.inl (preLand_res hl5 hw (by simp [hd]))
     | none =>
-      rw [← hs6, preLand_id hl5 hd]
+      rw [preLand_id hl5 hd]
       exact Or.inr ⟨hin, hl5⟩
 
 /-! ## Liveness -/

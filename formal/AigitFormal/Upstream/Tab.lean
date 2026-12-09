@@ -93,23 +93,38 @@ theorem enq_spec (tab : List SEnt) (r : Rid) (ch v : Nat) :
       exact Or.inr (Or.inl ⟨y, hy, h1, h2, h3, rfl⟩)
     · exact Or.inr (Or.inr rfl)
 
+/-- `enq` never answers `withdrawn`. -/
+theorem enq_not_withdrawn (tab : List SEnt) (r : Rid) (ch v : Nat) :
+    (enq tab r ch v).2 ≠ .withdrawn := by
+  rcases enq_spec tab r ch v with ⟨_, -, -, -, -, h⟩ | ⟨_, -, -, -, -, h⟩ | h <;> rw [h] <;>
+    simp
+
 /-- `enqueue` with the request's id: a request the core finds is given its entry again and
-nothing changes; otherwise it is `enq`, and the record may grow by an entry answer. -/
-theorem enqR_spec (cfg : Cfg) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
-    (∃ y, entryOf cfg tab rec r = some y ∧ enqR cfg rec tab r ch v = (tab, .entry y.rid, rec)) ∨
-    (entryOf cfg tab rec r = none ∧ (enqR cfg rec tab r ch v).1 = (enq tab r ch v).1 ∧
-      (enqR cfg rec tab r ch v).2.1 = (enq tab r ch v).2 ∧
-      ((enqR cfg rec tab r ch v).2.2 = rec ∨
-        ∃ i, (enq tab r ch v).2 = .entry i ∧ (enqR cfg rec tab r ch v).2.2 = rec ++ [(r, i)])) := by
+nothing changes; one withdrawn before it got an entry is refused and nothing changes; otherwise
+it is `enq`, and the record may grow by an entry answer. -/
+theorem enqR_spec (cfg : Cfg) (w : List Rid) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid)
+    (ch v : Nat) :
+    (∃ y, entryOf cfg tab rec r = some y ∧ enqR cfg w rec tab r ch v = (tab, .entry y.rid, rec)) ∨
+    (entryOf cfg tab rec r = none ∧ r ∈ w ∧ enqR cfg w rec tab r ch v = (tab, .withdrawn, rec)) ∨
+    (entryOf cfg tab rec r = none ∧ r ∉ w ∧ (enqR cfg w rec tab r ch v).1 = (enq tab r ch v).1 ∧
+      (enqR cfg w rec tab r ch v).2.1 = (enq tab r ch v).2 ∧
+      ((enqR cfg w rec tab r ch v).2.2 = rec ∨
+        ∃ i, (enq tab r ch v).2 = .entry i ∧ (enqR cfg w rec tab r ch v).2.2 = rec ++ [(r, i)])) := by
   unfold enqR
   cases h : entryOf cfg tab rec r with
   | some y => exact Or.inl ⟨y, rfl, rfl⟩
   | none =>
-    right; refine ⟨rfl, ?_⟩
-    rcases hq : enq tab r ch v with ⟨t, a⟩
-    cases a with
-    | entry i => exact ⟨rfl, rfl, Or.inr ⟨i, rfl, rfl⟩⟩
-    | older => exact ⟨rfl, rfl, Or.inl rfl⟩
+    right
+    by_cases hw : r ∈ w
+    · exact Or.inl ⟨rfl, hw, by simp [hw]⟩
+    · right; refine ⟨rfl, hw, ?_⟩
+      have hn := enq_not_withdrawn tab r ch v
+      rcases hq : enq tab r ch v with ⟨t, a⟩
+      rw [hq] at hn
+      cases a with
+      | entry i => simp [hw]
+      | older => simp [hw]
+      | withdrawn => exact absurd rfl hn
 
 theorem recOf_some {rec : List (Rid × Rid)} {r i : Rid} (h : recOf rec r = some i) :
     (r, i) ∈ rec := by
@@ -212,45 +227,200 @@ theorem cancelNet_tab (cfg : Cfg) (s : St) (r : Rid) :
 
 /-! ## The shape of the client's cancel helpers -/
 
-/-- `cancelAsk` changes only the session, the table, the local queue, `want_cancel` and `late`;
-the table only by canceling on the server, the queue only by canceling entry `e`, `late` only by
-adding the request. -/
-theorem cancelAsk_shape (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
-    ∃ ep tab lq want late, (cancelAsk cfg s m e reach got).1 =
-      { s with ep := ep, tab := tab, lq := lq, want := want, late := late } ∧
+/-- `cancelSrv` changes only the session, the table, `withdrawn_requests`, the local queue,
+`want_cancel` and `late`; the table only by canceling on the server, `withdrawn_requests` only by
+`cancelW`, the queue only by canceling entry `e`, `late` only by adding the request. -/
+theorem cancelSrv_shape (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
+    ∃ ep tab lq want late wdn, (cancelSrv cfg s m e reach got).1 =
+      { s with ep := ep, tab := tab, lq := lq, want := want, late := late, wdn := wdn } ∧
       (tab = s.tab ∨ tab = (cancelNet cfg s ⟨m, e⟩).1) ∧ (lq = s.lq ∨ lq = cancelL s m e) ∧
-      (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) := by
-  unfold cancelAsk
+      (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) ∧ (wdn = s.wdn ∨ wdn = cancelW cfg s ⟨m, e⟩) := by
+  unfold cancelSrv
   repeat' split
   all_goals first
-    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
-    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inr rfl, Or.inl rfl⟩
-    | exact ⟨_, _, _, _, _, rfl, Or.inr rfl, Or.inl rfl, Or.inl rfl⟩
-    | exact ⟨_, _, _, _, _, rfl, Or.inr rfl, Or.inr rfl, Or.inl rfl⟩
-    | exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl⟩
+    | exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, _, rfl, Or.inr rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl⟩
+    | exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl, Or.inl rfl⟩
+    | exact ⟨_, _, _, _, _, _, rfl, Or.inr rfl, Or.inr rfl, Or.inl rfl, Or.inr rfl⟩
 
-theorem cancelA_shape (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
-    ∃ tab lq want late, cancelA s m e y got = { s with tab := tab, lq := lq, want := want, late := late } ∧
+/-- The same for `cancelAsk`. -/
+theorem cancelAsk_shape (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
+    ∃ ep tab lq want late wdn, (cancelAsk cfg s m e reach got).1 =
+      { s with ep := ep, tab := tab, lq := lq, want := want, late := late, wdn := wdn } ∧
+      (tab = s.tab ∨ tab = (cancelNet cfg s ⟨m, e⟩).1) ∧ (lq = s.lq ∨ lq = cancelL s m e) ∧
+      (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) ∧ (wdn = s.wdn ∨ wdn = cancelW cfg s ⟨m, e⟩) := by
+  unfold cancelAsk
+  split
+  · split
+    · split
+      · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inr rfl, Or.inl rfl, Or.inl rfl⟩
+      · exact cancelSrv_shape cfg s m e reach got
+    · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+  · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+
+/-- The same for the step `askRace`. -/
+theorem askRace_shape (cfg : Cfg) (s : St) (m e : Nat) (got : Bool) :
+    ∃ ep tab lq want late wdn, step cfg s (.askRace m e got) =
+      { s with ep := ep, tab := tab, lq := lq, want := want, late := late, wdn := wdn } ∧
+      (tab = s.tab ∨ tab = (cancelNet cfg s ⟨m, e⟩).1) ∧ (lq = s.lq ∨ lq = cancelL s m e) ∧
+      (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) ∧ (wdn = s.wdn ∨ wdn = cancelW cfg s ⟨m, e⟩) := by
+  simp only [step]
+  split
+  · split
+    · exact cancelSrv_shape cfg s m e true got
+    · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+  · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+
+/-- `endL` changes only the local queue (canceling entry `e`) or, with `Cfg.denyCancel`, the
+denial of `e` (to `canceled`). -/
+theorem endL_shape (cfg : Cfg) (s : St) (m e : Nat) :
+    ∃ lq den, endL cfg s m e = { s with lq := lq, den := den } ∧
+      (lq = s.lq ∨ lq = cancelL s m e) ∧ (den = s.den ∨ den = setN s m e (some .canceled)) := by
+  unfold endL; split
+  · exact ⟨_, _, rfl, Or.inl rfl, Or.inr rfl⟩
+  · exact ⟨_, _, rfl, Or.inr rfl, Or.inl rfl⟩
+
+/-- `endL` leaves every field but the local queue and the denials. -/
+@[simp] theorem endL_main (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).main = s.main := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_tab (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).tab = s.tab := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_dropped (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).dropped = s.dropped := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_ep (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).ep = s.ep := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_fly (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).fly = s.fly := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_answers (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).answers = s.answers := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_apart (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).apart = s.apart := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_capart (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).capart = s.capart := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_lmain (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).lmain = s.lmain := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_next (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).next = s.next := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_want (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).want = s.want := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_smain (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).smain = s.smain := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_rew (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).rew = s.rew := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_mail (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).mail = s.mail := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_landings (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).landings = s.landings := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_made (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).made = s.made := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_late (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).late = s.late := by
+  unfold endL; split <;> rfl
+@[simp] theorem endL_wdn (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).wdn = s.wdn := by
+  unfold endL; split <;> rfl
+
+/-- A write that reaches the server changes only the table, answers, alarms and the wire. -/
+@[simp] theorem commitF_main (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).main = s.main := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_dropped (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).dropped = s.dropped := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_ep (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).ep = s.ep := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_lmain (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).lmain = s.lmain := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_next (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).next = s.next := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_lq (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).lq = s.lq := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_want (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).want = s.want := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_den (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).den = s.den := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_smain (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).smain = s.smain := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_rew (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).rew = s.rew := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_mail (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).mail = s.mail := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_landings (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).landings = s.landings := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_made (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).made = s.made := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_late (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).late = s.late := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+@[simp] theorem commitF_wdn (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    (commitF cfg s k f).wdn = s.wdn := by
+  unfold commitF; split
+  · rfl
+  · split <;> rfl
+
+theorem cancelA_shape (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    ∃ tab lq want late den, cancelA cfg s m e y got =
+      { s with tab := tab, lq := lq, want := want, late := late, den := den } ∧
       (tab = s.tab ∨ ∃ t, withdraw s.tab y ⟨m, e⟩ = .done t ∧ tab = t) ∧
-      (lq = s.lq ∨ lq = cancelL s m e) ∧ (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) := by
+      (lq = s.lq ∨ lq = cancelL s m e) ∧ (late = s.late ∨ late = s.late ++ [⟨m, e⟩]) ∧
+      (den = s.den ∨ den = setN s m e (some .canceled)) := by
   unfold cancelA
   split
   · next t ht =>
     split
     · unfold cancelDone
       simp only [Bool.false_eq_true, ite_false]
-      refine ⟨_, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, ?_, Or.inl rfl⟩
       split
       · split
-        · exact Or.inr rfl
-        · exact Or.inl rfl
-      · exact Or.inl rfl
-    · exact ⟨_, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, Or.inl rfl, Or.inl rfl⟩
+        · obtain ⟨lq, den, h, hlq, hden⟩ :=
+            endL_shape cfg { s with tab := t, want := setW s m e false } m e
+          rw [h]
+          exact ⟨_, _, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, hlq, Or.inl rfl, hden⟩
+        · exact ⟨_, _, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+      · exact ⟨_, _, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+    · exact ⟨_, _, _, _, _, rfl, Or.inr ⟨t, ht, rfl⟩, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
   · split
     · unfold cancelDone
       simp only [ite_true]
-      exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl⟩
-    · exact ⟨_, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
+      exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inr rfl, Or.inl rfl⟩
+    · exact ⟨_, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
 
 theorem cancelL_apply (s : St) (m e m' e' : Nat) :
     cancelL s m e m' e' = if m' = m ∧ e' = e then (s.lq m e).map (fun l => { l with st := .canceled })

@@ -48,17 +48,17 @@ def SameMains (s s' : St) : Prop :=
 def Act.req : Act → Bool
   | .preLand .. | .askCancel .. | .replace .. | .hello .. | .phA .. | .phB .. | .phC ..
   | .sendLate .. | .reportAlarms .. | .lose .. | .request .. | .checkFly .. | .commitFly ..
-  | .expire .. | .start .. | .reject .. | .noop .. => true
+  | .expire .. | .start .. | .reject .. | .noop .. | .askRace .. | .killServe .. | .srvLoss => true
   | _ => false
 
 theorem sameMains_cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
     SameMains s (cancelAsk cfg s m e reach got).1 := by
-  obtain ⟨_, _, _, _, _, h, -⟩ := cancelAsk_shape cfg s m e reach got
+  obtain ⟨_, _, _, _, _, _, h, -⟩ := cancelAsk_shape cfg s m e reach got
   rw [h]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-theorem sameMains_cancelA (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
-    SameMains s (cancelA s m e y got) := by
-  obtain ⟨_, _, _, _, h, -⟩ := cancelA_shape s m e y got
+theorem sameMains_cancelA (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    SameMains s (cancelA cfg s m e y got) := by
+  obtain ⟨_, _, _, _, _, h, -⟩ := cancelA_shape cfg s m e y got
   rw [h]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem sameMains_step (cfg : Cfg) (s : St) (a : Act) (ha : a.req = true) :
@@ -78,15 +78,18 @@ theorem sameMains_step (cfg : Cfg) (s : St) (a : Act) (ha : a.req = true) :
       · exact rfl7
     · exact rfl7
   | phA m e got =>
-    simp only [step]
+    simp only [step, endL]
     repeat' split
     all_goals first
       | exact rfl7
-      | exact sameMains_cancelA s _ _ _ _
+      | exact sameMains_cancelA cfg s _ _ _ _
       | exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | askRace m e got =>
+    obtain ⟨_, _, _, _, _, _, h, -⟩ := askRace_shape cfg s m e got
+    rw [h]; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   | _ =>
     first
-      | (simp only [step]; (repeat' split) <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
+      | (simp only [step, commitF, endL]; (repeat' split) <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)
       | simp [Act.req] at ha
 
 /-- Local entries only become `landed` where the step says so: the client's steps never. -/
@@ -103,14 +106,14 @@ theorem noNewLanded_cancelL (s : St) (m e : Nat) : ∀ m' e' x, cancelL s m e m'
 
 theorem noNewLanded_cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
     NoNewLanded s (cancelAsk cfg s m e reach got).1 := by
-  obtain ⟨_, _, lq, _, _, h, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+  obtain ⟨_, _, lq, _, _, _, h, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
   rw [h]; rcases hlq with rfl | rfl
   · exact fun _ _ _ hx _ => hx
   · exact noNewLanded_cancelL s m e
 
-theorem noNewLanded_cancelA (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
-    NoNewLanded s (cancelA s m e y got) := by
-  obtain ⟨_, lq, _, _, h, -, hlq, -⟩ := cancelA_shape s m e y got
+theorem noNewLanded_cancelA (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    NoNewLanded s (cancelA cfg s m e y got) := by
+  obtain ⟨_, lq, _, _, _, h, -, hlq, -⟩ := cancelA_shape cfg s m e y got
   rw [h]; rcases hlq with rfl | rfl
   · exact fun _ _ _ hx _ => hx
   · exact noNewLanded_cancelL s m e
@@ -145,12 +148,17 @@ theorem noNewLanded_step (cfg : Cfg) (s : St) (a : Act) (ha : a.req = true) :
         · next s1 h => have := noNewLanded_cancelAsk cfg s m e reach got; rw [h] at this; exact this
       · exact none
     · exact none
+  | askRace m e got =>
+    obtain ⟨_, _, lq, _, _, _, h, -, hlq, -⟩ := askRace_shape cfg s m e got
+    rw [h]; rcases hlq with rfl | rfl
+    · exact fun _ _ _ hx _ => hx
+    · exact noNewLanded_cancelL s m e
   | phA m e got =>
-    simp only [step]
+    simp only [step, endL]
     repeat' split
     all_goals first
       | exact none
-      | exact noNewLanded_cancelA s _ _ _ _
+      | exact noNewLanded_cancelA cfg s _ _ _ _
       | exact cl _ _ _ rfl
       | exact fun _ _ _ hx _ => hx
   | preLand m e =>
@@ -167,14 +175,14 @@ theorem noNewLanded_step (cfg : Cfg) (s : St) (a : Act) (ha : a.req = true) :
       · exact hy
     · exact none
   | phB m e got =>
-    simp only [step]
+    simp only [step, endL]
     repeat' split
     all_goals first
       | exact none
       | exact cl _ _ _ rfl
       | exact fun _ _ _ hx _ => hx
   | phC m e =>
-    simp only [step]
+    simp only [step, endL]
     repeat' split
     all_goals first
       | exact none
@@ -182,7 +190,7 @@ theorem noNewLanded_step (cfg : Cfg) (s : St) (a : Act) (ha : a.req = true) :
       | exact fun _ _ _ hx _ => hx
   | _ =>
     first
-      | (simp only [step]; (repeat' split) <;> exact fun _ _ _ hx _ => hx)
+      | (simp only [step, commitF]; (repeat' split) <;> exact fun _ _ _ hx _ => hx)
       | simp [Act.req] at ha
 
 theorem mem_lmain_req {cfg : Cfg} {s : St} {a : Act} (ha : a.req = true) {m : Nat} {c : Commit}

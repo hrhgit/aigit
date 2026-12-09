@@ -168,9 +168,9 @@ theorem InvW.wdraw {s s' : St} (hs : InvW s) {r : Rid}
 
 /-- `InvW` after `enqueue` of request `r` for its local entry's change and version. -/
 theorem InvW.enqR {cfg : Cfg} (hf : cfg.firstOnly = false) {s s' : St} (hs : InvW s) {r : Rid}
-    {ch v : Nat} (hl : ∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v)
-    (htab : s'.tab = (Upstream.enqR cfg s.answers s.tab r ch v).1)
-    (hans : s'.answers = (Upstream.enqR cfg s.answers s.tab r ch v).2.2) (hq : KeepQ s s')
+    {w : List Rid} {ch v : Nat} (hl : ∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v)
+    (htab : s'.tab = (Upstream.enqR cfg w s.answers s.tab r ch v).1)
+    (hans : s'.answers = (Upstream.enqR cfg w s.answers s.tab r ch v).2.2) (hq : KeepQ s s')
     (hfly : FlyFrom s s') (hden : DenFrom s s') :
     InvW s' := by
   have kq : ∀ (r : Rid) (ch v : Nat), (∃ l, s.lq r.m r.e = some l ∧ l.ch = ch ∧ l.v = v) →
@@ -178,7 +178,9 @@ theorem InvW.enqR {cfg : Cfg} (hf : cfg.firstOnly = false) {s s' : St} (hs : Inv
     intro r ch v ⟨l, hl, h1, h2⟩
     obtain ⟨l', hl', h3, h4⟩ := hq.1 _ _ _ hl
     exact ⟨l', hl', h3.trans h1, h4.trans h2⟩
-  rcases enqR_spec cfg s.answers s.tab r ch v with ⟨y, -, he⟩ | ⟨hn, he1, he2, he3⟩
+  rcases enqR_spec cfg w s.answers s.tab r ch v with ⟨y, -, he⟩ | ⟨-, -, he⟩ | ⟨hn, -, he1, he2, he3⟩
+  · rw [he] at htab hans
+    exact hs.same htab hq (fun p h => by rw [hans] at h; exact h) hfly hden
   · rw [he] at htab hans
     exact hs.same htab hq (fun p h => by rw [hans] at h; exact h) hfly hden
   have nw := entryOf_none_who hf hn

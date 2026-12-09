@@ -77,25 +77,48 @@ theorem tabCh_cancelNet (cfg : Cfg) (s : St) (r : Rid) : TabCh s.tab (cancelNet 
   · exact Or.inl rfl
   · exact tabCh_wdraw _ _ _ _
 
-theorem tabCh_enqR (cfg : Cfg) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
-    TabCh tab (enqR cfg rec tab r ch v).1 := by
-  rcases enqR_spec cfg rec tab r ch v with ⟨y, -, he⟩ | ⟨-, he, -⟩ <;> rw [he]
+theorem tabCh_enqR (cfg : Cfg) (w : List Rid) (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid)
+    (ch v : Nat) : TabCh tab (enqR cfg w rec tab r ch v).1 := by
+  rcases enqR_spec cfg w rec tab r ch v with ⟨y, -, he⟩ | ⟨-, -, he⟩ | ⟨-, -, he, -⟩ <;> rw [he]
+  · exact Or.inl rfl
   · exact Or.inl rfl
   · exact Or.inr (Or.inr ⟨r, ch, v, rfl⟩)
 
-theorem tabCh_cancelA (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
-    TabCh s.tab (cancelA s m e y got).tab := by
-  obtain ⟨tab, lq, want, late, h, htab, -, -⟩ := cancelA_shape s m e y got
+theorem tabCh_of_enqR {cfg : Cfg} {w : List Rid} {rec rec' : List (Rid × Rid)} {tab t : List SEnt}
+    {r : Rid} {ch v : Nat} {a : Ans} (h : enqR cfg w rec tab r ch v = (t, a, rec')) : TabCh tab t := by
+  have := tabCh_enqR cfg w rec tab r ch v; rw [h] at this; exact this
+
+theorem tabCh_cancelA (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    TabCh s.tab (cancelA cfg s m e y got).tab := by
+  obtain ⟨tab, lq, want, late, den, h, htab, -, -⟩ := cancelA_shape cfg s m e y got
   rw [h]; rcases htab with rfl | ⟨t, ht, rfl⟩
   · exact Or.inl rfl
   · exact tabCh_withdraw ht
 
 theorem tabCh_cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) :
     TabCh s.tab (cancelAsk cfg s m e reach got).1.tab := by
-  obtain ⟨ep, tab, lq, want, late, h, htab, -, -⟩ := cancelAsk_shape cfg s m e reach got
+  obtain ⟨ep, tab, lq, want, late, wdn, h, htab, -⟩ := cancelAsk_shape cfg s m e reach got
   rw [h]; rcases htab with rfl | rfl
   · exact Or.inl rfl
   · exact tabCh_cancelNet cfg s _
+
+theorem tabCh_askRace (cfg : Cfg) (s : St) (m e : Nat) (got : Bool) :
+    TabCh s.tab (step cfg s (.askRace m e got)).tab := by
+  obtain ⟨ep, tab, lq, want, late, wdn, h, htab, -⟩ := askRace_shape cfg s m e got
+  rw [h]; rcases htab with rfl | rfl
+  · exact Or.inl rfl
+  · exact tabCh_cancelNet cfg s _
+
+theorem tabCh_commitF (cfg : Cfg) (s : St) (k : Nat) (f : Fly) :
+    TabCh s.tab (commitF cfg s k f).tab := by
+  unfold commitF; split
+  · exact tabCh_enqR _ _ _ _ _ _ _
+  · split <;> exact Or.inl rfl
+
+theorem tabCh_endL (cfg : Cfg) (s s' : St) (m e : Nat) (h : s'.tab = s.tab) :
+    TabCh s.tab (endL cfg s' m e).tab := by
+  obtain ⟨_, _, he, -⟩ := endL_shape cfg s' m e
+  rw [he]; exact Or.inl h
 
 theorem tab_step (cfg : Cfg) (s : St) (a : Act) : TabCh s.tab (step cfg s a).tab := by
   have same : TabCh s.tab s.tab := Or.inl rfl
@@ -117,11 +140,15 @@ theorem tab_step (cfg : Cfg) (s : St) (a : Act) : TabCh s.tab (step cfg s a).tab
   | commitFly k =>
     simp only [step]; split
     · split
-      · split
-        · exact tabCh_enqR _ _ _ _ _ _
-        · split <;> exact same
+      · exact tabCh_commitF _ _ _ _
       · exact same
     · exact same
+  | checkFly k =>
+    simp only [step]; (repeat' split) <;>
+      first
+      | exact same
+      | exact tabCh_commitF _ _ _ _
+  | askRace m e got => exact tabCh_askRace cfg s m e got
   | replace m e v reach got =>
     have hc := tabCh_cancelAsk cfg s m e reach got
     simp only [step]; split
@@ -136,12 +163,19 @@ theorem tab_step (cfg : Cfg) (s : St) (a : Act) : TabCh s.tab (step cfg s a).tab
     simp only [step]; (repeat' split) <;>
       first
       | exact same
-      | exact tabCh_cancelA _ _ _ _ _
+      | exact tabCh_cancelA _ _ _ _ _ _
+      | exact tabCh_endL _ _ _ _ _ rfl
   | phB m e got =>
     simp only [step]; (repeat' split) <;>
       first
       | exact same
-      | exact tabCh_enqR _ _ _ _ _ _
+      | exact tabCh_endL _ _ _ _ _ rfl
+      | next heq => exact tabCh_of_enqR heq
+  | phC m e =>
+    simp only [step]; (repeat' split) <;>
+      first
+      | exact same
+      | exact tabCh_endL _ _ _ _ _ rfl
   | _ => simp only [step]; (repeat' split) <;> exact same
 
 theorem settled_step {cfg : Cfg} {s : St} {r : Rid} (h : Settled s.tab r) (a : Act) :

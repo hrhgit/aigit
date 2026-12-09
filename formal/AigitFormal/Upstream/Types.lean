@@ -124,9 +124,10 @@ deriving DecidableEq, Repr
 
 /-- Why `aigit-upstream` turns a request down (the `denials` table): the server rejected it,
 it landed and was then taken back (not `live`), a newer version of the change is in line or
-landed, landing it changed nothing. -/
+landed, landing it changed nothing; `canceled` (only with `Cfg.denyCancel`, upreq2): the server
+confirmed the request withdrawn and the local entry is to be canceled through the local link. -/
 inductive Why where
-  | rejected | reverted | older | noop
+  | rejected | reverted | older | noop | canceled
 deriving DecidableEq, Repr
 
 structure Cfg where
@@ -149,6 +150,27 @@ structure Cfg where
   /-- `fetch_main` moves `refs/aigit/upstream/main` before it writes the `rewound` alarm (the
   plugin writes the alarm first) -/
   refFirst  : Bool := false
+  /-- before upfence (`README` 21): a cancel of a request id the core never queued records
+  nothing (now `withdrawn_requests` keeps it for good and a later `enqueue` of it is refused) -/
+  noFence   : Bool := false
+  /-- before upfence (`README` 23): the server checks a write's session and writes it in two
+  steps any `hello` of the machine can come between (now a per-machine write lock holds across
+  both, and `hello` takes it) -/
+  noLock    : Bool := false
+  /-- before upfence (`README` 22): phase B and the late send ignore `denials` -/
+  resendDenied : Bool := false
+  /-- `serve` may be killed after a write passed the session check; the `aigit request` child it
+  started still writes it, after the lock is gone (`killServe`) -/
+  kill      : Bool := false
+  /-- `server.db` may be lost: sessions and the alarms start over (`srvLoss`) -/
+  srvLoss   : Bool := false
+  /-- upwire3: the session check refuses a session that is not the current one (now: only an
+  older one) -/
+  sessNe    : Bool := false
+  /-- upreq2: once the server confirmed a cancel, the sync writes the denial `canceled` and the
+  local entry is canceled through the local link (`pre-land` allows on the denial), instead of a
+  process started with `AIGIT_UPSTREAM_ALLOW_CANCEL` -/
+  denyCancel : Bool := false
 deriving DecidableEq, Repr
 
 /-- One machine's mail, both ends: on the server its mailbox, the box's id (`gen`, a new one
@@ -294,6 +316,9 @@ structure St where
   /-- every request whose cancel came too late: `cancel_refused` said to the person, or a
   `cancel_late:<request id>` alarm -/
   late     : List Rid
+  /-- server: the core's `withdrawn_requests`, request ids canceled before they got an entry
+  (kept for good) -/
+  wdn      : List Rid
 
 def St.init : St where
   main := []; tab := []; dropped := []; ep := fun _ => 0; fly := []; answers := []
@@ -301,7 +326,7 @@ def St.init : St where
   lmain := fun _ => []; next := fun _ => 0; lq := fun _ _ => none
   want := fun _ _ => false; den := fun _ _ => none; smain := fun _ => []; rew := fun _ => false
   mail := fun _ => MailSt.init
-  landings := []; made := []; late := []
+  landings := []; made := []; late := []; wdn := []
 
 inductive Act where
   -- server center
@@ -317,6 +342,10 @@ inductive Act where
   | expire (r : Rid)
   | checkFly (k : Nat)
   | commitFly (k : Nat)
+  /-- `serve` killed after write `k` passed the session check (`Cfg.kill`) -/
+  | killServe (k : Nat)
+  /-- `server.db` lost (`Cfg.srvLoss`) -/
+  | srvLoss
   -- machine `m`: its local center and the person at it
   | request (m ch v : Nat)
   | gitCommit (m n : Nat)
@@ -330,6 +359,9 @@ inductive Act where
   -- `got`: the answer came back
   | preLand (m e : Nat)
   | askCancel (m e : Nat) (reach got : Bool)
+  -- a `stage: "cancel"` that read no denial, then waited for `pass.lock` while a sync wrote one:
+  -- it goes to the server all the same
+  | askRace (m e : Nat) (got : Bool)
   | replace (m e v : Nat) (reach got : Bool)
   -- machine `m`: aigit-upstream's sync (each part its own action, for one local entry)
   | hello (m : Nat)

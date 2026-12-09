@@ -79,19 +79,28 @@ theorem final_cancelL {s : St} {m e m' e' : Nat} (h : Final s m e) :
   | some x => exact final_setL h (by simp) rfl
   | none => exact h
 
-theorem final_cancelA {s : St} {m e : Nat} (h : Final s m e) (m' e' : Nat) (y : SEnt)
-    (got : Bool) : Final (cancelA s m' e' y got) m e := by
-  obtain ⟨_, lq, _, _, hc, -, hlq, -⟩ := cancelA_shape s m' e' y got
+theorem final_cancelA {cfg : Cfg} {s : St} {m e : Nat} (h : Final s m e) (m' e' : Nat) (y : SEnt)
+    (got : Bool) : Final (cancelA cfg s m' e' y got) m e := by
+  obtain ⟨_, lq, _, _, _, hc, -, hlq, -⟩ := cancelA_shape cfg s m' e' y got
   rw [hc]; rcases hlq with rfl | rfl
   · exact h
   · exact final_cancelL h
 
 theorem final_cancelAsk {cfg : Cfg} {s : St} {m e : Nat} (h : Final s m e) (m' e' : Nat)
     (reach got : Bool) : Final (cancelAsk cfg s m' e' reach got).1 m e := by
-  obtain ⟨_, _, lq, _, _, hc, -, hlq, -⟩ := cancelAsk_shape cfg s m' e' reach got
+  obtain ⟨_, _, lq, _, _, _, hc, -, hlq, -⟩ := cancelAsk_shape cfg s m' e' reach got
   rw [hc]; rcases hlq with rfl | rfl
   · exact h
   · exact final_cancelL h
+
+theorem final_endL {cfg : Cfg} {s s' : St} {m e : Nat} (h : Final s m e) (m' e' : Nat)
+    (hq : s'.lq = s.lq) : Final (endL cfg s' m' e') m e := by
+  obtain ⟨lq, _, hc, hlq, -⟩ := endL_shape cfg s' m' e'
+  rw [hc]; rcases hlq with rfl | rfl
+  · show Final s' m e; unfold Final; rw [hq]; exact h
+  · show ∃ l, cancelL s' m' e' m e = some l ∧ _
+    have h' : Final s' m e := by unfold Final; rw [hq]; exact h
+    exact final_cancelL h'
 
 /-- An ended local entry stays ended: every write to an entry that waits ends it, and the only
 new entries are at `next`. -/
@@ -123,7 +132,7 @@ theorem final_step {cfg : Cfg} {s : St} (hb : InvB s) (a : Act) {m e : Nat}
         · next s1 hs1 =>
           rw [hs1] at hc
           have hn : s1.next = s.next := by
-            obtain ⟨_, _, _, _, _, h', -⟩ := cancelAsk_shape cfg s m' e' reach got
+            obtain ⟨_, _, _, _, _, _, h', -⟩ := cancelAsk_shape cfg s m' e' reach got
             rw [hs1] at h'; cases h'; rfl
           show ∃ l, upd s1.lq m' (upd (s1.lq m') (s1.next m') _) m e = some l ∧ _
           rw [hn]; exact nw _ hc m' _
@@ -131,6 +140,11 @@ theorem final_step {cfg : Cfg} {s : St} (hb : InvB s) (a : Act) {m e : Nat}
       · exact h0
     · exact h0
   | askCancel m' e' reach got => exact final_cancelAsk h0 m' e' reach got
+  | askRace m' e' got =>
+    obtain ⟨_, _, lq, _, _, _, hc, -, hlq, -⟩ := askRace_shape cfg s m' e' got
+    rw [hc]; rcases hlq with rfl | rfl
+    · exact h0
+    · exact final_cancelL h0
   | forge => simp only [step]; split; exact rc _ _; exact h0
   | reset => exact rc _ _
   | gitReset => exact rc _ _
@@ -142,6 +156,8 @@ theorem final_step {cfg : Cfg} {s : St} (hb : InvB s) (a : Act) {m e : Nat}
       | exact final_cancelL h0
       | exact final_cancelA h0 _ _ _ _
       | exact final_setL h0 (by simp) rfl
+      | exact final_endL h0 _ _ rfl
+      | (unfold Final; rw [commitF_lq]; exact h0)
 
 theorem final_run {cfg : Cfg} {s : St} (hr : Reach cfg s) {m e : Nat} (hf : Final s m e) :
     ∀ as : List Act, Final (run cfg s as) m e

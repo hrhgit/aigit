@@ -101,8 +101,9 @@ theorem keepQ_cancelL {s s' : St} {m e : Nat} (h1 : s'.lq = cancelL s m e) (h2 :
   · next l hl => exact keepQ_setL hl .canceled h1 h2
   · exact keepQ_same h1 h2
 
-theorem cancelA_keepQ (s : St) (m e : Nat) (y : SEnt) (got : Bool) : KeepQ s (cancelA s m e y got) := by
-  obtain ⟨_, lq, _, _, h, -, hlq, -⟩ := cancelA_shape s m e y got
+theorem cancelA_keepQ (cfg : Cfg) (s : St) (m e : Nat) (y : SEnt) (got : Bool) :
+    KeepQ s (cancelA cfg s m e y got) := by
+  obtain ⟨_, lq, _, _, _, h, -, hlq, -⟩ := cancelA_shape cfg s m e y got
   rw [h]; rcases hlq with rfl | rfl
   · exact keepQ_same rfl rfl
   · exact keepQ_cancelL rfl rfl
@@ -120,14 +121,14 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
       split
       · split
         · next s1 h =>
-          obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+          obtain ⟨_, _, lq, _, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
           rw [h] at hs1; subst hs1
           refine keepQ_new hb (q := lq) _ rfl rfl ?_
           rcases hlq with rfl | rfl
           · exact keepQ_same rfl rfl
           · exact keepQ_cancelL rfl rfl
         · next s1 h =>
-          obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+          obtain ⟨_, _, lq, _, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
           rw [h] at hs1; simp only at hs1; rw [hs1]
           rcases hlq with rfl | rfl
           · exact keepQ_same rfl rfl
@@ -135,7 +136,7 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
       · exact keepQ_same rfl rfl
     · exact keepQ_same rfl rfl
   | askCancel m e reach got =>
-    obtain ⟨_, _, lq, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
+    obtain ⟨_, _, lq, _, _, _, hs1, -, hlq, -⟩ := cancelAsk_shape cfg s m e reach got
     simp only [step]; rw [hs1]
     rcases hlq with rfl | rfl
     · exact keepQ_same rfl rfl
@@ -150,13 +151,19 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
     simp only [step]; split
     · exact keepQ_recon _ rfl rfl
     · exact keepQ_same rfl rfl
+  | askRace m e got =>
+    obtain ⟨_, _, lq, _, _, _, hs1, -, hlq, -⟩ := askRace_shape cfg s m e got
+    rw [hs1]
+    rcases hlq with rfl | rfl
+    · exact keepQ_same rfl rfl
+    · exact keepQ_cancelL rfl rfl
   | _ =>
-    simp only [step]; (repeat' split) <;>
+    simp only [step, endL, commitF]; (repeat' split) <;>
       first
       | exact keepQ_same rfl rfl
       | exact keepQ_setL (by assumption) _ rfl rfl
       | exact keepQ_cancelL rfl rfl
-      | exact cancelA_keepQ _ _ _ _ _
+      | exact cancelA_keepQ _ _ _ _ _ _
 
 theorem invB_step {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) : InvB (step cfg s a) := by
   have hq := keepQ_step (cfg := cfg) hs.bound a
