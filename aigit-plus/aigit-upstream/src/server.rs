@@ -6,12 +6,13 @@
 //! 连接活着。
 
 use crate::mail::MailBox;
-use crate::run::Runner;
+use crate::run::{RequestStream, Runner, StreamBreak};
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Mutex;
 
 const REWOUND_SEQ: &str = "rewound_seq";
 const LAST_MAIN: &str = "last_main";
@@ -59,6 +60,16 @@ pub(crate) fn is_write_op(op: &str) -> bool {
 pub struct Server {
     pub run: Runner,
     pub git: Git,
+    /// 复用同一条 `aigit request --stream` 子进程；流断了自动重开。
+    stream: Mutex<Option<RequestStream>>,
+}
+
+fn can_retry_after_send(req: &Value) -> bool {
+    let op = req["op"].as_str().unwrap_or("");
+    matches!(
+        op,
+        "main" | "show" | "latest" | "entry" | "events" | "queue" | "changes" | "status"
+    ) || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -81,7 +92,12 @@ impl Server {
     }
 
     fn open_with_git(path: &Path, git: Git, run: Runner) -> Result<Self> {
-        let said = run.request(&json!({"op": "main"}));
+        let server = Self {
+            run,
+            git,
+            stream: Mutex::new(None),
+        };
+        let said = server.request(&json!({"op": "main"}));
         if said["ok"] != true {
             if said["error"] == "not_initialized" {
                 return crate::err(
@@ -94,7 +110,47 @@ impl Server {
             }
             crate::machine::checked(said)?;
         }
-        Ok(Self { run, git })
+        Ok(server)
+    }
+
+    /// 经持有的 `aigit request --stream` 向中心发一句请求；流断了自动重开。
+    /// 写请求在发出后断流且未带 `request_id` 时不盲目重试，只清掉断流供下次重开。
+    pub fn request(&self, req: &Value) -> Value {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        for attempt in 0..2 {
+            if guard.is_none() {
+                match RequestStream::open(&self.run) {
+                    Ok(s) => *guard = Some(s),
+                    Err(e) => return e.to_json(),
+                }
+            }
+            match guard.as_mut().expect("opened").raw_ask(req) {
+                Ok(v) => return v,
+                Err(StreamBreak::BeforeSend(why)) => {
+                    *guard = None;
+                    if attempt == 1 {
+                        return fail("aigit", why);
+                    }
+                }
+                Err(StreamBreak::AfterSend(why)) => {
+                    *guard = None;
+                    if attempt == 0 && can_retry_after_send(req) {
+                        continue;
+                    }
+                    return fail("aigit", why);
+                }
+            }
+        }
+        fail("aigit", "aigit request --stream 重开后仍中断")
+    }
+
+    /// 当前持有的 `aigit request --stream` 子进程号（供测试核对重开）。
+    pub fn stream_pid(&self) -> Option<u32> {
+        self.stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(RequestStream::pid)
     }
 
     pub fn mailbox(&self) -> Result<MailBox> {
@@ -131,7 +187,7 @@ impl Server {
                     o.remove("session");
                     o.remove("session_machine");
                 }
-                Ok(self.run.request(&forwarded))
+                Ok(self.request(&forwarded))
             }
             _ => Ok(fail("usage", format!("服务器不认识的请求：{op}"))),
         };
@@ -175,7 +231,7 @@ impl Server {
 
     fn hello(&self, req: &Value) -> Result<Value> {
         // 先让中心对齐一次（主干和 main 分支），回答的才是现在的主干和合并规则指纹。
-        let info = self.run.request(&json!({"op": "main"}));
+        let info = self.request(&json!({"op": "main"}));
         let main = match info["main"].as_str() {
             Some(m) => m.to_string(),
             None => self.main_commit()?,
@@ -246,7 +302,7 @@ impl Server {
         }
         for _ in 0..100 {
             let since = st.seq(REWOUND_SEQ)?;
-            let got = self.run.request(&json!({
+            let got = self.request(&json!({
                 "op": "events",
                 "since": since,
                 "limit": 1000,
@@ -306,7 +362,7 @@ impl Server {
             return Ok(fail("not_found", format!("服务器上找不到提交 {commit}")));
         };
         // 先让中心核对一次主干，确保刚发生的 git 退回已经记成 `main_advanced(rewritten=true)`。
-        let _ = self.run.request(&json!({"op": "main"}));
+        let _ = self.request(&json!({"op": "main"}));
         let main = self.main_commit()?;
         let st = self.sync_rewound(&main)?;
         let short = aigit_plugin_kit::short_id;
@@ -336,12 +392,12 @@ impl Server {
         if let Some(base) = base {
             req["base"] = json!(base);
         }
-        let said = self.run.request(&req);
+        let said = self.request(&req);
         if said["ok"] == true {
             let new = said["main"].as_str().unwrap_or(&main).to_string();
             let _ = st.set_meta(LAST_MAIN, &new);
             // `main` 分支跟上。
-            let _ = self.run.request(&json!({"op": "main"}));
+            let _ = self.request(&json!({"op": "main"}));
             let merged = said["advanced"] == true;
             return Ok(json!({"ok": true, "main": new, "merged": merged}));
         }
@@ -424,7 +480,6 @@ impl Server {
 
     /// 序号 `since` 之后的事件，最多 1000 个。
     pub fn events(&self, since: i64) -> Value {
-        self.run
-            .request(&json!({"op": "events", "since": since, "limit": 1000}))
+        self.request(&json!({"op": "events", "since": since, "limit": 1000}))
     }
 }

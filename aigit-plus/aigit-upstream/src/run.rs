@@ -3,8 +3,9 @@
 use crate::Result;
 use aigit_plugin_kit::git::{self, Out};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// 在某个目录里跑 aigit 和 git。
 #[derive(Debug, Clone)]
@@ -107,6 +108,96 @@ impl Runner {
             1 => Ok(false),
             _ => crate::err("git", format!("git merge-base 失败：{}", out.stderr.trim())),
         }
+    }
+}
+
+/// 流式 `aigit request --stream` 中断的位置：区分“发出前流已死”和“发出后读回答时断”。
+#[derive(Debug)]
+pub enum StreamBreak {
+    BeforeSend(String),
+    AfterSend(String),
+}
+
+impl StreamBreak {
+    pub fn into_message(self) -> String {
+        match self {
+            StreamBreak::BeforeSend(m) | StreamBreak::AfterSend(m) => m,
+        }
+    }
+}
+
+/// 一条开着的 `aigit request --stream` 子进程：原样返回内核 JSON 回答（保留 `ok: false`、
+/// 精确 `error` 与 `data`，供 `serve` 透明转发），丢掉时关上标准输入并等待子进程退出。
+pub struct RequestStream {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl RequestStream {
+    pub fn open(run: &Runner) -> Result<Self> {
+        let mut cmd = run.aigit_command(&["request", "--stream"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn().map_err(|e| {
+            crate::Error::new("aigit", format!("没能运行 aigit request --stream：{e}"))
+        })?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        Ok(Self {
+            child,
+            input: Some(input),
+            output,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// 写一句请求、读一行原始 JSON 回答。业务拒绝（`ok: false`）仍是 `Ok(v)`，不断流。
+    pub fn raw_ask(&mut self, req: &Value) -> std::result::Result<Value, StreamBreak> {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Err(StreamBreak::BeforeSend(format!(
+                "aigit request --stream 已退出（{status}）"
+            )));
+        }
+        let Some(input) = self.input.as_mut() else {
+            return Err(StreamBreak::BeforeSend(
+                "aigit request --stream 已经关闭".into(),
+            ));
+        };
+        if let Err(e) = writeln!(input, "{req}").and_then(|_| input.flush()) {
+            return Err(StreamBreak::BeforeSend(format!(
+                "写入 aigit request --stream 失败：{e}"
+            )));
+        }
+        let mut line = String::new();
+        match self.output.read_line(&mut line) {
+            Ok(0) => Err(StreamBreak::AfterSend(
+                "aigit request --stream 提前结束了".into(),
+            )),
+            Ok(_) => match serde_json::from_str::<Value>(&line) {
+                Ok(v) if v.is_object() => Ok(v),
+                Ok(_) => Err(StreamBreak::AfterSend(
+                    "aigit request --stream 返回的不是 JSON 对象".into(),
+                )),
+                Err(e) => Err(StreamBreak::AfterSend(format!(
+                    "aigit request --stream 返回了非法 JSON：{e}"
+                ))),
+            },
+            Err(e) => Err(StreamBreak::AfterSend(format!(
+                "读取 aigit request --stream 失败：{e}"
+            ))),
+        }
+    }
+}
+
+impl Drop for RequestStream {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.wait();
     }
 }
 
