@@ -18,7 +18,7 @@ cd formal && ./check.sh
 
 ## 多机同步（`AigitFormal/Upstream/`，对的是 `docs/plus/upstream/`）
 
-模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、不无声地丢、不被杀时会走完（`Mail.lean`）；本机请求不丢（`Request.lean`）；送出的请求确实进了服务器队列或那一版已落，退回确实是服务器退的（`Reaches.lean`）；退回丢掉的提交回不到服务器主干、推不撤掉别人拉回去的东西（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次（`Once.lean`）。`Counter.lean` 跑出评审找到的和修掉的问题。
+模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、不无声地丢、不被杀时会走完（`Mail.lean`）；本机请求不丢（`Request.lean`）；送出的请求确实进了服务器队列或那一版已落，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；退回丢掉的提交回不到服务器主干、推不撤掉别人拉回去的东西（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次（`Once.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束，结束时说的和服务器对得上（`Live.lean`）。`Counter.lean`、`CounterCancel.lean` 跑出评审找到的、修掉的和还在的问题。
 
 ## 新内核的队列（`AigitFormal/QueueV2/`，对的是 `crates/aigit-core/src/queue/` 与 `overdue.rs`）
 
@@ -55,7 +55,7 @@ cd formal && ./check.sh
 1. ~~信箱的“只跑一次”记在哪里。~~ 定了：先记后跑、最多一次，中断的报 `aborted`（`gaps.md` 第 1 条）。模型已改，见 `Mail.lean`。
 2. ~~请求号只保存 7 天。~~ 定了：内核把请求号永久记在队列条目上，插件按请求号认，先记 `sending` 再送（第 2 条）。模型已改，见 `Reaches.lean`；还有两处漏洞，见第 16、17 条。
 3. ~~本机原位换版本。~~ 定了：请求号带上版本，是另一个请求（第 3 条）。是模型的前提。
-4. ~~本机取消。~~ 定了：转给服务器，晚了报警（第 4 条）。没建，见 `upstream.md` 的“没建的”。
+4. ~~本机取消。~~ 定了：转给服务器，晚了报警（第 4 条）。建了（`CounterCancel.lean`），还有两处漏洞，见第 19、20 条。
 5. ~~结果存在哪里。~~ 定了：存在本机 `state.db`（第 5 条）。丢最后写入的情形用 `Cfg.dbLoss` 建了。
 6. ~~事件读到哪里记在哪。~~ 定了：位置只当记号（第 6 条）。是模型的前提。
 7. ~~本机不落地靠什么。~~ 定了：`aigit.preLand` 加上服务器不收（第 7 条）。见 `server_main_landings`。
@@ -73,8 +73,11 @@ cd formal && ./check.sh
 
 14. ~~接受了退回之后 `seen` 不跟上。~~ 插件原来只在服务器主干包含 `seen` 时才移 `seen`，同步停在拉回之后、跟上之前，或者人 `reset` 之后，第二次退回会被撤掉（`rewind_undone_by_old_seen`、`git_reset_undone_by_old_seen`）。已修：`mainline.rs` 的 `note_server_main` 本机没带着退掉的提交时移到拉回的主干，带着上一次拉回的主干丢掉的提交时（直接 `git reset` 过）退回 `prev`；`aigit upstream reset` 同时设 `seen`；服务器记 `rewound_tips` 并在 `main_in` 拒收，`main_in` 带 `base`，基不在服务器主干上时报 `rewound`。模型照现在的做法证了 `no_push_dropped`、`dropped_stays_out`、`push_keeps_base`。
 15. ~~`state.db` 丢了 `sending`。~~ 原来 `new` 只认还在排的请求，服务器上那条已经被退回时会再排一次（`db_loss_old_queued_twice`）。已修：内核把请求号永久记在队列条目上（`queue.request_id`），`up/requests/mod.rs` 的 `already_asked_landing` 按请求号认下，不论状态；`sending` 的行还按请求号翻服务器的整个队列（`db_loss_recognized`）。
-16. **`new` 的行只看最后一条请求。** `state.db` 丢了 `sending`、回到 `new` 时，`already_asked_landing` 只比 `show` 的 `queue`（这个改动最后一条请求）；别的机器的请求盖过之后，自己那条（已经被退回）认不出来，过了内核 7 天的回答记录就再排一次（`db_loss_queued_twice_overtaken`）。建议：`new` 的行也按请求号翻整个队列，和 `sending` 一样。
-17. **并进别人那条的请求丢了回答。** 同一版已经有别的机器的请求在排，内核把那条的号回答给它，`queue.request_id` 只记最先那个请求；回答丢了、那条又被退回，重送时最后一条和请求号都对不上，过了 7 天就再排一次（`lost_answer_merged_requeued`）。建议：内核把拿到这条回答的请求号都永久记下（像 `who`），或者插件重送前按请求号查内核的回答记录。
+16. **`new` 的行只看最后一条请求。** upstream3 之后还在。`already_asked_landing` 对 `new` 的行只比 `show` 的 `queue`（这个改动最后一条请求），`sending` 的行才按请求号翻整个队列。`state.db` 丢了 `sending`（`db_loss_queued_twice_overtaken`），或者整个删掉、内核过了 `reaskAfter` 重问、`pre-land` 把行重建成 `new`（`db_deleted_queued_twice_overtaken`，`synchronous=FULL` 挡不住删库）；别的机器的请求盖过之后，自己那条（已经被退回）认不出来，过了内核 7 天的回答记录就再排一次。7 天内回答记录给回原来那条（`db_deleted_overtaken_in_7_days`）。建议：`new` 的行也按请求号翻整个队列，和 `sending` 一样；照这样改了就认下（`db_deleted_overtaken_by_id`，`Cfg.newById`）。
+17. **并进别人那条的请求丢了回答。** 同一版已经有别的机器的请求在排，内核把那条的号回答给它，`queue.request_id` 只记最先那个请求；回答丢了、那条又被退回，重送时最后一条和请求号都对不上，过了 7 天就再排一次（`lost_answer_merged_requeued`）；7 天内回答记录给回那条，行拿到它的退回（`lost_answer_merged_in_7_days`）。内核在改（wdfixk），反例留着。接法：内核把拿到这条回答的请求号永久记下以后，模型里 `enq` 并进已有条目时已经把请求号加进 `who`，只要让 `recOf`（`enqR` 查回答记录那一步）先在 `tab` 里找 `who` 含这个请求号的条目、找不到再查 `answers`，`expire` 就不再影响它；加一个 `Cfg` 开关对照，`lost_answer_merged_requeued` 在开关打开时应得 1 条，`one_queued`、`request_reaches` 的证明里 `enqR_result` 要多一种“按 `who` 找到”的情形。若内核改成别的做法（比如按请求号建永久表），照着改 `recOf` 即可。
+18. **回退被服务器退回掉以后，收尾判成“撤回了”。** 之前怀疑的，用 `decide` 证实（`rewound_revert_told_reverted`）：版本落了、又被撤回，本机一次跟上两者（内核同一次读到落地和它的撤回，不记已落地，本机条目还在等）；服务器把撤回提交 git 退回掉，本机拉回来。本机主干还带着撤回（它在 `rewound_tips` 里，本机不跟也不送），拉回来的服务器主干是本机主干的祖先，`finish_settling` 算 `caught_up`，本机条目还在等，就记成不放行、撤回了；可服务器主干上这一版是落着的。建议：收尾判撤回前再看拉回来的服务器主干上这一版是不是落着的，落着就不判、等本机跟上（或报 `rewound` 让人 `reset`）；这样就等着，`reset` 后记成已落地（`rewound_revert_kept_by_check`，`Cfg.settleCheck`）。
+19. **取消并进了别人那条的请求，那一版照样落地，没人知道。** `try_cancel_server_entry` 看到服务器那条的 `request_id` 不是自己的，就当取消成功，不记 `superseded`，也不报 `cancel_late`；那条是别的机器的请求，照样排、照样落地（`merged_cancel_lands`）。不误杀别人的请求是对的，但人取消的这一版最后上了服务器主干，本机却记着已取消。建议：这时回答“同一版还有别的机器在排，取消不了”（`cancel_refused`），或者至少报一条和 `cancel_late` 同类的提示。
+20. **删了 `state.db` 以后，取消 `new` 的行只在本机取消。** 删库后内核重问，`pre-land` 把行重建成 `new`；取消时 `fast_cancel_decision` 把 `new` 直接记成取消，不连服务器，`forward_cancels` 也说“`new` 绝不记” `superseded`。可这个请求早就在服务器上排着，照样落地（`db_loss_new_cancel_lands`）。建议：重建的行和 `recover_request` 一样记成 `sending`（可能送过），或者 `new` 的行取消前按请求号查一次服务器。
 
 ## 下一步
 

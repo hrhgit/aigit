@@ -28,7 +28,7 @@ What the model keeps:
 
 * server center: main (the list of commits in it), its queue table (`tab`: every request put
   in, with the request id the core keeps for it, `queue.request_id`, and its state), the core's
-  answer record (`rec`, `requests`: 7 days, `expire` ends it), the commits git rewinds dropped
+  answer record (`answers`, `requests`: 7 days, `expire` ends it), the commits git rewinds dropped
   from main (`dropped`, the plugin's `rewound_tips`), each machine's session, the writes on
   their way, and for every machine its mailbox, the mails taken (`mail_take`), done and
   reported aborted;
