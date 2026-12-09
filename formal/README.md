@@ -18,44 +18,7 @@ cd formal && ./check.sh
 
 ## 多机同步（`AigitFormal/Upstream/`，对的是 `docs/plus/upstream/`）
 
-照插件现在的做法和 `docs/plus/upstream/gaps.md` 定下的几条建模。模型里有服务器上的中心（主干、队列、退回的请求、每个改动最后一条请求、每台机器的信箱和报成中断的信）、任意多台机器（本机中心：主干、排队记录、下一个记录号；`aigit-upstream` 记在盘上的：拉回来的服务器主干、见过的服务器主干、信开始跑了、跑完了、中断了；内存里的：开始了还没跑的信、跑了还没记下的信）。
-
-来往都是机器发起的一问一答（插件的 `link.call`；服务器推下来的只是提醒，不建）：服务器那边一步做完，回答可能丢。请求丢了就是这一步没走；回答丢了就是本机那一半不做（`sendEnq … false`），或者本来就是另一步（`pushMain` 之后要 `fetchMain` 才知道服务器主干）。git 推拉也是一问一答，读写的是服务器当时的状态。每一问都能重复任意次、和别的动作任意交错，本机服务在任意两步之间都可能被杀（`crash`）。每个动作都是全函数，对手任选动作序列。
-
-| 文件 | 定理 | 意思 |
-|---|---|---|
-| `Landed.lean` | `landings_only_by_land` | (a) 只有服务器中心落地队首这一个动作会产生落地 |
-| | `server_main_landings` | (a) 服务器主干上的落地提交都是服务器做的，本机中心自己落地时也一样：服务器不收（`landing_outside`，第 7、8 条） |
-| | `landed_by_server` | (a) 本机中心不自己落地时，本机把请求记成已落地，服务器一定落过这一版 |
-| | `local_main_landings` | (a) 同样前提下，本机主干上的落地提交都是服务器做的 |
-| | `local_main_ff` | (b) 除了人照警报做的 `reset`，任何动作都不会从本机主干里拿掉提交，不限于可达状态 |
-| `Mail.lean` | `mail_at_most_once` | (c) 任何可达状态里，每封信最多跑过一次，被杀多少次都一样 |
-| | `mail_not_lost` | (c) 放进信箱的信，要么还在信箱里，要么在本机记成跑完，要么在服务器的警报里报成中断 |
-| | `mail_aborted_started`、`mail_aborted_stays` | (c) 报成中断的信确实开始跑了、没记下跑完、现在没在跑；之后不管发生什么都不再跑 |
-| | `mail_finished_ran` | (c) 记成跑完的信恰好跑过一次 |
-| | `mail_settles` | (c) 从任何可达状态起，取信、跑、记下、回报这四步中间不被杀，这封信就离开信箱，并且跑完或报成中断 |
-| `Request.lean` | `enqueued_once`、`lands_once` | (d) 不靠请求号：回答丢了重送、服务器早忘了号、本机服务被杀，每个本机请求最多进服务器队列一次、最多落地一次（第 2 条） |
-| | `request_kept` | (d) 任何动作（包括杀掉本机服务）都不会让本机的请求消失或换改动、换版本 |
-| | `request_reaches` | (d) 还没结果的请求送一次、收到回答，就成了已送到或已落地 |
-| `Rewind.lean` | `no_push_dropped` | (e) 服务器主干被 git 退回任意多次，一台机器推主干时新加进服务器主干的提交，要么它从没记成见过，要么它最后一次拉回来的服务器主干里还有：见过、又见到被退掉的提交，它不会送回去（第 9 条） |
-| `Counter.lean` | `rewind_undone_by_code_seen`、`rewind_kept` | 照插件现在的 `seen` 规则，退回被悄悄撤销；照第 9 条写的规则，同一串动作不会 |
-| | `rewind_undone_if_unseen` | 推上去、回答丢了、还没拉回来就被退掉的提交，本机没见过，下次照样送回去 |
-| | `local_landing_refused` | 本机中心自己落地，落地提交在本机主干上，服务器不收 |
-| | `mail_aborted_not_run`、`mail_aborted_ran` | 记下开始后被杀，没跑和跑完了都报成中断，都不再跑 |
-| | `queued_twice_after_db_loss` | `state.db` 丢了最后的写入、请求从 `sending` 回到 `new`，服务器上那条已经被退回时会再排一次 |
-
-用到的前提（模型里照这样定，设计里有的照设计）：
-
-- 本机中心自己不落地（`aigit-upstream` 是 `aigit.preLand` 的最后一个）；`Cfg.localLand` 打开时本机中心可以自己落地，`server_main_landings` 照样成立。
-- 内核一个改动同时最多一条在排的请求（另有正在问、正在落的一条时，它回到队列前会被后面的新版顶替，`docs/core/merge.md` 的“一个改动一条在排的请求”）；模型里记录的版本不变（原位换版本是另一个请求，第 3 条）。
-- 服务器交出去的东西交之前已经落盘，服务器崩溃等于停一会儿。请求号不建：什么时候忘都一样。
-- `state.db` 写下的不丢（`Cfg.dbLoss` 打开时可以丢，见 `queued_twice_after_db_loss`）。
-- 服务器主干可以被 git 退回到任意更早的地方（`rewind`）。`reset` 是人照 `rewound` 警报把本机主干退到拉回来的服务器主干，模型里同时把它记成见过（下一次同步会这样记）；两步之间服务器又退回的竞态不在模型里。
-- 推主干送的是整个本机主干；服务器合并冲突就是这一步没走。
-
-**改了的。** 旧模型用 `Cfg.atomicMail` 证“跑信和记号是一步时恰好一次”（`mail_exactly_once`、`mail_stays_once`、`mail_twice_without_atomic`），和实现的先记后跑不符，去掉了，换成 `Mail.lean` 的几条：保证最多一次、不无声地丢，不保证跑完。请求号表和 `Cfg.keepRids`（`run_rids_mono`、`queued_twice_if_ids_expire`）也去掉了：现在不靠请求号认。会丢、重复、乱序的消息袋换成一问一答：一条连接上的请求按次序处理，断了就重来，实现里没有能在网络里放很久的旧消息。
-
-**没建的。** 第 4 条（本机取消）：取消在服务器上是让一条请求离开队列、不落地，在本机是让记录结束；落两次、凭空落地和请求怎样离开队列无关，加进来只是多一种和 `reject` 一样的动作。取消晚了以服务器主干为准，就是 `landed_by_server`。第 5 条（结果存在本机）：模型里本机的请求状态本来就在盘上，被杀不丢，证不出新东西；丢了最后写入的情形用 `Cfg.dbLoss` 建了，找出一处问题（下面第 15 条）。第 6 条（事件位置只当记号）：模型里不读事件，往下拿的东西都从服务器现在的状态拿，这就是第 6 条的前提。
+模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、不无声地丢、不被杀时会走完（`Mail.lean`）；本机请求不丢（`Request.lean`）；送出的请求确实进了服务器队列或那一版已落，退回确实是服务器退的（`Reaches.lean`）；退回丢掉的提交回不到服务器主干、推不撤掉别人拉回去的东西（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次（`Once.lean`）。`Counter.lean` 跑出评审找到的和修掉的问题。
 
 ## 新内核的队列（`AigitFormal/QueueV2/`，对的是 `crates/aigit-core/src/queue/` 与 `overdue.rs`）
 
@@ -90,14 +53,14 @@ cd formal && ./check.sh
 多机同步（`docs/plus/upstream/`）。第 1–9 条都定了，怎么定的见 `docs/plus/upstream/gaps.md` 同号的一条，这里只留和模型的对应：
 
 1. ~~信箱的“只跑一次”记在哪里。~~ 定了：先记后跑、最多一次，中断的报 `aborted`（`gaps.md` 第 1 条）。模型已改，见 `Mail.lean`。
-2. ~~请求号只保存 7 天。~~ 定了：按服务器上这个改动现在的状态认，先记 `sending` 再送（第 2 条）。模型已改，见 `Request.lean`；丢了最后写入时还有漏洞，见第 15 条。
+2. ~~请求号只保存 7 天。~~ 定了：内核把请求号永久记在队列条目上，插件按请求号认，先记 `sending` 再送（第 2 条）。模型已改，见 `Reaches.lean`；还有两处漏洞，见第 16、17 条。
 3. ~~本机原位换版本。~~ 定了：请求号带上版本，是另一个请求（第 3 条）。是模型的前提。
-4. ~~本机取消。~~ 定了：转给服务器，晚了报警（第 4 条）。没建，原因见上。
-5. ~~结果存在哪里。~~ 定了：存在本机 `state.db`（第 5 条）。没建，原因见上。
+4. ~~本机取消。~~ 定了：转给服务器，晚了报警（第 4 条）。没建，见 `upstream.md` 的“没建的”。
+5. ~~结果存在哪里。~~ 定了：存在本机 `state.db`（第 5 条）。丢最后写入的情形用 `Cfg.dbLoss` 建了。
 6. ~~事件读到哪里记在哪。~~ 定了：位置只当记号（第 6 条）。是模型的前提。
 7. ~~本机不落地靠什么。~~ 定了：`aigit.preLand` 加上服务器不收（第 7 条）。见 `server_main_landings`。
 8. ~~本机 `main` 分支上的提交服务器并不进去时。~~ 定了：报警并停下，带落地说明行的不收（第 8 条）。见 `server_main_landings`、`local_landing_refused`。
-9. ~~服务器主干被 git 退回。~~ 定了：记着见过的服务器主干，本机带着退掉的提交时不送不跟（第 9 条）。见 `no_push_dropped`；插件的做法和这条有出入，见第 14 条。
+9. ~~服务器主干被 git 退回。~~ 定了：记着见过的服务器主干，本机带着退掉的提交时不送不跟（第 9 条）。见 `no_push_dropped`、`dropped_stays_out`；插件原来的做法和这条有出入，见第 14 条。
 
 新队列（`docs/core/merge.md` 的“落地前问 hook”）：
 
@@ -108,8 +71,10 @@ cd formal && ./check.sh
 
 多机同步，模型新找出的：
 
-14. **接受了退回之后 `seen` 不跟上。** 插件只在服务器主干包含 `seen` 时、或者本机主干有要送的提交时才移 `seen`（`mainline.rs` 的 `note_server_main`、`carries_dropped`）。本机主干没带着退掉的提交、又不用送时（比如同步停在拉回之后、跟上之前，或者人照警报 `reset` 之后），`seen` 一直停在退回前；之后服务器再退回一次，本机带着第二次退掉的提交也认不出，送回去撤销了退回（`rewind_undone_by_code_seen`）。`gaps.md` 第 9 条写的是“本机主干没带着退掉的提交时直接接受退回后的主干”，照这句每次拉回都移 `seen`，模型证了这样不会（`no_push_dropped`、`rewind_kept`）。另外推上去、回答丢了、没拉回来就被退掉的提交本机没见过，照样会送回去（`rewind_undone_if_unseen`），要服务器记着退掉的提交才防得住。**（插件已按此两处修改：本机 `mainline::note_server_main` 在未带着退掉提交时移 `seen`，服务器在 `upstream/server.db` 记住被退回的旧主干 tip 并在 `main_in` 拒收；测试在 `tests/sim/gaps.rs`。）**
-15. **`state.db` 丢了 `sending`。** `gaps.md` 第 5 条说丢了最后写入、请求回到 `new` 时按第 2 条认下；但 `new` 只认还在排的请求，服务器上那条已经被退回时会再排一次（`queued_twice_after_db_loss`）。服务器 `show` 里最后一条请求的请求号就是 `up/<机器号>/<本机队列的号>/<版本>` 时不论状态都认下，就能补上。**（插件已按此修改：服务器在 `upstream/server.db` 记下转发入队的 `request_id` 并附在 `show`/`queue` 回答里，`up/requests.rs` 按请求号匹配不论状态均认下；测试在 `tests/sim/gaps.rs`。）**
+14. ~~接受了退回之后 `seen` 不跟上。~~ 插件原来只在服务器主干包含 `seen` 时才移 `seen`，同步停在拉回之后、跟上之前，或者人 `reset` 之后，第二次退回会被撤掉（`rewind_undone_by_old_seen`、`git_reset_undone_by_old_seen`）。已修：`mainline.rs` 的 `note_server_main` 本机没带着退掉的提交时移到拉回的主干，带着上一次拉回的主干丢掉的提交时（直接 `git reset` 过）退回 `prev`；`aigit upstream reset` 同时设 `seen`；服务器记 `rewound_tips` 并在 `main_in` 拒收，`main_in` 带 `base`，基不在服务器主干上时报 `rewound`。模型照现在的做法证了 `no_push_dropped`、`dropped_stays_out`、`push_keeps_base`。
+15. ~~`state.db` 丢了 `sending`。~~ 原来 `new` 只认还在排的请求，服务器上那条已经被退回时会再排一次（`db_loss_old_queued_twice`）。已修：内核把请求号永久记在队列条目上（`queue.request_id`），`up/requests/mod.rs` 的 `already_asked_landing` 按请求号认下，不论状态；`sending` 的行还按请求号翻服务器的整个队列（`db_loss_recognized`）。
+16. **`new` 的行只看最后一条请求。** `state.db` 丢了 `sending`、回到 `new` 时，`already_asked_landing` 只比 `show` 的 `queue`（这个改动最后一条请求）；别的机器的请求盖过之后，自己那条（已经被退回）认不出来，过了内核 7 天的回答记录就再排一次（`db_loss_queued_twice_overtaken`）。建议：`new` 的行也按请求号翻整个队列，和 `sending` 一样。
+17. **并进别人那条的请求丢了回答。** 同一版已经有别的机器的请求在排，内核把那条的号回答给它，`queue.request_id` 只记最先那个请求；回答丢了、那条又被退回，重送时最后一条和请求号都对不上，过了 7 天就再排一次（`lost_answer_merged_requeued`）。建议：内核把拿到这条回答的请求号都永久记下（像 `who`），或者插件重送前按请求号查内核的回答记录。
 
 ## 下一步
 
