@@ -186,17 +186,17 @@ fn git_merge_finalize_lands_with_unlanded_commit_title_not_merge_title() {
         Some("one\nfrom b main\nthree\n")
     );
 
-    // Resolve via plain `git merge main` + `git commit -m "Merge branch 'main'..."`.
+    // Resolve via plain `git merge refs/aigit/main` + `git commit -m "Merge branch ..."`.
     run_shell_tool(
         &scene,
         "a",
         conv,
         "c-git-merge",
-        "git merge main && resolve && git commit --no-edit",
+        "git merge refs/aigit/main && resolve && git commit --no-edit",
         || {
             let status = std::process::Command::new("git")
                 .current_dir(&a)
-                .args(["merge", "main"])
+                .args(["merge", "refs/aigit/main"])
                 .status()
                 .unwrap();
             assert!(!status.success(), "expected git merge conflict");
@@ -299,7 +299,10 @@ fn merge_finalize_with_multiple_unlanded_commits_lands_with_their_titles() {
         Some("one\nmerged W08+W09 and b\nthree\n")
     );
     assert_eq!(scene.on_main("g.txt").as_deref(), Some("extra from W09\n"));
-    let body = scene.git(&scene.repo, &["log", "-1", "--format=%B", "main"]);
+    let body = scene.git(
+        &scene.repo,
+        &["log", "-1", "--format=%B", "refs/aigit/main"],
+    );
     assert_eq!(main_subject(&scene), "kmisc(W09): second part");
     assert!(
         body.contains("kmisc(W08): first part") && body.contains("kmisc(W09): second part"),
