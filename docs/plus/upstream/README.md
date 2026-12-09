@@ -82,7 +82,7 @@
 | `aigit-crosscheck`、`aigit-bigfile` | 每台机器 | 别的机器的版本已经拿进本机中心，本机就能算 |
 | `aigit-mergedriver` | 服务器和每台机器 | 两边都在合并，规则要一样 |
 | `aigit-web` | 服务器 | 几个人看同一个页面；只听本机，别的机器用 ssh 转发打开，见 `../web.md` |
-| `aigit-upstream`（服务器端状态） | 服务器 | 运行 `aigit upstream install --server` 设 `aigit-upstream.role = server` 并只登记到 `aigit.status`，让服务器的 `aigit status` 展示异常/滞留信、掉线机器、`duplicate_machine`、`apart` 与 `lands_here_disabled` 警报（不设 `aigit.landHere false`，退役机器可用 `aigit upstream machine forget <前缀>` 注销） |
+| `aigit-upstream`（服务器端状态） | 服务器 | 运行 `aigit upstream install --server` 设 `aigit-upstream.role = server` 并只登记到 `aigit.status`，让服务器的 `aigit status`（含裸仓库中心）展示异常/滞留信、掉线机器、`duplicate_machine`、`apart` 与 `lands_here_disabled` 警报（不设 `aigit.landHere false`，全局明细看 `aigit upstream status`，退役机器可用 `aigit upstream machine forget <前缀>` 注销并删干净它的引用） |
 
 合并规则（`merge.*` 配置和 `info/attributes`）本机和服务器不一样时，本机算出的冲突会和服务器的不同。`aigit upstream status` 比一比两边的合并规则指纹（`../../core/merge.md`），不一样就提醒。
 
@@ -111,7 +111,6 @@
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
 - 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：客户端按原因记 `rewound` 或 `main_conflict` 警报（服务器汇总为 `apart:<机器>` 与 `client_apart:<机器>`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
 - 断网时取消请求拿不到服务器即时答复，内核留在 `cancel_pending` 等重连后由同步收尾；若断网期间服务器已在落或已落，仍以服务器结果为准并记 `cancel_late:<请求号>` 警报（`gaps.md` 第 4 条）。
-- 裸服务器仓库如果没有关联工作目录，内核 `aigit status` 仍要求在工作目录里运行；这类纯裸仓需直接看 `aigit upstream status`，带工作目录的服务器运行 `aigit upstream install --server` 后即可在 `aigit status` 里看到服务器端警报。
 
 ## 术语表
 

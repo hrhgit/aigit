@@ -18,6 +18,8 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 登记在 `aigit.status` 里的插件，除了响应 `aigit-<名字> status --json`，还可以把同样结构的 JSON 原子写到自己数据目录下的 `.git/aigit/<名字>/status.json`（先写临时文件再 `rename` 到位）。`aigit status` 发现这个文件存在时直接读文件并按同样规则解析，不再起插件进程；文件不存在时照旧起 `aigit-<名字> status --json`。插件从 `status` 撤掉（`aigit plugin remove <名字>`）时，这个文件会一并删除。
 
+插件报给 `aigit status` 的 `alarms` 遵守 `conventions.md` 的两条规则：内核转述警报时会冠上插件名（`aigit-<名字>：`），`alarms[].text` 里不再写插件自己的名字；`alarms[].dir` 只指本机中心的工作目录，别处机器上的位置改给 `machine` + `path`。
+
 ## 看插件的情况
 
 ```
