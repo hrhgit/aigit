@@ -2,7 +2,7 @@
 
 把一个目录原样挂到一个临时挂载点，在挂载点里读写都照穿到原目录，只记下碰过哪些文件。它是写时复制工作目录的第一步（见 `../ideas.md`），第二步的分层和写时复制也做在它上面（`aigit-readfs cow`，见 `cow/README.md`）；它也是 `aigit-test` 运行时读集的来源（见 `test.md` 的“自动分块”，已接上）。
 
-先只做 Linux（FUSE）。代码在 `aigit-plus/aigit-readfs`：一个库，一个命令 `aigit-readfs`。它不依赖内核，也不经 aigit 调用，是谁都能用的独立程序。
+先只做 Linux（FUSE）。代码在 `aigit-plus/aigit-readfs`：一个库，一个命令 `aigit-readfs`。它不依赖内核代码；照穿模式（`run`）和底层 `cow` 命令可独立使用，`cow connect` 与 `cow follow` 经外部命令和 JSON 与 `aigit` 来往。
 
 ## 怎么用
 
@@ -35,27 +35,27 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 
 | 退出码 | 什么情况 | `error` |
 |---|---|---|
-| 125 | 挂不上或遇忙拒卸：这个系统不支持、没有 FUSE、找不到 `fusermount3`、挂载失败、`cow unmount` 遇占用 | `unsupported`、`mount`、`busy` |
+| 125 | 挂不上或遇忙拒卸：这个系统不支持、没有 FUSE、找不到 `fusermount3`、挂载失败、目标目录非空/已有挂载、`cow unmount` 遇占用 | `unsupported`、`mount`、`busy` |
 | 126 / 127 | 命令起不来 / 找不到 | `command` |
-| 124 | 别的：卸不掉、写不了 `--out`、配置/参数/冲突/未挂/外部命令失败（被信号打断返回 `128+信号号`，`error` 为 `interrupted`） | `unmount`、`io`、`conflict`、`unmounted`、`name`、`config`、`usage`、`git`、`aigit` |
+| 124 | 别的：卸不掉、写不了 `--out`、目标为非目录/悬空符号链接、配置/参数/冲突/未挂/仓库或中心未初始化/外部命令失败（被信号打断返回 `128+信号号`，`error` 为 `interrupted`） | `unmount`、`io`、`conflict`、`unmounted`、`name`、`config`、`usage`、`git`、`aigit`、`no_main`、`not_initialized`、`not_a_repo` |
 
 照 `timeout`、`git bisect run` 的习惯挑了这几个数。命令自己也可能用它们，要分清就看 JSON 的 `ok`。
 
-另外两条：`aigit-readfs check` 看这台机器能不能挂；`aigit-readfs clean [--mountpoint <目录> | --layer <目录>]` 卸掉被杀掉的进程留下的挂载点（默认扫描全部 `fuse.aigit-readfs` 断连残留，不依赖 `$TMPDIR` 或 `.lock` 文件，并顺手清理无监听进程的死 `*.ctl` 套接字）。
+另外两条：`aigit-readfs check` 看这台机器能不能挂；`aigit-readfs clean [--mountpoint <目录> | --layer <目录>]` 清掉残留挂载与活记录（只强卸 `fsname` 属于 readfs 且层身份匹配或对应层确已失活的断连挂载，绝不卸载非 readfs 挂载或别层活挂载；对已失活的层无论是否需要卸载都会清掉其 `control`、控制套接字和 `run/ctl`，并顺手回收死 `*.ctl` 与 `clean-locks/` 锁文件）。
 
 **写时复制。** `aigit-readfs cow connect|unmount|run|mount|status|lower|swap|follow|prune|init` 把一个层目录叠在一个只读的下层上挂出来：输出统一用 `lower` 和 `layer`（`cow run` 环境给 `AIGIT_READFS_LOWER`、`AIGIT_READFS_LAYER`，并清除外层继承的 `AIGIT_READFS_SOURCE`），`cow status` 报告互不相交的 `changed`、`deleted`、`opaque`，支持指定挂载点、一条命令建可用工作目录、默认严格卸载（遇忙报 `busy` 列出占用者，强卸须显式 `--lazy`）和带共享锁保护的旧下层清理，详见 `cow/README.md`、`cow/follow.md` 与 `cow/lifecycle.md`。
 
-**库。** `Mount::new(目录)` 挂上（写时复制用 `Mount::cow(下层, 层目录)` 或 `Mount::cow_at(下层, 层目录, 挂载点)`），`mountpoint()` 是挂载点，`lower()` 和 `layer()` 给出写时复制的下层与层目录，`record()` 随时拿到目前为止的记录（不用卸载），`unmount()` 卸载并交出记录；丢掉 `Mount` 也会卸载。`check()`、`clean_stale()`、`clean_mountpoint()` 和命令的两条一样。
+**库。** `Mount::new(目录)` 挂上（写时复制用 `Mount::cow(下层, 层目录)` 或 `Mount::cow_at(下层, 层目录, 挂载点)`），`mountpoint()` 是挂载点，`lower()` 和 `layer()` 给出写时复制的下层与层目录（`lower()` 与 `translate()` 动态读取在线换下层后的当前下层），`record()` 随时拿到目前为止的记录（不用卸载），`unmount()` 卸载并交出记录；丢掉 `Mount` 也会卸载。`check()`、`clean_stale()`、`clean_mountpoint()` 和命令的两条一样。
 
 ## 怎么做的
 
 - **照穿。** 每个请求照原样转给原目录里的同一个路径：读、写、建、删、改名（包括 `RENAME_NOREPLACE`、`RENAME_EXCHANGE`）、硬链接、符号链接、权限、属主、时间、截断、`fallocate`、`fsync`、`fsyncdir`、`statfs`。新建的文件按调用方的 umask 定权限。mmap 照常能用（读写都试过）；`O_APPEND`、`O_TRUNC` 照传。
 - **编号。** 挂载点里的 inode 号是这一层按路径发的，改名时跟着走，删掉或换下层解绑以后打开着的文件和目录照样能读、改属性和 `fstat`，新查找拿到全新编号避免页缓存与类型切换错乱。仅经 `readdir` 预分配、尚未被内核 `lookup` 的提示节点（`lookups == 0`）受上限约束并按 LRU 淘汰，避免长时挂载或大目录扫描内存无界膨胀。这张表和系统无关（`nodes.rs`）。
 - **挂载点放哪。** 每个用户一个私有目录 `$TMPDIR/aigit-readfs-<uid>/`（`O_NOFOLLOW | O_DIRECTORY` 打开并校验 `uid == euid`、`mode & 0o077 == 0`，遇符号链接或过宽权限直接拒绝，建好后规范化路径使含符号链接的 `$TMPDIR` 仍与 `/proc/self/mountinfo` 对得上），挂载点叫 `<目录名>-<路径的哈希>-<号>`。同一个目录每次挂到同一个地方，构建工具记的绝对路径就不会每次都变：cargo 不会因为路径变了就重编，可编进程序里的绝对路径（`CARGO_MANIFEST_DIR`）还是上次的挂载点，上次的已经卸掉了，用到它的测试就会失败（见 `cow/README.md` 的“量到的”）。同一个目录同时挂几次，号往上加。
-- **被杀之后。** 每个挂载点旁边有一个 `.lock` 文件，统一经 `aigit-plugin-kit::fsutil::FileLock` 持有（拒绝符号链接，正常卸载丢锁时显式 `unlock()`，不被同进程未完成 `execve` 的子进程拖住），进程怎么死的锁都由系统放掉。清理残留时单次读 `/proc/self/mountinfo` 筛出全部 `fuse.aigit-readfs` 挂载（不靠目录名或 `$TMPDIR` 猜测，即使 `.lock` 被删或换了 `$TMPDIR` 也能识别）：有槽位 `.lock` 的持 `.clean.lock` + `.lock`，其余挂载点持跨 `$TMPDIR` 清理锁并复核内核 `mount_id` 与 500 毫秒超时的 `statfs(ENOTCONN)` 探活（冻结进程不卡死、也不误卸并发刚重挂的活挂载），确认断连后再懒卸载并清理无监听进程的死 `*.ctl` 套接字。没用 FUSE 自带的 `auto_unmount`：它要 `allow_other`，普通用户得先改 `/etc/fuse.conf`。
+- **挂载点认领与被杀之后。** 默认槽位（自动选在 `$TMPDIR/aigit-readfs-<uid>/` 下）与显式挂载点走同一条五步认领路径：统一路径规范化（`aigit_plugin_kit::fsutil::normalize_path`，末段 `ENOTCONN` 时规范父目录再拼末段）→ 跨 `$TMPDIR` 清理锁 → 挂载点目录锁（`FileLock`，遇活跃持有者立刻报 `busy`，不做 2 秒盲等）→ 统一死挂载处理 → 目标检查（非目录/悬空符号链接报 `usage`，非空目录/已有挂载报 `busy`）。清理残留时单次读 `/proc/self/mountinfo`（读表失败直接报错，不猜挂没挂），复核内核 `kernel_mount_id`、`fsname` 层身份与 500 毫秒超时的复用探活线程 `statfs(ENOTCONN)`，确认断连后再懒卸载并回收锁与死套接字。没用 FUSE 自带的 `auto_unmount`：它要 `allow_other`，普通用户得先改 `/etc/fuse.conf`。
 - **信号与退出。** 挂载前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP` 由独立线程接收：子进程启动前就收到信号则直接跳过启动并干净卸载；非交互终端运行时为子命令建独立进程组，收到信号向整个进程组转发（宽限期内继续转发后续信号，2 秒仍未退出补发 `SIGKILL`），回收子进程后在同一把锁内记 `child_reaped` 杜绝 PID 复用误杀与退出码覆写。
 - **卸不干净。** `run` 中命令主动留在后台的进程还在用挂载点时，正常卸载会失败，改成懒卸载：挂载点马上从路径上拿掉，那些进程用完再真正断开，此时 `lazy_unmount` 为真，记录截到卸载这一刻。写时复制守护挂载的 `cow unmount` 默认严格卸载，遇占用报 `busy`（退出码 125）并列出占用进程，保持挂载存活不丢数据；显式 `--lazy` 才执行懒卸载（见 `cow/lifecycle.md`）。
-- **系统相关的代码**都在 `src/linux/`（挂载与私有目录、挂载表与探活、占用者扫描、信号、控制套接字服务端/客户端、文件系统与操作），用 `fuser` 库，不依赖 libfuse；别的系统编译得过，所有入口统一报 `unsupported`，绝不返回 `Ok(None)` 或 `io`。
+- **系统相关的代码**全部集中在 `src/linux/`（挂载与私有目录、安全校验、挂载表与探活、占用者扫描、信号、控制套接字服务端/客户端、文件系统与操作），`src/linux/` 之外不含 `cfg(unix)` 或 `libc` 调用；用 `fuser` 库，不依赖 libfuse；别的系统编译得过，所有入口统一报 `unsupported`。
 - 内核缓存属性和名字 1 秒，读内容走内核的页缓存。
 
 ## 开销

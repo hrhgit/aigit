@@ -1,64 +1,66 @@
 # 写时复制目录的生命周期、身份与安全规则
 
-这一篇定下 `aigit-readfs cow` 在建目录、挂载认定、卸载、共享 `/tmp` 校验和配置键上的四条统一规则。
+这一篇定下 `aigit-readfs cow` 在层状态、统一收场、挂载点认领、身份核对、配置读法与安全校验上的规则。
 
-## 四条规则
+## 1. 层的状态：持久的一份，活的一份，其余现算
 
-### 1. 建目录只走一条路
+- **持久事实**：层目录只持久保存 `<layer>/id`（32 位随机层身份）、`<layer>/lower`（当前下层，由挂载或换下层提交写入）、`<layer>/tree/` 与 `<layer>/whiteouts`。工作树侧只在 `<wt_gitdir>/config.worktree` 记 `aigit-readfs.layer` 与 `aigit-readfs.layerId`；默认 `store` 不写死进工作树（仅显式传 `--store` 时写入），修改仓库 `aigit-readfs.store` 立即生效。层目录不再写 `<layer>/mountpoint` 或 `<layer>/pid`：工作树的“家”挂载点按 `<wt_gitdir>/gitdir` 现查；`cow run --mountpoint <临时路径>` 等临时挂载只写活记录，不碰持久事实。
+- **唯一活记录**：挂载活期间只有 `<layer>/control` 一份 JSON（记 `pid`、挂载点、套接字、下层、会话 `mount_id` 及层/锁 `(dev, ino)`），挂上成功后原子写入，卸载成功后再删除。活不活不轻信文件本身，必须与 `/proc/self/mountinfo` 里的 `fsname = aigit-readfs.<layer_id>.<mount_id>` 对上；读 `mountinfo` 出错直接报错，不猜挂没挂。
+- **进程内不缓存会变的状态**：`Mount::lower()`、`Mount::translate()` 动态读 `Cow.lower` 现值；目录元数据与首次 `fsync` 父目录同步标记按 inode 跟踪（不按打开句柄）；挂载期间定时刷新下层 `last_used` 按距上次刷新的墙钟定时触发，与控制套接字是否收到事件无关。
 
-`cow connect` 与 `cow init` 共用同一个建工作树入口（`cli_setup::setup_cow_worktree`）和同一套 `Rollback`：
+## 2. 统一建目录与统一收场
 
-- **前置校验一致**：拒绝悬空符号链接、已有活挂载（即使目标目录看起来为空）、非目录/非空目录；自定义 `--layer` 拒绝符号链接、已有活层锁或非空目录，绝不在校验前截断 `mount.log` 或写 `tree/.git`。
-- **配置与路径一致**：`--store` 对 `connect`、`init`、`lower`、`follow`、`prune` 均可选，统一走 `config::resolve_store`；自动硬链接复用前驱提交下层；bare 仓库在新链接工作树的 `config.worktree` 写 `core.bare = false`；`.git` 与 `gitdir` 指针支持 `worktree.useRelativePaths = true`。
-- **中断与安全回滚**：进入建目录前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP`，所有外部命令与后台守护握手均轮询中断信号并设握手超时（默认 30 秒，可用 `AIGIT_READFS_MOUNT_TIMEOUT_MS` 调整，失败附 `mount.log` 尾部）；中途失败或收到信号时统一回滚挂载、工作树、自定义 `--layer` 和分支，若卸载超时仍挂着或持锁则中止删底层目录以保活挂载；回滚干净后重跑原命令即可恢复。
-- **诚实追赶与显式拒绝**：`cow connect` 追赶主干时严格传播 `swap_online` 错误，绝不吞错谎报 `lower`/`base`；传入 `--commit` 前先核对中心已初始化，非当前主干提交显式报 `usage` 拒绝（指向 `cow init --commit`，避免静默快进或对分叉提交误开改动）。
+- **建目录只走一条路**：`cow connect` 与 `cow init` 共用 `cli::setup::setup_cow_worktree`（`SetupMode::{Init, Connect}`）与同一套 `Rollback`。前置校验、硬链接复用前驱下层、bare 仓写 `core.bare = false`、兼容 `worktree.useRelativePaths`、`git worktree add --lock` 一步加锁、零子进程原子写 `config.worktree` 与 `aigit.followCommand = "aigit readfs cow follow"` 全部统一。进入前屏蔽 `SIGINT`/`SIGTERM`/`SIGHUP`，工作树建立、`aigit sync`（独立线程排空 stdout/stderr 防管道死锁）与后台守护握手均轮询中断信号（注：`lower::build` 里的 `git ls-tree`/`cat-file --batch` 同步执行，强杀后的 `.tmp-*` 由回滚与 `prune` 清理）。`cow connect --commit` 先核对中心已初始化，非当前主干提交显式报 `usage` 拒绝；追赶主干复用统一换下层规划 `cli::swap::swap_to_commit`。
+- **一个收场函数**：`teardown::teardown(target, How::{Polite, Lazy})` 负责卸载 FUSE、停守护、删 `<layer>/control`、套接字与 `run/ctl`。控制端 `stop`、`Session::unmount`（信号与 `Drop`）、`cow unmount` 全部卸载分支、`Rollback`、`terminate_failed_daemon` 与 `clean` 六条路径全部调它；控制端 `swap` 与 `stop` 共用统一 `control_call`（交接期统一等待 `CONTROL_HANDOFF = 2s`）。
+- **遇忙只有一套规则**：
+  - `How::Polite` 遇 `EBUSY` 直接报 `busy`（退出码 125）并列出 `data.holders`，保持挂载与守护存活、绝不降成懒卸载，也不做空 `holders` 5×40ms 重试。`holders.rs` 按挂载 `st_dev` 认占用者并反解 `/proc/<pid>/maps` 八进制转义；若 `EBUSY` 而读不到任何占用者，明确提示“可能有读不到的进程（别的用户或权限限制）”。
+  - `How::Lazy` 才执行懒卸载。`cow unmount` 默认 `Polite`、传 `--lazy` 用 `Lazy`（不提供 `--force` 别名）。
+  - 进程即将退出时（外部 `SIGINT`/`SIGTERM`/`SIGHUP` 或 `Drop`）走 `Lazy`，并在退出 JSON 如实写 `"lazy_unmount": true`。`stop` 通过 `eventfd` 唤醒主线程（不给自己发 `SIGTERM`），退出 JSON 写 `"stopped": "unmount", "signal": null`，与外部信号 `"stopped": "signal"` 明确区分。
+  - `clean` 清残留不看卸没卸成：对应层不活时即删其 `control`、套接字与 `run/ctl`，并回收 `clean-locks/` 及遗留槽位 `.lock`/`.clean.lock`。
 
-### 2. 一个挂载由层目录本身认定，不靠路径猜
+## 3. 挂载点一条认领路与全入口身份核对
 
-- **层与会话身份**：每个层目录创建时原子写入 32 位十六进制随机 `<layer>/id`，每次挂载生成本次会话身份 `MountIdentity(layer_id, mount_id, layer_dev/ino, lock_dev/ino, pid)`，写进 JSON 格式 `<layer>/control`、`<layer>/pid`，并编码进 FUSE 挂载来源名 `aigit-readfs.<layer_id>.<mount_id>`（可见于 `/proc/self/mountinfo`）。
-- **全链路核对**：
-  - 客户端发送 `swap` / `stop` 前先比对当前层目录和层锁的真实 `(dev, ino)` 与 `<layer>/control` 里的 `MountIdentity`，服务端收到请求再核对全字段——`cp -a` 复制出来的层副本因 inode 不同当场被拒，绝不能卸掉或篡改原活挂载。
-  - `cow mount` 挂上前核对层自身 `tree/.git` 指向的工作树配置及目标挂载点登记的 `aigit-readfs.layer` / `aigit-readfs.layerId`：层目录被 `mv` 走或另一无关层试图顶替挂载点时均报 `conflict` 拒绝。
-  - 层目录不存在时 `cow status` 明确报错，不再静默返回空改动。
-- **统一死挂载清理**：删掉按目录名猜槽位的判断；`clean` 单次扫描 `/proc/self/mountinfo` 中全部 `fuse.aigit-readfs` 条目（跨任意 `$TMPDIR`、不依赖 `.lock` 文件）：有槽位 `.lock` 走 `.clean.lock` + `.lock`，其余走跨 `$TMPDIR` 清理锁并在持锁期间复核 `kernel_mount_id` 与死挂载身份，彻底消除清理与重挂之间的 TOCTOU。
+- **不再按 `.lock` 分两轨**：默认槽位（`$TMPDIR/aigit-readfs-<uid>/` 下自动选名）与显式挂载点走同一五步认领：统一路径规范化（`aigit_plugin_kit::fsutil::normalize_path`，末段 `ENOTCONN` 时规范父目录再拼末段）→ 跨 `$TMPDIR` 清理锁 → 挂载点目录锁（`FileLock`，普通认领不设 2 秒重试，遇活持有者立即报 `busy`）→ 唯一死挂载处理 → 目标检查（存在但非目录报 `usage`，悬空符号链接报 `usage`，非空目录报 `busy`，已有挂载报 `busy`）。
+- **死挂载一个函数**：`clean_dead_mount_locked` 持清理锁复核内核 `kernel_mount_id`、`fsname` 层身份与 500ms 超时的复用探活线程 `statfs(ENOTCONN)`；只强卸 `fsname` 属于 readfs 且层身份匹配、或对应层确已失活的断连挂载；别层的挂载报 `busy`（交显式 `clean` 处理），非 readfs 挂载绝不卸载报 `busy`。`cow connect`/`cow init` 预清理、`clean --layer` 与 `clean_one_mount` 均共用它。
+- **全入口身份核对**：`MountIdentity` 为 6 字段（`layer_id`、`mount_id`、层与锁的 `dev`/`ino`，不含 `pid`），`identity_matches` 核对全部 6 个字段，防止 `cp -a` 副本篡改或卸掉原活挂载。`cow mount`、`cow run --mountpoint`、`Mount::cow_at`、`cow unmount`、`clean` 全部调用统一的 `verify_mount_identity` 与 `verify_expected_layer_id`：工作树登记了 `layerId` 时，层目录缺失、`<layer>/id` 缺失或不等均报 `conflict`。找仓库统一按 `--repo`、当前目录、层 `tree/.git`、下层库 `<store>/.repo` 顺序（核对已知工作树时合并去重候选仓库）；都找不到时只许挂到不是任何已知工作树的空目录。
 
-### 3. 卸载不说谎
+## 4. 共享 `/tmp` 安全校验、配置读法与过渡兼容
 
-- **默认严格卸载，遇忙报 `busy` 并列出占用者**：`cow unmount` 经控制套接字发 `stop` 后，守护进程先调用严格 `fusermount3 -u`（不带 `-z`），绝不先掉 `BackgroundSession` 触发懒卸载；若挂载点被打开句柄、工作目录或脏 `MAP_SHARED` `mmap` 占用，保持挂载与守护进程完全存活、数据完好无损，返回退出码 125、`error: "busy"` 及 `data.holders`（占用进程的 `pid`/`comm`/`kinds`/`paths`）。只有显式传 `--lazy` 才回退 `fusermount3 -u -z` 并如实返回 `"lazy_unmount": true`。
-- **绝不谎报未挂**：控制套接字连不上时，仅在核对属于本层且确已断连后顺手清理；若挂载表或层锁仍活着，明确报 `unmount`（或副本报 `conflict`）并以非零退出，不再返回 `ok: true, unmounted: false`。
-- **不死锁、不卡死**：控制线程用 `eventfd + poll` 替代自连套接字路径唤醒，`Control::drop` 即使套接字被删或层目录被 `mv` 走也在毫秒级退出；探活 `statfs(ENOTCONN)` 带 500 毫秒超时，被 `SIGSTOP` 冻结的挂载不会卡死全局 `clean` 也不会被误卸。
-- **套接字回退与清理**：控制套接字绑定遇 `EOPNOTSUPP`（如 9p/DrvFs/部分 NFS）自动回退到经校验的私有临时目录；`clean` 与卸载顺手清理无监听进程的死 `*.ctl` 套接字。
-
-### 4. 共享 `/tmp` 下的安全校验
-
-照 OpenSSH 与 tmux 的做法，`create_private_dir` 与控制套接字客户端 `verify_socket_safe` 统一校验：
-
-- 目录以 `O_NOFOLLOW | O_DIRECTORY` 打开并经 `fstat` 核对 `st_uid == geteuid()` 且 `(st_mode & 0o077) == 0`（仅属主可读写进入），拒绝任何符号链接、非目录、异属主或组/其他用户有权限的目录；
-- 连接控制套接字前核对套接字本身为当前用户所有的真实套接字（非符号链接）且父目录满足同样 `0700` 属主校验；不对直接拒绝，不降级不绕过。
-
-## 配置键与过渡兼容
-
-插件自有配置统一迁至 `aigit-readfs.*` 命名空间，不再占用内核 `aigit.*`（内核接口键 `aigit.followCommand` 保持不变）：
+- **私有目录与套接字安全校验一个函数**：集中在 `src/linux/security.rs`（`O_NOFOLLOW | O_DIRECTORY`、`st_uid == geteuid()`、`mode & 0o077 == 0` 且父目录不可被他写或带 sticky 位），`verify_private_dir_fd`、`create_private_dir`、`verify_socket_safe`、`remove_if_dead_socket` 共用。
+- **配置与工作树发现一套读法**：读配置统一走一次 `git --git-dir=<wt_gitdir> config --includes --null --get-regexp ...`（认 `config.worktree`、`[include]`、空值清空，工作树未挂也能读，无手写 INI 解析）；工作树枚举（含主工作树）与 `layer_of(wt_gitdir)` 全线共用；“下层属于该库”统一经 `lower::commit_in_store` 先规范化再验 `is_commit_hex`。
+- **配置键**：插件自有配置在 `aigit-readfs.*` 命名空间（内核键 `aigit.followCommand` 固定写 `"aigit readfs cow follow"`）：
 
 | 新键 | 旧键（过渡兼容） | 作用 |
 |---|---|---|
-| `aigit-readfs.store` | `aigit.cowStore` | 下层库路径（支持 `~` 展开；相对路径在普通仓相对仓根、bare 仓落在仓内；读取尊重 `config.worktree`） |
+| `aigit-readfs.store` | `aigit.cowStore` | 下层库路径（支持 `~`；普通仓相对仓根、bare 仓落在仓内） |
 | `aigit-readfs.layer` | `aigit.cowLayer` | 工作树绑定的层目录路径 |
-| `aigit-readfs.layerId` | — | 工作树绑定的 32 位层身份号 |
+| `aigit-readfs.layerId` | `aigit.cowLayerId` | 工作树绑定的 32 位层身份号 |
 | `aigit-readfs.pruneExpire` | `aigit.cowPruneExpire` | 旧下层宽限期（默认 `7d`，支持 `never`/`now`/`0`/时长） |
-| `aigit-readfs.autoPrune` | `aigit.cowAutoPrune` | `cow follow` 后台自动清理阈值（默认 32，0 关闭） |
+| `aigit-readfs.autoPrune` | `aigit.cowAutoPrune` | `cow follow` 自动清理阈值（默认 32，0 关闭） |
 
-兼容逻辑集中在 `aigit-plus/aigit-readfs/src/config.rs` 一处：读取时新键优先、未设新键时回退旧键，新写入只写新键。删除条件：旧版工作树迁移完毕并发布下一版本后整体删除。
+- **过渡兼容集中一处**：四处旧格式兼容全部集中在 `aigit-plus/aigit-readfs/src/compat.rs` 并各注明删除条件：① 旧 `aigit.cow*` 配置键（工作树全部迁完后连续两个稳定版删除）；② 旧 `aigit.followCommand` 中的 `--layer`（旧工作树失效后删除）；③ 旧单行 `<layer>/control`（旧守护升级重启后删除）；④ 旧 `$TMPDIR/aigit-readfs-<uid>/<fnv>.ctl` 回退路径（旧守护退出后删除）。
 
-## `cow connect` 开销实测
+## 5. 测试专用与调优环境变量
 
-2026-12-09 release 构建实测（WSL2 32 核 / ext4，2 KB 文件分 40 目录，系统负载 15.0，每格 3 次取中位数；原始脚本在工作目录外）：
+全部集中在 `aigit-plus/aigit-readfs/src/testhook.rs`（以及 `fusermount3` 定位），未设置时零开销：
 
-| 规模 | 模式 | 基线（负载 9.8–13.2） | 本轮中位（wall / 内） | 细分（`lower` / `mount` / `index` / `sync`） |
-|---:|---|---:|---:|---|
-| 500 文件 | 首次冷建 | 689.3 ms | **566.9 / 562.2 ms** | 38.4 / 43.7 / 211.9 / 136.2 ms |
-| 500 文件 | 复用下层 | 550.7 ms | **527.4 / 514.0 ms** | 4.0 / 51.1 / 227.1 / 60.9 ms |
-| 3000 文件 | 首次冷建 | 1398.6 ms | **1396.2 / 1378.2 ms** | 148.0 / 43.4 / 725.4 / 136.6 ms |
-| 3000 文件 | 复用下层 | 1096.7 ms | **978.2 / 966.7 ms** | 2.5 / 48.5 / 679.9 / 90.8 ms |
+| 环境变量 | 用途与约束 |
+|---|---|
+| `AIGIT_READFS_TEST_PAUSE` | **仅测试用**。`<点名>:<目录>[,…]` 注入确定性暂停，每点强制带 30 秒超时上限，绝不在持 `cow.op` 写锁期间暂停 |
+| `AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX` | **仅测试用**。命中路径前缀时模拟套接字 `EOPNOTSUPP`，测试回退到私有临时目录 |
+| `AIGIT_READFS_TOUCH_INTERVAL_MS` | **仅测试/调优用**。覆盖挂载期墙钟定时刷新下层 `last_used` 的间隔毫秒（默认 30 分钟） |
+| `AIGIT_READFS_MOUNT_TIMEOUT_MS` | 覆盖后台 `cow mount` 握手超时毫秒（默认 30 秒，须长于 2 秒 `CONTROL_HANDOFF`） |
+| `FUSERMOUNT_PATH` | 覆盖 `fusermount3` 可执行文件路径（测试与特殊环境适配） |
 
-新增层身份文件、安全目录校验、中断检查和统一建目录入口未带来性能退化，仍以经 FUSE 的 `git reset` 建索引（`index_ms`）为主。
+## 6. 子进程数与开销实测（改前 vs 改后）
+
+2026-12-09 release 构建实测（WSL2 32 核 / ext4，200 文件仓库与 50 候选 `packed-refs` 库，每格 3–5 次取中位数；原始脚本与数据在工作目录外）：
+
+| 场景 | 改前子进程数 | 改后子进程数 | 改前耗时 | 改后耗时 | 说明 |
+|---|---:|---:|---:|---:|---|
+| `cow connect`（首次冷建） | 24（含 `git` 17） | **14**（含 `git` **7**） | 514.8 ms | 547.9 ms | `git` 子进程降 **58.8%**；总耗时以 FUSE `git reset` 与 `aigit sync` 为主 |
+| `cow connect`（复用下层） | 22（含 `git` 15） | **11**（含 `git` **4**） | 478.2 ms | **444.3 ms** | 总子进程数减半（**-50.0%**），`git` 降 **73.3%** |
+| `cow follow`（首次冷增量） | 8（`git` 8） | **4**（`git` **4**） | 41.7 ms | **30.0 ms** | 子进程数减半（**-50.0%**），耗时降 **28.1%** |
+| `cow follow`（复用下层） | 5（`git` 5） | **2**（`git` **2**） | 22.4 ms | **18.6 ms** | 子进程数降 **60.0%**，耗时降 **17.0%** |
+| `cow prune`（`packed-refs`，50 候选实删） | 54（`git` 54） | **5**（`git` **5**） | 312.7 ms | **42.9 ms** | 直读 `packed-refs` + 邮戳缓存，子进程降 **90.7%**、快 **7.3×** |
+| `cow prune`（`packed-refs`，50 候选 dry-run） | 3（手写 INI） | 5（真 `git config`） | 5.1 ms | 7.7 ms | 统一走 `git --git-dir config --includes` 修复 `[include]` 与作用域偏差 |
