@@ -53,6 +53,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | 路径 | 锁获取序列与占位 |
 |---|---|
 | `queue run` 批落地 | `runner.lock(S,B)` → `queue.lock(T)`（调 `pre-land` 时仍持）→ `SQLite write` → 放 `queue.lock` → `refresh.lock(T)` / `dropped.lock(B)` → `SQLite write` |
+| `op:"set_main"` | `queue.lock(B)` → `branch.lock(B)` → `SQLite write` → 放两把锁 → `refresh.lock(T)` / `dropped.lock(B)` → `SQLite write` |
 | `mirror::align`（未检出分支） | `branch.lock(T)` → `SQLite write`（`take_in` 在 `branch.lock` 外调 `advance` / `reconcile`） |
 | `mirror::align`（已检出分支） | `branch.lock(T)`（看）→ 放锁 → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(T)` → 放锁后 `catch_up` / `reached_main` |
 | `spread` 与 `followCommand` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch.lock(T)`（仅主检出移动分支时）→ `SQLite write`；调 `aigit.followCommand` 时叠持 `runner.lock(S)` + `spread.lock(E)` + 该目录 `aigit-work.lock(E)`（从 `align` 调入时不持 `spread.lock`） |
@@ -148,6 +149,6 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `landings_from` | 可选，提交或引用，不能和 `landings: true` 同时写（同时写报 `usage`）。从这个提交能到的带落地说明行的提交由调用方担保是真落地，跳过 `landing_outside` 检查并按 `landings: true` 的规矩认（只认本中心有的版本）；其余在 `main..commit` 里带说明行的提交仍报 `landing_outside`。和 `landings: true` 不同，主干仍须在 `commit` 的第一父提交线上（不然需 `merge: true`，否则报 `not_fast_forward`） |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
-回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。
+回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。需要非快进地把主干改到指定提交（例如 `aigit upstream reset`）时，用 `{"op":"set_main","to":<提交>,"expect":<现在的主干>,"why":<一句话>}`（见 `commands.md`），不直接 `git update-ref refs/aigit/main`。
 
 **不推进主干的中心：`aigit.landHere`。** 设成 `false`（默认 `true`）时，这个中心的队列从不把主干移到候选上：hook 都放行了的请求也停在一边等，说明“这个中心不推进主干”。落地由推进主干的那个中心产生，这里用 `advance`（`landings: true`）跟上它的主干时，按“算落地的提交”把请求记成已落地。`{"op":"main"}` 的回答带 `lands`。挂着上游的本机中心这样设，不管插件装没装好、排在哪，本机都不会自己落地。

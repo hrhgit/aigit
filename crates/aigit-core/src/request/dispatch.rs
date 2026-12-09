@@ -226,6 +226,19 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             };
             Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
         }
+        "set_main" => {
+            let why = match req.get("why") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return err("usage", "请求的 why 要是字符串"),
+            };
+            Ok(PreparedWrite::Ready(crate::advance::set_main(
+                store,
+                a.need("to")?,
+                a.need("expect")?,
+                why,
+            )?))
+        }
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }

@@ -54,9 +54,15 @@ pub fn reset_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         run.git_ok(&["update-ref", &branch_ref, &target])?;
     }
 
-    // 注：内核尚无将主干设为非快进提交的接口，保留原有 update-ref + op:main 路径（见审查报告）。
-    run.git_ok(&["update-ref", MAIN_REF, &target])?;
-    let said = run.request(&json!({"op": "main"}));
+    let said = match previous.as_deref() {
+        Some(expect) => run.request(&json!({
+            "op": "set_main",
+            "to": target,
+            "expect": expect,
+            "why": "aigit upstream reset",
+        })),
+        None => run.request(&json!({"op": "main"})),
+    };
     crate::machine::checked(said)?;
     crate::compat::delete_legacy_seen_ref(&run);
 

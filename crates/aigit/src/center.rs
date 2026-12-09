@@ -105,6 +105,16 @@ impl CenterSession {
     /// On the first call (single command or first stream line), all checks run.
     /// On subsequent calls in a stream, only parts whose stamps changed are redone.
     pub fn prepare(&mut self) -> Result<&Store> {
+        self.prepare_inner(true)
+    }
+
+    /// Same as `prepare`, but skips `mirror::align` (used by `op: "set_main"` so
+    /// pre-command intake does not move `refs/aigit/main` before `expect` is checked).
+    pub fn prepare_without_align(&mut self) -> Result<&Store> {
+        self.prepare_inner(false)
+    }
+
+    fn prepare_inner(&mut self, run_align: bool) -> Result<&Store> {
         if let Some(store) = self.store.as_ref()
             && platform::file_identity(&store.dir.join("state.db")) != self.db_id
         {
@@ -150,15 +160,19 @@ impl CenterSession {
         let main_changed = first || config_changed || self.main_stamp != cur_main;
         let wt_changed = first || config_changed || self.worktree_stamp.as_ref() != Some(&cur_wt);
 
-        if main_changed || wt_changed {
-            match mirror::align(store, false) {
-                Ok(res) => self.align_result = res,
-                Err(e) => {
-                    let name = &store.main_branch;
-                    eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        if run_align {
+            if main_changed || wt_changed {
+                match mirror::align(store, false) {
+                    Ok(res) => self.align_result = res,
+                    Err(e) => {
+                        let name = &store.main_branch;
+                        eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+                    }
                 }
+                self.main_stamp = Some(read_main_stamp(store));
             }
-            self.main_stamp = Some(read_main_stamp(store));
+        } else {
+            self.main_stamp = None;
         }
         if wt_changed {
             if let Err(e) = workdir::close_gone(store) {

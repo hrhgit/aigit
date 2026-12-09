@@ -64,6 +64,8 @@
 **一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；不是请求的那一行回答它的错误（带 `protocol`），接着读；空行跳过；读到头就退出，所以内核仍然不常驻。每一行和单独跑一条命令走同一套开头核对和收尾：开头按文件戳记只缓存自上一行以来没变的部分（`state.db` 换了重开中心，git 配置或钩子目录变了重读配置并登记新插件，主干引用或工作树清单变了重做对齐分支与 `close_gone`），答完立即按实际状态拉起队列/铺主干处理程序、向插件交付新事件、把 `refresh_errors` 和 `dropped` 写到标准错误，不等流结束。转发很多请求的程序（`aigit-upstream` 的服务器那一端）、要连着问很多句的插件用它，整批只起一个 aigit。
 **把别处的提交并进主干：`advance`。** `{"op":"advance","commit":…}` 带可选的 `base`、`merge`、`landings`、`landings_from`、`message`、`who`，按主干本来的规则把用 git 做的提交并进主干，见 `main-branch.md` 的“把用 git 做的提交并进主干”。新加的操作，不加协议版本；旧的中心报 `usage`。`{"op":"main"}` 的回答另带 `lands`（`aigit.landHere`）和 `mirror`（`main` 分支对齐状态、`at`、`reason` 等）。
 
+**非快进挪动主干：`set_main`。** `{"op":"set_main","to":<提交>,"expect":<现在的主干>,"why":<一句话>}`（`why` 可选）在 `queue.lock` 与 `branch.lock` 下核对主干仍为 `expect`（不对报 `stale` 并带当前 `main`，目标不存在或不是提交报 `invalid`），将 `refs/aigit/main` 设到 `to`（允许非快进），复用 `reconcile` 路径记录 `main_advanced` 与 `landings_dropped`（带 `why`）并重算冲突；回答带 `main`、`from`、`dropped`（丢下的落地列表），可带 `request_id`。`aigit request` 在该请求前跳过自动对齐，若 `main` 分支已在目标提交上则在请求后补齐 `branch_seen` 并清掉 `branch_note`。新加的操作，不加协议版本；旧的中心报 `usage`。
+
 **退回请求的 `detail.infra`。** 队列记录与 `rejected` 事件里的 `detail.infra: true` 表示“这个版本没有被判定为不行，是环境没办成”：包括 `pre-land` hook 环境/协议故障（找不到程序、配置不合法、启动失败、超时、输出超限、回答不合法或插件显式报 `infra: true`）、内核内部出错（`reason: "error"`）、以及处理时需要的对象或记录缺了（`reason: "missing"`）。内容上的拒绝（hook 正常判定不放行、冲突 `conflict` 等）不标 `infra`。
 
 **版本的 HEAD 与最近落成：`head` 和 `last_landed`。** `publish` 可以带可选字符串 `head`（工作目录当时的 `HEAD` 提交号），存在版本记录里（老库或没传的旧版本为 `null`）；`status`、`show`、`latest` 里的每个版本和排队记录（`entry`、`queue`、`status.queue`）都带 `head`。`status`、`show` 以及带 `"queue": true` 的 `latest` 另带 `last_landed`：`{version, head, main}`（这个改动最近一次落成且没被撤回的版本，没有是 `null`）。只加字段。

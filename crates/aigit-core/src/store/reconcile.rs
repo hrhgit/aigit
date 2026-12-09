@@ -266,6 +266,16 @@ impl Store {
     /// once the batch is done (`queue::run`). Returns main, and whether it
     /// was newer than what was recorded.
     pub(crate) fn record_main(&self) -> Result<(String, bool)> {
+        let (main, news, _) = self.record_main_with_why(None)?;
+        Ok((main, news))
+    }
+
+    /// Same as `record_main`, optionally attaching `why` to the `main_advanced`
+    /// and `landings_dropped` events and returning any dropped landings recorded.
+    pub(crate) fn record_main_with_why(
+        &self,
+        why: Option<&str>,
+    ) -> Result<(String, bool, Vec<Value>)> {
         // Main is read before the database is taken, so that nobody waits
         // for git. If someone else records a newer main in between, look
         // again. If that keeps happening, read with the database held:
@@ -278,30 +288,32 @@ impl Store {
         for _ in 0..tries {
             let seen = self.look(true)?;
             if seen.last.as_deref() == Some(seen.main.as_str()) {
-                return Ok((seen.main, false));
+                return Ok((seen.main, false, vec![]));
             }
-            if self.write(|db| self.record(db, &seen))? {
+            if let Some(dropped) = self.write(|db| self.record(db, &seen, why))? {
                 self.reconciled_main.borrow_mut().take();
                 failpoint("after_main");
-                return Ok((seen.main, true));
+                return Ok((seen.main, true, dropped));
             }
         }
-        let (main, news) = self.write(|db| {
+        let (main, news, dropped) = self.write(|db| {
             // Skip external `dropped::resolved` merges while holding the global
             // SQLite write lock; `dropped::carried` still checks `main_tree` and
             // the next non-contended `reconcile` prunes resolved rows.
             let seen = self.look(false)?;
             let news = seen.last.as_deref() != Some(seen.main.as_str());
-            if news {
-                self.record(db, &seen)?;
-            }
-            Ok((seen.main, news))
+            let dropped = if news {
+                self.record(db, &seen, why)?.unwrap_or_default()
+            } else {
+                vec![]
+            };
+            Ok((seen.main, news, dropped))
         })?;
         if news {
             self.reconciled_main.borrow_mut().take();
             failpoint("after_main");
         }
-        Ok((main, news))
+        Ok((main, news, dropped))
     }
 
     fn look(&self, check_resolved: bool) -> Result<Seen> {
@@ -343,11 +355,16 @@ impl Store {
         Ok(seen)
     }
 
-    /// Inside a write transaction: record what `look` saw. `false`: someone
+    /// Inside a write transaction: record what `look` saw. `None`: someone
     /// else has recorded something since, and nothing is written.
-    fn record(&self, db: &Connection, seen: &Seen) -> Result<bool> {
+    fn record(
+        &self,
+        db: &Connection,
+        seen: &Seen,
+        why: Option<&str>,
+    ) -> Result<Option<Vec<Value>>> {
         if meta_get(db, "last_main")? != seen.last {
-            return Ok(false);
+            return Ok(None);
         }
         let mut known: HashSet<(String, String)> = HashSet::new();
         let mut undone = HashSet::new();
@@ -379,16 +396,29 @@ impl Store {
         if seen.last.is_some() {
             // Not counted when main was read anew.
             let external = (!seen.rewritten).then_some(external);
-            let data = json!({"from": seen.last, "to": seen.main, "external": external, "rewritten": seen.rewritten});
+            let mut data = json!({
+                "from": seen.last,
+                "to": seen.main,
+                "external": external,
+                "rewritten": seen.rewritten,
+            });
+            if let Some(why) = why {
+                data["why"] = json!(why);
+            }
             event(db, "main_advanced", None, data)?;
         }
-        self.cleanup_after_record(db, seen)?;
+        let dropped = self.cleanup_after_record(db, seen, why)?;
         meta_set(db, "last_main", &seen.main)?;
         mark_stale(db, "")?;
-        Ok(true)
+        Ok(Some(dropped))
     }
 
-    fn cleanup_after_record(&self, db: &Connection, seen: &Seen) -> Result<()> {
+    fn cleanup_after_record(
+        &self,
+        db: &Connection,
+        seen: &Seen,
+        why: Option<&str>,
+    ) -> Result<Vec<Value>> {
         for landing in &seen.resolved_dropped {
             db.execute("DELETE FROM dropped WHERE landing=?1", [landing])?;
         }
@@ -407,16 +437,21 @@ impl Store {
                 db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             meta_set(db, "dropped_check", &format!("{} {seq}", seen.main))?;
         }
+        let mut dropped = vec![];
         if let Some(said) = crate::dropped::record(
             db,
             &seen.lost,
             &seen.carriers,
             seen.last.as_deref(),
             &seen.main,
+            why,
         )? {
+            if let Some(items) = said["landings"].as_array() {
+                dropped = items.clone();
+            }
             self.dropped.borrow_mut().push(said);
         }
-        Ok(())
+        Ok(dropped)
     }
 
     /// Record an advisory conflict-refresh failure so the caller can report it

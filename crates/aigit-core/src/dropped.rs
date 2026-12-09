@@ -126,6 +126,7 @@ pub(crate) fn record(
     carriers: &[Value],
     from: Option<&str>,
     main: &str,
+    why: Option<&str>,
 ) -> Result<Option<Value>> {
     if lost.is_empty() {
         return Ok(None);
@@ -143,7 +144,10 @@ pub(crate) fn record(
             "who": l.who,
         }));
     }
-    let data = json!({"from": from, "main": main, "landings": landings, "carriers": carriers});
+    let mut data = json!({"from": from, "main": main, "landings": landings, "carriers": carriers});
+    if let Some(why) = why {
+        data["why"] = json!(why);
+    }
     let seq = event(db, "landings_dropped", None, data.clone())?;
     let mut said = data;
     said["seq"] = json!(seq);

@@ -30,6 +30,13 @@ pub fn answer(store: &Store, req: &Value) -> Result<Value> {
         let name = &store.main_branch;
         eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
     }
+    if req["op"] == "set_main"
+        && let Some(new_main) = r["main"].as_str()
+        && let Err(e) = crate::mirror::sync_seen_if_level(store, new_main)
+    {
+        let name = &store.main_branch;
+        eprintln!("aigit: 没能更新分支 {name} 的对齐记录：{}", e.message);
+    }
     if req["op"] == "main" {
         let main = r["main"].as_str().map(str::to_string);
         r["mirror"] = crate::mirror::state_at(store, main.as_deref())?;
@@ -77,7 +84,11 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = session.prepare()?;
+            let store = if req["op"] == "set_main" {
+                session.prepare_without_align()?
+            } else {
+                session.prepare()?
+            };
             let r = answer(store, &req);
             store.clear_reconcile_cache();
             r

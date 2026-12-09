@@ -24,7 +24,7 @@
 //! - Main moves only from the main it was read at; moved meanwhile, it is
 //!   all read again, a few times at most (`main_moved`).
 use crate::error::{Error, Result, err};
-use crate::git::trailers;
+use crate::git::{RefUpdate, trailers};
 use crate::message::trailers as key;
 use crate::names::{Who, local_who};
 use crate::store::{MAIN, Store, now};
@@ -186,4 +186,66 @@ fn merged(store: &Store, ask: &Ask, main: &str, commit: &str) -> Result<String> 
 
 fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
+}
+
+/// Move `refs/aigit/main` directly to `to` (allowing non-fast-forward moves),
+/// guarded by `queue.lock` and `branch.lock` and checking `expect` first.
+///
+/// Reuses `reconcile`'s `record_main_with_why` path so `main_advanced`,
+/// `landings_dropped` (both carrying `why`), and conflict refresh match an
+/// external move of `refs/aigit/main`.
+pub fn set_main(store: &Store, to: &str, expect: &str, why: Option<&str>) -> Result<Value> {
+    if to.is_empty() || to.starts_with('-') || to.contains(['\n', '\r', '\0']) {
+        return err("invalid", format!("目标 {to} 不是有效的提交"));
+    }
+    let Some(to_sha) = store.git.rev(to)? else {
+        return err("invalid", format!("目标 {to} 不存在或不是提交"));
+    };
+    let why = why.map(str::trim).filter(|s| !s.is_empty());
+
+    // Global lock order: `queue.lock` -> `branch.lock` -> SQLite write;
+    // release both before `recorded()` (`refresh.lock`) and `prune_deferred_dropped` (`dropped.lock`).
+    let (main_now, from, dropped, owe_refresh) = {
+        let _queue_lock = store.take_lock("queue.lock")?;
+        let _branch_lock = store.take_lock("branch.lock")?;
+        let (main, pre_news) = store.record_main()?;
+        let expect_matches = expect == main
+            || (!expect.is_empty()
+                && !expect.starts_with('-')
+                && !expect.contains(['\n', '\r', '\0'])
+                && store.git.rev(expect)?.as_deref() == Some(main.as_str()));
+        if !expect_matches {
+            let text = format!("主干已经不在 {}，在 {}", short(expect), short(&main));
+            return Err(Error::new("stale", text).with(json!({"main": main, "expect": expect})));
+        }
+        if to_sha == main {
+            (main.clone(), main, vec![], pre_news)
+        } else {
+            match store.git.update_ref(MAIN, &to_sha, Some(&main), None)? {
+                RefUpdate::Moved | RefUpdate::AlreadyThere => {
+                    let (now_main, post_news, dropped) = store.record_main_with_why(why)?;
+                    (now_main, main, dropped, pre_news || post_news)
+                }
+                RefUpdate::Raced { now } => {
+                    let cur = now.or_else(|| store.git.ref_commit(MAIN).ok().flatten());
+                    let shown = cur.as_deref().map(short).unwrap_or("?");
+                    let text = format!("主干已经不在 {}，在 {shown}", short(expect));
+                    return Err(
+                        Error::new("stale", text).with(json!({"main": cur, "expect": expect}))
+                    );
+                }
+                RefUpdate::LockBusy { detail } => {
+                    let text = format!("更新引用 {MAIN} 失败：{detail}");
+                    return Err(Error::new("git", text).with(json!({"detail": detail})));
+                }
+            }
+        }
+    };
+
+    if owe_refresh {
+        store.recorded(main_now.clone())?;
+    }
+    store.prune_deferred_dropped(&main_now)?;
+    store.durable_to(crate::events::last_event(store)?)?;
+    Ok(json!({"main": main_now, "from": from, "dropped": dropped}))
 }

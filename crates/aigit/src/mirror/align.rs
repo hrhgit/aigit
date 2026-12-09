@@ -6,7 +6,9 @@
 //! `aigit-work.lock -> branch.lock -> SQLite write`.
 use super::branch::{Advance, AdvanceOutcome, Checkout, Who, advance, branch_lock};
 use super::intake::take_in;
-use super::state::{Note, branch_at, branch_ref, follows, note_for, set_note};
+use super::state::{
+    Note, branch_at, branch_ref, follows, forget_note, note_for, remember, seen_key, set_note,
+};
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome};
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
 use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff, ask};
@@ -277,4 +279,21 @@ pub fn align(store: &Store, after_batch: bool) -> Result<AlignResult> {
         }
     }
     Ok(result)
+}
+
+/// After `op:"set_main"` sets `refs/aigit/main` to `main`, if `refs/heads/<main>`
+/// is already at `main` (for instance `aigit upstream reset` moved the branch
+/// first), update `branch_seen` and clear any stale `branch_note` under `branch.lock`.
+pub fn sync_seen_if_level(store: &Store, main: &str) -> Result<()> {
+    let Some(_turn) = branch_lock(store, true)? else {
+        return Ok(());
+    };
+    if branch_at(store)?.as_deref() == Some(main)
+        && store.git.ref_commit(MAIN)?.as_deref() == Some(main)
+    {
+        let seen = store.meta(&seen_key(store))?;
+        remember(store, seen.as_deref(), main)?;
+        forget_note(store)?;
+    }
+    Ok(())
 }
