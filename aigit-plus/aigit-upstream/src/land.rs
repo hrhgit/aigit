@@ -91,12 +91,18 @@ impl Decision {
     }
 }
 
-pub const WAITING: &str = "在服务器上排队（aigit-upstream）";
-const CANCEL_WAITING: &str = "正在等待服务器确认取消（aigit-upstream）";
+pub fn waiting_reason(remote: &str) -> String {
+    format!("在服务器 {remote} 上排队")
+}
+
+fn cancel_waiting_reason(remote: &str) -> String {
+    format!("正在等待服务器 {remote} 确认取消")
+}
+
 const BUSY_CANCEL_PENDING: &str =
     "本机同步正在进行，已记下取消请求；本轮同步会向服务器确认取消，若服务器已落地则以主干为准";
 const OFFLINE_CANCEL_PENDING: &str = "现在连不上服务器，已记下取消请求；联网同步后会自动向服务器确认取消，若服务器已落地则以主干为准";
-const NO_REMOTE_INFLIGHT: &str = "未配置 aigit-upstream.remote，但本仓仍由 aigit-upstream 拦住本机落地；请配回远端同步，或确认后再运行 aigit upstream uninstall";
+const NO_REMOTE_INFLIGHT: &str = "未配置 aigit-upstream.remote，但本仓仍拦住本机落地；请配回远端同步，或确认后再运行 aigit upstream uninstall";
 const NO_REMOTE_CANCEL_PENDING: &str = "未配置 aigit-upstream.remote，无法向服务器确认取消；请配回远端同步，或确认无在途请求后运行 aigit upstream uninstall";
 const REPLACED_CANCEL_DENY: &str = "这条排队请求已被更新版本顶替，本次取消已过时";
 const CANCEL_LINK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -195,17 +201,17 @@ fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> 
         }
         Err(e) => return Err(e),
     };
-    if config.remote.is_none() {
+    let Some(remote) = config.remote.as_deref() else {
         return decision_without_remote(git, config, &ask, false);
-    }
+    };
     let (denial, want_cancel) = lookup_readonly_notes(git, &ask)?;
     if let Some(reason) = denial {
         return Ok(Decision::Deny(reason));
     }
     if want_cancel {
-        return Ok(Decision::pending_auto_hold(CANCEL_WAITING));
+        return Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote)));
     }
-    Ok(Decision::pending_auto_hold(WAITING))
+    Ok(Decision::pending_auto_hold(waiting_reason(remote)))
 }
 
 enum LocalVerify {

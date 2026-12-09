@@ -230,6 +230,8 @@ fn collect_mail_status(
     let list = mb.undone()?;
     let now = aigit_plugin_kit::now();
     for m in &list {
+        let short_m = aigit_plugin_kit::short_id(&m.machine);
+        let short_c = aigit_plugin_kit::short_id(&m.change);
         match MailState::parse(&m.state) {
             Some(s @ (MailState::Failed | MailState::Aborted | MailState::DirGone)) => {
                 let (preview, truncated) = truncate_utf8(&m.result, MAX_ALARM_RESULT_BYTES);
@@ -239,9 +241,8 @@ fn collect_mail_status(
                     String::new()
                 };
                 let text = format!(
-                    "信 {}（改动 {}，目录 {}）{}：{preview}{suffix}",
+                    "信 {}（改动 {short_c}，机器 {short_m} 的目录 {}）{}：{preview}{suffix}",
                     m.id,
-                    aigit_plugin_kit::short_id(&m.change),
                     m.path,
                     s.as_str(),
                 );
@@ -249,7 +250,8 @@ fn collect_mail_status(
                     "kind": mail_alarm_kind(m.id, &m.state),
                     "text": text,
                     "since": m.created,
-                    "dir": m.path,
+                    "machine": m.machine,
+                    "path": m.path,
                     "mail": m.id,
                     "change": m.change,
                     "state": m.state,
@@ -260,31 +262,23 @@ fn collect_mail_status(
                 if m.created > 0 && alarm_elapsed(waited, alarm_after) {
                     let text = if s == MailState::New {
                         format!(
-                            "信 {}（给机器 {}，改动 {}，目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
-                            m.id,
-                            aigit_plugin_kit::short_id(&m.machine),
-                            aigit_plugin_kit::short_id(&m.change),
-                            m.path,
-                            waited
+                            "信 {}（改动 {short_c}，机器 {short_m} 的目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
+                            m.id, m.path, waited
                         )
                     } else {
                         format!(
-                            "信 {}（给机器 {}，改动 {}，目录 {}）被取走后停了 {} 秒还没回报：对方可能崩溃后未重连",
-                            m.id,
-                            aigit_plugin_kit::short_id(&m.machine),
-                            aigit_plugin_kit::short_id(&m.change),
-                            m.path,
-                            waited
+                            "信 {}（改动 {short_c}，机器 {short_m} 的目录 {}）被取走后停了 {} 秒还没回报：对方可能崩溃后未重连",
+                            m.id, m.path, waited
                         )
                     };
                     alarms.push(json!({
                         "kind": format!("mail:stale:{}", m.id),
                         "text": text,
                         "since": m.created,
-                        "dir": m.path,
+                        "machine": m.machine,
+                        "path": m.path,
                         "mail": m.id,
                         "change": m.change,
-                        "machine": m.machine,
                         "state": m.state,
                         "waited": waited,
                     }));
@@ -294,17 +288,15 @@ fn collect_mail_status(
             None => {
                 let kind = mail_alarm_kind(m.id, &m.state);
                 let text = format!(
-                    "信 {}（改动 {}，目录 {}）处于不认识的状态 {:?}：可运行 aigit upstream dismiss {kind} 清除",
-                    m.id,
-                    aigit_plugin_kit::short_id(&m.change),
-                    m.path,
-                    m.state,
+                    "信 {}（改动 {short_c}，机器 {short_m} 的目录 {}）处于不认识的状态 {:?}：可运行 aigit upstream dismiss {kind} 清除",
+                    m.id, m.path, m.state,
                 );
                 alarms.push(json!({
                     "kind": kind,
                     "text": text,
                     "since": m.created,
-                    "dir": m.path,
+                    "machine": m.machine,
+                    "path": m.path,
                     "mail": m.id,
                     "change": m.change,
                     "state": m.state,

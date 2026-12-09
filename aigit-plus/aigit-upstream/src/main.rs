@@ -172,6 +172,11 @@ fn main() {
         .is_some_and(|c| NO_JSON_SUBCMDS.contains(&c.subcmd_name()));
     match dispatch(&cli) {
         Ok(code) => std::process::exit(code),
+        Err(e) if matches!(cli.cmd, Some(Cmd::PreLand)) => {
+            // `pre-land` 失败时内核会冠上插件名，这里不重复写 `aigit-upstream：`。
+            eprintln!("{}", e.message);
+            std::process::exit(1);
+        }
         Err(e) => cli.global.fail("aigit-upstream", &e, 1),
     }
 }
