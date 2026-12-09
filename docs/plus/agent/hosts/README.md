@@ -35,7 +35,7 @@
 | `SessionStart` | N、C | N、C | N、C | N、C |
 | `SessionEnd` | N | N | 无原生 hook，若被调用则 N | N |
 | `TurnStart` | N、C | N、C | 无原生 hook，若被调用则 N | N、C |
-| `BeforeModel` | N | N，未登记 `PreModelRequest` | N、C | N、C |
+| `BeforeModel` | N（登记 `PostToolBatch` 分隔批次） | N，未登记 `PreModelRequest` | N、C | N、C |
 | `BeforeTool` | N、C | N、C | N | N、C |
 | `AfterTool` | N、C | N、C | N | N、C |
 | `TurnEnd` | Stop 为 N、K；StopFailure 为 N | Stop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 为 N |
@@ -73,7 +73,7 @@
 
 ## 还剩下的事
 
-1. **未知的回合结束状态不当作结束**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心只把 `settled: true` 当作回合真的结束；`null` 和 `false` 都不触发这个落地信号，靠提交、验证通过、转去写新地方、连着 10 步没碰这四个信号落地（见 `../README.md`）。没有把 Codex 的后台工具启动事件与后续完成事件配对来推断结束；真跑 Codex 时看这四个信号够不够，不够再做。
+1. **未知的回合结束状态不当作结束**：Codex 标准 `Stop`、旧版 Claude Code 缺少 `background_tasks`、以及 dsh / agy 缺少必要字段时会报告 `settled: null`。核心只把 `settled: true` 当作信号 1（回合真的结束）；`settled: null` 时仅在本轮有未再修改过的已通过检查版本（信号 3 `checked_version`）且未出错无后台任务时落地，其余靠提交、转去写新地方、连着 10 步没碰落地（见 `../README.md`）。没有把 Codex 的后台工具启动事件与后续完成事件配对来推断结束；真跑 Codex 时看这些信号够不够，不够再做。
 2. **旧版 agy 的后台任务和子会话识别**：部分旧安装的 PostToolUse 可能缺少 `result` 和 `rootConversationId`，单次工具是否转后台、工具是否由子会话触发无法完整识别。
 3. **验证范围**：下表的实测均为临时 git 仓库中的 CLI 会话，不含 GUI。dsh headless 在请求模型前报缺凭据，不能把桥接测试当成真实子会话。
 

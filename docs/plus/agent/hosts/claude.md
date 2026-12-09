@@ -32,14 +32,14 @@
 | `PreToolUse` | 工具执行前（`EndConversation` 除外） | `tool_name`、`tool_input`、`tool_use_id`、MCP 另有 `mcp_server` | `hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason }`；也支持 `additionalContext`（不带 `permissionDecision` 时走正常权限流，文字附在工具结果旁） | 官方文档 `hooks#pretooluse`；旧版 `ref/spec.rs` 也用过 `additionalContext` |
 | `PostToolUse` | 工具执行**成功**后（仅托管配置可能在部分失败后也触发，此时 `tool_response` 为错误字符串） | `tool_name`、`tool_input`、`tool_response`、`tool_use_id`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext }`；也支持顶层 `decision: "block"` + `reason` 与 `updatedToolOutput` | 官方文档 `hooks#posttooluse`；前台 Bash 无 `exit_code` 的成功判定延续自旧版 `ref/hosts/claude.rs` 并由 `agent-sdk/typescript#bash` 确认 |
 | `PostToolUseFailure` | 已开始执行的工具**失败**后（含非零退出码 Bash/PowerShell、报错、MCP 错误结果；不含权限拒绝和参数校验拒绝） | `tool_name`、`tool_input`、`tool_use_id`、`error`、`is_interrupt`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUseFailure", additionalContext }` | 官方文档 `hooks#posttoolusefailure`（旧版未接此事件） |
+| `PostToolBatch` | 一批并行工具全部完成后、下一次调模型前 | `session_id`、`cwd`、`agent_id` | 仅用于按 agent 递增 `model_step` 区分并行批次，不回话 | 官方文档 `hooks#hook-lifecycle`；`claude plugin validate --strict` 离线通过 |
 | `Stop` | 主 agent 正常结束一轮回复时；**用户手动打断不触发**，**API 报错改触发 `StopFailure`** | `stop_hook_active`、`last_assistant_message`、`background_tasks`、`session_crons` | 顶层 `{"decision": "block", "reason": "..."}` 阻止结束并继续；新版也支持 `hookSpecificOutput: { hookEventName: "Stop", additionalContext }`（非报错语气，但同样强制续行）。连续拦截 8 次有内置上限（`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`） | 官方文档 `hooks#stop`（`background_tasks` 与 `additionalContext` 为新版文档确认；旧版未检查 `background_tasks`） |
 | `StopFailure` | 回合因 API 错误结束时替代 `Stop` | `stop_hook_active` 等 Stop 字段 | hook 输出不能控制会话；本轮仅记录为不可续行的 `TurnEnd` | 官方文档 `hooks#stopfailure` |
 | `SessionEnd` | 会话退出时 | `session_id`、`reason` 等 | 不能拦截或向模型回话；本轮只观察 | 官方文档 `hooks#sessionend` |
 
 ### 其他未接入或不做决策控制的事件（文档确认）
 
-- `PostToolBatch`：一批并行工具全部解析完、下一次调模型之前触发一次，支持 `additionalContext` 和 `decision: "block"`；但首轮调模型前不触发。
-- `SubagentStart` / `SubagentStop`：子 agent 启动与结束（不是主回合结束）。
+- `SubagentStart` / `SubagentStop`：子 agent 启动与结束（不是主回合结束；已接入 `SubagentStop`）。
 - `PreCompact` / `PostCompact`：上下文压缩前后；由于压缩完成后会触发 `SessionStart`（`source: "compact"`），无需额外接这两个事件。
 - `Notification`、`PermissionRequest`、`PermissionDenied`、`Setup`、`InstructionsLoaded`、`UserPromptExpansion`、`PreSkillShellCommand`、`MessageDisplay`、`TaskCreated`、`TaskCompleted`、`TeammateIdle`、`ConfigChange`、`CwdChanged`、`DirectoryAdded`、`FileChanged`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`PostModelSwitch`、`Elicitation`、`ElicitationResult`：均与当前 `contract.rs` 约定无关。
 
@@ -65,12 +65,12 @@
 | `SessionStart` | `SessionStart` | 覆盖 `startup`、`resume`、`clear`、`compact`、`fork` |
 | `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
-| `BeforeModel` | 未映射 | 不接 `PostToolBatch`（见下方“未接说明”），`can_reply` 除 `Nothing` 外全 `false` |
+| `BeforeModel` | `PostToolBatch` | 仅用于按 agent 递增 `model_step` 分隔并行工具批次（S-08，0 子进程/0 fsync，中位 2–3 ms），`can_reply` 除 `Nothing` 外全 `false` |
 | `BeforeTool` | `PreToolUse` | 核心在这个时刻不说话、不拦，直接放行；适配器能带回 `additionalContext` |
 | `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
 | `TurnEnd` | `Stop` 与 `StopFailure` | `Stop` 可续行；`StopFailure` 只观测，不可续行 |
 
-未接 `PostToolBatch` 到 `BeforeModel` 的原因：Claude Code 在 `PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`SessionStart`、`UserPromptSubmit` 上都已经能带回 `additionalContext`，不缺送话时机；多挂 `PostToolBatch` 会在每批工具后额外起一次进程，且对旧版 Claude Code 兼容性未知。
+接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，保证并行多文件编辑在同一批内不误触发信号 4、下一批再换地方时仍正常触发；每批多一次约 2–3 ms、零子进程的轻量 hook，`claude plugin validate --strict` 校验通过。
 
 ### `can_reply` 与 `render` 能力表
 
@@ -121,7 +121,7 @@
 
 - **怎么做**：
   - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN` 与可选的 `CLAUDE_CONFIG_DIR`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`，Unix 权限 `0600`）；换会话时清掉。跨进程由 `tell` 或 `on-event` 叫醒时优先使用记下的 `config_dir`，不依赖调用方继承 `CLAUDE_CONFIG_DIR`。这个口令是会话级的，会话结束就没用了。
-  - 会话闲着且来了要办的事时，先扫 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/*.json` 找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
+  - 会话闲着且来了要办的事时，先扫 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/*.json`（按修改时间从新到旧最多 128 个文件、单文件不超过 64 KiB）找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
   - 核对通过后连上套接字（连接、写入各 3 秒超时），发送 `{"type":"auth","token":"..."}` 与 `{"type":"user","from":"aigit-agent","message":{"role":"user","content":"..."}}` 两行 JSON 后关闭连接。带上 `auth` 行是为了在 `bypassPermissions` 模式下不被扣下等人批准。
 - **用户要做什么**：什么都不用做，照常启动 Claude Code 即可（无需像 `agy` 那样配 `wake-token`）。
 - **局限**：

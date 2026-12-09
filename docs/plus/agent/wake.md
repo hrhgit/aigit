@@ -8,7 +8,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 
 - **只在闲着时叫。** 主 agent 的回合结束满足五条才算闲着：宿主没说这一轮出了错、被打断或还有后台的活（`settled` 不是 `false`）；没有因为续行（`continued: true`）跳过仍未送出的要它办的事（免得兄弟目录推进主干又立即把它叫醒循环）；回合结束记版本（`publish`）成功；插件回的是 `Nothing`（没让它接着做）；会话没结束。宿主说不清（`settled` 未知）时记成“不确定的闲着”，只有自己的 `wake` 会核对对方确实闲着（或者把话留到这一轮做完）的宿主（`wake_checks_idle`）才在这时叫；会插进忙着的会话的宿主（如 agy）只在宿主明确说完了（`settled == true`）之后叫。之后这个目录只要再跑任何一次 hook（任何时刻，包括子 agent 的）或者会话结束，就不再算闲着。
   - **为什么忙时不叫。** 对正在干活的会话从外面发消息，会在工具调用之间插进去，agent 会丢下手上的任务转去办，上下文也乱了，违反“不插话”的规则。忙时来的话照原规则走：改到挂着的文件时说，或者等这一轮做完再交。
-- **两个触发点：** `aigit agent tell` 记下或确认了一句话之后（`--clear` 和 `--checking` 不触发）；`on-event` 给有关目录打完记号之后。
+- **两个触发点：** `aigit agent tell` 记下或确认了一句话之后（`--clear` 和 `--checking` 不触发）；`on-event` 给有关目录落盘更新之后，仅对**满足空闲条件且确实挂着未完成待办（或 `wake_dirty`）**的目录触发叫醒（0 待办空闲目录不进叫醒流程，并发上限 8 且受总时限约束，单目录失败不阻断其他目录）。
 - **交什么（同回合结束）：**
   - 目录有事件记号时先刷新一次，让和主干的冲突、落地没落成变成要说的话；
   - 只挑主 agent 名下和还没归属的、一次都没说过的要它办的事；
@@ -27,7 +27,7 @@ agent 一轮做完停下来之后，hook 不会再被叫到。之后新来的要
 
 ## 口令与启动 `agy`
 
-`agy` 进程在本机开了一个 HTTP 服务（插件在 hook 里优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>` 存进 `wake_to`，找不到时回退到 `$HOME/.gemini/antigravity-cli`；扫 `<app_data_dir>/log/` 下按修改时间从新到旧最多 50 个日志，CLI 目录只看 `cli-*.log`，其余目录看 `*.log`，找含当前会话号的最新日志里的 HTTP 端口，忽略 HTTPS 端口），发消息需要带 CSRF 口令。
+`agy` 进程在本机开了一个 HTTP 服务（插件在 hook 里优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>` 存进 `wake_to`，找不到时回退到 `$HOME/.gemini/antigravity-cli`；扫 `<app_data_dir>/log/` 下按修改时间从新到旧最多 50 个日志，CLI 目录只看 `cli-*.log`，其余目录看 `*.log`，每文件限读头部 128 KiB 找 HTTP 端口、大日志补读尾部 1 MiB 找会话号，单次总扫描预算 8 MiB，忽略 HTTPS 端口），发消息需要带 CSRF 口令。
 
 因为 `agy` 不会把随机生成的口令交给 hook，插件自己给每个仓库保管一个口令（存在 `.git/aigit/agent/wake-token`，所有工作目录共用，首次取用时生成 32 字节随机十六进制，Unix 上权限为 `600`）：
 
