@@ -215,3 +215,93 @@ fn ambiguous_names_are_not_reported() {
     lab.check();
     assert!(sig_hits(&lab).is_empty(), "{}", lab.status());
 }
+
+fn seed_uprole_mut_repo(lab: &Lab) {
+    let r = lab.repo();
+    lab.write(
+        &r,
+        "src/machine.rs",
+        "pub struct Machine;\npub struct Value;\nimpl Machine {\n    fn send_hello(&self, req: Value, record_alarms: bool) -> Value {\n        let _ = record_alarms;\n        req\n    }\n    pub fn ping(&self) -> Value { self.send_hello(Value, true) }\n}\n",
+    );
+    lab.write(&r, "py/calc.py", "def calc(x: int) -> int:\n    return x\n");
+    lab.write(
+        &r,
+        "web/fmt.ts",
+        "export function fmt(v: string): string { return v; }\n",
+    );
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "uprole seed"]);
+    lab.aigit(&r, &["status"]);
+}
+
+/// 复现 uprole 真实情形：`fn send_hello(&self, req: Value, ...)` 改成多行 `mut req: Value`，
+/// 另一边新写 `self.send_hello(...)` 调用（无论在途还是先落地），都不应误报签名变化。
+#[test]
+fn uprole_mut_param_and_non_visible_bindings_do_not_report_signature_change() {
+    let lab = Lab::new("sig-uprole-mut");
+    seed_uprole_mut_repo(&lab);
+
+    let uprole = lab.connect("uprole");
+    let upreq = lab.connect("upreq");
+
+    // uprole 给 Rust 参数加 `mut` 并折行，给 TS 参数改名，给 Python 参数改名（Python 参数名算签名）。
+    lab.write(
+        &uprole,
+        "src/machine.rs",
+        "pub struct Machine;\npub struct Value;\nimpl Machine {\n    fn send_hello(\n        &self,\n        mut req: Value,\n        _record_alarms: bool,\n    ) -> Value {\n        let _ = &mut req;\n        req\n    }\n    pub fn ping(&self) -> Value { self.send_hello(Value, true) }\n}\n",
+    );
+    lab.write(
+        &uprole,
+        "web/fmt.ts",
+        "export function fmt(label: string): string { return label; }\n",
+    );
+    lab.write(
+        &uprole,
+        "py/calc.py",
+        "def calc(val: int) -> int:\n    return val\n",
+    );
+    let c_uprole = lab.publish(&uprole);
+
+    // upreq 新写对 send_hello、fmt、calc 的调用。
+    lab.write(
+        &upreq,
+        "src/machine.rs",
+        "pub struct Machine;\npub struct Value;\nimpl Machine {\n    fn send_hello(&self, req: Value, record_alarms: bool) -> Value {\n        let _ = record_alarms;\n        req\n    }\n    pub fn ping(&self) -> Value { self.send_hello(Value, true) }\n    pub fn handshake_for_cancel(&self) -> Value { self.send_hello(Value, false) }\n}\n",
+    );
+    lab.write(
+        &upreq,
+        "web/caller.ts",
+        "import { fmt } from './fmt';\nexport const out = fmt('ok');\n",
+    );
+    lab.write(
+        &upreq,
+        "py/caller.py",
+        "from calc import calc\nres = calc(x=1)\n",
+    );
+    let c_upreq = lab.publish(&upreq);
+
+    // 1. 两方都在途：只应命中 Python 的 `calc`（参数名算签名），不命中 Rust `send_hello` 和 TS `fmt`。
+    lab.check();
+    let hits = sig_hits(&lab);
+    assert_eq!(
+        hits.len(),
+        1,
+        "只应命中 Python 参数改名 calc，不应命中 Rust mut/TS 改名：{hits:?}"
+    );
+    assert_eq!(hits[0]["key"], "calc");
+    assert_eq!(hits[0]["change"], c_upreq.as_str());
+    assert_eq!(hits[0]["other"], c_uprole.as_str());
+
+    // 2. upreq 先落地（main_user_hits 方向，复现 uprole 真实命中 #69）：仍只命中 Python `calc`，不命中 `send_hello`。
+    lab.land(&upreq);
+    lab.check();
+    let hits2 = sig_hits(&lab);
+    assert_eq!(
+        hits2.len(),
+        1,
+        "upreq 落地后仍只应命中 calc，不应误报 send_hello：{hits2:?}"
+    );
+    assert_eq!(hits2[0]["key"], "calc");
+    assert_eq!(hits2[0]["change"], c_uprole.as_str());
+    assert_eq!(hits2[0]["deletes"], true);
+}

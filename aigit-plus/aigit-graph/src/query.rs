@@ -2,11 +2,13 @@
 
 use crate::graph::Graph;
 use crate::model::{
-    DefKind, DefSite, FileStatus, NameQuery, NamedDefSite, NamedRefSite, PathQuery, QueryResult,
-    RefSite, SignatureChange, UnknownFile, normalize_path,
+    DefKind, DefSite, FileStatus, Lang, NameQuery, NamedDefSite, NamedRefSite, PathQuery,
+    QueryResult, RefSite, SignatureChange, UnknownFile, normalize_path,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use crate::sig::caller_signature_with;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use tree_sitter::Parser;
 
 impl Graph {
     /// 查名字在图里是否有任意定义（O(1)，不复制定义列表）。
@@ -266,10 +268,11 @@ impl Graph {
     }
 }
 
-/// 比较两张图之间名字还在但签名变了的定义（按 `(path, container, name, kind)` 配对）。
+/// 比较两张图之间名字还在但调用方可见签名变了的定义（按 `(path, container, name, kind)` 配对）。
 pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
     type GroupKey<'a> = (Option<&'a str>, &'a str, DefKind);
     let mut changes = Vec::new();
+    let mut parser: Option<Parser> = None;
     let mut base_it = base.files.iter().peekable();
     for (path, tip_fg) in &tip.files {
         if !tip_fg.is_ok() {
@@ -320,6 +323,19 @@ pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
                 .copied()
                 .filter(|(_, s)| !old_sigs.contains(*s))
                 .collect();
+            if removed.is_empty() || added.is_empty() {
+                continue;
+            }
+            let (removed, added) = match tip_fg.lang {
+                Some(lang) => filter_caller_equal(
+                    parser.get_or_insert_with(Parser::new),
+                    lang,
+                    kind,
+                    removed,
+                    added,
+                ),
+                None => (removed, added),
+            };
             for ((old_line, old_sig), (new_line, new_sig)) in removed.into_iter().zip(added) {
                 changes.push(SignatureChange {
                     name: name.to_string(),
@@ -335,4 +351,53 @@ pub fn diff_signatures(base: &Graph, tip: &Graph) -> Vec<SignatureChange> {
         }
     }
     changes
+}
+
+type SigEntry<'a> = (u32, &'a str);
+
+/// 过滤掉原始文本不同但调用方可见签名一致的配对（如 Rust 形参加 `mut`、改形参名、多行折行）。
+fn filter_caller_equal<'a>(
+    parser: &mut Parser,
+    lang: Lang,
+    kind: DefKind,
+    removed: Vec<SigEntry<'a>>,
+    added: Vec<SigEntry<'a>>,
+) -> (Vec<SigEntry<'a>>, Vec<SigEntry<'a>>) {
+    let old_keys: Vec<String> = removed
+        .iter()
+        .map(|(_, s)| caller_signature_with(parser, lang, kind, s))
+        .collect();
+    let new_keys: Vec<String> = added
+        .iter()
+        .map(|(_, s)| caller_signature_with(parser, lang, kind, s))
+        .collect();
+    let mut new_counts: HashMap<&str, usize> = HashMap::new();
+    for k in &new_keys {
+        *new_counts.entry(k.as_str()).or_default() += 1;
+    }
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for k in &old_keys {
+        *old_counts.entry(k.as_str()).or_default() += 1;
+    }
+    let mut out_removed = Vec::new();
+    for (entry, k) in removed.into_iter().zip(&old_keys) {
+        if let Some(cnt) = new_counts.get_mut(k.as_str())
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        out_removed.push(entry);
+    }
+    let mut out_added = Vec::new();
+    for (entry, k) in added.into_iter().zip(&new_keys) {
+        if let Some(cnt) = old_counts.get_mut(k.as_str())
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        out_added.push(entry);
+    }
+    (out_removed, out_added)
 }

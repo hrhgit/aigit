@@ -65,10 +65,21 @@ fn still_old(pkgs: &PackageMap, g: &Graph, sc: &SignatureChange, usage: &RefInfo
         })
         .collect();
     let files: BTreeSet<&str> = defs.iter().map(|d| d.path.as_str()).collect();
+    let lang = Lang::from_path(&sc.path);
     files.len() == 1
         && files.contains(sc.path.as_str())
         && defs.iter().any(|d| {
-            d.kind == sc.kind && d.container == sc.container && d.signature == sc.old_signature
+            d.kind == sc.kind
+                && d.container == sc.container
+                && (d.signature == sc.old_signature
+                    || lang.is_some_and(|l| {
+                        aigit_graph::same_caller_signature(
+                            l,
+                            sc.kind,
+                            &d.signature,
+                            &sc.old_signature,
+                        )
+                    }))
         })
 }
 

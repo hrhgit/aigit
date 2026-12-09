@@ -181,3 +181,87 @@ fn diff_signatures_matches_methods_within_same_container_only() {
         "pub fn new(s: &str, flag: bool) -> Self"
     );
 }
+
+fn write_caller_visible_base(lab: &Lab, wt: &std::path::Path) {
+    lab.write(
+        wt,
+        "src/uprole.rs",
+        "pub struct Machine;\npub struct Point { pub x: i32, pub y: i32 }\nimpl Machine {\n    fn send_hello(&self, link: &mut dyn Link, req: Value, record_alarms: bool) -> Result<Value> {\n        let _ = (link, req, record_alarms);\n        todo!()\n    }\n    pub fn consume(self, p: Point, at: u64) -> i32 {\n        let _ = (p, at);\n        0\n    }\n    pub fn borrow_ro(&self) -> i32 { 0 }\n}\npub fn sync_fn<T: Clone>(x: T) -> T { x }\n",
+    );
+    lab.write(
+        wt,
+        "py/svc.py",
+        "def run(x: int, count: int = 1) -> int:\n    return x + count\n\ndef pos_only(a: int, /, b: str) -> str:\n    return b\n",
+    );
+    lab.write(
+        wt,
+        "web/svc.ts",
+        "export function render(title: string, opts: Opts): string { return title; }\nexport function opt(a?: number): void {}\n",
+    );
+}
+
+#[test]
+fn diff_signatures_compares_caller_visible_parts_across_languages() {
+    let lab = Lab::new("sig-caller-visible");
+    let wt = lab.connect("base");
+    write_caller_visible_base(&lab, &wt);
+    let c1 = lab.land(&wt);
+
+    // 仅改调用方不可见部分：Rust `mut`、形参改名、解构、`mut self`、折行；TS 改名/解构/折行；Python 仅位置参数改名与默认值微调。
+    let wt2 = lab.connect("invisible");
+    lab.write(
+        &wt2,
+        "src/uprole.rs",
+        "pub struct Machine;\npub struct Point { pub x: i32, pub y: i32 }\nimpl Machine {\n    fn send_hello(\n        &self,\n        link: &mut dyn Link,\n        mut req: Value,\n        record_alarms: bool,\n    ) -> Result<Value> {\n        let _ = (link, &mut req, record_alarms);\n        todo!()\n    }\n    pub fn consume(mut self, Point { x, y }: Point, _at: u64) -> i32 { x + y }\n    pub fn borrow_ro(&self) -> i32 { 1 }\n}\npub fn sync_fn<T: Clone>(\n    item: T,\n) -> T { item }\n",
+    );
+    lab.write(
+        &wt2,
+        "py/svc.py",
+        "def run(\n    x: int,\n    count: int = 2,\n) -> int:\n    return x + count\n\ndef pos_only(renamed_pos: int, /, b: str) -> str:\n    return b\n",
+    );
+    lab.write(
+        &wt2,
+        "web/svc.ts",
+        "export function render(\n    heading: string,\n    { width }: Opts,\n): string { return heading; }\nexport function opt(count: number = 1): void {}\n",
+    );
+    let (_, c2) = lab.publish(&wt2);
+
+    // 改动调用方可见部分：Rust `&self`→`&mut self`、`async fn`、泛型约束变化；Python 普通参数改名；TS 参数类型与可选性变化。
+    let wt3 = lab.connect("visible");
+    lab.write(
+        &wt3,
+        "src/uprole.rs",
+        "pub struct Machine;\npub struct Point { pub x: i32, pub y: i32 }\nimpl Machine {\n    fn send_hello(&self, link: &mut dyn Link, req: Value, record_alarms: bool) -> Result<Value> {\n        let _ = (link, req, record_alarms);\n        todo!()\n    }\n    pub fn consume(self, p: Point, at: u64) -> i32 { let _ = (p, at); 0 }\n    pub fn borrow_ro(&mut self) -> i32 { 0 }\n}\npub async fn sync_fn<T: Clone + Send>(x: T) -> T { x }\n",
+    );
+    lab.write(
+        &wt3,
+        "py/svc.py",
+        "def run(x: int, total: int = 1) -> int:\n    return x + total\n\ndef pos_only(a: int, /, b: str) -> str:\n    return b\n",
+    );
+    lab.write(
+        &wt3,
+        "web/svc.ts",
+        "export function render(title: number, opts: Opts): string { return String(title); }\nexport function opt(a: number): void {}\n",
+    );
+    let (_, c3) = lab.publish(&wt3);
+
+    let repo = lab.graph_repo();
+    let g1 = Graph::build(&repo, &c1).unwrap();
+    let g2 = g1.update(&repo, &c2).unwrap();
+    let g3 = g1.update(&repo, &c3).unwrap();
+
+    let invisible = diff_signatures(&g1, &g2);
+    assert!(
+        invisible.is_empty(),
+        "调用方不可见的绑定/改名/折行改动不应报签名变化：{invisible:?}"
+    );
+
+    let visible = diff_signatures(&g1, &g3);
+    let mut names: Vec<&str> = visible.iter().map(|c| c.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["borrow_ro", "opt", "render", "run", "sync_fn"],
+        "调用方可见的接收者/async/约束/Python参数名/TS类型与可选性变化必须全部检出：{visible:?}"
+    );
+}

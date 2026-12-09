@@ -13,6 +13,7 @@ pub mod model;
 pub mod parse;
 pub mod query;
 pub mod scoped;
+pub mod sig;
 
 pub use aigit_plugin_kit::{Error, Result, err};
 pub use git::Repo;
@@ -23,6 +24,7 @@ pub use model::{
     UnknownFile, UnknownReason,
 };
 pub use query::diff_signatures;
+pub use sig::{caller_signature, same_caller_signature};
 
 /// 解析器版本号：语法或抽取规则变更时递增，旧缓存自动作废重算。
 pub const PARSER_VERSION: u32 = 6;
