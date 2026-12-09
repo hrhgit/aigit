@@ -237,7 +237,7 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
             continue;
         }
         let mut pruned;
-        let note = if !w.todo && !w.paths.is_empty() {
+        let note = if w.from == CORE && !w.todo && !w.paths.is_empty() {
             pruned = w.clone();
             if !pruned.prune_missing_paths(workdir) || pruned.finished() {
                 continue;

@@ -48,7 +48,8 @@ pub fn say_visitor(
             .filter(|target| {
                 changed.iter().any(|f| path_matches(f, target))
                     && !w.told.contains(target)
-                    && (w.todo
+                    && (w.from != CORE
+                        || w.todo
                         || !check_exists
                         || std::fs::symlink_metadata(workdir.join(target)).is_ok())
             })

@@ -80,7 +80,8 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
     wait_caught_up(&scene, "a", "g.txt", "from b g\n");
     scene.prompt("a", "sa");
 
-    // Also hang a plain `tell` note on both `f.txt` and `g.txt`.
+    // Also hang an external `tell` plain note referencing a missing path
+    // (like `aigit-test-gone` referencing a deleted test file).
     tell(
         &scene,
         "a",
@@ -92,14 +93,15 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
             "--path",
             "g.txt",
             "--text",
-            "两个文件的附注",
+            "外部插件的附注",
         ],
     );
 
     // Delete `f.txt` locally (e.g. moved/removed).
     std::fs::remove_file(scene.dir("a").join("f.txt")).unwrap();
 
-    // `status` `held` must drop `f.txt` while keeping `g.txt`.
+    // `status` `held` drops `f.txt` from core `caught-up` while keeping `g.txt`,
+    // and preserves external `tell` paths intact.
     let held = scene.agent_status("a")["held"].as_array().cloned().unwrap();
     let cu = held
         .iter()
@@ -113,14 +115,18 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
     let told = held
         .iter()
         .find(|w| w["key"] == "note-two")
-        .expect("g.txt still exists so tell note must remain");
-    assert_eq!(told["paths"], serde_json::json!(["g.txt"]), "{told}");
+        .expect("external tell note must remain");
+    assert_eq!(
+        told["paths"],
+        serde_json::json!(["f.txt", "g.txt"]),
+        "external tell notes must keep caller-supplied paths: {told}"
+    );
 
-    // Editing `g.txt` mentions only `g.txt`, not `f.txt`, and finishes both notes.
+    // Editing `g.txt` delivers caught-up only for `g.txt`, never mentioning `f.txt`.
     let reply = scene.edit("a", "sa", "g.txt", "a edits g\n");
     let said = Scene::said(&reply);
     assert!(
-        said.contains("g.txt") && said.contains("两个文件的附注"),
+        said.contains("g.txt") && said.contains("外部插件的附注"),
         "{said}"
     );
     assert!(
@@ -129,7 +135,7 @@ fn partial_missing_paths_keep_existing_files_and_drop_deleted_ones() {
     );
     let held_after = scene.agent_status("a")["held"].as_array().cloned().unwrap();
     assert!(
-        held_after.is_empty(),
-        "all remaining paths delivered: {held_after:?}"
+        !held_after.iter().any(|w| w["key"] == "caught-up"),
+        "caught-up must be finished after g.txt is delivered: {held_after:?}"
     );
 }

@@ -253,11 +253,13 @@ impl Note {
         self.said.get_or_insert(at);
     }
 
-    /// Check this plain note's paths against `workdir` on disk, dropping any
-    /// path that no longer exists. Returns `false` if every path is gone and
-    /// the whole note should be removed. Todos and unattached notes are kept.
+    /// Check this core plain note's paths against `workdir` on disk, dropping
+    /// any path that no longer exists. Returns `false` if every path is gone
+    /// and the whole note should be removed. Todos, unattached notes, and
+    /// external `tell` notes (which may intentionally reference deleted files,
+    /// e.g. `aigit-test-gone`) are kept intact.
     pub fn prune_missing_paths(&mut self, workdir: &Path) -> bool {
-        if self.todo || self.paths.is_empty() || !workdir.is_dir() {
+        if self.from != CORE || self.todo || self.paths.is_empty() || !workdir.is_dir() {
             return true;
         }
         let before = self.paths.len();
