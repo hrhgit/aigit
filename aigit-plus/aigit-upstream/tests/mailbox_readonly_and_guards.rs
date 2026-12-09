@@ -11,7 +11,6 @@ mod common;
 
 use aigit_upstream::link::{Link, LinkError, LinkResult};
 use aigit_upstream::local::State;
-use aigit_upstream::machine::Machine;
 use aigit_upstream::mail::{MAX_SUMMARY_RESULT_BYTES, MailBox};
 use aigit_upstream::server::Server;
 use common::{World, write_exec};
@@ -355,9 +354,10 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     let id = queued.json["mail"].as_i64().unwrap();
     let box_id = queued.json["mail_box"].as_str().unwrap().to_string();
 
-    let mut m =
-        Machine::from_git(aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap()).unwrap();
-    let server = Server::open(&w.server).unwrap();
+    // 经隔离 Runner 打开进程内 Machine/Server，带齐 AIGIT_NO_RUNNER/AIGIT_UPSTREAM_NO_DAEMON 与隔离 PATH，
+    // 防止 m.machine_id() 触发 plugin::kick 私起不带 extra_bin 的后台守护进程抢跑信件（规则 1、规则 3）。
+    let mut m = w.open_machine(&a);
+    let server = w.open_server();
     let mut session = aigit_upstream::server::ConnSession::default();
     let site = aigit_upstream::identity::client_site(&m.git);
     let h = server.handle_in_session(
@@ -450,6 +450,10 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     let show_fmt = w.aigit(
         &w.server,
         &["upstream", "mail", "show", &id_fmt.to_string(), "--json"],
+    );
+    assert!(
+        !a.repo.join(".git/aigit/upstream/daemon.lock").exists(),
+        "测试期间不应私起后台 upstream 守护进程"
     );
     assert_eq!(show_fmt.json["state"], "failed");
     let res = show_fmt.json["result"].as_str().unwrap();

@@ -2,13 +2,18 @@
 
 mod common;
 
-use aigit_plugin_kit::git::Git;
-use common::World;
+use common::{World, wait_for_ok};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::time::{Duration, Instant};
+
+struct StopDaemon<'a>(&'a World, std::path::PathBuf);
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.aigit(&self.1, &["upstream", "stop"]);
+    }
+}
 
 fn set_center_machine_id(data_dir: &Path, new_id: &str) {
     let conn = rusqlite::Connection::open(data_dir.join("state.db")).unwrap();
@@ -80,17 +85,6 @@ impl Drop for ServeConn {
     }
 }
 
-fn wait_until(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        if ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("超时（{limit:?}）：{what}");
-}
-
 #[test]
 fn live_machine_id_used_everywhere_without_stale_cache() {
     let w = World::new("f07-live-id");
@@ -121,10 +115,7 @@ fn live_machine_id_used_everywhere_without_stale_cache() {
     );
 
     // 3. land.rs / cancel_rpc.rs 也必须拿现取的机器号（而不是 state.db 旧缓存）。
-    let git_a = Git::discover(&a.repo, false).unwrap();
-    let mut m = aigit_upstream::machine::Machine::from_git(git_a).unwrap();
-    m.run.exe = Some(common::aigit_bin().into());
-    m.run.envs = w.env.clone();
+    let m = w.open_machine(&a);
     assert_eq!(
         m.machine_id().unwrap().as_deref(),
         Some(new_client_id),
@@ -279,20 +270,22 @@ fn simultaneous_two_sessions_same_machine_id_rejected_even_same_site() {
     let a = w.machine("alpha");
     w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
     assert_eq!(w.aigit(&a.repo, &["upstream", "start", "--json"]).code, 0);
+    let _guard = StopDaemon(&w, a.repo.clone());
     let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
         .as_str()
         .unwrap()
         .to_string();
-    wait_until(
-        "alpha 常驻完成首次握手",
-        Duration::from_secs(10),
-        || {
-            w.aigit(&w.server, &["upstream", "machine", "ls", "--json"])
-                .json["machines"]
-                .as_array()
-                .is_some_and(|l| l.iter().any(|m| m["machine"] == alpha_id))
-        },
-    );
+    wait_for_ok("alpha 常驻完成首次握手", || {
+        let mls = w.aigit(&w.server, &["upstream", "machine", "ls", "--json"]);
+        if mls.json["machines"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|m| m["machine"] == alpha_id))
+        {
+            Ok(())
+        } else {
+            Err(mls.out)
+        }
+    });
 
     // 同机前台同步不误报重号。
     let fg_ok = w.aigit(&a.repo, &["upstream", "--json"]);
@@ -334,20 +327,22 @@ fn on_demand_machine_never_triggers_offline_alarm_while_daemon_machine_does() {
     let b = w.machine("beta");
     w.git(&b.repo, &["config", "aigit-upstream.interval", "0.2"]);
     assert_eq!(w.aigit(&b.repo, &["upstream", "start", "--json"]).code, 0);
+    let _guard = StopDaemon(&w, b.repo.clone());
     let beta_id = w.aigit(&b.repo, &["upstream", "status", "--json"]).json["machine"]
         .as_str()
         .unwrap()
         .to_string();
-    wait_until(
-        "beta 常驻同步登记到服务器",
-        Duration::from_secs(10),
-        || {
-            w.aigit(&w.server, &["upstream", "machine", "ls", "--json"])
-                .json["machines"]
-                .as_array()
-                .is_some_and(|l| l.iter().any(|m| m["machine"] == beta_id))
-        },
-    );
+    wait_for_ok("beta 常驻同步登记到服务器", || {
+        let mls = w.aigit(&w.server, &["upstream", "machine", "ls", "--json"]);
+        if mls.json["machines"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|m| m["machine"] == beta_id))
+        {
+            Ok(())
+        } else {
+            Err(mls.out)
+        }
+    });
     assert_eq!(w.aigit(&b.repo, &["upstream", "stop", "--json"]).code, 0);
 
     // 3. 把两台机器的 last_seen 都回调到很久以前。

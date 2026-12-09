@@ -12,9 +12,8 @@ mod common;
 
 use aigit_upstream::link::{Link, LinkResult};
 use aigit_upstream::local::State;
-use aigit_upstream::machine::Machine;
 use aigit_upstream::mail::MailBox;
-use aigit_upstream::server::{ConnSession, Server};
+use aigit_upstream::server::ConnSession;
 use common::{World, write_exec};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -45,7 +44,7 @@ fn readonly_server_hello_and_mail_never_create_mail_db() {
     let mail_db = w.server.join("aigit/upstream/mail.db");
     assert!(!mail_db.exists());
 
-    let srv = Server::open(&w.server).unwrap();
+    let srv = w.open_server();
     let mut sess = ConnSession::default();
     let h = srv.handle_in_session(
         &mut sess,
@@ -154,7 +153,7 @@ fn stale_mailbox_unified_error_drops_old_client_pending_results() {
         )
         .unwrap();
     drop(mb);
-    let srv = Server::open(&w.server).unwrap();
+    let srv = w.open_server();
     let mut sess = ConnSession::default();
     let h = srv.handle_in_session(
         &mut sess,
@@ -172,8 +171,7 @@ fn stale_mailbox_unified_error_drops_old_client_pending_results() {
     assert_eq!(done["error"], "stale_mailbox", "{done}");
 
     // 2. 客户端侧：收到 stale_mailbox 后必须丢弃属于旧信箱的待报结果。
-    let mut m =
-        Machine::from_git(aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap()).unwrap();
+    let mut m = w.open_machine(&a);
     m.state.finish_mail("old-box", 9, "done", "ok").unwrap();
     assert!(m.state.mail_entry("old-box", 9).unwrap().is_some());
     let mut link = MockServerLink {
@@ -232,10 +230,7 @@ fn mail_take_usage_error_is_not_mistaken_for_legacy_server_and_json_ok_false_mar
     w.sync(&a);
 
     // 1. 现代服务器在 mail_take 返回 usage 时必须报错，不能当旧服务器直接执行。
-    let mut m =
-        Machine::from_git(aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap()).unwrap();
-    m.run.exe = Some(common::aigit_bin().into());
-    m.run.envs = w.env.clone();
+    let mut m = w.open_machine(&a);
     let mid = m.machine_id().unwrap().unwrap();
     let shown = m.local(json!({"op": "show", "id": &ca})).unwrap();
     let wt = shown["dir"]["path"].as_str().unwrap().to_string();
@@ -378,10 +373,7 @@ fn legacy_server_without_hello_ops_skips_mail_take() {
     let ca = w.change(&a);
     w.sync(&a);
 
-    let mut m =
-        Machine::from_git(aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap()).unwrap();
-    m.run.exe = Some(common::aigit_bin().into());
-    m.run.envs = w.env.clone();
+    let mut m = w.open_machine(&a);
     // 模拟已收到旧服务器 hello（未带 ops 字段）-> server_ops = Some([])。
     m.server_ops = Some(vec![]);
     let mid = m.machine_id().unwrap().unwrap();

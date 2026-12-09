@@ -7,9 +7,8 @@
 
 mod common;
 
-use aigit_plugin_kit::git::{Git, MAIN_REF};
+use aigit_plugin_kit::git::MAIN_REF;
 use aigit_upstream::link::{Link, LinkResult};
-use aigit_upstream::machine::Machine;
 use aigit_upstream::mainline;
 use aigit_upstream::up::UPSTREAM_MAIN;
 use common::World;
@@ -46,7 +45,7 @@ fn single_ref_cleans_legacy_seen_and_propagates_carries_from_errors() {
     w.sync(&a);
 
     // 1. 正常同步后只有 refs/aigit/upstream/main，不再创建 refs/aigit/upstream/seen。
-    let m = Machine::from_git(Git::discover(&a.repo, false).unwrap()).unwrap();
+    let m = w.open_machine(&a);
     assert!(m.run.rev(UPSTREAM_MAIN).unwrap().is_some());
     assert!(
         m.run.rev("refs/aigit/upstream/seen").unwrap().is_none(),
@@ -88,9 +87,7 @@ fn main_in_transient_errors_never_alarm_and_divergence_omits_null_paths() {
     w.git(&a.repo, &["commit", "-q", "-m", "local"]);
     w.ok(&a.repo, &["status"]);
 
-    let mut m = Machine::from_git(Git::discover(&a.repo, false).unwrap()).unwrap();
-    m.run.exe = Some(common::aigit_bin().into());
-    m.run.envs = w.env.clone();
+    let mut m = w.open_machine(&a);
     m.server_main = Some(srv_main.clone());
 
     // 1. 一时的错误（busy / main_moved / stale_session / aigit）不记警报。

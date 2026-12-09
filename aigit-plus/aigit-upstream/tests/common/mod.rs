@@ -4,8 +4,8 @@
 #![allow(dead_code, unused_imports)]
 
 pub use aigit_plugin_kit::testing::{
-    MAIN_REF as MAIN, RunOut, TestRepo, expensive, link_bin, test_path, wait_center_idle,
-    write_exec,
+    MAIN_REF as MAIN, RunOut, TestRepo, WAIT_LIMIT, expensive, link_bin, test_path,
+    wait_center_idle, wait_for, wait_for_ok, wait_until, wait_until_ok, write_exec,
 };
 use serde_json::Value;
 use std::fs;
@@ -56,6 +56,10 @@ impl World {
         fs::write(&scratch.gitconfig, config).unwrap();
         let env = vec![
             ("HOME".into(), root.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.join(".config").to_string_lossy().into_owned(),
+            ),
             (
                 "GIT_CONFIG_GLOBAL".into(),
                 scratch.gitconfig.to_string_lossy().into_owned(),
@@ -127,6 +131,27 @@ impl World {
             repo,
             wt,
         }
+    }
+
+    /// 供进程内 `Machine`/`Server` 复用的隔离 `Runner`（指向本次编出的 `aigit` 并带齐测试环境变量）。
+    pub fn runner(&self, dir: &Path) -> aigit_upstream::run::Runner {
+        let mut run = aigit_upstream::run::Runner::new(dir);
+        run.exe = Some(aigit_bin().into());
+        run.envs = self.env.clone();
+        run
+    }
+
+    /// 进程内打开一台客户端机器的 `Machine`，确保不会逃逸到宿主机 `PATH`/git 配置或私起后台守护。
+    pub fn open_machine(&self, m: &Mach) -> aigit_upstream::machine::Machine {
+        let git = aigit_plugin_kit::git::Git::discover(&m.repo, false).unwrap();
+        let mut mach = aigit_upstream::machine::Machine::from_git(git).unwrap();
+        mach.run = self.runner(&mach.git.common_dir);
+        mach
+    }
+
+    /// 进程内打开本测试场的裸仓 `Server`，绑定隔离 `Runner`。
+    pub fn open_server(&self) -> aigit_upstream::server::Server {
+        aigit_upstream::server::Server::open_with(&self.server, self.runner(&self.server)).unwrap()
     }
 
     pub fn cmd(&self, program: &Path, dir: &Path) -> Command {

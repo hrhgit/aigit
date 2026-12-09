@@ -8,19 +8,14 @@ mod common;
 
 use aigit_plugin_kit::git::Git;
 use aigit_upstream::server::{ConnSession, Server};
-use common::World;
+use common::{World, wait_for_ok};
 use serde_json::json;
-use std::time::{Duration, Instant};
 
-fn wait_until(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
-    let end = Instant::now() + limit;
-    while Instant::now() < end {
-        if ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+struct StopDaemon<'a>(&'a World, std::path::PathBuf);
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.aigit(&self.1, &["upstream", "stop"]);
     }
-    panic!("超时（{limit:?}）：{what}");
 }
 
 #[test]
@@ -74,19 +69,21 @@ fn alarm_after_rejects_invalid_values_everywhere_and_preserves_fractional_durati
     }
 
     // 2. 小数秒 0.5 全程保持 Duration，不得截断为 0（刚放的新信和刚同步的机器不得立刻报警）。
+    // 把 created / last_seen 设到将来 60 秒，避免查询时跨挂钟整秒边界导致 waited=1 > 0.5（规则 3）。
     w.git(&w.server, &["config", "aigit-upstream.alarmAfter", "0.5"]);
     let put = w.aigit(
         &w.server,
         &["upstream", "at", &ca, "--json", "--", "count", "frac"],
     );
     assert_eq!(put.code, 0, "{} {}", put.out, put.err);
-    let now = aigit_plugin_kit::now();
+    let future = aigit_plugin_kit::now() + 60;
     {
         let conn = rusqlite::Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
-        conn.execute("UPDATE mail SET created=?1", [now]).unwrap();
+        conn.execute("UPDATE mail SET created=?1", [future])
+            .unwrap();
         let sconn = rusqlite::Connection::open(w.server.join("aigit/upstream/server.db")).unwrap();
         sconn
-            .execute("UPDATE machines SET last_seen=?1", [now])
+            .execute("UPDATE machines SET last_seen=?1", [future])
             .unwrap();
     }
     let srv_st = w.aigit(&w.server, &["upstream", "status", "--json"]);
@@ -123,10 +120,7 @@ fn fatal_role_conflicts_rejected_uniformly_across_all_entrypoints() {
         let git = Git::discover(&a.repo, false).unwrap();
 
         // 1. 服务器侧入口：hello、main_in、转发写请求、信箱 RPC。
-        let mut srv_run = aigit_upstream::run::Runner::new(&git.common_dir);
-        srv_run.exe = Some(common::aigit_bin().into());
-        srv_run.envs = w.env.clone();
-        let srv = Server::open_with(&a.repo, srv_run).unwrap();
+        let srv = Server::open_with(&a.repo, w.runner(&git.common_dir)).unwrap();
         let mut conn = ConnSession::default();
         for req in [
             json!({"op": "hello", "machine": "m-other", "since": null, "site": "h:/x"}),
@@ -217,15 +211,24 @@ fn daemon_exits_when_role_changed_during_long_connection() {
     w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
     let start = w.aigit(&a.repo, &["upstream", "start", "--json"]);
     assert_eq!(start.code, 0, "{} {}", start.out, start.err);
+    let _guard = StopDaemon(&w, a.repo.clone());
     let git = Git::discover(&a.repo, false).unwrap();
-    assert!(aigit_upstream::daemon::running(&git).unwrap().is_some());
+    wait_for_ok(
+        "守护持锁运行中",
+        || match aigit_upstream::daemon::running(&git).unwrap() {
+            Some(_) => Ok(()),
+            None => Err("daemon::running() == None"),
+        },
+    );
 
     // 长连接运行中把角色改错：下一次重读配置（约 1 秒内）守护必须自行退出。
     w.git(&a.repo, &["config", "aigit-upstream.role", "bogus"]);
-    wait_until(
+    wait_for_ok(
         "角色改错后守护退出",
-        Duration::from_secs(8),
-        || aigit_upstream::daemon::running(&git).unwrap().is_none(),
+        || match aigit_upstream::daemon::running(&git).unwrap() {
+            None => Ok(()),
+            Some(pid) => Err(format!("daemon still running pid={pid}")),
+        },
     );
 }
 

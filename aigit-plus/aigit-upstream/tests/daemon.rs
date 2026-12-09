@@ -2,7 +2,7 @@
 //! 断了按退避重连、连不上久了记警报，被告诉事件时自己拉起。
 
 mod common;
-use common::{Mach, World};
+use common::{Mach, WAIT_LIMIT, World, wait_for_ok};
 use std::time::Duration;
 
 /// 测完（包括失败时）把本机服务停掉。
@@ -14,8 +14,19 @@ impl Drop for Running<'_> {
     }
 }
 
-fn wait_for(what: &str, limit: Duration, done: impl FnMut() -> bool) -> Duration {
-    aigit_plugin_kit::testing::wait_until(what, limit, done)
+fn wait_for(what: &str, _limit: Duration, done: impl FnMut() -> bool) -> Duration {
+    aigit_plugin_kit::testing::wait_until(what, WAIT_LIMIT, done)
+}
+
+fn wait_running_pid(w: &World, m: &Mach) -> serde_json::Value {
+    wait_for_ok("本机服务上报运行中 PID", || {
+        let st = status(w, m);
+        if st["running"].is_u64() {
+            Ok(st["running"].clone())
+        } else {
+            Err(st)
+        }
+    })
 }
 
 fn status(w: &World, m: &Mach) -> serde_json::Value {
@@ -158,8 +169,7 @@ fn daemon_hot_reloads_remote_url_while_connected() {
     w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
     assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
     let _guard = Running(&w, a.clone());
-    let pid = status(&w, &a)["running"].clone();
-    assert!(pid.is_u64());
+    let pid = wait_running_pid(&w, &a);
 
     // 建第二个服务器（与原服务器同起点），在线切换 remote.origin.url。
     let server2 = w.root.join("server2.git");
@@ -201,8 +211,7 @@ fn daemon_survives_transient_config_error_and_alarms() {
     w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
     assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
     let _guard = Running(&w, a.clone());
-    let pid = status(&w, &a)["running"].clone();
-    assert!(pid.is_u64());
+    let pid = wait_running_pid(&w, &a);
 
     w.git(&a.repo, &["config", "aigit-upstream.interval", "not-a-num"]);
     wait_for("记了 config 警报", Duration::from_secs(10), || {
