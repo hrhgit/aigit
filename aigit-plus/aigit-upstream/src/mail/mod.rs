@@ -119,7 +119,8 @@ CREATE TABLE IF NOT EXISTS mail(
     dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ('new', 'taken');
 CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0;
-CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone');";
+CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone');
+CREATE INDEX IF NOT EXISTS mail_state ON mail(state);";
 
 /// 一封未完成/异常信件对应的警报 `kind`（不认识的状态归入 `mail:unknown:<id>`）。
 pub fn mail_alarm_kind(id: i64, state: &str) -> String {
