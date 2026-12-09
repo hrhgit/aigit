@@ -201,7 +201,6 @@ fn compute_spots(
     if let Some(v) = state.repo.recorded.as_deref() {
         let rev_args = [
             "rev-parse",
-            "--verify",
             "-q",
             &format!("{v}^{{commit}}"),
             &format!("{v}^{{tree}}"),
@@ -209,8 +208,8 @@ fn compute_spots(
         ];
         if let Ok(out) = git(&place.root, &rev_args) {
             let mut lines = out.lines();
-            if let (Some(_commit), Some(v_tree), Some(b_tree)) =
-                (lines.next(), lines.next(), lines.next())
+            if let (Some(_commit), Some(v_tree), Some(b_tree), None) =
+                (lines.next(), lines.next(), lines.next(), lines.next())
             {
                 before = Some(v.to_string());
                 same_tree = v_tree == b_tree;

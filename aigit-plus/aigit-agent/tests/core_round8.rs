@@ -87,7 +87,7 @@ fn l06_ask_git_symlink_normalizes_to_same_state_key() {
     });
     for force_ask_git in [false, true] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["claude", "SessionStart"]);
+        cmd.args(["hook", "claude", "SessionStart"]);
         scene.env(&mut cmd);
         if force_ask_git {
             cmd.env("GIT_CONFIG_COUNT", "0");
