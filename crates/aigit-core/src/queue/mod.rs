@@ -20,7 +20,7 @@ mod holders;
 mod ops;
 mod order;
 mod pre_land;
-pub mod rollback;
+pub(crate) mod rollback;
 mod runner;
 mod state;
 
@@ -31,7 +31,8 @@ pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
     replace_target,
 };
-pub use pre_land::{IN_HOOK, KEY, POINT};
+pub(crate) use pre_land::IN_HOOK;
+pub use pre_land::{KEY, POINT};
 pub(crate) use runner::lands_here;
 pub use runner::run;
 pub use state::{IN_LINE, WORKED_ON, is_in_line, is_worked_on};

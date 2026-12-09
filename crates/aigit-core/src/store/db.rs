@@ -154,9 +154,6 @@ pub(crate) fn live_landed_heads(
 ) -> Result<std::collections::HashSet<String>> {
     let mut found = std::collections::HashSet::new();
     for chunk in heads.chunks(200) {
-        if chunk.is_empty() {
-            continue;
-        }
         let marks = vec!["?"; chunk.len()].join(",");
         let sql = format!(
             "SELECT DISTINCT v.head FROM landings l \

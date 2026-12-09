@@ -12,11 +12,11 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 /// Not asked again for so long after a program said to wait (seconds).
-pub const REASK_KEY: &str = "aigit.reaskAfter";
-pub const REASK_DEFAULT: u64 = 600;
+pub(crate) const REASK_KEY: &str = "aigit.reaskAfter";
+pub(crate) const REASK_DEFAULT: u64 = 600;
 /// Said when a request has been in line for so long (seconds).
-pub const ALARM_KEY: &str = "aigit.queueAlarm";
-pub const ALARM_DEFAULT: u64 = 1800;
+pub(crate) const ALARM_KEY: &str = "aigit.queueAlarm";
+pub(crate) const ALARM_DEFAULT: u64 = 1800;
 
 /// How long, in seconds; 0: never.
 #[derive(Clone, Copy, Debug)]
@@ -124,7 +124,7 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
 /// For the runner, before it takes up the next request: ask again what is
 /// due to be asked again, say what is due to be said. One look when nothing
 /// is due, no write.
-pub fn tend(store: &Store, limits: Limits) -> Result<()> {
+pub(crate) fn tend(store: &Store, limits: Limits) -> Result<()> {
     let found = look_db(&store.db)?;
     let at = now();
     if found.reask_due(limits, at) {

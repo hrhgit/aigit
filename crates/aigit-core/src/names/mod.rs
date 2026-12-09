@@ -17,10 +17,10 @@ use crate::store::Store;
 use crate::{hook, platform};
 use serde_json::{Value, json};
 
-pub const MACHINE_TRAILER: &str = key::MACHINE;
-pub const AGENT_TRAILER: &str = key::AGENT;
-pub const AGENT_ENV: &str = "AIGIT_AGENT";
-pub const MACHINE_NAME_KEY: &str = "aigit.machineName";
+pub(crate) const MACHINE_TRAILER: &str = key::MACHINE;
+pub(crate) const AGENT_TRAILER: &str = key::AGENT;
+pub(crate) const AGENT_ENV: &str = "AIGIT_AGENT";
+pub(crate) const MACHINE_NAME_KEY: &str = "aigit.machineName";
 pub const MACHINE_META: &str = "machine";
 
 /// The three-part name attached to a version, change, or landing.
@@ -42,7 +42,7 @@ pub struct Stamp {
 }
 
 impl Who {
-    pub fn from_ident(ident: Ident) -> Who {
+    pub(crate) fn from_ident(ident: Ident) -> Who {
         Who {
             name: ident.name,
             email: ident.email,
@@ -69,7 +69,7 @@ impl Who {
         })
     }
 
-    pub fn from_json(v: &Value) -> Option<Who> {
+    pub(crate) fn from_json(v: &Value) -> Option<Who> {
         let obj = v.as_object()?;
         Some(Who {
             name: obj.get("name")?.as_str()?.to_string(),
@@ -91,7 +91,7 @@ impl Who {
     }
 
     /// Validate an optional `who` object passed in a JSON request (e.g. `revert`).
-    pub fn from_request(v: &Value) -> Result<Option<Who>> {
+    pub(crate) fn from_request(v: &Value) -> Result<Option<Who>> {
         if v.is_null() {
             return Ok(None);
         }
@@ -164,7 +164,7 @@ impl Who {
     }
 
     /// Append `Aigit-Machine` and `Aigit-Agent` trailer lines for this identity.
-    pub fn push_trailers(&self, text: &mut String) {
+    pub(crate) fn push_trailers(&self, text: &mut String) {
         push_trailers(
             text,
             self.machine_id.as_deref(),
@@ -188,7 +188,7 @@ impl Stamp {
 
 /// Validate `AIGIT_AGENT` / `Aigit-Agent`: `<vendor>/<session>`, no line
 /// breaks, `<vendor>` is a plain word (`hook::plain`), `<session>` non-empty.
-pub fn check_agent(agent: &str) -> Result<()> {
+pub(crate) fn check_agent(agent: &str) -> Result<()> {
     if agent.contains(['\n', '\r', '\0']) {
         return err(
             "bad_name",
@@ -223,7 +223,7 @@ pub fn check_agent(agent: &str) -> Result<()> {
 }
 
 /// Validate `aigit.machineName`. Empty or whitespace-only means unset.
-pub fn check_machine_name(raw: &str) -> Result<Option<String>> {
+pub(crate) fn check_machine_name(raw: &str) -> Result<Option<String>> {
     if raw.contains(['\n', '\r', '\0']) {
         return err(
             "bad_name",
@@ -235,7 +235,7 @@ pub fn check_machine_name(raw: &str) -> Result<Option<String>> {
 }
 
 /// Read and validate `AIGIT_AGENT` from the environment. Unset or empty -> `None`.
-pub fn env_agent() -> Result<Option<String>> {
+pub(crate) fn env_agent() -> Result<Option<String>> {
     let Ok(val) = std::env::var(AGENT_ENV) else {
         return Ok(None);
     };
@@ -289,7 +289,7 @@ pub fn local_who(store: &Store, git: &Git) -> Result<Who> {
 }
 
 /// Parse an `Aigit-Machine` trailer value (`<id> <name>`).
-pub fn parse_machine(raw: &str) -> Result<(String, String)> {
+pub(crate) fn parse_machine(raw: &str) -> Result<(String, String)> {
     if raw.contains(['\n', '\r', '\0']) {
         return err(
             "bad_name",
@@ -319,7 +319,7 @@ pub fn parse_machine(raw: &str) -> Result<(String, String)> {
 }
 
 /// Append `Aigit-Machine` and `Aigit-Agent` trailer lines to a commit message.
-pub fn push_trailers(
+pub(crate) fn push_trailers(
     text: &mut String,
     machine_id: Option<&str>,
     machine: Option<&str>,
@@ -335,7 +335,7 @@ pub fn push_trailers(
 
 /// Read `Who` from a commit's author and trailers, rejecting malformed trailers
 /// with `bad_name`. Missing trailers yield `None` (early versions).
-pub fn from_commit_strict(author: &Ident, message: &str) -> Result<Who> {
+pub(crate) fn from_commit_strict(author: &Ident, message: &str) -> Result<Who> {
     let (machine_id, machine) = match trailers(message, MACHINE_TRAILER).pop() {
         Some(raw) => {
             let (id, name) = parse_machine(&raw)?;
@@ -361,7 +361,7 @@ pub fn from_commit_strict(author: &Ident, message: &str) -> Result<Who> {
 
 /// Read `Who` from a commit on main leniently: missing or malformed trailers
 /// become `None` so reading main never fails.
-pub fn from_commit(author: &Ident, message: &str) -> Who {
+pub(crate) fn from_commit(author: &Ident, message: &str) -> Who {
     let (machine_id, machine) = trailers(message, MACHINE_TRAILER)
         .pop()
         .and_then(|raw| parse_machine(&raw).ok())
@@ -380,7 +380,7 @@ pub fn from_commit(author: &Ident, message: &str) -> Who {
 
 /// Human-readable form: `alice@laptop/claude#5f3a` (session truncated to 4
 /// chars), `alice@laptop` when agent is absent, `alice` when both are absent.
-pub fn format_parts(name: &str, machine: Option<&str>, agent: Option<&str>) -> String {
+pub(crate) fn format_parts(name: &str, machine: Option<&str>, agent: Option<&str>) -> String {
     let mut out = name.to_string();
     if let Some(m) = machine.filter(|m| !m.is_empty()) {
         out.push('@');

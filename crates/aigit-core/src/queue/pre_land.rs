@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 /// Set for the pre-land hook, and so for whatever it starts. A command of
 /// ours that waited there for the queue would wait for the runner, which
 /// is waiting for the hook.
-pub const IN_HOOK: &str = "AIGIT_HOOK";
+pub(crate) const IN_HOOK: &str = "AIGIT_HOOK";
 
 /// The point before a landing, and where the plugins to ask at it are named.
 pub const POINT: &str = "pre-land";

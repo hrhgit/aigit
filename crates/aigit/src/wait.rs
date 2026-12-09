@@ -37,7 +37,7 @@ pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
             "op": "events", "since": since, "change": ask_for.change,
             "limit": ask_for.limit, "kinds": ask_for.kinds, "exclude": ask_for.exclude,
         });
-        let mut r = ask(store, req)?;
+        let r = ask(store, req)?;
         let found = r["events"].as_array().is_some_and(|e| !e.is_empty());
         if found || Instant::now() >= until {
             return Ok(r);
@@ -45,7 +45,6 @@ pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
         // Events of other kinds went by: read on from after them, and say
         // so in `next` if nothing comes.
         since = r["next"].as_i64().unwrap_or(since).max(since);
-        r["next"] = json!(since);
         std::thread::sleep(Duration::from_millis(100));
     }
 }

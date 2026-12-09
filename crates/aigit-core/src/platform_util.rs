@@ -11,7 +11,7 @@ use std::time::Duration;
 const LOG_MAX: u64 = 1 << 20;
 
 /// The login name of the current user, if the environment tells us.
-pub fn username() -> Option<String> {
+pub(crate) fn username() -> Option<String> {
     ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
@@ -74,7 +74,7 @@ pub fn kill_tree(child: &mut Child) {
 }
 
 /// Find the hook program `name` in `dir`, if one is installed.
-pub fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
     platform::hook_candidates(name)
         .into_iter()
         .map(|n| dir.join(n))
@@ -156,7 +156,7 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// What tells this git program apart from another one: where it is, how
 /// long it is and when it was written. A new git is a new file, so this
 /// changes with it, and is read without starting it. `None`: not found.
-pub fn program_identity(program: &Path) -> Option<String> {
+pub(crate) fn program_identity(program: &Path) -> Option<String> {
     let found = if program.components().count() > 1 {
         Some(program.to_path_buf())
     } else {

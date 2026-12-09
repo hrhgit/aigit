@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Environment variable listing exclusive lock files held by calling aigit
 /// processes as a JSON array of `{"pid": <u32>, "path": "<path>"}`.
-pub const ENV: &str = "AIGIT_LOCKS";
+pub(crate) const ENV: &str = "AIGIT_LOCKS";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static HELD: LazyLock<Mutex<Vec<(u64, PathBuf)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -50,7 +50,7 @@ impl LockGuard {
     /// Acquire an exclusive lock on `path`, blocking up to `timeout`. Fails
     /// immediately with `nested` if `path` is already held by a live ancestor
     /// or by this process; returns `Ok(None)` if `timeout` elapsed.
-    pub fn take_timeout(path: &Path, timeout: Duration) -> Result<Option<Self>> {
+    pub(crate) fn take_timeout(path: &Path, timeout: Duration) -> Result<Option<Self>> {
         check_not_held(path)?;
         let file = lock_at(path)?;
         let Some(file) = platform::lock_timeout(file, timeout)? else {
@@ -163,7 +163,7 @@ pub fn check_not_held(path: &Path) -> Result<()> {
 /// Serialize all live locks (inherited from `AIGIT_LOCKS` plus currently held
 /// by this process) for `AIGIT_LOCKS` in a child external command. Returns
 /// `None` when no locks are held.
-pub fn export_env() -> Option<String> {
+pub(crate) fn export_env() -> Option<String> {
     let mut entries: Vec<(u32, PathBuf)> = inherited_live();
     let me = std::process::id();
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());

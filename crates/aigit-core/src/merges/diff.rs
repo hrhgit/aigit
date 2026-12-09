@@ -10,7 +10,7 @@ use std::sync::Arc;
 impl Store {
     /// Structured diff between two trees, sharing the single in-memory `Arc`
     /// cache on `Git` and falling back to SQLite `diffs` before computing.
-    pub fn diff(&self, a: &str, b: &str) -> Result<Arc<[DiffEntry]>> {
+    pub(crate) fn diff(&self, a: &str, b: &str) -> Result<Arc<[DiffEntry]>> {
         if a == b || !(is_id(a) && is_id(b)) {
             return self.git.diff(a, b);
         }

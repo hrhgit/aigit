@@ -296,7 +296,7 @@ impl Store {
     }
 
     /// Whether `commit` is an active (unreverted) landing on main.
-    pub fn is_live_landing(&self, commit: &str) -> Result<bool> {
+    pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)
     }
 

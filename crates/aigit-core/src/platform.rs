@@ -3,9 +3,10 @@
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
 pub use crate::platform_util::{
-    FileIdentity, FileStamp, file_identity, file_stamp, find_hook, find_program, hostname,
-    kill_tree, lock_timeout, program_identity, shell_command, shell_path, spawn_detached, username,
+    FileIdentity, FileStamp, file_identity, file_stamp, find_program, hostname, kill_tree,
+    lock_timeout, shell_command, shell_path, spawn_detached,
 };
+pub(crate) use crate::platform_util::{find_hook, program_identity, username};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// The git program to start.
-pub fn git_program() -> &'static Path {
+pub(crate) fn git_program() -> &'static Path {
     static GIT: OnceLock<PathBuf> = OnceLock::new();
     GIT.get_or_init(imp::git_program)
 }
@@ -96,7 +97,7 @@ pub fn own_group(cmd: &mut Command) {
 }
 
 /// File names git looks for when running a hook named `name`.
-pub fn git_hook_names(name: &str) -> Vec<String> {
+pub(crate) fn git_hook_names(name: &str) -> Vec<String> {
     imp::git_hook_names(name)
 }
 
@@ -111,7 +112,7 @@ pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
 }
 
 /// Convert raw git path bytes back into an `OsString` (lossless on Unix, UTF-8 on Windows).
-pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+pub(crate) fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
     imp::os_str_from_bytes(bytes)
 }
 
@@ -182,7 +183,7 @@ mod imp {
             }
         }
     }
-    pub fn git_hook_names(name: &str) -> Vec<String> {
+    pub(crate) fn git_hook_names(name: &str) -> Vec<String> {
         vec![name.to_string()]
     }
     pub fn hook_candidates(name: &str) -> Vec<String> {
@@ -205,7 +206,7 @@ mod imp {
     pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
         Ok(path.as_bytes().to_vec())
     }
-    pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    pub(crate) fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
         use std::os::unix::ffi::OsStringExt;
         Some(std::ffi::OsString::from_vec(bytes.to_vec()))
     }
@@ -418,7 +419,7 @@ mod imp {
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .output();
     }
-    pub fn git_hook_names(name: &str) -> Vec<String> {
+    pub(crate) fn git_hook_names(name: &str) -> Vec<String> {
         vec![name.to_string(), format!("{name}.exe")]
     }
     pub fn hook_candidates(name: &str) -> Vec<String> {
@@ -451,7 +452,7 @@ mod imp {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径不能转换成 UTF-8")
             })
     }
-    pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    pub(crate) fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
         std::str::from_utf8(bytes)
             .ok()
             .map(std::ffi::OsString::from)

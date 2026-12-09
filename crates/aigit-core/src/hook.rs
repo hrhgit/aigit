@@ -12,7 +12,7 @@ use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// More output than this from a program, and it is stopped.
-pub const OUTPUT_MAX: u64 = 4 << 20;
+pub(crate) const OUTPUT_MAX: u64 = 4 << 20;
 /// While a program runs it is looked at this often, once it has run for a
 /// while. The first looks come sooner (`FIRST_LOOK`, then twice as long each
 /// time): the queue asks one program after another for every landing, and
@@ -79,7 +79,7 @@ pub fn plain(name: &str) -> bool {
 }
 
 /// Single invalid-name message shared by hooks, plugins, and holds.
-pub fn bad_name_message(label: &str, name: &str) -> String {
+pub(crate) fn bad_name_message(label: &str, name: &str) -> String {
     let shown = name.escape_debug();
     format!("{label} {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头")
 }
