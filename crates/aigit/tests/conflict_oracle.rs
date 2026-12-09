@@ -2,102 +2,11 @@
 //! cross-baseline renames, directory renames, `.gitattributes` rule changes,
 //! asymmetric landing order (both directions), and phantom rename/delete.
 mod common;
+mod merging;
 
 use common::Lab;
-use serde_json::{Value, json};
+use merging::{conflict_partners, make_commit, publish_raw};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::process::{Command, Stdio};
-
-fn make_commit(
-    lab: &Lab,
-    repo: &Path,
-    base: &str,
-    change: &str,
-    updates: &[(&str, Option<&str>)],
-) -> String {
-    let idx = lab.root.join("oracle-idx");
-    let _ = std::fs::remove_file(&idx);
-    let idx_str = idx.to_str().unwrap();
-    let run_git = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = Command::new("git");
-        c.current_dir(repo)
-            .args(args)
-            .env("HOME", &lab.root)
-            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_INDEX_FILE", idx_str)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if stdin.is_some() {
-            c.stdin(Stdio::piped());
-        } else {
-            c.stdin(Stdio::null());
-        }
-        let mut child = c.spawn().unwrap();
-        if let Some(text) = stdin {
-            use std::io::Write;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    run_git(&["read-tree", base], None);
-    for &(path, content) in updates {
-        match content {
-            Some(text) => {
-                let blob = run_git(&["hash-object", "-w", "--stdin"], Some(text));
-                run_git(
-                    &[
-                        "update-index",
-                        "--add",
-                        "--cacheinfo",
-                        &format!("100644,{blob},{path}"),
-                    ],
-                    None,
-                );
-            }
-            None => {
-                run_git(&["update-index", "--force-remove", path], None);
-            }
-        }
-    }
-    let tree = run_git(&["write-tree"], None);
-    let _ = std::fs::remove_file(&idx);
-    let msg = format!("change {}\n\nAigit-Change: {change}\n", &change[..8]);
-    run_git(&["commit-tree", &tree, "-p", base], Some(&msg))
-}
-
-fn publish_raw(lab: &Lab, change: &str, commit: &str) -> Value {
-    let r = lab.request(json!({"op": "publish", "change": change, "commit": commit}));
-    assert_eq!(r.code, 0, "{}", r.out);
-    r.json
-}
-
-fn conflict_partners(lab: &Lab, change: &str) -> BTreeSet<String> {
-    let st = lab.ok(&lab.repo(), &["show", change]);
-    st["conflicts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| {
-            c["with"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| "MAIN".to_string())
-        })
-        .collect()
-}
 
 // #4 (2a): 主干重命名 foo.txt -> bar.txt，落后于主干的 w1 改 foo.txt，新基线 w2 改 bar.txt。
 // 无论谁先发、还是主干前进后全量重算，双方都必须报冲突（正反两个方向）。
@@ -483,10 +392,11 @@ fn indexed_refresh_matches_full_pairwise_oracle() {
     );
 }
 
-// #11：热点文件上多改动编辑互不相邻行时，全量刷新（主干无关推进与热点文件自身推进）
-// 经进程内文本行区间筛查零 git merge-tree 完成，同时相邻行仍准确报出冲突。
+// #11：热点文件上多改动编辑互不相邻行时，主干无关推进零 git merge-tree（路径不相交）；
+// 热点文件自身推进时每一轮合并只起一个 git merge-tree（批量），不随改动对数增长，
+// 同时相邻行仍准确报出冲突。
 #[test]
-fn hotspot_disjoint_lines_avoid_merge_tree_storm_while_adjacent_still_conflicts() {
+fn hotspot_refresh_batches_merges_while_adjacent_still_conflicts() {
     let lab = Lab::new("conflict-hotspot-fast");
     let repo = lab.repo();
     let base_hot = (0..40)
@@ -548,13 +458,9 @@ fn hotspot_disjoint_lines_avoid_merge_tree_storm_while_adjacent_still_conflicts(
     lab.git(&repo, &["commit", "-q", "-m", "main hotspot edit"]);
     let mt_hot = traced_mt("t-hot", &["ls"]);
 
-    if std::env::var_os("AIGIT_NO_LIB").is_none() {
-        assert_eq!(mt_unrel, 0, "unrelated landing should spawn 0 merge-tree");
-        assert_eq!(
-            mt_hot, 0,
-            "disjoint hotspot landing should spawn 0 merge-tree"
-        );
-    }
+    assert_eq!(mt_unrel, 0, "unrelated landing should spawn 0 merge-tree");
+    // Onto main, then both orders of the 15 pairs: three rounds, one git each.
+    assert!(mt_hot <= 3, "hotspot landing spawned {mt_hot} merge-tree");
 
     // Add an adjacent-line change (line 1 vs change 1's line 0) -> must conflict!
     let adj_cid = format!("{:032x}", 99);

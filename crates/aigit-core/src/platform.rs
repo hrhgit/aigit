@@ -47,15 +47,42 @@ pub fn expand_tilde(raw: &str) -> TildePath {
         return TildePath::Home(home_dir());
     }
     let after = &raw[1..];
-    let rest = after
-        .strip_prefix('/')
-        .or_else(|| cfg!(windows).then(|| after.strip_prefix('\\')).flatten());
-    match rest {
-        Some(rest) => {
-            TildePath::Home(home_dir().map(|h| if rest.is_empty() { h } else { h.join(rest) }))
-        }
-        None => TildePath::OtherUser,
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    if !after.starts_with(separators) {
+        return TildePath::OtherUser;
     }
+    // Git puts the rest after the home directory as it is, so `~//a` is
+    // `$HOME//a`, which is `$HOME/a`. Joined with a leading separator, the
+    // home directory would be dropped.
+    let rest = after.trim_start_matches(separators);
+    TildePath::Home(home_dir().map(|h| if rest.is_empty() { h } else { h.join(rest) }))
+}
+
+/// What tells this git program apart from another one: where it is, how
+/// long it is and when it was written. A new git is a new file, so this
+/// changes with it, and is read without starting it. `None`: not found.
+pub fn program_identity(program: &Path) -> Option<String> {
+    let found = if program.components().count() > 1 {
+        Some(program.to_path_buf())
+    } else {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|dir| {
+            let names = [program.to_path_buf(), program.with_extension("exe")];
+            let take = if cfg!(windows) { 2 } else { 1 };
+            names
+                .into_iter()
+                .take(take)
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())
+        })
+    }?;
+    let meta = std::fs::metadata(&found).ok()?;
+    let written = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(format!("{}:{}:{written}", found.display(), meta.len()))
 }
 
 /// This machine's hostname, if the operating system gives a usable one.

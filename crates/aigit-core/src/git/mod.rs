@@ -5,11 +5,13 @@
 mod config;
 mod exec;
 mod merge;
+mod policy;
 mod read;
 mod write;
 
 pub use exec::{LOCATION_VARS, Out, RawOut};
-pub use merge::Merge;
+pub use merge::{Merge, MergeAsk};
+pub use policy::MergePolicy;
 pub use read::parse_actor;
 
 use crate::error::{Result, err};
@@ -87,8 +89,8 @@ struct Lib {
     /// The shared git directory `locate` opened on the way, until it is
     /// asked for (`shared`).
     opened: Option<(PathBuf, Inside)>,
-    /// Canonical `merge_rules` keyed by `self.work`, cleared on `rest()`.
-    merge_rules: HashMap<Option<PathBuf>, String>,
+    /// What merges are made under (`policy.rs`), keyed by `self.work`.
+    policy: HashMap<Option<PathBuf>, Arc<policy::MergePolicy>>,
 }
 
 /// Where a repository is: the three places as git prints them.
@@ -111,7 +113,7 @@ impl Lib {
         self.found.clear();
         self.discovered.clear();
         self.opened = None;
-        self.merge_rules.clear();
+        self.policy.clear();
     }
 }
 

@@ -150,13 +150,36 @@ impl Git {
         self.inside(|lib| lib.tree_entries(tree, paths))
     }
 
-    /// Read raw blob bytes in-process via `gix` when the object is a blob of at
-    /// most `max_bytes`. Returns `None` when unavailable or larger than `max_bytes`.
-    pub(crate) fn blob_bytes_inside(&self, oid_hex: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        if !is_id(oid_hex) {
+    /// Which of `dirs` are directories in `tree`, asked of the library.
+    /// `None`: it cannot say.
+    pub(crate) fn dirs_present_inside(&self, tree: &str, dirs: &[&str]) -> Option<Vec<bool>> {
+        if !shared(tree) {
             return None;
         }
-        self.inside(|lib| lib.blob_bytes(oid_hex, max_bytes))
+        self.inside(|lib| lib.dirs_present(tree, dirs))
+    }
+
+    /// `diff`, for trees with file names that are not UTF-8: such a name is
+    /// read with replacement characters. Two names can then read the same;
+    /// a caller that only looks for overlaps sees more, never fewer.
+    /// Not remembered.
+    pub fn diff_lossy(&self, a: &str, b: &str) -> Result<Vec<DiffEntry>> {
+        if let Some(files) = self.inside(|lib| lib.changed(a, b)) {
+            return Ok(files
+                .into_iter()
+                .map(|(path, link, kind)| DiffEntry {
+                    path: String::from_utf8_lossy(&path).into_owned(),
+                    link,
+                    kind,
+                })
+                .collect());
+        }
+        let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
+        let out = self.exec_bytes(&args, &[], None)?;
+        if out.code != 0 {
+            return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
+        }
+        Ok(parse_raw_diff(&String::from_utf8_lossy(&out.stdout)))
     }
 }
 
@@ -418,28 +441,7 @@ impl Git {
             return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
         }
         names(&out)?;
-        // ":<mode> <mode> <id> <id> <status>", then the path, each ended by a NUL.
-        let mut parts = out.stdout.split('\0');
-        let mut files = vec![];
-        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
-            let link = meta
-                .split(' ')
-                .take(2)
-                .any(|mode| mode.trim_start_matches(':') == "160000");
-            let kind = if meta.ends_with(" A") {
-                DiffKind::Added
-            } else if meta.ends_with(" D") {
-                DiffKind::Deleted
-            } else {
-                DiffKind::Modified
-            };
-            files.push(DiffEntry {
-                path: path.to_string(),
-                link,
-                kind,
-            });
-        }
-        Ok(files)
+        Ok(parse_raw_diff(&out.stdout))
     }
 
     /// Paths that differ between two trees.
@@ -559,4 +561,30 @@ impl Git {
         }
         Ok(out)
     }
+}
+
+/// `git diff-tree -r --raw -z` output: ":<mode> <mode> <id> <id> <status>",
+/// then the path, each ended by a NUL.
+fn parse_raw_diff(stdout: &str) -> Vec<DiffEntry> {
+    let mut parts = stdout.split('\0');
+    let mut files = vec![];
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        let link = meta
+            .split(' ')
+            .take(2)
+            .any(|mode| mode.trim_start_matches(':') == "160000");
+        let kind = if meta.ends_with(" A") {
+            DiffKind::Added
+        } else if meta.ends_with(" D") {
+            DiffKind::Deleted
+        } else {
+            DiffKind::Modified
+        };
+        files.push(DiffEntry {
+            path: path.to_string(),
+            link,
+            kind,
+        });
+    }
+    files
 }

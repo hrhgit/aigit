@@ -3,14 +3,14 @@
 //! Everything here is advice. The check that counts is made again when a
 //! candidate is formed in the queue.
 mod apply;
-pub(crate) mod filter;
+mod filter;
+mod pairs;
 mod refresh;
-pub(crate) mod text;
+mod shape;
 
 pub(crate) use crate::merges::merge_onto;
 pub(crate) use crate::publish::VersionSnap as Latest;
 pub(crate) use refresh::{catch_up, refresh};
-pub use text::disjoint_text_edits;
 
 use crate::error::Result;
 use crate::store::{event, rows};

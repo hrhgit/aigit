@@ -23,7 +23,6 @@ pub mod request;
 pub mod store;
 
 #[doc(hidden)]
-pub use conflict::disjoint_text_edits;
 pub use error::{Error, Result};
 pub use git::{Git, Ident, Located};
 pub use message::trailers;

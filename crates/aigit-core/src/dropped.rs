@@ -123,10 +123,11 @@ pub(crate) fn record(
 /// `merge3(base, ours, target)` succeeds cleanly with `tree == target`, where
 /// `paths` is the exact diff of `base` vs `ours`.
 ///
-/// Only returns `Some(answer)` when the answer is guaranteed to match
-/// `git merge-tree` (`merge-ort`), accounting for file renames, directory
-/// renames, and `merge.renormalize`; otherwise returns `None` to fall back
-/// to `merge3`.
+/// Only returns `Some(answer)` when the answer follows from the tree
+/// entries alone, as `git merge-tree` (`merge-ort`) would give it whatever
+/// file contents are: file renames, directory renames and
+/// `merge.renormalize` accounted for. Otherwise `None`, and git merges
+/// (docs/core/merge-check.md).
 fn quick_noop(
     store: &Store,
     base: &str,
@@ -137,10 +138,11 @@ fn quick_noop(
     if paths.is_empty() {
         return None;
     }
-    let (renormalize, dir_renames_true) = store.git.quick_merge_flags()?;
-    if renormalize {
+    let policy = store.git.merge_policy(false).ok()??;
+    if !policy.clear || policy.renormalize {
         return None;
     }
+    let dir_renames_true = policy.dir_renames;
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
     let b = store.git.tree_entries_inside(base, &refs)?;
     let o = store.git.tree_entries_inside(ours, &refs)?;
@@ -164,16 +166,6 @@ fn quick_noop(
     //    `(mode, oid)` at every changed path -> clean no-op.
     if (0..refs.len()).all(|i| o[i].is_some() && t[i] == o[i]) {
         return Some(true);
-    }
-    // 3. (#27) If some path is a regular text file modified on strictly separated
-    //    line spans by `base -> ours` and `base -> target` under plain text merge
-    //    rules, applying `base -> ours` must alter `target` (cannot be a no-op).
-    for i in 0..refs.len() {
-        if let (Some(bi), Some(oi), Some(ti)) = (&b[i], &o[i], &t[i])
-            && crate::conflict::text::quick_text_changes_target(store, target, refs[i], bi, oi, ti)
-        {
-            return Some(false);
-        }
     }
     None
 }

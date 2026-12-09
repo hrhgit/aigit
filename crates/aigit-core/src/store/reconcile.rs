@@ -1,6 +1,7 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
 use super::db::{
     column, event, failpoint, mark_stale, meta_get, meta_set, now, one, row, rows, test_pause,
+    try_take,
 };
 use super::{MAIN, Store};
 use crate::error::{Error, Result, err};
@@ -180,6 +181,11 @@ impl Store {
         let Some(pending) = self.meta("dropped_check")? else {
             return Ok(());
         };
+        // One at a time: another process doing it now does it for us.
+        let lock = self.open_lock("dropped.lock")?;
+        if !try_take(&lock)? {
+            return Ok(());
+        }
         let done = crate::dropped::resolved(self, main)?;
         self.write(|db| {
             if meta_get(db, "last_main")?.as_deref() != Some(main)
@@ -337,7 +343,11 @@ impl Store {
                 db.execute("DELETE FROM meta WHERE key='dropped_check'", [])?;
             }
         } else if one::<i64>(db, "SELECT 1 FROM dropped LIMIT 1", [])?.is_some() {
-            meta_set(db, "dropped_check", &seen.main)?;
+            // Main and the event that recorded it: main back at a commit it
+            // was at before is still another check (#18).
+            let seq: i64 =
+                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            meta_set(db, "dropped_check", &format!("{} {seq}", seen.main))?;
         }
         if let Some(said) = crate::dropped::record(
             db,
@@ -348,9 +358,6 @@ impl Store {
         )? {
             self.dropped.borrow_mut().push(said);
         }
-        db.execute("DELETE FROM merges WHERE time < ?1", [now() - 2 * 86400])?;
-        db.execute("DELETE FROM diffs WHERE time < ?1", [now() - 2 * 86400])?;
-        crate::merges::trim_caches(db)?;
         Ok(())
     }
 

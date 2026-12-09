@@ -489,13 +489,10 @@ fn dropped_checks_avoid_merge_tree_storm_with_library() {
     assert_eq!(left, 4, "d0.txt should be pruned while d1..d4 remain");
 }
 
-// #27：携带目录在被丢落地改过的文件的不相邻行继续修改并提交后，
-// status 经进程内文本行区间筛查即可证明仍携带该落地，无需起 git merge-tree。
+// #27：携带目录在被丢落地改过的文件的不相邻行继续修改并提交后，status 仍说它携带该落地。
+// 文件内容怎么合并由 git merge-tree 判断（不在进程内猜文本），只读的 status 不写合并缓存。
 #[test]
-fn carrier_disjoint_edit_on_dropped_file_avoids_merge_tree() {
-    if std::env::var_os("AIGIT_NO_LIB").is_some() {
-        return;
-    }
+fn carrier_disjoint_edit_on_dropped_file_is_still_carried() {
     let lab = Lab::new("dropped-carrier-disjoint");
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
@@ -526,7 +523,10 @@ fn carrier_disjoint_edit_on_dropped_file_avoids_merge_tree() {
     drop(db);
 
     let mt = traced_merge_trees(&lab, &w2, "t-disjoint", &["status", "--no-plugins"]);
-    assert_eq!(mt, 0, "disjoint carrier edit should avoid git merge-tree");
+    assert!(
+        mt <= 2,
+        "carried and on-main checks are one merge each: {mt}"
+    );
     let st = lab.quiet(&w2, &["status", "--no-plugins"]);
     assert_eq!(st["carried"].as_array().unwrap().len(), 1, "{st}");
     let cached: i64 = rusqlite::Connection::open(lab.data().join("state.db"))

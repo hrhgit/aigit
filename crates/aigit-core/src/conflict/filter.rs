@@ -1,5 +1,5 @@
-//! Conflict-refresh candidate indexing, main-independence proofs, and
-//! in-process disjoint-line text checks (#4, #11, #21, #26).
+//! Conflict-refresh candidate indexing and main-independence proofs: what
+//! can be told from paths alone (docs/core/merge-check.md).
 use crate::git::{DiffEntry, DiffKind};
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +24,7 @@ pub(super) fn attr_dir(path: &str) -> Option<&str> {
 }
 
 /// Whether `path` lies inside directory `dir` (`""` means repository root).
+#[cfg(test)]
 fn dir_contains(dir: &str, path: &str) -> bool {
     if dir.is_empty() {
         !path.is_empty()
@@ -36,55 +37,72 @@ fn dir_contains(dir: &str, path: &str) -> bool {
 /// changes with the same `base_tree`.
 pub(super) struct MainDiff {
     exact: HashSet<String>,
+    /// Every directory above a path main changed (for file/directory clashes).
     dirs: HashSet<String>,
+    /// Directories main emptied out: they can be renamed on main's side.
     del_dirs: HashSet<String>,
+    /// Directories of the base main added files under: the other side can
+    /// rename them.
     add_dirs: HashSet<String>,
     dels: HashSet<String>,
-    attr_dirs: Vec<String>,
+    attr_dirs: HashSet<String>,
     pub(super) has_add: bool,
     pub(super) has_del: bool,
 }
 
+/// Which of some directories a tree has. `None`: not known, and every one
+/// is taken as the answer that keeps the merge.
+pub(super) type DirsIn<'a> = &'a dyn Fn(&[&str]) -> Option<Vec<bool>>;
+
 impl MainDiff {
-    pub(super) fn from_entries(entries: &[DiffEntry]) -> MainDiff {
+    /// `in_main` and `in_base` say which directories the two trees have.
+    pub(super) fn new(entries: &[DiffEntry], in_main: DirsIn<'_>, in_base: DirsIn<'_>) -> MainDiff {
         let mut exact = HashSet::with_capacity(entries.len());
         let mut dirs = HashSet::new();
-        let mut del_dirs = HashSet::new();
-        let mut add_dirs = HashSet::new();
+        let mut deleted_under = HashSet::new();
+        let mut added_under = HashSet::new();
         let mut dels = HashSet::new();
-        let mut attr_dirs = vec![];
-        let mut has_add = false;
-        let mut has_del = false;
+        let mut attr_dirs = HashSet::new();
         for e in entries {
             exact.insert(e.path.clone());
             for d in ancestor_dirs(&e.path) {
                 dirs.insert(d.to_string());
             }
             if let Some(d) = attr_dir(&e.path) {
-                attr_dirs.push(d.to_string());
+                attr_dirs.insert(d.to_string());
             }
             match e.kind {
                 DiffKind::Added => {
-                    has_add = true;
-                    for d in ancestor_dirs(&e.path) {
-                        add_dirs.insert(d.to_string());
-                    }
+                    added_under.extend(ancestor_dirs(&e.path).map(str::to_string));
                 }
                 DiffKind::Deleted => {
-                    has_del = true;
                     dels.insert(e.path.clone());
-                    for d in ancestor_dirs(&e.path) {
-                        del_dirs.insert(d.to_string());
-                    }
+                    deleted_under.extend(ancestor_dirs(&e.path).map(str::to_string));
                 }
                 DiffKind::Modified => {}
             }
         }
+        // git renames a directory only when it is gone from that side
+        // (merge-ort), and only one the base had.
+        let keep = |all: HashSet<String>, ask: DirsIn<'_>, want: bool| -> HashSet<String> {
+            let list: Vec<&str> = all.iter().map(String::as_str).collect();
+            match ask(&list) {
+                Some(present) if present.len() == list.len() => list
+                    .iter()
+                    .zip(present)
+                    .filter(|(_, p)| *p == want)
+                    .map(|(d, _)| d.to_string())
+                    .collect(),
+                _ => all,
+            }
+        };
+        let has_add = entries.iter().any(|e| e.kind == DiffKind::Added);
+        let has_del = !dels.is_empty();
         MainDiff {
             exact,
             dirs,
-            del_dirs,
-            add_dirs,
+            del_dirs: keep(deleted_under, in_main, false),
+            add_dirs: keep(added_under, in_base, true),
             dels,
             attr_dirs,
             has_add,
@@ -92,13 +110,24 @@ impl MainDiff {
         }
     }
 
-    /// True only when `diff(base, ours)` is guaranteed not to interact with
+    /// Whether main changed any `.gitattributes` file.
+    pub(super) fn touches_attrs(&self) -> bool {
+        !self.attr_dirs.is_empty()
+    }
+
+    fn under_attrs(&self, path: &str) -> bool {
+        self.attr_dirs.contains("") || ancestor_dirs(path).any(|d| self.attr_dirs.contains(d))
+    }
+
+    /// True only when `diff(base, ours)` cannot interact with
     /// `diff(base, main)` in `merge3(base, ours, main)`:
     /// - no exact or D/F path overlap,
     /// - no `.gitattributes` on either side governing a path of the other,
-    /// - no directory-rename interaction (delete under `d/` vs add under `d/`).
+    /// - no directory rename: ours adds under a directory main emptied, or
+    ///   deletes under a directory main added to.
     ///
-    /// When true, `merge3(base, ours, main)` is clean and `diff(main, onto) == diff`.
+    /// Then every path is taken whole from one side: `merge3(base, ours,
+    /// main)` is clean and `diff(main, onto) == diff`, whatever the rules.
     pub(super) fn is_independent(&self, diff: &[DiffEntry]) -> bool {
         if self.exact.is_empty() || diff.is_empty() {
             return true;
@@ -107,7 +136,7 @@ impl MainDiff {
             if self.dirs.contains(&e.path) || and_up(&e.path).any(|p| self.exact.contains(p)) {
                 return false;
             }
-            if self.attr_dirs.iter().any(|d| dir_contains(d, &e.path)) {
+            if self.under_attrs(&e.path) {
                 return false;
             }
             if let Some(d) = attr_dir(&e.path) {
@@ -135,14 +164,18 @@ impl MainDiff {
         true
     }
 
-    /// Whether `diff` deletes any path that `main` also deleted since `base`.
-    /// Such a double-deleted path can trigger a cross-baseline phantom
-    /// `rename/delete` conflict when another change adds or edits a similar file.
-    pub(super) fn has_double_delete(&self, diff: &[DiffEntry]) -> bool {
-        !self.dels.is_empty()
-            && diff
-                .iter()
-                .any(|e| e.kind == DiffKind::Deleted && self.dels.contains(&e.path))
+    /// Whether a change made on an older base is open to renames that
+    /// someone else's landing would make visible to it: it touches a path
+    /// main deleted (a double delete, a rename main made another file
+    /// could take over), or adds under a directory main emptied (another
+    /// change adding that directory's files elsewhere renames it). Such a
+    /// change is checked against every other change (S8).
+    pub(super) fn exposes(&self, diff: &[DiffEntry]) -> bool {
+        diff.iter().any(|e| {
+            self.dels.contains(&e.path)
+                || (e.kind == DiffKind::Added
+                    && ancestor_dirs(&e.path).any(|d| self.del_dirs.contains(d)))
+        })
     }
 }
 
@@ -150,7 +183,8 @@ impl MainDiff {
 pub(super) struct Footprint<'a> {
     /// Both `diff(base, latest)` and (when different) `diff(main, onto_main)`.
     pub(super) diffs: [&'a [DiffEntry]; 2],
-    pub(super) double_delete: bool,
+    /// Checked against every other change (`MainDiff::exposes`).
+    pub(super) exposed: bool,
     pub(super) eligible: bool,
 }
 
@@ -172,7 +206,7 @@ struct Index<'a> {
     add_by_dir: HashMap<&'a str, Vec<usize>>,
     attr_by_dir: HashMap<&'a str, Vec<usize>>,
     root_attrs: Vec<usize>,
-    double_dels: Vec<usize>,
+    exposed_all: Vec<usize>,
     non_empty: Vec<usize>,
 }
 
@@ -187,8 +221,8 @@ impl<'a> Index<'a> {
         if !fp.is_empty() {
             Self::push_unique(&mut self.non_empty, i);
         }
-        if fp.double_delete {
-            Self::push_unique(&mut self.double_dels, i);
+        if fp.exposed {
+            Self::push_unique(&mut self.exposed_all, i);
         }
         for e in fp.entries() {
             let p = e.path.as_str();
@@ -220,13 +254,13 @@ impl<'a> Index<'a> {
     }
 
     fn probe(&self, fp: &Footprint<'a>, mut emit: impl FnMut(usize)) {
-        if fp.double_delete {
+        if fp.exposed {
             for &j in &self.non_empty {
                 emit(j);
             }
         }
         if !fp.is_empty() {
-            for &j in &self.double_dels {
+            for &j in &self.exposed_all {
                 emit(j);
             }
             for &j in &self.root_attrs {
@@ -384,7 +418,7 @@ mod tests {
         if !(a.eligible && b.eligible) {
             return false;
         }
-        if (a.double_delete && !b.is_empty()) || (b.double_delete && !a.is_empty()) {
+        if (a.exposed && !b.is_empty()) || (b.exposed && !a.is_empty()) {
             return true;
         }
         let ea: Vec<&DiffEntry> = a.entries().collect();
@@ -443,7 +477,7 @@ mod tests {
             .enumerate()
             .map(|(i, d)| Footprint {
                 diffs: [d.as_slice(), &[]],
-                double_delete: i == 7,
+                exposed: i == 7,
                 eligible: true,
             })
             .collect();

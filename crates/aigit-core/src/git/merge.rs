@@ -1,9 +1,19 @@
-//! Three-way tree merge and git version probing for older git fallbacks.
-use super::exec::names;
+//! Three-way tree merges by `git merge-tree`: many in one git where git can
+//! (`--stdin`), one at a time where it cannot. Older git is handled here, in
+//! one place (`version`).
+use super::exec::{Out, names};
 use super::{Git, Ident};
 use crate::error::{Error, Result, err};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::OnceLock;
+
+/// `merge-tree --stdin` with a merge base on each line (`<base> -- <a> <b>`).
+const STDIN: (u32, u32) = (2, 40);
+/// `git --attr-source` that `merge-tree` can use without crashing.
+const ATTR_SOURCE: (u32, u32) = (2, 43);
+/// A merge base and sides that are plain trees, not commits.
+const TREES: (u32, u32) = (2, 45);
 
 /// Result of a three-way merge of trees. With conflicts, `tree` holds conflict markers.
 #[derive(Clone, Debug)]
@@ -18,208 +28,244 @@ impl Merge {
     }
 }
 
+/// One merge to work out: three trees, and the tree whose `.gitattributes`
+/// say how files are merged.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MergeAsk {
+    pub base: String,
+    pub ours: String,
+    pub theirs: String,
+    /// Normally `theirs`. Another tree with exactly the same `.gitattributes`
+    /// files gives the same merge, and lets more merges share one git.
+    pub attrs: String,
+}
+
+impl MergeAsk {
+    pub fn new(base: &str, ours: &str, theirs: &str) -> MergeAsk {
+        MergeAsk {
+            base: base.to_string(),
+            ours: ours.to_string(),
+            theirs: theirs.to_string(),
+            attrs: theirs.to_string(),
+        }
+    }
+}
+
+fn copy(e: &Error) -> Error {
+    Error::new(e.code, e.message.clone())
+}
+
 impl Git {
     /// Three-way merge of trees: the one merge the kernel knows.
     pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        let common = [
+        let ask = MergeAsk::new(base, ours, theirs);
+        let mut answers = self.merge_many(std::slice::from_ref(&ask));
+        answers.pop().unwrap_or_else(|| err("git", "合并没有结果"))
+    }
+
+    /// Many merges, each answered as `merge3` would. How a file is merged
+    /// (merge=union, say) is what the `.gitattributes` of the side merged in
+    /// say, and not those of the directory the command runs in: the same
+    /// three trees give the same result wherever they are merged, and that
+    /// result is remembered. `--attr-source` is an option of the whole git,
+    /// so one git is started per tree it names.
+    pub fn merge_many(&self, asks: &[MergeAsk]) -> Vec<Result<Merge>> {
+        let v = match version(self) {
+            Ok(v) => v,
+            Err(e) => return asks.iter().map(|_| Err(copy(&e))).collect(),
+        };
+        let mut groups: Vec<(Option<&str>, Vec<usize>)> = vec![];
+        let mut at: HashMap<Option<&str>, usize> = HashMap::new();
+        for (i, a) in asks.iter().enumerate() {
+            let attrs = (v >= ATTR_SOURCE).then_some(a.attrs.as_str());
+            let g = *at.entry(attrs).or_insert_with(|| {
+                groups.push((attrs, vec![]));
+                groups.len() - 1
+            });
+            groups[g].1.push(i);
+        }
+        let mut out: Vec<Option<Result<Merge>>> = asks.iter().map(|_| None).collect();
+        for (attrs, idx) in groups {
+            let group: Vec<&MergeAsk> = idx.iter().map(|&i| &asks[i]).collect();
+            let batched = (v >= STDIN && group.len() > 1)
+                .then(|| self.merge_batch(v, attrs, &group).ok())
+                .flatten();
+            // One that cannot be merged stops the whole batch: then each is
+            // asked on its own, so only that one fails.
+            let results =
+                batched.unwrap_or_else(|| group.iter().map(|a| self.merge_one(v, a)).collect());
+            for (i, r) in idx.into_iter().zip(results) {
+                out[i] = Some(r);
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| err("git", "合并没有结果")))
+            .collect()
+    }
+
+    /// All of `asks` in one `git merge-tree --stdin`.
+    fn merge_batch(
+        &self,
+        v: (u32, u32),
+        attrs: Option<&str>,
+        asks: &[&MergeAsk],
+    ) -> Result<Vec<Result<Merge>>> {
+        let mut commits: HashMap<&str, String> = HashMap::new();
+        let mut input = String::new();
+        for a in asks {
+            let name = |tree: &'_ str| -> Result<String> {
+                if v >= TREES {
+                    return Ok(tree.to_string());
+                }
+                // Before 2.45 the base and sides must be commits.
+                if let Some(c) = commits.get(tree) {
+                    return Ok(c.clone());
+                }
+                let c = self.synthetic(tree, None)?;
+                Ok(c)
+            };
+            let (b, o, t) = (name(&a.base)?, name(&a.ours)?, name(&a.theirs)?);
+            for (tree, c) in [(&a.base, &b), (&a.ours, &o), (&a.theirs, &t)] {
+                commits.insert(tree.as_str(), c.clone());
+            }
+            let _ = writeln!(input, "{b} -- {o} {t}");
+        }
+        let source = attrs.map(|t| format!("--attr-source={t}"));
+        let mut args: Vec<&str> = source.iter().map(String::as_str).collect();
+        args.extend([
             "merge-tree",
             "--write-tree",
             "--name-only",
             "--no-messages",
+            "--stdin",
             "-z",
-        ];
-        // How a file is merged (merge=union, say) is what the .gitattributes
-        // of the side merged in says, and not what those of the directory the
-        // command runs in say: the same three trees give the same result
-        // wherever they are merged, and that result is remembered.
-        let attrs = format!("--attr-source={theirs}");
-        // `git --attr-source` came with 2.41, and `merge-tree` crashed with
-        // it until 2.43.
-        let told = version(self)? >= (2, 43);
-        let mut args: Vec<&str> = if told { vec![attrs.as_str()] } else { vec![] };
-        args.extend(common);
-        let mb;
-        let (o, t);
-        if version(self)? >= (2, 45) {
-            mb = format!("--merge-base={base}");
-            args.extend([mb.as_str(), ours, theirs]);
-        } else {
-            // Older git merges commits only: wrap the three trees in throwaway commits.
-            let b = self.synthetic(base, None)?;
-            o = self.synthetic(ours, Some(&b))?;
-            t = self.synthetic(theirs, Some(&b))?;
-            args.extend([o.as_str(), t.as_str()]);
-        }
-        let out = if told {
-            self.exec(&args, &[], None)?
-        } else {
-            // Git before 2.43 cannot be told where to read them. Run inside
-            // the git directory it has no work tree, so it reads none but
-            // info/attributes, which is the same from wherever it is run.
-            self.at(&self.common).exec(&args, &[], None)?
-        };
-        if out.code != 0 && out.code != 1 {
+        ]);
+        let out = self.at(&self.common).exec(&args, &[], Some(&input))?;
+        if out.code != 0 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
         }
         names(&out)?;
-        let mut parts = out.stdout.split('\0').filter(|p| !p.is_empty());
-        let tree = parts
+        // Per merge: status (1 clean, 0 conflicts), tree, the conflicted
+        // files, and an empty field.
+        let mut fields = out.stdout.split('\0');
+        let mut results = vec![];
+        for a in asks {
+            let (Some(status), Some(tree)) = (fields.next(), fields.next()) else {
+                return err("git", "合并输出不完整");
+            };
+            let mut conflicts = vec![];
+            loop {
+                match fields.next() {
+                    Some("") => break,
+                    Some(path) => conflicts.push(path.to_string()),
+                    None => return err("git", "合并输出不完整"),
+                }
+            }
+            conflicts.sort();
+            conflicts.dedup();
+            results.push(match status {
+                "1" => Ok(Merge {
+                    tree: tree.to_string(),
+                    conflicts,
+                }),
+                "0" if conflicts.is_empty() => self.explain(v, a),
+                "0" => Ok(Merge {
+                    tree: tree.to_string(),
+                    conflicts,
+                }),
+                _ => return err("git", "合并输出看不懂"),
+            });
+        }
+        Ok(results)
+    }
+
+    /// One merge, given on the command line.
+    fn merge_one(&self, v: (u32, u32), ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(v, ask, false)?;
+        let mut fields = out.stdout.split('\0').filter(|p| !p.is_empty());
+        let tree = fields
             .next()
             .map(|t| t.trim().to_string())
             .ok_or_else(|| Error::new("git", "合并没有输出"))?;
-        let mut conflicts: Vec<String> = parts.map(str::to_string).collect();
+        let mut conflicts: Vec<String> = fields.map(str::to_string).collect();
         conflicts.sort();
         conflicts.dedup();
         if out.code == 1 && conflicts.is_empty() {
-            return err("git", "合并报告冲突但没有给出文件");
+            return self.explain(v, ask);
         }
         Ok(Merge { tree, conflicts })
     }
 
-    /// What decides how files are merged besides the three trees: `merge.*`,
-    /// `diff.renames`, `diff.renameLimit`, `diff.algorithm`, `core.autocrlf`,
-    /// `core.eol`, `core.attributesFile`, the repository's `info/attributes`,
-    /// and the active global attributes file, in a single canonical format
-    /// identical across `gix` and `git` CLI. Remembered merges hold while it
-    /// is the same (`merges.rs`). `None`: the library cannot say, and `ask` is
-    /// false, so no git is started for it.
-    pub fn merge_rules(&self, ask: bool) -> Result<Option<String>> {
-        if let Some(cached) = self.lib.lock().unwrap().merge_rules.get(&self.work) {
-            return Ok(Some(cached.clone()));
-        }
-        const PATTERN: &str = r"^(merge\.|diff\.(renames|renamelimit|algorithm)$|core\.(autocrlf|eol|attributesfile)$)";
-        let entries = match self.inside(|lib| lib.merge_rule_config()) {
-            Some(entries) => entries,
-            None if ask => self.config_regexp(PATTERN)?,
-            None => return Ok(None),
-        };
-        let mut effective = BTreeMap::new();
-        for (k, v) in entries {
-            effective.insert(k, v);
-        }
-        let Some(global_attrs) =
-            resolve_global_attributes(self, effective.get("core.attributesfile"), ask)?
-        else {
-            return Ok(None);
-        };
-        let mut rules = String::new();
-        for (k, v) in effective {
-            rules.push_str(&k);
-            if let Some(v) = v {
-                rules.push('\n');
-                rules.push_str(&v);
+    /// A merge git says conflicts with no file in conflict (a directory
+    /// renamed to several places, say): it conflicts all the same, and
+    /// where is what git's messages name. Asked again with them.
+    fn explain(&self, v: (u32, u32), ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(v, ask, true)?;
+        let mut fields = out.stdout.split('\0');
+        let tree = fields.next().unwrap_or_default().trim().to_string();
+        let mut files: Vec<String> = vec![];
+        for f in fields.by_ref() {
+            if f.is_empty() {
+                break;
             }
-            rules.push('\0');
+            files.push(f.to_string());
         }
-        rules.push_str("\n--\n");
-        if let Ok(bytes) = std::fs::read(self.common.join("info").join("attributes")) {
-            rules.push_str(&String::from_utf8_lossy(&bytes));
+        // Then messages: how many paths, the paths, a type, the text.
+        let (mut conflicting, mut any) = (vec![], vec![]);
+        while let Some(count) = fields.next().filter(|c| !c.is_empty()) {
+            let n: usize = count.parse().unwrap_or(0);
+            let paths: Vec<String> = fields.by_ref().take(n).map(str::to_string).collect();
+            let kind = fields.next().unwrap_or_default();
+            let _text = fields.next();
+            if kind.starts_with("CONFLICT") {
+                conflicting.extend(paths.iter().cloned());
+            }
+            any.extend(paths);
         }
-        rules.push_str("\n--global--\n");
-        if let Some(path) = global_attrs
-            && let Ok(bytes) = std::fs::read(path)
-        {
-            rules.push_str(&String::from_utf8_lossy(&bytes));
-        }
-        self.lib
-            .lock()
-            .unwrap()
-            .merge_rules
-            .insert(self.work.clone(), rules.clone());
-        Ok(Some(rules))
+        let mut conflicts = [files, conflicting, any]
+            .into_iter()
+            .find(|p| !p.is_empty())
+            // Nothing named: the whole tree.
+            .unwrap_or_else(|| vec![".".to_string()]);
+        conflicts.sort();
+        conflicts.dedup();
+        Ok(Merge { tree, conflicts })
     }
 
-    /// In-process `(renormalize, dir_renames_true)` flags from `merge.*` config,
-    /// used to guard tree-entry fast paths (`dropped.rs`). `None` when the
-    /// library cannot read a single worktree-independent configuration.
-    pub(crate) fn quick_merge_flags(&self) -> Option<(bool, bool)> {
-        let entries = self.inside(|lib| lib.config_entries("merge"))?;
-        let mut renormalize = false;
-        let mut dir_renames_true = false;
-        for (k, v) in entries {
-            if k == "merge.renormalize" {
-                renormalize = match v {
-                    None => true,
-                    Some(s) => !matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "false" | "no" | "off" | "0" | ""
-                    ),
-                };
-            } else if k == "merge.directoryrenames" {
-                dir_renames_true = match v {
-                    None => true,
-                    Some(s) => !matches!(
-                        s.trim().to_ascii_lowercase().as_str(),
-                        "false" | "no" | "off" | "0" | "conflict" | ""
-                    ),
-                };
-            }
+    /// `git merge-tree` for one merge. Run in the shared git directory, so a
+    /// relative path in the configuration means the same each time
+    /// (`policy.rs`), and git before 2.43, which cannot be told which tree's
+    /// `.gitattributes` count, reads none but `info/attributes`.
+    fn merge_command(&self, v: (u32, u32), ask: &MergeAsk, messages: bool) -> Result<Out> {
+        let source = format!("--attr-source={}", ask.attrs);
+        let mut args: Vec<&str> = if v >= ATTR_SOURCE {
+            vec![source.as_str()]
+        } else {
+            vec![]
+        };
+        args.extend(["merge-tree", "--write-tree", "--name-only", "-z"]);
+        if !messages {
+            args.push("--no-messages");
         }
-        Some((renormalize, dir_renames_true))
-    }
-
-    /// True only when in-process config proves standard built-in 3-way text
-    /// merge applies with no custom merge default, no renormalization, no
-    /// `core.autocrlf`, and no non-empty repo/global attributes files.
-    pub(crate) fn plain_text_merge_only(&self) -> bool {
-        let Some(entries) = self.inside(|lib| lib.merge_rule_config()) else {
-            return false;
-        };
-        let mut effective = BTreeMap::new();
-        for (k, v) in entries {
-            effective.insert(k, v);
+        let mb;
+        let (o, t);
+        if v >= TREES {
+            mb = format!("--merge-base={}", ask.base);
+            args.extend([mb.as_str(), ask.ours.as_str(), ask.theirs.as_str()]);
+        } else {
+            // Older git merges commits only: wrap the three trees in
+            // throwaway commits, the base the parent of both sides.
+            let b = self.synthetic(&ask.base, None)?;
+            o = self.synthetic(&ask.ours, Some(&b))?;
+            t = self.synthetic(&ask.theirs, Some(&b))?;
+            args.extend([o.as_str(), t.as_str()]);
         }
-        let non_false = |v: Option<&Option<String>>| -> bool {
-            match v {
-                None => false,
-                Some(None) => true,
-                Some(Some(s)) => !matches!(
-                    s.trim().to_ascii_lowercase().as_str(),
-                    "false" | "no" | "off" | "0" | ""
-                ),
-            }
-        };
-        if effective
-            .get("merge.default")
-            .is_some_and(|v| v.as_deref().is_none_or(|s| !s.trim().is_empty()))
-            || non_false(effective.get("merge.renormalize"))
-            || non_false(effective.get("core.autocrlf"))
-        {
-            return false;
+        let out = self.at(&self.common).exec(&args, &[], None)?;
+        if out.code != 0 && out.code != 1 {
+            return err("git", format!("合并失败：{}", out.stderr.trim()));
         }
-        let has_attr_rules = |path: &std::path::Path| -> bool {
-            match std::fs::read(path) {
-                Ok(bytes) => bytes.split(|&b| b == b'\n').any(|line| {
-                    let t = line.trim_ascii();
-                    !t.is_empty() && !t.starts_with(b"#")
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            }
-        };
-        if has_attr_rules(&self.common.join("info").join("attributes")) {
-            return false;
-        }
-        let Ok(Some(global)) =
-            resolve_global_attributes(self, effective.get("core.attributesfile"), false)
-        else {
-            return false;
-        };
-        !global.as_deref().is_some_and(has_attr_rules)
-    }
-
-    /// Whether any custom `merge.<name>.driver` may be active (conservatively
-    /// `true` when in-process config is unavailable).
-    pub(crate) fn has_custom_merge_driver(&self) -> bool {
-        let Some(entries) = self.inside(|lib| lib.config_entries("merge")) else {
-            return true;
-        };
-        entries.iter().any(|(k, v)| {
-            k.starts_with("merge.")
-                && k.ends_with(".driver")
-                && k.len() > "merge..driver".len()
-                && v.as_deref().is_none_or(|s| !s.trim().is_empty())
-        })
+        names(&out)?;
+        Ok(out)
     }
 
     fn synthetic(&self, tree: &str, parent: Option<&str>) -> Result<String> {
@@ -232,78 +278,16 @@ impl Git {
     }
 }
 
-/// Resolve the active global attributes file path the same way git does:
-/// `core.attributesFile` (with `~` expansion; empty string disables it), or
-/// `$XDG_CONFIG_HOME/git/attributes`, or `$HOME/.config/git/attributes`.
-/// Outer `None` means `~user/` needs `git config --path` and `ask` is false.
-fn resolve_global_attributes(
-    git: &Git,
-    configured: Option<&Option<String>>,
-    ask: bool,
-) -> Result<Option<Option<std::path::PathBuf>>> {
-    match configured {
-        Some(Some(raw)) => {
-            if raw.is_empty() {
-                return Ok(Some(None));
-            }
-            match crate::platform::expand_tilde(raw) {
-                crate::platform::TildePath::Home(expanded) => Ok(Some(expanded)),
-                crate::platform::TildePath::Plain => {
-                    let path = std::path::PathBuf::from(raw);
-                    if path.is_absolute() {
-                        Ok(Some(Some(path)))
-                    } else {
-                        Ok(Some(Some(
-                            git.work.as_deref().unwrap_or(&git.common).join(path),
-                        )))
-                    }
-                }
-                crate::platform::TildePath::OtherUser => {
-                    if !ask {
-                        return Ok(None);
-                    }
-                    let out = git.exec(
-                        &["config", "--path", "--get", "core.attributesFile"],
-                        &[],
-                        None,
-                    )?;
-                    match out.code {
-                        0 => {
-                            let s = out.stdout.trim_end_matches(['\n', '\r']);
-                            Ok(Some((!s.is_empty()).then(|| std::path::PathBuf::from(s))))
-                        }
-                        1 => Ok(Some(None)),
-                        _ => err(
-                            "git",
-                            format!(
-                                "git config --path core.attributesFile 失败：{}",
-                                out.stderr.trim()
-                            ),
-                        ),
-                    }
-                }
-            }
-        }
-        Some(None) => Ok(Some(None)),
-        None => {
-            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-                return Ok(Some(Some(
-                    std::path::PathBuf::from(xdg).join("git").join("attributes"),
-                )));
-            }
-            Ok(Some(
-                crate::platform::home_dir()
-                    .map(|h| h.join(".config").join("git").join("attributes")),
-            ))
-        }
-    }
-}
-
-/// The version of the git program, as (major, minor). Two things are done
-/// another way for an older git, in this file, and go when the newer git
-/// can be asked for everywhere (`merge3`): before 2.45, `merge-tree
-/// --merge-base` does not take plain trees; before 2.43, there is no
-/// `--attr-source` that `merge-tree` can use.
+/// The version of the git program, as (major, minor). Merges are done
+/// another way for an older git, all in this file, and those ways go when
+/// the newer git can be asked for everywhere:
+/// - before 2.40 there is no `merge-tree --stdin` taking a merge base: one
+///   git per merge (`merge_many`);
+/// - before 2.43 there is no `--attr-source` that `merge-tree` can use (it
+///   came with 2.41 and crashed until 2.43): merges run in the git directory
+///   and read `info/attributes` only (`merge_command`);
+/// - before 2.45 the base and sides must be commits: throwaway commits are
+///   made for the trees (`merge_batch`, `merge_command`).
 fn version(git: &Git) -> Result<(u32, u32)> {
     static VERSION: OnceLock<(u32, u32)> = OnceLock::new();
     if let Some(v) = VERSION.get() {

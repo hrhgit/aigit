@@ -47,8 +47,9 @@ impl Inside {
     /// Every key-value entry in sections named `name` (with any subsection),
     /// canonicalized to match `git config --null --get-regexp`: lowercase
     /// section and variable names, case-preserving subsection, normalized
-    /// values, in config-read order. `None` when config depends on the work
-    /// tree or a section has an implicit (valueless) key.
+    /// values, in config-read order. A key with no value at all (`[merge]
+    /// renormalize`) is there with `None`, as `git config --null` prints it
+    /// with no value. `None` for the whole: config depends on the work tree.
     pub(crate) fn config_entries(&self, name: &str) -> Option<Vec<(String, Option<String>)>> {
         if !self.one_configuration() {
             return None;
@@ -84,23 +85,18 @@ impl Inside {
         Some(entries)
     }
 
-    /// Config entries that govern `git merge-tree` results (`merge.*`,
-    /// `diff.renames`, `diff.renameLimit`, `diff.algorithm`, `core.autocrlf`,
-    /// `core.eol`, `core.attributesFile`), matching `git config --null --get-regexp`.
-    pub(crate) fn merge_rule_config(&self) -> Option<Vec<(String, Option<String>)>> {
-        let mut entries = self.config_entries("merge")?;
-        for (k, v) in self.config_entries("diff")? {
-            if matches!(
-                k.as_str(),
-                "diff.renames" | "diff.renamelimit" | "diff.algorithm"
-            ) {
-                entries.push((k, v));
-            }
+    /// Config entries that can change what `git merge-tree` gives
+    /// (`git/policy.rs`): `merge.*`, `diff.*`, `filter.*` and four `core`
+    /// keys, as `git config --null --get-regexp` gives them.
+    pub(crate) fn merge_policy_config(&self) -> Option<Vec<(String, Option<String>)>> {
+        let mut entries = vec![];
+        for name in ["merge", "diff", "filter"] {
+            entries.extend(self.config_entries(name)?);
         }
         for (k, v) in self.config_entries("core")? {
             if matches!(
                 k.as_str(),
-                "core.autocrlf" | "core.eol" | "core.attributesfile"
+                "core.autocrlf" | "core.eol" | "core.ignorecase" | "core.attributesfile"
             ) {
                 entries.push((k, v));
             }
