@@ -11,6 +11,7 @@ pub mod git;
 pub mod notes;
 pub mod out;
 pub mod platform;
+pub mod tell;
 pub mod testing;
 
 use serde_json::{Value, json};

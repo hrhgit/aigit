@@ -6,6 +6,11 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+pub use crate::tell::{
+    MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget, send_tell,
+    send_tell_with, upstream_mail_state,
+};
+
 /// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 4 项清单）。
 /// 脱离当前调用活在后台的程序（守护进程、worker、远端 `serve` 管道）启动前统一清掉这 4 个。
 pub const HOOK_ENV_VARS: [&str; 4] = [
