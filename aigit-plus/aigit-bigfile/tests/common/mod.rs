@@ -1,58 +1,41 @@
 //! 在临时仓库里用真的 `aigit` 和 `aigit-bigfile` 跑场景。`aigit-agent` 是一个假的脚本，
 //! 把每次 `aigit agent …` 的参数记进 `agent.log`，回答 `{"ok":true}`。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
+pub use aigit_plugin_kit::testing::{RunOut as Out, TestRepo, expensive};
 use serde_json::Value;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::process::Stdio;
+use std::time::Duration;
 
 pub const BIGFILE: &str = env!("CARGO_BIN_EXE_aigit-bigfile");
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// 和 `aigit-bigfile` 同一个构建目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
     aigit_plugin_kit::testing::aigit_bin(BIGFILE)
 }
 
-pub struct Out {
-    pub code: i32,
-    pub out: String,
-    pub err: String,
-    pub json: Value,
+pub struct Lab {
+    inner: TestRepo,
 }
 
-pub struct Lab {
-    pub root: PathBuf,
+impl Deref for Lab {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Lab {
     /// 一个 `aigit init` 过的仓库，PATH 上有 `aigit-bigfile`，登记好了。
     pub fn new(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "aigit-bigfile-it-{}-{n}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(
-            root.join("gitconfig"),
-            "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
-        let dst = root
-            .join("bin")
-            .join(format!("aigit-bigfile{}", std::env::consts::EXE_SUFFIX));
-        if fs::hard_link(BIGFILE, &dst).is_err() {
-            fs::copy(BIGFILE, &dst).unwrap();
-        }
-        let lab = Self { root };
+        let inner = TestRepo::new("aigit-bigfile-it", name, BIGFILE);
+        inner.link_bin(BIGFILE, "aigit-bigfile");
+        let lab = Self { inner };
         let repo = lab.repo();
-        fs::create_dir_all(&repo).unwrap();
-        lab.git(&repo, &["init", "-q", "-b", "main"]);
         lab.write(&repo, "README.md", "# demo\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
@@ -63,50 +46,7 @@ impl Lab {
     }
 
     pub fn repo(&self) -> PathBuf {
-        self.root.join("repo")
-    }
-
-    fn command(&self, program: &Path, dir: &Path) -> Command {
-        let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1");
-        // 外面 PATH 上的 aigit 插件（协作用的那一份 aigit-agent 这类）不带进来。
-        let mut path = vec![self.root.join("bin")];
-        path.extend(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .filter(|d| !d.join("aigit-agent").exists() && !d.join("aigit").exists()),
-        );
-        c.env("PATH", std::env::join_paths(path).unwrap());
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "AIGIT_NO_RUNNER",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
-        c
-    }
-
-    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self
-            .command(Path::new("git"), dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        self.inner.repo.clone()
     }
 
     pub fn run(&self, dir: &Path, args: &[&str], stdin: Option<&str>) -> Out {
@@ -120,30 +60,8 @@ impl Lab {
         envs: &[(&str, &str)],
         stdin: Option<&str>,
     ) -> Out {
-        let mut c = self.command(aigit_bin(), dir);
-        c.args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        for (k, v) in envs {
-            c.env(k, v);
-        }
-        let mut child = c.spawn().unwrap();
-        if let Some(text) = stdin {
-            aigit_plugin_kit::testing::write_stdin(child.stdin.take().unwrap(), text.as_bytes());
-        }
-        let out = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            json: serde_json::from_str(stdout.trim()).unwrap_or(Value::Null),
-            out: stdout,
-            err: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
+        self.inner
+            .aigit_plain(dir, args, envs, stdin.map(str::as_bytes))
     }
 
     /// `aigit <args>`，要成功。
@@ -203,18 +121,6 @@ impl Lab {
         self.git(&self.repo(), &["config", "--add", key, value]);
     }
 
-    pub fn connect(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        self.aigit(&self.repo(), &["--json", "connect", path.to_str().unwrap()]);
-        path
-    }
-
-    pub fn write(&self, dir: &Path, file: &str, content: &str) {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     /// 写文件、记一个版本，等事件都送到。
     pub fn publish(&self, dir: &Path, file: &str, content: &str) {
         self.write(dir, file, content);
@@ -249,10 +155,10 @@ impl Lab {
     /// 直接叫 `aigit-bigfile on-event`，标准输入是这些事件，和 aigit 叫它时一样。
     pub fn on_event(&self, events: &[Value]) {
         let input: String = events.iter().map(|e| format!("{e}\n")).collect();
-        let mut c = self.command(Path::new(BIGFILE), &self.repo().join(".git"));
+        let mut c = self.inner.command(BIGFILE, &self.repo().join(".git"));
         c.arg("on-event")
             .env("AIGIT_EXE", aigit_bin())
-            .env("AIGIT_DIR", self.repo().join(".git").join("aigit"))
+            .env("AIGIT_DIR", self.data_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -268,14 +174,13 @@ impl Lab {
 
     /// 装上假的 `aigit-agent`。
     pub fn mock_agent(&self) {
-        let path = self.root.join("bin").join("aigit-agent");
+        let path = self.bin_dir.join("aigit-agent");
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nstdin=$(cat)\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; if [ -n \"$stdin\" ]; then printf 'stdin=%s\\037' \"$stdin\"; fi; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
             self.root.join("agent.cwd").display(),
             self.root.join("agent.log").display()
         );
-        fs::write(&path, script).unwrap();
-        Command::new("chmod").arg("+x").arg(&path).status().unwrap();
+        self.write_exec(&path, &script);
     }
 
     /// 假的 `aigit-agent` 每次被调用时的工作目录。
@@ -319,37 +224,4 @@ pub fn lines(prefix: &str, n: usize) -> String {
 pub fn text_of(call: &[String]) -> Option<&str> {
     let i = call.iter().position(|a| a == "--text")?;
     call.get(i + 1).map(String::as_str)
-}
-
-/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`).
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no"
-    })
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            return;
-        }
-        let data = self.repo().join(".git").join("aigit");
-        let free = |p: PathBuf| fs::File::open(p).map_or(true, |f| f.try_lock().is_ok());
-        let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until {
-            let locks = [
-                "runner.lock",
-                "queue.lock",
-                "spread.lock",
-                "event.lock",
-                "branch.lock",
-            ];
-            if locks.iter().all(|l| free(data.join(l))) && free(data.join("bigfile/state.lock")) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
