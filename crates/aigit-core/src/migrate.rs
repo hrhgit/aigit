@@ -157,6 +157,19 @@ const STEPS: &[Step] = &[
     // 2026-12-12: `versions.head`, the work directory's HEAD when the version
     // was published (`null` for versions recorded by older centers).
     col("versions", "head", "TEXT"),
+    // 2026-12-13: `queue_holders`, plugins that answered pending with
+    // `ask_cancel: true`, stored independently of transient `queue.detail`.
+    Step::Fill {
+        table: "queue_holders",
+        sql: "INSERT OR IGNORE INTO queue_holders(entry, by, since)
+              SELECT id, json_extract(detail, '$.by'), updated
+              FROM queue
+              WHERE state='waiting'
+                AND json_valid(detail)
+                AND json_type(detail, '$.ask_cancel')='true'
+                AND json_type(detail, '$.by')='text'
+                AND json_extract(detail, '$.by')<>''",
+    },
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -559,5 +572,28 @@ mod tests {
                 .unwrap()
                 .flatten();
         assert_eq!(head, None);
+    }
+
+    #[test]
+    fn legacy_waiting_ask_cancel_backfills_queue_holders() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO queue(id, change_id, version, state, detail, enqueued, updated) VALUES
+               (1, 'c1', 'v1', 'waiting', '{\"by\":\"upstream\",\"ask_cancel\":true}', 10, 20),
+               (2, 'c2', 'v2', 'waiting', '{\"by\":\"other\",\"ask_cancel\":false}', 10, 25),
+               (3, 'c3', 'v3', 'queued', '{\"by\":\"upstream\",\"ask_cancel\":true}', 10, 30),
+               (4, 'c4', 'v4', 'waiting', '{\"by\":\"\",\"ask_cancel\":true}', 10, 35);",
+        )
+        .unwrap();
+        columns(&db).unwrap();
+        columns(&db).unwrap(); // idempotent
+        let rows: Vec<(i64, String, i64)> = crate::store::rows(
+            &db,
+            "SELECT entry, by, since FROM queue_holders ORDER BY entry, by",
+            [],
+        )
+        .unwrap();
+        assert_eq!(rows, vec![(1, "upstream".to_string(), 20)]);
     }
 }

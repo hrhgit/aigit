@@ -2,8 +2,9 @@
 //! candidate, asks the hook, lands it. Reading main first is how it
 //! recovers from one that died (`docs/core/merge.md`).
 use super::candidate::{self, Made, Version};
+use super::holders;
 use super::order::back_in_line;
-use super::pre_land::{self, Decision, Said};
+use super::pre_land::{self, AskOutcome, Decision, Said};
 use super::{Kind, To, WORKED_ON, delete_cand_ref, shift};
 use crate::error::{Error, Result};
 use crate::overdue;
@@ -24,7 +25,7 @@ const MAX_ATTEMPTS: i64 = 20;
 pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
     let mut processed = 0;
     loop {
-        let lock = store.lock_file("queue.lock")?;
+        let lock = store.open_lock("queue.lock")?;
         if !try_take(&lock)? {
             return Ok(json!({"running": true, "processed": processed}));
         }
@@ -256,9 +257,9 @@ pub(super) fn try_land(
     if claimed {
         failpoint("after_candidate");
         let trees = [main_tree, merged.tree.as_str()];
-        let (decision, by) =
+        let outcome =
             pre_land::ask_hook(store, e, v, &made.who, main, &candidate, trees, &made.extra)?;
-        if answered(store, e, decision, &by, main, &candidate, &candidate_ref)? {
+        if answered(store, e, outcome, main, &candidate, &candidate_ref)? {
             return Ok(()); // landed
         }
     }
@@ -266,14 +267,13 @@ pub(super) fn try_land(
     Ok(())
 }
 
-/// Do what the hook decided about `candidate`, made on `main` (`by`: the
-/// plugin that decided, "" for the file in `hooks/`). Returns whether it
-/// landed; otherwise its candidate's ref is left to the caller to remove.
+/// Do what the hook decided about `candidate`, made on `main`.
+/// Returns whether it landed; otherwise its candidate's ref is left to the
+/// caller to remove.
 fn answered(
     store: &Store,
     e: &Entry,
-    decision: Decision,
-    by: &str,
+    outcome: AskOutcome,
     main: &str,
     candidate: &str,
     candidate_ref: &str,
@@ -281,21 +281,32 @@ fn answered(
     // A center that does not land (`aigit.landHere` false) never moves main
     // to a candidate, whoever allows it: it waits, for the landing that the
     // center that lands makes; following that center's main marks it landed.
-    let decision = match decision {
-        Decision::Allow if !lands_here(store) => Decision::Pending(Said::new(NOT_HERE)),
-        other => other,
+    let (decision, by) = match outcome.decision {
+        Decision::Allow if !lands_here(store) => (
+            Decision::Pending(Said::new(format!("{LAND_HERE_BY}：{NOT_HERE}"))),
+            LAND_HERE_BY.to_string(),
+        ),
+        other => (other, outcome.by),
     };
     match decision {
         Decision::Canceled => {}
         Decision::Deny(said) => {
-            let mut detail = said.detail(by);
+            let mut detail = said.detail(&by);
             detail["candidate"] = json!(candidate);
             finish(store, e, "rejected", "hook", detail)?
         }
         // It waits, unless a newer version of its change is in line by now.
         Decision::Pending(said) => store.write(|db| {
-            let detail = said.detail(by);
+            let detail = said.detail(&by);
             if back_in_line(db, e.id, &["asking"], To::Waiting(&detail))? {
+                for p in &outcome.allowed {
+                    holders::release_hold(db, e.id, p)?;
+                }
+                if said.ask_cancel {
+                    holders::set_hold(db, e.id, &by)?;
+                } else {
+                    holders::release_hold(db, e.id, &by)?;
+                }
                 let mut data = detail.clone();
                 data["entry"] = json!(e.id);
                 data["version"] = json!(e.version);
@@ -306,7 +317,17 @@ fn answered(
         // From here on the request cannot be taken back: a cancel that
         // comes now is told so, instead of being told "canceled" about
         // something that is in main a moment later.
-        Decision::Allow if move_entry(store, e.id, "asking", To::Landing)? => {
+        Decision::Allow
+            if store.write(|db| {
+                let moved = shift(db, e.id, &["asking"], To::Landing)?;
+                if moved {
+                    for p in &outcome.allowed {
+                        holders::release_hold(db, e.id, p)?;
+                    }
+                }
+                Ok(moved)
+            })? =>
+        {
             failpoint("before_land");
             // The answer is for this candidate on this main. If main is no
             // longer that commit, the answer is void and we start over.
@@ -332,8 +353,11 @@ fn answered(
     Ok(false)
 }
 
+/// The `by` value recorded when a center does not land on its own.
+pub(super) const LAND_HERE_BY: &str = "aigit.landHere";
+
 /// What a request waits with in a center that does not land.
-const NOT_HERE: &str = "这个中心不推进主干（aigit.landHere 是 false）：落地由推进主干的中心产生，跟上它的主干时记成已落地";
+const NOT_HERE: &str = "本机设了不落地，要别处来落";
 
 /// Whether this center lands what is allowed (`aigit.landHere`, default
 /// true). A center that follows another one which lands says false, so it
@@ -344,9 +368,4 @@ pub(crate) fn lands_here(store: &Store) -> bool {
         set.map(|v| v.to_ascii_lowercase()).as_deref(),
         Some("false" | "no" | "off" | "0")
     )
-}
-
-/// Move an entry from one state to another, if it is still in the first.
-fn move_entry(store: &Store, id: i64, from: &str, to: To) -> Result<bool> {
-    store.write(|db| shift(db, id, &[from], to))
 }

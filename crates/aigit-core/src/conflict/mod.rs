@@ -8,8 +8,6 @@ mod pairs;
 mod refresh;
 mod shape;
 
-pub(crate) use crate::merges::merge_onto;
-pub(crate) use crate::publish::VersionSnap as Latest;
 pub(crate) use refresh::{catch_up, refresh};
 
 use crate::error::Result;

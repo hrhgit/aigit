@@ -10,14 +10,12 @@
 //! reading main records them as taken back the way it does for one revert.
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
+use crate::message::trailers as trailer_keys;
 use crate::names::{self, Who};
 use crate::queue::{Asked, Kind, Made, add};
 use crate::store::{Store, event, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-
-/// The line on a commit that puts main back, naming the commit it goes back to.
-pub const TRAILER: &str = "Aigit-Rollback";
 
 pub(crate) fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
@@ -149,7 +147,7 @@ pub(crate) fn make(
     // The landings in that stretch that are still in effect.
     let mut landings = vec![];
     for c in store.git.log_first_parent(Some(&back.target), &back.upto)? {
-        if trailers(&c.message, "Aigit-Version").is_empty() {
+        if trailers(&c.message, trailer_keys::VERSION).is_empty() {
             continue;
         }
         let live = "SELECT 1 FROM landings WHERE main_commit=?1

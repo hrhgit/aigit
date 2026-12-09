@@ -272,7 +272,9 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                 !no_wait,
                 &desc,
             )?;
-            value["mirror"] = mirror::state(store)?;
+            if value["ok"] != false {
+                value["mirror"] = mirror::state(store)?;
+            }
             let text = land_text(&value);
             Ok(Out { value, text, code })
         }

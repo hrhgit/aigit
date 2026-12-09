@@ -7,15 +7,15 @@
 //! taking one back, cancelling, asking again (`ops.rs`); how a request moves
 //! from state to state (`state.rs`); the runner (`runner.rs`); what each kind
 //! of request makes on main (`candidate.rs`, `rollback.rs`); asking the
-//! programs at `pre-land` (`pre_land.rs`), and the one that holds a request
-//! before it is canceled (`cancel.rs`).
+//! programs at `pre-land` (`pre_land.rs`), and who holds a request before it
+//! is canceled or replaced (`holders.rs`).
 use crate::error::{Error, Result, err};
 use crate::store::{Store, now, one, parsed};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-mod cancel;
 mod candidate;
+mod holders;
 mod ops;
 mod order;
 mod pre_land;
@@ -23,15 +23,17 @@ pub mod rollback;
 mod runner;
 mod state;
 
-pub(crate) use cancel::ask_holders;
 pub(crate) use candidate::Made;
+pub(crate) use holders::{ask_holders, ask_holders_for_replace};
 pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
+    replace_target,
 };
 pub use pre_land::{IN_HOOK, KEY, POINT};
 pub(crate) use runner::lands_here;
 pub use runner::run;
-pub(crate) use state::{IN_LINE, NOT_LANDED, To, UNSTARTED, WORKED_ON, listed, shift, shift_all};
+pub use state::{IN_LINE, WORKED_ON};
+pub(crate) use state::{NOT_LANDED, To, UNSTARTED, listed, shift, shift_all};
 
 /// What a queue entry asks the runner to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

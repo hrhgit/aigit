@@ -117,6 +117,9 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             let message = a.text("message").unwrap_or("").to_string();
             let files = files(req)?;
             store.reconcile()?;
+            if let Some(id) = queue::replace_target(&store.db, &change, &version)? {
+                queue::ask_holders_for_replace(store, id)?;
+            }
             Ok(PreparedWrite::Enqueue {
                 change,
                 version,

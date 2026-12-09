@@ -9,6 +9,36 @@ use crate::store::{Store, event, one, row, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+/// If `commit_enqueue(change, version)` would replace an existing `queued` or
+/// `waiting` entry in place, return that entry's id so its holders can be asked
+/// (`stage: "cancel"`) before taking the write lock.
+pub(crate) fn replace_target(db: &Connection, change: &str, version: &str) -> Result<Option<i64>> {
+    let sql = "SELECT change_id, seq FROM versions WHERE commit_sha=?1";
+    let owner: Option<(String, i64)> = row(db, sql, [version])?;
+    let Some(seq) = owner.filter(|(c, _)| c == change).map(|(_, seq)| seq) else {
+        return Ok(None);
+    };
+    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
+    if state.as_deref() != Some("open") {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {} AND kind='land' ORDER BY id",
+        listed(IN_LINE)
+    );
+    let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
+    if active.iter().any(|(_, v, _)| v == version) {
+        return Ok(None);
+    }
+    if order::newer_than(db, change, None, seq)?.is_some() {
+        return Ok(None);
+    }
+    Ok(active
+        .iter()
+        .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
+        .map(|(id, _, _)| *id))
+}
+
 /// Pure-SQLite write transaction for `enqueue`, by the one rule of
 /// `order.rs`: the version asked for already in line is that request; one
 /// older than a version in line or landed is refused; one newer than the
@@ -44,6 +74,9 @@ pub(crate) fn commit_enqueue(
         .iter()
         .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
     {
+        if let Some(by) = super::holders::first_holder(db, *id)? {
+            return Err(super::holders::held_in_tx(*id, &by));
+        }
         // Not started yet: keep the place in line, land the newer version
         // instead. It is the same request: how often it was asked about and
         // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),

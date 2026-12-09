@@ -196,10 +196,14 @@ pub fn land(
     else {
         return err("nothing", "没有要落地的内容：这个目录和主干一样");
     };
-    let entry = ask(
+    let entry = match ask(
         store,
         json!({"op": "enqueue", "change": change, "version": version, "message": message}),
-    )?;
+    ) {
+        Ok(entry) => entry,
+        Err(e) if e.code == "held" => return Ok((e.to_json(), 2)),
+        Err(e) => return Err(e),
+    };
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }

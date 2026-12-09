@@ -392,6 +392,9 @@ pub(crate) fn work_text(r: &Value) -> String {
 }
 
 pub(crate) fn land_text(v: &Value) -> String {
+    if v["error"] == "held" {
+        return s(&v["message"]).to_string();
+    }
     let e = &v["entry"];
     match s(&e["state"]) {
         "landed" if v["work"].is_null() => {

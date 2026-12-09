@@ -12,11 +12,11 @@ use rusqlite::{Connection, params_from_iter, types::Value as Sql};
 use serde_json::Value;
 
 /// Every state of a request that has not left the line.
-pub(crate) const IN_LINE: &[&str] = &["queued", "asking", "landing", "waiting"];
+pub const IN_LINE: &[&str] = &["queued", "asking", "landing", "waiting"];
 /// The states it can be taken back from: its landing has not begun.
 pub(crate) const UNSTARTED: &[&str] = &["queued", "asking", "waiting"];
 /// The states the runner can end it from (a waiting request is left alone).
-pub(crate) const WORKED_ON: &[&str] = &["queued", "asking", "landing"];
+pub const WORKED_ON: &[&str] = &["queued", "asking", "landing"];
 /// Any state but landed: a candidate found in main has landed, whatever the
 /// request's state says (it may have been canceled a moment too late).
 pub(crate) const NOT_LANDED: &[&str] = &[
@@ -83,6 +83,7 @@ pub(crate) fn listed(states: &[&str]) -> String {
 }
 
 /// Inside a write: move entry `id` to `to` if it is in one of `from`.
+/// Terminal transitions clear any `queue_holders` rows in the same write.
 /// Returns whether it moved.
 pub(crate) fn shift(db: &Connection, id: i64, from: &[&str], to: To) -> Result<bool> {
     let (set, mut args) = to.set();
@@ -92,7 +93,11 @@ pub(crate) fn shift(db: &Connection, id: i64, from: &[&str], to: To) -> Result<b
         "UPDATE queue SET {set} WHERE id=? AND state IN {}",
         listed(from)
     );
-    Ok(db.execute(&sql, params_from_iter(args))? > 0)
+    let moved = db.execute(&sql, params_from_iter(args))? > 0;
+    if moved && matches!(to, To::Landed | To::Ended { .. }) {
+        super::holders::clear_entry(db, id)?;
+    }
+    Ok(moved)
 }
 
 /// Inside a write: move every entry `ids` names to `to`, those in one of

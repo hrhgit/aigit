@@ -4,17 +4,18 @@ use super::order::newer_than;
 use super::rollback;
 use super::runner::{Entry, finish, try_land};
 use super::{Kind, title};
-use crate::conflict::{self, Latest};
 use crate::error::{Result, err};
 use crate::git::Merge;
+use crate::merges;
 use crate::message;
 use crate::names::{self, Who};
+use crate::publish::VersionSnap;
 use crate::store::{Store, one, parsed, row};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
 pub(super) struct Version {
-    pub(super) latest: Latest,
+    pub(super) latest: VersionSnap,
     pub(super) who: Who,
     pub(super) title: String,
     pub(super) labels: Value,
@@ -41,7 +42,7 @@ impl Version {
         let found = row::<VersionRow>(db, sql, [&e.version])?;
         Ok(found.map(
             |(seq, tree, base, name, email, machine, machine_id, agent, title, labels)| Version {
-                latest: Latest {
+                latest: VersionSnap {
                     change: e.change.clone(),
                     version: e.version.clone(),
                     seq,
@@ -66,7 +67,7 @@ impl Version {
     fn bare(e: &Entry, base: String, who: Who) -> Version {
         let (change, version) = (e.change.clone(), e.version.clone());
         Version {
-            latest: Latest {
+            latest: VersionSnap {
                 change,
                 version,
                 seq: 0,
@@ -151,7 +152,7 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
     if let Some(newer) = newer_than(&store.db, &e.change, Some(e.id), v.latest.seq)? {
         return finish(store, e, "canceled", "replaced", newer);
     }
-    let merged = conflict::merge_onto(store, &v.latest, on.tree)?;
+    let merged = merges::merge_onto(store, &v.latest, on.tree)?;
     // Named as the candidate is made: what this landing changes on main
     // as it is now, not what the version holds since its first base.
     let changed = match e.files > 0 && merged.clean() {

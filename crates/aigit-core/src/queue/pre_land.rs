@@ -78,11 +78,18 @@ pub(crate) enum Decision {
     Canceled,
 }
 
+/// Result of asking the `pre-land` chain for one candidate.
+pub(super) struct AskOutcome {
+    pub decision: Decision,
+    /// Plugin that gave `decision` ("" for `hooks/pre-land`, or when all allowed).
+    pub by: String,
+    /// Plugins that answered `Allow` before `decision` (so each updates its own holder row).
+    pub allowed: Vec<String>,
+}
+
 /// Ask about one exact candidate, which turns the tree of main (`trees[0]`)
 /// into `trees[1]`: the file `hooks/pre-land`, then every plugin named in
-/// `aigit.preLand`, one after the other until one does not allow. Returns
-/// what was decided, and the name of the plugin that decided it ("" for the
-/// file in `hooks/`, and when all allowed).
+/// `aigit.preLand`, one after the other until one does not allow.
 ///
 /// Nobody to ask: allow. A program that is named and not there, cannot be
 /// started, crashes or takes too long: deny.
@@ -96,10 +103,14 @@ pub(super) fn ask_hook(
     candidate: &str,
     trees: [&str; 2],
     extra: &Value,
-) -> Result<(Decision, String)> {
+) -> Result<AskOutcome> {
     let asked = hook::programs(store, POINT, KEY)?;
     if asked.is_empty() {
-        return Ok((Decision::Allow, String::new()));
+        return Ok(AskOutcome {
+            decision: Decision::Allow,
+            by: String::new(),
+            allowed: vec![],
+        });
     }
     let [main_tree, tree] = trees;
     let paths = store.changed_paths(main_tree, tree)?;
@@ -119,6 +130,7 @@ pub(super) fn ask_hook(
         input[k] = val.clone();
     }
     let input = input.to_string();
+    let mut allowed = vec![];
     for program in &asked {
         // What a plugin says is passed on under its name; the file in
         // `hooks/` speaks for itself, as it did when it was the only one.
@@ -129,13 +141,24 @@ pub(super) fn ask_hook(
             Ok(state.as_deref() != Some("asking"))
         };
         let scratch = format!("hook-{}", e.id);
-        let decision = match ask_one(store, program, &input, &scratch, &stop)? {
-            Decision::Allow => continue,
-            other => other,
-        };
-        return Ok((decision, program.name.clone()));
+        match ask_one(store, program, &input, &scratch, &stop)? {
+            Decision::Allow => {
+                allowed.push(program.name.clone());
+            }
+            decision => {
+                return Ok(AskOutcome {
+                    decision,
+                    by: program.name.clone(),
+                    allowed,
+                });
+            }
+        }
     }
-    Ok((Decision::Allow, String::new()))
+    Ok(AskOutcome {
+        decision: Decision::Allow,
+        by: String::new(),
+        allowed,
+    })
 }
 
 /// Ask one program at the point `pre-land`. `input` is what it reads;
@@ -205,47 +228,10 @@ fn answer(
     // than the three answers is not taken for any of them: it is refused,
     // and so is "allow" or "pending" from a program that failed.
     let mut bad_answer = false;
-    if let Ok(reply @ Value::Object(_)) = serde_json::from_str::<Value>(stdout.trim())
-        && let Some(decision) = reply.get("decision")
-    {
-        let paths = match reply.get("paths") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(list)) if list.iter().all(Value::is_string) => Some(
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect(),
-            ),
-            Some(other) => {
-                let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
-                return infra_deny(hook::InfraKind::BadAnswer, text);
-            }
-        };
-        let said = Said {
-            why: reply["reason"].as_str().unwrap_or("").to_string(),
-            paths,
-            ask_cancel: reply["ask_cancel"] == true,
-            infra: None,
-        };
-        match decision.as_str() {
-            Some("allow") if status.success() => return Ok(Decision::Allow),
-            Some("pending") if status.success() => return Ok(Decision::Pending(said)),
-            Some("deny") => {
-                let said = Said {
-                    ask_cancel: false,
-                    ..said
-                };
-                return Ok(Decision::Deny(said));
-            }
-            Some("allow" | "pending") => {
-                bad_answer = true; // failed after saying allow/pending: refused below as bad_answer
-            }
-            _ => {
-                let text = format!(
-                    "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
-                );
-                return infra_deny(hook::InfraKind::BadAnswer, text);
-            }
+    if let Some(parsed) = parse_json_reply(&stdout, status.success()) {
+        match parsed {
+            JsonReply::Decided(decision) => return Ok(decision),
+            JsonReply::FailedAllowOrPending => bad_answer = true,
         }
     }
     if status.success() {
@@ -263,4 +249,56 @@ fn answer(
     } else {
         deny(why)
     }
+}
+
+enum JsonReply {
+    Decided(Decision),
+    FailedAllowOrPending,
+}
+
+fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
+    let reply @ Value::Object(_) = serde_json::from_str::<Value>(stdout.trim()).ok()? else {
+        return None;
+    };
+    let decision = reply.get("decision")?;
+    let paths = match reply.get("paths") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(list)) if list.iter().all(Value::is_string) => Some(
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        ),
+        Some(other) => {
+            let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
+            return Some(JsonReply::Decided(Decision::Deny(Said::infra(
+                hook::InfraKind::BadAnswer,
+                text,
+            ))));
+        }
+    };
+    let said = Said {
+        why: reply["reason"].as_str().unwrap_or("").to_string(),
+        paths,
+        ask_cancel: reply["ask_cancel"] == true,
+        infra: None,
+    };
+    Some(match decision.as_str() {
+        Some("allow") if ok_exit => JsonReply::Decided(Decision::Allow),
+        Some("pending") if ok_exit => JsonReply::Decided(Decision::Pending(said)),
+        Some("deny") => JsonReply::Decided(Decision::Deny(Said {
+            ask_cancel: false,
+            ..said
+        })),
+        Some("allow" | "pending") => JsonReply::FailedAllowOrPending,
+        _ => {
+            let text = format!(
+                "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
+            );
+            JsonReply::Decided(Decision::Deny(Said::infra(
+                hook::InfraKind::BadAnswer,
+                text,
+            )))
+        }
+    })
 }
