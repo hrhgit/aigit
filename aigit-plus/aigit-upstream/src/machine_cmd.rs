@@ -71,7 +71,8 @@ pub fn ls_with_config(git: &Git, cfg: &Config) -> Result<Value> {
 }
 
 /// 注销一台退役或已重建的客户端机器：清理 `machines`、`machine_old_sites`、`sessions` 与对应的
-/// `apart`/`client_apart`/`duplicate_machine` 警报，并把该机器未完成的信标成 `aborted`（不再报 `mail:stale`）。
+/// `apart`/`client_apart`/`duplicate_machine` 警报，把该机器未完成的信标成 `aborted`（不再报 `mail:stale`），
+/// 并删除 `refs/aigit/upstream/` 下以该机器号为键的全部引用。
 pub fn forget(git: &Git, prefix: &str) -> Result<Value> {
     let cfg = Config::load(git)?;
     forget_with_config(git, &cfg, prefix)
@@ -106,7 +107,7 @@ pub fn forget_with_config(git: &Git, cfg: &Config, prefix: &str) -> Result<Value
             );
         }
     };
-    srv.forget_machine(&target.machine_id)?;
+    let deleted_refs = delete_machine_refs(git, &target.machine_id)?;
 
     let mail_db = git.data_dir.join("upstream").join("mail.db");
     let (aborted_mail, pending_mail) = if mail_db.is_file() {
@@ -125,13 +126,31 @@ pub fn forget_with_config(git: &Git, cfg: &Config, prefix: &str) -> Result<Value
     } else {
         (vec![], vec![])
     };
+    srv.forget_machine(&target.machine_id)?;
     Ok(json!({
         "ok": true,
         "forgotten": target.machine_id,
         "site": target.site,
         "aborted_mail": aborted_mail,
         "pending_mail": pending_mail,
+        "deleted_refs": deleted_refs,
     }))
+}
+
+/// 删除 `refs/aigit/upstream/` 下以 `machine_id` 为键（路径段精确相等）的全部引用。
+fn delete_machine_refs(git: &Git, machine_id: &str) -> Result<Vec<String>> {
+    let listed = git.ok(&["for-each-ref", "--format=%(refname)", "refs/aigit/upstream"])?;
+    let mut deleted = Vec::new();
+    for full_ref in listed.lines() {
+        let Some(rest) = full_ref.strip_prefix("refs/aigit/upstream/") else {
+            continue;
+        };
+        if rest.split('/').any(|seg| seg == machine_id) {
+            git.ok(&["update-ref", "-d", full_ref])?;
+            deleted.push(full_ref.to_string());
+        }
+    }
+    Ok(deleted)
 }
 
 pub fn render_ls(v: &Value) -> String {
@@ -179,19 +198,23 @@ pub fn render_forget(v: &Value) -> String {
         .flatten()
         .filter_map(|n| n.as_i64().map(|x| format!("#{x}")))
         .collect();
+    let refs_n = v["deleted_refs"].as_array().map_or(0, Vec::len);
+    let mut parts = vec![format!("已注销机器 {id}（{site}）")];
+    if refs_n > 0 {
+        parts.push(format!("已删除 {refs_n} 个引用"));
+    }
     if !aborted.is_empty() {
-        format!(
-            "已注销机器 {id}（{site}）；已把 {} 封未完成的信标成 aborted（{}），可按需运行 aigit upstream dismiss 清除",
+        parts.push(format!(
+            "已把 {} 封未完成的信标成 aborted（{}），可按需运行 aigit upstream dismiss 清除",
             aborted.len(),
             aborted.join("、")
-        )
+        ));
     } else if !pending.is_empty() {
-        format!(
-            "已注销机器 {id}（{site}）；该机器在信箱里还有 {} 封未清异常信（{}），可按需 dismiss",
+        parts.push(format!(
+            "该机器在信箱里还有 {} 封未清异常信（{}），可按需 dismiss",
             pending.len(),
             pending.join("、")
-        )
-    } else {
-        format!("已注销机器 {id}（{site}）")
+        ));
     }
+    parts.join("；")
 }

@@ -418,3 +418,88 @@ fn connect_rejects_upstream_name_in_upstream_repo_and_allows_upstreamx() {
     assert_eq!(ok["branch"], "aigit/upstreamx", "{ok}");
     assert!(ok_dir.is_dir());
 }
+
+#[test]
+fn machine_forget_deletes_machine_refs_and_keeps_other_machines() {
+    let w = World::new("align-forget-refs");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    let (a, b) = (w.machine("alpha"), w.machine("beta"));
+    let (alpha_id, beta_id) = (machine_id(&w, &a), machine_id(&w, &b));
+
+    // 两台机器各自在本地 main 分支提交并同步，在服务器上建出 `refs/aigit/upstream/in/<机器号>`。
+    std::fs::write(a.repo.join("a-main.txt"), "from-alpha\n").unwrap();
+    w.git(&a.repo, &["add", "a-main.txt"]);
+    w.git(&a.repo, &["commit", "-q", "-m", "alpha-main"]);
+    w.sync(&a);
+
+    std::fs::write(b.repo.join("b-main.txt"), "from-beta\n").unwrap();
+    w.git(&b.repo, &["add", "b-main.txt"]);
+    w.git(&b.repo, &["commit", "-q", "-m", "beta-main"]);
+    w.sync(&b);
+
+    let main_tip = w.git(&w.server, &["rev-parse", common::MAIN]);
+    let alpha_in = format!("refs/aigit/upstream/in/{alpha_id}");
+    let beta_in = format!("refs/aigit/upstream/in/{beta_id}");
+    let alpha_extra = format!("refs/aigit/upstream/extra/{alpha_id}");
+    let beta_extra = format!("refs/aigit/upstream/extra/{beta_id}");
+    let alpha_lookalike = format!("refs/aigit/upstream/in/{alpha_id}x");
+    for extra in [&alpha_extra, &beta_extra, &alpha_lookalike] {
+        w.git(&w.server, &["update-ref", extra, &main_tip]);
+    }
+    let refs_before = w.git(
+        &w.server,
+        &["for-each-ref", "--format=%(refname)", "refs/aigit/upstream"],
+    );
+    for r in [
+        &alpha_in,
+        &beta_in,
+        &alpha_extra,
+        &beta_extra,
+        &alpha_lookalike,
+    ] {
+        assert!(
+            refs_before.lines().any(|l| l == r),
+            "缺少前置引用 {r}：{refs_before}"
+        );
+    }
+
+    // forget alpha：alpha 名下全部引用删除，beta 与近似前缀引用保持不动。
+    let fg = w.aigit(
+        &w.server,
+        &["upstream", "machine", "forget", &alpha_id[..8], "--json"],
+    );
+    assert_eq!(fg.code, 0, "{} {}", fg.out, fg.err);
+    let deleted: Vec<&str> = fg.json["deleted_refs"]
+        .as_array()
+        .expect("forget JSON 应带 deleted_refs 数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(deleted.contains(&alpha_in.as_str()), "{deleted:?}");
+    assert!(deleted.contains(&alpha_extra.as_str()), "{deleted:?}");
+    assert_eq!(deleted.len(), 2, "{deleted:?}");
+
+    let refs_after = w.git(
+        &w.server,
+        &["for-each-ref", "--format=%(refname)", "refs/aigit/upstream"],
+    );
+    let after_lines: Vec<&str> = refs_after.lines().collect();
+    assert!(!after_lines.contains(&alpha_in.as_str()), "{after_lines:?}");
+    assert!(
+        !after_lines.contains(&alpha_extra.as_str()),
+        "{after_lines:?}"
+    );
+    assert!(after_lines.contains(&beta_in.as_str()), "{after_lines:?}");
+    assert!(
+        after_lines.contains(&beta_extra.as_str()),
+        "{after_lines:?}"
+    );
+    assert!(
+        after_lines.contains(&alpha_lookalike.as_str()),
+        "{after_lines:?}"
+    );
+}
