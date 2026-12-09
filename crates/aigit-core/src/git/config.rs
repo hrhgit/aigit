@@ -24,7 +24,7 @@ impl Git {
 
     /// The raw last value of `key` without trimming whitespace or line breaks,
     /// so callers that forbid line breaks see them as configured.
-    pub fn config_raw(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) fn config_raw(&self, key: &str) -> Result<Option<String>> {
         if let Some(values) = self.inside(|lib| lib.config(key)) {
             return Ok(values.into_iter().last());
         }
@@ -89,7 +89,7 @@ impl Git {
     }
 
     /// A non-negative duration in seconds from git config; falls back to `default`.
-    pub fn config_secs(&self, key: &str, default: u64) -> Duration {
+    pub(crate) fn config_secs(&self, key: &str, default: u64) -> Duration {
         let set = self.config(key).ok().flatten();
         Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(default))
     }

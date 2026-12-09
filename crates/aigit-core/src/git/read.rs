@@ -196,7 +196,7 @@ impl Git {
     /// read with replacement characters. Two names can then read the same;
     /// a caller that only looks for overlaps sees more, never fewer.
     /// Not remembered.
-    pub fn diff_lossy(&self, a: &str, b: &str) -> Result<Vec<DiffEntry>> {
+    pub(crate) fn diff_lossy(&self, a: &str, b: &str) -> Result<Vec<DiffEntry>> {
         if let Some(files) = self.inside(|lib| lib.changed(a, b)) {
             return Ok(files
                 .into_iter()
@@ -392,7 +392,7 @@ impl Git {
 
     /// Structured diff between two trees, cached in-process as an `Arc` slice
     /// so callers share one copy without cloning paths.
-    pub fn diff(&self, a: &str, b: &str) -> Result<Arc<[DiffEntry]>> {
+    pub(crate) fn diff(&self, a: &str, b: &str) -> Result<Arc<[DiffEntry]>> {
         if a == b {
             return Ok(Arc::from([]));
         }
@@ -475,11 +475,6 @@ impl Git {
         }
         names(&out)?;
         Ok(parse_raw_diff(&out.stdout))
-    }
-
-    /// Paths that differ between two trees.
-    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
-        Ok(self.changed(a, b)?.into_iter().map(|(p, _)| p).collect())
     }
 
     /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,

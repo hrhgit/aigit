@@ -112,16 +112,11 @@ impl EditNode {
 
     fn walk_mut(&mut self, path: &[u8]) -> Result<&mut Self> {
         let mut cur = self;
-        let mut any = false;
         for part in path.split(|&b| b == b'/') {
             if part.is_empty() {
                 return err("path", "树编辑路径包含空段");
             }
-            any = true;
             cur = cur.children.entry(part.to_vec()).or_default();
-        }
-        if !any {
-            return err("path", "树编辑路径不能为空");
         }
         Ok(cur)
     }

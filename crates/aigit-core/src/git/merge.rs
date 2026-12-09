@@ -68,14 +68,7 @@ fn copy(e: &Error) -> Error {
 }
 
 impl Git {
-    /// Three-way merge of trees: the one merge the kernel knows.
-    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        let ask = MergeAsk::new(base, ours, theirs);
-        let mut answers = self.merge_many(std::slice::from_ref(&ask));
-        answers.pop().unwrap_or_else(|| err("git", "合并没有结果"))
-    }
-
-    /// Many merges, each answered as `merge3` would. How a file is merged
+    /// Three-way merges of trees. How a file is merged
     /// (merge=union, say) is what the `.gitattributes` of the side merged in
     /// say, and not those of the directory the command runs in: the same
     /// three trees give the same result wherever they are merged, and that

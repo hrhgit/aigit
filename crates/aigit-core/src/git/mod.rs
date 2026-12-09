@@ -12,7 +12,8 @@ pub(crate) mod tree_edit;
 mod write;
 
 pub(crate) use config::{normalize_config_key, parse_bool};
-pub use exec::{LOCATION_VARS, Out, RawOut};
+pub(crate) use exec::LOCATION_VARS;
+pub use exec::{Out, RawOut};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};
@@ -49,7 +50,7 @@ pub fn hook_is_chained(value: &str, hook_name: &str) -> bool {
 
 /// How a path differs between two trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiffKind {
+pub(crate) enum DiffKind {
     Added,
     Deleted,
     Modified,
@@ -57,7 +58,7 @@ pub enum DiffKind {
 
 /// One differing non-tree entry between two trees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffEntry {
+pub(crate) struct DiffEntry {
     pub path: String,
     /// Whether either side is a submodule pointer (`160000`).
     pub link: bool,
@@ -263,7 +264,7 @@ impl Git {
 
     /// The same repository, pinned only to a work tree's git directory
     /// (`--git-dir <gitdir>`, no `-C <work>` so it works even if the root is gone).
-    pub fn for_gitdir(&self, gitdir: &Path) -> Git {
+    pub(crate) fn for_gitdir(&self, gitdir: &Path) -> Git {
         self.sharing(self.common.clone(), None, Some(gitdir.to_path_buf()))
     }
 

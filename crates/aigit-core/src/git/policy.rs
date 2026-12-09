@@ -34,22 +34,22 @@ fn policy_pattern() -> String {
 #[derive(Debug)]
 pub struct MergePolicy {
     /// All of it, as one canonical text: the same under the library and git.
-    pub rules: String,
+    pub(crate) rules: String,
     /// 16 hex digits of `rules`: what `status` shows, and machines compare.
     pub fingerprint: String,
     /// What remembered merges are kept under: the rules and the git program.
-    pub key: String,
+    pub(crate) key: String,
     /// Every input was read and understood. When not, merges are not
     /// remembered and nothing is skipped: each one is asked of git.
-    pub clear: bool,
+    pub(crate) clear: bool,
     /// A merge driver of one's own is set up (`merge.<name>.driver`): it
     /// may give another answer with the two sides swapped.
-    pub custom_driver: bool,
+    pub(crate) custom_driver: bool,
     /// `merge.renormalize`.
-    pub renormalize: bool,
+    pub(crate) renormalize: bool,
     /// `merge.directoryRenames=true`: added files follow renamed directories
     /// without a conflict.
-    pub dir_renames: bool,
+    pub(crate) dir_renames: bool,
     /// The global attributes file git reads, if any (for git before 2.43,
     /// `merge_old.rs`).
     pub(crate) global_attributes: Option<PathBuf>,
@@ -59,7 +59,7 @@ impl Git {
     /// What merges are made under now. `None`: the library cannot read the
     /// configuration, and `ask` is false, so no git is started for it.
     /// Read once until `rest()`.
-    pub fn merge_policy(&self, ask: bool) -> Result<Option<Arc<MergePolicy>>> {
+    pub(crate) fn merge_policy(&self, ask: bool) -> Result<Option<Arc<MergePolicy>>> {
         if let Some(known) = self.lib.lock().unwrap().policy.get(&self.work) {
             return Ok(Some(known.clone()));
         }

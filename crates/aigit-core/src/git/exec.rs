@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 /// Environment variables that redirect git to another repository or object store.
 /// Canonical list is documented in `docs/plugins/environment.md` (shared with `aigit-plugin-kit`).
-pub const LOCATION_VARS: [&str; 7] = [
+pub(crate) const LOCATION_VARS: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -33,13 +33,6 @@ pub struct Out {
     pub text: bool,
 }
 
-impl Out {
-    /// Refuse non-UTF-8 output when the caller interprets filenames as text.
-    pub fn require_utf8(&self) -> Result<()> {
-        names(self)
-    }
-}
-
 /// File names travel as text here. One that text cannot carry (bytes that
 /// are not UTF-8) is refused rather than half understood.
 pub(super) fn names(out: &Out) -> Result<()> {
@@ -57,7 +50,7 @@ pub(super) fn unreadable_name<T>() -> Result<T> {
 }
 
 impl Git {
-    pub fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut c = Command::new(platform::git_program());
         // Do not let a surrounding git process (a hook, an alias) redirect us.
         for k in LOCATION_VARS {
@@ -114,7 +107,7 @@ impl Git {
         finish(child, stdin)
     }
 
-    pub fn exec_bytes_os(
+    pub(crate) fn exec_bytes_os(
         &self,
         args: &[&std::ffi::OsStr],
         envs: &[(&str, &str)],
@@ -139,7 +132,7 @@ impl Git {
 
     /// Several gits at once, each with its arguments and standard input:
     /// started here, then fed and read side by side.
-    pub fn exec_many(&self, runs: &[(Vec<&str>, Vec<u8>)]) -> Vec<Result<Out>> {
+    pub(crate) fn exec_many(&self, runs: &[(Vec<&str>, Vec<u8>)]) -> Vec<Result<Out>> {
         let children: Vec<Result<std::process::Child>> = runs
             .iter()
             .map(|(args, _)| self.spawn(args, &[], true))
