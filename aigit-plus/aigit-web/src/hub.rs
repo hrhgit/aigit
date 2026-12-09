@@ -5,7 +5,7 @@
 //! 的事件序号），断线重连时浏览器带上最后一个，服务从中心补上中间的事件，不丢不重；
 //! 服务重启过也一样，因为事件存在中心里，不在服务里。
 
-use crate::fetch::{Cache, Source, aigit_json};
+use crate::fetch::{AigitEnv, Cache, Source, aigit_json};
 use crate::view;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -68,14 +68,9 @@ impl Drop for ClientGuard<'_> {
 impl Hub {
     /// 从中心现在的最后一个事件起看，先整理一遍总览。
     pub fn new(source: Source, refresh: u64) -> crate::Result<(Arc<Self>, Cache)> {
-        let path_env = crate::config::path_env(&source.git).ok().flatten();
-        let listed = aigit_json(
-            &source.cwd,
-            &["plugin", "ls"],
-            source.timeout,
-            path_env.as_deref(),
-        )
-        .map_err(|e| crate::Error::new("aigit", e))?;
+        let (env, _) = AigitEnv::load_lenient(&source.git);
+        let listed = aigit_json(&source.cwd, &["plugin", "ls"], source.timeout, &env)
+            .map_err(|e| crate::Error::new("aigit", e))?;
         let seq = listed["last_event"].as_i64().unwrap_or(0);
         let mut cache = Cache::default();
         let state = Self::snapshot(&source, &mut cache, seq, vec![]);
@@ -408,6 +403,7 @@ fn write_event(stream: &mut TcpStream, seq: i64, text: &str) -> io::Result<()> {
 /// 读序号在 `since` 之后（到 `upto` 为止）的事件，一页页读完。读到一半出错，给出已经读到的
 /// 和那句话。
 fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, Option<String>) {
+    let (env, _) = AigitEnv::load_lenient(&source.git);
     let mut out = vec![];
     let mut from = since;
     loop {
@@ -416,7 +412,7 @@ fn read_events(source: &Source, since: i64, upto: Option<i64>) -> (Vec<Value>, O
         }
         let (s, limit) = (from.to_string(), PAGE.to_string());
         let args = ["events", "--since", &s, "--limit", &limit];
-        let page = match aigit_json(&source.cwd, &args, source.timeout, None) {
+        let page = match aigit_json(&source.cwd, &args, source.timeout, &env) {
             Ok(page) => page,
             Err(e) => return (out, Some(e)),
         };
@@ -441,12 +437,13 @@ fn has_unseen_events(source: &Source, since: i64) -> bool {
     if source.cwd.as_os_str().is_empty() {
         return false;
     }
+    let (env, _) = AigitEnv::load_lenient(&source.git);
     let s = since.to_string();
     let Ok(page) = aigit_json(
         &source.cwd,
         &["events", "--since", &s, "--limit", "1"],
         source.timeout,
-        None,
+        &env,
     ) else {
         return false;
     };

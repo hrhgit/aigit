@@ -1,7 +1,7 @@
 //! 后台事件监听：直接跑内核的 `aigit events --since N --wait 30 --json`，
 //! 有新事件就叫醒 `Hub`，停服时立即终止在等的子进程，不登记 `aigit.onEvent`。
 
-use crate::fetch::{Source, aigit_command};
+use crate::fetch::{AigitEnv, Source, aigit_command};
 use crate::hub::Hub;
 use aigit_plugin_kit::platform;
 use serde_json::Value;
@@ -72,7 +72,8 @@ impl Watcher {
 
     fn wait_once(&self, source: &Source, since: i64) -> Option<Value> {
         let since_text = since.to_string();
-        let mut cmd = aigit_command(&source.cwd, None);
+        let (env, _) = AigitEnv::load_lenient(&source.git);
+        let mut cmd = aigit_command(&source.cwd, &env);
         cmd.args([
             "events",
             "--since",

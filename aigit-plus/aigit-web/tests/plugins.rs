@@ -291,3 +291,79 @@ fn real_aigit_upstream_uninstalled_server_with_mail_alarm_surfaces_in_web() {
         "S14：aigit-web 必须展示未 install --server 裸服务器的 mail:aborted 警报：{state}"
     );
 }
+
+/// 回归（插件零散第二轮第三节）：`aigit-web.path` 里才有的 pre-land hook（`aigit-gate`），
+/// 经 `watch.rs` 的 `aigit events` 醒来后 kick 起的 `aigit queue run` 也必须找得到。
+#[test]
+fn watch_events_kick_queue_run_uses_web_path() {
+    let lab = Lab::new("watch-web-path");
+    let repo = lab.repo();
+    let extra_gate = lab.root.join("extra-gate");
+    let ran_flag = lab.root.join("watch-gate-ran.txt");
+    lab.write_exec(
+        extra_gate.join("aigit-gate"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\npre-land) cat > /dev/null; echo ok > '{}'; echo '{{\"decision\":\"allow\"}}' ;;\nstatus|--json) echo '{{\"ok\":true,\"installed\":true,\"alarms\":[],\"held\":[]}}' ;;\n*) cat > /dev/null ;;\nesac\n",
+            ran_flag.display()
+        ),
+    );
+    lab.aigit(&repo, &["plugin", "add", "gate", "--pre-land"]);
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "--add",
+            "aigit-web.path",
+            extra_gate.to_str().unwrap(),
+        ],
+    );
+    // 关闭定时刷新，确保只由 watch.rs 的 `aigit events` 醒来 kick 队列。
+    lab.git(&repo, &["config", "aigit-web.refresh", "0"]);
+
+    let a = lab.connect("a");
+    lab.write(&a, "watched.txt", "hello from watch\n");
+    lab.publish(&a);
+
+    let _addr = lab.start();
+    // 等 watch 线程进入 `aigit events --wait 30`。
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // 用 AIGIT_NO_RUNNER=1 入队且不自己起 queue run，完全靠 watch 里的 `aigit events` 醒来 kick。
+    let no_runner = [("AIGIT_NO_RUNNER", "1")];
+    let enq = lab.exec(
+        &lab.aigit,
+        &a,
+        &["land", "--no-wait", "--json"],
+        &no_runner,
+        None,
+    );
+    assert_eq!(enq.code, 0, "入队失败：{} {}", enq.out, enq.err);
+    let entry_id = enq.json["entry"]["entry"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("缺 entry id：{}", enq.out));
+
+    let ask = json!({"op": "entry", "entry": entry_id}).to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let final_entry = loop {
+        let res = lab.exec(
+            &lab.aigit,
+            &repo,
+            &["request", "--json"],
+            &no_runner,
+            Some(ask.as_bytes()),
+        );
+        let st = res.json["state"].as_str().unwrap_or("");
+        if !matches!(st, "queued" | "asking" | "landing") || std::time::Instant::now() >= deadline {
+            break res.json;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(
+        final_entry["state"], "landed",
+        "watch 醒来 kick 起的 queue run 应携带 aigit-web.path 找到 aigit-gate：{final_entry}"
+    );
+    assert!(
+        ran_flag.exists(),
+        "aigit-gate 应被 watch 醒来 kick 起的 queue run 实际执行"
+    );
+}

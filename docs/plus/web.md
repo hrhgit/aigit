@@ -68,7 +68,7 @@
 | `aigit-web.listen` | `127.0.0.1:7171` | 听的地址，只能是本机；写 `0` 端口由系统挑（测试用） |
 | `aigit-web.refresh` | `10` | 没有事件时隔多少秒重看一次；`0` 只靠事件 |
 | `aigit-web.landings` | `15` | 最近的落地列几次 |
-| `aigit-web.path` | 空（多值） | 额外的插件搜索目录（须为绝对路径），每次拉取总览或动手前从 git 配置读取并拼到子进程 `PATH` 最前 |
+| `aigit-web.path` | 空（多值） | 额外的插件搜索目录（须为绝对路径），所有 `aigit` 子进程（含事件监听、拉取总览与动手）经统一入口读取并拼到 `PATH` 最前 |
 
 后台服务继承 `aigit web start` 那一刻的 `PATH`。服务启动后再把插件装进启动时 `PATH` 里没有的目录，可以 `git config --add aigit-web.path <目录>`（立即生效、不用重启，绝不从 HTTP 请求或事件里收 `PATH`），或者重启服务（`aigit web stop && aigit web start`）。`aigit-web.path` 写了相对路径或非法路径时显式报 `config` 错。
 
