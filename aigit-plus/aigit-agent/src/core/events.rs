@@ -7,10 +7,11 @@
 //! same `outcome::settle` function used by hooks. Idle sessions are woken
 //! afterward without holding directory state locks across I/O.
 
+use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
 use super::note::{CORE, Note};
-use super::outcome;
+use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::{LandingView, strings};
@@ -167,10 +168,11 @@ fn needs_writers_for_dir(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     views: Option<&DirMap<LandingView>>,
 ) -> bool {
-    let view_has_rejection = views
-        .and_then(|m| m.get(Path::new(dir)))
-        .and_then(outcome::active_rejection)
-        .is_some();
+    let idle_rejection = wake::may_wake(state)
+        && views
+            .and_then(|m| m.get(Path::new(dir)))
+            .and_then(outcome::active_rejection)
+            .is_some();
     events.iter().any(|ev| {
         let seq = ev["seq"].as_i64().unwrap_or(0);
         if seq > 0 && seq <= state.inbox.event_seq {
@@ -181,8 +183,9 @@ fn needs_writers_for_dir(
         let data = &ev["data"];
         match kind {
             "conflict_found" => data["with"].is_null() && owns(state, dir, change, change_dirs),
-            "rejected" | "canceled" => owns(state, dir, change, change_dirs),
-            "landed" | "noop" => view_has_rejection && owns(state, dir, change, change_dirs),
+            "rejected" | "canceled" | "landed" | "noop" => {
+                idle_rejection && owns(state, dir, change, change_dirs)
+            }
             "queue_alarm" => {
                 change.is_some()
                     && data["entry"].as_i64().is_some()
@@ -287,7 +290,15 @@ fn apply_events(
         && let Some(view) = views.and_then(|m| m.get(Path::new(dir)))
         && let Some(place) = Place::locate_at(Path::new(dir))
     {
-        outcome::settle(state, &place, view);
+        // Only an already-idle, wake-enabled session treats a late landing
+        // rejection as its delayed `TurnEnd` boundary (`docs/plus/agent/wake.md`);
+        // mid-turn `on-event` never hangs `land-failed` todos.
+        let at = if wake::may_wake(state) && Config::load_for(&place).wake {
+            SettleAt::Boundary
+        } else {
+            SettleAt::MidTurn
+        };
+        outcome::settle(state, &place, view, at);
     }
     state.inbox.event_seq = max_seq;
 }

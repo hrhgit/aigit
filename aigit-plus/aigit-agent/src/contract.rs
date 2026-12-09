@@ -190,7 +190,7 @@ pub struct TurnEnd {
 /// [`TurnEnd::outcome`] and [`TurnEnd::background`] facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnDisposition {
-    /// The turn failed, was aborted, or hit a limit: never land, never continue, stay busy.
+    /// The turn failed, was aborted, or hit a limit: never continue, stay busy.
     Failed,
     /// The turn did not fail, and the host reports background work still running.
     WaitingBackground,

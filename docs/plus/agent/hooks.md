@@ -18,9 +18,9 @@
 |---|---|
 | `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：做完能跑的一步就 `git commit`，提交会自动进主干；顺手清理已删目录状态 |
 | `BeforeTool` | 按宿主唯一的 `ToolHoldSpec` 表对后台与前台 shell/多文件工具占 `hold`；其余普通工具经轻量 serde 窥探直接短路返回，不回话 |
-| `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；看是否到提交落地边界；送出该说的话 |
+| `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；按时机请求落地（提交、检查通过、信号 4/5）；送出该说的话 |
 | `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由 `can_reply` 决定 |
-| `TurnEnd` | 落地边界之一（见 [landing.md](landing.md)）；先放掉这一轮的占位，再落地并交出未说完的待办或冲突 |
+| `TurnEnd` | 先放掉这一轮该放的占位，一律落当前版本（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
 | 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只放自身占位并移交代办、不落地；独立工作目录（`Lead`）走完整回合结束表 |
 
 `BeforeTool` 的宿主过滤清单（`agy` 的 `hooks.json` 与 `dsh` 的 `FOREGROUND_HOLD_TOOLS`）

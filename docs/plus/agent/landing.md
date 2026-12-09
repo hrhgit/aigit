@@ -1,63 +1,76 @@
 # 什么时候落地、落地结果与冲突
 
-## 落地边界
+## 原则：落地宁多勿少，提醒要少
 
-**只认两个明确的边界。** 每次工具调用后仍照常记版本，但不在回合中途猜“改完了没有”。
-旧的信号 4（换地方写）、信号 5（闲步数）和 `idleSteps` 已移除：实测中它们容易在
-半成品时提前触发落地；中途是否写完留给 agent 自己判断（见 `../../ideas.md`）。
+能落就落，让主干尽早拿到改动。落错了靠落地前的检查（`pre-land`）、主干测试
+（`aigit-test`）和撤回（`aigit revert`）来纠正，不为少出错推迟落地或删掉落地时机。
 
-1. **回合结束（按 `TurnDisposition` 分类）。**
-   - `Complete`（宿主确认正常结束且无后台任务）：落当前版本。
-   - `Unverified`（宿主没说清是否还有后台，如 Codex 标准 `Stop`、旧版 Claude 缺
-     `background_tasks`）：仅当当前版本等于本轮**验证过的版本**（`checked_version`）
-     且本地无确认过的后台占位时落。
-   - `WaitingBackground` / `Failed`（还有后台任务、出错或被打断）：只记版本，
-     不落地、不续行、不标空闲。
-2. **agent 做了 git 提交，且工作目录干净。**
-   - 每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的 HEAD（不起 git 进程）。
-   - `AfterTool` 时 HEAD 相对上次前进、存在非自动并入的新提交且工作区干净，
-     就用那次提交的标题请求落地。
-   - 用合并提交末尾的 `Aigit-Catch-Up: <main>` trailer 识别自动并入提交
-     （旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
-   - 后台占位仍在时不当场落地，提交标题留到之后沿用。
+落得多不能变成提醒多：落地成功本身不出声；落地被退回也不在干活中途插话，
+只在 agent 自己的边界说。
 
-**“验证过的版本”（`checked_version`）**：前台 shell 进入 `BeforeTool` 时按
-`(agent, tool_id)` 记下当前版本；对应 `AfterTool` 同时满足检查命令（内置列表与
-`aigit-agent.check`）、执行成功（`ok == Some(true)`）且版本未变（纯主干自动并入
-导致的基线变化除外）时，才记为 `checked_version`。检查通过只记版本，不在当时落地，
-留到 `Unverified` 回合结束时落地。
+## 六个落地时机与统一入口
 
-## 落地入口与迟到事件
+所有时机只是触发，统一过 `may_land(actor, event)` 和同一个落地函数
+（`hook_land.rs` → `timing::land`），不按时机各写一套规则。`Helper`（同目录子 agent）
+永不落地；`SessionEnd` 后迟到的同会话事件在入口统一拦截，只放自身占位，不落地也不复活会话。
+独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
+与 [subagents.md](subagents.md)）。
 
-- 全部落地入口统一过 `may_land(actor, event)`：`Helper`（同目录子 agent）永不落地。
-- `SessionEnd` 后迟到的同会话事件在入口统一拦截：只放掉自身占位，不落地也不复活会话。
-- 独立工作目录里的子 agent（无活着的主会话、上级或兄弟子 agent）角色为 `Lead`，
-  按同一张回合结束表决定是否落地（见 [holds.md](holds.md) 与 [subagents.md](subagents.md)）。
+1. **做了一次干净的 git 提交**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的
+   HEAD（不起 git 进程）；`AfterTool` 时 HEAD 相对上次前进、存在非自动并入的新提交且
+   工作区干净，就用那次提交的标题当场请求落地。用合并提交末尾的 `Aigit-Catch-Up: <main>`
+   trailer 识别自动并入提交（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
+2. **每次回合结束**：主 agent（或独立工作目录的 `Lead` 子 agent）的 `TurnEnd`
+   一律落当前版本，不再看 `TurnDisposition` 是否确认、有没有后台任务在跑、是不是压缩
+   停顿，也不看回合是否出错或被打断。宿主报的这些事实只用来决定三件事：占位
+   （有后台就留着后台占位，挡住主干并进工作目录）、标不标闲着、能不能续行（见 [holds.md](holds.md)）。
+3. **检查命令通过**：前台 shell 进入 `BeforeTool` 时按 `(agent, tool_id)` 记下当前版本；
+   对应 `AfterTool` 同时满足检查命令（内置列表与 `aigit-agent.check`）、执行成功
+   （`ok == Some(true)`）且版本未变（纯主干自动并入导致的基线变化除外）时，记为
+   `checked_version` 并**当场请求落地**，不等回合结束。
+4. **转去写新的地方（信号 4）**：写入与当前批次无关的新目录或新类别（代码／文档；
+   测试文件不单独算新地方，同一次 `BeforeModel` 批次内的并行多文件编辑不拆开）时，
+   当场落改新地方之前的那一版（`step.before`），把新地方的改动留在后面。
+5. **连续 N 步没再碰写过的文件（信号 5）**：有尚未排队的改动时，连续
+   `aigit-agent.idleSteps`（默认 `10`）步工具调用未改动文件，即落当前版本。
+6. **主干推进后重排**：某一版在旧主干上被退回后，一旦主干前进（或本目录产生更新版本），
+   下一个时机照常再交。
 
-## 落地结果按内核现状算（`outcome::settle`）
+- **同一版本不重交**：某一版在当前主干被退回后，只要版本没变、主干也没动，
+  以上全部时机都不再为它排队（`timing::land` 按内核 `last_entry.rejected_main()` 去重）。
+- **后台占位不挡落地**：后台任务占着时照样按上述时机落地；后台占位只挡主干并进工作目录
+  （内核 `aigit hold` 让 `spread` 与 `mirror::align` 跳过被占目录，不碰工作目录文件）。
+  自动落地的标题沿用分支上未落地的本机提交标题，没有则写 `<目录名>：<文件清单>`。
+
+## 落地后说什么（`outcome::settle`）
 
 所有入口（hook 刷新、`on-event` 经单次 `aigit dirs --status --json` 批量取状态、
-回合结束等结果）共用同一个幂等函数 `outcome::settle(state, place, view)`：
+边界等待）共用同一个幂等函数 `outcome::settle(state, place, view, SettleAt)`：
 
-- **只认最新版本的退回**：退回（`kind == "land"` 且 `state == "rejected"`）只在
-  被退回的版本仍是这个改动最新版本且未被 `last_landed` 覆盖时算数。
-  目录已经交了更新的版本（或改动已落地）后，旧退回立刻撤回，不再塞进工具结果，
-  也不再在 `aigit agent status` 里出现。
-- **环境故障与普通退回**：只认内核结构化 `detail.infra == true` 判环境故障
-  （挂 `land-env:<entry>` 附注；`land_env` 警报由内核现状现算），否则挂
-  `land-failed:<entry>` 待办。退回别人改动的 `kind == "revert"` 不挂给原作者。
-- **自动撤回与防重排**：落成、`noop`、取消、版本前进或改动切换/关闭时自动撤掉
-  旧失败话与过期 `queue-alarm:*`。同一版本在当前主干已退回，主干未动前不重排。
+- **成功落地不出声**：落成或 `noop` 后自动撤掉旧失败话与过期 `queue-alarm:*`，
+  不往工具结果或标准错误里放话；可在 `aigit agent status` 与 `aigit status` 查看现状。
+- **退回只在 agent 自己的两个边界说（`SettleAt::Boundary`）**：
+  - 两个边界是：**干净的提交工具调用**，和**回合结束**（含 `turnEndWait` 超时、会话已进入
+    空闲后由 `on-event` 触发的延迟回合结束叫醒，见 [wake.md](wake.md)）。
+  - 到了边界，直接从内核现状（`LandingView`）现算：这个改动的**最新版本**是否仍被
+    `kind == "land"` 退回（退回只在被退回的版本仍是最新版本且未被 `last_landed` 覆盖时
+    算数；已发更新版本、已落地、或别人 `revert` 被拒均不算）。有就挂 `land-failed:<entry>`
+    待办（挂在 `detail.paths` 或该版本改动的文件上），全文说一次。
+  - **非边界不挂待办也不送话（`SettleAt::MidTurn`）**：包括中途时机（检查通过、信号 4、
+    信号 5）、忙碌期间的 `on-event` 刷新及其他非边界 hook；这些时候退回只在
+    `aigit agent status`（`rejected` 字段与文字行）和 `aigit status` 里看得到，
+    下一个时机版本变了就照常再交。状态里不另存触发来源，只看此刻是不是边界和内核现状。
+- **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
+  现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：经 `aigit queue wait --settled --json` 最多等 `turnEndWait`
-  （默认 20 秒，整秒）；放锁等待前先放掉本轮全部占位（见 [holds.md](holds.md)），
-  重锁后核对 `hook_seq` 与会话号。环境故障按 `reported_env_entry` 每条只在
-  stderr 提示一次后放行。
+  （默认 20 秒，整秒）；放锁等待前先放掉本轮该放的占位（见 [holds.md](holds.md)），
+  重锁后核对 `hook_seq` 与会话号。
 
 ## 主干并入、主干退回与队列告警
 
 - **主干退回（`landings_dropped`）**：给受影响工作目录挂 `dropped` 附注，
   提示若要撤掉用 `git revert --no-edit <提交>`。
-- **主干自动并入（`caught_up`）**：按 `(agent, 路径)` 挂 `caught-up` 附注，
+- **主干自动并入（`caught_up`）**：按 `(agent, 路径)` 合并挂 `caught-up` 附注，
   与 `status` 共用 `DirState::is_idle_without_work` 判断，详见 [delivery.md](delivery.md)。
 - **队列告警（`queue_alarm`）**：只给所属工作目录挂不阻断的 `queue-alarm:<entry>` 附注，
   用普通 git/代码措辞说明等待时长与瓶颈，请求结束后自动撤回。

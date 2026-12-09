@@ -445,3 +445,67 @@ fn agy_byte_truncated_partial_read_does_not_clear_caught_up() {
     );
     assert!(pre_out.contains("请重新读"), "{pre_out}");
 }
+
+#[test]
+fn three_consecutive_landings_to_same_file_yield_single_caught_up_on_touch() {
+    let scene = Scene::new("caught-three-merge", &["a", "b"]);
+    scene.session_start("b", "sb");
+    // `b` reads g.txt before any of `a`'s landings arrive.
+    assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
+
+    // `a` lands three consecutive edits to g.txt; `b` catches up and works on
+    // unrelated files in between without touching g.txt.
+    for (i, body) in [
+        "g\nlanding 1\n",
+        "g\nlanding 1\nlanding 2\n",
+        "g\nlanding 1\nlanding 2\nlanding 3\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scene.edit("a", "sa", "g.txt", body);
+        assert!(scene.stop("a", "sa", Some(0), false).is_null());
+        wait_caught_up(&scene, "b", "g.txt", body);
+        let unrelated = Scene::said(&scene.edit("b", "sb", "f.txt", &format!("b step {i}\n")));
+        assert!(
+            unrelated.is_empty(),
+            "touching unrelated file must not deliver g.txt caught-up: {unrelated}"
+        );
+        let held = scene.agent_status("b")["held"].clone();
+        let caught: Vec<_> = held
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["key"] == "caught-up")
+            .collect();
+        assert_eq!(
+            caught.len(),
+            1,
+            "must keep exactly one merged caught-up note after landing {}: {held}",
+            i + 1
+        );
+        assert_eq!(caught[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
+    }
+
+    // Touching g.txt emits exactly ONE caught-up note, then clears it.
+    let said = Scene::said(&scene.edit(
+        "b",
+        "sb",
+        "g.txt",
+        "g\nlanding 1\nlanding 2\nlanding 3\nb\n",
+    ));
+    assert_eq!(
+        said.matches("刚被主干的新内容改过").count(),
+        1,
+        "must receive exactly one caught-up note after three landings: {said}"
+    );
+    assert!(
+        Scene::said(&scene.edit(
+            "b",
+            "sb",
+            "g.txt",
+            "g\nlanding 1\nlanding 2\nlanding 3\nb2\n",
+        ))
+        .is_empty()
+    );
+}

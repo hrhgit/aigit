@@ -119,15 +119,6 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
     state.session.holds.retain(|h| h.is_live(at));
 }
 
-/// Whether ANY live agent (local or visitor) has a confirmed background hold.
-pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
-    state
-        .session
-        .holds
-        .iter()
-        .any(|h| h.is_live(at) && h.has_confirmed_background())
-}
-
 /// Whether `actor` or any of its local descendants currently has a live
 /// confirmed background hold (visitor holds belong to external callers).
 pub fn has_confirmed_background_in_subtree(state: &DirState, actor: &str, at: u64) -> bool {

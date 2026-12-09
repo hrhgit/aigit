@@ -50,6 +50,15 @@ pub fn is_landing_failure_key(key: &str) -> bool {
     is_land_failed_key(key) || is_land_env_key(key)
 }
 
+/// Where [`settle`] is called: only a boundary (clean commit tool call,
+/// `TurnEnd`, or idle wake acting as delayed `TurnEnd`) hangs `land-failed:*`
+/// or `land-env:*` words; mid-turn refreshes only withdraw stale entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettleAt {
+    MidTurn,
+    Boundary,
+}
+
 /// Environment fault observed by [`settle`] on the current change's latest entry,
 /// returned so turn-end wait can emit a single stderr notice per entry id.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,8 +154,8 @@ pub fn is_stale_landing_note(note: &Note, view: Option<&LandingView>) -> bool {
 ///
 /// Idempotent: calling `settle` repeatedly with the same `view` produces the
 /// exact same state without re-delivering already-delivered entry-keyed words.
-pub fn settle(state: &mut DirState, place: &Place, view: &LandingView) -> Settled {
-    settle_with_resolver(state, view, |entry| failure_files(place, entry))
+pub fn settle(state: &mut DirState, place: &Place, view: &LandingView, at: SettleAt) -> Settled {
+    settle_with_resolver(state, view, at, |entry| failure_files(place, entry))
 }
 
 /// Precompute rejection failure files outside a directory lock so
@@ -166,8 +175,9 @@ pub fn settle_precomputed(
     state: &mut DirState,
     view: &LandingView,
     prefetched: Option<&[String]>,
+    at: SettleAt,
 ) -> Settled {
-    settle_with_resolver(state, view, |entry| {
+    settle_with_resolver(state, view, at, |entry| {
         let paths = entry.detail_paths();
         if !paths.is_empty() {
             paths
@@ -180,6 +190,7 @@ pub fn settle_precomputed(
 fn settle_with_resolver(
     state: &mut DirState,
     view: &LandingView,
+    at: SettleAt,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
     if view.main.is_some() {
@@ -230,6 +241,15 @@ fn settle_with_resolver(
         clear_landing_failures(state);
         return Settled::default();
     };
+    if at == SettleAt::MidTurn {
+        let key = if entry.is_infra() {
+            land_env_key(entry.entry)
+        } else {
+            land_failed_key(entry.entry)
+        };
+        retain_only_landing_key(state, &key);
+        return Settled::default();
+    }
 
     let shown = why_entry(entry);
     if entry.is_infra() {
@@ -433,7 +453,12 @@ mod tests {
             )),
             last_landed: None,
         };
-        settle(&mut st, &place, &view);
+        // Mid-turn settle never hangs a new land-failed note.
+        settle(&mut st, &place, &view, SettleAt::MidTurn);
+        assert!(st.note(CORE, "land-failed:7").is_none());
+
+        // Boundary settle hangs it; repeated settle on same view keeps finished state.
+        settle(&mut st, &place, &view, SettleAt::Boundary);
         let w = st.note(CORE, "land-failed:7").expect("entry-keyed note");
         assert!(w.todo && w.keep && !w.finished());
         assert_eq!(w.paths, vec!["a.rs"]);
@@ -441,10 +466,10 @@ mod tests {
         // Simulate delivery (`finish`): repeated settle on same view does NOT re-open it.
         let i = st.find(CORE, "land-failed:7").unwrap();
         st.inbox.notes[i].finish(100);
-        settle(&mut st, &place, &view);
+        settle(&mut st, &place, &view, SettleAt::Boundary);
         assert!(st.note(CORE, "land-failed:7").unwrap().finished());
 
-        // A new rejected entry #8 replaces #7 with a fresh undelivered note.
+        // A new rejected entry #8 withdraws #7 mid-turn without hanging #8, then hangs at boundary.
         let view2 = LandingView {
             last_entry: Some(rejected_entry(
                 8,
@@ -454,8 +479,10 @@ mod tests {
             version: Some("v2".into()),
             ..view
         };
-        settle(&mut st, &place, &view2);
+        settle(&mut st, &place, &view2, SettleAt::MidTurn);
         assert!(st.note(CORE, "land-failed:7").is_none());
+        assert!(st.note(CORE, "land-failed:8").is_none());
+        settle(&mut st, &place, &view2, SettleAt::Boundary);
         let w2 = st.note(CORE, "land-failed:8").expect("new entry note");
         assert!(!w2.finished());
     }
@@ -476,7 +503,7 @@ mod tests {
             )),
             last_landed: None,
         };
-        let res = settle(&mut st, &place, &no_infra);
+        let res = settle(&mut st, &place, &no_infra, SettleAt::Boundary);
         assert!(res.env_fault.is_none());
         assert!(st.note(CORE, "land-failed:1").is_some());
         assert!(alarms::compute(&st, None, super::super::run::now(), || 1800).is_empty());
@@ -490,7 +517,7 @@ mod tests {
             )),
             ..no_infra.clone()
         };
-        let res2 = settle(&mut st, &place, &with_infra);
+        let res2 = settle(&mut st, &place, &with_infra, SettleAt::Boundary);
         assert_eq!(res2.env_fault.as_ref().map(|e| e.entry), Some(2));
         assert!(st.note(CORE, "land-failed:1").is_none());
         assert!(st.note(CORE, "land-env-alarm").is_none());
@@ -539,7 +566,7 @@ mod tests {
                 main: "m1".into(),
             }),
         };
-        settle(&mut st, &place, &c2_rej);
+        settle(&mut st, &place, &c2_rej, SettleAt::Boundary);
         assert_eq!(st.repo.change.as_deref(), Some("c2"));
         assert!(
             st.note(CORE, "land-failed:10").is_some(),
@@ -554,7 +581,7 @@ mod tests {
             }),
             ..c2_rej
         };
-        settle(&mut st, &place, &revert_view);
+        settle(&mut st, &place, &revert_view, SettleAt::Boundary);
         assert!(st.note(CORE, "land-failed:11").is_none());
         assert!(st.note(CORE, "land-failed:10").is_none());
     }

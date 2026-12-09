@@ -49,15 +49,20 @@ fn turn_end_gives_up_waiting_and_says_it_later() {
         "waited about the configured time"
     );
     let entry = scene.queue()[0]["entry"].as_i64().unwrap();
-    // The result arrives later: held while v1 is still latest, quiet on prompt/read,
-    // handed over at the next turn end if no newer version supersedes v1.
+    // The result arrives later: visible in status while v1 is still latest, quiet on
+    // non-boundary prompt/read, hung and handed over at the next turn end.
     std::fs::write(&flag, "").unwrap();
     scene.aigit(&scene.repo, &["queue", "retry", &entry.to_string()]);
     scene.settle();
     assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
-    assert_eq!(
-        scene.agent_status("a")["held"][0]["paths"],
-        serde_json::json!(["src/lib.rs"])
+    let st = scene.agent_status("a");
+    assert_eq!(st["held"], serde_json::json!([]));
+    assert!(
+        st["rejected"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not good"),
+        "{st}"
     );
     let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(
@@ -77,21 +82,36 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     scene.bash("a", "s1", "git commit -am 'mid-turn commit'");
     assert!(started.elapsed().as_secs() < 5);
     scene.settle();
-    // Not said when the agent only reads; held as a todo on src/lib.rs while v1 is latest.
+    // Not said or hung on read/prompt (non-boundaries); visible in status["rejected"].
     assert!(Scene::said(&scene.read_file("a", "s1", "src/lib.rs")).is_empty());
-    scene.prompt("a", "s1");
-    let held = &scene.agent_status("a")["held"];
-    assert_eq!(
-        held[0]["paths"],
-        serde_json::json!(["src/lib.rs"]),
-        "{held}"
+    assert!(Scene::said(&scene.prompt("a", "s1")).is_empty());
+    let st = scene.agent_status("a");
+    assert_eq!(st["held"], serde_json::json!([]), "{st}");
+    assert!(
+        st["rejected"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("lint: trailing space"),
+        "{st}"
     );
-    assert_eq!(held[0]["todo"], true, "{held}");
-    // Handed over at turn end while v1 is still the latest version.
+    // Hung on src/lib.rs and handed over at turn end while v1 is still latest.
     let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(said.starts_with("aigit："), "a todo: {said}");
     assert!(said.contains("前面的修改没能进主干"), "{said}");
     assert!(said.contains("lint: trailing space"), "{said}");
+    let words = scene.state("a")["inbox"]["words"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let lf = words
+        .iter()
+        .find(|w| {
+            w["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("land-failed:"))
+        })
+        .expect("land-failed kept in state");
+    assert_eq!(lf["paths"], serde_json::json!(["src/lib.rs"]));
     // Said once.
     assert!(scene.stop("a", "s1", Some(0), true).is_null());
 }
@@ -125,7 +145,7 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
 }
 
 #[test]
-fn failed_turn_end_publishes_only_without_landing_or_continuing() {
+fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     let scene = Scene::new("turn-failed", &["a"]);
     let dir = scene.dir("a");
     scene.session_start("a", "s1");
@@ -142,22 +162,17 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     );
     scene.write("a", "src/lib.rs", "pub fn x() { 42; }\n");
 
-    // 1. Claude StopFailure (quota / API error): publishes, does not land, does not continue.
+    // 1. Claude StopFailure (quota / API error): lands, does not continue, stays busy.
     let mut stop_failure = common::base(&dir, "s1", "StopFailure");
     stop_failure["error"] = serde_json::json!("rate_limit_exceeded");
     let out = scene.hook_raw(&stop_failure);
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
-    let v1 = scene.version("a");
-    assert_eq!(
-        scene.git(&scene.repo, &["show", &format!("{v1}:src/lib.rs")]),
-        "pub fn x() { 42; }"
-    );
-    assert!(scene.queue().is_empty());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 42; }\n");
+    assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Claude Stop with error/rate_limit even when background_tasks is []: does not land.
+    // 2. Claude Stop with error/rate_limit: lands, does not continue, stays busy.
     scene.write("a", "src/lib.rs", "pub fn x() { 43; }\n");
     let mut claude_err = common::base(&dir, "s1", "Stop");
     claude_err["background_tasks"] = serde_json::json!([]);
@@ -165,10 +180,10 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     let out = scene.hook_raw(&claude_err);
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
-    assert!(scene.queue().is_empty());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 43; }\n");
+    assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 3. agy Stop with non-empty error (quota limit) even with fullyIdle=true:
-    //    publishes, does not land, and does not force-continue the errored turn.
+    // 3. agy Stop with non-empty error (quota limit): lands, does not continue, stays busy.
     scene.write("a", "src/lib.rs", "pub fn x() { 44; }\n");
     let agy_err = serde_json::json!({
         "hookEventName": "Stop",
@@ -187,14 +202,11 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
         serde_json::json!({})
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
-    let v3 = scene.version("a");
-    assert_eq!(
-        scene.git(&scene.repo, &["show", &format!("{v3}:src/lib.rs")]),
-        "pub fn x() { 44; }"
-    );
-    assert!(scene.queue().is_empty());
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 44; }\n");
+    assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 4. Codex Interrupt and dsh error stop: publish only, do not land.
+    // 4. Codex Interrupt and dsh error stop: land without continuing or marking idle.
+    scene.write("a", "src/lib.rs", "pub fn x() { 45; }\n");
     let codex_int = serde_json::json!({
         "hook_event_name": "Interrupt",
         "session_id": "s1",
@@ -203,6 +215,10 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     });
     let out = scene.host_hook("codex", "Interrupt", &codex_int);
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 45; }\n");
+    assert!(scene.agent_status("a")["idle"].is_null());
+
+    scene.write("a", "src/lib.rs", "pub fn x() { 46; }\n");
     let dsh_err = serde_json::json!({
         "hook": "agent/turn-stopping",
         "session_id": "s1",
@@ -213,8 +229,8 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     });
     let out = scene.host_hook("dsh", "agent/turn-stopping", &dsh_err);
     assert!(out.status.success(), "{out:?}");
-    assert!(scene.queue().is_empty());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 46; }\n");
+    assert!(scene.agent_status("a")["idle"].is_null());
 }
 
 /// Even when `TurnDisposition` is `Unverified`, a finished turn end still

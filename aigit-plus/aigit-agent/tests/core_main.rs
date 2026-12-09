@@ -60,8 +60,9 @@ fn undelivered_tell(scene: &Scene) -> Vec<Value> {
 fn a_todo_for_an_older_main_waits_until_its_teller_confirms_the_new_one() {
     let (scene, m1) = scene_with_todo("main-held");
     let m2 = advance_main(&scene, "h.txt");
-    // A step in `a` learns of the new main.
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    // A step in `a` learns of the new main (without leaving an unlanded edit that
+    // would advance main again when `a`'s turn ends).
+    scene.prompt("a", "s1");
     let h = undelivered_tell(&scene);
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["reason"], "unconfirmed", "{h:?}");
@@ -136,7 +137,7 @@ fn never_confirmed_it_is_handed_over_after_the_wait_marked_as_maybe_stale() {
 fn the_end_of_a_turn_waits_for_the_confirmation() {
     let (scene, _) = scene_with_todo("main-turn-confirmed");
     let m2 = advance_main(&scene, "h.txt");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    scene.prompt("a", "s1");
     let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
@@ -172,7 +173,7 @@ fn a_todo_being_checked_again_waits_past_the_confirmation_wait() {
     scene.config("aigit-agent.confirmWait", "1");
     scene.config("aigit-agent.checkWait", "60");
     let m2 = advance_main(&scene, "h.txt");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    scene.prompt("a", "s1");
     let checking = tell(&scene, &["--key", "t", "--checking"]);
     assert_eq!(checking["checking"], true, "{checking}");
     assert_eq!(checking["waiting"], true, "{checking}");

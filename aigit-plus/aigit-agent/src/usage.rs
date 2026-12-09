@@ -45,7 +45,7 @@ pub fn text(command: Option<&str>) -> String {
         }
         Some("tell") => crate::core::TELL_USAGE,
         Some("status") => {
-            "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录（旧配置项 aigit-agent.idleSteps 已不用）"
+            "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录"
         }
         Some("wake-token") => "用法：aigit agent wake-token [--json]：打印叫醒用的口令，没有就新建",
         Some("install") => {

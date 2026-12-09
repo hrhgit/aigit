@@ -1,7 +1,7 @@
 # `aigit-agent`：接各家 agent
 
 面向各家 coding agent 的版本协作插件：多个工作目录接到同一个 aigit 中心，
-改完文件自动记版本，发现冲突及时告诉正在改的 agent，到明确边界时排队原子落地。
+改完文件自动记版本，发现冲突及时告诉正在改的 agent，到落地时机就排队原子落地。
 
 一个和宿主无关的核心程序，配四家很薄的宿主插件包（包名与 `displayName`
 均为 `aigit-agent`，市场名均为 `aigit`）。核心只经命令和 JSON 与 `aigit` 来往，
@@ -12,7 +12,7 @@
 | 篇 | 讲什么 |
 |---|---|
 | [hooks.md](hooks.md) | 接进宿主、hook 时刻表、热路径开销、`aigit agent tell` 与读记录 |
-| [landing.md](landing.md) | 落地边界、验证过的版本、按内核现状算落地结果、冲突与主干并入 |
+| [landing.md](landing.md) | 落地原则与六个时机、同一版本不重交、成功不出声与退回只在边界说、冲突与主干并入 |
 | [holds.md](holds.md) | 目录占位（`hold`）规则与回合结束统一决策表 |
 | [delivery.md](delivery.md) | 不插话原则、唯一队列 `inbox.notes`、`Note::finished()` 与动态警报 |
 | [premise.md](premise.md) | 话看的是哪一版：`--version`、`--main`、`--checking` 与前提判断 |

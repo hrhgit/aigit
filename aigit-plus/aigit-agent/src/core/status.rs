@@ -281,6 +281,14 @@ fn dir_json(
         .filter(|e| e.kind == "land" && e.is_active())
         .map(|e| vec![json!({"entry": e.entry, "version": e.version, "state": e.state})])
         .unwrap_or_default();
+    let rejected = view.and_then(outcome::active_rejection).map(|e| {
+        json!({
+            "entry": e.entry,
+            "version": e.version,
+            "reason": outcome::why_entry(e),
+            "infra": e.is_infra(),
+        })
+    });
     let woken = s
         .session
         .woken
@@ -307,6 +315,7 @@ fn dir_json(
         "blocked": s.repo.blocked,
         "main_conflict": conflict,
         "landing": landing,
+        "rejected": rejected,
         "recovered": s.recovered,
         "read": read,
         "read_error": read_error,
@@ -337,6 +346,11 @@ pub fn text(value: &Value) -> String {
         }
         for alarm in dir["alarms"].as_array().into_iter().flatten() {
             lines.push(format!("  警报：{}", alarm["text"].as_str().unwrap_or("")));
+        }
+        if let Some(rej) = dir["rejected"].as_object() {
+            let entry = rej.get("entry").and_then(Value::as_i64).unwrap_or(0);
+            let reason = rej.get("reason").and_then(Value::as_str).unwrap_or("");
+            lines.push(format!("  最近落地被退回（#{entry}）：{reason}"));
         }
         if dir["woken"]["ok"] == false {
             let why = dir["woken"]["why"].as_str().unwrap_or("");

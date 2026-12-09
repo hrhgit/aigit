@@ -313,7 +313,7 @@ pub(super) fn seen(
         if event.session.is_none() || event.session == state.session.id {
             hold::drain_all(state, place, at);
             state.close_session();
-            state.landing.check_starts.clear();
+            state.landing.reset_session();
         }
         return Ok(());
     }
@@ -404,6 +404,10 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     } else {
         hold::on_before_model(&mut locked.state, &call.place, &agent, at);
     }
+    locked
+        .state
+        .landing
+        .bump_step(&agent, call.event.moment == Moment::BeforeModel);
     if call.event.moment == Moment::TurnStart
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
     {

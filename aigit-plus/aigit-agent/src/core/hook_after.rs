@@ -34,7 +34,12 @@ fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
         || state.inbox.stirred.is_some()
 }
 
-fn need_seen_for_after_tool(state: &DirState, reads: &[String], step: &record::Step) -> bool {
+fn need_seen_for_after_tool(
+    call: &Call,
+    state: &DirState,
+    reads: &[String],
+    step: &record::Step,
+) -> bool {
     !reads.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
@@ -42,6 +47,10 @@ fn need_seen_for_after_tool(state: &DirState, reads: &[String], step: &record::S
             .snapshot
             .as_ref()
             .is_some_and(|s| needs_seen_for_refresh(state, s))
+        || (!step.touched
+            && !state.landing.batch.is_empty()
+            && state.landing.idle_steps.saturating_add(1)
+                >= Config::load_for(&call.place).idle_steps)
 }
 
 /// After a tool: update holds before any landing `enqueue` (M-02), record the
@@ -76,7 +85,7 @@ pub(super) fn after_tool(
         .filter_map(|p| call.place.relative(p))
         .collect();
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
-    if need_seen_for_after_tool(&locked.state, &reads, &step) {
+    if need_seen_for_after_tool(call, &locked.state, &reads, &step) {
         locked.ensure_seen_loaded()?;
     }
     note_looks(call, &mut locked.state, &agent, tool);
@@ -88,13 +97,12 @@ pub(super) fn after_tool(
         .snapshot
         .as_ref()
         .and_then(|snap| record::head_of(&call.place, snap));
-    let (snap, fast_head) =
+    let (mut snap, fast_head) =
         resolve_after_tool_snapshot(call, state, &agent, &step, &reads, head.as_deref());
-    let cur_head = head
-        .as_deref()
-        .or_else(|| snap.as_ref().and_then(|s| s.head.as_deref()))
-        .or(fast_head.as_deref());
-    maybe_land_after_tool(
+    let observed_head = head
+        .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
+        .or_else(|| fast_head.clone());
+    let boundary_files = maybe_land_after_tool(
         call,
         state,
         &actor,
@@ -102,11 +110,10 @@ pub(super) fn after_tool(
         tool,
         &step,
         prev_agent_head.as_deref(),
-        cur_head,
-        &snap,
+        observed_head.as_deref(),
+        &mut snap,
         || Config::load_for(&call.place),
     );
-    let observed_head = cur_head.map(str::to_string);
     if let Some(snap) = &snap {
         record::observe(
             state,
@@ -121,17 +128,14 @@ pub(super) fn after_tool(
     let final_head = state.repo.head.clone().or(observed_head);
     record_agent_head(state, &agent, final_head.as_deref());
 
-    for warn in main_warnings {
-        state.queue_unattached_note(&agent, warn.clone());
-    }
-    let reply = deliver::say_read(
+    let reply = deliver_after_tool(
+        call,
         state,
-        call.host,
-        call.event,
         &agent,
         &step.files,
+        &boundary_files,
         &reads,
-        || Config::load_for(&call.place).wait,
+        main_warnings,
     );
     record_seen(
         call,
@@ -144,6 +148,34 @@ pub(super) fn after_tool(
     );
     state.set_last_files(&agent, step.files);
     Ok(reply)
+}
+
+fn deliver_after_tool(
+    call: &Call,
+    state: &mut DirState,
+    agent: &str,
+    step_files: &[String],
+    boundary_files: &[String],
+    reads: &[String],
+    main_warnings: &[String],
+) -> Reply {
+    for warn in main_warnings {
+        state.queue_unattached_note(agent, warn.clone());
+    }
+    let combined: Vec<String>;
+    let changed = if boundary_files.is_empty() {
+        step_files
+    } else {
+        combined = step_files
+            .iter()
+            .chain(boundary_files.iter())
+            .cloned()
+            .collect();
+        combined.as_slice()
+    };
+    deliver::say_read(state, call.host, call.event, agent, changed, reads, || {
+        Config::load_for(&call.place).wait
+    })
 }
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD

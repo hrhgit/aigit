@@ -262,6 +262,11 @@ fn codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
         "stop_hook_active": false
     });
     assert!(scene.host_hook("codex", "Stop", &stop).status.success());
+    // Stop landed the earlier edit and marked idle; a new unlanded version published
+    // while idle must raise the computed `unlanded` alarm.
+    scene.write("a", "f.txt", "codex unlanded while idle\n");
+    let pub_out = scene.aigit(&dir_a, &["publish"]);
+    assert_eq!(pub_out["ok"], true, "{pub_out}");
 
     let st = scene.agent_status("a");
     assert!(

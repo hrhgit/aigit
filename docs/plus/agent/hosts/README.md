@@ -33,6 +33,9 @@
 | agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且无 `error` | `fullyIdle == false` | 非空 `error` 或非 `NO_TOOL_CALL` 原因 | 原因或 `fullyIdle` 缺失且无未完成证据 |
 | dsh | `stop_reason == "completed"`、`active_jobs == 0`、`active_subagents == 0` 且无 `error` | `has_background_work == true` 或任一活动计数 > 0 | 已知非完成原因、`aborted: true` 或非空 `error` | 原因或任一活动计数缺失且无未完成证据 |
 
+以上四档只决定三件事：保留还是释放占位、标不标闲着、能不能续行；无论处于哪一档、
+是否有后台在跑，`Lead` 回合结束一律落当前版本（见 [../landing.md](../landing.md)）。
+
 ## 时刻与回话能力
 
 `N` = `Reply::Nothing`，`C` = `Reply::Context`，`K` = `Reply::Continue`。
@@ -88,8 +91,8 @@
 
 ## 已知边界与局限
 
-- **`Unverified` 不无条件落地**：只在 `checked_version` 通过且无确认后台占位时落地，
-  其余靠显式 `git commit`（见 [../landing.md](../landing.md)）。
+- **`Unverified` 只影响空闲确认与后台占位释放**：回合结束照常落当前版本
+  （见 [../landing.md](../landing.md)），但不会在未确认时释放已有后台占位，也不给不查空闲的宿主触发外部叫醒。
 - **部分工具 `ok` 保留未知**：Codex 纯文本 `PostToolUse`、旧版 `agy` 缺 `result`、
   dsh 持久 shell 与交互 PTY 无法稳定判定退出码时均填 `None`。
 - **dsh `session/disposed` 与 PTC**：`session/disposed` 可能伴随回滚/移除，仅作观察；

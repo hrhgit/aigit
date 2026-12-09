@@ -1,0 +1,134 @@
+//! Plugin-local landing tracking state (`LandingTrack`): batch & idle-step
+//! counters for Signals 4/5, model-step separation for parallel multi-file
+//! writes, verification-start snapshots, and turn-end env-fault report cursor.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Maximum in-flight foreground shell tool snapshots tracked in `check_starts`.
+const MAX_CHECK_STARTS: usize = 64;
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Plugin-local landing state (no kernel queue/outcome mirrors; outcomes are
+/// computed from the kernel's `LandingView` via `outcome::settle`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LandingTrack {
+    /// Files written since landing was last asked for (Signals 4 and 5).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub batch: Vec<String>,
+    /// Monotonic counter incremented on each main-agent `BeforeModel` (and on
+    /// `TurnStart` once `has_before_model` is observed so turns never share a step).
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub model_step: u64,
+    /// Per-subagent model-step counters (isolated from main agent).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub subagent_steps: BTreeMap<String, u64>,
+    /// `model_step` (for `batch_agent`) when `batch` last received a non-test write.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub batch_step: u64,
+    /// Agent that made the last non-test write into `batch` (`""` = main agent).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub batch_agent: String,
+    /// Whether this session has seen any `BeforeModel` boundary.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_before_model: bool,
+    /// Steps in a row that touched none of `batch` (Signal 5).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub idle_steps: u32,
+    /// Version that passed a foreground verification command whose version was
+    /// unchanged from `BeforeTool` to `AfterTool`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_version: Option<String>,
+    /// Snapshot of `repo.version` captured when a foreground shell tool entered
+    /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub check_starts: BTreeMap<String, String>,
+    /// Queue entry id of the latest environment fault already reported on stderr
+    /// at a boundary (so each env-fault entry prints once).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_env_entry: Option<i64>,
+}
+
+impl LandingTrack {
+    /// Current model step counter for `agent` (`""` = main agent).
+    pub fn step_of(&self, agent: &str) -> u64 {
+        if agent.is_empty() {
+            self.model_step
+        } else {
+            self.subagent_steps.get(agent).copied().unwrap_or(0)
+        }
+    }
+
+    /// Increment the model step counter for `agent` on `BeforeModel` (and on
+    /// `TurnStart` only when this host emits `BeforeModel`, so hosts without
+    /// `BeforeModel` keep `model_step == 0` and never suppress Signal 4 across
+    /// an entire turn).
+    pub fn bump_step(&mut self, agent: &str, is_before_model: bool) {
+        if is_before_model {
+            self.has_before_model = true;
+        } else if !self.has_before_model {
+            return;
+        }
+        if agent.is_empty() {
+            self.model_step = self.model_step.saturating_add(1);
+        } else {
+            let entry = self.subagent_steps.entry(agent.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    /// Whether `agent` is still inside the same `BeforeModel` step that last
+    /// wrote a non-test file into `batch`.
+    pub fn same_model_step(&self, agent: &str) -> bool {
+        let cur = self.step_of(agent);
+        cur > 0 && cur == self.batch_step && self.batch_agent == agent
+    }
+
+    /// Record that `agent` made a non-test write into `batch` at its current step.
+    pub fn record_batch_step(&mut self, agent: &str) {
+        self.batch_step = self.step_of(agent);
+        self.batch_agent.clear();
+        self.batch_agent.push_str(agent);
+    }
+
+    /// Clear batched files and step metadata after enqueueing or settling.
+    pub fn clear_batch(&mut self) {
+        self.batch.clear();
+        self.batch_step = 0;
+        self.batch_agent.clear();
+    }
+
+    /// Reset session-scoped model-step tracking on session switch / end.
+    pub fn reset_session(&mut self) {
+        self.subagent_steps.clear();
+        self.has_before_model = false;
+        self.model_step = 0;
+        self.batch_step = 0;
+        self.batch_agent.clear();
+        self.check_starts.clear();
+    }
+
+    /// Record `version` as the starting snapshot for foreground tool `key`.
+    pub fn record_check_start(&mut self, key: String, version: String) {
+        if !self.check_starts.contains_key(&key)
+            && self.check_starts.len() >= MAX_CHECK_STARTS
+            && let Some(first) = self.check_starts.keys().next().cloned()
+        {
+            self.check_starts.remove(&first);
+        }
+        self.check_starts.insert(key, version);
+    }
+
+    /// Take and remove the starting version snapshot for foreground tool `key`.
+    pub fn take_check_start(&mut self, key: &str) -> Option<String> {
+        self.check_starts.remove(key)
+    }
+}

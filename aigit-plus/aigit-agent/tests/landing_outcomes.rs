@@ -26,6 +26,20 @@ fn has_key_prefix(st: &Value, prefix: &str) -> bool {
         .any(|w| w["key"].as_str().is_some_and(|k| k.starts_with(prefix)))
 }
 
+fn kept_land_failed(scene: &Scene, dir: &str) -> Value {
+    scene.state(dir)["inbox"]["words"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| {
+            w["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("land-failed:"))
+        })
+        .expect("kept land-failed note in state")
+        .clone()
+}
+
 /// Once a newer version lands on agy, stale `land-failed:<entry>` clears before
 /// `PreInvocation`; reverting to main (`same_as_main`) also clears it.
 #[test]
@@ -94,11 +108,19 @@ fn stale_rejection_clears_after_newer_version_lands_or_reverts_to_main() {
     let _ = scene2.aigit(&scene2.dir("a"), &["land", "--no-wait"]);
     scene2.settle();
     scene2.prompt("a", "s1");
-    assert!(has_key_prefix(&scene2.agent_status("a"), "land-failed:"));
+    assert!(
+        scene2.agent_status("a")["rejected"].is_object(),
+        "precondition: active rejection must show in status"
+    );
+    assert!(
+        !has_key_prefix(&scene2.agent_status("a"), "land-failed:"),
+        "mid-turn prompt must not hang land-failed"
+    );
 
     scene2.edit("a", "s1", "src/lib.rs", "pub fn x() {}\n");
     assert!(scene2.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene2.agent_status("a")["held"], json!([]));
+    assert!(scene2.agent_status("a")["rejected"].is_null());
 }
 
 /// Newer landed + pending queue entries supersede and clear stale `land-failed`.
@@ -120,7 +142,7 @@ fn stale_rejection_clears_when_superseded_by_newer_landed_and_pending_entry() {
     let _ = scene3.aigit(&a3, &["land", "--no-wait"]);
     scene3.settle();
     scene3.prompt("a", "s1");
-    assert!(has_key_prefix(&scene3.agent_status("a"), "land-failed:"));
+    assert!(scene3.agent_status("a")["rejected"].is_object());
 
     scene3.write("a", "src/lib.rs", "pub fn x() {\n    2;\n}\n");
     let _ = scene3.aigit(&a3, &["land"]);
@@ -130,7 +152,12 @@ fn stale_rejection_clears_when_superseded_by_newer_landed_and_pending_entry() {
     scene3.settle();
 
     scene3.prompt("a", "s1");
-    assert!(!has_key_prefix(&scene3.agent_status("a"), "land-failed:"));
+    assert!(
+        scene3.agent_status("a")["rejected"].is_null()
+            && !has_key_prefix(&scene3.agent_status("a"), "land-failed:"),
+        "#112: newer pending/landed entry must clear stale rejection: {}",
+        scene3.agent_status("a")
+    );
 }
 
 /// `detail.paths` narrows `land-failed:<entry>` to the blamed files only.
@@ -160,17 +187,9 @@ fn rejected_detail_paths_narrow_land_failed_to_blamed_files() {
     let _ = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
     scene.settle();
     scene.prompt("a", "sa");
-
-    let held = scene.agent_status("a")["held"].clone();
-    assert_eq!(
-        held[0]["paths"],
-        json!(["g.txt"]),
-        "detail.paths must narrow land-failed to blamed g.txt only: {held}"
-    );
-    assert_eq!(
-        held[0]["owner"], "sub-g",
-        "blamed g.txt must attribute ownership to sub-g, not main who edited f.txt: {held}"
-    );
+    // Mid-turn prompt stays silent; sub-g's SubagentStop boundary narrows land-failed
+    // to blamed g.txt (owned by sub-g) and hands it over to sub-g.
+    assert!(!has_key_prefix(&scene.agent_status("a"), "land-failed:"));
     let mut sub_stop = base(&scene.dir("a"), "sa", "SubagentStop");
     sub_stop["stop_hook_active"] = json!(false);
     sub_stop["background_tasks"] = json!([]);
@@ -179,6 +198,16 @@ fn rejected_detail_paths_narrow_land_failed_to_blamed_files() {
     assert!(
         on_sub.contains("g.txt needs fix"),
         "sub-g turn end must receive blamed g.txt rejection: {on_sub:?}"
+    );
+    let lf = kept_land_failed(&scene, "a");
+    assert_eq!(
+        lf["paths"],
+        json!(["g.txt"]),
+        "detail.paths must narrow land-failed to blamed g.txt only: {lf}"
+    );
+    assert_eq!(
+        lf["owner"], "sub-g",
+        "blamed g.txt must attribute ownership to sub-g, not main who edited f.txt: {lf}"
     );
 }
 
@@ -272,8 +301,16 @@ fn v1_landed_does_not_erase_v2_rejection() {
 
     let st = scene.agent_status("a");
     assert!(
-        has_key_prefix(&st, "land-failed:"),
-        "#03-1: v2 rejection must remain held even with v1 landed: {st}"
+        st["rejected"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("v2 rejected"),
+        "#03-1: v2 rejection must remain visible in status even with v1 landed: {st}"
+    );
+    let stop = scene.stop("a", "s1", Some(0), false);
+    assert!(
+        Scene::said(&stop).contains("v2 rejected"),
+        "#03-1: boundary must still deliver v2 rejection even with v1 landed: {stop}"
     );
 }
 
@@ -299,14 +336,17 @@ fn change_switch_closes_old_change_first_and_keeps_new_rejection() {
     let _ = scene.aigit(&a, &["land", "--no-wait"]);
     scene.settle();
 
-    // Next hook observes change switch C1 -> C2: must NOT wipe out C2's rejection!
+    // Next hook observes change switch C1 -> C2: keeps C2 rejection visible in status
+    // without hanging mid-turn, then TurnEnd hangs and delivers it.
     scene.prompt("a", "s1");
     let st = scene.agent_status("a");
     assert!(
-        has_key_prefix(&st, "land-failed:"),
+        st["rejected"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("c2 rejected"),
         "#03-2: change switch C1->C2 must keep C2 rejection: {st}"
     );
-    // While v1 is still latest, turn end hands over C2's rejection.
     let said = Scene::said(&scene.stop("a", "s1", Some(0), false));
     assert!(said.contains("c2 rejected"), "{said}");
 }
@@ -373,32 +413,43 @@ fn rejection_on_old_main_allows_re_enqueue_after_main_advances() {
     );
 }
 
-/// #03-5: when `detail.paths` is absent, hook refresh and `on-event` attach the failure
-/// to the exact same `version_files` set (the files changed by the rejected version).
+/// #03-5: when `detail.paths` is absent, TurnEnd boundary with `on-event` installed
+/// and without `on-event` attach the failure to the exact same `version_files` set.
 #[test]
 fn hook_refresh_and_on_event_agree_on_fallback_version_files() {
     let scene = Scene::new("c03-5-paths", &["a", "b"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.pre_land("echo 'plain denial without paths' >&2; exit 1");
 
-    // Dir `a`: learns via `on-event`.
+    // Dir `a`: `on-event` runs mid-turn (silent), then TurnEnd hangs with `version_files`.
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn a() {}\n");
     let _ = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
     scene.settle();
     run_plugins(&scene);
+    assert!(
+        scene.agent_status("a")["held"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        Scene::said(&scene.stop("a", "sa", Some(0), false)).contains("plain denial without paths")
+    );
 
-    // Dir `b`: learns via hook refresh (`prompt`) without relying on `on-event`.
+    // Dir `b`: no `on-event`, TurnEnd hangs with `version_files`.
     scene.agent(&scene.repo, &["uninstall", "--json"]);
     scene.session_start("b", "sb");
     scene.edit("b", "sb", "src/lib.rs", "pub fn b() {}\n");
     scene.read("b", "sb");
     let _ = scene.aigit(&scene.dir("b"), &["land", "--no-wait"]);
     scene.settle();
-    scene.prompt("b", "sb");
+    assert!(
+        Scene::said(&scene.stop("b", "sb", Some(0), false)).contains("plain denial without paths")
+    );
 
-    let paths_a = scene.agent_status("a")["held"][0]["paths"].clone();
-    let paths_b = scene.agent_status("b")["held"][0]["paths"].clone();
+    let paths_a = kept_land_failed(&scene, "a")["paths"].clone();
+    let paths_b = kept_land_failed(&scene, "b")["paths"].clone();
     assert_eq!(paths_a, json!(["src/lib.rs"]));
     assert_eq!(paths_a, paths_b);
 }
@@ -497,8 +548,8 @@ fn stale_rejection_clears_when_newer_version_is_published() {
     scene.settle();
     scene.prompt("a", "s1");
     assert!(
-        has_key_prefix(&scene.agent_status("a"), "land-failed:"),
-        "v1 rejection must show while v1 is still the latest version"
+        scene.agent_status("a")["rejected"].is_object(),
+        "v1 rejection must show in status while v1 is still the latest version"
     );
 
     // Fix src/lib.rs -> hook publishes v2: old v1 rejection must NOT be injected
@@ -509,25 +560,27 @@ fn stale_rejection_clears_when_newer_version_is_published() {
         "fixing and publishing v2 must not deliver stale v1 rejection: {fix_reply}"
     );
     assert!(
-        !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
+        scene.agent_status("a")["rejected"].is_null()
+            && !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
         "status must clear stale v1 rejection once v2 is published: {}",
         scene.agent_status("a")
     );
 
     // Part 2 ([7714] style): v3 is rejected, then an external `aigit publish` records v4
-    // without running any hook -> `aigit-agent status` (including plugin fast mode) drops it.
+    // without running any hook -> `aigit-agent status` drops it.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { /* BADFMT */ }\n");
     scene.read("a", "s1");
     let _ = scene.aigit(&a, &["land", "--no-wait"]);
     scene.settle();
     scene.prompt("a", "s1");
-    assert!(has_key_prefix(&scene.agent_status("a"), "land-failed:"));
+    assert!(scene.agent_status("a")["rejected"].is_object());
 
     scene.write("a", "src/lib.rs", "pub fn x() {\n    2;\n}\n");
     let pub_out = scene.aigit(&a, &["publish"]);
     assert_eq!(pub_out["ok"], true, "{pub_out}");
     assert!(
-        !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
+        scene.agent_status("a")["rejected"].is_null()
+            && !has_key_prefix(&scene.agent_status("a"), "land-failed:"),
         "external publish of v4 must hide stale v3 rejection in status: {}",
         scene.agent_status("a")
     );

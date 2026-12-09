@@ -23,6 +23,7 @@ use super::snapshot::LandingView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use super::landing_state::LandingTrack;
 pub use super::prune::prune_missing;
 pub use super::store::{
     Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light,
@@ -45,7 +46,7 @@ pub struct DirState {
     pub session: Session,
     /// Observed repository, change, version, conflict, and catch-up tracking.
     pub repo: RepoTrack,
-    /// Verified version tracking, check-start snapshots, and turn-end env report cursor.
+    /// Landing batch, signal counters, check-start snapshots, and env report cursor.
     pub landing: LandingTrack,
     /// Pending notes, alarms, event cursor, and wake coordination.
     pub inbox: Inbox,
@@ -415,47 +416,6 @@ pub struct RepoTrack {
     pub recorded: Option<String>,
 }
 
-/// Maximum in-flight foreground shell tool snapshots tracked in `check_starts`.
-const MAX_CHECK_STARTS: usize = 64;
-
-/// Plugin-local landing state (no kernel queue/outcome mirrors; outcomes are
-/// computed from the kernel's `LandingView` via `outcome::settle`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LandingTrack {
-    /// Version that passed a foreground verification command whose version was
-    /// unchanged from `BeforeTool` to `AfterTool` (lands at `TurnEnd` when
-    /// turn disposition is `Unverified`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_version: Option<String>,
-    /// Snapshot of `repo.version` captured when a foreground shell tool entered
-    /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub check_starts: BTreeMap<String, String>,
-    /// Queue entry id of the latest environment fault already reported on stderr
-    /// at turn end (so each env-fault entry prints once).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reported_env_entry: Option<i64>,
-}
-
-impl LandingTrack {
-    /// Record `version` as the starting snapshot for foreground tool `key`.
-    pub fn record_check_start(&mut self, key: String, version: String) {
-        if !self.check_starts.contains_key(&key)
-            && self.check_starts.len() >= MAX_CHECK_STARTS
-            && let Some(first) = self.check_starts.keys().next().cloned()
-        {
-            self.check_starts.remove(&first);
-        }
-        self.check_starts.insert(key, version);
-    }
-
-    /// Take and remove the starting version snapshot for foreground tool `key`.
-    pub fn take_check_start(&mut self, key: &str) -> Option<String> {
-        self.check_starts.remove(key)
-    }
-}
-
 /// Pending notes, event cursor, and wake coordination.
 /// Alarms are never persisted here; all alarms are computed dynamically in `alarms::compute`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -550,6 +510,8 @@ impl DirState {
         self.repo.version_tree = None;
         self.repo.version_base = None;
         self.repo.main_conflict = None;
+        self.landing.clear_batch();
+        self.landing.idle_steps = 0;
         self.landing.checked_version = None;
         self.landing.check_starts.clear();
         self.landing.reported_env_entry = None;
@@ -573,7 +535,7 @@ impl DirState {
             self.end_subagents();
         }
         self.session.reset_for(new_id);
-        self.landing.check_starts.clear();
+        self.landing.reset_session();
         self.withdraw(CORE, alarms::WAKE_FAILED);
         for w in self
             .inbox

@@ -73,7 +73,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 | `aigit-agent.wake` | `true` | 空闲时是否从外面叫醒（见 [wake.md](wake.md)） |
 | `aigit-agent.backgroundHold` | 7200 秒 | 后台占位上限（上限 86400，`0` 表示立即放掉并不再占） |
 | `aigit-agent.foregroundHold` | 600 秒 | 前台占位上限（上限 7200，`0` 表示立即放掉并关闭） |
-| `aigit-agent.idleSteps` | 已弃用 | 保留容忍不报错，不再使用 |
+| `aigit-agent.idleSteps` | 10 | 信号 5：连续多少步工具调用未触碰写过的文件即落当前版本（正整数） |
 
 ## `aigit agent status`、`install`、`uninstall`
 
@@ -82,6 +82,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁
     `hold` 区分；字段名保持 `"held"` 不改）。
+  - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
+    直接展示最新版本的当前退回（含尚未到边界挂入 `held` 的中途退回）；文字模式同样输出。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
     统一按目录分组显示）；仓库级 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。

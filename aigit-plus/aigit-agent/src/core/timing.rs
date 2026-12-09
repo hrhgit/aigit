@@ -23,6 +23,8 @@ pub enum Landing {
     Blocked,
     /// Nothing to land, or this version is already queued/landed or rejected on this main.
     Nothing,
+    /// Version tree already matches main: nothing to land and prior failures cleared.
+    SameAsMain,
     /// Asked; the entry's number.
     Asked(i64),
 }
@@ -71,9 +73,11 @@ pub fn land(
         return Landing::Nothing;
     }
     if same_as_main(state, place, snap, version) {
+        state.landing.clear_batch();
+        state.landing.idle_steps = 0;
         state.landing.checked_version = None;
         outcome::clear_landing_failures(state);
-        return Landing::Nothing;
+        return Landing::SameAsMain;
     }
     let mut req =
         json!({"op": "enqueue", "change": change, "version": version, "message": message});

@@ -12,13 +12,14 @@ use super::deliver::{hand_over, refresh};
 use super::hold;
 use super::hook::{Call, confirm_wait, land_now, may_land, record_agent_head};
 use super::note::{MAIN, mains};
+use super::outcome::{self, SettleAt};
 use super::premise::Wait;
 use super::record;
 use super::run::now;
-use super::snapshot::Snapshot;
+use super::snapshot::{LandingView, Snapshot};
 use super::state::{DirState, IdleState, Locked};
 use super::timing::Landing;
-use super::turn_wait::{wait_confirmed, wait_for_landing};
+use super::turn_wait::{settle_boundary, wait_confirmed, wait_for_landing};
 use crate::contract::{Reply, TurnDisposition, TurnEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,17 +46,6 @@ enum HoldAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LandAction {
-    None,
-    /// Publish only and emit the background-running notice when a version exists.
-    DeferBackground,
-    /// Land unconditionally (`TurnDisposition::Complete`).
-    TurnEnd,
-    /// Land only if the current version equals `checked_version` (`TurnDisposition::Unverified`).
-    CheckedOnly,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdleMark {
     Busy,
     Idle { confirmed: bool },
@@ -64,7 +54,7 @@ enum IdleMark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TurnPlan {
     holds: HoldAction,
-    land: LandAction,
+    land: bool,
     can_continue: bool,
     idle: IdleMark,
 }
@@ -75,7 +65,9 @@ impl TurnPlan {
     }
 }
 
-/// Single pure turn-end decision table for both `Lead` and `Helper`.
+/// Single pure turn-end decision table for both `Lead` and `Helper`:
+/// every `Lead` turn end lands regardless of settled/background/failed status,
+/// while host facts still govern holds, idle state, and continuation.
 fn decide_turn(input: TurnInput) -> TurnPlan {
     let holds = match input.host_bg {
         Some(true) => HoldAction::ConfirmBackground,
@@ -83,45 +75,21 @@ fn decide_turn(input: TurnInput) -> TurnPlan {
         None => HoldAction::ReleaseSubtreeNonConfirmedBg,
     };
     let bg_running = TurnPlan::bg_running(input);
-    if !input.is_lead {
-        return TurnPlan {
-            holds,
-            land: LandAction::None,
-            can_continue: input.disposition != TurnDisposition::Failed && !bg_running,
-            idle: IdleMark::Busy,
-        };
-    }
-    match input.disposition {
-        TurnDisposition::Failed => TurnPlan {
-            holds,
-            land: LandAction::None,
-            can_continue: false,
-            idle: IdleMark::Busy,
-        },
-        TurnDisposition::WaitingBackground => TurnPlan {
-            holds,
-            land: LandAction::DeferBackground,
-            can_continue: false,
-            idle: IdleMark::Busy,
-        },
-        TurnDisposition::Complete => TurnPlan {
-            holds,
-            land: LandAction::TurnEnd,
-            can_continue: true,
-            idle: IdleMark::Idle { confirmed: true },
-        },
-        TurnDisposition::Unverified if bg_running => TurnPlan {
-            holds,
-            land: LandAction::DeferBackground,
-            can_continue: false,
-            idle: IdleMark::Busy,
-        },
-        TurnDisposition::Unverified => TurnPlan {
-            holds,
-            land: LandAction::CheckedOnly,
-            can_continue: true,
-            idle: IdleMark::Idle { confirmed: false },
-        },
+    let can_continue = input.disposition != TurnDisposition::Failed
+        && input.disposition != TurnDisposition::WaitingBackground
+        && !bg_running;
+    let idle = if !input.is_lead || !can_continue {
+        IdleMark::Busy
+    } else {
+        IdleMark::Idle {
+            confirmed: input.disposition == TurnDisposition::Complete,
+        }
+    };
+    TurnPlan {
+        holds,
+        land: input.is_lead,
+        can_continue,
+        idle,
     }
 }
 
@@ -200,6 +168,7 @@ fn finish_helper(
     let bg_running = TurnPlan::bg_running(input);
     let reply = if call.event.is_subagent_end() && !bg_running {
         if plan.can_continue {
+            settle_helper_owned_rejection(call, &mut locked.state, agent);
             let wait = confirm_wait(call, &locked.state);
             let its_own = |owner: Option<&str>| owner == Some(agent);
             let reply = hand_over(&mut locked.state, call.host, call.event, its_own, wait);
@@ -224,6 +193,31 @@ fn finish_helper(
     reply
 }
 
+/// At a shared-dir subagent's own turn-end boundary, hang an active rejection
+/// only when this subagent owns the blamed files (so main's mid-turn rejections
+/// are never prematurely hung during a helper's exit).
+fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str) {
+    if state.repo.change.is_none() {
+        return;
+    }
+    let Ok(raw) = call.aigit.status() else {
+        return;
+    };
+    let view = Snapshot::from(&raw).landing_view();
+    let Some(entry) = outcome::active_rejection(&view) else {
+        return;
+    };
+    if entry.is_infra() {
+        return;
+    }
+    let Some(files) = outcome::prefetch_failure_files(&call.place, &view) else {
+        return;
+    };
+    if state.owner_of(&files).as_deref() == Some(agent) {
+        outcome::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_lead<'a>(
     call: &Call,
@@ -236,13 +230,14 @@ fn finish_lead<'a>(
 ) -> Reply {
     let continued = call.event.turn_end.as_ref().is_some_and(|t| t.continued);
     let sub_ending = is_subagent && call.event.is_subagent_end();
-    if plan.land == LandAction::TurnEnd {
+    let confirmed_idle = matches!(plan.idle, IdleMark::Idle { confirmed: true });
+    if confirmed_idle {
         locked.state.landing.check_starts.clear();
     }
 
     let snap_session = locked.state.session.id.clone();
     let snap_seq = locked.state.session.hook_seq;
-    let (asked, publish_ok) =
+    let (asked, settle_view, publish_ok) =
         publish_and_land_at_turn_end(call, &mut locked.state, actor, actor_id, plan);
 
     if let Some(entry) = asked {
@@ -257,9 +252,11 @@ fn finish_lead<'a>(
             Some(locked) => locked,
             None => return Reply::Nothing,
         };
+    } else if let Some(view) = settle_view {
+        settle_boundary(call, &mut locked.state, &view, true);
     }
 
-    if plan.land == LandAction::TurnEnd {
+    if confirmed_idle {
         if is_subagent {
             locked.state.forget_other_agents(actor_id);
         } else {
@@ -384,23 +381,22 @@ fn finalize_turn_state(
     }
 }
 
-/// Publish the directory at turn end and, when `plan` and `may_land` allow,
-/// request landing. Returns `(entry_to_wait, publish_ok)`; `entry_to_wait`
-/// includes any active landing request already in the kernel queue (e.g. from
-/// an external `aigit land`).
+/// Publish the directory at turn end and, when `plan.land` and `may_land` allow,
+/// request landing. Returns `(entry_to_wait, boundary_view_if_unwaited, publish_ok)`;
+/// `entry_to_wait` includes any active landing request already in the kernel queue.
 fn publish_and_land_at_turn_end(
     call: &Call,
     state: &mut DirState,
     actor: &ActorRole,
     actor_id: &str,
     plan: TurnPlan,
-) -> (Option<i64>, bool) {
+) -> (Option<i64>, Option<LandingView>, bool) {
     let out = match call.aigit.publish(&[]) {
         Ok(out) => out,
         Err(e) => {
             eprintln!("aigit-agent: 回合结束时没能记下版本：{e}");
             record_agent_head(state, actor_id, call.place.head_fast().as_deref());
-            return (None, false);
+            return (None, None, false);
         }
     };
     let snap = Snapshot::from(&out);
@@ -411,40 +407,29 @@ fn publish_and_land_at_turn_end(
         .filter(|e| e.kind == "land" && e.is_active())
         .map(|e| e.entry);
     let allowed = may_land(actor, call.event);
-    let version_checked = snap.version.is_some()
-        && state.landing.checked_version.as_deref() == snap.version.as_deref();
-
-    let asked = match plan.land {
-        LandAction::DeferBackground => {
-            if snap.version.is_some() {
-                eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
-            }
-            None
+    let (asked, same_as_main) = if plan.land && allowed && snap.version.is_some() {
+        match land_now(call, state, &snap) {
+            Landing::Asked(entry) => (Some(entry), false),
+            Landing::Nothing => (active_in_kernel, false),
+            Landing::SameAsMain => (None, true),
+            Landing::Blocked => (None, false),
         }
-        LandAction::TurnEnd if allowed && snap.version.is_some() => {
-            match land_now(call, state, &snap) {
-                Landing::Asked(entry) => Some(entry),
-                Landing::Nothing => active_in_kernel,
-                Landing::Blocked => None,
-            }
-        }
-        LandAction::CheckedOnly if allowed && version_checked => {
-            match land_now(call, state, &snap) {
-                Landing::Asked(entry) => Some(entry),
-                Landing::Nothing => active_in_kernel,
-                Landing::Blocked => None,
-            }
-        }
-        LandAction::CheckedOnly if plan.can_continue => active_in_kernel,
-        LandAction::TurnEnd if plan.can_continue => active_in_kernel,
-        _ => None,
+    } else if plan.can_continue {
+        (active_in_kernel, false)
+    } else {
+        (None, false)
+    };
+    let settle_view = if asked.is_none() && !same_as_main {
+        Some(snap.landing_view())
+    } else {
+        None
     };
 
     let head = record::head_of(&call.place, &snap);
     record::observe(state, &snap, head);
     let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
     record_agent_head(state, actor_id, final_head.as_deref());
-    (asked, true)
+    (asked, settle_view, true)
 }
 
 #[cfg(test)]
@@ -453,7 +438,7 @@ mod tests {
 
     #[test]
     fn decision_table_lead_dispositions_and_local_bg() {
-        // Host unknown (`None`) with confirmed local bg in subtree: defer landing and stay busy.
+        // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, still land, stay busy.
         let lead_bg = decide_turn(TurnInput {
             is_lead: true,
             disposition: TurnDisposition::Unverified,
@@ -464,13 +449,13 @@ mod tests {
             lead_bg,
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: LandAction::DeferBackground,
+                land: true,
                 can_continue: false,
                 idle: IdleMark::Busy,
             }
         );
 
-        // Lead Complete: land TurnEnd, release subtree, can continue, confirmed idle.
+        // Lead Complete: land, release subtree, can continue, confirmed idle.
         assert_eq!(
             decide_turn(TurnInput {
                 is_lead: true,
@@ -480,13 +465,13 @@ mod tests {
             }),
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeAll,
-                land: LandAction::TurnEnd,
+                land: true,
                 can_continue: true,
                 idle: IdleMark::Idle { confirmed: true },
             }
         );
 
-        // Lead Unverified without bg: CheckedOnly, unconfirmed idle.
+        // Lead Unverified without bg: still lands, unconfirmed idle.
         assert_eq!(
             decide_turn(TurnInput {
                 is_lead: true,
@@ -496,13 +481,13 @@ mod tests {
             }),
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: LandAction::CheckedOnly,
+                land: true,
                 can_continue: true,
                 idle: IdleMark::Idle { confirmed: false },
             }
         );
 
-        // Lead Failed: never lands, never continues, stays busy.
+        // Lead Failed: still lands, never continues, stays busy.
         assert_eq!(
             decide_turn(TurnInput {
                 is_lead: true,
@@ -512,7 +497,23 @@ mod tests {
             }),
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeAll,
-                land: LandAction::None,
+                land: true,
+                can_continue: false,
+                idle: IdleMark::Busy,
+            }
+        );
+
+        // Lead WaitingBackground: confirms bg holds, still lands, never continues, stays busy.
+        assert_eq!(
+            decide_turn(TurnInput {
+                is_lead: true,
+                disposition: TurnDisposition::WaitingBackground,
+                host_bg: Some(true),
+                subtree_bg: false,
+            }),
+            TurnPlan {
+                holds: HoldAction::ConfirmBackground,
+                land: true,
                 can_continue: false,
                 idle: IdleMark::Busy,
             }
@@ -549,7 +550,7 @@ mod tests {
             }),
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: LandAction::None,
+                land: false,
                 can_continue: false,
                 idle: IdleMark::Busy,
             }
@@ -565,7 +566,7 @@ mod tests {
             }),
             TurnPlan {
                 holds: HoldAction::ReleaseSubtreeAll,
-                land: LandAction::None,
+                land: false,
                 can_continue: true,
                 idle: IdleMark::Busy,
             }

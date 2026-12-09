@@ -77,12 +77,12 @@
 - 命令设 10 秒超时，通过 `aigit_plugin_kit::platform::run_with_timeout` 让子进程自成进程组
   （Unix 进程组 / Windows Job Object），超时时**整棵进程树一起杀掉**。
 - 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
-  因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒，
-  仅不以 `Stop` 无条件落地（需要 `checked_version` 通过或显式 `git commit`）。
+  回合结束照常落当前版本，且因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），
+  此时照常叫醒。
 
 ## 4. 已知局限
 
 - 插件 hook 装后默认 `untrusted`，需人工 `/hooks` 信任或 `--dangerously-bypass-hook-trust`。
-- 纯字符串 `PostToolUse` 导致 `tool.ok == None` 时，依赖 `git commit` 或明确空闲回合结束落地。
+- 纯字符串 `PostToolUse` 导致 `tool.ok == None` 时，无法触发“检查通过当场落”，仍照常在提交、信号 4/5 和回合结束落地。
 - `codex queue` 属实验命令且 TUI 轮询约有 5 秒延迟；桌面端与 VS Code 扩展未在本机 GUI 实测。
   完整前端支持见 [README.md](README.md)。

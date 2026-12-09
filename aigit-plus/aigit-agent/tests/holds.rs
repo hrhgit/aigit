@@ -96,8 +96,8 @@ fn foreground_post_tool_without_pre_tool_leaves_no_hold() {
 }
 
 #[test]
-fn turn_end_with_running_background_publishes_only_and_lands_on_next_turn() {
-    let scene = Scene::new("bg-no-land", &["a"]);
+fn turn_end_with_running_background_lands_silently_and_keeps_hold() {
+    let scene = Scene::new("bg-land-keep-hold", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
     background(&scene, "a", "sa", "cargo bench");
@@ -111,30 +111,23 @@ fn turn_end_with_running_background_publishes_only_and_lands_on_next_turn() {
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("后台命令还在跑，这一版先不落地"),
-        "expected notice on stderr, got: {err}"
+        !err.contains("后台命令还在跑"),
+        "background turn end must land silently without defer notice, got: {err}"
     );
-    let v = scene.version("a");
-    assert_eq!(
-        scene.git(&scene.repo, &["show", &format!("{v}:g.txt")]),
-        "wip during bench"
-    );
-    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
-    assert_eq!(scene.on_main("g.txt").unwrap(), "g\n");
-    assert!(held(&scene, "a"));
+    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
+    assert!(held(&scene, "a"), "background hold must remain active");
+    assert!(scene.agent_status("a")["idle"].is_null());
 
     let mut stop_done = base(&scene.dir("a"), "sa", "Stop");
     stop_done["stop_hook_active"] = json!(false);
     stop_done["background_tasks"] = json!([]);
     let out = scene.hook_raw(&stop_done);
     assert!(out.status.success(), "{out:?}");
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
-    assert_eq!(scene.on_main("g.txt").unwrap(), "wip during bench\n");
-    wait_for("let go after next turn lands", || !held(&scene, "a"));
+    wait_for("let go after settled turn end", || !held(&scene, "a"));
 }
 
 #[test]
-fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
+fn unsure_host_keeps_bg_hold_lands_and_hold_timeout_does_not_self_land() {
     let scene = Scene::new("bg-hold-fallback", &["a"]);
     scene.config("aigit-agent.backgroundHold", "2");
     scene.session_start("a", "sa");
@@ -146,20 +139,27 @@ fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
     stop_unknown["stop_hook_active"] = json!(false);
     let out = scene.hook_raw(&stop_unknown);
     assert!(out.status.success(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑，这一版先不落地"));
-    assert!(scene.queue().is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
     assert!(held(&scene, "a"));
 
+    // A later edit made while the hold counts down must NOT self-land on timeout alone.
+    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
+    let entries_before = scene.queue().len();
     wait_for("hold expires after limit", || !held(&scene, "a"));
-    assert!(scene.queue().is_empty(), "timeout must not land on its own");
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+    assert_eq!(
+        scene.queue().len(),
+        entries_before,
+        "timeout must not land on its own"
+    );
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
 
     let mut stop_settled = base(&scene.dir("a"), "sa", "Stop");
     stop_settled["stop_hook_active"] = json!(false);
     stop_settled["background_tasks"] = json!([]);
     let out = scene.hook_raw(&stop_settled);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 2; }\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
 }
 
 #[test]

@@ -41,7 +41,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
 }
 
 #[test]
-fn agy_background_turn_end_skips_landing_until_fully_idle() {
+fn agy_background_turn_end_lands_silently_keeps_hold_and_releases_when_idle() {
     let scene = Scene::new("bg-agy", &["a"]);
     let dir = scene.dir("a");
     scene.edit("a", "conv-1", "src/lib.rs", "pub fn x() { 9; }\n");
@@ -61,8 +61,10 @@ fn agy_background_turn_end_skips_landing_until_fully_idle() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({})
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑，这一版先不落地"));
-    assert!(scene.queue().is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
+    assert!(held(&scene, "a"));
+    assert!(scene.agent_status("a")["idle"].is_null());
 
     let stop_idle = json!({
         "hookEventName": "Stop",
@@ -76,7 +78,8 @@ fn agy_background_turn_end_skips_landing_until_fully_idle() {
     });
     let out = scene.host_hook("agy", "Stop", &stop_idle);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
+    assert!(!held(&scene, "a"));
+    assert!(scene.agent_status("a")["idle"].is_u64());
 }
 
 #[test]
@@ -121,10 +124,10 @@ fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
 }
 
 /// Replay 1 (`agentfix8-hooks.jsonl` L681–715): async `run_command` promotes on
-/// `PreInvocation`, blocks Signal 5 while `manage_task` reports RUNNING, and
-/// releases on `manage_task(kill)`.
+/// `PreInvocation`, keeps hold while `manage_task` reports RUNNING (without
+/// blocking Signal 5 landing), and releases on `manage_task(kill)`.
 #[test]
-fn replay_agentfix8_async_run_command_keeps_hold_and_blocks_signal5_until_cancelled() {
+fn replay_agentfix8_async_run_command_keeps_hold_until_cancelled() {
     let scene = Scene::new("s08-agentfix8", &["a"]);
     scene.config("aigit-agent.idleSteps", "5");
     let dir_a = scene.dir("a");
@@ -143,7 +146,10 @@ fn replay_agentfix8_async_run_command_keeps_hold_and_blocks_signal5_until_cancel
         }
         if *line == 709 {
             assert!(held(&scene, "a"));
-            assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+            assert!(
+                !scene.queue().is_empty(),
+                "background hold must not block Signal 5 landing"
+            );
         }
     }
     assert!(!held(&scene, "a"));
@@ -222,10 +228,12 @@ fn replay_webarch_schedule_and_async_run_command() {
     }
 }
 
-/// Replay 4 (`kiface-b-hooks.jsonl` L386–387): bg/fg `git commit` while bg runs
-/// defers landing and preserves branch commit subject.
+/// Replay 4 (`kiface-b-hooks.jsonl` L386–387): a still-running backgrounded
+/// command does not trigger commit landing, whereas a foreground clean
+/// `git commit` while another background hold is active lands immediately with
+/// its commit subject while keeping the background hold intact.
 #[test]
-fn replay_kiface_b_bg_commit_and_fg_commit_during_bg_defer_landing_preserving_subject() {
+fn replay_kiface_b_fg_commit_during_bg_lands_immediately_and_keeps_hold() {
     let scene = Scene::new("m09-kiface-b", &["a"]);
     let dir_a = scene.dir("a");
     let session = "f3f80789-8514-41ab-ab27-4252c8536932";
@@ -264,9 +272,8 @@ fn replay_kiface_b_bg_commit_and_fg_commit_during_bg_defer_landing_preserving_su
         session,
         "git commit -m 'feat: preserve subject after bg'",
     );
-    assert!(scene.queue().is_empty());
-
-    assert!(scene.stop("a", session, Some(0), false).is_null());
+    scene.settle();
+    assert!(held(&scene, "a"), "bg hold must stay active");
     assert_eq!(
         scene.on_main("g.txt").as_deref(),
         Some("fg commit during bg\n")

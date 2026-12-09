@@ -4,7 +4,7 @@
 
 use super::hook::Call;
 use super::note::Premise;
-use super::outcome;
+use super::outcome::{self, SettleAt};
 use super::premise::{Wait, premise_unconfirmed};
 use super::run::{MAIN_REF, now};
 use super::snapshot::{LandingView, QueueEntry, Snapshot};
@@ -61,8 +61,32 @@ fn view_after_wait(
         .map(|v| Snapshot::from(&v).landing_view())
 }
 
+/// Reconcile a landing view at an agent boundary (`TurnEnd` or clean commit tool
+/// call): hangs `land-failed:<entry>` / `land-env:<entry>`, and when `print_env`
+/// is true prints a one-time stderr notice per env-fault entry id and withdraws
+/// `land-env*`.
+pub(super) fn settle_boundary(
+    call: &Call,
+    state: &mut DirState,
+    view: &LandingView,
+    print_env: bool,
+) {
+    let settled = outcome::settle(state, &call.place, view, SettleAt::Boundary);
+    if print_env
+        && let Some(env_fault) = settled.env_fault
+        && state.landing.reported_env_entry != Some(env_fault.entry)
+    {
+        eprintln!(
+            "aigit-agent: 落地因环境故障被退回（{}），已记入警报，先放行回合结束",
+            env_fault.shown
+        );
+        state.landing.reported_env_entry = Some(env_fault.entry);
+        outcome::withdraw_land_env_notes(state);
+    }
+}
+
 /// Release the directory lock while waiting on landing `entry`; reconcile via
-/// `outcome::settle`, print an environment-fault notice on stderr at most once
+/// `settle_boundary`, print an environment-fault notice on stderr at most once
 /// per entry id when still fresh (preserving `land-env:<entry>` for a newer
 /// session when stale, S-12), and return `None` if superseded.
 pub(super) fn wait_for_landing(
@@ -85,18 +109,7 @@ pub(super) fn wait_for_landing(
     };
     let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
     if let Some(view) = view_after_wait(call, &locked.state, fresh, waited.as_ref()) {
-        let settled = outcome::settle(&mut locked.state, &call.place, &view);
-        if fresh
-            && let Some(env_fault) = settled.env_fault
-            && locked.state.landing.reported_env_entry != Some(env_fault.entry)
-        {
-            eprintln!(
-                "aigit-agent: 落地因环境故障被退回（{}），已记入警报，先放行回合结束",
-                env_fault.shown
-            );
-            locked.state.landing.reported_env_entry = Some(env_fault.entry);
-            outcome::withdraw_land_env_notes(&mut locked.state);
-        }
+        settle_boundary(call, &mut locked.state, &view, fresh);
     }
     main_after_landing(call, &mut locked.state);
     if fresh {

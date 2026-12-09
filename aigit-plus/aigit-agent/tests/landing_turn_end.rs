@@ -44,42 +44,43 @@ fn turn_end_lands_when_complete() {
 }
 
 #[test]
-fn turn_end_with_unverified_or_waiting_background_does_not_land() {
-    let scene = Scene::new("unsettled", &["a"]);
+fn turn_end_always_lands_even_when_unknown_or_bg_running() {
+    let scene = Scene::new("always-land-turn-end", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
-    // `background_tasks` missing and version unverified -> does not land.
+    // `background_tasks` missing -> still lands current version.
     assert!(scene.stop("a", "s1", None, false).is_null());
-    // Background work still running -> does not land.
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
+    // Background work still running -> still lands current version, keeps hold & stays busy.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 4; }\n");
     assert!(scene.stop("a", "s1", Some(1), false).is_null());
-    assert!(scene.queue().is_empty());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
+    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
+    assert!(held(&scene, "a"));
+    assert!(scene.agent_status("a")["idle"].is_null());
 }
 
 #[test]
-fn passing_check_requires_before_tool_snapshot_and_lands_at_turn_end() {
+fn passing_check_requires_before_tool_snapshot_and_lands_immediately() {
     let scene = Scene::new("check-verify", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 6; }\n");
     let version = scene.version("a");
 
-    // 1. A check without `BeforeTool` snapshot does NOT verify the version.
+    // 1. A check without `BeforeTool` snapshot does NOT verify or land.
     assert!(Scene::said(&scene.bash("a", "s1", "cargo test")).is_empty());
-    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(
         scene.queue().is_empty(),
         "AfterTool without BeforeTool must not verify version"
     );
 
-    // 2. With `foregroundHold = 0`, `BeforeTool` skips snapshot -> does NOT verify.
+    // 2. With `foregroundHold = 0`, `BeforeTool` skips snapshot -> does NOT verify or land.
     scene.config("aigit-agent.foregroundHold", "0");
     assert!(Scene::said(&scene.checked_bash("a", "s1", "cargo test")).is_empty());
-    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(
         scene.queue().is_empty(),
         "foregroundHold=0 skips BeforeTool so check must not verify"
     );
     scene.config("aigit-agent.foregroundHold", "600");
 
-    // 3. A failed check (even with `BeforeTool`) does NOT verify.
+    // 3. A failed check (even with `BeforeTool`) does NOT verify or land.
     scene.pre_bash("a", "s1", "fail-chk", "cargo test");
     let mut failed = post_tool(
         &scene.dir("a"),
@@ -91,16 +92,13 @@ fn passing_check_requires_before_tool_snapshot_and_lands_at_turn_end() {
     failed["hook_event_name"] = "PostToolUseFailure".into();
     failed["error"] = "exit 101".into();
     scene.hook(&failed);
-    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(scene.queue().is_empty());
 
-    // 4. Passing foreground check with matching `BeforeTool` + unchanged version marks verified,
-    //    does not race mid-turn, and lands at unverified TurnEnd.
+    // 4. Passing foreground check with matching `BeforeTool` + unchanged version lands IMMEDIATELY.
     let said = Scene::said(&scene.checked_bash("a", "s1", "cd . && cargo test --workspace"));
-    assert!(said.is_empty(), "recording check says nothing: {said}");
-    assert!(scene.queue().is_empty(), "check waits until turn end");
-    assert!(scene.stop("a", "s1", None, false).is_null());
-    assert_eq!(newest(&scene).expect("asked").0, version);
+    assert!(said.is_empty(), "landing check says nothing: {said}");
+    assert_eq!(newest(&scene).expect("asked immediately").0, version);
+    scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 6; }\n");
 }
 
@@ -163,8 +161,10 @@ fn background_or_nonzero_codex_check_does_not_verify() {
             .status
             .success()
     );
-    assert!(scene.stop("a", "s1", None, false).is_null());
-    assert!(scene.queue().is_empty());
+    assert!(
+        scene.queue().is_empty(),
+        "background or failed check must not land immediately"
+    );
 }
 
 #[test]
@@ -187,24 +187,20 @@ fn check_changed_files_unknown_commands_and_wrapper_flags() {
     // Pipe status is the last command's; unknown custom script is not a check.
     scene.checked_bash("a", "s1", "cargo test 2>&1 | tail -3");
     scene.checked_bash("a", "s1", "./run-checks");
-    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(scene.queue().is_empty());
 
-    // Wrapper with flags (`timeout -k 5 30 cargo test`, #01-8) IS recognized as a check.
+    // Wrapper with flags (`timeout -k 5 30 cargo test`, #01-8) lands immediately.
     let version = scene.version("a");
     scene.checked_bash("a", "s1", "timeout -k 5 30 cargo test");
-    assert!(scene.queue().is_empty(), "check waits until turn end");
-    assert!(scene.stop("a", "s1", None, false).is_null());
-    assert_eq!(newest(&scene).expect("asked").0, version);
+    assert_eq!(newest(&scene).expect("asked immediately").0, version);
     scene.settle();
 
-    // Configured `aigit-agent.check` marks verified and lands at unverified TurnEnd.
+    // Configured `aigit-agent.check` lands immediately.
     scene.config("aigit-agent.check", "./run-checks");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
     let v2 = scene.version("a");
     scene.checked_bash("a", "s1", "./run-checks --fast");
-    assert!(scene.stop("a", "s1", None, false).is_null());
-    assert_eq!(newest(&scene).expect("asked v2").0, v2);
+    assert_eq!(newest(&scene).expect("asked v2 immediately").0, v2);
 }
 
 #[test]
@@ -230,7 +226,7 @@ fn landings_not_from_a_commit_say_the_directory_and_its_files() {
 }
 
 #[test]
-fn check_after_main_catch_up_marks_verified_and_lands_at_turn_end() {
+fn check_after_main_catch_up_marks_verified_and_lands_immediately() {
     let scene = Scene::new("m06-catchup-check", &["a", "b"]);
     let a = scene.dir("a");
     scene.session_start("a", "sa");
@@ -245,15 +241,13 @@ fn check_after_main_catch_up_marks_verified_and_lands_at_turn_end() {
     });
 
     // `a` runs `cargo test` with BeforeTool->AfterTool: publish records a base-only
-    // version v2 (0 user files changed), so v2 is still verified!
+    // version v2 (0 user files changed), so v2 is still verified and lands immediately!
     scene.checked_bash("a", "sa", "cargo test");
-    let v2 = scene.version("a");
-    assert!(scene.stop("a", "sa", None, false).is_null());
     scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn x() { 60; }\n"),
-        "M-06: passing check right after catch_up must land verified version {v2}"
+        "M-06: passing check right after catch_up must land verified version immediately"
     );
 }
 
@@ -274,15 +268,14 @@ fn check_rejects_trailing_amp_quoted_semicolon_and_concurrent_edit() {
     ] {
         scene.checked_bash("a", "s1", cmd);
     }
-    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(
         scene.queue().is_empty(),
-        "M-18: background `&` or quoted `;` must not verify: {:?}",
+        "M-18: background `&` or quoted `;` must not verify/land: {:?}",
         scene.queue()
     );
 
     // Concurrent Edit between BeforeTool(cargo test) and AfterTool(cargo test) creates a
-    // newer version, so AfterTool sees `cur_ver != start_ver` and does NOT verify it!
+    // newer version, so AfterTool sees `cur_ver != start_ver` and does NOT land it!
     let scene2 = Scene::new("m18-concurrent-edit-check", &["a"]);
     let dir2 = scene2.dir("a");
     scene2.edit("a", "c1", "src/lib.rs", "pub fn ok() {}\n");
@@ -325,22 +318,9 @@ fn check_rejects_trailing_amp_quoted_semicolon_and_concurrent_edit() {
             "error": "",
         }),
     );
-    agy_hook(
-        &scene2,
-        "Stop",
-        &json!({
-            "hookEventName": "Stop",
-            "conversationId": "c1",
-            "rootConversationId": "c1",
-            "cwd": dir2,
-            "terminationReason": "NO_TOOL_CALL",
-            "error": "",
-            "continuationActive": false,
-        }),
-    );
     assert!(
         scene2.queue().is_empty(),
-        "concurrent edit during check must invalidate verification: {:?}",
+        "concurrent edit during check must invalidate immediate check landing: {:?}",
         scene2.queue()
     );
 }
@@ -431,26 +411,4 @@ fn late_events_after_session_end_only_release_holds_and_never_land() {
         "session.ended must stay untouched after late events"
     );
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
-}
-
-/// Signal 4 (new place) and Signal 5 (idle steps) are removed: mid-turn edits across
-/// places and many read steps never land, and old `aigit-agent.idleSteps` config is ignored cleanly.
-#[test]
-fn mid_turn_writes_and_reads_never_land_and_idle_steps_config_is_ignored() {
-    let scene = Scene::new("no-signal-4-5", &["a"]);
-    scene.config("aigit-agent.idleSteps", "2");
-    scene.session_start("a", "s1");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn wip() {}\n");
-    scene.edit("a", "s1", "docs/guide.md", "# wip\n");
-    for _ in 0..12 {
-        scene.read("a", "s1");
-    }
-    assert!(
-        scene.queue().is_empty(),
-        "mid-turn new-place edits and reads must never land: {:?}",
-        scene.queue()
-    );
-    // `aigit-agent status` still succeeds cleanly with old `idleSteps` configured.
-    let st = scene.agent_status("a");
-    assert!(!st.is_null(), "status must succeed when idleSteps is set");
 }

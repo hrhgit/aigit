@@ -14,7 +14,7 @@ pub use super::handover::{
     PickedNote, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
 };
 use super::note::{CORE, Note, TELL, path_matches};
-use super::outcome;
+use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
@@ -33,7 +33,7 @@ pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Client, snap: &Snap
     }
     record::switch(state, snap);
     let view = snap.landing_view();
-    outcome::settle(state, place, &view);
+    outcome::settle(state, place, &view, SettleAt::MidTurn);
     conflict::track_main(state, snap);
     caught_up(state, place, snap);
     state.inbox.stirred = None;
@@ -81,7 +81,12 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
     }
     record::switch(state, &prepared.snapshot);
     let view = prepared.snapshot.landing_view();
-    outcome::settle_precomputed(state, &view, prepared.rejection_files.as_deref());
+    outcome::settle_precomputed(
+        state,
+        &view,
+        prepared.rejection_files.as_deref(),
+        SettleAt::Boundary,
+    );
     conflict::track_main(state, &prepared.snapshot);
     apply_caught_up(state, prepared.caught_up);
     state.inbox.stirred = None;

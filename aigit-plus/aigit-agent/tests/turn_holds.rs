@@ -204,10 +204,10 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
 }
 
 /// #02-2: when a subagent holds a confirmed background hold and main stops with
-/// `host_bg == None` (Codex / omitted `background_tasks`), main publishes only,
-/// skips landing, and KEEPS the confirmed background hold intact.
+/// `host_bg == None` (Codex / omitted `background_tasks`), main still lands the
+/// current version silently, stays busy, and KEEPS the confirmed background hold intact.
 #[test]
-fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_skips_landing() {
+fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_lands() {
     let scene = Scene::new("c02-2-sub-bg-none", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -228,28 +228,22 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_skips_landing(
     stop_unknown["stop_hook_active"] = json!(false);
     let out = scene.hook_raw(&stop_unknown);
     assert!(out.status.success(), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑，这一版先不落地"),
-        "expected bg notice on stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        scene.queue().is_empty(),
-        "must not land while child bg runs"
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn wip() {}\n"),
+        "background hold must not block turn-end landing"
     );
     assert!(
         held(&scene, "a"),
         "#02-2: host_bg=None must keep confirmed subtree bg hold intact"
     );
+    assert!(scene.agent_status("a")["idle"].is_null());
 
     // Once host explicitly reports `background_tasks: []` (`host_bg == Some(false)`),
-    // the entire subtree's holds are released and landing succeeds.
+    // the entire subtree's holds are released.
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert!(!held(&scene, "a"));
-    assert_eq!(
-        scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn wip() {}\n")
-    );
 }
 
 /// #02-3: when host explicitly reports `host_bg == Some(false)` even with
@@ -336,6 +330,8 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
             .success()
     );
 
+    // `active_jobs: null, active_subagents: null` -> `host_bg == None` -> lands silently,
+    // keeps bg hold, and does NOT mark `session_ended`!
     let dsh_end_null = json!({
         "hook": "turn-end",
         "dsh_event": "subagent/end",
@@ -350,14 +346,18 @@ fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
     });
     let out_null = scene.host_hook("dsh", "turn-end", &dsh_end_null);
     assert!(out_null.status.success(), "{out_null:?}");
-    assert!(String::from_utf8_lossy(&out_null.stderr).contains("后台命令还在跑"));
-    assert!(held(&scene, "d"));
+    assert!(!String::from_utf8_lossy(&out_null.stderr).contains("后台命令还在跑"));
+    assert!(
+        held(&scene, "d"),
+        "#02-4: dsh host_bg=None must keep bg hold"
+    );
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn x() {}\n")
+        Some("pub fn from_dsh() {}\n")
     );
     assert!(scene.agent_status("d")["session_ended"].is_null());
 
+    // `active_jobs: 0, active_subagents: 0` -> `host_bg == Some(false)` -> releases, marks ended!
     let mut dsh_end_zero = dsh_end_null;
     dsh_end_zero["active_jobs"] = json!(0);
     dsh_end_zero["active_subagents"] = json!(0);
@@ -397,15 +397,18 @@ fn claude_standalone_subagent_end_follows_host_bg_uniformly() {
     let mut claude_stop_none = base(&dir_c, "s-root", "SubagentStop");
     claude_stop_none["agent_id"] = json!("cl-sub");
     claude_stop_none["stop_hook_active"] = json!(false);
-    assert!(scene.hook_raw(&claude_stop_none).status.success());
-    assert!(held(&scene, "c"));
-    assert_eq!(scene.on_main("g.txt").as_deref(), Some("g\n"));
+    let out_cl_none = scene.hook_raw(&claude_stop_none);
+    assert!(out_cl_none.status.success(), "{out_cl_none:?}");
+    assert!(
+        held(&scene, "c"),
+        "#02-4: Claude host_bg=None must keep bg hold"
+    );
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("from claude sub\n"));
     assert!(scene.agent_status("c")["session_ended"].is_null());
 
     claude_stop_none["background_tasks"] = json!([]);
     assert!(scene.hook(&claude_stop_none).is_null());
     assert!(!held(&scene, "c"));
-    assert_eq!(scene.on_main("g.txt").as_deref(), Some("from claude sub\n"));
     assert!(scene.agent_status("c")["session_ended"].is_u64());
 }
 

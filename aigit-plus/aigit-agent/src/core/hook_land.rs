@@ -1,21 +1,25 @@
-//! Explicit-boundary landing gate (`may_land`), after-tool verification and
-//! clean-commit landing, and unified landing message resolution (#97).
+//! Unified landing gate (`may_land`), after-tool triggers (clean commit,
+//! passing check, Signal 4 new area, Signal 5 idle steps), and unified landing
+//! message resolution (#97).
 //!
-//! Only two boundaries trigger landing:
-//! 1. Turn end (`turn.rs`): `TurnDisposition::Complete`, or `TurnDisposition::Unverified`
-//!    when the current version matches `checked_version`.
-//! 2. Clean agent commit (`AfterTool`): HEAD moved from this agent's previous
-//!    admitted hook with a non-catch-up local commit and clean working tree.
+//! All six landing triggers (commit, turn end, passing check, new area, idle
+//! steps, plus any unblocked retry when main moves) share `may_land` and
+//! `land_version` -> `timing::land`. Background holds never block landing;
+//! they only keep main out of the work directory.
 
 use super::agents::ActorRole;
+use super::area::{self, is_new_area};
 use super::config::Config;
+use super::deliver::refresh;
 use super::hold;
 use super::hook::Call;
+use super::note::CORE;
+use super::outcome;
 use super::record::{self, Step};
-use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::timing::{self, Landing};
+use super::turn_wait::settle_boundary;
 use crate::contract::{HookEvent, Moment, Tool};
 
 /// Single landing gate shared by every landing entry point (`AfterTool` and `TurnEnd`):
@@ -27,11 +31,14 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
     }
 }
 
-/// After a tool call:
-/// 1. Update `checked_version` when a foreground check command enters via `BeforeTool`,
-///    succeeds, and leaves the version unchanged (cleared on any write).
-/// 2. Land when `may_land` allows, no background work is active, and this tool made a
-///    clean local commit.
+/// Evaluate after-tool landing triggers:
+/// - Signal 4 (new area): lands `step.before` before counting the new writes;
+/// - Signal 1 (clean commit): boundary; lands immediately and settles active rejection;
+/// - Signal 3 (passing foreground check): updates `checked_version` and lands immediately;
+/// - Signal 5 (idle steps): lands current version once `idle_steps >= idleSteps`.
+///
+/// Returns paths of any newly hung/unfinished boundary `land-failed` todo so
+/// `deliver::say_read` delivers it on the commit tool call itself.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_land_after_tool<'a>(
     call: &Call,
@@ -42,47 +49,164 @@ pub(super) fn maybe_land_after_tool<'a>(
     step: &Step,
     prev_agent_head: Option<&str>,
     head: Option<&str>,
-    snap: &Option<Snapshot>,
+    snap: &mut Option<Snapshot>,
     config: impl Fn() -> &'a Config,
-) {
+) -> Vec<String> {
     let start_ver = state
         .landing
         .take_check_start(&hold::tool_key(agent, tool.id.as_deref()));
     let allowed = may_land(actor, call.event);
 
-    if let Some(cur_snap) = step.snapshot.as_ref() {
+    let mut blocked = false;
+    if allowed
+        && should_land_new_area(state, agent, step)
+        && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_ref())
+    {
+        blocked = land_version(call, state, cur_snap, before, None) == Landing::Blocked;
+    }
+
+    count_step(state, agent, step);
+
+    let mut verified_now = false;
+    if let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
         if allowed
             && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), || {
                 &config().checks
             })
         {
             state.landing.checked_version = cur_snap.version.clone();
+            verified_now = cur_snap.version.is_some();
         } else if step.touched || !step.files.is_empty() {
             state.landing.checked_version = None;
         }
     }
 
-    if !allowed
-        || tool.background == Some(true)
-        || hold::any_confirmed_background_active(state, now())
-    {
-        return;
+    if !allowed || blocked {
+        return Vec::new();
     }
-    let Some(cur_snap) = step.snapshot.as_ref() else {
-        return;
-    };
-    let Some(subject) = record::committed_subject(
+
+    if let Some(subject) = clean_commit_subject(call, tool, step, prev_agent_head, head)
+        && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
+    {
+        let landing = land_with_subject(call, state, land_snap, Some(&subject));
+        return settle_commit_boundary(call, state, land_snap, landing);
+    }
+
+    if verified_now {
+        if let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref()) {
+            land_with_subject(call, state, land_snap, None);
+        }
+        return Vec::new();
+    }
+
+    maybe_land_idle(call, state, snap, config);
+    Vec::new()
+}
+
+fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
+    if state.landing.batch.is_empty() || state.landing.same_model_step(agent) {
+        return false;
+    }
+    let mut non_test = step
+        .writes
+        .iter()
+        .filter(|w| area::kind(w) != area::Kind::Test)
+        .peekable();
+    non_test.peek().is_some() && non_test.all(|w| is_new_area(&state.landing.batch, w))
+}
+
+fn clean_commit_subject(
+    call: &Call,
+    tool: &Tool,
+    step: &Step,
+    prev_agent_head: Option<&str>,
+    head: Option<&str>,
+) -> Option<String> {
+    if tool.background == Some(true) {
+        return None;
+    }
+    let cur_snap = step.snapshot.as_ref()?;
+    record::committed_subject(
         prev_agent_head,
         &call.place,
         cur_snap,
         head,
         tool.writes.is_none(),
-    ) else {
-        return;
+    )
+}
+
+fn settle_commit_boundary(
+    call: &Call,
+    state: &mut DirState,
+    land_snap: &Snapshot,
+    landing: Landing,
+) -> Vec<String> {
+    if matches!(landing, Landing::Asked(_) | Landing::SameAsMain) {
+        return Vec::new();
+    }
+    let view = land_snap.landing_view();
+    settle_boundary(call, state, &view, true);
+    let Some(entry) = outcome::active_rejection(&view) else {
+        return Vec::new();
     };
-    let land_snap = snap.as_ref().unwrap_or(cur_snap);
-    if land_snap.version.is_some() {
-        land_with_subject(call, state, land_snap, Some(&subject));
+    if entry.is_infra() {
+        return Vec::new();
+    }
+    state
+        .note(CORE, &outcome::land_failed_key(entry.entry))
+        .filter(|w| !w.finished())
+        .map(|w| w.paths.clone())
+        .unwrap_or_default()
+}
+
+fn maybe_land_idle<'a>(
+    call: &Call,
+    state: &mut DirState,
+    snap: &mut Option<Snapshot>,
+    config: impl Fn() -> &'a Config,
+) {
+    if state.landing.batch.is_empty()
+        || state.landing.idle_steps == 0
+        || state.landing.idle_steps < config().idle_steps
+    {
+        return;
+    }
+    state.landing.idle_steps = 0;
+    if snap.is_none() {
+        *snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
+        if let Some(fresh) = snap.as_ref() {
+            refresh(state, &call.place, &call.aigit, fresh);
+            record::switch(state, fresh);
+        }
+    }
+    if let Some(cur_snap) = snap.as_ref() {
+        if cur_snap.version.is_some() {
+            land_with_subject(call, state, cur_snap, None);
+        } else {
+            state.landing.clear_batch();
+        }
+    }
+}
+
+/// Count a step toward Signal 5 and add written files to the current batch.
+fn count_step(state: &mut DirState, agent: &str, step: &Step) {
+    if step.touched || !step.files.is_empty() {
+        state.landing.idle_steps = 0;
+    } else if !state.landing.batch.is_empty() {
+        state.landing.idle_steps = state.landing.idle_steps.saturating_add(1);
+    }
+    if step.snapshot.as_ref().is_some_and(|s| s.change.is_none()) {
+        state.landing.clear_batch();
+        state.landing.idle_steps = 0;
+        return;
+    }
+    for file in &step.files {
+        if !state.landing.batch.contains(file) {
+            state.landing.batch.push(file.clone());
+        }
+        if area::kind(file) != area::Kind::Test {
+            state.landing.record_batch_step(agent);
+        }
     }
 }
 
@@ -100,6 +224,16 @@ fn land_with_subject(
     let Some(version) = snap.version.as_deref() else {
         return Landing::Nothing;
     };
+    land_version(call, state, snap, version, subject)
+}
+
+fn land_version(
+    call: &Call,
+    state: &mut DirState,
+    snap: &Snapshot,
+    version: &str,
+    subject: Option<&str>,
+) -> Landing {
     let (place, aigit) = (&call.place, &call.aigit);
     let (message, use_files_summary) = if let Some(commit_subject) = subject {
         (commit_subject.to_string(), false)
@@ -118,10 +252,12 @@ fn land_with_subject(
         &message,
         use_files_summary,
     );
-    if matches!(landing, Landing::Asked(_))
-        && state.landing.checked_version.as_deref() == Some(version)
-    {
-        state.landing.checked_version = None;
+    if matches!(landing, Landing::Asked(_)) {
+        state.landing.clear_batch();
+        state.landing.idle_steps = 0;
+        if state.landing.checked_version.as_deref() == Some(version) {
+            state.landing.checked_version = None;
+        }
     }
     landing
 }
@@ -183,7 +319,6 @@ mod tests {
             ..Snapshot::default()
         };
         let step = Step::default();
-        // Without BeforeTool snapshot (e.g. foregroundHold == 0), never verified.
         assert!(!is_verified_check(
             &sample_tool(false),
             &step,
@@ -191,7 +326,6 @@ mod tests {
             None,
             || &[]
         ));
-        // Background command never verified.
         assert!(!is_verified_check(
             &sample_tool(true),
             &step,
@@ -211,7 +345,6 @@ mod tests {
             Some("v1"),
             || &[]
         ));
-        // Matching start_ver -> verified.
         assert!(is_verified_check(
             &sample_tool(false),
             &step,
@@ -219,7 +352,6 @@ mod tests {
             Some("v1"),
             || &[]
         ));
-        // Pure catch-up base bump from start_ver -> verified.
         let catch_up_step = Step {
             before: Some("v1".into()),
             catch_up_only: true,

@@ -150,3 +150,43 @@ fn a_newer_main_still_failing_confirms_the_please_fix() {
     assert!(said.contains("a broke"), "{said}");
     assert!(!said.contains("可能已经过时"), "{said}");
 }
+
+#[test]
+fn regression_tells_only_culprit_dir_on_changed_files_and_clears_on_fix() {
+    let (lab, _gate) = lab_with_agent("main-words-culprit-only");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    // Ensure both directories have active agent states before the failure.
+    assert!(turn_end(&lab, &w1).is_empty());
+    assert!(turn_end(&lab, &w2).is_empty());
+
+    // `w2` lands a clean change; `w1` breaks block `a` by editing `a/file.txt`.
+    let _m_ok = lab.land_file(&w2, "other.txt", "innocent\n");
+    let m_bad = lab.land_keep_change(&w1, "a/file.txt", "bad\n");
+    lab.wait_tested(&m_bad);
+
+    // Only culprit `w1` is told, hung on `a/file.txt`; innocent `w2` gets nothing.
+    let t1 = told(&lab, &w1);
+    assert_eq!(t1.len(), 1, "culprit w1 must be told: {t1:?}");
+    assert_eq!(t1[0]["paths"], json!(["a/file.txt"]), "{t1:?}");
+    assert_eq!(t1[0]["todo"], true, "{t1:?}");
+    assert!(
+        told(&lab, &w2).is_empty(),
+        "non-culprit w2 must NOT be pushed regression: {:?}",
+        told(&lab, &w2)
+    );
+    assert!(
+        turn_end(&lab, &w2).is_empty(),
+        "non-culprit w2 TurnEnd must stay silent"
+    );
+
+    // Once `w1` lands a fix and main turns green, `w1`'s word is withdrawn.
+    let m_fixed = lab.land_file(&w1, "a/file.txt", "fixed\n");
+    lab.wait_tested(&m_fixed);
+    assert!(
+        told(&lab, &w1).is_empty(),
+        "culprit word must clear once fixed: {:?}",
+        told(&lab, &w1)
+    );
+    assert!(turn_end(&lab, &w1).is_empty());
+}

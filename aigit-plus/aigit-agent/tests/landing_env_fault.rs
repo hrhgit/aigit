@@ -97,21 +97,28 @@ fn on_event_rejected_missing_from_requests_still_surfaces_land_failed() {
     run_plugins(&scene);
 
     let st = scene.agent_status("a");
-    let held = undelivered_from(&st);
     assert!(
-        held.iter().any(|w| w["key"]
+        undelivered_from(&st).is_empty(),
+        "mid-turn on-event must not hang land-failed before boundary: {st}"
+    );
+    assert!(
+        st["rejected"]["reason"]
             .as_str()
-            .is_some_and(|k| k.starts_with("land-failed:"))
-            && w["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("external fmt fail")),
-        "on-event must create land-failed:<entry> even when externally enqueued: {st}"
+            .unwrap_or("")
+            .contains("external fmt fail"),
+        "status must surface active external rejection from kernel: {st}"
     );
     let answer = scene.stop("a", "s1", None, false);
     assert_eq!(
         answer["decision"], "block",
-        "Stop must hand over recovered land-failed todo: {answer}"
+        "Stop boundary must hang and hand over recovered land-failed todo: {answer}"
+    );
+    assert!(
+        answer["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("external fmt fail"),
+        "{answer}"
     );
 }
 
@@ -132,17 +139,20 @@ fn recovered_state_reconciles_rejected_queue_entry() {
     scene.prompt("a", "s1");
     let st = scene.agent_status("a");
     assert_eq!(st["recovered"], true, "{st}");
-    let held = undelivered_from(&st);
     assert!(
-        held.iter().any(|h| h["key"]
+        undelivered_from(&st).is_empty(),
+        "non-boundary prompt must not hang land-failed: {st}"
+    );
+    assert!(
+        st["rejected"]["reason"]
             .as_str()
-            .is_some_and(|k| k.starts_with("land-failed:"))
-            && h["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("fmt check failed")),
+            .unwrap_or("")
+            .contains("fmt check failed"),
         "recovered state must surface rejected landing from kernel view: {st}"
     );
+    let stop = scene.stop("a", "s1", Some(0), false);
+    assert_eq!(stop["decision"], "block", "{stop}");
+    assert!(Scene::said(&stop).contains("fmt check failed"), "{stop}");
 }
 
 /// When `aigit publish` fails at turn end (e.g. git merge in progress), `Stop`

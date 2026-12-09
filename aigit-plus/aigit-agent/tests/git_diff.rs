@@ -137,16 +137,30 @@ fn rejected_detail_paths_are_normalized_on_ingest() {
         scene.queue().iter().any(|e| e["state"] == "rejected")
     });
 
+    // Non-boundary prompt does not hang land-failed yet; TurnEnd hangs it with
+    // normalized paths (`./src/lib.rs` and `.\f.txt` -> `["f.txt", "src/lib.rs"]`).
     scene.prompt("a", "sa");
-    let held = &scene.agent_status("a")["held"];
-    assert_eq!(
-        held[0]["paths"],
-        json!(["f.txt", "src/lib.rs"]),
-        "normalized ./src/lib.rs and .\\f.txt must be stored cleanly: {held}"
-    );
+    assert_eq!(scene.agent_status("a")["held"], json!([]));
     let stop = scene.stop("a", "sa", Some(0), false);
     assert!(
         Scene::said(&stop).contains("lint failed"),
         "rejection on latest version must hand over at turn end: {stop}"
+    );
+    let words = scene.state("a")["inbox"]["words"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let lf = words
+        .iter()
+        .find(|w| {
+            w["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("land-failed:"))
+        })
+        .expect("kept land-failed word in state");
+    assert_eq!(
+        lf["paths"],
+        json!(["f.txt", "src/lib.rs"]),
+        "normalized ./src/lib.rs and .\\f.txt must be stored cleanly: {lf}"
     );
 }

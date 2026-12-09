@@ -5,7 +5,7 @@
 mod common;
 
 use common::wake::agy_hook;
-use common::{Scene, base, main_subject, post_tool, wait_caught_up};
+use common::{Scene, base, main_subject, post_tool, wait_caught_up, wait_for};
 use serde_json::json;
 use std::fs;
 
@@ -180,7 +180,7 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
                 "cwd": a,
                 "invocationNum": num,
             }),
-        );
+        )
     };
 
     pre_inv(1);
@@ -199,11 +199,20 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
         }),
     );
 
+    // Mid-turn `cargo check` lands immediately -> rejected silently by pre-land hook
+    // (no word injected on next PreInvocation because check is not a boundary).
     pre_inv(2);
     agy_run_cmd(&scene, "wave4-replay", &a, "c2", "cargo check -p demo");
-    assert!(scene.queue().is_empty());
+    scene.settle();
+    assert_eq!(scene.queue().len(), 1);
+    assert_eq!(scene.queue()[0]["state"], "rejected");
 
-    pre_inv(3);
+    let pre3 = pre_inv(3);
+    assert_eq!(
+        pre3,
+        json!({}),
+        "mid-turn rejection must not interrupt: {pre3}"
+    );
     scene.write("a", "src/lib.rs", "pub fn x() {\n    97;\n}\n");
     agy_run_cmd(
         &scene,
@@ -212,7 +221,7 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
         "c3",
         "cargo fmt -p demo && cargo clippy && cargo test -p demo",
     );
-    assert!(scene.queue().is_empty());
+    scene.settle();
 
     pre_inv(4);
     let commit_cmd = "git add src/lib.rs && git commit -m 'feat: 真实提交说明（#97/#103）'";
@@ -244,9 +253,6 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
     );
     scene.settle();
 
-    let q = scene.queue();
-    assert_eq!(q.len(), 1, "expected exactly 1 clean landing: {q:?}");
-    assert_eq!(q[0]["state"], "landed", "{q:?}");
     assert_eq!(main_subject(&scene), "feat: 真实提交说明（#97/#103）");
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
@@ -276,8 +282,13 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     scene.edit("a", "s1", "g.txt", "after reuse\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(main_subject(&scene), "a：g.txt");
+    // Wait until `a` catches up with its own landed `g.txt` so the working tree is clean.
+    wait_for("a workdir clean after landing g.txt", || {
+        scene.git(&a, &["status", "--porcelain"]).is_empty()
+    });
 
-    // 3. Clean commit while background command holds workdir is deferred, then TurnEnd reuses title.
+    // 3. Clean commit while background command holds workdir lands immediately
+    //    with its commit title while keeping the background hold.
     let mut bg = post_tool(
         &a,
         "s1",
@@ -290,13 +301,14 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     scene.git(&a, &["add", "src/lib.rs"]);
     scene.git(&a, &["commit", "-qm", "chore: 后台期间的提交"]);
     scene.bash("a", "s1", "git commit -m 'chore: 后台期间的提交'");
+    scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn x() { 971; }\n"),
-        "background hold must defer commit landing"
+        Some("pub fn x() { 972; }\n"),
+        "background hold must not block clean commit landing"
     );
-    assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(main_subject(&scene), "chore: 后台期间的提交");
+    assert_eq!(scene.aigit(&a, &["hold", "--list"])["held"], true);
 }
 
 /// #01-7: on hosts without `TurnStart` (agy), a human commit made between turns
