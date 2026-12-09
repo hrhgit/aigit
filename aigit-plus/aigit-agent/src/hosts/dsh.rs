@@ -25,17 +25,24 @@ impl Host for Dsh {
         "dsh"
     }
 
-    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        parse_payload(self.name(), hook, payload, true)
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String> {
+        parse_payload(self.name(), hook, payload)
     }
 
-    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
-        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
-            Some(ev) => ev,
-            None => return Ok(None),
-        };
-        ev.raw = payload;
-        Ok(Some(ev))
+    fn hook_field_keys(&self) -> &'static [&'static str] {
+        &["hook", "event"]
+    }
+
+    fn same_hook_name(&self, cli: &str, payload: &str) -> bool {
+        family(cli) == family(payload)
+    }
+
+    fn is_before_tool_hook(&self, hook_name: &str) -> bool {
+        family(hook_name) == "before-tool"
     }
 
     fn before_tool_spec(&self) -> ToolHoldSpec {
@@ -82,11 +89,10 @@ fn parse_payload(
     host_name: &str,
     hook: Option<&str>,
     payload: &Value,
-    clone_raw: bool,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
     let body = super::hook_field(obj.get("hook").or_else(|| obj.get("event")), "hook")?;
-    let hook_name = super::command_first(hook, body, |a, b| family(a) == family(b))?;
+    let hook_name = super::resolve_hook_name(hook, body, |a, b| family(a) == family(b))?;
     let Some(moment) = resolve_moment(hook_name, obj)? else {
         return Ok(None);
     };
@@ -130,11 +136,7 @@ fn parse_payload(
             .then(|| parse_tool(obj, moment == Moment::AfterTool))
             .transpose()?,
         turn_end,
-        raw: if clone_raw {
-            payload.clone()
-        } else {
-            Value::Null
-        },
+        raw: Value::Null,
     }))
 }
 

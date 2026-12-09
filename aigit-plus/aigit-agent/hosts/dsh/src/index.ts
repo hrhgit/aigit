@@ -54,8 +54,10 @@ export {
 export const name = 'aigit-agent'
 export const inject = ['tools', 'sessions', 'agents']
 
-/** Foreground tools that acquire `aigit hold` before running (matches `src/hosts/dsh/tools.rs`). */
+/** Foreground/background tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
 const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch'])
+const BACKGROUND_HOLD_TOOLS = new Set<string>([])
+const BACKGROUND_BOOL_KEYS = ['run_in_background'] as const
 
 interface BridgeRuntime extends SubagentTracker {
   ctx: DshContext
@@ -65,9 +67,8 @@ interface BridgeRuntime extends SubagentTracker {
 
 function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unknown>): boolean {
   if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY) return true
-  if (toolInput.run_in_background === true) return true
-  if (toolName === 'subagent' || toolName.startsWith('subagent_')) return true
-  return FOREGROUND_HOLD_TOOLS.has(toolName)
+  if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true)) return true
+  return FOREGROUND_HOLD_TOOLS.has(toolName) || BACKGROUND_HOLD_TOOLS.has(toolName)
 }
 
 function isAbnormalTurnEndReason(reason: unknown): boolean {
@@ -327,6 +328,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
   ctx.on('tools/post-execute', async (exec: unknown, result: unknown, next: () => Promise<any>) => {
     const downstream = await next()
     if (!isRecord(exec) || typeof exec.name !== 'string') return downstream
+    const toolName = exec.name
     const agent = isRecord(exec.agent) ? (exec.agent as unknown as DshAgent) : undefined
     const session = agent?.session
     const state = stateOf(session)
@@ -343,10 +345,10 @@ function attachToolHooks(rt: BridgeRuntime): void {
         'after-tool',
         {
           ...basePayload('after-tool', 'tools/post-execute', session, cwd),
-          tool_name: exec.name,
+          tool_name: toolName,
           ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
           tool_input: isRecord(exec.arguments) ? exec.arguments : {},
-          tool_result: summarizeToolResult(exec.name, result, downstream),
+          tool_result: summarizeToolResult(toolName, result, downstream),
         },
         cwd,
       )

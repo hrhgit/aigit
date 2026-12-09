@@ -242,7 +242,7 @@ mod tests {
             "stub"
         }
 
-        fn parse(
+        fn parse_fields(
             &self,
             _hook: Option<&str>,
             _payload: &Value,

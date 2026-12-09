@@ -89,31 +89,26 @@ fn hook_field<'a>(field: Option<&'a Value>, key: &str) -> Result<Option<&'a str>
     }
 }
 
-/// The hook's name from the payload's `key`, else from the command line.
-fn payload_first<'a>(obj: &'a Obj, key: &str, hook: Option<&'a str>) -> Result<&'a str, String> {
-    match hook_field(obj.get(key), key)? {
-        Some(name) => Ok(name),
-        None => hook
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| format!("missing {key}")),
-    }
-}
+/// Prefix used when CLI and payload hook names disagree (triggers CLI usage exit).
+pub const USAGE_ERR_PREFIX: &str = "usage: ";
 
-/// The hook's name from the command line, else from the payload; when both
-/// are given they must be the `same` hook.
-fn command_first<'a>(
+/// Single hook-name rule for all 4 hosts:
+/// - if both CLI `hook` and payload `body` are present and disagree (`!same(cli, body)`),
+///   return a `usage:` error;
+/// - if only one is given, use it;
+/// - if neither is given (or CLI arg is empty), return an error.
+pub fn resolve_hook_name<'a>(
     hook: Option<&'a str>,
     body: Option<&'a str>,
     same: impl Fn(&str, &str) -> bool,
 ) -> Result<&'a str, String> {
     let cli = match hook.map(str::trim) {
-        Some("") => return Err("hook argument must not be empty".into()),
+        Some("") => return Err(format!("{USAGE_ERR_PREFIX}hook argument must not be empty")),
         cli => cli,
     };
     match (cli, body) {
         (Some(c), Some(b)) if !same(c, b) => Err(format!(
-            "hook argument '{c}' does not match payload hook '{b}'"
+            "{USAGE_ERR_PREFIX}hook argument '{c}' does not match payload hook '{b}'"
         )),
         (Some(name), _) | (None, Some(name)) => Ok(name),
         (None, None) => Err("missing hook name in payload and no hook argument given".into()),
@@ -251,4 +246,89 @@ pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
         "dsh" => Some(Box::new(dsh::Dsh)),
         _ => None,
     }
+}
+
+/// Derived host-bundle `BeforeTool` matchers emitted from each host's single
+/// Rust [`crate::contract::ToolHoldSpec`].
+pub struct EmittedMatchers {
+    pub agy_hooks_matcher: String,
+    pub dsh_foreground_ts: String,
+    pub dsh_background_ts: String,
+    pub dsh_background_bool_keys_ts: String,
+}
+
+fn ts_string_array(items: &[&str]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| format!("'{s}'")).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+pub fn emit_matchers() -> EmittedMatchers {
+    let agy_spec = agy::Agy.before_tool_spec();
+    let mut agy_tools: Vec<&str> = Vec::new();
+    for &t in agy_spec
+        .foreground_tools
+        .iter()
+        .chain(agy_spec.background_tools.iter())
+    {
+        if !agy_tools.contains(&t) {
+            agy_tools.push(t);
+        }
+    }
+    let dsh_spec = dsh::Dsh.before_tool_spec();
+    let dsh_bg_ts = if dsh_spec.background_tools.is_empty() {
+        "const BACKGROUND_HOLD_TOOLS = new Set<string>([])".to_string()
+    } else {
+        format!(
+            "const BACKGROUND_HOLD_TOOLS = new Set({})",
+            ts_string_array(dsh_spec.background_tools)
+        )
+    };
+    EmittedMatchers {
+        agy_hooks_matcher: agy_tools.join("|"),
+        dsh_foreground_ts: format!(
+            "const FOREGROUND_HOLD_TOOLS = new Set({})",
+            ts_string_array(dsh_spec.foreground_tools)
+        ),
+        dsh_background_ts: dsh_bg_ts,
+        dsh_background_bool_keys_ts: format!(
+            "const BACKGROUND_BOOL_KEYS = {} as const",
+            ts_string_array(dsh_spec.background_bool_keys)
+        ),
+    }
+}
+
+pub fn emit_matchers_json() -> Value {
+    let emitted = emit_matchers();
+    let agy_spec = agy::Agy.before_tool_spec();
+    let dsh_spec = dsh::Dsh.before_tool_spec();
+    json!({
+        "ok": true,
+        "matchers": {
+            "agy": {
+                "hooks_json_matcher": emitted.agy_hooks_matcher,
+                "foreground_tools": agy_spec.foreground_tools,
+                "background_tools": agy_spec.background_tools,
+                "background_bool_keys": agy_spec.background_bool_keys,
+            },
+            "dsh": {
+                "foreground_hold_tools_ts": emitted.dsh_foreground_ts,
+                "background_hold_tools_ts": emitted.dsh_background_ts,
+                "background_bool_keys_ts": emitted.dsh_background_bool_keys_ts,
+                "foreground_tools": dsh_spec.foreground_tools,
+                "background_tools": dsh_spec.background_tools,
+                "background_bool_keys": dsh_spec.background_bool_keys,
+            },
+        }
+    })
+}
+
+pub fn emit_matchers_text() -> String {
+    let emitted = emit_matchers();
+    format!(
+        "# hosts/agy/hooks.json (PreToolUse matcher)\n{}\n\n# hosts/dsh/src/index.ts\n{}\n{}\n{}",
+        emitted.agy_hooks_matcher,
+        emitted.dsh_foreground_ts,
+        emitted.dsh_background_ts,
+        emitted.dsh_background_bool_keys_ts,
+    )
 }

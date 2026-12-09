@@ -1,0 +1,253 @@
+//! `BeforeTool` single-table rules, `hosts --emit-matchers` parity, unified
+//! hook-name conflict checks, and single parse-path verification.
+
+mod common;
+
+use aigit_agent::contract::Host;
+use aigit_agent::hosts::{self, agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn host_bundle_matchers_match_rust_table() {
+    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    let out = Command::new(bin)
+        .args(["hosts", "--emit-matchers", "--json"])
+        .output()
+        .expect("run aigit-agent hosts --emit-matchers --json");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let emitted: Value = serde_json::from_slice(&out.stdout).expect("emitted JSON");
+    assert_eq!(emitted["ok"], true, "{emitted}");
+
+    // 1. hosts/agy/hooks.json PreToolUse matcher must equal the Rust table.
+    let agy_hooks_path = manifest_dir().join("hosts/agy/hooks.json");
+    let agy_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(&agy_hooks_path).expect("read hosts/agy/hooks.json"),
+    )
+    .expect("parse hosts/agy/hooks.json");
+    let actual_agy_matcher = agy_hooks["aigit"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .expect("agy PreToolUse matcher string");
+    let expected_agy_matcher = emitted["matchers"]["agy"]["hooks_json_matcher"]
+        .as_str()
+        .expect("emitted agy matcher");
+    assert_eq!(
+        actual_agy_matcher, expected_agy_matcher,
+        "hosts/agy/hooks.json matcher drifted from `aigit-agent hosts --emit-matchers`"
+    );
+
+    // 2. hosts/dsh/src/index.ts declarations must equal the Rust table and drop legacy subagent* rule.
+    let dsh_index_path = manifest_dir().join("hosts/dsh/src/index.ts");
+    let dsh_index = fs::read_to_string(&dsh_index_path).expect("read hosts/dsh/src/index.ts");
+    for key in [
+        "foreground_hold_tools_ts",
+        "background_hold_tools_ts",
+        "background_bool_keys_ts",
+    ] {
+        let expected_line = emitted["matchers"]["dsh"][key]
+            .as_str()
+            .expect("emitted dsh TS line");
+        assert!(
+            dsh_index.lines().any(|line| line.trim() == expected_line),
+            "hosts/dsh/src/index.ts missing exact line from `hosts --emit-matchers`: {expected_line}"
+        );
+    }
+    assert!(
+        !dsh_index.contains("toolName.startsWith('subagent_')"),
+        "hosts/dsh/src/index.ts must not keep legacy subagent_* rule outside ToolHoldSpec"
+    );
+
+    // Plain-text mode also succeeds and contains both snippets.
+    let text_out = Command::new(bin)
+        .args(["hosts", "--emit-matchers"])
+        .output()
+        .expect("run aigit-agent hosts --emit-matchers");
+    assert!(text_out.status.success());
+    let text = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text.contains(expected_agy_matcher), "{text}");
+    assert!(
+        text.contains(
+            emitted["matchers"]["dsh"]["foreground_hold_tools_ts"]
+                .as_str()
+                .unwrap()
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn hook_name_conflict_fails_with_usage_error_across_all_hosts() {
+    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    let cases = [
+        (
+            "claude",
+            "PreToolUse",
+            json!({"hook_event_name": "PostToolUse", "tool_name": "Read", "tool_input": {}}),
+        ),
+        (
+            "codex",
+            "PreToolUse",
+            json!({"hook_event_name": "SessionStart", "tool_name": "Read", "tool_input": {}}),
+        ),
+        (
+            "agy",
+            "PreToolUse",
+            json!({"hookEventName": "Stop", "toolCall": {"name": "read_file", "args": {}}}),
+        ),
+        (
+            "dsh",
+            "before-tool",
+            json!({"hook": "turn-end", "tool_name": "read", "tool_input": {}}),
+        ),
+    ];
+
+    for (host_name, cli_hook, payload) in cases {
+        let host = hosts::by_name(host_name).unwrap();
+        let err = host
+            .parse(Some(cli_hook), &payload)
+            .expect_err("conflicting hook names must fail parse");
+        assert!(
+            err.starts_with(hosts::USAGE_ERR_PREFIX),
+            "{host_name}: expected usage prefix, got {err:?}"
+        );
+
+        // CLI invocation (both without and with AIGIT_AGENT_LOG) must exit 2 with usage error.
+        for with_log in [false, true] {
+            let mut cmd = Command::new(bin);
+            cmd.args(["hook", host_name, cli_hook])
+                .env_remove("AIGIT_AGENT_REPLY")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if with_log {
+                cmd.env(
+                    "AIGIT_AGENT_LOG",
+                    std::env::temp_dir().join("aigit-agent-conflict-unused.jsonl"),
+                );
+            } else {
+                cmd.env_remove("AIGIT_AGENT_LOG");
+            }
+            let mut child = cmd.spawn().expect("spawn aigit-agent");
+            common::write_stdin(&mut child, &serde_json::to_vec(&payload).unwrap(), true);
+            let out = child.wait_with_output().expect("wait aigit-agent");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{host_name} (with_log={with_log}): expected exit 2, got {:?}, stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("usage:"),
+                "{host_name}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn single_hook_name_from_either_cli_or_payload_succeeds_for_all_hosts() {
+    assert!(
+        Claude
+            .parse(Some("SessionStart"), &json!({"session_id": "s1"}))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Claude
+            .parse(
+                None,
+                &json!({"hook_event_name": "SessionStart", "session_id": "s1"})
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Codex
+            .parse(Some("SessionStart"), &json!({"session_id": "s1"}))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Codex
+            .parse(
+                None,
+                &json!({"hook_event_name": "SessionStart", "session_id": "s1"})
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Agy.parse(Some("SessionStart"), &json!({"conversationId": "c1"}))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Agy.parse(
+            None,
+            &json!({"hookEventName": "SessionStart", "conversationId": "c1"})
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        Dsh.parse(Some("session-start"), &json!({"session_id": "s1"}))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        Dsh.parse(None, &json!({"hook": "session-start", "session_id": "s1"}))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn parse_and_parse_owned_share_single_path_without_eager_disk_lineage() {
+    let tmp = std::env::temp_dir().join(format!("aigit-single-parse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let session_dir = tmp.join("sess-1");
+    let sub_dir = session_dir.join("subagents");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(
+        sub_dir.join("agent-sub1.meta.json"),
+        r#"{"parentAgentId":"","spawnDepth":1}"#,
+    )
+    .unwrap();
+    let transcript = tmp.join("sess-1.jsonl");
+    fs::write(&transcript, "").unwrap();
+
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "sess-1",
+        "transcript_path": transcript,
+        "agent_id": "sub1",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "a.rs"}
+    });
+    let borrowed = Claude
+        .parse(Some("PostToolUse"), &payload)
+        .unwrap()
+        .unwrap();
+    let owned = Claude
+        .parse_owned(Some("PostToolUse"), payload)
+        .unwrap()
+        .unwrap();
+    assert_eq!(borrowed, owned);
+    assert!(!borrowed.subagent.as_ref().unwrap().parent_is_root);
+    assert_eq!(borrowed.subagent.as_ref().unwrap().parent, None);
+    // Lineage resolves lazily via Host::resolve_lineage.
+    assert_eq!(Claude.resolve_lineage(&borrowed), Some((None, true)));
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -434,10 +434,22 @@ fn wake_io_releases_directory_lock_for_concurrent_tell() {
 #[test]
 fn pre_tool_use_short_circuits_without_parsing_payload() {
     let bin = env!("CARGO_BIN_EXE_aigit-agent");
-    for (host, expected_stdout) in [
-        ("claude", ""),
-        ("codex", ""),
-        ("agy", "{\"decision\":\"allow\"}\n"),
+    for (host, payload, expected_stdout) in [
+        (
+            "claude",
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#.as_slice(),
+            "",
+        ),
+        (
+            "codex",
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#.as_slice(),
+            "",
+        ),
+        (
+            "agy",
+            br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"Bash run_command IsDaemon"}}}"#.as_slice(),
+            "{\"decision\":\"allow\"}\n",
+        ),
     ] {
         let mut child = Command::new(bin)
             .args(["hook", host, "PreToolUse"])
@@ -448,17 +460,13 @@ fn pre_tool_use_short_circuits_without_parsing_payload() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // Valid JSON whose fields would fail `host.parse()` (non-string `hook_event_name`
-        // and missing `toolCall` for agy) and whose string literal contains tool needles:
-        // structural fast-scan short-circuits before `serde_json` / `host.parse()` (L-12).
-        let payload = br#"{"hook_event_name":123,"tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#;
         common::write_stdin(&mut child, payload, true);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{host}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected_stdout);
         assert!(
             out.stderr.is_empty(),
-            "{host} short-circuit should not parse stdin or log errors: {}",
+            "{host} short-circuit should not log errors: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

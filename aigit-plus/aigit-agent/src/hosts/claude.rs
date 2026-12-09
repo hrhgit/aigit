@@ -20,17 +20,12 @@ impl Host for Claude {
         "claude"
     }
 
-    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        parse_payload(self.name(), hook, payload, true)
-    }
-
-    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
-        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
-            Some(ev) => ev,
-            None => return Ok(None),
-        };
-        ev.raw = payload;
-        Ok(Some(ev))
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String> {
+        parse_payload(self.name(), hook, payload)
     }
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
@@ -78,7 +73,6 @@ impl Host for Claude {
 const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     foreground_tools: &["Bash", "PowerShell", "MultiEdit", "REPL"],
     background_tools: &["Monitor"],
-    background_prefixes: &[],
     background_bool_keys: &["run_in_background"],
 };
 
@@ -86,10 +80,10 @@ fn parse_payload(
     host_name: &str,
     hook: Option<&str>,
     payload: &Value,
-    eager: bool,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let event_name = super::payload_first(obj, "hook_event_name", hook)?;
+    let body = super::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
+    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
     // For a tool hook: whether the call is over, and whether it failed.
     let (moment, phase) = match event_name {
         "SessionStart" => (Moment::SessionStart, None),
@@ -103,11 +97,7 @@ fn parse_payload(
         _ => return Ok(None),
     };
     let end = event_name == "SubagentStop";
-    let subagent = super::agent_field(obj, end, opt_str, |actor| {
-        if eager {
-            super::lineage::claude(actor, payload);
-        }
-    })?;
+    let subagent = super::agent_field(obj, end, opt_str, |_| {})?;
     Ok(Some(HookEvent {
         host: host_name.into(),
         moment,
@@ -119,7 +109,7 @@ fn parse_payload(
         turn_end: (moment == Moment::TurnEnd)
             .then(|| parse_turn_end(obj, event_name))
             .transpose()?,
-        raw: if eager { payload.clone() } else { Value::Null },
+        raw: Value::Null,
     }))
 }
 

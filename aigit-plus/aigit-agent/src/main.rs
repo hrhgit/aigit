@@ -1,3 +1,4 @@
+use aigit_agent::contract::Output;
 use aigit_agent::{core, decide, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
@@ -22,12 +23,21 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("hook") => std::process::exit(hook(&args[1..])),
         Some("hosts") => {
-            let names: Vec<&str> = hosts::all().iter().map(|h| h.name()).collect();
-            if leading_json || args[1..].iter().any(|a| a == "--json") {
-                line(json!({"ok": true, "hosts": names}));
+            let json_mode = leading_json || args[1..].iter().any(|a| a == "--json");
+            if args[1..].iter().any(|a| a == "--emit-matchers") {
+                if json_mode {
+                    line(hosts::emit_matchers_json());
+                } else {
+                    line(hosts::emit_matchers_text());
+                }
             } else {
-                for name in names {
-                    line(name);
+                let names: Vec<&str> = hosts::all().iter().map(|h| h.name()).collect();
+                if json_mode {
+                    line(json!({"ok": true, "hosts": names}));
+                } else {
+                    for name in names {
+                        line(name);
+                    }
                 }
             }
         }
@@ -46,404 +56,287 @@ fn main() {
     }
 }
 
-/// Whether this hook is a guaranteed no-op `BeforeTool` call that can bypass
-/// `host.parse()` and subagent lineage disk reads when no test override is set.
-fn is_before_tool(hook_name: Option<&str>, payload: Option<&Value>) -> bool {
-    let name = hook_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let obj = payload?.as_object()?;
-            ["hookEventName", "hook_event_name", "hook", "event"]
-                .iter()
-                .find_map(|key| obj.get(*key)?.as_str())
-                .map(str::trim)
-        });
-    matches!(
-        name,
-        Some("PreToolUse" | "before-tool" | "tools/pre-execute")
-    )
+/// Fast-path `BeforeTool` peek using `serde` to borrow only the hook name, tool
+/// name, and host-declared `background_bool_keys` while skipping all other
+/// fields via `IgnoredAny` (no `Value` tree allocation, single `ToolHoldSpec`
+/// table, same hook-name conflict rule).
+mod before_tool_peek {
+    use aigit_agent::contract::{Host, ToolHoldSpec};
+    use aigit_agent::hosts;
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Peek {
+        /// Confirmed non-hold `BeforeTool` call with its resolved hook name.
+        Skip(String),
+        /// CLI and payload hook names disagree (usage error, exit 2).
+        UsageError(String),
+        /// Needs full `Value` parse (matched hold spec, non-`BeforeTool`, or malformed).
+        FullParse,
+    }
+
+    pub(super) fn check(host: &dyn Host, cli_hook: Option<&str>, raw: &[u8]) -> Peek {
+        let mut de = serde_json::Deserializer::from_slice(raw);
+        let Ok(info) = RootSeed {
+            hook_keys: host.hook_field_keys(),
+            spec: host.before_tool_spec(),
+        }
+        .deserialize(&mut de) else {
+            return Peek::FullParse;
+        };
+        if de.end().is_err() {
+            return Peek::FullParse;
+        }
+        let body_hook = info.hook_name.as_deref().map(str::trim);
+        if body_hook == Some("") {
+            return Peek::FullParse;
+        }
+        let resolved =
+            match hosts::resolve_hook_name(cli_hook, body_hook, |a, b| host.same_hook_name(a, b)) {
+                Ok(name) => name,
+                Err(e) if e.starts_with(hosts::USAGE_ERR_PREFIX) => return Peek::UsageError(e),
+                Err(_) => return Peek::FullParse,
+            };
+        if !host.is_before_tool_hook(resolved) {
+            return Peek::FullParse;
+        }
+        if info.needs_full || !info.saw_tool_name {
+            Peek::FullParse
+        } else {
+            Peek::Skip(resolved.to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct RootInfo {
+        hook_name: Option<String>,
+        hook_prio: usize,
+        saw_tool_name: bool,
+        needs_full: bool,
+    }
+
+    struct RootSeed {
+        hook_keys: &'static [&'static str],
+        spec: ToolHoldSpec,
+    }
+
+    impl<'de> DeserializeSeed<'de> for RootSeed {
+        type Value = RootInfo;
+
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<RootInfo, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for RootSeed {
+        type Value = RootInfo;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RootInfo, A::Error> {
+            let mut info = RootInfo {
+                hook_prio: usize::MAX,
+                ..RootInfo::default()
+            };
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if let Some(prio) = self.hook_keys.iter().position(|k| *k == key.as_ref()) {
+                    let val: Option<Cow<'de, str>> = map.next_value()?;
+                    if let Some(s) = val
+                        && prio < info.hook_prio
+                    {
+                        info.hook_prio = prio;
+                        info.hook_name = Some(s.into_owned());
+                    }
+                    continue;
+                }
+                match key.as_ref() {
+                    "tool_name" | "name" => {
+                        let val: Option<Cow<'de, str>> = map.next_value()?;
+                        if let Some(s) = val {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                info.saw_tool_name = true;
+                                if self.spec.matches_tool_name(trimmed) {
+                                    info.needs_full = true;
+                                }
+                            }
+                        }
+                    }
+                    "toolCall" => {
+                        let tc = map.next_value_seed(ToolCallSeed { spec: self.spec })?;
+                        info.saw_tool_name |= tc.saw_tool_name;
+                        info.needs_full |= tc.needs_full;
+                    }
+                    "tool_input" | "arguments" => {
+                        info.needs_full |= map.next_value_seed(BgArgsSeed { spec: self.spec })?;
+                    }
+                    _ => {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(info)
+        }
+    }
+
+    struct ToolCallSeed {
+        spec: ToolHoldSpec,
+    }
+
+    #[derive(Default)]
+    struct ToolCallInfo {
+        saw_tool_name: bool,
+        needs_full: bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for ToolCallSeed {
+        type Value = ToolCallInfo;
+
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<ToolCallInfo, D::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for ToolCallSeed {
+        type Value = ToolCallInfo;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a toolCall JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ToolCallInfo, A::Error> {
+            let mut info = ToolCallInfo::default();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "name" => {
+                        let val: Option<Cow<'de, str>> = map.next_value()?;
+                        if let Some(s) = val {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                info.saw_tool_name = true;
+                                if self.spec.matches_tool_name(trimmed) {
+                                    info.needs_full = true;
+                                }
+                            }
+                        }
+                    }
+                    "args" => {
+                        info.needs_full |= map.next_value_seed(BgArgsSeed { spec: self.spec })?;
+                    }
+                    _ => {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(info)
+        }
+    }
+
+    struct BgArgsSeed {
+        spec: ToolHoldSpec,
+    }
+
+    impl<'de> DeserializeSeed<'de> for BgArgsSeed {
+        type Value = bool;
+
+        fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for BgArgsSeed {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a tool arguments object or null")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            let mut matched = false;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if self.spec.background_bool_keys.contains(&key.as_ref()) {
+                    // Only `false` and `null` are guaranteed non-background;
+                    // `true` or an unexpected type falls back to full parse.
+                    let val: Option<bool> = map.next_value()?;
+                    if val == Some(true) {
+                        matched = true;
+                    }
+                } else {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(matched)
+        }
+    }
 }
 
-/// Single-pass, zero-allocation structural JSON scanner for `BeforeTool` stdin
-/// using the host adapter's [`ToolHoldSpec`] (L-12).
-///
-/// Ordinary single-file / read-only calls (`Write` with a 200 KB `"content"`
-/// containing literal `"Bash"` or `"run_in_background": true`) skip string
-/// values completely and short-circuit without JSON deserialization, directory
-/// locks, or subprocesses. Any escaped relevant key/value or malformed JSON
-/// conservatively returns `true` so full `serde_json` parsing handles it with
-/// zero false negatives.
-fn may_need_before_tool(host: &dyn aigit_agent::contract::Host, raw: &[u8]) -> bool {
-    before_tool_scan::may_need(host.before_tool_spec(), raw)
-}
-
-mod before_tool_scan {
-    use aigit_agent::contract::ToolHoldSpec;
-
-    const MAX_DEPTH: usize = 64;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Scan {
-        Skip,
-        Matched,
-        Fallback,
-    }
-
-    pub(super) fn may_need(spec: ToolHoldSpec, raw: &[u8]) -> bool {
-        let mut i = 0;
-        skip_ws(raw, &mut i);
-        match scan_root(raw, &mut i, spec) {
-            Scan::Skip => {
-                skip_ws(raw, &mut i);
-                i != raw.len()
-            }
-            Scan::Matched | Scan::Fallback => true,
-        }
-    }
-
-    fn scan_root(raw: &[u8], i: &mut usize, spec: ToolHoldSpec) -> Scan {
-        if raw.get(*i) != Some(&b'{') {
-            return Scan::Fallback;
-        }
-        *i += 1;
-        skip_ws(raw, i);
-        if raw.get(*i) == Some(&b'}') {
-            *i += 1;
-            return Scan::Skip;
-        }
-        loop {
-            let Some((ks, ke, k_esc)) = scan_string(raw, i) else {
-                return Scan::Fallback;
-            };
-            if k_esc {
-                return Scan::Fallback;
-            }
-            skip_ws(raw, i);
-            if raw.get(*i) != Some(&b':') {
-                return Scan::Fallback;
-            }
-            *i += 1;
-            skip_ws(raw, i);
-            let key = &raw[ks..ke];
-            let res = match key {
-                b"tool_name" | b"name" => match_tool_name(raw, i, spec),
-                b"toolCall" => match raw.get(*i) {
-                    Some(b'{') => scan_tool_call(raw, i, spec),
-                    _ => Scan::Fallback,
-                },
-                b"tool_input" | b"arguments" => match raw.get(*i) {
-                    Some(b'{') => scan_bg_args(raw, i, spec),
-                    Some(b'n' | b'"') => skip_or_fallback(raw, i, 1),
-                    _ => Scan::Fallback,
-                },
-                _ => skip_or_fallback(raw, i, 1),
-            };
-            if res != Scan::Skip {
-                return res;
-            }
-            if !next_entry(raw, i) {
-                return if raw.get(*i) == Some(&b'}') {
-                    *i += 1;
-                    Scan::Skip
-                } else {
-                    Scan::Fallback
-                };
-            }
-        }
-    }
-
-    fn scan_tool_call(raw: &[u8], i: &mut usize, spec: ToolHoldSpec) -> Scan {
-        *i += 1; // '{'
-        skip_ws(raw, i);
-        if raw.get(*i) == Some(&b'}') {
-            *i += 1;
-            return Scan::Skip;
-        }
-        loop {
-            let Some((ks, ke, k_esc)) = scan_string(raw, i) else {
-                return Scan::Fallback;
-            };
-            if k_esc {
-                return Scan::Fallback;
-            }
-            skip_ws(raw, i);
-            if raw.get(*i) != Some(&b':') {
-                return Scan::Fallback;
-            }
-            *i += 1;
-            skip_ws(raw, i);
-            let res = match &raw[ks..ke] {
-                b"name" => match_tool_name(raw, i, spec),
-                b"args" => match raw.get(*i) {
-                    Some(b'{') => scan_bg_args(raw, i, spec),
-                    Some(b'n') => skip_or_fallback(raw, i, 2),
-                    _ => Scan::Fallback,
-                },
-                _ => skip_or_fallback(raw, i, 2),
-            };
-            if res != Scan::Skip {
-                return res;
-            }
-            if !next_entry(raw, i) {
-                return if raw.get(*i) == Some(&b'}') {
-                    *i += 1;
-                    Scan::Skip
-                } else {
-                    Scan::Fallback
-                };
-            }
-        }
-    }
-
-    fn scan_bg_args(raw: &[u8], i: &mut usize, spec: ToolHoldSpec) -> Scan {
-        *i += 1; // '{'
-        skip_ws(raw, i);
-        if raw.get(*i) == Some(&b'}') {
-            *i += 1;
-            return Scan::Skip;
-        }
-        loop {
-            let Some((ks, ke, k_esc)) = scan_string(raw, i) else {
-                return Scan::Fallback;
-            };
-            if k_esc {
-                return Scan::Fallback;
-            }
-            skip_ws(raw, i);
-            if raw.get(*i) != Some(&b':') {
-                return Scan::Fallback;
-            }
-            *i += 1;
-            skip_ws(raw, i);
-            let key = &raw[ks..ke];
-            let is_bg_key = spec
-                .background_bool_keys
-                .iter()
-                .any(|bk| bk.as_bytes() == key);
-            if is_bg_key && raw[*i..].starts_with(b"true") {
-                return Scan::Matched;
-            }
-            if skip_value(raw, i, 3).is_none() {
-                return Scan::Fallback;
-            }
-            if !next_entry(raw, i) {
-                return if raw.get(*i) == Some(&b'}') {
-                    *i += 1;
-                    Scan::Skip
-                } else {
-                    Scan::Fallback
-                };
-            }
-        }
-    }
-
-    fn match_tool_name(raw: &[u8], i: &mut usize, spec: ToolHoldSpec) -> Scan {
-        let Some((vs, ve, v_esc)) = scan_string(raw, i) else {
-            return Scan::Fallback;
-        };
-        if v_esc {
-            return Scan::Fallback;
-        }
-        let Ok(name) = std::str::from_utf8(&raw[vs..ve]) else {
-            return Scan::Fallback;
-        };
-        if spec.matches_tool_name(name.trim()) {
-            Scan::Matched
-        } else {
-            Scan::Skip
-        }
-    }
-
-    fn next_entry(raw: &[u8], i: &mut usize) -> bool {
-        skip_ws(raw, i);
-        if raw.get(*i) == Some(&b',') {
-            *i += 1;
-            skip_ws(raw, i);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn skip_or_fallback(raw: &[u8], i: &mut usize, depth: usize) -> Scan {
-        if skip_value(raw, i, depth).is_some() {
-            Scan::Skip
-        } else {
-            Scan::Fallback
-        }
-    }
-
-    fn skip_ws(raw: &[u8], i: &mut usize) {
-        while let Some(&b) = raw.get(*i) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                *i += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn scan_string(raw: &[u8], i: &mut usize) -> Option<(usize, usize, bool)> {
-        if raw.get(*i) != Some(&b'"') {
-            return None;
-        }
-        *i += 1;
-        let start = *i;
-        let mut escaped = false;
-        while *i < raw.len() {
-            let b = raw[*i];
-            if b == b'"' {
-                let end = *i;
-                *i += 1;
-                return Some((start, end, escaped));
-            }
-            if b == b'\\' {
-                escaped = true;
-                *i += 2;
-                if *i > raw.len() {
-                    return None;
-                }
-                continue;
-            }
-            if b < 0x20 {
-                return None;
-            }
-            *i += 1;
-        }
-        None
-    }
-
-    fn skip_value(raw: &[u8], i: &mut usize, depth: usize) -> Option<()> {
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        match *raw.get(*i)? {
-            b'"' => {
-                scan_string(raw, i)?;
-                Some(())
-            }
-            b'{' => {
-                *i += 1;
-                skip_ws(raw, i);
-                if raw.get(*i) == Some(&b'}') {
-                    *i += 1;
-                    return Some(());
-                }
-                loop {
-                    scan_string(raw, i)?;
-                    skip_ws(raw, i);
-                    if raw.get(*i) != Some(&b':') {
-                        return None;
-                    }
-                    *i += 1;
-                    skip_ws(raw, i);
-                    skip_value(raw, i, depth + 1)?;
-                    if !next_entry(raw, i) {
-                        if raw.get(*i) == Some(&b'}') {
-                            *i += 1;
-                            return Some(());
-                        }
-                        return None;
-                    }
-                }
-            }
-            b'[' => {
-                *i += 1;
-                skip_ws(raw, i);
-                if raw.get(*i) == Some(&b']') {
-                    *i += 1;
-                    return Some(());
-                }
-                loop {
-                    skip_value(raw, i, depth + 1)?;
-                    if !next_entry(raw, i) {
-                        if raw.get(*i) == Some(&b']') {
-                            *i += 1;
-                            return Some(());
-                        }
-                        return None;
-                    }
-                }
-            }
-            b't' if raw[*i..].starts_with(b"true") => {
-                *i += 4;
-                Some(())
-            }
-            b'f' if raw[*i..].starts_with(b"false") => {
-                *i += 5;
-                Some(())
-            }
-            b'n' if raw[*i..].starts_with(b"null") => {
-                *i += 4;
-                Some(())
-            }
-            b'-' | b'0'..=b'9' => {
-                *i += 1;
-                while let Some(&b) = raw.get(*i) {
-                    if matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
-                        *i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(())
-            }
-            _ => None,
-        }
-    }
+fn write_output(out: Output) -> i32 {
+    let _ = std::io::stdout().write_all(out.stdout.as_bytes());
+    let _ = std::io::stderr().write_all(out.stderr.as_bytes());
+    out.code
 }
 
 /// Report diagnostics on stderr and return the host's normal no-op on errors.
+/// Hook-name conflicts between CLI and payload fail with usage exit code 2.
 fn hook(args: &[String]) -> i32 {
     let Some(host) = args.first().and_then(|name| hosts::by_name(name)) else {
         eprintln!("aigit-agent: unknown host");
         return 0;
     };
     let hook_name = args.get(1).map(String::as_str);
-    let override_active = std::env::var_os("AIGIT_AGENT_LOG").is_some()
-        || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
     let mut raw = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut raw);
-    if !override_active && is_before_tool(hook_name, None) && !may_need_before_tool(&*host, &raw) {
-        let out = host.noop(hook_name, None);
-        let _ = std::io::stdout().write_all(out.stdout.as_bytes());
-        let _ = std::io::stderr().write_all(out.stderr.as_bytes());
-        return out.code;
+    let side_channel = std::env::var_os("AIGIT_AGENT_LOG").is_some()
+        || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
+    if !side_channel {
+        match before_tool_peek::check(&*host, hook_name, &raw) {
+            before_tool_peek::Peek::Skip(resolved) => {
+                return write_output(host.noop(Some(&resolved), None));
+            }
+            before_tool_peek::Peek::UsageError(e) => {
+                eprintln!("aigit-agent: {}: {e}", host.name());
+                return 2;
+            }
+            before_tool_peek::Peek::FullParse => {}
+        }
     }
     let out = match serde_json::from_slice::<Value>(&raw) {
-        Ok(payload)
-            if !override_active
-                && is_before_tool(hook_name, Some(&payload))
-                && !may_need_before_tool(&*host, &raw) =>
-        {
-            host.noop(hook_name, Some(&payload))
-        }
         Ok(payload) => {
-            let fallback_hook = hook_name
+            let noop_hook = hook_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
-                .then(|| {
+                .map(str::to_string)
+                .or_else(|| {
                     let obj = payload.as_object()?;
-                    ["hookEventName", "hook_event_name", "hook", "event"]
+                    host.hook_field_keys()
                         .iter()
                         .find_map(|key| obj.get(*key)?.as_str())
                         .map(|s| s.trim().to_string())
-                })
-                .flatten();
-            let parsed = if override_active {
-                host.parse(hook_name, &payload)
-            } else {
-                host.parse_owned(hook_name, payload)
-            };
-            let noop_name = hook_name.or(fallback_hook.as_deref());
-            match parsed {
+                });
+            match host.parse_owned(hook_name, payload) {
                 Ok(Some(event)) => host.render(&event, &decide::decide(&*host, &event)),
-                Ok(None) => host.noop(noop_name, None),
+                Ok(None) => host.noop(noop_hook.as_deref(), None),
+                Err(e) if e.starts_with(hosts::USAGE_ERR_PREFIX) => {
+                    eprintln!("aigit-agent: {}: {e}", host.name());
+                    return 2;
+                }
                 Err(e) => {
                     eprintln!("aigit-agent: {}: {e}", host.name());
-                    host.noop(noop_name, None)
+                    host.noop(noop_hook.as_deref(), None)
                 }
             }
         }
@@ -452,69 +345,130 @@ fn hook(args: &[String]) -> i32 {
             host.noop(hook_name, None)
         }
     };
-    let _ = std::io::stdout().write_all(out.stdout.as_bytes());
-    let _ = std::io::stderr().write_all(out.stderr.as_bytes());
-    out.code
+    write_output(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::may_need_before_tool;
+    use super::before_tool_peek::{self, Peek};
     use aigit_agent::hosts;
 
     #[test]
-    fn fast_scan_skips_string_literals_and_matches_structural_keys() {
+    fn serde_peek_skips_non_hold_and_catches_conflicts_and_escapes() {
         let claude = hosts::by_name("claude").unwrap();
         let big = format!(
             r#"{{"tool_input":{{"file_path":"a.rs","content":"{} \"Bash\" \"run_in_background\": true"}},"tool_name":"Write"}}"#,
             "x".repeat(64 * 1024)
         );
-        assert!(!may_need_before_tool(&*claude, big.as_bytes()));
-        assert!(!may_need_before_tool(
-            &*claude,
-            br#"{"tool_name":"Write","tool_input":{"name":"Bash","run_in_background":false}}"#
+        assert_eq!(
+            before_tool_peek::check(&*claude, Some("PreToolUse"), big.as_bytes()),
+            Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_name":"Write","tool_input":{"name":"Bash","run_in_background":false}}"#
+            ),
+            Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_input":{"command":"ls"},"tool_name":"Bash"}"#
+            ),
+            Peek::FullParse
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_name":"Agent","tool_input":{"run_in_background":true}}"#
+            ),
+            Peek::FullParse
+        );
+        // Unicode escapes are decoded properly by serde.
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_\u006eame":"Write","tool_input":{}}"#
+            ),
+            Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_name":"Ba\u0073h","tool_input":{}}"#
+            ),
+            Peek::FullParse
+        );
+        assert_eq!(
+            before_tool_peek::check(&*claude, Some("PreToolUse"), br#"{broken json"#),
+            Peek::FullParse
+        );
+        // Hook-name conflict is caught even on non-hold BeforeTool payloads.
+        assert!(matches!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"hook_event_name":"PostToolUse","tool_name":"Read","tool_input":{}}"#
+            ),
+            Peek::UsageError(_)
         ));
-        assert!(may_need_before_tool(
-            &*claude,
-            br#"{"tool_input":{"command":"ls"},"tool_name":"Bash"}"#
-        ));
-        assert!(may_need_before_tool(
-            &*claude,
-            br#"{"tool_name":"Agent","tool_input":{"run_in_background":true}}"#
-        ));
-        // Escaped key or value conservatively falls back to full JSON parse.
-        assert!(may_need_before_tool(
-            &*claude,
-            br#"{"tool_\u006eame":"Write","tool_input":{}}"#
-        ));
-        assert!(may_need_before_tool(
-            &*claude,
-            br#"{"tool_name":"Ba\u0073h","tool_input":{}}"#
-        ));
-        assert!(may_need_before_tool(&*claude, br#"{broken json"#));
 
         let agy = hosts::by_name("agy").unwrap();
-        assert!(!may_need_before_tool(
-            &*agy,
-            br#"{"toolCall":{"name":"write_to_file","args":{"CodeContent":"run_command IsDaemon: true"}}}"#
-        ));
-        assert!(may_need_before_tool(
-            &*agy,
-            br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#
-        ));
-        assert!(may_need_before_tool(
-            &*agy,
-            br#"{"toolCall":{"name":"custom","args":{"IsDaemon":true}}}"#
-        ));
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                Some("PreToolUse"),
+                br#"{"toolCall":{"name":"write_to_file","args":{"CodeContent":"run_command IsDaemon: true"}}}"#
+            ),
+            Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                None,
+                br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"a.rs"}}}"#
+            ),
+            Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                Some("PreToolUse"),
+                br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}}}"#
+            ),
+            Peek::FullParse
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                Some("PreToolUse"),
+                br#"{"toolCall":{"name":"custom","args":{"IsDaemon":true}}}"#
+            ),
+            Peek::FullParse
+        );
 
         let dsh = hosts::by_name("dsh").unwrap();
-        assert!(!may_need_before_tool(
-            &*dsh,
-            br#"{"tool_name":"subagent","tool_input":{"prompt":"hi"}}"#
-        ));
-        assert!(may_need_before_tool(
-            &*dsh,
-            br#"{"tool_name":"subagent","tool_input":{"run_in_background":true}}"#
-        ));
+        assert_eq!(
+            before_tool_peek::check(
+                &*dsh,
+                Some("before-tool"),
+                br#"{"tool_name":"subagent","tool_input":{"prompt":"hi"}}"#
+            ),
+            Peek::Skip("before-tool".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*dsh,
+                Some("before-tool"),
+                br#"{"tool_name":"subagent","tool_input":{"run_in_background":true}}"#
+            ),
+            Peek::FullParse
+        );
     }
 }

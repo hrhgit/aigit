@@ -228,20 +228,13 @@ pub struct ToolHoldSpec {
     pub foreground_tools: &'static [&'static str],
     /// Exact tool names that declare background work at `BeforeTool`.
     pub background_tools: &'static [&'static str],
-    /// Tool name prefixes that declare background work at `BeforeTool`.
-    pub background_prefixes: &'static [&'static str],
     /// Boolean `tool_input` / `args` keys that declare background work when `true`.
     pub background_bool_keys: &'static [&'static str],
 }
 
 impl ToolHoldSpec {
     pub fn matches_tool_name(&self, name: &str) -> bool {
-        self.foreground_tools.contains(&name)
-            || self.background_tools.contains(&name)
-            || self
-                .background_prefixes
-                .iter()
-                .any(|p| name == *p || name.starts_with(p))
+        self.foreground_tools.contains(&name) || self.background_tools.contains(&name)
     }
 
     pub fn needs_foreground_hold(&self, name: &str) -> bool {
@@ -280,17 +273,45 @@ pub trait Host {
     /// "claude", "codex", "agy" or "dsh".
     fn name(&self) -> &'static str;
 
-    /// Turn the host's payload into an event. `hook` is the hook name given
-    /// on the command line, for hosts whose payload does not carry it.
+    /// Extract structured fields from `payload` without cloning `payload` into
+    /// `raw`. `hook` is the hook name given on the command line.
     /// `Ok(None)`: a hook this adapter does not use.
-    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String>;
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String>;
 
-    /// Same as [`Self::parse`], taking ownership of `payload` so production
-    /// hook calls can move it into `HookEvent::raw` without deep-cloning large
-    /// tool payloads (L-11) and defer disk-based subagent lineage resolution to
-    /// [`Self::resolve_lineage`].
+    /// Turn the host's payload into an event, moving a clone into `HookEvent::raw`.
+    /// Shares the exact same single parse path as [`Self::parse_owned`].
+    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
+        self.parse_owned(hook, payload.clone())
+    }
+
+    /// Same as [`Self::parse`], taking ownership of `payload` so hook calls move
+    /// it into `HookEvent::raw` without deep-cloning. Disk-based subagent
+    /// lineage resolution is always deferred to [`Self::resolve_lineage`].
     fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
-        self.parse(hook, &payload)
+        let Some(mut ev) = self.parse_fields(hook, &payload)? else {
+            return Ok(None);
+        };
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    /// Payload keys carrying the hook name for this host (checked in order).
+    fn hook_field_keys(&self) -> &'static [&'static str] {
+        &["hook_event_name"]
+    }
+
+    /// Whether two hook names refer to the same hook for this host.
+    fn same_hook_name(&self, cli: &str, payload: &str) -> bool {
+        cli == payload
+    }
+
+    /// Whether `hook_name` is this host's `BeforeTool` hook.
+    fn is_before_tool_hook(&self, hook_name: &str) -> bool {
+        hook_name == "PreToolUse"
     }
 
     /// Lazily resolve a subagent's `(parent, parent_is_root)` from host disk

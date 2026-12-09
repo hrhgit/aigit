@@ -40,7 +40,9 @@ pub fn text(command: Option<&str>) -> String {
         Some("hook") => {
             "aigit-agent hook <宿主> [<hook 名>]：宿主的 hook 调用，标准输入是宿主给的 JSON"
         }
-        Some("hosts") => "aigit-agent hosts：列出认得的宿主",
+        Some("hosts") => {
+            "aigit-agent hosts [--emit-matchers] [--json]：列出认得的宿主或输出宿主包工具匹配表"
+        }
         Some("tell") => crate::core::TELL_USAGE,
         Some("status") => {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录（旧配置项 aigit-agent.idleSteps 已不用）"

@@ -9,7 +9,6 @@ use std::path::PathBuf;
 pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     foreground_tools: &["bash", "pwsh", "terminal_send", "run_code", "apply_patch"],
     background_tools: &[],
-    background_prefixes: &[],
     background_bool_keys: &["run_in_background"],
 };
 

@@ -23,17 +23,12 @@ impl Host for Codex {
         "codex"
     }
 
-    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        parse_payload(self.name(), hook, payload, true)
-    }
-
-    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
-        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
-            Some(ev) => ev,
-            None => return Ok(None),
-        };
-        ev.raw = payload;
-        Ok(Some(ev))
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String> {
+        parse_payload(self.name(), hook, payload)
     }
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
@@ -102,7 +97,6 @@ const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
         "MultiEdit",
     ],
     background_tools: &[],
-    background_prefixes: &[],
     background_bool_keys: &["run_in_background", "background"],
 };
 
@@ -110,10 +104,10 @@ fn parse_payload(
     host_name: &str,
     hook: Option<&str>,
     payload: &Value,
-    eager: bool,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
-    let event_name = super::payload_first(obj, "hook_event_name", hook)?;
+    let body = super::hook_field(obj.get("hook_event_name"), "hook_event_name")?;
+    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
     let moment = match event_name {
         "SessionStart" => Moment::SessionStart,
         "SessionEnd" => Moment::SessionEnd,
@@ -125,11 +119,7 @@ fn parse_payload(
         _ => return Ok(None),
     };
     let end = event_name == "SubagentStop";
-    let subagent = super::agent_field(obj, end, opt_trimmed, |actor| {
-        if eager {
-            super::lineage::codex(actor, payload, end);
-        }
-    })?;
+    let subagent = super::agent_field(obj, end, opt_trimmed, |_| {})?;
     let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
     Ok(Some(HookEvent {
         host: host_name.to_string(),
@@ -142,7 +132,7 @@ fn parse_payload(
         turn_end: (moment == Moment::TurnEnd)
             .then(|| parse_turn_end(obj, event_name))
             .transpose()?,
-        raw: if eager { payload.clone() } else { Value::Null },
+        raw: Value::Null,
     }))
 }
 

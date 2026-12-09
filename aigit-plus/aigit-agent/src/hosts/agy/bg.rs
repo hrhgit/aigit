@@ -13,7 +13,6 @@ pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
         "multi_replace_file_content",
     ],
     background_tools: &["schedule", "invoke_subagent", "run_workflow", "swarm"],
-    background_prefixes: &[],
     background_bool_keys: &["IsDaemon"],
 };
 

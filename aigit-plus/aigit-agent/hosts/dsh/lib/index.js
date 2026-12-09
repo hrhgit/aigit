@@ -6,16 +6,16 @@ import { handleWakeRequest, startWakeServer } from './wake.js';
 export { createAigitMessage, handleWakeRequest, spawnHook, spawnHookDetailed, startWakeServer, summarizeToolResult, };
 export const name = 'aigit-agent';
 export const inject = ['tools', 'sessions', 'agents'];
-/** Foreground tools that acquire `aigit hold` before running (matches `src/hosts/dsh/tools.rs`). */
+/** Foreground/background tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
 const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch']);
+const BACKGROUND_HOLD_TOOLS = new Set([]);
+const BACKGROUND_BOOL_KEYS = ['run_in_background'];
 function shouldForwardBeforeTool(toolName, toolInput) {
     if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY)
         return true;
-    if (toolInput.run_in_background === true)
+    if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true))
         return true;
-    if (toolName === 'subagent' || toolName.startsWith('subagent_'))
-        return true;
-    return FOREGROUND_HOLD_TOOLS.has(toolName);
+    return FOREGROUND_HOLD_TOOLS.has(toolName) || BACKGROUND_HOLD_TOOLS.has(toolName);
 }
 function isAbnormalTurnEndReason(reason) {
     if (reason === undefined || reason === null)
@@ -244,6 +244,7 @@ function attachToolHooks(rt) {
         const downstream = await next();
         if (!isRecord(exec) || typeof exec.name !== 'string')
             return downstream;
+        const toolName = exec.name;
         const agent = isRecord(exec.agent) ? exec.agent : undefined;
         const session = agent?.session;
         const state = stateOf(session);
@@ -261,10 +262,10 @@ function attachToolHooks(rt) {
             // and still need `after-tool` to publish and release foreground holds (S-14).
             const { reply } = await sendHook('after-tool', {
                 ...basePayload('after-tool', 'tools/post-execute', session, cwd),
-                tool_name: exec.name,
+                tool_name: toolName,
                 ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
                 tool_input: isRecord(exec.arguments) ? exec.arguments : {},
-                tool_result: summarizeToolResult(exec.name, result, downstream),
+                tool_result: summarizeToolResult(toolName, result, downstream),
             }, cwd);
             if (reply.action === 'context' && reply.text && isRecord(downstream)) {
                 const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : [];
@@ -275,7 +276,7 @@ function attachToolHooks(rt) {
     });
 }
 function attachTurnStopping(rt) {
-    const { ctx, sendHook, stateOf, attachSubagentTracking, rememberSubagent, markLocalSubagentEnded, unmarkLocalSubagentEnded } = rt;
+    const { ctx, sendHook, stateOf, attachSubagentTracking, rememberSubagent, markLocalSubagentEnded, unmarkLocalSubagentEnded, } = rt;
     ctx.on('agent/turn-stopping', async (payload) => {
         if (!isRecord(payload) || !isRecord(payload.agent))
             return;

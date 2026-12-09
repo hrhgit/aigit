@@ -26,17 +26,16 @@ impl Host for Agy {
         "agy"
     }
 
-    fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        parse_payload(self.name(), hook, payload, true)
+    fn parse_fields(
+        &self,
+        hook: Option<&str>,
+        payload: &Value,
+    ) -> Result<Option<HookEvent>, String> {
+        parse_payload(self.name(), hook, payload)
     }
 
-    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
-        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
-            Some(ev) => ev,
-            None => return Ok(None),
-        };
-        ev.raw = payload;
-        Ok(Some(ev))
+    fn hook_field_keys(&self) -> &'static [&'static str] {
+        &["hookEventName"]
     }
 
     fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
@@ -128,11 +127,10 @@ fn parse_payload(
     host_name: &str,
     hook: Option<&str>,
     payload: &Value,
-    eager: bool,
 ) -> Result<Option<HookEvent>, String> {
     let obj = object(payload)?;
     let body = super::hook_field(obj.get("hookEventName"), "hookEventName")?;
-    let event_name = super::command_first(hook, body, |a, b| a == b)?;
+    let event_name = super::resolve_hook_name(hook, body, |a, b| a == b)?;
     let moment = match event_name {
         "SessionStart" => Moment::SessionStart,
         "PreInvocation" => Moment::BeforeModel,
@@ -151,11 +149,7 @@ fn parse_payload(
         (Some(session_id), Some(root_id)) if session_id != root_id => {
             let end = moment == Moment::TurnEnd
                 && obj.get("fullyIdle").and_then(Value::as_bool) == Some(true);
-            let mut actor = super::lineage::actor(session_id.to_owned(), None, end);
-            if eager {
-                super::lineage::agy(&mut actor, payload);
-            }
-            Some(actor)
+            Some(super::lineage::actor(session_id.to_owned(), None, end))
         }
         _ => None,
     };
@@ -174,7 +168,7 @@ fn parse_payload(
         turn_end: (moment == Moment::TurnEnd)
             .then(|| parse_turn_end(obj))
             .transpose()?,
-        raw: if eager { payload.clone() } else { Value::Null },
+        raw: Value::Null,
     }))
 }
 

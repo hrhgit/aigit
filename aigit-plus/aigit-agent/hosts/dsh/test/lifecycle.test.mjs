@@ -249,7 +249,7 @@ test('L-07: missing jobs service reports active_jobs=0 while throwing jobs.list 
   assert.equal(brokenPayloads[0].active_jobs, null, 'throwing jobs.list must report null')
 })
 
-test('tools/pre-execute forwards background, subagent*, and foreground-held tools only', async t => {
+test('tools/pre-execute forwards background and foreground-held tools only', async t => {
   const savedLog = process.env.AIGIT_AGENT_LOG
   const savedReply = process.env.AIGIT_AGENT_REPLY
   delete process.env.AIGIT_AGENT_LOG
@@ -292,7 +292,6 @@ test('tools/pre-execute forwards background, subagent*, and foreground-held tool
     'terminal_send',
     'run_code',
     'apply_patch',
-    'subagent_custom',
     'custom_bg',
   ])
 })
