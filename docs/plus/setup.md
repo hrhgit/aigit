@@ -12,12 +12,13 @@ agent 宿主的 README 装 hook。中间某一步失败（例如 `aigit upstream
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
 | `local`（默认） | `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test` | 一台机器上多个工作目录 |
-| `client` | `upstream`、`agent`、`crosscheck`、`bigfile`、`mergedriver` | 接上游服务器的机器；必须先配 `aigit-upstream.remote`，未配时在 `plugin:upstream` 停下，绝不降级 |
-| `server` | `upstream --server`、`test`、`mergedriver`、`web` | 集中排队、测试与展示的服务器仓库（支持裸仓库）；已配 `aigit-upstream.remote` 时拒绝 |
+| `client` | `upstream`、`agent`、`crosscheck`、`bigfile`、`mergedriver` | 接上游服务器的机器；`plugin:upstream` 排在 `init` 前由 `aigit upstream install` 自动选 `origin`/唯一远端并验证连通，不满足直接停下，绝不降级 |
+| `server` | `upstream --server`、`test`、`mergedriver`、`web` | 集中排队、测试与展示的服务器仓库（支持裸仓库）；支持从自动选远端的客户端直接切换，手工配了 `aigit-upstream.remote` 时拒绝 |
 
 插件接口统一：所有插件均经 `aigit <插件> install`（服务器侧 `upstream` 带 `--server`）、
-`uninstall` 和 `status --json` 顶层的 `installed` 布尔字段管理。`upstream` 排首位确保
-远端或角色冲突先被拦下；`local` 角色下显式 `--only upstream` 报错拒绝。
+`uninstall` 和 `status --json` 顶层的 `installed`/`role` 字段管理，角色切换与远端校验全交给
+`aigit-upstream` 自己完成。`upstream` 排在 `init` 之前确保远端或角色冲突先被拦下；
+`local` 角色下显式 `--only upstream` 报错拒绝。
 
 用 `--only <插件…>` 或 `--skip <插件…>`（逗号分隔或重复传入，两者互斥）调整清单。
 选定的角色和筛选写入本仓库 `aigit-setup.*` git 配置；切换 `--role` 时默认清旧筛选，

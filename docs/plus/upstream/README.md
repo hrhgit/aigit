@@ -13,14 +13,14 @@
 ## 形状
 
 - **服务器上一个普通的 aigit 中心，就是上游。** 一个仓库（可以是裸仓库，见验收 93）加上 aigit。它收所有机器的版本，算冲突，排队，落地前问 hook，推进主干。主干只在这里推进，“已落地”只由它产生（`../../core/README.md` 的四条照旧）。落地之后的测试（`aigit-test`）也装在这里，测一遍就够。
-- **每台机器上的本机中心照旧。** 本机的工作目录只和它打交道；`aigit-agent`、`aigit-crosscheck` 这些插件不为多机改。**不要跨机或跨目录拷贝 `.git/aigit/`**（每台机器应各自 `git clone` 并运行 `aigit init` 生成独立机器号）；如果两台机器共用了同一个机器号，同步时会被认出并报 `duplicate_machine` 警报、拒绝同步，需要删掉重复仓库的 `.git/aigit/` 重建中心。
+- **每台机器上的本机中心照旧。** 本机的工作目录只和它打交道；`aigit-agent`、`aigit-crosscheck` 这些插件不为多机改。**不要跨机或跨目录拷贝 `.git/aigit/`**（每台机器应各自 `git clone` 并运行 `aigit init` 生成独立机器号）；同一机器号搬家或改主机名（`site` 只换一次）自动更新位置不报警，但在两个 `site` 之间来回切换（A→B→A）或同时开着两个活跃会话（含同主机名、同路径拷贝）时会被认出并报 `duplicate_machine` 警报、拒绝同步，需要删掉重复仓库的 `.git/aigit/` 重建中心。
 - **`aigit-upstream` 装在每台机器上，是一个常驻服务，在两个中心之间搬东西。** 它是插件，不进内核：内核照旧不常驻，用的是现有的插件来往方式（`../../plugins/README.md`），加上 git 自己的推送和拉取。服务器那边的入口是 `aigit-upstream serve`，经 ssh 叫起。
 
 为什么不只放一个普通的 git 远端（比如一个 GitHub 仓库）、让各台机器自己去抢着推主干：那样落地前的检查和测试只能在各人自己的机器上跑，漏装一台就绕过去了。几个人共用一个主干，要有一个地方统一排队、统一检查。
 
 ## 怎么连
 
-照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，默认不写按配置推导，矛盾时显式报冲突）区分客户端与服务器角色。未配 `remote` 且未装客户端钩子时不同步，和现在一样只在本机；停用客户端需运行 `aigit upstream uninstall`（单删 `remote` 会因 `aigit.landHere false` 报角色冲突并提示 `uninstall`）。
+照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，只看配置不看库文件，矛盾时各入口统一报 `role_conflict`）区分客户端与服务器角色。`aigit upstream install` 没配 `remote` 时照 git 选远端（非裸仓有 `origin` 用 `origin`，无 `origin` 且唯一远端用它并写入配置，否则停下列出现有远端并说明怎么配）；写客户端配置前先查 `remote.<名>.url` 并做一次 `hello` 往返确认连得上，不通不关本机落地也不写角色；支持在 `client`/`server` 之间直接换角色并可中断重跑；接上时若本机主干已和服务器分叉或曾在单机落过地，会记 `apart` 并说明用 `aigit upstream reset` 接回去。未配 `remote` 且未装客户端钩子时不同步，只在本机；停用客户端运行 `aigit upstream uninstall`（连同 `install` 自动写入的 `remote` 一起撤掉，保留手工配的 `remote`）。
 
 - **git 对象**（版本提交、主干）用 git 自己的推送和拉取传，走 git 的 ssh 设置。
 - **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
@@ -64,7 +64,7 @@
 - **往上。** 本机有事件（记了版本、请求了落地……）就被告诉，攒 `aigit-upstream.interval` 秒（默认 1）一起送。
 - **往下。** 服务器推下来的马上处理：拿进别的机器的版本、移动主干、在目录里运行信箱里的命令、`queue retry`。别的机器上的改动一两秒内就到；一台机器上的 agent 全闲着，服务器来的“请修”照样马上挂到那个目录上。
 - **服务没在跑**（被停了、还没起来）：不丢东西，只是晚。本机照常干活，攒着的版本和请求等它起来再送。
-- **不想常驻也能用**：`aigit upstream` 在前台连一次、送一次、拿一次就退出。测试也用它。
+- **不想常驻也能用**：`aigit upstream` 在前台连一次、送一次、拿一次就退出（`hello` 带 `daemon: false`，服务器只显示最后一次来的时间，不报 `machine_offline`）。测试也用它。
 
 ## 断网
 
@@ -117,7 +117,7 @@
 
 | 词 | 意思 |
 |---|---|
-| `apart` | 只指服务器对某台机器的主干分叉汇总：`main_in` 查出来的记 `apart:<机器>`，客户端经 `hello`/`client_alarms` 上报的记 `client_apart:<机器>`，两键互不覆盖。客户端自身按原因分别记 `rewound` 与 `main_conflict`（注：内核 `aigit status` 的 `mirror.state = "apart"` 指单机本地 `main` 分支和 `refs/aigit/main` 分开，与此不同） |
+| `apart` | 服务器对某台机器的主干分叉汇总：`main_in` 查出来的记 `apart:<机器>`，客户端经 `hello`/`client_alarms` 上报的记 `client_apart:<机器>`，两键互不覆盖。客户端自身同步按原因分别记 `rewound` 与 `main_conflict`，接上已分叉旧仓库时 `install` 记 `apart`（注：内核 `aigit status` 的 `mirror.state = "apart"` 指单机本地 `main` 分支和 `refs/aigit/main` 分开，与此不同） |
 | `rewound` / `main_conflict` | 客户端主干分叉警报：`rewound` 指服务器主干被 git 退回且本机主干仍带着被退掉的提交；`main_conflict` 指本机 `main` 分支提交与服务器主干冲突、带非法落地说明行或双方分叉 |
 | 信箱状态（`MailState`） | 两端与 `aigit-plugin-kit` 统一一套：`new`（待领）、`taken`（本机已领在跑，带口令）、`done`（跑成）、`failed`（失败）、`aborted`（中断不再重跑）、`dir_gone`（目录已删）。以服务器 `mail.db` 为准，客户端只留待报结果，确认即删 |
 | 退回主干 vs 主干被退回 | `revert --to`（`rollback`）是经队列提交的有序退回；`rewound` 是主干被人用 git `reset`/强推改写 |
