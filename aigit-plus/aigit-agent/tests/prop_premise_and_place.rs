@@ -295,9 +295,10 @@ proptest! {
         }
     }
 
-    // B18（delivery.md“新会话与会话结束”；来源：df50d5d）：会话结束丢掉附注、留着未完成的待办。
-    // 不变量：不管挂了几条附注和待办，会话结束后 `aigit agent status` 没交出去的话（held）里
-    // 只剩那几条待办。
+    // B18（delivery.md“新会话与会话结束”；来源：df50d5d）：会话结束丢掉附注、留着未完成的待办；
+    // 会话结束后再发一条附注也不留成未送出的话。
+    // 不变量：不管挂了几条附注和待办，会话结束后（含再发普通附注后）`aigit agent status`
+    // 没交出去的话（held）里只剩那几条待办。
     #[test]
     fn b18_session_end_drops_notes_keeps_todos(
         notes in prop::collection::btree_set("[a-z]{2,6}", 1..=3),
@@ -320,6 +321,13 @@ proptest! {
         prop_assert!(before.is_superset(&note_keys), "notes were hung: {before:?}");
 
         scene.session_end("a", "s1");
+        // 会话结束后再发一条附注，也不应留存为未送出的话。
+        let late = tell(
+            &scene,
+            "a",
+            &["--key", "after-note", "--path", "f.txt", "--text", "late note"],
+        );
+        prop_assert_eq!(&late["waiting"], &json!(false), "{}", late);
         let held: BTreeSet<String> = undelivered(&scene, "a")
             .iter()
             .filter_map(|w| w["key"].as_str().map(str::to_string))
