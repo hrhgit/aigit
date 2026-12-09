@@ -20,7 +20,7 @@ pub struct Place {
     pub gitdir: PathBuf,
     /// The repository's git common directory.
     pub common: PathBuf,
-    /// The center's data directory (`AIGIT_DIR` if set, else `<common>/aigit`).
+    /// The center's data directory (always `<common>/aigit`).
     data_dir: PathBuf,
     /// Cached `(worktree_root, branch_name)` for `aigit.main` so repeated
     /// checks inside one hook call never re-spawn `git worktree list` (M-24).
@@ -111,7 +111,7 @@ impl Place {
         })
     }
 
-    /// The center's data directory (`AIGIT_DIR` or `.git/aigit`).
+    /// The center's data directory (`<common>/aigit`).
     pub fn data(&self) -> PathBuf {
         self.data_dir.clone()
     }

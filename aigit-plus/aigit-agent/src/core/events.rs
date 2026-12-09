@@ -9,6 +9,7 @@ use super::conflict;
 use super::events_targets::{prune_missing, resolve_targets};
 use super::look::strings;
 use super::outcome::{self, EntryOutcome, FailureDetail};
+use super::place::Place;
 use super::run::now;
 use super::state::{self, DirState};
 use super::word::{CORE, Word};
@@ -17,7 +18,7 @@ use aigit_plugin_kit::git as kit_git;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -54,9 +55,8 @@ pub fn on_event() -> i32 {
         return 0;
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let data = std::env::var_os("AIGIT_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    let data = Place::locate_repo(&cwd)
+        .map(|p| p.data())
         .unwrap_or_else(|| cwd.join("aigit"));
 
     // Clean up deleted worktrees in one lightweight metadata scan and reuse the

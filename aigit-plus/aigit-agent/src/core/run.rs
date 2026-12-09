@@ -120,8 +120,5 @@ pub fn git_code(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
 
 /// Seconds since the epoch.
 pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    u64::try_from(aigit_plugin_kit::now()).unwrap_or(0)
 }

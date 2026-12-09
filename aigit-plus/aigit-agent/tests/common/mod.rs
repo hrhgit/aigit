@@ -1,13 +1,11 @@
 //! Scenes for the core: a temporary repository with an aigit center and
 //! work directories, the real `aigit` and `aigit-agent` programs, and Claude
 //! Code shaped hook payloads.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
-mod path;
 mod subagent;
 pub mod wake;
-pub use path::test_path;
-#[allow(unused_imports)]
+pub use aigit_plugin_kit::testing::{expensive, test_path, wait_center_idle, write_exec};
 pub use subagent::Sub;
 
 use serde_json::{Value, json};
@@ -16,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The directory holding both programs.
 pub fn bin_dir() -> PathBuf {
@@ -43,25 +41,7 @@ impl Drop for Scene {
         if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
             return;
         }
-        if self.data().is_dir() {
-            let free = |name: &str| {
-                fs::File::open(self.data().join(name)).map_or(true, |f| f.try_lock().is_ok())
-            };
-            let until = Instant::now() + Duration::from_secs(10);
-            let mut quiet = 0;
-            while quiet < 2 && Instant::now() < until {
-                let locks = [
-                    "runner.lock",
-                    "queue.lock",
-                    "branch.lock",
-                    "spread.lock",
-                    "event.lock",
-                ];
-                let all = locks.iter().all(|name| free(name));
-                quiet = if all { quiet + 1 } else { 0 };
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        wait_center_idle(&self.data(), &[], Duration::from_secs(10));
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -109,16 +89,15 @@ impl Scene {
 
     /// The scene's environment for any program a test starts in it.
     pub fn env(&self, cmd: &mut Command) {
+        aigit_plugin_kit::aigit::clear_detached_env(cmd);
         cmd.env("PATH", test_path([bin_dir()]))
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("AIGIT_EXE")
-            .env_remove("AIGIT_DIR")
             .env_remove("AIGIT_AGENT")
             .env_remove("AIGIT_AGENT_REPLY")
-            .env_remove("AIGIT_AGENT_LOG")
-            .env_remove("GIT_DIR");
+            .env_remove("AIGIT_AGENT_LOG");
     }
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
@@ -379,13 +358,8 @@ impl Scene {
 
     /// A pre-land hook in the data directory: a shell script body.
     pub fn pre_land(&self, body: &str) {
-        let hooks = self.data().join("hooks");
-        fs::create_dir_all(&hooks).unwrap();
-        let path = hooks.join("pre-land");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut cmd = Command::new("chmod");
-        cmd.arg("+x").arg(&path);
-        assert!(cmd.status().unwrap().success());
+        let path = self.data().join("hooks").join("pre-land");
+        write_exec(path, &format!("#!/bin/sh\n{body}\n"));
     }
 }
 
@@ -419,21 +393,8 @@ pub fn write_stdin(child: &mut std::process::Child, bytes: &[u8], may_close_earl
 }
 
 /// Poll until `ok`, at most 30 seconds.
-pub fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(30);
-    while !ok() {
-        assert!(Instant::now() < until, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`,
-/// modeled on git's `GIT_TEST_LONG`).
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no"
-    })
+pub fn wait_for(what: &str, ok: impl FnMut() -> bool) {
+    aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), ok);
 }
 
 /// Proptest configuration scaled by test tier: uses `default_cases` normally,

@@ -278,9 +278,9 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
 }
 
 #[test]
-fn custom_aigit_dir_is_honored_only_when_owned_by_repo() {
-    let scene = Scene::new("custom-aigit-dir", &["a"]);
-    // An explicit AIGIT_DIR inside this repo's git common dir (initialized with hooks/) is honored.
+fn aigit_dir_env_is_always_ignored_in_favor_of_common_aigit() {
+    let scene = Scene::new("ignore-aigit-dir", &["a"]);
+    // Even an AIGIT_DIR inside this repo's git common dir is ignored; data dir is always `<common>/aigit`.
     let custom = scene.repo.join(".git").join("custom-aigit-data");
     fs::create_dir_all(custom.join("hooks")).unwrap();
 
@@ -298,35 +298,60 @@ fn custom_aigit_dir_is_honored_only_when_owned_by_repo() {
 
     let tok = run_with_dir(&scene.dir("a"), &custom, &["--json", "wake-token"]);
     assert!(tok.status.success(), "{tok:?}");
-    assert!(custom.join("agent/wake-token").is_file());
-    assert!(!scene.data().join("agent/wake-token").exists());
+    assert!(scene.data().join("agent/wake-token").is_file());
+    assert!(!custom.join("agent/wake-token").exists());
 
     let told = run_with_dir(
         &scene.dir("a"),
         &custom,
-        &["tell", "--key", "k", "--todo", "--text", "custom dir"],
+        &["tell", "--key", "k", "--todo", "--text", "common dir"],
     );
     assert!(told.status.success(), "{told:?}");
-    assert!(custom.join("agent/dirs").is_dir());
-    assert!(!scene.data().join("agent/dirs").exists());
+    assert!(scene.data().join("agent/dirs").is_dir());
+    assert!(!custom.join("agent/dirs").exists());
 
     let st = run_with_dir(&scene.dir("a"), &custom, &["--json", "status"]);
     assert!(st.status.success(), "{st:?}");
     let parsed: Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(parsed["held"].as_array().map(Vec::len), Some(1), "{parsed}");
 
-    // A leaked AIGIT_DIR from another repository is ignored: falls back to this repo's own `.git/aigit`.
+    // A leaked AIGIT_DIR from another repository is ignored by CLI and `on-event` alike.
     let foreign = scene.root.join("other-repo-aigit");
     fs::create_dir_all(foreign.join("hooks")).unwrap();
     let tok_foreign = run_with_dir(&scene.dir("a"), &foreign, &["--json", "wake-token"]);
     assert!(tok_foreign.status.success(), "{tok_foreign:?}");
     assert!(
         scene.data().join("agent/wake-token").is_file(),
-        "must fall back to current repo's .git/aigit"
+        "must always use current repo's .git/aigit"
     );
     assert!(
         !foreign.join("agent/wake-token").exists(),
         "must never write into foreign AIGIT_DIR"
+    );
+
+    // `on-event` also resolves `<common>/aigit` from cwd instead of blindly reading `AIGIT_DIR`.
+    let mut ev_cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    ev_cmd
+        .arg("on-event")
+        .current_dir(scene.repo.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scene.env(&mut ev_cmd);
+    ev_cmd.env("AIGIT_DIR", &foreign);
+    let mut ev_child = ev_cmd.spawn().unwrap();
+    let ev_line = json!({"kind": "main_advanced", "data": {"to": "1111111"}}).to_string() + "\n";
+    ev_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ev_line.as_bytes())
+        .unwrap();
+    let ev_out = ev_child.wait_with_output().unwrap();
+    assert!(ev_out.status.success(), "{ev_out:?}");
+    assert!(
+        !foreign.join("agent").exists(),
+        "on-event must never write into foreign AIGIT_DIR"
     );
 
     // In a plain git repo without aigit, a leaked AIGIT_DIR must NOT turn it into an aigit repo.

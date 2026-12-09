@@ -133,28 +133,12 @@ fn is_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Resolve the aigit data directory without probing kernel-internal SQLite files:
-/// honor `AIGIT_DIR` only when it belongs to `common` (avoiding cross-repo leaks
-/// from hook subprocesses) and points to an initialized center; otherwise check
-/// the public data directory (`<common>/aigit`) and public center markers
-/// (`hooks/` or `refs/aigit/main`).
+/// Resolve the aigit data directory (`<common>/aigit`, matching the kernel and
+/// `docs/plugins/environment.md`; `AIGIT_DIR` is a read-only hint for shell hooks,
+/// never an override) without probing kernel-internal SQLite files.
 pub(super) fn resolve_data(common: &Path) -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("AIGIT_DIR").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_dir);
-        if path.is_dir() && belongs_to_common(&path, common) && is_initialized_center(&path, common)
-        {
-            return Some(path);
-        }
-    }
     let path = common.join("aigit");
     (path.is_dir() && is_initialized_center(&path, common)).then_some(path)
-}
-
-fn belongs_to_common(path: &Path, common: &Path) -> bool {
-    let (Ok(real_path), Ok(real_common)) = (path.canonicalize(), common.canonicalize()) else {
-        return false;
-    };
-    real_path.starts_with(&real_common)
 }
 
 fn is_initialized_center(data: &Path, common: &Path) -> bool {

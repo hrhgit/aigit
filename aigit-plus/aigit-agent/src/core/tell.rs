@@ -14,8 +14,8 @@ use std::path::Path;
 pub const TELL_USAGE: &str = "用法：aigit -C <工作目录> agent tell --key <键> [--todo] [--path <文件>]... [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话> | --version <版本提交> | --main <主干提交> | --checking | --clear";
 
 /// A failure, as aigit reports one.
-pub fn failure(code: &str, message: impl Into<String>) -> Value {
-    json!({"ok": false, "error": code, "message": message.into(), "data": null})
+pub fn failure(code: &'static str, message: impl Into<String>) -> Value {
+    aigit_plugin_kit::Error::new(code, message).to_json()
 }
 
 /// What a `tell` does: say words, confirm them for a newer version or main
