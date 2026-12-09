@@ -42,7 +42,8 @@ fn parse_pre_tool_use_edit_tools_and_apply_patch() {
             looks: vec![],
             command: None,
             ok: None,
-            background: false,
+            background: Some(false),
+            task_id: None,
         })
     );
 
@@ -145,7 +146,8 @@ fn parse_pre_tool_use_shell_readonly_and_unknown_tools() {
             looks: vec![],
             command: Some("cargo test -p aigit-agent".into()),
             ok: None,
-            background: false,
+            background: Some(false),
+            task_id: None,
         })
     );
 
@@ -160,7 +162,7 @@ fn parse_pre_tool_use_shell_readonly_and_unknown_tools() {
     });
     let ev = host.parse(None, &bg_bash_payload).unwrap().unwrap();
     let tool = ev.tool.unwrap();
-    assert!(tool.background);
+    assert_eq!(tool.background, Some(true));
     assert_eq!(tool.command.as_deref(), Some("cargo watch"));
     assert_eq!(tool.writes, None);
 
@@ -244,7 +246,8 @@ fn parse_post_tool_use_ok_and_background_variants() {
             looks: vec![],
             command: Some("cargo test".into()),
             ok: Some(true),
-            background: false,
+            background: Some(false),
+            task_id: None,
         })
     );
 
@@ -301,7 +304,7 @@ fn parse_post_tool_use_ok_and_background_variants() {
     });
     let ev = host.parse(None, &bg_pty_payload).unwrap().unwrap();
     let tool = ev.tool.unwrap();
-    assert!(tool.background);
+    assert_eq!(tool.background, Some(true));
     assert_eq!(tool.ok, None);
 
     let bg_task_payload = json!({
@@ -311,7 +314,7 @@ fn parse_post_tool_use_ok_and_background_variants() {
         "tool_response": { "backgroundTaskId": "bg_1" }
     });
     let ev = host.parse(None, &bg_task_payload).unwrap().unwrap();
-    assert!(ev.tool.unwrap().background);
+    assert_eq!(ev.tool.unwrap().background, Some(true));
 }
 
 #[test]
@@ -332,7 +335,7 @@ fn parse_post_tool_use_background_clears_ok_and_response_precedes_top_level() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(tool.background);
+    assert_eq!(tool.background, Some(true));
     assert_eq!(tool.ok, None);
 
     // 顶层 success=true 但 run_in_background=true -> ok 必须为 None
@@ -349,7 +352,7 @@ fn parse_post_tool_use_background_clears_ok_and_response_precedes_top_level() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(tool.background);
+    assert_eq!(tool.background, Some(true));
     assert_eq!(tool.ok, None);
 
     // 顶层 is_error=false 但 tool_response.exit_code=1 -> 必须优先按 exit_code 判失败
@@ -366,7 +369,7 @@ fn parse_post_tool_use_background_clears_ok_and_response_precedes_top_level() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
     assert_eq!(tool.ok, Some(false));
 
     // 顶层 success=true 但 metadata.exit_code=101 -> Some(false)

@@ -26,29 +26,32 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         Moment::TurnEnd,
     ];
 
-    let make_event = |moment: Moment, raw: Value| HookEvent {
-        host: "claude".into(),
-        moment,
-        hook_name: raw
-            .get("hook_event_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .into(),
-        session: Some("s-1".into()),
-        subagent: None,
-        cwd: Some(PathBuf::from("/work/demo")),
-        tool: None,
-        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+    let make_event = |moment: Moment, raw: Value| {
+        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
             outcome: TurnOutcome::Normal,
             background: Some(true),
             can_continue: true,
             continued: false,
-        }),
-        raw,
+        });
+        HookEvent {
+            host: "claude".into(),
+            moment,
+            hook_name: raw
+                .get("hook_event_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            session: Some("s-1".into()),
+            subagent: None,
+            cwd: Some(PathBuf::from("/work/demo")),
+            tool: None,
+            turn_end,
+            raw,
+        }
     };
 
-    for moment in all_moments {
-        let event = make_event(moment, json!({}));
+    for moment in &all_moments {
+        let event = make_event(moment.clone(), json!({}));
         assert!(Claude.can_reply(&event, &nothing));
         assert_eq!(
             Claude.can_reply(&event, &context),
@@ -60,7 +63,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
         assert_eq!(
             Claude.can_reply(&event, &cont),
-            moment == Moment::TurnEnd,
+            *moment == Moment::TurnEnd,
             "Continue capability mismatch for {moment:?}"
         );
     }
@@ -171,8 +174,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
     );
 
     // 8. 所有带不回的组合和 Reply::Nothing 一律 Output::quiet()
-    for moment in all_moments {
-        let ev = make_event(moment, json!({}));
+    for moment in &all_moments {
+        let ev = make_event(moment.clone(), json!({}));
         assert_eq!(Claude.render(&ev, &nothing), Output::quiet());
         for reply in [&context, &cont] {
             if !Claude.can_reply(&ev, reply) {

@@ -8,7 +8,8 @@ mod wake;
 
 use super::{Obj, exit_code, listed, object, opt_bool, opt_str};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome,
+    WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -38,18 +39,20 @@ impl Host for Claude {
         HOLD_SPEC
     }
 
-    fn context_at(&self) -> &'static [Moment] {
-        &[
-            Moment::SessionStart,
-            Moment::TurnStart,
-            Moment::BeforeTool,
-            Moment::AfterTool,
-        ]
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            before_model: true,
+            context_session_start: true,
+            context_turn_start: true,
+            context_before_tool: true,
+            context_after_tool: true,
+            ..HostCapabilities::default()
+        }
     }
 
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
         let failure = event.hook_name == "PostToolUseFailure";
-        super::hook_output(event.moment, reply, failure)
+        super::hook_output(&event.moment, reply, failure)
     }
 
     fn can_wake(&self) -> bool {
@@ -98,6 +101,9 @@ fn parse_payload(
     };
     let end = event_name == "SubagentStop";
     let subagent = super::agent_field(obj, end, opt_str, |_| {})?;
+    let turn_end = (moment == Moment::TurnEnd)
+        .then(|| parse_turn_end(obj, event_name))
+        .transpose()?;
     Ok(Some(HookEvent {
         host: host_name.into(),
         moment,
@@ -106,9 +112,7 @@ fn parse_payload(
         subagent,
         cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
         tool: phase.map(|after| parse_tool(obj, after)).transpose()?,
-        turn_end: (moment == Moment::TurnEnd)
-            .then(|| parse_turn_end(obj, event_name))
-            .transpose()?,
+        turn_end,
         raw: Value::Null,
     }))
 }
@@ -172,7 +176,8 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         looks,
         command,
         ok,
-        background,
+        background: Some(background),
+        task_id: None,
     })
 }
 

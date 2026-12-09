@@ -4,7 +4,8 @@ mod wake;
 
 use super::{Obj, any_bool, exit_code, listed, object};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome,
+    WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -42,27 +43,21 @@ impl Host for Codex {
         HOLD_SPEC
     }
 
-    /// Codex `hooks.json` omits `PreModelRequest` to avoid per-model subprocesses,
+    /// Codex `hooks.json` omits `PreModelRequest` (`before_model: false`),
     /// so denied foreground holds are reclaimed on subsequent tool progress (M-06).
-    fn emits_before_model(&self) -> bool {
-        false
-    }
-
-    fn context_at(&self) -> &'static [Moment] {
-        &[
-            Moment::SessionStart,
-            Moment::TurnStart,
-            Moment::AfterTool,
-            Moment::BeforeTool,
-        ]
-    }
-
-    /// Empty words print nothing.
-    fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
-        match reply {
-            Reply::Context { text: t } | Reply::Continue { reason: t } if t.is_empty() => None,
-            _ => super::hook_output(event.moment, reply, false),
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            before_model: false,
+            context_session_start: true,
+            context_turn_start: true,
+            context_before_tool: true,
+            context_after_tool: true,
+            ..HostCapabilities::default()
         }
+    }
+
+    fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value> {
+        super::hook_output(&event.moment, reply, false)
     }
 
     fn can_wake(&self) -> bool {
@@ -120,7 +115,12 @@ fn parse_payload(
     };
     let end = event_name == "SubagentStop";
     let subagent = super::agent_field(obj, end, opt_trimmed, |_| {})?;
-    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    let parsed_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool)
+        .then(|| parse_tool(&moment, obj))
+        .transpose()?;
+    let turn_end = (moment == Moment::TurnEnd)
+        .then(|| parse_turn_end(obj, event_name))
+        .transpose()?;
     Ok(Some(HookEvent {
         host: host_name.to_string(),
         moment,
@@ -128,10 +128,8 @@ fn parse_payload(
         session: opt_trimmed(obj, "session_id")?,
         subagent,
         cwd: opt_trimmed(obj, "cwd")?.map(PathBuf::from),
-        tool: tool.then(|| parse_tool(moment, obj)).transpose()?,
-        turn_end: (moment == Moment::TurnEnd)
-            .then(|| parse_turn_end(obj, event_name))
-            .transpose()?,
+        tool: parsed_tool,
+        turn_end,
         raw: Value::Null,
     }))
 }
@@ -147,7 +145,7 @@ fn text(s: &str) -> Option<String> {
     Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
+fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
     let name = super::tool_name(obj)?.trim().to_string();
     let input = match obj.get("tool_input") {
         None | Some(Value::Null) => None,
@@ -168,7 +166,7 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
     };
     let reads = read_paths(&name, input);
     let looks = look_paths(&name, input);
-    let (ok, background) = if moment == Moment::AfterTool {
+    let (ok, background) = if *moment == Moment::AfterTool {
         let raw_ok = parse_tool_ok(obj);
         if raw_ok == Some(false) {
             // A failed background tool launch did not leave work running (M-05).
@@ -191,7 +189,8 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
         looks,
         command,
         ok,
-        background,
+        background: Some(background),
+        task_id: None,
     })
 }
 
@@ -349,14 +348,14 @@ fn parse_tool_ok(obj: &Obj) -> Option<bool> {
     }
 }
 
-fn is_background_tool(moment: Moment, input: Option<&Value>, response: Option<&Value>) -> bool {
+fn is_background_tool(moment: &Moment, input: Option<&Value>, response: Option<&Value>) -> bool {
     let yes = |obj: &Obj, key: &str| obj.get(key).and_then(Value::as_bool) == Some(true);
     if let Some(obj) = input.and_then(Value::as_object)
         && (yes(obj, "run_in_background") || yes(obj, "background"))
     {
         return true;
     }
-    if moment != Moment::AfterTool {
+    if *moment != Moment::AfterTool {
         return false;
     }
     let Some(resp) = response.and_then(Value::as_object) else {

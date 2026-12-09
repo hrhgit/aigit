@@ -13,8 +13,8 @@ use self::bg::{
 };
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    AsyncToolPolicy, BackgroundTaskUpdate, HookEvent, Host, Moment, Output, Reply, Tool,
-    ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Output, Reply, Tool, ToolHoldSpec, TurnEnd,
+    TurnOutcome, WakeCall, normalize_reply,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -48,43 +48,13 @@ impl Host for Agy {
         HOLD_SPEC
     }
 
-    fn async_tool_policy(&self) -> AsyncToolPolicy {
-        AsyncToolPolicy::PromoteOnBeforeModel
-    }
-
-    fn may_promote_foreground_to_async(&self, tool: &Tool) -> bool {
-        tool.name == "run_command"
-    }
-
-    fn tool_task_id(&self, event: &HookEvent) -> Option<String> {
-        let tool = event.tool.as_ref()?;
-        if tool.name != "run_command" {
-            return None;
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            before_model: true,
+            context_session_start: true,
+            context_before_model: true,
+            ..HostCapabilities::default()
         }
-        let conv = event
-            .raw
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let step = event.raw.get("stepIdx").and_then(Value::as_u64)?;
-        Some(format!("{conv}/task-{step}"))
-    }
-
-    fn background_task_update(&self, event: &HookEvent) -> BackgroundTaskUpdate {
-        if event.moment != Moment::AfterTool {
-            return BackgroundTaskUpdate::None;
-        }
-        let Some(tool) = event.tool.as_ref() else {
-            return BackgroundTaskUpdate::None;
-        };
-        if tool.name != "manage_task" {
-            return BackgroundTaskUpdate::None;
-        }
-        parse_manage_task_update(&event.raw)
-    }
-
-    fn context_at(&self) -> &'static [Moment] {
-        &[Moment::SessionStart, Moment::BeforeModel]
     }
 
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
@@ -97,17 +67,18 @@ impl Host for Agy {
         }
     }
 
-    fn quiet(&self, event: &HookEvent) -> Output {
-        noop_output(event.moment == Moment::BeforeTool)
-    }
-
-    fn noop(&self, hook: Option<&str>, payload: Option<&Value>) -> Output {
-        // The installed command identifies the hook even when stdin is malformed.
-        let name = hook
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| payload?.get("hookEventName")?.as_str().map(str::trim));
-        noop_output(name == Some("PreToolUse"))
+    fn render_hook(&self, event: Option<&HookEvent>, hook: Option<&str>, reply: &Reply) -> Output {
+        let reply = normalize_reply(reply);
+        if let Some(ev) = event
+            && self.can_reply(ev, reply)
+            && let Some(body) = self.body(ev, reply)
+        {
+            return Output::json(&body);
+        }
+        let is_pre_tool = event
+            .map(|e| e.moment == Moment::BeforeTool)
+            .unwrap_or_else(|| hook.map(str::trim) == Some("PreToolUse"));
+        noop_output(is_pre_tool)
     }
 
     fn can_wake(&self) -> bool {
@@ -154,17 +125,29 @@ fn parse_payload(
         _ => None,
     };
     let cwd = parse_cwd(obj)?;
-    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    let has_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    let parsed_tool = has_tool
+        .then(|| parse_tool(obj, moment == Moment::AfterTool))
+        .transpose()?;
+    // Translate `manage_task` `PostToolUse` directly into generic `Moment::TaskUpdate`.
+    let moment = if moment == Moment::AfterTool
+        && parsed_tool
+            .as_ref()
+            .is_some_and(|t| t.name == "manage_task")
+        && let Some((task_id, state)) = parse_manage_task_update(obj)
+    {
+        Moment::TaskUpdate { task_id, state }
+    } else {
+        moment
+    };
     Ok(Some(HookEvent {
         host: host_name.into(),
-        moment,
+        moment: moment.clone(),
         hook_name: event_name.into(),
         session,
         subagent,
         cwd,
-        tool: tool
-            .then(|| parse_tool(obj, moment == Moment::AfterTool))
-            .transpose()?,
+        tool: parsed_tool,
         turn_end: (moment == Moment::TurnEnd)
             .then(|| parse_turn_end(obj))
             .transpose()?,
@@ -223,6 +206,18 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         _ => None,
     };
     let background = detect_background(&name, args, obj, after);
+    let task_id = match name.as_str() {
+        "run_command" | "schedule" => {
+            let conv = obj
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let step = obj.get("stepIdx").and_then(Value::as_u64);
+            conv.zip(step).map(|(c, s)| format!("{c}/task-{s}"))
+        }
+        _ => None,
+    };
     Ok(Tool {
         id: opt_str(call, "id")?,
         writes: classify_tool_writes(&name, args),
@@ -233,6 +228,7 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
             .then(|| determine_tool_ok(&name, obj, background))
             .flatten(),
         background,
+        task_id,
         name,
     })
 }

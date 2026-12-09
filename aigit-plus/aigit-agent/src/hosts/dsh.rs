@@ -8,8 +8,8 @@
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec, TurnEnd, TurnOutcome,
-    WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec,
+    TurnEnd, TurnOutcome, WakeCall,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -49,14 +49,16 @@ impl Host for Dsh {
         HOLD_SPEC
     }
 
-    fn context_at(&self) -> &'static [Moment] {
-        &[
-            Moment::SessionStart,
-            Moment::TurnStart,
-            Moment::BeforeModel,
-            Moment::BeforeTool,
-            Moment::AfterTool,
-        ]
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            before_model: true,
+            context_session_start: true,
+            context_turn_start: true,
+            context_before_model: true,
+            context_before_tool: true,
+            context_after_tool: true,
+            ..HostCapabilities::default()
+        }
     }
 
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
@@ -124,7 +126,9 @@ fn parse_payload(
         }
         Some(_) => return Err("subagent must be an object".into()),
     };
-    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    let parsed_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool)
+        .then(|| parse_tool(obj, moment == Moment::AfterTool))
+        .transpose()?;
     Ok(Some(HookEvent {
         host: host_name.to_string(),
         moment,
@@ -132,9 +136,7 @@ fn parse_payload(
         session,
         subagent,
         cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
-        tool: tool
-            .then(|| parse_tool(obj, moment == Moment::AfterTool))
-            .transpose()?,
+        tool: parsed_tool,
         turn_end,
         raw: Value::Null,
     }))

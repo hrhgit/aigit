@@ -290,18 +290,15 @@ fn s04_cross_dir_apply_patch_does_not_leak_cwd_hold_and_protects_target() {
     );
 }
 
-/// S-07: (1) `backgroundHold = 0` skips spawning kernel `aigit hold` without
-/// losing background state (Signal 4/5 stay paused); (2) short `backgroundHold`
-/// TTL expiry releases kernel hold without dropping active background state
-/// against Signal 4/5 mid-turn.
+/// Round 12 II.1: single shared expiry — `backgroundHold = 0` releases any
+/// existing background hold (does not keep local-only state), and a short
+/// `backgroundHold` expires both kernel hold and local state together.
 #[test]
-fn s07_background_hold_zero_and_short_ttl_keep_bg_active_against_signals() {
-    // Part 1: backgroundHold = 0
+fn s07_single_expiry_zero_releases_and_short_ttl_expires_both() {
+    // Part 1: backgroundHold = 0 releases an existing hold instead of keeping local state.
     let scene = Scene::new("s07-zero", &["a"]);
-    scene.config("aigit-agent.backgroundHold", "0");
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn wip_zero() {}\n");
     let mut bg = post_tool(
         &dir_a,
         "s1",
@@ -310,25 +307,27 @@ fn s07_background_hold_zero_and_short_ttl_keep_bg_active_against_signals() {
     );
     bg["tool_response"] = json!({"backgroundTaskId": "bg-0"});
     scene.hook(&bg);
-    assert!(!held(&scene, "a"), "backgroundHold=0 skips kernel hold");
-    scene.edit("a", "s1", "docs/a.md", "# doc\n");
+    assert!(held(&scene, "a"));
+
+    scene.config("aigit-agent.backgroundHold", "0");
+    scene.hook(&bg);
     assert!(
-        scene.queue().is_empty(),
-        "S-07(1): Signal 4 must stay paused even when backgroundHold=0: {:?}",
-        scene.queue()
+        !held(&scene, "a"),
+        "backgroundHold=0 must release kernel hold"
     );
-    assert_eq!(
-        scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn x() {}\n")
+    assert!(
+        scene.state("a")["session"]["holds"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "backgroundHold=0 must also clear local hold: {}",
+        scene.state("a")
     );
 
-    // Part 2: short backgroundHold = 2 expires in kernel, yet Signal 5 stays paused mid-turn.
+    // Part 2: short backgroundHold = 2 expires BOTH kernel hold and local hold together.
     let scene2 = Scene::new("s07-short-ttl", &["a"]);
     scene2.config("aigit-agent.backgroundHold", "2");
-    scene2.config("aigit-agent.idleSteps", "2");
     let dir2 = scene2.dir("a");
     scene2.session_start("a", "s1");
-    scene2.edit("a", "s1", "src/lib.rs", "pub fn wip_ttl() {}\n");
     let mut bg2 = post_tool(
         &dir2,
         "s1",
@@ -338,20 +337,29 @@ fn s07_background_hold_zero_and_short_ttl_keep_bg_active_against_signals() {
     bg2["tool_response"] = json!({"backgroundTaskId": "bg-ttl"});
     scene2.hook(&bg2);
     assert!(held(&scene2, "a"));
-    // Wait for the 2s kernel hold to expire.
     let start = Instant::now();
     while held(&scene2, "a") && start.elapsed() < Duration::from_secs(6) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!held(&scene2, "a"), "kernel hold must expire after 2s");
-
-    // Two Read calls must NOT trigger Signal 5 while the background job is still open.
-    scene2.read("a", "s1");
-    scene2.read("a", "s1");
+    // Wait past 1s grace so `Hold::is_live(at)` drops local hold too.
+    let start2 = Instant::now();
+    while start2.elapsed() < Duration::from_secs(4) {
+        scene2.read("a", "s1");
+        if scene2.state("a")["session"]["holds"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(
-        scene2.queue().is_empty(),
-        "S-07(2): kernel TTL expiry must not unblock Signal 5 mid-turn: {:?}",
-        scene2.queue()
+        scene2.state("a")["session"]["holds"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "expired hold must be cleared locally too: {}",
+        scene2.state("a")
     );
 }
 

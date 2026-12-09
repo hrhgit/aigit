@@ -2,7 +2,7 @@
 //! parsing, and `run_command` exit-status extraction.
 
 use super::super::Obj;
-use crate::contract::{BackgroundTaskUpdate, ToolHoldSpec};
+use crate::contract::{TaskState, ToolHoldSpec};
 use serde_json::Value;
 
 /// Single-source `BeforeTool` hold table maintained right beside `parse_tool` (L-12).
@@ -16,8 +16,9 @@ pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     background_bool_keys: &["IsDaemon"],
 };
 
-pub(super) fn parse_manage_task_update(raw: &Value) -> BackgroundTaskUpdate {
-    let args = raw
+/// Parse `manage_task` `PostToolUse` into a generic `(task_id, TaskState)` fact.
+pub(super) fn parse_manage_task_update(obj: &Obj) -> Option<(Option<String>, TaskState)> {
+    let args = obj
         .get("toolCall")
         .and_then(|c| c.get("args"))
         .and_then(Value::as_object);
@@ -31,13 +32,13 @@ pub(super) fn parse_manage_task_update(raw: &Value) -> BackgroundTaskUpdate {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let result = raw.get("result").and_then(Value::as_str).unwrap_or("");
-    let error = raw.get("error").and_then(Value::as_str).unwrap_or("");
+    let result = obj.get("result").and_then(Value::as_str).unwrap_or("");
+    let error = obj.get("error").and_then(Value::as_str).unwrap_or("");
     match action {
         "status" => {
             for line in result.lines().map(str::trim) {
                 if line == "Status: RUNNING" {
-                    return BackgroundTaskUpdate::Running;
+                    return Some((task_id, TaskState::Running));
                 }
                 if let Some(st) = line.strip_prefix("Status:") {
                     let st = st.trim();
@@ -49,49 +50,61 @@ pub(super) fn parse_manage_task_update(raw: &Value) -> BackgroundTaskUpdate {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
-                        return id
-                            .map(|i| BackgroundTaskUpdate::Finished(vec![i]))
-                            .unwrap_or(BackgroundTaskUpdate::None);
+                        return Some((
+                            id.clone(),
+                            if id.is_some() {
+                                TaskState::Finished
+                            } else {
+                                TaskState::Unknown
+                            },
+                        ));
                     }
                 }
             }
-            BackgroundTaskUpdate::None
+            Some((task_id, TaskState::Unknown))
         }
         "kill" => {
             let done = result.contains("cancelled")
                 || result.contains("canceled")
                 || error.contains("task is not running");
-            if done && let Some(id) = task_id {
-                BackgroundTaskUpdate::Finished(vec![id])
+            if done && task_id.is_some() {
+                Some((task_id, TaskState::Finished))
             } else {
-                BackgroundTaskUpdate::None
+                Some((task_id, TaskState::Unknown))
             }
         }
         "list" => {
             if result.contains("No background tasks are currently running") {
-                BackgroundTaskUpdate::NoneRunning
+                Some((None, TaskState::Finished))
             } else {
-                BackgroundTaskUpdate::None
+                Some((None, TaskState::Unknown))
             }
         }
-        _ => BackgroundTaskUpdate::None,
+        _ => None,
     }
 }
 
-pub(super) fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) -> bool {
+/// Classify tool background status as `Option<bool>`:
+/// - At `BeforeTool` (`!after`): `None` for async-capable tools that may stay
+///   running across `PreInvocation` without emitting `PostToolUse` first
+///   (`run_command`, `schedule`, `invoke_subagent`, `run_workflow`, `swarm(add)`);
+///   `Some(false)` for strictly foreground tools.
+/// - At `AfterTool` (`after`): `Some(true)` if still running in background,
+///   `Some(false)` if finished or failed.
+pub(super) fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) -> Option<bool> {
     if after && (has_non_empty_error(obj) || result_exit_ok(obj) == Some(false)) {
         // A failed background tool launch did not leave work running (M-05).
-        return false;
+        return Some(false);
     }
     if !after {
-        return match name {
-            "run_command" => args.get("IsDaemon").and_then(Value::as_bool) == Some(true),
-            "schedule" | "invoke_subagent" | "run_workflow" => true,
+        let async_capable = match name {
+            "run_command" | "schedule" | "invoke_subagent" | "run_workflow" => true,
             "swarm" => args.get("action").and_then(Value::as_str) == Some("add"),
             _ => false,
         };
+        return if async_capable { None } else { Some(false) };
     }
-    match name {
+    Some(match name {
         "run_command" => after_run_command_background(args, obj),
         "schedule" => after_schedule_background(obj),
         "run_workflow" => after_workflow_background(obj),
@@ -101,7 +114,7 @@ pub(super) fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) 
             .get("result")
             .and_then(Value::as_object)
             .is_some_and(object_says_background),
-    }
+    })
 }
 
 fn object_says_background(rmap: &Obj) -> bool {
@@ -120,9 +133,9 @@ fn after_run_command_background(args: &Obj, obj: &Obj) -> bool {
     let is_daemon = args.get("IsDaemon").and_then(Value::as_bool) == Some(true);
     match obj.get("result") {
         Some(Value::String(s)) => {
+            // Inspect `Duration:` ONLY in `result_header(s)` (never inside command output body).
             if header_exit_code(s).is_some()
-                || s.starts_with("Duration:")
-                || s.contains("\nDuration:")
+                || result_header(s).any(|line| line.trim_start().starts_with("Duration:"))
             {
                 return false;
             }
@@ -185,24 +198,33 @@ fn after_workflow_background(obj: &Obj) -> bool {
     }
 }
 
-/// `invoke_subagent` returns asynchronously with a `conversationId` when running
-/// in background, or completed output when finished synchronously (S-08).
+/// `invoke_subagent` returns asynchronously with a `conversationId` header when
+/// running in background, or completed output when finished synchronously.
+/// Classify strictly from the result header (first non-empty line), never body text.
 fn after_subagent_background(obj: &Obj) -> bool {
     match obj.get("result") {
         Some(Value::String(s)) => {
-            let lower = s.to_ascii_lowercase();
-            let running = lower.contains("running in the background")
-                || lower.contains("background")
-                || lower.contains("conversationid")
-                || lower.contains("conversation_id")
-                || lower.contains("launched")
-                || lower.contains("started");
-            let done = lower.contains("completed")
-                || lower.contains("finished")
-                || lower.contains("cancelled")
-                || lower.contains("canceled")
-                || lower.contains("duration:");
-            running && !done
+            let header = s
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let done = header.contains("completed")
+                || header.contains("finished")
+                || header.contains("cancelled")
+                || header.contains("canceled")
+                || header.contains("failed")
+                || header.starts_with("duration:");
+            if done {
+                return false;
+            }
+            header.contains("running in the background")
+                || header.contains("background task")
+                || header.contains("launched")
+                || header.contains("started")
+                || header.contains("conversationid")
+                || header.contains("conversation_id")
         }
         Some(Value::Object(rmap)) => {
             if matches!(
@@ -222,12 +244,14 @@ fn after_subagent_background(obj: &Obj) -> bool {
     }
 }
 
-pub(super) fn determine_tool_ok(name: &str, obj: &Obj, background: bool) -> Option<bool> {
+pub(super) fn determine_tool_ok(name: &str, obj: &Obj, background: Option<bool>) -> Option<bool> {
     if has_non_empty_error(obj) {
         return Some(false);
     }
     if name == "run_command" {
-        return (!background).then(|| result_exit_ok(obj)).flatten();
+        return (background != Some(true))
+            .then(|| result_exit_ok(obj))
+            .flatten();
     }
     if let Some(Value::Object(rmap)) = obj.get("result")
         && let Some(code) = rmap
@@ -245,11 +269,14 @@ pub(super) fn has_non_empty_error(obj: &Obj) -> bool {
         .is_some_and(super::super::has_non_empty_value)
 }
 
-/// Lines in a `run_command` string result before the `Command output:` body.
+/// Lines in a `run_command` string result before the `Command output:` / `Log output:` body.
 fn result_header(s: &str) -> impl Iterator<Item = &str> {
     s.lines()
         .map(|line| line.trim_end_matches('\r'))
-        .take_while(|line| !line.trim_start().starts_with("Command output:"))
+        .take_while(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("Command output:") && !trimmed.starts_with("Log output:")
+        })
 }
 
 fn line_exit_code(line: &str) -> Option<i64> {

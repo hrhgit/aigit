@@ -1,40 +1,44 @@
 //! Keeping main out of a busy work directory via kernel `aigit hold`:
 //!
-//! All foreground tool holds and per-agent background leases live in one unified
-//! [`Session::holds`] table keyed by `agent` (`""` = main, non-empty = subagent):
-//! - **Background work** (`aigit-agent-bg` for main, `aigit-agent-bg-<hash>` for
-//!   subagents): tracks in-flight `tool_ids` / `task_ids` (supporting agy async
-//!   `run_command`, `schedule`, `manage_task`, and parallel provisional launches),
-//!   decouples local active state from short `backgroundHold` kernel TTLs (`0`
-//!   skips kernel `aigit hold` without losing background state, S-07).
-//! - **Foreground shell / multi-file tools** (`aigit-agent-tool` or
-//!   `aigit-agent-tool-<hash(agent, id)>`): scoped per agent (M-03), supports
-//!   cross-dir visitor writes via `target_dir` without mutating the target
-//!   directory's state (S-04), and upgrades eligible tools on `BeforeModel` when
-//!   `Host::async_tool_policy()` is `PromoteOnBeforeModel` (S-08).
-//!
-//! All `aigit hold` calls execute synchronously while the directory state lock
-//! is held (always acquire-before-release, and release-before-enqueue) so stale
-//! turns never release a newer session's hold (S-01), releases always precede
-//! `enqueue` (M-02), kernel `until` is written back verbatim (L-07), and failed
-//! releases stay in `state.session.holds` for automatic retry.
+//! All foreground tool holds, per-agent background leases, and cross-directory
+//! visitor holds live in one unified [`Session::holds`] table in the target
+//! directory's `DirState`:
+//! - **Single expiry (`until`)**: local state and kernel `aigit hold` share one
+//!   expiry timestamp; liveness is checked in one place ([`Hold::is_live`]);
+//!   `secs == 0` releases any existing hold instead of keeping local-only state.
+//! - **Source-tracked background holds**: each background lease maps
+//!   `source_id -> BgState::{Provisional, Confirmed}` (with optional `task_id`
+//!   aliases). Any remaining live source keeps the lease alive; releasing by
+//!   `tool_id` removes only that source; id-less provisional `BeforeTool` calls
+//!   key by call sequence so unrelated `AfterTool` calls cannot drop them.
+//! - **Single `aigit hold` per promotion**: promoting `K` unclosed foreground
+//!   holds into `agent`'s background lease calls `aigit hold` once.
+//! - **Unified visitor holds**: cross-directory visitors (from another worktree
+//!   or outside any repository, foreground or background) record holds directly
+//!   in the target directory's `DirState` under `"visitor:..."` and share the
+//!   exact same release and expiry functions.
 
 use super::place::Place;
 use super::run::now;
-use super::state::{DirState, Hold, HoldKind};
+use super::state::{BgState, DirState, Hold, HoldKind};
+use aigit_plugin_kit::util::{fnv1a64, fnv1a64_pair};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub use super::hold_events::{
-    confirm_turn_background, on_after_tool, on_before_model, on_turn_start,
-    release_direct_foreground, release_foreground_for_visitor,
+    confirm_turn_background, on_after_tool, on_before_model, on_task_update, on_turn_start,
 };
 
 const BG_KEY_PREFIX: &str = "aigit-agent-bg";
 const TOOL_KEY_PREFIX: &str = "aigit-agent-tool";
-/// Minimum local lifetime (seconds) for an active background lease so a short
-/// `backgroundHold` kernel TTL (or `backgroundHold = 0`) never drops S-09 mid-turn.
-pub(super) const DEFAULT_BG_ACTIVE_SECS: u64 = 7200;
+const VISITOR_PREFIX: &str = "visitor";
+const TURN_END_SOURCE: &str = "turn-end";
+
+/// Whether `agent` represents a cross-directory visitor hold stored in this
+/// directory's `DirState`.
+pub fn is_visitor_agent(agent: &str) -> bool {
+    agent == VISITOR_PREFIX || agent.starts_with("visitor:")
+}
 
 /// Source of a background lease acquisition or refresh.
 pub enum BgSource {
@@ -42,34 +46,17 @@ pub enum BgSource {
     Provisional {
         tool_id: Option<String>,
         task_id: Option<String>,
+        call_seq: u64,
     },
-    /// Tracked in-flight async tool promoted across `BeforeModel` (agy `run_command`).
-    Tracked {
-        tool_id: String,
+    /// Confirmed `AfterTool(background: Some(true))` with optional `tool_id`/`task_id`.
+    ConfirmedAfterTool {
+        tool_id: Option<String>,
         task_id: Option<String>,
+        call_seq: u64,
     },
-    /// Confirmed `AfterTool(background: true)` (no second `AfterTool` will fire when done).
-    ConfirmedAfterTool { tool_id: Option<String> },
-    /// Confirmed `TurnEnd(background: true)`; keeps existing tracked `tool_ids` intact.
+    /// Confirmed `TurnEnd(background: Some(true))`; keeps existing sources intact
+    /// and adds `"turn-end"` only when no sources are tracked yet.
     ConfirmedTurnEnd,
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-fn fnv1a64_pair(a: &str, b: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in a.as_bytes().iter().chain(b"\0").chain(b.as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 /// Deterministic kernel-valid background hold key scoped per `agent` (S-05).
@@ -83,12 +70,16 @@ pub fn bg_key(agent: &str) -> String {
 
 /// Deterministic kernel-valid foreground tool hold key scoped per `(agent, tool_id)` (M-03).
 pub fn tool_key(agent: &str, tool_id: Option<&str>) -> String {
-    let id = tool_id.map(str::trim).filter(|s| !s.is_empty());
+    let id = clean_opt(tool_id);
     match (agent.is_empty(), id) {
         (_, Some(id)) => format!("{TOOL_KEY_PREFIX}-{:016x}", fnv1a64_pair(agent, id)),
         (true, None) => TOOL_KEY_PREFIX.to_string(),
         (false, None) => format!("{TOOL_KEY_PREFIX}-a{:016x}", fnv1a64(agent.as_bytes())),
     }
+}
+
+pub(super) fn clean_opt(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|v| !v.is_empty())
 }
 
 pub(super) fn kernel_acquire(dir: &Path, key: &str, secs: u64) -> Option<u64> {
@@ -123,61 +114,28 @@ pub(super) fn kernel_release(dir: &Path, key: &str) -> bool {
     }
 }
 
-fn kernel_still_held(h: &Hold, at: u64) -> bool {
-    // 1-second grace avoids skipping `--release` across Unix second boundaries (L-07).
-    h.kernel_until.is_some_and(|u| u.saturating_add(1) > at)
-}
-
-fn hold_dir<'a>(h: &'a Hold, place: &'a Place) -> &'a Path {
-    h.target_dir
-        .as_deref()
-        .map(Path::new)
-        .unwrap_or(&place.root)
-}
-
-/// Remove expired local holds and clear expired `kernel_until` timestamps on
-/// background leases without dropping their local active state (S-07).
+/// Drop every expired hold using the single [`Hold::is_live`] check.
 pub fn expire_stale(state: &mut DirState, at: u64) {
-    state.session.holds.retain_mut(|h| {
-        if h.active_until <= at {
-            return false;
-        }
-        if matches!(h.kind, HoldKind::Background { .. })
-            && h.kernel_until.is_some_and(|u| u.saturating_add(1) <= at)
-        {
-            h.kernel_until = None;
-        }
-        true
-    });
+    state.session.holds.retain(|h| h.is_live(at));
 }
 
-/// Whether ANY agent in this directory has an active confirmed background lease.
+/// Whether ANY live agent (local or visitor) holds a confirmed background lease.
 pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
-    state.session.holds.iter().any(|h| {
-        h.active_until > at
-            && matches!(
-                h.kind,
-                HoldKind::Background {
-                    provisional: false,
-                    ..
-                }
-            )
-    })
+    state
+        .session
+        .holds
+        .iter()
+        .any(|h| h.is_live(at) && h.has_confirmed_background())
 }
 
-/// Whether `actor` or any of its descendants currently holds an active
-/// confirmed background lease.
+/// Whether `actor` or any of its local descendants currently holds a live
+/// confirmed background lease (visitor holds belong to external callers).
 pub fn has_confirmed_background_in_subtree(state: &DirState, actor: &str, at: u64) -> bool {
     state.session.holds.iter().any(|h| {
-        h.active_until > at
+        h.is_live(at)
+            && h.has_confirmed_background()
+            && !is_visitor_agent(&h.agent)
             && state.hears(actor, Some(&h.agent))
-            && matches!(
-                h.kind,
-                HoldKind::Background {
-                    provisional: false,
-                    ..
-                }
-            )
     })
 }
 
@@ -187,10 +145,11 @@ fn subtree_hold_agents(state: &DirState, actor: &str) -> BTreeSet<String> {
         .holds
         .iter()
         .map(|h| h.agent.as_str())
-        .filter(|a| state.hears(actor, Some(a)))
+        .filter(|a| !is_visitor_agent(a) && state.hears(actor, Some(a)))
         .map(str::to_string)
         .collect()
 }
+
 /// Release every hold matching `pred`. Holds whose kernel `--release` fails stay
 /// in `state.session.holds` so a later hook retries cleanly (S-01).
 pub(super) fn release_matching(
@@ -205,23 +164,22 @@ pub(super) fn release_matching(
     let mut kept = Vec::with_capacity(state.session.holds.len());
     for h in std::mem::take(&mut state.session.holds) {
         if pred(&h) {
-            if kernel_still_held(&h, at) && !kernel_release(hold_dir(&h, place), &h.key) {
+            if h.is_live(at) && !kernel_release(&place.root, &h.key) {
                 kept.push(h);
             }
-        } else if h.active_until > at {
+        } else if h.is_live(at) {
             kept.push(h);
         }
     }
     state.session.holds = kept;
 }
 
-/// Acquire a foreground tool hold at `BeforeTool` (optionally targeting another
-/// worktree for cross-dir visitor patches without touching its state, S-04).
+/// Acquire a foreground tool hold in `place`'s `DirState`. `secs == 0` releases
+/// any existing matching foreground hold instead of storing a hold.
 #[allow(clippy::too_many_arguments)]
 pub fn acquire_foreground(
     state: &mut DirState,
     place: &Place,
-    target_dir: Option<&Path>,
     agent: &str,
     tool_id: Option<&str>,
     may_promote_async: bool,
@@ -229,18 +187,16 @@ pub fn acquire_foreground(
     at: u64,
     secs: u64,
 ) {
-    if secs == 0 {
-        return;
-    }
     expire_stale(state, at);
     let key = tool_key(agent, tool_id);
-    let dir = target_dir.unwrap_or(&place.root);
-    let kernel_until = kernel_acquire(dir, &key, secs);
-    let active_until = kernel_until.unwrap_or_else(|| at.saturating_add(secs));
-    let clean_id = tool_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    if secs == 0 {
+        release_matching(state, place, at, |h| h.agent == agent && h.key == key);
+        return;
+    }
+    let Some(until) = kernel_acquire(&place.root, &key, secs) else {
+        return;
+    };
+    let clean_id = clean_opt(tool_id).map(str::to_string);
     state
         .session
         .holds
@@ -254,14 +210,12 @@ pub fn acquire_foreground(
             task_id,
         },
         since: at,
-        kernel_until,
-        active_until,
-        target_dir: target_dir.map(|p| p.to_string_lossy().into_owned()),
+        until,
     });
 }
 
-/// Acquire or refresh `agent`'s background lease. When `secs == 0`, skips the
-/// kernel `aigit hold` subprocess while preserving local `Background` state (S-07).
+/// Acquire or refresh `agent`'s background lease. `secs == 0` releases any
+/// existing background lease for `agent` instead of keeping local-only state.
 pub fn acquire_background(
     state: &mut DirState,
     place: &Place,
@@ -271,128 +225,249 @@ pub fn acquire_background(
     secs: u64,
 ) {
     expire_stale(state, at);
+    if secs == 0 {
+        release_agent_background(state, place, agent, at);
+        return;
+    }
     let key = bg_key(agent);
-    let kernel_until = kernel_acquire(&place.root, &key, secs);
-    let active_until = at.saturating_add(secs.max(DEFAULT_BG_ACTIVE_SECS));
+    let Some(until) = kernel_acquire(&place.root, &key, secs) else {
+        return;
+    };
+    upsert_bg_hold(state, agent, key, at, until, |sources, task_ids| {
+        apply_bg_source(source, sources, task_ids);
+    });
+}
 
-    let existing = state
+/// Promote `K` foreground holds into `agent`'s background lease using ONE
+/// `aigit hold` call for `bg_key(agent)`. `secs == 0` releases instead.
+pub(super) fn promote_to_background(
+    state: &mut DirState,
+    place: &Place,
+    agent: &str,
+    items: Vec<(String, Option<String>)>,
+    at: u64,
+    secs: u64,
+) {
+    if items.is_empty() {
+        return;
+    }
+    expire_stale(state, at);
+    if secs == 0 {
+        release_agent_background(state, place, agent, at);
+        return;
+    }
+    let key = bg_key(agent);
+    let Some(until) = kernel_acquire(&place.root, &key, secs) else {
+        return;
+    };
+    upsert_bg_hold(state, agent, key, at, until, |sources, task_ids| {
+        for (tool_id, task_id) in items {
+            insert_source(tool_id, BgState::Confirmed, task_id, sources, task_ids);
+        }
+    });
+}
+
+/// Refresh an existing background lease for `agent` (updating both kernel and
+/// local `until` together). `secs == 0` releases the lease.
+pub(super) fn refresh_background(
+    state: &mut DirState,
+    place: &Place,
+    agent: &str,
+    at: u64,
+    secs: u64,
+) {
+    expire_stale(state, at);
+    let exists = state
+        .session
+        .holds
+        .iter()
+        .any(|h| h.agent == agent && matches!(h.kind, HoldKind::Background { .. }));
+    if !exists {
+        return;
+    }
+    if secs == 0 {
+        release_agent_background(state, place, agent, at);
+        return;
+    }
+    let key = bg_key(agent);
+    let Some(until) = kernel_acquire(&place.root, &key, secs) else {
+        return;
+    };
+    if let Some(h) = state
         .session
         .holds
         .iter_mut()
-        .find(|h| h.agent == agent && matches!(h.kind, HoldKind::Background { .. }));
-    if let Some(h) = existing {
+        .find(|h| h.agent == agent && matches!(h.kind, HoldKind::Background { .. }))
+    {
         h.since = at;
-        h.active_until = h.active_until.max(active_until);
-        if secs == 0 {
-            h.kernel_until = None;
-        } else if kernel_until.is_some() {
-            h.kernel_until = kernel_until;
-        }
-        if let HoldKind::Background {
-            provisional,
-            untracked,
-            tool_ids,
-            task_ids,
-        } = &mut h.kind
-        {
-            apply_bg_source(source, provisional, untracked, tool_ids, task_ids);
+        h.until = until;
+    }
+}
+
+fn upsert_bg_hold(
+    state: &mut DirState,
+    agent: &str,
+    key: String,
+    at: u64,
+    until: u64,
+    update: impl FnOnce(&mut BTreeMap<String, BgState>, &mut BTreeMap<String, String>),
+) {
+    if let Some(h) = state
+        .session
+        .holds
+        .iter_mut()
+        .find(|h| h.agent == agent && matches!(h.kind, HoldKind::Background { .. }))
+    {
+        h.since = at;
+        h.until = until;
+        if let HoldKind::Background { sources, task_ids } = &mut h.kind {
+            update(sources, task_ids);
         }
         return;
     }
-
-    let mut provisional = false;
-    let mut untracked = false;
-    let mut tool_ids = BTreeSet::new();
+    let mut sources = BTreeMap::new();
     let mut task_ids = BTreeMap::new();
-    match source {
-        BgSource::Provisional { tool_id, task_id } => {
-            provisional = true;
-            insert_tracked(tool_id, task_id, &mut tool_ids, &mut task_ids);
-        }
-        BgSource::Tracked { tool_id, task_id } => {
-            insert_tracked(Some(tool_id), task_id, &mut tool_ids, &mut task_ids);
-        }
-        BgSource::ConfirmedAfterTool { .. } | BgSource::ConfirmedTurnEnd => {
-            untracked = true;
-        }
-    }
+    update(&mut sources, &mut task_ids);
     state.session.holds.push(Hold {
         agent: agent.to_string(),
         key,
-        kind: HoldKind::Background {
-            provisional,
-            untracked,
-            tool_ids,
-            task_ids,
-        },
+        kind: HoldKind::Background { sources, task_ids },
         since: at,
-        kernel_until,
-        active_until,
-        target_dir: None,
+        until,
     });
 }
 
 fn apply_bg_source(
     source: BgSource,
-    provisional: &mut bool,
-    untracked: &mut bool,
-    tool_ids: &mut BTreeSet<String>,
+    sources: &mut BTreeMap<String, BgState>,
     task_ids: &mut BTreeMap<String, String>,
 ) {
     match source {
-        BgSource::Provisional { tool_id, task_id } => {
-            insert_tracked(tool_id, task_id, tool_ids, task_ids);
+        BgSource::Provisional {
+            tool_id,
+            task_id,
+            call_seq,
+        } => {
+            let key = clean_opt(tool_id.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call:{call_seq}"));
+            insert_source(key, BgState::Provisional, task_id, sources, task_ids);
         }
-        BgSource::Tracked { tool_id, task_id } => {
-            *provisional = false;
-            insert_tracked(Some(tool_id), task_id, tool_ids, task_ids);
-        }
-        BgSource::ConfirmedAfterTool { tool_id } => {
-            *provisional = false;
-            *untracked = true;
-            if let Some(id) = tool_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                remove_tool_id(id, tool_ids, task_ids);
-            }
+        BgSource::ConfirmedAfterTool {
+            tool_id,
+            task_id,
+            call_seq,
+        } => {
+            let key = clean_opt(tool_id.as_deref())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("after:{call_seq}"));
+            insert_source(key, BgState::Confirmed, task_id, sources, task_ids);
         }
         BgSource::ConfirmedTurnEnd => {
-            *provisional = false;
-            if tool_ids.is_empty() {
-                *untracked = true;
+            for state in sources.values_mut() {
+                *state = BgState::Confirmed;
+            }
+            if sources.is_empty() {
+                sources.insert(TURN_END_SOURCE.to_string(), BgState::Confirmed);
             }
         }
     }
 }
 
-fn insert_tracked(
-    tool_id: Option<String>,
+fn insert_source(
+    source_key: String,
+    bg_state: BgState,
     task_id: Option<String>,
-    tool_ids: &mut BTreeSet<String>,
+    sources: &mut BTreeMap<String, BgState>,
     task_ids: &mut BTreeMap<String, String>,
 ) {
-    let Some(tid) = tool_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return;
+    let next = match (sources.get(&source_key).copied(), bg_state) {
+        (Some(BgState::Confirmed), _) | (_, BgState::Confirmed) => BgState::Confirmed,
+        _ => BgState::Provisional,
     };
-    if let Some(task) = task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        task_ids.insert(task.to_string(), tid.clone());
+    sources.insert(source_key.clone(), next);
+    if let Some(task) = clean_opt(task_id.as_deref()) {
+        task_ids.insert(task.to_string(), source_key);
     }
-    tool_ids.insert(tid);
 }
 
-pub(super) fn remove_tool_id(
-    id: &str,
-    tool_ids: &mut BTreeSet<String>,
+/// Remove `source_key` from `sources` (and any `task_ids` pointing to it).
+pub(super) fn remove_source(
+    source_key: &str,
+    sources: &mut BTreeMap<String, BgState>,
     task_ids: &mut BTreeMap<String, String>,
 ) -> bool {
-    let removed = tool_ids.remove(id);
+    let removed = sources.remove(source_key).is_some();
     if removed {
-        task_ids.retain(|_, v| v != id);
+        task_ids.retain(|_, v| v != source_key);
     }
     removed
+}
+
+/// Release `tool_id` for `agent` across BOTH foreground and background holds.
+/// Returns `true` if a matching foreground hold was released.
+pub(super) fn release_by_tool_id(
+    state: &mut DirState,
+    place: &Place,
+    agent: &str,
+    tool_id: Option<&str>,
+    at: u64,
+) -> bool {
+    let fg_key = tool_key(agent, tool_id);
+    let had_fg = state.session.holds.iter().any(|h| {
+        h.agent == agent && h.key == fg_key && matches!(h.kind, HoldKind::ForegroundTool { .. })
+    });
+    if had_fg {
+        release_matching(state, place, at, |h| {
+            h.agent == agent && h.key == fg_key && matches!(h.kind, HoldKind::ForegroundTool { .. })
+        });
+    }
+    if let Some(id) = clean_opt(tool_id) {
+        let mut should_release_bg = false;
+        for h in &mut state.session.holds {
+            if h.agent != agent {
+                continue;
+            }
+            if let HoldKind::Background { sources, task_ids } = &mut h.kind
+                && remove_source(id, sources, task_ids)
+                && sources.is_empty()
+            {
+                should_release_bg = true;
+            }
+        }
+        if should_release_bg {
+            release_agent_background(state, place, agent, at);
+        }
+    }
+    had_fg
+}
+
+/// Strip `BgState::Provisional` entries from matching agents' background holds,
+/// releasing any background hold whose `sources` becomes empty.
+pub(super) fn strip_provisional_bg(
+    state: &mut DirState,
+    place: &Place,
+    at: u64,
+    pred: impl Fn(&str) -> bool,
+) {
+    let mut empty_agents = BTreeSet::new();
+    for h in &mut state.session.holds {
+        if !pred(&h.agent) {
+            continue;
+        }
+        if let HoldKind::Background { sources, task_ids } = &mut h.kind {
+            sources.retain(|_, st| *st == BgState::Confirmed);
+            task_ids.retain(|_, src| sources.contains_key(src));
+            if sources.is_empty() {
+                empty_agents.insert(h.agent.clone());
+            }
+        }
+    }
+    if !empty_agents.is_empty() {
+        release_matching(state, place, at, |h| {
+            empty_agents.contains(&h.agent) && matches!(h.kind, HoldKind::Background { .. })
+        });
+    }
 }
 
 pub fn release_agent_background(state: &mut DirState, place: &Place, agent: &str, at: u64) {
@@ -411,7 +486,7 @@ pub fn drain_agent_all(state: &mut DirState, place: &Place, agent: &str, at: u64
     release_matching(state, place, at, |h| h.agent == agent);
 }
 
-/// Release every hold owned by `actor` or any of its descendants.
+/// Release every local hold owned by `actor` or any of its descendants.
 pub fn drain_subtree_all(state: &mut DirState, place: &Place, actor: &str, at: u64) {
     let agents = subtree_hold_agents(state, actor);
     if !agents.is_empty() {
@@ -419,27 +494,22 @@ pub fn drain_subtree_all(state: &mut DirState, place: &Place, actor: &str, at: u
     }
 }
 
-/// Release foreground and provisional background holds owned by `actor` or any
-/// of its descendants, keeping confirmed background leases intact.
+/// Release foreground holds and strip provisional background sources owned by
+/// `actor` or any of its local descendants, keeping confirmed background sources.
 pub fn drain_subtree_non_confirmed_bg(state: &mut DirState, place: &Place, actor: &str, at: u64) {
     let agents = subtree_hold_agents(state, actor);
-    if !agents.is_empty() {
-        release_matching(state, place, at, |h| {
-            agents.contains(&h.agent)
-                && matches!(
-                    h.kind,
-                    HoldKind::ForegroundTool { .. }
-                        | HoldKind::Background {
-                            provisional: true,
-                            ..
-                        }
-                )
-        });
+    if agents.is_empty() {
+        return;
     }
+    release_matching(state, place, at, |h| {
+        agents.contains(&h.agent) && matches!(h.kind, HoldKind::ForegroundTool { .. })
+    });
+    strip_provisional_bg(state, place, at, |agent| agents.contains(agent));
 }
 
+/// Release all local (non-visitor) holds in this directory (session end / switch).
 pub fn drain_all(state: &mut DirState, place: &Place, at: u64) {
-    release_matching(state, place, at, |_| true);
+    release_matching(state, place, at, |h| !is_visitor_agent(&h.agent));
 }
 
 #[cfg(test)]
@@ -460,6 +530,7 @@ mod tests {
         for k in [
             bg_key(""),
             bg_key("sub/1: weird!"),
+            bg_key("visitor:s1"),
             tool_key("", Some("call/1: weird!")),
             tool_key("sub/1", Some("1")),
             tool_key("sub/1", None),

@@ -28,20 +28,21 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         Moment::AfterTool,
         Moment::TurnEnd,
     ] {
+        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
+            outcome: TurnOutcome::Normal,
+            background: Some(true),
+            can_continue: true,
+            continued: false,
+        });
         let event = HookEvent {
             host: "agy".into(),
-            moment,
+            moment: moment.clone(),
             hook_name: String::new(),
             session: None,
             subagent: None,
             cwd: None,
             tool: None,
-            turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
-                outcome: TurnOutcome::Normal,
-                background: Some(true),
-                can_continue: true,
-                continued: false,
-            }),
+            turn_end,
             raw: json!({}),
         };
         assert!(host.can_reply(&event, &Reply::Nothing));
@@ -57,26 +58,29 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
     }
 
-    let make_event = |moment: Moment| HookEvent {
-        host: "agy".into(),
-        moment,
-        hook_name: String::new(),
-        session: Some("conv-1".into()),
-        subagent: None,
-        cwd: Some(PathBuf::from("/workspace/project")),
-        tool: None,
-        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+    let make_event = |moment: Moment| {
+        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
             continued: false,
-        }),
-        raw: json!({}),
+        });
+        HookEvent {
+            host: "agy".into(),
+            moment,
+            hook_name: String::new(),
+            session: Some("conv-1".into()),
+            subagent: None,
+            cwd: Some(PathBuf::from("/workspace/project")),
+            tool: None,
+            turn_end,
+            raw: json!({}),
+        }
     };
 
     // 1. SessionStart 与 BeforeModel (PreInvocation) 带回 Context（按 docs/hooks.md "injectSteps" 协议）
     for moment in [Moment::SessionStart, Moment::BeforeModel] {
-        let out = host.render(&make_event(moment), &context);
+        let out = host.render(&make_event(moment.clone()), &context);
         assert_eq!(out.code, 0);
         assert!(out.stderr.is_empty());
         let body: Value = serde_json::from_str(&out.stdout).unwrap();
@@ -95,7 +99,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
 
         // 无话可说或不支持的 Reply 输出无操作 JSON `{}`
         for unsupported in [&Reply::Nothing, &cont] {
-            let noop = host.render(&make_event(moment), unsupported);
+            let noop = host.render(&make_event(moment.clone()), unsupported);
             assert_eq!(noop.code, 0);
             assert_eq!(
                 serde_json::from_str::<Value>(&noop.stdout).unwrap(),

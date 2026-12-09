@@ -62,7 +62,10 @@ pub(super) fn maybe_land_after_tool<'a>(
         }
     }
 
-    if !allowed || tool.background || hold::any_confirmed_background_active(state, now()) {
+    if !allowed
+        || tool.background == Some(true)
+        || hold::any_confirmed_background_active(state, now())
+    {
         return;
     }
     let Some(cur_look) = step.look.as_ref() else {
@@ -139,7 +142,7 @@ fn is_verified_check<'a>(
     let Some(sv) = start_ver else {
         return false;
     };
-    if tool.background || tool.ok != Some(true) {
+    if tool.background == Some(true) || tool.ok != Some(true) {
         return false;
     }
     let version_unchanged = match look.version.as_deref() {
@@ -168,7 +171,8 @@ mod tests {
             looks: vec![],
             command: Some("cargo test".into()),
             ok: Some(true),
-            background,
+            background: Some(background),
+            task_id: None,
         }
     }
 

@@ -21,7 +21,7 @@ use super::look::LandingView;
 use super::outcome;
 use super::word::{CORE, Word};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub use super::store::{
     Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light, prune_missing,
@@ -30,7 +30,7 @@ pub use super::store::{
 };
 
 /// The format of the files. A file of another format is rebuilt on the next hook.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +89,14 @@ impl IdleState {
     }
 }
 
+/// Confirmation state of one source keeping a background lease alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BgState {
+    Provisional,
+    Confirmed,
+}
+
 /// Kind of directory hold tracked in [`Session::holds`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -97,35 +105,32 @@ pub enum HoldKind {
     ForegroundTool {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_id: Option<String>,
-        /// True when an unclosed foreground hold at `BeforeModel` upgrades into
-        /// a tracked background lease (e.g. agy async `run_command`, S-08).
+        /// True when `Tool::background` was `None` (unknown sync vs async at
+        /// `BeforeTool`), so an unclosed hold at `BeforeModel`/`TurnEnd(bg)`
+        /// upgrades into a confirmed background source instead of draining.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         may_promote_async: bool,
         /// Optional host task id (e.g. agy `<conv>/task-<stepIdx>`) carried across
-        /// async promotion so `manage_task` can retire it.
+        /// async promotion so `Moment::TaskUpdate` can retire it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
     },
-    /// Background task or subagent lease for one agent.
+    /// Background task or subagent lease for one agent, alive while any
+    /// source remains (`source_id -> Provisional | Confirmed`).
     Background {
-        /// True when acquired speculatively at `BeforeTool` before confirmation.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        provisional: bool,
-        /// True when an untracked background source is active (e.g. Claude/Codex/dsh
-        /// `AfterTool(background: true)` or `TurnEnd(background: true)` with no tracked
-        /// `tool_ids`), so draining `tool_ids` alone does not release the lease.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        untracked: bool,
-        /// In-flight tool call ids tracked under this background lease.
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        tool_ids: BTreeSet<String>,
-        /// Host task id (e.g. `<conv>/task-<stepIdx>`) -> tool call id.
+        /// Active background sources keyed by `tool_id` (or `"call:<seq>"` for
+        /// id-less provisional `BeforeTool`, or `"turn-end"` for host-reported
+        /// `TurnEnd(background: true)`).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sources: BTreeMap<String, BgState>,
+        /// Host task id (e.g. `<conv>/task-<stepIdx>`) -> source key in `sources`.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         task_ids: BTreeMap<String, String>,
     },
 }
 
-/// Active directory hold owned by one agent (`""` = main, non-empty = subagent).
+/// Active directory hold owned by one agent (`""` = main, non-empty = subagent
+/// or `"visitor:..."` for a cross-directory visitor).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -133,18 +138,27 @@ pub struct Hold {
     pub key: String,
     pub kind: HoldKind,
     pub since: u64,
-    /// Kernel `aigit hold` expiry (Unix seconds). `None` when `backgroundHold == 0`
-    /// skipped spawning kernel `aigit hold`, or after a short kernel TTL expired
-    /// while local background state remains active (S-07).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_until: Option<u64>,
-    /// Local state expiry (Unix seconds): equals `kernel_until` for foreground tools;
-    /// decoupled from short `backgroundHold` TTL for background leases (S-07).
-    pub active_until: u64,
-    /// Target worktree root when holding another directory for a cross-dir visitor
-    /// write (S-04); `None` means this directory itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_dir: Option<String>,
+    /// Single shared expiry timestamp (Unix seconds) for both local state and
+    /// the kernel `aigit hold` lease.
+    pub until: u64,
+}
+
+impl Hold {
+    /// Single liveness predicate used for local checks, expiry, and kernel
+    /// release. The 1-second grace avoids skipping `--release` or losing a
+    /// hold across Unix second boundaries (L-07).
+    pub fn is_live(&self, at: u64) -> bool {
+        self.until.saturating_add(1) > at
+    }
+
+    /// Whether this hold is a background lease with at least one confirmed source.
+    pub fn has_confirmed_background(&self) -> bool {
+        matches!(
+            &self.kind,
+            HoldKind::Background { sources, .. }
+                if sources.values().any(|s| *s == BgState::Confirmed)
+        )
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -303,7 +317,9 @@ impl Session {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.read_log = 0;
         self.readlog_reset = true;
-        self.holds.clear();
+        // Preserve cross-directory visitor holds when the local session resets.
+        self.holds
+            .retain(|h| super::hold::is_visitor_agent(&h.agent));
         self.writers.clear();
         self.seen.clear();
         self.seen_order.clear();

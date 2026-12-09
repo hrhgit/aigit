@@ -5,7 +5,7 @@ use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold;
-use super::hook_before::{before_tool_hold, release_visitor_origin_hold, visitor_after_tool};
+use super::hook_before::{before_tool_hold, visitor_after_tool};
 use super::hook_land::maybe_land_after_tool;
 use super::look::Look;
 use super::outcome;
@@ -34,7 +34,7 @@ pub struct Call<'a> {
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     if event.moment == Moment::BeforeTool {
         if let Some(tool) = event.tool.as_ref()
-            && (tool.background || host.needs_foreground_hold(tool))
+            && (tool.background != Some(false) || host.needs_foreground_hold(tool))
         {
             before_tool_hold(host, event, tool);
         }
@@ -59,9 +59,6 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             );
         }
     };
-    if visitor {
-        release_visitor_origin_hold(host, event, resolved.cwd_place.as_ref(), &place);
-    }
     let mut call = Call {
         host,
         event,
@@ -81,6 +78,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             return Reply::Nothing;
         }
     };
+    let at = now();
     if visitor {
         if let Err(e) = locked.ensure_seen_loaded() {
             eprintln!("aigit-agent: {e}");
@@ -88,7 +86,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
         call.aigit
             .set_agent(agent_env(host, event, event.session.as_deref()));
-        let reply = visitor_after_tool(&call, &mut locked.state);
+        let reply = visitor_after_tool(&call, &mut locked.state, at);
         if let Err(e) = locked.save(false) {
             eprintln!("aigit-agent: {e}");
         }
@@ -103,7 +101,6 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             &resolved.main_warnings,
         );
     }
-    let at = now();
     hold::expire_stale(&mut locked.state, at);
     if is_late_after_end(&locked.state, event) {
         handle_late_after_end(&mut locked, &call.place, event, at);
@@ -120,7 +117,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         .as_deref()
         .or(event.session.as_deref());
     call.aigit.set_agent(agent_env(host, event, session_id));
-    let reply = match event.moment {
+    let reply = match &event.moment {
         Moment::SessionStart => {
             if let Err(e) = locked.ensure_seen_loaded() {
                 eprintln!("aigit-agent: {e}");
@@ -143,6 +140,19 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
                 return Reply::Nothing;
             }
         },
+        Moment::TaskUpdate { task_id, state } => {
+            let agent = agent_of(event);
+            hold::on_task_update(
+                &mut locked.state,
+                &call.place,
+                &agent,
+                task_id.as_deref(),
+                *state,
+                at,
+            );
+            record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
+            Reply::Nothing
+        }
         Moment::TurnEnd => return turn::turn_end(&call, locked, at),
     };
     if let Err(e) = locked.save(false) {
@@ -165,7 +175,11 @@ pub(super) fn is_late_after_end(state: &DirState, event: &HookEvent) -> bool {
     same_session
         && matches!(
             event.moment,
-            Moment::BeforeTool | Moment::BeforeModel | Moment::AfterTool | Moment::TurnEnd
+            Moment::BeforeTool
+                | Moment::BeforeModel
+                | Moment::AfterTool
+                | Moment::TaskUpdate { .. }
+                | Moment::TurnEnd
         )
 }
 
@@ -346,14 +360,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     if call.event.moment == Moment::TurnStart {
         hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
     } else {
-        hold::on_before_model(
-            &mut locked.state,
-            &call.place,
-            &agent,
-            call.host.async_tool_policy(),
-            at,
-            || Config::load_for(&call.place).background_hold,
-        );
+        hold::on_before_model(&mut locked.state, &call.place, &agent, at);
     }
     if call.event.moment == Moment::TurnStart
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
@@ -446,15 +453,15 @@ fn after_tool(
     };
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
+    let call_seq = locked.state.session.hook_seq;
     hold::on_after_tool(
         &mut locked.state,
         &call.place,
         call.host,
-        call.event,
         tool,
         &agent,
         at,
-        || Config::load_for(&call.place).background_hold,
+        call_seq,
     );
 
     let reads: Vec<String> = tool

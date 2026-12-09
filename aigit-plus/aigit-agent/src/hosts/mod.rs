@@ -136,7 +136,7 @@ fn agent_field(
 
 /// Claude Code's and Codex's answer: context for the hook of the moment,
 /// or a request to go on at the end of a turn.
-fn hook_output(moment: Moment, reply: &Reply, failure: bool) -> Option<Value> {
+fn hook_output(moment: &Moment, reply: &Reply, failure: bool) -> Option<Value> {
     let text = match reply {
         Reply::Nothing => return None,
         Reply::Continue { reason } => return Some(json!({"decision": "block", "reason": reason})),

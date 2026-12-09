@@ -48,7 +48,8 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         looks,
         command,
         ok,
-        background,
+        background: Some(background),
+        task_id: None,
     })
 }
 

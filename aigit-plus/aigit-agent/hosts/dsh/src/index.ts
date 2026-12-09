@@ -352,9 +352,18 @@ function attachToolHooks(rt: BridgeRuntime): void {
         },
         cwd,
       )
-      if (reply.action === 'context' && reply.text && isRecord(downstream)) {
-        const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : []
-        out = { ...downstream, additionalContexts: [...existing, createAigitMessage(reply.text)] }
+      if (reply.action === 'context' && reply.text) {
+        const msg = createAigitMessage(reply.text)
+        if (downstream === undefined) {
+          out = { kind: 'accept', additionalContexts: [msg] }
+        } else if (isRecord(downstream)) {
+          const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : []
+          out = { ...downstream, additionalContexts: [...existing, msg] }
+        } else {
+          console.error(
+            `[aigit-dsh] tools/post-execute: cannot attach context to non-object downstream (${typeof downstream})`,
+          )
+        }
       }
     })
     return out

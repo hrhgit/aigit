@@ -41,14 +41,23 @@
       }
     ],
     "SubagentStop": [
-      {"hooks": [{"type": "command", "command": "aigit-agent hook codex SubagentStop"}]}
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "aigit-agent hook codex SubagentStop",
+            "timeout": 630
+          }
+        ]
+      }
     ],
     "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "aigit-agent hook codex Stop"
+            "command": "aigit-agent hook codex Stop",
+            "timeout": 630
           }
         ]
       }

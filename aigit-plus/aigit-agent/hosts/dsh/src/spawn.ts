@@ -4,7 +4,7 @@ import type { AigitDshConfig, HookOutcome, HookReply } from './types.js'
 import { NOTHING, isRecord } from './types.js'
 
 const DEFAULT_TIMEOUT_MS = 10_000
-const DEFAULT_TURN_END_TIMEOUT_MS = 60_000
+const DEFAULT_TURN_END_TIMEOUT_MS = 630_000
 const MAX_STDERR_BYTES = 4096
 
 function parseReply(raw: string): HookReply {

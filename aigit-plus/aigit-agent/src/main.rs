@@ -1,4 +1,4 @@
-use aigit_agent::contract::Output;
+use aigit_agent::contract::{Output, Reply};
 use aigit_agent::{core, decide, hosts, usage};
 use aigit_plugin_kit::out::line;
 use serde_json::{Value, json};
@@ -305,7 +305,7 @@ fn hook(args: &[String]) -> i32 {
     if !side_channel {
         match before_tool_peek::check(&*host, hook_name, &raw) {
             before_tool_peek::Peek::Skip(resolved) => {
-                return write_output(host.noop(Some(&resolved), None));
+                return write_output(host.render_hook(None, Some(&resolved), &Reply::Nothing));
             }
             before_tool_peek::Peek::UsageError(e) => {
                 eprintln!("aigit-agent: {}: {e}", host.name());
@@ -329,20 +329,20 @@ fn hook(args: &[String]) -> i32 {
                 });
             match host.parse_owned(hook_name, payload) {
                 Ok(Some(event)) => host.render(&event, &decide::decide(&*host, &event)),
-                Ok(None) => host.noop(noop_hook.as_deref(), None),
+                Ok(None) => host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing),
                 Err(e) if e.starts_with(hosts::USAGE_ERR_PREFIX) => {
                     eprintln!("aigit-agent: {}: {e}", host.name());
                     return 2;
                 }
                 Err(e) => {
                     eprintln!("aigit-agent: {}: {e}", host.name());
-                    host.noop(noop_hook.as_deref(), None)
+                    host.render_hook(None, noop_hook.as_deref(), &Reply::Nothing)
                 }
             }
         }
         Err(e) => {
             eprintln!("aigit-agent: cannot read JSON payload: {e}");
-            host.noop(hook_name, None)
+            host.render_hook(None, hook_name, &Reply::Nothing)
         }
     };
     write_output(out)

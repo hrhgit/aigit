@@ -11,7 +11,7 @@ mod common;
 
 use common::wake::{agy_session_start, agy_stop, write_agy_log};
 use common::{Scene, base, post_tool, wait_for};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -138,9 +138,8 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     );
     wait_for("M-03: hold released on session switch", || !is_held());
 
-    // Start bg in c2 and let backgroundHold=2 expire -> kernel hold releases
-    // and next hook clears expired `kernel_until` while keeping local bg state
-    // active until settled TurnEnd (S-07).
+    // Start bg in c2 and let backgroundHold=2 expire -> single shared expiry
+    // drops both kernel hold and local hold record together on the next hook.
     let mut bg2 = post_tool(
         &dir,
         "c2",
@@ -151,23 +150,18 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     scene.hook(&bg2);
     assert!(is_held());
     wait_for("M-03: hold expires after 2s", || !is_held());
-    // Wait past the 1-second release grace window (`L-07`) so `expire_stale`
-    // clears `kernel_until` on disk while retaining the local bg hold (`S-07`).
-    wait_for("M-03/S-07: expired kernel_until cleared on disk", || {
+    wait_for("single expiry clears expired local hold on disk", || {
         scene.read("a", "c2");
-        let st = scene.state("a");
-        let kernel_until = st["session"]["holds"]
+        scene.state("a")["session"]["holds"]
             .as_array()
-            .and_then(|hs| hs.first())
-            .and_then(|h| h.get("kernel_until"));
-        kernel_until.is_none_or(Value::is_null)
+            .is_none_or(Vec::is_empty)
     });
     assert!(scene.stop("a", "c2", Some(0), false).is_null());
     assert!(
         scene.state("a")["session"]["holds"]
             .as_array()
             .is_none_or(Vec::is_empty),
-        "settled stop clears local background hold: {}",
+        "settled stop keeps holds empty: {}",
         scene.state("a")
     );
 }

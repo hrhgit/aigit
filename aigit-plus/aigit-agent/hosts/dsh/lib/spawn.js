@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { NOTHING, isRecord } from './types.js';
 const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_TURN_END_TIMEOUT_MS = 60_000;
+const DEFAULT_TURN_END_TIMEOUT_MS = 630_000;
 const MAX_STDERR_BYTES = 4096;
 function parseReply(raw) {
     const trimmed = raw.trim();

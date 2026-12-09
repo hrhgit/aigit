@@ -190,45 +190,50 @@ fn s08_agy_completed_workflow_and_subagent_do_not_stick_bg() {
         .unwrap()
     };
 
-    assert!(
-        !parse(
+    assert_eq!(
+        parse(
             "schedule",
             json!({"DurationSeconds": 90}),
             json!("Duration: 1m30s")
         )
-        .background
+        .background,
+        Some(false)
     );
-    assert!(
-        !parse(
+    assert_eq!(
+        parse(
             "run_workflow",
             json!({"WaitMsBeforeAsync": 5000}),
             json!("Duration: 2s\nWorkflow completed with 3 results."),
         )
-        .background
+        .background,
+        Some(false)
     );
-    assert!(
+    assert_eq!(
         parse(
             "run_workflow",
             json!({"WaitMsBeforeAsync": 0}),
             json!("Workflow is running in the background (task id: c1/wf-1)."),
         )
-        .background
+        .background,
+        Some(true)
     );
-    assert!(
+    assert_eq!(
         parse(
             "invoke_subagent",
             json!({"TypeName": "research"}),
             json!("Launched subagent conversationId: sub-42"),
         )
-        .background
+        .background,
+        Some(true)
     );
-    assert!(
-        !parse(
+    assert_eq!(
+        parse(
             "invoke_subagent",
             json!({"TypeName": "research"}),
             json!({"status": "completed", "output": "done"}),
         )
-        .background
+        .background,
+        Some(false)
     );
 }
 
@@ -250,9 +255,10 @@ fn s08_dsh_sync_subagent_does_not_stick_bg() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(
-        !dsh_sync_sub.background,
-        "S-08: dsh sync subagent without kind=activation must have background=false"
+    assert_eq!(
+        dsh_sync_sub.background,
+        Some(false),
+        "S-08: dsh sync subagent without kind=activation must have background=Some(false)"
     );
 
     let dsh_pre_sub = dsh
@@ -267,8 +273,9 @@ fn s08_dsh_sync_subagent_does_not_stick_bg() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(
-        !dsh_pre_sub.background,
+    assert_eq!(
+        dsh_pre_sub.background,
+        Some(false),
         "S-08: dsh before-tool subagent without explicit bg flag must not pre-mark background"
     );
 }

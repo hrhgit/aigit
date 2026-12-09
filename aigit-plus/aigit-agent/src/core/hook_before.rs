@@ -1,12 +1,11 @@
 //! `BeforeTool` hold pre-acquisition, verification-start version snapshots,
-//! and cross-directory visitor write helpers.
+//! and unified cross-directory visitor hold/write handling.
 
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold::{self, BgSource};
 use super::hook::{Call, handle_late_after_end, is_late_after_end, record_agent_head, seen};
-use super::place::Place;
 use super::record;
 use super::run::now;
 use super::state::{self, DirState};
@@ -14,49 +13,43 @@ use super::where_dir::{self, Target};
 use super::word::agent_of;
 use crate::contract::{HookEvent, Host, Reply, Tool};
 
-/// Pre-acquire kernel `aigit hold` before a declared background tool or
+/// Deterministic agent id under which a cross-directory visitor's holds are
+/// stored in the target directory's `DirState`.
+pub(super) fn visitor_agent(event: &HookEvent) -> String {
+    let raw = agent_of(event);
+    if !raw.is_empty() {
+        format!("visitor:{raw}")
+    } else if let Some(s) = event
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("visitor:{s}")
+    } else {
+        "visitor".to_string()
+    }
+}
+
+/// Pre-acquire kernel `aigit hold` before a background, async-capable, or
 /// foreground shell/multi-file tool starts executing, and snapshot the current
-/// version for foreground shell commands so `AfterTool` can verify it did not
-/// change during execution (uses `lock_light`, handles late events once via
-/// `is_late_after_end`, and routes cross-dir patches without mutating target
-/// state, reusing `where_dir`'s single `Place::locate(cwd)` result).
+/// version for local foreground shell commands.
+///
+/// Both local and cross-directory visitor holds (including from outside-repo
+/// cwd and background visitor tools) are stored in the target directory's
+/// `DirState` via the exact same hold functions.
 pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) {
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
         return;
     };
-    let (owner_place, visitor_target) = match resolved.target {
-        Target::Local(place) => (Some(place), None),
-        Target::Visitor(target_place) if !tool.background => {
-            (resolved.cwd_place, Some(target_place))
-        }
-        Target::Visitor(_) => (resolved.cwd_place, None),
+    let (place, visitor) = match resolved.target {
+        Target::Local(place) => (place, false),
+        Target::Visitor(target_place) => (target_place, true),
         Target::OutsideMainWrite => return,
     };
 
-    let agent = agent_of(event);
     let at = now();
-    let Some(place) = owner_place else {
-        // Cross-dir foreground patch from outside any aigit worktree: hold the
-        // target directly without creating or touching target DirState (S-04).
-        if let Some(target_place) = visitor_target {
-            let fg_secs = Config::load_for(&target_place).foreground_hold;
-            if fg_secs > 0 {
-                let key = hold::tool_key(&agent, tool.id.as_deref());
-                if let Err(e) =
-                    aigit_plugin_kit::aigit::hold(&target_place.root, &key, Some(fg_secs))
-                {
-                    eprintln!("aigit-agent: 没能占住目录、挡住主干并入：{}", e.message);
-                }
-            }
-        }
-        return;
-    };
-
-    let config = Config::load_for(&place);
-    if !tool.background && config.foreground_hold == 0 {
-        return;
-    }
     let dir = place.root.to_string_lossy().into_owned();
     let mut locked = match state::lock_light(&place.data(), &dir) {
         Ok(locked) => locked,
@@ -66,40 +59,59 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
         }
     };
     hold::expire_stale(&mut locked.state, at);
-    if is_late_after_end(&locked.state, event) {
-        handle_late_after_end(&mut locked, &place, event, at);
-        return;
-    }
-    if let Err(e) = seen(&mut locked, &place, host, event, at) {
-        eprintln!("aigit-agent: {e}");
-        return;
-    }
-    record_agent_head(&mut locked.state, &agent, place.head_fast().as_deref());
-    if tool.background {
+    let agent = if visitor {
+        visitor_agent(event)
+    } else {
+        if is_late_after_end(&locked.state, event) {
+            handle_late_after_end(&mut locked, &place, event, at);
+            return;
+        }
+        if let Err(e) = seen(&mut locked, &place, host, event, at) {
+            eprintln!("aigit-agent: {e}");
+            return;
+        }
+        let local_agent = agent_of(event);
+        record_agent_head(
+            &mut locked.state,
+            &local_agent,
+            place.head_fast().as_deref(),
+        );
+        local_agent
+    };
+
+    let config = Config::load_for(&place);
+    if tool.background == Some(true) {
+        let call_seq = if visitor {
+            at
+        } else {
+            locked.state.session.hook_seq
+        };
         hold::acquire_background(
             &mut locked.state,
             &place,
             &agent,
             BgSource::Provisional {
                 tool_id: tool.id.clone(),
-                task_id: host.tool_task_id(event),
+                task_id: tool.task_id.clone(),
+                call_seq,
             },
             at,
             config.background_hold,
         );
     } else {
+        let may_promote_async = !visitor && tool.background.is_none();
         hold::acquire_foreground(
             &mut locked.state,
             &place,
-            visitor_target.as_ref().map(|p| p.root.as_path()),
             &agent,
             tool.id.as_deref(),
-            visitor_target.is_none() && host.may_promote_foreground_to_async(tool),
-            host.tool_task_id(event),
+            may_promote_async,
+            tool.task_id.clone(),
             at,
             config.foreground_hold,
         );
-        if visitor_target.is_none()
+        if !visitor
+            && config.foreground_hold > 0
             && tool.command.is_some()
             && let Some(ver) = locked.state.repo.version.clone()
         {
@@ -112,48 +124,17 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
     }
 }
 
-/// Release any foreground hold recorded in `origin_place`'s state (or directly
-/// on `target`) before `AfterTool` enters the `Target::Visitor` branch.
-pub(super) fn release_visitor_origin_hold(
-    host: &dyn Host,
-    event: &HookEvent,
-    origin_place: Option<&Place>,
-    target: &Place,
-) {
-    let Some(tool) = event.tool.as_ref() else {
-        return;
-    };
-    if !host.needs_foreground_hold(tool) {
-        return;
-    }
-    let agent = agent_of(event);
-    let at = now();
-    if let Some(cwd_place) = origin_place {
-        let dir = cwd_place.root.to_string_lossy().into_owned();
-        if let Ok(mut locked) = state::lock_light(&cwd_place.data(), &dir) {
-            hold::release_foreground_for_visitor(
-                &mut locked.state,
-                cwd_place,
-                &agent,
-                tool.id.as_deref(),
-                at,
-            );
-            if let Err(e) = locked.save(false) {
-                eprintln!("aigit-agent: {e}");
-            }
-        }
-    } else {
-        hold::release_direct_foreground(&target.root, &agent, tool.id.as_deref());
-    }
-}
-
-/// Cross-directory visitor write: record the written file(s) as a version in
-/// the target worktree and report active words directly hung on those files,
-/// without modifying target session state, `readlog`, or `hold`.
-pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
+/// Cross-directory visitor `AfterTool`: update/release visitor holds in the
+/// target directory's `DirState` via the same `hold::on_after_tool` path as
+/// local calls, record the written file(s) as a version in the target worktree,
+/// and report active words directly hung on those files without modifying the
+/// target's session identity or `readlog`.
+pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> Reply {
     let Some(tool) = call.event.tool.as_ref() else {
         return Reply::Nothing;
     };
+    let v_agent = visitor_agent(call.event);
+    hold::on_after_tool(state, &call.place, call.host, tool, &v_agent, at, at);
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     if let Some(look) = &step.look {
         refresh(state, &call.place, &call.aigit, look);

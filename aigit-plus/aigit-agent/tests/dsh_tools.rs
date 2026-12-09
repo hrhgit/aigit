@@ -36,7 +36,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
     assert_eq!(write_tool.writes, Some(vec![PathBuf::from("src/lib.rs")]));
     assert_eq!(write_tool.command, None);
     assert_eq!(write_tool.ok, None);
-    assert!(!write_tool.background);
+    assert_eq!(write_tool.background, Some(false));
 
     // 2) apply_patch：按 @deepseek-ai/dsh-tool-fs 与 @deepseek-ai/dsh-fs-patch，
     //    以及旧版 ref/adapters/dsh/plugin.test.ts（`*** Update File: before` + `*** Move to: after`）：
@@ -146,7 +146,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
         .unwrap();
     assert_eq!(bash_tool.writes, None);
     assert_eq!(bash_tool.command.as_deref(), Some("cargo test"));
-    assert!(bash_tool.background);
+    assert_eq!(bash_tool.background, Some(true));
     assert_eq!(bash_tool.ok, None);
 
     let mcp_unknown = json!({
@@ -161,7 +161,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
         .unwrap();
     assert_eq!(unknown_tool.writes, None);
     assert_eq!(unknown_tool.command, None);
-    assert!(!unknown_tool.background);
+    assert_eq!(unknown_tool.background, Some(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -189,7 +189,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap();
     assert_eq!(edit_ok.ok, Some(true));
     assert_eq!(edit_ok.writes, Some(vec![PathBuf::from("a.rs")]));
-    assert!(!edit_ok.background);
+    assert_eq!(edit_ok.background, Some(false));
 
     let edit_err = Dsh
         .parse(
@@ -235,7 +235,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap();
     assert_eq!(bash_zero.ok, Some(true));
     assert_eq!(bash_zero.command.as_deref(), Some("cargo check"));
-    assert!(!bash_zero.background);
+    assert_eq!(bash_zero.background, Some(false));
 
     let bash_fail = Dsh
         .parse(
@@ -254,7 +254,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .tool
         .unwrap();
     assert_eq!(bash_fail.ok, Some(false));
-    assert!(!bash_fail.background);
+    assert_eq!(bash_fail.background, Some(false));
 
     let bash_promoted = Dsh
         .parse(
@@ -273,7 +273,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .tool
         .unwrap();
     assert_eq!(bash_promoted.ok, None);
-    assert!(bash_promoted.background);
+    assert_eq!(bash_promoted.background, Some(true));
 
     let bash_bg = Dsh
         .parse(
@@ -292,7 +292,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .tool
         .unwrap();
     assert_eq!(bash_bg.ok, None);
-    assert!(bash_bg.background);
+    assert_eq!(bash_bg.background, Some(true));
 
     // 3) 持久 bash（@deepseek-ai/dsh-tool-bash-persistent README）：
     //    输出末尾追加 `[Command finished with exit code N]`，或交互等待 stdin 时无标记（填 None）。
@@ -377,5 +377,5 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .tool
         .unwrap();
     assert_eq!(subagent_started.ok, Some(true));
-    assert!(subagent_started.background);
+    assert_eq!(subagent_started.background, Some(true));
 }

@@ -13,8 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// When the host called us.
+/// Lifecycle state reported by a host background-task management event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    Finished,
+    Unknown,
+}
+
+/// When the host called us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Moment {
     /// A session starts, resumes, or starts again after compaction.
@@ -32,6 +41,13 @@ pub enum Moment {
     AfterTool,
     /// The host says the turn is over.
     TurnEnd,
+    /// A host management/status tool reported background task progress.
+    /// `task_id: None` with `TaskState::Finished` means zero background tasks remain running.
+    TaskUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        state: TaskState,
+    },
 }
 
 /// One call from a host, in the same shape for every host.
@@ -122,8 +138,15 @@ pub struct Tool {
     pub command: Option<String>,
     /// After the call: did it succeed? `None` when the host does not say.
     pub ok: Option<bool>,
-    /// The call goes on running in the background after it returns.
-    pub background: bool,
+    /// Whether the call runs in the background: `Some(true)` = background,
+    /// `Some(false)` = foreground/finished, `None` = unknown at `BeforeTool`
+    /// (may transparently continue running asynchronously across `BeforeModel`).
+    #[serde(default)]
+    pub background: Option<bool>,
+    /// Host-level task id associated with this call when derivable from the
+    /// payload (e.g. agy `<conversationId>/task-<stepIdx>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// How the turn itself stopped, independent of whether background work remains.
@@ -242,30 +265,43 @@ impl ToolHoldSpec {
     }
 }
 
-/// How unclosed `BeforeTool` holds behave when `BeforeModel` arrives without `AfterTool`.
+/// Host-declared lifecycle and reply capabilities.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AsyncToolPolicy {
-    /// `BeforeModel` fires only after the previous tool batch finishes, so unclosed
-    /// holds were denied or aborted and should be drained (Claude, dsh, Codex).
-    #[default]
-    DrainOnBeforeModel,
-    /// Tools may stay running asynchronously across `BeforeModel` and emit `AfterTool`
-    /// only when they finish; eligible foreground holds upgrade to tracked background
-    /// leases and provisional background leases confirm instead of draining (agy).
-    PromoteOnBeforeModel,
+pub struct HostCapabilities {
+    /// Whether this host emits `BeforeModel` hooks between tool batches in
+    /// normal operation (Codex omits `PreModelRequest`, so denied foreground
+    /// holds are reclaimed on subsequent `AfterTool` progress, M-06).
+    pub before_model: bool,
+    /// Per-moment capability to return `Reply::Context` directly to the agent.
+    pub context_session_start: bool,
+    pub context_turn_start: bool,
+    pub context_before_model: bool,
+    pub context_before_tool: bool,
+    pub context_after_tool: bool,
+    pub context_task_update: bool,
 }
 
-/// Background task progress reported by a status/management tool at `AfterTool`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum BackgroundTaskUpdate {
-    #[default]
-    None,
-    /// One or more tracked background tasks were confirmed still running (refresh lease).
-    Running,
-    /// Specific host task id(s) reported finished or cancelled.
-    Finished(Vec<String>),
-    /// Host confirmed zero background tasks remain running.
-    NoneRunning,
+impl HostCapabilities {
+    pub fn can_context(&self, moment: &Moment) -> bool {
+        match moment {
+            Moment::SessionStart => self.context_session_start,
+            Moment::TurnStart => self.context_turn_start,
+            Moment::BeforeModel => self.context_before_model,
+            Moment::BeforeTool => self.context_before_tool,
+            Moment::AfterTool => self.context_after_tool,
+            Moment::TaskUpdate { .. } => self.context_task_update,
+            Moment::SessionEnd | Moment::TurnEnd => false,
+        }
+    }
+}
+
+/// Normalize a reply by turning whitespace-only `Context`/`Continue` into `Nothing`.
+pub fn normalize_reply(reply: &Reply) -> &Reply {
+    match reply {
+        Reply::Context { text } if text.trim().is_empty() => &Reply::Nothing,
+        Reply::Continue { reason } if reason.trim().is_empty() => &Reply::Nothing,
+        other => other,
+    }
 }
 
 /// One host's adapter.
@@ -333,46 +369,15 @@ pub trait Host {
         self.before_tool_spec().needs_foreground_hold(&tool.name)
     }
 
-    /// Whether this host emits `BeforeModel` hooks between tool batches in normal
-    /// operation (Codex does not register `PreModelRequest`, so denied foreground
-    /// holds are reclaimed on subsequent `AfterTool` progress, M-06).
-    fn emits_before_model(&self) -> bool {
-        true
-    }
-
-    /// How unclosed `BeforeTool` holds are handled on `BeforeModel` (S-08).
-    fn async_tool_policy(&self) -> AsyncToolPolicy {
-        AsyncToolPolicy::DrainOnBeforeModel
-    }
-
-    /// Whether an unclosed foreground hold for `tool` may transparently promote
-    /// into an async background task across `BeforeModel` (e.g. agy `run_command`).
-    fn may_promote_foreground_to_async(&self, _tool: &Tool) -> bool {
-        false
-    }
-
-    /// Host-level task id associated with a tool invocation when derivable from
-    /// the hook payload (e.g. agy `<conversationId>/task-<stepIdx>`).
-    fn tool_task_id(&self, _event: &HookEvent) -> Option<String> {
-        None
-    }
-
-    /// Background task lifecycle update reported by a management/status tool at
-    /// `AfterTool` (e.g. agy `manage_task` status/kill/list, Claude `TaskOutput`).
-    fn background_task_update(&self, _event: &HookEvent) -> BackgroundTaskUpdate {
-        BackgroundTaskUpdate::None
-    }
-
-    /// The moments whose hook can carry `Reply::Context`.
-    fn context_at(&self) -> &'static [Moment];
+    /// Lifecycle and per-moment reply capabilities declared by this host.
+    fn capabilities(&self) -> HostCapabilities;
 
     /// Can this particular hook call carry this reply? When it cannot, the
-    /// core keeps the message for a later moment. `Continue` only at a
-    /// turn end the host lets go on.
+    /// core keeps the message in `inbox.words` for a later moment.
     fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
         match reply {
             Reply::Nothing => true,
-            Reply::Context { .. } => self.context_at().contains(&event.moment),
+            Reply::Context { .. } => self.capabilities().can_context(&event.moment),
             Reply::Continue { .. } => {
                 event.moment == Moment::TurnEnd
                     && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
@@ -380,30 +385,26 @@ pub trait Host {
         }
     }
 
-    /// The JSON to print for a reply this call can carry; `None`: what is
-    /// printed when there is nothing to say (`quiet`).
+    /// The JSON to print for a non-empty reply this call can carry; `None`
+    /// falls back to the host's empty/no-op rendering in [`Self::render_hook`].
     fn body(&self, event: &HookEvent, reply: &Reply) -> Option<Value>;
 
-    /// What this call prints when there is nothing to say.
-    fn quiet(&self, _event: &HookEvent) -> Output {
-        Output::quiet()
-    }
-
-    /// Host-specific no-op output for malformed or unused hook calls.
-    /// Hosts that accept empty output can use the default implementation.
-    fn noop(&self, _hook: Option<&str>, _payload: Option<&Value>) -> Output {
-        Output::quiet()
-    }
-
-    /// What to print, and the exit code, for `reply` to `event`.
-    fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
-        let body = self
-            .can_reply(event, reply)
-            .then(|| self.body(event, reply));
-        match body.flatten() {
-            Some(body) => Output::json(&body),
-            None => self.quiet(event),
+    /// Render any hook outcome — including quiet replies, unused hooks,
+    /// short-circuited `BeforeTool`, and malformed-input no-ops (`event: None`).
+    fn render_hook(&self, event: Option<&HookEvent>, _hook: Option<&str>, reply: &Reply) -> Output {
+        let reply = normalize_reply(reply);
+        if let Some(ev) = event
+            && self.can_reply(ev, reply)
+            && let Some(body) = self.body(ev, reply)
+        {
+            return Output::json(&body);
         }
+        Output::quiet()
+    }
+
+    /// Convenience wrapper for rendering a parsed `event` and `reply`.
+    fn render(&self, event: &HookEvent, reply: &Reply) -> Output {
+        self.render_hook(Some(event), Some(&event.hook_name), reply)
     }
 
     /// Whether this host can start a new turn for an idle session from outside.

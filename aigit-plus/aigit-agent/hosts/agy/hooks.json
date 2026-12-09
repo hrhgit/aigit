@@ -38,7 +38,7 @@
       {
         "type": "command",
         "command": "aigit-agent hook agy Stop",
-        "timeout": 60
+        "timeout": 630
       }
     ]
   }

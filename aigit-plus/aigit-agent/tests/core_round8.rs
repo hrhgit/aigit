@@ -31,7 +31,8 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
         scene.state("a")
     );
 
-    // 2. agy PreToolUse with `run_workflow` must record background lease.
+    // 2. agy PreToolUse with `run_workflow` (`background: None`, unknown sync vs async)
+    //    must acquire an async-promotable hold immediately and promote to background on PreInvocation.
     let scene2 = Scene::new("m05-agy-wf", &["a"]);
     let pre_agy = json!({
         "hookEventName": "PreToolUse",
@@ -42,9 +43,29 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
     });
     let out2 = scene2.host_hook("agy", "PreToolUse", &pre_agy);
     assert!(out2.status.success(), "{out2:?}");
+    let st2 = scene2.state("a");
+    assert!(
+        st2["session"]["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["kind"]["may_promote_async"] == true)),
+        "agy PreToolUse run_workflow must record async-promotable hold: {st2}"
+    );
+    let pre_inv = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "c1",
+        "rootConversationId": "c1",
+        "cwd": scene2.dir("a"),
+        "invocationNum": 1
+    });
+    assert!(
+        scene2
+            .host_hook("agy", "PreInvocation", &pre_inv)
+            .status
+            .success()
+    );
     assert!(
         has_bg(&scene2.state("a")),
-        "agy PreToolUse run_workflow must record background lease: {}",
+        "agy PreInvocation must promote unclosed run_workflow to background lease: {}",
         scene2.state("a")
     );
 
@@ -65,8 +86,9 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
         .unwrap()
         .unwrap();
     let tool = failed_codex.tool.unwrap();
-    assert!(
-        !tool.background,
+    assert_eq!(
+        tool.background,
+        Some(false),
         "failed Codex background tool must not stay background"
     );
     assert_eq!(tool.ok, Some(false));
@@ -87,8 +109,9 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
         .unwrap()
         .unwrap();
     let tool = failed_agy.tool.unwrap();
-    assert!(
-        !tool.background,
+    assert_eq!(
+        tool.background,
+        Some(false),
         "failed agy background tool must not stay background"
     );
     assert_eq!(tool.ok, Some(false));

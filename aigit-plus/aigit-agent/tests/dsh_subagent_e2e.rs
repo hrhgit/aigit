@@ -250,7 +250,7 @@ assert.deepEqual(rootSteered, [])
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse HookEvent"))
         .collect();
-    let moments: Vec<Moment> = events.iter().map(|e| e.moment).collect();
+    let moments: Vec<Moment> = events.iter().map(|e| e.moment.clone()).collect();
     assert_eq!(
         moments,
         vec![

@@ -267,7 +267,7 @@ fn take_due(w: &mut Word, hit_changed: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{Moment, Output};
+    use crate::contract::{HostCapabilities, Moment, Output};
     use crate::core::word::{CORE, MAIN, PerFile};
     use serde_json::{Value, json};
 
@@ -288,23 +288,28 @@ mod tests {
             Ok(None)
         }
 
-        // Required by the trait; `can_reply` and `render` below decide.
-        fn context_at(&self) -> &'static [Moment] {
-            &[]
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                before_model: true,
+                context_session_start: self.can_carry,
+                context_turn_start: self.can_carry,
+                context_before_model: self.can_carry,
+                context_before_tool: self.can_carry,
+                context_after_tool: self.can_carry,
+                context_task_update: self.can_carry,
+            }
         }
 
         fn body(&self, _event: &HookEvent, _reply: &Reply) -> Option<Value> {
             None
         }
 
-        fn can_reply(&self, _event: &HookEvent, reply: &Reply) -> bool {
-            match reply {
-                Reply::Context { .. } => self.can_carry,
-                _ => false,
-            }
-        }
-
-        fn render(&self, _event: &HookEvent, _reply: &Reply) -> Output {
+        fn render_hook(
+            &self,
+            _event: Option<&HookEvent>,
+            _hook: Option<&str>,
+            _reply: &Reply,
+        ) -> Output {
             Output::quiet()
         }
     }

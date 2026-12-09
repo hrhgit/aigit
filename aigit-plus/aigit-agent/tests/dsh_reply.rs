@@ -32,26 +32,27 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
     ];
 
     for moment in moments {
+        let turn_end = (moment == Moment::TurnEnd).then_some(aigit_agent::contract::TurnEnd {
+            outcome: aigit_agent::contract::TurnOutcome::Normal,
+            background: Some(true),
+            can_continue: true,
+            continued: false,
+        });
         let event = HookEvent {
             host: "dsh".into(),
-            moment,
+            moment: moment.clone(),
             hook_name: String::new(),
             session: Some("s-render".into()),
             subagent: None,
             cwd: Some(PathBuf::from("/work")),
             tool: None,
-            turn_end: (moment == Moment::TurnEnd).then_some(aigit_agent::contract::TurnEnd {
-                outcome: aigit_agent::contract::TurnOutcome::Normal,
-                background: Some(true),
-                can_continue: true,
-                continued: false,
-            }),
+            turn_end,
             raw: json!({}),
         };
 
         for reply in &replies {
             let out = Dsh.render(&event, reply);
-            match (moment, reply) {
+            match (&moment, reply) {
                 (_, Reply::Nothing) => {
                     assert!(Dsh.can_reply(&event, reply));
                     assert_eq!(out, Output::quiet());

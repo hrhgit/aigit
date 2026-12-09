@@ -36,7 +36,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     );
     assert_eq!(tool.command, None);
     assert_eq!(tool.ok, None);
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 2. Edit / MultiEdit / NotebookEdit（按官方文档与旧版 ref/crates/aigit-client/src/adapters/hosts/claude.rs）
     let edit_ev = Claude
@@ -143,7 +143,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
             "read-only tool {tool_name} should report Some(vec![])"
         );
         assert_eq!(t.command, None);
-        assert!(!t.background);
+        assert_eq!(t.background, Some(false));
     }
 
     // 4. Bash 前台与后台（按官方文档 hooks.md#common-input-fields）
@@ -172,7 +172,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     assert_eq!(t.writes, None);
     assert_eq!(t.command.as_deref(), Some("npm test"));
     assert_eq!(t.ok, None);
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 
     let bash_bg = Claude
         .parse(
@@ -191,7 +191,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     let t = bash_bg.tool.unwrap();
     assert_eq!(t.writes, None);
     assert_eq!(t.command.as_deref(), Some("npm run dev"));
-    assert!(t.background);
+    assert_eq!(t.background, Some(true));
 
     // 5. PowerShell 与 Monitor（按官方文档 hooks.md#powershell 与 tools-reference.md#monitor-tool）
     let ps = Claude
@@ -211,7 +211,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     let t = ps.tool.unwrap();
     assert_eq!(t.writes, None);
     assert_eq!(t.command.as_deref(), Some("cargo test"));
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 
     let monitor = Claude
         .parse(
@@ -231,7 +231,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     let t = monitor.tool.unwrap();
     assert_eq!(t.writes, None);
     assert_eq!(t.command.as_deref(), Some("tail -f app.log"));
-    assert!(t.background);
+    assert_eq!(t.background, Some(true));
 
     // 6. Agent（子 agent 可能写文件）与未知 / MCP 工具（按旧版 ref/tests/unlisted_tools.rs）
     let agent_bg = Claude
@@ -251,7 +251,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
         .unwrap();
     let t = agent_bg.tool.unwrap();
     assert_eq!(t.writes, None);
-    assert!(t.background);
+    assert_eq!(t.background, Some(true));
 
     let mcp = Claude
         .parse(
@@ -269,7 +269,7 @@ fn parse_pre_tool_use_edit_read_shell_and_unknown_tools() {
     let t = mcp.tool.unwrap();
     assert_eq!(t.writes, None);
     assert_eq!(t.command, None);
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 }
 
 #[test]
@@ -303,7 +303,7 @@ fn parse_post_tool_use_variants() {
     let t = write_ok.tool.unwrap();
     assert_eq!(t.writes, Some(vec![PathBuf::from("/work/demo/file.txt")]));
     assert_eq!(t.ok, Some(true));
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 
     // 2. Bash 前台成功且无 exit_code（按旧版 ref/tests/unified_pipeline.rs 与 ref/hosts/claude.rs）
     let bash_ok = Claude
@@ -329,7 +329,7 @@ fn parse_post_tool_use_variants() {
     assert_eq!(t.command.as_deref(), Some("cargo test"));
     assert_eq!(t.writes, None);
     assert_eq!(t.ok, Some(true));
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 
     // 3. Bash 被打断（interrupted: true）-> ok = Some(false)
     let bash_interrupted = Claude
@@ -370,7 +370,7 @@ fn parse_post_tool_use_variants() {
         .unwrap()
         .unwrap();
     let t = bash_bg.tool.unwrap();
-    assert!(t.background);
+    assert_eq!(t.background, Some(true));
     assert_eq!(t.ok, None);
 
     // 5. Bash 显式带 exit_code / metadata.exit_code（按旧版 ref/spec.rs）
@@ -449,7 +449,7 @@ fn parse_post_tool_use_variants() {
         .unwrap()
         .unwrap();
     let t = agent_async.tool.unwrap();
-    assert!(t.background);
+    assert_eq!(t.background, Some(true));
     assert_eq!(t.ok, None);
 
     let agent_done = Claude
@@ -469,7 +469,7 @@ fn parse_post_tool_use_variants() {
         .unwrap()
         .unwrap();
     let t = agent_done.tool.unwrap();
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
     assert_eq!(t.ok, Some(true));
 
     // 9. MCP 工具返回字符串（按官方文档 hooks.md#posttooluse-decision-control）
@@ -525,7 +525,7 @@ fn parse_post_tool_use_failure() {
     assert_eq!(t.writes, None);
     assert_eq!(t.command.as_deref(), Some("npm test"));
     assert_eq!(t.ok, Some(false));
-    assert!(!t.background);
+    assert_eq!(t.background, Some(false));
 }
 
 #[test]

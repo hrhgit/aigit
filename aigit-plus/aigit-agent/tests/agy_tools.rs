@@ -40,7 +40,8 @@ fn parse_pre_tool_use_edit_readonly_shell_and_background() {
             looks: vec![],
             command: None,
             ok: None,
-            background: false,
+            background: Some(false),
+            task_id: None,
         })
     );
 
@@ -138,7 +139,8 @@ fn parse_pre_tool_use_edit_readonly_shell_and_background() {
             looks: vec![],
             command: Some("npm test".into()),
             ok: None,
-            background: false,
+            background: None,
+            task_id: Some("ec33ebf9-0cba-4100-8142-c61503f6c587/task-19".into()),
         })
     );
 
@@ -162,7 +164,7 @@ fn parse_pre_tool_use_edit_readonly_shell_and_background() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(daemon_tool.background);
+    assert_eq!(daemon_tool.background, None);
     assert_eq!(daemon_tool.command.as_deref(), Some("npm run dev"));
     assert_eq!(daemon_tool.writes, None);
 
@@ -181,7 +183,7 @@ fn parse_pre_tool_use_edit_readonly_shell_and_background() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(subagent_tool.background);
+    assert_eq!(subagent_tool.background, None);
     assert_eq!(subagent_tool.writes, None);
 
     // 6. 认不出的外部 MCP 工具（按 docs/hooks.md "call_mcp_tool"）
@@ -201,7 +203,7 @@ fn parse_pre_tool_use_edit_readonly_shell_and_background() {
         .tool
         .unwrap();
     assert_eq!(mcp_tool.writes, None);
-    assert!(!mcp_tool.background);
+    assert_eq!(mcp_tool.background, Some(false));
 }
 
 #[test]
@@ -233,7 +235,8 @@ fn parse_post_tool_use_success_failure_and_background_result() {
             looks: vec![],
             command: Some("cargo test".into()),
             ok: Some(true),
-            background: false,
+            background: Some(false),
+            task_id: None,
         })
     );
 
@@ -296,7 +299,7 @@ fn parse_post_tool_use_success_failure_and_background_result() {
         .unwrap()
         .tool
         .unwrap();
-    assert!(bg_tool.background);
+    assert_eq!(bg_tool.background, Some(true));
     assert_eq!(bg_tool.ok, None);
 }
 
@@ -343,7 +346,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(true));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 2. Live agy 1.5.25 exit 101 (note: error is "") -> ok=Some(false), not background.
     let fail_live = live_agy_run_command(
@@ -352,7 +355,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
     );
     let tool = host.parse(None, &fail_live).unwrap().unwrap().tool.unwrap();
     assert_eq!(tool.ok, Some(false));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 3. Live agy 1.5.25 Duration header prefix: exit 0 and exit 101 with "background task" in stdout.
     let duration_ok = live_agy_run_command(
@@ -366,7 +369,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(true));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     let duration_fail_bg_stdout = live_agy_run_command(
         "cargo test",
@@ -379,7 +382,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(false));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 4. Multi-line header with Created At / Completed At / truncation notice:
     //    exit 0 -> Some(true), exit 101 / -1 -> Some(false), stdout "background task" -> not background.
@@ -394,7 +397,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(true));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     let timestamps_fail = live_agy_run_command(
         "cargo test",
@@ -407,7 +410,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(false));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     let neg_exit = live_agy_run_command(
         "cargo test",
@@ -415,7 +418,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
     );
     let tool = host.parse(None, &neg_exit).unwrap().unwrap().tool.unwrap();
     assert_eq!(tool.ok, Some(false));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 5. Unparseable exit code in header (even if stdout prints an exit code or "background task")
     //    -> ok=None, background=false.
@@ -430,7 +433,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, None);
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // Missing result on run_command must also return ok=None, not Some(true).
     let mut missing_result = live_agy_run_command("cargo test", "");
@@ -442,7 +445,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, None);
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 
     // 6. Real background task notice in header -> background=true, ok=None.
     let bg_header = live_agy_run_command(
@@ -450,7 +453,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         "Created At: 2026-12-07T16:28:52-08:00\nCompleted At: 2026-12-07T16:28:53-08:00\nTool is running as a background task with task id: conv-1/task-1\nTask logs are available at: file:///tmp/task-1.log",
     );
     let tool = host.parse(None, &bg_header).unwrap().unwrap().tool.unwrap();
-    assert!(tool.background);
+    assert_eq!(tool.background, Some(true));
     assert_eq!(tool.ok, None);
 
     // 7. Non-run_command tool whose result mentions an exit code string is still ok=Some(true).
@@ -472,7 +475,7 @@ fn parse_post_tool_use_run_command_multiline_headers_and_body() {
         .tool
         .unwrap();
     assert_eq!(tool.ok, Some(true));
-    assert!(!tool.background);
+    assert_eq!(tool.background, Some(false));
 }
 
 #[test]

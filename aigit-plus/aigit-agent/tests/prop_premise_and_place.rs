@@ -156,7 +156,11 @@ proptest! {
                 let out = host.render(&ev, &aigit_agent::contract::Reply::Nothing);
                 prop_assert_eq!(out.code, 0);
             }
-            let _ = host.noop(hook_name.as_deref(), Some(&payload));
+            let _ = host.render_hook(
+                None,
+                hook_name.as_deref(),
+                &aigit_agent::contract::Reply::Nothing,
+            );
         }
     }
 }

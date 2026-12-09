@@ -9,21 +9,24 @@ use std::path::PathBuf;
 #[test]
 fn can_reply_and_render_cover_all_moments_and_replies() {
     let host = Codex;
-    let event_for = |moment: Moment| HookEvent {
-        host: "codex".into(),
-        moment,
-        hook_name: String::new(),
-        session: Some("thr_render".into()),
-        subagent: None,
-        cwd: Some(PathBuf::from("/work/repo")),
-        tool: None,
-        turn_end: (moment == Moment::TurnEnd).then_some(TurnEnd {
+    let event_for = |moment: Moment| {
+        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
             outcome: TurnOutcome::Normal,
             background: Some(false),
             can_continue: true,
             continued: false,
-        }),
-        raw: json!({}),
+        });
+        HookEvent {
+            host: "codex".into(),
+            moment,
+            hook_name: String::new(),
+            session: Some("thr_render".into()),
+            subagent: None,
+            cwd: Some(PathBuf::from("/work/repo")),
+            tool: None,
+            turn_end,
+            raw: json!({}),
+        }
     };
 
     // 1. SessionStart -> Context（按 Codex Hooks 文档与旧版 adapters/spec.rs）
@@ -136,7 +139,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         },
     ];
     for moment in all_moments {
-        let ev = event_for(moment);
+        let ev = event_for(moment.clone());
         assert!(host.can_reply(&ev, &Reply::Nothing));
         assert_eq!(host.render(&ev, &Reply::Nothing), Output::quiet());
 
