@@ -419,3 +419,129 @@ fn unrelated_crate_snapshot_symbols_do_not_hide_core_free_fn_deletion() {
         "W09 落地后，在途的 w18_b 应被报主干已删 snapshot：{hits4:?}"
     );
 }
+
+fn seed_spread_readfs_workspace(lab: &Lab) {
+    let r = lab.repo();
+    lab.write(
+        &r,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/aigit\", \"aigit-plus/aigit-readfs\"]\n",
+    );
+    lab.write(
+        &r,
+        "crates/aigit/Cargo.toml",
+        "[package]\nname = \"aigit\"\nversion = \"0.1.0\"\n",
+    );
+    lab.write(&r, "crates/aigit/src/workdir/mod.rs", "mod spread;\n");
+    lab.write(
+        &r,
+        "crates/aigit/src/workdir/spread.rs",
+        "mod sub;\nenum Carry {\n    Brought,\n    Skipped,\n    Retry,\n}\nfn carry(busy: bool) -> Carry {\n    if busy { Carry::Retry } else { Carry::Skipped }\n}\n",
+    );
+    lab.write(
+        &r,
+        "crates/aigit/src/workdir/spread/sub.rs",
+        "use super::Carry;\npub(super) fn ok(c: Carry) -> bool { matches!(c, Carry::Brought) }\n",
+    );
+    lab.write(
+        &r,
+        "aigit-plus/aigit-readfs/Cargo.toml",
+        "[package]\nname = \"aigit-readfs\"\nversion = \"0.1.0\"\n",
+    );
+    lab.write(
+        &r,
+        "aigit-plus/aigit-readfs/src/cli/run.rs",
+        "pub(crate) fn run() -> i32 { 0 }\n",
+    );
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "spread and readfs"]);
+    lab.aigit(&r, &["status"]);
+}
+
+/// 复现 kmisc 旧误报：`crates/aigit/src/workdir/spread.rs` 删掉私有枚举变体 `Carry::Skipped`，
+/// `aigit-plus/aigit-readfs/src/cli/run.rs` 并行新增私有 `enum ChildOutcome { Skipped(i32), .. }`
+/// 并使用 `ChildOutcome::Skipped(sig)`。按同语言加可见性与限定路径核对，三种时序下都不应报到 readfs；
+/// 同模块子模块 `spread/sub.rs` 使用 `Carry::Skipped` 仍须命中。
+#[test]
+fn deleting_private_skipped_in_spread_does_not_hit_readfs_child_outcome_skipped() {
+    let lab = Lab::new("acc-kmisc-skipped");
+    seed_spread_readfs_workspace(&lab);
+
+    let spread = lab.connect("spread");
+    let readfs = lab.connect("readfs");
+    let readfs2 = lab.connect("readfs2");
+    let sub_user = lab.connect("sub-user");
+
+    let readfs_src = "enum ChildOutcome {\n    Skipped(i32),\n    Ran(i32),\n}\nfn exec(sig: Option<i32>) -> ChildOutcome {\n    if let Some(s) = sig { return ChildOutcome::Skipped(s); }\n    ChildOutcome::Ran(0)\n}\nfn code(o: ChildOutcome) -> i32 {\n    match o {\n        ChildOutcome::Skipped(sig) => 128 + sig,\n        ChildOutcome::Ran(c) => c,\n    }\n}\n";
+
+    let c_spread = write_and_publish(
+        &lab,
+        &spread,
+        "crates/aigit/src/workdir/spread.rs",
+        "mod sub;\nfn carry(busy: bool) -> bool {\n    busy\n}\n",
+    );
+    let c_readfs = write_and_publish(
+        &lab,
+        &readfs,
+        "aigit-plus/aigit-readfs/src/cli/run.rs",
+        readfs_src,
+    );
+    let c_readfs2 = write_and_publish(
+        &lab,
+        &readfs2,
+        "aigit-plus/aigit-readfs/src/cli/run.rs",
+        readfs_src,
+    );
+    let c_sub = write_and_publish(
+        &lab,
+        &sub_user,
+        "crates/aigit/src/workdir/spread/sub.rs",
+        "use super::Carry;\npub(super) fn ok(c: Carry) -> bool { matches!(c, Carry::Brought | Carry::Skipped) }\n",
+    );
+
+    // 1. 两方都在途：绝不报到 readfs，但子模块 spread/sub.rs 使用 Carry::Skipped 必须命中。
+    lab.check();
+    let hits1 = lab.active();
+    assert!(
+        !hits1.iter().any(|h| h["change"] == c_readfs.as_str()
+            || h["change"] == c_readfs2.as_str()
+            || h["other"] == c_readfs.as_str()
+            || h["other"] == c_readfs2.as_str()),
+        "spread 删私有 Skipped 不应误报到 readfs 的 ChildOutcome::Skipped：{hits1:?}"
+    );
+    assert!(
+        hits1.iter().any(|h| h["kind"] == "name"
+            && h["key"] == "Skipped"
+            && h["change"] == c_sub.as_str()
+            && h["other"] == c_spread.as_str()),
+        "同模块子模块 spread/sub.rs 使用 Carry::Skipped 仍应命中：{hits1:?}"
+    );
+
+    // 2. readfs 先落地（main_uses 方向）：spread 删私有 Skipped 仍不应被主干里 readfs 的 ChildOutcome::Skipped 误报。
+    lab.land(&readfs);
+    lab.check();
+    let hits2 = lab.active();
+    assert!(
+        !hits2
+            .iter()
+            .any(|h| h["change"] == c_spread.as_str() && h["key"] == "Skipped"),
+        "readfs 先落地后，spread 删私有 Skipped 不应命中主干的 ChildOutcome::Skipped：{hits2:?}"
+    );
+
+    // 3. spread 落地后（主干删名方向）：在途的 readfs2 仍不应被误报，而 sub_user 仍命中且 other_landed=true。
+    lab.land(&spread);
+    lab.check();
+    let hits3 = lab.active();
+    assert!(
+        !hits3.iter().any(|h| h["change"] == c_readfs2.as_str()),
+        "spread 落地后，在途的 readfs2 不应被误报：{hits3:?}"
+    );
+    assert!(
+        hits3.iter().any(|h| h["kind"] == "name"
+            && h["key"] == "Skipped"
+            && h["change"] == c_sub.as_str()
+            && h["other"] == c_spread.as_str()
+            && h["other_landed"] == true),
+        "spread 落地后，sub_user 使用 Carry::Skipped 应转为 other_landed=true：{hits3:?}"
+    );
+}
