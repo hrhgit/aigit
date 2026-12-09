@@ -146,7 +146,7 @@ pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
 /// A request to land a version: merged onto main by the one rule.
 fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> Result<()> {
     let Some(v) = version else {
-        let detail = json!({"message": "中心里已经没有这个版本了"});
+        let detail = json!({"message": "中心里已经没有这个版本了", "infra": true});
         return finish(store, e, "rejected", "missing", detail);
     };
     // A newer version landed meanwhile, from main's history (`order.rs`).
@@ -198,6 +198,7 @@ fn take_back(
         None => {
             let mut missing = detail;
             missing["message"] = json!("主干上已经没有它说的那个提交了");
+            missing["infra"] = json!(true);
             return finish(store, e, "rejected", "missing", missing);
         }
         Some(true) => return finish(store, e, "noop", "empty", detail),

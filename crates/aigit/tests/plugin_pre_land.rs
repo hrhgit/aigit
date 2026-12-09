@@ -347,3 +347,106 @@ fn pre_land_receives_kind_and_respects_plugin_reported_infra_deny() {
     assert_eq!(cancel.json["data"]["infra"], true, "{}", cancel.out);
     assert_eq!(cancel.json["data"]["kind"], "infra", "{}", cancel.out);
 }
+
+#[test]
+fn error_rejection_marks_detail_infra_while_conflict_does_not() {
+    let lab = Lab::new("reject-infra-error");
+    let repo = lab.repo();
+
+    // `error`: missing git objects for a queued version -> detail.infra == true.
+    let w_err = lab.connect("w-err");
+    lab.set_line(&w_err, "f.txt", 2, "err-v1");
+    let enq_err = lab.quiet(&w_err, &["land", "--no-wait"]);
+    let err_id = enq_err["entry"]["entry"].as_i64().unwrap();
+    let err_change = lab.change(&w_err);
+    let err_ver = enq_err["entry"]["version"].as_str().unwrap();
+    lab.git(
+        &repo,
+        &[
+            "update-ref",
+            "-d",
+            &format!("refs/aigit/v/{err_change}/{err_ver}"),
+        ],
+    );
+    lab.git(&repo, &["prune", "--expire=now"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    let e_err = lab.entry(err_id);
+    assert_eq!(e_err["state"], "rejected", "{e_err}");
+    assert_eq!(e_err["reason"], "error", "{e_err}");
+    assert_eq!(e_err["detail"]["infra"], true, "{e_err}");
+    let ev_err = lab
+        .events()
+        .into_iter()
+        .find(|ev| ev["kind"] == "rejected" && ev["data"]["entry"] == err_id)
+        .expect("error rejected event");
+    assert_eq!(ev_err["data"]["detail"]["infra"], true, "{ev_err}");
+
+    // `conflict` (content rejection) must NOT set detail.infra.
+    let (wa, wb) = (lab.connect("wa"), lab.connect("wb"));
+    lab.set_line(&wa, "f.txt", 6, "side-a");
+    lab.set_line(&wb, "f.txt", 6, "side-b");
+    let id_a = lab.quiet(&wa, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    let id_b = lab.quiet(&wb, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    lab.quiet(&repo, &["queue", "run"]);
+    assert_eq!(lab.entry(id_a)["state"], "landed");
+    let e_cf = lab.entry(id_b);
+    assert_eq!(e_cf["state"], "rejected", "{e_cf}");
+    assert_eq!(e_cf["reason"], "conflict", "{e_cf}");
+    assert!(e_cf["detail"]["infra"].is_null(), "{e_cf}");
+}
+
+#[test]
+fn missing_rejections_mark_detail_infra() {
+    let lab = Lab::new("reject-infra-missing");
+    let repo = lab.repo();
+    let start = lab.main();
+
+    // `missing` on rollback (`upto` gone) and revert (`landing` gone).
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 3, "l1");
+    assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    let middle = lab.main();
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 4, "l2");
+    assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    let landed2 = lab.main();
+
+    let rb_id = lab.quiet(&repo, &["revert", "--no-wait", "--to", &start])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    let rev_id = lab.quiet(&repo, &["revert", "--no-wait", &landed2])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    lab.git(&repo, &["update-ref", common::MAIN, &middle]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    for (label, id) in [("rollback", rb_id), ("revert", rev_id)] {
+        let e = lab.entry(id);
+        assert_eq!(e["state"], "rejected", "{label}: {e}");
+        assert_eq!(e["reason"], "missing", "{label}: {e}");
+        assert_eq!(e["detail"]["infra"], true, "{label}: {e}");
+    }
+
+    // `missing` on land (version row removed from DB).
+    let w_miss = lab.connect("w-miss");
+    lab.set_line(&w_miss, "f.txt", 5, "miss-v1");
+    let miss_id = lab.quiet(&w_miss, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    let miss_change = lab.change(&w_miss);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM versions WHERE change_id=?1", [&miss_change])
+        .unwrap();
+    drop(db);
+    lab.quiet(&repo, &["queue", "run"]);
+    let e_miss = lab.entry(miss_id);
+    assert_eq!(e_miss["state"], "rejected", "{e_miss}");
+    assert_eq!(e_miss["reason"], "missing", "{e_miss}");
+    assert_eq!(e_miss["detail"]["infra"], true, "{e_miss}");
+}

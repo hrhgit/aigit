@@ -142,6 +142,7 @@ pub(crate) fn make(
             let mut detail = detail;
             detail["upto"] = json!(back.upto);
             detail["message"] = json!("主干上已经没有它说的那个提交了");
+            detail["infra"] = json!(true);
             return Ok(Err(("rejected", "missing", detail)));
         }
     }

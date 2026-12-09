@@ -210,7 +210,7 @@ fn give_up(store: &Store, id: i64, error: &Error) -> Result<()> {
     let Some(e) = Entry::read(&store.db, sql, id)? else {
         return Ok(());
     };
-    let mut detail = json!({"message": error.message, "code": error.code});
+    let mut detail = json!({"message": error.message, "code": error.code, "infra": true});
     if !error.data.is_null() {
         detail["data"] = error.data.clone(); // git's own words, when it was git
     }
