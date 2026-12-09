@@ -1,47 +1,42 @@
 //! aigit-readfs 测试共用：临时目录、跑命令、看能不能挂。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
+pub use aigit_plugin_kit::testing::{TestRepo, expensive};
 use serde_json::Value;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// 用完删掉的临时目录。
 pub struct Scratch {
-    pub root: PathBuf,
+    inner: TestRepo,
+}
+
+impl Deref for Scratch {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Scratch {
     pub fn new(tag: &str) -> Self {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "aigit-readfs-test-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Self { root }
+        Self {
+            inner: TestRepo::scratch("aigit-readfs-test", tag),
+        }
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
-        self.root.join(rel)
+        self.inner.root.join(rel)
     }
 
     pub fn write(&self, rel: &str, text: &str) {
-        let p = self.path(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, text).unwrap();
+        self.inner.write(&self.inner.root, rel, text);
     }
 
     pub fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.path(rel)).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.inner.read(&self.inner.root, rel)
     }
 }
 
@@ -89,12 +84,6 @@ pub fn set(json: &Value, kind: &str) -> Vec<String> {
         .collect()
 }
 
-/// `AIGIT_TEST_LONG` 设了：跑重度的（见 `docs/core/testing.md`）。
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG")
-        .is_ok_and(|v| !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no"))
-}
-
 /// `/proc/self/mountinfo` 里挂在 `root`（含子目录）下的所有挂载点。
 pub fn mounts_under(root: &Path) -> Vec<PathBuf> {
     let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -124,17 +113,21 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
         );
     }
     let aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    aigit_plugin_kit::aigit::clear_detached_env(cmd);
     cmd.env("GIT_CONFIG_GLOBAL", config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("AIGIT_EXE", aigit)
-        .env_remove("GIT_DIR")
-        .env_remove("AIGIT_DIR")
 }
 
 pub fn git(lab: &Scratch, dir: &Path, args: &[&str]) -> String {
-    let out = git_env(lab, Command::new("git").current_dir(dir).args(args))
-        .output()
-        .unwrap();
+    let out = git_env(
+        lab,
+        Command::new(aigit_plugin_kit::platform::git_program())
+            .current_dir(dir)
+            .args(args),
+    )
+    .output()
+    .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
