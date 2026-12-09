@@ -280,7 +280,7 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
     );
     let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
     assert_eq!(
-        mb.get(mail_id).unwrap().as_deref(),
+        mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("new"),
         "被拒绝的同号机器不能偷跑 M0 的信"
     );
@@ -288,7 +288,10 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
     // M0 自身仍可正常收信执行。
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.count_log().len(), 1);
-    assert_eq!(mb.get(mail_id).unwrap().as_deref(), Some("done"));
+    assert_eq!(
+        mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
+        Some("done")
+    );
 
     // 场景 2：客户端与服务器同号也必须拒绝同步。
     let srv_id = sim
@@ -380,7 +383,7 @@ fn m7_state_db_loss_after_mail_run_does_not_run_mail_twice() {
     );
     let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
     assert_eq!(
-        mb.get(mail_id).unwrap().as_deref(),
+        mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("aborted"),
         "无法确认是否已跑完时应回报 aborted"
     );

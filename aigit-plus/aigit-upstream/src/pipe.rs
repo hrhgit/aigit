@@ -133,18 +133,7 @@ impl PipeLink {
 impl Drop for PipeLink {
     fn drop(&mut self) {
         self.stdin.take();
-        let deadline = Instant::now() + Duration::from_millis(200);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => break,
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        aigit_plugin_kit::util::reap_child(&mut self.child, Duration::from_millis(200));
     }
 }
 

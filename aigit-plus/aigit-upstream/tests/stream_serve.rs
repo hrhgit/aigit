@@ -361,4 +361,27 @@ fn cli_usage_errors_emit_json_and_runner_reports_aigit_code() {
         err.message.contains("/no/such/aigit-binary-l8"),
         "L8：报错应指出实际程序名：{err:?}"
     );
+
+    // `-C serve --json --bad`：目录名恰好叫 serve，不得被误当成 serve 子命令而吞掉 JSON usage 报错。
+    let serve_dir = w.root.join("serve");
+    std::fs::create_dir_all(&serve_dir).unwrap();
+    let bad_c_serve = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-upstream"))
+        .current_dir(&w.root)
+        .args(["-C", "serve", "--json", "--no-such-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_c_serve.status.code(), Some(2));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&bad_c_serve.stdout).expect("-C serve --json 参数错应输出 JSON");
+    assert_eq!(parsed["ok"], false, "{parsed}");
+    assert_eq!(parsed["error"], "usage", "{parsed}");
+
+    // 错误码原样透传：未知错误码不得再折成 "server"。
+    let passthrough = aigit_upstream::machine::checked(serde_json::json!({
+        "ok": false,
+        "error": "custom_upstream_code",
+        "message": "custom detail",
+    }))
+    .unwrap_err();
+    assert_eq!(passthrough.code, "custom_upstream_code");
 }

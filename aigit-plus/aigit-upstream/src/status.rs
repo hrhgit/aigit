@@ -143,9 +143,7 @@ fn read_live_machine_id(run: &Runner) -> Option<String> {
 }
 
 fn stuck_settling_reason(alarms: &[Value]) -> Option<&'static str> {
-    ["rewound", "main_conflict", "apart"]
-        .into_iter()
-        .find(|&kind| alarms.iter().any(|a| a["kind"] == kind))
+    crate::alarms::divergence_kinds().find(|&kind| alarms.iter().any(|a| a["kind"] == kind))
 }
 
 fn collect_client_requests(state: &State, stuck_kind: Option<&'static str>) -> Result<Vec<Value>> {

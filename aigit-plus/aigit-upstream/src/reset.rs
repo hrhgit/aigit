@@ -17,14 +17,7 @@ use std::path::PathBuf;
 
 /// 把本机主干退回到上次拉回的服务器主干（`refs/aigit/upstream/main`）。
 pub fn reset(git: &Git) -> Result<Value> {
-    let lock_dir = git.data_dir.join("upstream");
-    std::fs::create_dir_all(&lock_dir)?;
-    let lock = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_dir.join("pass.lock"))?;
-    lock.lock()?;
+    let _lock = crate::machine::acquire_pass_lock(&git.data_dir)?;
 
     let run = Runner::new(&git.common_dir);
     let Some(target) = run.rev(UPSTREAM_MAIN)? else {
@@ -65,7 +58,7 @@ pub fn reset(git: &Git) -> Result<Value> {
     run.git_ok(&["update-ref", SEEN_MAIN, &target])?;
 
     let state = State::open(&git.data_dir)?;
-    for kind in ["rewound", "apart", "main_conflict"] {
+    for kind in crate::alarms::divergence_kinds() {
         state.clear_alarm(kind)?;
     }
 

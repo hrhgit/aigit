@@ -389,7 +389,7 @@ impl Server {
         let active: Vec<&str> = arr
             .iter()
             .filter_map(Value::as_str)
-            .filter(|k| matches!(*k, "apart" | "rewound" | "main_conflict"))
+            .filter(|k| crate::alarms::is_divergence(k))
             .collect();
         let kind = format!("apart:{client_machine}");
         if !active.is_empty() {
@@ -592,11 +592,6 @@ impl Server {
         }
         let changed = mb.done(id, state, result)?;
         Ok(json!({"ok": true, "changed": changed}))
-    }
-
-    /// 序号 `since` 之后的事件，最多 1000 个。
-    pub fn events(&self, since: i64) -> Value {
-        self.request(&json!({"op": "events", "since": since, "limit": 1000}))
     }
 }
 

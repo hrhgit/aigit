@@ -3,9 +3,8 @@
 use crate::Result;
 use aigit_plugin_kit::git::{self, Out};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// 在某个目录里跑 aigit 和 git。
 #[derive(Debug, Clone)]
@@ -40,49 +39,17 @@ impl Runner {
         cmd
     }
 
-    /// 构造运行 aigit 的 `Command`（清掉会带偏仓库位置的环境）。
+    /// 构造运行 aigit 的 `Command`（走 kit：清仓库定位变量，保留 `AIGIT_HOOK`）。
     pub fn aigit_command(&self, args: &[&str]) -> Command {
-        let exe = self
-            .exe
-            .clone()
-            .unwrap_or_else(aigit_plugin_kit::aigit::exe);
-        let mut cmd = Command::new(exe);
-        cmd.args(args).current_dir(&self.cwd);
-        aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
+        let mut cmd = aigit_plugin_kit::aigit::command_with(&self.cwd, self.exe.as_deref());
+        cmd.args(args);
         self.with_envs(cmd)
     }
 
     /// 一条 aigit，`input` 写进标准输入。启动失败时按 `"aigit"` 错误码报告实际程序名。
     pub fn aigit_out(&self, args: &[&str], input: Option<&[u8]>) -> Result<Out> {
         let mut cmd = self.aigit_command(args);
-        let program = cmd.get_program().to_string_lossy().into_owned();
-        let stdin = if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        };
-        let mut child = cmd
-            .stdin(stdin)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| crate::Error::new("aigit", format!("无法启动 {program}：{e}")))?;
-        let writer = input.map(|data| {
-            let mut pipe = child.stdin.take().expect("piped stdin");
-            let data = data.to_vec();
-            std::thread::spawn(move || {
-                let _ = pipe.write_all(&data);
-            })
-        });
-        let out = child.wait_with_output()?;
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
-        Ok(Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        aigit_plugin_kit::aigit::output_result(&mut cmd, input)
     }
 
     /// 一条 aigit 的 JSON 回答。没能运行或者答的不是 JSON 时，自己写一个出错的回答。

@@ -112,7 +112,7 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
         let srv_alarms = srv_status["alarms"].as_array().cloned().unwrap_or_default();
         for (id, tag) in &sim.mail {
             let n = runs.get(tag).copied().unwrap_or(0);
-            let state = mb.get(*id).map_err(|e| e.message)?;
+            let state = mb.show(*id).map_err(|e| e.message)?.map(|m| m.state);
             match state.as_deref() {
                 Some("aborted") => {
                     if n > 1 {

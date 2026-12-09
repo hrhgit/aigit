@@ -57,13 +57,13 @@ fn summary_view_bounds_status_and_mail_ls_while_mail_show_is_full_and_literal_pr
     // 再灌一封带 2.2 MiB `\n` 错误结果的 failed 信，直接检验 `aigit status --json` 绝不触发 4 MiB Flood！
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
     let id2 = mb
-        .put("m_literal", &ca, "/wt/m", &["status".into()])
+        .put_with_stdin("m_literal", &ca, "/wt/m", &["status".into()], None)
         .unwrap();
     let big_result = "\n".repeat(2_200_000);
     assert!(mb.done(id2, "failed", &big_result).unwrap());
     // 再放一封 `mXliteral` 用来测 L1（`_` 不得通配 `X`）。
     let _id3 = mb
-        .put("mXliteral", &ca, "/wt/x", &["status".into()])
+        .put_with_stdin("mXliteral", &ca, "/wt/x", &["status".into()], None)
         .unwrap();
     drop(mb);
 
@@ -156,14 +156,23 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
     let w = World::new("mail-s22");
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
     let id = mb
-        .put("m1", "a".repeat(32).as_str(), "/wt", &["status".into()])
+        .put_with_stdin(
+            "m1",
+            "a".repeat(32).as_str(),
+            "/wt",
+            &["status".into()],
+            None,
+        )
         .unwrap();
     assert!(
         mb.done(id, "typo_state", "x").is_err(),
         "MailBox::done 不得把非法终态静默写成 done"
     );
     assert!(mb.done(id, "new", "x").is_err());
-    assert_eq!(mb.get(id).unwrap().as_deref(), Some("new"));
+    assert_eq!(
+        mb.show(id).unwrap().map(|m| m.state).as_deref(),
+        Some("new")
+    );
     drop(mb);
 
     // 经 `serve` 协议发送缺少 state 和非法 state 的 mail_done：均返回 ok:false, error:usage，信保持 new。
@@ -192,7 +201,10 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
     let mb = MailBox::open_readonly(&w.server.join("aigit"))
         .unwrap()
         .unwrap();
-    assert_eq!(mb.get(id).unwrap().as_deref(), Some("new"));
+    assert_eq!(
+        mb.show(id).unwrap().map(|m| m.state).as_deref(),
+        Some("new")
+    );
 }
 
 /// 回归 M1：裸仓、已安装客户端仓与只读目录（含未切 WAL 的 DELETE 模式 `mail.db`）下，
@@ -394,11 +406,12 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     // 验证 L7：stdout 与 stderr 同时非空时用换行拼接。
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
     let id_fmt = mb
-        .put(
+        .put_with_stdin(
             &m.machine_id().unwrap().unwrap(),
             &ca,
             a.wt.to_str().unwrap(),
             &["bothout".into()],
+            None,
         )
         .unwrap();
     drop(mb);

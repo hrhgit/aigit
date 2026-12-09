@@ -320,7 +320,12 @@ fn dismiss_clears_one_shot_alarms_and_refuses_state_or_new_mail() {
 
     // 审计记录必须留在 mail.db 里（状态原样保留且 dismissed > 0）。
     let mb = aigit_upstream::mail::MailBox::open(&w.server.join("aigit")).unwrap();
-    let all = mb.all().unwrap();
+    let all = mb
+        .list(&aigit_upstream::mail::MailFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
     for (id, want_state) in [
         (id_aborted, "aborted"),
         (id_failed, "failed"),
@@ -387,5 +392,55 @@ fn reverted_landing_auto_clears_cancel_late_alarm_on_sync() {
         st["alarms"],
         serde_json::json!([]),
         "主干上已 revert 掉的改动，同步时应自动清掉 cancel_late：{st}"
+    );
+}
+
+#[test]
+fn dismiss_help_and_fallback_match_catalog_and_server_rejections_clear_on_sync() {
+    let w = World::new("alarm-catalog-clear");
+    let a = w.machine("alpha");
+
+    // 1. `--help` 和未知 kind 兜底提示必须覆盖全部一次性警报类别（与清单一致，F-12 #9）。
+    let help = w.aigit(&a.repo, &["upstream", "dismiss", "--help"]);
+    assert_eq!(help.code, 0, "{} {}", help.out, help.err);
+    let fallback = w.aigit(&a.repo, &["upstream", "dismiss", "no_such_alarm", "--json"]);
+    assert_ne!(fallback.code, 0);
+    assert_eq!(fallback.json["error"], "cannot_dismiss");
+    let fallback_msg = fallback.json["message"].as_str().unwrap_or("");
+    for token in [
+        "cancel_late:*",
+        "server_changed",
+        "mailbox_reset",
+        "machine_changed",
+        "duplicate_machine:*",
+        "mail:<failed|aborted|dir_gone>:<号>",
+    ] {
+        assert!(
+            help.out.contains(token),
+            "dismiss --help 缺少 {token}：{}",
+            help.out
+        );
+        assert!(
+            fallback_msg.contains(token),
+            "dismiss 兜底提示缺少 {token}：{fallback_msg}"
+        );
+    }
+
+    // 2. 客户端记下的 lands_here_disabled 和 role_conflict 警报，下一轮同步成功即自动清掉（一.6）。
+    let st_db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    let now = aigit_plugin_kit::now();
+    st_db
+        .alarm("lands_here_disabled", "服务器临时关闭落地", now)
+        .unwrap();
+    st_db
+        .alarm("role_conflict", "服务器临时角色错", now)
+        .unwrap();
+    drop(st_db);
+    w.sync(&a);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(
+        st["alarms"],
+        serde_json::json!([]),
+        "同步成功后 lands_here_disabled / role_conflict 必须自动清除：{st}"
     );
 }

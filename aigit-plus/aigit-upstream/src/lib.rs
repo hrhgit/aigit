@@ -6,9 +6,11 @@
 //! 连服务器的那条连接（`link::Link`）和时钟（`clock::Clock`）都是可以替换的：
 //! 测试在一个进程里放服务器那一端和几台机器，之间是一张假网络。
 
+pub mod alarms;
 pub mod at;
 pub mod batch;
 pub mod clock;
+pub mod compat;
 pub mod config;
 pub mod daemon;
 pub mod db;

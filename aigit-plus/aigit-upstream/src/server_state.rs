@@ -8,8 +8,9 @@
 //! - `server_alarms`：服务器端多机警报（`duplicate_machine:<id>`、`apart:<id>`），供 `aigit status` 展示。
 
 use crate::Result;
-use crate::db::{open_db, open_db_readonly};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::alarms::{Store as AlarmStore, is_dismissible_in};
+use crate::db::{open_db, open_db_readonly, write_tx};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::{Path, PathBuf};
 
 pub const SERVER_MACHINE_META: &str = "server_machine";
@@ -71,10 +72,7 @@ impl ServerState {
     }
 
     fn write_tx(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(
-            &self.db,
-            TransactionBehavior::Immediate,
-        )?)
+        write_tx(&self.db)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -259,21 +257,19 @@ impl ServerState {
         Ok(n > 0)
     }
 
-    /// 清除所有一次性服务器警报（`duplicate_machine:*`），返回清掉的 `kind` 列表。
+    /// 按警报清单清除所有一次性服务器警报，返回清掉的 `kind` 列表。
     pub fn dismiss_one_shot_all(&self) -> Result<Vec<String>> {
         let tx = self.write_tx()?;
         let kinds: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT kind FROM server_alarms WHERE kind LIKE 'duplicate_machine:%' ORDER BY since, kind",
-            )?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut stmt = tx.prepare("SELECT kind FROM server_alarms ORDER BY since, kind")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|k| is_dismissible_in(k, AlarmStore::ServerDb))
+                .collect()
         };
-        if !kinds.is_empty() {
-            tx.execute(
-                "DELETE FROM server_alarms WHERE kind LIKE 'duplicate_machine:%'",
-                [],
-            )?;
+        for kind in &kinds {
+            tx.execute("DELETE FROM server_alarms WHERE kind=?1", [kind])?;
         }
         tx.commit()?;
         Ok(kinds)

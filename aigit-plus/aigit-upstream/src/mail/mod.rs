@@ -8,9 +8,9 @@
 mod tests;
 
 use crate::Result;
-use crate::db::{has_column, has_table, open_db, open_db_readonly, truncate_utf8};
+use crate::db::{has_column, has_table, open_db, open_db_readonly, truncate_utf8, write_tx};
 pub use aigit_plugin_kit::tell::{MAIL_KEEP_SECS, MailState};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -115,83 +115,10 @@ CREATE TABLE IF NOT EXISTS mail(
     path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, meta TEXT,
     state TEXT NOT NULL DEFAULT 'new',
     result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
-    dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');";
-
-fn has_index(db: &Connection, name: &str) -> Result<bool> {
-    let mut stmt =
-        db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1 LIMIT 1")?;
-    let mut rows = stmt.query([name])?;
-    Ok(rows.next()?.is_some())
-}
-
-/// 过渡兼容：旧版 `mail.db` 缺 `dismissed`/`claim`/`stdin`/`meta` 列、旧 `mail_pending` 索引或
-/// `meta.box_id` 时在单个 `BEGIN IMMEDIATE` 事务内原子补齐并建索引。
-/// 删除条件：确认不再兼容 2026-12-09 之前创建的旧版 `mail.db` 后可删加列与删旧索引分支。
-fn migrate(db: &Connection) -> Result<()> {
-    let need_dismissed = !has_column(db, "mail", "dismissed")?;
-    let need_claim = !has_column(db, "mail", "claim")?;
-    let need_stdin = !has_column(db, "mail", "stdin")?;
-    let need_meta = !has_column(db, "mail", "meta")?;
-    let has_box: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key=?1", [BOX_ID_KEY], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let need_indexes = has_index(db, "mail_pending")?
-        || has_index(db, "mail_done_old")?
-        || !has_index(db, "mail_pending_active")?
-        || !has_index(db, "mail_undone_active")?
-        || !has_index(db, "mail_ended_old")?;
-
-    if !(need_dismissed
-        || need_claim
-        || need_stdin
-        || need_meta
-        || has_box.is_none()
-        || need_indexes)
-    {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    if need_dismissed {
-        tx.execute(
-            "ALTER TABLE mail ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
-    if need_claim {
-        tx.execute(
-            "ALTER TABLE mail ADD COLUMN claim TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-    if need_stdin {
-        tx.execute("ALTER TABLE mail ADD COLUMN stdin TEXT", [])?;
-    }
-    if need_meta {
-        tx.execute("ALTER TABLE mail ADD COLUMN meta TEXT", [])?;
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, lower(hex(randomblob(16))))",
-        [BOX_ID_KEY],
-    )?;
-    tx.execute("DROP INDEX IF EXISTS mail_pending", [])?;
-    tx.execute("DROP INDEX IF EXISTS mail_done_old", [])?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ('new', 'taken')",
-        [],
-    )?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0",
-        [],
-    )?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone')",
-        [],
-    )?;
-    tx.commit()?;
-    Ok(())
-}
+    dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ('new', 'taken');
+CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0;
+CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone');";
 
 /// 一封未完成/异常信件对应的警报 `kind`（不认识的状态归入 `mail:unknown:<id>`）。
 pub fn mail_alarm_kind(id: i64, state: &str) -> String {
@@ -206,7 +133,7 @@ impl MailBox {
     /// 写路径打开 `mail.db`：建表、迁移与建索引全部在事务内完成。
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
-        migrate(&db)?;
+        crate::compat::migrate_mail_db(&db, BOX_ID_KEY)?;
         Ok(Self {
             db,
             has_stdin: true,
@@ -270,7 +197,7 @@ impl MailBox {
     /// - 不同口令（上次取走后客户端 `state.db` 丢失）：返回 `(false, "taken")`，客户端绝不重跑；
     /// - 已终结或不存在：返回 `(false, state)`。
     pub fn take(&self, id: i64, claim: &str) -> Result<(bool, String)> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = write_tx(&self.db)?;
         let found: Option<(String, String)> = tx
             .query_row("SELECT state, claim FROM mail WHERE id=?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -295,10 +222,6 @@ impl MailBox {
         };
         tx.commit()?;
         Ok(out)
-    }
-
-    pub fn put(&self, machine: &str, change: &str, path: &str, args: &[String]) -> Result<i64> {
-        self.put_full(machine, change, path, args, None, None)
     }
 
     pub fn put_with_stdin(
@@ -399,14 +322,10 @@ impl MailBox {
         }
     }
 
-    pub fn all(&self) -> Result<Vec<Mail>> {
-        self.select("", [])
-    }
-
     /// 把一封异常信（`failed`/`aborted`/`dir_gone` 或不认识的状态）记为已清，保留行作审计记录。
     /// 仍是 `new`/`taken` 或已 `done` 时显式拒绝。
     pub fn dismiss(&self, id: i64, expected_state: &str) -> Result<String> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = write_tx(&self.db)?;
         let found: Option<(String, i64)> = tx
             .query_row("SELECT state, dismissed FROM mail WHERE id=?1", [id], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -465,7 +384,7 @@ impl MailBox {
     /// 把所有尚未清除的异常信（`failed`/`aborted`/`dir_gone` 以及不认识的状态）记为已清，
     /// 保留审计记录；`new`/`taken`/`done` 不动。
     pub fn dismiss_all(&self) -> Result<Vec<String>> {
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let tx = write_tx(&self.db)?;
         let items: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT id, state FROM mail WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0 ORDER BY id",
@@ -517,11 +436,6 @@ impl MailBox {
             "DELETE FROM mail WHERE state IN ('done', 'failed', 'aborted', 'dir_gone') AND updated < ?1",
             [before],
         )?)
-    }
-
-    pub fn get(&self, id: i64) -> Result<Option<String>> {
-        let sql = "SELECT state FROM mail WHERE id=?1";
-        Ok(self.db.query_row(sql, [id], |r| r.get(0)).optional()?)
     }
 }
 

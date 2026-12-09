@@ -17,13 +17,6 @@ const ABORTED_DB_LOST: &str =
 /// 失败命令回传结果的字节上限（64 KiB），防超大 stderr 撑爆管道和信箱（S17/L7）。
 const MAX_FAILED_RESULT_BYTES: usize = 64 * 1024;
 
-/// 过渡兼容（集中在一处）：根据 `hello` 返回的 `ops` 清单判断服务器是否支持 `mail_take`。
-/// 旧服务器不返回 `ops` 时跳过 `mail_take`、仅靠本机记 `taken` 执行；不再靠猜测 `error == "usage"` 判断。
-/// 删除条件：2027-03-01 后确认不再兼容不返回 `hello.ops` 的旧服务器时删除本函数及跳过分支。
-fn server_supports_mail_take(m: &Machine) -> bool {
-    m.supports_op("mail_take")
-}
-
 /// 取信箱里给本机的信，在那个目录里跑，跑完回报。同一封只跑一次（按 `(box_id, id)` 与服务器 `mail_take` 防重）。
 pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     let Some(me) = m.machine_id()? else {
@@ -254,7 +247,7 @@ fn claim_mail(
     box_id: &str,
     mail: &Mail,
 ) -> Result<Option<MailStep>> {
-    if !server_supports_mail_take(m) {
+    if !crate::compat::server_supports_mail_take(m) {
         return Ok(None);
     }
     let claim = m.state.prepare_mail(box_id, mail.id)?;

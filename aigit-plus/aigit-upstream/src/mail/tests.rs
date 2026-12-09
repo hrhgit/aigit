@@ -3,7 +3,7 @@ use super::*;
 fn mem_mailbox() -> MailBox {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();
-    migrate(&db).unwrap();
+    crate::compat::migrate_mail_db(&db, BOX_ID_KEY).unwrap();
     MailBox {
         db,
         has_stdin: true,
@@ -88,9 +88,9 @@ fn undone_and_pending_use_partial_indexes_over_many_done_mails() {
     );
 }
 
-/// 回归 #70：旧版 `mail.db` 缺少 `dismissed`/`meta` 列时，`MailBox::open` 在线迁移并保留旧记录。
+/// 回归：无 `meta` 列的旧版 `mail.db` 经 `MailBox::open` 在线迁移补齐 `meta` 与 `box_id`。
 #[test]
-fn old_mail_db_migrates_dismissed_column() {
+fn old_mail_db_migrates_meta_column() {
     let root = std::env::temp_dir().join(format!(
         "aigit-up-mail-mig-{}-{}",
         std::process::id(),
@@ -101,11 +101,12 @@ fn old_mail_db_migrates_dismissed_column() {
     std::fs::create_dir_all(&up).unwrap();
     let db = Connection::open(up.join("mail.db")).unwrap();
     db.execute_batch(
-        "CREATE TABLE mail(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE mail(
              id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
-             path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
-             result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
-         CREATE INDEX mail_undone ON mail(id) WHERE state != 'done';
+             path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, state TEXT NOT NULL DEFAULT 'new',
+             result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
+             dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
          INSERT INTO mail(machine, change, path, args, state, result, created, updated)
              VALUES('m1', 'cccccccc', '/wt', '[\"status\"]', 'failed', 'boom', 100, 101);
          INSERT INTO mail(machine, change, path, args, state, result, created, updated)
@@ -121,7 +122,12 @@ fn old_mail_db_migrates_dismissed_column() {
     assert_eq!(undone[0].dismissed, 0);
     assert_eq!(mb.dismiss(1, "failed").unwrap(), "mail:failed:1");
     assert_eq!(mb.undone().unwrap().len(), 1);
-    let all = mb.all().unwrap();
+    let all = mb
+        .list(&MailFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(all.len(), 2, "审计记录必须保留");
     assert!(all[0].dismissed > 0);
     assert!(all[0].stdin.is_none());

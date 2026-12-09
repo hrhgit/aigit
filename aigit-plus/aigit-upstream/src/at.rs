@@ -206,17 +206,12 @@ fn run_local_at(
     {
         data["name"] = json!(plugin_name);
     }
-    Ok(json!({
+    let mut failed = json!({
         "ok": false,
         "error": error,
         "message": message,
         "data": data,
-        // 过渡兼容（2027-03-01 后可删）：旧调用方直接从顶层读 ran/machine/dir/code/output，
-        // 新调用方统一读 data.*。
-        "ran": true,
-        "machine": machine,
-        "dir": path,
-        "code": exit_code,
-        "output": text,
-    }))
+    });
+    crate::compat::add_legacy_at_failure_fields(&mut failed, machine, path, exit_code, &text);
+    Ok(failed)
 }

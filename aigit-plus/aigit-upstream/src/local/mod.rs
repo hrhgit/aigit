@@ -6,15 +6,15 @@
 //! 也一样（请求都带请求号）。
 
 mod mail;
-mod migrate;
 mod requests;
 
 pub use mail::LocalMail;
 pub use requests::{Ask, Request, Superseded};
 
 use crate::Result;
-use crate::db::{has_column, open_db, open_db_readonly};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::alarms::{Store as AlarmStore, divergence_kinds, is_dismissible_in};
+use crate::db::{has_column, open_db, open_db_readonly, write_tx};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -47,21 +47,15 @@ CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, sin
 
 pub struct State {
     pub db: Connection,
-    pub(super) has_req_extras: bool,
-    pub(super) has_mail_box: bool,
-    pub(super) has_mail_claim: bool,
     pub(super) has_mail_reported: bool,
 }
 
 impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
-        migrate::migrate(&db)?;
+        crate::compat::migrate_state_mail_table(&db)?;
         Ok(Self {
             db,
-            has_req_extras: true,
-            has_mail_box: true,
-            has_mail_claim: true,
             has_mail_reported: false,
         })
     }
@@ -71,28 +65,16 @@ impl State {
         let Some(db) = open_db_readonly(&data_dir.join("upstream").join("state.db"))? else {
             return Ok(None);
         };
-        let has_req_extras = has_column(&db, "requests", "reverts").unwrap_or(false)
-            && has_column(&db, "requests", "rollback_to").unwrap_or(false)
-            && has_column(&db, "requests", "who").unwrap_or(false);
-        let has_mail_box = has_column(&db, "mail", "box_id").unwrap_or(false);
-        let has_mail_claim = has_column(&db, "mail", "claim").unwrap_or(false);
         let has_mail_reported = has_column(&db, "mail", "reported").unwrap_or(false);
         Ok(Some(Self {
             db,
-            has_req_extras,
-            has_mail_box,
-            has_mail_claim,
             has_mail_reported,
         }))
     }
 
-    /// 写事务一律用 `BEGIN IMMEDIATE`：先拿写锁再读，避免 `DEFERRED` 升级锁时绕过
-    /// `busy_timeout` 直接报 `SQLITE_BUSY`。
+    /// 写事务一律用 `BEGIN IMMEDIATE`。
     pub(crate) fn write_tx(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(
-            &self.db,
-            TransactionBehavior::Immediate,
-        )?)
+        write_tx(&self.db)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -237,9 +219,11 @@ impl State {
                WHERE state IN ('sending', 'sent', 'settling', 'noop', 'canceling', 'denied')
                  AND reason != '上游服务器已更换';
              DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
-             DELETE FROM alarms WHERE kind IN ('rewound', 'apart', 'main_conflict', 'merge_rules_mismatch')
-               OR kind LIKE 'server_closed:%';",
+             DELETE FROM alarms WHERE kind = 'merge_rules_mismatch' OR kind LIKE 'server_closed:%';",
         )?;
+        for kind in divergence_kinds() {
+            tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind])?;
+        }
         if clear_local_seq {
             tx.execute("DELETE FROM up_dirty", [])?;
             tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
@@ -276,20 +260,19 @@ impl State {
             > 0)
     }
 
-    /// 删掉所有本机一次性警报（`cancel_late:*`、`server_changed`、`mailbox_reset`、`machine_changed`），
-    /// 返回实际清除的 `kind` 列表。
+    /// 按警报清单删掉所有本机一次性警报，返回实际清除的 `kind` 列表。
     pub fn dismiss_one_shot_all(&self) -> Result<Vec<String>> {
         let tx = self.write_tx()?;
-        let filter = "kind LIKE 'cancel_late:%' OR kind IN ('server_changed', 'mailbox_reset', 'machine_changed')";
         let kinds: Vec<String> = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT kind FROM alarms WHERE {filter} ORDER BY kind"
-            ))?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
+            let mut stmt = tx.prepare("SELECT kind FROM alarms ORDER BY kind")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|k| is_dismissible_in(k, AlarmStore::ClientDb))
+                .collect()
         };
-        if !kinds.is_empty() {
-            tx.execute(&format!("DELETE FROM alarms WHERE {filter}"), [])?;
+        for kind in &kinds {
+            tx.execute("DELETE FROM alarms WHERE kind=?1", [kind])?;
         }
         tx.commit()?;
         Ok(kinds)

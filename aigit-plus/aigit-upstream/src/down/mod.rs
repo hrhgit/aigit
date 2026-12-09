@@ -8,7 +8,7 @@ use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
 use crate::machine::{Machine, SERVER_SEQ};
-use crate::up::{UPSTREAM_MAIN, fetch_main};
+use crate::up::fetch_main;
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
 
@@ -304,11 +304,6 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
         m.state.clean("down_dirty", change)?;
     }
     Ok(added)
-}
-
-/// 服务器主干拉回来的引用，`status` 用。
-pub fn upstream_main(m: &Machine) -> Result<Option<String>> {
-    m.run.rev(UPSTREAM_MAIN)
 }
 
 /// 本机有未送出的新版本、但服务器已关掉该改动时记的警报（不静默关改动，不打断干活）。

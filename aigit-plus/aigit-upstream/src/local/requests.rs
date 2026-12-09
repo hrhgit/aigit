@@ -69,11 +69,7 @@ pub struct Superseded {
 
 impl State {
     fn request_cols(&self) -> &'static str {
-        if self.has_req_extras {
-            REQUEST_COLS
-        } else {
-            "entry, change, version, state, server_entry, reason, '', '', ''"
-        }
+        REQUEST_COLS
     }
 
     pub fn request(&self, entry: i64) -> Result<Option<Request>> {

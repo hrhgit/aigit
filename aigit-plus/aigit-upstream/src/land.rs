@@ -297,11 +297,10 @@ fn fast_cancel_decision(state: &State, r: &Request) -> Result<Option<Decision>> 
     }
 }
 
-/// 在 `pre-land` 钩子内部只读查询本机队列项：显式传 `AIGIT_HOOK=1` 与 `AIGIT_NO_RUNNER=1`，
-/// 防止子 `aigit request` 递归触发 `onEvent`/拉起后台守护进程或队列执行器。
+/// 在 `pre-land` 钩子内部只读查询本机队列项：`Runner` 走 kit 自动保留 `AIGIT_HOOK`，
+/// 再附加 `AIGIT_NO_RUNNER=1`，防止子 `aigit request` 递归触发 `onEvent`/拉起后台守护进程或队列执行器。
 fn read_local_entry_in_hook(git: &Git, entry: i64) -> Value {
     let mut run = Runner::new(&git.common_dir);
-    run.envs.push(("AIGIT_HOOK".into(), "1".into()));
     run.envs.push(("AIGIT_NO_RUNNER".into(), "1".into()));
     run.request(&json!({"op": "entry", "entry": entry}))
 }

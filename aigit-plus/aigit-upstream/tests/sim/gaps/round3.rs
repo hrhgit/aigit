@@ -311,7 +311,7 @@ fn m13_transient_local_show_error_does_not_report_dir_gone() {
     }
     let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
     assert_eq!(
-        mb.get(mail_id).unwrap().as_deref(),
+        mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("new"),
         "show 瞬时 busy 绝不能把信判死为 dir_gone"
     );
@@ -321,7 +321,10 @@ fn m13_transient_local_show_error_does_not_report_dir_gone() {
     let _ = std::fs::remove_file(&busy_flag);
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.count_log().len(), 1, "恢复后信应正常跑一次");
-    assert_eq!(mb.get(mail_id).unwrap().as_deref(), Some("done"));
+    assert_eq!(
+        mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
+        Some("done")
+    );
     let _ = json!({});
 }
 

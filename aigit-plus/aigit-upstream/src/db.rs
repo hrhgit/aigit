@@ -4,12 +4,21 @@
 //! 不建目录、不建文件、不切换 WAL、不跑建表或迁移 DDL，在只读数据目录（如 `chmod 555`）下也能工作。
 
 use crate::Result;
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use std::ffi::OsString;
 use std::path::Path;
 
+/// 写事务一律用 `BEGIN IMMEDIATE`：先拿写锁再读，避免 `DEFERRED` 升级锁时绕过
+/// `busy_timeout` 直接报 `SQLITE_BUSY`。
+pub fn write_tx(db: &Connection) -> Result<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(
+        db,
+        TransactionBehavior::Immediate,
+    )?)
+}
+
 /// 打开一个 SQLite 库，几个进程同时用时等一等。
-/// 显式设 `synchronous = FULL`：取信（`take_mail`）与发请求前记 `sending` 都属于
+/// 显式设 `synchronous = FULL`：取信（`prepare_mail` / `mark_mail_running`）与发请求前记 `sending` 都属于
 /// “交到外面的东西交出去之前先落盘”（见 AGENTS.md），不能因断电丢失尾部写入而重复执行或重复排队；
 /// 形式化模型里的 `Cfg.dbLoss` 因此只对应手工删库。
 pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {

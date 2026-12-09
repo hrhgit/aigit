@@ -493,8 +493,11 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     // M6：清缓存 machine 后，find_and_cancel_on_server 必须显式报错。
     m_broken.state.delete_meta("machine").unwrap();
     let r554 = m_broken.state.request(554).unwrap().unwrap();
-    let res: Result<CancelServerOutcome, _> =
-        aigit_upstream::up::cancel_request_on_server(&m_broken, &mut link, &r554);
+    let res: Result<CancelServerOutcome, _> = aigit_upstream::up::find_and_cancel_on_server(
+        &m_broken,
+        &mut link,
+        &aigit_upstream::up::CancelTarget::from_request(&r554),
+    );
     assert!(
         res.is_err(),
         "M6: 拿不到 machine_id 时必须报错，绝不能假装已取消：{res:?}"

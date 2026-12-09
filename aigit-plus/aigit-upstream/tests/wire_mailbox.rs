@@ -75,10 +75,22 @@ fn unknown_mail_state_alarms_and_can_be_dismissed() {
     w.aigit(&w.server, &["upstream", "install", "--server"]);
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
     let id1 = mb
-        .put("m1", "a".repeat(32).as_str(), "/wt", &["status".into()])
+        .put_with_stdin(
+            "m1",
+            "a".repeat(32).as_str(),
+            "/wt",
+            &["status".into()],
+            None,
+        )
         .unwrap();
     let id2 = mb
-        .put("m1", "b".repeat(32).as_str(), "/wt", &["status".into()])
+        .put_with_stdin(
+            "m1",
+            "b".repeat(32).as_str(),
+            "/wt",
+            &["status".into()],
+            None,
+        )
         .unwrap();
     drop(mb);
 
@@ -129,7 +141,13 @@ fn stale_mailbox_unified_error_drops_old_client_pending_results() {
     // 1. 服务器侧：mail_done 遇到旧 box_id 必须统一返回 ok:false, error:"stale_mailbox"。
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
     let id = mb
-        .put("m1", "a".repeat(32).as_str(), "/wt", &["status".into()])
+        .put_with_stdin(
+            "m1",
+            "a".repeat(32).as_str(),
+            "/wt",
+            &["status".into()],
+            None,
+        )
         .unwrap();
     drop(mb);
     let srv = Server::open(&w.server).unwrap();

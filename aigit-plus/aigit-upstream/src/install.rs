@@ -1,34 +1,17 @@
 //! `install` / `uninstall`：按明确角色（`aigit-upstream.role` = `client` | `server`）
 //! 登记本机或服务器插件；客户端先设 `aigit.landHere false` 再登记，卸载反序执行。
 
-use crate::role::{self, ROLE_KEY, Role};
+use crate::role::{self, ROLE_KEY};
 use crate::{NAME, Result};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
 pub const LAND_HERE_KEY: &str = "aigit.landHere";
 
-/// 读本仓库本地 git 配置的全部值（`--local --get-all`，不继承全局/系统配置）。
-fn local_config_all(git: &Git, key: &str) -> Result<Vec<String>> {
-    let out =
-        crate::run::Runner::new(&git.common_dir).git(&["config", "--local", "--get-all", key])?;
-    match out.code {
-        0 => Ok(out.text().lines().map(|l| l.trim().to_string()).collect()),
-        1 => Ok(vec![]),
-        _ => crate::err(
-            "git",
-            format!(
-                "git config --local --get-all {key} 失败：{}",
-                out.stderr.trim()
-            ),
-        ),
-    }
-}
-
 /// 用 `--local --replace-all` 写入单值本地配置（兼容本地多值旧配置不崩），返回是否改了配置。
 fn set_local_single(git: &Git, key: &str, value: &str) -> Result<bool> {
-    let cur = local_config_all(git, key)?;
-    if cur.len() == 1 && cur[0].eq_ignore_ascii_case(value) {
+    let cur = git.config_local_all(key)?;
+    if cur.len() == 1 && cur[0].trim().eq_ignore_ascii_case(value) {
         return Ok(false);
     }
     crate::run::Runner::new(&git.common_dir).git_ok(&[
@@ -43,7 +26,7 @@ fn set_local_single(git: &Git, key: &str, value: &str) -> Result<bool> {
 
 /// 用 `--local --unset-all` 清掉本地配置键。返回是否改了配置。
 fn unset_local_all(git: &Git, key: &str) -> Result<bool> {
-    if local_config_all(git, key)?.is_empty() {
+    if git.config_local_all(key)?.is_empty() {
         return Ok(false);
     }
     let out =
@@ -62,7 +45,7 @@ fn unset_local_all(git: &Git, key: &str) -> Result<bool> {
 }
 
 /// 把本仓库的 `aigit.landHere` 设成 `false` 并复核生效值（拦住 `--worktree` 等高优先级覆盖）。
-fn set_land_here_false(git: &Git) -> Result<bool> {
+pub(crate) fn set_land_here_false(git: &Git) -> Result<bool> {
     let changed = set_local_single(git, LAND_HERE_KEY, "false")?;
     if !lands_here_disabled(git)? {
         return crate::err(
@@ -101,24 +84,6 @@ pub fn lands_here_disabled(git: &Git) -> Result<bool> {
         set.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("false" | "no" | "off" | "0")
     ))
-}
-
-/// 过渡兼容：2026-12-08 之前运行过 `aigit upstream install` 的旧客户端机器只登记了
-/// `aigit.preLand`、未设 `aigit.landHere false`，下次同步时自动补设（集中在一处）。
-/// 仅对已配 `remote` 的客户端生效，且检查生效配置（`git.config`）——若用户经 `--local` /
-/// `--global` / `--system` / `--worktree` 显式设置了 `aigit.landHere`（如 `true`），绝不静默覆盖。
-///
-/// 删除条件：2027-03-01 之后确认不再有旧版安装的客户端机器在跑时，可整体删除本函数及其在
-/// `Machine::check_installed` 中的调用。
-pub fn ensure_land_here_compat(git: &Git) -> Result<bool> {
-    let info = role::inspect(git)?;
-    if info.role != Role::Client || info.remote.is_none() || !info.has_pre_land {
-        return Ok(false);
-    }
-    if git.config(LAND_HERE_KEY)?.is_some() {
-        return Ok(false);
-    }
-    set_land_here_false(git)
 }
 
 /// 客户端登记：先核对角色与 `aigit-upstream.remote`，再设 `aigit.landHere false` 与

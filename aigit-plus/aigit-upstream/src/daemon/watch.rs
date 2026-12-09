@@ -1,6 +1,6 @@
 //! 本机服务的长连接主循环、本机事件监听与配置热检。
 
-use super::{DAEMON_PID_META, DaemonLock, dir, open_lock, write_lock_pid};
+use super::{DaemonLock, dir};
 use crate::Result;
 use crate::clock::{Backoff, Clock};
 use crate::config::Config;
@@ -9,7 +9,6 @@ use crate::machine::{Machine, SERVER_SEQ};
 use crate::pipe::PipeLink;
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
-use std::fs::TryLockError;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -158,19 +157,14 @@ enum LoopEnd {
 
 /// 本机服务的主循环（`_daemon`）。拿不到锁（已经有一个在跑）就退出。
 pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
-    let mut file = open_lock(git, true)?.expect("created");
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(e)) => return Err(e.into()),
-    }
+    let Some(guard) = DaemonLock::acquire(git)? else {
+        return Ok(());
+    };
     let pid = std::process::id();
-    let _ = std::fs::remove_file(dir(git).join("daemon.pid"));
+    crate::compat::cleanup_legacy_daemon_pid(&dir(git));
     let mut machine = Machine::from_git(git.clone())?;
-    let _ = machine.state.set_meta(DAEMON_PID_META, &pid.to_string());
     // 等 state.db 完成建表后再向 daemon.lock 写 PID，让 `start` 返回后紧跟的只读 `status` 立即可读。
-    write_lock_pid(&mut file, pid)?;
-    let _guard = DaemonLock(file);
+    guard.publish_pid(&machine.state, pid)?;
     let local = watch_local(git);
     let mut backoff = Backoff::default();
     loop {

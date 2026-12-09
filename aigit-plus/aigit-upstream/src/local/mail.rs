@@ -37,20 +37,10 @@ impl State {
         } else {
             ""
         };
-        let box_col = if self.has_mail_box { "box_id" } else { "''" };
-        let claim_col = if self.has_mail_claim { "claim" } else { "''" };
-        let upd_col = if self.has_mail_box { "updated" } else { "0" };
-        let sql = if self.has_mail_box {
-            format!(
-                "SELECT {box_col}, id, state, {claim_col}, result, {upd_col}
-                 FROM mail WHERE box_id=?1 AND id=?2{where_extra}"
-            )
-        } else {
-            format!(
-                "SELECT {box_col}, id, state, {claim_col}, result, {upd_col}
-                 FROM mail WHERE ''=?1 AND id=?2{where_extra}"
-            )
-        };
+        let sql = format!(
+            "SELECT box_id, id, state, claim, result, updated
+             FROM mail WHERE box_id=?1 AND id=?2{where_extra}"
+        );
         Ok(self
             .db
             .query_row(&sql, params![box_id, id], read_local_mail)
@@ -138,16 +128,13 @@ impl State {
 
     /// 本机还没回报给服务器的 `taken`（正在跑/曾中断）/ `aborted` 信件（供本机 `status` 报警）。
     pub fn unreported_trouble_mail(&self) -> Result<Vec<LocalMail>> {
-        let box_col = if self.has_mail_box { "box_id" } else { "''" };
-        let upd_col = if self.has_mail_box { "updated" } else { "0" };
-        let claim_col = if self.has_mail_claim { "claim" } else { "''" };
         let reported_filter = if self.has_mail_reported {
             "reported = 0 AND "
         } else {
             ""
         };
         let sql = format!(
-            "SELECT {box_col}, id, state, {claim_col}, result, {upd_col} FROM mail
+            "SELECT box_id, id, state, claim, result, updated FROM mail
              WHERE {reported_filter}state IN ('taken', 'running', 'aborted') ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;

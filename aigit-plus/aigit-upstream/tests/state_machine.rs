@@ -307,10 +307,10 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     // 2. 服务器 mail.db：同一 30 天规则，过期 done/failed 清理，近期 done 与未结束 new 保留。
     let mb = MailBox::open(&root).unwrap();
     let args = vec!["status".to_string()];
-    let id_old_done = mb.put("m1", "c1", "/w", &args).unwrap();
-    let id_old_fail = mb.put("m1", "c2", "/w", &args).unwrap();
-    let id_old_new = mb.put("m1", "c3", "/w", &args).unwrap();
-    let id_recent = mb.put("m1", "c4", "/w", &args).unwrap();
+    let id_old_done = mb.put_with_stdin("m1", "c1", "/w", &args, None).unwrap();
+    let id_old_fail = mb.put_with_stdin("m1", "c2", "/w", &args, None).unwrap();
+    let id_old_new = mb.put_with_stdin("m1", "c3", "/w", &args, None).unwrap();
+    let id_recent = mb.put_with_stdin("m1", "c4", "/w", &args, None).unwrap();
     mb.done(id_old_done, "done", "ok").unwrap();
     mb.done(id_old_fail, "failed", "boom").unwrap();
     let conn = Connection::open(root.join("upstream/mail.db")).unwrap();
@@ -322,20 +322,20 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     drop(conn);
     mb.done(id_recent, "done", "ok").unwrap();
     assert!(
-        mb.get(id_old_done).unwrap().is_none(),
+        mb.show(id_old_done).unwrap().is_none(),
         "过期 done 应自动清理"
     );
     assert!(
-        mb.get(id_old_fail).unwrap().is_none(),
+        mb.show(id_old_fail).unwrap().is_none(),
         "过期 failed 按同一 30 天规则自动清理"
     );
     assert_eq!(
-        mb.get(id_old_new).unwrap().as_deref(),
+        mb.show(id_old_new).unwrap().map(|m| m.state).as_deref(),
         Some("new"),
         "未结束的 new 不得清理"
     );
     assert_eq!(
-        mb.get(id_recent).unwrap().as_deref(),
+        mb.show(id_recent).unwrap().map(|m| m.state).as_deref(),
         Some("done"),
         "近期 done 保留"
     );

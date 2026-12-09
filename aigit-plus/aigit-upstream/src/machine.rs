@@ -7,8 +7,10 @@ use crate::link::{Link, answer};
 use crate::local::State;
 use crate::run::Runner;
 use crate::{PROTOCOL, Result, down, up};
+use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// 本机中心那一边要的东西。
@@ -57,33 +59,20 @@ pub const SERVER_SEQ: &str = "server_seq";
 pub const MERGE_RULES_KEY: &str = "merge_rules";
 pub const UPSTREAM_MERGE_RULES_KEY: &str = "upstream_merge_rules";
 
-/// 串行化本机同步、重置与取消确认的文件锁（`upstream/pass.lock`）。
+/// 串行化本机同步、重置与取消确认的文件锁（`upstream/pass.lock`，走 kit `FileLock`）。
 /// 锁顺序统一为：`pass.lock` -> `upstream/state.db`（短事务）-> 本机中心 CLI / 网络 RPC。
 /// `pre-land` 绝不阻塞等 `pass.lock`，只用 [`try_acquire_pass_lock`]，消除 AB-BA 死锁（S3）。
-pub(crate) fn acquire_pass_lock(data_dir: &Path) -> Result<std::fs::File> {
-    let lock = open_pass_lock(data_dir)?;
-    lock.lock()?;
-    Ok(lock)
+pub(crate) fn acquire_pass_lock(data_dir: &Path) -> Result<FileLock> {
+    Ok(lock_exclusive(
+        &data_dir.join("upstream").join("pass.lock"),
+    )?)
 }
 
 /// 非阻塞尝试拿 `pass.lock`：已被同步进程持有时立刻返回 `Ok(None)`（S3）。
-pub(crate) fn try_acquire_pass_lock(data_dir: &Path) -> Result<Option<std::fs::File>> {
-    let lock = open_pass_lock(data_dir)?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-fn open_pass_lock(data_dir: &Path) -> Result<std::fs::File> {
-    let dir = data_dir.join("upstream");
-    std::fs::create_dir_all(&dir)?;
-    Ok(std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("pass.lock"))?)
+pub(crate) fn try_acquire_pass_lock(data_dir: &Path) -> Result<Option<FileLock>> {
+    Ok(try_lock_exclusive(
+        &data_dir.join("upstream").join("pass.lock"),
+    )?)
 }
 
 impl Machine {
@@ -198,8 +187,9 @@ impl Machine {
         report.imported += down::import(self, link)?;
         report.mail += down::mail(self, link)?;
         self.sync_changed_apart_alarms(link, &id, &site, &client_alarms)?;
-        self.state.clear_alarm("offline")?;
-        self.state.clear_alarm("sync")?;
+        for kind in crate::alarms::client_auto_clear_on_sync_success() {
+            self.state.clear_alarm(kind)?;
+        }
         self.state
             .set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
         Ok(report)
@@ -296,7 +286,7 @@ impl Machine {
         if info.role != crate::role::Role::Client || info.remote.is_none() {
             return Ok(());
         }
-        crate::install::ensure_land_here_compat(&self.git)?;
+        crate::compat::ensure_land_here_compat(&self.git)?;
         let info = crate::role::inspect(&self.git)?;
         if info.lands_here_disabled && info.has_pre_land && info.has_on_event && info.has_status {
             return self.state.clear_alarm("not_installed");
@@ -328,7 +318,7 @@ fn apart_alarms(state: &State) -> Result<Vec<String>> {
         .alarms()?
         .into_iter()
         .map(|(k, _, _)| k)
-        .filter(|k| matches!(k.as_str(), "apart" | "rewound" | "main_conflict"))
+        .filter(|k| crate::alarms::is_divergence(k))
         .collect())
 }
 
@@ -347,11 +337,18 @@ pub fn resolve_machine_id(state: &State, run: &Runner) -> Result<Option<String>>
     Ok(None)
 }
 
-/// 回答是 `ok` 就给它，不然变成错误（错误码照回答里的）。
+/// 回答是 `ok` 就给它，不然变成错误（错误码原样透传，缺码时兜底成 `"server"`）。
 pub fn checked(v: Value) -> Result<Value> {
     match answer(&v) {
         Ok(_) => Ok(v),
-        Err((code, msg)) => Err(crate::Error::new(leak(code), msg)),
+        Err((code, msg)) => {
+            let code = if code.is_empty() {
+                Cow::Borrowed("server")
+            } else {
+                Cow::Owned(code)
+            };
+            Err(crate::Error::new(code, msg))
+        }
     }
 }
 
@@ -397,41 +394,4 @@ impl Link for SessionLink<'_> {
     fn fault(&mut self, at: &str) -> crate::link::LinkResult<()> {
         self.inner.fault(at)
     }
-}
-
-/// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
-fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 30] = [
-        "not_found",
-        "not_initialized",
-        "not_a_center",
-        "invalid",
-        "stale",
-        "closed",
-        "usage",
-        "conflict",
-        "busy",
-        "protocol",
-        "request_reused",
-        "dir_unknown",
-        "not_a_repo",
-        "git",
-        "aigit",
-        "offline",
-        "reverted",
-        "rewound",
-        "not_on_main",
-        "empty",
-        "bad_name",
-        "duplicate_machine",
-        "stale_mailbox",
-        "main_moved",
-        "replaced",
-        "stale_session",
-        "cancel_refused",
-        "cancel_pending",
-        "lands_here_disabled",
-        "role_conflict",
-    ];
-    KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

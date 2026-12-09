@@ -13,8 +13,9 @@ use crate::link::Link;
 use crate::machine::Machine;
 use crate::pipe::PipeLink;
 use crate::{Result, platform};
+use aigit_plugin_kit::fsutil::{FileLock, probe_lock_busy, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -33,24 +34,7 @@ fn lock_path(git: &Git) -> PathBuf {
     dir(git).join("daemon.lock")
 }
 
-pub(super) fn open_lock(git: &Git, create: bool) -> Result<Option<File>> {
-    let path = lock_path(git);
-    if !create && !path.exists() {
-        return Ok(None);
-    }
-    if create {
-        std::fs::create_dir_all(dir(git))?;
-    }
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .open(path)?;
-    Ok(Some(file))
-}
-
-pub(super) fn write_lock_pid(file: &mut File, pid: u32) -> Result<()> {
+fn write_lock_pid(mut file: &File, pid: u32) -> Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
     writeln!(file, "{pid}")?;
@@ -58,62 +42,73 @@ pub(super) fn write_lock_pid(file: &mut File, pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// 从已锁住的 `daemon.lock` 读 PID；仅在读操作本身报系统错误（如 Windows 强制锁）时只读回退 `state.db`。
-fn read_locked_pid(file: &mut File, git: &Git) -> u32 {
-    let mut text = String::new();
-    match file
-        .seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_to_string(&mut text))
-    {
-        Ok(_) => text.trim().parse().unwrap_or(0),
+/// 在已确认 `daemon.lock` 被占着时读取锁持有者的 PID；仅在读锁文件报系统错误（如 Windows 强制锁）
+/// 时只读回退 `state.db`。只信活着的进程号，否则返回 0 表示“正在启动”。
+fn read_live_pid(path: &std::path::Path, git: &Git) -> u32 {
+    let raw = match File::open(path).and_then(|mut f| {
+        let mut text = String::new();
+        f.read_to_string(&mut text)?;
+        Ok(text)
+    }) {
+        Ok(text) => text.trim().parse::<u32>().unwrap_or(0),
         Err(_) => crate::local::State::open_readonly(&git.data_dir)
             .ok()
             .flatten()
             .and_then(|s| s.meta(DAEMON_PID_META).ok().flatten())
-            .and_then(|p| p.trim().parse().ok())
+            .and_then(|p| p.trim().parse::<u32>().ok())
             .unwrap_or(0),
+    };
+    if raw > 0 && platform::is_alive(raw) {
+        raw
+    } else {
+        0
     }
 }
 
-/// 持有 `daemon.lock` 的守卫：退出时清空文件里的 PID，避免留下陈旧进程号。
-pub(super) struct DaemonLock(pub(super) File);
+/// 持有 `daemon.lock` 的守卫（走 kit `FileLock`）：只有持锁进程写 PID，放锁前先清文件与 `state.db` 里的 PID。
+pub(super) struct DaemonLock {
+    lock: FileLock,
+    data_dir: PathBuf,
+}
+
+impl DaemonLock {
+    /// 非阻塞拿 `daemon.lock`；已有守护持锁返回 `Ok(None)`。拿锁后立刻清空旧文件内容防读到上一任残号。
+    pub(super) fn acquire(git: &Git) -> Result<Option<Self>> {
+        let Some(lock) = try_lock_exclusive(&lock_path(git))? else {
+            return Ok(None);
+        };
+        let _ = lock.file().set_len(0);
+        Ok(Some(Self {
+            lock,
+            data_dir: git.data_dir.clone(),
+        }))
+    }
+
+    /// 持锁期间把当前进程 PID 写入 `state.db` 与 `daemon.lock`。
+    pub(super) fn publish_pid(&self, state: &crate::local::State, pid: u32) -> Result<()> {
+        let _ = state.set_meta(DAEMON_PID_META, &pid.to_string());
+        write_lock_pid(self.lock.file(), pid)
+    }
+}
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
+        // 先清空 PID 再由 `self.lock` 的 Drop 显式 `unlock()`，避免后任或读者看到上一任的 PID。
+        let _ = self.lock.file().set_len(0);
+        if let Ok(st) = crate::local::State::open(&self.data_dir) {
+            let _ = st.delete_meta(DAEMON_PID_META);
+        }
     }
 }
 
-/// 本机服务在跑的话，它的进程号（0 表示刚拿锁、正在写入进程号）。
-/// 只读目录或只读锁文件下不得失败也不改写锁文件（M1）。
+/// 本机服务在跑的话，它的进程号（0 表示锁已被占但 PID 尚未写完或上一任残号未覆盖、正在启动）。
+/// 只经 kit `probe_lock_busy` 只读探测，绝不改写锁文件（不 `set_len(0)`），也不信任未持锁或已死的 PID。
 pub fn running(git: &Git) -> Result<Option<u32>> {
     let path = lock_path(git);
-    if !path.exists() {
+    if !probe_lock_busy(&path)? {
         return Ok(None);
     }
-    let (mut file, writable) = match File::options()
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-    {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            (File::options().read(true).open(&path)?, false)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    match file.try_lock() {
-        Ok(()) => {
-            if writable {
-                let _ = file.set_len(0);
-            }
-            Ok(None)
-        }
-        Err(TryLockError::WouldBlock) => Ok(Some(read_locked_pid(&mut file, git))),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
+    Ok(Some(read_live_pid(&path, git)))
 }
 
 /// 起本机服务（已经在跑就什么也不做）。返回它的进程号。
@@ -182,7 +177,11 @@ pub fn stop(git: &Git) -> Result<bool> {
     let mut last_killed = 0u32;
     for _ in 0..250 {
         match running(git)? {
-            None => return Ok(true),
+            None => {
+                // 持锁清理被信号终止来不及跑 Drop 留下的 PID，放锁前已清空。
+                let _ = DaemonLock::acquire(git);
+                return Ok(true);
+            }
             Some(pid) if pid != 0 && pid != last_killed => {
                 platform::kill_pid(pid);
                 last_killed = pid;
@@ -220,4 +219,58 @@ pub fn once(git: &Git) -> Result<crate::machine::Report> {
         offline(&machine, &config, &crate::clock::SystemClock::default())?;
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_is_readonly_and_ignores_stale_or_dead_pid() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-daemon-lock-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("aigit");
+        std::fs::create_dir_all(data_dir.join("upstream")).unwrap();
+        let git = Git {
+            common_dir: root.clone(),
+            data_dir: data_dir.clone(),
+            config_error: Some("config"),
+        };
+
+        // 1. 锁文件里有上一任残留 PID 但锁未占：running 返回 None 且绝不清空/改写锁文件。
+        let path = lock_path(&git);
+        std::fs::write(&path, "99999999\n").unwrap();
+        assert_eq!(running(&git).unwrap(), None);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "99999999\n",
+            "只读 running 不得 set_len(0) 改写锁文件"
+        );
+
+        // 2. 持锁但写了一个死 PID：running 返回 Some(0)（正在启动），不信死进程号。
+        let guard = DaemonLock::acquire(&git).unwrap().expect("acquire");
+        write_lock_pid(guard.lock.file(), 99_999_999).unwrap();
+        assert_eq!(running(&git).unwrap(), Some(0));
+
+        // 3. 持锁且写了活着进程的 PID：running 返回该 PID；放锁后锁文件与 state.db 元信息一并清空。
+        let state = crate::local::State::open(&data_dir).unwrap();
+        let me = std::process::id();
+        guard.publish_pid(&state, me).unwrap();
+        assert_eq!(running(&git).unwrap(), Some(me));
+        assert_eq!(
+            state.meta(DAEMON_PID_META).unwrap().as_deref(),
+            Some(me.to_string().as_str())
+        );
+
+        drop(guard);
+        assert_eq!(running(&git).unwrap(), None);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(state.meta(DAEMON_PID_META).unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

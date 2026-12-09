@@ -278,11 +278,7 @@ pub fn find_and_cancel_on_server(
         return try_cancel_server_entry(link, se, expected_rid.as_deref(), target);
     }
     let Some(rid) = expected_rid else {
-        // 过渡兼容（2027-03-01 后可删）：旧库 superseded 无 local_entry 且无 server_entry 时绝不盲猜误杀。
-        return Ok(CancelServerOutcome::Canceled {
-            server_entry: None,
-            note_superseded: false,
-        });
+        return Ok(crate::compat::superseded_missing_local_entry_ok());
     };
     let found = if target.is_land() {
         match show_on_server(link, target.change)? {
@@ -302,13 +298,4 @@ pub fn find_and_cancel_on_server(
         server_entry: None,
         note_superseded: true,
     })
-}
-
-/// 兼容旧名：`cancel_request_on_server` 直接转发给 [`find_and_cancel_on_server`]。
-pub fn cancel_request_on_server(
-    m: &Machine,
-    link: &mut dyn Link,
-    r: &Request,
-) -> Result<CancelServerOutcome> {
-    find_and_cancel_on_server(m, link, &CancelTarget::from_request(r))
 }

@@ -8,8 +8,8 @@ mod cancel_rpc;
 mod settle;
 
 pub use cancel_rpc::{
-    CancelServerOutcome, CancelTarget, cancel_request_on_server, find_and_cancel_on_server,
-    late_cancel_reason, shared_cancel_reason,
+    CancelServerOutcome, CancelTarget, find_and_cancel_on_server, late_cancel_reason,
+    shared_cancel_reason,
 };
 pub use settle::check_requests;
 

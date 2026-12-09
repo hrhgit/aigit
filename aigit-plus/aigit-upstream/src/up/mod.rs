@@ -3,15 +3,14 @@
 mod requests;
 
 pub use requests::{
-    CancelServerOutcome, CancelTarget, cancel_request_on_server, check_requests,
-    find_and_cancel_on_server, late_cancel_reason, recover_waiting, send_requests,
-    shared_cancel_reason,
+    CancelServerOutcome, CancelTarget, check_requests, find_and_cancel_on_server,
+    late_cancel_reason, recover_waiting, send_requests, shared_cancel_reason,
 };
 
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
-use crate::machine::{LOCAL_SEQ, MACHINE_KEY, Machine, Report};
+use crate::machine::{LOCAL_SEQ, Machine, Report};
 use crate::mainline;
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
@@ -355,13 +354,7 @@ pub fn send_change(
         m.state.clear_alarm(&format!("send:{change}"))?;
         return Ok(0);
     }
-    // 过渡兼容（2027-03-01 后可删）：旧版内核 `{"op":"main"}` 未返回 `machine` 时从本机改动的 `dir.machine` 学；
-    // 确认不再兼容不返回 `main.machine` 的旧内核后可删除。
-    if let Some(id) = dir["machine"].as_str()
-        && m.machine_id()?.as_deref() != Some(id)
-    {
-        m.state.set_meta(MACHINE_KEY, id)?;
-    }
+    crate::compat::learn_machine_id_from_dir(m, dir)?;
     let state = shown["change"]["state"].as_str().unwrap_or("open");
     let local_open = state == "open";
     let sent = m.state.sent(change)?;

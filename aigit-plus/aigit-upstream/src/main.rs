@@ -10,6 +10,16 @@ use serde_json::json;
 use std::io::Read;
 use std::path::PathBuf;
 
+/// 标准输出另有用处或没人读的子命令（只写这一处，供 kit CLI 解析和主分发共用）。
+const NO_JSON_SUBCMDS: &[&str] = &["pre-land", "on-event", "_daemon", "serve"];
+
+fn dismiss_about() -> String {
+    format!(
+        "清除一次性警报（{}）",
+        aigit_upstream::alarms::dismissible_summary()
+    )
+}
+
 #[derive(Parser)]
 #[command(
     name = "aigit-upstream",
@@ -40,7 +50,7 @@ enum Cmd {
     Stop,
     /// 看本机服务、两边主干、警报、在等的请求和信箱
     Status,
-    /// 清除一次性警报（cancel_late:* 或 mail:<failed|aborted|dir_gone>:<号>）
+    #[command(about = dismiss_about())]
     Dismiss {
         /// 警报类型（取自 status --json 的 alarms[].kind）
         #[arg(required_unless_present = "all", conflicts_with = "all")]
@@ -130,57 +140,35 @@ enum MachineCmd {
     },
 }
 
-fn wants_json_from_args() -> bool {
-    let mut args = std::env::args_os().skip(1);
-    let mut saw_json = false;
-    let mut subcmd: Option<String> = None;
-    for arg in &mut args {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--json" {
-            saw_json = true;
-            continue;
-        }
-        if subcmd.is_none() && !arg.to_string_lossy().starts_with('-') {
-            subcmd = Some(arg.to_string_lossy().into_owned());
+impl Cmd {
+    fn subcmd_name(&self) -> &'static str {
+        match self {
+            Cmd::Install { .. } => "install",
+            Cmd::Uninstall => "uninstall",
+            Cmd::Start => "start",
+            Cmd::Stop => "stop",
+            Cmd::Status => "status",
+            Cmd::Dismiss { .. } => "dismiss",
+            Cmd::Reset => "reset",
+            Cmd::At { .. } => "at",
+            Cmd::Mail { .. } => "mail",
+            Cmd::Machine { .. } => "machine",
+            Cmd::Serve { .. } => "serve",
+            Cmd::PreLand => "pre-land",
+            Cmd::OnEvent => "on-event",
+            Cmd::Daemon => "_daemon",
         }
     }
-    saw_json
-        && !matches!(
-            subcmd.as_deref(),
-            Some("pre-land" | "on-event" | "_daemon" | "serve")
-        )
 }
 
 fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let mut cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(e) => {
-            if matches!(
-                e.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                e.exit();
-            }
-            if wants_json_from_args() {
-                aigit_plugin_kit::out::line(json!({
-                    "ok": false,
-                    "error": "usage",
-                    "message": e.to_string().trim(),
-                    "data": null,
-                }));
-                std::process::exit(2);
-            }
-            e.exit();
-        }
-    };
+    let mut cli: Cli = aigit_plugin_kit::cli::parse(NO_JSON_SUBCMDS);
     // aigit 叫起的和后台跑的，标准输出另有用处或者没人读。
-    cli.global.json &= !matches!(
-        cli.cmd,
-        Some(Cmd::PreLand | Cmd::OnEvent | Cmd::Daemon | Cmd::Serve { .. })
-    );
+    cli.global.json &= !cli
+        .cmd
+        .as_ref()
+        .is_some_and(|c| NO_JSON_SUBCMDS.contains(&c.subcmd_name()));
     match dispatch(&cli) {
         Ok(code) => std::process::exit(code),
         Err(e) => cli.global.fail("aigit-upstream", &e, 1),
