@@ -203,12 +203,13 @@ pub fn local_config_keys(repo: &TestRepo) -> std::collections::BTreeSet<String> 
 /// 列出的配置键，与实际运行 `install` 后本地 git 配置里新增的键完全一致（排除 `aigit plugin add`
 /// 随登记点附带管理的 `aigit.<name>.program` 和 `aigit.<name>.events`），且 `uninstall` 后
 /// 这些键（含 `aigit.<name>.events`）全部撤干净。
+/// 返回 `install` 实际新增的配置键集合，供继续核对设计文档。
 pub fn assert_help_matches_install_config(
     repo: &TestRepo,
     plugin_bin: &str,
     plugin_name: Option<&str>,
     prefixes: &[&str],
-) {
+) -> std::collections::BTreeSet<String> {
     let top_help = repo.exec(plugin_bin, &repo.repo, &["--help"], &[], None);
     assert_eq!(top_help.code, 0, "{} {}", top_help.out, top_help.err);
     let install_line = top_help
@@ -299,6 +300,57 @@ pub fn assert_help_matches_install_config(
         leftover.is_empty(),
         "uninstall left keys behind: {leftover:?}"
     );
+    added
+}
+
+/// 从设计文档里提取某条安装/卸载命令说明（该行；非表格行且紧跟围栏代码块时一并读取代码块）中列出的配置键。
+pub fn extract_doc_install_keys(
+    doc: &str,
+    cmd: &str,
+    prefixes: &[&str],
+) -> Option<std::collections::BTreeSet<String>> {
+    let needle = format!("`{cmd}`");
+    let lines: Vec<&str> = doc.lines().collect();
+    let idx = lines.iter().position(|l| l.contains(&needle))?;
+    let mut keys = extract_config_keys(lines[idx], prefixes);
+    if !lines[idx].trim_start().starts_with('|') {
+        let mut j = idx + 1;
+        while j < lines.len() && lines[j].trim().is_empty() {
+            j += 1;
+        }
+        if j < lines.len() && lines[j].trim_start().starts_with("```") {
+            j += 1;
+            while j < lines.len() && !lines[j].trim_start().starts_with("```") {
+                keys.extend(extract_config_keys(lines[j], prefixes));
+                j += 1;
+            }
+        }
+    }
+    Some(keys)
+}
+
+/// 断言设计文档（相对工作区根的路径 `doc_rel`）中每条 `cmds` 说明列出的配置键与 `added` 完全一致。
+pub fn assert_doc_matches_install_config(
+    doc_rel: &str,
+    cmds: &[&str],
+    added: &std::collections::BTreeSet<String>,
+    prefixes: &[&str],
+) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let path = root.join(doc_rel);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("读取文档 {} 失败：{e}", path.display()));
+    for cmd in cmds {
+        let keys = extract_doc_install_keys(&text, cmd, prefixes)
+            .unwrap_or_else(|| panic!("文档 {doc_rel} 中未找到 `{cmd}` 说明行"));
+        assert_eq!(
+            &keys, added,
+            "文档 {doc_rel} 中 `{cmd}` 列出的配置键与实际安装新增键不一致：\ndoc={keys:?}\nadded={added:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +368,25 @@ mod tests {
         });
         assert_eq!(tries, 3);
         assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn extract_doc_install_keys_checks_tables_codeblocks_and_catches_missing_keys() {
+        let doc =
+            "| 命令 | 做什么 |\n| `aigit bigfile install` / `uninstall` | 登记 `aigit.onEvent` |\n";
+        let got = super::extract_doc_install_keys(doc, "aigit bigfile install", &["aigit."])
+            .expect("table row found");
+        let want: std::collections::BTreeSet<String> = ["aigit.onevent", "aigit.status"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_ne!(got, want, "漏写 aigit.status 必须被检出");
+
+        let md = "`aigit mergedriver install` 写配置：\n\n```\nmerge.aigit-mergedriver.name = x\nmerge.default = aigit-mergedriver\n```\n";
+        let got_md = super::extract_doc_install_keys(md, "aigit mergedriver install", &["merge."])
+            .expect("codeblock found");
+        assert!(got_md.contains("merge.aigit-mergedriver.name"));
+        assert!(got_md.contains("merge.default"));
     }
 
     #[test]

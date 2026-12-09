@@ -51,7 +51,7 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`），同时撤掉旧版 `aigit.onEvent = web` |
+| `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`；若留有旧版 `onEvent` 登记会顺手撤掉） |
 | `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
 | `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。若仓库留有旧版登记的 `aigit.onEvent = web`，顺手撤掉 |
 | `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉；同时撤掉旧版遗留的 `aigit.onEvent = web` |

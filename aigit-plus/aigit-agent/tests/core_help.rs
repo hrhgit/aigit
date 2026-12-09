@@ -164,10 +164,16 @@ fn help_matches_install_config() {
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
-    aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
         &repo,
         AGENT,
         Some(aigit_agent::core::NAME),
+        &["aigit."],
+    );
+    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+        "docs/plus/agent/hooks.md",
+        &["aigit agent install"],
+        &added,
         &["aigit."],
     );
 }

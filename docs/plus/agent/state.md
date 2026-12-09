@@ -89,5 +89,5 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
-  （`Point::OnEvent`、`Point::Status`），经 `aigit plugin add|remove agent --on-event --status`
+  （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经 `aigit plugin add|remove agent --on-event --status`
   登记或撤销。

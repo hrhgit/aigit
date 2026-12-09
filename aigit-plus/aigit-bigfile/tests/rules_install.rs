@@ -158,10 +158,16 @@ fn help_matches_install_config() {
     repo.git(&repo.repo, &["add", "-A"]);
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     repo.init_aigit();
-    aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
         &repo,
         common::BIGFILE,
         Some("bigfile"),
+        &["aigit."],
+    );
+    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+        "docs/plus/bigfile.md",
+        &["aigit bigfile install"],
+        &added,
         &["aigit."],
     );
 }

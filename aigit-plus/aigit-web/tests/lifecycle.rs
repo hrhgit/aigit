@@ -430,10 +430,16 @@ fn status_without_data_dir_is_readonly() {
 #[test]
 fn help_matches_install_config() {
     let lab = Lab::new("help-reg");
-    aigit_plugin_kit::testing::assert_help_matches_install_config(
+    let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
         &lab,
         common::WEB,
         Some("web"),
+        &["aigit."],
+    );
+    aigit_plugin_kit::testing::assert_doc_matches_install_config(
+        "docs/plus/web.md",
+        &["aigit web install", "aigit web uninstall"],
+        &added,
         &["aigit."],
     );
 }
