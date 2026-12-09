@@ -503,3 +503,66 @@ fn machine_forget_deletes_machine_refs_and_keeps_other_machines() {
         "{after_lines:?}"
     );
 }
+
+#[test]
+fn server_status_shows_forgotten_machine_queue_entries_grouped_by_machine() {
+    let w = World::new("align-forgotten-queue");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    let (a, b) = (w.machine("alpha"), w.machine("beta"));
+    let (alpha_id, beta_id) = (machine_id(&w, &a), machine_id(&w, &b));
+
+    // 交错排入 alpha #1、beta #2、alpha #3，验证按机器分组。
+    w.edit(&a, "f0.txt", 1, "a1");
+    w.ok(&a.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&a);
+    w.sync(&a);
+
+    w.edit(&b, "f1.txt", 1, "b1");
+    w.ok(&b.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+
+    let a2_wt = w.root.join("alpha-w2");
+    w.ok(&a.repo, &["connect", a2_wt.to_str().unwrap()]);
+    std::fs::write(a2_wt.join("f2.txt"), "a2\n").unwrap();
+    w.ok(&a2_wt, &["land", "--no-wait"]);
+    w.local_queue_run(&a);
+    w.sync(&a);
+
+    // 注销 alpha 后，它在服务器队列里未结束的两条请求仍必须出现在 status 中并标“已注销”。
+    let fg = w.aigit(
+        &w.server,
+        &["upstream", "machine", "forget", &alpha_id[..8], "--json"],
+    );
+    assert_eq!(fg.code, 0, "{} {}", fg.out, fg.err);
+
+    let st_json = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    let queue = st_json["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 3, "已注销机器的在排条目必须仍可见：{queue:?}");
+    let machines_order: Vec<&str> = queue
+        .iter()
+        .map(|e| e["machine"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        machines_order,
+        vec![beta_id.as_str(), alpha_id.as_str(), alpha_id.as_str()],
+        "队列应按机器分组（先已登记再已注销）：{queue:?}"
+    );
+    assert_eq!(queue[0]["registered"], true, "{queue:?}");
+    assert_eq!(queue[1]["registered"], false, "{queue:?}");
+    assert_eq!(queue[2]["registered"], false, "{queue:?}");
+
+    let text = w.aigit(&w.server, &["upstream", "status"]).out;
+    let short_a = aigit_plugin_kit::short_id(&alpha_id);
+    assert!(
+        text.lines()
+            .filter(|l| l.contains(short_a) && l.contains("已注销"))
+            .count()
+            == 2,
+        "文本输出应为已注销机器的每条队列项标出“已注销”：\n{text}"
+    );
+}

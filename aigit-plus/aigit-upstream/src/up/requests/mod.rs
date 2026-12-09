@@ -8,8 +8,8 @@ pub mod outcome;
 mod reconcile;
 
 pub use id::{
-    LocalAsk, ReqKind, cancel_late_alarm_key, kind_from_request_id, machine_prefix,
-    parse_land_request_id,
+    LocalAsk, ReqKind, cancel_late_alarm_key, kind_from_request_id, parse_land_request_id,
+    parse_request_id,
 };
 pub use reconcile::{LocalQueue, read_local_queue, reconcile_requests};
 

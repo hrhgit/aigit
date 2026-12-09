@@ -13,10 +13,9 @@ use crate::role::{self, Need, Role};
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{Result, daemon};
-use aigit_plugin_kit::center::Stream;
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -168,38 +167,40 @@ fn collect_server_fields(
 }
 
 fn collect_server_queue(run: &Runner, machines: &[Value]) -> Result<Vec<Value>> {
-    let ids: Vec<&str> = machines
+    let registered_order: Vec<&str> = machines
         .iter()
         .filter_map(|m| m["machine"].as_str().filter(|s| !s.is_empty()))
         .collect();
-    if ids.is_empty() {
+    let rows = crate::up::id::list_active_requests(
+        |req| crate::machine::checked(run.request(&req)),
+        None,
+    )?;
+    if rows.is_empty() {
         return Ok(vec![]);
     }
-    let mut stream = Stream::open_command(run.aigit_command(&["request", "--stream"]))?;
+    let mut by_machine: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (mid, _, e) in rows {
+        by_machine.entry(mid).or_default().push(e);
+    }
     let mut out = vec![];
-    for mid in ids {
-        let mut prefixes = vec![crate::up::id::machine_prefix(mid)];
-        prefixes.extend(crate::compat::legacy_extra_request_prefixes(mid));
-        let mut seen = HashSet::new();
-        for prefix in &prefixes {
-            let got = stream.ask(&json!({
-                "op": "queue",
-                "all": false,
-                "request_prefix": prefix,
-            }))?;
-            for e in got["entries"].as_array().into_iter().flatten() {
-                let Some(rid) = e["request_id"].as_str() else {
-                    continue;
-                };
-                if !rid.starts_with(prefix.as_str()) || !seen.insert(rid.to_string()) {
-                    continue;
-                }
-                let mut item = e.clone();
+    for mid in registered_order {
+        if let Some(entries) = by_machine.remove(mid) {
+            for mut item in entries {
                 if let Some(obj) = item.as_object_mut() {
                     obj.insert("machine".into(), json!(mid));
+                    obj.insert("registered".into(), json!(true));
                 }
                 out.push(item);
             }
+        }
+    }
+    for (mid, entries) in by_machine {
+        for mut item in entries {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("machine".into(), json!(mid));
+                obj.insert("registered".into(), json!(false));
+            }
+            out.push(item);
         }
     }
     Ok(out)

@@ -400,6 +400,5 @@ fn confirm_cancel_on_link(
     ask: &LocalAsk,
 ) -> Result<CancelResult> {
     m.handshake_for_cancel(link, machine_id)?;
-    let (res, _) = cancel_ask_on_server(link, machine_id, ask)?;
-    Ok(res)
+    cancel_ask_on_server(link, machine_id, ask)
 }

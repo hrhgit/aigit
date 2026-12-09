@@ -1,0 +1,134 @@
+//! 排队请求与 `pre-land` 相关的过渡兼容分支（均由 `crate::compat` 统一导出）。
+
+use crate::Result;
+use crate::link::Link;
+use aigit_plugin_kit::git::Git;
+use serde_json::{Value, json};
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不向 `pre-land` 标准输入传 `machine` 的旧内核时删除）。
+/// 输入缺少 `machine` 时回退起一条只读 `aigit request {"op":"main"}` 读本机机器号。
+pub(crate) fn read_machine_id_in_hook(git: &Git) -> std::result::Result<String, String> {
+    let mut run = crate::run::Runner::new(&git.common_dir);
+    run.envs.push(("AIGIT_NO_RUNNER".into(), "1".into()));
+    let local_main = run.request(&json!({"op": "main"}));
+    match local_main["machine"].as_str().filter(|s| !s.is_empty()) {
+        Some(mid) => Ok(mid.to_string()),
+        None => Err(local_main["message"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("拿不到本机机器号")
+            .to_string()),
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
+/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
+/// 留在服务器队列里时删除）。
+pub fn legacy_request_id(
+    machine_id: &str,
+    entry: i64,
+    kind: crate::up::ReqKind,
+    target: &str,
+) -> String {
+    match kind {
+        crate::up::ReqKind::Land => format!("up/{machine_id}/{entry}/{target}"),
+        crate::up::ReqKind::Revert => format!("up/rev/{machine_id}/{entry}/{target}"),
+        crate::up::ReqKind::Rollback => format!("up/rb/{machine_id}/{entry}/{target}"),
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
+/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
+/// 留在服务器队列或 `cancel_late` 警报里时删除）。
+pub fn parse_legacy_request_id(rid: &str) -> Option<crate::up::id::ParsedRequestId<'_>> {
+    let rest = rid.strip_prefix("up/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        ["rev", machine, entry, target] if !machine.is_empty() && !target.is_empty() => {
+            Some(crate::up::id::ParsedRequestId {
+                machine,
+                entry: entry.parse().ok()?,
+                kind: crate::up::ReqKind::Revert,
+                target,
+            })
+        }
+        ["rb", machine, entry, target] if !machine.is_empty() && !target.is_empty() => {
+            Some(crate::up::id::ParsedRequestId {
+                machine,
+                entry: entry.parse().ok()?,
+                kind: crate::up::ReqKind::Rollback,
+                target,
+            })
+        }
+        [machine, entry, ver]
+            if !machine.is_empty() && !ver.is_empty() && *machine != "rev" && *machine != "rb" =>
+        {
+            Some(crate::up::id::ParsedRequestId {
+                machine,
+                entry: entry.parse().ok()?,
+                kind: crate::up::ReqKind::Land,
+                target: ver,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容 `enqueue`/`revert`/来不及 `cancel` 回答
+/// 不带 `live` 字段的旧内核时删除）。
+/// 条目已落地但回答缺少布尔 `live` 时，向服务器补查一次 `op:"entry"` 取全字段。
+pub(crate) fn ensure_live_for_landed(
+    link: &mut dyn Link,
+    entry: &Value,
+    rid: Option<&str>,
+) -> Result<Value> {
+    if entry["state"].as_str() != Some("landed") || entry["live"].is_boolean() {
+        return Ok(entry.clone());
+    }
+    if let Some(rid) = rid
+        && let Some(full) = crate::up::id::query_entry_by_rid(link, rid)?
+    {
+        return Ok(full);
+    }
+    if let Some(id) = entry["entry"].as_i64() {
+        let said = link.call(json!({"op": "entry", "entry": id}))?;
+        match crate::link::answer(&said) {
+            Ok(_) => return Ok(said),
+            Err((code, _)) if code == "not_found" => {}
+            Err(_) => return crate::up::report_error(&said),
+        }
+    }
+    Ok(entry.clone())
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
+/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
+/// 留在服务器队列里时删除）。
+///
+/// 按现行请求号发起 `cancel {if_request}` 发现从未排过队（`queued: false`）后，
+/// 再按旧请求号查服务器是否留有旧格式条目；找到则照旧条件取消。
+pub(crate) fn cancel_legacy_request_if_present(
+    link: &mut dyn Link,
+    machine_id: &str,
+    ask: &crate::up::LocalAsk,
+) -> Result<Option<crate::up::outcome::CancelResult>> {
+    let old_rid = ask.legacy_request_id(machine_id);
+    if old_rid == ask.request_id(machine_id) {
+        return Ok(None);
+    }
+    let Some(srv_e) = crate::up::id::query_entry_by_rid(link, &old_rid)? else {
+        return Ok(None);
+    };
+    let res = crate::up::outcome::cancel_on_server(link, &old_rid, &srv_e)?;
+    Ok(Some(res))
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
+/// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
+pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {
+    let (c_short, v_short) = rest.split_once('@')?;
+    if matches!(c_short, "revert" | "to") || c_short.is_empty() || v_short.is_empty() {
+        return None;
+    }
+    Some((c_short, v_short))
+}

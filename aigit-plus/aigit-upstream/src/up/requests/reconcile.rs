@@ -131,6 +131,7 @@ fn cancel_orphans_and_wanted(
         let res = cancel_on_server(link, srv_rid, srv_e)?;
         apply_async_cancel(
             m,
+            link,
             local_queue,
             local_idx,
             srv_rid,
@@ -154,25 +155,15 @@ fn cancel_orphans_and_wanted(
         };
         let ask = &local_queue.waiting[idx];
         let new_rid = ask.request_id(ctx.machine_id);
-        let (res, reply_entry) = cancel_ask_on_server(link, ctx.machine_id, ask)?;
-        let srv_e = match (&res, reply_entry) {
-            (CancelResult::TooLate { state, .. }, fallback) if state == "landed" => {
-                // `cancel` 不带 `live`，补查一次 `entry` 让阶段 C 精确判断主干是否仍有效。
-                lookup_server_entry(link, ctx.machine_id, ask)?
-                    .map(|(_, e)| e)
-                    .or(fallback)
-                    .unwrap_or(Value::Null)
-            }
-            (_, Some(e)) => e,
-            (_, None) => Value::Null,
-        };
+        let res = cancel_ask_on_server(link, ctx.machine_id, ask)?;
         apply_async_cancel(
             m,
+            link,
             local_queue,
             Some(idx),
             wc_rid,
             Some(&new_rid),
-            &srv_e,
+            &Value::Null,
             res,
             ctx,
             report,
@@ -184,6 +175,7 @@ fn cancel_orphans_and_wanted(
 #[allow(clippy::too_many_arguments)]
 fn apply_async_cancel(
     m: &Machine,
+    link: &mut dyn Link,
     local_queue: &LocalQueue,
     local_idx: Option<usize>,
     matched_rid: &str,
@@ -203,11 +195,7 @@ fn apply_async_cancel(
         .unwrap_or("");
     let target = local_idx
         .map(|i| local_queue.waiting[i].target())
-        .unwrap_or_else(|| match kind {
-            ReqKind::Revert => srv_e["reverts"].as_str().unwrap_or(""),
-            ReqKind::Rollback => srv_e["to"].as_str().unwrap_or(""),
-            ReqKind::Land => srv_e["version"].as_str().unwrap_or(""),
-        });
+        .unwrap_or_else(|| kind.target_in(srv_e));
     let clear_wanted = || -> Result<()> {
         if let Some(c) = canonical_rid {
             m.state.clear_want_cancel(c)?;
@@ -227,6 +215,7 @@ fn apply_async_cancel(
         CancelResult::TooLate {
             server_entry,
             state,
+            entry,
         } => {
             record_cancel_late(
                 m,
@@ -241,8 +230,10 @@ fn apply_async_cancel(
             if state == "landed" {
                 ctx.need_follow_main = true;
                 if let Some(idx) = local_idx {
+                    let settled =
+                        crate::compat::ensure_live_for_landed(link, &entry, Some(matched_rid))?;
                     ctx.handled_entries.insert(local_queue.waiting[idx].entry);
-                    ctx.to_settle.push((idx, srv_e.clone()));
+                    ctx.to_settle.push((idx, settled));
                 }
             } else if let Some(idx) = local_idx {
                 ctx.handled_entries.insert(local_queue.waiting[idx].entry);
@@ -363,7 +354,8 @@ fn send_one(
                 if matches!(v["state"].as_str(), Some("landed" | "noop")) {
                     ctx.need_follow_main = true;
                 }
-                ctx.to_settle.push((idx, v));
+                let settled = crate::compat::ensure_live_for_landed(link, &v, Some(rid))?;
+                ctx.to_settle.push((idx, settled));
             }
         }
         EnqueueReply::Transient => {}

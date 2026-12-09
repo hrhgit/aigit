@@ -1,5 +1,12 @@
 //! 过渡兼容：全插件所有兼容旧版本格式/协议/安装的分支集中在这里，每项注明删除条件。
 
+mod requests;
+
+pub(crate) use requests::{
+    cancel_legacy_request_if_present, ensure_live_for_landed, read_machine_id_in_hook,
+};
+pub use requests::{legacy_request_id, parse_legacy_cancel_late_alarm, parse_legacy_request_id};
+
 use crate::Result;
 use crate::config::Config;
 use crate::db::{has_column, has_table, write_tx};
@@ -87,22 +94,6 @@ pub fn migrate_server_db(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不向 `pre-land` 标准输入传 `machine` 的旧内核时删除）。
-/// 输入缺少 `machine` 时回退起一条只读 `aigit request {"op":"main"}` 读本机机器号。
-pub(crate) fn read_machine_id_in_hook(git: &Git) -> std::result::Result<String, String> {
-    let mut run = crate::run::Runner::new(&git.common_dir);
-    run.envs.push(("AIGIT_NO_RUNNER".into(), "1".into()));
-    let local_main = run.request(&json!({"op": "main"}));
-    match local_main["machine"].as_str().filter(|s| !s.is_empty()) {
-        Some(mid) => Ok(mid.to_string()),
-        None => Err(local_main["message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("拿不到本机机器号")
-            .to_string()),
-    }
-}
-
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再有缺少 `denials.kind` 列的旧 `state.db` 时删除）。
 pub fn migrate_state_denials_table(db: &Connection) -> Result<()> {
     if !has_table(db, "denials")? || has_column(db, "denials", "kind")? {
@@ -122,63 +113,6 @@ pub fn migrate_state_denials_table(db: &Connection) -> Result<()> {
 /// 过渡兼容（删除条件同 [`migrate_state_denials_table`]）：只读打开未迁移 `state.db` 时探测 `denials.kind`。
 pub fn denials_has_kind(db: &Connection) -> bool {
     has_column(db, "denials", "kind").unwrap_or(false)
-}
-
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
-/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
-/// 留在服务器队列里时删除）。
-pub fn legacy_request_id(
-    machine_id: &str,
-    entry: i64,
-    kind: crate::up::ReqKind,
-    target: &str,
-) -> String {
-    match kind {
-        crate::up::ReqKind::Land => format!("up/{machine_id}/{entry}/{target}"),
-        crate::up::ReqKind::Revert => format!("up/rev/{machine_id}/{entry}/{target}"),
-        crate::up::ReqKind::Rollback => format!("up/rb/{machine_id}/{entry}/{target}"),
-    }
-}
-
-/// 过渡兼容（删除条件：2027-03-01 之后确认服务器不再有旧格式 `up/rev/`、`up/rb/` 活跃请求时删除）。
-/// 旧版普通落地请求号 `up/<机器>/<号>/<版本>` 已落在现行前缀 `up/<机器>/` 内，无需额外前缀。
-pub fn legacy_extra_request_prefixes(machine_id: &str) -> [String; 2] {
-    [
-        format!("up/rev/{machine_id}/"),
-        format!("up/rb/{machine_id}/"),
-    ]
-}
-
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
-/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
-/// 留在服务器队列里时删除）。
-///
-/// 按现行请求号发起 `cancel {if_request}` 发现从未排过队（`queued: false`）后，
-/// 再按旧请求号查服务器是否留有旧格式条目；找到则照旧条件取消。
-pub(crate) fn cancel_legacy_request_if_present(
-    link: &mut dyn Link,
-    machine_id: &str,
-    ask: &crate::up::LocalAsk,
-) -> Result<Option<(crate::up::outcome::CancelResult, Value)>> {
-    let old_rid = ask.legacy_request_id(machine_id);
-    if old_rid == ask.request_id(machine_id) {
-        return Ok(None);
-    }
-    let Some(srv_e) = crate::up::id::query_entry_by_rid(link, &old_rid)? else {
-        return Ok(None);
-    };
-    let res = crate::up::outcome::cancel_on_server(link, &old_rid, &srv_e)?;
-    Ok(Some((res, srv_e)))
-}
-
-/// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
-/// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
-pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {
-    let (c_short, v_short) = rest.split_once('@')?;
-    if matches!(c_short, "revert" | "to") || c_short.is_empty() || v_short.is_empty() {
-        return None;
-    }
-    Some((c_short, v_short))
 }
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不返回 `hello.ops` 的旧服务器时删除）。

@@ -133,14 +133,32 @@ fn render_server_queue(v: &Value, now: i64, out: &mut Vec<String>) {
         out.push("服务器队列：空".to_string());
         return;
     }
+    let registered_ids: std::collections::HashSet<&str> = v["machines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["machine"].as_str())
+        .collect();
     out.push(format!("服务器队列（{} 条）：", queue.len()));
     for e in queue {
-        let machine = e["machine"]
-            .as_str()
-            .map_or("-", aigit_plugin_kit::short_id);
+        let raw_machine = e["machine"].as_str().unwrap_or("");
+        let short_m = if raw_machine.is_empty() {
+            "-"
+        } else {
+            aigit_plugin_kit::short_id(raw_machine)
+        };
+        let unregistered = e["registered"] == false
+            || (e.get("registered").is_none()
+                && !raw_machine.is_empty()
+                && !registered_ids.contains(raw_machine));
+        let machine = if unregistered {
+            format!("{short_m}（已注销）")
+        } else {
+            short_m.to_string()
+        };
         let entry = e["entry"].as_i64().unwrap_or(0);
         let kind = queue_kind(e["kind"].as_str().unwrap_or(""));
-        let target = queue_target(e);
+        let target = crate::up::LocalAsk::target_of(e);
         let ver = if target.is_empty() {
             "-"
         } else {
@@ -195,18 +213,6 @@ fn queue_kind(kind: &str) -> &str {
         "revert" => "撤回",
         "rollback" => "退回",
         other => other,
-    }
-}
-
-fn queue_target(e: &Value) -> &str {
-    match e["kind"].as_str() {
-        Some("revert") => e["reverts"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| e["version"].as_str())
-            .unwrap_or(""),
-        Some("rollback") => e["to"].as_str().unwrap_or(""),
-        _ => e["version"].as_str().unwrap_or(""),
     }
 }
 
@@ -308,6 +314,31 @@ mod tests {
         assert!(
             text.contains("信箱：共 9 封（待领 2、已取 1、完成 5、失败 1、中断 0、目录没了 0）"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn render_at_marks_unregistered_machine_and_matches_local_ask_target() {
+        let now = 2_000_000;
+        let v = json!({
+            "role": "server",
+            "installed": true,
+            "main": "1234567890abcdef",
+            "machines": [],
+            "queue": [
+                {"machine": "aaaa1111bbbb2222", "registered": false, "entry": 7, "kind": "revert", "reverts": null, "version": "deadbeef1234", "state": "queued", "enqueued": now - 10},
+            ],
+            "mail_counts": {},
+            "warnings": [],
+            "alarms": [],
+            "requests": [],
+            "mail": [],
+        });
+        let text = render_at(&v, now);
+        assert!(text.contains("aaaa1111（已注销）"), "{text}");
+        assert!(
+            !text.contains("deadbeef"),
+            "revert 目标只认 reverts，不得回退到 version：{text}"
         );
     }
 }

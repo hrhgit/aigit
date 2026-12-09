@@ -28,8 +28,11 @@ pub(crate) const LANDED_THEN_REVERTED_DENY: &str =
 pub enum ServerEntryOutcome {
     /// 还在服务器上排队/询问/落地中。
     InLine { server_entry: i64, state: String },
-    /// 服务器已落地；`live` 来自服务器内核 `op:"entry"`，表示主干上该落地目前仍生效。
-    Landed { server_entry: i64, live: bool },
+    /// 服务器已落地；`live` 来自服务器内核（`None` 表示旧内核回答缺该字段，不默认按 `true`）。
+    Landed {
+        server_entry: i64,
+        live: Option<bool>,
+    },
     /// 服务器判定无改动（`noop`）。
     Noop { server_entry: i64 },
     /// 已在服务器取消、被本机撤回（`withdrawn`）或已被新版原位顶替（`replaced`）。
@@ -49,7 +52,7 @@ impl ServerEntryOutcome {
         match e["state"].as_str().unwrap_or("") {
             "landed" => Self::Landed {
                 server_entry,
-                live: e["live"].as_bool().unwrap_or(true),
+                live: e["live"].as_bool(),
             },
             "noop" => Self::Noop { server_entry },
             "canceled" => Self::CanceledOrWithdrawn { server_entry },
@@ -109,8 +112,12 @@ pub(crate) fn classify_enqueue_reply(said: &Value, kind: ReqKind) -> Result<Enqu
 pub enum CancelResult {
     /// 我这边已经办完（条目已取消、已撤回自己的合单请求、已被顶替、已终结或不存在）。
     Canceled,
-    /// 服务器已经在落地或已经落地（`landing`/`landed`），取消晚了。
-    TooLate { server_entry: i64, state: String },
+    /// 服务器已经在落地或已经落地（`landing`/`landed`），取消晚了；带回答里的条目 JSON。
+    TooLate {
+        server_entry: i64,
+        state: String,
+        entry: Value,
+    },
     /// 服务器 `pre-land` 拒绝了取消（`cancel_refused`）。
     Refused {
         server_entry: i64,
@@ -137,6 +144,7 @@ pub(crate) fn cancel_on_server(
             return Ok(CancelResult::TooLate {
                 server_entry,
                 state: "landed".into(),
+                entry: entry_json.clone(),
             });
         }
         ServerEntryOutcome::InLine {
@@ -146,6 +154,7 @@ pub(crate) fn cancel_on_server(
             return Ok(CancelResult::TooLate {
                 server_entry,
                 state,
+                entry: entry_json.clone(),
             });
         }
         ServerEntryOutcome::InLine { server_entry, .. } => server_entry,
@@ -161,12 +170,12 @@ pub(crate) fn cancel_on_server(
 
 /// 按本机请求的确定请求号向服务器直接发 `op:"cancel"`（只带 `if_request`、不带 `entry`）：
 /// 无论该请求是否已排到，服务器内核都会永久记下撤回；若从未按新号排过（`queued: false`），
-/// 再经 `compat` 核查旧格式请求号。返回 `(取消结果, 若命中的服务器条目 JSON)`。
+/// 再经 `compat` 核查旧格式请求号。
 pub(crate) fn cancel_ask_on_server(
     link: &mut dyn Link,
     machine_id: &str,
     ask: &LocalAsk,
-) -> Result<(CancelResult, Option<Value>)> {
+) -> Result<CancelResult> {
     let rid = ask.request_id(machine_id);
     let said = link.call(json!({
         "op": "cancel",
@@ -174,14 +183,14 @@ pub(crate) fn cancel_ask_on_server(
     }))?;
     let (res, was_queued) = interpret_cancel_reply(&said, 0)?;
     if res == CancelResult::Canceled && !was_queued {
-        if let Some((legacy_res, srv_e)) =
+        if let Some(legacy_res) =
             crate::compat::cancel_legacy_request_if_present(link, machine_id, ask)?
         {
-            return Ok((legacy_res, Some(srv_e)));
+            return Ok(legacy_res);
         }
-        return Ok((CancelResult::Canceled, None));
+        return Ok(CancelResult::Canceled);
     }
-    Ok((res, (said["ok"] == true).then_some(said)))
+    Ok(res)
 }
 
 fn interpret_cancel_reply(said: &Value, fallback_entry: i64) -> Result<(CancelResult, bool)> {
@@ -200,6 +209,7 @@ fn interpret_cancel_reply(said: &Value, fallback_entry: i64) -> Result<(CancelRe
             CancelResult::TooLate {
                 server_entry: entry_of(v),
                 state: v["state"].as_str().unwrap_or("landed").to_string(),
+                entry: v.clone(),
             },
             true,
         )),
@@ -268,14 +278,18 @@ pub(crate) fn settle_action(
         ServerEntryOutcome::Noop { .. } => {
             SettleAction::DenyAndRetry(NOOP_AFTER_MAIN_MOVED_DENY.into())
         }
-        ServerEntryOutcome::Landed { live: true, .. } => {
+        ServerEntryOutcome::Landed {
+            live: Some(true), ..
+        } => {
             if caught_up && kind == ReqKind::Rollback {
                 SettleAction::DenyAndRetry(ROLLBACK_DONE_DENY.into())
             } else {
                 SettleAction::Wait
             }
         }
-        ServerEntryOutcome::Landed { live: false, .. } => {
+        ServerEntryOutcome::Landed {
+            live: Some(false), ..
+        } => {
             if caught_up {
                 let why = if kind == ReqKind::Rollback {
                     ROLLBACK_DONE_DENY
@@ -287,6 +301,7 @@ pub(crate) fn settle_action(
                 SettleAction::Wait
             }
         }
+        ServerEntryOutcome::Landed { live: None, .. } => SettleAction::Wait,
     }
 }
 
@@ -367,5 +382,26 @@ fn denial_text(e: &Value) -> String {
     match detail {
         Value::Null => format!("服务器没有落地：{reason}"),
         d => format!("服务器没有落地：{reason} {d}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn landed_entry_without_live_does_not_default_to_true() {
+        let out = ServerEntryOutcome::from_entry(&json!({"entry": 7, "state": "landed"}));
+        assert_eq!(
+            out,
+            ServerEntryOutcome::Landed {
+                server_entry: 7,
+                live: None,
+            }
+        );
+        assert_eq!(
+            settle_action(ReqKind::Rollback, &out, true),
+            SettleAction::Wait
+        );
     }
 }
