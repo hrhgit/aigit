@@ -8,11 +8,11 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 1. 信箱只跑一次
 
-**定了：** 最多一次。本机核对目录存在后，先在本机 `state.db` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再把本机记成 `running` 落盘后执行；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。若 `mail_done` 回包丢失，下次同步扫描本机未回报的 `reported = 0` 记录补发幂等 `mail_done` 自愈；服务器 `mail_done` 严格校验状态必属终态（`done`/`failed`/`aborted`/`dir_gone`）。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
+**定了：** 最多一次。状态名两端与 `kit::tell` 统一用服务器那一套（`new`/`taken`/`done`/`failed`/`aborted`/`dir_gone`），以服务器 `mail.db` 为准；本机 `state.db:mail` 只记自己领了在跑（带口令的 `taken`）或尚未回报的结果，服务器确认 `mail_done` 即删。本机核对目录存在后，先在 `state.db:mail` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再执行命令（输出 JSON 对象带布尔 `ok` 时按 `ok` 判成败，否则按退出码）；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。若 `mail_done` 回包丢失，下次同步扫描本机残留记录补发幂等 `mail_done` 自愈；服务器 `mail_done` 严格校验状态必属终态（`done`/`failed`/`aborted`/`dir_gone`），信箱不符统一回 `ok: false, error: "stale_mailbox"`（客户端丢弃旧信箱待报记录并写日志）。两端按同一规则在 30 天后清理已结束的信。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
 
-**为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，本机按 `(box_id, id)` 防重，服务器重建信箱或换服务器不会吞新信。
+**为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，客户端按 `(box_id, id)` 追踪待报结果，服务器重建信箱或换服务器不会吞新信。
 
-**中断与滞留的信谁来管：** 本机还没回报给服务器的 `running`/`aborted` 会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（登记 `install --server` 后进入服务器 `aigit status`，以及 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`。`aigit-upstream` 本身不自动重跑中断的信，也不加 `mail retry`/`mail ack`（同号重跑会被客户端防重拒掉，且盲重跑旧请修违背只跑一次；清除警报已有 `dismiss`）：放信的插件通过 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分被人清除的失败信与正常 `done`，`aigit-test` 已改用它并在前封未 `done` 时重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
+**中断与滞留的信谁来管：** 本机还没回报给服务器的记录会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（登记 `install --server` 后进入服务器 `aigit status`，以及 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`；不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。`aigit-upstream` 本身不自动重跑中断的信，也不加 `mail retry`/`mail ack`（同号重跑会被服务器 `taken` 拒掉，且盲重跑旧请修违背只跑一次；清除警报已有 `dismiss`）：放信的插件通过 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分被人清除的失败信与正常 `done`，`aigit-test` 已改用它并在前封未 `done` 时重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
 
 **风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
@@ -87,7 +87,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 报警并停下，不自动处理。
 
-- 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`，说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器（`apart`）。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，同步前本机 `take_in` 不会直接收进本机主干，到下一次同步时 `up::main` 查到本机 `main` 分支头（`{"op":"main"}` 的 `mirror.at`）在本机主干之后且带着服务器主干的新提交，便以 `landings_from: "refs/aigit/upstream/main"` 担保调用本机 `advance` 让本机主干前进，再送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），原样把内核错误放进 `main_conflict` 警报、不重试。
+- 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`（客户端不再写 `apart`；服务器汇总到 `apart:<机器>` / `client_apart:<机器>`），说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，同步前本机 `take_in` 不会直接收进本机主干，到下一次同步时 `up::main` 查到本机 `main` 分支头（`{"op":"main"}` 的 `mirror.at`）在本机主干之后且带着服务器主干的新提交，便以 `landings_from: "refs/aigit/upstream/main"` 担保调用本机 `advance` 让本机主干前进，再送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），原样把内核错误放进 `main_conflict` 警报、不重试。
 - 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。本机 `main` 分支上手写的说明行会先被本机 `take_in`（内核 `advance`，`landings: false`）当场拒收，本机主干不动、`mirror` 记 `state: "apart"` / `reason: "landing_outside"`，`aigit-upstream` 不会把它送上服务器；若分支上既有服务器主干真落地又有手写假说明行，上面 `landings_from` 也只担保服务器主干能到的提交，照样拒收假的那条并记 `main_conflict`。服务器的 `main_in` 同样经内核 `advance`（不带 `landings`）兜底拦截（如有人关掉 `aigit.landHere` 在本机自己落了地）。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再运行 `aigit upstream reset` 对齐服务器主干，重新请求落地。
 
 **风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，且客户端 `install` 已启用 `aigit.landHere false` 从根源杜绝本机中心自己落地。仅当用户手工改回 `aigit.landHere true` 或在本机 `main` 分支手写本机已有版本的落地说明行时，本机才会误认落地并被服务器 `main_in` 以 `landing_outside` 拒收，直到人按上面步骤处理。
@@ -95,8 +95,8 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 ## 9. 服务器主干被 git 退回
 
 **定了：** 报警并停下。两道防线：
-- 本机记着见过的服务器主干（`refs/aigit/upstream/seen`），`main_in` 成功后立刻把 `UPSTREAM_MAIN` 和 `SEEN_MAIN` 落盘，不等到 `follow_main`。每次拉回服务器主干覆盖 `UPSTREAM_MAIN` 之前，用 `{SEEN_MAIN, 旧 UPSTREAM_MAIN}` 共同以 `git merge-base --all`（覆盖 criss-cross 多父合并）核对本机主干是否带着被退掉的提交：带着就停下记 `rewound` 警报（把带退掉提交的那个 tip 留在 `SEEN_MAIN`）；都不带着时直接接受退回后的主干并把 `SEEN_MAIN` 移过去，防止连续退回两次或手工 `git reset` 到下次同步间又退回一次时漏检（对应 `formal/README.md` 第 14 条）。人直接运行 `aigit upstream reset` 一次把本机 `main` 分支、本机主干和 `SEEN_MAIN` 对齐到 `refs/aigit/upstream/main` 并清警报，之后接着同步。
-- 服务器也在 `upstream/server.db` 记着历次被 git 退回掉的旧主干 tip（由 `main_advanced(rewritten=true)` 和上次 `main_in` 位置维护）：即使某台机器把提交推上去、回答丢了、还没拉回就被服务器退回（本机从未见过），下次 `main_in` 再送回去时服务器同样拒收并回答 `rewound`，本机记 `rewound` 警报。
+- 本机只记一个引用 `refs/aigit/upstream/main`（见过的最新服务器主干；旧版遗留 `refs/aigit/upstream/seen` 升级时自动清掉），`main_in` 成功后立刻落盘。每次 `fetch_main` 先拉取服务器对象而不覆盖旧 `UPSTREAM_MAIN`：若新服务器主干不包含旧 `UPSTREAM_MAIN` 且本机主干经 `git merge-base --all`（覆盖 criss-cross 多父合并，git 出错直接往上报不吞成 `false`）仍带着被退掉的提交，先落盘 `rewound` 警报（`synchronous=FULL`），再推进 `UPSTREAM_MAIN`；`up::main` 只要见到 `rewound` 警报且本机主干还未对齐到服务器主干，就拒绝再送 `main_in`（对应 `formal/README.md` 第 14 条，覆盖连续退回两次或手工 `reset` 后再退回）。本机不带着被退掉的提交时直接接受退回后的主干。人直接运行 `aigit upstream reset` 一次把本机 `main` 分支与本机主干对齐到 `refs/aigit/upstream/main` 并清警报，之后接着同步。
+- 服务器也在 `upstream/server.db` 记着历次被 git 退回掉的旧主干 tip（由 `main_advanced(rewritten=true)` 正向事件与上次 `main_in` 位置维护；内核 `dropped` 表只记带落地说明行的落地提交，不记经 `main_in` 并入的普通 git 提交，因此仍需保留 `rewound_tips`）：即使某台机器把提交推上去、回答丢了、还没拉回就被服务器退回（本机从未见过），下次 `main_in` 再送回去时服务器同样拒收并回答 `rewound`，本机记 `rewound` 警报。
 
 **为什么：** 不这样，本机会把带着的那些提交当成“本机 `main` 分支上的提交”送回去，服务器主干在它们的第一父提交线上，直接前进，退回就被悄悄撤销了。
 

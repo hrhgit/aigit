@@ -43,7 +43,7 @@
 
 服务器的结果由那条常连的 ssh 推下来，本机服务收到就处理。
 
-**本机 `main` 分支上用 git 做的提交。** 推到服务器的 `main` 分支，服务器照它自己的规则把它并进主干（`../../core/main-branch.md`），再随主干拉回来。
+**本机 `main` 分支上用 git 做的提交。** 推到服务器的 `refs/aigit/upstream/in/<机器号>`，再经 `main_in` 交给服务器照它自己的规则并进主干（`../../core/main-branch.md`），随后随主干拉回来。
 
 ## 往下拿什么
 
@@ -53,14 +53,14 @@
 
 **给本机目录的话（信箱）。** 服务器上的插件要对别的机器上的目录说话，比如 `aigit-test` 的“请修”，现在会因为目录在别的机器上留在 `held` 里（`dir_remote`）。`aigit-upstream` 给每台机器一个信箱：
 
-- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号与信箱标识 `mail_box`；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message`。改动没记着目录，报 `dir_unknown`，不放。
-- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入），跑完回报服务器（若 `mail_done` 回包丢失，下次同步自动补报并清掉本机残留）。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次；已回报的防重记录和已完成的信保留 30 天自动清理，未完成与异常信永久保留（恢复超过 30 天的旧信箱备份可能重跑旧信）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
+- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] [--input-json] -- <aigit 命令的参数…>`（`kit::tell` 走 `--input-json --json` 结构化往来），比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号与信箱标识 `mail_box`；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message` 及 `data.*`。改动没记着目录，报 `dir_unknown`，不放。
+- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入；输出为带布尔 `ok` 的 JSON 对象时按 `ok` 判成败，否则按退出码），跑完回报服务器，服务器确认后删掉本机 `state.db:mail` 中的待报记录（若 `mail_done` 回包丢失，下次同步自动补报）。信的状态全仓统一用服务器那一套（`new`、`taken`、`done`、`failed`、`aborted`、`dir_gone`），以服务器 `mail.db` 为准；客户端只记自己正在跑（带口令的 `taken`）或尚未回报的结果。信箱带持久随机标识，信箱更换时所有信箱请求统一回 `ok: false, error: "stale_mailbox"`，客户端丢弃旧信箱待报结果并写日志；两端按同一规则在 30 天后清理已结束的信（`done`/`failed`/`aborted`/`dir_gone`）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误留待下次重试。本机未回报的信出现在本机 `aigit upstream status`（`local_mail:<状态>:<号>`），服务器上停在 `new`/`taken` 超过 `alarmAfter` 报 `mail:stale:<号>`，不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
 - 只能放 aigit 的命令，不能放任意程序。
 - `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环（校验 `mail_box`/`change`/`dir` 与确认调用的 `confirmed: true`，发 `--checking` 前也先查上一封回执），之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
 
 ## 本机服务
 
-- **谁来起。** 照 git 的 `fsmonitor--daemon`：配了 `aigit-upstream.remote` 之后，本机第一次需要同步时由插件拉起（它登记在本机 `aigit.onEvent`，被告诉事件时看一眼服务在不在），之后一直跑着；也可以用 `aigit upstream start|stop`。每个仓库一个，靠文件锁保证只有一个。
+- **谁来起。** 照 git 的 `fsmonitor--daemon`：配了 `aigit-upstream.remote` 之后，本机第一次需要同步时由插件拉起（它登记在本机 `aigit.onEvent` 并按正向事件清单订阅 `aigit.upstream.events`，被告诉事件时看一眼服务在不在），之后一直跑着；也可以用 `aigit upstream start|stop`。每个仓库一个，靠文件锁保证只有一个。
 - **往上。** 本机有事件（记了版本、请求了落地……）就被告诉，攒 `aigit-upstream.interval` 秒（默认 1）一起送。
 - **往下。** 服务器推下来的马上处理：拿进别的机器的版本、移动主干、在目录里运行信箱里的命令、`queue retry`。别的机器上的改动一两秒内就到；一台机器上的 agent 全闲着，服务器来的“请修”照样马上挂到那个目录上。
 - **服务没在跑**（被停了、还没起来）：不丢东西，只是晚。本机照常干活，攒着的版本和请求等它起来再送。
@@ -109,9 +109,18 @@
 - 经信箱的确认拿不到远端命令的即时回答：`aigit-upstream` 不自动重跑中断的信；`aigit-test` 已改为按 `aigit upstream mail show <号> --json` 精确查终态（能区分被人 dismiss 的失败信与正常 `done`），若前封信未 `done` 会重发完整请修，但在主干没有新一轮测试触发前仍需人看警报处理。
 - “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
-- 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
+- 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：客户端按原因记 `rewound` 或 `main_conflict` 警报（服务器汇总为 `apart:<机器>` 与 `client_apart:<机器>`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
 - 断网时取消已经送上服务器的请求拿不到服务器即时答复，内核留在 `cancel_pending` 等重连后由同步收尾；若断网期间服务器已经落了，仍以服务器主干为准并记 `cancel_late` 警报（`gaps.md` 第 4 条）。
 - 裸服务器仓库如果没有关联工作目录，内核 `aigit status` 仍要求在工作目录里运行；这类纯裸仓需直接看 `aigit upstream status`，带工作目录的服务器运行 `aigit upstream install --server` 后即可在 `aigit status` 里看到服务器端警报。
+
+## 术语表
+
+| 词 | 意思 |
+|---|---|
+| `apart` | 只指服务器对某台机器的主干分叉汇总：`main_in` 查出来的记 `apart:<机器>`，客户端经 `hello`/`client_alarms` 上报的记 `client_apart:<机器>`，两键互不覆盖。客户端自身按原因分别记 `rewound` 与 `main_conflict`（注：内核 `aigit status` 的 `mirror.state = "apart"` 指单机本地 `main` 分支和 `refs/aigit/main` 分开，与此不同） |
+| `rewound` / `main_conflict` | 客户端主干分叉警报：`rewound` 指服务器主干被 git 退回且本机主干仍带着被退掉的提交；`main_conflict` 指本机 `main` 分支提交与服务器主干冲突、带非法落地说明行或双方分叉 |
+| 信箱状态（`MailState`） | 两端与 `aigit-plugin-kit` 统一一套：`new`（待领）、`taken`（本机已领在跑，带口令）、`done`（跑成）、`failed`（失败）、`aborted`（中断不再重跑）、`dir_gone`（目录已删）。以服务器 `mail.db` 为准，客户端只留待报结果，确认即删 |
+| 退回主干 vs 主干被退回 | `revert --to`（`rollback`）是经队列提交的有序退回；`rewound` 是主干被人用 git `reset`/强推改写 |
 
 ## 现在不做的
 
