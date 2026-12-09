@@ -345,15 +345,19 @@ fn setup_followup_version_on_landed_change(lab: &Lab) -> (String, String, i64) {
     let change = lab.change(&w1);
     let v1 = p1["published"].as_str().unwrap().to_string();
     lab.request(json!({"op": "enqueue", "change": change, "version": v1}));
+
+    // Publish v2 on the same change (still based on `start`) before v1 lands.
+    lab.set_line(&w1, "f.txt", 2, "v2");
+    let p2 = lab.ok(&w1, &["publish"]);
+    let v2 = p2["published"].as_str().unwrap().to_string();
+    assert_eq!(lab.change(&w1), change);
+
     lab.ok(&lab.repo(), &["queue", "run"]);
     let l1 = lab.main();
     assert_ne!(l1, start);
 
-    // Without syncing w1, edit the same line again so v2 is still based on `start`.
-    lab.set_line(&w1, "f.txt", 2, "v2");
-    let p2 = lab.ok(&w1, &["publish"]);
-    let v2 = p2["published"].as_str().unwrap().to_string();
     let enq = lab.request(json!({"op": "enqueue", "change": change, "version": v2}));
+    assert_eq!(enq.code, 0, "{} {}", enq.out, enq.err);
     let id = enq.json["entry"].as_i64().unwrap();
     (start, l1, id)
 }
