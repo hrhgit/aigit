@@ -546,6 +546,13 @@ fn status_reuses_single_stream_skips_main_rev_parse_and_reopens_on_break() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
 
+    let read_lines = |p: &Path| -> Vec<String> {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    };
     for (label, dir, expected_main) in [
         ("client", a.repo.as_path(), expected_client_main.as_str()),
         ("server", w.server.as_path(), expected_server_main.as_str()),
@@ -554,20 +561,11 @@ fn status_reuses_single_stream_skips_main_rev_parse_and_reopens_on_break() {
         let _ = std::fs::remove_file(&aigit_log);
         let st = run_status(dir);
         assert_eq!(st["main"].as_str(), Some(expected_main), "{label}: {st}");
-        let aigit_calls: Vec<String> = std::fs::read_to_string(&aigit_log)
-            .unwrap_or_default()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            aigit_calls,
-            vec!["request --stream".to_string()],
-            "{label} status 应只开 1 条 request --stream：{aigit_calls:?}"
-        );
+        assert_eq!(read_lines(&aigit_log), vec!["request --stream".to_string()]);
         let git_calls = std::fs::read_to_string(&git_log).unwrap_or_default();
         assert!(
             !git_calls.contains("refs/aigit/main"),
-            "{label} status 不应再起 git rev-parse refs/aigit/main：{git_calls}"
+            "{label}: {git_calls}"
         );
     }
 
@@ -576,17 +574,11 @@ fn status_reuses_single_stream_skips_main_rev_parse_and_reopens_on_break() {
     let st = run_status(&w.server);
     assert_eq!(st["ok"], true, "{st}");
     assert_eq!(st["main"].as_str(), Some(expected_server_main.as_str()));
-    let aigit_calls: Vec<String> = std::fs::read_to_string(&aigit_log)
-        .unwrap_or_default()
-        .lines()
-        .map(String::from)
-        .collect();
     assert_eq!(
-        aigit_calls,
+        read_lines(&aigit_log),
         vec![
             "request --stream".to_string(),
             "request --stream".to_string()
         ],
-        "op:main 后流断时 status 应重开流完成 queue：{aigit_calls:?}"
     );
 }

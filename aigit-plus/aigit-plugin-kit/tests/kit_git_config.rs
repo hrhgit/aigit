@@ -103,97 +103,95 @@ fn parse_bool_matches_git_config_type_bool() {
     let _ = fs::remove_dir_all(&root);
 }
 
+fn run_config_watch_child(root: PathBuf) {
+    let repo = root.join("repo");
+    let home_cfg = root.join("home").join(".gitconfig");
+    let xdg_cfg = root.join("xdg").join("git").join("config");
+    let git = Git::discover(&repo, false).unwrap();
+
+    let mut watch = ConfigWatch::new(&git.common_dir);
+    let watched = watch.paths().to_vec();
+    assert!(
+        watched.contains(&git.common_dir.join("config")),
+        "{watched:?}"
+    );
+    assert!(watched.contains(&home_cfg), "{watched:?}");
+    assert!(watched.contains(&xdg_cfg), "{watched:?}");
+    assert!(
+        !watched.iter().any(|p| {
+            p.to_string_lossy().contains("attributes") || p.to_string_lossy().contains("hooks")
+        }),
+        "配置监视不应包含 attributes 或 hooks：{watched:?}"
+    );
+
+    let mut loads = 0usize;
+    let load = |loads: &mut usize| -> Result<usize, ()> {
+        *loads += 1;
+        Ok(*loads)
+    };
+
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&1, true))
+    );
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&1, false))
+    );
+    assert_eq!(watch.get_or_load(|| load(&mut loads)), Ok(&1));
+    assert_eq!(loads, 1);
+
+    let out = git
+        .run(&["config", "--local", "aigit.testKey", "v1"])
+        .unwrap();
+    assert_eq!(out.code, 0);
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&2, true))
+    );
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&2, false))
+    );
+
+    fs::write(&home_cfg, "[aigit]\n\tglobalKey = 1\n").unwrap();
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&3, true))
+    );
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&3, false))
+    );
+
+    fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+    fs::write(&xdg_cfg, "[aigit]\n\txdgKey = 1\n").unwrap();
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&4, true))
+    );
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&4, false))
+    );
+
+    fs::write(&xdg_cfg, "[aigit]\n\txdgKey = 22\n").unwrap();
+    assert!(
+        watch
+            .get_or_load(|| -> Result<usize, &str> { Err("boom") })
+            .is_err()
+    );
+    assert_eq!(
+        watch.get_or_load_changed(|| load(&mut loads)),
+        Ok((&5, true))
+    );
+}
+
 #[test]
 fn config_watch_reloads_only_when_repo_global_or_xdg_config_changes() {
     const CHILD: &str = "AIGIT_KIT_CFG_WATCH_CHILD";
     if let Ok(root_str) = std::env::var(CHILD) {
-        let root = PathBuf::from(root_str);
-        let repo = root.join("repo");
-        let home_cfg = root.join("home").join(".gitconfig");
-        let xdg_cfg = root.join("xdg").join("git").join("config");
-        let git = Git::discover(&repo, false).unwrap();
-
-        let mut watch = ConfigWatch::new(&git.common_dir);
-        let watched = watch.paths().to_vec();
-        assert!(
-            watched.contains(&git.common_dir.join("config")),
-            "{watched:?}"
-        );
-        assert!(watched.contains(&home_cfg), "{watched:?}");
-        assert!(watched.contains(&xdg_cfg), "{watched:?}");
-        assert!(
-            !watched.iter().any(|p| {
-                p.to_string_lossy().contains("attributes") || p.to_string_lossy().contains("hooks")
-            }),
-            "配置监视不应包含 attributes 或 hooks：{watched:?}"
-        );
-
-        let mut loads = 0usize;
-        let load = |loads: &mut usize| -> Result<usize, ()> {
-            *loads += 1;
-            Ok(*loads)
-        };
-
-        // 首次加载触发 1 次；无变化重复调用不重读。
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&1, true))
-        );
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&1, false))
-        );
-        assert_eq!(watch.get_or_load(|| load(&mut loads)), Ok(&1));
-        assert_eq!(loads, 1);
-
-        // 1. 仓库 config 变化（git config 原子替换）触发重读。
-        let out = git
-            .run(&["config", "--local", "aigit.testKey", "v1"])
-            .unwrap();
-        assert_eq!(out.code, 0);
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&2, true))
-        );
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&2, false))
-        );
-
-        // 2. 全局 ~/.gitconfig 出现与变化触发重读。
-        fs::write(&home_cfg, "[aigit]\n\tglobalKey = 1\n").unwrap();
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&3, true))
-        );
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&3, false))
-        );
-
-        // 3. XDG git/config 出现与变化触发重读。
-        fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
-        fs::write(&xdg_cfg, "[aigit]\n\txdgKey = 1\n").unwrap();
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&4, true))
-        );
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&4, false))
-        );
-
-        // 4. 加载出错不缓存，下次仍会重试。
-        fs::write(&xdg_cfg, "[aigit]\n\txdgKey = 22\n").unwrap();
-        assert!(
-            watch
-                .get_or_load(|| -> Result<usize, &str> { Err("boom") })
-                .is_err()
-        );
-        assert_eq!(
-            watch.get_or_load_changed(|| load(&mut loads)),
-            Ok((&5, true))
-        );
+        run_config_watch_child(PathBuf::from(root_str));
         return;
     }
 

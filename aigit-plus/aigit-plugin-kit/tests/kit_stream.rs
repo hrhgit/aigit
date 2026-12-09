@@ -1,11 +1,17 @@
 //! `kit::center::Stream` 断流重开、重发判定与 `StderrTail` 尾缓冲测试。
 
+#[cfg(unix)]
+use aigit_plugin_kit::center::Stream;
 use aigit_plugin_kit::center::{
-    READ_ONLY_KERNEL_OPS, STDERR_TAIL_CAP, StderrTail, Stream, can_retry_after_send,
+    READ_ONLY_KERNEL_OPS, STDERR_TAIL_CAP, StderrTail, can_retry_after_send,
 };
-use serde_json::{Value, json};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 use std::io::Cursor;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]

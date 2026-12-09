@@ -20,12 +20,12 @@
 
 ## 怎么连
 
-照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，只看配置不看库文件，矛盾时各入口统一报 `role_conflict`）区分客户端与服务器角色。`aigit upstream install` 没配 `remote` 时照 git 选远端（非裸仓有 `origin` 用 `origin`，无 `origin` 且唯一远端用它并写入配置，否则停下列出现有远端并说明怎么配）；写客户端配置前先查 `remote.<名>.url` 并做一次 `hello` 往返确认连得上，不通不关本机落地也不写角色；支持在 `client`/`server` 之间直接换角色并可中断重跑；接上时若本机主干已和服务器分叉或曾在单机落过地，会记 `main_conflict` 并说明用 `aigit upstream reset` 接回去。未配 `remote` 且未装客户端钩子时不同步，只在本机；停用客户端运行 `aigit upstream uninstall`（连同 `install` 自动写入的 `remote` 一起撤掉，保留手工配的 `remote`）。
+照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，只看配置不看库文件，矛盾时各入口统一报 `role_conflict`）区分客户端与服务器角色。`aigit upstream install` 没配 `remote` 时照 git 选远端（非裸仓有 `origin` 用 `origin`，无 `origin` 且唯一远端用它并写入配置，否则停下列出现有远端并说明怎么配）；写客户端配置前先查 `remote.<名>.url` 并做一次只读 `info` 探针往返确认连得上（不建会话、不登记，旧服务器自动退回空机器 `hello`），不通不关本机落地也不写角色；支持在 `client`/`server` 之间直接换角色并可中断重跑；接上时若本机主干已和服务器分叉或曾在单机落过地，会记 `main_conflict` 并说明用 `aigit upstream reset` 接回去。未配 `remote` 且未装客户端钩子时不同步，只在本机；停用客户端运行 `aigit upstream uninstall`（连同 `install` 自动写入的 `remote` 一起撤掉，保留手工配的 `remote`）。
 
-- **git 对象**（版本提交、主干）用 git 自己的推送和拉取传，走 git 的 ssh 设置。
-- **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
+- **git 对象与 ssh 命令**：版本提交与主干用 git 自己的推送和拉取传；控制通道、推拉与 `install` 分叉拉取共用同一套 ssh 取法：配了 `aigit-upstream.ssh` 用它（显式配 `"ssh"` 也覆盖环境），没配时用环境变量 `GIT_SSH_COMMAND`，都没有才用 `ssh`。
+- **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开，推拉与调用共用同一个超时），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
 - **断了就重连**：隔一阵再连，越隔越久，最长一分钟；事件序号只用来标明“从哪开始等新事件”，连上后按两边内核当前快照对账，断线或服务器恢复备份也不漏。
-- **测试时**用 `aigit-upstream.ssh`（照 `GIT_SSH_COMMAND`）换成本地命令，不连真服务器。
+- **测试时**用 `aigit-upstream.ssh` 或 `GIT_SSH_COMMAND` 换成本地命令，不连真服务器。
 
 ## 往上送什么
 

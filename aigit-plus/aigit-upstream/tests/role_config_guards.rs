@@ -358,65 +358,23 @@ fn server_only_rejects_every_fatal_server_conflict_regardless_of_order() {
     assert_eq!(only_err2.code, rpc_err2.code);
 }
 
-#[test]
-fn config_load_and_server_requests_reuse_cached_config_until_files_change() {
-    let w = World::new("cfg-watch-count");
-    assert_eq!(
-        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
-            .code,
-        0
-    );
-    let a = w.machine("alpha");
-    w.sync(&a);
-
-    let git_log = w.root.join("git-config.log");
-    let bin = w.root.join("wrap-git");
-    std::fs::create_dir_all(&bin).unwrap();
-    let real_git = aigit_plugin_kit::platform::on_path("git").unwrap();
-    common::write_exec(
-        bin.join("git"),
-        &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then shift 2; fi\nif [ \"$1\" = \"config\" ]; then printf '%s\\n' \"$*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
-            git_log.display(),
-            real_git.display(),
-        ),
-    );
-    let base_path = w
-        .env
-        .iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
-    let wrapped_path = format!("{}:{base_path}", bin.display());
-
-    // 1. 客户端设了 aigit.landHere = false 时，一次 `aigit upstream status --json` 中 Config::load 只应起 1 次 git config。
-    let st = w
-        .cmd(std::path::Path::new(common::UPSTREAM), &a.repo)
-        .env("PATH", &wrapped_path)
-        .args(["status", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        st.status.success(),
-        "{}",
-        String::from_utf8_lossy(&st.stderr)
-    );
-    let client_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
+fn read_git_config_calls(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log)
         .unwrap_or_default()
         .lines()
         .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
         .map(String::from)
-        .collect();
-    assert_eq!(
-        client_cfg_calls.len(),
-        1,
-        "Config::load 设了 aigit.landHere 时只应起 1 次 git config，不再另起 --type=bool：{client_cfg_calls:?}"
-    );
+        .collect()
+}
 
-    // 2. 服务器连着处理多条 hello / mail / 写请求，配置未变只应读一次；修改 config 后立刻重读并拒绝。
-    let _ = std::fs::write(&git_log, "");
+fn assert_server_reuses_config_until_changed(
+    w: &World,
+    wrapped_path: &str,
+    git_log: &std::path::Path,
+) {
+    let _ = std::fs::write(git_log, "");
     let mut cmd = w.cmd(std::path::Path::new(common::UPSTREAM), &w.server);
-    cmd.env("PATH", &wrapped_path)
+    cmd.env("PATH", wrapped_path)
         .args(["serve", w.server.to_str().unwrap()])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -449,33 +407,81 @@ fn config_load_and_server_requests_reuse_cached_config_until_files_change() {
             json!({"op": "hello", "machine": "m-cfg", "since": null, "site": "h:/cfg", "instance": "i-cfg"}),
         );
         assert_eq!(h["ok"], true, "{h}");
-        let m = rpc(json!({"op": "mail", "machine": "m-cfg"}));
-        assert_eq!(m["ok"], true, "{m}");
-        let ca = rpc(json!({"op": "client_alarms", "machine": "m-cfg", "client_alarms": []}));
-        assert_eq!(ca["ok"], true, "{ca}");
+        assert_eq!(rpc(json!({"op": "mail", "machine": "m-cfg"}))["ok"], true);
+        assert_eq!(
+            rpc(json!({"op": "client_alarms", "machine": "m-cfg", "client_alarms": []}))["ok"],
+            true
+        );
     }
-    let srv_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
-        .map(String::from)
-        .collect();
+    let srv_cfg_calls = read_git_config_calls(git_log);
     assert_eq!(
         srv_cfg_calls.len(),
         1,
         "服务器 12 条请求期间配置未变只应读 1 次 git config：{srv_cfg_calls:?}"
     );
 
-    // 改服务器配置为 aigit.landHere = false，下一条请求立刻重读并拒收。
     w.git(&w.server, &["config", "--local", "aigit.landHere", "false"]);
     let blocked = rpc(json!({"op": "client_alarms", "machine": "m-cfg", "client_alarms": []}));
     assert_eq!(blocked["ok"], false, "{blocked}");
     assert_eq!(blocked["error"], "lands_here_disabled", "{blocked}");
-
     drop(stdin);
     let _ = child.wait();
+}
 
-    // 3. 空闲守护跨越多次每秒热检周期（3.5s），配置未变只应在启动时读 1 次，不再每秒起 git config。
+#[test]
+fn config_load_and_server_requests_reuse_cached_config_until_files_change() {
+    let w = World::new("cfg-watch-count");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    let a = w.machine("alpha");
+    w.sync(&a);
+
+    let git_log = w.root.join("git-config.log");
+    let bin = w.root.join("wrap-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real_git = aigit_plugin_kit::platform::on_path("git").unwrap();
+    common::write_exec(
+        bin.join("git"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then shift 2; fi\nif [ \"$1\" = \"config\" ]; then printf '%s\\n' \"$*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            git_log.display(),
+            real_git.display(),
+        ),
+    );
+    let base_path = w
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let wrapped_path = format!("{}:{base_path}", bin.display());
+
+    // 1. 客户端设了 aigit.landHere = false 时，Config::load 只起 1 次 git config。
+    let st = w
+        .cmd(std::path::Path::new(common::UPSTREAM), &a.repo)
+        .env("PATH", &wrapped_path)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let client_cfg_calls = read_git_config_calls(&git_log);
+    assert_eq!(
+        client_cfg_calls.len(),
+        1,
+        "Config::load 设了 aigit.landHere 时只应起 1 次 git config：{client_cfg_calls:?}"
+    );
+
+    // 2. 服务器多条请求配置未变只读一次；改配置后立刻重读并拒收。
+    assert_server_reuses_config_until_changed(&w, &wrapped_path, &git_log);
+
+    // 3. 空闲守护跨越 3.5 秒，配置未变不再每秒重读。
     w.git(
         &w.server,
         &["config", "--local", "--unset-all", "aigit.landHere"],
@@ -500,12 +506,7 @@ fn config_load_and_server_requests_reuse_cached_config_until_files_change() {
     std::thread::sleep(std::time::Duration::from_millis(3500));
     let _ = daemon.kill();
     let _ = daemon.wait();
-    let daemon_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
-        .map(String::from)
-        .collect();
+    let daemon_cfg_calls = read_git_config_calls(&git_log);
     assert!(
         daemon_cfg_calls.len() <= 2,
         "空闲守护跨越 3.5 秒不得每秒重读配置（客户端+服务端各最多 1 次）：{daemon_cfg_calls:?}"
