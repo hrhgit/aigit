@@ -1,9 +1,84 @@
 //! 排队请求与 `pre-land` 相关的过渡兼容分支（均由 `crate::compat` 统一导出）。
 
 use crate::Result;
+use crate::db::{has_column, has_table, write_tx};
 use crate::link::Link;
 use aigit_plugin_kit::git::Git;
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{Value, json};
+
+/// `state.db:meta` 标记键：已把旧版未先在服务器了结就写下的 `denials` 行清理/迁回 `want_cancel`。
+pub const DENIALS_FENCED_META_KEY: &str = "denials_fenced";
+
+/// 把尚未在目标服务器上了结的 `denials` 复原：
+/// `canceled` 变回 `want_cancel`（用户要取消的意思不能丢），`rejected` 删掉（下轮重新判定并在服务器上撤回）。
+/// 换服务器（`server_changed`）与旧版升级迁移共用这一个函数。
+pub(crate) fn reset_denials_in_tx(tx: &Transaction<'_>) -> Result<()> {
+    if has_table(tx, "denials")? {
+        if has_column(tx, "denials", "kind")? {
+            tx.execute(
+                "INSERT OR IGNORE INTO want_cancel(request_id)
+                 SELECT request_id FROM denials WHERE kind = 'canceled'",
+                [],
+            )?;
+        }
+        tx.execute("DELETE FROM denials", [])?;
+    }
+    Ok(())
+}
+
+/// 过渡兼容（删除条件：所有机器都升到这一版以后、确认不再有旧版本未先在服务器了结就写下的
+/// `denials` 行时删除；2027-03-01 后可复核删除）。
+///
+/// 升级后首次打开旧 `state.db` 时按换服务器同一规则处理一次已有 `denials` 行，
+/// 并在同一事务里写下 `meta[denials_fenced] = '1'`，之后不再重复清理。
+pub fn migrate_unverified_denials(db: &Connection) -> Result<()> {
+    let done = db
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [DENIALS_FENCED_META_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if done.as_deref() == Some("1") {
+        return Ok(());
+    }
+    let tx = write_tx(db)?;
+    let done = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [DENIALS_FENCED_META_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if done.as_deref() != Some("1") {
+        reset_denials_in_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [DENIALS_FENCED_META_KEY],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// 过渡兼容（删除条件同 [`migrate_unverified_denials`]）：只读打开未迁移 `state.db` 时探测是否已完成迁标。
+pub fn denials_are_fenced(db: &Connection) -> bool {
+    if !has_table(db, "meta").unwrap_or(false) {
+        return false;
+    }
+    db.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        [DENIALS_FENCED_META_KEY],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .as_deref()
+        == Some("1")
+}
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不向 `pre-land` 标准输入传 `machine` 的旧内核时删除）。
 /// 输入缺少 `machine` 时回退起一条只读 `aigit request {"op":"main"}` 读本机机器号。
@@ -106,8 +181,8 @@ pub(crate) fn ensure_live_for_landed(
 /// 留在服务器队列里时删除）。
 ///
 /// 按现行请求号发起 `cancel {if_request}` 发现从未排过队（`queued: false`）后，
-/// 再按旧请求号查服务器是否留有旧格式条目；找到则照旧条件取消。
-pub(crate) fn cancel_legacy_request_if_present(
+/// 照同一规则直接按旧请求号发 `cancel {if_request: <旧请求号>}`，保证旧号同样被服务器记进 `withdrawn_requests`。
+pub(crate) fn cancel_legacy_request(
     link: &mut dyn Link,
     machine_id: &str,
     ask: &crate::up::LocalAsk,
@@ -116,10 +191,7 @@ pub(crate) fn cancel_legacy_request_if_present(
     if old_rid == ask.request_id(machine_id) {
         return Ok(None);
     }
-    let Some(srv_e) = crate::up::id::query_entry_by_rid(link, &old_rid)? else {
-        return Ok(None);
-    };
-    let res = crate::up::outcome::cancel_on_server(link, &old_rid, &srv_e)?;
+    let res = crate::up::outcome::cancel_rid_on_server(link, &old_rid)?;
     Ok(Some(res))
 }
 

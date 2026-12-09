@@ -173,12 +173,6 @@ pub fn cancel_late_alarm_key(rid: &str) -> String {
     format!("cancel_late:{rid}")
 }
 
-/// 从 `cancel_late:<rid>` 的 `<rid>` 解析普通落地请求的 `(本机条目号, 版本提交号)`。
-pub fn parse_land_request_id(rid: &str) -> Option<(i64, &str)> {
-    let p = parse_request_id(rid)?;
-    (p.kind == ReqKind::Land).then_some((p.entry, p.target))
-}
-
 /// 从请求号推断种类（仅用于服务器队列条目缺失时的文案归类）。
 pub fn kind_from_request_id(rid: &str) -> ReqKind {
     parse_request_id(rid).map_or(ReqKind::Land, |p| p.kind)

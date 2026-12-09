@@ -225,7 +225,7 @@ impl Machine {
             &mut report,
         )?;
         up::reconcile_requests(self, link, &id, &local_queue, &mut report)?;
-        crate::dismiss::clear_reverted_cancel_late(self)?;
+        crate::dismiss::clear_reverted_cancel_late(self, link)?;
         if report.main_moved {
             local_open = crate::batch::local_open(self)?;
         }

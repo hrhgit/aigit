@@ -171,7 +171,10 @@ fn info_and_legacy_empty_hello_return_facts_without_session_or_event_watch() {
     let h = c2
         .rpc(json!({"op": "hello", "machine": "m-real", "since": Value::Null, "site": "h:/real"}));
     assert_info_facts(&h);
-    assert_eq!(h["session"], json!(1), "{h}");
+    assert!(
+        h["session"].as_str().is_some_and(|s| !s.is_empty()),
+        "正常 hello 应返回非空随机会话号：{h}"
+    );
     c2.close();
 }
 

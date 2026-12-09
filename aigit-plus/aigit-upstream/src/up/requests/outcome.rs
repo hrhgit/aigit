@@ -128,49 +128,19 @@ pub enum CancelResult {
     Pending { server_entry: i64, reason: String },
 }
 
-/// 对服务器上已查到的条目执行一次条件取消（带 `if_request`，不带随机 `request_id`）。
-pub(crate) fn cancel_on_server(
-    link: &mut dyn Link,
-    matched_rid: &str,
-    entry_json: &Value,
-) -> Result<CancelResult> {
-    let outcome = ServerEntryOutcome::from_entry(entry_json);
-    let server_entry = match outcome {
-        ServerEntryOutcome::CanceledOrWithdrawn { .. }
-        | ServerEntryOutcome::Noop { .. }
-        | ServerEntryOutcome::ContentDenied { .. }
-        | ServerEntryOutcome::Transient { .. } => return Ok(CancelResult::Canceled),
-        ServerEntryOutcome::Landed { server_entry, .. } => {
-            return Ok(CancelResult::TooLate {
-                server_entry,
-                state: "landed".into(),
-                entry: entry_json.clone(),
-            });
-        }
-        ServerEntryOutcome::InLine {
-            server_entry,
-            state,
-        } if state == "landing" => {
-            return Ok(CancelResult::TooLate {
-                server_entry,
-                state,
-                entry: entry_json.clone(),
-            });
-        }
-        ServerEntryOutcome::InLine { server_entry, .. } => server_entry,
-    };
-
+/// 按请求号向服务器发起条件取消（只带 `if_request`、不带 `entry`）：
+/// 无论该请求是否排过队，服务器内核都会永久记下撤回，或返回其已落地/已结束/拒绝结果。
+pub(crate) fn cancel_rid_on_server(link: &mut dyn Link, rid: &str) -> Result<CancelResult> {
     let said = link.call(json!({
         "op": "cancel",
-        "entry": server_entry,
-        "if_request": matched_rid,
+        "if_request": rid,
     }))?;
-    interpret_cancel_reply(&said, server_entry).map(|(res, _)| res)
+    interpret_cancel_reply(&said, 0).map(|(res, _)| res)
 }
 
 /// 按本机请求的确定请求号向服务器直接发 `op:"cancel"`（只带 `if_request`、不带 `entry`）：
 /// 无论该请求是否已排到，服务器内核都会永久记下撤回；若从未按新号排过（`queued: false`），
-/// 再经 `compat` 核查旧格式请求号。
+/// 再经 `compat` 同法对旧格式请求号发 `cancel {if_request}`。
 pub(crate) fn cancel_ask_on_server(
     link: &mut dyn Link,
     machine_id: &str,
@@ -183,9 +153,7 @@ pub(crate) fn cancel_ask_on_server(
     }))?;
     let (res, was_queued) = interpret_cancel_reply(&said, 0)?;
     if res == CancelResult::Canceled && !was_queued {
-        if let Some(legacy_res) =
-            crate::compat::cancel_legacy_request_if_present(link, machine_id, ask)?
-        {
+        if let Some(legacy_res) = crate::compat::cancel_legacy_request(link, machine_id, ask)? {
             return Ok(legacy_res);
         }
         return Ok(CancelResult::Canceled);
@@ -236,21 +204,21 @@ fn interpret_cancel_reply(said: &Value, fallback_entry: i64) -> Result<(CancelRe
     }
 }
 
-/// 同步取消（`pre_land_cancel`）把 [`CancelResult`] 映射成钩子回答（唯一映射点）。
-pub(crate) fn cancel_hook_decision(kind: ReqKind, res: &CancelResult) -> Decision {
+/// 同步取消（`pre_land_cancel`）把 [`RetireOutcome`] 映射成钩子回答（唯一映射点）。
+pub(crate) fn retire_hook_decision(kind: ReqKind, res: &super::RetireOutcome) -> Decision {
     match res {
-        CancelResult::Canceled => Decision::Allow,
-        CancelResult::TooLate { server_entry, .. } => {
+        super::RetireOutcome::Retired => Decision::Allow,
+        super::RetireOutcome::TooLate { server_entry, .. } => {
             Decision::Deny(late_cancel_text(kind, Some(*server_entry)))
         }
-        CancelResult::Refused { reason, infra, .. } => {
+        super::RetireOutcome::Refused { reason, infra, .. } => {
             if *infra {
                 Decision::InfraDeny(reason.clone())
             } else {
                 Decision::Deny(reason.clone())
             }
         }
-        CancelResult::Pending { reason, .. } => Decision::pending(reason.clone()),
+        super::RetireOutcome::Pending { reason } => Decision::pending(reason.clone()),
     }
 }
 

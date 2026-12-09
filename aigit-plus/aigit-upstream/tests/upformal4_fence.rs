@@ -246,7 +246,11 @@ fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
         "instance": "alpha-inst",
     }));
     assert_eq!(h1["ok"], true, "{h1}");
-    let ep1 = h1["session"].as_i64().unwrap();
+    let s1 = h1["session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap()
+        .to_string();
 
     // 线程 1：serve1 发写操作 enqueue，进入门控后持续拿着 alpha 的写锁。
     let t_write = std::thread::spawn(move || {
@@ -306,10 +310,11 @@ fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
     );
     assert_eq!(enq_ans["ok"], true, "{enq_ans}");
     assert_eq!(h2_ans["ok"], true, "{h2_ans}");
-    assert!(
-        h2_ans["session"].as_i64().unwrap() > ep1,
-        "hello2 应推进会话代数：ep1={ep1} h2={h2_ans}"
-    );
+    let s2 = h2_ans["session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap();
+    assert_ne!(s2, s1, "hello2 应生成新随机会话号：s1={s1} h2={h2_ans}");
 }
 
 fn assert_cloned_session_alarm_clear_rejected(

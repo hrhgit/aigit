@@ -3,10 +3,13 @@
 mod requests;
 mod wire;
 
-pub(crate) use requests::{
-    cancel_legacy_request_if_present, ensure_live_for_landed, read_machine_id_in_hook,
+pub use requests::{
+    DENIALS_FENCED_META_KEY, denials_are_fenced, legacy_request_id, migrate_unverified_denials,
+    parse_legacy_cancel_late_alarm, parse_legacy_request_id,
 };
-pub use requests::{legacy_request_id, parse_legacy_cancel_late_alarm, parse_legacy_request_id};
+pub(crate) use requests::{
+    cancel_legacy_request, ensure_live_for_landed, read_machine_id_in_hook, reset_denials_in_tx,
+};
 pub use wire::{
     allow_legacy_empty_session_instance, attach_legacy_local_main_on_client_alarms,
     attach_legacy_local_main_on_hello, is_legacy_empty_machine_hello, probe_server_legacy_hello,
@@ -80,12 +83,16 @@ pub fn batch_server_open_fallback(link: &mut dyn Link) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有缺少 `machines.has_daemon` 或 `sessions.instance_id`
-/// 列的旧 `server.db` 时删除）。
+/// 过渡兼容（删除条件：所有服务器都升到这一版以后、确认不再有缺少 `machines.has_daemon`、
+/// `sessions.instance_id` 或仍用旧计数器列 `sessions.epoch` 的 `server.db` 时删除；2027-03-01 后复核）。
+///
+/// 升级 `sessions` 时用随机 `session_id` 替换旧计数器列，既有行的 `session_id` 置空，
+/// 让旧连接一律算过期重连，同时保留 `instance_id`。
 pub fn migrate_server_db(db: &Connection) -> Result<()> {
     let need_daemon = !has_column(db, "machines", "has_daemon")?;
     let need_inst = !has_column(db, "sessions", "instance_id")?;
-    if !need_daemon && !need_inst {
+    let need_session_id = !has_column(db, "sessions", "session_id")?;
+    if !need_daemon && !need_inst && !need_session_id {
         return Ok(());
     }
     let tx = write_tx(db)?;
@@ -95,7 +102,24 @@ pub fn migrate_server_db(db: &Connection) -> Result<()> {
             [],
         )?;
     }
-    if need_inst && !has_column(&tx, "sessions", "instance_id")? {
+    if need_session_id && !has_column(&tx, "sessions", "session_id")? {
+        let copy_inst = if has_column(&tx, "sessions", "instance_id")? {
+            "instance_id"
+        } else {
+            "''"
+        };
+        tx.execute_batch(&format!(
+            "CREATE TABLE sessions_new(
+                 machine_id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 instance_id TEXT NOT NULL DEFAULT ''
+             );
+             INSERT INTO sessions_new(machine_id, session_id, instance_id)
+                 SELECT machine_id, '', {copy_inst} FROM sessions;
+             DROP TABLE sessions;
+             ALTER TABLE sessions_new RENAME TO sessions;"
+        ))?;
+    } else if need_inst && !has_column(&tx, "sessions", "instance_id")? {
         tx.execute(
             "ALTER TABLE sessions ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
             [],

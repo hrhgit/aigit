@@ -1,4 +1,4 @@
-//! 单一连接会话状态、会话代数核对与并发双会话锁。
+//! 单一连接会话状态、随机滞留会话号核对与并发双会话锁。
 //!
 //! 一条连接只维护一份 [`ConnSession`]（供 `server` 与 `serve` 后台事件/信箱监听线程共用），
 //! `serve` 不再另维护外层 `Session` 或反解析回答 JSON。
@@ -20,7 +20,7 @@ const SESSION_LOCK_MAX_STEP: Duration = Duration::from_millis(30);
 #[derive(Debug, Default)]
 pub struct ConnSession {
     pub machine: String,
-    pub epoch: Option<i64>,
+    pub session_id: Option<String>,
     /// 本连接持有的机器会话独占锁（`<data_dir>/upstream/sessions/<machine>.lock`），
     /// 随连接断开自动释放，用于抓住同主机名、同路径拷贝同时开着两个会话的情形。
     session_lock: Option<FileLock>,
@@ -33,11 +33,11 @@ pub struct ConnSession {
 }
 
 impl Clone for ConnSession {
-    /// 克隆只读会话快照（仅复制 `machine`/`epoch`，不转移连接锁），供模拟测试重放迟到写。
+    /// 克隆只读会话快照（仅复制 `machine`/`session_id`，不转移连接锁），供模拟测试重放迟到写。
     fn clone(&self) -> Self {
         Self {
             machine: self.machine.clone(),
-            epoch: self.epoch,
+            session_id: self.session_id.clone(),
             session_lock: None,
             mail_box: self.mail_box.clone(),
             since: self.since,
@@ -49,10 +49,10 @@ impl Clone for ConnSession {
 impl ConnSession {
     /// 本连接是否已通过 `hello` 建立了有效会话。
     pub fn has_session(&self) -> bool {
-        self.epoch.is_some() && !self.machine.is_empty()
+        self.session_id.as_deref().is_some_and(|s| !s.is_empty()) && !self.machine.is_empty()
     }
 
-    /// 断开连接时释放会话排他锁，保留 `(machine, epoch)` 供模拟测试投递晚到包。
+    /// 断开连接时释放会话排他锁，保留 `(machine, session_id)` 供模拟测试投递晚到包。
     pub fn disconnect(&mut self) {
         self.session_lock = None;
     }
@@ -63,7 +63,7 @@ impl ConnSession {
     pub(super) fn on_hello(
         &mut self,
         machine: &str,
-        epoch: i64,
+        session_id: String,
         new_lock: Option<FileLock>,
         mail_box: Option<String>,
         req_since: Option<i64>,
@@ -80,7 +80,7 @@ impl ConnSession {
             self.told_mail.clear();
         }
         self.machine = machine.to_string();
-        self.epoch = Some(epoch);
+        self.session_id = Some(session_id);
         self.mail_box = mail_box;
         let asked_since = req_since.or(last_event).unwrap_or(0);
         let server_rewound = self
@@ -147,9 +147,13 @@ pub(super) fn write_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
 }
 
 impl Server {
-    /// 核对当前连接的会话代数：当且仅当 `epoch == cur` 才有效，其余（缺失、小于或重建后大于）一律拒绝。
+    /// 核对当前连接的随机会话号：当且仅当非空且等于 `server.db` 登记值才有效，
+    /// 缺失、过期、`server.db` 丢失重建或 `machine forget` 后重连一律拒绝（Lean 第 25 条）。
     pub(super) fn check_session(&self, conn: &ConnSession) -> Result<Option<Value>> {
-        let (Some(epoch), false) = (conn.epoch, conn.machine.is_empty()) else {
+        let (Some(session_id), false) = (
+            conn.session_id.as_deref().filter(|s| !s.is_empty()),
+            conn.machine.is_empty(),
+        ) else {
             return Ok(Some(fail(
                 "stale_session",
                 "请求缺少有效会话（请先发 hello 建立会话）",
@@ -162,13 +166,17 @@ impl Server {
             )));
         };
         match st.current_session(&conn.machine)? {
-            Some(cur) if epoch == cur => Ok(None),
+            Some(cur) if session_id == cur => Ok(None),
             Some(cur) => {
                 let mut v = fail(
                     "stale_session",
-                    format!("会话已过期（当前代数 {cur}，收到 {epoch}），旧连接的请求已拒绝"),
+                    format!(
+                        "会话已过期（当前会话 {}，收到 {}），旧连接的请求已拒绝",
+                        aigit_plugin_kit::short_id(&cur),
+                        aigit_plugin_kit::short_id(session_id),
+                    ),
                 );
-                v["data"] = json!({"session": epoch, "current": cur, "machine": conn.machine});
+                v["data"] = json!({"session": session_id, "current": cur, "machine": conn.machine});
                 Ok(Some(v))
             }
             None => Ok(Some(fail(
@@ -325,7 +333,7 @@ mod tests {
         let mut conn = ConnSession::default();
         assert!(!conn.has_session());
 
-        conn.on_hello("m1", 3, None, Some("b1".into()), None, Some(42));
+        conn.on_hello("m1", "s3".into(), None, Some("b1".into()), None, Some(42));
         assert!(conn.has_session());
         assert_eq!(conn.machine, "m1");
         assert_eq!(conn.since, Some(42));
@@ -335,7 +343,14 @@ mod tests {
         // 模拟 watch_events 推进游标到 50，再同机同信箱 hello 带旧 since=45：
         // since 不得回拨，told_mail 不得清空。
         conn.since = Some(50);
-        conn.on_hello("m1", 4, None, Some("b1".into()), Some(45), Some(50));
+        conn.on_hello(
+            "m1",
+            "s4".into(),
+            None,
+            Some("b1".into()),
+            Some(45),
+            Some(50),
+        );
         assert_eq!(conn.since, Some(50), "hello 旧 since 不得把游标拨回去");
         assert!(
             conn.told_mail.contains(&7),
@@ -348,11 +363,18 @@ mod tests {
         // 换信箱时清 told_mail。
         conn.note_mail_taken(9);
         assert!(conn.told_mail.contains(&9));
-        conn.on_hello("m1", 5, None, Some("b2".into()), Some(50), Some(50));
+        conn.on_hello(
+            "m1",
+            "s5".into(),
+            None,
+            Some("b2".into()),
+            Some(50),
+            Some(50),
+        );
         assert!(conn.told_mail.is_empty());
 
         // 服务器事件号倒退时重设 since。
-        conn.on_hello("m1", 6, None, Some("b2".into()), Some(3), Some(5));
+        conn.on_hello("m1", "s6".into(), None, Some("b2".into()), Some(3), Some(5));
         assert_eq!(conn.since, Some(3));
     }
 }

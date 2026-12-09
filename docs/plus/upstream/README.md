@@ -33,13 +33,9 @@
 
 **落地与撤回请求。** `aigit upstream install` 给本机中心设上 `aigit.landHere false`（内核从根本上不自己推进主干，见 `gaps.md` 第 7 条），并把 `aigit-upstream` 登记在本机的 `aigit.preLand`、`aigit.onEvent` 与 `aigit.status`；普通落地、单次撤回（`revert`）和退回主干（`revert --to`，带着本机看到的主干 `upto`）走同一套排队对账，客户端不另存请求状态表（`state.db` 只留极小的 `want_cancel` 与 `denials` 交接表）：
 
-1. **`pre-land` 钩子**：两个阶段直接从内核输入拿中心机器号 `machine`（旧内核未传时在 `compat` 回退读 `op:"main"`，两阶段读失败一律答环境故障 `deny` 带 `infra: true`）。`stage: "land"` 全程只读不写库、不连网——查 `denials` 里有内容拒绝原因就直接答拒绝，否则回答“还要等”带 `auto: true` 与 `ask_cancel: true`（`aigit land` 退出 0 并说明交给 `aigit-upstream` 自动收尾，`aigit queue wait` 等远端收尾）。本机 `queue cancel`、`close` 或原位换版本时，内核以 `stage: "cancel"` 先问：先只读查 `denials`（已内容拒绝或服务器已取消直接放行，不碰锁、不连网）；否则只对连不上/超时（`offline`）记录 `want_cancel` 并答 `cancel_pending` 等重连收尾；其它错误（如换服务器 `server_changed`、同号冲突 `duplicate_machine`、协议错或本机中心不可用）一律按环境故障拒绝（`deny` 带 `infra: true`），不放行也不谎报断网；连上后直接发 `op:"cancel"(if_request)`（一个请求号被取消就是最终的，还没排到也会被内核永久记下撤回，之后再到一律以 `withdrawn` 拒收）——单方撤回后若同条还有别机在排，条留着继续落地，所有请求方都撤回才真的取消该条，两种结果都放行本机取消；服务器已经在落或已落则答 `cancel_refused` 拒绝。
-2. **每轮对账与定死请求号**：请求号由“机器号、本机条目号、种类、版本或目标”定死为 `up/<机器>/<号>/<种类>/<目标>`（兼容旧格式 `up/<机器>/<号>/<版本>` / `up/rev/…` / `up/rb/…` 解析集中在 `compat` 至 2027-03-01），同一件事永远同一个号，内核 `asked` 表永久记住，重发不会排两次。列服务器在排请求只有一处：单次 `op:"queue"` 带 `request_prefix: "up/"`，回来按请求号解析出机器再过滤（客户端按本机过滤，`aigit upstream status` 不过滤、按机器分组并标出已注销机器的在排条目）。每轮同步对比本机活跃队列（`queue(all=false)`）与服务器本机在排列表及 `op:"entry"`，缺的且本机 `denials` 里没有记录的才送（`enqueue`/`revert` 带 `who`），本机已不存在或记有 `want_cancel` 的就带 `if_request` 取消，原位换版自然先撤旧号再发新号。
-3. **统一收尾映射**（只写一处）：
-   - 落了：内核 `enqueue`/`revert` 与迟到 `cancel` 回答都带完整条目字段与 `live`（旧内核缺 `live` 时在 `compat` 补查一次 `op:"entry"`，不再默认 `live = true`）。先跟上服务器主干；若本机条仍停在 `waiting`，看条目回答的 `live`——`live == false`（已被撤回或退回）记 `denials` 并 `op:"retry"` 明确拒收；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 说明 `aigit upstream reset` 解法。
-   - `noop`：先跟上主干再 `op:"retry"`，自然结成 `noop`。
-   - `canceled` 或 `withdrawn`：核对本机版本未变后先在 `state.db:denials` 记一条“服务器已取消”，再经本机长连接发 `op:"cancel"`（由 `pre-land` 见 `denials` 直接放行，不再靠环境变量另起进程）结成 `canceled`；若本机已取消但服务器已经在落或已落，统一记 `cancel_late:<请求号>` 警报并直接拿迟到 `cancel` 回答里的完整条目收尾。
-   - 内容拒绝（hook 拒绝、冲突、`main_moved` 等）：写 `denials` 并 `op:"retry"` 让本机拒收；服务器环境故障（`detail.infra`）、`busy`、`stale_session` 或断流一律留待下轮重试，不变成客户端拒绝。
+1. **`pre-land` 钩子**：`denials` 记的是“服务器已经了结，本机照这个收尾”（规则细节见 `gaps.md` 第 4 条）。`stage: "land"` 全程只读不写库、不连网——查 `denials` 有拒绝原因答拒绝、已取消答等待本机收尾，否则答“还要等”带 `auto: true` 与 `ask_cancel: true`；`stage: "cancel"` 先只读查 `denials`（命中即放行），未命中则按 `pass.lock -> state.db -> RPC` 锁序只开一条读写连接、经统一作废入口先向服务器发 `op:"cancel"(if_request)` 了结，仅断网/超时记 `want_cancel` 答 `cancel_pending`，其余错误答环境故障 `deny` 带 `infra: true`。
+2. **每轮对账与统一作废**：请求号定死为 `up/<机器>/<号>/<种类>/<目标>`（旧格式兼容集中在 `compat` 至 2027-03-01）；列服务器在排请求只有一处 `op:"queue"(request_prefix: "up/")`。本机作废一个请求号（取消、拒绝、清 `want_cancel`）之前一律经唯一入口先向服务器发 `cancel {if_request}`，服务器确认撤回或结束（未落地）后才在一笔事务里清 `want_cancel`、写 `denials` 再收尾本机（`gaps.md` 第 4–5 条）。
+3. **统一收尾映射**（只写一处）：已落地先跟主干再按条目 `live` 收尾；`noop`/`canceled`/`withdrawn`/`replaced`/内容拒绝均经统一作废入口写 `denials` 后发本机 `cancel` 或 `retry` 收尾；服务器环境故障（`detail.infra`）、`busy`、`stale_session` 或断流留待下轮重试，不变成客户端拒绝。
 
 服务器的结果由那条常连的 ssh 推下来，本机服务收到就处理。
 
@@ -121,6 +117,7 @@
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
 - 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：客户端按原因记 `rewound` 或 `main_conflict` 警报（服务器汇总为 `apart:<机器>` 与 `client_apart:<机器>`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
 - 断网时取消请求拿不到服务器即时答复，内核留在 `cancel_pending` 等重连后由同步收尾；若断网期间服务器已在落或已落，仍以服务器结果为准并记 `cancel_late:<请求号>` 警报（`gaps.md` 第 4 条）。
+- 卸载（`aigit upstream uninstall`）、原地切换角色或去掉 `aigit-upstream.remote` 时不会自动取消服务器上还在排的请求：服务器侧 `aigit upstream status` 能看到这些条目，需要由人在服务器上取消（`gaps.md` 第 4 条）。
 
 ## 术语表
 

@@ -3,7 +3,7 @@
 //! 排队请求、版本与关闭态均以两边内核为准，不再另建影子状态表；这里只记：
 //! - `meta`：机器号、服务器身份、事件等待书签、合并规则指纹与最近同步时间；
 //! - `want_cancel`：断网或抢锁失败时暂存的取消意图（本机内核对 `cancel_pending` 不另记状态）；
-//! - `denials`：本轮对账从服务器收到的拒绝原因，供下一次 `pre-land(stage="land")` 交给本机内核；
+//! - `denials`：服务器已经了结（撤回、取消或结束）后写下的交接记录，本机照它收尾；
 //! - `mail`：待回报给服务器的信箱状态；
 //! - `alarms`：客户端警报。
 
@@ -39,20 +39,21 @@ impl DivergenceKind {
     }
 }
 
-/// `state.db:denials` 记录的拒绝种类。
+/// `state.db:denials` 记录的“服务器已经了结，本机照这个收尾”结果。
+/// 写进本表前必须先经服务器确认撤回或结束（见 `up::requests::retire_request`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Denial {
-    /// 服务器因内容原因拒绝（冲突、hook 拒绝、版本过旧、已退回等）；本机应经 `retry` 结成 `rejected`。
+    /// 服务器已了结（撤回或因内容拒绝/无改动等结束），本机应经 `retry` 结成 `rejected`。
     Rejected(String),
-    /// 服务器已确认取消或撤回，不再要这个请求；本机应经 `cancel` 结成 `canceled`。
+    /// 服务器已确认取消或撤回，本机应经 `cancel` 结成 `canceled`。
     Canceled,
 }
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- 断网或抢锁失败时暂存的取消意图（按确定请求号记）；联网对账完成后删除。
+-- 断网或抢锁失败时暂存的取消意图（按确定请求号记）；服务器了结后与写 denials 在同一笔事务里删除。
 CREATE TABLE IF NOT EXISTS want_cancel(request_id TEXT PRIMARY KEY);
--- 本轮对账从服务器收到的拒绝或取消确认，供本机重问 pre-land 读取；条目离开活跃队列后清理。
+-- 服务器已经了结（撤回/取消/拒绝）的交接记录，本机 pre-land 与阶段 B 照此收尾；条目离开活跃队列后清理。
 CREATE TABLE IF NOT EXISTS denials(request_id TEXT PRIMARY KEY, reason TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'rejected');
 -- 待报给服务器的信箱状态：发 mail_take 前落盘的口令（new）、正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
@@ -67,6 +68,7 @@ pub struct State {
     pub db: Connection,
     pub(super) mail_compat: LocalMailReadCompat,
     denials_has_kind: bool,
+    denials_fenced: bool,
 }
 
 impl State {
@@ -74,12 +76,14 @@ impl State {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         crate::compat::migrate_state_mail_table(&db)?;
         crate::compat::migrate_state_denials_table(&db)?;
+        crate::compat::migrate_unverified_denials(&db)?;
         crate::compat::drop_legacy_state_tables(&db)?;
         crate::compat::migrate_state_alarms(&db)?;
         Ok(Self {
             db,
             mail_compat: LocalMailReadCompat::CURRENT,
             denials_has_kind: true,
+            denials_fenced: true,
         })
     }
 
@@ -90,10 +94,12 @@ impl State {
         };
         let mail_compat = LocalMailReadCompat::probe(&db);
         let denials_has_kind = crate::compat::denials_has_kind(&db);
+        let denials_fenced = crate::compat::denials_are_fenced(&db);
         Ok(Some(Self {
             db,
             mail_compat,
             denials_has_kind,
+            denials_fenced,
         }))
     }
 
@@ -136,18 +142,36 @@ impl State {
     }
 
     pub fn has_want_cancel(&self, request_id: &str) -> Result<bool> {
-        if !has_table(&self.db, "want_cancel")? {
-            return Ok(false);
+        if has_table(&self.db, "want_cancel")?
+            && self
+                .db
+                .query_row(
+                    "SELECT 1 FROM want_cancel WHERE request_id=?1",
+                    [request_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+        {
+            return Ok(true);
         }
-        Ok(self
-            .db
-            .query_row(
-                "SELECT 1 FROM want_cancel WHERE request_id=?1",
-                [request_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
+        // 只读打开尚未运行升级迁移的旧库时，旧 `denials(kind='canceled')` 按待确认取消处理。
+        if !self.denials_fenced
+            && self.denials_has_kind
+            && has_table(&self.db, "denials")?
+            && self
+                .db
+                .query_row(
+                    "SELECT 1 FROM denials WHERE request_id=?1 AND kind='canceled'",
+                    [request_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn clear_want_cancel(&self, request_id: &str) -> Result<()> {
@@ -166,6 +190,43 @@ impl State {
             .prepare("SELECT request_id FROM want_cancel ORDER BY request_id")?;
         let rows = stmt.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 服务器已经了结该请求号后，在一笔写事务里删掉 `want_cancel`（含可选旧格式请求号）
+    /// 并写入 `denials`（有本机条目时）。消除“清了 `want_cancel`、尚未写 `denials` 时崩溃”的窗口（Lean 第 26 条）。
+    pub fn record_settled(
+        &self,
+        request_id: &str,
+        legacy_request_id: Option<&str>,
+        denial: Option<&Denial>,
+    ) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute("DELETE FROM want_cancel WHERE request_id=?1", [request_id])?;
+        if let Some(old_rid) = legacy_request_id
+            && old_rid != request_id
+        {
+            tx.execute("DELETE FROM want_cancel WHERE request_id=?1", [old_rid])?;
+        }
+        if let Some(denial) = denial {
+            match denial {
+                Denial::Rejected(reason) => {
+                    tx.execute(
+                        "INSERT INTO denials(request_id, reason, kind) VALUES(?1, ?2, 'rejected')
+                         ON CONFLICT(request_id) DO UPDATE SET reason=excluded.reason, kind='rejected'",
+                        params![request_id, reason],
+                    )?;
+                }
+                Denial::Canceled => {
+                    tx.execute(
+                        "INSERT INTO denials(request_id, reason, kind) VALUES(?1, '', 'canceled')
+                         ON CONFLICT(request_id) DO UPDATE SET reason='', kind='canceled'",
+                        [request_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 记下服务器对某条排队请求的内容拒绝原因，供本机重问 `pre-land(stage="land")` 读取。
@@ -193,7 +254,7 @@ impl State {
     }
 
     pub fn denial(&self, request_id: &str) -> Result<Option<Denial>> {
-        if !has_table(&self.db, "denials")? {
+        if !self.denials_fenced || !has_table(&self.db, "denials")? {
             return Ok(None);
         }
         if self.denials_has_kind {
@@ -224,7 +285,7 @@ impl State {
         Ok(reason.map(Denial::Rejected))
     }
 
-    /// 唯一判定“这个本机排队请求是否已被服务器拒收或取消”的函数：
+    /// 唯一判定“这个本机排队请求是否已由服务器了结（拒绝或取消）”的函数：
     /// 阶段 B、`pre-land(land)`、取消（`pre_land_cancel`）与 `status` 共用。
     pub fn denial_for(
         &self,
@@ -232,13 +293,6 @@ impl State {
         ask: &crate::up::LocalAsk,
     ) -> Result<Option<Denial>> {
         self.denial(&ask.request_id(machine_id))
-    }
-
-    pub fn clear_denial(&self, request_id: &str) -> Result<()> {
-        let tx = self.write_tx()?;
-        tx.execute("DELETE FROM denials WHERE request_id=?1", [request_id])?;
-        tx.commit()?;
-        Ok(())
     }
 
     /// 清理已经离开本机活跃队列的临时 `denials` 交接行。
@@ -264,24 +318,29 @@ impl State {
         Ok(())
     }
 
-    /// 统一作废按服务器（或本机旧中心）记下的缓存，避免身份变化后混用旧状态。
+    /// 统一作废按服务器（或本机旧中心）记下的缓存，避免身份变化后混用旧状态：
+    /// - 换机器号（`clear_local_seq == true`）：请求号整体更换，直接清空 `denials` 与 `want_cancel`；
+    /// - 换服务器（`clear_local_seq == false`）：旧服务器上了结的不算数，把 `canceled` 变回 `want_cancel`、
+    ///   删掉 `rejected`（下轮在新服务器上重新判定并了结）。
     pub fn invalidate_caches(
         &self,
         clear_local_seq: bool,
         keep_mail_box: Option<&str>,
     ) -> Result<()> {
         let tx = self.write_tx()?;
+        if clear_local_seq {
+            tx.execute("DELETE FROM denials", [])?;
+            tx.execute("DELETE FROM want_cancel", [])?;
+            tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
+        } else {
+            crate::compat::reset_denials_in_tx(&tx)?;
+        }
         tx.execute_batch(
-            "DELETE FROM denials;
-             DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
+            "DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
              DELETE FROM alarms WHERE kind = 'merge_rules_mismatch' OR kind LIKE 'server_closed:%';",
         )?;
         for kind in DivergenceKind::ALL {
             tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind.as_str()])?;
-        }
-        if clear_local_seq {
-            tx.execute("DELETE FROM want_cancel", [])?;
-            tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
         }
         match keep_mail_box {
             Some(box_id) if !box_id.is_empty() => {

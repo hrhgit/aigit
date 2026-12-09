@@ -210,6 +210,7 @@ fn client_alarms_and_server_apart_coexist_and_clear_with_unpushed_local_commit()
 fn rebuilt_server_db_rejects_higher_epoch_old_connection_as_stale_session() {
     let w = World::new("wire-sess-rebuilt-db");
     let mut c1 = ServeProc::spawn(&w, &[]);
+    let mut prev_sessions = std::collections::HashSet::new();
     for i in 1..=5 {
         let h = c1.rpc(json!({
             "op": "hello",
@@ -219,10 +220,17 @@ fn rebuilt_server_db_rejects_higher_epoch_old_connection_as_stale_session() {
             "instance": "inst-1",
         }));
         assert_eq!(h["ok"], true, "hello #{i}: {h}");
-        assert_eq!(h["session"], json!(i), "{h}");
+        let sid = h["session"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| panic!("hello #{i} 应返回非空随机会话号：{h}"));
+        assert!(
+            prev_sessions.insert(sid.to_string()),
+            "每次 hello 应生成全新随机会话号：{h}"
+        );
     }
 
-    // 删除 server.db 与会话锁文件（模拟重建服务器插件状态目录），连接 2 hello 一次（当前代数重置为 1）。
+    // 删除 server.db 与会话锁文件（模拟重建服务器插件状态目录），连接 2 hello 一次（生成全新随机会话号）。
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(w.server.join(format!("aigit/upstream/server.db{suffix}")));
     }
@@ -236,9 +244,13 @@ fn rebuilt_server_db_rejects_higher_epoch_old_connection_as_stale_session() {
         "instance": "inst-1",
     }));
     assert_eq!(h2["ok"], true, "{h2}");
-    assert_eq!(h2["session"], json!(1), "{h2}");
+    let s2 = h2["session"].as_str().filter(|s| !s.is_empty()).unwrap();
+    assert!(
+        !prev_sessions.contains(s2),
+        "重建 server.db 后的随机会话号不得与旧连接重复：{h2}"
+    );
 
-    // 旧连接 1 持 epoch=5 > cur=1，再发写操作必须按 epoch != cur 拒绝为 stale_session。
+    // 旧连接 1 持旧随机会话号，再发写操作必须拒绝为 stale_session。
     let stale_write = c1.rpc(json!({
         "op": "client_alarms",
         "machine": "m1",
@@ -246,7 +258,7 @@ fn rebuilt_server_db_rejects_higher_epoch_old_connection_as_stale_session() {
     }));
     assert_eq!(
         stale_write["ok"], false,
-        "旧连接 epoch=5 > cur=1 不得放行：{stale_write}"
+        "旧连接随机会话号不得放行：{stale_write}"
     );
     assert_eq!(stale_write["error"], "stale_session", "{stale_write}");
 }

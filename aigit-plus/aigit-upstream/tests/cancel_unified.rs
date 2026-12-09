@@ -53,6 +53,19 @@ impl Link for InterceptLink {
             if let Some(reply) = self.override_cancel_reply.clone() {
                 return Ok(reply);
             }
+            if let Some((target_id, forced_state)) = self.override_entry_state
+                && forced_state == "landing"
+            {
+                // 模拟服务器条目正处于 landing 状态时内核对 cancel {if_request} 的真实回答：
+                // `commit_cancel_entry_for_request` 见 `!UNSTARTED` 原样返该条目且 `withdrawn: false`。
+                let mut e = self
+                    .server
+                    .handle_in_session(&mut self.conn, &json!({"op": "entry", "entry": target_id}));
+                e["state"] = json!("landing");
+                e["withdrawn"] = json!(false);
+                e["queued"] = json!(true);
+                return Ok(e);
+            }
         }
         let mut ans = self.server.handle_in_session(&mut self.conn, &req);
         if let Some((target_id, forced_state)) = self.override_entry_state

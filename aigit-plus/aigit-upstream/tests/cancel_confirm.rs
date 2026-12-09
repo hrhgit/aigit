@@ -344,8 +344,13 @@ fn interrupted_canceled_denial_stays_quiet_and_settles() {
 
     let st_mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(
-        st_mid["requests"][0]["state"], "waiting",
-        "服务器已取消 denial 不应让 status 报成 denied：{st_mid}"
+        st_mid["requests"][0]["state"], "canceling",
+        "服务器已取消 denial 应让 status 报成 canceling（不再报 waiting/denied）：{st_mid}"
+    );
+    let st_text = w.aigit(&a.repo, &["upstream", "status"]).out;
+    assert!(
+        st_text.contains("正在取消") && !st_text.contains("在服务器上排队"),
+        "status 文本应报成正在取消：{st_text}"
     );
     let land_in = json!({
         "stage": "land",
@@ -354,10 +359,15 @@ fn interrupted_canceled_denial_stays_quiet_and_settles() {
         "change": {"id": e2["change"]},
         "version": v2,
     });
-    assert!(matches!(
-        aigit_upstream::land::pre_land(&git_a, &land_in).unwrap(),
-        aigit_upstream::land::Decision::Pending { .. }
-    ));
+    match aigit_upstream::land::pre_land(&git_a, &land_in).unwrap() {
+        aigit_upstream::land::Decision::Pending { reason, .. } => {
+            assert!(
+                reason.contains("已取消") && !reason.contains("确认取消"),
+                "pre_land(land) 遇 Denial::Canceled 应说明服务器已取消、等本机收尾：{reason}"
+            );
+        }
+        other => panic!("预期 Pending，实际 {other:?}"),
+    }
 
     // 持 pass.lock 且断网时 pre-land(cancel) 仍直接经 denial 放行，不碰锁不连网。
     let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);

@@ -277,20 +277,20 @@ impl Server {
         };
         let _write_lock = lock_exclusive(&write_lock_path(&self.git.data_dir, client_machine))?;
         self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
-        let epoch = st.next_session(client_machine, req_instance)?;
+        let session_id = st.next_session(client_machine, req_instance)?;
         let mail_box = facts["mail_box"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from);
         conn.on_hello(
             client_machine,
-            epoch,
+            session_id.clone(),
             new_lock,
             mail_box,
             req["since"].as_i64(),
             facts["last_event"].as_i64(),
         );
-        facts["session"] = json!(epoch);
+        facts["session"] = json!(session_id);
         Ok(facts)
     }
 

@@ -59,6 +59,7 @@ fn render_at(v: &Value, now: i64) -> String {
         let state = match r["state"].as_str() {
             Some("waiting") => "在服务器上排队",
             Some("cancel_pending") => "等待服务器确认取消",
+            Some("canceling") => "服务器已取消，正在取消",
             Some("denied") => "服务器没落，等本机退回",
             _ => "在服务器上排队",
         };

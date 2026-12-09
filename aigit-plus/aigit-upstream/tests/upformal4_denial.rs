@@ -149,7 +149,6 @@ fn counterexample_22_unified_denial_and_state_db_loss() {
     st.set_denial(&legacy_rid, "死旧号").unwrap();
     let ask = aigit_upstream::up::LocalAsk::from_json(&e1).unwrap();
     assert!(st.denial_for(&mid, &ask).unwrap().is_none());
-    st.clear_denial(&legacy_rid).unwrap();
     st.set_denial(&rid, "版本太旧").unwrap();
     drop(st);
 

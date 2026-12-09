@@ -3,10 +3,10 @@
 mod requests;
 
 pub use requests::{
-    LocalAsk, LocalQueue, ReqKind, cancel_late_alarm_key, kind_from_request_id,
-    parse_land_request_id, parse_request_id, read_local_queue, reconcile_requests,
+    LocalAsk, LocalQueue, ReqKind, cancel_late_alarm_key, kind_from_request_id, parse_request_id,
+    read_local_queue, reconcile_requests,
 };
-pub(crate) use requests::{id, outcome};
+pub(crate) use requests::{RetireMode, RetireOutcome, RetireTarget, id, outcome, retire_request};
 
 use crate::Result;
 use crate::batch;

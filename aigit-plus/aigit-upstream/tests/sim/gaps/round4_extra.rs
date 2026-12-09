@@ -267,8 +267,8 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
         "客户端不再给写请求盖章，会话只在服务器入口把关：{captured}"
     );
     assert!(
-        old_sess.epoch.is_some(),
-        "服务器连接会话应记录代数：{old_sess:?}"
+        old_sess.session_id.is_some(),
+        "服务器连接会话应记录随机会话号：{old_sess:?}"
     );
 
     // 本机取消 entry=1 并重连同步（推进到会话 2）：无 superseded 表，服务器队列为空。
@@ -379,10 +379,9 @@ fn m11_real_serve_processes_reject_stale_session_writes() {
         &mut out2,
         json!({"call": 1, "op": "hello", "machine": id, "since": null, "site": site, "instance": "same-client"}),
     );
-    assert!(
-        h2["session"].as_i64().unwrap() > h1["session"].as_i64().unwrap(),
-        "新 hello 必须推进会话代数：h1={h1} h2={h2}"
-    );
+    let s1 = h1["session"].as_str().filter(|s| !s.is_empty()).unwrap();
+    let s2 = h2["session"].as_str().filter(|s| !s.is_empty()).unwrap();
+    assert_ne!(s2, s1, "新 hello 必须生成新的随机会话号：h1={h1} h2={h2}");
     let old_write = send_line(
         &mut in1,
         &mut out1,

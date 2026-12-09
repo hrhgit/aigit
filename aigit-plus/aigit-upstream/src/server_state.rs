@@ -5,7 +5,7 @@
 //!   该提交的机器把它经 `main_in` 送回去（Lean `rewind_undone_if_unseen`）。
 //! - `machines` / `machine_old_sites`：每台客户端机器的当前位置、搬家历史、最近同步时间与
 //!   是否运行常驻服务（单次换 `site` 算搬家更新，来回换 `A->B->A` 判拷贝报 `duplicate_machine`）。
-//! - `sessions`：每台客户端机器单调递增的会话代数与当前活跃实例标识（防旧会话晚写与双会话重号）。
+//! - `sessions`：每台客户端机器每次 `hello` 生成的随机 128 位会话号与当前活跃实例标识（防旧会话晚写、丢库撞号与双会话重号）。
 //! - `server_alarms`：服务器端多机警报（`duplicate_machine:<id>`、`apart:<id>`、`client_apart:<id>`）。
 
 use crate::Result;
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS machine_old_sites(
 );
 CREATE TABLE IF NOT EXISTS sessions(
     machine_id TEXT PRIMARY KEY,
-    epoch INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
     instance_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS server_alarms(
@@ -55,6 +55,7 @@ pub struct ServerState {
     db: Connection,
     has_daemon_col: bool,
     has_instance_col: bool,
+    has_session_id_col: bool,
 }
 
 impl ServerState {
@@ -69,6 +70,7 @@ impl ServerState {
             db,
             has_daemon_col: true,
             has_instance_col: true,
+            has_session_id_col: true,
         })
     }
 
@@ -79,10 +81,12 @@ impl ServerState {
         };
         let has_daemon_col = has_column(&db, "machines", "has_daemon")?;
         let has_instance_col = has_column(&db, "sessions", "instance_id")?;
+        let has_session_id_col = has_column(&db, "sessions", "session_id")?;
         Ok(Some(Self {
             db,
             has_daemon_col,
             has_instance_col,
+            has_session_id_col,
         }))
     }
 
@@ -151,33 +155,35 @@ impl ServerState {
         Ok(())
     }
 
-    /// 为 `machine_id` 推进单调会话代数并记下活跃会话实例号（每次成功 `hello` 调用）。
-    pub fn next_session(&self, machine_id: &str, instance_id: &str) -> Result<i64> {
+    /// 为 `machine_id` 生成全新随机 128 位会话号并记下活跃会话实例号（每次成功 `hello` 调用）。
+    /// 不再使用顺序计数器，防止 `server.db` 丢失重建或 `machine forget` 后旧连接撞号（Lean 第 25 条）。
+    pub fn next_session(&self, machine_id: &str, instance_id: &str) -> Result<String> {
         let tx = self.write_tx()?;
+        let session_id: String =
+            tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
         tx.execute(
-            "INSERT INTO sessions(machine_id, epoch, instance_id) VALUES(?1, 1, ?2)
-             ON CONFLICT(machine_id) DO UPDATE SET epoch = epoch + 1, instance_id = excluded.instance_id",
-            params![machine_id, instance_id],
-        )?;
-        let epoch: i64 = tx.query_row(
-            "SELECT epoch FROM sessions WHERE machine_id=?1",
-            [machine_id],
-            |r| r.get(0),
+            "INSERT INTO sessions(machine_id, session_id, instance_id) VALUES(?1, ?2, ?3)
+             ON CONFLICT(machine_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id",
+            params![machine_id, &session_id, instance_id],
         )?;
         tx.commit()?;
-        Ok(epoch)
+        Ok(session_id)
     }
 
-    /// 查询 `machine_id` 当前最新的会话代数。
-    pub fn current_session(&self, machine_id: &str) -> Result<Option<i64>> {
+    /// 查询 `machine_id` 当前有效的随机会话号（升级遗留空值或旧表无该列均返回 `None`）。
+    pub fn current_session(&self, machine_id: &str) -> Result<Option<String>> {
+        if !self.has_session_id_col {
+            return Ok(None);
+        }
         Ok(self
             .db
             .query_row(
-                "SELECT epoch FROM sessions WHERE machine_id=?1",
+                "SELECT session_id FROM sessions WHERE machine_id=?1",
                 [machine_id],
-                |r| r.get(0),
+                |r| r.get::<_, String>(0),
             )
-            .optional()?)
+            .optional()?
+            .filter(|s| !s.is_empty()))
     }
 
     /// 查询 `machine_id` 当前登记的会话实例号（供并发双会话检测判断是否为同一客户端）。

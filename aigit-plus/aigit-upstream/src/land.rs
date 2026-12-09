@@ -1,13 +1,14 @@
 //! 落地前与取消前被问（`aigit-upstream pre-land`）：
 //!
-//! - `stage: "land"`：不连网、不写 `state.db`、不碰 `pass.lock`，只读检查临时交接表
-//!   `denials`/`want_cancel` 并回答“还要等”+ `auto: true` + `ask_cancel: true`；
+//! - `stage: "land"`：不连网、不写 `state.db`、不碰 `pass.lock`，只读检查交接表
+//!   `denials`（服务器已经了结，本机照它收尾）/`want_cancel` 并回答“还要等”+ `auto: true` + `ask_cancel: true`；
 //! - `stage: "cancel"`：
 //!   - 先问本机内核当前条目与本机机器号，按确定 `request_id` 核对目标（本机调不起 `aigit` 时
 //!     返环境故障 [`Decision::InfraDeny`]，绝不放行）；
-//!   - 严格非阻塞尝试拿 `pass.lock`（抢不到记 `want_cancel` 立刻答 `pending` 防死锁）；
-//!   - 联网时共用 [`Machine::handshake`] 与 [`PipeLink::connect_with_timeout`]，
-//!     按 `if_request` 条件取消，并经唯一映射 [`outcome::cancel_hook_decision`] 生成回答；
+//!   - 只读命中 `denials`（服务器已经了结）直接放行，不碰 `pass.lock`、不连服务器；
+//!   - 否则按 `pass.lock -> state.db -> RPC` 锁序先非阻塞尝试拿 `pass.lock`（抢不到才开库记 `want_cancel` 立刻答 `pending` 防死锁）；
+//!   - 拿到锁后只开一条读写连接，经 [`Machine::handshake`] 与统一作废入口 [`crate::up::retire_request`]
+//!     先向服务器发 `cancel {if_request}` 了结，再经 [`outcome::retire_hook_decision`] 生成回答；
 //!   - 仅连不上/超时（`"offline"`）答断网 `pending`，其余错误一律按环境故障 [`Decision::InfraDeny`] 报。
 
 use crate::Result;
@@ -18,7 +19,8 @@ use crate::machine::{Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
 use crate::up::id::LocalAsk;
-use crate::up::outcome::{CancelResult, cancel_ask_on_server, cancel_hook_decision};
+use crate::up::outcome::retire_hook_decision;
+use crate::up::{RetireMode, RetireOutcome, RetireTarget, retire_request};
 use aigit_plugin_kit::aigit::pre_land_answer;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -96,6 +98,10 @@ pub fn waiting_reason(remote: &str) -> String {
 
 fn cancel_waiting_reason(remote: &str) -> String {
     format!("正在等待服务器 {remote} 确认取消")
+}
+
+fn canceled_settling_reason(remote: &str) -> String {
+    format!("服务器 {remote} 已取消，等本机收尾")
 }
 
 const BUSY_CANCEL_PENDING: &str =
@@ -244,7 +250,9 @@ fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> 
     };
     match denial {
         Some(Denial::Rejected(reason)) => Ok(Decision::Deny(reason)),
-        Some(Denial::Canceled) => Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote))),
+        Some(Denial::Canceled) => Ok(Decision::pending_auto_hold(canceled_settling_reason(
+            remote,
+        ))),
         None if want_cancel => Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote))),
         None => Ok(Decision::pending_auto_hold(waiting_reason(remote))),
     }
@@ -320,7 +328,7 @@ fn pre_land_cancel(
         LocalVerify::Early(dec) => return Ok(dec),
     };
 
-    // 已有服务器拒绝或服务器已取消记录时直接放行，不碰 `pass.lock`、不连服务器。
+    // `denials` 里的每一行都已由服务器了结：命中即放行，不碰 `pass.lock`、不连服务器。
     match State::open_readonly(&git.data_dir) {
         Ok(Some(ro)) if ro.denial_for(&machine_id, &ask)?.is_some() => {
             return Ok(Decision::Allow);
@@ -328,14 +336,14 @@ fn pre_land_cancel(
         Ok(_) => {}
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     }
-    let state = match State::open(&git.data_dir) {
-        Ok(s) => s,
-        Err(e) => return Ok(Decision::InfraDeny(e.message)),
-    };
-    // 非阻塞尝试拿 pass.lock；同步正在持锁时记 want_cancel 立刻答 pending 防死锁。
+    // 严格遵守 `pass.lock -> state.db -> RPC` 锁序：先非阻塞尝试拿 `pass.lock`，再开读写 `state.db`。
     let _lock = match try_acquire_pass_lock(&git.data_dir) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
+            let state = match State::open(&git.data_dir) {
+                Ok(s) => s,
+                Err(e) => return Ok(Decision::InfraDeny(e.message)),
+            };
             if let Err(e) = state.note_want_cancel(&input_rid) {
                 return Ok(Decision::InfraDeny(e.message));
             }
@@ -348,32 +356,34 @@ fn pre_land_cancel(
         Ok(m) => m,
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     };
+    if machine.state.denial_for(&machine_id, &ask)?.is_some() {
+        return Ok(Decision::Allow);
+    }
     machine
         .run
         .envs
         .push(("AIGIT_NO_RUNNER".into(), "1".into()));
     let res = match custom_link {
-        Some(link) => confirm_cancel_on_link(&mut machine, link, &machine_id, &ask),
-        None => connect_and_confirm_cancel(git, config, &mut machine, &machine_id, &ask),
+        Some(link) => confirm_cancel_on_link(&mut machine, link, &machine_id, &input_rid, &ask),
+        None => {
+            connect_and_confirm_cancel(git, config, &mut machine, &machine_id, &input_rid, &ask)
+        }
     };
     match res {
-        Ok(CancelResult::Pending { reason, .. }) => {
-            if let Err(e) = state.note_want_cancel(&input_rid) {
+        Ok(RetireOutcome::Pending { reason }) => {
+            if let Err(e) = machine.state.note_want_cancel(&input_rid) {
                 return Ok(Decision::InfraDeny(e.message));
             }
             Ok(Decision::pending(reason))
         }
-        Ok(other) => {
-            let _ = state.clear_want_cancel(&input_rid);
-            Ok(cancel_hook_decision(ask.kind, &other))
-        }
+        Ok(other) => Ok(retire_hook_decision(ask.kind, &other)),
         Err(e)
             if matches!(
                 crate::reaction::classify(&e.code),
                 crate::reaction::Reaction::Offline
             ) =>
         {
-            if let Err(se) = state.note_want_cancel(&input_rid) {
+            if let Err(se) = machine.state.note_want_cancel(&input_rid) {
                 return Ok(Decision::InfraDeny(se.message));
             }
             Ok(Decision::pending(OFFLINE_CANCEL_PENDING))
@@ -387,19 +397,28 @@ fn connect_and_confirm_cancel(
     config: &Config,
     machine: &mut Machine,
     machine_id: &str,
+    rid: &str,
     ask: &LocalAsk,
-) -> Result<CancelResult> {
+) -> Result<RetireOutcome> {
     let mut pipe = PipeLink::connect_with_timeout(git, config, CANCEL_LINK_TIMEOUT)?;
-    confirm_cancel_on_link(machine, &mut pipe, machine_id, ask)
+    confirm_cancel_on_link(machine, &mut pipe, machine_id, rid, ask)
 }
 
 fn confirm_cancel_on_link(
     m: &mut Machine,
     link: &mut dyn Link,
     machine_id: &str,
+    rid: &str,
     ask: &LocalAsk,
-) -> Result<CancelResult> {
+) -> Result<RetireOutcome> {
     let site = crate::identity::client_site(&m.git);
     m.handshake(link, machine_id, Value::Null, &site, None, None, true)?;
-    cancel_ask_on_server(link, machine_id, ask)
+    retire_request(
+        m,
+        link,
+        machine_id,
+        rid,
+        RetireTarget::HookOnly(ask),
+        RetireMode::Cancel,
+    )
 }

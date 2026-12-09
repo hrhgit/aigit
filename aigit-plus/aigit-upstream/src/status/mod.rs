@@ -253,10 +253,12 @@ fn collect_client_requests(
                 let rid = ask.request_id(mid);
                 if st.has_want_cancel(&rid)? {
                     ("cancel_pending", String::new())
-                } else if let Some(Denial::Rejected(why)) = st.denial_for(mid, &ask)? {
-                    ("denied", why)
                 } else {
-                    ("waiting", String::new())
+                    match st.denial_for(mid, &ask)? {
+                        Some(Denial::Rejected(why)) => ("denied", why),
+                        Some(Denial::Canceled) => ("canceling", String::new()),
+                        None => ("waiting", String::new()),
+                    }
                 }
             }
             _ => ("waiting", String::new()),
