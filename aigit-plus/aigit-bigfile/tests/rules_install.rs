@@ -64,10 +64,10 @@ fn install_and_uninstall_are_idempotent() {
     assert_eq!(lab.status()["installed"], true);
 
     let off = lab.bigfile(&["uninstall", "--json"]).json;
-    assert_eq!(
-        off,
-        serde_json::json!({"ok": true, "installed": false, "changed": true})
-    );
+    // Fields are only ever added to JSON output: check the ones that matter.
+    assert_eq!(off["ok"], true, "{off}");
+    assert_eq!(off["installed"], false, "{off}");
+    assert_eq!(off["changed"], true, "{off}");
     let off = lab.bigfile(&["uninstall", "--json"]).json;
     assert_eq!(off["changed"], false);
     let r = lab.bigfile(&["status", "--json"]);

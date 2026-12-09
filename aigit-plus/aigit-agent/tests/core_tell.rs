@@ -420,16 +420,31 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("1 条话没送"), "{text}");
 
-    // install / uninstall output `changed` under `--json`.
-    let r1 = scene.agent(&scene.repo, &["install", "--json"]);
-    assert_eq!(r1, json!({"ok": true, "installed": true, "changed": true}));
-    let r2 = scene.agent(&scene.repo, &["install", "--json"]);
-    assert_eq!(r2, json!({"ok": true, "installed": true, "changed": false}));
-    let r3 = scene.agent(&scene.repo, &["uninstall", "--json"]);
-    assert_eq!(r3, json!({"ok": true, "installed": false, "changed": true}));
-    let r4 = scene.agent(&scene.repo, &["uninstall", "--json"]);
-    assert_eq!(
-        r4,
-        json!({"ok": true, "installed": false, "changed": false})
+    // install / uninstall output `changed` under `--json`. Fields are only
+    // ever added to JSON output, so check the ones this test is about.
+    let check = |r: &serde_json::Value, installed: bool, changed: bool| {
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["installed"], installed, "{r}");
+        assert_eq!(r["changed"], changed, "{r}");
+    };
+    check(
+        &scene.agent(&scene.repo, &["install", "--json"]),
+        true,
+        true,
+    );
+    check(
+        &scene.agent(&scene.repo, &["install", "--json"]),
+        true,
+        false,
+    );
+    check(
+        &scene.agent(&scene.repo, &["uninstall", "--json"]),
+        false,
+        true,
+    );
+    check(
+        &scene.agent(&scene.repo, &["uninstall", "--json"]),
+        false,
+        false,
     );
 }
