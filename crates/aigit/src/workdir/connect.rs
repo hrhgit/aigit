@@ -76,6 +76,7 @@ pub fn connect_command(
     // A work directory of ours from the start: main is brought into it
     // as it moves.
     WorkDir::open(store, &path)?.enlist()?;
+    store.record_dir_connected(&target, Some(&branch))?;
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");
     Ok((value, text))

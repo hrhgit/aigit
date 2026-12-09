@@ -100,7 +100,7 @@ fn change_report(
     let since = wd.state.cursor;
     let req = json!({
         "op": "status", "change": change,
-        "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced"]},
+        "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
     });
     let mut status = ask(store, req)?;
     let events = match status.as_object_mut() {

@@ -338,6 +338,18 @@ impl Store {
         })
     }
 
+    /// Record a `dir_connected` event (`change` is `null`) after a work directory
+    /// is connected to this center.
+    pub fn record_dir_connected(&self, dir: &str, branch: Option<&str>) -> Result<i64> {
+        let machine = self.machine_id()?;
+        let data = serde_json::json!({
+            "dir": dir,
+            "branch": branch,
+            "machine": machine,
+        });
+        self.write(|db| event(db, "dir_connected", None, data))
+    }
+
     /// Whether the queue has an active (`queued`/`asking`/`landing`) entry.
     pub fn has_queue_work(&self) -> Result<bool> {
         queue::has_work(&self.db)

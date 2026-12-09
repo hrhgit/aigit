@@ -176,6 +176,13 @@ pub(crate) fn event_line(e: &Value) -> String {
             let (name, paths) = (s(&d["name"]), paths(&d["paths"]));
             format!("分支 {name} 上的新提交和主干冲突，没有并入主干：{paths}")
         }
+        "dir_connected" => {
+            let (dir, branch) = (s(&d["dir"]), s(&d["branch"]));
+            match branch.is_empty() {
+                true => format!("接入工作目录 {dir}"),
+                false => format!("接入工作目录 {dir}（分支 {branch}）"),
+            }
+        }
         other => other.to_string(),
     };
     let change = short(&e["change"]);
@@ -322,6 +329,7 @@ fn work_events_lines(r: &Value) -> Vec<String> {
                     | "conflict_found"
                     | "conflict_cleared"
                     | "branch_apart" // said above for as long as it stands
+                    | "dir_connected"
             )
         })
         .map(event_line)

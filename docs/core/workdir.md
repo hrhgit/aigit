@@ -1,6 +1,6 @@
 # 工作目录这一边
 
-工作目录是仓库的任意一个 git worktree。`aigit connect <路径>` 新建一个；仓库原来的那个检出也可以直接当工作目录用，不用先建别的。只有一个目录、就在 `main` 分支上干活，也是同一套用法。`connect` 给新目录建的分支叫 `aigit/<名字>`，名字默认用目录名，可以用 `--name` 另起。名字的第一段不能是 `main`、`v`、`cand`、`abandoned`（不分大小写）：这样的分支会和 aigit 自己的引用（主干 `aigit/main`、版本、候选、放弃前的备份）在 git 里的简写重名。目录的 HEAD 被人挂到了 aigit 自己的引用上（`git symbolic-ref HEAD refs/aigit/…`）时，命令拒绝（错误码 `odd_head`）：在上面干活，移动 HEAD 就是移动主干或者某个版本。
+工作目录是仓库的任意一个 git worktree。`aigit connect <路径>` 新建一个；仓库原来的那个检出也可以直接当工作目录用，不用先建别的。只有一个目录、就在 `main` 分支上干活，也是同一套用法。`connect` 给新目录建的分支叫 `aigit/<名字>`，名字默认用目录名，可以用 `--name` 另起；建好并认领后会记一个 `dir_connected` 事件（`change` 是 `null`，带 `dir`、`branch`、`machine`），登记在 `aigit.onEvent` 里的插件借此给新目录做自己的设置。名字的第一段不能是 `main`、`v`、`cand`、`abandoned`（不分大小写）：这样的分支会和 aigit 自己的引用（主干 `aigit/main`、版本、候选、放弃前的备份）在 git 里的简写重名。目录的 HEAD 被人挂到了 aigit 自己的引用上（`git symbolic-ref HEAD refs/aigit/…`）时，命令拒绝（错误码 `odd_head`）：在上面干活，移动 HEAD 就是移动主干或者某个版本。
 
 agent 照平时那样改文件，提交不提交都行。两条命令：
 

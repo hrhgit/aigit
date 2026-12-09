@@ -464,3 +464,62 @@ fn a_head_put_on_main_itself_is_refused() {
     assert_eq!(lab.on_main("g.txt"), "edited");
     assert_eq!(lab.branch_main(), lab.main());
 }
+
+// `aigit connect` 建好工作目录后发一次 `dir_connected`（change 为 null，带 dir、branch、machine）；
+// 失败的 connect 不发事件；事件也会交给登记在 `aigit.onEvent` 里的插件。
+#[test]
+fn connect_emits_dir_connected_event_with_fields() {
+    let lab = Lab::new("dir-connected");
+    let repo = lab.repo();
+    let machine = lab.request(serde_json::json!({"op": "main"})).json["machine"]
+        .as_str()
+        .expect("center machine id")
+        .to_string();
+
+    // 1. 默认名字的新目录。
+    let w1 = lab.root.join("alpha");
+    let r1 = lab.ok(&repo, &["connect", w1.to_str().unwrap()]);
+    let p1 = r1["path"].as_str().unwrap().to_string();
+    assert!(Path::new(&p1).is_absolute(), "dir must be absolute: {p1}");
+
+    // 2. 用 `--name` 另起名字的新目录。
+    let w2 = lab.root.join("beta-dir");
+    let r2 = lab.ok(
+        &repo,
+        &["connect", w2.to_str().unwrap(), "--name", "custom"],
+    );
+    let p2 = r2["path"].as_str().unwrap().to_string();
+
+    // 3. 失败的 connect（保留名或路径已存在）不发 dir_connected。
+    let bad = lab.run(
+        &repo,
+        &["connect", lab.root.join("main").to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(bad.code, 1);
+    let exists = lab.run(&repo, &["connect", w1.to_str().unwrap()], &[], None);
+    assert_eq!(exists.code, 1);
+
+    let evs = lab.ok(&repo, &["events", "--kind", "dir_connected"])["events"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(evs.len(), 2, "expected 2 dir_connected events: {evs:?}");
+
+    assert_eq!(evs[0]["kind"], "dir_connected");
+    assert!(evs[0]["change"].is_null(), "{}", evs[0]);
+    assert_eq!(evs[0]["data"]["dir"], p1);
+    assert_eq!(evs[0]["data"]["branch"], "aigit/alpha");
+    assert_eq!(evs[0]["data"]["machine"], machine);
+
+    assert_eq!(evs[1]["kind"], "dir_connected");
+    assert!(evs[1]["change"].is_null(), "{}", evs[1]);
+    assert_eq!(evs[1]["data"]["dir"], p2);
+    assert_eq!(evs[1]["data"]["branch"], "aigit/custom");
+    assert_eq!(evs[1]["data"]["machine"], machine);
+
+    let ev_text = lab.text(&repo, &["events", "--kind", "dir_connected"]);
+    assert!(ev_text.contains("接入工作目录"), "{ev_text}");
+    assert!(ev_text.contains("aigit/custom"), "{ev_text}");
+}
