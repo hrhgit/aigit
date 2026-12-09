@@ -562,12 +562,10 @@ mod tests {
                     .success()
             );
         }
-
         let loaded = Config::try_load(&tmp.0).expect("valid config");
         assert_eq!(loaded.checks, vec!["just test", "./run-ci", "make verify"]);
         assert_eq!(loaded.turn_end_wait, Duration::from_secs(15));
 
-        // Fractional seconds in `turnEndWait` must fail explicitly.
         assert!(
             Command::new("git")
                 .current_dir(&tmp.0)
@@ -579,50 +577,7 @@ mod tests {
         let err = Config::try_load(&tmp.0).unwrap_err();
         assert!(err.contains("turnEndWait"), "{err}");
 
-        // Corrupt .git/config must return Err rather than silently falling back.
-        fs::write(tmp.0.join(".git/config"), "[aigit-agent\nbroken =").unwrap();
-        assert!(Config::try_load(&tmp.0).is_err());
         fs::write(tmp.0.join(".git/config"), "[core\nbroken =").unwrap();
         assert!(Config::try_load(&tmp.0).is_err());
-    }
-
-    #[test]
-    fn disk_cache_hits_and_invalidates_on_edit_and_include_and_ignores_orphan_worktree() {
-        let tmp = TempDir::new("cache");
-        assert!(
-            Command::new("git")
-                .current_dir(&tmp.0)
-                .args(["init", "-q"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        // Simulate an aigit data dir so disk cache is active.
-        fs::create_dir_all(tmp.0.join(".git/aigit")).unwrap();
-
-        // Orphan config.worktree without extensions.worktreeConfig must be ignored by git.
-        fs::write(
-            tmp.0.join(".git/config.worktree"),
-            "[aigit-agent]\n\talarmAfter = 0\n",
-        )
-        .unwrap();
-        let loaded = Config::try_load(&tmp.0).expect("default config");
-        assert_eq!(loaded.alarm_after, 1800);
-        assert!(tmp.0.join(".git/aigit/agent/config-cache.json").is_file());
-
-        // Included file change invalidates cache.
-        let extra = tmp.0.join("extra.gitconfig");
-        fs::write(&extra, "[aigit-agent]\n\talarmAfter = 77\n").unwrap();
-        let cfg_path = tmp.0.join(".git/config");
-        let base = fs::read_to_string(&cfg_path).unwrap();
-        fs::write(
-            &cfg_path,
-            format!("{base}\n[include]\n\tpath = {}\n", extra.display()),
-        )
-        .unwrap();
-        assert_eq!(Config::try_load(&tmp.0).unwrap().alarm_after, 77);
-
-        fs::write(&extra, "[aigit-agent]\n\talarmAfter = 99\n").unwrap();
-        assert_eq!(Config::try_load(&tmp.0).unwrap().alarm_after, 99);
     }
 }

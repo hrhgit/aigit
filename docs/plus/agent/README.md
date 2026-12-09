@@ -15,7 +15,7 @@
 
 - **用各家自己的插件系统。** 一个和宿主无关的核心程序，加上每家一个很薄的插件包（Claude Code、Codex、`agy`、dsh）。`aigit agent install` 在仓库里登记 `aigit.onEvent` 和 `aigit.status`。
 - **命令行、TUI、桌面端都要生效。** 同一家共享同一 agent 引擎，不靠外面常驻服务或替换启动方式。
-- **核心程序和 aigit 只经命令和 JSON 来往**（`publish`、`land`、`hold`、`queue wait`、`status`、`dirs`、`batch`）。
+- **核心程序和 aigit 只经命令和 JSON 来往**（统一走 `aigit-plugin-kit::center`：`publish`、`hold`、`queue wait`、`status`、`dirs`、`request` / `latest`）。
 - **跨目录写与会话所有权分开。** 只有显式写路径走跨目录路由，一次扫描所有写路径（无 8 条上限），区分 `Local`、`Visitor`、`OutsideMainWrite` 并收集全仓主检出警告，详见 `subagents.md`。
 
 ## hook 在几个时刻做什么

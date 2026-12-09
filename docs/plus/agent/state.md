@@ -40,12 +40,12 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 ## 配置
 
-全部存在 git 配置 `aigit-agent.*`，每个进程按仓库只读一次（`Config::load_for` / `Config::load` 进程内缓存，普通键值零 `git config` 子进程），均有默认值：
+全部存在 git 配置 `aigit-agent.*`，经一次 `git config --includes --show-origin --null --list` 读取，结果缓存在 `<data>/agent/config-cache.json`（按来源/候选/`include` 配置文件与 `git` 程序的路径、大小、修改时间及 inode 校验）。每个进程按仓库只读一次，热路径只 `stat` 这几个文件、零 `git config` 子进程；均有默认值：
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
 | `aigit-agent.check` | 空 | 补充的验证命令前缀（可多条或多行） |
-| `aigit-agent.turnEndWait` | 20 秒 | 回合结束等落地结果上限（支持小数秒，上限 600） |
+| `aigit-agent.turnEndWait` | 20 秒 | 回合结束等落地结果上限（仅收非负整数秒，给小数读配置报错，上限 600） |
 | `aigit-agent.confirmWait` | 10 秒 | 前提落后时等说话插件确认上限（上限 600） |
 | `aigit-agent.checkWait` | 1800 秒 | 插件声明 `--checking` 时的等待上限（上限 86400） |
 | `aigit-agent.alarmAfter` | 1800 秒 | 未送待办或空闲未落地触发警报的静默时长 |
