@@ -76,6 +76,11 @@ fn code_str(raw: Option<&str>) -> &'static str {
         Some("name") => "name",
         Some("invalid") => "invalid",
         Some("ambiguous") => "ambiguous",
+        Some("state") => "state",
+        Some("busy") => "busy",
+        Some("config") => "config",
+        Some("lock") => "lock",
+        Some("command_failed") => "command_failed",
         _ => "aigit",
     }
 }
