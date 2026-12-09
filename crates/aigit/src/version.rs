@@ -28,7 +28,7 @@ impl<'a> Info<'a> {
         }
     }
 
-    fn text(&self) -> String {
+    fn text(self) -> String {
         if self.dirty {
             format!("{} {} ({}, dirty)", self.name, self.version, self.commit)
         } else {
@@ -36,7 +36,7 @@ impl<'a> Info<'a> {
         }
     }
 
-    fn to_json(&self) -> Value {
+    fn to_json(self) -> Value {
         json!({
             "name": self.name,
             "version": self.version,

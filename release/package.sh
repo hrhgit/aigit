@@ -186,7 +186,7 @@ HOSTS_SRC="$REPO_ROOT/aigit-plus/aigit-agent/hosts"
 HOSTS_LIST=()
 if [ -d "$HOSTS_SRC" ]; then
     while IFS= read -r h; do
-        [ -n "$h" ] && HOSTS_LIST+=("hosts/$h")
+        if [ -n "$h" ]; then HOSTS_LIST+=("hosts/$h"); fi
     done < <(cd "$HOSTS_SRC" && find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
 fi
 

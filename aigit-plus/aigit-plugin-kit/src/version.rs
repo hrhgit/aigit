@@ -32,7 +32,7 @@ impl<'a> Info<'a> {
     }
 
     /// 给人看的格式：`<程序名> <版本> (<提交号前 8 位>[, dirty])`。
-    pub fn text(&self) -> String {
+    pub fn text(self) -> String {
         if self.dirty {
             format!("{} {} ({}, dirty)", self.name, self.version, self.commit)
         } else {
@@ -41,7 +41,7 @@ impl<'a> Info<'a> {
     }
 
     /// 给程序看的 JSON：`{"name","version","commit","dirty"}`。
-    pub fn to_json(&self) -> Value {
+    pub fn to_json(self) -> Value {
         json!({
             "name": self.name,
             "version": self.version,
