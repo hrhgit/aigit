@@ -81,15 +81,24 @@ pub(crate) fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Find the program `name` on PATH, under any of the names a program of
-/// that name can have on this system. Only in directories given in full: an
-/// empty or relative entry of PATH means wherever the caller happens to be.
-pub fn find_program(name: &str) -> Option<PathBuf> {
+/// Find the program `name` in `extra` directories first (in order, absolute
+/// existing directories only), then on PATH (absolute directories only), under
+/// any of the names a program of that name can have on this system. An empty or
+/// relative entry means wherever the caller happens to be and is ignored.
+pub(crate) fn find_program_with(extra: &[PathBuf], name: &str) -> Option<PathBuf> {
     let names = platform::hook_candidates(name);
-    std::env::split_paths(&std::env::var_os("PATH")?)
+    let in_dir = |dir: &Path| names.iter().map(|n| dir.join(n)).find(|p| p.is_file());
+    if let Some(found) = extra
+        .iter()
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .find_map(|dir| in_dir(dir))
+    {
+        return Some(found);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| names.iter().map(|name| dir.join(name)).collect::<Vec<_>>())
-        .find(|p| p.is_file())
+        .find_map(|dir| in_dir(&dir))
 }
 
 /// Acquire an exclusive lock on `file`, blocking up to `timeout` without

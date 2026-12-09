@@ -36,6 +36,23 @@ pub fn in_plugin_status() -> bool {
     std::env::var_os(IN_PLUGIN_STATUS).is_some()
 }
 
+/// Ignored entries in `aigit.pluginPath` (relative paths or missing directories),
+/// reported once by `aigit status` without failing the command.
+pub fn path_warnings(store: &Store) -> Value {
+    let warnings: Vec<Value> = hook::plugin_paths(&store.git)
+        .warnings
+        .into_iter()
+        .map(|w| {
+            json!({
+                "path": w.path,
+                "reason": w.reason.as_str(),
+                "message": w.message,
+            })
+        })
+        .collect();
+    Value::Array(warnings)
+}
+
 /// The programs to ask: those at the point `status`.
 fn programs(store: &Store) -> Result<Vec<hook::Program>> {
     let found = hook::programs(store, POINT, KEY)?;

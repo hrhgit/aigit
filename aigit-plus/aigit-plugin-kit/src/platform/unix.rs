@@ -32,11 +32,15 @@ pub fn hostname() -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..end]).into_owned())
 }
 
+pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let p = dir.join(name);
+    is_executable_file(&p).then_some(p)
+}
+
 pub fn on_path_in(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path_var)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|p| is_executable_file(p))
+        .find_map(|dir| find_in_dir(&dir, name))
 }
 
 fn is_executable_file(path: &Path) -> bool {

@@ -3,13 +3,17 @@
 //! configuration. One way to find them and one way to run them, whatever
 //! the point is.
 use crate::error::Result;
-use crate::git::Git;
 use crate::platform;
 use crate::store::Store;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
+
+pub use crate::hook_locate::{
+    PLUGIN_PATH_KEY, PluginPathProblem, PluginPathWarning, PluginPaths, events_key, find_plugin,
+    locate, plugin_paths, program_key,
+};
 
 /// More output than this from a program, and it is stopped.
 pub(crate) const OUTPUT_MAX: u64 = 4 << 20;
@@ -108,56 +112,14 @@ pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// The configuration key under which plugin `name`'s program is written
-/// down when it is registered (`aigit plugin add`): `aigit.<name>.program`.
-pub fn program_key(name: &str) -> String {
-    format!("aigit.{name}.program")
-}
-
-/// The multi-valued configuration key listing which event kinds plugin `name`
-/// subscribes to (`aigit.<name>.events`). Absent means all event kinds.
-pub fn events_key(name: &str) -> String {
-    format!("aigit.{name}.events")
-}
-
-/// Where plugin `name`'s program `aigit-<name>` is: the one written down
-/// for it when it was registered (`program_key`), else the first one on
-/// PATH. So every command finds the same program for a registered plugin,
-/// whatever PATH the one that runs it has: the queue runner, the program
-/// that hands events over and `aigit status` alike (like git's
-/// `core.hooksPath`, the repository says where, not the caller). One
-/// written down that is gone is said so, not looked for elsewhere.
-pub fn locate(git: &Git, name: &str) -> std::result::Result<PathBuf, Missing> {
-    let program = format!("aigit-{name}");
-    let key = program_key(name);
-    match git.config(&key) {
-        Ok(Some(path)) => {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                Ok(path)
-            } else {
-                Err(Missing {
-                    kind: InfraKind::NotFound,
-                    message: format!(
-                        "登记时记下的程序 {} 不在了（配置 {key}）：重新运行 aigit plugin add {name}，或者去掉这个配置",
-                        path.display()
-                    ),
-                })
-            }
-        }
-        Ok(None) => platform::find_program(&program).ok_or_else(|| Missing {
-            kind: InfraKind::NotFound,
-            message: format!("没有找到程序 {program}"),
-        }),
-        Err(e) => Err(Missing {
-            kind: InfraKind::BadConfig,
-            message: format!("读不出配置 {key}：{}", e.message),
-        }),
-    }
-}
-
 /// The programs for `point` (see `names`), each with where it is.
 pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
+    let list = names(store, point, key)?;
+    let dirs = if list.iter().any(|n| !n.is_empty() && plain(n)) {
+        plugin_paths(&store.git).dirs
+    } else {
+        vec![]
+    };
     let locate = |name: String| {
         let path = if name.is_empty() {
             platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
@@ -170,14 +132,16 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
                 message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
             })
         } else {
-            locate(&store.git, &name).map_err(|mut why| {
-                why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
-                why
-            })
+            crate::hook_locate::locate_with_dirs(Some(&store.git), &name, &dirs).map_err(
+                |mut why| {
+                    why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
+                    why
+                },
+            )
         };
         Program { name, path }
     };
-    Ok(names(store, point, key)?.into_iter().map(locate).collect())
+    Ok(list.into_iter().map(locate).collect())
 }
 
 /// How a program `name` (`""` for the hook file, else plugin name) is shown at `point`.

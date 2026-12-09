@@ -42,7 +42,8 @@
 | `aigit.eventRetry` | `on-event` 失败后首次退避重试秒数（指数加倍至一小时） | `60` |
 | `aigit.status` | `aigit status` 询问情况的插件名列表（多值） | 空 |
 | `aigit.pluginStatusTimeout` | `aigit status` 询问单个插件的超时秒数 | `2` |
-| `aigit.<name>.program` | `aigit plugin add` 记下的插件程序完整路径 | 不设（按 `PATH` 查找） |
+| `aigit.pluginPath` | 查找插件程序 `aigit-<名字>` 时先于 `PATH` 搜索的绝对目录列表（多值；相对路径或不存在的目录忽略并在 `aigit status` 提示一次） | 空 |
+| `aigit.<name>.program` | `aigit plugin add` 记下的插件程序完整路径 | 不设（依次按 `aigit.pluginPath`、`PATH` 查找） |
 | `aigit.<name>.events` | 插件在 `on-event` 订阅的事件种类列表（多值） | 不设（收全部事件） |
 | `aigit.follow` | 自动跟上主干总开关（带动 `main` 分支与对空闲工作目录铺主干） | `true` |
 | `aigit.followCommand` | 替 aigit 把主干新内容写入工作目录的外部命令（见 `follow.md`） | 不设 |

@@ -132,30 +132,39 @@ fn pathext_list() -> Vec<String> {
     }
 }
 
-pub fn on_path_in(name: &str, path_var: &OsStr) -> Option<PathBuf> {
+fn find_in_dir_with_exts(dir: &Path, name: &str, exts: &[String]) -> Option<PathBuf> {
     let has_ext = Path::new(name).extension().is_some();
-    let exts = pathext_list();
-    for dir in std::env::split_paths(path_var).filter(|d| d.is_absolute()) {
-        if has_ext {
-            let exact = dir.join(name);
-            if exact.is_file() {
-                return Some(exact);
-            }
+    if has_ext {
+        let exact = dir.join(name);
+        if exact.is_file() {
+            return Some(exact);
         }
-        for ext in &exts {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    }
+    for ext in exts {
+        let candidate = dir.join(format!("{name}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
         }
-        if !has_ext {
-            let plain = dir.join(name);
-            if plain.is_file() {
-                return Some(plain);
-            }
+    }
+    if !has_ext {
+        let plain = dir.join(name);
+        if plain.is_file() {
+            return Some(plain);
         }
     }
     None
+}
+
+pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exts = pathext_list();
+    find_in_dir_with_exts(dir, name, &exts)
+}
+
+pub fn on_path_in(name: &str, path_var: &OsStr) -> Option<PathBuf> {
+    let exts = pathext_list();
+    std::env::split_paths(path_var)
+        .filter(|d| d.is_absolute())
+        .find_map(|dir| find_in_dir_with_exts(&dir, name, &exts))
 }
 
 /// Git for Windows 放在 PATH 上的 `cmd\git.exe` 只是个转手的启动器，

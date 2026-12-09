@@ -13,6 +13,7 @@ pub mod git;
 pub mod notes;
 pub mod out;
 pub mod platform;
+pub mod plugin_path;
 pub mod tell;
 pub mod testing;
 pub mod util;

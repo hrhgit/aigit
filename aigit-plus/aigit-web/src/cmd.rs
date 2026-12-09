@@ -1,41 +1,10 @@
-//! 跑 `aigit` 子进程：统一清掉 git 仓库定位变量、按需覆写 `PATH`、带超时收集 JSON 回答。
+//! 跑 `aigit` 子进程：统一清掉 git 仓库定位变量、带超时收集 JSON 回答。
 
-use aigit_plugin_kit::git::Git;
 use serde_json::Value;
-use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// 为 `aigit` 子进程准备的统一环境：封装从 `aigit-web.path` 拼好的 `PATH`。
-/// `aigit-web` 内所有起 `aigit` 子进程的调用都必须经此类型传给 [`aigit_command`]，避免漏带配置。
-#[derive(Debug, Clone, Default)]
-pub struct AigitEnv {
-    path: Option<OsString>,
-}
-
-impl AigitEnv {
-    /// 读取并校验最新的 `aigit-web.path`；配置非法时报错。
-    pub fn load(git: &Git) -> crate::Result<Self> {
-        Ok(Self {
-            path: crate::config::path_env(git)?,
-        })
-    }
-
-    /// 读取最新的 `aigit-web.path`；配置非法时返回错误说明并回退继承当前 `PATH`。
-    pub fn load_lenient(git: &Git) -> (Self, Option<String>) {
-        match crate::config::path_env(git) {
-            Ok(path) => (Self { path }, None),
-            Err(e) => (Self { path: None }, Some(e.message)),
-        }
-    }
-
-    /// 返回拼好的 `PATH`（未配 `aigit-web.path` 时为 `None`）。
-    pub fn path(&self) -> Option<&OsStr> {
-        self.path.as_deref()
-    }
-}
 
 /// 一条命令的结果：读成的 JSON，或者出错的那句话。
 pub type Fetched = Result<Value, String>;
@@ -65,18 +34,14 @@ impl Ran {
     }
 }
 
-/// 构造一条 `aigit` 子进程命令：清掉 git 仓库定位变量和 `AIGIT_DIR`，统一套用 `env` 中的 `PATH`。
-pub fn aigit_command(cwd: &Path, env: &AigitEnv) -> Command {
-    let mut cmd = aigit_plugin_kit::aigit::command(cwd);
-    if let Some(path) = env.path() {
-        cmd.env("PATH", path);
-    }
-    cmd
+/// 构造一条 `aigit` 子进程命令：清掉 git 仓库定位变量和 `AIGIT_DIR`。
+pub fn aigit_command(cwd: &Path) -> Command {
+    aigit_plugin_kit::aigit::command(cwd)
 }
 
 /// 跑一条 aigit（`args` 后面自己加 `--json`），最多等 `timeout`。
-pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration, env: &AigitEnv) -> Fetched {
-    let ran = run_aigit(cwd, args, None, timeout, env)?;
+pub fn aigit_json(cwd: &Path, args: &[&str], timeout: Duration) -> Fetched {
+    let ran = run_aigit(cwd, args, None, timeout)?;
     if ran.ok && ran.value.is_object() && ran.value["ok"] != false {
         return Ok(ran.value);
     }
@@ -94,9 +59,8 @@ pub fn run_aigit(
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
-    env: &AigitEnv,
 ) -> Result<Ran, String> {
-    let mut cmd = aigit_command(cwd, env);
+    let mut cmd = aigit_command(cwd);
     cmd.args(args).arg("--json");
     let what = format!("aigit {}", args.join(" "));
     let (ok, stdout, stderr) =
@@ -115,9 +79,8 @@ pub fn run_aigit_raw(
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
-    env: &AigitEnv,
 ) -> Result<aigit_plugin_kit::aigit::TellExec, String> {
-    let mut cmd = aigit_command(cwd, env);
+    let mut cmd = aigit_command(cwd);
     cmd.args(args);
     let what = format!("aigit {}", args.join(" "));
     let (ok, stdout, stderr) =

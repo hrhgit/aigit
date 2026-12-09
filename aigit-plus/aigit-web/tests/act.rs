@@ -393,16 +393,11 @@ fn fake_agent(lab: &Lab) -> std::path::PathBuf {
     log
 }
 
-/// 等上一次 `aigit queue run` 放开队列与运行锁并退出，避免旧 PATH 的 runner 顺手接走下一条请求。
-fn wait_runner_idle(lab: &Lab) {
-    common::wait_center_idle(&lab.data_dir(), &[], SOON);
-}
-
-/// 回归 #33：`aigit web start` 之后，再把插件装进启动时 `PATH` 里没有的目录：
-/// 未配 `aigit-web.path` 时网页落地和挂话都报“没有找到程序”并附带可操作提示；配好
-/// 多值 `aigit-web.path` 后无需重启服务，网页落地、挂话与插件状态探测立即可用。
+/// 回归 #33：`aigit web start` 之后，再把插件装进不在 `PATH` 里的目录：
+/// 未配 `aigit.pluginPath` 时网页落地和挂话都报“没有找到程序”并提示配 `aigit.pluginPath`（不再要求重启）；
+/// 配好 `git config --add aigit.pluginPath <目录>` 后无需重启服务，落地能成、`aigit-gate` 跑过，挂话与插件状态探测立即可用。
 #[test]
-fn plugin_installed_after_start_hints_and_works_with_web_path() {
+fn plugin_installed_after_start_hints_and_works_with_plugin_path() {
     let lab = Lab::new("late-plugin");
     let (a, change, version) = one_change(&lab);
     let addr = lab.start();
@@ -424,7 +419,7 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     );
     lab.aigit(&lab.repo(), &["plugin", "add", "gate", "--pre-land"]);
 
-    // 未配 `aigit-web.path`：找不到 `aigit-gate` 与 `aigit-agent`，报错附带可操作提示。
+    // 未配 `aigit.pluginPath`：找不到 `aigit-gate` 与 `aigit-agent`，报错指向 `aigit.pluginPath`，不再要求重启。
     let (code, out) = act(
         addr,
         &token,
@@ -438,9 +433,10 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     let msg = out["message"].as_str().unwrap_or("");
     assert!(
         msg.contains("没有找到程序")
-            && msg.contains("aigit-web.path")
-            && msg.contains("aigit web stop"),
-        "应保留原话并提示可配 aigit-web.path 或重启服务：{out}"
+            && msg.contains("git config --add aigit.pluginPath")
+            && !msg.contains("aigit-web.path")
+            && !msg.contains("aigit web stop"),
+        "应保留原话并提示配 aigit.pluginPath 且不要求重启：{out}"
     );
     assert!(!ran_flag.exists(), "没找到程序时插件不该跑过");
 
@@ -450,20 +446,20 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     assert_eq!(tell_out["ok"], false, "{tell_out}");
     assert!(
         tell_msg.contains("没有找到程序")
-            && tell_msg.contains("aigit-web.path")
-            && tell_msg.contains("aigit web stop"),
-        "挂话找不到插件时也应附带提示：{tell_out}"
+            && tell_msg.contains("git config --add aigit.pluginPath")
+            && !tell_msg.contains("aigit-web.path")
+            && !tell_msg.contains("aigit web stop"),
+        "挂话找不到插件时也应提示配 aigit.pluginPath 且不要求重启：{tell_out}"
     );
 
-    // 配上多值 `aigit-web.path` 后，等上一次用旧 PATH 启动的 `aigit queue run` 退出，
-    // 不重启 `aigit-web` 即可落地、挂话并探测到插件状态。
+    // 配上多值 `aigit.pluginPath` 后，不重启服务（哪怕 watch 里先起的 `aigit events` 醒来抢先踢处理程序），
+    // 落地也能成、`aigit-gate` 跑过，挂话与插件状态探测立即可用。
     for dir in [&extra_gate, &extra_agent] {
         lab.git(
             &lab.repo(),
-            &["config", "--add", "aigit-web.path", dir.to_str().unwrap()],
+            &["config", "--add", "aigit.pluginPath", dir.to_str().unwrap()],
         );
     }
-    wait_runner_idle(&lab);
     let (code, out) = act(
         addr,
         &token,
@@ -479,7 +475,7 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     let (_, tell_out) = act(addr, &token, &tell_body);
     assert_eq!(
         tell_out["ok"], true,
-        "多值 aigit-web.path 应找到 aigit-agent：{tell_out}"
+        "多值 aigit.pluginPath 应找到 aigit-agent：{tell_out}"
     );
 
     let state = get_json(addr, "/api/state");
@@ -492,35 +488,74 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     assert_eq!(gate_row["state"], "ok", "{gate_row}");
 }
 
-/// `aigit-web.path` 写了相对路径时，运行期动手、总览 `errors` 和重新启动服务都显式报 `config` 错。
+/// 处理程序由一个 `PATH` 里没有插件目录的普通 `aigit` 命令踢起来，照样经 `aigit.pluginPath` 找到插件。
 #[test]
-fn relative_web_path_is_rejected_at_runtime_and_start() {
-    let lab = Lab::new("bad-web-path");
-    let a = lab.connect("a");
-    let addr = lab.start();
-    let token = page_token(addr);
+fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
+    let lab = Lab::new("kick-ordinary-plugin-path");
+    let repo = lab.repo();
+    let (a, _change, _version) = one_change(&lab);
 
-    lab.git(&lab.repo(), &["config", "--add", "aigit-web.path", "./rel"]);
-    let tell_body = json!({"op": "tell", "dir": a.to_string_lossy(), "text": "hello"});
-    let (_, bad_act) = act(addr, &token, &tell_body);
+    let extra_gate = lab.root.join("extra-gate");
+    let ran_flag = lab.root.join("ordinary-gate-ran.txt");
+    lab.write_exec(
+        extra_gate.join("aigit-gate"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\npre-land) cat > /dev/null; echo ok > '{}'; echo '{{\"decision\":\"allow\"}}' ;;\n*) cat > /dev/null ;;\nesac\n",
+            ran_flag.display()
+        ),
+    );
+    lab.aigit(&repo, &["plugin", "add", "gate", "--pre-land"]);
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "--add",
+            "aigit.pluginPath",
+            extra_gate.to_str().unwrap(),
+        ],
+    );
+
+    // 用 `AIGIT_NO_RUNNER=1` 入队但不启动处理程序。
+    let no_runner = [("AIGIT_NO_RUNNER", "1")];
+    let enq = lab.exec(
+        &lab.aigit,
+        &a,
+        &["land", "--no-wait", "--json"],
+        &no_runner,
+        None,
+    );
+    assert_eq!(enq.code, 0, "入队失败：{} {}", enq.out, enq.err);
+    let entry_id = enq.json["entry"]["entry"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("缺 entry id：{}", enq.out));
+    assert!(!ran_flag.exists(), "未启动处理程序前 aigit-gate 不应跑过");
+
+    // 由一个 `PATH` 里没有 `extra_gate` 的普通 `aigit ls` 踢起后台处理程序。
+    let kicked = lab.aigit(&repo, &["ls"]);
+    assert!(kicked["changes"].is_array(), "{kicked}");
+
+    let ask = json!({"op": "entry", "entry": entry_id}).to_string();
+    let final_entry = aigit_plugin_kit::testing::wait_for_ok(
+        "普通 aigit 命令踢起的处理程序通过 aigit.pluginPath 完成落地",
+        || {
+            let res = lab.exec(
+                &lab.aigit,
+                &repo,
+                &["request", "--json"],
+                &no_runner,
+                Some(ask.as_bytes()),
+            );
+            let st = res.json["state"].as_str().unwrap_or("");
+            if matches!(st, "queued" | "asking" | "landing") {
+                Err(format!("state={st} {}", res.json))
+            } else {
+                Ok(res.json)
+            }
+        },
+    );
     assert_eq!(
-        (bad_act["ok"].clone(), bad_act["error"].clone()),
-        (json!(false), json!("config")),
-        "{bad_act}"
+        final_entry["state"], "landed",
+        "普通命令踢起的处理程序应经 aigit.pluginPath 找到 aigit-gate：{final_entry}"
     );
-
-    let state = get_json(addr, "/api/state");
-    assert!(
-        state["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["what"] == "aigit-web.path"),
-        "总览 errors 应显式报出非法的 aigit-web.path：{state}"
-    );
-
-    let _ = lab.web(&["stop"]);
-    let (started, err_out) = lab.try_aigit(&lab.repo(), &["web", "start"], None);
-    assert!(!started, "启动时应拒绝相对路径：{err_out}");
-    assert_eq!(err_out["error"], "config", "{err_out}");
+    assert!(ran_flag.exists(), "aigit-gate 应实际跑过");
 }

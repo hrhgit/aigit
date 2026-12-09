@@ -4,7 +4,7 @@
 
 ## 插件是什么
 
-一个叫 `aigit-<名字>` 的程序，放在 PATH 里的某个目录下。用什么语言写都行。名字是一个普通的词：字母、数字和 `-`、`_`、`.`，以字母或数字开头。
+一个叫 `aigit-<名字>` 的程序，放在 `aigit.pluginPath` 配置的目录或 `PATH` 里的某个目录下。用什么语言写都行。名字是一个普通的词：字母、数字和 `-`、`_`、`.`，以字母或数字开头。
 
 它和 aigit 之间有这几种来往，哪一种都不用改 aigit：
 
@@ -36,6 +36,16 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 ```
 
 登记时 aigit 记下程序的完整路径（`aigit.log.program`），以后谁来叫都用这一个，不看各自的 PATH；换了位置就再 `aigit plugin add` 一次。它没写 `status`，所以不登记 `--status`，`aigit status` 也就不问它。
+
+## 怎么找到插件程序
+
+内核找任何插件程序（`pre-land`、`on-event`、`status`、外部命令 `aigit <名字>`）走同一套规则，按下面顺序：
+
+1. 登记时记下的完整路径 `aigit.<名字>.program`（记下后只认这一条，不在就明说，不去别处另找）。
+2. 多值配置 `aigit.pluginPath` 里列出的绝对目录，按配置顺序查找（`git config --add aigit.pluginPath <目录>`）。相对路径或找不到的目录会忽略这一条，并在 `aigit status` 的插件部分提示一次，不报错停下。
+3. 调用者环境里的 `PATH`（只认写全了的绝对目录）。
+
+插件放在不在调用者 `PATH` 的目录里时，把它加进 `aigit.pluginPath` 即可：不论是谁踢起的队列处理程序、后台服务还是普通命令，都能找到同一个程序。找不到程序时报错也会提示加上 `aigit.pluginPath`。用 Rust 写的插件需要自己探测插件程序时，直接调 `aigit-plugin-kit` 里的 `aigit::find_plugin` / `aigit::PluginLocator`。
 
 ## 各篇
 

@@ -1,6 +1,6 @@
 # 插件
 
-内核以外的功能做成插件。一个插件是一个叫 `aigit-<名字>` 的程序，放在 PATH 里的某个目录下（只认写全了的目录；PATH 里的空项和相对路径不找）。名字是一个普通的词：字母、数字和 `-`、`_`、`.`，以字母或数字开头。Windows 上程序可以是 `.exe`、`.cmd`、`.bat`，或者没有扩展名的脚本（用 git 自带的 sh 运行）。
+内核以外的功能做成插件。一个插件是一个叫 `aigit-<名字>` 的程序，放在 `aigit.pluginPath` 配置的目录或 PATH 里的某个目录下（只认写全了的绝对目录；空项和相对路径不找）。名字是一个普通的词：字母、数字和 `-`、`_`、`.`，以字母或数字开头。Windows 上程序可以是 `.exe`、`.cmd`、`.bat`，或者没有扩展名的脚本（用 git 自带的 sh 运行）。
 
 插件和 aigit 之间有五种来往，哪一种都不用改 aigit（另可为特定目录配 `aigit.followCommand` 接管跟上主干时的写文件，见 `../plugins/follow.md`）：
 
@@ -16,7 +16,7 @@
 
 **三个点一条规则。** 一个点上要叫的程序，是数据目录里 `hooks/<点>` 这个文件（有的话），再加配置里为这个点登记的每个名字，按配置里写的顺序；同一个名字写两遍只算一次。叫插件时第一个参数是点的名字，所以一个程序可以同时接几个点；`hooks/` 里的文件不带这个参数（`hooks/status` 也不带 `--json`）。被叫起的程序都能从环境变量里拿到 `AIGIT_EXE`（叫起它的那个 aigit 程序）和 `AIGIT_DIR`（数据目录，固定为 `<git-common-dir>/aigit`，只读提示、不是覆盖开关）。以后加新的点也按这条规则。
 
-**插件程序在哪，由登记说了算。** `aigit plugin add` 在 PATH 上找到 `aigit-<名字>` 时，把它的完整路径记在本仓库配置 `aigit.<名字>.program` 里（再 `add` 一次按当时的 PATH 重记；没找到时原来记的不动）。之后找这个插件只有一种找法（`hook::locate`）：有这条配置就用它，没有才在调用者的 PATH 上找。三个点和 `aigit <名字>` 都这样找，所以后台的队列处理程序、送事件的程序、`aigit status` 和人敲的命令，不管各自的 PATH 是什么，找到的是同一个程序。记下的程序不在了就明说（带着配置名），不去 PATH 上另找；每个点都撤掉时这条配置也撤掉。照的是 git 的 `core.hooksPath`：钩子在哪由仓库的配置说，不由调用者的环境说。没照 `GIT_EXEC_PATH` 加一个仓库级的目录列表，是因为一个列表还是要有人去配，配之前的问题照旧；登记时记下，装插件的那一步就顺带配好了。
+**插件程序在哪，由配置说了算，和是谁踢起的无关。** 内核找任何插件程序（三个点、`plugin ls` 与外部命令 `aigit <名字>`）走同一个函数（`hook::locate`），顺序固定：先看登记时记下的 `aigit.<名字>.program`（有这条配置就只认它，不在了明说带着配置名，不另找），没有就按顺序找多值配置 `aigit.pluginPath`（每条须是存在的绝对目录，默认空），再找调用者的 `PATH`。`aigit plugin add` 同样先按 `aigit.pluginPath` 再按 `PATH` 找 `aigit-<名字>` 并记进 `aigit.<名字>.program`（再 `add` 一次重记；没找到时原来记的不动；每个点都撤掉时这条也撤掉）。`aigit.pluginPath` 里写了相对路径或找不到的目录时，忽略这一条并在 `aigit status` 的插件部分提示一次（`--json` 的 `plugin_path_warnings`），不报错停下；找不到插件时的报错提示用 `git config --add aigit.pluginPath <目录>`。这样不管队列处理程序、送事件的程序是由哪个进程踢起来的，各自的 `PATH` 是什么，都能稳定找到装在 `PATH` 外的插件。
 
 `aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序订阅了哪些种类（`events`，空数组表示全部）、还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（插件若在 `.git/aigit/<名字>/status.json` 写了状态文件则直接读文件不起进程，否则运行 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 2 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问。过渡：`status` 点上一个都没有（文件和名字都没有）时，照旧经 `hook::programs` 问 `aigit.preLand`、`aigit.onEvent` 里的每个插件（报错同样带配置键名）；aigit-plus 的插件 `install` 时已登记 `--status`，重跑一次 `install` 就换过来。这段兼容写在 `crates/aigit/src/plugin_status.rs` 的 `legacy`，2027-03-01 以后删。
 

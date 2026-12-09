@@ -69,11 +69,16 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
     r["queue_alarms"] = json!(overdue::alarms(store, limits)?);
     // Release the workdir lock before invoking plugins so any plugin
     // inspecting this workdir cannot deadlock on it.
-    r["plugins"] = if no_plugins || plugin_status::in_plugin_status() {
-        json!([])
+    let (plugins, plugin_path_warnings) = if no_plugins || plugin_status::in_plugin_status() {
+        (json!([]), json!([]))
     } else {
-        plugin_status::collect(store, &plugin_cwd)?
+        (
+            plugin_status::collect(store, &plugin_cwd)?,
+            plugin_status::path_warnings(store),
+        )
     };
+    r["plugins"] = plugins;
+    r["plugin_path_warnings"] = plugin_path_warnings;
     Ok(r)
 }
 

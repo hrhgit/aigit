@@ -205,6 +205,11 @@ pub(crate) fn alarm_lines(r: &Value, mirror_alarm: Option<String>) -> Vec<String
         out.extend(alarms);
     }
     out.extend(failed);
+    for w in items(&r["plugin_path_warnings"]) {
+        if let Some(msg) = w["message"].as_str().filter(|m| !m.is_empty()) {
+            out.push(msg.to_string());
+        }
+    }
     out
 }
 

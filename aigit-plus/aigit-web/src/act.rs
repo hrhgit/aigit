@@ -5,7 +5,7 @@
 //! `aigit land` 那样等到有结果，最多等 `WAIT`，还没结果就说还在队里，结果随事件推到页面。
 //! 放不放行在 `guard` 里查过了；这里只认请求本身对不对，不对就报 `usage`，什么也不做。
 
-use crate::fetch::{AigitEnv, Ran, Source, aigit_command, run_aigit, run_aigit_raw};
+use crate::fetch::{Ran, Source, aigit_command, run_aigit, run_aigit_raw};
 use aigit_plugin_kit::aigit::{TellAction, TellOutcome, TellReq, TellTarget, send_tell_with};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -43,12 +43,8 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         "ok": false, "op": op, "command": null, "answer": null, "entry": null,
         "pending": false, "error": null, "message": null,
     });
-    let env = match AigitEnv::load(&source.git) {
-        Ok(env) => env,
-        Err(e) => return failed(out, &e.code, e.message),
-    };
     let planned = match op.as_str() {
-        "land" => land(source, &req, &env),
+        "land" => land(source, &req),
         "retry" | "cancel" => entry_op(&op, &req),
         "revert" => revert(&req),
         _ => unreachable!(),
@@ -61,7 +57,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     let args: Vec<&str> = plan.args.iter().map(String::as_str).collect();
     let input = plan.input.as_ref().map(|v| v.to_string().into_bytes());
     out["command"] = json!(plan.command);
-    let ran = match run_aigit(cwd, &args, input.as_deref(), source.timeout, &env) {
+    let ran = match run_aigit(cwd, &args, input.as_deref(), source.timeout) {
         Ok(ran) => ran,
         Err(e) => return failed(out, "aigit", e),
     };
@@ -83,7 +79,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         return (200, out);
     }
     let entry = entry_of(&ran.value);
-    let entry = wait(source, entry, &env);
+    let entry = wait(source, entry);
     settle(out, entry)
 }
 
@@ -136,11 +132,11 @@ fn hex<'a>(req: &'a Value, key: &str) -> Result<&'a str, String> {
 /// 落地一个改动的一个版本：和 `aigit land` 发的是同一个请求（`enqueue`），只是版本是页面上
 /// 看到的那一版，不先在那个目录里 `sync`（那会动 agent 正在用的文件）。没给版本就是改动最新
 /// 的一版。说明留空，和 `aigit land` 不带 `-m` 一样用改动的标题。
-fn land(source: &Source, req: &Value, env: &AigitEnv) -> Result<Plan, String> {
+fn land(source: &Source, req: &Value) -> Result<Plan, String> {
     let change = hex(req, "change")?;
     let version = match req.get("version") {
         None | Some(Value::Null) => {
-            let shown = run_aigit(&source.cwd, &["show", change], None, source.timeout, env)?;
+            let shown = run_aigit(&source.cwd, &["show", change], None, source.timeout)?;
             if !succeeded(&shown) {
                 return Err(format!("没找到改动 {change}：{}", shown.message()));
             }
@@ -201,11 +197,7 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
         "ok": false, "op": "tell", "command": null, "answer": null, "entry": null,
         "pending": false, "error": null, "message": null,
     });
-    let env = match AigitEnv::load(&source.git) {
-        Ok(env) => env,
-        Err(e) => return failed(out, &e.code, e.message),
-    };
-    let target_choice = match parse_tell_target(source, req, &env) {
+    let target_choice = match parse_tell_target(source, req) {
         Ok(t) => t,
         Err(msg) => return usage("tell", &msg),
     };
@@ -231,7 +223,7 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
         allow_remote: true,
     };
     let report = send_tell_with(&source.cwd, &tell_req, |cwd, args, input| {
-        run_aigit_raw(cwd, args, input, source.timeout, &env)
+        run_aigit_raw(cwd, args, input, source.timeout)
     });
     out["command"] = json!(report.command);
     out["answer"] = report.answer;
@@ -284,12 +276,12 @@ enum TellChoice {
     LocalDir(String),
 }
 
-fn parse_tell_target(source: &Source, req: &Value, env: &AigitEnv) -> Result<TellChoice, String> {
+fn parse_tell_target(source: &Source, req: &Value) -> Result<TellChoice, String> {
     if req.get("change").is_some_and(|v| !v.is_null()) {
         return Ok(TellChoice::Change(hex(req, "change")?.to_string()));
     }
     let dir = req["dir"].as_str().unwrap_or("");
-    let listed = run_aigit(&source.cwd, &["dirs"], None, source.timeout, env)?;
+    let listed = run_aigit(&source.cwd, &["dirs"], None, source.timeout)?;
     if !succeeded(&listed) {
         return Err(format!("没能列出工作目录：{}", listed.message()));
     }
@@ -333,7 +325,7 @@ fn unsettled(entry: &Value) -> bool {
 
 /// 等排进队的请求出结果，像 `aigit land` 那样：隔一会儿问一次 `entry`，久了没动就拉一个处理
 /// 队列的程序。最多等 `WAIT`，到时候给出那时的样子。
-fn wait(source: &Source, mut entry: Value, env: &AigitEnv) -> Value {
+fn wait(source: &Source, mut entry: Value) -> Value {
     let Some(id) = entry["entry"].as_i64() else {
         return entry;
     };
@@ -342,7 +334,7 @@ fn wait(source: &Source, mut entry: Value, env: &AigitEnv) -> Value {
     let ask = json!({"op": "entry", "entry": id}).to_string();
     while unsettled(&entry) && start.elapsed() < WAIT {
         if kicked.elapsed() > KICK_AFTER {
-            kick(&source.cwd, env);
+            kick(&source.cwd);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < KICK_AFTER {
@@ -356,7 +348,6 @@ fn wait(source: &Source, mut entry: Value, env: &AigitEnv) -> Value {
             &["request"],
             Some(ask.as_bytes()),
             source.timeout,
-            env,
         ) && succeeded(&ran)
         {
             entry = ran.value;
@@ -366,8 +357,8 @@ fn wait(source: &Source, mut entry: Value, env: &AigitEnv) -> Value {
 }
 
 /// 在后台拉一个 `aigit queue run`，不等它；它自己处理完队列就退出（已经有一个在跑就马上退）。
-fn kick(cwd: &Path, env: &AigitEnv) {
-    let mut cmd = aigit_command(cwd, env);
+fn kick(cwd: &Path) {
+    let mut cmd = aigit_command(cwd);
     cmd.args(["queue", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -377,11 +368,11 @@ fn kick(cwd: &Path, env: &AigitEnv) {
     }
 }
 
-/// 报错提到“没有找到程序”时，补一句说明服务继承启动时的 `PATH` 以及如何处理。
+/// 报错提到“没有找到程序”且原话尚未给出 `aigit.pluginPath` 提示时，补一句可立即生效的配置提示（无需重启）。
 fn with_path_hint(message: String) -> String {
-    if message.contains("没有找到程序") {
+    if message.contains("没有找到程序") && !message.contains("aigit.pluginPath") {
         format!(
-            "{message}（aigit-web 继承启动时的 PATH；若插件装在后来加入的目录，可配 git config --add aigit-web.path <目录> 或重启服务：aigit web stop && aigit web start）"
+            "{message}（可把插件所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>，立即生效、不用重启服务）"
         )
     } else {
         message
@@ -448,7 +439,12 @@ mod tests {
         assert_eq!(out["ok"], false);
         assert_eq!(out["error"], "rejected");
         assert!(out["message"].as_str().unwrap().contains("测试没过"));
-        assert!(!out["message"].as_str().unwrap().contains("aigit-web.path"));
+        assert!(
+            !out["message"]
+                .as_str()
+                .unwrap()
+                .contains("aigit.pluginPath")
+        );
 
         let missing = json!({"entry": 3, "state": "rejected", "reason": "hook",
             "detail": {"message": "aigit-gate：没有找到程序 aigit-gate（配置 aigit.preLand 里登记了 gate）"}});
@@ -458,8 +454,21 @@ mod tests {
         let msg = out["message"].as_str().unwrap();
         assert!(msg.contains("没有找到程序 aigit-gate"), "{msg}");
         assert!(
-            msg.contains("aigit-web.path") && msg.contains("aigit web stop"),
+            msg.contains("git config --add aigit.pluginPath")
+                && !msg.contains("aigit-web.path")
+                && !msg.contains("aigit web stop"),
             "{msg}"
+        );
+
+        // 内核已自带 aigit.pluginPath 提示时不重复追加。
+        let already_hinted = json!({"entry": 3, "state": "rejected", "reason": "hook",
+            "detail": {"message": "aigit-gate：没有找到程序 aigit-gate；若它不在 PATH 里，可把所在目录加进 aigit.pluginPath：git config --add aigit.pluginPath <目录>（配置 aigit.preLand 里登记了 gate）"}});
+        let (_, out2) = settle(base.clone(), already_hinted);
+        let msg2 = out2["message"].as_str().unwrap();
+        assert_eq!(
+            msg2.matches("git config --add aigit.pluginPath").count(),
+            1,
+            "{msg2}"
         );
         let (_, out) = settle(base, json!({"entry": 3, "state": "queued"}));
         assert_eq!(

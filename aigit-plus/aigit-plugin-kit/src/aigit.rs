@@ -7,6 +7,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+pub use crate::plugin_path::{
+    PLUGIN_PATH_KEY, PluginLocator, find_plugin, find_plugin_in_dirs, parse_plugin_paths,
+    plugin_paths,
+};
 pub use crate::tell::{
     MAIL_KEEP_SECS, MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq,
     TellTarget, send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,

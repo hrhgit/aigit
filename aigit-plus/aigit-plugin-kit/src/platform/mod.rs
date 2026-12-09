@@ -60,6 +60,14 @@ pub fn hostname() -> Option<String> {
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
 }
 
+/// 在单个绝对目录 `dir` 里找名为 `name` 的可执行文件（Unix 检查可执行位，Windows 按 `PATHEXT` 与无扩展名脚本查找）。
+pub fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || !dir.is_absolute() {
+        return None;
+    }
+    imp::find_in_dir(dir, name)
+}
+
 /// 在 `PATH` 上找名为 `name` 的可执行文件（Unix 检查可执行位，Windows 按 `PATHEXT` 查找）。
 pub fn on_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() {

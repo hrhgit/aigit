@@ -1,12 +1,13 @@
 //! 拿数据：只经 aigit、各插件的命令和 JSON，加上读主干的 git 命令。不整理，整理在 `view`。
 
+use aigit_plugin_kit::aigit::PluginLocator;
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub use crate::cmd::{AigitEnv, Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
+pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
 
 /// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
 /// git 的配置里，服务器上 `upstream` 也不登记在钩子里）。PATH 上没有这个程序就算没装。
@@ -53,8 +54,6 @@ pub struct Raw {
     /// 超出最近 N 条主干记录、但被 `aigit-test` 指为 `culprit` 的落地提交。
     pub culprit_landings: BTreeMap<String, Value>,
     pub plugins: BTreeMap<String, PluginState>,
-    /// `aigit-web.path` 配置写错时的报错，放进 `errors` 提示人。
-    pub path_error: Option<String>,
 }
 
 /// 在哪里、怎么拿。
@@ -94,20 +93,18 @@ impl Cache {
 }
 
 impl Source {
-    fn json(&self, args: &[&str], env: &AigitEnv) -> Fetched {
-        aigit_json(&self.cwd, args, self.timeout, env)
+    fn json(&self, args: &[&str]) -> Fetched {
+        aigit_json(&self.cwd, args, self.timeout)
     }
 
     /// 拿一遍。各条命令的错误留在各自的位置上，不让一条坏了全都没有。
     pub fn fetch(&self, cache: &mut Cache) -> Raw {
-        let (env, path_error) = AigitEnv::load_lenient(&self.git);
         if cache.machine.is_none()
             && let Ok(ran) = run_aigit(
                 &self.cwd,
                 &["request"],
                 Some(br#"{"op":"main"}"#),
                 self.timeout,
-                &env,
             )
             && ran.ok
             && let Some(id) = ran.value["machine"].as_str().filter(|s| !s.is_empty())
@@ -116,19 +113,18 @@ impl Source {
         }
         let mut raw = Raw {
             machine: cache.machine.clone(),
-            path_error,
             ..Raw::default()
         };
         let plugins = std::thread::scope(|s| {
-            let plugins = s.spawn(|| self.plugins(&env));
-            raw.changes = Some(self.json(&["ls"], &env));
-            raw.dirs = Some(self.json(&["dirs"], &env));
-            raw.queue = Some(self.json(&["queue", "ls"], &env));
+            let plugins = s.spawn(|| self.plugins());
+            raw.changes = Some(self.json(&["ls"]));
+            raw.dirs = Some(self.json(&["dirs"]));
+            raw.queue = Some(self.json(&["queue", "ls"]));
             raw.landings = Some(self.landings());
             plugins.join().unwrap_or_default()
         });
         raw.plugins = plugins;
-        self.fetch_changes(&mut raw, cache, &env);
+        self.fetch_changes(&mut raw, cache);
         self.fetch_culprits(&mut raw, cache);
         raw
     }
@@ -189,7 +185,7 @@ impl Source {
 
     /// 每个进行中的改动的 `show` 和最新一版改了的文件。`ls` 里的字段未变、本地目录列表未变化、
     /// 缓存未过期且无新事件提到它时复用上次结果。
-    fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache, env: &AigitEnv) {
+    fn fetch_changes(&self, raw: &mut Raw, cache: &mut Cache) {
         let Some(Ok(changes)) = &raw.changes else {
             return;
         };
@@ -221,7 +217,7 @@ impl Source {
                 .filter(|(k, v, at)| show_cache_valid(k, &key, v, *at, local_dirs.as_ref()));
             let show = match cached {
                 Some((_, v, _)) => Ok(v.clone()),
-                None => self.json(&["show", id], env).map(|mut v| {
+                None => self.json(&["show", id]).map(|mut v| {
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("all_versions");
                     }
@@ -306,10 +302,10 @@ impl Source {
         Ok(parse_landings(&text).into_iter().next())
     }
 
-    /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里 PATH 上有程序的。几个一起问。
-    fn plugins(&self, env: &AigitEnv) -> BTreeMap<String, PluginState> {
+    /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里在 `aigit.pluginPath` 或 `PATH` 上有程序的。几个一起问。
+    fn plugins(&self) -> BTreeMap<String, PluginState> {
         let mut names: BTreeSet<String> = KNOWN_PLUGINS.iter().map(|s| s.to_string()).collect();
-        if let Ok(listed) = self.json(&["plugin", "ls"], env) {
+        if let Ok(listed) = self.json(&["plugin", "ls"]) {
             for p in listed["plugins"].as_array().into_iter().flatten() {
                 if let Some(name) = p["name"].as_str().filter(|n| !n.is_empty()) {
                     names.insert(name.to_string());
@@ -317,24 +313,21 @@ impl Source {
             }
         }
         names.remove(crate::NAME);
+        let locator = &PluginLocator::load(&self.git);
         std::thread::scope(|s| {
             let asked: Vec<_> = names
                 .into_iter()
-                .map(|name| s.spawn(move || (name.clone(), self.plugin(&name, env))))
+                .map(|name| s.spawn(move || (name.clone(), self.plugin(&name, locator))))
                 .collect();
             asked.into_iter().filter_map(|h| h.join().ok()).collect()
         })
     }
 
-    fn plugin(&self, name: &str, env: &AigitEnv) -> PluginState {
-        let program = format!("aigit-{name}{}", std::env::consts::EXE_SUFFIX);
-        let path_env = env.path();
-        let found = crate::config::find_on_path(&program, path_env)
-            .or_else(|| crate::config::find_on_path(&format!("aigit-{name}"), path_env));
-        if found.is_none() {
+    fn plugin(&self, name: &str, locator: &PluginLocator) -> PluginState {
+        if locator.find(name).is_none() {
             return PluginState::Missing;
         }
-        match self.json(&[name, "status"], env) {
+        match self.json(&[name, "status"]) {
             Ok(v) if v["installed"] == false && !plugin_has_live_state(&v) => PluginState::Missing,
             Ok(v) => PluginState::Ok(v),
             Err(e) => PluginState::Failed(e),

@@ -390,7 +390,9 @@ fn work_events_lines(r: &Value) -> Vec<String> {
 }
 
 fn split_mirror_for_alarms(r: &Value) -> (bool, Option<String>, Option<String>) {
-    let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
+    let has_alarm_section = r["queue_alarms"].is_array()
+        || r["plugins"].is_array()
+        || r["plugin_path_warnings"].is_array();
     let mirror_msg = mirror_line(&r["mirror"]);
     if has_alarm_section && r["mirror"]["alarm"] == true {
         (true, None, mirror_msg)

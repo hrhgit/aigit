@@ -143,7 +143,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
     }
     let key = hook::program_key(name);
     let before = git.config_local_all(&key)?.pop();
-    let found = platform::find_program(&format!("aigit-{name}"));
+    let found = hook::find_plugin(&git, name);
     let found = found.map(|path| path.to_string_lossy().into_owned());
     if let Some(path) = &found
         && before.as_ref() != Some(path)
@@ -287,10 +287,12 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
     if !hook::plain(&name) {
         return err("usage", format!("不认识的命令：{name}"));
     }
-    let found = match Store::common_dir(dir) {
-        Ok(common) => hook::locate(&Git::new(&common), &name).map_err(|m| m.message),
-        Err(_) => platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}")),
+    let git = match Store::common_dir(dir) {
+        Ok(common) => Some(Git::new(&common)),
+        Err(_) if dir.is_dir() => Some(Git::around(dir)),
+        Err(_) => None,
     };
+    let found = hook::locate(git.as_ref(), &name).map_err(|m| m.message);
     let path = match found {
         Ok(path) => path,
         Err(why) => {

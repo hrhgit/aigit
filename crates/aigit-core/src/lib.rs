@@ -9,6 +9,7 @@ pub mod error;
 pub mod events;
 pub mod git;
 pub mod hook;
+mod hook_locate;
 mod inside;
 mod landing;
 pub mod locks;
