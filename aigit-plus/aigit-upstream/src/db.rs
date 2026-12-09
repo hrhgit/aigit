@@ -25,13 +25,8 @@ pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
     Ok(db)
 }
 
-/// 严格只读地打开已存在的 SQLite 库：文件不存在或尚未建出任何表（并发首次初始化半途）时
-/// 返回 `Ok(None)`，绝不建文件、不切 WAL、不跑 DDL。
-///
-/// - 首选 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`；
-/// - 若是未打开过 `-shm` 的 WAL 库且目录可写，回退 `SQLITE_OPEN_READ_WRITE` + `PRAGMA query_only = ON`
-///   （仍不写 WAL pragma、不跑 DDL）；
-/// - 若所在目录本身只读且 `-wal` 不存在或为 0 字节，再回退 `immutable=1` URI 只读打开。
+/// 严格只读地打开已存在的 SQLite 库（全仓唯一只读打开入口）：文件不存在或尚未建出任何表
+/// （并发首次初始化半途）时返回 `Ok(None)`，绝不建文件、不切 WAL、不跑 DDL；打不开时说清路径和原因。
 pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
     if !path.is_file() {
         return Ok(None);
@@ -47,16 +42,37 @@ pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
                 let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_URI;
-                let conn = Connection::open_with_flags(uri, flags)?;
-                conn.execute_batch("PRAGMA query_only = ON;")?;
+                let conn = Connection::open_with_flags(uri, flags).map_err(|e3| {
+                    crate::Error::new(
+                        "db",
+                        format!(
+                            "无法只读打开 {}（immutable 回退失败）：{e3}",
+                            path.display()
+                        ),
+                    )
+                })?;
+                conn.execute_batch("PRAGMA query_only = ON;")
+                    .map_err(|e3| {
+                        crate::Error::new(
+                            "db",
+                            format!("无法为 {} 设置只读模式：{e3}", path.display()),
+                        )
+                    })?;
                 if !has_any_table(&conn)? {
                     return Ok(None);
                 }
                 Ok(Some(conn))
             }
-            Err(e2) => Err(e2.into()),
+            Err(e2) if is_readonly_open_err(&e2) => crate::err(
+                "db",
+                format!(
+                    "无法只读打开 {}：所在目录不可写且存在未合并的 -wal 日志（{e2}）",
+                    path.display()
+                ),
+            ),
+            Err(e2) => crate::err("db", format!("无法只读打开 {}：{e2}", path.display())),
         },
-        Err(e) => Err(e.into()),
+        Err(e) => crate::err("db", format!("无法只读打开 {}：{e}", path.display())),
     }
 }
 
@@ -109,6 +125,14 @@ fn sqlite_ro_immutable_uri(path: &Path) -> String {
     }
     encoded.push_str("?mode=ro&immutable=1");
     encoded
+}
+
+/// 检查表 `table` 是否存在（供只读路径兼容缺表旧库）。
+pub fn has_table(db: &Connection, table: &str) -> Result<bool> {
+    let mut stmt =
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1")?;
+    let mut rows = stmt.query([table])?;
+    Ok(rows.next()?.is_some())
 }
 
 /// 检查表 `table` 里有没有列 `col`（供只读路径兼容未迁移旧库）。

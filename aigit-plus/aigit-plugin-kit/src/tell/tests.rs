@@ -203,15 +203,12 @@ fn send_tell_by_change_routes_remote_through_upstream_at() {
     );
     assert_eq!(r.outcome.mail_id(), Some(42));
     assert_eq!(r.outcome.mail_ref(), Some((42, Some("box-aaa"))));
+    assert_eq!(calls[1].0, vec!["upstream", "at", "--input-json", "--json"]);
+    let sent: Value = serde_json::from_str(calls[1].1.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["change"], "12345678");
     assert_eq!(
-        calls[1].0,
-        vec![
-            "upstream",
-            "at",
-            "12345678",
-            "--stdin",
-            "--json",
-            "--",
+        sent["args"],
+        json!([
             "agent",
             "tell",
             "--key",
@@ -223,9 +220,11 @@ fn send_tell_by_change_routes_remote_through_upstream_at() {
             "hi",
             "--main",
             "m0",
-        ]
+            "--json"
+        ])
     );
-    assert_eq!(calls[1].1.as_deref(), Some("a.rs\n"));
+    assert_eq!(sent["stdin"], "a.rs\n");
+    assert!(sent.get("meta").is_none());
 }
 
 #[test]
@@ -262,7 +261,8 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
     });
     assert_eq!(r.outcome, TellOutcome::DirRemote);
 
-    // RemoteChange ran locally via upstream at and failed with missing agent -> NoAgent.
+    // RemoteChange ran locally via upstream at and failed with missing agent -> NoAgent
+    // (reads data.ran / data.error / data.name without top-level transitional fields).
     let r = send_tell_with(
         Path::new("."),
         &TellReq {
@@ -274,14 +274,13 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
                 "ok": false,
                 "error": "plugin_not_found",
                 "message": "不认识的命令：agent（没有找到程序 aigit-agent）",
-                "ran": true,
-                "data": {"ran": true, "code": 1}
+                "data": {"ran": true, "error": "plugin_not_found", "name": "agent", "code": 1}
             }))
         },
     );
     assert_eq!(r.outcome, TellOutcome::NoAgent);
 
-    // Confirm parses `confirmed: true` when `upstream at` ran locally.
+    // Confirm sends meta.confirm_only: true and parses `confirmed: true` when `upstream at` ran locally.
     let confirm = TellReq {
         target: TellTarget::RemoteChange("12345678"),
         key: "k",
@@ -291,13 +290,19 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
         },
         allow_remote: true,
     };
-    let r = send_tell_with(Path::new("."), &confirm, |_, _, _| {
+    let mut confirm_payload: Option<Value> = None;
+    let r = send_tell_with(Path::new("."), &confirm, |_, _, stdin| {
+        confirm_payload = stdin.and_then(|b| serde_json::from_slice(b).ok());
         ok_json(json!({
             "ok": true,
             "ran": true,
             "output": "{\"ok\":true,\"confirmed\":true}\n"
         }))
     });
+    assert_eq!(
+        confirm_payload.unwrap()["meta"]["confirm_only"],
+        json!(true)
+    );
     assert_eq!(r.outcome, TellOutcome::Delivered { confirmed: true });
     assert!(r.outcome.confirmed());
 }
@@ -306,49 +311,60 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
 fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
     assert_eq!(
         parse_mail_state(&json!({"ok": true, "state": "done"})),
-        MailState::Done
+        Some(MailState::Done)
     );
     assert_eq!(
         parse_mail_state(&json!({"ok": true, "state": "dir_gone", "dismissed": 123})),
-        MailState::DirGone
+        Some(MailState::DirGone)
     );
     assert_eq!(
         parse_mail_state(&json!({"ok": true, "state": "failed", "dismissed": 123})),
-        MailState::NotDone
+        Some(MailState::Failed)
+    );
+    assert_eq!(
+        parse_mail_state(&json!({"ok": true, "state": "new"})),
+        Some(MailState::New)
+    );
+    assert_eq!(
+        parse_mail_state(&json!({"ok": true, "state": "taken"})),
+        Some(MailState::Taken)
+    );
+    assert_eq!(
+        parse_mail_state(&json!({"ok": true, "state": "aborted"})),
+        Some(MailState::Aborted)
     );
     assert_eq!(
         parse_mail_state(&json!({"ok": false, "error": "not_found"})),
-        MailState::NotDone
+        None
     );
 
-    // Confirm-only `agent tell --main` requires `confirmed: true` in `result` JSON.
-    let confirm_args = json!(["agent", "tell", "--key", "aigit-test", "--main", "m1"]);
+    // Confirm-only mail (marked by `meta.confirm_only: true`, not CLI arg guessing) requires `confirmed: true`.
     assert_eq!(
         parse_mail_state(&json!({
             "ok": true,
             "state": "done",
-            "args": confirm_args,
+            "meta": {"confirm_only": true},
             "result": "{\"ok\":true,\"confirmed\":false}\n"
         })),
-        MailState::NotDone
+        None
     );
     assert_eq!(
         parse_mail_state(&json!({
             "ok": true,
             "state": "done",
-            "args": confirm_args,
+            "meta": {"confirm_only": true},
             "result": "{\"ok\":true,\"confirmed\":true}\n"
         })),
-        MailState::Done
+        Some(MailState::Done)
     );
     assert_eq!(
         parse_mail_state(&json!({
             "ok": true,
             "state": "done",
-            "args": ["agent", "tell", "--key", "aigit-test", "--todo", "--text", "fix", "--main", "m1"],
+            "meta": null,
             "result": "{\"ok\":true,\"confirmed\":false}\n"
         })),
-        MailState::Done
+        Some(MailState::Done)
     );
 
     // Mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
@@ -368,7 +384,7 @@ fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
             }),
             expect
         ),
-        MailState::NotDone
+        None
     );
     assert_eq!(
         parse_mail_state_checked(
@@ -381,7 +397,7 @@ fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
             }),
             expect
         ),
-        MailState::NotDone
+        None
     );
     assert_eq!(
         parse_mail_state_checked(
@@ -394,6 +410,6 @@ fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
             }),
             expect
         ),
-        MailState::DirGone
+        Some(MailState::DirGone)
     );
 }

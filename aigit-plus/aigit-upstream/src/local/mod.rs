@@ -36,10 +36,10 @@ CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, chan
 CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
 -- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
 CREATE TABLE IF NOT EXISTS imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
--- 信箱里取到过的信：按（信箱标识, 号）防重，跑之前记下，所以同一封只跑一次。
+-- 待报给服务器的信箱状态：正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
-    state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0,
-    updated INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
+    updated INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(box_id, id));
 -- 警报。
 CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, since INTEGER NOT NULL);
@@ -50,10 +50,8 @@ pub struct State {
     pub(super) has_req_extras: bool,
     pub(super) has_mail_box: bool,
     pub(super) has_mail_claim: bool,
+    pub(super) has_mail_reported: bool,
 }
-
-/// 已回报的信保留这么久（30 天）用于防重，过期后自动清理。
-pub const MAIL_KEEP_SECS: i64 = 30 * 86400;
 
 impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
@@ -64,6 +62,7 @@ impl State {
             has_req_extras: true,
             has_mail_box: true,
             has_mail_claim: true,
+            has_mail_reported: false,
         })
     }
 
@@ -77,11 +76,13 @@ impl State {
             && has_column(&db, "requests", "who").unwrap_or(false);
         let has_mail_box = has_column(&db, "mail", "box_id").unwrap_or(false);
         let has_mail_claim = has_column(&db, "mail", "claim").unwrap_or(false);
+        let has_mail_reported = has_column(&db, "mail", "reported").unwrap_or(false);
         Ok(Some(Self {
             db,
             has_req_extras,
             has_mail_box,
             has_mail_claim,
+            has_mail_reported,
         }))
     }
 

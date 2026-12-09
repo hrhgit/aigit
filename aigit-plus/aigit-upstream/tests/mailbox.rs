@@ -34,13 +34,31 @@ fn mail_runs_once_in_the_directory_on_its_machine() {
         "在那个目录里跑了一次"
     );
 
-    // 服务器没收到回报（比如回报丢了），同一封又取到一次：不再跑。
+    // 服务器确认收到后，客户端应已删掉待报结果（信的状态以服务器 mail.db 为准）。
+    let box_id = aigit_upstream::mail::MailBox::open(&w.server.join("aigit"))
+        .unwrap()
+        .box_id()
+        .unwrap();
+    let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
+    assert!(
+        local_state.mail_entry(&box_id, id).unwrap().is_none(),
+        "服务器确认收到后客户端应删掉待报结果"
+    );
+
+    // 模拟回报在半路丢了（服务器还没收到回报，客户端仍留着待报结果），同一封又取到一次：不再跑，直接补报。
     let db = w.server.join("aigit/upstream/mail.db");
     let conn = rusqlite::Connection::open(db).unwrap();
-    conn.execute("UPDATE mail SET state='new' WHERE id=?1", [id])
+    conn.execute("UPDATE mail SET state='new', claim='' WHERE id=?1", [id])
+        .unwrap();
+    local_state
+        .finish_mail(&box_id, id, "done", "cached-ok")
         .unwrap();
     w.sync(&a);
     assert_eq!(w.count_log().len(), 1, "同一封只跑一次");
+    assert!(
+        local_state.mail_entry(&box_id, id).unwrap().is_none(),
+        "补报确认后客户端应删掉待报结果"
+    );
     let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
     assert_eq!(st["mail"], json!([]), "都回报了：{st}");
 }
@@ -109,7 +127,7 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
     w.sync(&a);
     let change = w.change(&a);
 
-    // 1. 模拟跑信中途本机服务被杀：本机库里留着 state='running'。
+    // 1. 模拟跑信中途本机服务被杀：本机库里留着 state='taken'。
     let r = at(&w, &change, &["count", "interrupted"]);
     assert_eq!(r.code, 0, "{}", r.out);
     let id_aborted = r.json["mail"].as_i64().unwrap();
@@ -118,19 +136,17 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
         .box_id()
         .unwrap();
     let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(local_state.take_mail(&box_id, id_aborted).unwrap());
+    local_state.mark_mail_taken(&box_id, id_aborted).unwrap();
 
     w.sync(&a);
     assert!(w.count_log().is_empty(), "中断的信不能再跑第二遍");
-    let (st_local, _, reported) = local_state
-        .mail_result(&box_id, id_aborted)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        st_local, "aborted",
-        "本机必须如实记为 aborted，不能记成 done"
+    assert!(
+        local_state
+            .mail_entry(&box_id, id_aborted)
+            .unwrap()
+            .is_none(),
+        "服务器确认收到 aborted 后，客户端应删掉待报结果"
     );
-    assert!(reported);
 
     let st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
     assert!(
@@ -331,21 +347,21 @@ fn m15_local_unreported_mail_and_server_stale_mail_surface_in_status() {
     assert_ne!(d_stale.code, 0);
     assert_eq!(d_stale.json["error"], "cannot_dismiss", "{}", d_stale.out);
 
-    // 2. 本机模拟跑信中途崩溃（state='running', reported=0）：同步回报前本机 status 必须可见。
+    // 2. 本机模拟跑信中途崩溃（state='taken'）：同步回报前本机 status 必须可见。
     let box_id = aigit_upstream::mail::MailBox::open(&w.server.join("aigit"))
         .unwrap()
         .box_id()
         .unwrap();
     let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(local_state.take_mail(&box_id, id).unwrap());
-    let local_running = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    local_state.mark_mail_taken(&box_id, id).unwrap();
+    let local_taken = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert!(
-        local_running["alarms"]
+        local_taken["alarms"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|x| x["kind"] == format!("local_mail:running:{id}") && x["state"] == "running"),
-        "本机未回报的 running 信必须出现在本机 status.alarms：{local_running}"
+            .any(|x| x["kind"] == format!("local_mail:taken:{id}") && x["state"] == "taken"),
+        "本机未回报的 taken 信必须出现在本机 status.alarms：{local_taken}"
     );
 
     // 模拟本机已标为 aborted 但尚未回报服务器（reported=0）：本机 status 应报 local_mail:aborted:<id>。

@@ -242,7 +242,7 @@ fn dismiss_clears_one_shot_alarms_and_refuses_state_or_new_mail() {
         .box_id()
         .unwrap();
     let local_state = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(local_state.take_mail(&box_id, id_aborted).unwrap());
+    local_state.mark_mail_taken(&box_id, id_aborted).unwrap();
     let id_failed = put(&ca, &["no-such-subcmd"]);
     let id_gone = put(&ca2, &["count", "gone"]);
     w.git(

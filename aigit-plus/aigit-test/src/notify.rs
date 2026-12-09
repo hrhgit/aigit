@@ -318,7 +318,7 @@ pub enum ConfirmOutcome {
 /// and identity (`mail_box`/`change`/`dir`) of mailbox letter `mail` without
 /// confusing dismissed failures, unconfirmed `--main` replies, or rebuilt-mailbox
 /// ID collisions with `done`/`dir_gone` (S18/S19).
-pub fn check_mail(repo: &Repo, target: &Target, mail: &MailRef) -> MailState {
+pub fn check_mail(repo: &Repo, target: &Target, mail: &MailRef) -> Option<MailState> {
     let dir = crate::deliver::display_dir(target);
     aigit::upstream_mail_state_checked(
         &repo.common_dir,
@@ -383,9 +383,9 @@ pub fn confirm_tell(
             return ConfirmOutcome::NeedsResend;
         };
         match check_mail(repo, target, mail) {
-            MailState::Done => {}
-            MailState::DirGone => return ConfirmOutcome::DirGone,
-            MailState::NotDone => return ConfirmOutcome::NeedsResend,
+            Some(MailState::Done) => {}
+            Some(MailState::DirGone) => return ConfirmOutcome::DirGone,
+            _ => return ConfirmOutcome::NeedsResend,
         }
     }
     let report = dispatch(

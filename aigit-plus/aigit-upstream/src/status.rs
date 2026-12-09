@@ -3,7 +3,7 @@
 
 use crate::db::truncate_utf8;
 use crate::local::State;
-use crate::mail::{MAX_ALARM_RESULT_BYTES, MailBox};
+use crate::mail::{MAX_ALARM_RESULT_BYTES, MailBox, MailState, mail_alarm_kind};
 use crate::role::{self, Role};
 use crate::run::Runner;
 use crate::server_state::ServerState;
@@ -185,9 +185,9 @@ fn collect_client_requests(state: &State, stuck_kind: Option<&'static str>) -> R
 
 fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<()> {
     for m in state.unreported_trouble_mail()? {
-        let text = if m.state == "running" {
+        let text = if m.state == MailState::Taken.as_str() {
             format!(
-                "本机信件 {} 停在执行中（running，尚未回报服务器）：本机服务可能曾被中断，下次同步将回报 aborted 而不重跑",
+                "本机信件 {} 停在执行中（taken，尚未回报服务器）：本机服务可能曾被中断，下次同步将回报 aborted 而不重跑",
                 m.id
             )
         } else {
@@ -216,64 +216,86 @@ fn collect_mail_status(git: &Git, alarm_after: i64, alarms: &mut Vec<Value>) -> 
     let list = mb.undone()?;
     let now = aigit_plugin_kit::now();
     for m in &list {
-        if matches!(m.state.as_str(), "failed" | "aborted" | "dir_gone") {
-            let (preview, truncated) = truncate_utf8(&m.result, MAX_ALARM_RESULT_BYTES);
-            let suffix = if truncated {
-                format!("…（完整输出见 aigit upstream mail show {}）", m.id)
-            } else {
-                String::new()
-            };
-            let text = format!(
-                "信 {}（改动 {}，目录 {}）{}：{preview}{suffix}",
-                m.id,
-                aigit_plugin_kit::short_id(&m.change),
-                m.path,
-                m.state,
-            );
-            alarms.push(json!({
-                "kind": format!("mail:{}:{}", m.state, m.id),
-                "text": text,
-                "since": m.created,
-                "dir": m.path,
-                "mail": m.id,
-                "change": m.change,
-                "state": m.state,
-            }));
-        } else if matches!(m.state.as_str(), "new" | "taken")
-            && m.created > 0
-            && now.saturating_sub(m.created) >= alarm_after
-        {
-            let waited = now.saturating_sub(m.created);
-            let text = if m.state == "new" {
-                format!(
-                    "信 {}（给机器 {}，改动 {}，目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
+        match MailState::parse(&m.state) {
+            Some(s @ (MailState::Failed | MailState::Aborted | MailState::DirGone)) => {
+                let (preview, truncated) = truncate_utf8(&m.result, MAX_ALARM_RESULT_BYTES);
+                let suffix = if truncated {
+                    format!("…（完整输出见 aigit upstream mail show {}）", m.id)
+                } else {
+                    String::new()
+                };
+                let text = format!(
+                    "信 {}（改动 {}，目录 {}）{}：{preview}{suffix}",
                     m.id,
-                    aigit_plugin_kit::short_id(&m.machine),
                     aigit_plugin_kit::short_id(&m.change),
                     m.path,
-                    waited
-                )
-            } else {
-                format!(
-                    "信 {}（给机器 {}，改动 {}，目录 {}）被取走后停了 {} 秒还没回报：对方可能崩溃后未重连",
+                    s.as_str(),
+                );
+                alarms.push(json!({
+                    "kind": mail_alarm_kind(m.id, &m.state),
+                    "text": text,
+                    "since": m.created,
+                    "dir": m.path,
+                    "mail": m.id,
+                    "change": m.change,
+                    "state": m.state,
+                }));
+            }
+            Some(s @ (MailState::New | MailState::Taken)) => {
+                if m.created > 0 && now.saturating_sub(m.created) >= alarm_after {
+                    let waited = now.saturating_sub(m.created);
+                    let text = if s == MailState::New {
+                        format!(
+                            "信 {}（给机器 {}，改动 {}，目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
+                            m.id,
+                            aigit_plugin_kit::short_id(&m.machine),
+                            aigit_plugin_kit::short_id(&m.change),
+                            m.path,
+                            waited
+                        )
+                    } else {
+                        format!(
+                            "信 {}（给机器 {}，改动 {}，目录 {}）被取走后停了 {} 秒还没回报：对方可能崩溃后未重连",
+                            m.id,
+                            aigit_plugin_kit::short_id(&m.machine),
+                            aigit_plugin_kit::short_id(&m.change),
+                            m.path,
+                            waited
+                        )
+                    };
+                    alarms.push(json!({
+                        "kind": format!("mail:stale:{}", m.id),
+                        "text": text,
+                        "since": m.created,
+                        "dir": m.path,
+                        "mail": m.id,
+                        "change": m.change,
+                        "machine": m.machine,
+                        "state": m.state,
+                        "waited": waited,
+                    }));
+                }
+            }
+            Some(MailState::Done) => {}
+            None => {
+                let kind = mail_alarm_kind(m.id, &m.state);
+                let text = format!(
+                    "信 {}（改动 {}，目录 {}）处于不认识的状态 {:?}：可运行 aigit upstream dismiss {kind} 清除",
                     m.id,
-                    aigit_plugin_kit::short_id(&m.machine),
                     aigit_plugin_kit::short_id(&m.change),
                     m.path,
-                    waited
-                )
-            };
-            alarms.push(json!({
-                "kind": format!("mail:stale:{}", m.id),
-                "text": text,
-                "since": m.created,
-                "dir": m.path,
-                "mail": m.id,
-                "change": m.change,
-                "machine": m.machine,
-                "state": m.state,
-                "waited": waited,
-            }));
+                    m.state,
+                );
+                alarms.push(json!({
+                    "kind": kind,
+                    "text": text,
+                    "since": m.created,
+                    "dir": m.path,
+                    "mail": m.id,
+                    "change": m.change,
+                    "state": m.state,
+                }));
+            }
         }
     }
     Ok(list.iter().map(|m| m.to_summary_json()).collect())
@@ -473,12 +495,13 @@ pub(crate) fn alarm_after_secs(git: &Git) -> i64 {
 
 /// 信的状态给人看的说法。
 fn mail_state(state: &str) -> &str {
-    match state {
-        "new" => "还没送到",
-        "taken" => "已被取走，等对方回报",
-        "failed" => "跑失败了",
-        "aborted" => "中断了（跑的时候本机服务被停掉，没有再跑）",
-        "dir_gone" => "目录没了",
-        other => other,
+    match MailState::parse(state) {
+        Some(MailState::New) => "还没送到",
+        Some(MailState::Taken) => "已被取走，等对方回报",
+        Some(MailState::Done) => "跑完了",
+        Some(MailState::Failed) => "跑失败了",
+        Some(MailState::Aborted) => "中断了（跑的时候本机服务被停掉，没有再跑）",
+        Some(MailState::DirGone) => "目录没了",
+        None => state,
     }
 }

@@ -8,8 +8,8 @@ use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 pub use crate::tell::{
-    MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget,
-    send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,
+    MAIL_KEEP_SECS, MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq,
+    TellTarget, send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,
 };
 
 /// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 4 项清单）。

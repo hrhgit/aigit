@@ -53,13 +53,17 @@ enum Cmd {
     Reset,
     /// 在服务器上：给改动所在的目录放一条 aigit 命令
     At {
-        /// 改动号（可以只写前几位）
-        change: String,
+        /// 改动号（可以只写前几位；与 `--input-json` 互斥）
+        #[arg(required_unless_present = "input_json")]
+        change: Option<String>,
         /// 把标准输入原样透传给目标目录里运行的 aigit 命令（如 agent tell --paths-from -）
         #[arg(long)]
         stdin: bool,
+        /// 从标准输入读取 JSON 对象（`{"change","args","stdin","meta"}`，供插件库结构化调用）
+        #[arg(long, conflicts_with_all = ["change", "stdin", "args"])]
+        input_json: bool,
         /// aigit 命令的参数
-        #[arg(last = true, required = true)]
+        #[arg(last = true, required_unless_present = "input_json")]
         args: Vec<String>,
     },
     /// 在服务器上：查信箱里的信（回执终态与列表）
@@ -260,10 +264,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Some(Cmd::At {
             change,
             stdin,
+            input_json,
             args,
         }) => {
-            let input = if *stdin { Some(read_at_stdin()?) } else { None };
-            let v = at::at_stdin(&git, change, args, input.as_deref())?;
+            let v = if *input_json {
+                let raw = read_at_stdin()?;
+                at::at_json_input(&git, &raw)?
+            } else {
+                let input = if *stdin { Some(read_at_stdin()?) } else { None };
+                let chg = change.as_deref().unwrap_or("");
+                at::at_stdin(&git, chg, args, input.as_deref())?
+            };
             if v["ok"] != true {
                 if g.json {
                     aigit_plugin_kit::out::line(&v);
@@ -273,7 +284,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                         v["message"].as_str().unwrap_or("命令执行失败")
                     );
                 }
-                let code = v["code"]
+                let code = v["data"]["code"]
                     .as_i64()
                     .filter(|c| *c > 0 && *c <= 255)
                     .unwrap_or(1) as i32;

@@ -353,20 +353,29 @@ fn a_note_for_a_remote_change_goes_through_upstream_at() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(
-        &args[..6],
-        ["at", far_change, "--stdin", "--json", "--", "agent"]
+    assert_eq!(args, ["at", "--input-json", "--json"]);
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&up_stdin).unwrap()).unwrap();
+    assert_eq!(payload["change"], far_change);
+    let child_args: Vec<&str> = payload["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(&child_args[..2], ["agent", "tell"]);
+    assert!(
+        child_args.windows(2).any(|w| w == ["--paths-from", "-"]),
+        "{child_args:?}"
     );
     assert!(
-        args.windows(2).any(|w| w == ["--paths-from", "-"]),
-        "{args:?}"
-    );
-    assert!(
-        args.windows(2)
+        child_args
+            .windows(2)
             .any(|w| w == ["--text", "aigit-web：远端请修 f.txt"]),
-        "{args:?}"
+        "{child_args:?}"
     );
-    assert_eq!(std::fs::read_to_string(&up_stdin).unwrap(), "f.txt\n");
+    assert_eq!(child_args.last(), Some(&"--json"), "{child_args:?}");
+    assert_eq!(payload["stdin"], "f.txt\n");
 }
 
 /// 一个假的 `aigit-agent`：`tell` 把参数、标准输入和所在目录记下来，回答成了；`status` 说没装。

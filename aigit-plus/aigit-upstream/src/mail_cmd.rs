@@ -4,11 +4,9 @@
 //! 让放信的插件（如 `aigit-test`）能分清“已跑完的信”和“被人清除警报的失败信”。
 
 use crate::Result;
-use crate::mail::{MailBox, MailFilter};
+use crate::mail::{MailBox, MailFilter, MailState};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
-
-const VALID_STATES: [&str; 6] = ["new", "taken", "done", "failed", "aborted", "dir_gone"];
 
 /// `aigit upstream mail show <号>`：按信件号返回完整终态与 `dismissed`（含完整 `stdin`/`result`）。
 pub fn show(git: &Git, id: i64) -> Result<Value> {
@@ -19,11 +17,10 @@ pub fn show(git: &Git, id: i64) -> Result<Value> {
         return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
     };
     let mut v = mail.to_full_json();
+    let box_id = mb.box_id_opt()?;
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ok".into(), json!(true));
-        if let Ok(box_id) = mb.box_id() {
-            obj.insert("mail_box".into(), json!(box_id));
-        }
+        obj.insert("mail_box".into(), json!(box_id));
     }
     Ok(v)
 }
@@ -31,13 +28,13 @@ pub fn show(git: &Git, id: i64) -> Result<Value> {
 /// `aigit upstream mail ls`：列出信箱里的信（摘要视图：省略完整 `stdin`、截断过长 `result`）。
 pub fn ls(git: &Git, filter: &MailFilter) -> Result<Value> {
     if let Some(st) = &filter.state
-        && !VALID_STATES.contains(&st.as_str())
+        && MailState::parse(st).is_none()
     {
         return crate::err(
             "usage",
             format!(
                 "不认识的信件状态：{st}（支持：{}）",
-                VALID_STATES.join("、")
+                MailState::ALL_NAMES.join("、")
             ),
         );
     }
@@ -49,7 +46,7 @@ pub fn ls(git: &Git, filter: &MailFilter) -> Result<Value> {
         .iter()
         .map(|m| m.to_summary_json())
         .collect();
-    let box_id = mb.box_id().ok();
+    let box_id = mb.box_id_opt()?;
     Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
 }
 

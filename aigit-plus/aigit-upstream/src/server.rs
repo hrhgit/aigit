@@ -43,6 +43,20 @@ pub const FORWARDED: [&str; 13] = [
     "queue", "changes", "status",
 ];
 
+/// 服务器自身实现的操作（`hello` 连同 `FORWARDED` 一起返回给客户端作为支持清单）。
+pub const SERVER_OPS: [&str; 6] = [
+    "hello",
+    "client_alarms",
+    "main_in",
+    "mail",
+    "mail_take",
+    "mail_done",
+];
+
+fn supported_ops() -> Vec<&'static str> {
+    SERVER_OPS.into_iter().chain(FORWARDED).collect()
+}
+
 /// 会改写服务器状态的操作：旧会话（代数低于该机器最新 `hello`）的这类请求一律拒绝。
 pub(crate) fn is_write_op(op: &str) -> bool {
     matches!(
@@ -198,7 +212,7 @@ impl Server {
                 ),
                 None => Ok(fail("usage", "main_in 要写 commit")),
             },
-            "mail" => self.mail(req["machine"].as_str().unwrap_or("")),
+            "mail" => self.mail(req),
             "mail_take" => self.mail_take(req),
             "mail_done" => self.mail_done(req),
             op if FORWARDED.contains(&op) => {
@@ -327,13 +341,17 @@ impl Server {
             self.sync_client_apart_alarm(&st, client_machine, client_site, &main, req)?;
             session = Some(st.next_session(client_machine)?);
         }
-        let mail_box = self.mailbox()?.box_id()?;
+        let mail_box = match MailBox::open_readonly(&self.git.data_dir)? {
+            Some(mb) => mb.box_id_opt()?,
+            None => None,
+        };
         // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
         // 从头来过了（重建、从备份恢复），本机从头读。
         let last = info["last_event"].clone();
         Ok(json!({
             "ok": true,
             "protocol": PROTOCOL,
+            "ops": supported_ops(),
             "main": main,
             "last_event": last,
             "merge_rules": merge_rules,
@@ -508,10 +526,22 @@ impl Server {
         Ok(handle_main_in_advance_error(&st, machine, base, said))
     }
 
-    /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回（完整视图，含原样 `stdin`）。
-    fn mail(&self, machine: &str) -> Result<Value> {
-        let mb = self.mailbox()?;
-        let box_id = mb.box_id()?;
+    /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回（只读打开，不建库）。
+    fn mail(&self, req: &Value) -> Result<Value> {
+        let machine = req["machine"].as_str().unwrap_or("");
+        let asked_box = req["mail_box"].as_str().filter(|s| !s.is_empty());
+        let Some(mb) = MailBox::open_readonly(&self.git.data_dir)? else {
+            if asked_box.is_some() {
+                return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次读信作废"));
+            }
+            return Ok(json!({"ok": true, "mail_box": Value::Null, "mail": []}));
+        };
+        let box_id = mb.box_id_opt()?;
+        if let Some(asked) = asked_box
+            && box_id.as_deref() != Some(asked)
+        {
+            return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次读信作废"));
+        }
         let list = mb.pending(machine)?;
         let list: Vec<Value> = list.iter().map(|m| m.to_full_json()).collect();
         Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
@@ -526,10 +556,14 @@ impl Server {
         if claim.is_empty() {
             return Ok(fail("usage", "mail_take 要写 claim"));
         }
+        let asked_box = req["mail_box"].as_str().filter(|s| !s.is_empty());
+        if asked_box.is_some() && MailBox::open_readonly(&self.git.data_dir)?.is_none() {
+            return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次取信作废"));
+        }
         let mb = self.mailbox()?;
         let cur_box = mb.box_id()?;
-        if let Some(asked_box) = req["mail_box"].as_str().filter(|s| !s.is_empty())
-            && asked_box != cur_box
+        if let Some(asked) = asked_box
+            && asked != cur_box
         {
             return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次取信作废"));
         }
@@ -545,12 +579,16 @@ impl Server {
             return Ok(fail("usage", "mail_done 要写 state"));
         };
         let result = req["result"].as_str().unwrap_or("");
+        let asked_box = req["mail_box"].as_str().filter(|s| !s.is_empty());
+        if asked_box.is_some() && MailBox::open_readonly(&self.git.data_dir)?.is_none() {
+            return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次回报作废"));
+        }
         let mb = self.mailbox()?;
         let cur_box = mb.box_id()?;
-        if let Some(asked_box) = req["mail_box"].as_str().filter(|s| !s.is_empty())
-            && asked_box != cur_box
+        if let Some(asked) = asked_box
+            && asked != cur_box
         {
-            return Ok(json!({"ok": true, "changed": false, "stale_mailbox": true}));
+            return Ok(fail("stale_mailbox", "服务器信箱标识已变，本次回报作废"));
         }
         let changed = mb.done(id, state, result)?;
         Ok(json!({"ok": true, "changed": changed}))

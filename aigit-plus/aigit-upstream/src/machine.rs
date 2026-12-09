@@ -20,6 +20,10 @@ pub struct Machine {
     pub server_main: Option<String>,
     /// 当前服务器信箱的持久标识（`hello` 或 `mail` 的回答）。
     pub mail_box: Option<String>,
+    /// 服务器在 `hello` 中声明支持的操作清单（`None` 表示尚未 `hello`，`Some([])` 表示旧服）。
+    pub server_ops: Option<Vec<String>>,
+    /// 本机同步见过或处理过的最大信件编号（供常驻服务过滤本轮已收到的信箱推送）。
+    pub seen_mail_id: i64,
 }
 
 /// 一次同步做了什么，给人看、测试量。
@@ -96,7 +100,18 @@ impl Machine {
             state,
             server_main: None,
             mail_box: None,
+            server_ops: None,
+            seen_mail_id: 0,
         })
+    }
+
+    /// 服务器是否支持某项操作：以 `hello` 回答的 `ops` 清单为准；
+    /// 尚未经历 `hello` 时默认按当前协议视为支持，经历过 `hello` 但旧服未带 `ops` 时返回 `false`。
+    pub fn supports_op(&self, op: &str) -> bool {
+        match self.server_ops.as_deref() {
+            None => true,
+            Some(ops) => ops.iter().any(|x| x == op),
+        }
     }
 
     /// 本机中心的机器号：优先读缓存，没有就直接向本机中心 `{"op":"main"}` 查询并缓存，
@@ -134,6 +149,14 @@ impl Machine {
         let mut client_alarms = apart_alarms(&self.state)?;
         client_alarms.sort();
         let hello = self.handshake(link, &id, hello_since, &site, &local_info, &client_alarms)?;
+        self.server_ops = Some(
+            hello["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+        );
         let server_reset = crate::identity::verify_server(self, &id, &hello)?;
         let session_epoch = hello["session"].as_i64();
         let mut session_link;

@@ -261,7 +261,7 @@ fn watch_mail(
             .clone();
         if !machine.is_empty() && db_path.is_file() {
             if mailbox.is_none() {
-                mailbox = server.mailbox().ok();
+                mailbox = MailBox::open_readonly(&server.git.data_dir).ok().flatten();
             }
             if let Some(mb) = mailbox.as_ref() {
                 match mb.pending(&machine) {

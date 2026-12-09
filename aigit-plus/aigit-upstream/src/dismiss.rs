@@ -8,7 +8,7 @@
 use crate::Result;
 use crate::local::State;
 use crate::machine::Machine;
-use crate::mail::MailBox;
+use crate::mail::{MailBox, MailState};
 use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -97,25 +97,32 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
                 ),
             );
         };
-        if state_name == "new" || state_name == "taken" {
-            return crate::err(
-                "cannot_dismiss",
-                format!(
-                    "信 {id} 还在等待本机执行或回报（{state_name}），不能清除：等对方跑完回报，或排查对方为什么没连上"
-                ),
-            );
-        }
-        if state_name == "done" {
-            return crate::err(
-                "cannot_dismiss",
-                format!("信 {id} 已经正常跑完，不是警报，无需清除"),
-            );
-        }
-        if !matches!(state_name, "failed" | "aborted" | "dir_gone") {
-            return crate::err(
-                "usage",
-                format!("不认识的信箱警报状态：{kind}（只支持 failed、aborted、dir_gone）"),
-            );
+        match MailState::parse(state_name) {
+            Some(s) if s.is_active() => {
+                return crate::err(
+                    "cannot_dismiss",
+                    format!(
+                        "信 {id} 还在等待本机执行或回报（{state_name}），不能清除：等对方跑完回报，或排查对方为什么没连上"
+                    ),
+                );
+            }
+            Some(MailState::Done) => {
+                return crate::err(
+                    "cannot_dismiss",
+                    format!("信 {id} 已经正常跑完，不是警报，无需清除"),
+                );
+            }
+            Some(_) => {}
+            None if state_name == "unknown" => {}
+            None => {
+                return crate::err(
+                    "usage",
+                    format!(
+                        "不认识的信箱警报状态：{kind}（支持 {} 或 unknown）",
+                        MailState::TROUBLE_NAMES.join("、")
+                    ),
+                );
+            }
         }
         let mail_db = git.data_dir.join("upstream").join("mail.db");
         if !mail_db.is_file() {

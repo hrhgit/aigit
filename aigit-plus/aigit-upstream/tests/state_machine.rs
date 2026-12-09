@@ -262,7 +262,7 @@ fn deleting_state_db_recovers_local_waiting_entries_immediately() {
     );
 }
 
-// #40.5c：本机和服务器的 mail 表超过保留期自动清理已完结记录，保留近期记录与异常/未读记录。
+// #40.5c：本机和服务器的 mail 表按同一规则清理：已结束的信超过 30 天保留期删除，近期和未结束的保留。
 #[test]
 fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     let root = std::env::temp_dir().join(format!(
@@ -274,54 +274,49 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     let now = aigit_plugin_kit::now();
     let old = now - 40 * 86400;
 
-    // 1. 本机 state.db
+    // 1. 本机 state.db：超过 30 天的已结束记录清理，近期已结束和进行中（taken）保留。
     let st = State::open(&root).unwrap();
-    st.take_mail("box1", 1).unwrap();
     st.finish_mail("box1", 1, "done", "ok").unwrap();
-    st.mail_reported("box1", 1).unwrap();
-    st.db
-        .execute(
-            "UPDATE mail SET updated=?1 WHERE box_id='box1' AND id=1",
-            [old],
-        )
-        .unwrap();
-    st.take_mail("box1", 2).unwrap();
-    st.finish_mail("box1", 2, "done", "ok").unwrap();
-    st.mail_reported("box1", 2).unwrap();
-    st.take_mail("box1", 3).unwrap();
+    st.finish_mail("box1", 2, "failed", "boom").unwrap();
     st.finish_mail("box1", 3, "done", "ok").unwrap();
+    st.mark_mail_taken("box1", 4).unwrap();
     st.db
         .execute(
-            "UPDATE mail SET updated=?1 WHERE box_id='box1' AND id=3",
+            "UPDATE mail SET updated=?1 WHERE box_id='box1' AND id IN (1, 2, 4)",
             [old],
         )
         .unwrap();
-    assert_eq!(st.prune_mail(now - 30 * 86400).unwrap(), 1);
+    assert_eq!(st.prune_mail(now - 30 * 86400).unwrap(), 2);
     assert!(
-        st.mail_result("box1", 1).unwrap().is_none(),
-        "过期且已回报的应清理"
+        st.mail_entry("box1", 1).unwrap().is_none(),
+        "过期 done 应清理"
     );
     assert!(
-        st.mail_result("box1", 2).unwrap().is_some(),
-        "近期已回报的保留防重"
+        st.mail_entry("box1", 2).unwrap().is_none(),
+        "过期 failed 按同一 30 天规则清理"
     );
     assert!(
-        st.mail_result("box1", 3).unwrap().is_some(),
-        "未回报的绝不清理"
+        st.mail_entry("box1", 3).unwrap().is_some(),
+        "近期已结束待报记录应保留"
+    );
+    assert!(
+        st.mail_entry("box1", 4).unwrap().is_some(),
+        "未结束的 taken 记录不得清理"
     );
 
-    // 2. 服务器 mail.db
+    // 2. 服务器 mail.db：同一 30 天规则，过期 done/failed 清理，近期 done 与未结束 new 保留。
     let mb = MailBox::open(&root).unwrap();
     let args = vec!["status".to_string()];
     let id_old_done = mb.put("m1", "c1", "/w", &args).unwrap();
     let id_old_fail = mb.put("m1", "c2", "/w", &args).unwrap();
-    let id_recent = mb.put("m1", "c3", "/w", &args).unwrap();
+    let id_old_new = mb.put("m1", "c3", "/w", &args).unwrap();
+    let id_recent = mb.put("m1", "c4", "/w", &args).unwrap();
     mb.done(id_old_done, "done", "ok").unwrap();
     mb.done(id_old_fail, "failed", "boom").unwrap();
     let conn = Connection::open(root.join("upstream/mail.db")).unwrap();
     conn.execute(
-        "UPDATE mail SET updated=?1 WHERE id IN (?2, ?3)",
-        rusqlite::params![old, id_old_done, id_old_fail],
+        "UPDATE mail SET updated=?1 WHERE id IN (?2, ?3, ?4)",
+        rusqlite::params![old, id_old_done, id_old_fail, id_old_new],
     )
     .unwrap();
     drop(conn);
@@ -330,10 +325,14 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
         mb.get(id_old_done).unwrap().is_none(),
         "过期 done 应自动清理"
     );
+    assert!(
+        mb.get(id_old_fail).unwrap().is_none(),
+        "过期 failed 按同一 30 天规则自动清理"
+    );
     assert_eq!(
-        mb.get(id_old_fail).unwrap().as_deref(),
-        Some("failed"),
-        "过期 failed 必须保留"
+        mb.get(id_old_new).unwrap().as_deref(),
+        Some("new"),
+        "未结束的 new 不得清理"
     );
     assert_eq!(
         mb.get(id_recent).unwrap().as_deref(),

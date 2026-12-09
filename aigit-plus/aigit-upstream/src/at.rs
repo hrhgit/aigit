@@ -1,10 +1,11 @@
-//! `aigit upstream at <改动> [--stdin] -- <aigit 参数…>`：在服务器上给一个改动所在的目录
-//! 放一条 aigit 命令。目录在哪台机器，就放进那台机器的信箱；就在这台机器上就直接跑。
-//! 只能放 aigit 的命令。
+//! `aigit upstream at <改动> [--stdin] -- <aigit 参数…>` 及结构化入口
+//! `aigit upstream at --input-json --json`：在服务器上给一个改动所在的目录放一条 aigit 命令。
+//! 目录在哪台机器，就放进那台机器的信箱；就在这台机器上就直接跑。只能放 aigit 的命令。
 
 use crate::Result;
 use crate::mail::MailBox;
 use crate::run::Runner;
+use aigit_plugin_kit::aigit::{Side, parse_change_side};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -17,18 +18,58 @@ pub fn at(git: &Git, change: &str, args: &[String]) -> Result<Value> {
 }
 
 pub fn at_stdin(git: &Git, change: &str, args: &[String], stdin: Option<&str>) -> Result<Value> {
-    at_with_stdin(
+    at_with_full(
         &Runner::new(&git.common_dir),
         &git.data_dir,
         change,
         args,
         stdin,
+        None,
+    )
+}
+
+/// 供 `aigit-plugin-kit::tell` 使用的结构化 JSON 入口：从标准输入读取
+/// `{"change": ..., "args": [...], "stdin": ..., "meta": {...}}`。
+pub fn at_json_input(git: &Git, raw: &str) -> Result<Value> {
+    let req: Value = serde_json::from_str(raw)
+        .map_err(|e| crate::Error::new("usage", format!("at --input-json 不是合法 JSON：{e}")))?;
+    let Some(change) = req["change"].as_str().filter(|s| !s.is_empty()) else {
+        return crate::err("usage", "at --input-json 缺少字段 change");
+    };
+    let Some(args_arr) = req["args"].as_array() else {
+        return crate::err("usage", "at --input-json 缺少字符串数组字段 args");
+    };
+    let mut args = Vec::with_capacity(args_arr.len());
+    for item in args_arr {
+        let Some(s) = item.as_str() else {
+            return crate::err("usage", "at --input-json 的 args 必须全部是字符串");
+        };
+        args.push(s.to_string());
+    }
+    let stdin = match req.get("stdin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return crate::err("usage", "at --input-json 的 stdin 必须是字符串或 null"),
+    };
+    let meta = req.get("meta").filter(|v| !v.is_null());
+    if let Some(m) = meta
+        && !m.is_object()
+    {
+        return crate::err("usage", "at --input-json 的 meta 必须是 JSON 对象或 null");
+    }
+    at_with_full(
+        &Runner::new(&git.common_dir),
+        &git.data_dir,
+        change,
+        &args,
+        stdin,
+        meta,
     )
 }
 
 /// 同 `at`，用给的 `run` 跑 aigit（`data_dir` 是服务器的数据目录，信箱在那里）。
 pub fn at_with(run: &Runner, data_dir: &Path, change: &str, args: &[String]) -> Result<Value> {
-    at_with_stdin(run, data_dir, change, args, None)
+    at_with_full(run, data_dir, change, args, None, None)
 }
 
 /// 同 `at_with`，并支持把可选标准输入透传给本机命令或存入远端信箱。
@@ -38,6 +79,18 @@ pub fn at_with_stdin(
     change: &str,
     args: &[String],
     stdin: Option<&str>,
+) -> Result<Value> {
+    at_with_full(run, data_dir, change, args, stdin, None)
+}
+
+/// 完整入口：支持透传 `stdin` 与结构化 `meta`（存入远端信箱供 `mail show` 返回）。
+pub fn at_with_full(
+    run: &Runner,
+    data_dir: &Path,
+    change: &str,
+    args: &[String],
+    stdin: Option<&str>,
+    meta: Option<&Value>,
 ) -> Result<Value> {
     if args.is_empty() {
         return crate::err(
@@ -57,18 +110,18 @@ pub fn at_with_stdin(
     let shown = crate::machine::checked(shown)?;
     let change = shown["change"]["id"].as_str().unwrap_or(change).to_string();
     let dir = &shown["dir"];
-    let (Some(machine), Some(path)) = (dir["machine"].as_str(), dir["path"].as_str()) else {
-        let text = format!("改动 {change} 没记着是从哪个目录交上来的，不知道送到哪里");
-        return crate::err("dir_unknown", text);
-    };
-    match dir["gone"].as_bool() {
-        // 就在这台机器上：直接跑，失败时按插件约定返回 `ok: false` + `error`/`message` + `data`。
-        Some(false) => run_local_at(run, machine, path, args, stdin),
-        Some(true) => crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了")),
-        None => {
+    match parse_change_side(dir) {
+        Ok(Side::Here(path)) => {
+            if !Path::new(&path).is_dir() {
+                return crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了"));
+            }
+            let machine = dir["machine"].as_str().unwrap_or("");
+            run_local_at(run, machine, &path, args, stdin)
+        }
+        Ok(Side::Remote { machine, path }) => {
             let mb = MailBox::open(data_dir)?;
             let box_id = mb.box_id()?;
-            let id = mb.put_with_stdin(machine, &change, path, args, stdin)?;
+            let id = mb.put_full(&machine, &change, &path, args, stdin, meta)?;
             Ok(json!({
                 "ok": true,
                 "ran": false,
@@ -77,6 +130,14 @@ pub fn at_with_stdin(
                 "machine": machine,
                 "dir": path,
             }))
+        }
+        Err("dir_gone") => {
+            let path = dir["path"].as_str().unwrap_or("");
+            crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了"))
+        }
+        Err(_) => {
+            let text = format!("改动 {change} 没记着是从哪个目录交上来的，不知道送到哪里");
+            crate::err("dir_unknown", text)
         }
     }
 }
@@ -94,15 +155,19 @@ fn run_local_at(
         .at(Path::new(path))
         .aigit_out(&full, stdin.map(str::as_bytes))?;
     let text = out.text();
-    if out.code == 0 {
+    let child = serde_json::from_str::<Value>(text.trim())
+        .ok()
+        .filter(Value::is_object);
+    let succeeded = child
+        .as_ref()
+        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+        .unwrap_or(out.code == 0);
+    if succeeded {
         return Ok(json!({
             "ok": true, "ran": true, "machine": machine, "dir": path,
             "code": 0, "output": text,
         }));
     }
-    let child = serde_json::from_str::<Value>(text.trim())
-        .ok()
-        .filter(Value::is_object);
     let error = child
         .as_ref()
         .and_then(|v| v["error"].as_str())
@@ -123,25 +188,35 @@ fn run_local_at(
                 format!("在本机目录 {path} 运行 aigit 失败（退出码 {}）", out.code)
             }
         });
+    let exit_code = if out.code != 0 { out.code } else { 1 };
+    let mut data = json!({
+        "ran": true,
+        "error": error,
+        "machine": machine,
+        "dir": path,
+        "code": exit_code,
+        "output": text,
+        "stderr": stderr,
+        "child": child,
+    });
+    if let Some(plugin_name) = child
+        .as_ref()
+        .and_then(|v| v["data"]["name"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        data["name"] = json!(plugin_name);
+    }
     Ok(json!({
         "ok": false,
         "error": error,
         "message": message,
-        "data": {
-            "ran": true,
-            "machine": machine,
-            "dir": path,
-            "code": out.code,
-            "output": text,
-            "stderr": stderr,
-            "child": child,
-        },
+        "data": data,
         // 过渡兼容（2027-03-01 后可删）：旧调用方直接从顶层读 ran/machine/dir/code/output，
         // 新调用方统一读 data.*。
         "ran": true,
         "machine": machine,
         "dir": path,
-        "code": out.code,
+        "code": exit_code,
         "output": text,
     }))
 }

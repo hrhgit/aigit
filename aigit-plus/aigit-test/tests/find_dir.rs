@@ -144,13 +144,12 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
            printf '{{\"ok\":true,\"id\":1,\"mail_box\":\"box-1\",\"change\":\"{chg}\",\"state\":\"done\",\"result\":\"ok\"}}\\n'\n\
            exit 0\n\
          fi\n\
-         {{ printf '%s' \"$*\" | tr '\\n' '~'; printf '|stdin='; tr '\\n' ','; }} >> '{log}'\n\
+         cat >> '{log}'\n\
          echo >> '{log}'\n\
          echo '{{\"ok\":true,\"ran\":false,\"mail\":1,\"mail_box\":\"box-1\",\"machine\":\"other-machine\"}}'\n",
         chg = FAR_CHANGE,
         log = log.display()
     );
-    // One line per call, the newlines of the words written as `~`.
     let bin = lab.root.join("bin").join("aigit-upstream");
     std::fs::write(&bin, script).unwrap();
     std::process::Command::new("chmod")
@@ -165,35 +164,65 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     let st = lab.test_status();
     assert!(st["held"].as_array().unwrap().is_empty(), "{st}");
     assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
-    let said = std::fs::read_to_string(&log).unwrap();
-    let head_stdin = format!("at {FAR_CHANGE} --stdin --json -- agent tell --key aigit-test");
-    let head = format!("at {FAR_CHANGE} --json -- agent tell --key aigit-test");
-    let first = said.lines().next().unwrap_or("");
-    assert!(
-        first.starts_with(&format!(
-            "{head_stdin} --todo --paths-from - --text aigit-test："
-        )),
-        "{said}"
+    let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["change"], FAR_CHANGE);
+    assert_eq!(entries[0]["stdin"], "a/file.txt\n");
+    let args: Vec<&str> = entries[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert_eq!(
+        &args[..7],
+        [
+            "agent",
+            "tell",
+            "--key",
+            "aigit-test",
+            "--todo",
+            "--paths-from",
+            "-"
+        ]
     );
     assert!(
-        first.ends_with(&format!("--main {broken}|stdin=a/file.txt,")),
-        "{said}"
+        args.windows(2).any(|w| w == ["--main", broken.as_str()]),
+        "{args:?}"
     );
+    assert_eq!(args.last(), Some(&"--json"), "{args:?}");
 
     // Fixed here: main moves on, the remote directory is told it is being
     // checked, then the words are taken back, both through the mailbox.
     let w2 = lab.connect("w2");
     lab.land_file(&w2, "a/file.txt", "ok\n");
     assert_eq!(lab.test_run(false)["passed"], true);
-    let said = std::fs::read_to_string(&log).unwrap();
-    let rest: Vec<&str> = said.lines().skip(1).collect();
+    let entries: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3, "{entries:?}");
     assert_eq!(
-        rest,
-        [
-            format!("{head} --checking|stdin="),
-            format!("{head} --clear|stdin=")
-        ],
-        "{said}"
+        entries[1]["args"],
+        serde_json::json!([
+            "agent",
+            "tell",
+            "--key",
+            "aigit-test",
+            "--checking",
+            "--json"
+        ])
+    );
+    assert_eq!(
+        entries[2]["args"],
+        serde_json::json!(["agent", "tell", "--key", "aigit-test", "--clear", "--json"])
     );
     assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
 }
@@ -228,8 +257,8 @@ fn install_stateful_upstream(
          n=$((n + 1))\n\
          echo \"$n\" > '{seq}'\n\
          box=$(cat '{boxf}' 2>/dev/null || echo box-1)\n\
-         printf '%d|%s' \"$n\" \"$*\" | tr '\\n' '~' >> '{log}'\n\
-         echo >> '{log}'\n\
+         body=$(cat)\n\
+         printf '%d|%s\\n' \"$n\" \"$body\" >> '{log}'\n\
          printf '{{\"ok\":true,\"ran\":false,\"mail\":%d,\"mail_box\":\"%s\",\"machine\":\"other-machine\"}}\\n' \"$n\" \"$box\"\n",
         mdir = mail_dir.display(),
         seq = seq_file.display(),
@@ -272,12 +301,15 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines1.len(), 1, "{lines1:?}");
-    assert!(lines1[0].starts_with("1|at "), "{lines1:?}");
+    assert!(lines1[0].starts_with("1|{"), "{lines1:?}");
     assert!(
-        lines1[0].contains("--todo --paths-from - --text aigit-test："),
+        lines1[0].contains("\"--todo\"") && lines1[0].contains("aigit-test："),
         "{lines1:?}"
     );
-    assert!(lines1[0].ends_with(&format!("--main {m1}")), "{lines1:?}");
+    assert!(
+        lines1[0].contains(&format!("\"--main\",\"{m1}\"")),
+        "{lines1:?}"
+    );
 
     // Mail #1 was `aborted` AND dismissed -> MUST NOT send phantom `--checking` (M10)
     // and MUST resend full `--todo` as mail #2!
@@ -299,9 +331,9 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         "M10: aborted mail must not emit phantom --checking: {lines2:?}"
     );
     assert!(
-        lines2[1].starts_with("2|at ")
-            && lines2[1].contains("--todo --paths-from - --text aigit-test：")
-            && lines2[1].ends_with(&format!("--main {m2}")),
+        lines2[1].starts_with("2|{")
+            && lines2[1].contains("\"--todo\"")
+            && lines2[1].contains(&format!("\"--main\",\"{m2}\"")),
         "dismissed aborted mail must trigger full --todo resend: {lines2:?}"
     );
 
@@ -323,9 +355,9 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         "M10: new mail must not emit phantom --checking: {lines3:?}"
     );
     assert!(
-        lines3[2].starts_with("3|at ")
-            && lines3[2].contains("--todo --paths-from - --text aigit-test：")
-            && lines3[2].ends_with(&format!("--main {m3}")),
+        lines3[2].starts_with("3|{")
+            && lines3[2].contains("\"--todo\"")
+            && lines3[2].contains(&format!("\"--main\",\"{m3}\"")),
         "unfinished `new` mail must trigger full --todo resend: {lines3:?}"
     );
 
@@ -343,12 +375,13 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines4.len(), 5, "{lines4:?}");
-    assert!(lines4[3].contains("--checking"), "{lines4:?}");
+    assert!(lines4[3].contains("\"--checking\""), "{lines4:?}");
     assert!(
-        lines4[4].starts_with("5|at ")
-            && !lines4[4].contains("--todo")
-            && !lines4[4].contains("--text")
-            && lines4[4].ends_with(&format!("--main {m4}")),
+        lines4[4].starts_with("5|{")
+            && !lines4[4].contains("\"--todo\"")
+            && !lines4[4].contains("\"--text\"")
+            && lines4[4].contains("\"confirm_only\":true")
+            && lines4[4].contains(&format!("\"--main\",\"{m4}\"")),
         "confirmed done mail should use lightweight --main confirmation: {lines4:?}"
     );
 
@@ -408,12 +441,17 @@ fn remote_confirm_done_with_confirmed_false_triggers_full_todo_resend() {
         .map(str::to_string)
         .collect();
     assert_eq!(lines2.len(), 3, "{lines2:?}");
-    assert!(lines2[2].ends_with(&format!("--main {m2}")), "{lines2:?}");
+    assert!(
+        lines2[2].contains("\"confirm_only\":true")
+            && lines2[2].contains(&format!("\"--main\",\"{m2}\"")),
+        "{lines2:?}"
+    );
 
-    // Mail #3 (confirm-only `--main`) finished `done`, but remote agent returned `confirmed: false`!
+    // Mail #3 (confirm-only `--main`, marked by `meta.confirm_only`) finished `done`,
+    // but remote agent returned `confirmed: false`!
     set_mail(
         3,
-        r#"{"ok":true,"id":3,"mail_box":"box-1","args":["agent","tell","--key","aigit-test","--main","m2"],"state":"done","result":"{\"ok\":true,\"confirmed\":false}\n"}"#,
+        r#"{"ok":true,"id":3,"mail_box":"box-1","meta":{"confirm_only":true},"state":"done","result":"{\"ok\":true,\"confirmed\":false}\n"}"#,
     );
     let m3 = lab.land_file(&w2, "b/file.txt", "step-3\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -428,8 +466,9 @@ fn remote_confirm_done_with_confirmed_false_triggers_full_todo_resend() {
         "S18: confirmed:false 不应发 --checking，应直接重发完整 --todo：{lines3:?}"
     );
     assert!(
-        lines3[3].contains("--todo --paths-from - --text aigit-test：")
-            && lines3[3].ends_with(&format!("--main {m3}")),
+        lines3[3].contains("\"--todo\"")
+            && lines3[3].contains("aigit-test：")
+            && lines3[3].contains(&format!("\"--main\",\"{m3}\"")),
         "S18: confirmed:false 必须补发完整 --todo：{lines3:?}"
     );
 }
@@ -472,8 +511,9 @@ fn remote_rebuilt_mailbox_id_collision_never_marks_live_dir_gone() {
         .collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
-        lines[1].contains("--todo --paths-from - --text aigit-test：")
-            && lines[1].ends_with(&format!("--main {m2}")),
+        lines[1].contains("\"--todo\"")
+            && lines[1].contains("aigit-test：")
+            && lines[1].contains(&format!("\"--main\",\"{m2}\"")),
         "S19: 识别出旧信箱失效后应向新信箱补发完整 --todo：{lines:?}"
     );
 }

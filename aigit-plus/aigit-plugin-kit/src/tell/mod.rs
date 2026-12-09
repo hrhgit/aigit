@@ -5,8 +5,11 @@
 //! 本机调用自带 `--json`，未装 `aigit-agent` 时由内核返回 `plugin_not_found` 直接归类为
 //! [`TellOutcome::NoAgent`]，不再手扫 `PATH`。
 
+mod mail_state;
 #[cfg(test)]
 mod tests;
+
+pub use mail_state::{MAIL_KEEP_SECS, MailState};
 
 use crate::aigit::{self, Side, parse_change_side};
 use serde_json::{Value, json};
@@ -142,17 +145,6 @@ pub struct TellExec {
     pub stderr: String,
 }
 
-/// `aigit upstream mail show <号> --json` 报告的信件终态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MailState {
-    /// 明确回报为 `state == "done"`。
-    Done,
-    /// 仍是 `new`/`taken`、`failed`/`aborted`（即使已 `dismiss`）、`not_found` 或查不通。
-    NotDone,
-    /// 远端机器回报目标目录已不存在（`dir_gone`，即使已 `dismiss`）。
-    DirGone,
-}
-
 /// 按默认方式（[`aigit::run`]）送话。
 pub fn send_tell(cwd: &Path, req: &TellReq<'_>) -> TellReport {
     send_tell_with(cwd, req, |dir, args, input| {
@@ -178,10 +170,18 @@ where
         Ok(target) => target,
         Err(report) => return *report,
     };
+    let confirm_only = matches!(req.action, TellAction::Confirm { .. });
     let input = stdin_text.as_deref().map(str::as_bytes);
     match resolved {
         ResolvedTarget::Local(dir) => run_local(cwd, &dir, &tell_args, input, &mut run),
-        ResolvedTarget::Remote(change) => run_remote(cwd, &change, &tell_args, input, &mut run),
+        ResolvedTarget::Remote(change) => run_remote(
+            cwd,
+            &change,
+            &tell_args,
+            stdin_text.as_deref(),
+            confirm_only,
+            &mut run,
+        ),
     }
 }
 
@@ -194,77 +194,63 @@ pub struct MailExpect<'a> {
 }
 
 /// 查远端信箱单封信的精确状态（`aigit upstream mail show <id> --json`），
-/// 区分明确 `done`、`dir_gone` 与其他未完成/失败/查不到的情况（不把 `dismiss` 误当成 `done`）。
-pub fn upstream_mail_state(cwd: &Path, mail_id: i64) -> MailState {
+/// 查不到、身份不符、不认识的状态或未确认的前提确认返回 `None`。
+pub fn upstream_mail_state(cwd: &Path, mail_id: i64) -> Option<MailState> {
     upstream_mail_state_checked(cwd, mail_id, MailExpect::default())
 }
 
 /// 同 [`upstream_mail_state`]，并核对 `mail_box`/`change`/`dir` 归属（S19），
-/// 且对仅确认前提的 `agent tell --main/--version` 信件校验 `result` 中的 `confirmed: true`（S18）。
-pub fn upstream_mail_state_checked(cwd: &Path, mail_id: i64, expect: MailExpect<'_>) -> MailState {
+/// 且对带 `meta.confirm_only == true` 的信件校验 `result` 中的 `confirmed: true`（S18）。
+pub fn upstream_mail_state_checked(
+    cwd: &Path,
+    mail_id: i64,
+    expect: MailExpect<'_>,
+) -> Option<MailState> {
     let id_text = mail_id.to_string();
     let Some((true, said)) = aigit::json(cwd, &["upstream", "mail", "show", &id_text, "--json"])
     else {
-        return MailState::NotDone;
+        return None;
     };
     parse_mail_state_checked(&said, expect)
 }
 
 #[cfg(test)]
-pub(crate) fn parse_mail_state(said: &Value) -> MailState {
+pub(crate) fn parse_mail_state(said: &Value) -> Option<MailState> {
     parse_mail_state_checked(said, MailExpect::default())
 }
 
-pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> MailState {
+pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> Option<MailState> {
     if !crate::center::is_ok_response(said) {
-        return MailState::NotDone;
+        return None;
     }
     if let Some(want_box) = expect.mail_box
         && said["mail_box"].as_str() != Some(want_box)
     {
-        return MailState::NotDone;
+        return None;
     }
     if let Some(want_change) = expect.change
         && let Some(got_change) = said["change"].as_str()
         && got_change != want_change
     {
-        return MailState::NotDone;
+        return None;
     }
     if let Some(want_dir) = expect.dir
         && let Some(got_dir) = said["dir"].as_str()
         && got_dir != want_dir
     {
-        return MailState::NotDone;
+        return None;
     }
-    match said["state"].as_str() {
-        Some("done") => {
-            if said["args"]
-                .as_array()
-                .is_some_and(|args| is_confirm_only_tell_args(args))
-            {
-                let res = said["result"]
-                    .as_str()
-                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
-                    .unwrap_or(Value::Null);
-                if !crate::center::is_ok_response(&res) || res["confirmed"] != Value::Bool(true) {
-                    return MailState::NotDone;
-                }
-            }
-            MailState::Done
+    let state = said["state"].as_str().and_then(MailState::parse)?;
+    if state == MailState::Done && said["meta"]["confirm_only"] == Value::Bool(true) {
+        let res = said["result"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+            .unwrap_or(Value::Null);
+        if !crate::center::is_ok_response(&res) || res["confirmed"] != Value::Bool(true) {
+            return None;
         }
-        Some("dir_gone") => MailState::DirGone,
-        _ => MailState::NotDone,
     }
-}
-
-fn is_confirm_only_tell_args(args: &[Value]) -> bool {
-    let strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
-    let is_agent_tell = strs.windows(2).any(|w| w == ["agent", "tell"]);
-    let has_premise = strs.iter().any(|&a| a == "--main" || a == "--version");
-    let has_mutation = strs
-        .iter()
-        .any(|&a| a == "--text" || a == "--clear" || a == "--checking");
-    is_agent_tell && has_premise && !has_mutation
+    Some(state)
 }
 
 enum ResolvedTarget {
@@ -424,22 +410,36 @@ fn run_remote<F>(
     cwd: &Path,
     change: &str,
     tell_args: &[&str],
-    input: Option<&[u8]>,
+    stdin_text: Option<&str>,
+    confirm_only: bool,
     run: &mut F,
 ) -> TellReport
 where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
-    let mut full = Vec::with_capacity(tell_args.len() + 8);
-    full.extend(["upstream", "at", change]);
-    if input.is_some() {
-        full.push("--stdin");
-    }
-    full.extend(["--json", "--", "agent", "tell"]);
-    full.extend_from_slice(tell_args);
-    let command = Some(format!("aigit {}", full.join(" ")));
+    let mut child_args = Vec::with_capacity(tell_args.len() + 3);
+    child_args.extend(["agent", "tell"]);
+    child_args.extend_from_slice(tell_args);
+    child_args.push("--json");
 
-    let exec = match run(cwd, &full, input) {
+    let mut payload = json!({
+        "change": change,
+        "args": child_args,
+    });
+    if let Some(s) = stdin_text {
+        payload["stdin"] = json!(s);
+    }
+    if confirm_only {
+        payload["meta"] = json!({"confirm_only": true});
+    }
+    let body = payload.to_string();
+    let full = ["upstream", "at", "--input-json", "--json"];
+    let command = Some(format!(
+        "aigit upstream at {change} -- {}",
+        child_args.join(" ")
+    ));
+
+    let exec = match run(cwd, &full, Some(body.as_bytes())) {
         Ok(exec) => exec,
         Err(message) => {
             return TellReport {
@@ -459,9 +459,12 @@ where
 }
 
 /// 按内核结构化错误码 `plugin_not_found` 判断是否缺少插件（含 `aigit upstream at` 在本机
-/// 转发子错误时的 `data.child.data.name`），不再匹配报错里的中文文字。
+/// 转发子错误时的 `data.name` / `data.child.data.name`），不再匹配报错里的中文文字。
 fn is_missing_plugin(answer: &Value, name: &str) -> bool {
-    if answer["error"].as_str() != Some("plugin_not_found") {
+    let err_code = answer["data"]["error"]
+        .as_str()
+        .or_else(|| answer["error"].as_str());
+    if err_code != Some("plugin_not_found") {
         return false;
     }
     let found = answer["data"]["name"]
@@ -509,9 +512,8 @@ fn classify_local_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcom
 }
 
 fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcome {
-    let ran_locally = answer["ran"] == Value::Bool(true);
     if ok && crate::center::is_ok_response(answer) {
-        if ran_locally {
+        if answer["ran"] == Value::Bool(true) {
             let child = answer["output"]
                 .as_str()
                 .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
@@ -533,24 +535,25 @@ fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutco
         }
         return TellOutcome::DirRemote;
     }
+    let ran_locally = answer["data"]["ran"] == Value::Bool(true);
+    let err_code = answer["data"]["error"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| answer["error"].as_str().filter(|s| !s.is_empty()));
     if ran_locally {
         if is_missing_plugin(answer, "agent") {
             return TellOutcome::NoAgent;
         }
-        if answer["error"].as_str() == Some("no_paths") {
+        if err_code == Some("no_paths") {
             return TellOutcome::NoPaths;
         }
-        let code = answer["error"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("tell_failed")
-            .to_string();
+        let code = err_code.unwrap_or("tell_failed").to_string();
         return TellOutcome::Failed {
             code,
             message: best_message(answer, stderr),
         };
     }
-    match answer["error"].as_str() {
+    match err_code {
         Some("dir_gone") => TellOutcome::DirGone,
         Some("dir_unknown") => TellOutcome::DirUnknown,
         _ => TellOutcome::DirRemote,

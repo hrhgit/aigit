@@ -238,7 +238,7 @@ fn mark_checking_if_new(
                     .ok()
                     .flatten()
                     .is_some_and(|m| {
-                        notify::check_mail(repo, target, &m) == notify::MailState::Done
+                        notify::check_mail(repo, target, &m) == Some(notify::MailState::Done)
                     })
             } else {
                 true

@@ -262,13 +262,16 @@ fn crashed_mid_mail_reports_aborted_and_alarms() {
         .unwrap()
         .box_id()
         .unwrap();
-    // 模拟 take_mail 写下 'running' 后立刻被杀。
+    // 模拟 mark_mail_taken 写下 'taken' 后立刻被杀。
     let st = aigit_upstream::local::State::open(&sim.ms[0].repo.join(".git/aigit")).unwrap();
-    assert!(st.take_mail(&box_id, id).unwrap());
+    st.mark_mail_taken(&box_id, id).unwrap();
 
     sim.pass(0, Faults::none(), None).unwrap();
     assert!(sim.w.count_log().is_empty(), "中断的信不能再跑");
-    assert_eq!(st.mail_result(&box_id, id).unwrap().unwrap().0, "aborted");
+    assert!(
+        st.mail_entry(&box_id, id).unwrap().is_none(),
+        "回报确认后本机应删掉待报结果"
+    );
     let srv = sim
         .w
         .aigit(&sim.w.server, &["upstream", "status", "--json"])

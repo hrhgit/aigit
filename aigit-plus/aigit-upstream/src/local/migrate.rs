@@ -1,22 +1,16 @@
 //! 过渡兼容：旧版 `state.db` 在线升级（集中在一处）。
 //!
-//! 删除条件：确认不再需要兼容 2026-12-08 之前创建的旧版 `upstream/state.db`
-//! （缺少 `reverts`/`rollback_to`/`who`/`reopen_seq`/`updated`/`claim` 列或
-//! `mail` 表仍以单列 `id` 为主键）后，可整体删除本文件及 `State::open` 中的调用。
+//! 删除条件：确认不再需要兼容 2026-12-09 之前创建的旧版 `upstream/state.db`
+//! （缺少 `reverts`/`rollback_to`/`who`/`reopen_seq`/`updated`/`claim` 列、
+//! `mail` 表仍以单列 `id` 为主键或仍带 `reported`/`claiming`/`running` 旧格式）后，
+//! 可整体删除本文件及 `State::open` 中的调用。
 
 use crate::Result;
+use crate::db::has_column;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
-    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(cols.iter().any(|c| c == col))
-}
-
-/// 先只读检查，缺列或 `mail` 表仍是单列主键时在 `BEGIN IMMEDIATE` 事务内幂等补齐；
-/// 依赖新增列的索引放在迁移之后建，避免旧库打开时先报 `no such column`。
+/// 先只读检查，缺列或 `mail` 表仍是旧格式时在 `BEGIN IMMEDIATE` 事务内幂等补齐；
+/// 依赖新增列的索引放在同一事务内建，避免旧库打开时先报 `no such column`。
 pub(super) fn migrate(db: &Connection) -> Result<()> {
     const ADDED: [(&str, &str, &str); 9] = [
         ("requests", "reverts", "TEXT NOT NULL DEFAULT ''"),
@@ -36,10 +30,12 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             break;
         }
     }
-    let need_mail_rebuild = !has_column(db, "mail", "box_id")?;
-    let need_mail_claim = !need_mail_rebuild && !has_column(db, "mail", "claim")?;
+    let has_box = has_column(db, "mail", "box_id")?;
+    let has_claim = has_column(db, "mail", "claim")?;
+    let has_reported = has_column(db, "mail", "reported")?;
+    let need_mail_rebuild = !has_box || !has_claim || has_reported;
 
-    if missing || need_mail_rebuild || need_mail_claim {
+    if missing || need_mail_rebuild {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         let mut added_mail_updated = false;
         for (table, col, ty) in ADDED {
@@ -56,35 +52,37 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
                 [aigit_plugin_kit::now()],
             )?;
         }
-        if !has_column(&tx, "mail", "box_id")? {
-            tx.execute_batch(
-                "CREATE TABLE mail_new(
+        if need_mail_rebuild {
+            let box_expr = if has_box { "box_id" } else { "''" };
+            let claim_expr = if has_claim { "claim" } else { "''" };
+            let where_sql = if has_reported {
+                " WHERE reported = 0"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "DROP INDEX IF EXISTS mail_reported_old;
+                 CREATE TABLE mail_new(
                      box_id TEXT NOT NULL DEFAULT '',
                      id INTEGER NOT NULL,
                      state TEXT NOT NULL,
-                     result TEXT NOT NULL DEFAULT '',
-                     reported INTEGER NOT NULL DEFAULT 0,
-                     updated INTEGER NOT NULL DEFAULT 0,
                      claim TEXT NOT NULL DEFAULT '',
+                     result TEXT NOT NULL DEFAULT '',
+                     updated INTEGER NOT NULL DEFAULT 0,
                      PRIMARY KEY(box_id, id)
                  );
-                 INSERT INTO mail_new(box_id, id, state, result, reported, updated, claim)
-                     SELECT '', id, state, result, reported, updated, '' FROM mail;
+                 INSERT INTO mail_new(box_id, id, state, claim, result, updated)
+                     SELECT {box_expr}, id,
+                         CASE state WHEN 'claiming' THEN 'new' WHEN 'running' THEN 'taken' ELSE state END,
+                         {claim_expr}, result, updated
+                     FROM mail{where_sql};
                  DROP TABLE mail;
-                 ALTER TABLE mail_new RENAME TO mail;",
-            )?;
-        } else if !has_column(&tx, "mail", "claim")? {
-            tx.execute(
-                "ALTER TABLE mail ADD COLUMN claim TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
+                 ALTER TABLE mail_new RENAME TO mail;"
+            );
+            tx.execute_batch(&sql)?;
         }
         tx.commit()?;
     }
-    db.execute(
-        "CREATE INDEX IF NOT EXISTS mail_reported_old ON mail(updated) WHERE reported = 1",
-        [],
-    )?;
     Ok(())
 }
 
@@ -93,7 +91,8 @@ mod tests {
     use crate::local::{Ask, State};
     use rusqlite::Connection;
 
-    /// 回归 #38 与 S8：旧版 `state.db` 缺列且 `mail` 为单列主键时，`State::open` 在线迁移且保留旧行。
+    /// 回归 #38 / S8 / F-03：旧版 `state.db` 缺列且 `mail` 为单列主键并含旧状态时，
+    /// `State::open` 在线迁移：已回报行删除、未回报 `running`/`claiming` 迁成 `taken`/`new`。
     #[test]
     fn old_state_db_migrates_columns_and_composite_mail_pk() {
         let root = std::env::temp_dir().join(format!(
@@ -120,7 +119,9 @@ mod tests {
              INSERT INTO requests(entry, change, version, state, server_entry, reason, updated)
                  VALUES(1, 'cccccccc', 'vvvvvvvv', 'sent', 9, '', 100);
              INSERT INTO superseded(change, version, server_entry) VALUES('cccccccc', 'oldver', 8);
-             INSERT INTO mail(id, state, result, reported) VALUES(1, 'done', 'old-ok', 1);",
+             INSERT INTO mail(id, state, result, reported) VALUES(1, 'done', 'old-ok', 1);
+             INSERT INTO mail(id, state, result, reported) VALUES(2, 'running', '', 0);
+             INSERT INTO mail(id, state, result, reported) VALUES(3, 'claiming', '', 0);",
         )
         .unwrap();
         drop(db);
@@ -138,12 +139,12 @@ mod tests {
         assert_eq!(sup[0].local_entry, 0);
         assert_eq!(sup[0].created, 0);
 
-        // 旧 mail 行迁到 box_id='' 下，新信箱 box_id='box2' 的 #1 绝不撞号。
-        assert_eq!(
-            st.mail_result("", 1).unwrap(),
-            Some(("done".to_string(), "old-ok".to_string(), true))
-        );
-        assert!(st.take_mail("box2", 1).unwrap(), "新信箱同号应可独立取信");
+        // 旧的 reported=1 行应已清理；未回报的 running/claiming 分别迁成 taken/new。
+        assert!(st.mail_entry("", 1).unwrap().is_none());
+        assert_eq!(st.mail_entry("", 2).unwrap().unwrap().state, "taken");
+        assert_eq!(st.mail_entry("", 3).unwrap().unwrap().state, "new");
+        st.mark_mail_taken("box2", 1).unwrap();
+        assert_eq!(st.mail_entry("box2", 1).unwrap().unwrap().state, "taken");
 
         let added = st
             .ask(Ask {
