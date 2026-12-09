@@ -403,7 +403,7 @@ fn main_is_the_ref_of_exactly_that_name() {
     lab.git(&repo, &["tag", MAIN, &start]);
     let guess = format!("{MAIN}^{{commit}}");
     assert_eq!(lab.git(&repo, &["rev-parse", &guess]), start, "git's guess");
-    lab.ok(&repo, &["ls"]);
+    lab.quiet(&repo, &["ls"]);
     assert_eq!(
         lab.git(&repo, &["for-each-ref", "--format=%(objectname)", MAIN]),
         later
@@ -413,11 +413,11 @@ fn main_is_the_ref_of_exactly_that_name() {
     // The branch it starts from is a name, not something to work out.
     lab.git(&repo, &["update-ref", "-d", MAIN]);
     lab.git(&repo, &["config", "aigit.main", "main~1"]);
-    let r = lab.run(&repo, &["ls"], &[], None);
+    let r = lab.run(&repo, &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(r.json["error"], "no_main", "{} {}", r.out, r.err);
     assert!(no_main());
     lab.git(&repo, &["config", "aigit.main", "main"]);
-    lab.ok(&repo, &["ls"]);
+    lab.quiet(&repo, &["ls"]);
     assert_eq!(lab.main(), later);
 
     // A symbolic ref put in its place. Nothing is read through it, and the
