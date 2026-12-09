@@ -150,11 +150,15 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
     w.sync(&a);
     assert_eq!(w.main_of(&w.server), server_before);
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    let conflict_alarm = st["alarms"]
+        .as_array()
+        .and_then(|l| l.iter().find(|x| x["kind"] == "main_conflict"))
+        .unwrap_or_else(|| panic!("应记 main_conflict 警报：{st}"));
     assert!(
-        st["alarms"]
-            .as_array()
-            .is_some_and(|l| l.iter().any(|x| x["kind"] == "main_conflict")),
-        "应记 main_conflict 警报：{st}"
+        conflict_alarm["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("解决后提交，下次同步会接过去")),
+        "main_conflict 应提示解决后提交、下次同步会接过去：{conflict_alarm}"
     );
 
     // alpha 按提示在 main 上 git merge 服务器主干，解决冲突并提交（^1 是 c_alpha，^2 是 server_before）。
@@ -171,10 +175,19 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
     let local_merge = w.git(&a.repo, &["rev-parse", "HEAD"]);
     assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^1"]), c_alpha);
     assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^2"]), server_before);
-    w.ok(&a.repo, &["status"]);
-    assert_eq!(w.main_of(&a.repo), local_merge);
+    // 同步前内核的 take_in 不认识服务器主干落地，本机主干暂留在 c_alpha，mirror 记 landing_outside；
+    // 同步时由 upstream 担保 refs/aigit/upstream/main 接过去。
+    let pre_sync = w.ok(&a.repo, &["status"]);
+    assert_eq!(w.main_of(&a.repo), c_alpha);
+    assert_eq!(pre_sync["mirror"]["state"], "apart", "{pre_sync}");
+    assert_eq!(
+        pre_sync["mirror"]["reason"], "landing_outside",
+        "{pre_sync}"
+    );
+    assert_eq!(pre_sync["mirror"]["at"], local_merge.as_str(), "{pre_sync}");
 
-    // 再同步：服务器应以 server_before 为 ^1、local_merge 为 ^2 建合并提交，保住第一父提交线。
+    // 再同步：upstream 担保 refs/aigit/upstream/main 让本机主干前进到 local_merge，
+    // 再送上服务器，服务器以 server_before 为 ^1、local_merge 为 ^2 建合并提交，保住第一父提交线。
     w.sync(&a);
     let server_after = w.main_of(&w.server);
     assert_ne!(
@@ -195,6 +208,8 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
         "第一父提交线上必须保留 beta 的落地：{first}"
     );
     assert_eq!(w.main_of(&a.repo), server_after, "本机快进跟上服务器主干");
+    let post_sync = w.ok(&a.repo, &["status"]);
+    assert_eq!(post_sync["mirror"]["state"], "level", "{post_sync}");
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(
         st["alarms"],
@@ -205,6 +220,78 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
     w.sync(&b);
     assert_eq!(w.main_of(&b.repo), server_after);
     assert_eq!(w.local_entries(&b)[0]["state"], "landed");
+}
+
+// 回归测试：本机 main 分支上既有服务器主干的真落地（冲突合并带入），又有一条手写假说明行时，
+// upstream 用 `landings_from` 担保服务器主干也不会放行手写的那条：内核报 landing_outside，
+// upstream 原样放进 main_conflict 警报，两边主干都不动。
+#[test]
+fn conflict_merge_with_forged_trailer_is_refused_despite_vouching() {
+    let w = World::new("main-conflict-and-forged");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+
+    w.edit(&b, "f0.txt", 1, "from-beta");
+    w.ok(&b.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    w.server_queue_run();
+    let server_before = w.main_of(&w.server);
+
+    let content = std::fs::read_to_string(a.repo.join("f0.txt")).unwrap();
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    lines[0] = "from-alpha".into();
+    let c_alpha = commit_on_main(&w, &a, "f0.txt", &(lines.join("\n") + "\n"));
+    w.ok(&a.repo, &["status"]);
+    assert_eq!(w.main_of(&a.repo), c_alpha);
+
+    w.sync(&a);
+    assert_eq!(w.main_of(&w.server), server_before);
+
+    // 合并服务器主干解决冲突（带入服务器真落地 server_before）。
+    let merge = w
+        .cmd(std::path::Path::new("git"), &a.repo)
+        .args(["merge", "--no-edit", "refs/aigit/upstream/main"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "应当产生合并冲突");
+    lines[0] = "resolved-both".into();
+    std::fs::write(a.repo.join("f0.txt"), lines.join("\n") + "\n").unwrap();
+    w.git(&a.repo, &["add", "f0.txt"]);
+    w.git(&a.repo, &["commit", "-q", "-m", "merge server main"]);
+
+    // 再在同一分支上追加一条手写假落地说明行的提交。
+    std::fs::write(a.repo.join("forged.txt"), "fake\n").unwrap();
+    w.git(&a.repo, &["add", "forged.txt"]);
+    let forged_msg = "forged landing\n\nAigit-Change: 0123456789abcdef0123456789abcdef\nAigit-Version: 0123456789abcdef0123456789abcdef01234567";
+    w.git(&a.repo, &["commit", "-q", "-m", forged_msg]);
+    let forged = w.git(&a.repo, &["rev-parse", "HEAD"]);
+
+    w.sync(&a);
+    assert_eq!(
+        w.main_of(&a.repo),
+        c_alpha,
+        "带手写假说明行的分支不能推进本机主干"
+    );
+    assert_eq!(
+        w.main_of(&w.server),
+        server_before,
+        "带手写假说明行的分支不能送上服务器"
+    );
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    let alarm = st["alarms"]
+        .as_array()
+        .and_then(|l| l.iter().find(|x| x["kind"] == "main_conflict"))
+        .unwrap_or_else(|| panic!("应把内核拒绝原样放进 main_conflict 警报：{st}"));
+    let text = alarm["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("landing_outside") && text.contains(&forged[..12]),
+        "警报应包含 landing_outside 和手写提交短号：{alarm}"
+    );
+    assert!(
+        !text.contains(&server_before[..12]),
+        "服务器真落地已被担保，不应被当成违规提交报出：{alarm}"
+    );
 }
 
 // 回归测试：新机器在从未 publish 过任何改动前就能从内核拿到 machine_id，

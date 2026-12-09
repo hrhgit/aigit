@@ -87,7 +87,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 - `git config aigit.mainHook false`：`main` 分支上的提交不再由提交后钩子接到主干后面（钩子还在，只是不做事），照“谁动了，怎么办”处理。
 - 对齐是每条命令开始时做的，只看不改的命令（`status`、`ls`、`show`）也做。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件。
 - 对齐这一步出了错（比如引用被别的程序锁着）：命令在标准错误里说一句，然后按主干现在的样子接着做，不因此失败。
-- `status`、`sync`、`merge`、`publish`、`land` 的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
+- `status`、`sync`、`merge`、`publish`、`land` 以及 `{"op":"main"}` 的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
 
 | `state` | 意思 |
 |---|---|
@@ -140,6 +140,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `base` | 可选。调用方以为的主干。中心的主干已经不在它后面（中间被 git 退回过）就报 `rewound`（`data` 里有 `base`、`main`），什么也不动：不然退掉的提交会被悄悄送回来 |
 | `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
 | `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列。跟着一个会落地的中心走时写 `true`：它的主干原样接过来，主干只要是 `commit` 的祖先就前进（那边的第一父提交线才算数）；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
+| `landings_from` | 可选，提交或引用，不能和 `landings: true` 同时写（同时写报 `usage`）。从这个提交能到的带落地说明行的提交由调用方担保是真落地，跳过 `landing_outside` 检查并按 `landings: true` 的规矩认（只认本中心有的版本）；其余在 `main..commit` 里带说明行的提交仍报 `landing_outside`。和 `landings: true` 不同，主干仍须在 `commit` 的第一父提交线上（不然需 `merge: true`，否则报 `not_fast_forward`） |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
 回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。

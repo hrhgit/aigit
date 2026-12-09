@@ -34,12 +34,40 @@ pub fn fetch_main(m: &Machine, link: &mut dyn Link) -> Result<Option<String>> {
 
 /// 本机主干有服务器没有的提交（本机 `main` 分支上用 git 做的）：推上去并进服务器的主干。
 pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
-    let Some(local) = m.run.rev(MAIN_REF)? else {
+    let info = m.local(json!({"op": "main"}))?;
+    let Some(mut local) = info["main"].as_str().map(String::from) else {
         return Ok(());
     };
     let Some(server) = fetch_main(m, link)? else {
         return Ok(());
     };
+    // 本机 main 分支停在解决冲突后的合并提交上（带着服务器主干的真落地）时，
+    // 由 upstream 担保 `refs/aigit/upstream/main` 能到的落地提交，请本机内核前进。
+    if let Some(branch) = info["mirror"]["at"].as_str()
+        && branch != local
+        && m.run.is_ancestor(&local, branch)?
+        && mainline::carries_from(&m.run, branch, &server, &local)?
+    {
+        let said = m.run.request(&json!({
+            "op": "advance",
+            "commit": branch,
+            "base": local,
+            "landings_from": UPSTREAM_MAIN,
+        }));
+        match answer(&said) {
+            Ok(v) => {
+                if let Some(new_local) = v["main"].as_str() {
+                    local = new_local.to_string();
+                }
+            }
+            Err((code, msg)) => {
+                let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
+                return m
+                    .state
+                    .alarm("main_conflict", &text, aigit_plugin_kit::now());
+            }
+        }
+    }
     if m.run.is_ancestor(&local, &server)? {
         m.state.clear_alarm("rewound")?;
         m.state.clear_alarm("main_conflict")?;

@@ -625,7 +625,7 @@ fn handle_main_in_advance_error(
                 marked.join("、")
             )
         }
-        "conflict" => "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge 服务器的主干、解决后提交".to_string(),
+        "conflict" => "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge refs/aigit/upstream/main、解决后提交，下次同步会接过去".to_string(),
         "main_moved" => return fail("busy", "主干一直在动，下次再并"),
         _ => return said,
     };

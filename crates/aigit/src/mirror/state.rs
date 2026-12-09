@@ -16,6 +16,7 @@ const BLOCKED_ALARM_SECS: i64 = 86_400;
 /// Structured note stored in `meta["branch_note"]`.
 pub(crate) struct Note<'a> {
     pub kind: &'a str,
+    pub reason: Option<&'a str>,
     pub paths: &'a [String],
     pub why: &'a str,
     pub dir: Option<&'a Path>,
@@ -52,9 +53,12 @@ pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value>
 pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>) -> Result<()> {
     let name = store.main_branch.as_str();
     let prev = note(store);
-    let same = prev
-        .as_ref()
-        .filter(|p| p["name"] == name && p["kind"] == n.kind && p["branch"] == branch);
+    let same = prev.as_ref().filter(|p| {
+        p["name"] == name
+            && p["kind"] == n.kind
+            && p["branch"] == branch
+            && p.get("reason").and_then(Value::as_str) == n.reason
+    });
     let told = same.is_some();
     let since = same.and_then(|p| p["since"].as_i64()).unwrap_or_else(now);
     let dir_str = n.dir.map(|d| d.to_string_lossy().into_owned());
@@ -63,12 +67,18 @@ pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>)
         "paths": n.paths, "why": n.why, "since": since,
         "dirty": n.dirty, "failed": n.failed,
     });
+    if let Some(reason) = n.reason {
+        value["reason"] = json!(reason);
+    }
     if let Some(d) = &dir_str {
         value["dir"] = json!(d);
     }
     let emit = (!told).then(|| {
         let mut data =
             json!({"name": name, "at": branch, "main": main, "kind": n.kind, "paths": n.paths});
+        if let Some(reason) = n.reason {
+            data["reason"] = json!(reason);
+        }
         if !n.why.is_empty() {
             data["why"] = json!(n.why);
         }
@@ -165,6 +175,9 @@ fn apply_note_to_state(store: &Store, said: &mut Value, note: &Value) {
     let kind = note["kind"].as_str().unwrap_or("");
     if !kind.is_empty() {
         said["state"] = json!(kind);
+    }
+    if let Some(reason) = note["reason"].as_str() {
+        said["reason"] = json!(reason);
     }
     said["paths"] = note["paths"].clone();
     said["why"] = note["why"].clone();

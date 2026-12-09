@@ -26,7 +26,7 @@
 | `aigit -C <目录> status --json` | 这个目录的改动、它现在和谁撞上了（`status.conflicts`）、排队的情况。和 `publish` 一样带着这个目录的 HEAD 在哪个提交（`head`）、文件基于主干的哪个提交（`base`），用不着再起一个 git 去问 |
 | `aigit ls --json`、`aigit show <改动> --json` | 所有改动；一个改动的细节，包括它是从哪个目录交上来的（`dir`） |
 | `aigit events --since <序号> --kind <种类> --wait <秒> --json` | 自己按序号读事件，只要某几种时写 `--kind`（可以写多个，`--exclude` 反过来），没有新事件时最多等这么久 |
-| `aigit request`，`{"op":"main"}` | 主干，和最新的事件序号 `last_event`：要从现在起看事件，从它往后读；`lands` 说这个中心推不推进主干（`aigit.landHere`） |
+| `aigit request`，`{"op":"main"}` | 主干，和最新的事件序号 `last_event`：要从现在起看事件，从它往后读；`lands` 说这个中心推不推进主干（`aigit.landHere`）；`mirror` 给 `main` 分支的当前位置 `at`、对齐状态 `state` 与原因 `reason` |
 | `aigit request`，`{"op":"status","change":…,"events":{"since":…}}` | 改动的现状和它 `since` 之后的事件，同一次读出来（`events`、`next`），什么都不写、不挪谁的位置；位置由读的人自己记 |
 | `aigit queue ls --json` | 队列 |
 | `aigit queue wait <号> --timeout <秒> --json` | 等一个请求离开队列（落了 0、hook 说还要等 2、被退回 1、到时限还在排 3）；加 `--settled` 时还要等也接着等。不用自己隔一会儿问一次 |
@@ -36,7 +36,7 @@
 | `aigit request`，`{"op":"enqueue",…,"request_id":"…"}` | 请求落地。一个改动只有一条在排的请求：比在排的或已经落了的版本旧，报 `replaced`（`data` 里是更新的那一版 `version`，和排着的请求号 `by` 或那次落地 `landed`）。带的请求号存进排队记录，回答、`aigit queue --json`、`show` 的 `queue` 里的 `request_id` 就是它，没带的是 `null`；撤回和退回也一样 |
 | `aigit request`，`{"op":"entry","request_id":"…"}` | 按请求号找它拿到的那条排队记录（现在的样子）：带号的 `enqueue`、`revert`，包括并进别人那条的，永久认得；没排过报 `not_found` |
 | `aigit request`，`{"op":"cancel","entry":…,"if_request":"…"}` | 取消一条请求，只在它还是那个请求号要落的那一版时：那条已经换成了别的请求的新版本、或者不是这个号排的，报 `replaced`（`data` 里是那条现在的 `version` 和 `request_id`），什么也不动。查和取消在同一次写里，中间换不了版本 |
-| `aigit request`，`{"op":"advance","commit":…,"base":…,"merge":…,"landings":…}` | 把别处用 git 做的提交并进主干：带调用方看到的主干 `base`，主干被退回过就报 `rewound`；要合并写 `merge: true`；带落地说明行的报 `landing_outside`，跟着会落地的中心走时写 `landings: true`（见 `docs/core/main-branch.md`）。不要自己 `git update-ref refs/aigit/main` |
+| `aigit request`，`{"op":"advance","commit":…,"base":…,"merge":…,"landings":…,"landings_from":…}` | 把别处用 git 做的提交并进主干：带调用方看到的主干 `base`，主干被退回过就报 `rewound`；要合并写 `merge: true`；带落地说明行的报 `landing_outside`，跟着会落地的中心走时写 `landings: true`，只担保某个提交能到的落地时写 `landings_from: <提交>`（不能和 `landings: true` 同时写，见 `docs/core/main-branch.md`）。不要自己 `git update-ref refs/aigit/main` |
 | `aigit -C <目录> hold --key <名字> --for <秒> --json` | 占着这个目录一阵：这期间主干的新内容不自动并进来，到时自动放开；`--release` 提前放开，`--list` 看谁在占。回答有 `dir`、`held`、`holds`（每项 `key`、`until`、`left`）。后台在用目录时用它，不用自己起进程拿锁（见 `docs/core/workdir.md`） |
 | `aigit request`，`{"op":"revert","to":…,"upto":…}` | 把主干退回到 `to`。带了 `upto`（你看到的主干）而中心的主干已经不是它，报 `main_moved`（`data` 里有 `upto`、`main`），什么也不排 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。请求可以写 `"protocol":1`，说它按第几版的格式写；中心不认的版本报 `protocol`，什么也不做。回答里的 `protocol` 是中心认到的最新一版 |

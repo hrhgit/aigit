@@ -71,21 +71,34 @@ fn single_and_mixed_paragraph_landing_trailers_are_refused() {
         std::fs::write(a.repo.join("forged.txt"), "x\n").unwrap();
         w.git(&a.repo, &["add", "forged.txt"]);
         w.git(&a.repo, &["commit", "-q", "-m", msg]);
-        w.ok(&a.repo, &["status"]);
+        let st = w.ok(&a.repo, &["status"]);
         w.sync(&a);
+        assert_eq!(w.main_of(&a.repo), before, "{tag}: 本机主干不能收下");
+        assert_eq!(st["mirror"]["state"], "apart", "{tag}: {st}");
+        assert_eq!(st["mirror"]["reason"], "landing_outside", "{tag}: {st}");
+        assert_eq!(st["mirror"]["alarm"], true, "{tag}: {st}");
         assert_eq!(w.main_of(&w.server), before, "{tag}: 服务器主干不能收下");
         assert!(w.server_landings().is_empty(), "{tag}: 不能产生落地记录");
-        let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-        let alarm = st["alarms"]
-            .as_array()
-            .and_then(|l| l.iter().find(|x| x["kind"] == "main_conflict"))
-            .unwrap_or_else(|| panic!("{tag}: 应记 main_conflict：{st}"));
+        let up_st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+        assert_eq!(
+            up_st["alarms"],
+            serde_json::json!([]),
+            "{tag}: 本机已拒收，upstream 不应送上服务器：{up_st}"
+        );
+        let machine = up_st["machine"].as_str().unwrap();
+        let pushed = w
+            .cmd(std::path::Path::new("git"), &w.server)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/aigit/upstream/in/{machine}"),
+            ])
+            .status()
+            .unwrap();
         assert!(
-            alarm["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("landing_outside"),
-            "{tag}: 警报应说明 landing_outside：{alarm}"
+            !pushed.success(),
+            "{tag}: upstream 不应把被拒提交推上服务器"
         );
     }
 }

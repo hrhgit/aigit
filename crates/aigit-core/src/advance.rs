@@ -18,8 +18,9 @@
 //!   are. A conflict is refused with the files (`conflict`).
 //! - Commits from outside are not landings: one that carries a landing's
 //!   trailers is refused (`landing_outside`), unless the caller follows a
-//!   center that lands (`landings: true`); even then only versions this
-//!   center has count (`landing.rs`).
+//!   center that lands (`landings: true`) or vouches for commits reachable from
+//!   a given commit (`landings_from`); even then only versions this center has
+//!   count (`landing.rs`).
 //! - Main moves only from the main it was read at; moved meanwhile, it is
 //!   all read again, a few times at most (`main_moved`).
 use crate::error::{Error, Result, err};
@@ -38,11 +39,15 @@ pub struct Ask<'a> {
     pub base: Option<&'a str>,
     pub merge: bool,
     pub landings: bool,
+    pub landings_from: Option<&'a str>,
     pub message: Option<&'a str>,
     pub who: Option<Who>,
 }
 
 pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
+    if ask.landings && ask.landings_from.is_some() {
+        return err("usage", "landings 和 landings_from 不能同时写");
+    }
     let found = |spec: &str| -> Result<String> {
         store
             .git
@@ -51,6 +56,7 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
     };
     let commit = found(ask.commit)?;
     let base = ask.base.map(found).transpose()?;
+    let landings_from = ask.landings_from.map(found).transpose()?;
     for _ in 0..TRIES {
         let main = store.reconcile()?;
         if let Some(base) = &base
@@ -67,10 +73,13 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
             return answer(store, &main, &main, false);
         }
         if !ask.landings {
-            outside_only(store, &main, &commit)?;
+            outside_only(store, &main, &commit, landings_from.as_deref())?;
         }
-        // Following a center that lands, its main is taken as it is: its
-        // first-parent line is the one that counts.
+        // Following a center that lands (`landings: true`), its main is taken
+        // as it is: its first-parent line is the one that counts. With
+        // `landings_from`, `commit` is still an outside commit (e.g. a local
+        // conflict-resolution merge), so main must stay on its own first-parent
+        // line (`is_first_parent_ancestor`).
         let continues = if ask.landings {
             store.git.is_ancestor(&main, &commit)?
         } else {
@@ -107,11 +116,26 @@ fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> 
     Ok(json!({"main": main, "from": from, "advanced": main != from, "merged": merged}))
 }
 
-/// Refuse commits in `commit` and not in `main` that carry a landing's
+/// Refuse commits in `commit` and not in `main` (nor reachable from
+/// `landings_from`, when vouched by the caller) that carry a landing's
 /// trailers: only the queue lands.
-fn outside_only(store: &Store, main: &str, commit: &str) -> Result<()> {
-    let range = format!("{main}..{commit}");
-    let out = store.git.run(&["log", "-z", "--format=%H%n%B", &range])?;
+fn outside_only(
+    store: &Store,
+    main: &str,
+    commit: &str,
+    landings_from: Option<&str>,
+) -> Result<()> {
+    let out = match landings_from {
+        Some(from) => {
+            store
+                .git
+                .run(&["log", "-z", "--format=%H%n%B", commit, "--not", main, from])?
+        }
+        None => {
+            let range = format!("{main}..{commit}");
+            store.git.run(&["log", "-z", "--format=%H%n%B", &range])?
+        }
+    };
     let keys = [key::CHANGE, key::VERSION, key::REVERT, key::ROLLBACK];
     let marked: Vec<&str> = out
         .split('\0')

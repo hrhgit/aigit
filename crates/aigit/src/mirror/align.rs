@@ -236,6 +236,7 @@ fn align_pass(
                 (&main, &branch),
                 Note {
                     kind: "apart",
+                    reason: None,
                     paths: &[],
                     why,
                     dir: None,

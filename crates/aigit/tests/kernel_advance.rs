@@ -208,3 +208,208 @@ fn a_center_that_does_not_land_waits_for_the_one_that_does() {
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("landed", Some(&change)), 1);
 }
+
+/// Make a merge commit with parents `(first, second)` carrying `text` on `line` of `f.txt`.
+fn merge_commit(
+    lab: &Lab,
+    first: &str,
+    second: &str,
+    line: usize,
+    text: &str,
+    message: &str,
+) -> String {
+    let side = side(lab);
+    let repo = lab.repo();
+    for c in [first, second] {
+        let here = format!("{c}^{{commit}}");
+        if lab.git_code(&side, &["cat-file", "-e", &here]).0 != 0 {
+            let fetch = format!("{c}:refs/from/{}", &c[..12]);
+            lab.git(&side, &["fetch", "-q", repo.to_str().unwrap(), &fetch]);
+        }
+    }
+    lab.git(&side, &["checkout", "-q", "-f", "--detach", first]);
+    lab.set_line(&side, "f.txt", line, text);
+    lab.git(&side, &["add", "f.txt"]);
+    let tree = lab.git(&side, &["write-tree"]);
+    lab.git(&side, &["reset", "-q", "--hard", "HEAD"]);
+    let made = lab.git(
+        &side,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            first,
+            "-p",
+            second,
+            "-m",
+            message,
+        ],
+    );
+    let push = format!("{made}:refs/side/{}", &made[..12]);
+    lab.git(&side, &["push", "-q", repo.to_str().unwrap(), &push]);
+    made
+}
+
+#[test]
+fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
+    let lab = quiet_lab("advance-landings-from");
+    let start = lab.main();
+    // Prepare a real landing commit `server_l1` on `start`, and a local outside commit `local_c`.
+    let (_, change, entry) = queued(&lab, "a", 2, "from-server");
+    let version = entry["version"].as_str().unwrap().to_string();
+    let entry_id = entry["entry"].as_i64().unwrap();
+    let land_msg = format!("server land\n\nAigit-Change: {change}\nAigit-Version: {version}");
+    let server_l1 = commit(&lab, &start, 2, "from-server", &land_msg);
+    let local_c = commit(&lab, &start, 2, "from-local", "local work");
+
+    // Validation errors: combining `landings: true` + `landings_from`, bad type, missing commit.
+    let both = advance(
+        &lab,
+        json!({"commit": server_l1, "landings": true, "landings_from": server_l1}),
+    );
+    assert_eq!(both.json["error"], "usage", "{}", both.out);
+    let bad_type = advance(&lab, json!({"commit": local_c, "landings_from": 123}));
+    assert_eq!(bad_type.json["error"], "usage", "{}", bad_type.out);
+    let missing = advance(
+        &lab,
+        json!({"commit": local_c, "landings_from": "refs/aigit/no-such-ref"}),
+    );
+    assert_eq!(missing.json["error"], "not_found", "{}", missing.out);
+
+    // Move main to `local_c` (an outside commit on local main).
+    assert_eq!(advance(&lab, json!({"commit": local_c})).code, 0);
+    assert_eq!(lab.main(), local_c);
+
+    // Reversed merge (^1 = server_l1, ^2 = local_c) does NOT continue `local_c`'s first-parent
+    // line: `landings_from` keeps `is_first_parent_ancestor` and refuses without `merge: true`.
+    let reversed = merge_commit(&lab, &server_l1, &local_c, 2, "resolved", "reversed merge");
+    let rev_res = advance(
+        &lab,
+        json!({"commit": reversed, "base": local_c, "landings_from": server_l1}),
+    );
+    assert_eq!(rev_res.json["error"], "not_fast_forward", "{}", rev_res.out);
+    assert_eq!(lab.main(), local_c);
+
+    // Local conflict-resolution merge (^1 = local_c, ^2 = server_l1): refused without
+    // `landings_from`, accepted with `landings_from: server_l1`.
+    let local_merge = merge_commit(&lab, &local_c, &server_l1, 2, "resolved", "merge server");
+    let unvouched = advance(&lab, json!({"commit": local_merge, "base": local_c}));
+    assert_eq!(
+        unvouched.json["error"], "landing_outside",
+        "{}",
+        unvouched.out
+    );
+    assert_eq!(
+        unvouched.json["data"]["commits"],
+        json!([server_l1]),
+        "{}",
+        unvouched.out
+    );
+
+    // A forged commit on top of `local_merge` is still refused even with `landings_from: server_l1`,
+    // and only the forged commit is reported (not `server_l1`).
+    let forged_msg = "forged\n\nAigit-Change: deadbeef\nAigit-Version: 0123456789abcdef";
+    let forged_after = commit(&lab, &local_merge, 5, "forged", forged_msg);
+    let ref_after = advance(
+        &lab,
+        json!({"commit": forged_after, "base": local_c, "landings_from": server_l1}),
+    );
+    assert_eq!(
+        ref_after.json["error"], "landing_outside",
+        "{}",
+        ref_after.out
+    );
+    assert_eq!(
+        ref_after.json["data"]["commits"],
+        json!([forged_after]),
+        "{}",
+        ref_after.out
+    );
+    assert_eq!(lab.main(), local_c);
+
+    // A forged commit BEFORE the merge (^1 = forged_before, ^2 = server_l1) is also refused.
+    let forged_before = commit(&lab, &local_c, 6, "forged2", forged_msg);
+    let merge_with_forged = merge_commit(
+        &lab,
+        &forged_before,
+        &server_l1,
+        2,
+        "resolved",
+        "merge after forged",
+    );
+    let ref_before = advance(
+        &lab,
+        json!({"commit": merge_with_forged, "base": local_c, "landings_from": server_l1}),
+    );
+    assert_eq!(
+        ref_before.json["error"], "landing_outside",
+        "{}",
+        ref_before.out
+    );
+    assert_eq!(
+        ref_before.json["data"]["commits"],
+        json!([forged_before]),
+        "{}",
+        ref_before.out
+    );
+    assert_eq!(lab.main(), local_c);
+
+    // Clean conflict-resolution merge succeeds with `landings_from: server_l1`.
+    let ok_merge = advance(
+        &lab,
+        json!({"commit": local_merge, "base": local_c, "landings_from": server_l1}),
+    );
+    assert_eq!(ok_merge.code, 0, "{}", ok_merge.out);
+    assert_eq!(ok_merge.json["advanced"], true, "{}", ok_merge.out);
+    assert_eq!(ok_merge.json["merged"], false, "{}", ok_merge.out);
+    assert_eq!(lab.main(), local_merge);
+
+    // First-parent vouched landing is recognized as a real landing by `reconcile`:
+    // reset main back to `start`, build an external commit on top of `server_l1`, and advance
+    // with `landings_from: server_l1`.
+    lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
+    let after_l1 = commit(&lab, &server_l1, 8, "extra", "outside after server landing");
+    let ok_fp = advance(
+        &lab,
+        json!({"commit": after_l1, "base": start, "landings_from": server_l1}),
+    );
+    assert_eq!(ok_fp.code, 0, "{}", ok_fp.out);
+    assert_eq!(lab.main(), after_l1);
+    assert_eq!(
+        lab.entry(entry_id)["state"],
+        "landed",
+        "vouched first-parent landing should mark its request landed"
+    );
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+}
+
+#[test]
+fn main_request_exposes_mirror_and_landing_outside_reason() {
+    let lab = quiet_lab("main-mirror-json");
+    let repo = lab.repo();
+    let m0 = lab.main();
+
+    let info0 = lab.request(json!({"op": "main"}));
+    assert_eq!(info0.code, 0, "{}", info0.out);
+    assert_eq!(info0.json["mirror"]["branch"], "main", "{}", info0.out);
+    assert_eq!(info0.json["mirror"]["at"], m0.as_str(), "{}", info0.out);
+    assert_eq!(info0.json["mirror"]["state"], "level", "{}", info0.out);
+
+    lab.write(&repo, "forged.txt", "x\n");
+    lab.git(&repo, &["add", "forged.txt"]);
+    let msg = "forged\n\nAigit-Change: 0123456789abcdef\nAigit-Version: 0123456789abcdef0123456789abcdef01234567\n";
+    lab.git(&repo, &["commit", "-q", "-m", msg]);
+    let tip = lab.git(&repo, &["rev-parse", "HEAD"]);
+
+    let info1 = lab.request(json!({"op": "main"}));
+    assert_eq!(info1.code, 0, "{}", info1.out);
+    assert_eq!(info1.json["main"], m0.as_str(), "{}", info1.out);
+    assert_eq!(info1.json["mirror"]["at"], tip.as_str(), "{}", info1.out);
+    assert_eq!(info1.json["mirror"]["state"], "apart", "{}", info1.out);
+    assert_eq!(
+        info1.json["mirror"]["reason"], "landing_outside",
+        "{}",
+        info1.out
+    );
+    assert_eq!(info1.json["mirror"]["alarm"], true, "{}", info1.out);
+}

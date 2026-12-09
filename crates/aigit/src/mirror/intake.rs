@@ -126,6 +126,7 @@ fn note_advance_failure(
     main: &str,
     branch: &str,
     kind: &str,
+    reason: Option<&str>,
     paths: &[String],
     why: &str,
 ) -> Result<Looked> {
@@ -135,6 +136,7 @@ fn note_advance_failure(
             (main, branch),
             Note {
                 kind,
+                reason,
                 paths,
                 why,
                 dir: None,
@@ -158,6 +160,7 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
         base: None,
         merge: true,
         landings: false,
+        landings_from: None,
         message: Some(&msg),
         who: None,
     };
@@ -178,14 +181,20 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
         }
         Err(e) if e.code == "conflict" => {
             let paths = crate::workdir::strings(&e.data["paths"]);
-            note_advance_failure(store, main, branch, "conflict", &paths, "")
+            note_advance_failure(store, main, branch, "conflict", None, &paths, "")
         }
         Err(e) if e.code == "unrelated" => {
-            note_advance_failure(store, main, branch, "unrelated", &[], "")
+            note_advance_failure(store, main, branch, "unrelated", None, &[], "")
         }
-        Err(e) if e.code == "landing_outside" => {
-            note_advance_failure(store, main, branch, "apart", &[], &e.message)
-        }
+        Err(e) if e.code == "landing_outside" => note_advance_failure(
+            store,
+            main,
+            branch,
+            "apart",
+            Some("landing_outside"),
+            &[],
+            &e.message,
+        ),
         Err(e) => Err(e),
     }
 }

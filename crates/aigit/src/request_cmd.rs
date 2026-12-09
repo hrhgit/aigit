@@ -35,6 +35,9 @@ pub fn answer(store: &Store, req: &Value, spread: &Cell<bool>) -> Result<Value> 
             spread.set(true);
         }
     }
+    if req["op"] == "main" {
+        r["mirror"] = crate::mirror::state(store)?;
+    }
     if req["op"] == "show" {
         tell_gone(store, &mut r);
     }

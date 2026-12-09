@@ -203,6 +203,7 @@ fn advance_ref_only(
                 (req.to, req.from),
                 Note {
                     kind: "blocked",
+                    reason: None,
                     paths: &[],
                     why: &why,
                     dir: None,
@@ -256,6 +257,7 @@ fn check_worktree_ready(
             (req.to, req.from),
             Note {
                 kind: "blocked",
+                reason: None,
                 paths: &[],
                 why: &note_why,
                 dir: Some(&wd.root),
@@ -307,6 +309,7 @@ fn apply_worktree_tree(
                 (req.to, req.from),
                 Note {
                     kind: "blocked",
+                    reason: None,
                     paths: &ignored,
                     why: &why,
                     dir: Some(&wd.root),
@@ -346,6 +349,7 @@ fn apply_worktree_tree(
                 (req.to, req.from),
                 Note {
                     kind: "blocked",
+                    reason: None,
                     paths: &[],
                     why: &why,
                     dir: Some(&wd.root),
@@ -559,6 +563,7 @@ fn record_blocked_locked(
         (req.to, req.from),
         Note {
             kind: "blocked",
+            reason: None,
             paths: &[],
             why,
             dir: Some(&wd.root),

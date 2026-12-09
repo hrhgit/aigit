@@ -161,8 +161,9 @@ fn server_events_starting_over_are_read_again() {
     assert!(state(&sim, 0).seq(SERVER_SEQ).unwrap() < 1000000);
 }
 
-// 第 7、8 条：落地只由服务器的队列产生。本机 main 分支上的提交带着落地的说明行
-// （手写的，或者本机中心自己落了地）时服务器不收，本机报警，两边主干都不动。
+// 第 7、8 条：落地只由服务器的队列产生。本机 main 分支上手写带落地说明行的提交
+// 由本机 `take_in` 当场拒收：本机主干不动、`mirror` 报 `landing_outside`、
+// 服务器主干不动、upstream 不送上服务器。
 // `aigit.preLand` 没配好的警报不用连网也记。
 #[test]
 fn landing_lines_from_a_machine_are_refused() {
@@ -173,17 +174,31 @@ fn landing_lines_from_a_machine_are_refused() {
     sim.w.git(&repo, &["add", "f2.txt"]);
     let msg = "looks landed\n\nAigit-Change: 0123456789abcdef0123456789abcdef\nAigit-Version: 0123456789abcdef0123456789abcdef01234567";
     sim.w.git(&repo, &["commit", "-q", "-m", msg]);
-    sim.w.ok(&repo, &["status"]);
+    let st = sim.w.ok(&repo, &["status"]);
     sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&repo), before, "本机主干不动");
+    assert_eq!(st["mirror"]["state"], "apart", "{st}");
+    assert_eq!(st["mirror"]["reason"], "landing_outside", "{st}");
+    assert_eq!(st["mirror"]["alarm"], true, "{st}");
     assert_eq!(sim.w.main_of(&sim.w.server), before, "服务器主干不收");
-    let st = state(&sim, 0);
-    let alarms = st.alarms().unwrap();
-    let text = alarms
-        .iter()
-        .find(|(k, _, _)| k == "main_conflict")
-        .map(|(_, t, _)| t.clone())
-        .unwrap_or_default();
-    assert!(text.contains("landing_outside"), "报警说明原因：{alarms:?}");
+    assert!(
+        alarm_kinds(&sim, 0).is_empty(),
+        "本机已拒收，upstream 不应送上去记警报：{:?}",
+        alarm_kinds(&sim, 0)
+    );
+    let machine = sim.machine(0).machine_id().unwrap().unwrap();
+    let pushed = sim
+        .w
+        .cmd(std::path::Path::new("git"), &sim.w.server)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/aigit/upstream/in/{machine}"),
+        ])
+        .status()
+        .unwrap();
+    assert!(!pushed.success(), "upstream 不应把被拒提交推上服务器");
 
     sim.w.git(
         &repo,
@@ -262,27 +277,68 @@ fn cancel_after_lost_enqueue_answer_cancels_on_server() {
     assert!(sim.w.server_landings().is_empty(), "已取消的版本不能落地");
 }
 
-// 回归 #53：本机 main 分支因冲突或 landing_outside 记下 main_conflict 后，
-// 人按提示把本机 main 退回 refs/aigit/upstream/main 并再同步：main_conflict 必须清除。
+// 回归 #53：手写假说明行在本机被 `take_in` 拒收（`mirror` 记 `landing_outside`、不送上服务器），
+// 退回 `refs/aigit/upstream/main` 后 `mirror` 恢复对齐；另测真实主干冲突记下 `main_conflict` 后，
+// 退回 `refs/aigit/upstream/main` 并再同步：`main_conflict` 必须清除。
 #[test]
 fn main_conflict_clears_after_reset_to_upstream_main() {
-    let mut sim = Sim::new("gap-main-conflict-reset", 1, 27);
+    let mut sim = Sim::new("gap-main-conflict-reset", 2, 27);
     let repo = sim.ms[0].repo.clone();
+    let before = sim.w.main_of(&sim.w.server);
     std::fs::write(repo.join("f2.txt"), "forged\n").unwrap();
     sim.w.git(&repo, &["add", "f2.txt"]);
     let msg = "looks landed\n\nAigit-Change: 0123456789abcdef0123456789abcdef\nAigit-Version: 0123456789abcdef0123456789abcdef01234567";
     sim.w.git(&repo, &["commit", "-q", "-m", msg]);
-    sim.w.ok(&repo, &["status"]);
+    let st = sim.w.ok(&repo, &["status"]);
     sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&repo), before, "本机主干不动");
+    assert_eq!(st["mirror"]["state"], "apart", "{st}");
+    assert_eq!(st["mirror"]["reason"], "landing_outside", "{st}");
+    assert_eq!(sim.w.main_of(&sim.w.server), before, "服务器主干不动");
     assert!(
-        alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
-        "应记 main_conflict 警报"
+        alarm_kinds(&sim, 0).is_empty(),
+        "本机已拒收，upstream 不应送上去：{:?}",
+        alarm_kinds(&sim, 0)
     );
+    let machine = sim.machine(0).machine_id().unwrap().unwrap();
+    let pushed = sim
+        .w
+        .cmd(std::path::Path::new("git"), &sim.w.server)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/aigit/upstream/in/{machine}"),
+        ])
+        .status()
+        .unwrap();
+    assert!(!pushed.success(), "upstream 不应把被拒提交推上服务器");
 
     let upstream = aigit_upstream::up::UPSTREAM_MAIN;
     sim.w.git(&repo, &["reset", "-q", "--keep", upstream]);
+    let reset_st = sim.w.ok(&repo, &["status"]);
+    assert_eq!(reset_st["mirror"]["state"], "level", "{reset_st}");
+
+    // 真实冲突记下 main_conflict 后，退回 refs/aigit/upstream/main 并再同步：main_conflict 必须清除。
+    request(&sim, 1, "from-beta");
+    sim.pass(1, Faults::none(), None).unwrap();
+    sim.w.server_queue_run();
+    let srv_after = sim.w.main_of(&sim.w.server);
+    let content = std::fs::read_to_string(repo.join("f0.txt")).unwrap();
+    let mut lines: Vec<String> = content.lines().map(String::from).collect();
+    lines[0] = "from-alpha".into();
+    commit_on_main(&sim, 0, "f0.txt", &(lines.join("\n") + "\n"));
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(
+        alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
+        "真实冲突应记 main_conflict 警报：{:?}",
+        alarm_kinds(&sim, 0)
+    );
+
+    sim.w.git(&repo, &["reset", "-q", "--keep", upstream]);
     sim.w.ok(&repo, &["status"]);
     sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.main_of(&repo), srv_after);
     assert!(
         !alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
         "本机主干退回服务器主干后 main_conflict 应清除：{:?}",

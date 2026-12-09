@@ -87,8 +87,8 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 报警并停下，不自动处理。
 
-- 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`，说明里有文件。本机主干照旧，不再跟服务器（`apart`）。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；下一次同步送上去，服务器做合并提交（第一父提交是服务器主干）并进主干。
-- 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。所以服务器的 `main_in`（经内核的 `advance`，不带 `landings`） 只要新来的提交里有带这几行的，一律不收，回答 `landing_outside` 和这些提交；本机记警报 `main_conflict`，说明里是这个错误码。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再把本机 `main` 退到服务器的主干（`git reset --keep refs/aigit/upstream/main`），重新请求落地。
+- 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`，说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器（`apart`）。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，同步前本机 `take_in` 不会直接收进本机主干，到下一次同步时 `up::main` 查到本机 `main` 分支头（`{"op":"main"}` 的 `mirror.at`）在本机主干之后且带着服务器主干的新提交，便以 `landings_from: "refs/aigit/upstream/main"` 担保调用本机 `advance` 让本机主干前进，再送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），原样把内核错误放进 `main_conflict` 警报、不重试。
+- 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。本机 `main` 分支上手写的说明行会先被本机 `take_in`（内核 `advance`，`landings: false`）当场拒收，本机主干不动、`mirror` 记 `state: "apart"` / `reason: "landing_outside"`，`aigit-upstream` 不会把它送上服务器；若分支上既有服务器主干真落地又有手写假说明行，上面 `landings_from` 也只担保服务器主干能到的提交，照样拒收假的那条并记 `main_conflict`。服务器的 `main_in` 同样经内核 `advance`（不带 `landings`）兜底拦截（如有人关掉 `aigit.landHere` 在本机自己落了地）。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再运行 `aigit upstream reset` 对齐服务器主干，重新请求落地。
 
 **风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，且客户端 `install` 已启用 `aigit.landHere false` 从根源杜绝本机中心自己落地。仅当用户手工改回 `aigit.landHere true` 或在本机 `main` 分支手写本机已有版本的落地说明行时，本机才会误认落地并被服务器 `main_in` 以 `landing_outside` 拒收，直到人按上面步骤处理。
 
