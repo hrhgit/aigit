@@ -1,10 +1,12 @@
 //! Waking an idle agy session through its local language server HTTP endpoint.
 //!
-//! Each agy process writes a log under `$HOME/.gemini/antigravity-cli/log/`
-//! naming both the random HTTP port it listens on and the `conversationId`s it
-//! serves. We find the newest log mentioning `session`, read its HTTP port
-//! (ignoring HTTPS), and send a `SendUserCascadeMessage` POST with the CSRF
-//! token the user passed via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
+//! Each agy process writes a log under `<app_data_dir>/log/cli-*.log`
+//! (`<app_data_dir>` derived from `artifactDirectoryPath`/`transcriptPath`,
+//! falling back to `$HOME/.gemini/antigravity-cli`) naming both the random
+//! HTTP port it listens on and the `conversationId`s it serves. We find the
+//! newest log mentioning `session`, read its HTTP port (ignoring HTTPS), and
+//! send a `SendUserCascadeMessage` POST with the CSRF token the user passed
+//! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
 use crate::platform;
 use serde_json::{Value, json};

@@ -2,12 +2,13 @@
 
 把 Claude Code 的生命周期 hook 接到 `aigit-agent`，让多个工作目录里的 agent 共享版本、早发现冲突、按时机落地。
 
-本插件登记 9 个 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`），不附带 skill、agent 或 MCP server，对模型上下文零固定开销。`StopFailure` 和 `SessionEnd` 只用于记录结束事件，不向模型回话。
+本插件登记 10 个 hook（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PostToolBatch`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`），不附带 skill、agent 或 MCP server，对模型上下文零固定开销。`PostToolBatch` 用于分隔并行工具批次，`StopFailure` 和 `SessionEnd` 只用于记录结束事件，不向模型回话。
 
 ## 前提
 
 - 已安装 Claude Code CLI（完整支持 hook 配置建议 v2.1.295+；`--marketplace` 一步安装需要 v2.1.292+）。
-- `aigit-agent` 可执行文件位于 `PATH` 上（桌面端与 IDE 扩展可能不读取交互式 shell 的启动脚本，建议把 `aigit-agent` 装到系统默认 `PATH` 目录，或写入 `~/.claude/settings.json` 的 `env.PATH`）。
+- `aigit` 和 `aigit-agent` 可执行文件位于 `PATH` 上（桌面端与 IDE 扩展可能不读取交互式 shell 的启动脚本，建议装到系统默认 `PATH` 目录，或写入 `~/.claude/settings.json` 的 `env.PATH`）。
+- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
 
 ## 安装
 
@@ -54,12 +55,12 @@ claude plugin list
 claude plugin details aigit-agent@aigit-local
 ```
 
-预期在 `claude plugin list` 中看到 `aigit-agent@aigit-local`（`enabled: true`），在 `claude plugin details` 中看到 9 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`。
+预期在 `claude plugin list` 中看到 `aigit-agent@aigit-local`（`enabled: true`），在 `claude plugin details` 中看到 10 个 hook：`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PostToolBatch`、`SubagentStop`、`Stop`、`StopFailure`、`SessionEnd`。
 
 在交互式会话里也可以检查：
 
 - 运行 `/plugin` 打开 **Installed** 标签页查看 `aigit-agent` 是否已启用，以及 **Errors** 标签页确认无加载错误；
-- 运行 `/hooks` 查看已注册的 9 个 hook 事件。
+- 运行 `/hooks` 查看已注册的 10 个 hook 事件。
 
 离线校验插件包本身（不需要登录或调用模型）：
 
@@ -86,6 +87,10 @@ claude plugin uninstall aigit-agent@aigit-local
 ```bash
 claude plugin marketplace remove aigit-local
 ```
+
+## 闲着时叫醒
+
+Claude Code 支持闲着时从外面叫醒（Unix 平台，通过默认开启的跨会话消息本机套接字）：照常启动 `claude` 即可，不用改启动方式、也不用传口令；核对会话处于 `idle` 后发送消息，失败或未启用时自动退回下一轮送达。规则和局限见仓库文档 `docs/plus/agent/hosts/claude.md` 与 `docs/plus/agent/wake.md`。
 
 ## 各前端是否生效
 

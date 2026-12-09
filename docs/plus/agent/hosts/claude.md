@@ -32,14 +32,15 @@
 | `PreToolUse` | 工具执行前（`EndConversation` 除外） | `tool_name`、`tool_input`、`tool_use_id`、MCP 另有 `mcp_server` | `hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason }`；也支持 `additionalContext`（不带 `permissionDecision` 时走正常权限流，文字附在工具结果旁） | 官方文档 `hooks#pretooluse`；旧版 `ref/spec.rs` 也用过 `additionalContext` |
 | `PostToolUse` | 工具执行**成功**后（仅托管配置可能在部分失败后也触发，此时 `tool_response` 为错误字符串） | `tool_name`、`tool_input`、`tool_response`、`tool_use_id`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext }`；也支持顶层 `decision: "block"` + `reason` 与 `updatedToolOutput` | 官方文档 `hooks#posttooluse`；前台 Bash 无 `exit_code` 的成功判定延续自旧版 `ref/hosts/claude.rs` 并由 `agent-sdk/typescript#bash` 确认 |
 | `PostToolUseFailure` | 已开始执行的工具**失败**后（含非零退出码 Bash/PowerShell、报错、MCP 错误结果；不含权限拒绝和参数校验拒绝） | `tool_name`、`tool_input`、`tool_use_id`、`error`、`is_interrupt`、可选 `duration_ms` | `hookSpecificOutput: { hookEventName: "PostToolUseFailure", additionalContext }` | 官方文档 `hooks#posttoolusefailure`（旧版未接此事件） |
-| `PostToolBatch` | 一批并行工具全部完成后、下一次调模型前 | `session_id`、`cwd`、`agent_id` | 仅用于按 agent 递增 `model_step` 区分并行批次，不回话 | 官方文档 `hooks#hook-lifecycle`；`claude plugin validate --strict` 离线通过 |
+| `PostToolBatch` | 一批并行工具全部完成后、下一次调模型前 | `session_id`、`cwd`、`prompt_id`、`tool_calls`、可选 `agent_id` | 仅用于按 agent 递增 `model_step` 区分并行批次，不回话 | 官方文档 `hooks#hook-lifecycle`；`claude plugin validate --strict` 离线通过；wave4 `upformal3-hooks.jsonl` 实测捕获 71 条（含 2/4 并行工具批） |
+| `SubagentStop` | 子 agent 结束一轮时 | 同 `Stop` 字段加 `agent_id`、`agent_type`、`agent_transcript_path` | 顶层 `{"decision": "block", "reason": "..."}` 让子 agent 接着做一轮 | 官方文档 `hooks#subagentstop` + 2.1.335 实测 |
 | `Stop` | 主 agent 正常结束一轮回复时；**用户手动打断不触发**，**API 报错改触发 `StopFailure`** | `stop_hook_active`、`last_assistant_message`、`background_tasks`、`session_crons` | 顶层 `{"decision": "block", "reason": "..."}` 阻止结束并继续；新版也支持 `hookSpecificOutput: { hookEventName: "Stop", additionalContext }`（非报错语气，但同样强制续行）。连续拦截 8 次有内置上限（`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`） | 官方文档 `hooks#stop`（`background_tasks` 与 `additionalContext` 为新版文档确认；旧版未检查 `background_tasks`） |
 | `StopFailure` | 回合因 API 错误结束时替代 `Stop` | `stop_hook_active` 等 Stop 字段 | hook 输出不能控制会话；本轮仅记录为不可续行的 `TurnEnd` | 官方文档 `hooks#stopfailure` |
 | `SessionEnd` | 会话退出时 | `session_id`、`reason` 等 | 不能拦截或向模型回话；本轮只观察 | 官方文档 `hooks#sessionend` |
 
 ### 其他未接入或不做决策控制的事件（文档确认）
 
-- `SubagentStart` / `SubagentStop`：子 agent 启动与结束（不是主回合结束；已接入 `SubagentStop`）。
+- `SubagentStart`：子 agent 启动事件（无需登记，子 agent 首次工具调用或 `SubagentStop` 时按需读旁文件认上级）。
 - `PreCompact` / `PostCompact`：上下文压缩前后；由于压缩完成后会触发 `SessionStart`（`source: "compact"`），无需额外接这两个事件。
 - `Notification`、`PermissionRequest`、`PermissionDenied`、`Setup`、`InstructionsLoaded`、`UserPromptExpansion`、`PreSkillShellCommand`、`MessageDisplay`、`TaskCreated`、`TaskCompleted`、`TeammateIdle`、`ConfigChange`、`CwdChanged`、`DirectoryAdded`、`FileChanged`、`WorktreeCreate`、`WorktreeRemove`、`PreModelSwitch`、`PostModelSwitch`、`Elicitation`、`ElicitationResult`：均与当前 `contract.rs` 约定无关。
 
@@ -51,7 +52,7 @@
 - **Shell 与命令类工具**（文档 `hooks#bash`、`hooks#powershell`、`agent-sdk/typescript#monitor`）：
   - `Bash`、`PowerShell`：命令在 `tool_input.command`，支持 `tool_input.run_in_background`；成功后 `tool_response` 为对象（含 `stdout`、`stderr`、`interrupted`，通常**没有 `exit_code`**；转后台后有 `backgroundTaskId`，超时自动转后台还有 `timedOutAfterMs`，用户手动转后台有 `backgroundedByUser`）。
   - `Monitor`：持续后台监视工具，运行命令时在 `tool_input.command`（WebSocket 监视时无 `command`），返回即处于后台运行状态。
-- **只读内置工具**（文档 `tools-reference` 逐项核对）：`Read`、`NotebookRead`、`Glob`、`Grep`、`LS`（旧版）、`WebFetch`、`WebSearch`、`LSP`、`AskUserQuestion`、`TodoRead`/`TodoWrite`、`TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`/`TaskStop`/`TaskOutput`、`EnterPlanMode`/`ExitPlanMode`、`ToolSearch`、`WaitForMcpServers`、`ListMcpResourcesTool`/`ReadMcpResourceTool`、`ListAgents`/`SendMessage`、`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`、`PushNotification`/`ReportFindings`/`SendFeedback`/`EndConversation` 等均不写工作区文件。
+- **只读内置工具**（文档 `tools-reference` 与 `src/hosts/claude.rs::READ_ONLY` 逐项核对）：`Read`、`NotebookRead`、`Glob`、`Grep`、`LS`（旧版）、`WebFetch`、`WebSearch`、`LSP`、`AskUserQuestion`、`TodoRead`/`TodoWrite`、`TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate`/`TaskStop`/`TaskOutput`、`EnterPlanMode`/`ExitPlanMode`、`ToolSearch`、`WaitForMcpServers`、`ListMcpResourcesTool`/`ReadMcpResourceTool`、`ListAgents`/`SendMessage`、`CronCreate`/`CronDelete`/`CronList`/`ScheduleWakeup`、`PushNotification`/`ReportFindings`/`SendFeedback`/`EndConversation`、`ListPlugins`/`ListSkills`/`SearchPlugins`/`SearchSkills`/`SuggestPluginInstall`/`SuggestSkills`/`propose_skills`/`Artifact`/`SendUserFile`/`ShareOnboardingGuide`/`SubagentHandback`/`RemoteTrigger` 均不写工作区文件。
 - **会间接改文件或未知的工具**：`Agent`（及旧别名 `Task`）、`Workflow`、`REPL`（Code Mode）、`Skill`、`EnterWorktree`/`ExitWorktree`、所有 `mcp__*` 工具与未来未知工具。
 
 ---
@@ -66,11 +67,11 @@
 | `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
 | `BeforeModel` | `PostToolBatch` | 仅用于按 agent 递增 `model_step` 分隔并行工具批次（S-08，0 子进程/0 fsync，中位 2–3 ms），`can_reply` 除 `Nothing` 外全 `false` |
-| `BeforeTool` | `PreToolUse` | 核心在这个时刻不说话、不拦，直接放行；适配器能带回 `additionalContext` |
+| `BeforeTool` | `PreToolUse` | 核心不说话、不拦；后台启动占后台 `hold`，前台 `Bash`/`PowerShell` 占前台 `hold`，其余普通工具短路返回；适配器能带回 `additionalContext` |
 | `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
-| `TurnEnd` | `Stop` 与 `StopFailure` | `Stop` 可续行；`StopFailure` 只观测，不可续行 |
+| `TurnEnd` | `Stop`、`SubagentStop` 与 `StopFailure` | `Stop` 与 `SubagentStop` 可续行；`StopFailure` 只观测，不可续行 |
 
-接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，保证并行多文件编辑在同一批内不误触发信号 4、下一批再换地方时仍正常触发；每批多一次约 2–3 ms、零子进程的轻量 hook，`claude plugin validate --strict` 校验通过。
+接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，保证并行多文件编辑在同一批内不误触发信号 4、下一批再换地方时仍正常触发；每批多一次约 2–3 ms、零子进程的轻量 hook，`claude plugin validate --strict` 与 wave4 真实会话日志（`upformal3-hooks.jsonl` 71 条）均已验证。
 
 ### `can_reply` 与 `render` 能力表
 
@@ -82,7 +83,7 @@
 | `BeforeModel` | 可（静默） | 不可 | 不可 |
 | `BeforeTool` | 可（静默） | 可（`PreToolUse` `additionalContext`） | 不可 |
 | `AfterTool` | 可（静默） | 可（`PostToolUse` / `PostToolUseFailure` `additionalContext`） | 不可 |
-| `TurnEnd` | 可（静默） | 不可 | 可（`{"decision":"block","reason":...}`） |
+| `TurnEnd` | 可（静默） | 不可 | `Stop` / `SubagentStop` 可（`{"decision":"block","reason":...}`）；`StopFailure` 不可 |
 
 补充说明：
 - 所有可带回的回复均以退出码 `0` 输出单行 JSON 到 stdout，stderr 为空；带不回的组合和 `Reply::Nothing` 一律 `Output::quiet()`。
@@ -96,7 +97,7 @@
   - `NotebookEdit`：取 `tool_input.notebook_path`（兜底 `file_path`）-> `Some(vec![path])`，缺失返回 `None`。
   - 已核对的内置只读工具列表 -> `Some(vec![])`。
   - `Bash` / `PowerShell` / `Monitor` / `Agent` / `Task` / `Workflow` / `REPL` / `Skill` / `EnterWorktree` / `ExitWorktree` / `mcp__*` / 未知工具 -> 一律 `None`。虽然新版 `Bash` 在部分模式下有 `tool_response.bashEditDiff`，但官方文档明确称其为 beta、尽力而为、可能遗漏或混入并发修改，因此不采用。
-- **`reads` 与 `looks`（读过的路径）**：`Read` 不带范围/分页参数（`offset`、`limit`、`pages`）时记入 `reads`（表示完整读过文件，成功时可静默清除主干并入提醒），带范围参数时只记入 `looks`；`NotebookRead` 取 `notebook_path`、`Grep`/`Glob`/`LS` 取 `tool_input.path` 记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
+- **`reads` 与 `looks`（读过的路径）**：`Read` 不带范围/分页参数（`offset`、`limit`、`pages`）时取 `file_path` 记入 `reads`（表示完整读过文件，成功时可静默清除主干并入提醒），带范围参数时只记入 `looks`；`Read` 与 `NotebookRead` 在 `looks` 中均先取 `file_path` 兜底 `notebook_path`；`Grep`/`Glob`/`LS` 取 `tool_input.path` 记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
 - **`command`**：`Bash`、`PowerShell`、`Monitor` 取 `tool_input.command`；其他工具填 `None`。
 - **`background`**：
   - `PreToolUse`：`tool_input.run_in_background == true` 或工具为 `Monitor`。

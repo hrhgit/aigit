@@ -3,7 +3,7 @@
 ## 子 agent
 
 1. **实测**：固定 1.5.22 的项目 hook 收到 `write_file` 前后两条，`conversationId` 是同一个子 id，与 `rootConversationId` 不同。主调用两者相等。不要假定所有旧安装都有根 id：1.5.23 的官方更新记录说修复过漏传。
-2. **实测 1.5.25**：孙会话的根 id 仍是主 agent，工具载荷没有直接上级。其 `artifactDirectoryPath/.system_generated/messages` 下派发消息的 `recipient` 是子 id，`sourceMetadata.tool.toolCall.name` 为 `invoke_subagent`，`sourceMetadata.tool.conversationId` 是派发方。普通 `send_message` 的发送方不是上级关系。
+2. **实测 1.5.25**：孙会话的根 id 仍是主 agent，工具载荷没有直接上级。其 `artifactDirectoryPath/.system_generated/messages` 下派发消息的 `recipient` 是子 id，`sourceMetadata.tool.toolCall.name` 为 `invoke_subagent`、`swarm` 或 `run_workflow`（见 `src/hosts/lineage.rs`），`sourceMetadata.tool.conversationId` 是派发方。普通 `send_message` 的发送方不是上级关系。
 3. **实测 1.5.25**：子会话 `Stop` 回 `decision:continue` 和 `reason` 后，原子 id 写了 `continued.txt`。`fullyIdle:false` 是等待中的停顿，不当作子 agent 结束。
 4. **官方文档、适配器源码**：`PostToolUse` 只有 `overwriteResult`，不是附加文字，当前不返回 `Context`；`PreInvocation.injectSteps` 是另一时刻。
 5. **实测**：子 agent 尚在工作时主 `Stop.fullyIdle:false`，收到子消息后主会话再 `PreInvocation`，最后一次可为 `fullyIdle:true`。结束还是要结合原因和错误判断。
@@ -54,7 +54,7 @@
 | `Moment::SessionEnd` | _（无）_ | agy 当前插件包没有会话结束 hook |
 | `Moment::TurnStart` | _（无）_ | 原生 `agy` `hooks.json` 没有独立的 `UserPromptSubmit` 事件 |
 | `Moment::BeforeModel` | `PreInvocation` | 每次调用模型前触发（含 `invocationNum == 0` 和工具调用后的后续模型调用） |
-| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 设为 `"*"`） |
+| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 设为 `"*"`；后台工具占后台 `hold`，前台 `run_command` 占前台 `hold`，其余短路） |
 | `Moment::AfterTool` | `PostToolUse` | 工具执行后触发（插件包 `matcher` 设为 `"*"`） |
 | `Moment::TurnEnd` | `Stop` | 执行循环退出时触发 |
 
@@ -91,7 +91,7 @@
 - **`reads` 与 `looks`（读过的路径）**：`read_file`、`view_file` 不带非零范围参数（`StartLine`、`EndLine`、`ByteOffset` 等）时记入 `reads`（完整读过文件）；带范围参数或 `view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search` 只记入 `looks`（依次取 `AbsolutePath`/`File`/`DirectoryPath`/`SearchDirectory`/`SearchPath`，兜底取 `Path`/`TargetFile`/`file_path`/`path`）。参数名按 Windsurf 一系的工具定义，没在 1.5.25 上逐个实测。其他工具为空。
 - **`command`、`background` 与 `ok`**：
   - `run_command` 从 `toolCall.args.CommandLine`（回退 `command`）提取 `tool.command`。
-  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`swarm`（`action == "add"`）在工具前后均标 `true`；`PostToolUse` 若带 `1.5.23+` 的 `result` 且在 `Command output:` 之前的头部没有退出码、且表明命令转入后台运行（尚未退出）也标 `true`，不扫描命令输出正文。
+  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`run_workflow`、`swarm`（`action == "add"`）在 `PreToolUse` 标 `true`；`PostToolUse` 若 `error` 非空或退出码非 `0` 则一律标 `false`（失败的工具没在后台继续跑），否则结合上述条件与 `1.5.23+` `result`（`Command output:` 之前的头部无退出码且表明已转后台运行，不扫命令正文）判定。
   - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时，对 `run_command`：若已标后台则填 `None`，否则按 `1.5.23+` `result`（对象型看 `exitCode`/`exit_code`，字符串型在 `Command output:` 之前的头部各行扫描 `"Command exited with code <N>"`，容忍 `Created At:`、`Completed At:`、`Duration:` 与截断提示行）中的退出码是否为 `0` 判定，解析不出退出码（含缺省 `result`）时返回 `None`（不默认成 `Some(true)`）；其余为空 `error` 的完成调用若无非 0 对象退出码则填 `Some(true)`。
 - **`settled`（回合真的结束）**：
   - `terminationReason == "NO_TOOL_CALL"`、`error` 为空且 `fullyIdle == true` 时为 `Some(true)`。
@@ -104,7 +104,7 @@
 
 ## 3. 闲着时怎么叫醒
 
-已接入：启动 `agy` 时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传入插件保管的口令，会话闲着时插件从 `$HOME/.gemini/antigravity-cli/log/cli-*.log` 取该会话最新的 HTTP 端口，调用本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）开一轮把话交过去。完整规则、失败退路和局限见 `../wake.md`。
+已接入：启动 `agy` 时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传入插件保管的口令，会话闲着时插件优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>`（推不出时退回 `$HOME/.gemini/antigravity-cli`），再从 `<app_data_dir>/log/cli-*.log` 取该会话最新的 HTTP 端口，调用本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）开一轮把话交过去。完整规则、失败退路和局限见 `../wake.md`。
 
 （此前核对过的官方公开入口——`remote-control`、`agy acp`、`--input-format stream-json`、`agy -p --conversation`、`ConversationService`——仍不支持在不独占进程的前提下往已有交互会话推消息，因此采用上述本机接口。）
 

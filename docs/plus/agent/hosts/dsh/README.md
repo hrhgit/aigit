@@ -13,7 +13,7 @@
 
 桥接（`hosts/dsh/src/`）仅在 `session.header.origin === 'subagent'` 时附带 `subagent`（`id`、`kind`，`delegationDepth === 1` 时只带 `parent_is_root: true`，其余有 `parentSession` 时带 `parent`，查不到则都不带）；本地子 agent 的 `agent/turn-stopping` 在没有活动后台任务（`active_jobs`/`active_subagents` 不大于 0）时标为子 agent 结束并登记去重，收到 `Continue` 时对该子 agent `steer`，仍有后台任务在跑时不标结束也不屏蔽后续的 `subagent/end`；异常 `turn/end` 与未重复的父侧 `subagent/end` 仅做事后通知、不续行。
 
-本文档面向后续编写 `aigit-plus/aigit-agent/src/decide.rs` 与维护 `dsh` 适配的开发者，记录 `dsh 0.2.2-rc.1`（本机 `/usr/local/bin/dsh` → `/usr/local/node/lib/node_modules/@deepseek-ai/dsh`）的生命周期机制、桥接协议、约定映射与遗留问题。
+本文档面向维护 `aigit-agent` 与 `dsh` 适配的开发者，记录 `dsh 0.2.2-rc.1`（本机 `/usr/local/bin/dsh` → `/usr/local/node/lib/node_modules/@deepseek-ai/dsh`）的生命周期机制、桥接协议、约定映射与遗留问题。
 
 ---
 
@@ -41,9 +41,9 @@
 
 ### 2. `hosts/dsh/` 与 `aigit-agent hook dsh <hook>` 的 JSON 协议
 
-TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地与确认默认超时 60s），在 `stdin` 写入单行 JSON：
+TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地与确认默认超时 60s；Unix 用独立进程组、Windows 用 `taskkill /T /F` 杀整棵超时子进程树），在 `stdin` 写入单行 JSON：
 
-- 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）、`aigit_wake`（本机叫醒入口的 `{"port", "token"}`，入口未开时不带）。
+- 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）、`subagent`（`origin === 'subagent'` 时附 `id`/`kind`/`parent_is_root`/`parent`）、`aigit_wake`（本机叫醒入口的 `{"port", "token"}`，入口未开时不带）。
 - `session-start`：附带 `source`（`"startup"` | `"resume"` | `"compact"` | `"clear"`）。
 - `turn-start` / `before-model`：附带 `turn`（正整数）、`step`（`turn-start` 为 `1`，`before-model` 为 `>= 2`）。
 - `before-tool`：附带 `tool_name`、`call_id`、`tool_input`（原始参数对象）。
@@ -69,9 +69,9 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 | `SessionEnd` | `session-end` | `session/disposed` | `Nothing` | 只记录结束/释放事件，不支持回话 |
 | `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
-| `BeforeTool` | `before-tool` | `tools/pre-execute`（仅在后台启动工具或测试覆盖环境变量生效时调用子进程） | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
-| `AfterTool` | `after-tool` | `tools/post-execute` | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
-| `TurnEnd` | `turn-end` | `agent/turn-stopping`；若异常中断跳过前者，则由 `session/event` (`turn/end`) 补报 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 只能观察 |
+| `BeforeTool` | `before-tool` | `tools/pre-execute`（进程内放行后台启动、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量，其余普通工具跳过不起子进程） | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
+| `AfterTool` | `after-tool` | `tools/post-execute`（不绑定 `exec.signal`，避免被中止的工具丢 `after-tool`） | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
+| `TurnEnd` | `turn-end` | `agent/turn-stopping`（不绑定 `AbortSignal`，仅成功送达且未续行后登记 `lastStoppingTurn`）；异常中断或前者失败时由 `session/event` (`turn/end`) 补报；外部/未去重子 agent 由 `subagent/end` 补报。同会话的 `turn-stopping`、`turn/end`、`session/disposed` 串行执行，本地子 agent 在 `await` 前即登记去重 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 与 `subagent/end` 只能观察 |
 
 **带不回的组合说明**：
 - 没有拦截工具调用的回复：桥接在 `tools/pre-execute` 里总是放行。
@@ -83,7 +83,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 - **`turn_end.settled`**：
   - `stop_reason` / `{ "kind": ... }` 为 `"completed"`，`active_jobs == 0`、`active_subagents == 0` 且无非空 `error` 时为 `Some(true)`。
   - `stop_reason` 为 `"aborted"`、`"error"`、`"blocked"`、`"max-tokens"`、`"interrupted"`、`"forked"`，`aborted == true`、`has_background_work == true`、任一活动计数大于零或出现非空 `error` 时为 `Some(false)`。
-  - 原因不认识或缺少结束原因 / 任一活动状态计数，且没有明确未完成证据时为 `None`。`active_jobs` 通过 `ctx.get('jobs').list(sessionId)` 统计归属当前会话且状态为 `running` / `stopping` 的任务，`active_subagents` 由 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 统计。查询失败时传 `null`。
+  - 原因不认识或缺少结束原因 / 任一活动状态计数，且没有明确未完成证据时为 `None`。`active_jobs` 通过 `ctx.get('jobs').list(sessionId)` 统计归属当前会话且状态为 `running` / `stopping` 的任务（最小 profile 未加载 `jobs` 服务时传 `0`，查询抛异常或返回非数组时传 `null`），`active_subagents` 由 `subagent/start`、`subagent/end` 与 `ctx.get('agents')` 统计。
 - **`turn_end.continued`**：TS 插件按会话维护 `continuedTurn`。当某轮 `turn` 在 `agent/turn-stopping` 收到 `Reply::Continue` 并调用 `agent.steer` 后，记下 `continuedTurn = turn`；同一轮稍后再次走到 `agent/turn-stopping` 时上报 `continued: true`，直到该轮真正发出 `turn/end` 时清零。
 - **`tool.writes`**（保留宿主给出的原始相对或绝对路径）：
   - `write`、`edit`：取 `file_path`（兼容 `path`）→ `Some(vec![path])`。

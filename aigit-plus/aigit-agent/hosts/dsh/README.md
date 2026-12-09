@@ -6,15 +6,16 @@
 - `session/disposed` → `aigit-agent hook dsh session-end`
 - `agent/pre-step`（`step == 1`）→ `aigit-agent hook dsh turn-start`
 - `agent/pre-step`（`step > 1`）→ `aigit-agent hook dsh before-model`
-- `tools/pre-execute` → `aigit-agent hook dsh before-tool`
+- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（进程内过滤普通工具，仅后台工具、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量时起子进程）
 - `tools/post-execute` → `aigit-agent hook dsh after-tool`
-- `agent/turn-stopping` / 异常结束的 `turn/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
+- `agent/turn-stopping` / 异常结束或补报的 `turn/end` / 外部或未去重的 `subagent/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
 
 此外，桥接会在本机 `127.0.0.1` 随机端口开一个带随机口令的叫醒入口，供 `aigit-agent` 在会话闲着时主动开新一轮（装上本包即可，无需额外配置；`headless` 一轮结束即退出，仅常驻会话可用）。
 
 ## 前置要求
 
-- `aigit-agent` 在 `PATH` 上（也可在 profile 的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable` 指定路径）。
+- `aigit` 和 `aigit-agent` 在 `PATH` 上（也可在 profile 的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable` 指定路径）。
+- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
 - `dsh`（`>= 0.2.0`，已在 `0.2.2-rc.1` 验证）和 `pnpm` 在 `PATH` 上。
 
 ## 安装
@@ -58,6 +59,15 @@ dsh plugin --profile web remove aigit-dsh
 ```
 
 （若还装到了 `acp`、`sdk` 等 profile，同样执行对应的 `remove aigit-dsh`。）
+
+## 开发、构建与测试
+
+修改 `src/*.ts` 后，用 TypeScript 编译生成 `lib/`（需要 `tsc` 与 `@types/node`，运行时仍零第三方依赖）并跑桥接单测：
+
+```sh
+npm run build
+npm test
+```
 
 ## 各前端是否生效
 

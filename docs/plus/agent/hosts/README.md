@@ -28,7 +28,7 @@
 
 ## 时刻与回话能力
 
-`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，普通调用在解析 JSON 前就短路返回（不拿锁、不查 aigit），只有宿主显式标出后台启动的工具调用会提前占住 `hold`；因此各家插件包仍保留 `BeforeTool` 登记（dsh 桥接在进程内过滤普通工具，仅后台工具或测试覆盖时起子进程）。
+`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，普通只读和单文件编辑在解析 JSON 前按宿主自声明字节表就短路返回（不拿锁、不查 aigit），仅后台启动工具占后台 `aigit hold`（`aigit-agent`）、前台 shell 与多文件改写工具占前台 `aigit hold`（`aigit-agent-tool-...`，可配 `aigit-agent.foregroundHold`）；因此各家插件包仍保留 `BeforeTool` 登记（dsh 桥接在进程内过滤普通工具，仅后台/`subagent*`/前台占位工具或测试覆盖时起子进程）。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|
@@ -38,7 +38,7 @@
 | `BeforeModel` | N（登记 `PostToolBatch` 分隔批次） | N，未登记 `PreModelRequest` | N、C | N、C |
 | `BeforeTool` | N、C | N、C | N | N、C |
 | `AfterTool` | N、C | N、C | N | N、C |
-| `TurnEnd` | Stop 为 N、K；StopFailure 为 N | Stop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 为 N |
+| `TurnEnd` | Stop / SubagentStop 为 N、K；StopFailure 为 N | Stop / SubagentStop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 与 `subagent/end` 为 N |
 
 `SessionEnd` 的回复都不可带回。Claude 的 `SessionEnd`、Codex 的 `SessionEnd` 和 dsh 的 `session/disposed` 只用于观察。agy 没有原生会话结束 hook。
 

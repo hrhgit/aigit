@@ -5,7 +5,7 @@
 ## 前提
 
 - `aigit` 和 `aigit-agent` 已编译并放到 `PATH` 上。
-- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent`）。
+- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
 
 ## 校验、安装、确认与卸载
 

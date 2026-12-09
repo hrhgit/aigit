@@ -6,7 +6,8 @@
 
 ## 前提
 
-- `aigit-agent` 可执行文件在 `PATH` 上（桌面端与 IDE 前端启动的 `app-server` 也需要能找到它）。
+- `aigit` 和 `aigit-agent` 可执行文件在 `PATH` 上（桌面端与 IDE 前端启动的 `app-server` 也需要能找到它）。
+- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
 - Codex 的 `hooks` 和 `plugins` 特性已开启（`codex-cli 0.173.0` 默认均为 `stable` / `true`，不要在 `~/.codex/config.toml` 里设置 `[features] hooks = false`）。
 
 ## 安装
