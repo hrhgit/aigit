@@ -58,10 +58,6 @@ pub fn list_text(listed: &Value) -> String {
     lines_or(&listed["plugins"], line, "没有登记的程序")
 }
 
-fn check_name(name: &str) -> Result<()> {
-    hook::check_plain("插件名", name)
-}
-
 /// The points a plugin can be registered at, and their keys: asked before a
 /// landing, told of events, asked how it stands for `aigit status`.
 fn all_points() -> [(&'static str, &'static str); 3] {
@@ -112,7 +108,7 @@ impl Points {
 /// `aigit.<name>.events` (requires `--on-event`), and write down where its
 /// program is now (`hook::program_key`).
 pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
-    check_name(name)?;
+    hook::check_plain("插件名", name)?;
     let list = points.chosen(false)?;
     if !events.is_empty() && !points.on_event {
         return err("usage", "--events 只能和 --on-event 一起用");
@@ -174,7 +170,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
 /// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
 /// `aigit.<name>.program` once off every point.
 pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
-    check_name(name)?;
+    hook::check_plain("插件名", name)?;
     let list = points.chosen(true)?;
     let git = Git::new(common);
     let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));

@@ -259,12 +259,15 @@ pub(crate) fn locate_from_root(store: &Store, root: &Path) -> Result<(PathBuf, P
     let gitdir = if meta.is_dir() {
         usable_path(&dot_git)?
     } else if meta.is_file() {
-        let pointed = read_dot_git_pointer(root, &dot_git).ok_or_else(|| {
-            Error::new(
-                "not_a_workdir",
-                format!("{} 的 .git 没有指向有效的 git 目录", root.display()),
-            )
-        })?;
+        let pointed = fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|text| parse_dot_git_pointer(root, &text))
+            .ok_or_else(|| {
+                Error::new(
+                    "not_a_workdir",
+                    format!("{} 的 .git 没有指向有效的 git 目录", root.display()),
+                )
+            })?;
         usable_path(&pointed)?
     } else {
         return err("not_a_workdir", format!("{} 不是工作目录", root.display()));
@@ -397,11 +400,6 @@ fn verify_live(root: &Path, gitdir: &Path, locked: bool, explicit_wt: bool) -> L
             why: format!("无法访问 {}：{e}", dot_git.display()),
         },
     }
-}
-
-fn read_dot_git_pointer(root: &Path, dot_git: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(dot_git).ok()?;
-    parse_dot_git_pointer(root, &text)
 }
 
 fn parse_dot_git_pointer(root: &Path, text: &str) -> Option<PathBuf> {

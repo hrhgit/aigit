@@ -7,9 +7,10 @@
 use super::catch_up::{CatchUpOutcome, catch_up_outcome};
 use super::state::STATE;
 use super::worktree;
-use super::{TryOpen, WorkDir, take_lock};
+use super::{TryOpen, WorkDir};
 use crate::mirror::branch::follows;
 use aigit_core::error::Result;
+use aigit_core::locks::LockGuard;
 use aigit_core::store::{MAIN, Store, test_pause};
 use std::path::PathBuf;
 
@@ -46,7 +47,7 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
     if due(store)?.is_none() {
         return Ok(vec![]);
     }
-    let _lock = take_lock(&store.dir.join(SPREAD_LOCK))?;
+    let _lock = LockGuard::take(&store.dir.join(SPREAD_LOCK))?;
     // Ensure `dropped` is up to date before checking rewritten baselines (M3).
     store.reconcile()?;
     let Some((start_seen, start_main)) = due(store)? else {

@@ -11,8 +11,9 @@
 //!
 //! `aigit hold` operates purely on the local worktree's `<gitdir>/aigit-hold/`
 //! without opening the center (`Store`).
-use super::{LOCK, WorkDir, take_lock};
+use super::{LOCK, WorkDir};
 use aigit_core::error::{Result, err};
+use aigit_core::locks::LockGuard;
 use aigit_core::store::now;
 use aigit_core::{Git, hook, platform};
 use serde_json::{Value, json};
@@ -58,12 +59,8 @@ impl Drop for PidHoldGuard {
     }
 }
 
-fn holds_dir(gitdir: &Path) -> PathBuf {
-    gitdir.join(DIR)
-}
-
 fn write_hold_atomic(gitdir: &Path, key: &str, body: &str) -> Result<PathBuf> {
-    let dir = holds_dir(gitdir);
+    let dir = gitdir.join(DIR);
     fs::create_dir_all(&dir)?;
     let seq = PID_HOLD_SEQ.fetch_add(1, Ordering::Relaxed);
     let part = dir.join(format!(".{key}.{}.{seq}", std::process::id()));
@@ -87,7 +84,7 @@ pub(crate) fn acquire_pid_hold(gitdir: &Path, prefix: &str) -> Result<PidHoldGua
 /// (used by `aigit publish --release-hold <key>`).
 pub(crate) fn release_locked(gitdir: &Path, key: &str) -> Result<()> {
     hook::check_plain("占位键", key)?;
-    let file = holds_dir(gitdir).join(key);
+    let file = gitdir.join(DIR).join(key);
     match fs::remove_file(&file) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -99,7 +96,7 @@ pub(crate) fn release_locked(gitdir: &Path, key: &str) -> Result<()> {
 /// whose process is still alive). Expired/dead holds and stale `.` temp files
 /// older than 60s are removed.
 pub(crate) fn current(gitdir: &Path) -> Vec<HoldEntry> {
-    let Ok(list) = fs::read_dir(holds_dir(gitdir)) else {
+    let Ok(list) = fs::read_dir(gitdir.join(DIR)) else {
         return vec![];
     };
     let now = now();
@@ -176,7 +173,7 @@ pub fn hold(start: &Path, ask: &Ask) -> Result<Value> {
     let (root, gitdir) = WorkDir::find_at(&Git::around(start), start)?;
     if let Some(key) = key {
         // Taken: whoever brings main in has finished before this returns.
-        let _lock = take_lock(&gitdir.join(LOCK))?;
+        let _lock = LockGuard::take(&gitdir.join(LOCK))?;
         if ask.release {
             release_locked(&gitdir, key)?;
         } else {

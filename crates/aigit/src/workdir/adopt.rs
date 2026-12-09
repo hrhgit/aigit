@@ -17,16 +17,6 @@ pub(super) enum Adopt {
 
 impl WorkDir {
     /// Note `version`, made of `tree` on `base`, as the last one recorded here.
-    pub(super) fn note_last(
-        &mut self,
-        version: &str,
-        tree: &str,
-        base: &str,
-        head: Option<&str>,
-    ) -> Result<()> {
-        self.note_last_with_index(version, tree, base, head, None)
-    }
-
     pub(super) fn note_last_with_index(
         &mut self,
         version: &str,
@@ -47,7 +37,7 @@ impl WorkDir {
 
     /// The same for a version read directly from the center (`VersionMeta`).
     pub(super) fn note_meta(&mut self, v: &VersionMeta) -> Result<()> {
-        self.note_last(&v.commit, &v.tree, &v.base, v.head.as_deref())
+        self.note_last_with_index(&v.commit, &v.tree, &v.base, v.head.as_deref(), None)
     }
 
     /// Recover `last_version` when this directory is bound to `change` without

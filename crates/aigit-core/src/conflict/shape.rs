@@ -136,11 +136,6 @@ impl<'a> Context<'a> {
         Some(shape)
     }
 
-    /// The merge onto main, for a shape that needs it now.
-    pub(super) fn onto_ask(&self, s: &Shape) -> MergeAsk {
-        MergeAsk::new(&s.base_tree, &s.latest.tree, self.main_tree)
-    }
-
     /// Merge onto main every shape in `want` that is `Pending` (and `Lazy`
     /// ones too when `lazy`), in one round.
     pub(super) fn settle(
@@ -162,7 +157,10 @@ impl<'a> Context<'a> {
         if pick.is_empty() {
             return Ok(());
         }
-        let asks: Vec<MergeAsk> = pick.iter().map(|&i| self.onto_ask(&shapes[i])).collect();
+        let asks: Vec<MergeAsk> = pick
+            .iter()
+            .map(|&i| MergeAsk::new(&shapes[i].base_tree, &shapes[i].latest.tree, self.main_tree))
+            .collect();
         let answers = self.store.merge_batched(&asks, batch);
         for (i, answer) in pick.into_iter().zip(answers) {
             let s = &mut shapes[i];

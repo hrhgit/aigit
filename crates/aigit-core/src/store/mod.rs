@@ -31,6 +31,8 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const EVENTS_DURABLE: &str = "events_durable";
+
 pub struct Store {
     pub git: Git,
     pub dir: PathBuf,
@@ -325,17 +327,37 @@ impl Store {
     /// moments before a power cut may be lost). Sequence numbers that leave
     /// the center must not be, or they would be given again to other events
     /// and whoever kept count would pass those by. One wait covers many.
+    /// Only ever raised: looked at again inside the write, so two that race
+    /// cannot put it back below what the other made durable (wdreview M11).
     pub fn durable_to(&self, seq: i64) -> Result<()> {
-        self.durable("events_durable", seq)
+        if seq <= 0 || self.durable_events()? >= seq {
+            return Ok(());
+        }
+        test_pause("durable_checked");
+        // Written only this way, so what it says is on the disk, and so is
+        // everything written before it. Read again under the lock, and only
+        // ever raised (M11). A number past the newest event was never handed
+        // out by us (a `since` past the end comes back as its `next`): nothing
+        // to make durable.
+        self.write_full(|db| {
+            let now = Self::durable_in(db)?;
+            let top = max_event_seq(db)?;
+            if now < seq && seq <= top {
+                meta_set(db, EVENTS_DURABLE, &seq.to_string())?;
+            }
+            Ok(())
+        })
     }
 
     /// The events up to this sequence number are on the disk.
     pub fn durable_events(&self) -> Result<i64> {
-        Self::durable_in(&self.db, "events_durable")
+        Self::durable_in(&self.db)
     }
 
-    fn durable_in(db: &Connection, key: &str) -> Result<i64> {
-        Ok(meta_get(db, key)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    fn durable_in(db: &Connection) -> Result<i64> {
+        Ok(meta_get(db, EVENTS_DURABLE)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
     /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring
@@ -377,31 +399,8 @@ impl Store {
     fn flush_wal(&self) -> Result<()> {
         self.write_full(|db| {
             let top = max_event_seq(db)?;
-            let cur = Self::durable_in(db, "events_durable")?;
-            meta_set(db, "events_durable", &cur.max(top).to_string())
-        })
-    }
-
-    /// Everything written up to now is on the disk, and `key` says up to `seq`.
-    /// Only ever raised: looked at again inside the write, so two that race
-    /// cannot put it back below what the other made durable (wdreview M11).
-    fn durable(&self, key: &str, seq: i64) -> Result<()> {
-        if seq <= 0 || Self::durable_in(&self.db, key)? >= seq {
-            return Ok(());
-        }
-        test_pause("durable_checked");
-        // Written only this way, so what it says is on the disk, and so is
-        // everything written before it. Read again under the lock, and only
-        // ever raised (M11). A number past the newest event was never handed
-        // out by us (a `since` past the end comes back as its `next`): nothing
-        // to make durable.
-        self.write_full(|db| {
-            let now = Self::durable_in(db, key)?;
-            let top = max_event_seq(db)?;
-            if now < seq && seq <= top {
-                meta_set(db, key, &seq.to_string())?;
-            }
-            Ok(())
+            let cur = Self::durable_in(db)?;
+            meta_set(db, EVENTS_DURABLE, &cur.max(top).to_string())
         })
     }
 

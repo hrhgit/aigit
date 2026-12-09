@@ -178,12 +178,6 @@ pub fn clean(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
-/// Taken and held, waiting for it if need be (failing fast with `nested` if
-/// already held by a live ancestor in `AIGIT_LOCKS`).
-pub(crate) fn take_lock(path: &Path) -> Result<LockGuard> {
-    LockGuard::take(path)
-}
-
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
     pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
@@ -193,7 +187,7 @@ impl WorkDir {
 
     /// Open a work directory whose `(root, gitdir)` are already known.
     pub(crate) fn open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
-        let lock = take_lock(&gitdir.join(LOCK))?;
+        let lock = LockGuard::take(&gitdir.join(LOCK))?;
         Ok(WorkDir::with_lock(store, root, gitdir, lock, false))
     }
 
@@ -297,7 +291,7 @@ impl WorkDir {
     }
 
     pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
-        self.lock = Some(take_lock(&self.gitdir.join(LOCK))?);
+        self.lock = Some(LockGuard::take(&self.gitdir.join(LOCK))?);
         self.waiting = None;
         self.clear_position();
         self.load(store, false);

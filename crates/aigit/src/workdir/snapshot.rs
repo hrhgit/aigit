@@ -72,10 +72,6 @@ impl TempIndex {
         }
     }
 
-    fn path_str(&self) -> String {
-        self.tmp_path.to_string_lossy().into_owned()
-    }
-
     fn commit(mut self) -> Result<()> {
         fs::rename(&self.tmp_path, &self.final_path)?;
         self.committed = true;
@@ -245,7 +241,7 @@ impl WorkDir {
     ) -> Result<Option<String>> {
         self.clear_index_snapshot()?;
         let tmp = TempIndex::prepare(&self.gitdir);
-        let index = tmp.path_str();
+        let index = tmp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         match scoped {
             None => {

@@ -368,7 +368,7 @@ impl Store {
                 .collect();
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
-            crate::landing::forget_claims(db)?;
+            db.execute("DELETE FROM claims", [])?;
         }
         // Landings taken back by a commit read here. One of them read again
         // (main read anew after a rewrite) is not what was asked for since by

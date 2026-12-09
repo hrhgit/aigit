@@ -134,9 +134,3 @@ pub(crate) fn settle(db: &Connection, change: &str, version: &str) -> Result<()>
     };
     add(db, &commit, change, version, &who, true, &HashSet::new())
 }
-
-/// Main is read anew: what it claims is worked out again with it.
-pub(crate) fn forget_claims(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM claims", [])?;
-    Ok(())
-}

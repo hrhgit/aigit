@@ -262,12 +262,6 @@ impl Git {
         )
     }
 
-    /// The same repository, pinned only to a work tree's git directory
-    /// (`--git-dir <gitdir>`, no `-C <work>` so it works even if the root is gone).
-    pub(crate) fn for_gitdir(&self, gitdir: &Path) -> Git {
-        self.sharing(self.common.clone(), None, Some(gitdir.to_path_buf()))
-    }
-
     /// Another handle that shares what this one knows and has open.
     fn sharing(&self, common: PathBuf, work: Option<PathBuf>, gitdir: Option<PathBuf>) -> Git {
         Git {
@@ -455,7 +449,8 @@ impl Git {
         let out = if gitdir.as_os_str().is_empty() {
             self.exec(&ask, &[], None)?
         } else {
-            self.for_gitdir(gitdir).exec(&ask, &[], None)?
+            self.sharing(self.common.clone(), None, Some(gitdir.to_path_buf()))
+                .exec(&ask, &[], None)?
         };
         let mut lines = out.stdout.lines();
         // The commit, then the full name of the branch, or `HEAD` when detached.

@@ -123,7 +123,7 @@ impl Inside {
         if !tree.entries.is_sorted() {
             return None;
         }
-        self.store_tree(&tree)
+        self.store_tree_checked(&tree, true)
     }
 
     /// Store `tree` unless it is stored already. Git checks first that
@@ -160,9 +160,5 @@ impl Inside {
         }
         let written = self.repo.write_object(tree).ok()?;
         (written.detach() == id).then_some(id)
-    }
-
-    fn store_tree(&self, tree: &gix::objs::Tree) -> Option<gix::ObjectId> {
-        self.store_tree_checked(tree, true)
     }
 }

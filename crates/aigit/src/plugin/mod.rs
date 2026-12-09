@@ -126,13 +126,6 @@ fn events_due_for(store: &Store, names: &[String], skip: &BTreeSet<String>) -> R
     Ok(false)
 }
 
-/// Is anyone owed events, and is it time to hand them over? `skip`: names
-/// not to count.
-fn events_due(store: &Store, skip: &BTreeSet<String>) -> Result<bool> {
-    let names = hook::names(store, POINT, KEY)?;
-    events_due_for(store, &names, skip)
-}
-
 enum Told {
     /// So many events, and it has them all now.
     All(usize),
@@ -303,7 +296,8 @@ pub fn run(store: &Store) -> Result<Value> {
             return Err(e);
         }
         // Events may have come while we were letting go, to someone who found the lock taken.
-        if !events_due(store, &skip)? {
+        let names = hook::names(store, POINT, KEY)?;
+        if !events_due_for(store, &names, &skip)? {
             return Ok(json!({"running": false, "told": told}));
         }
     }
