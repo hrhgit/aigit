@@ -60,7 +60,8 @@ fn serve_command(git: &Git, config: &Config) -> Result<Command> {
                 args.extend(["-p", p.as_str()]);
             }
             args.extend([host.as_str(), remote_cmd.as_str()]);
-            platform::shell_command(&config.ssh, &args)
+            let ssh = config.ssh_command();
+            platform::shell_command(&ssh, &args)
         }
     })
 }
@@ -131,11 +132,9 @@ impl PipeLink {
         let rx = spawn_reader(child.stdout.take().expect("piped stdout"));
         let stderr = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
         let mut local = Runner::new(&git.common_dir);
-        if config.ssh != "ssh" {
-            local
-                .envs
-                .push(("GIT_SSH_COMMAND".to_string(), config.ssh.clone()));
-        }
+        local
+            .envs
+            .push(("GIT_SSH_COMMAND".to_string(), config.ssh_command()));
         Ok(Self {
             child,
             write_tx: Some(write_tx),

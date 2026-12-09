@@ -329,7 +329,7 @@ fn check_initial_divergence(
     let mut run = Runner::new(&git.common_dir);
     if matches!(probe_cfg.remote_where(git)?, Where::Ssh { .. }) {
         run.envs
-            .push(("GIT_SSH_COMMAND".into(), probe_cfg.ssh.clone()));
+            .push(("GIT_SSH_COMMAND".into(), probe_cfg.ssh_command()));
     }
     let spec = format!(
         "+{}:{}",

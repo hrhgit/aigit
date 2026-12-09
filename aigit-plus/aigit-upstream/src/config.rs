@@ -24,8 +24,9 @@ pub struct Config {
     pub remote_auto: Option<String>,
     /// `aigit-upstream.interval`：本机有事后攒几秒一起送，默认 1。
     interval: std::result::Result<Duration, String>,
-    /// `aigit-upstream.ssh`：照 `GIT_SSH_COMMAND`，默认 `ssh`。
-    pub ssh: String,
+    /// `aigit-upstream.ssh`：显式配置的 ssh 命令（`None` 表示未配，`Some("ssh")` 表示显式配成 `ssh`）。
+    /// 实际执行命令统一走 [`Self::ssh_command`]：配置 > `GIT_SSH_COMMAND` > `"ssh"`。
+    pub ssh: Option<String>,
     /// `aigit-upstream.alarmAfter`：连不上/未同步/信箱滞留超过这么多秒记警报，默认 300。
     alarm_after: std::result::Result<Duration, String>,
     /// `aigit.landHere` 是否在任意配置层显式设置过。
@@ -121,7 +122,7 @@ impl Config {
             remote,
             remote_auto,
             interval,
-            ssh: ssh.unwrap_or_else(|| "ssh".to_string()),
+            ssh,
             alarm_after,
             land_here_set,
             lands_here,
@@ -216,12 +217,31 @@ impl Config {
         copy
     }
 
+    /// 统一决定生效的 ssh 命令（控制通道、`PipeLink` 推拉与 `install` 分叉拉取三处共用）：
+    /// 配置 `aigit-upstream.ssh` > 环境变量 `GIT_SSH_COMMAND` > `"ssh"`。
+    pub fn ssh_command(&self) -> String {
+        let env_val = std::env::var("GIT_SSH_COMMAND").ok();
+        resolve_ssh_command(self.ssh.as_deref(), env_val.as_deref())
+    }
+
     /// 连接参数（`remote` / `remote.<name>.url` / `ssh`）相对上次快照是否变化，决定守护是否重连。
     pub fn connection_changed(&self, other: &Self) -> bool {
         self.remote != other.remote
             || self.remote_url() != other.remote_url()
             || self.ssh != other.ssh
     }
+}
+
+/// 唯一决定 ssh 命令的函数：配置了 `aigit-upstream.ssh` 用配置；未配但环境有非空
+/// `GIT_SSH_COMMAND` 用环境；都没有则用 `"ssh"`。
+pub fn resolve_ssh_command(configured: Option<&str>, env_git_ssh: Option<&str>) -> String {
+    if let Some(cmd) = configured.and_then(non_empty) {
+        return cmd;
+    }
+    if let Some(cmd) = env_git_ssh.and_then(non_empty) {
+        return cmd;
+    }
+    "ssh".to_string()
 }
 
 /// 统一时长阈值比较：全程以 `Duration` 比较，小数秒（如 `0.5`）不会截断成 `0` 误触发立即报警。
@@ -413,6 +433,46 @@ mod tests {
             srv_with_remote.role.fatal_conflict.is_some(),
             "server 配置经 with_remote 设上 remote 后应重算出 fatal_conflict"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_ssh_command_precedence_and_unset_vs_explicit_ssh() {
+        assert_eq!(resolve_ssh_command(None, None), "ssh");
+        assert_eq!(resolve_ssh_command(Some("  "), Some("")), "ssh");
+        assert_eq!(resolve_ssh_command(None, Some("ssh -i /k")), "ssh -i /k");
+        assert_eq!(resolve_ssh_command(Some("ssh"), Some("ssh -i /k")), "ssh");
+        assert_eq!(
+            resolve_ssh_command(Some("custom -p 2222"), Some("ssh -i /k")),
+            "custom -p 2222"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-ssh-opt-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let out = aigit_plugin_kit::git::output(
+            aigit_plugin_kit::git::command(&root).args(["init", "-q"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.code, 0);
+        let git = Git::discover(&root, false).unwrap();
+
+        let unset = Config::load(&git).unwrap();
+        assert_eq!(unset.ssh, None, "未配 aigit-upstream.ssh 时应为 None");
+        git.run(&["config", "--local", "aigit-upstream.ssh", "ssh"])
+            .unwrap();
+        let explicit = Config::load(&git).unwrap();
+        assert_eq!(
+            explicit.ssh.as_deref(),
+            Some("ssh"),
+            "显式配成 ssh 时应与未配区分"
+        );
+        assert!(unset.connection_changed(&explicit));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
