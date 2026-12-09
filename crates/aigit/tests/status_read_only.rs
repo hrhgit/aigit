@@ -407,3 +407,74 @@ fn commits_under_catch_up_reported_in_status_and_sync_without_persistence() {
     let st_after = lab.ok(&w1, &["status", "--no-plugins"]);
     assert!(st_after["commits_under_catch_up"].is_null(), "{st_after}");
 }
+
+#[test]
+fn commits_under_catch_up_excludes_commits_already_on_main() {
+    let lab = Lab::new("status-under-catchup-landed");
+    lab.no_follow();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+
+    // 1. Make 2 own commits in w1 and land them onto main (`land` creates an Aigit-Catch-Up merge).
+    for (i, line) in [(1, "a"), (2, "b")] {
+        lab.write(&w1, &format!("done{i}.txt"), &format!("{line}\n"));
+        lab.git(&w1, &["add", "-A"]);
+        lab.git(&w1, &["commit", "-q", "-m", &format!("done {i}")]);
+    }
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+
+    // Already on main: field is still present with count 0, and text stays silent.
+    let st = lab.ok(&w1, &["status", "--no-plugins"]);
+    assert_eq!(st["commits_under_catch_up"]["count"], 0, "{st}");
+    assert!(st["commits_under_catch_up"]["first"].is_null(), "{st}");
+    let st_text = lab.text(&w1, &["status", "--no-plugins"]);
+    assert!(!st_text.contains("在并入主干之下"), "{st_text}");
+
+    // Another landing from w2 + sync in w1 keeps count at 0.
+    lab.write(&w2, "other1.txt", "o1\n");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    let synced = lab.ok(&w1, &["sync"]);
+    assert_eq!(synced["commits_under_catch_up"]["count"], 0, "{synced}");
+    let sync_text = lab.text(&w1, &["sync"]);
+    assert!(!sync_text.contains("在并入主干之下"), "{sync_text}");
+
+    // 2. Make 1 new unlanded commit C3 on top; after w2 lands and w1 syncs, only C3 is counted.
+    lab.write(&w1, "fresh3.txt", "c3\n");
+    lab.git(&w1, &["add", "fresh3.txt"]);
+    lab.git(&w1, &["commit", "-q", "-m", "fresh 3"]);
+    let c3 = lab.git(&w1, &["rev-parse", "HEAD"]);
+    lab.write(&w2, "other2.txt", "o2\n");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+
+    let st_c3 = lab.ok(&w1, &["sync"]);
+    assert_eq!(st_c3["commits_under_catch_up"]["count"], 1, "{st_c3}");
+    assert_eq!(
+        st_c3["commits_under_catch_up"]["first"],
+        c3.as_str(),
+        "{st_c3}"
+    );
+    let text_c3 = lab.text(&w1, &["status", "--no-plugins"]);
+    assert!(
+        text_c3.contains(&format!("你的提交 {} 在并入主干之下", &c3[..7])),
+        "{text_c3}"
+    );
+
+    // 3. Partial landing: enqueue C3 with `--no-wait`, commit C4 locally before C3 lands,
+    //    then land C3 and sync -> only C4 is unlanded under the catch-up merge.
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    lab.write(&w1, "fresh4.txt", "c4\n");
+    lab.git(&w1, &["add", "fresh4.txt"]);
+    lab.git(&w1, &["commit", "-q", "-m", "fresh 4"]);
+    let c4 = lab.git(&w1, &["rev-parse", "HEAD"]);
+    lab.ok(&lab.repo(), &["queue", "run"]);
+
+    let st_c4 = lab.ok(&w1, &["sync"]);
+    assert_eq!(st_c4["commits_under_catch_up"]["count"], 1, "{st_c4}");
+    assert_eq!(
+        st_c4["commits_under_catch_up"]["first"],
+        c4.as_str(),
+        "{st_c4}"
+    );
+}

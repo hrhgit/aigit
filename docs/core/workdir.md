@@ -73,7 +73,7 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 HEAD 怎么动：
 
 - agent 没有自己提交过：分支直接指向新主干，没落地的内容仍然是未提交状态。
-- agent 自己提交过：生成一个合并提交接在它的提交后面，末尾带 `Aigit-Catch-Up: <主干完整提交号>`，供外部工具识别。提交过的仍在提交里，没提交的仍然没提交。`HEAD` 停在这样的并入提交上时，`aigit status` 和 `sync` 从 trailer 和 `HEAD^1` 现算（不另存），输出“你的提交 `<short>` 等 N 个在并入主干之下（`git log --first-parent` 可见）”（JSON 为 `commits_under_catch_up`）。
+- agent 自己提交过：生成一个合并提交接在它的提交后面，末尾带 `Aigit-Catch-Up: <主干完整提交号>`，供外部工具识别。提交过的仍在提交里，没提交的仍然没提交。`HEAD` 停在这样的并入提交上时，`aigit status` 和 `sync` 从 trailer 和 `HEAD^1` 现算（不另存），只数这个目录自己的、主干还没有的提交，有未上主干的提交时输出“你的提交 `<short>` 等 N 个在并入主干之下（`git log --first-parent` 可见）”，都已在主干上时不输出文字（JSON 字段 `commits_under_catch_up` 照旧给，`count` 为 0）。
 
 对齐 git 的索引会清掉暂存状态（`git add` 过但没提交的文件变回未暂存），文件内容不受影响。
 

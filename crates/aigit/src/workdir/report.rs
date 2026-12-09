@@ -5,10 +5,10 @@
 use super::{Outcome, WorkDir, ask, items};
 use crate::{compat, mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
-use aigit_core::git::trailers;
 use aigit_core::overdue;
 use aigit_core::store::{Store, test_pause};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// How `report_with` reads events and updates local one-shot state.
@@ -248,27 +248,70 @@ fn change_report(
 }
 
 /// If `head` is an `Aigit-Catch-Up` merge commit, compute the newest own commit
-/// and total count of own commits on the first-parent line above `main`
-/// (computed on the fly from trailer + `HEAD^1`, never persisted).
+/// and total count of this directory's own commits on the first-parent line
+/// that are not yet on `main` (computed on the fly from trailer + `HEAD^1`,
+/// never persisted). Stops at commits reachable from `main`, clean catch-up
+/// merges whose tree already matched their `main` parent, and commits recorded
+/// as `versions.head` of a live landing. Returns `{"first": null, "count": 0}`
+/// when every commit under the catch-up merge is already on `main`.
 fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value> {
     if head == main {
         return Ok(Value::Null);
     }
-    let info = store.git.commit_info(head)?;
-    if info.parents.len() < 2 || info.trailers(aigit_core::trailers::CATCH_UP).is_empty() {
+    let head_info = store.git.commit_info(head)?;
+    if head_info.parents.len() < 2
+        || head_info
+            .trailers(aigit_core::trailers::CATCH_UP)
+            .is_empty()
+    {
         return Ok(Value::Null);
     }
-    let commits = store.git.log_first_parent(Some(main), head)?;
-    let own: Vec<&str> = commits
+    let mut chain: Vec<(String, bool)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cur = head_info.sha.clone();
+    let mut first_step = Some(head_info);
+    while seen.insert(cur.clone()) {
+        if cur == main || store.git.is_ancestor(&cur, main)? {
+            break;
+        }
+        let info = match first_step.take() {
+            Some(i) => i,
+            None => store.git.commit_info(&cur)?,
+        };
+        let is_catch_up = !info.trailers(aigit_core::trailers::CATCH_UP).is_empty();
+        if is_catch_up
+            && let Some(p2) = info.parents.get(1)
+            && store.git.tree_of(p2).ok().as_deref() == Some(info.tree.as_str())
+            && store.git.is_ancestor(p2, main).unwrap_or(false)
+        {
+            break;
+        }
+        chain.push((info.sha, !is_catch_up));
+        let Some(parent) = info.parents.first() else {
+            break;
+        };
+        cur = parent.clone();
+    }
+    if !chain.is_empty() {
+        let shas: Vec<&str> = chain.iter().map(|(s, _)| s.as_str()).collect();
+        let landed = store.live_landed_heads(&shas)?;
+        if let Some(pos) = chain.iter().position(|(s, _)| landed.contains(s)) {
+            chain.truncate(pos);
+        }
+    }
+    let own: Vec<&str> = chain
         .iter()
-        .filter(|c| trailers(&c.message, aigit_core::trailers::CATCH_UP).is_empty())
-        .map(|c| c.id.as_str())
+        .filter(|(_, is_own)| *is_own)
+        .map(|(s, _)| s.as_str())
         .collect();
-    let Some(first) = own.last().copied() else {
-        return Ok(Value::Null);
-    };
+    if own.is_empty() {
+        return Ok(json!({
+            "first": Value::Null,
+            "count": 0,
+        }));
+    }
     Ok(json!({
-        "first": first,
+        "first": own[0],
         "count": own.len(),
     }))
 }

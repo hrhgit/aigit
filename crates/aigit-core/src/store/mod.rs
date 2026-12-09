@@ -300,6 +300,12 @@ impl Store {
         db::is_live_landing(&self.db, commit)
     }
 
+    /// Subset of `heads` that match `versions.head` of at least one live
+    /// (unreverted) landing on main.
+    pub fn live_landed_heads(&self, heads: &[&str]) -> Result<std::collections::HashSet<String>> {
+        db::live_landed_heads(&self.db, heads)
+    }
+
     /// Resolve a change id or unique hex prefix to its full id (`publish::resolve`).
     pub fn resolve_change(&self, prefix: &str) -> Result<String> {
         crate::publish::resolve(&self.db, prefix)

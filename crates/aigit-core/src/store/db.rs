@@ -146,6 +146,35 @@ pub(crate) fn is_live_landing(db: &Connection, commit: &str) -> Result<bool> {
     Ok(one::<i64>(db, sql, [commit])?.is_some())
 }
 
+/// Subset of `heads` that match `versions.head` of at least one live
+/// (unreverted) landing on main. Read-only.
+pub(crate) fn live_landed_heads(
+    db: &Connection,
+    heads: &[&str],
+) -> Result<std::collections::HashSet<String>> {
+    let mut found = std::collections::HashSet::new();
+    for chunk in heads.chunks(200) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT v.head FROM landings l \
+             JOIN versions v ON v.commit_sha=l.version \
+             WHERE v.head IN ({marks}) AND {}",
+            live_landing!()
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            found.insert(row?);
+        }
+    }
+    Ok(found)
+}
+
 /// Inside a write transaction that makes the recorded conflicts out of date:
 /// note that they have to be worked out again, for one change or (with an
 /// empty id) for all. The note stays until that has been done, so a process
