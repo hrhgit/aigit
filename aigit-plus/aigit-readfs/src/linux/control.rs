@@ -1,10 +1,18 @@
 //! 写时复制挂着的时候收命令：换下层（`docs/plus/cow/follow.md`）与停下挂载。
 //!
-//! 换的时候拿着层的写锁查活跃写句柄（S7）、完成原子事务（S9）、解绑旧 inode 并收集失效项（S6/M6），
-//! 放开锁以后再让内核丢掉对应路径的缓存：拿着锁去通知，内核在等的查找可能正卡在这把锁上。
+//! 关键约束：
+//! - S13：每次请求必须携带与活挂载一致的层/挂载身份（`layer_id`/`mount_id`/层与锁 inode），核不上即拒；
+//! - S14：`stop` 先尝试严格卸载（`fusermount3 -u`），遇占用默认报 `busy` 并列出占用者且保持守护存活；
+//!   仅 `lazy: true` 时回退懒卸载并如实回传 `lazy_unmount`；
+//! - S17：使用 `eventfd` 唤醒 `poll` 循环，`Control::drop` 永不依赖文件系统路径、永不死锁；
+//! - S18：连接前校验控制套接字及其父目录的符号链接、属主与权限；
+//! - M17：绑定遇 `EOPNOTSUPP` 等自动回退到候选临时目录，并提供死 `.ctl` 清理。
 
 use super::fs::{OpenFiles, active_upper_write_paths};
+use super::holders::{find_mount_holders, format_holders};
+use super::{StrictUnmount, dev_ino_path, force_unmount, strict_unmount};
 use crate::cow::decode_path_hex;
+use crate::identity::{MountIdentity, identity_matches};
 use crate::layers::{Cow, Layers, SwapHooks, Swapped};
 use crate::nodes::{Nodes, ROOT};
 use crate::{Error, Result};
@@ -12,17 +20,22 @@ use fuser::{INodeNo, Notifier};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::io::AsRawFd;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// 挂载期间刷新下层 `last_used` 的默认间隔（30 分钟）；测试可通过环境变量缩短。
 const DEFAULT_TOUCH_INTERVAL_MS: i32 = 30 * 60 * 1000;
+
+/// 共享给 `Session::unmount` 的卸载状态。
+pub(crate) const UNMOUNT_ACTIVE: u8 = 0;
+pub(crate) const UNMOUNT_CLEAN: u8 = 1;
+pub(crate) const UNMOUNT_LAZY: u8 = 2;
 
 fn touch_interval_ms() -> i32 {
     std::env::var("AIGIT_READFS_TOUCH_INTERVAL_MS")
@@ -32,89 +45,210 @@ fn touch_interval_ms() -> i32 {
         .unwrap_or(DEFAULT_TOUCH_INTERVAL_MS)
 }
 
-/// 收命令的线程。丢掉时停下、删掉套接字。
+/// 传给控制线程的上下文。
+pub(crate) struct ControlContext {
+    pub layer_path: PathBuf,
+    pub mountpoint: PathBuf,
+    pub identity: MountIdentity,
+    pub layers: Arc<Layers>,
+    pub nodes: Arc<Nodes>,
+    pub files: OpenFiles,
+    pub notifier: Notifier,
+    pub allow_stop: bool,
+    pub unmount_state: Arc<AtomicU8>,
+}
+
+/// 收命令的线程。丢掉时经 `eventfd` 立刻停下并删掉自己的套接字（S17）。
 pub struct Control {
     path: PathBuf,
+    socket_dev_ino: Option<(u64, u64)>,
+    wake_fd: RawFd,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// 开始在 `path` 上收命令。调用方拿着层目录的锁：那里原有的套接字是死掉的进程留下的。
-/// `allow_stop` 为真时（`cow mount` 守护进程）接受 `{"op":"stop"}`，给自己发 `SIGTERM` 干净卸载。
-pub fn serve(
-    path: &Path,
-    layers: Arc<Layers>,
-    nodes: Arc<Nodes>,
-    files: OpenFiles,
-    notifier: Notifier,
-    allow_stop: bool,
-) -> Result<Control> {
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path).map_err(|e| crate::slots::io_error(path, e))?;
+impl Control {
+    /// 实际绑定的控制套接字路径（可能经 M17 回退到私有临时目录）。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn is_socket_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EROFS | libc::ENAMETOOLONG | libc::EINVAL)
+    )
+}
+
+fn test_forces_socket_unsupported(path: &Path) -> bool {
+    let Ok(prefix) = std::env::var("AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX") else {
+        return false;
+    };
+    !prefix.is_empty() && path.starts_with(Path::new(&prefix))
+}
+
+fn bind_first_supported(candidates: &[PathBuf]) -> Result<(PathBuf, UnixListener)> {
+    let mut last_err: Option<Error> = None;
+    for path in candidates {
+        if test_forces_socket_unsupported(path) {
+            last_err = Some(Error::new(
+                "io",
+                format!("{}：测试注入不支持 Unix 套接字", path.display()),
+            ));
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(Error::new(
+                    "io",
+                    format!("控制套接字路径 {} 是符号链接，拒绝覆盖", path.display()),
+                ));
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        match UnixListener::bind(path) {
+            Ok(listener) => return Ok((path.clone(), listener)),
+            Err(e) if is_socket_unsupported(&e) => {
+                last_err = Some(crate::slots::io_error(path, e));
+                continue;
+            }
+            Err(e) => return Err(crate::slots::io_error(path, e)),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::new("io", "没有可用的控制套接字路径")))
+}
+
+/// 按候选顺序绑定控制套接字（遇 `EOPNOTSUPP` 自动回退，M17）并启动处理线程。
+pub(crate) fn serve_candidates(candidates: &[PathBuf], ctx: ControlContext) -> Result<Control> {
+    let (path, listener) = bind_first_supported(candidates)?;
+    let socket_dev_ino = dev_ino_path(&path).ok();
     let _ = listener.set_nonblocking(true);
+
+    // SAFETY: eventfd 参数有效，不碰指针。
+    let wake_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if wake_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(&path);
+        return Err(Error::new("io", format!("创建 eventfd 失败：{e}")));
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let timeout_ms = touch_interval_ms();
     let thread = std::thread::spawn(move || {
-        let fd = listener.as_raw_fd();
-        while !flag.load(Ordering::SeqCst) {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` 是栈上单个有效的 `pollfd`。
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if flag.load(Ordering::SeqCst) {
-                break;
-            }
-            if rc == 0 {
-                layers.touch_lower();
-                continue;
-            }
-            if rc < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            match listener.accept() {
-                Ok((conn, _)) => {
-                    let _ = conn.set_nonblocking(false);
-                    let _ = answer(conn, &layers, &nodes, &files, &notifier, allow_stop);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
+        serve_loop(listener, wake_fd, flag, timeout_ms, ctx);
     });
     Ok(Control {
-        path: path.to_path_buf(),
+        path,
+        socket_dev_ino,
+        wake_fd,
         stop,
         thread: Some(thread),
     })
 }
 
-impl Drop for Control {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.path);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+fn serve_loop(
+    listener: UnixListener,
+    wake_fd: RawFd,
+    flag: Arc<AtomicBool>,
+    timeout_ms: i32,
+    ctx: ControlContext,
+) {
+    let listener_fd = listener.as_raw_fd();
+    while !flag.load(Ordering::SeqCst) {
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` 是栈上长度为 2 的有效 `pollfd` 数组。
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if flag.load(Ordering::SeqCst) || (pfds[1].revents & libc::POLLIN) != 0 {
+            break;
         }
-        let _ = std::fs::remove_file(&self.path);
+        if rc == 0 {
+            ctx.layers.touch_lower();
+            continue;
+        }
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = answer(conn, &ctx);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+        }
     }
 }
 
-fn answer(
-    conn: UnixStream,
-    layers: &Layers,
-    nodes: &Nodes,
-    files: &OpenFiles,
-    notifier: &Notifier,
-    allow_stop: bool,
-) -> Result<()> {
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let one: u64 = 1;
+        // SAFETY: 向有效的 eventfd 写入 8 字节唤醒 `poll`，绝不依赖文件系统路径（S17）。
+        unsafe {
+            let _ = libc::write(
+                self.wake_fd,
+                (&one as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        // SAFETY: 线程已结束，此处独占关闭 wake_fd。
+        unsafe {
+            libc::close(self.wake_fd);
+        }
+        if let Some(want) = self.socket_dev_ino {
+            if dev_ino_path(&self.path).ok() == Some(want) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn verify_request_identity(req: &Value, ctx: &ControlContext) -> Result<()> {
+    let Some(id_val) = req.get("identity") else {
+        return Err(Error::new(
+            "conflict",
+            "控制请求缺少层身份信息，拒绝操作活挂载",
+        ));
+    };
+    let req_id: MountIdentity = serde_json::from_value(id_val.clone())
+        .map_err(|e| Error::new("usage", format!("控制请求里的身份格式非法：{e}")))?;
+    if !identity_matches(&ctx.identity, &req_id) {
+        return Err(Error::new(
+            "conflict",
+            "层目录身份与当前活挂载不匹配（可能是复制出来的层副本），拒绝操作",
+        ));
+    }
+    Ok(())
+}
+
+fn answer(conn: UnixStream, ctx: &ControlContext) -> Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut line = String::new();
     BufReader::new(&conn)
@@ -125,19 +259,11 @@ fn answer(
     }
     let mut should_stop = false;
     let reply = match serde_json::from_str::<Value>(&line) {
-        Ok(req) if req["op"] == "stop" => {
-            if allow_stop {
-                should_stop = true;
-                json!({"ok": true, "stopping": true, "pid": std::process::id()})
-            } else {
-                Error::new(
-                    "unsupported",
-                    "这个挂载不是由 cow mount 守护的，不能经控制套接字停下",
-                )
-                .to_json()
-            }
-        }
-        Ok(req) => swap(&req, layers, nodes, files, notifier).unwrap_or_else(|e| e.to_json()),
+        Ok(req) => match verify_request_identity(&req, ctx) {
+            Err(e) => e.to_json(),
+            Ok(()) if req["op"] == "stop" => handle_stop(&req, ctx, &mut should_stop),
+            Ok(()) => swap(&req, ctx).unwrap_or_else(|e| e.to_json()),
+        },
         Err(e) => Error::new("usage", format!("看不懂的命令：{e}")).to_json(),
     };
     let res = (&conn)
@@ -147,6 +273,66 @@ fn answer(
         super::send_signal(std::process::id(), libc::SIGTERM, false);
     }
     res
+}
+
+fn handle_stop(req: &Value, ctx: &ControlContext, should_stop: &mut bool) -> Value {
+    if !ctx.allow_stop {
+        return Error::new(
+            "unsupported",
+            "这个挂载不是由 cow mount 守护的，不能经控制套接字停下",
+        )
+        .to_json();
+    }
+    let lazy = req["lazy"].as_bool().unwrap_or(false);
+    match strict_unmount(&ctx.mountpoint) {
+        Ok(StrictUnmount::Clean) => {
+            ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
+            *should_stop = true;
+            json!({
+                "ok": true,
+                "stopping": true,
+                "lazy_unmount": false,
+                "pid": std::process::id(),
+            })
+        }
+        Ok(StrictUnmount::Busy(why)) if !lazy => {
+            let holders = find_mount_holders(&ctx.mountpoint);
+            let detail = format_holders(&holders);
+            let msg = if detail.is_empty() {
+                format!(
+                    "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
+                    ctx.mountpoint.display(),
+                    why
+                )
+            } else {
+                format!(
+                    "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
+                    ctx.mountpoint.display(),
+                    detail
+                )
+            };
+            json!({
+                "ok": false,
+                "error": "busy",
+                "message": msg,
+                "holders": holders,
+            })
+        }
+        Ok(StrictUnmount::Busy(_)) => match force_unmount(&ctx.mountpoint) {
+            Ok(()) => {
+                ctx.unmount_state.store(UNMOUNT_LAZY, Ordering::SeqCst);
+                *should_stop = true;
+                json!({
+                    "ok": true,
+                    "stopping": true,
+                    "lazy_unmount": true,
+                    "pid": std::process::id(),
+                })
+            }
+            Err(e) => e.to_json(),
+        },
+        Err(e) => e.to_json(),
+    }
 }
 
 fn decode_path_field(req: &Value, raw_key: &str, str_key: &str) -> Result<Option<PathBuf>> {
@@ -179,15 +365,20 @@ struct InvalPlan {
     inodes: BTreeSet<u64>,
 }
 
-fn swap(
-    req: &Value,
-    layers: &Layers,
-    nodes: &Nodes,
-    files: &OpenFiles,
-    notifier: &Notifier,
-) -> Result<Value> {
+fn swap(req: &Value, ctx: &ControlContext) -> Result<Value> {
     if req["op"] != "swap" {
         return Err(Error::new("usage", format!("不认得的命令：{}", req["op"])));
+    }
+    // 若活挂载期间层目录被移走，拒绝在线换下层，防止操作写错路径（M14）。
+    let cur_dev_ino = dev_ino_path(&ctx.layer_path).ok();
+    if cur_dev_ino != Some((ctx.identity.layer_dev, ctx.identity.layer_ino)) {
+        return Err(Error::new(
+            "conflict",
+            format!(
+                "层目录 {} 已不在原位置（可能被移动），拒绝在线换下层",
+                ctx.layer_path.display()
+            ),
+        ));
     }
     let start = Instant::now();
     let lower = decode_path_field(req, "lower_raw", "lower")?.unwrap_or_default();
@@ -196,20 +387,20 @@ fn swap(
     let rebase_paths = decode_path_list(req, "rebase_paths_raw", "rebase_paths")?;
 
     let (swapped, inval) = crate::cow::swap_in_with(
-        layers,
+        &ctx.layers,
         &lower,
         old.as_deref(),
         &paths,
         &rebase_paths,
         SwapHooks {
-            active_writes: || active_upper_write_paths(files, nodes),
+            active_writes: || active_upper_write_paths(&ctx.files, &ctx.nodes),
             on_switched: |layers: &Layers, cow: &Cow, old_dir: &Path, plan: &Swapped| {
-                collect_and_unbind_locked(layers, cow, old_dir, &paths, plan, nodes)
+                collect_and_unbind_locked(layers, cow, old_dir, &paths, plan, &ctx.nodes)
             },
         },
     )?;
     let swap_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let invalidated = flush_invalidations(inval, notifier);
+    let invalidated = flush_invalidations(inval, &ctx.notifier);
     Ok(json!({
         "ok": true, "mounted": true, "lower": lower.display().to_string(),
         "dropped": swapped.dropped, "unwhited": swapped.unwhited,
@@ -218,12 +409,6 @@ fn swap(
     }))
 }
 
-/// 在 `cow.op` 写锁内（下层已切换到 `new`）同步解绑旧 inode 并汇总需要发给内核的失效通知（S6/M6）：
-/// - 对所有实际变动的路径（`must_update ∪ dropped ∪ unwhited`）先记下旧 `ino` 供内核失效，
-///   再从 `Nodes` 解绑，使旧打开句柄停留在旧 `ino`、新 `lookup` 拿到全新 `ino`，
-///   彻底杜绝双向页缓存污染、文件↔目录切换 `EIO` 与 `fstat` 错乱；
-/// - 对祖先目录按路径去重（M6），仅对新增/消失/变类型的祖先通知 `inval_entry` 与父目录（含 `ROOT`）属性失效，
-///   保持未变祖先目录的 dentry 缓存温热。
 fn collect_and_unbind_locked(
     layers: &Layers,
     cow: &Cow,
@@ -243,7 +428,6 @@ fn collect_and_unbind_locked(
         .map(PathBuf::as_path)
         .collect();
 
-    // 1. 先检查并去重全部祖先目录（在解绑任何子节点前先查 `nodes.known`）。
     let mut anc_to_unbind: Vec<PathBuf> = Vec::new();
     for &rel in &touched {
         for anc in rel
@@ -269,7 +453,6 @@ fn collect_and_unbind_locked(
             if old_was_dir && new_is_dir {
                 continue;
             }
-            // 新增、消失或类型变化的祖先目录：必须使父目录（含 ROOT）项与属性失效。
             record_parent_entry(anc, nodes, &mut entries, &mut inodes);
             if !new_is_dir {
                 anc_to_unbind.push(anc.to_path_buf());
@@ -277,7 +460,6 @@ fn collect_and_unbind_locked(
         }
     }
 
-    // 2. 记录所有变动路径自身的失效项，并确定是否需要子树解绑。
     let mut unbind_single: Vec<&Path> = Vec::new();
     let mut unbind_tree: Vec<&Path> = Vec::new();
     for &rel in &touched {
@@ -299,7 +481,6 @@ fn collect_and_unbind_locked(
         }
     }
 
-    // 3. 在 `cow.op` 写锁内原子解绑旧 inode（新 `lookup` 必得全新 inode，S6）。
     for anc in anc_to_unbind {
         nodes.remove_subtree(&anc);
     }
@@ -340,31 +521,4 @@ fn flush_invalidations(plan: InvalPlan, notifier: &Notifier) -> usize {
         told += usize::from(notifier.inval_inode(INodeNo(ino), 0, 0).is_ok());
     }
     told
-}
-
-/// 问挂着层的进程。没有人在收（没挂着）时是 `None`。
-pub fn request(path: &Path, req: &Value) -> Result<Option<Value>> {
-    let conn = match UnixStream::connect(path) {
-        Ok(conn) => conn,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(None);
-        }
-        Err(e) => return Err(crate::slots::io_error(path, e)),
-    };
-    let io = |e: std::io::Error| crate::slots::io_error(path, e);
-    conn.set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(io)?;
-    (&conn)
-        .write_all(format!("{req}\n").as_bytes())
-        .map_err(io)?;
-    let mut line = String::new();
-    BufReader::new(&conn).read_line(&mut line).map_err(io)?;
-    serde_json::from_str(&line)
-        .map(Some)
-        .map_err(|e| Error::new("io", format!("挂着的进程回的不是 JSON：{e}")))
 }

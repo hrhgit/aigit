@@ -9,63 +9,12 @@
 mod common;
 
 use aigit_readfs::{Mount, lower};
-use common::{Scratch, fuse_or_skip, readfs};
+use common::{Scratch, aigit, fuse_or_skip, git, git_env as env, parse_json as json, readfs};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
-
-fn env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
-    let config = lab.path("gitconfig");
-    if !config.exists() {
-        lab.write(
-            "gitconfig",
-            "[user]\n\tname = t\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        );
-    }
-    let aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
-    cmd.env("GIT_CONFIG_GLOBAL", config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("AIGIT_EXE", aigit)
-        .env_remove("GIT_DIR")
-        .env_remove("AIGIT_DIR")
-}
-
-fn git(lab: &Scratch, dir: &Path, args: &[&str]) -> String {
-    let out = env(lab, Command::new("git").current_dir(dir).args(args))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-        panic!(
-            "not json (code={:?}): stdout={} stderr={}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
-}
-
-fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
-    let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
-    let mut cmd = Command::new(bin);
-    let out = env(lab, cmd.current_dir(dir).arg("--json").args(args))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "aigit {args:?}: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    json(&out)
-}
 
 fn repo_with_commits(lab: &Scratch, count: usize) -> (PathBuf, Vec<String>) {
     let repo = lab.path("repo");

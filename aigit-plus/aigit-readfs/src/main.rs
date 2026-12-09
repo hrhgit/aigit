@@ -1,6 +1,6 @@
 //! `aigit-readfs` 命令行：挂上一个目录，在挂载点里跑命令，卸载，输出碰过哪些文件。
 //!
-//! 退出码：命令跑了就照传命令的（被信号杀掉是 128 加信号号）；挂不上是 125；命令起不来
+//! 退出码：命令跑了就照传命令的（被信号杀掉是 128 加信号号）；挂不上或正忙是 125；命令起不来
 //! 是 126（找不到是 127）；别的（卸不掉、写不了 `--out`）是 124。命令自己也可能用这几个
 //! 数，要分清就看 JSON 的 `ok`。
 
@@ -8,13 +8,15 @@ mod cli_connect;
 mod cli_cow;
 mod cli_follow;
 mod cli_run;
+mod cli_setup;
+mod cli_setup_io;
 
 use aigit_readfs::{Error, Mount, Record};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// 挂不上。
+/// 挂不上或正忙。
 const EXIT_MOUNT: i32 = 125;
 /// 命令起不来。
 pub(crate) const EXIT_SPAWN: i32 = 126;
@@ -106,6 +108,9 @@ fn clean(mountpoint: Option<&Path>, layer: Option<&Path>) -> i32 {
     };
     let done = target.and_then(|mp| match mp {
         Some(mp) => Ok(if aigit_readfs::clean_mountpoint(&mp)? {
+            if let Some(layer) = layer {
+                aigit_readfs::clear_layer_session(layer);
+            }
             vec![mp]
         } else {
             vec![]
@@ -140,10 +145,20 @@ pub(crate) fn emit(value: &Value, out: Option<&Path>) -> Result<(), Error> {
     }
 }
 
-/// 出错：那句话写到标准错误，JSON 照常输出，按“挂不上”还是别的给退出码。
+/// 出错：那句话写到标准错误，JSON 照常输出，按“挂不上/忙”还是别的给退出码。
 pub(crate) fn fail(e: &Error, out: Option<&Path>) -> i32 {
+    fail_with_data(e, Value::Null, out)
+}
+
+/// 带附加结构化 `data` 字段的错误输出（如 `cow unmount` 遇忙列出 `holders`，S14）。
+pub(crate) fn fail_with_data(e: &Error, data: Value, out: Option<&Path>) -> i32 {
     eprintln!("aigit-readfs：{}", e.message);
-    let value = e.to_json();
+    let value = json!({
+        "ok": false,
+        "error": e.code,
+        "message": e.message,
+        "data": data,
+    });
     if let Err(write_err) = emit(&value, out) {
         eprintln!("aigit-readfs：{}", write_err.message);
     }

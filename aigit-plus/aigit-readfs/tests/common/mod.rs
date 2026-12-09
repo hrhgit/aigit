@@ -240,3 +240,77 @@ pub fn init_cow_repo(lab: &Scratch) -> PathBuf {
     aigit(lab, &repo, &["init"]);
     repo
 }
+
+/// 保证测试结束或 panic 时干净停掉并卸载后台 `cow mount` 进程。
+#[cfg(target_os = "linux")]
+pub struct DaemonGuard {
+    pub child: Option<std::process::Child>,
+    pub stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
+    pub mp: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take()
+            && c.try_wait().ok().flatten().is_none()
+        {
+            let pid = c.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let exited = loop {
+                if c.try_wait().ok().flatten().is_some() {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            if !exited {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if mounted(&self.mp) {
+            let _ = aigit_readfs::clean_mountpoint(&self.mp);
+            if mounted(&self.mp) {
+                let _ = Command::new("fusermount3")
+                    .args(["-u", "-z", "--"])
+                    .arg(&self.mp)
+                    .status();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_cow_mount(lower: &Path, layer: &Path, mp: &Path) -> (DaemonGuard, Value) {
+    use std::io::BufRead;
+    let mut child = readfs()
+        .args(["cow", "mount", "--lower"])
+        .arg(lower)
+        .arg("--layer")
+        .arg(layer)
+        .arg("--mountpoint")
+        .arg(mp)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0, "cow mount 提前退出");
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ready["ok"], true, "{ready}");
+    let mp_canon = PathBuf::from(ready["mountpoint"].as_str().unwrap());
+    (
+        DaemonGuard {
+            child: Some(child),
+            stdout: Some(reader),
+            mp: mp_canon,
+        },
+        ready,
+    )
+}

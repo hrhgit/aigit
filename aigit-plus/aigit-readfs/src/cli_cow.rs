@@ -31,11 +31,11 @@ pub enum CowCmd {
     /// 叠上层挂出来，一直挂着：先打一行 JSON（挂载点），收到 SIGINT/SIGTERM/SIGHUP 再卸载
     Mount {
         /// 工作目录路径（省略 --layer 时按它找已建好的层目录）
-        #[arg(value_name = "路径")]
+        #[arg(value_name = "路径", conflicts_with = "layer")]
         path: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         lower: Option<PathBuf>,
-        #[arg(long, value_name = "目录")]
+        #[arg(long, value_name = "目录", conflicts_with = "path")]
         layer: Option<PathBuf>,
         /// 挂到这个空目录（没有就建，记在层目录里，不依赖 `$TMPDIR`）
         #[arg(long, value_name = "目录")]
@@ -51,27 +51,30 @@ pub enum CowCmd {
         /// 分支名 `aigit/<名字>`（默认用目录名）
         #[arg(long, value_name = "名字")]
         name: Option<String>,
-        /// 下层库（默认读 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
+        /// 下层库（默认读 `aigit-readfs.store`，兼容旧 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
         #[arg(long, value_name = "目录")]
         store: Option<PathBuf>,
         /// 层目录（默认放在工作树自己的 git 目录里）
         #[arg(long, value_name = "目录")]
         layer: Option<PathBuf>,
-        /// 从哪个提交开始（默认中心当前主干）
+        /// 从哪个提交开始（仅接受当前主干提交；历史提交请改用 `cow init --commit`）
         #[arg(long, value_name = "提交")]
         commit: Option<String>,
         #[arg(long, value_name = "目录")]
         repo: Option<PathBuf>,
     },
-    /// 停下并卸载后台挂着的写时复制目录
+    /// 停下并卸载后台挂着的写时复制目录（遇占用默认报 busy 并列出占用者，加 --lazy 才强行懒卸载）
     Unmount {
         /// 工作目录路径（不给 --layer 时按它或当前目录找）
-        #[arg(value_name = "路径")]
+        #[arg(value_name = "路径", conflicts_with = "layer")]
         path: Option<PathBuf>,
-        #[arg(long, value_name = "目录")]
+        #[arg(long, value_name = "目录", conflicts_with = "path")]
         layer: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         repo: Option<PathBuf>,
+        /// 遇打开文件/mmap/工作目录占用时强行懒卸载（可能令活跃写与脏 mmap 报错丢数据）
+        #[arg(long, alias = "force")]
+        lazy: bool,
     },
     /// 层里一共改了什么：上层里有的文件、删掉的路径（挂着的时候也能看）
     Status {
@@ -81,9 +84,9 @@ pub enum CowCmd {
     },
     /// 在下层库里建一个提交的下层（给了 --from 就从那一份硬链接没变的文件）
     Lower {
-        /// 下层库：一个提交一份，`<库>/<提交号>`
+        /// 下层库（默认读 `aigit-readfs.store`，再默认 `<数据目录>/cow/lowers`）
         #[arg(long, value_name = "目录")]
-        store: PathBuf,
+        store: Option<PathBuf>,
         #[arg(long, value_name = "提交")]
         commit: String,
         #[arg(long, value_name = "提交")]
@@ -110,18 +113,19 @@ pub enum CowCmd {
     Follow {
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
+        /// 下层库（省略时从工作目录配置 `aigit-readfs.store` 解析）
         #[arg(long, value_name = "目录")]
-        store: PathBuf,
+        store: Option<PathBuf>,
     },
     /// 清理下层库里不再被引用、已过宽限期、且没有活挂载锁着的旧下层
     Prune {
-        /// 下层库（默认读 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
+        /// 下层库（默认读 `aigit-readfs.store`，再默认 `<数据目录>/cow/lowers`）
         #[arg(long, value_name = "目录")]
         store: Option<PathBuf>,
         /// 仓库（默认当前目录）
         #[arg(long, value_name = "目录")]
         repo: Option<PathBuf>,
-        /// 宽限期（如 `now`、`0`、`1h`、`7d`、`never`；默认读 `aigit.cowPruneExpire` 或 7d）
+        /// 宽限期（如 `now`、`0`、`1h`、`7d`、`never`；默认读 `aigit-readfs.pruneExpire` 或 7d）
         #[arg(long, value_name = "时长")]
         expire: Option<String>,
         /// 额外要保留其下层的层目录（可写多次，给不经 git 工作树挂的层用）
@@ -130,7 +134,7 @@ pub enum CowCmd {
         /// 只看哪些会被删，不真的删
         #[arg(long)]
         dry_run: bool,
-        /// 仅在已过宽限期份数超过 `aigit.cowAutoPrune` 且过冷却期时非阻塞清理（照 `git gc --auto`）
+        /// 仅在已过宽限期份数超过 `aigit-readfs.autoPrune` 且过冷却期时非阻塞清理
         #[arg(long)]
         auto: bool,
         /// 显式声明此 `--store` 不属于任何 git 仓库（仅对独立下层库跳过主干和工作树引用收集）
@@ -141,9 +145,10 @@ pub enum CowCmd {
     Init {
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
+        /// 下层库（默认读 `aigit-readfs.store`，再默认 `<数据目录>/cow/lowers`）
         #[arg(long, value_name = "目录")]
-        store: PathBuf,
-        /// 从哪个提交开始（默认 aigit/main）
+        store: Option<PathBuf>,
+        /// 从哪个提交开始（默认 refs/aigit/main）
         #[arg(long, value_name = "提交", default_value = "refs/aigit/main")]
         commit: String,
         /// 新建的分支，比如 aigit/<名字>
@@ -195,18 +200,7 @@ pub fn main(cmd: CowCmd) -> i32 {
             layer,
             mountpoint,
             repo,
-        } => {
-            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
-            let resolved = match (layer, path.as_deref()) {
-                (Some(layer), _) => Ok(layer),
-                (None, Some(path)) => cli_connect::resolve_layer(&repo, Some(path), None),
-                (None, None) => Err(Error::new("usage", "需要给 --layer 或工作目录路径")),
-            };
-            match resolved.and_then(|l| Ok((lower_of(lower, &l)?, l))) {
-                Ok((lower, layer)) => mount(&lower, &layer, mountpoint.as_deref()),
-                Err(e) => fail(&e, None),
-            }
-        }
+        } => handle_mount(path, lower, layer, mountpoint, repo),
         CowCmd::Connect {
             path,
             name,
@@ -225,9 +219,14 @@ pub fn main(cmd: CowCmd) -> i32 {
                 commit: commit.as_deref(),
             })
         }
-        CowCmd::Unmount { path, layer, repo } => {
+        CowCmd::Unmount {
+            path,
+            layer,
+            repo,
+            lazy,
+        } => {
             let repo = repo.unwrap_or_else(|| PathBuf::from("."));
-            cli_connect::unmount(&repo, path.as_deref(), layer.as_deref())
+            cli_connect::unmount(&repo, path.as_deref(), layer.as_deref(), lazy)
         }
         CowCmd::Lower {
             store,
@@ -236,7 +235,7 @@ pub fn main(cmd: CowCmd) -> i32 {
             repo,
         } => {
             let repo = repo.unwrap_or_else(|| PathBuf::from("."));
-            cli_follow::build(&repo, &store, &commit, from.as_deref())
+            cli_follow::build(&repo, store.as_deref(), &commit, from.as_deref())
         }
         CowCmd::Swap {
             layer,
@@ -244,7 +243,7 @@ pub fn main(cmd: CowCmd) -> i32 {
             old,
             paths,
         } => cli_follow::swap(&layer, &lower, old.as_deref(), &paths),
-        CowCmd::Follow { layer, store } => cli_follow::follow(&layer, &store),
+        CowCmd::Follow { layer, store } => cli_follow::follow(&layer, store.as_deref()),
         CowCmd::Prune {
             store,
             repo,
@@ -274,44 +273,69 @@ pub fn main(cmd: CowCmd) -> i32 {
             cli_follow::init(&cli_follow::Init {
                 repo: &repo,
                 layer: &layer,
-                store: &store,
+                store: store.as_deref(),
                 commit: &commit,
                 branch: &branch,
                 mountpoint: mountpoint.as_deref(),
             })
         }
-        CowCmd::Status { layer } => {
-            let resolved = match layer {
-                Some(layer) => Ok(layer),
-                None => cli_connect::resolve_layer(Path::new("."), None, None),
-            };
-            match resolved.and_then(|layer| Ok((aigit_readfs::changes(&layer)?, layer))) {
-                Ok((changes, layer)) => {
-                    let mountpoint = aigit_readfs::read_mountpoint(&layer)
-                        .ok()
-                        .flatten()
-                        .map(|p| p.display().to_string());
-                    let lower = aigit_readfs::read_lower(&layer)
-                        .ok()
-                        .flatten()
-                        .map(|p| p.display().to_string());
-                    let mut res = json!({
-                        "ok": true,
-                        "layer": layer.display().to_string(),
-                        "mountpoint": mountpoint,
-                        "lower": lower,
-                    });
-                    if let (Some(map), serde_json::Value::Object(c)) =
-                        (res.as_object_mut(), json!(changes))
-                    {
-                        map.extend(c);
-                    }
-                    aigit_plugin_kit::out::line(res);
-                    0
-                }
-                Err(e) => fail(&e, None),
+        CowCmd::Status { layer } => handle_status(layer),
+    }
+}
+
+fn handle_mount(
+    path: Option<PathBuf>,
+    lower: Option<PathBuf>,
+    layer: Option<PathBuf>,
+    mountpoint: Option<PathBuf>,
+    repo: Option<PathBuf>,
+) -> i32 {
+    let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+    let resolved = match (layer, path.as_deref()) {
+        (Some(layer), _) => Ok(layer),
+        (None, Some(path)) => cli_connect::resolve_layer(&repo, Some(path), None),
+        (None, None) => Err(Error::new("usage", "需要给 --layer 或工作目录路径")),
+    };
+    let ready = resolved.and_then(|l| {
+        let low = lower_of(lower, &l)?;
+        cli_connect::verify_worktree_mount_identity(&repo, &low, &l, mountpoint.as_deref())?;
+        Ok((low, l))
+    });
+    match ready {
+        Ok((lower, layer)) => mount(&lower, &layer, mountpoint.as_deref()),
+        Err(e) => fail(&e, None),
+    }
+}
+
+fn handle_status(layer: Option<PathBuf>) -> i32 {
+    let resolved = match layer {
+        Some(layer) => Ok(layer),
+        None => cli_connect::resolve_layer(Path::new("."), None, None),
+    };
+    match resolved.and_then(|layer| Ok((aigit_readfs::changes(&layer)?, layer))) {
+        Ok((changes, layer)) => {
+            let mountpoint = aigit_readfs::read_mountpoint(&layer)
+                .ok()
+                .flatten()
+                .map(|p| p.display().to_string());
+            let lower = aigit_readfs::read_lower(&layer)
+                .ok()
+                .flatten()
+                .map(|p| p.display().to_string());
+            let mut res = json!({
+                "ok": true,
+                "layer": layer.display().to_string(),
+                "mountpoint": mountpoint,
+                "lower": lower,
+            });
+            if let (Some(map), serde_json::Value::Object(c)) = (res.as_object_mut(), json!(changes))
+            {
+                map.extend(c);
             }
+            aigit_plugin_kit::out::line(res);
+            0
         }
+        Err(e) => fail(&e, None),
     }
 }
 
@@ -331,6 +355,7 @@ fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>) -> i32 {
         "mountpoint": mount.mountpoint().display().to_string(),
         "lower": mount.lower().map(|p| p.display().to_string()),
         "layer": mount.layer().map(|p| p.display().to_string()),
+        "layer_id": mount.layer_id(),
         "mount_ms": start.elapsed().as_secs_f64() * 1000.0,
     });
     // 已经挂上之后再输出就绪行：不能直接调 `out::line`（BrokenPipe 会直接 exit 跳过卸载）。

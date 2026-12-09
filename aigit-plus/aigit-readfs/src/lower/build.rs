@@ -102,6 +102,7 @@ pub fn build_held(
     commit: &str,
     from: Option<&str>,
 ) -> Result<HeldBuild> {
+    crate::imp::check_platform()?;
     let commit = resolve(repo, commit)?;
     std::fs::create_dir_all(store).map_err(|e| io_error(store, e))?;
     let store = std::fs::canonicalize(store).map_err(|e| io_error(store, e))?;

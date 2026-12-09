@@ -1,29 +1,52 @@
 //! Linux：用 FUSE 把目录照穿着挂出来。aigit-readfs 里所有只有 Linux 才有的代码都在这个目录里：
-//! 这里管挂载、卸载、找残留；`fs.rs` 是照穿的文件系统，`ops.rs` 是它回答内核的每种请求。
-//!
-//! 挂载、卸载走 `fusermount3`（不要 root）。编号和路径的对应在 `../nodes.rs`，记录在
-//! `../record.rs`。
+//! 这里管挂载、卸载、安全私有目录校验；`mountinfo.rs` 读挂载表与带超时探活；
+//! `holders.rs` 查占用进程；`signal.rs` 管信号；`control.rs` 管控制套接字；
+//! `fs.rs` 和 `ops.rs` 是照穿与写时复制文件系统。
 
 mod control;
+mod control_client;
 mod fs;
+mod holders;
+mod mountinfo;
 mod ops;
+mod signal;
+#[cfg(test)]
+mod tests;
 
-pub use control::request as control_request;
+pub use control_client::{
+    cleanup_dead_socket_file, cleanup_dead_sockets, request as control_request,
+};
+pub use mountinfo::{
+    ReadfsMount, find_readfs_mount, is_dead_readfs_mount, is_enotconn_timeout, is_mounted,
+    read_readfs_mounts,
+};
+pub use signal::{
+    SIGKILL, block_stop_signals, pgrp_alive, prepare_child, prepare_detached, send_signal,
+    stdin_is_tty, try_take_stop_signal, wait_stop_signal,
+};
 
+use crate::identity::{MountIdentity, fsname_for_cow, fsname_for_run, random_hex_id};
 use crate::layers::Layers;
 use crate::record::Recorder;
 use crate::{Error, Result};
 use fs::Fs;
 use fuser::{BackgroundSession, Config, MountOption};
-use std::fs::OpenOptions;
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 fn unsupported(why: String) -> Error {
     Error::new("unsupported", why)
+}
+
+/// 平台级支持检查（Linux 上恒为 `Ok(())`；非 Linux 在 `unsupported.rs` 报 `unsupported`）。
+pub fn check_platform() -> Result<()> {
+    Ok(())
 }
 
 /// 挂载、卸载用的程序：和 fuser 一样先认 `FUSERMOUNT_PATH`，再找 `fusermount3`、`fusermount`。
@@ -51,153 +74,180 @@ pub fn check() -> Result<()> {
     Ok(())
 }
 
-/// 建一个只有当前用户能进的目录（0700），并返回规范化路径。
+/// 建一个只有当前用户能进的目录（0700），照 OpenSSH / tmux 做法严格校验：
+/// 用 `O_NOFOLLOW | O_DIRECTORY` 打开再 `fstat`，拒绝符号链接、非当前用户属主和任何组/其他权限（S18）。
 pub fn create_private_dir(path: &Path) -> Result<PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| crate::slots::io_error(parent, e))?;
+    let abs = std::path::absolute(path).map_err(|e| crate::slots::io_error(path, e))?;
+    let (parent, name) = match (abs.parent(), abs.file_name()) {
+        (Some(p), Some(n)) => (p, n),
+        _ => {
+            return Err(Error::new(
+                "io",
+                format!("无效的私有目录路径：{}", path.display()),
+            ));
+        }
+    };
+    std::fs::create_dir_all(parent).map_err(|e| crate::slots::io_error(parent, e))?;
+    let parent_canon =
+        std::fs::canonicalize(parent).map_err(|e| crate::slots::io_error(parent, e))?;
+    // SAFETY: geteuid 不会失败。
+    let uid = unsafe { libc::geteuid() };
+    let pmeta =
+        std::fs::metadata(&parent_canon).map_err(|e| crate::slots::io_error(&parent_canon, e))?;
+    if !pmeta.is_dir() {
+        return Err(Error::new(
+            "io",
+            format!("{} 不是目录", parent_canon.display()),
+        ));
     }
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+    let parent_mode = pmeta.mode();
+    let parent_safe =
+        pmeta.uid() == uid || (parent_mode & 0o1000) != 0 || (parent_mode & 0o022) == 0;
+    if !parent_safe {
+        return Err(Error::new(
+            "io",
+            format!(
+                "私有目录的父目录 {} 可被其他用户写入且没有 sticky 位（uid={} mode={:o}），拒绝使用",
+                parent_canon.display(),
+                pmeta.uid(),
+                parent_mode & 0o7777
+            ),
+        ));
+    }
+
+    let target = parent_canon.join(name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&target) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(crate::slots::io_error(path, e)),
+        Err(e) => return Err(crate::slots::io_error(&target, e)),
     }
-    let canon = std::fs::canonicalize(path).map_err(|e| crate::slots::io_error(path, e))?;
-    if !canon.is_dir() {
-        return Err(Error::new("io", format!("{} 不是目录", canon.display())));
-    }
-    Ok(canon)
+
+    verify_private_dir_fd(&target, uid)?;
+    Ok(target)
 }
 
-/// 每个用户一份放挂载点的目录，只有自己能进。
-/// 规范化路径：`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上。
+fn verify_private_dir_fd(target: &Path, uid: u32) -> Result<()> {
+    let c = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| Error::new("io", format!("路径含 NUL：{}", target.display())))?;
+    // SAFETY: `c` 是有效 C 字符串，以 O_NOFOLLOW | O_DIRECTORY 原子拒绝符号链接和非目录。
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(Error::new(
+                "io",
+                format!("私有目录 {} 是符号链接，拒绝使用", target.display()),
+            ));
+        }
+        return Err(crate::slots::io_error(target, e));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` 刚成功打开，`st` 可写。
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    // SAFETY: 立即关闭临时探测 fd。
+    unsafe {
+        libc::close(fd);
+    }
+    if rc != 0 {
+        return Err(crate::slots::io_error(
+            target,
+            std::io::Error::last_os_error(),
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(Error::new("io", format!("{} 不是目录", target.display())));
+    }
+    if st.st_uid != uid {
+        return Err(Error::new(
+            "io",
+            format!(
+                "私有目录 {} 属主（uid={}）不是当前用户（uid={uid}），拒绝使用",
+                target.display(),
+                st.st_uid
+            ),
+        ));
+    }
+    let perm = st.st_mode & 0o7777;
+    if (perm & 0o077) != 0 {
+        return Err(Error::new(
+            "io",
+            format!(
+                "私有目录 {} 权限过宽（mode={perm:04o}，必须仅当前用户可访问 0700），拒绝使用",
+                target.display()
+            ),
+        ));
+    }
+    if (perm & 0o700) != 0o700 {
+        return Err(Error::new(
+            "io",
+            format!(
+                "私有目录 {} 缺少当前用户读写执行权限（mode={perm:04o}），拒绝使用",
+                target.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 每个用户一份放挂载点的目录，只有自己能进（经 S18 严格校验）。
 pub fn base_dir() -> Result<PathBuf> {
     // SAFETY: geteuid 不会失败，也不碰内存。
     let uid = unsafe { libc::geteuid() };
     create_private_dir(&std::env::temp_dir().join(format!("aigit-readfs-{uid}")))
 }
 
-/// 兜底用的短路径目录（`/tmp/aigit-readfs-<uid>`），当层路径和 `$TMPDIR` 都超过 Unix 套接字上限时用。
+/// 兜底用的短路径目录（`/tmp/aigit-readfs-<uid>`），同样经 S18 严格校验。
 pub fn short_control_dir() -> Result<PathBuf> {
     // SAFETY: geteuid 不会失败，也不碰内存。
     let uid = unsafe { libc::geteuid() };
     create_private_dir(&PathBuf::from(format!("/tmp/aigit-readfs-{uid}")))
 }
 
-fn parse_mountpoints(info: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
-    info.split(|&b| b == b'\n')
-        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
-        .map(|field| path_from_bytes(&unescape(field)))
+/// 跨 `$TMPDIR` 共用的显式挂载点清理锁目录（S15）：放在经 S18 校验的 `/tmp/aigit-readfs-<uid>/clean-locks`。
+pub fn runtime_lock_dir() -> Result<PathBuf> {
+    let dir = short_control_dir()?.join("clean-locks");
+    create_private_dir(&dir)
 }
 
-/// `/proc/self/mountinfo` 里属于当前用户的 `fuse.aigit-readfs` 挂载点。
-fn parse_readfs_mounts(info: &[u8], uid: u32) -> Vec<PathBuf> {
-    let want_uid = format!("user_id={uid}");
-    let mut out = Vec::new();
-    for line in info.split(|&b| b == b'\n') {
-        let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
-        let Some(mp) = fields.get(4) else { continue };
-        let Some(sep) = fields.iter().skip(6).position(|f| *f == b"-") else {
-            continue;
-        };
-        let sep = sep + 6;
-        if fields.get(sep + 1) != Some(&b"fuse.aigit-readfs".as_slice()) {
-            continue;
-        }
-        if let Some(opts) = fields.get(sep + 3) {
-            let mut uid_opt = opts
-                .split(|&b| b == b',')
-                .filter(|o| o.starts_with(b"user_id="));
-            if let Some(found) = uid_opt.next()
-                && found != want_uid.as_bytes()
-            {
-                continue;
-            }
-        }
-        out.push(path_from_bytes(&unescape(mp)));
+/// 路径的 `(st_dev, st_ino)`（不跟随符号链接）。
+pub fn dev_ino_path(path: &Path) -> Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| crate::slots::io_error(path, e))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// 已打开文件句柄的 `(st_dev, st_ino)`。
+pub fn dev_ino_file(file: &File) -> Result<(u64, u64)> {
+    let meta = file
+        .metadata()
+        .map_err(|e| Error::new("io", e.to_string()))?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// 严格卸载结果：干净卸载成功，或因有进程占用报忙（挂载保持原样存活）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrictUnmount {
+    Clean,
+    Busy(String),
+}
+
+/// 严格卸载（`fusermount3 -u` 不加 `-z`）：遇占用立刻返回 `Busy` 且不动挂载点（S14）。
+pub fn strict_unmount(mountpoint: &Path) -> Result<StrictUnmount> {
+    let prog = fusermount().ok_or_else(|| unsupported("找不到 fusermount3".into()))?;
+    let out = Command::new(&prog)
+        .args(["-u", "--"])
+        .arg(mountpoint)
+        .output()
+        .map_err(|e| crate::slots::io_error(&prog, e))?;
+    if out.status.success() || !is_mounted(mountpoint)? {
+        return Ok(StrictUnmount::Clean);
     }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// 用 `statfs` 探测断连（`ENOTCONN`）：不能用 `lstat`，写时复制根节点的属性在内核缓存 60 秒，
-/// 强杀后 60 秒内 `lstat` 会命中缓存返回成功，而 `statfs` 不缓存且不污染 `Recorder`。
-fn is_enotconn(path: &Path) -> bool {
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` 是以 0 结尾的有效 C 字符串，`buf` 可写。
-    let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
-    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
-}
-
-/// `mountpoint` 是不是一个已断连（进程被强杀、`ENOTCONN`）的 `aigit-readfs` 残留挂载。
-pub fn is_dead_readfs_mount(mountpoint: &Path) -> Result<bool> {
-    let info = std::fs::read("/proc/self/mountinfo")
-        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
-    // SAFETY: geteuid 不会失败，也不碰内存。
-    let uid = unsafe { libc::geteuid() };
-    let ours = parse_readfs_mounts(&info, uid)
-        .into_iter()
-        .any(|p| p == mountpoint);
-    Ok(ours && is_enotconn(mountpoint))
-}
-
-/// 所有挂在指定路径（不在 `aigit-readfs-<uid>` 槽位目录下）且已断连的 `aigit-readfs` 残留挂载。
-pub fn dead_explicit_mounts() -> Result<Vec<PathBuf>> {
-    let info = std::fs::read("/proc/self/mountinfo")
-        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
-    // SAFETY: geteuid 不会失败，也不碰内存。
-    let uid = unsafe { libc::geteuid() };
-    Ok(parse_readfs_mounts(&info, uid)
-        .into_iter()
-        .filter(|mp| !crate::slots::is_slot_mountpoint(mp) && is_enotconn(mp))
-        .collect())
-}
-
-/// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的。
-pub fn is_mounted(mountpoint: &Path) -> Result<bool> {
-    let info = std::fs::read("/proc/self/mountinfo")
-        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
-    Ok(parse_mountpoints(&info).any(|p| p == mountpoint))
-}
-
-/// `/proc/self/mountinfo` 里挂在 `base` 下的全部挂载点（单次读完）。
-pub fn mounted_under(base: &Path) -> Result<Vec<PathBuf>> {
-    let info = std::fs::read("/proc/self/mountinfo")
-        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
-    let mut found: Vec<PathBuf> = parse_mountpoints(&info)
-        .filter(|p| p.parent() == Some(base))
-        .collect();
-    found.sort();
-    found.dedup();
-    Ok(found)
-}
-
-/// mountinfo 把空格等写成 `\040` 这样的八进制。
-fn unescape(field: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(field.len());
-    let mut i = 0;
-    while i < field.len() {
-        let oct = field
-            .get(i + 1..i + 4)
-            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
-        match (field[i], oct) {
-            (b'\\', Some(d)) => {
-                out.push(
-                    d.iter()
-                        .fold(0u8, |acc, c| acc.wrapping_mul(8) + (c - b'0')),
-                );
-                i += 4;
-            }
-            (b, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Ok(StrictUnmount::Busy(stderr))
 }
 
 /// 懒卸载：马上从路径上拿掉，还在用的进程用完再断开。
@@ -267,7 +317,6 @@ pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 
 /// 文件快照指纹（用于 `swap_lower` 写锁外预比对后锁内快速复核是否被改过，M6）。
 pub fn file_stamp(meta: &std::fs::Metadata) -> [i64; 8] {
-    use std::os::unix::fs::MetadataExt;
     [
         meta.dev() as i64,
         meta.ino() as i64,
@@ -280,143 +329,70 @@ pub fn file_stamp(meta: &std::fs::Metadata) -> [i64; 8] {
     ]
 }
 
-/// 叫停的信号：`SIGINT`、`SIGTERM`、`SIGHUP`。
-fn stop_signals() -> libc::sigset_t {
-    // SAFETY: sigemptyset/sigaddset 只写这个本地的集合。
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            libc::sigaddset(&mut set, sig);
-        }
-        set
-    }
+/// 写时复制挂载时传给控制服务的配置。
+pub(crate) struct ControlConfig<'a> {
+    pub candidates: &'a [PathBuf],
+    pub layer_path: &'a Path,
+    pub identity: MountIdentity,
+    pub allow_stop: bool,
 }
-
-/// 挡住叫停的信号，留给 [`wait_stop_signal`] 收。要在起别的线程之前调，它们照样挡着。
-pub fn block_stop_signals() -> Result<()> {
-    let set = stop_signals();
-    // SAFETY: `set` 是合法的信号集合，不要旧的。
-    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
-    if rc != 0 {
-        return Err(Error::new("io", format!("挡不住信号：{rc}")));
-    }
-    Ok(())
-}
-
-/// 等到收到叫停的信号，返回信号号。
-pub fn wait_stop_signal() -> Result<i32> {
-    let set = stop_signals();
-    let mut sig = 0;
-    // SAFETY: `set` 合法，`sig` 可写。
-    let rc = unsafe { libc::sigwait(&set, &mut sig) };
-    if rc != 0 {
-        return Err(Error::new("io", format!("等信号失败：{rc}")));
-    }
-    Ok(sig)
-}
-
-/// 非阻塞取走一个待处理的叫停信号；没有则返回 `None`。
-pub fn try_take_stop_signal() -> Option<i32> {
-    let set = stop_signals();
-    let ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `set`、`ts` 均合法；info 指针可为 null。
-    let rc = unsafe { libc::sigtimedwait(&set, std::ptr::null_mut(), &ts) };
-    (rc > 0).then_some(rc)
-}
-
-/// 标准输入是不是终端（TTY）。交互终端里保留前台进程组，非交互时给子命令建独立进程组。
-pub fn stdin_is_tty() -> bool {
-    // SAFETY: isatty 只查询 fd 属性，无内存副作用。
-    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 }
-}
-
-/// 为子进程配置信号屏蔽字与独立进程组（`exec` 前生效）。
-pub fn prepare_child(cmd: &mut Command, unblock_stop: bool, own_pgrp: bool) {
-    use std::os::unix::process::CommandExt;
-    if own_pgrp {
-        cmd.process_group(0);
-    }
-    if unblock_stop {
-        let set = stop_signals();
-        // SAFETY: `sigprocmask` 是 POSIX 异步信号安全函数，只读局部拷贝的 `set`。
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-}
-
-/// 给子进程或整个子进程组转发信号（`sig <= 0` 或非正 PID 时忽略）。
-pub fn send_signal(pid: u32, sig: i32, pgrp: bool) {
-    if let Ok(pid) = i32::try_from(pid)
-        && pid > 0
-        && sig > 0
-    {
-        let target = if pgrp { -pid } else { pid };
-        // SAFETY: 向已确认的子进程或子进程组发信号。
-        unsafe {
-            libc::kill(target, sig);
-        }
-    }
-}
-
-/// 进程组 `pid` 里是否还有活着的进程。
-pub fn pgrp_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: 信号 0 只探测进程组存在性，不发送真实信号。
-    let rc = unsafe { libc::kill(-pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// 让后台守护子进程建独立会话（`setsid`），不随调用方终端退出收到 `SIGHUP`。
-pub fn prepare_detached(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: `setsid` 是 POSIX 异步信号安全函数，无内存访问。
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-/// 强杀信号号（`SIGKILL`）。
-pub const SIGKILL: i32 = libc::SIGKILL;
 
 pub struct Session {
     // 先停收命令，再卸载。
     control: Option<control::Control>,
     session: BackgroundSession,
+    unmount_state: Arc<AtomicU8>,
 }
 
-/// 挂上。给了 `control`（写时复制时）就在那里收换下层的命令；`allow_stop` 为真时也收停止命令。
-pub fn mount(
+impl Session {
+    /// 控制套接字实际绑定的路径（照穿挂载时为 `None`）。
+    pub fn control_path(&self) -> Option<&Path> {
+        self.control.as_ref().map(control::Control::path)
+    }
+
+    /// 卸载；有进程还在用、只能懒卸载时返回 `true`。
+    pub fn unmount(mut self, mountpoint: &Path) -> Result<bool> {
+        drop(self.control.take());
+        match self.unmount_state.load(Ordering::SeqCst) {
+            control::UNMOUNT_CLEAN => {
+                let _ = self.session.umount_and_join();
+                Ok(false)
+            }
+            control::UNMOUNT_LAZY => {
+                let _ = self.session.umount_and_join();
+                Ok(true)
+            }
+            _ => match strict_unmount(mountpoint)? {
+                StrictUnmount::Clean => {
+                    let _ = self.session.umount_and_join();
+                    Ok(false)
+                }
+                StrictUnmount::Busy(_) => {
+                    force_unmount(mountpoint)?;
+                    let _ = self.session.umount_and_join();
+                    Ok(true)
+                }
+            },
+        }
+    }
+}
+
+/// 挂上。给了 `control`（写时复制时）就按候选路径绑定控制套接字并把层身份写进 FUSE `FSName`。
+pub(crate) fn mount(
     layers: Layers,
     mountpoint: &Path,
     recorder: Arc<Recorder>,
-    control: Option<&Path>,
-    allow_stop: bool,
+    control: Option<ControlConfig<'_>>,
 ) -> Result<Session> {
     let fs = Fs::new(layers, recorder);
     let (layers, nodes, files) = (fs.layers.clone(), fs.nodes.clone(), fs.files.clone());
+    let fsname = match &control {
+        Some(cfg) => fsname_for_cow(&cfg.identity.layer_id, &cfg.identity.mount_id),
+        None => fsname_for_run(&random_hex_id()),
+    };
     let mut config = Config::default();
     config.mount_options = vec![
-        MountOption::FSName("aigit-readfs".into()),
+        MountOption::FSName(fsname),
         MountOption::Subtype("aigit-readfs".into()),
         MountOption::DefaultPermissions,
     ];
@@ -425,169 +401,27 @@ pub fn mount(
     config.clone_fd = true;
     let session = fuser::spawn_mount(fs, mountpoint, &config)
         .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))?;
+    let unmount_state = Arc::new(AtomicU8::new(control::UNMOUNT_ACTIVE));
     let control = match control {
-        Some(path) => Some(control::serve(
-            path,
-            layers,
-            nodes,
-            files,
-            session.notifier(),
-            allow_stop,
+        Some(cfg) => Some(control::serve_candidates(
+            cfg.candidates,
+            control::ControlContext {
+                layer_path: cfg.layer_path.to_path_buf(),
+                mountpoint: mountpoint.to_path_buf(),
+                identity: cfg.identity,
+                layers,
+                nodes,
+                files,
+                notifier: session.notifier(),
+                allow_stop: cfg.allow_stop,
+                unmount_state: unmount_state.clone(),
+            },
         )?),
         None => None,
     };
-    Ok(Session { control, session })
-}
-
-impl Session {
-    /// 卸载；有进程还在用、只能懒卸载时返回 `true`。
-    pub fn unmount(mut self, mountpoint: &Path) -> Result<bool> {
-        drop(self.control.take());
-        match self.session.umount_and_join() {
-            Ok(()) => Ok(false),
-            Err(_) if !is_mounted(mountpoint)? => Ok(true),
-            Err(_) => force_unmount(mountpoint).map(|()| true),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mountinfo_escapes_and_filtering() {
-        assert_eq!(unescape(br"/tmp/a\040b"), b"/tmp/a b");
-        assert_eq!(unescape(br"/tmp/x\\y"), br"/tmp/x\\y");
-        assert_eq!(unescape(b"/plain"), b"/plain");
-
-        let sample = b"1 0 0:1 / /tmp/base/dir-1 rw - fuse.aigit-readfs aigit-readfs rw\n\
-                       2 0 0:2 / /tmp/base/dir\\0402 rw - fuse.aigit-readfs aigit-readfs rw\n\
-                       3 0 0:3 / /tmp/base/dir-1/nested rw - fuse.aigit-readfs aigit-readfs rw\n\
-                       4 0 0:4 / /tmp/other/dir-3 rw - fuse.aigit-readfs aigit-readfs rw\n";
-        let base = Path::new("/tmp/base");
-        let under: Vec<PathBuf> = parse_mountpoints(sample)
-            .filter(|p| p.parent() == Some(base))
-            .collect();
-        assert_eq!(
-            under,
-            vec![
-                PathBuf::from("/tmp/base/dir-1"),
-                PathBuf::from("/tmp/base/dir 2")
-            ]
-        );
-
-        let mixed = b"1 0 0:1 / /work/w1 rw shared:1 - fuse.aigit-readfs aigit-readfs rw,user_id=1000,group_id=1000\n\
-                      2 0 0:2 / /work/w2 rw - fuse.aigit-readfs aigit-readfs rw,user_id=2000\n\
-                      3 0 0:3 / /work/ext rw - ext4 /dev/sda1 rw\n\
-                      4 0 0:4 / /work/w\\0403 rw master:2 shared:3 - fuse.aigit-readfs aigit-readfs rw,user_id=1000\n";
-        assert_eq!(
-            parse_readfs_mounts(mixed, 1000),
-            vec![PathBuf::from("/work/w 3"), PathBuf::from("/work/w1")]
-        );
-    }
-
-    fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
-        let a = std::ffi::CString::new(a.as_os_str().as_bytes()).unwrap();
-        let b = std::ffi::CString::new(b.as_os_str().as_bytes()).unwrap();
-        // SAFETY: 两个路径都是以 0 结尾的有效 C 字符串。
-        let rc = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                a.as_ptr(),
-                libc::AT_FDCWD,
-                b.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-
-    #[test]
-    fn concurrent_rename_exchange_over_fuse() {
-        use std::sync::Barrier;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        if let Err(e) = crate::check() {
-            eprintln!("跳过 concurrent_rename_exchange_over_fuse：{}", e.message);
-            return;
-        }
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let dir = TempDir(
-            std::env::temp_dir().join(format!("aigit-readfs-p0-exchange-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&dir.0);
-        for (rel, body) in [
-            ("c1/a", "C1_A"),
-            ("c1/b", "C1_B"),
-            ("c2/c", "C2_C"),
-            ("c2/d", "C2_D"),
-            ("d1/f1", "F1"),
-            ("d2/f2", "F2"),
-            ("same.txt", "SAME"),
-        ] {
-            let p = dir.0.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, body).unwrap();
-        }
-
-        let mount = crate::Mount::new(&dir.0).unwrap();
-        let mp = mount.mountpoint().to_path_buf();
-        let read = |rel: &str| std::fs::read_to_string(mp.join(rel)).unwrap();
-
-        // 同路径改名不该把节点从编号表里解绑；带子文件的目录对调后子路径跟着换。
-        assert_eq!(read("same.txt"), "SAME");
-        std::fs::rename(mp.join("same.txt"), mp.join("same.txt")).unwrap();
-        assert_eq!(read("same.txt"), "SAME");
-        assert_eq!((read("d1/f1"), read("d2/f2")), ("F1".into(), "F2".into()));
-        rename_exchange(&mp.join("d1"), &mp.join("d2")).unwrap();
-        assert_eq!((read("d1/f2"), read("d2/f1")), ("F2".into(), "F1".into()));
-
-        // 多线程并发跨目录 RENAME_EXCHANGE + 并发读：绝不串目录、不报 ENOENT/EIO。
-        let start = Arc::new(Barrier::new(4));
-        let done = Arc::new(AtomicBool::new(false));
-        let spawn_ex = |a: &'static str, b: &'static str| {
-            let (mp, start) = (mp.clone(), Arc::clone(&start));
-            std::thread::spawn(move || {
-                start.wait();
-                for _ in 0..1000 {
-                    rename_exchange(&mp.join(a), &mp.join(b)).unwrap();
-                }
-            })
-        };
-        let spawn_rd = |paths: [&'static str; 2], ok: [&'static str; 2]| {
-            let (mp, start, done) = (mp.clone(), Arc::clone(&start), Arc::clone(&done));
-            std::thread::spawn(move || {
-                start.wait();
-                while !done.load(Ordering::Relaxed) {
-                    for p in paths {
-                        let s = std::fs::read_to_string(mp.join(p))
-                            .unwrap_or_else(|e| panic!("read {p} failed: {e}"));
-                        assert!(ok.contains(&s.as_str()), "cross-dir read on {p}: {s:?}");
-                    }
-                }
-            })
-        };
-
-        let ex1 = spawn_ex("c1/a", "c1/b");
-        let ex2 = spawn_ex("c2/c", "c2/d");
-        let rd1 = spawn_rd(["c1/a", "c1/b"], ["C1_A", "C1_B"]);
-        let rd2 = spawn_rd(["c2/c", "c2/d"], ["C2_C", "C2_D"]);
-        ex1.join().unwrap();
-        ex2.join().unwrap();
-        done.store(true, Ordering::Relaxed);
-        rd1.join().unwrap();
-        rd2.join().unwrap();
-        mount.unmount().unwrap();
-    }
+    Ok(Session {
+        control,
+        session,
+        unmount_state,
+    })
 }

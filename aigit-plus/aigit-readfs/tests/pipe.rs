@@ -22,6 +22,7 @@ fn run_closed_pipe(args: &[&str]) -> std::process::Output {
 fn output_into_closed_pipe_exits_quietly_with_141() {
     let lab = Scratch::new("closed-pipe");
     let layer = lab.path("layer");
+    std::fs::create_dir_all(&layer).unwrap();
     let layer_s = layer.to_str().unwrap();
 
     // 不依赖 FUSE 的子命令先测。
@@ -109,6 +110,7 @@ fn cow_mount_broken_pipe_unmounts_before_exiting_141() {
 fn accepts_global_json_and_dir_flags() {
     let lab = Scratch::new("global-flags");
     let layer = lab.path("layer");
+    std::fs::create_dir_all(&layer).unwrap();
     for args in [
         vec![
             "--json",
@@ -169,27 +171,26 @@ fn accepts_global_json_and_dir_flags() {
     assert_eq!(json["ok"], true);
     assert_eq!(json["read"], serde_json::json!(["hello.txt"]));
 
-    // 经 `aigit --json readfs check` 转发（把当前编出的 `aigit-readfs` 放在 PATH 最前）。
-    if let Some(aigit) = aigit_plugin_kit::platform::on_path("aigit") {
-        let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_aigit-readfs"))
-            .parent()
-            .unwrap();
-        let mut paths = vec![bin_dir.to_path_buf()];
-        if let Some(old) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&old));
-        }
-        let joined = std::env::join_paths(paths).unwrap();
-        let out = std::process::Command::new(aigit)
-            .env("PATH", joined)
-            .args(["--json", "readfs", "check"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "aigit --json readfs check: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(json["ok"], true);
+    // 经 `aigit --json readfs check` 转发（用本工作区编出的 `aigit`，并把当前 `aigit-readfs` 放在 PATH 最前）。
+    let aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_aigit-readfs"))
+        .parent()
+        .unwrap();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    if let Some(old) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&old));
     }
+    let joined = std::env::join_paths(paths).unwrap();
+    let out = std::process::Command::new(aigit)
+        .env("PATH", joined)
+        .args(["--json", "readfs", "check"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "aigit --json readfs check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
 }

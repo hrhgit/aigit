@@ -73,6 +73,7 @@ fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
                     Ok(file) => return Ok((file, false)),
                     Err(e) if e.kind() == io::ErrorKind::NotFound && create && retries < 32 => {
                         retries += 1;
+                        std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -91,6 +92,7 @@ fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
                     Ok(file) => return Ok((file, true)),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists && retries < 32 => {
                         retries += 1;
+                        std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -104,6 +106,7 @@ fn open_nofollow(path: &Path, create: bool) -> io::Result<(File, bool)> {
 /// 阻塞拿排他锁，返回自动显式 `unlock()` 的 [`FileLock`]。
 pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
     let (file, created) = open_nofollow(path, true)?;
+    verify_not_symlink_after_open(path)?;
     file.lock()?;
     Ok(FileLock { file, created })
 }
@@ -111,11 +114,24 @@ pub fn lock_exclusive(path: &Path) -> io::Result<FileLock> {
 /// 非阻塞拿排他锁：拿到返回 `Ok(Some(FileLock))`，已被占返回 `Ok(None)`。
 pub fn try_lock_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
     let (file, created) = open_nofollow(path, true)?;
+    verify_not_symlink_after_open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(FileLock { file, created })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
     }
+}
+
+fn verify_not_symlink_after_open(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("锁路径不能是符号链接：{}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// 在 `timeout` 内反复尝试拿排他锁；仍被占返回 `Ok(None)`（`timeout` 为 0 时只试一次）。

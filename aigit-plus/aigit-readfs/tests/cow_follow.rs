@@ -7,12 +7,11 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, readfs};
+use common::{Scratch, aigit, fuse_or_skip, git, git_env as env, parse_json as json, readfs};
 use serde_json::Value;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 use std::time::Duration;
 
 fn paths(list: &[&str]) -> Vec<PathBuf> {
@@ -152,29 +151,6 @@ fn swapped_while_not_mounted_the_next_mount_has_it() {
     mount.unmount().unwrap();
 }
 
-/// 一个隔开的 git：不读这台机器的配置。
-fn git(lab: &Scratch, dir: &Path, args: &[&str]) -> String {
-    let out = env(lab, Command::new("git").current_dir(dir).args(args))
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
-    let config = lab.path("gitconfig");
-    if !config.exists() {
-        lab.write(
-            "gitconfig",
-            "[user]\n\tname = t\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        );
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", config)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("AIGIT_DIR")
-}
-
 fn repo(lab: &Scratch) -> PathBuf {
     let repo = lab.path("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -190,16 +166,6 @@ fn repo(lab: &Scratch) -> PathBuf {
     git(lab, &repo, &["add", "-A"]);
     git(lab, &repo, &["commit", "-q", "-m", "init"]);
     repo
-}
-
-fn json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-        panic!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
 }
 
 #[test]
@@ -248,20 +214,6 @@ fn a_lower_is_built_from_a_commit_linking_what_did_not_change() {
         "two changed\n"
     );
     assert_eq!(build("HEAD", None)["reused"], true);
-}
-
-fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
-    let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
-    let mut cmd = Command::new(bin);
-    let out = env(lab, cmd.current_dir(dir).arg("--json").args(args))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "aigit {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    json(&out)
 }
 
 /// 层建成工作树、挂着，配好 `aigit.followCommand`：别处落地以后，它跟上主干，上层里

@@ -10,17 +10,17 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 默认宽限期：7 天（对齐内核 7 天保留期，也护住独立层过长周末；可通过 `aigit.cowPruneExpire` 或 `--expire` 调整）。
+/// 默认宽限期：7 天（对齐内核 7 天保留期，也护住独立层过长周末；可通过 `aigit-readfs.pruneExpire` 或 `--expire` 调整）。
 pub const DEFAULT_EXPIRE_SECS: u64 = 7 * 24 * 3600;
 /// 永不按时间删除提交下层的哨兵时长（对应 `never`，仍清理孤儿 `.tmp-*`/`.trash-*`）。
 pub const EXPIRE_NEVER: Duration = Duration::MAX;
-/// `cow follow` 顺带清理的默认触发阈值：已过宽限期的下层数超过此值才触发（`aigit.cowAutoPrune`，0 关闭）。
+/// `cow follow` 顺带清理的默认触发阈值：已过宽限期的下层数超过此值才触发（`aigit-readfs.autoPrune`，0 关闭）。
 pub const AUTO_PRUNE_THRESHOLD_DEFAULT: usize = 32;
 /// 自动清理基础冷却时长（5 分钟）和删 0 份退避上限（6 小时）。
 const BASE_COOLDOWN_SECS: u64 = 300;
 const MAX_COOLDOWN_SECS: u64 = 6 * 3600;
 
-/// 仓库级清理配置（`aigit.cowAutoPrune`、`aigit.cowPruneExpire`）。
+/// 仓库/工作树级清理配置（`aigit-readfs.autoPrune`、`aigit-readfs.pruneExpire`，兼容旧 `aigit.cow*`）。
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct PruneConfig {
@@ -85,34 +85,43 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-/// 统一读取 `aigit.cowAutoPrune` 与 `aigit.cowPruneExpire`（单次 git 查询，配置非法统一报 `"config"`）。
+fn parse_prune_raw_config(
+    auto_val: Option<String>,
+    expire_val: Option<String>,
+) -> Result<PruneConfig> {
+    let threshold = match auto_val {
+        Some(v) => v.parse::<usize>().map_err(|_| {
+            Error::new(
+                "config",
+                format!("aigit-readfs.autoPrune 不是非负整数：{v:?}"),
+            )
+        })?,
+        None => AUTO_PRUNE_THRESHOLD_DEFAULT,
+    };
+    let expire = match expire_val {
+        Some(v) => parse_expire(&v).map_err(|e| {
+            Error::new(
+                "config",
+                format!("aigit-readfs.pruneExpire 无效：{}", e.message),
+            )
+        })?,
+        None => Duration::from_secs(DEFAULT_EXPIRE_SECS),
+    };
+    Ok(PruneConfig { threshold, expire })
+}
+
+/// 统一读取 `aigit-readfs.autoPrune` 与 `aigit-readfs.pruneExpire`（兼容旧 `aigit.cow*`，非法统一报 `"config"`）。
 #[doc(hidden)]
 pub fn read_prune_config(g: &git::Git) -> Result<PruneConfig> {
-    let mut threshold = AUTO_PRUNE_THRESHOLD_DEFAULT;
-    let mut expire = Duration::from_secs(DEFAULT_EXPIRE_SECS);
-    for (k, v) in g.config_regexp(r"^aigit\.cow(autoprune|pruneexpire)$")? {
-        let trimmed = v.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match k.as_str() {
-            "aigit.cowautoprune" => {
-                threshold = trimmed.parse::<usize>().map_err(|_| {
-                    Error::new("config", format!("aigit.cowAutoPrune 不是非负整数：{v:?}"))
-                })?;
-            }
-            "aigit.cowpruneexpire" => {
-                expire = parse_expire(trimmed).map_err(|e| {
-                    Error::new(
-                        "config",
-                        format!("aigit.cowPruneExpire 无效：{}", e.message),
-                    )
-                })?;
-            }
-            _ => {}
-        }
-    }
-    Ok(PruneConfig { threshold, expire })
+    let (auto_val, expire_val) = crate::config::read_prune_raw_config(g)?;
+    parse_prune_raw_config(auto_val, expire_val)
+}
+
+/// 在工作目录/仓库 `dir` 中读取清理配置（尊重 `config.worktree` 覆盖，M7）。
+#[doc(hidden)]
+pub fn read_prune_config_in(dir: &Path) -> Result<PruneConfig> {
+    let (auto_val, expire_val) = crate::config::read_prune_raw_config_in(dir)?;
+    parse_prune_raw_config(auto_val, expire_val)
 }
 
 fn read_cooldown(store: &Path) -> Option<CooldownStamp> {

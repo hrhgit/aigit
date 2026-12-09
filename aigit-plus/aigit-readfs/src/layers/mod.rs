@@ -91,9 +91,41 @@ impl Layers {
         }
     }
 
+    /// 同 [`Self::cow`]，但保留 `hold_lower` 原始错误码与下层路径上下文（L2）。
+    pub fn cow_result(lower: &Path, layer: &Path) -> crate::Result<Self> {
+        let upper = layer.join(TREE);
+        let work = layer.join(WORK);
+        std::fs::create_dir_all(&upper).map_err(|e| crate::slots::io_error(&upper, e))?;
+        std::fs::create_dir_all(&work).map_err(|e| crate::slots::io_error(&work, e))?;
+        let whiteouts = Whiteouts::load(&layer.join(WHITEOUTS))
+            .map_err(|e| crate::slots::io_error(layer, e))?;
+        swap::recover_on_load(layer, &upper, &work, &whiteouts)
+            .map_err(|e| crate::slots::io_error(layer, e))?;
+
+        let lower_lock = crate::lower::hold_lower(lower)?;
+        if let Some(lock) = &lower_lock {
+            let _ = lock.touch();
+        }
+        Ok(Self {
+            upper,
+            cow: Some(Cow {
+                lower: RwLock::new(LowerSlot {
+                    path: lower.to_path_buf(),
+                    lock: lower_lock,
+                }),
+                record: layer.join(LOWER),
+                work,
+                whiteouts,
+                op: RwLock::new(()),
+                next_tmp: AtomicU64::new(0),
+            }),
+        })
+    }
+
     /// 两层：下层 `lower`，上层和白名单在层目录 `layer` 里（没有就建）。
     /// 不在此处覆盖 `<layer>/lower`（M21：等 `imp::mount` 成功后再由 [`persist_lower`] 写入）；
     /// 启动时自动前滚或回滚上次换下层中途崩溃留下的事务（S9）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cow(lower: &Path, layer: &Path) -> Result<Self> {
         let upper = layer.join(TREE);
         let work = layer.join(WORK);

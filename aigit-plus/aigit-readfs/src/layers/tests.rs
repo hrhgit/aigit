@@ -243,3 +243,47 @@ fn upper_file_blocks_not_a_directory_fallthrough_to_lower_dir() {
     let err = layers.locate(Path::new("d/child.txt")).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotADirectory);
 }
+
+#[test]
+fn m26_large_directory_merge_dedups_and_applies_whiteouts_in_linear_time() {
+    let dir = TempDir::new("m26-list");
+    let lower = dir.0.join("lower");
+    let layer = dir.0.join("layer");
+    let lower_sub = lower.join("big");
+    std::fs::create_dir_all(&lower_sub).unwrap();
+    for i in 0..2000 {
+        std::fs::write(lower_sub.join(format!("f-{i:04}.txt")), "l\n").unwrap();
+    }
+    let layers = Layers::cow(&lower, &layer).unwrap();
+    let upper_sub = layer.join(TREE).join("big");
+    std::fs::create_dir_all(&upper_sub).unwrap();
+    // 上层覆盖 1000 个、新增 500 个，并对 200 个下层项写白名单。
+    for i in 0..1000 {
+        std::fs::write(upper_sub.join(format!("f-{i:04}.txt")), "u\n").unwrap();
+    }
+    for i in 0..500 {
+        std::fs::write(upper_sub.join(format!("u-{i:04}.txt")), "new\n").unwrap();
+    }
+    for i in 1000..1200 {
+        layers
+            .remove_file(Path::new(&format!("big/f-{i:04}.txt")))
+            .unwrap();
+    }
+
+    let start = std::time::Instant::now();
+    let entries = layers.list(Path::new("big")).unwrap();
+    let elapsed = start.elapsed();
+
+    // 期望：1000 覆盖 + 500 新增 + (2000 - 1000 覆盖 - 200 白名单) = 2300 项，无重复。
+    assert_eq!(entries.len(), 2300);
+    let names: std::collections::HashSet<_> = entries.iter().map(|e| e.file_name()).collect();
+    assert_eq!(names.len(), 2300, "合并目录项不能有重复");
+    assert!(!names.contains(std::ffi::OsStr::new("f-1000.txt")));
+    assert!(!names.contains(std::ffi::OsStr::new("f-1199.txt")));
+    assert!(names.contains(std::ffi::OsStr::new("f-1200.txt")));
+    assert!(names.contains(std::ffi::OsStr::new("u-0499.txt")));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "大目录合并应为线性时间，实际耗时 {elapsed:?}"
+    );
+}

@@ -19,7 +19,9 @@ pub use prune::{
     PruneReport, auto_prune_if_needed, parse_duration, parse_expire, prune,
 };
 #[doc(hidden)]
-pub use prune::{PruneConfig, prune_auto, read_prune_config, spawn_auto_prune_if_needed};
+pub use prune::{
+    PruneConfig, prune_auto, read_prune_config, read_prune_config_in, spawn_auto_prune_if_needed,
+};
 
 use crate::slots::io_error;
 use crate::{Error, Result};

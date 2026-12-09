@@ -4,7 +4,11 @@ mod common;
 
 use aigit_readfs::Mount;
 use common::{Scratch, fuse_or_skip, mounted, readfs};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// 全局 `aigit-readfs clean` 跨 `$TMPDIR` 清理全部断连挂载（M1）；同二进制内并行测试串行跑 `clean`。
+static CLEAN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn same_dir_same_mountpoint_and_parallel_mounts_get_their_own() {
@@ -80,13 +84,13 @@ fn killed_mount_is_cleaned_next_time() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(mounted(&mp));
+    let _clean_guard = CLEAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     child.kill().unwrap();
     child.wait().unwrap();
     // 挂着的进程死了，挂载点还在，只是断了。
     assert!(mounted(&mp), "进程被杀后挂载点应该还在");
     assert!(std::fs::read_dir(&mp).is_err());
 
-    // `clean` 和下次挂载都会清；别的测试也可能先清掉了，所以只看结果。
     let out = readfs().arg("clean").output().unwrap();
     assert!(
         out.status.success(),
@@ -94,6 +98,7 @@ fn killed_mount_is_cleaned_next_time() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!mounted(&mp));
+    drop(_clean_guard);
     let again = Mount::new(&src).unwrap();
     assert_eq!(again.mountpoint(), mp);
     assert_eq!(std::fs::read_to_string(mp.join("a.txt")).unwrap(), "a\n");
@@ -193,6 +198,7 @@ fn symlinked_tmpdir_cleans_stale_mounts() {
         mp.display()
     );
     assert!(mounted(&mp));
+    let _clean_guard = CLEAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(mounted(&mp));
@@ -202,6 +208,7 @@ fn symlinked_tmpdir_cleans_stale_mounts() {
         .arg("clean")
         .output()
         .unwrap();
+    drop(_clean_guard);
     assert!(
         out.status.success(),
         "{}",

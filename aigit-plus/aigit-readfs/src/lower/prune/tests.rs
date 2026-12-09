@@ -1,5 +1,6 @@
-use super::refs::{parse_aigit_worktree_config, parse_layer_from_follow_cmd};
+use super::refs::parse_layer_from_follow_cmd;
 use super::*;
+use crate::config::parse_worktree_config_text;
 
 #[test]
 fn parses_durations_and_never_and_rejects_bad_ones() {
@@ -55,13 +56,18 @@ fn parses_worktree_config_without_git_and_falls_back_on_include() {
 \tcowLayer = \"/srv/with space/layer\"
 \tcowStore = /srv/s # trailing comment
 ";
-    let (layer, cmd) = parse_aigit_worktree_config(plain).unwrap();
-    assert_eq!(layer.as_deref(), Some("/srv/with space/layer"));
-    assert!(cmd.as_deref().unwrap().contains("--layer '/srv/old'"));
+    let cfg = parse_worktree_config_text(plain).unwrap();
+    assert_eq!(cfg.layer.as_deref(), Some("/srv/with space/layer"));
+    assert!(
+        cfg.follow_cmd
+            .as_deref()
+            .unwrap()
+            .contains("--layer '/srv/old'")
+    );
 
     let with_include = "[include]\n\tpath = extra.cfg\n[aigit]\n\tcowLayer = /x\n";
-    assert!(parse_aigit_worktree_config(with_include).is_none());
+    assert!(parse_worktree_config_text(with_include).is_none());
 
     let with_cont = "[aigit]\n\tcowLayer = /a \\\n/b\n";
-    assert!(parse_aigit_worktree_config(with_cont).is_none());
+    assert!(parse_worktree_config_text(with_cont).is_none());
 }

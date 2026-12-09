@@ -19,6 +19,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct RunSignals {
     pid: Option<u32>,
+    /// 主子进程已被 `child.wait()` 回收（M27：防止向已回收 PID 发信号或覆写正常退出码）。
+    child_reaped: bool,
     done: bool,
     first_sig: Option<i32>,
 }
@@ -92,9 +94,12 @@ fn build_command(
         .env("AIGIT_READFS_MOUNT", mount.mountpoint());
     if let (Some(lower), Some(layer)) = (mount.lower(), mount.layer()) {
         cmd.env("AIGIT_READFS_LOWER", lower)
-            .env("AIGIT_READFS_LAYER", layer);
+            .env("AIGIT_READFS_LAYER", layer)
+            .env_remove("AIGIT_READFS_SOURCE");
     } else {
-        cmd.env("AIGIT_READFS_SOURCE", mount.source());
+        cmd.env("AIGIT_READFS_SOURCE", mount.source())
+            .env_remove("AIGIT_READFS_LOWER")
+            .env_remove("AIGIT_READFS_LAYER");
     }
     signal::prepare_child(&mut cmd, signals_blocked, own_pgrp);
     cmd
@@ -106,6 +111,7 @@ fn spawn_signal_watcher(state: Arc<(Mutex<RunSignals>, Condvar)>, own_pgrp: bool
         .spawn(move || {
             watch_signals_with(
                 &state,
+                own_pgrp,
                 STOP_GRACE,
                 signal::wait_stop,
                 signal::try_take_stop,
@@ -116,6 +122,7 @@ fn spawn_signal_watcher(state: Arc<(Mutex<RunSignals>, Condvar)>, own_pgrp: bool
 
 fn watch_signals_with(
     state: &(Mutex<RunSignals>, Condvar),
+    own_pgrp: bool,
     grace: Duration,
     wait_first: impl FnOnce() -> Result<i32, Error>,
     mut take_more: impl FnMut() -> Option<i32>,
@@ -127,14 +134,14 @@ fn watch_signals_with(
     let (lock, cvar) = state;
     let pid = {
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if s.done {
+        if s.done || (!own_pgrp && s.child_reaped) {
             return;
         }
         s.first_sig.get_or_insert(sig);
         while s.pid.is_none() && !s.done {
             s = cvar.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        if s.done {
+        if s.done || (!own_pgrp && s.child_reaped) {
             return;
         }
         match s.pid {
@@ -152,7 +159,7 @@ fn watch_signals_with(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let step = remaining.min(Duration::from_millis(50));
         let s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if s.done {
+        if s.done || (!own_pgrp && s.child_reaped) {
             return;
         }
         if remaining.is_zero() {
@@ -162,7 +169,7 @@ fn watch_signals_with(
         let (s, _) = cvar
             .wait_timeout(s, step)
             .unwrap_or_else(|e| e.into_inner());
-        if s.done {
+        if s.done || (!own_pgrp && s.child_reaped) {
             return;
         }
     }
@@ -204,17 +211,23 @@ fn run_child(
         cvar.notify_all();
     }
     let status = child.wait();
-    let stop_sig = lock.lock().unwrap_or_else(|e| e.into_inner()).first_sig;
-    if stop_sig.is_some() && own_pgrp {
-        wait_pgrp_exit(pid, STOP_GRACE + Duration::from_millis(500));
-    }
+    // M27：回收主子进程后立刻单次加锁标记 `child_reaped`；若无信号或在非独立进程组下立刻清 pid
+    // 并标记 done，避免延迟信号向已回收 PID 发 kill 或覆写正常退出码。
     let stop_sig = {
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        s.pid = None;
-        s.done = true;
-        cvar.notify_all();
-        s.first_sig
+        s.child_reaped = true;
+        let sig = s.first_sig;
+        if sig.is_none() || !own_pgrp {
+            s.pid = None;
+            s.done = true;
+            cvar.notify_all();
+        }
+        sig
     };
+    if stop_sig.is_some() && own_pgrp {
+        wait_pgrp_exit(pid, STOP_GRACE + Duration::from_millis(500));
+        finish_signals(state);
+    }
     match status {
         Ok(st) => ChildOutcome::Ran(st, stop_sig),
         Err(e) => ChildOutcome::SpawnError(e),
@@ -305,6 +318,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             watch_signals_with(
                 &watcher_state,
+                true,
                 Duration::from_millis(80),
                 || Ok(1), // 早到 SIGHUP
                 || extra.pop_front(),
@@ -344,6 +358,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             watch_signals_with(
                 &watcher_state,
+                true,
                 Duration::from_millis(80),
                 || Ok(1),
                 || None,
@@ -359,5 +374,29 @@ mod tests {
         finish_signals(&state);
         handle.join().unwrap();
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn m27_late_signal_after_reap_skips_send_and_keeps_exit_code() {
+        let state = Arc::new((Mutex::new(RunSignals::default()), Condvar::new()));
+        {
+            let mut s = state.0.lock().unwrap();
+            s.pid = Some(9999);
+            s.child_reaped = true;
+        }
+        let sent = Arc::new(Mutex::new(Vec::<(u32, i32)>::new()));
+        let watcher_sent = Arc::clone(&sent);
+
+        // 非独立进程组模式下子进程已被回收，晚到信号既不向已复用风险的 PID 发信号，也不写入 first_sig。
+        watch_signals_with(
+            &state,
+            false,
+            Duration::from_millis(50),
+            || Ok(15),
+            || None,
+            |pid, sig| watcher_sent.lock().unwrap().push((pid, sig)),
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(state.0.lock().unwrap().first_sig, None);
     }
 }

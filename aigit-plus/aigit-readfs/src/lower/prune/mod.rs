@@ -18,7 +18,7 @@ mod tests;
 
 pub use auto::{
     AUTO_PRUNE_THRESHOLD_DEFAULT, DEFAULT_EXPIRE_SECS, EXPIRE_NEVER, PruneConfig, parse_duration,
-    parse_expire, read_prune_config, spawn_auto_prune_if_needed,
+    parse_expire, read_prune_config, read_prune_config_in, spawn_auto_prune_if_needed,
 };
 
 use super::{LAST_PRUNE, LOCKS_DIR, PRUNE_LOCK, entry_lock_path, is_commit_hex};
@@ -78,6 +78,7 @@ enum RunMode {
 
 /// 清理下层库 `opts.store` 里不再被引用、已过宽限期、且没有活挂载锁着的旧下层和孤儿临时目录。
 pub fn prune(opts: &PruneOptions) -> Result<PruneReport> {
+    crate::imp::check_platform()?;
     let git_repo = match &opts.repo {
         Some(r) => Some(git::Git::discover(r, false)?),
         None => None,
@@ -88,8 +89,9 @@ pub fn prune(opts: &PruneOptions) -> Result<PruneReport> {
 /// 供 `cow prune --auto` 调用：复用同一把 `.prune.lock`、同一冷却与同一清理实现。
 #[doc(hidden)]
 pub fn prune_auto(repo: &Path, store: &Path) -> Result<Option<PruneReport>> {
+    crate::imp::check_platform()?;
     let g = git::Git::discover(repo, false)?;
-    let cfg = read_prune_config(&g)?;
+    let cfg = auto::read_prune_config_in(repo)?;
     if cfg.threshold == 0 || is_never(cfg.expire) {
         return Ok(None);
     }
