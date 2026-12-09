@@ -74,10 +74,10 @@ impl Git {
             Ok(v) => v,
             Err(e) => return asks.iter().map(|_| Err(copy(&e))).collect(),
         };
-        let mut groups: Vec<(Option<&str>, Vec<usize>)> = vec![];
-        let mut at: HashMap<Option<&str>, usize> = HashMap::new();
+        let mut groups: Vec<(&str, Vec<usize>)> = vec![];
+        let mut at: HashMap<&str, usize> = HashMap::new();
         for (i, a) in asks.iter().enumerate() {
-            let attrs = (v >= ATTR_SOURCE).then_some(a.attrs.as_str());
+            let attrs = a.attrs.as_str();
             let g = *at.entry(attrs).or_insert_with(|| {
                 groups.push((attrs, vec![]));
                 groups.len() - 1
@@ -87,13 +87,19 @@ impl Git {
         let mut out: Vec<Option<Result<Merge>>> = asks.iter().map(|_| None).collect();
         for (attrs, idx) in groups {
             let group: Vec<&MergeAsk> = idx.iter().map(|&i| &asks[i]).collect();
-            let batched = (v >= STDIN && group.len() > 1)
-                .then(|| self.merge_batch(v, attrs, &group).ok())
-                .flatten();
-            // One that cannot be merged stops the whole batch: then each is
-            // asked on its own, so only that one fails.
-            let results =
-                batched.unwrap_or_else(|| group.iter().map(|a| self.merge_one(v, a)).collect());
+            let results = match self.attrs_args(v, attrs) {
+                Ok((pre, _file)) => {
+                    let batched = (v >= STDIN && group.len() > 1)
+                        .then(|| self.merge_batch(v, &pre, &group).ok())
+                        .flatten();
+                    // One that cannot be merged stops the whole batch: then
+                    // each is asked on its own, so only that one fails.
+                    batched.unwrap_or_else(|| {
+                        group.iter().map(|a| self.merge_one(v, &pre, a)).collect()
+                    })
+                }
+                Err(e) => group.iter().map(|_| Err(copy(&e))).collect(),
+            };
             for (i, r) in idx.into_iter().zip(results) {
                 out[i] = Some(r);
             }
@@ -103,11 +109,31 @@ impl Git {
             .collect()
     }
 
+    /// How git is told whose `.gitattributes` count: `--attr-source`, or
+    /// before 2.43 an attributes file standing for them (`merge_old.rs`),
+    /// kept until the merges are done.
+    fn attrs_args(
+        &self,
+        v: (u32, u32),
+        attrs: &str,
+    ) -> Result<(Vec<String>, Option<super::merge_old::AttrsFile>)> {
+        if v >= ATTR_SOURCE {
+            return Ok((vec![format!("--attr-source={attrs}")], None));
+        }
+        Ok(match self.attrs_file_for(attrs)? {
+            Some(file) => {
+                let arg = format!("core.attributesFile={}", file.path().display());
+                (vec!["-c".into(), arg], Some(file))
+            }
+            None => (vec![], None),
+        })
+    }
+
     /// All of `asks` in one `git merge-tree --stdin`.
     fn merge_batch(
         &self,
         v: (u32, u32),
-        attrs: Option<&str>,
+        pre: &[String],
         asks: &[&MergeAsk],
     ) -> Result<Vec<Result<Merge>>> {
         let mut commits: HashMap<&str, String> = HashMap::new();
@@ -130,8 +156,7 @@ impl Git {
             }
             let _ = writeln!(input, "{b} -- {o} {t}");
         }
-        let source = attrs.map(|t| format!("--attr-source={t}"));
-        let mut args: Vec<&str> = source.iter().map(String::as_str).collect();
+        let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
         args.extend([
             "merge-tree",
             "--write-tree",
@@ -168,7 +193,7 @@ impl Git {
                     tree: tree.to_string(),
                     conflicts,
                 }),
-                "0" if conflicts.is_empty() => self.explain(v, a),
+                "0" if conflicts.is_empty() => self.explain(v, pre, a),
                 "0" => Ok(Merge {
                     tree: tree.to_string(),
                     conflicts,
@@ -180,8 +205,8 @@ impl Git {
     }
 
     /// One merge, given on the command line.
-    fn merge_one(&self, v: (u32, u32), ask: &MergeAsk) -> Result<Merge> {
-        let out = self.merge_command(v, ask, false)?;
+    fn merge_one(&self, v: (u32, u32), pre: &[String], ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(v, pre, ask, false)?;
         let mut fields = out.stdout.split('\0').filter(|p| !p.is_empty());
         let tree = fields
             .next()
@@ -191,7 +216,7 @@ impl Git {
         conflicts.sort();
         conflicts.dedup();
         if out.code == 1 && conflicts.is_empty() {
-            return self.explain(v, ask);
+            return self.explain(v, pre, ask);
         }
         Ok(Merge { tree, conflicts })
     }
@@ -199,8 +224,8 @@ impl Git {
     /// A merge git says conflicts with no file in conflict (a directory
     /// renamed to several places, say): it conflicts all the same, and
     /// where is what git's messages name. Asked again with them.
-    fn explain(&self, v: (u32, u32), ask: &MergeAsk) -> Result<Merge> {
-        let out = self.merge_command(v, ask, true)?;
+    fn explain(&self, v: (u32, u32), pre: &[String], ask: &MergeAsk) -> Result<Merge> {
+        let out = self.merge_command(v, pre, ask, true)?;
         let mut fields = out.stdout.split('\0');
         let tree = fields.next().unwrap_or_default().trim().to_string();
         let mut files: Vec<String> = vec![];
@@ -232,17 +257,17 @@ impl Git {
         Ok(Merge { tree, conflicts })
     }
 
-    /// `git merge-tree` for one merge. Run in the shared git directory, so a
-    /// relative path in the configuration means the same each time
-    /// (`policy.rs`), and git before 2.43, which cannot be told which tree's
-    /// `.gitattributes` count, reads none but `info/attributes`.
-    fn merge_command(&self, v: (u32, u32), ask: &MergeAsk, messages: bool) -> Result<Out> {
-        let source = format!("--attr-source={}", ask.attrs);
-        let mut args: Vec<&str> = if v >= ATTR_SOURCE {
-            vec![source.as_str()]
-        } else {
-            vec![]
-        };
+    /// `git merge-tree` for one merge, `pre` saying whose `.gitattributes`
+    /// count (`attrs_args`). Run in the shared git directory, so a relative
+    /// path in the configuration means the same each time (`policy.rs`).
+    fn merge_command(
+        &self,
+        v: (u32, u32),
+        pre: &[String],
+        ask: &MergeAsk,
+        messages: bool,
+    ) -> Result<Out> {
+        let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
         args.extend(["merge-tree", "--write-tree", "--name-only", "-z"]);
         if !messages {
             args.push("--no-messages");
@@ -284,8 +309,8 @@ impl Git {
 /// - before 2.40 there is no `merge-tree --stdin` taking a merge base: one
 ///   git per merge (`merge_many`);
 /// - before 2.43 there is no `--attr-source` that `merge-tree` can use (it
-///   came with 2.41 and crashed until 2.43): merges run in the git directory
-///   and read `info/attributes` only (`merge_command`);
+///   came with 2.41 and crashed until 2.43): the tree's `.gitattributes` are
+///   handed over as an attributes file (`merge_old.rs`);
 /// - before 2.45 the base and sides must be commits: throwaway commits are
 ///   made for the trees (`merge_batch`, `merge_command`).
 fn version(git: &Git) -> Result<(u32, u32)> {

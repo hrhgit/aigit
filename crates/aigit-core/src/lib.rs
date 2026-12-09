@@ -24,7 +24,7 @@ pub mod store;
 
 #[doc(hidden)]
 pub use error::{Error, Result};
-pub use git::{Git, Ident, Located};
+pub use git::{Git, Ident, Located, Merge, MergeAsk};
 pub use message::trailers;
 pub(crate) use queue::rollback;
 pub use store::Store;

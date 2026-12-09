@@ -5,6 +5,7 @@
 mod config;
 mod exec;
 mod merge;
+mod merge_old;
 mod policy;
 mod read;
 mod write;

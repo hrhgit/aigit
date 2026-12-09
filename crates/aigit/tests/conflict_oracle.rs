@@ -459,8 +459,12 @@ fn hotspot_refresh_batches_merges_while_adjacent_still_conflicts() {
     let mt_hot = traced_mt("t-hot", &["ls"]);
 
     assert_eq!(mt_unrel, 0, "unrelated landing should spawn 0 merge-tree");
-    // Onto main, then both orders of the 15 pairs: three rounds, one git each.
-    assert!(mt_hot <= 3, "hotspot landing spawned {mt_hot} merge-tree");
+    // Onto main, then both orders of the 15 pairs: three rounds, one git
+    // each (one per merge with a git before 2.40).
+    assert!(
+        mt_hot <= 3 || !merging::git_batches_merges(),
+        "hotspot landing spawned {mt_hot} merge-tree"
+    );
 
     // Add an adjacent-line change (line 1 vs change 1's line 0) -> must conflict!
     let adj_cid = format!("{:032x}", 99);
