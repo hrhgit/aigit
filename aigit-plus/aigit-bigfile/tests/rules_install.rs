@@ -105,3 +105,47 @@ fn errors_are_json() {
     assert_eq!(r.json["ok"], false);
     assert_eq!(r.json["error"], "no_file");
 }
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let repo = common::TestRepo::new("aigit-bigfile-it", "status-ro", common::BIGFILE);
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(
+        !repo.data_dir().exists(),
+        "fresh git repo has no .git/aigit"
+    );
+
+    let r = repo.exec(
+        common::BIGFILE,
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit or bigfile dir"
+    );
+
+    // 即使 .git/aigit/ 已存在（但 bigfile/ 不存在），只读 status 也不得在下面新建任何东西。
+    std::fs::create_dir_all(repo.data_dir()).unwrap();
+    let r2 = repo.exec(
+        common::BIGFILE,
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
+    assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
+    assert_eq!(r2.json["ok"], true, "{}", r2.out);
+    assert_eq!(
+        std::fs::read_dir(repo.data_dir()).unwrap().count(),
+        0,
+        "readonly status must not create anything under .git/aigit/"
+    );
+}

@@ -407,3 +407,22 @@ fn install_uninstall_and_status_installed_field() {
     assert_eq!(u2["changed"], false, "{u2}");
     assert_eq!(u2["stopped"], false, "{u2}");
 }
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let repo = common::TestRepo::new("aigit-web-it", "status-ro", common::WEB);
+    repo.write(&repo.repo, "f.txt", "one\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(!repo.data_dir().exists());
+
+    let r = repo.exec(common::WEB, &repo.repo, &["status", "--json"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert_eq!(r.json["running"], false, "{}", r.out);
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit/"
+    );
+}

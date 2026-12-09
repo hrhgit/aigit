@@ -122,9 +122,9 @@ fn read_scan_cache(repo: &Repo, commit: &str, config_key: &str) -> Option<ScanCa
         .then_some(cache)
 }
 
-/// 尽力写缓存；只读仓库或并发写冲突时静默跳过，不让只读 `status` 失败。
+/// 尽力写缓存；`bigfile/` 目录尚未建立或只读场景下不写盘，绝不在只读 `status` 里建目录。
 fn write_scan_cache(repo: &Repo, cache: &ScanCache) {
-    if fs::create_dir_all(&repo.state_dir).is_err() {
+    if !repo.state_dir.is_dir() {
         return;
     }
     let tmp = repo.state_dir.join(format!(

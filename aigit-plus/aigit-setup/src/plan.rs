@@ -116,7 +116,7 @@ fn build_setup_plan(
         cfg.plugins.contains(&Plugin::Upstream) && matches!(cfg.role, Role::Client | Role::Server);
 
     if upstream_first {
-        let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role, center.initialized)?;
+        let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role)?;
         if let Some(blocker) = upstream_prereq_blocker(&up_insp) {
             steps.push(blocker);
             append_remaining_placeholders(ctx, cfg, opts, &mut steps, true);
@@ -136,7 +136,7 @@ fn build_setup_plan(
         if upstream_first && plugin == Plugin::Upstream {
             continue;
         }
-        let insp = plugins::inspect_plugin(ctx, plugin, cfg.role, center.initialized)?;
+        let insp = plugins::inspect_plugin(ctx, plugin, cfg.role)?;
         steps.push(make_plugin_install_step(&insp, cfg.role));
     }
 
@@ -259,8 +259,7 @@ fn run_one_action(
             Ok((changed, None))
         }
         Action::InstallPlugin(plugin) => {
-            let insp =
-                plugins::inspect_plugin(ctx, plugin, cfg.role, true).map_err(|e| (e, None))?;
+            let insp = plugins::inspect_plugin(ctx, plugin, cfg.role).map_err(|e| (e, None))?;
             let out = plugins::install_plugin(ctx, plugin, cfg.role, &insp).map_err(|e| {
                 let hint = insp
                     .hint

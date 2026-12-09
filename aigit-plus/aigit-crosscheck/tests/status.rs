@@ -511,3 +511,27 @@ fn clear_told_retries_after_transient_agent_failure() {
     lab.check();
     assert_eq!(lab.agent_log(), after_retry, "撤回成功后不应再重复调用");
 }
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let repo = common::TestRepo::new("aigit-crosscheck-it", "status-ro", common::CROSSCHECK);
+    repo.write(&repo.repo, "src/lib.rs", "pub fn demo() {}\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(!repo.data_dir().exists());
+
+    let r = repo.exec(
+        common::CROSSCHECK,
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit/"
+    );
+}

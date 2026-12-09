@@ -291,3 +291,27 @@ fn content_reuse_skips_rerun_and_preserves_build_cache_dir() {
     assert_eq!(reused["units"][0]["cached"], true, "{reused}");
     assert_eq!(fs::read_to_string(&full_log).unwrap(), "full\nfull\n");
 }
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let repo = common::TestRepo::new("aigit-test-it", "status-ro", common::AIGIT_TEST);
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(!repo.data_dir().exists());
+
+    let r = repo.exec(
+        common::AIGIT_TEST,
+        &repo.repo,
+        &["status", "--json"],
+        &[],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit/"
+    );
+}

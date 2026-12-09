@@ -60,14 +60,9 @@ pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
     }
 }
 
-/// 只读检查一个插件在当前仓库的安装与 PATH 状态：中心已就绪时统一调
-/// `aigit <插件> status --json` 读顶层 `installed`；未建中心时不调插件 `status`，避免只读检查产生副作用。
-pub fn inspect_plugin(
-    ctx: &RepoContext,
-    plugin: Plugin,
-    role: Role,
-    center_initialized: bool,
-) -> Result<PluginInspection> {
+/// 只读检查一个插件在当前仓库的安装与 PATH 状态：统一调
+/// `aigit <插件> status --json` 读顶层 `installed`（插件只读 `status` 不会写盘）。
+pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<PluginInspection> {
     let program = plugin.program_name();
     let path = platform::find_program(program);
     let on_path = path.is_some();
@@ -105,7 +100,7 @@ pub fn inspect_plugin(
 
     check_recorded_program(git, plugin.as_str(), &mut insp)?;
 
-    if center_initialized && on_path && !insp.needs_reinstall {
+    if on_path && !insp.needs_reinstall {
         match query_status(ctx.aigit_cwd(), plugin) {
             StatusQuery::Ok(val) => {
                 insp.registered = val["installed"] == true;
@@ -239,7 +234,7 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
     let Some(git) = &ctx.git else {
         return Ok(false);
     };
-    if git.data_dir.is_dir() && platform::find_program(plugin.program_name()).is_some() {
+    if platform::find_program(plugin.program_name()).is_some() {
         let mut stale = false;
         let key = format!("aigit.{}.program", plugin.as_str());
         if let Some(recorded) = git.config(&key)?.filter(|s| !s.trim().is_empty())

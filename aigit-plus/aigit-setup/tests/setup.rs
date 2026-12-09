@@ -321,6 +321,10 @@ fn remove_keeps_center_and_purge_deletes_center() {
     let chk = env.setup(&["--check"]);
     assert_eq!(chk.code, 1);
     assert_eq!(chk.json["center"]["initialized"], false);
+    assert!(
+        !env.repo.data_dir().exists(),
+        "readonly --check without center must not create .git/aigit"
+    );
 }
 
 #[test]
@@ -336,4 +340,28 @@ fn version_flag_supports_plain_and_json() {
     assert_eq!(json.json["version"], env!("CARGO_PKG_VERSION"));
     assert!(json.json["commit"].is_string());
     assert!(json.json["dirty"].is_boolean());
+}
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let env = Env::new("status-ro");
+    assert!(!env.repo.data_dir().exists());
+
+    let r = env.setup(&["status"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert!(
+        !env.repo.data_dir().exists(),
+        "readonly setup status must not create .git/aigit/"
+    );
+
+    // `--check` 在未建中心时直接查各插件 status，同样不得在 .git/aigit/ 下建任何东西。
+    let chk = env.setup(&["--check"]);
+    assert_eq!(chk.code, 1, "{} {}", chk.out, chk.err);
+    assert_eq!(chk.json["center"]["initialized"], false);
+    assert!(
+        !env.repo.data_dir().exists(),
+        "readonly setup --check must not create .git/aigit/"
+    );
 }

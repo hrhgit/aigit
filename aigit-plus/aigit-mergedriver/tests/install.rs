@@ -336,3 +336,21 @@ fn install_no_default_for_gitattributes_reports_installed_and_surfaces_alarms() 
     let text = lab.driver(&["status"]).out;
     assert!(text.contains(".gitattributes"), "{text}");
 }
+
+#[test]
+fn status_without_data_dir_is_readonly() {
+    let repo = common::TestRepo::new("aigit-mergedriver-it", "status-ro", common::DRIVER);
+    repo.write(&repo.repo, "f.txt", "one\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(!repo.data_dir().exists());
+
+    let r = repo.exec(common::DRIVER, &repo.repo, &["status", "--json"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true, "{}", r.out);
+    assert_eq!(r.json["installed"], false, "{}", r.out);
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit/"
+    );
+}

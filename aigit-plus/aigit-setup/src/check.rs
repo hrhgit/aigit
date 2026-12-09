@@ -122,7 +122,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     let setup_ver = own_setup_version();
 
     let (plugin_checks, plugin_versions, test_status) =
-        check_plugins(&ctx, &resolved, center.initialized, &mut problems)?;
+        check_plugins(&ctx, &resolved, &mut problems)?;
     if let Some(n) = notices::unconfigured_test_notice(test_status.as_ref(), ctx.project_dir()) {
         notices.push(n);
     }
@@ -167,14 +167,13 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
 fn check_plugins(
     ctx: &RepoContext,
     resolved: &config::ResolvedConfig,
-    center_initialized: bool,
     problems: &mut Vec<String>,
 ) -> Result<(Vec<PluginCheck>, Vec<ProgramVersion>, Option<Value>)> {
     let mut plugin_checks = Vec::new();
     let mut plugin_versions = Vec::new();
     let mut test_status: Option<Value> = None;
     for &plugin in &resolved.plugins {
-        let insp = plugins::inspect_plugin(ctx, plugin, resolved.role, center_initialized)?;
+        let insp = plugins::inspect_plugin(ctx, plugin, resolved.role)?;
         if plugin == Plugin::Test {
             test_status = insp.status.clone();
         }
