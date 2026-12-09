@@ -3,7 +3,7 @@
 mod path;
 mod wait;
 pub use path::test_path;
-pub use wait::{WAIT_LIMIT, next_second};
+pub use wait::{WAIT_LIMIT, next_second, wait_child_output};
 
 use serde_json::Value;
 use std::fmt;
@@ -131,14 +131,13 @@ impl Lab {
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
     }
 
-    /// Run `aigit --json <args>` in `dir`.
-    pub fn run(
+    fn spawn_aigit(
         &self,
         dir: &Path,
         args: &[&str],
         envs: &[(&str, &str)],
         stdin: Option<&str>,
-    ) -> Run {
+    ) -> std::process::Child {
         let mut c = self.command(AIGIT, dir);
         c.arg("--json")
             .args(args)
@@ -159,7 +158,10 @@ impl Lab {
         {
             panic!("failed writing stdin: {e}");
         }
-        let out = child.wait_with_output().unwrap();
+        child
+    }
+
+    fn run_from_output(out: std::process::Output) -> Run {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         Run {
             code: out.status.code().unwrap_or(-1),
@@ -167,6 +169,32 @@ impl Lab {
             out: stdout,
             err: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
+    }
+
+    /// Run `aigit --json <args>` in `dir`.
+    pub fn run(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Run {
+        let child = self.spawn_aigit(dir, args, envs, stdin);
+        Self::run_from_output(child.wait_with_output().unwrap())
+    }
+
+    /// Run `aigit --json <args>` in `dir` with a deadline, killing the child on timeout.
+    pub fn run_timeout(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        stdin: Option<&str>,
+        limit: Duration,
+    ) -> Run {
+        let child = self.spawn_aigit(dir, args, envs, stdin);
+        let what = format!("aigit {} in {}", args.join(" "), dir.display());
+        Self::run_from_output(wait::wait_child_output(&what, child, limit))
     }
 
     /// Run `aigit <args>` in `dir` the way a person does: everything it says.

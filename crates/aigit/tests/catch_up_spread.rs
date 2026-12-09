@@ -4,13 +4,12 @@
 //! (migrated from round-named `spread_and_follow_fixes.rs`).
 mod common;
 
-use common::{AIGIT, Lab, MAIN, write_exec};
+use common::{AIGIT, Lab, MAIN, WAIT_LIMIT, write_exec};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
@@ -173,17 +172,45 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();
+    // Hold for 600s (well beyond WAIT_LIMIT=120s) so blocking on the hold trips the deadline.
     lab.quiet(&w2, &["hold", "--key", "build", "--for", "600"]);
 
     lab.set_line(&w1, "f.txt", 2, "fast");
     lab.quiet(&w1, &["land", "--no-wait"]);
 
-    let began = Instant::now();
-    let run = lab.quiet(&repo, &["queue", "run"]);
-    let elapsed = began.elapsed();
+    let res = lab.run_timeout(
+        &repo,
+        &["queue", "run"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+        WAIT_LIMIT,
+    );
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    let run = res.json;
     assert_eq!(run["processed"], 1, "{run}");
+    let main = lab.main();
+    assert_eq!(head(&lab, &w1), main, "unheld w1 should catch up to main");
+    assert_eq!(head(&lab, &w2), start, "held w2 must be skipped");
+    let w2_status = lab.quiet(&w2, &["status"]);
+    assert!(
+        w2_status["catch_up_error"].is_null(),
+        "skipping held w2 must not record catch_up_error: {w2_status}"
+    );
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let seen: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    assert_eq!(
+        seen.as_deref(),
+        Some(main.as_str()),
+        "spread must advance spread_seen instead of spinning for held workdir"
+    );
+    let again = lab.quiet(&repo, &["queue", "run"]);
+    assert_eq!(again["processed"], 0, "{again}");
+    assert_eq!(again["brought"], json!([]), "{again}");
     assert_eq!(head(&lab, &w2), start);
-    assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
 }
 
 #[test]

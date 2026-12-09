@@ -1,7 +1,9 @@
-//! Condition waiting, lock draining, and clock helpers for `aigit` integration tests.
+//! Condition waiting, lock draining, child timeouts, and clock helpers for `aigit` integration tests.
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::process::{Child, Output};
 use std::time::{Duration, Instant};
 
 /// Shared deadline across the test tree (prevents hangs under heavy load).
@@ -78,5 +80,57 @@ pub fn next_second() {
     let start = now_sec();
     while now_sec() == start {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait for `child` to exit within `limit` while draining piped stdout/stderr;
+/// kill it and panic with `what` and captured output if the deadline expires.
+pub fn wait_child_output(what: &str, mut child: Child, limit: Duration) -> Output {
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                let out = stdout
+                    .and_then(|h| h.join().ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let err = stderr
+                    .and_then(|h| h.join().ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "timed out after {limit:?} waiting for child (pid={pid}), killed: {what}\nstdout:\n{out}\nstderr:\n{err}"
+                );
+            }
+            Err(e) => panic!("failed waiting for child ({what}): {e}"),
+        }
+    };
+    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Output {
+        status,
+        stdout: out,
+        stderr: err,
     }
 }
