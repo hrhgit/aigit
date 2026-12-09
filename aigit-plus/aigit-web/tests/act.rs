@@ -324,7 +324,7 @@ fn a_note_for_a_remote_change_goes_through_upstream_at() {
         "dir": {"machine": "other-machine", "path": "/far/w", "git_dir": "worktrees/w", "id": "rid"}
     })
     .to_string();
-    let (ok, pub_out) = lab.try_aigit(&lab.repo(), &["request"], Some(pub_req.as_bytes()));
+    let (ok, pub_out) = lab.try_aigit(&lab.repo(), &["request"], Some(&pub_req));
     assert!(ok, "{pub_out}");
 
     let up_log = lab.root.join("upstream-args.txt");

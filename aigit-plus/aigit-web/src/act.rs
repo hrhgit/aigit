@@ -179,6 +179,7 @@ fn revert(req: &Value) -> Result<Plan, String> {
 /// 经 `aigit_plugin_kit::aigit::send_tell_with` 给目录或改动挂一句话：
 /// - 传 `change` 时按改动自动路由（本机走 `agent tell --paths-from -`，远端走 `aigit upstream at --stdin`）；
 /// - 传 `dir` 时核对目录在 `aigit dirs` 里再走本机 `agent tell --paths-from -`。
+///
 /// 每句话一个新键，不顶掉之前挂的。
 fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
     let target_choice = match parse_tell_target(source, req) {
