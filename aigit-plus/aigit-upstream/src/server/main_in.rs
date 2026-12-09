@@ -7,10 +7,40 @@ use serde_json::{Value, json};
 
 const REWOUND_SEQ: &str = "rewound_seq";
 const LAST_MAIN: &str = "last_main";
+const REWOUND_PAGE_LIMIT: usize = 1000;
+const REWOUND_MAX_PAGES: usize = 100;
 
 impl Server {
     /// 扫描中心主干改写事件并核对上次记录的 `last_main`，把被 git 退回掉的旧主干 tip 记入 `server.db`。
-    fn sync_rewound(&self, main: &str) -> Result<ServerState> {
+    fn sync_rewound(
+        &self,
+        main: &str,
+        last_event: Option<i64>,
+    ) -> Result<std::result::Result<ServerState, Value>> {
+        self.sync_rewound_with(
+            main,
+            last_event,
+            REWOUND_PAGE_LIMIT,
+            REWOUND_MAX_PAGES,
+            |since, limit| {
+                self.request(&json!({
+                    "op": "events",
+                    "since": since,
+                    "limit": limit,
+                    "kinds": crate::events::SERVER_REWOUND_KINDS,
+                }))
+            },
+        )
+    }
+
+    fn sync_rewound_with(
+        &self,
+        main: &str,
+        last_event: Option<i64>,
+        page_limit: usize,
+        max_pages: usize,
+        mut fetch_events: impl FnMut(i64, usize) -> Value,
+    ) -> Result<std::result::Result<ServerState, Value>> {
         let st = ServerState::open(&self.git.data_dir)?;
         let mut tips = vec![];
         if let Some(prev) = st.meta(LAST_MAIN)?
@@ -20,16 +50,25 @@ impl Server {
         {
             tips.push(prev);
         }
-        for _ in 0..100 {
-            let since = st.seq(REWOUND_SEQ)?;
-            let got = self.request(&json!({
-                "op": "events",
-                "since": since,
-                "limit": 1000,
-                "kinds": crate::events::SERVER_REWOUND_KINDS,
-            }));
+        let mut since = st.seq(REWOUND_SEQ)?;
+        if let Some(tail) = last_event
+            && tail < since
+        {
+            st.set_meta(REWOUND_SEQ, "0")?;
+            since = 0;
+        }
+        let mut caught_up = false;
+        for _ in 0..max_pages {
+            let got = fetch_events(since, page_limit);
             if got["ok"] != true {
-                break;
+                if !tips.is_empty() {
+                    st.note_rewound(&tips, None)?;
+                }
+                let msg = got["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("读取服务器事件失败");
+                return Ok(Err(fail("aigit", msg)));
             }
             let events = got["events"].as_array().cloned().unwrap_or_default();
             let next = got["next"].as_i64().unwrap_or(since);
@@ -43,17 +82,26 @@ impl Server {
             }
             st.note_rewound(&tips, Some((REWOUND_SEQ, next)))?;
             tips.clear();
-            if events.len() < 1000 {
+            since = next;
+            if events.len() < page_limit || last_event.is_some_and(|tail| since >= tail) {
+                caught_up = true;
                 break;
             }
         }
         if !tips.is_empty() {
             st.note_rewound(&tips, None)?;
         }
-        Ok(st)
+        if !caught_up {
+            return Ok(Err(fail(
+                "busy",
+                "服务器正在补扫主干退回事件，请下一轮重试",
+            )));
+        }
+        Ok(Ok(st))
     }
 
     /// 检查 `commit` 是否带着服务器曾被 git 退回掉的提交；顺带清理已经回到 `main` 上的记录。
+    /// 对象已被 gc 回收（`rev` 为空）时跳过但不删记录：客户端推回带着该提交的分支时对象会回来，照样拦。
     fn carries_rewound(
         &self,
         st: &ServerState,
@@ -61,7 +109,10 @@ impl Server {
         main: &str,
     ) -> Result<Option<String>> {
         for tip in st.rewound_tips()? {
-            if self.run.rev(&tip)?.is_some() && self.run.is_ancestor(&tip, main)? {
+            if self.run.rev(&tip)?.is_none() {
+                continue;
+            }
+            if self.run.is_ancestor(&tip, main)? {
                 st.drop_rewound(&tip)?;
                 continue;
             }
@@ -84,19 +135,30 @@ impl Server {
         let Some(commit) = self.run.rev(commit)? else {
             return Ok(fail("not_found", format!("服务器上找不到提交 {commit}")));
         };
-        // 只读一次主干信息（同时拿到 `lands` 和当前 `main`）；内核 `CenterSession` 会自动核对主干。
+        // 只读一次主干信息（同时拿到 `lands`、`main` 和 `last_event`）；失败回 `aigit` 不回退读 git。
         let info = self.request(&json!({"op": "main"}));
+        if info["ok"] != true {
+            let msg = info["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("读取服务器主干信息失败");
+            return Ok(fail("aigit", msg));
+        }
         if info["lands"] == Value::Bool(false) {
             return Ok(fail(
                 "lands_here_disabled",
                 "服务器仓库设置了 aigit.landHere false，无法推进主干，拒绝并入",
             ));
         }
-        let main = match info["main"].as_str() {
-            Some(m) => m.to_string(),
-            None => self.main_commit()?,
+        let Some(main) = info["main"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(fail("aigit", "服务器 op:main 回答缺少 main"));
         };
-        let st = self.sync_rewound(&main)?;
+        let main = main.to_string();
+        let last_event = info["last_event"].as_i64();
+        let st = match self.sync_rewound(&main, last_event)? {
+            Ok(st) => st,
+            Err(reply) => return Ok(reply),
+        };
         if !self.run.is_ancestor(&commit, &main)?
             && let Some(tip) = self.carries_rewound(&st, &commit, &main)?
         {
@@ -209,4 +271,75 @@ fn handle_main_in_advance_error(
     let mut v = fail(err_code, text);
     v["data"] = data.clone();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aigit_plugin_kit::git::Git;
+
+    #[test]
+    fn sync_rewound_page_limit_saves_cursor_returns_busy_and_resumes() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-rewound-pages-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("aigit");
+        std::fs::create_dir_all(data_dir.join("upstream")).unwrap();
+        let git = Git {
+            common_dir: root.clone(),
+            data_dir: data_dir.clone(),
+            config_error: Some("config"),
+        };
+        let srv = Server {
+            run: crate::run::Runner::new(&git.common_dir),
+            git,
+            stream: std::sync::Mutex::new(None),
+        };
+
+        let all = [
+            json!({"seq": 10, "kind": "main_advanced", "data": {"from": "a".repeat(40), "rewritten": false}}),
+            json!({"seq": 20, "kind": "main_advanced", "data": {"from": "b".repeat(40), "rewritten": true}}),
+            json!({"seq": 30, "kind": "main_advanced", "data": {"from": "c".repeat(40), "rewritten": true}}),
+        ];
+        let fetch = |since: i64, limit: usize| -> Value {
+            let slice: Vec<Value> = all
+                .iter()
+                .filter(|e| e["seq"].as_i64().unwrap() > since)
+                .take(limit)
+                .cloned()
+                .collect();
+            let next = slice
+                .last()
+                .and_then(|e| e["seq"].as_i64())
+                .unwrap_or(30)
+                .max(since);
+            json!({"ok": true, "events": slice, "next": next})
+        };
+
+        // 第 1 轮：最多 2 页、每页 1 条，扫到 seq=20 还没追到 last_event=30 -> 记下进度并回 busy。
+        let first = srv
+            .sync_rewound_with(&"0".repeat(40), Some(30), 1, 2, fetch)
+            .unwrap()
+            .err()
+            .expect("未追上 last_event 时应回 busy");
+        assert_eq!(first["error"], "busy", "{first}");
+        let st = ServerState::open(&data_dir).unwrap();
+        assert_eq!(st.seq(REWOUND_SEQ).unwrap(), 20);
+        assert_eq!(st.rewound_tips().unwrap(), vec!["b".repeat(40)]);
+
+        // 第 2 轮：从 seq=20 接着扫到 seq=30，追平并返回 Ok，收下第 3 页的 c。
+        let st2 = srv
+            .sync_rewound_with(&"0".repeat(40), Some(30), 1, 2, fetch)
+            .unwrap()
+            .expect("第二轮应追平");
+        assert_eq!(st2.seq(REWOUND_SEQ).unwrap(), 30);
+        let tips = st2.rewound_tips().unwrap();
+        assert!(tips.contains(&"b".repeat(40)), "{tips:?}");
+        assert!(tips.contains(&"c".repeat(40)), "{tips:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

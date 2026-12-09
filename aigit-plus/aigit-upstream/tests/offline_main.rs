@@ -333,3 +333,230 @@ fn fresh_machine_knows_machine_id_before_any_publish() {
     );
     assert_eq!(own_ref, c);
 }
+
+fn rewind_server_to(w: &World, to: &str) {
+    w.git(&w.server, &["update-ref", "refs/heads/main", to]);
+    w.git(&w.server, &["update-ref", MAIN, to]);
+    let r = w.aigit_in(&w.server, &["request"], Some(r#"{"op":"main"}"#));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+}
+
+fn has_alarm(w: &World, repo: &std::path::Path, kind: &str) -> bool {
+    let st = w.aigit(repo, &["upstream", "status", "--json"]).json;
+    st["alarms"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|x| x["kind"] == kind))
+}
+
+#[test]
+fn server_gc_after_rewind_allows_clean_push_and_still_blocks_rewound_ancestor() {
+    let w = World::new("srv-gc-rewind");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let start = w.main_of(&w.server);
+    w.sync(&a);
+    w.sync(&b);
+
+    // 1. alpha 推上 c0，再把 alpha 的 UPSTREAM_MAIN 退回 start（模拟从未见过 c0 落地），
+    //    服务器退回到 start，beta 推上 c_pre 触发 sync_rewound 把 c0 记进 server.db:rewound_tips。
+    let c0 = commit_on_main(&w, &a, "rewound.txt", "c0\n");
+    w.ok(&a.repo, &["status"]);
+    w.sync(&a);
+    assert_eq!(w.main_of(&w.server), c0);
+    w.git(
+        &a.repo,
+        &["update-ref", aigit_upstream::up::UPSTREAM_MAIN, &start],
+    );
+    let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    rewind_server_to(&w, &start);
+    let c_pre = commit_on_main(&w, &b, "pre_gc.txt", "pre\n");
+    w.ok(&b.repo, &["status"]);
+    w.sync(&b);
+    assert_eq!(w.main_of(&w.server), c_pre);
+
+    // 删掉指向 c0 的入站引用，让 reflog 过期并跑 git gc --prune=now 彻底清掉 c0 对象。
+    let in_ref = format!("refs/aigit/upstream/in/{alpha_id}");
+    w.git(&w.server, &["update-ref", "-d", &in_ref]);
+    let exp = [
+        "reflog",
+        "expire",
+        "--expire=now",
+        "--expire-unreachable=now",
+        "--all",
+    ];
+    w.git(&w.server, &exp);
+    w.git(&w.server, &["gc", "--prune=now", "-q"]);
+    let rev_spec = format!("{c0}^{{commit}}");
+    let has_c0 = w
+        .cmd(std::path::Path::new("git"), &w.server)
+        .args(["rev-parse", "--verify", "--quiet", &rev_spec])
+        .status()
+        .unwrap();
+    assert!(!has_c0.success(), "c0 应已被 git gc --prune=now 回收");
+
+    // 2. 推一个不带退回提交的普通提交：服务器应正常收下，且不删 rewound_tips 里的 c0 记录。
+    let c_ok = commit_on_main(&w, &b, "clean_after_gc.txt", "ok\n");
+    w.ok(&b.repo, &["status"]);
+    w.sync(&b);
+    assert_eq!(w.main_of(&w.server), c_ok, "GC 后普通提交应正常并入");
+    let srv_st = aigit_upstream::server_state::ServerState::open(&w.server.join("aigit")).unwrap();
+    assert!(
+        srv_st.rewound_tips().unwrap().contains(&c0),
+        "跳过缺失对象时不得删除 rewound_tips 记录"
+    );
+
+    // 3. alpha 推一个带着已退回提交 c0 的提交：push 把 c0 对象带回服务器，main_in 按 rewound 拒收。
+    let _c_bad = commit_on_main(&w, &a, "on_rewound.txt", "bad\n");
+    w.ok(&a.repo, &["status"]);
+    w.sync(&a);
+    assert_eq!(
+        w.main_of(&w.server),
+        c_ok,
+        "带着被退回提交的推送必须在对象恢复后继续按 rewound 拒收"
+    );
+    assert!(
+        has_alarm(&w, &a.repo, "rewound"),
+        "alpha 应收到 rewound 警报"
+    );
+}
+
+#[test]
+fn server_kernel_db_rebuild_resets_rewound_cursor_and_blocks_new_rewind() {
+    let w = World::new("srv-db-rebuild-rewind");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    w.sync(&a);
+    w.sync(&b);
+
+    // 先推进几次主干，把 server.db 里的 rewound_seq 抬高。
+    for i in 1..=3 {
+        w.edit(&b, "f0.txt", i, &format!("seed-{i}"));
+        w.ok(&b.wt, &["land", "--no-wait"]);
+        w.local_queue_run(&b);
+        w.sync(&b);
+        w.server_queue_run();
+        w.sync(&b);
+    }
+    let c_base = commit_on_main(&w, &a, "base.txt", "base\n");
+    w.ok(&a.repo, &["status"]);
+    w.sync(&a);
+    w.sync(&b);
+    let base_main = w.main_of(&w.server);
+    assert!(is_ancestor(&w, &w.server, &c_base, &base_main));
+    let old_seq = aigit_upstream::server_state::ServerState::open(&w.server.join("aigit"))
+        .unwrap()
+        .seq("rewound_seq")
+        .unwrap();
+    assert!(old_seq >= 4, "rewound_seq 应已抬高：{old_seq}");
+
+    // 删除服务器内核 state.db 并重建（保留 server.db 里的高位 rewound_seq）。
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = std::fs::remove_file(w.server.join("aigit").join(name));
+    }
+    w.ok(&w.server, &["init"]);
+
+    // 在重建后的服务器上前进到 l_new 再退回 base_main，新内核事件尾号仍远小于 old_seq。
+    let tmp_wt = w.root.join("srv-tmp-wt");
+    let wt_str = tmp_wt.to_str().unwrap();
+    w.git(
+        &w.server,
+        &["worktree", "add", "-q", "--detach", wt_str, &base_main],
+    );
+    std::fs::write(tmp_wt.join("post_rebuild.txt"), "new\n").unwrap();
+    w.git(&tmp_wt, &["add", "post_rebuild.txt"]);
+    w.git(&tmp_wt, &["commit", "-q", "-m", "post rebuild"]);
+    let l_new = w.git(&tmp_wt, &["rev-parse", "HEAD"]);
+    w.git(&w.server, &["worktree", "remove", "--force", wt_str]);
+    rewind_server_to(&w, &l_new);
+    rewind_server_to(&w, &base_main);
+    let tail = w
+        .aigit_in(&w.server, &["request"], Some(r#"{"op":"main"}"#))
+        .json["last_event"]
+        .as_i64()
+        .unwrap();
+    assert!(tail < old_seq, "tail={tail} 应小于 old_seq={old_seq}");
+
+    // 让 alpha 本机主干带着被退掉的 l_new（UPSTREAM_MAIN 仍停在 base_main），同步送 main_in：必须拦住。
+    w.git(&a.repo, &["fetch", "-q", "origin", &l_new]);
+    w.git(&a.repo, &["reset", "-q", "--hard", &l_new]);
+    w.git(&a.repo, &["update-ref", MAIN, &l_new]);
+    w.sync(&a);
+    assert_eq!(
+        w.main_of(&w.server),
+        base_main,
+        "内核 state.db 重建后的新退回必须重置游标并照样拦住"
+    );
+    assert!(
+        has_alarm(&w, &a.repo, "rewound"),
+        "重建后被拒应记 rewound 警报"
+    );
+}
+
+#[test]
+fn server_main_in_returns_aigit_when_center_main_or_events_fail() {
+    let w = World::new("srv-mainin-aigit");
+    let a = w.machine("alpha");
+    w.sync(&a);
+    let c1 = commit_on_main(&w, &a, "m1.txt", "1\n");
+    w.ok(&a.repo, &["status"]);
+    let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let spec = format!("+{c1}:refs/aigit/upstream/in/{alpha_id}");
+    w.git(&a.repo, &["push", "-q", "origin", &spec]);
+
+    // 包装服务器 aigit：可分别让 op:"main" 或 op:"events" 失败。
+    let fail_op_file = w.root.join("fail-op");
+    let wrap = w.root.join("bin/aigit-fail-srv");
+    common::write_exec(
+        &wrap,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ]; then\n\
+               while IFS= read -r line; do\n\
+                 fail_op=$(cat '{flag}' 2>/dev/null || true)\n\
+                 if [ -n \"$fail_op\" ] && printf '%s' \"$line\" | grep -q \"\\\"op\\\":\\\"$fail_op\\\"\"; then\n\
+                   printf '{{\"ok\":false,\"error\":\"busy\",\"message\":\"injected %s failure\",\"data\":null}}\\n' \"$fail_op\"\n\
+                 else\n\
+                   printf '%s\\n' \"$line\" | '{real}' request\n\
+                 fi\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            flag = fail_op_file.display(),
+            real = common::aigit_bin().display(),
+        ),
+    );
+
+    let mut srv_run = aigit_upstream::run::Runner::new(&w.server);
+    srv_run.envs = w.env.clone();
+    srv_run.exe = Some(wrap.into_os_string());
+    let srv = aigit_upstream::server::Server::open_with(&w.server, srv_run).unwrap();
+    let mut sess = aigit_upstream::server::ConnSession::default();
+    let hello =
+        serde_json::json!({"op": "hello", "machine": alpha_id, "since": null, "site": "h:/a"});
+    assert_eq!(srv.handle_in_session(&mut sess, &hello)["ok"], true);
+    let main_in = serde_json::json!({"op": "main_in", "commit": c1, "machine": alpha_id});
+
+    // 1. op:"main" 失败时回 aigit 码，不退回去 git rev-parse 自己读主干。
+    std::fs::write(&fail_op_file, "main").unwrap();
+    let ans_main = srv.handle_in_session(&mut sess, &main_in);
+    assert_eq!(
+        ans_main["error"], "aigit",
+        "op:main 非 ok 时必须回 aigit：{ans_main}"
+    );
+
+    // 2. op:"events" 失败时回 aigit 码，不悄悄 break 并入主干。
+    std::fs::write(&fail_op_file, "events").unwrap();
+    let ans_events = srv.handle_in_session(&mut sess, &main_in);
+    assert_eq!(
+        ans_events["error"], "aigit",
+        "op:events 失败时必须回 aigit：{ans_events}"
+    );
+}
