@@ -403,5 +403,43 @@ mod tests {
         // Corrupt .git/config must return Err rather than silently falling back.
         fs::write(tmp.0.join(".git/config"), "[aigit-agent\nbroken =").unwrap();
         assert!(Config::try_load(&tmp.0).is_err());
+        fs::write(tmp.0.join(".git/config"), "[core\nbroken =").unwrap();
+        assert!(Config::try_load(&tmp.0).is_err());
+    }
+
+    #[test]
+    fn fast_load_handles_plain_keys_and_bails_on_include() {
+        let tmp = TempDir::new("fast-load");
+        assert!(
+            Command::new("git")
+                .current_dir(&tmp.0)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Plain [aigit-agent] settings parse via fast path matching git config.
+        let cfg_path = tmp.0.join(".git/config");
+        let base = fs::read_to_string(&cfg_path).unwrap();
+        fs::write(
+            &cfg_path,
+            format!("{base}\n[aigit-agent]\n\tidleSteps = 4\n\twake = false\n\tcheck = ./verify\n"),
+        )
+        .unwrap();
+        let loaded = Config::try_load(&tmp.0).expect("plain config");
+        assert_eq!(loaded.idle_steps, 4);
+        assert!(!loaded.wake);
+        assert_eq!(loaded.checks, vec!["./verify"]);
+
+        // `[include]` falls back to `git config` and honors included keys.
+        let extra = tmp.0.join("extra.gitconfig");
+        fs::write(&extra, "[aigit-agent]\n\tidleSteps = 7\n").unwrap();
+        fs::write(
+            &cfg_path,
+            format!("{base}\n[include]\n\tpath = {}\n", extra.display()),
+        )
+        .unwrap();
+        let included = Config::try_load(&tmp.0).expect("included config");
+        assert_eq!(included.idle_steps, 7);
     }
 }
