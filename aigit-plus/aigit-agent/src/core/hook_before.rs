@@ -71,11 +71,11 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
             return;
         }
         let local_agent = agent_of(event);
-        record_agent_head(
-            &mut locked.state,
-            &local_agent,
-            place.head_fast().as_deref(),
-        );
+        if let Some(head) = place.head_fast() {
+            record_agent_head(&mut locked.state, &local_agent, Some(&head));
+            let key = hold::tool_key(&local_agent, tool.id.as_deref());
+            locked.state.landing.record_tool_head(key, head);
+        }
         local_agent
     };
 

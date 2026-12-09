@@ -7,7 +7,6 @@ mod common;
 use common::wake::agy_hook;
 use common::{Scene, base, main_subject, post_tool, wait_caught_up, wait_for};
 use serde_json::json;
-use std::fs;
 
 fn newest(scene: &Scene) -> Option<(String, String)> {
     scene.queue().first().map(|e| {
@@ -36,14 +35,159 @@ fn commit_with_clean_directory_lands_that_commit() {
 }
 
 #[test]
-fn commit_leaving_uncommitted_work_does_not_land() {
+fn commit_with_uncommitted_work_still_lands_with_commit_subject() {
     let scene = Scene::new("commit-dirty", &["a"]);
     let a = scene.dir("a");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 5; }\n");
     scene.git(&a, &["commit", "-qam", "half"]);
     scene.write("a", "g.txt", "half written\n");
     scene.bash("a", "s1", "git commit -am half");
-    assert!(scene.queue().is_empty());
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 5; }\n")
+    );
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("half written\n"));
+    assert_eq!(main_subject(&scene), "half");
+}
+
+#[test]
+fn compound_command_commit_with_publish_counts_as_commit_boundary() {
+    let scene = Scene::new("commit-compound", &["a"]);
+    let a = scene.dir("a");
+    let conv = "conv-compound";
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &json!({"hookEventName": "SessionStart", "conversationId": conv, "rootConversationId": conv, "cwd": a}),
+    );
+    let p = scene.write("a", "src/lib.rs", "pub fn x() { 46; }\n");
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": p}},
+            "result": "ok",
+            "error": "",
+        }),
+    );
+
+    let cmd = "cargo fmt && aigit sync && git add -A && git commit -m 'plusmisc(4/6): compound' && aigit publish && aigit status";
+    agy_hook(
+        &scene,
+        "PreToolUse",
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "c-comp", "name": "run_command", "args": {"CommandLine": cmd}},
+        }),
+    );
+    scene.aigit(&a, &["sync"]);
+    scene.git(&a, &["add", "-A"]);
+    scene.git(&a, &["commit", "-qm", "plusmisc(4/6): compound"]);
+    scene.aigit(&a, &["publish"]);
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "c-comp", "name": "run_command", "args": {"CommandLine": cmd}},
+            "result": "Command exited with code 0.\n\nCommand output:\nok\n",
+            "error": "",
+        }),
+    );
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 46; }\n")
+    );
+    assert_eq!(main_subject(&scene), "plusmisc(4/6): compound");
+}
+
+#[test]
+fn backgrounded_command_commit_after_before_model_counts_as_commit_boundary() {
+    let scene = Scene::new("commit-bg-after", &["a"]);
+    let a = scene.dir("a");
+    let conv = "conv-bg-commit";
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &json!({"hookEventName": "SessionStart", "conversationId": conv, "rootConversationId": conv, "cwd": a}),
+    );
+    let p = scene.write("a", "src/lib.rs", "pub fn x() { 47; }\n");
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": p}},
+            "result": "ok",
+            "error": "",
+        }),
+    );
+
+    // Command starts in PreToolUse, gets backgrounded by agy while git commit runs,
+    // PreInvocation fires after HEAD moved, then delayed PostToolUse arrives.
+    let cmd = "cargo fmt && aigit sync && git add -A && git commit -m 'plusmisc(4/6): bg' && aigit publish && aigit status";
+    agy_hook(
+        &scene,
+        "PreToolUse",
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "stepIdx": 498,
+            "toolCall": {"id": "c-bg", "name": "run_command", "args": {"CommandLine": cmd}},
+        }),
+    );
+    scene.aigit(&a, &["sync"]);
+    scene.git(&a, &["add", "-A"]);
+    scene.git(&a, &["commit", "-qm", "plusmisc(4/6): bg"]);
+    scene.aigit(&a, &["publish"]);
+    agy_hook(
+        &scene,
+        "PreInvocation",
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "invocationNum": 2,
+        }),
+    );
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "stepIdx": 498,
+            "toolCall": {"id": "c-bg", "name": "run_command", "args": {"CommandLine": cmd}},
+            "result": "Duration: 14s\nCommand exited with code 0.\n\nCommand output:\nok\n",
+            "error": "",
+        }),
+    );
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 47; }\n")
+    );
+    assert_eq!(main_subject(&scene), "plusmisc(4/6): bg");
 }
 
 #[test]
@@ -95,12 +239,11 @@ fn commit_followed_by_main_catch_up_uses_trailer_and_lands() {
 fn pure_catch_up_with_prior_local_commit_does_not_count_as_commit() {
     let scene = Scene::new("catchup-only", &["a", "b"]);
     let a = scene.dir("a");
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 23; }\n");
+    // Prior local commit already on branch before session starts (not made by a tool call).
+    scene.write("a", "src/lib.rs", "pub fn x() { 23; }\n");
     scene.git(&a, &["commit", "-qam", "wip local"]);
-    scene.write("a", "tmp.txt", "dirty\n");
-    scene.bash("a", "sa", "git commit -am 'wip local'");
-    fs::remove_file(a.join("tmp.txt")).unwrap();
+    scene.aigit(&a, &["publish"]);
+    scene.session_start("a", "sa");
 
     scene.edit("b", "sb", "g.txt", "from b3\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
@@ -264,17 +407,15 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
 fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     let scene = Scene::new("msg-reuse-97", &["a"]);
     let a = scene.dir("a");
-    scene.session_start("a", "s1");
 
-    // 1. Dirty sibling skips commit landing; TurnEnd reuses unlanded branch subject.
-    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 971; }\n");
+    // 1. Pre-existing local branch commit: TurnEnd (non-commit landing) reuses its subject.
+    scene.write("a", "src/lib.rs", "pub fn x() { 971; }\n");
     scene.git(&a, &["add", "src/lib.rs"]);
     scene.git(&a, &["commit", "-qm", "refactor: 分支上的真实说明"]);
-    let scratch = scene.write("a", "scratch.tmp", "temp\n");
-    scene.bash("a", "s1", "git commit -m 'refactor: 分支上的真实说明'");
+    scene.aigit(&a, &["publish"]);
+    scene.session_start("a", "s1");
     assert!(scene.queue().is_empty());
 
-    fs::remove_file(scratch).unwrap();
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(main_subject(&scene), "refactor: 分支上的真实说明");
 

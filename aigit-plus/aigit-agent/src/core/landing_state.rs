@@ -51,6 +51,15 @@ pub struct LandingTrack {
     /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub check_starts: BTreeMap<String, String>,
+    /// Snapshot of `HEAD` captured when a tool entered `BeforeTool`, keyed by
+    /// `hold::tool_key(agent, tool_id)`, so backgrounded commands whose `AfterTool`
+    /// arrives after an intervening `BeforeModel` still detect commits they made.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_heads: BTreeMap<String, String>,
+    /// Newest `HEAD` already handled as a commit boundary in this session, so a
+    /// concurrent tool that started earlier never re-triggers the same commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_commit_head: Option<String>,
     /// Queue entry id of the latest environment fault already reported on stderr
     /// at a boundary (so each env-fault entry prints once).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,21 +123,37 @@ impl LandingTrack {
         self.batch_step = 0;
         self.batch_agent.clear();
         self.check_starts.clear();
+        self.tool_heads.clear();
+        self.last_commit_head = None;
     }
 
     /// Record `version` as the starting snapshot for foreground tool `key`.
     pub fn record_check_start(&mut self, key: String, version: String) {
-        if !self.check_starts.contains_key(&key)
-            && self.check_starts.len() >= MAX_CHECK_STARTS
-            && let Some(first) = self.check_starts.keys().next().cloned()
-        {
-            self.check_starts.remove(&first);
-        }
-        self.check_starts.insert(key, version);
+        insert_bounded(&mut self.check_starts, key, version);
     }
 
     /// Take and remove the starting version snapshot for foreground tool `key`.
     pub fn take_check_start(&mut self, key: &str) -> Option<String> {
         self.check_starts.remove(key)
     }
+
+    /// Record `head` observed when tool `key` entered `BeforeTool`.
+    pub fn record_tool_head(&mut self, key: String, head: String) {
+        insert_bounded(&mut self.tool_heads, key, head);
+    }
+
+    /// Take and remove the starting `HEAD` recorded for tool `key`.
+    pub fn take_tool_head(&mut self, key: &str) -> Option<String> {
+        self.tool_heads.remove(key)
+    }
+}
+
+fn insert_bounded(map: &mut BTreeMap<String, String>, key: String, val: String) {
+    if !map.contains_key(&key)
+        && map.len() >= MAX_CHECK_STARTS
+        && let Some(first) = map.keys().next().cloned()
+    {
+        map.remove(&first);
+    }
+    map.insert(key, val);
 }

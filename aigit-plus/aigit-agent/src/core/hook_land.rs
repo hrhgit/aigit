@@ -52,9 +52,13 @@ pub(super) fn maybe_land_after_tool<'a>(
     snap: &mut Option<Snapshot>,
     config: impl Fn() -> &'a Config,
 ) -> Vec<String> {
-    let start_ver = state
-        .landing
-        .take_check_start(&hold::tool_key(agent, tool.id.as_deref()));
+    let tool_key = hold::tool_key(agent, tool.id.as_deref());
+    let start_ver = state.landing.take_check_start(&tool_key);
+    let start_head = if tool.background == Some(true) {
+        None
+    } else {
+        state.landing.take_tool_head(&tool_key)
+    };
     let allowed = may_land(actor, call.event);
 
     let mut blocked = false;
@@ -85,9 +89,18 @@ pub(super) fn maybe_land_after_tool<'a>(
         return Vec::new();
     }
 
-    if let Some(subject) = clean_commit_subject(call, tool, step, prev_agent_head, head)
-        && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
+    if let Some(subject) = commit_subject(
+        call,
+        tool,
+        step,
+        start_head.as_deref().or(prev_agent_head),
+        state.landing.last_commit_head.as_deref(),
+        head,
+    ) && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
     {
+        if let Some(h) = head {
+            state.landing.last_commit_head = Some(h.to_string());
+        }
         let landing = land_with_subject(call, state, land_snap, Some(&subject));
         return settle_commit_boundary(call, state, land_snap, landing);
     }
@@ -115,11 +128,12 @@ fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
     non_test.peek().is_some() && non_test.all(|w| is_new_area(&state.landing.batch, w))
 }
 
-fn clean_commit_subject(
+fn commit_subject(
     call: &Call,
     tool: &Tool,
     step: &Step,
-    prev_agent_head: Option<&str>,
+    prev_head: Option<&str>,
+    handled_head: Option<&str>,
     head: Option<&str>,
 ) -> Option<String> {
     if tool.background == Some(true) {
@@ -127,7 +141,8 @@ fn clean_commit_subject(
     }
     let cur_snap = step.snapshot.as_ref()?;
     record::committed_subject(
-        prev_agent_head,
+        prev_head,
+        handled_head,
         &call.place,
         cur_snap,
         head,

@@ -51,11 +51,12 @@ mod turn_wait;
 mod wake;
 mod where_dir;
 
+use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::out::line;
 use serde_json::Value;
 
 pub use hook::decide;
-pub use tell::TELL_USAGE;
+pub use tell::{NAME, REGISTER_POINTS, TELL_USAGE};
 
 /// `aigit-agent <command> …` other than `hook`: the plugin's commands as
 /// `aigit agent <command> …`, and `on-event` when aigit hands events over.
@@ -85,14 +86,20 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = tell::install(&cwd, rest, true);
             Some(finish(&value, json, |_| {
-                "aigit-agent：已登记到 aigit.onEvent 和 aigit.status".into()
+                format!(
+                    "aigit-agent：已登记到 {}",
+                    format_point_keys(REGISTER_POINTS)
+                )
             }))
         }
         "uninstall" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = tell::install(&cwd, rest, false);
             Some(finish(&value, json, |_| {
-                "aigit-agent：已从 aigit.onEvent 和 aigit.status 撤掉登记".into()
+                format!(
+                    "aigit-agent：已从 {} 撤掉登记",
+                    format_point_keys(REGISTER_POINTS)
+                )
             }))
         }
         "status" => {

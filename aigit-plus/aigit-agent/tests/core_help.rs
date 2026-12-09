@@ -154,3 +154,20 @@ fn leading_json_and_human_error_contract() {
     assert_eq!(val["ok"], false);
     assert_eq!(val["error"], "usage");
 }
+
+#[test]
+fn help_matches_install_config() {
+    const AGENT: &str = env!("CARGO_BIN_EXE_aigit-agent");
+    let repo = aigit_plugin_kit::testing::TestRepo::new("aigit-agent-it", "help-reg", AGENT);
+    repo.link_bin(AGENT, "aigit-agent");
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    repo.init_aigit();
+    aigit_plugin_kit::testing::assert_help_matches_install_config(
+        &repo,
+        AGENT,
+        Some(aigit_agent::core::NAME),
+        &["aigit."],
+    );
+}

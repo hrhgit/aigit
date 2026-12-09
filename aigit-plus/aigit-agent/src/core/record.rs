@@ -166,21 +166,16 @@ fn compat_head_from_git(place: &Place) -> Option<String> {
     head(place)
 }
 
-/// No modified, staged or untracked files (ignored ones do not count).
-pub fn clean(place: &Place) -> bool {
-    place
-        .git(&["status", "--porcelain"])
-        .is_ok_and(|out| out.trim().is_empty())
-}
-
 /// The subject of the newest commit made by this directory since `prev_head`
-/// (the HEAD recorded at this agent's previous admitted hook), ignoring commits
-/// from main and aigit's own catch-up merges, when HEAD moved and nothing is
-/// left uncommitted. When `prev_head` is `None` (first `AfterTool` after
-/// fresh/recovered state) and a shell-like tool ran, falls back to `snap.base`
-/// as the comparison baseline.
+/// (the HEAD recorded when this tool started or at the agent's previous
+/// admitted hook), ignoring commits from main, aigit's own catch-up merges, and
+/// any commit already handled (`handled_head`). Uncommitted edits in the
+/// working tree do not block commit-boundary landing. When `prev_head` is
+/// `None` (first `AfterTool` after fresh/recovered state) and a shell-like tool
+/// ran, falls back to `snap.base` as the comparison baseline.
 pub fn committed_subject(
     prev_head: Option<&str>,
+    handled_head: Option<&str>,
     place: &Place,
     snap: &Snapshot,
     head: Option<&str>,
@@ -192,11 +187,17 @@ pub fn committed_subject(
         None if may_have_committed && snap.version.is_some() => snap.base.as_deref()?,
         None => return None,
     };
-    if old == new {
+    if old == new || handled_head == Some(new) {
         return None;
     }
-    let subject = own_commit_subject(place, new, &[old], snap.base.as_deref())?;
-    clean(place).then_some(subject)
+    let mut exclude = vec![old];
+    if let Some(h) = handled_head
+        && !h.is_empty()
+        && h != old
+    {
+        exclude.push(h);
+    }
+    own_commit_subject(place, new, &exclude, snap.base.as_deref())
 }
 
 /// Subject of the newest unlanded local commit made on this directory's branch

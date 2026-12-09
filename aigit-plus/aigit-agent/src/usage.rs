@@ -2,14 +2,19 @@
 //! nothing else when asked for help (`--help` or `-h` where an option may
 //! stand, or `help` as the command).
 
-const PROGRAM_HELP: &str = "\
+use aigit_plugin_kit::aigit::format_point_keys;
+
+fn program_help() -> String {
+    let keys = format_point_keys(crate::core::REGISTER_POINTS);
+    format!(
+        "\
 接各家 agent 宿主：按时机记版本、送话、落地与叫醒
 
 用法：aigit-agent [选项] <子命令>
 
 子命令：
-  install     登记到 aigit.onEvent 和 aigit.status
-  uninstall   从 aigit.onEvent 和 aigit.status 撤掉登记
+  install     登记到 {keys}
+  uninstall   从 {keys} 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
   tell        给工作目录里的 agent 挂话、确认前提或撤回
   wake-token  打印叫醒闲着会话用的口令（没有就新建）
@@ -21,7 +26,9 @@ const PROGRAM_HELP: &str = "\
 选项：
       --json     输出 JSON
   -h, --help     显示帮助信息
-  -V, --version  显示版本号（可加 --json）";
+  -V, --version  显示版本号（可加 --json）"
+    )
+}
 
 /// The subcommand whose help is being asked, or `None` for the whole program.
 pub fn help_target(args: &[String]) -> Option<&str> {
@@ -36,28 +43,33 @@ pub fn help_target(args: &[String]) -> Option<&str> {
 /// The usage of `command`, or of the whole program for `None` or a command
 /// it does not have.
 pub fn text(command: Option<&str>) -> String {
-    let line = match command {
+    match command {
         Some("hook") => {
-            "aigit-agent hook <宿主> [<hook 名>]：宿主的 hook 调用，标准输入是宿主给的 JSON"
+            "aigit-agent hook <宿主> [<hook 名>]：宿主的 hook 调用，标准输入是宿主给的 JSON".into()
         }
         Some("hosts") => {
             "aigit-agent hosts [--emit-matchers] [--json]：列出认得的宿主或输出宿主包工具匹配表"
+                .into()
         }
-        Some("tell") => crate::core::TELL_USAGE,
+        Some("tell") => crate::core::TELL_USAGE.into(),
         Some("status") => {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录"
+                .into()
         }
-        Some("wake-token") => "用法：aigit agent wake-token [--json]：打印叫醒用的口令，没有就新建",
-        Some("install") => {
-            "用法：aigit agent install [--json]：登记到 aigit.onEvent 和 aigit.status"
+        Some("wake-token") => {
+            "用法：aigit agent wake-token [--json]：打印叫醒用的口令，没有就新建".into()
         }
-        Some("uninstall") => {
-            "用法：aigit agent uninstall [--json]：从 aigit.onEvent 和 aigit.status 撤掉登记"
-        }
-        Some("on-event") => "aigit-agent on-event：由 aigit 调用，标准输入一行一个事件",
-        _ => PROGRAM_HELP,
-    };
-    line.to_string()
+        Some("install") => format!(
+            "用法：aigit agent install [--json]：登记到 {}",
+            format_point_keys(crate::core::REGISTER_POINTS)
+        ),
+        Some("uninstall") => format!(
+            "用法：aigit agent uninstall [--json]：从 {} 撤掉登记",
+            format_point_keys(crate::core::REGISTER_POINTS)
+        ),
+        Some("on-event") => "aigit-agent on-event：由 aigit 调用，标准输入一行一个事件".into(),
+        _ => program_help(),
+    }
 }
 
 /// Whether `args` (the command and what follows it) ask for help rather
