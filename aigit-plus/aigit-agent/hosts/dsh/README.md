@@ -6,7 +6,7 @@
 - `session/disposed` → `aigit-agent hook dsh session-end`
 - `agent/pre-step`（`step == 1`）→ `aigit-agent hook dsh turn-start`
 - `agent/pre-step`（`step > 1`）→ `aigit-agent hook dsh before-model`
-- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（进程内过滤普通工具，仅后台工具、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量时起子进程）
+- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（先等下游中间件决策，被 `deny`/`block` 时跳过；进程内过滤普通工具，仅后台工具、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量时起子进程；与 `tools/post-execute`、`agent/pre-step` 及 `session/disposed` 按会话串行）
 - `tools/post-execute` → `aigit-agent hook dsh after-tool`
 - `agent/turn-stopping` / 异常结束或补报的 `turn/end` / 外部或未去重的 `subagent/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
 
