@@ -20,11 +20,13 @@ pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
     )?;
-    db.execute_batch(schema)?;
+    // 用事务原子建表，避免并发只读打开在建表半途看到“已有前半张表、缺后半张表”。
+    db.execute_batch(&format!("BEGIN IMMEDIATE;\n{schema}\nCOMMIT;"))?;
     Ok(db)
 }
 
-/// 严格只读地打开已存在的 SQLite 库：文件不存在时返回 `Ok(None)`，绝不建文件、不切 WAL、不跑 DDL。
+/// 严格只读地打开已存在的 SQLite 库：文件不存在或尚未建出任何表（并发首次初始化半途）时
+/// 返回 `Ok(None)`，绝不建文件、不切 WAL、不跑 DDL。
 ///
 /// - 首选 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`；
 /// - 若是未打开过 `-shm` 的 WAL 库且目录可写，回退 `SQLITE_OPEN_READ_WRITE` + `PRAGMA query_only = ON`
@@ -37,9 +39,9 @@ pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match probe_readonly(path, ro) {
-        Ok(conn) => Ok(Some(conn)),
+        Ok(conn) => Ok(conn),
         Err(e) if is_readonly_open_err(&e) => match probe_readonly(path, rw) {
-            Ok(conn) => Ok(Some(conn)),
+            Ok(conn) => Ok(conn),
             Err(e2) if is_readonly_open_err(&e2) && wal_is_empty(path) => {
                 let uri = sqlite_ro_immutable_uri(path);
                 let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -47,9 +49,9 @@ pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
                     | OpenFlags::SQLITE_OPEN_URI;
                 let conn = Connection::open_with_flags(uri, flags)?;
                 conn.execute_batch("PRAGMA query_only = ON;")?;
-                let _: Option<i64> = conn
-                    .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0))
-                    .ok();
+                if !has_any_table(&conn)? {
+                    return Ok(None);
+                }
                 Ok(Some(conn))
             }
             Err(e2) => Err(e2.into()),
@@ -58,15 +60,19 @@ pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
     }
 }
 
-fn probe_readonly(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+fn has_any_table(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1")?;
+    let mut rows = stmt.query([])?;
+    Ok(rows.next()?.is_some())
+}
+
+fn probe_readonly(path: &Path, flags: OpenFlags) -> rusqlite::Result<Option<Connection>> {
     let conn = Connection::open_with_flags(path, flags)?;
     conn.execute_batch("PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;")?;
-    let mut stmt = conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1")?;
-    let mut rows = stmt.query([])?;
-    let _ = rows.next()?;
-    drop(rows);
-    drop(stmt);
-    Ok(conn)
+    if !has_any_table(&conn)? {
+        return Ok(None);
+    }
+    Ok(Some(conn))
 }
 
 fn is_readonly_open_err(e: &rusqlite::Error) -> bool {

@@ -165,12 +165,12 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
         Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let pid = std::process::id();
-    write_lock_pid(&mut file, pid)?;
-    let _guard = DaemonLock(file);
     let _ = std::fs::remove_file(dir(git).join("daemon.pid"));
-
     let mut machine = Machine::from_git(git.clone())?;
     let _ = machine.state.set_meta(DAEMON_PID_META, &pid.to_string());
+    // 等 state.db 完成建表后再向 daemon.lock 写 PID，让 `start` 返回后紧跟的只读 `status` 立即可读。
+    write_lock_pid(&mut file, pid)?;
+    let _guard = DaemonLock(file);
     let local = watch_local(git);
     let mut backoff = Backoff::default();
     loop {
