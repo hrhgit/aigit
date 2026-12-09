@@ -103,6 +103,10 @@ fn apply_pending_outcome(
     local_still_waiting: bool,
     outcome: CancelServerOutcome,
 ) -> Result<()> {
+    let finish = |m: &Machine, next: &str, se: Option<i64>, why: &str| {
+        m.state
+            .move_request(r.entry, &r.version, "cancel_pending", next, se, why)
+    };
     match outcome {
         CancelServerOutcome::Canceled {
             server_entry,
@@ -123,14 +127,7 @@ fn apply_pending_outcome(
             } else {
                 "canceled"
             };
-            m.state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                next,
-                server_entry,
-                "服务器已确认取消",
-            )?;
+            finish(m, next, server_entry, "服务器已确认取消")?;
         }
         CancelServerOutcome::TooLate {
             server_entry,
@@ -140,27 +137,19 @@ fn apply_pending_outcome(
             m.state
                 .set_server_entry_if_cancel_pending(r.entry, &r.version, Some(server_entry))?;
         }
+        CancelServerOutcome::Pending { server_entry, .. } => {
+            m.state
+                .set_server_entry_if_cancel_pending(r.entry, &r.version, Some(server_entry))?;
+        }
         CancelServerOutcome::TooLate { server_entry, .. } => {
             record_cancel_late(m, target, server_entry, LATE_LANDED_NOTE)?;
-            let next = if local_still_waiting {
+            let (next, why) = if local_still_waiting {
                 m.server_main = None;
-                "settling"
+                ("settling", "")
             } else {
-                "canceled"
+                ("canceled", "服务器已落地，本机条目已结束")
             };
-            let why = if local_still_waiting {
-                ""
-            } else {
-                "服务器已落地，本机条目已结束"
-            };
-            m.state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                next,
-                Some(server_entry),
-                why,
-            )?;
+            finish(m, next, Some(server_entry), why)?;
         }
         CancelServerOutcome::SharedInLine { server_entry, .. } => {
             record_cancel_late(m, target, server_entry, LATE_SHARED_NOTE)?;
@@ -169,14 +158,7 @@ fn apply_pending_outcome(
             } else {
                 "canceled"
             };
-            m.state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                next,
-                Some(server_entry),
-                "",
-            )?;
+            finish(m, next, Some(server_entry), "")?;
         }
         CancelServerOutcome::Refused {
             server_entry,
@@ -193,18 +175,7 @@ fn apply_pending_outcome(
             } else {
                 "canceled"
             };
-            m.state.move_request(
-                r.entry,
-                &r.version,
-                "cancel_pending",
-                next,
-                Some(server_entry),
-                &reason,
-            )?;
-        }
-        CancelServerOutcome::Pending { server_entry, .. } => {
-            m.state
-                .set_server_entry_if_cancel_pending(r.entry, &r.version, Some(server_entry))?;
+            finish(m, next, Some(server_entry), &reason)?;
         }
     }
     Ok(())

@@ -11,6 +11,18 @@ use crate::{Result, daemon};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 
+#[derive(Default)]
+struct StatusFields {
+    requests: Vec<Value>,
+    mail: Vec<Value>,
+    machines: Vec<Value>,
+    machine: Option<String>,
+    local_merge_rules: Option<String>,
+    upstream_merge_rules: Option<String>,
+    last_ok: Option<i64>,
+    upstream_main: Option<String>,
+}
+
 pub fn collect(git: &Git) -> Result<Value> {
     let role_info = role::inspect(git)?;
     let run = Runner::new(&git.common_dir);
@@ -23,75 +35,20 @@ pub fn collect(git: &Git) -> Result<Value> {
         .map(|(kind, text)| json!({"kind": kind, "text": text, "since": now}))
         .collect();
 
-    let (
-        requests,
-        mail,
-        machines,
-        machine,
-        local_merge_rules,
-        upstream_merge_rules,
-        last_ok,
-        upstream_main,
-    ) = match role_info.role {
-        Role::Client => {
-            let state = State::open_readonly(&git.data_dir)?;
-            let mut requests = vec![];
-            let mut cached_machine = None;
-            let mut local_mr = None;
-            let mut up_mr = None;
-            let mut last_ok = None;
-            if let Some(st) = &state {
-                for (kind, text, since) in st.alarms()? {
-                    alarms.push(json!({"kind": kind, "text": text, "since": since}));
-                }
-                collect_local_mail_alarms(st, &mut alarms)?;
-                let stuck_kind = stuck_settling_reason(&alarms);
-                requests = collect_client_requests(st, stuck_kind)?;
-                cached_machine = st
-                    .meta(crate::machine::MACHINE_KEY)?
-                    .filter(|s| !s.is_empty());
-                let (l, u) =
-                    collect_merge_rules(st, &run, role_info.remote.is_some(), &mut alarms)?;
-                local_mr = l;
-                up_mr = u;
-                last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
-            }
-            let mail = collect_mail_status(git, alarm_after, &mut alarms)?;
-            let machine = cached_machine.or_else(|| read_live_machine_id(&run));
-            let upstream_main = if role_info.remote.is_some() {
-                run.rev(crate::up::UPSTREAM_MAIN)?
-            } else {
-                None
-            };
-            (
-                requests,
-                mail,
-                vec![],
-                machine,
-                local_mr,
-                up_mr,
-                last_ok,
-                upstream_main,
-            )
-        }
-        Role::Server => {
-            let mail = collect_mail_status(git, alarm_after, &mut alarms)?;
-            let (machines, cached_srv_machine) =
-                collect_server_status(git, alarm_after, &mut alarms)?;
-            let machine = match cached_srv_machine {
-                Some(id) => Some(id),
-                None => State::open_readonly(&git.data_dir)?
-                    .and_then(|st| st.meta(crate::machine::MACHINE_KEY).ok().flatten())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| read_live_machine_id(&run)),
-            };
-            (vec![], mail, machines, machine, None, None, None, None)
-        }
-        Role::Standalone => {
-            let mail = collect_mail_status(git, alarm_after, &mut alarms)?;
-            let machine = read_live_machine_id(&run);
-            (vec![], mail, vec![], machine, None, None, None, None)
-        }
+    let f = match role_info.role {
+        Role::Client => collect_client_fields(
+            git,
+            &run,
+            role_info.remote.is_some(),
+            alarm_after,
+            &mut alarms,
+        )?,
+        Role::Server => collect_server_fields(git, &run, alarm_after, &mut alarms)?,
+        Role::Standalone => StatusFields {
+            mail: collect_mail_status(git, alarm_after, &mut alarms)?,
+            machine: read_live_machine_id(&run),
+            ..Default::default()
+        },
     };
 
     let running = if role_info.role == Role::Client {
@@ -107,17 +64,74 @@ pub fn collect(git: &Git) -> Result<Value> {
         "remote": role_info.remote,
         "running": running,
         "main": run.rev(MAIN_REF)?,
-        "upstream_main": upstream_main,
-        "machine": machine,
-        "merge_rules": local_merge_rules,
-        "upstream_merge_rules": upstream_merge_rules,
-        "last_ok": last_ok,
+        "upstream_main": f.upstream_main,
+        "machine": f.machine,
+        "merge_rules": f.local_merge_rules,
+        "upstream_merge_rules": f.upstream_merge_rules,
+        "last_ok": f.last_ok,
         "alarms": alarms,
-        "requests": requests,
-        "mail": mail,
-        "machines": machines,
+        "requests": f.requests,
+        "mail": f.mail,
+        "machines": f.machines,
         "held": [],
     }))
+}
+
+fn collect_client_fields(
+    git: &Git,
+    run: &Runner,
+    has_remote: bool,
+    alarm_after: i64,
+    alarms: &mut Vec<Value>,
+) -> Result<StatusFields> {
+    let mut f = StatusFields::default();
+    let mut cached_machine = None;
+    if let Some(st) = State::open_readonly(&git.data_dir)? {
+        for (kind, text, since) in st.alarms()? {
+            alarms.push(json!({"kind": kind, "text": text, "since": since}));
+        }
+        collect_local_mail_alarms(&st, alarms)?;
+        let stuck_kind = stuck_settling_reason(alarms);
+        f.requests = collect_client_requests(&st, stuck_kind)?;
+        cached_machine = st
+            .meta(crate::machine::MACHINE_KEY)?
+            .filter(|s| !s.is_empty());
+        let (l, u) = collect_merge_rules(&st, run, has_remote, alarms)?;
+        f.local_merge_rules = l;
+        f.upstream_merge_rules = u;
+        f.last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
+    }
+    f.mail = collect_mail_status(git, alarm_after, alarms)?;
+    f.machine = cached_machine.or_else(|| read_live_machine_id(run));
+    f.upstream_main = if has_remote {
+        run.rev(crate::up::UPSTREAM_MAIN)?
+    } else {
+        None
+    };
+    Ok(f)
+}
+
+fn collect_server_fields(
+    git: &Git,
+    run: &Runner,
+    alarm_after: i64,
+    alarms: &mut Vec<Value>,
+) -> Result<StatusFields> {
+    let mail = collect_mail_status(git, alarm_after, alarms)?;
+    let (machines, cached_srv_machine) = collect_server_status(git, alarm_after, alarms)?;
+    let machine = match cached_srv_machine {
+        Some(id) => Some(id),
+        None => State::open_readonly(&git.data_dir)?
+            .and_then(|st| st.meta(crate::machine::MACHINE_KEY).ok().flatten())
+            .filter(|s| !s.is_empty())
+            .or_else(|| read_live_machine_id(run)),
+    };
+    Ok(StatusFields {
+        mail,
+        machines,
+        machine,
+        ..Default::default()
+    })
 }
 
 fn read_live_machine_id(run: &Runner) -> Option<String> {

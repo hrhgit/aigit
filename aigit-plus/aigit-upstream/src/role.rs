@@ -71,94 +71,16 @@ pub fn inspect(git: &Git) -> Result<RoleReport> {
     let has_server_dbs = up.join("server.db").is_file() || up.join("mail.db").is_file();
 
     let mut conflicts: Vec<(&'static str, String)> = vec![];
-    let role = match configured
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("client") => {
-            if remote.is_none() {
-                conflicts.push((
-                    "role_conflict",
-                    "当前仓库角色是 client（aigit-upstream.role = client），但没有配 aigit-upstream.remote：\
-                     请配回远端，或运行 aigit upstream uninstall 恢复单机模式"
-                        .to_string(),
-                ));
-            }
-            Role::Client
-        }
-        Some("server") => {
-            if remote.is_some() {
-                conflicts.push((
-                    "role_conflict",
-                    "当前仓库角色是 server（aigit-upstream.role = server），但同时配置了 aigit-upstream.remote：\
-                     服务器仓库不能再接上游"
-                        .to_string(),
-                ));
-            }
-            if lands_here_disabled {
-                conflicts.push((
-                    "lands_here_disabled",
-                    "服务器仓库设置了 aigit.landHere false，会锁死服务器主干落地：\
-                     请清除 aigit.landHere（检查 git config --show-origin --get-all aigit.landHere）"
-                        .to_string(),
-                ));
-            }
-            if has_pre_land || has_on_event {
-                conflicts.push((
-                    "role_conflict",
-                    "服务器仓库仍登记了客户端钩子（aigit.preLand / aigit.onEvent）：\
-                     请先运行 aigit upstream uninstall 再运行 aigit upstream install --server"
-                        .to_string(),
-                ));
-            }
-            Role::Server
-        }
-        Some(other) => {
-            conflicts.push((
-                "role_conflict",
-                format!("不认识的 {ROLE_KEY} 值：{other}（只支持 client 或 server）"),
-            ));
-            Role::Standalone
-        }
-        None => {
-            if remote.is_some() {
-                Role::Client
-            } else if lands_here_disabled || has_pre_land || has_on_event {
-                if has_server_dbs {
-                    if lands_here_disabled {
-                        conflicts.push((
-                            "lands_here_disabled",
-                            "服务器仓库设置了 aigit.landHere false，会锁死服务器主干落地：\
-                             请清除 aigit.landHere（检查 git config --show-origin --get-all aigit.landHere）"
-                                .to_string(),
-                        ));
-                    }
-                    if has_pre_land || has_on_event {
-                        conflicts.push((
-                            "role_conflict",
-                            "服务器仓库登记了客户端钩子（aigit.preLand / aigit.onEvent）：\
-                             请先运行 aigit upstream uninstall 再运行 aigit upstream install --server"
-                                .to_string(),
-                        ));
-                    }
-                    Role::Server
-                } else {
-                    conflicts.push((
-                        "role_conflict",
-                        "未配置 aigit-upstream.remote，但仍留着客户端配置（aigit.landHere=false 或 aigit.preLand/aigit.onEvent）：\
-                         本机落地会被拦住；请配回远端，或运行 aigit upstream uninstall 恢复单机模式"
-                            .to_string(),
-                    ));
-                    Role::Client
-                }
-            } else if has_status || has_server_dbs {
-                Role::Server
-            } else {
-                Role::Standalone
-            }
-        }
-    };
+    let role = resolve_role(
+        configured.as_deref(),
+        remote.is_some(),
+        lands_here_disabled,
+        has_pre_land,
+        has_on_event,
+        has_status,
+        has_server_dbs,
+        &mut conflicts,
+    );
 
     let installed = match role {
         Role::Client => {
@@ -184,6 +106,115 @@ pub fn inspect(git: &Git) -> Result<RoleReport> {
         conflicts,
         installed,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_role(
+    configured: Option<&str>,
+    has_remote: bool,
+    lands_here_disabled: bool,
+    has_pre_land: bool,
+    has_on_event: bool,
+    has_status: bool,
+    has_server_dbs: bool,
+    conflicts: &mut Vec<(&'static str, String)>,
+) -> Role {
+    match configured.map(str::to_ascii_lowercase).as_deref() {
+        Some("client") => {
+            if !has_remote {
+                conflicts.push((
+                    "role_conflict",
+                    "当前仓库角色是 client（aigit-upstream.role = client），但没有配 aigit-upstream.remote：\
+                     请配回远端，或运行 aigit upstream uninstall 恢复单机模式"
+                        .to_string(),
+                ));
+            }
+            Role::Client
+        }
+        Some("server") => {
+            if has_remote {
+                conflicts.push((
+                    "role_conflict",
+                    "当前仓库角色是 server（aigit-upstream.role = server），但同时配置了 aigit-upstream.remote：\
+                     服务器仓库不能再接上游"
+                        .to_string(),
+                ));
+            }
+            check_server_conflicts(lands_here_disabled, has_pre_land, has_on_event, conflicts);
+            Role::Server
+        }
+        Some(other) => {
+            conflicts.push((
+                "role_conflict",
+                format!("不认识的 {ROLE_KEY} 值：{other}（只支持 client 或 server）"),
+            ));
+            Role::Standalone
+        }
+        None => infer_implicit_role(
+            has_remote,
+            lands_here_disabled,
+            has_pre_land,
+            has_on_event,
+            has_status,
+            has_server_dbs,
+            conflicts,
+        ),
+    }
+}
+
+fn check_server_conflicts(
+    lands_here_disabled: bool,
+    has_pre_land: bool,
+    has_on_event: bool,
+    conflicts: &mut Vec<(&'static str, String)>,
+) {
+    if lands_here_disabled {
+        conflicts.push((
+            "lands_here_disabled",
+            "服务器仓库设置了 aigit.landHere false，会锁死服务器主干落地：\
+             请清除 aigit.landHere（检查 git config --show-origin --get-all aigit.landHere）"
+                .to_string(),
+        ));
+    }
+    if has_pre_land || has_on_event {
+        conflicts.push((
+            "role_conflict",
+            "服务器仓库仍登记了客户端钩子（aigit.preLand / aigit.onEvent）：\
+             请先运行 aigit upstream uninstall 再运行 aigit upstream install --server"
+                .to_string(),
+        ));
+    }
+}
+
+fn infer_implicit_role(
+    has_remote: bool,
+    lands_here_disabled: bool,
+    has_pre_land: bool,
+    has_on_event: bool,
+    has_status: bool,
+    has_server_dbs: bool,
+    conflicts: &mut Vec<(&'static str, String)>,
+) -> Role {
+    if has_remote {
+        Role::Client
+    } else if lands_here_disabled || has_pre_land || has_on_event {
+        if has_server_dbs {
+            check_server_conflicts(lands_here_disabled, has_pre_land, has_on_event, conflicts);
+            Role::Server
+        } else {
+            conflicts.push((
+                "role_conflict",
+                "未配置 aigit-upstream.remote，但仍留着客户端配置（aigit.landHere=false 或 aigit.preLand/aigit.onEvent）：\
+                 本机落地会被拦住；请配回远端，或运行 aigit upstream uninstall 恢复单机模式"
+                    .to_string(),
+            ));
+            Role::Client
+        }
+    } else if has_status || has_server_dbs {
+        Role::Server
+    } else {
+        Role::Standalone
+    }
 }
 
 /// 要求当前仓库是配置无冲突且带 `remote` 的客户端；否则显式拒绝并说明原因（不建库、不写警报）。
