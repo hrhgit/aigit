@@ -72,7 +72,7 @@ impl Server {
         let Some(commit) = self.run.rev(commit)? else {
             return Ok(fail("not_found", format!("服务器上找不到提交 {commit}")));
         };
-        // 只读一次主干信息（同时拿到 `lands`、`main` 和 `last_event`）；失败回 `aigit` 不回退读 git。
+        // 只读一次主干信息（同时拿到 `main` 和 `last_event`）；失败回 `aigit` 不回退读 git。
         let info = self.request(&json!({"op": "main"}));
         if info["ok"] != true {
             let msg = info["message"]
@@ -80,12 +80,6 @@ impl Server {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("读取服务器主干信息失败");
             return Ok(fail("aigit", msg));
-        }
-        if info["lands"] == Value::Bool(false) {
-            return Ok(fail(
-                "lands_here_disabled",
-                "服务器仓库设置了 aigit.landHere false，无法推进主干，拒绝并入",
-            ));
         }
         let Some(main) = info["main"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(fail("aigit", "服务器 op:main 回答缺少 main"));

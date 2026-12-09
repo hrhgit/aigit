@@ -47,7 +47,7 @@ pub enum Need {
     /// 客户端钩子（`pre-land` 落地与取消）：拦致命冲突和服务器角色；
     /// 允许正常客户端、单机以及临时缺 `remote` 的客户端（保留 S11 在途请求保护）。
     ClientHook,
-    /// 服务器 RPC（`hello`、`client_alarms`、`main_in`、转发写请求、信箱 RPC）：
+    /// 全部服务器 RPC（含只读转发操作、`info`、`hello`、写操作与信箱）：
     /// 拦致命冲突、客户端角色、客户端钩子残留与 `aigit.landHere false`；
     /// 允许已配置服务器或干净的裸服务器中心。
     ServerRpc,

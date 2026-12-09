@@ -1,6 +1,12 @@
 # `aigit-upstream`：这一版怎么做的
 
-**线上说什么。** 一行一个 JSON。往上是请求 `{"call":<号>,"op":…}`，回答 `{"re":<号>,"ok":…}`；服务器主动推的是轻量提示 `{"push":"events","next":<序号>}` 和 `{"push":"mail","count":<封数>,"max_id":<最大号>}`（不双传完整载荷，服务端按连接游标与机器号过滤掉该机器自己的版本/关闭事件及无关事件，避免自回声）。`op` 是 `publish`、`close`、`enqueue`、`revert`、`cancel`、`entry`、`show`、`latest`、`events`、`main`、`queue`、`changes`、`status` 时，去掉 `call` 原样经 `serve` 持有的单条 `aigit request --stream` 长连接转给服务器上的中心（复用 `aigit-plugin-kit::center::Stream::raw_ask` 整行缓冲写与安全 `Drop`，并附环形 stderr 诊断；流断开时自动重开，写操作重试前复核会话，发送前断开或只读/带精确 `request_id` 的幂等写重试一次，非幂等写发送后断开直接返回错误不盲重试，退出前显式 `close_stream()`；排队请求号由内核 `queue.request_id` 持久保存并返回）。会话把关只在服务器入口（`Server::handle_in_session`）做一处，客户端不盖章：除明确列为只读的操作（`READ_ONLY_OPS`）外其余全视为写操作（含 `client_alarms` 及未来新操作），缺少会话或会话代数过期一律拒收（`stale_session`）；同一台机器的写操作（从会话检查到写完）和 `hello` 换会话（含 `sync_client_apart_alarm`）共持每机阻塞写锁 `upstream/sessions/<machine>.write.lock`，一个一个来不交错（读操作不拿，别的机器不互相等）；`main_in` 与转发写共用 `request_checked(..., Some(conn))`，断流重开后同样复核会话。管道（`src/pipe.rs`）抓取子进程 stderr 尾部（4 KiB），读到非 JSON 行或 `re` 不匹配的帧（含 `re: null`）立刻以 `protocol` 错失败并附 stderr，不再干等；单次调用共用一个总超时（覆盖连接、写与读），`Drop` 时关 stdin/stdout 并经 `kit::util::reap_child` 回收子进程。另有这里自己的六个操作：
+**线上说什么。** 一行一个 JSON：
+- 帧与推送：往上是请求 `{"call":<号>,"op":…}`，回答 `{"re":<号>,"ok":…}`；服务器主动推的是轻量提示 `{"push":"events","next":<序号>}` 和 `{"push":"mail","count":<封数>,"max_id":<最大号>}`（不双传完整载荷，服务端按连接游标与机器号过滤掉该机器自己的版本/关闭事件及无关事件，避免自回声）。
+- 操作表与把关：服务器支持的全部操作集中在一张表 `src/server/ops.rs::OPS`，每行写清路由（转发给中心或服务器自身处理）和会话类（不要会话：8 个只读转发请求；开会话：`hello`；要会话：其余全部，包括 `mail`）。支持清单（`hello.ops`）、入口会话检查与每机写锁均由此表算出；不在表里的操作回 `usage`。每个已知操作进门都先经 `ConfigWatch` 过一次角色把关（`Need::ServerRpc`）。
+- 转发与写锁：转发给中心的 13 个操作（`publish`、`close`、`enqueue`、`revert`、`cancel`、`entry`、`show`、`latest`、`events`、`main`、`queue`、`changes`、`status`）去掉 `call` 原样经 `serve` 持有的单条 `aigit request --stream` 长连接转给中心（复用 `aigit-plugin-kit::center::Stream::raw_ask` 整行缓冲写与安全 `Drop`，并附环形 stderr 诊断；流断开时自动重开，写操作重试前复核会话，发送前断开或只读/带精确 `request_id` 的幂等写重试一次，非幂等写发送后断开直接返回错误不盲重试，退出前显式 `close_stream()`；排队请求号由内核 `queue.request_id` 持久保存并返回）。要会话的操作（从会话检查到执行完）与 `hello` 换会话（含 `sync_client_apart_alarm`）共持每机阻塞写锁 `upstream/sessions/<machine>.write.lock`，同机串行不交错（不要会话的只读操作不拿，别的机器不互相等）；`main_in` 与转发写共用 `request_checked(..., Some(conn))`，断流重开后同样复核会话。
+- 管道（`src/pipe.rs`）：抓取子进程 stderr 尾部（4 KiB），读到非 JSON 行或 `re` 不匹配的帧（含 `re: null`）立刻以 `protocol` 错失败并附 stderr，不再干等；单次调用共用一个总超时（覆盖连接、写与读），`Drop` 时关 stdin/stdout 并经 `kit::util::reap_child` 回收子进程。
+
+另有服务器自己的六个操作：
 
 | `op` | 做什么 |
 |---|---|

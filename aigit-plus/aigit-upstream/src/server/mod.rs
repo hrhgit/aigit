@@ -5,11 +5,14 @@
 //! `main_in`（并进本机 `main` 分支上的提交）、`mail`、`mail_take` 和 `mail_done`（信箱）。
 //! 不起任何常驻的东西，`serve` 跟着连接活着。
 //!
-//! 会话把关只在服务器入口（[`Server::handle_in_session`]）做一处：除明确列为只读的
-//! 操作外一律视为写操作，缺少会话或会话代数过期一律拒绝（`stale_session`）。
+//! 会话把关与角色把关只在服务器入口（[`Server::handle_in_session`]）做一处，
+//! 所有支持清单、路由、会话检查与每机写锁均由 [`OPS`] 一张表算出。
 
 mod mail;
 mod main_in;
+mod ops;
+
+pub use ops::{OPS, OpRoute, OpSession, OpSpec};
 
 use crate::config::Config;
 use crate::mail::MailBox;
@@ -22,40 +25,6 @@ use aigit_plugin_kit::git::{ConfigWatch, Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-/// 原样转给中心的请求。只读的和本机要用到的写操作（含带 `who` 的撤回/退回主干）。
-pub const FORWARDED: [&str; 13] = [
-    "publish", "close", "enqueue", "revert", "cancel", "entry", "show", "latest", "events", "main",
-    "queue", "changes", "status",
-];
-
-/// 服务器自身实现的操作（`hello` 连同 `FORWARDED` 一起返回给客户端作为支持清单）。
-pub const SERVER_OPS: [&str; 6] = [
-    "hello",
-    "client_alarms",
-    "main_in",
-    "mail",
-    "mail_take",
-    "mail_done",
-];
-
-/// 明确声明为只读（或建会话的 `hello`）的操作；除此之外的一切已知与新加操作都算写操作。
-pub const READ_ONLY_OPS: [&str; 10] = [
-    "hello", "mail", "entry", "show", "latest", "events", "main", "queue", "changes", "status",
-];
-
-/// 除明确列为只读的那几个外，全都算写操作（新加的操作如 `client_alarms` 自然在内）。
-pub(crate) fn is_write_op(op: &str) -> bool {
-    !READ_ONLY_OPS.contains(&op)
-}
-
-fn needs_server_role_check(op: &str) -> bool {
-    op == "hello" || op == "mail" || is_write_op(op)
-}
-
-fn supported_ops() -> Vec<&'static str> {
-    SERVER_OPS.into_iter().chain(FORWARDED).collect()
-}
 
 /// 一条服务器连接持有的会话状态：仅在服务器侧由 `hello` 确立并在本连接上核对。
 #[derive(Debug, Default)]
@@ -242,24 +211,20 @@ impl Server {
         crate::role::check(cfg, crate::role::Need::ServerRpc)
     }
 
-    /// 服务器唯一请求入口：在连接会话 `conn` 上核对权限并处理请求。
+    /// 服务器唯一请求入口：查操作表、过角色把关，再按表的会话类持锁核对会话并分派。
     /// 出了错也给一个回答（`ok` 是 `false`），不断开连接。
     pub fn handle_in_session(&self, conn: &mut ConnSession, req: &Value) -> Value {
         let op = req["op"].as_str().unwrap_or("");
-        if !SERVER_OPS.contains(&op) && !FORWARDED.contains(&op) {
+        let Some(spec) = ops::lookup(op) else {
             return fail("usage", format!("服务器不认识的请求：{op}"));
-        }
-        if needs_server_role_check(op)
-            && let Err(e) = self.check_server_role()
-        {
+        };
+        if let Err(e) = self.check_server_role() {
             return e.to_json();
         }
-        let _write_lock = if is_write_op(op) {
+        let needs_session = spec.requires_session();
+        let _write_lock = if needs_session {
             if conn.epoch.is_none() || conn.machine.is_empty() {
-                return fail(
-                    "stale_session",
-                    "写请求缺少有效会话（请先发 hello 建立会话）",
-                );
+                return fail("stale_session", "请求缺少有效会话（请先发 hello 建立会话）");
             }
             let lock = match lock_exclusive(&write_lock_path(&self.git.data_dir, &conn.machine)) {
                 Ok(lock) => lock,
@@ -274,29 +239,32 @@ impl Server {
         } else {
             None
         };
-        let answer = match op {
-            "hello" => self.hello(conn, req),
-            "client_alarms" => self.report_client_alarms(conn, req),
-            "main_in" => match req["commit"].as_str() {
-                Some(c) => self.main_in(
-                    conn,
-                    c,
-                    req["machine"].as_str().unwrap_or(&conn.machine),
-                    req["base"].as_str(),
-                ),
-                None => Ok(fail("usage", "main_in 要写 commit")),
+        let answer = match spec.route {
+            OpRoute::Server => match spec.name {
+                "hello" => self.hello(conn, req),
+                "client_alarms" => self.report_client_alarms(conn, req),
+                "main_in" => match req["commit"].as_str() {
+                    Some(c) => self.main_in(
+                        conn,
+                        c,
+                        req["machine"].as_str().unwrap_or(&conn.machine),
+                        req["base"].as_str(),
+                    ),
+                    None => Ok(fail("usage", "main_in 要写 commit")),
+                },
+                "mail" => self.mail(conn, req),
+                "mail_take" => self.mail_take(conn, req),
+                "mail_done" => self.mail_done(conn, req),
+                other => Ok(fail("usage", format!("服务器不认识的请求：{other}"))),
             },
-            "mail" => self.mail(conn, req),
-            "mail_take" => self.mail_take(conn, req),
-            "mail_done" => self.mail_done(conn, req),
-            _ => {
+            OpRoute::Forward => {
                 let mut forwarded = req.clone();
                 if let Some(o) = forwarded.as_object_mut() {
                     o.remove("call");
                     o.remove("session");
                     o.remove("session_machine");
                 }
-                let write_conn = is_write_op(op).then_some(&*conn);
+                let write_conn = needs_session.then_some(&*conn);
                 Ok(self.request_checked(&forwarded, write_conn))
             }
         };
@@ -344,12 +312,6 @@ impl Server {
     fn hello(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
         // 内核 `request --stream` 每行经 `CenterSession` 核对配置与主干，这里只读一次即可。
         let info = self.request(&json!({"op": "main"}));
-        if info["lands"] == Value::Bool(false) {
-            return Ok(fail(
-                "lands_here_disabled",
-                "服务器仓库设置了 aigit.landHere false，无法推进主干落地，已拒绝同步；请检查服务器 git config aigit.landHere",
-            ));
-        }
         let main = match info["main"].as_str() {
             Some(m) => m.to_string(),
             None => self.main_commit()?,
@@ -402,7 +364,7 @@ impl Server {
         Ok(json!({
             "ok": true,
             "protocol": PROTOCOL,
-            "ops": supported_ops(),
+            "ops": ops::supported_ops(),
             "main": main,
             "last_event": last,
             "merge_rules": merge_rules,
