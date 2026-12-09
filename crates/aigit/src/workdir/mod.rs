@@ -41,18 +41,23 @@ const LOCK: &str = "aigit-work.lock";
 const WAIT: &str = "aigit-wait.lock";
 
 /// Explicit `--title` / `--label` flags passed to the current command.
-/// Kept in memory so forgetting an externally closed change does not wipe the
-/// caller's fresh description for the new change.
+/// Parsed at the command entry and applied only when a version is actually
+/// recorded, so rejected or clean commands never mutate `aigit-work.json`.
 #[derive(Default, Clone)]
 pub struct Describe {
-    pub title: Option<String>,
+    /// `Some(Some(t))`: explicit non-empty title; `Some(None)`: explicit
+    /// `--title ""` (clear title back to default); `None`: unchanged.
+    pub title: Option<Option<String>>,
     pub labels: BTreeMap<String, String>,
 }
 
 impl Describe {
     pub fn parse(title: Option<&str>, labels: &[String]) -> Result<Self> {
         let mut out = Self {
-            title: title.map(clean),
+            title: title.map(|t| {
+                let t = clean(t);
+                (!t.is_empty()).then_some(t)
+            }),
             labels: BTreeMap::new(),
         };
         for label in labels {
@@ -68,6 +73,19 @@ impl Describe {
 
     pub fn is_empty(&self) -> bool {
         self.title.is_none() && self.labels.is_empty()
+    }
+
+    pub(super) fn apply_to(
+        &self,
+        title: &mut Option<String>,
+        labels: &mut BTreeMap<String, String>,
+    ) {
+        if let Some(t) = &self.title {
+            *title = t.clone();
+        }
+        for (k, v) in &self.labels {
+            labels.insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -97,7 +115,6 @@ pub struct WorkDir {
     pub gitdir: PathBuf,
     pub git: Git,
     pub state: State,
-    pub(super) pending_describe: Describe,
     lock: Option<File>,
     waiting: Option<File>,
     /// HEAD and the branch it is on. Asked once: while a command holds the
@@ -241,7 +258,6 @@ impl WorkDir {
             root,
             gitdir,
             state: State::default(),
-            pending_describe: Describe::default(),
             lock: Some(lock),
             waiting: None,
             at: RefCell::new(None),
@@ -338,14 +354,8 @@ impl WorkDir {
         self.ident.get_or_init(|| self.git.ident()).clone()
     }
 
-    pub(super) fn title(&self, store: &Store) -> String {
-        if let Some(t) = self
-            .state
-            .title
-            .as_deref()
-            .map(clean)
-            .filter(|t| !t.is_empty())
-        {
+    pub(super) fn title_for(&self, store: &Store, explicit: Option<&str>) -> String {
+        if let Some(t) = explicit.map(clean).filter(|t| !t.is_empty()) {
             return t;
         }
         if let Ok(Some(branch)) = self.branch() {
@@ -419,5 +429,34 @@ impl WorkDir {
             format!("还有 {} 个文件里的冲突标记没解，解完再运行", left.len()),
         );
         Err(e.with(json!({"paths": left})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Describe;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn describe_parse_normalizes_empty_title_and_applies_cleanly() {
+        let empty = Describe::parse(None, &[]).unwrap();
+        assert!(empty.is_empty());
+
+        let cleared = Describe::parse(Some("   \nsecond line"), &[]).unwrap();
+        assert!(!cleared.is_empty());
+        assert_eq!(cleared.title, Some(None));
+        let mut title = Some("old".to_string());
+        let mut labels = BTreeMap::from([("k".to_string(), "v".to_string())]);
+        cleared.apply_to(&mut title, &mut labels);
+        assert_eq!(title, None);
+        assert_eq!(labels.get("k").map(String::as_str), Some("v"));
+
+        let set = Describe::parse(Some("new\nignored"), &["a=1".to_string()]).unwrap();
+        assert_eq!(set.title, Some(Some("new".to_string())));
+        set.apply_to(&mut title, &mut labels);
+        assert_eq!(title.as_deref(), Some("new"));
+        assert_eq!(labels.get("a").map(String::as_str), Some("1"));
+
+        assert!(Describe::parse(None, &["=bad".to_string()]).is_err());
     }
 }

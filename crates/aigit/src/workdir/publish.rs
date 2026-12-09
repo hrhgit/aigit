@@ -2,12 +2,13 @@
 use super::index::INDEX;
 use super::report::report_with;
 use super::sync::end_if_done;
-use super::{Outcome, StatusSnap, WorkDir, ask, ask_status, data_version, text};
+use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, data_version, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
 use aigit_core::names;
 use aigit_core::store::{Store, now};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,33 +35,33 @@ enum CenterState {
 
 impl WorkDir {
     /// Record the files as the next version of this directory's change.
-    /// When `index_head` is `Some`, also records the private index snapshot in
-    /// the same `aigit-work.json` save so `publish` avoids a second write+rename.
+    /// `describe` (`--title`/`--label`) is applied to `state` only once the
+    /// center accepts the version, in the same `aigit-work.json` save.
     pub(super) fn publish(
         &mut self,
         store: &Store,
         tree: &str,
         base: &str,
-        force: bool,
+        describe: &Describe,
         index_head: Option<&str>,
         known_status: Option<StatusSnap>,
     ) -> Result<Published> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         self.recall(store)?;
-        if !force
-            && self.state.last_tree.as_deref() == Some(tree)
+        let force = !describe.is_empty();
+        if self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
         {
             match self.center_state(store, known_status)? {
-                CenterState::Current(status) => {
+                CenterState::Current(status) if !force => {
                     return Ok(Published {
                         version: None,
                         status,
                     });
                 }
-                CenterState::Lost => {}
+                CenterState::Current(_) | CenterState::Lost => {}
                 CenterState::Closed => {
-                    self.forget_stale();
+                    self.forget();
                     self.save()?;
                 }
             }
@@ -77,22 +78,20 @@ impl WorkDir {
             self.save()?; // before publishing, so that a retry uses the same id
         }
         let change = self.state.change.clone().unwrap_or_default();
+        let mut next_title = self.state.title.clone();
+        let mut next_labels = self.state.labels.clone();
+        describe.apply_to(&mut next_title, &mut next_labels);
+        let (commit, title) = self.build_version_commit(
+            store,
+            &change,
+            tree,
+            base,
+            next_title.as_deref(),
+            &next_labels,
+            configured_machine,
+            agent,
+        )?;
         let from = self.own(store)?;
-        let stamp = names::resolve_stamp(store, configured_machine, agent)?;
-        let title = self.title(store);
-        let mut message = format!("{title}\n\nAigit-Change: {change}\n");
-        // The version this one follows here: if the center loses some, the
-        // newest of them it still has is found by going back (`newest_kept`).
-        if let Some(previous) = &self.state.last_version {
-            message.push_str(&format!("Aigit-Previous: {previous}\n"));
-        }
-        stamp.push_trailers(&mut message);
-        for (k, v) in &self.state.labels {
-            message.push_str(&format!("Aigit-Label: {k}={v}\n"));
-        }
-        let commit = store
-            .git
-            .commit_tree(tree, &[base], &message, &self.ident(), now())?;
         let previous = self.state.last_version.clone().unwrap_or_default();
         let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from});
         let dv_before = data_version(store);
@@ -108,6 +107,9 @@ impl WorkDir {
                     && info.parents.first().map(String::as_str) == Some(base)
                 {
                     self.note_last_with_index(latest, tree, base, index_head)?;
+                    if force {
+                        return self.publish(store, tree, base, describe, index_head, None);
+                    }
                     return Ok(Published {
                         version: None,
                         status: None,
@@ -116,23 +118,18 @@ impl WorkDir {
                 if e.code == "stale"
                     && let Some(all) = self.center_lost(store, &change)?
                 {
-                    // Only when the newest the center has is ours (or it has
-                    // none): someone else's on top of it is taken in by `adopt`.
                     let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
                     let kept = self.newest_kept(store, &all);
                     if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
                         self.go_on_from(latest)?;
-                        return self.publish(store, tree, base, force, index_head, None);
+                        return self.publish(store, tree, base, describe, index_head, None);
                     }
                 }
                 if e.code == "closed" {
-                    self.forget_stale(); // closed from elsewhere: what is here now is a new change
+                    self.forget(); // closed from elsewhere: what is here now is a new change
                     self.save()?;
                 }
                 if e.code == "submodule" || e.code == "path" {
-                    // Our index holds that rejected pointer or non-UTF-8 path now,
-                    // and git would keep it there even after the inner repository
-                    // is gone or the path is ignored. Start the index afresh next time.
                     let _ = fs::remove_file(self.gitdir.join(INDEX));
                 }
                 return Err(e);
@@ -142,6 +139,8 @@ impl WorkDir {
             obj.remove("added");
         }
         let seq_after = aigit_core::publish::last_event(store).unwrap_or(-1);
+        self.state.title = next_title;
+        self.state.labels = next_labels;
         self.note_last_with_index(&commit, tree, base, index_head)?;
         Ok(Published {
             version: Some(commit),
@@ -151,6 +150,36 @@ impl WorkDir {
                 seq_after,
             }),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_version_commit(
+        &self,
+        store: &Store,
+        change: &str,
+        tree: &str,
+        base: &str,
+        explicit_title: Option<&str>,
+        labels: &BTreeMap<String, String>,
+        configured_machine: Option<String>,
+        agent: Option<String>,
+    ) -> Result<(String, String)> {
+        let stamp = names::resolve_stamp(store, configured_machine, agent)?;
+        let title = self.title_for(store, explicit_title);
+        let mut message = format!("{title}\n\nAigit-Change: {change}\n");
+        // The version this one follows here: if the center loses some, the
+        // newest of them it still has is found by going back (`newest_kept`).
+        if let Some(previous) = &self.state.last_version {
+            message.push_str(&format!("Aigit-Previous: {previous}\n"));
+        }
+        stamp.push_trailers(&mut message);
+        for (k, v) in labels {
+            message.push_str(&format!("Aigit-Label: {k}={v}\n"));
+        }
+        let commit = store
+            .git
+            .commit_tree(tree, &[base], &message, &self.ident(), now())?;
+        Ok((commit, title))
     }
 
     /// Note `version`, made of `tree` on `base`, as the last one recorded here.
@@ -305,7 +334,7 @@ impl WorkDir {
         };
         let st = &snap.value;
         if st["change"]["state"] != "open" {
-            self.forget_stale(); // closed from elsewhere: what is here now is a new change
+            self.forget(); // closed from elsewhere: what is here now is a new change
             self.save()?;
             return Ok(Adopt::No(None));
         }
@@ -371,7 +400,7 @@ impl WorkDir {
 pub fn publish_only(
     store: &Store,
     wd: &mut WorkDir,
-    force: bool,
+    describe: &Describe,
     paths: &[PathBuf],
     current_dir: &Path,
 ) -> Result<Value> {
@@ -400,9 +429,9 @@ pub fn publish_only(
         out.status = Some(ended.status);
     }
     if out.closed.is_none() {
-        let published = match wd.publish(store, &tree, &base, force, Some(&head), None) {
+        let published = match wd.publish(store, &tree, &base, describe, Some(&head), None) {
             Err(e) if e.code == "closed" => {
-                wd.publish(store, &tree, &base, force, Some(&head), None)?
+                wd.publish(store, &tree, &base, describe, Some(&head), None)?
             }
             other => other?,
         };

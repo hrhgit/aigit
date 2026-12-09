@@ -2,7 +2,7 @@
 use super::publish::Adopt;
 use super::report::report_with;
 use super::runner::spawn_runner;
-use super::{Outcome, StatusSnap, WorkDir, ask, ask_status, clean, strings, text};
+use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
@@ -20,13 +20,14 @@ pub(super) struct ClosedChange {
 /// `aigit sync`: record the current version, bring main into the files,
 /// report. With `markers`, conflicts are written into the files to be resolved
 /// (`aigit merge`); without, a conflict changes nothing.
-pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Result<Value> {
+pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe) -> Result<Value> {
     wd.check_idle()?;
     wd.settle_follow(store, true)?;
     wd.check_resolved()?;
     wd.enlist()?;
     let mut out = Outcome::default();
-    let mut force = force;
+    let empty = Describe::default();
+    let mut describe = describe;
     let mut main = store.reconcile()?;
     // The files are read once. After that, what they contain changes only
     // by what this command itself puts into them, and that it knows.
@@ -56,11 +57,11 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, force: bool) -> Resu
         };
         // Files that equal their base say nothing new; the change ends below.
         if store.git.tree_of(&base)? != tree {
-            match wd.publish(store, &tree, &base, force, None, round_status.take()) {
+            match wd.publish(store, &tree, &base, describe, None, round_status.take()) {
                 Ok(published) => {
                     if let Some(version) = published.version {
                         out.published = Some(version);
-                        force = false;
+                        describe = &empty;
                     }
                     round_status = published.status;
                 }
@@ -156,7 +157,7 @@ pub(super) fn end_if_done(
         }
     };
     if st["change"]["state"] != "open" {
-        wd.forget_stale();
+        wd.forget();
         wd.save()?;
         return Ok(None);
     }
@@ -260,9 +261,9 @@ pub fn land(
     wd: &mut WorkDir,
     message: &str,
     wait: bool,
-    force: bool,
+    describe: &Describe,
 ) -> Result<(Value, i32)> {
-    let before = sync(store, wd, false, force)?;
+    let before = sync(store, wd, false, describe)?;
     let pending = strings(&before["pending"]);
     if !pending.is_empty() {
         let e = Error::new(
@@ -290,7 +291,7 @@ pub fn land(
     wd.resume(store)?;
     let entry = waited?;
     match entry["state"].as_str().unwrap_or("") {
-        "landed" | "noop" => match sync(store, wd, false, false) {
+        "landed" | "noop" => match sync(store, wd, false, &Describe::default()) {
             Ok(work) => Ok((json!({"entry": entry, "work": work}), 0)),
             // It did land. Only this directory could not catch up: say both.
             Err(e) => {

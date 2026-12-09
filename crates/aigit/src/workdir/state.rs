@@ -191,6 +191,22 @@ impl WorkDir {
             eprintln!("aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {change}：接着做");
         }
         self.state.change = Some(change.clone());
+        if let Ok(st) = super::ask(store, json!({"op": "status", "change": change})) {
+            if let Some(title) = st["change"]["title"]
+                .as_str()
+                .map(super::clean)
+                .filter(|t| !t.is_empty())
+            {
+                self.state.title = Some(title);
+            }
+            if let Some(labels) = st["version"]["labels"].as_object() {
+                for (k, v) in labels {
+                    if let Some(val) = v.as_str() {
+                        self.state.labels.insert(k.clone(), val.to_string());
+                    }
+                }
+            }
+        }
         if self.state.cursor == 0 {
             self.state.cursor = cursor_now(store);
         }
@@ -216,36 +232,6 @@ impl WorkDir {
         self.state.index_tree = None;
         self.state.index_head = None;
         self.state.index_base = None;
-    }
-
-    /// Apply `--title` / `--label` passed to the current command, and remember
-    /// them in memory in case the recorded change turns out to be closed
-    /// externally and gets forgotten (`forget_stale`).
-    pub fn apply_describe(&mut self, d: super::Describe) -> Result<bool> {
-        let changed = !d.is_empty();
-        self.pending_describe = d;
-        self.apply_pending_describe();
-        if changed {
-            self.save()?;
-        }
-        Ok(changed)
-    }
-
-    fn apply_pending_describe(&mut self) {
-        if let Some(title) = &self.pending_describe.title {
-            self.state.title = Some(title.clone());
-        }
-        for (k, v) in &self.pending_describe.labels {
-            self.state.labels.insert(k.clone(), v.clone());
-        }
-    }
-
-    /// Forget a change that was already closed elsewhere, clearing its old
-    /// title and labels while re-applying any `--title`/`--label` explicitly
-    /// passed to this command for the new change about to start.
-    pub(super) fn forget_stale(&mut self) {
-        self.forget();
-        self.apply_pending_describe();
     }
 
     /// Build the `dir` origin object told to the kernel along with `publish`:

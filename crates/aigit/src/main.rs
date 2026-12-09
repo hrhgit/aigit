@@ -382,10 +382,6 @@ fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
-fn apply_describe(wd: &mut WorkDir, d: &Describe) -> Result<bool> {
-    wd.apply_describe(workdir::Describe::parse(d.title.as_deref(), &d.labels)?)
-}
-
 fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     // The git post-commit hook exits quietly when invoked inside a git that
     // aigit itself started, and never fails the already-finished commit.
@@ -505,10 +501,10 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             )
         }
         Cmd::Sync(d) | Cmd::Merge(d) => {
+            let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = apply_describe(&mut wd, &d)?;
-            let mut r = workdir::sync(store, &mut wd, markers, force)?;
+            let mut r = workdir::sync(store, &mut wd, markers, &desc)?;
             r["mirror"] = mirror::state(store)?;
             told(r, work_text)
         }
@@ -518,15 +514,15 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             describe: d,
         } => {
             guard_in_hook("land", no_wait)?;
+            let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = apply_describe(&mut wd, &d)?;
             let (mut value, code) = workdir::land(
                 store,
                 &mut wd,
                 message.as_deref().unwrap_or(""),
                 !no_wait,
-                force,
+                &desc,
             )?;
             value["mirror"] = mirror::state(store)?;
             let text = land_text(&value);
@@ -624,10 +620,10 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             )
         }
         Cmd::Publish { paths, describe: d } => {
+            let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
-            let force = apply_describe(&mut wd, &d)?;
-            let mut r = workdir::publish_only(store, &mut wd, force, &paths, &dir)?;
+            let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &dir)?;
             r["mirror"] = mirror::state(store)?;
             told(r, work_text)
         }
