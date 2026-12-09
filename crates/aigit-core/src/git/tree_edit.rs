@@ -336,7 +336,9 @@ impl<'a> TreeEditor<'a> {
             input.extend_from_slice(&e.name);
             input.push(0);
         }
-        let out = self.git.exec_bytes(&["mktree", "-z"], &[], Some(&input))?;
+        let out = self
+            .git
+            .exec_bytes(&["mktree", "--missing", "-z"], &[], Some(&input))?;
         if out.code != 0 {
             return err("git", format!("git mktree 失败：{}", out.stderr.trim()));
         }

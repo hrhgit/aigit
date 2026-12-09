@@ -168,12 +168,15 @@ impl WorkDir {
     }
 
     /// Run `git check-ignore` with NUL-delimited raw paths (`--no-index` skips `.git/index`).
+    /// Prepends `./` so literal filenames starting with `:` (like `:(glob)foo`) are not
+    /// parsed as pathspec magic by `git check-ignore`.
     fn check_ignore_raw(&self, paths: &[Vec<u8>], no_index: bool) -> Result<HashSet<Vec<u8>>> {
         if paths.is_empty() {
             return Ok(HashSet::new());
         }
         let mut input = Vec::new();
         for p in paths {
+            input.extend_from_slice(b"./");
             input.extend_from_slice(p);
             input.push(0);
         }
@@ -192,7 +195,10 @@ impl WorkDir {
                 format!("git check-ignore 失败：{}", out.stderr.trim()),
             );
         }
-        Ok(parse_nul_bytes(&out.stdout))
+        Ok(parse_nul_bytes(&out.stdout)
+            .into_iter()
+            .map(|p| p.strip_prefix(b"./").unwrap_or(&p).to_vec())
+            .collect())
     }
 
     /// Return the subset of `paths` that are ignored by git rules and are NOT

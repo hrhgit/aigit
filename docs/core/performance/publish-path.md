@@ -12,4 +12,16 @@ Trace2 也数了回退路径。点名未跟踪的忽略文件、或目录和索�
 
 什么时候用不上：信任记录要求 HEAD 和基线都没变。在目录里每改一次就用 git 提交一次的 agent、主干刚被带进这个目录之后，下一次 `publish --path` 是完整扫描，再下一次才又只看路径。`land`、`sync`、`merge` 始终完整扫描。
 
-注：以上为 2026-12-06 当时的进程数（当时 `write-tree` 仍起 git、尚未加新忽略文件核对）。后来写树移进进程且完整扫描加了 `git ls-files --cached --ignored`，现在完整发布仍起 2 个 git（`add`、`ls-files`），`publish --path` 只起 1 个（`add`），见 `write-tree.md`。
+注：以上为 2026-12-06 当时的进程数（当时 `write-tree` 仍起 git、尚未加新忽略文件核对）。后来写树移进进程且完整扫描加了 `git ls-files --cached --ignored`，在引入 `TempIndex` 原子拷贝后，每次 `publish --path` 仍会拷贝并全量读写 `aigit-index`。
+
+## 直接沿路径编辑树（不拷不写私有索引）
+
+2026-12-09 实测（Linux WSL2，`/dev/shm` 内存盘，正式版程序，`AIGIT_NO_RUNNER=1`，50 个子目录均分文件，每次改 1 个已跟踪文件跑 `publish --path d00/f000000.txt`，各取 15 次中位数）。改为基于上一版树（`last_tree`）直接沿改到的路径编辑那几层目录树对象，不拷贝也不读写 `aigit-index`；无 `.gitattributes`、`core.autocrlf`、`core.eol` 时有库模式进程内写 blob 与树，起 0 个 git 进程（无库模式按层走 `ls-tree -z` + `mktree --missing -z`）：
+
+| 仓库文件数（`aigit-index` 大小） | 改前 有库 / 无库（`loadavg` 7.4–8.0） | 改后 有库 / 无库（`loadavg` 13.2–13.6） |
+|---|---|---|
+| 1,000（78.6 KiB） | 20.08 ms / 52.33 ms | 5.74 ms / 60.13 ms（min 46.25 ms） |
+| 10,000（781.8 KiB） | 40.56 ms / 69.66 ms | 6.22 ms / 67.37 ms（min 53.03 ms） |
+| 50,000（3,907.3 KiB） | 67.27 ms / 118.47 ms | 11.04 ms / 87.03 ms |
+
+有库模式下 1 万文件仅 6.22 ms（较改前 40.56 ms 降 85%，10 倍文件数仅 1.08 倍）、5 万文件 11.04 ms（较改前 67.27 ms 降 84%，其中改到的目录 `d00` 本身含 1,000 个条目），git 进程数从 1 个（`add`）降至 0 个；`crates/aigit/tests/speed.rs` 同步增加按文件数增长比与 `aigit-index` 未被改写的回归校验。

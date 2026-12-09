@@ -129,6 +129,9 @@ impl Inside {
                 }
                 Some(NodeOp::Set(mode, oid_hex)) => {
                     let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+                    if *mode != TreeMode::Commit && !self.repo.has_object(oid) {
+                        return None;
+                    }
                     map.insert(
                         name.clone(),
                         Entry {
@@ -177,6 +180,6 @@ impl Inside {
         let tree = gix::objs::Tree {
             entries: new_entries,
         };
-        Some(Some(self.store_tree(&tree)?))
+        Some(Some(self.store_tree_checked(&tree, false)?))
     }
 }

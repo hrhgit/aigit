@@ -130,7 +130,11 @@ impl Inside {
     /// every file it names is there; the trees in it were stored just before.
     /// A tree that is stored already is taken as it is, as git takes one
     /// its index remembers: the files in it were there when it was stored.
-    pub(super) fn store_tree(&self, tree: &gix::objs::Tree) -> Option<gix::ObjectId> {
+    pub(super) fn store_tree_checked(
+        &self,
+        tree: &gix::objs::Tree,
+        check_blobs: bool,
+    ) -> Option<gix::ObjectId> {
         use gix::objs::WriteTo;
         let mut bytes = Vec::with_capacity(tree.size() as usize);
         tree.write_to(&mut bytes).ok()?;
@@ -138,21 +142,27 @@ impl Inside {
         if self.repo.has_object(id) {
             return Some(id);
         }
-        let file = |e: &&Entry| {
-            matches!(
-                e.mode.kind(),
-                EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link
-            )
-        };
-        if !tree
-            .entries
-            .iter()
-            .filter(file)
-            .all(|e| self.repo.has_object(e.oid))
-        {
-            return None;
+        if check_blobs {
+            let file = |e: &&Entry| {
+                matches!(
+                    e.mode.kind(),
+                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link
+                )
+            };
+            if !tree
+                .entries
+                .iter()
+                .filter(file)
+                .all(|e| self.repo.has_object(e.oid))
+            {
+                return None;
+            }
         }
         let written = self.repo.write_object(tree).ok()?;
         (written.detach() == id).then_some(id)
+    }
+
+    fn store_tree(&self, tree: &gix::objs::Tree) -> Option<gix::ObjectId> {
+        self.store_tree_checked(tree, true)
     }
 }
