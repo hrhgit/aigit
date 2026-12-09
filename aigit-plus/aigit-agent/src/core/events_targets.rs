@@ -1,46 +1,12 @@
-//! Target directory resolution and missing-worktree pruning for `on-event`
-//! (M-01): scans lightweight per-directory metadata once instead of reading
-//! full state files twice.
+//! Target directory resolution for `on-event`, reusing the live [`DirState`]
+//! list returned by [`super::state::prune_missing`].
 
 use super::run::Aigit;
-use super::state::{self, DirMeta};
+use super::state::DirState;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-
-/// Remove stale state files for deleted worktrees that have no pending todos
-/// or active alarms; clear any stale `stirred` flag on deleted dirs that still
-/// hold unresolved work so they never trigger phantom `waiting` alarms.
-/// Returns the remaining live directories' metadata to avoid a second scan.
-pub(super) fn prune_missing(data: &Path) -> Vec<DirMeta> {
-    let home = state::home(data);
-    state::prune_stale_temps(&home, state::STALE_TMP_AGE);
-    state::prune_stale_temps(&home.join("dirs"), state::STALE_TMP_AGE);
-    state::prune_stale_temps(&home.join("reads"), state::STALE_TMP_AGE);
-    let mut live = Vec::new();
-    for m in state::all_meta(data) {
-        if Path::new(&m.dir).is_dir() {
-            live.push(m);
-            continue;
-        }
-        let Ok(mut locked) = state::lock_light(data, &m.dir) else {
-            continue;
-        };
-        if Path::new(&locked.state.dir).is_dir() {
-            live.push(m);
-            continue;
-        }
-        let has_unfinished = locked.state.inbox.words.iter().any(|w| w.todo && !w.done())
-            || !locked.state.inbox.alarms.is_empty();
-        if !has_unfinished {
-            let _ = locked.remove(data);
-        } else if locked.state.inbox.stirred.take().is_some() {
-            let _ = locked.save(true);
-        }
-    }
-    live
-}
 
 /// Resolve which existing directories the batch concerns, map each referenced
 /// change id to its known work directory(s), and record each directory's
@@ -48,7 +14,7 @@ pub(super) fn prune_missing(data: &Path) -> Vec<DirMeta> {
 #[allow(clippy::type_complexity)]
 pub(super) fn resolve_targets(
     cwd: &Path,
-    known: Vec<DirMeta>,
+    known: Vec<DirState>,
     events: &[Value],
 ) -> (
     Vec<String>,
@@ -63,14 +29,17 @@ pub(super) fn resolve_targets(
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
     let mut current_open: HashMap<String, Option<String>> = HashMap::new();
     for s in &known {
-        if let Some(c) = &s.change {
+        if let Some(c) = &s.repo.change {
             change_dirs
                 .entry(c.clone())
                 .or_default()
                 .insert(s.dir.clone());
         }
-        for &entry in &s.request_entries {
-            entry_dirs.entry(entry).or_default().insert(s.dir.clone());
+        for req in &s.landing.requests {
+            entry_dirs
+                .entry(req.entry)
+                .or_default()
+                .insert(s.dir.clone());
         }
     }
 

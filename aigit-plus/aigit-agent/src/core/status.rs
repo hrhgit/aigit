@@ -10,7 +10,7 @@ use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::place::{self, Place};
 use super::run::now;
-use super::state::{self, DirState};
+use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
 use super::word::CORE;
 use super::words;
@@ -40,8 +40,24 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let data = place.data();
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
-    // spawns per-directory refreshes.
-    let (states, corrupt) = state::all_for_status(&data);
+    // spawns per-directory refreshes. Uses the single `scan_all` read path:
+    // old formats are ignored, concurrent removals are skipped, only unparseable
+    // or unreadable files count as corrupt, and deleted directories are omitted
+    // (their unlanded work belongs to kernel `aigit status`).
+    let mut states = Vec::new();
+    let mut corrupt = 0usize;
+    for entry in state::scan_all(&data) {
+        match entry.result {
+            Ok(ReadResult::Ok(st)) => {
+                if Path::new(&st.dir).is_dir() {
+                    states.push(*st);
+                }
+            }
+            Ok(ReadResult::Missing | ReadResult::OldFormat { .. }) => {}
+            Ok(ReadResult::Corrupt { .. }) | Err(_) => corrupt += 1,
+        }
+    }
+    states.sort_by(|a, b| a.dir.cmp(&b.dir));
     let config = OnceCell::new();
     let get_config = || config.get_or_init(|| Config::load_for(&place));
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
@@ -361,6 +377,13 @@ pub fn text(value: &Value) -> String {
             } else {
                 lines.push(format!("  {how}（{}）：{msg}", paths.join("、")));
             }
+        }
+    }
+    for alarm in value["alarms"].as_array().into_iter().flatten() {
+        if alarm.get("dir").is_none()
+            && let Some(text) = alarm["text"].as_str()
+        {
+            lines.push(format!("警报：{text}"));
         }
     }
     if lines.is_empty() {

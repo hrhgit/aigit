@@ -10,13 +10,12 @@
 //! of silently returning empty state (S-20).
 
 use super::state::Session;
-use aigit_plugin_kit::{fsutil, platform};
+use aigit_plugin_kit::fsutil;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
@@ -211,29 +210,12 @@ fn intern<'a>(table: &mut Vec<String>, index: &mut HashMap<&'a str, u32>, val: &
 /// Ignores `NotFound`; propagates all other IO errors (S-18).
 pub fn remove(state_path: &Path, sync_parent: bool) -> Result<(), String> {
     let path = sidecar_path(state_path);
-    let mut delay = Duration::from_millis(5);
-    for attempt in 0..6 {
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                if sync_parent
-                    && let Some(parent) = path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let _ = fsutil::sync_dir(parent);
-                }
-                return Ok(());
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e)
-                if attempt < 5
-                    && (platform::is_sharing_violation(&e)
-                        || e.kind() == io::ErrorKind::PermissionDenied) =>
-            {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(40));
-            }
-            Err(e) => return Err(format!("没能删 {}：{e}", path.display())),
-        }
+    fsutil::remove_file_with_retry(&path).map_err(|e| format!("没能删 {}：{e}", path.display()))?;
+    if sync_parent
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fsutil::sync_dir(parent);
     }
-    unreachable!()
+    Ok(())
 }

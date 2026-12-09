@@ -5,12 +5,12 @@
 //!
 //! One file per work directory, `<data>/agent/reads/<key>.log`, next to
 //! the state file and changed under the same lock. The first line names
-//! the session (`#session <id>`); each other line is one path. A step only
-//! appends the paths it read, so a session that reads thousands of files
-//! does not rewrite them at every step. Paths read again are appended
-//! again; the file is rewritten without repeats only when it has grown to
-//! twice its size after the last rewrite (`DirState::read_log`), so the
-//! cost per step stays constant on average.
+//! the session generation and id (`#session <gen> <id>`); each other line is
+//! one path. A step only appends the paths it read, so a session that reads
+//! thousands of files does not rewrite them at every step. Paths read again
+//! are appended again; the file is rewritten without repeats only when it has
+//! grown to twice its size after the last rewrite (`DirState::read_log`), so
+//! the cost per step stays constant on average.
 //!
 //! A new session starts the file again. A power cut may lose the last few
 //! lines or cut the last one short: a line not ended is not read, and the
@@ -35,11 +35,62 @@ fn path(data: &Path, dir: &str) -> PathBuf {
         .join(format!("{}.log", state::key(dir)))
 }
 
-fn header_line(session: Option<&str>) -> String {
+/// Path to `reads/<key>.log` derived from `<data>/agent/dirs/<key>.json`.
+pub fn log_path_for_state(state_path: &Path) -> Option<PathBuf> {
+    let stem = state_path.file_stem()?.to_str()?;
+    let agent_home = state_path.parent()?.parent()?;
+    Some(agent_home.join("reads").join(format!("{stem}.log")))
+}
+
+/// Remove `reads/<key>.log` paired with `state_path` (ignores `NotFound`).
+pub fn remove_for_state(state_path: &Path) -> Result<(), String> {
+    let Some(file) = log_path_for_state(state_path) else {
+        return Ok(());
+    };
+    fsutil::remove_file_with_retry(&file).map_err(|e| format!("没能删 {}：{e}", file.display()))
+}
+
+fn header_line(session_gen: u64, session: Option<&str>) -> String {
     format!(
-        "{HEADER}{}",
+        "{HEADER}{session_gen} {}",
         session.unwrap_or("").replace(['\n', '\r'], " ")
     )
+}
+
+/// Update the session id on line 1 when a standalone subagent directory attaches
+/// to a main session without bumping `session_gen` (keeps existing reads intact).
+pub fn retag(
+    data: &Path,
+    state: &mut DirState,
+    old_session: Option<&str>,
+    new_session: Option<&str>,
+) -> Result<(), String> {
+    let file = path(data, &state.dir);
+    let mut bytes = Vec::new();
+    match File::open(&file) {
+        Ok(mut f) => f
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("没能读 {}：{e}", file.display()))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("没能读 {}：{e}", file.display())),
+    };
+    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return Ok(());
+    };
+    let first = bytes[..nl].strip_suffix(b"\r").unwrap_or(&bytes[..nl]);
+    let old_header = header_line(state.session.session_gen, old_session);
+    if first != old_header.as_bytes() {
+        return Ok(());
+    }
+    let read = distinct(&String::from_utf8_lossy(&bytes));
+    let mut whole = format!("{}\n", header_line(state.session.session_gen, new_session));
+    for p in &read {
+        whole.push_str(p);
+        whole.push('\n');
+    }
+    write_whole(&file, &whole)?;
+    state.session.read_log = whole.len() as u64;
+    Ok(())
 }
 
 /// Append `paths` read in the session `state.session`. Returns whether the
@@ -50,7 +101,7 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         return Ok(false);
     }
     let file = path(data, &state.dir);
-    let expected = header_line(state.session.id.as_deref());
+    let expected = header_line(state.session.session_gen, state.session.id.as_deref());
     let header = format!("{expected}\n");
     let mut text = String::new();
     for p in &paths {
@@ -65,6 +116,7 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
             let whole = format!("{header}{text}");
             write_whole(&file, &whole)?;
             state.session.read_log = whole.len() as u64;
+            state.session.readlog_reset = false;
             return Ok(true);
         }
         Err(e) => return Err(read_err(e)),
@@ -75,9 +127,11 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         let whole = format!("{header}{text}");
         write_whole(&file, &whole)?;
         state.session.read_log = whole.len() as u64;
+        state.session.readlog_reset = false;
         return Ok(true);
     }
 
+    state.session.readlog_reset = false;
     let size = append_open(&mut f, &text).map_err(write_err)?;
     if size <= SMALL.max(state.session.read_log * 2) {
         return Ok(false);
@@ -97,11 +151,17 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
     Ok(true)
 }
 
-/// The paths read in `session` in `dir`, each once, in the order first
-/// read. Nothing recorded, corrupt header, or recorded for another session: none.
-pub fn load(data: &Path, dir: &str, session: Option<&str>) -> Result<Vec<String>, String> {
+/// The paths read in `(session_gen, session)` in `dir`, each once, in the order
+/// first read. Nothing recorded, corrupt header, or recorded for another session
+/// or generation: none.
+pub fn load(
+    data: &Path,
+    dir: &str,
+    session_gen: u64,
+    session: Option<&str>,
+) -> Result<Vec<String>, String> {
     let file = path(data, dir);
-    let expected = header_line(session);
+    let expected = header_line(session_gen, session);
     let mut bytes = Vec::new();
     match File::open(&file) {
         Ok(mut f) => f
@@ -212,12 +272,20 @@ mod tests {
         // Corrupt line 1 with invalid UTF-8 bytes.
         fs::write(&log_path, b"\xff\xfe#session bad\nsrc/old.rs\n").unwrap();
 
-        assert_eq!(load(&data, dir, Some("s1")).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            load(&data, dir, 0, Some("s1")).unwrap(),
+            Vec::<String>::new()
+        );
 
         let mut st = DirState::fresh(dir);
         st.session.id = Some("s1".into());
         assert!(record(&data, &mut st, &["src/lib.rs".into()]).unwrap());
-        assert_eq!(load(&data, dir, Some("s1")).unwrap(), vec!["src/lib.rs"]);
+        assert_eq!(load(&data, dir, 0, Some("s1")).unwrap(), vec!["src/lib.rs"]);
+        // Bumping session_gen invalidates old generation even with the same session id.
+        assert_eq!(
+            load(&data, dir, 1, Some("s1")).unwrap(),
+            Vec::<String>::new()
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

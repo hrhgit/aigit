@@ -1,18 +1,21 @@
-//! On-disk persistence and OS file locking for per-directory [`DirState`].
+//! On-disk persistence, single-schema reading, pruning, and OS file locking for
+//! per-directory [`DirState`].
 //!
-//! Files live under `<data>/agent/dirs/<hash>.json`, mutated only while holding
-//! `<hash>.lock` and written atomically via `aigit_plugin_kit::fsutil`
-//! (unique `*.tmp` + retry rename). Non-`NotFound` read errors propagate so
-//! transient IO errors never overwrite live state with a blank file (M-12).
+//! Each directory has two data files under `<data>/agent/dirs/`:
+//! - `<hash>.json`: full [`DirState`] (one type, one read path);
+//! - `<hash>.seen.json`: hook-only `seen`/`writers` sidecar (`seen_store.rs`),
+//!   plus append-fast `<data>/agent/reads/<hash>.log` (`readlog.rs`).
+//!
+//! All writes hold `<hash>.lock` (`aigit_plugin_kit::fsutil::FileLock`) and use
+//! atomic temp-rename writes. Non-`NotFound` IO errors propagate loudly.
 
+use super::readlog;
 use super::seen_store;
-use super::state::{
-    DirState, FORMAT, IdleState, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session,
-    Woken,
-};
-use aigit_plugin_kit::fsutil;
+use super::state::{DirState, FORMAT, Session};
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use serde::Deserialize;
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,6 +26,36 @@ pub use aigit_plugin_kit::fsutil::{
 
 /// How long to wait for another process holding a directory's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Result of reading one `<hash>.json` state file through the single read path.
+#[derive(Debug)]
+pub enum ReadResult {
+    /// Current-format valid state.
+    Ok(Box<DirState>),
+    /// File does not exist (including concurrent deletion).
+    Missing,
+    /// Valid JSON from an older/other schema version (rebuilt on next hook, not an alarm).
+    OldFormat { format: u32, dir: Option<String> },
+    /// Unparseable JSON, missing required header fields, or mismatched directory path.
+    Corrupt { reason: String, dir: Option<String> },
+}
+
+/// One entry discovered while scanning `<data>/agent/dirs/*.json`.
+#[derive(Debug)]
+pub struct ScannedEntry {
+    pub key: String,
+    pub path: PathBuf,
+    pub result: Result<ReadResult, String>,
+}
+
+/// Minimal header probe used only when full [`DirState`] deserialization fails,
+/// so older formats (such as format 3 with string `session`) are classified as
+/// [`ReadResult::OldFormat`] instead of [`ReadResult::Corrupt`].
+#[derive(Deserialize)]
+struct FormatProbe {
+    format: Option<u32>,
+    dir: Option<String>,
+}
 
 /// The plugin's own directory inside the center's data directory.
 pub fn home(data: &Path) -> PathBuf {
@@ -46,7 +79,7 @@ pub fn state_path(data: &Path, dir: &str) -> PathBuf {
 
 /// One directory's state, with its lock held until this is dropped.
 pub struct Locked {
-    _lock: File,
+    _lock: FileLock,
     path: PathBuf,
     pub state: DirState,
     seen_loaded: bool,
@@ -74,20 +107,17 @@ impl Locked {
     /// Write the state back. `durable`: wait for the disk, for what is
     /// about to be told as done to someone outside.
     ///
-    /// Sidecar is persisted or removed *before* `<key>.json` so a crash
-    /// between the two writes never pairs a new main generation with an older
-    /// sidecar (S-18), and `seen_dirty` is cleared after persisting (L-08).
+    /// Sidecar and read log resets are persisted *before* `<key>.json` so a
+    /// crash between writes never pairs a new main generation with stale files.
     pub fn save(&mut self, durable: bool) -> Result<(), String> {
-        seen_store::save_if_dirty(&self.path, &self.state.session, durable, durable)?;
-        self.state.session.seen_dirty = false;
+        sync_sidecars(&self.path, &mut self.state.session, durable, durable)?;
         write_atomic(&self.path, &self.state, durable, durable)
     }
 
     /// Write the state back with `file.sync_all()` + atomic rename, deferring
-    /// the parent directory `sync_all()` to a single batch [`sync_dirs`] call (M-01).
+    /// the parent directory `sync_all()` to a single batch [`sync_dirs`] call.
     pub fn save_file_durable(&mut self) -> Result<(), String> {
-        seen_store::save_if_dirty(&self.path, &self.state.session, true, false)?;
-        self.state.session.seen_dirty = false;
+        sync_sidecars(&self.path, &mut self.state.session, true, false)?;
         write_atomic(&self.path, &self.state, true, false)
     }
 
@@ -101,25 +131,24 @@ impl Locked {
         meanwhile();
         lock(data, &dir)
     }
-
-    /// Remove a deleted worktree's sidecar, state file, and read log. Lock files
-    /// (`.lock` / `.wake.lock`) are intentionally left in place so concurrent
-    /// `flock` callers never lock different inodes.
-    pub fn remove(self, data: &Path) -> Result<(), String> {
-        let key = key(&self.state.dir);
-        seen_store::remove(&self.path, false)?;
-        if let Err(e) = fs::remove_file(&self.path)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(format!("没能删 {}：{e}", self.path.display()));
-        }
-        let read_log = home(data).join("reads").join(format!("{key}.log"));
-        let _ = fs::remove_file(read_log);
-        Ok(())
-    }
 }
 
-/// Fsync `<data>/agent/dirs` once after a batch of [`Locked::save_file_durable`] writes (M-01).
+fn sync_sidecars(
+    state_path: &Path,
+    session: &mut Session,
+    sync_file: bool,
+    sync_parent: bool,
+) -> Result<(), String> {
+    seen_store::save_if_dirty(state_path, session, sync_file, sync_parent)?;
+    session.seen_dirty = false;
+    if session.readlog_reset {
+        readlog::remove_for_state(state_path)?;
+        session.readlog_reset = false;
+    }
+    Ok(())
+}
+
+/// Fsync `<data>/agent/dirs` once after a batch of [`Locked::save_file_durable`] writes.
 pub fn sync_dirs(data: &Path) {
     let dirs = home(data).join("dirs");
     let _ = fsutil::sync_dir(&dirs);
@@ -127,11 +156,12 @@ pub fn sync_dirs(data: &Path) {
 
 /// Take a non-blocking per-directory wake lock so concurrent `tell`/`on-event`
 /// callers do not send duplicate wakes while `<key>.lock` is released during I/O.
-pub fn try_lock_wake(data: &Path, dir: &str) -> Result<Option<File>, String> {
+pub fn try_lock_wake(data: &Path, dir: &str) -> Result<Option<FileLock>, String> {
     let lock_path = home(data)
         .join("dirs")
         .join(format!("{}.wake.lock", key(dir)));
-    fsutil::try_lock_file(&lock_path).map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))
+    fsutil::try_lock_exclusive_checked(&lock_path)
+        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))
 }
 
 /// Take a directory's lock and read its full state (including `<key>.seen.json`).
@@ -139,38 +169,39 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     lock_inner(data, dir, true)
 }
 
-/// Take a directory's lock without loading `<key>.seen.json` (for `on-event`
-/// events that do not allocate word owners, and `hold`, M-10).
+/// Take a directory's lock without loading `<key>.seen.json`.
 pub fn lock_light(data: &Path, dir: &str) -> Result<Locked, String> {
     lock_inner(data, dir, false)
-}
-
-enum ReadOutcome {
-    Loaded(DirState),
-    Fresh(DirState),
-    Recovered(DirState),
 }
 
 fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
     let dirs = home(data).join("dirs");
     let key = key(dir);
     let lock_path = dirs.join(format!("{key}.lock"));
-    let lock = fsutil::lock_file(&lock_path, LOCK_WAIT)
-        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?;
+    let lock = fsutil::try_lock_exclusive_checked_within(&lock_path, LOCK_WAIT)
+        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?
+        .ok_or_else(|| format!("没能锁上 {}：等待文件锁超时", lock_path.display()))?;
     let path = dirs.join(format!("{key}.json"));
-    let (mut state, mut seen_loaded) = match read(&path, dir)? {
-        ReadOutcome::Loaded(s) => (s, false),
-        ReadOutcome::Fresh(mut s) => {
-            // S-19(1): never attach an orphan sidecar to a brand-new state.
+    let (mut state, mut seen_loaded) = match read_path(&path, Some(dir))? {
+        ReadResult::Ok(s) => (*s, false),
+        ReadResult::Missing => {
+            let mut s = DirState::fresh(dir);
+            // Never attach an orphan sidecar or read log to a brand-new state.
             if seen_store::sidecar_path(&path).exists() {
                 s.session.seen_dirty = true;
             }
+            if readlog::log_path_for_state(&path).is_some_and(|p| p.exists()) {
+                s.session.readlog_reset = true;
+            }
             (s, true)
         }
-        ReadOutcome::Recovered(mut s) => {
-            // S-19(1): never resurrect an orphan sidecar when rebuilding corrupt
-            // or old-format state; force removal on next save.
+        ReadResult::OldFormat { .. } | ReadResult::Corrupt { .. } => {
+            let mut s = DirState {
+                recovered: true,
+                ..DirState::fresh(dir)
+            };
             s.session.seen_dirty = true;
+            s.session.readlog_reset = true;
             (s, true)
         }
     };
@@ -188,24 +219,308 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
     })
 }
 
-/// Read a state file. Missing (`NotFound`): fresh state. Corrupt or wrong
-/// format: fresh state marked `recovered`. Other IO errors (`PermissionDenied`,
-/// `EIO`, `EISDIR`, etc.) fail loudly so live state is never overwritten.
-fn read(path: &Path, dir: &str) -> Result<ReadOutcome, String> {
-    match fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Ok(ReadOutcome::Fresh(DirState::fresh(dir)))
-        }
-        Err(e) => Err(format!("没能读 {}：{e}", path.display())),
-        Ok(bytes) => match serde_json::from_slice::<DirState>(&bytes) {
-            Ok(state) if state.format == FORMAT && state.dir == dir => {
-                Ok(ReadOutcome::Loaded(state))
+/// Single read path for one directory's state file.
+pub fn read(data: &Path, dir: &str) -> Result<ReadResult, String> {
+    read_path(&state_path(data, dir), Some(dir))
+}
+
+/// Single read path for a `<hash>.json` file at `path`.
+///
+/// Only non-`NotFound` IO errors return `Err`. Missing files (including
+/// concurrent removal) return [`ReadResult::Missing`]; valid JSON with a
+/// different positive `format` returns [`ReadResult::OldFormat`]; anything else
+/// unparseable or missing `format`/`dir` returns [`ReadResult::Corrupt`].
+pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
+        Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
+    };
+    match serde_json::from_slice::<DirState>(&bytes) {
+        Ok(state) if state.format == FORMAT && !state.dir.is_empty() => {
+            if let Some(dir) = expected_dir
+                && state.dir != dir
+            {
+                return Ok(ReadResult::Corrupt {
+                    reason: format!("目录路径不匹配（期望 {dir}，文件里是 {}）", state.dir),
+                    dir: Some(state.dir),
+                });
             }
-            _ => Ok(ReadOutcome::Recovered(DirState {
-                recovered: true,
-                ..DirState::fresh(dir)
-            })),
-        },
+            Ok(ReadResult::Ok(Box::new(state)))
+        }
+        Ok(state) if state.format > 0 && state.format != FORMAT => Ok(ReadResult::OldFormat {
+            format: state.format,
+            dir: (!state.dir.is_empty()).then_some(state.dir),
+        }),
+        Ok(state) => Ok(ReadResult::Corrupt {
+            reason: "缺少有效的 format 或 dir 字段".into(),
+            dir: (!state.dir.is_empty()).then_some(state.dir),
+        }),
+        Err(err) => {
+            if let Ok(probe) = serde_json::from_slice::<FormatProbe>(&bytes) {
+                let dir = probe.dir.filter(|s| !s.is_empty());
+                if let Some(fmt) = probe.format
+                    && fmt > 0
+                    && fmt != FORMAT
+                {
+                    return Ok(ReadResult::OldFormat { format: fmt, dir });
+                }
+                return Ok(ReadResult::Corrupt {
+                    reason: err.to_string(),
+                    dir,
+                });
+            }
+            Ok(ReadResult::Corrupt {
+                reason: err.to_string(),
+                dir: None,
+            })
+        }
+    }
+}
+
+/// Scan every `<hash>.json` state file under `<data>/agent/dirs/` using the
+/// single [`read_path`] reader.
+pub fn scan_all(data: &Path) -> Vec<ScannedEntry> {
+    let dirs = home(data).join("dirs");
+    let Ok(entries) = fs::read_dir(&dirs) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(key) = state_json_key(&path) else {
+            continue;
+        };
+        let result = read_path(&path, None);
+        if matches!(result, Ok(ReadResult::Missing)) {
+            continue;
+        }
+        out.push(ScannedEntry { key, path, result });
+    }
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+/// Prune stale temps, legacy `*.hold` files, and all files belonging to deleted
+/// work directories (current, old-format, corrupt, orphan sidecars/logs/locks),
+/// returning the live [`DirState`] entries sorted by directory path.
+pub fn prune_missing(data: &Path) -> Vec<DirState> {
+    let agent_home = home(data);
+    let dirs_dir = agent_home.join("dirs");
+    let reads_dir = agent_home.join("reads");
+    prune_stale_temps(&agent_home, STALE_TMP_AGE);
+    prune_stale_temps(&dirs_dir, STALE_TMP_AGE);
+    prune_stale_temps(&reads_dir, STALE_TMP_AGE);
+    prune_legacy_holds(&dirs_dir);
+
+    let mut live_keys = live_worktree_keys(data);
+    let mut live_states = Vec::new();
+    let mut dead_keys: Vec<(String, Option<String>)> = Vec::new();
+
+    for entry in scan_all(data) {
+        match entry.result {
+            Ok(ReadResult::Ok(st)) => {
+                if Path::new(&st.dir).is_dir() {
+                    live_keys.insert(entry.key);
+                    live_states.push(*st);
+                } else {
+                    dead_keys.push((entry.key, Some(st.dir)));
+                }
+            }
+            Ok(ReadResult::OldFormat { dir, .. }) | Ok(ReadResult::Corrupt { dir, .. }) => {
+                if dir.as_deref().is_some_and(|d| Path::new(d).is_dir()) {
+                    live_keys.insert(entry.key);
+                } else if dir.is_none() && live_keys.contains(&entry.key) {
+                    // Corrupt file belonging to an existing worktree: leave for status/next hook.
+                } else {
+                    dead_keys.push((entry.key, dir));
+                }
+            }
+            Ok(ReadResult::Missing) | Err(_) => {}
+        }
+    }
+
+    for (dead_key, expected_dir) in dead_keys {
+        remove_dead_key(data, &dead_key, expected_dir.as_deref());
+    }
+    prune_orphan_aux_files(data, &live_keys);
+
+    live_states.sort_by(|a, b| a.dir.cmp(&b.dir));
+    live_states
+}
+
+/// 兼容清理：删除旧版占位机制留下的 `dirs/*.hold` 文件。
+/// 删除条件：各使用仓库的 `<common>/aigit/agent/dirs/` 下不再存在 `*.hold` 后可删除此函数。
+fn prune_legacy_holds(dirs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(dirs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "hold") {
+            let _ = fsutil::remove_file_with_retry(&path);
+        }
+    }
+}
+
+/// Keys of existing git worktrees belonging to the repository owning `data`.
+fn live_worktree_keys(data: &Path) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let Some(common) = data.parent() else {
+        return keys;
+    };
+    if let Some(main_wt) = common.parent()
+        && common.join("HEAD").is_file()
+        && main_wt.is_dir()
+    {
+        insert_path_keys(&mut keys, main_wt);
+    }
+    let Ok(entries) = fs::read_dir(common.join("worktrees")) else {
+        return keys;
+    };
+    for entry in entries.flatten() {
+        let wt_meta = entry.path();
+        let Ok(raw) = fs::read_to_string(wt_meta.join("gitdir")) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let gitdir = Path::new(trimmed);
+        let resolved = if gitdir.is_absolute() {
+            gitdir.to_path_buf()
+        } else {
+            wt_meta.join(gitdir)
+        };
+        if let Some(wt_dir) = resolved.parent()
+            && wt_dir.is_dir()
+        {
+            insert_path_keys(&mut keys, wt_dir);
+        }
+    }
+    keys
+}
+
+fn insert_path_keys(keys: &mut HashSet<String>, dir: &Path) {
+    keys.insert(key(&dir.to_string_lossy()));
+    if let Ok(canon) = dir.canonicalize() {
+        keys.insert(key(&canon.to_string_lossy()));
+    }
+}
+
+/// Delete orphan `.seen.json`, `.lock`, `.wake.lock`, and `reads/<key>.log`
+/// files whose key no longer matches any live directory or worktree.
+fn prune_orphan_aux_files(data: &Path, live_keys: &HashSet<String>) {
+    let mut orphans = HashSet::new();
+    let dirs_dir = home(data).join("dirs");
+    if let Ok(entries) = fs::read_dir(&dirs_dir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let stem = name
+                .strip_suffix(".seen.json")
+                .or_else(|| name.strip_suffix(".wake.lock"))
+                .or_else(|| name.strip_suffix(".lock"));
+            if let Some(k) = stem
+                && !k.is_empty()
+                && !live_keys.contains(k)
+            {
+                orphans.insert(k.to_string());
+            }
+        }
+    }
+    let reads_dir = home(data).join("reads");
+    if let Ok(entries) = fs::read_dir(&reads_dir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(k) = name.strip_suffix(".log")
+                && !k.is_empty()
+                && !live_keys.contains(k)
+            {
+                orphans.insert(k.to_string());
+            }
+        }
+    }
+    for k in orphans {
+        remove_dead_key(data, &k, None);
+    }
+}
+
+/// Remove every file belonging to a deleted directory key while holding its
+/// directory lock (and wake lock if present), avoiding races with active hooks.
+fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
+    let dirs_dir = home(data).join("dirs");
+    let reads_dir = home(data).join("reads");
+    let lock_path = dirs_dir.join(format!("{dead_key}.lock"));
+    let wake_lock_path = dirs_dir.join(format!("{dead_key}.wake.lock"));
+    let state_file = dirs_dir.join(format!("{dead_key}.json"));
+    let sidecar = dirs_dir.join(format!("{dead_key}.seen.json"));
+    let read_log = reads_dir.join(format!("{dead_key}.log"));
+
+    let Ok(Some(lock)) = fsutil::try_lock_exclusive_checked(&lock_path) else {
+        return;
+    };
+    let wake_lock = if wake_lock_path.exists() {
+        match fsutil::try_lock_exclusive_checked(&wake_lock_path) {
+            Ok(Some(wl)) => Some(wl),
+            _ => return,
+        }
+    } else {
+        None
+    };
+
+    if expected_dir.is_some_and(|d| Path::new(d).is_dir()) {
+        return;
+    }
+    if expected_dir.is_none()
+        && let Ok(ReadResult::Ok(st)) = read_path(&state_file, None)
+        && Path::new(&st.dir).is_dir()
+    {
+        return;
+    }
+
+    let _ = fsutil::remove_file_with_retry(&sidecar);
+    let _ = fsutil::remove_file_with_retry(&state_file);
+    let _ = fsutil::remove_file_with_retry(&read_log);
+    remove_key_temps(&dirs_dir, dead_key);
+    remove_key_temps(&reads_dir, dead_key);
+
+    if let Some(wl) = wake_lock {
+        remove_locked_file(&wake_lock_path, wl);
+    }
+    remove_locked_file(&lock_path, lock);
+}
+
+fn remove_locked_file(path: &Path, lock: FileLock) {
+    // On Unix unlinking before dropping keeps inode checking atomic; if a
+    // platform refuses unlink while open (Windows), drop the handle and retry.
+    if fsutil::remove_file_with_retry(path).is_err() {
+        drop(lock);
+        let _ = fsutil::remove_file_with_retry(path);
+    } else {
+        drop(lock);
+    }
+}
+
+fn remove_key_temps(dir: &Path, dead_key: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{dead_key}.");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tmp")
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+        {
+            let _ = fsutil::remove_file_with_retry(&path);
+        }
     }
 }
 
@@ -220,182 +535,13 @@ fn write_atomic(
         .map_err(|e| format!("没能写 {}：{e}", path.display()))
 }
 
-fn is_state_json(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".json") && !n.ends_with(".seen.json"))
-}
-
-/// Every directory's state, as last written (no locks taken).
-pub fn all(data: &Path) -> Vec<DirState> {
-    let dirs = home(data).join("dirs");
-    let Ok(entries) = fs::read_dir(&dirs) else {
-        return Vec::new();
-    };
-    let mut out: Vec<DirState> = entries
-        .flatten()
-        .filter(|e| is_state_json(&e.path()))
-        .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
-        .filter(|s: &DirState| s.format == FORMAT)
-        .collect();
-    out.sort_by(|a, b| a.dir.cmp(&b.dir));
-    out
-}
-
-/// Lightweight per-directory metadata for `events.rs` target resolution (M-01/M-10).
-#[derive(Debug)]
-pub struct DirMeta {
-    pub dir: String,
-    pub change: Option<String>,
-    pub request_entries: Vec<i64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct MetaFile {
-    format: u32,
-    dir: String,
-    repo: MetaRepo,
-    landing: MetaLanding,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct MetaRepo {
-    change: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct MetaLanding {
-    requests: Vec<MetaReq>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct MetaReq {
-    entry: i64,
-}
-
-/// Scan every directory's lightweight metadata once (skips `seen`, `writers`, `words`).
-pub fn all_meta(data: &Path) -> Vec<DirMeta> {
-    let dirs = home(data).join("dirs");
-    let Ok(entries) = fs::read_dir(&dirs) else {
-        return Vec::new();
-    };
-    let mut out: Vec<DirMeta> = entries
-        .flatten()
-        .filter(|e| is_state_json(&e.path()))
-        .filter_map(|e| serde_json::from_slice::<MetaFile>(&fs::read(e.path()).ok()?).ok())
-        .filter(|m| m.format == FORMAT)
-        .map(|m| DirMeta {
-            dir: m.dir,
-            change: m.repo.change,
-            request_entries: m.landing.requests.into_iter().map(|r| r.entry).collect(),
-        })
-        .collect();
-    out.sort_by(|a, b| a.dir.cmp(&b.dir));
-    out
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct StatusFile {
-    format: u32,
-    dir: String,
-    recovered: bool,
-    session: StatusSession,
-    repo: StatusRepo,
-    landing: StatusLanding,
-    inbox: Inbox,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct StatusSession {
-    id: Option<String>,
-    ended: Option<u64>,
-    last_hook: u64,
-    idle: IdleState,
-    woken: Option<Woken>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct StatusRepo {
-    change: Option<String>,
-    version: Option<String>,
-    version_tree: Option<String>,
-    main: Option<String>,
-    main_conflict: Option<MainConflict>,
-    blocked: u64,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct StatusLanding {
-    requests: Vec<Request>,
-    landed_version: Option<String>,
-}
-
-/// Read every directory's status-relevant fields without allocating `writers`,
-/// `seen`, `agents`, `last_files`, `opened`, or `batch` (M-10). Also returns
-/// how many `.json` state files could not be read or parsed as JSON (L-11) so
-/// `status` surfaces corruption immediately rather than silently hiding it.
-pub fn all_for_status(data: &Path) -> (Vec<DirState>, usize) {
-    let dirs = home(data).join("dirs");
-    let Ok(entries) = fs::read_dir(&dirs) else {
-        return (Vec::new(), 0);
-    };
-    let mut out = Vec::new();
-    let mut corrupt = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !is_state_json(&path) {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
-            corrupt += 1;
-            continue;
-        };
-        let Ok(s) = serde_json::from_slice::<StatusFile>(&bytes) else {
-            corrupt += 1;
-            continue;
-        };
-        if s.format != FORMAT {
-            continue;
-        }
-        out.push(DirState {
-            format: s.format,
-            dir: s.dir,
-            recovered: s.recovered,
-            session: Session {
-                id: s.session.id,
-                ended: s.session.ended,
-                last_hook: s.session.last_hook,
-                idle: s.session.idle,
-                woken: s.session.woken,
-                ..Session::default()
-            },
-            repo: RepoTrack {
-                change: s.repo.change,
-                version: s.repo.version,
-                version_tree: s.repo.version_tree,
-                main: s.repo.main,
-                main_conflict: s.repo.main_conflict,
-                blocked: s.repo.blocked,
-                ..RepoTrack::default()
-            },
-            landing: LandingTrack {
-                requests: s.landing.requests,
-                landed_version: s.landing.landed_version,
-                ..LandingTrack::default()
-            },
-            inbox: s.inbox,
-        });
+fn state_json_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with(".seen.json") {
+        return None;
     }
-    out.sort_by(|a, b| a.dir.cmp(&b.dir));
-    (out, corrupt)
+    let stem = name.strip_suffix(".json")?;
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 #[cfg(test)]
@@ -437,6 +583,42 @@ mod tests {
         fs::create_dir_all(locked.path().join("blocker")).unwrap();
         let res = locked.pause(&data, || {});
         assert!(res.is_err(), "pause must propagate save failure");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_path_distinguishes_missing_old_format_and_corrupt() {
+        let root =
+            std::env::temp_dir().join(format!("aigit-agent-read-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        assert!(matches!(
+            read_path(&root.join("missing.json"), None).unwrap(),
+            ReadResult::Missing
+        ));
+
+        let fmt3 = root.join("fmt3.json");
+        fs::write(&fmt3, r#"{"format":3,"dir":"/gone","session":"s1"}"#).unwrap();
+        assert!(matches!(
+            read_path(&fmt3, None).unwrap(),
+            ReadResult::OldFormat { format: 3, .. }
+        ));
+
+        let empty_obj = root.join("empty.json");
+        fs::write(&empty_obj, "{}").unwrap();
+        assert!(matches!(
+            read_path(&empty_obj, None).unwrap(),
+            ReadResult::Corrupt { .. }
+        ));
+
+        let bad_json = root.join("bad.json");
+        fs::write(&bad_json, "{broken").unwrap();
+        assert!(matches!(
+            read_path(&bad_json, None).unwrap(),
+            ReadResult::Corrupt { .. }
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

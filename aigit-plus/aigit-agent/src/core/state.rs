@@ -23,12 +23,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use super::store::{
-    DirMeta, Locked, STALE_TMP_AGE, all, all_for_status, all_meta, home, key, lock, lock_light,
-    prune_stale_temps, rename_with_retry, state_path, sync_dirs, temp_path, try_lock_wake,
+    Locked, ReadResult, STALE_TMP_AGE, ScannedEntry, home, key, lock, lock_light, prune_missing,
+    prune_stale_temps, read, read_path, rename_with_retry, scan_all, state_path, sync_dirs,
+    temp_path, try_lock_wake,
 };
 
-/// The format of the files. A file of another format is read as lost.
-pub const FORMAT: u32 = 6;
+/// The format of the files. A file of another format is rebuilt on the next hook.
+pub const FORMAT: u32 = 7;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -217,6 +218,9 @@ pub struct Session {
     /// Whether `seen` / LRU order changed since loading and needs saving to `<key>.seen.json`.
     #[serde(skip)]
     pub seen_dirty: bool,
+    /// Whether `reads/<key>.log` must be cleared alongside `<key>.seen.json` on next save.
+    #[serde(skip)]
+    pub(crate) readlog_reset: bool,
     /// The direct superior of each subagent seen (`""`: the main agent).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, String>,
@@ -230,18 +234,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Reset all session-scoped fields when switching to a new session id,
-    /// keeping monotonic `hook_seq`, current `host`, and `last_hook`.
-    pub fn reset_for(&mut self, id: String) {
-        self.id = Some(id);
+    /// Unified new-session / session-end reset for main state, sidecar
+    /// (`<key>.seen.json`), and read log (`reads/<key>.log`).
+    pub(crate) fn reset_session_generation(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
-        self.ended = None;
-        self.idle = IdleState::Busy;
-        self.woken = None;
-        self.wake_to = None;
-        self.holds.clear();
-        self.reminded = None;
         self.read_log = 0;
+        self.readlog_reset = true;
+        self.holds.clear();
         self.writers.clear();
         self.seen.clear();
         self.seen_order.clear();
@@ -252,20 +251,23 @@ impl Session {
         self.deferred_notes.clear();
     }
 
+    /// Reset all session-scoped fields when switching to a new session id,
+    /// keeping monotonic `hook_seq`, current `host`, and `last_hook`.
+    pub fn reset_for(&mut self, id: String) {
+        self.id = Some(id);
+        self.ended = None;
+        self.idle = IdleState::Busy;
+        self.woken = None;
+        self.wake_to = None;
+        self.reminded = None;
+        self.reset_session_generation();
+    }
+
     /// Clear active session state when the session ends.
     pub fn clear_on_end(&mut self, at: u64) {
-        self.session_gen = self.session_gen.wrapping_add(1);
         self.ended = Some(at);
         self.idle = IdleState::Busy;
-        self.holds.clear();
-        self.writers.clear();
-        self.seen.clear();
-        self.seen_order.clear();
-        self.writers_order.clear();
-        self.seen_dirty = true;
-        self.agents.clear();
-        self.last_files.clear();
-        self.deferred_notes.clear();
+        self.reset_session_generation();
     }
 }
 

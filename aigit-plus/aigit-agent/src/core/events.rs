@@ -6,7 +6,7 @@
 //! are woken afterward without holding directory state locks across I/O.
 
 use super::conflict;
-use super::events_targets::{prune_missing, resolve_targets};
+use super::events_targets::resolve_targets;
 use super::look::strings;
 use super::outcome::{self, EntryOutcome, FailureDetail};
 use super::place::Place;
@@ -59,9 +59,9 @@ pub fn on_event() -> i32 {
         .map(|p| p.data())
         .unwrap_or_else(|| cwd.join("aigit"));
 
-    // Clean up deleted worktrees in one lightweight metadata scan and reuse the
-    // live directory list for target resolution (M-01).
-    let live = prune_missing(&data);
+    // Clean up deleted worktrees (and stale temps / legacy holds) in one pass
+    // and reuse the live directory list for target resolution.
+    let live = state::prune_missing(&data);
     let (targets, change_dirs, current_open) = resolve_targets(&cwd, live, &events);
     let live_targets: Vec<String> = targets
         .into_iter()
@@ -147,14 +147,40 @@ fn update_targets(
     )
 }
 
-/// Whether any event in `events` may call `state.put(...)` (which resolves
-/// word ownership via `session.writers` stored in `<key>.seen.json`).
-fn needs_writers(events: &[Value]) -> bool {
+/// Whether any unseen event in `events` that actually targets `dir` may call
+/// `state.put(...)` (which resolves word ownership via `session.writers` in
+/// `<key>.seen.json`). Checked per-directory so a conflict in one directory
+/// never forces loading `.seen.json` for unrelated directories.
+fn needs_writers_for_dir(
+    state: &DirState,
+    dir: &str,
+    events: &[Value],
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+) -> bool {
     events.iter().any(|ev| {
-        matches!(
-            ev["kind"].as_str(),
-            Some("conflict_found" | "rejected" | "canceled" | "landings_dropped" | "queue_alarm")
-        )
+        let seq = ev["seq"].as_i64().unwrap_or(0);
+        if seq > 0 && seq <= state.inbox.event_seq {
+            return false;
+        }
+        let kind = ev["kind"].as_str().unwrap_or("");
+        let change = ev["change"].as_str();
+        let data = &ev["data"];
+        let entry = data["entry"].as_i64();
+        match kind {
+            "conflict_found" => {
+                data["with"].is_null() && owns(state, dir, change, entry, change_dirs)
+            }
+            "rejected" | "canceled" => owns(state, dir, change, entry, change_dirs),
+            "queue_alarm" => {
+                change.is_some() && entry.is_some() && owns(state, dir, change, entry, change_dirs)
+            }
+            "landings_dropped" => data["carriers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| owns(state, dir, c["change"].as_str(), None, change_dirs)),
+            _ => false,
+        }
     })
 }
 
@@ -167,12 +193,7 @@ fn update_one(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
 ) -> Result<(bool, bool), ()> {
-    let lock_res = if needs_writers(events) {
-        state::lock(data, dir)
-    } else {
-        state::lock_light(data, dir)
-    };
-    let mut locked = match lock_res {
+    let mut locked = match state::lock_light(data, dir) {
         Ok(locked) => locked,
         Err(e) => {
             eprintln!("aigit-agent: {dir}: {e}");
@@ -187,6 +208,12 @@ fn update_one(
     if all_seen && locked.state.inbox.stirred.is_some() {
         let should_wake = wake::may_wake(&locked.state) && locked.state.inbox.wake_dirty;
         return Ok((false, should_wake));
+    }
+    if needs_writers_for_dir(&locked.state, dir, events, change_dirs)
+        && let Err(e) = locked.ensure_seen_loaded()
+    {
+        eprintln!("aigit-agent: {dir}: {e}");
+        return Err(());
     }
     locked.state.inbox.stirred.get_or_insert(now());
     locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);

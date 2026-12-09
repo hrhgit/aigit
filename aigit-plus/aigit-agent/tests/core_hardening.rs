@@ -230,30 +230,35 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
     fs::remove_dir_all(scene.dir("b")).unwrap();
     fs::remove_dir_all(scene.dir("c")).unwrap();
 
-    // Even before `on-event` runs, `status` must NOT emit a phantom `waiting` alarm for `b`.
+    // Even before `on-event` runs, `status` omits deleted worktrees completely
+    // (their unlanded work belongs to kernel `aigit status`, never phantom alarms).
     let before = scene.agent(&scene.repo, &["status", "--json"]);
-    let b_entry = before["dirs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["dir"] == b_state["dir"]);
     assert!(
-        b_entry.is_some_and(|d| d["alarms"].as_array().unwrap().is_empty()),
-        "deleted dir with stale stirred and zero todos must not raise waiting alarm: {before}"
+        !before["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["dir"] == b_state["dir"]),
+        "deleted dir `b` must be omitted from status: {before}"
+    );
+    assert!(
+        before["alarms"].as_array().unwrap().is_empty(),
+        "deleted dirs must not raise agent alarms: {before}"
     );
 
-    // Advance main via `a` -> `on-event` prunes stale `b`, keeps `c`'s unresolved todo,
-    // and never stamps `stirred` onto `c`.
+    // Advance main via `a` -> `on-event` prunes ALL files (including state and
+    // lock files) of deleted worktrees `b` and `c`.
     scene.edit("a", "sa", "f.txt", "one\nupdated\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     scene.aigit(&scene.repo, &["plugin", "run"]);
-    wait_for("b pruned", || !b_state_path.exists());
-    // Lock file must NOT be unlinked by `Locked::remove` (preserves flock inode identity).
+    wait_for("b and c pruned", || {
+        !b_state_path.exists() && !c_state_path.exists()
+    });
     let b_lock_path = b_state_path.with_extension("lock");
+    let c_lock_path = c_state_path.with_extension("lock");
     assert!(
-        b_lock_path.exists(),
-        "lock file must stay on disk after pruning state: {}",
-        b_lock_path.display()
+        !b_lock_path.exists() && !c_lock_path.exists(),
+        "lock files for deleted dirs must be removed by prune_missing"
     );
 
     let after = scene.agent(&scene.repo, &["status", "--json"]);
@@ -264,16 +269,6 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
             .iter()
             .any(|d| d["dir"] == b_state["dir"]),
         "stale deleted worktree `b` must be pruned from status: {after}"
-    );
-    let c_state: Value = serde_json::from_slice(&fs::read(&c_state_path).unwrap()).unwrap();
-    assert!(
-        c_state["inbox"]["stirred"].is_null(),
-        "deleted worktree `c` must not be stamped stirred: {c_state}"
-    );
-    assert_eq!(
-        c_state["inbox"]["words"].as_array().map(Vec::len),
-        Some(1),
-        "deleted worktree `c` unresolved todo must be preserved: {c_state}"
     );
 }
 

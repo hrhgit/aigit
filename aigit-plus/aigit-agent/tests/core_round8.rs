@@ -41,7 +41,7 @@ fn writers_sidecar_migration_and_corrupt_state_alarm() {
         locked.save(true).unwrap();
     }
     let rebuilt_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(rebuilt_state["format"], 6);
+    assert_eq!(rebuilt_state["format"], aigit_agent::core::state::FORMAT);
     assert!(rebuilt_state["session"].get("writers").is_none());
 
     // L-11(2): corrupt state JSON surfaces a `corrupt_state` alarm in `aigit agent status`.

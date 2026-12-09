@@ -64,7 +64,13 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
         }
     };
     hold::expire_stale(&mut locked.state, at);
-    let late_after_end = seen(&mut locked, &place, host, event, at);
+    let late_after_end = match seen(&mut locked, &place, host, event, at) {
+        Ok(late) => late,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return;
+        }
+    };
     if !late_after_end {
         if tool.background {
             hold::acquire_background(

@@ -57,6 +57,9 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         aigit: Aigit::new(&place.root),
         place,
     };
+    if event.moment == Moment::SessionStart {
+        let _ = state::prune_missing(&call.place.data());
+    }
     let dir = call.place.root.to_string_lossy().into_owned();
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
     // paths that read or write `seen`/`writers` (M-24).
@@ -82,7 +85,13 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     }
     let at = now();
     hold::expire_stale(&mut locked.state, at);
-    let late_after_end = seen(&mut locked, &call.place, host, event, at);
+    let late_after_end = match seen(&mut locked, &call.place, host, event, at) {
+        Ok(late) => late,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return Reply::Nothing;
+        }
+    };
     let session_id = locked
         .state
         .session
@@ -153,7 +162,7 @@ pub(super) fn seen(
     host: &dyn Host,
     event: &HookEvent,
     at: u64,
-) -> bool {
+) -> Result<bool, String> {
     let state = &mut locked.state;
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
     state.session.last_hook = at;
@@ -176,14 +185,14 @@ pub(super) fn seen(
             state.session.ended = None;
             state.clear_alarm("session_ended");
         }
-        return state.session.id.is_some() && state.session.ended.is_some();
+        return Ok(state.session.id.is_some() && state.session.ended.is_some());
     }
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
             hold::drain_all(state, place, at);
             state.close_session();
         }
-        return false;
+        return Ok(false);
     }
     if let Some(new_id) = &event.session
         && state.session.id.as_deref() != Some(new_id.as_str())
@@ -196,7 +205,8 @@ pub(super) fn seen(
             && state.session.ended.is_none()
             && event.moment != Moment::SessionStart;
         if is_attach {
-            let _ = locked.ensure_seen_loaded();
+            locked.ensure_seen_loaded()?;
+            readlog::retag(&place.data(), &mut locked.state, None, Some(new_id))?;
             locked.state.session.id = Some(new_id.clone());
             if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
                 locked.state.session.seen_dirty = true;
@@ -215,14 +225,14 @@ pub(super) fn seen(
             Moment::BeforeTool | Moment::AfterTool | Moment::TurnEnd
         )
     {
-        return true;
+        return Ok(true);
     }
     if let Some(to) = host.wake_address(event) {
         state.session.wake_to = Some(to);
     }
     state.session.ended = None;
     state.clear_alarm("session_ended");
-    false
+    Ok(false)
 }
 
 /// How the directory is now, and what is to be said brought up to date.
@@ -330,6 +340,7 @@ fn needs_seen_for_refresh(state: &DirState, look: &Look) -> bool {
     };
     caught_up_pending
         || !look.main_conflict.is_empty()
+        || !look.peers.is_empty()
         || !state.landing.requests.is_empty()
         || look.queue.is_some()
         || state.inbox.stirred.is_some()
@@ -389,11 +400,11 @@ fn after_tool(
         .filter(|_| tool.ok == Some(true))
         .filter_map(|p| call.place.relative(p))
         .collect();
-    note_looks(call, &mut locked.state, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
     if need_seen_for_after_tool(&locked.state, &reads, &step, config) {
         locked.ensure_seen_loaded()?;
     }
+    note_looks(call, &mut locked.state, tool);
 
     let state = &mut locked.state;
     state.wrote(&agent, &step.files);

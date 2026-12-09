@@ -154,7 +154,12 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     dirs.iter()
         .zip(dir_changes)
         .map(|(s, change)| Footprint {
-            read: readlog::load(&data, &s.dir, s.session.id.as_deref()),
+            read: readlog::load(
+                &data,
+                &s.dir,
+                s.session.session_gen,
+                s.session.id.as_deref(),
+            ),
             wrote: match change {
                 Err(e) => Err(e),
                 Ok(None) => Ok(Vec::new()),
@@ -223,7 +228,7 @@ fn save_cache(data: &Path, added: &[(String, Vec<String>)], keep: &[(String, Str
     // Best-effort lock: skip writing if another concurrent `status` holds it,
     // and reload under the lock before merging so concurrent processes' entries
     // are never clobbered (L-08).
-    let Ok(Some(_guard)) = fsutil::try_lock_file(&lock_path) else {
+    let Ok(Some(_guard)) = fsutil::try_lock_exclusive(&lock_path) else {
         return;
     };
     let mut merged = load_cache(data);
