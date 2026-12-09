@@ -76,12 +76,27 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
             events::events(store, &events_ask(req, a.text("change"), &only, &skip))
         }
-        "queue" => queue::list(store, a.flag("all")),
+        "queue" => {
+            let prefix = match req.get("request_prefix") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return err("usage", "请求的 request_prefix 要是字符串"),
+            };
+            match prefix {
+                Some(prefix) => super::asked::list_by_prefix(&store.db, prefix, a.flag("all")),
+                None => queue::list(store, a.flag("all")),
+            }
+        }
         // By its number, or by the number of a request that got it.
-        "entry" => match (a.int("entry"), a.text("request_id")) {
-            (None, Some(id)) => super::asked::entry_of(&store.db, id),
-            _ => queue::entry(store, a.entry()?),
-        },
+        "entry" => {
+            let main = store.reconcile()?;
+            let mut out = match (a.int("entry"), a.text("request_id")) {
+                (None, Some(id)) => super::asked::entry_of(&store.db, id)?,
+                _ => queue::entry(store, a.entry()?)?,
+            };
+            out["live"] = json!(queue::entry_live(store, &out, &main)?);
+            Ok(out)
+        }
         "merge" => merge(store, a.text("change"), a.need("tree")?, a.need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
     }
@@ -167,12 +182,26 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 Some(_) => return err("usage", "请求的 if_request 要是字符串"),
             };
             // Refused before the plugin holding it is asked (it may act on
-            // a cancel), and checked again in the write.
-            if let Some(request) = &if_request {
-                super::asked::check_cancel(&store.db, id, request)?;
+            // a cancel), and checked again in the write. When another active
+            // requester still wants a shared entry, only this request is
+            // withdrawn and the entry stays in line, so holders are not asked.
+            let ask = match &if_request {
+                Some(request) => {
+                    let check = super::asked::check_cancel(&store.db, id, request)?;
+                    !check.withdrawn
+                        && !check.has_others
+                        && queue::UNSTARTED.contains(&check.state.as_str())
+                }
+                None => true,
+            };
+            if ask {
+                queue::ask_holders(store, &[id])?;
             }
-            queue::ask_holders(store, &[id])?;
-            Ok(PreparedWrite::Cancel { id, if_request })
+            Ok(PreparedWrite::Cancel {
+                id,
+                if_request,
+                asked_holders: ask,
+            })
         }
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {

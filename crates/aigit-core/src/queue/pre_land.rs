@@ -121,7 +121,7 @@ pub(super) fn ask_hook(
     let paths = store.changed_paths(main_tree, tree)?;
     store.git.rest(); // a hook may run for a long time
     let mut input = json!({
-        "stage": "land", "entry": e.id, "attempt": e.attempts + 1,
+        "stage": "land", "entry": e.id, "kind": e.kind.as_str(), "attempt": e.attempts + 1,
         "who": made_who.to_json(),
         "change": {
             "id": e.change, "title": title(&store.db, &e.change)?,
@@ -282,6 +282,7 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
             ))));
         }
     };
+    let infra = (reply["infra"] == true).then_some(hook::InfraKind::Infra);
     let said = Said {
         why: reply["reason"].as_str().unwrap_or("").to_string(),
         paths,
@@ -295,6 +296,7 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
         Some("deny") => JsonReply::Decided(Decision::Deny(Said {
             ask_cancel: false,
             auto: false,
+            infra,
             ..said
         })),
         Some("allow" | "pending") => JsonReply::FailedAllowOrPending,

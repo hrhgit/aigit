@@ -96,6 +96,8 @@ pub(super) enum PreparedWrite {
         id: i64,
         /// Only if the entry is still what this request asked for (`asked.rs`).
         if_request: Option<String>,
+        /// Whether holders were already asked in `prepare_write`.
+        asked_holders: bool,
     },
     Retry {
         id: i64,
@@ -113,11 +115,11 @@ impl PreparedWrite {
             Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
         };
         let before = newest()?;
-        let (answer, post) = self.commit_in(db)?;
-        let moved = newest()? > before;
+        let (answer, post, extra_moved) = self.commit_in(db)?;
+        let moved = extra_moved || newest()? > before;
         // What a write answers is on the disk before it is told: a queue
-        // number handed out, a request said to be canceled. One that moved
-        // nothing has nothing of its own to hand out (`close` with
+        // number handed out, a request said to be canceled or withdrawn. One
+        // that moved nothing has nothing of its own to hand out (`close` with
         // `unless_queued` that found a request in line, a `cancel` of one
         // already landing), and waits on no disk.
         if moved && !matches!(self, PreparedWrite::Publish(_)) {
@@ -126,7 +128,7 @@ impl PreparedWrite {
         Ok((answer, post, moved))
     }
 
-    fn commit_in(&self, db: &Connection) -> Result<(Value, Post)> {
+    fn commit_in(&self, db: &Connection) -> Result<(Value, Post, bool)> {
         match self {
             PreparedWrite::Publish(prep) => {
                 let added = publish::commit_publish(db, prep)?;
@@ -139,6 +141,7 @@ impl PreparedWrite {
                         change: prep.change.clone(),
                         added,
                     },
+                    false,
                 ))
             }
             PreparedWrite::Close {
@@ -155,7 +158,7 @@ impl PreparedWrite {
                 } else {
                     Post::DeleteCandRefs(canceled)
                 };
-                Ok((out, post))
+                Ok((out, post, false))
             }
             PreparedWrite::Enqueue {
                 change,
@@ -172,39 +175,82 @@ impl PreparedWrite {
                 let id = queue::commit_enqueue(db, change, version, asked)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None))
+                Ok((out, Post::None, false))
             }
             PreparedWrite::Rollback(prep) => {
                 let id = rollback::commit_enqueue(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None))
+                Ok((out, Post::None, false))
             }
             PreparedWrite::Revert(prep) => {
                 let id = queue::commit_revert(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None))
+                Ok((out, Post::None, false))
             }
-            PreparedWrite::Cancel { id, if_request } => {
-                if let Some(request) = if_request {
-                    asked::check_cancel(db, *id, request)?;
-                }
-                let (out, moved) = queue::commit_cancel(db, *id)?;
-                let post = if moved {
-                    Post::DeleteCandRefs(vec![*id])
-                } else {
-                    Post::None
-                };
-                Ok((out, post))
-            }
+            PreparedWrite::Cancel {
+                id,
+                if_request,
+                asked_holders,
+            } => commit_cancel_request(db, *id, if_request.as_deref(), *asked_holders),
             PreparedWrite::Retry { id } => {
                 let out = queue::commit_retry(db, *id)?;
-                Ok((out, Post::None))
+                Ok((out, Post::None, false))
             }
-            PreparedWrite::Ready(value) => Ok((value.clone(), Post::None)),
+            PreparedWrite::Ready(value) => Ok((value.clone(), Post::None, false)),
         }
     }
+}
+
+fn commit_cancel_request(
+    db: &Connection,
+    id: i64,
+    if_request: Option<&str>,
+    asked_holders: bool,
+) -> Result<(Value, Post, bool)> {
+    let Some(request) = if_request else {
+        let (out, moved) = queue::commit_cancel(db, id)?;
+        let post = if moved {
+            Post::DeleteCandRefs(vec![id])
+        } else {
+            Post::None
+        };
+        return Ok((out, post, false));
+    };
+    let check = asked::check_cancel(db, id, request)?;
+    let missing = || Error::new("not_found", format!("没有排队记录 {id}"));
+    if check.withdrawn {
+        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
+        out["withdrawn"] = json!(true);
+        return Ok((out, Post::None, false));
+    }
+    if !queue::UNSTARTED.contains(&check.state.as_str()) {
+        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
+        out["withdrawn"] = json!(false);
+        return Ok((out, Post::None, false));
+    }
+    if check.has_others {
+        asked::mark_withdrawn(db, request)?;
+        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
+        out["withdrawn"] = json!(true);
+        return Ok((out, Post::None, true));
+    }
+    if !asked_holders && queue::first_holder(db, id)?.is_some() {
+        return err(
+            "busy",
+            "刚才别的请求也撤回了，需要再问一次拿着这条请求的插件",
+        );
+    }
+    asked::mark_withdrawn(db, request)?;
+    let (mut out, moved) = queue::commit_cancel(db, id)?;
+    out["withdrawn"] = json!(true);
+    let post = if moved {
+        Post::DeleteCandRefs(vec![id])
+    } else {
+        Post::None
+    };
+    Ok((out, post, true))
 }
 
 enum WriteOutcome {

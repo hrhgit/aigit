@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS queue_hook_answers(
 CREATE INDEX IF NOT EXISTS queue_hook_answers_by_id ON queue_hook_answers(by, id);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS asked(
-  request_id TEXT PRIMARY KEY, entry INTEGER NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL);
+  request_id TEXT PRIMARY KEY, entry INTEGER NOT NULL, version TEXT NOT NULL,
+  digest TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS asked_entry ON asked(entry);
 CREATE TABLE IF NOT EXISTS merges(
   rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,

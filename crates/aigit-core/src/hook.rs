@@ -38,6 +38,8 @@ pub enum InfraKind {
     Flood,
     /// Hook returned an invalid JSON `decision`/`paths` or non-zero exit with `allow`/`pending`.
     BadAnswer,
+    /// Hook explicitly reported an infrastructure failure (`{"decision":"deny","infra":true}`).
+    Infra,
 }
 
 impl InfraKind {
@@ -49,6 +51,7 @@ impl InfraKind {
             InfraKind::Timeout => "timeout",
             InfraKind::Flood => "flood",
             InfraKind::BadAnswer => "bad_answer",
+            InfraKind::Infra => "infra",
         }
     }
 }

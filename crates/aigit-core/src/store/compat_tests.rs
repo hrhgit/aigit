@@ -118,6 +118,22 @@ fn schema_indexes_are_used_by_hot_query_plans() {
          ORDER BY seq LIMIT 100",
     );
     assert!(events_plan.contains("events_change_kind"));
+    let asked_prefix_plan = plan(
+        "SELECT a.request_id, q.id FROM asked a JOIN queue q ON q.id=a.entry
+         WHERE a.request_id>='up/m1/' AND a.request_id<'up/m10' AND q.state IN ('queued','asking','waiting','landing')
+           AND a.withdrawn=0 AND a.version=q.version",
+    );
+    assert!(
+        asked_prefix_plan.contains("SEARCH a USING INDEX") && !asked_prefix_plan.contains("SCAN a"),
+        "{asked_prefix_plan}"
+    );
+    let asked_entry_plan = plan(
+        "SELECT 1 FROM asked WHERE entry=1 AND version='v1' AND withdrawn=0 AND request_id<>'r1'",
+    );
+    assert!(
+        asked_entry_plan.contains("asked_entry") && !asked_entry_plan.contains("SCAN asked"),
+        "{asked_entry_plan}"
+    );
 }
 
 #[test]

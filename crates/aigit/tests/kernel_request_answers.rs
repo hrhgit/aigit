@@ -222,3 +222,268 @@ fn unix_now() -> i64 {
         .unwrap()
         .as_secs() as i64
 }
+
+/// `op:"queue"` with `request_prefix` lists active `asked` rows matching the
+/// prefix (including merged requests) without scanning ended/withdrawn/replaced ones.
+#[test]
+fn queue_request_prefix_lists_active_asked_entries_including_merged() {
+    let lab = Lab::new("answers-queue-prefix");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    let w3 = lab.connect("w3");
+
+    lab.set_line(&w1, "f.txt", 2, "one");
+    let p1 = lab.quiet(&w1, &["publish"]);
+    let c1 = p1["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v1 = p1["published"].as_str().unwrap().to_string();
+    let e1 = lab.request(json!({
+        "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mA/1/land/v1"
+    }));
+    let id1 = e1.json["entry"].as_i64().unwrap();
+    let merged = lab.request(json!({
+        "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mB/5/land/v1"
+    }));
+    assert_eq!(merged.json["entry"], id1, "{}", merged.out);
+
+    // Ended entry (canceled) must not show up when all=false.
+    lab.set_line(&w2, "f.txt", 4, "two");
+    let p2 = lab.quiet(&w2, &["publish"]);
+    let c2 = p2["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v2 = p2["published"].as_str().unwrap().to_string();
+    let e2 = lab.request(json!({
+        "op": "enqueue", "change": c2, "version": v2, "request_id": "up/mA/2/land/v2"
+    }));
+    let id2 = e2.json["entry"].as_i64().unwrap();
+    lab.request(json!({"op": "cancel", "entry": id2, "if_request": "up/mA/2/land/v2"}));
+
+    // In-place replaced request must exclude the old request_id and show only the current one.
+    lab.set_line(&w3, "f.txt", 6, "three-a");
+    let p3a = lab.quiet(&w3, &["publish"]);
+    let c3 = p3a["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v3a = p3a["published"].as_str().unwrap().to_string();
+    lab.request(json!({
+        "op": "enqueue", "change": c3, "version": v3a, "request_id": "up/mA/3/land/v3a"
+    }));
+    lab.set_line(&w3, "f.txt", 6, "three-b");
+    let p3b = lab.quiet(&w3, &["publish"]);
+    let v3b = p3b["published"].as_str().unwrap().to_string();
+    let e3b = lab.request(json!({
+        "op": "enqueue", "change": c3, "version": v3b, "request_id": "up/mA/3/land/v3b"
+    }));
+    let id3 = e3b.json["entry"].as_i64().unwrap();
+
+    let qa = lab.request(json!({"op": "queue", "request_prefix": "up/mA/"}));
+    assert_eq!(qa.code, 0, "{}", qa.out);
+    let rids_a: Vec<&str> = qa.json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rids_a,
+        vec!["up/mA/1/land/v1", "up/mA/3/land/v3b"],
+        "{}",
+        qa.out
+    );
+    assert_eq!(qa.json["entries"][1]["entry"], id3);
+
+    // Merged machine B sees entry 1 under its own request_id.
+    let qb = lab.request(json!({"op": "queue", "request_prefix": "up/mB/"}));
+    assert_eq!(qb.code, 0, "{}", qb.out);
+    let entries_b = qb.json["entries"].as_array().unwrap();
+    assert_eq!(entries_b.len(), 1, "{}", qb.out);
+    assert_eq!(entries_b[0]["entry"], id1);
+    assert_eq!(entries_b[0]["request_id"], "up/mB/5/land/v1");
+
+    // Non-string request_prefix is rejected as usage.
+    let bad = lab.request(json!({"op": "queue", "request_prefix": 42}));
+    assert_ne!(bad.code, 0);
+    assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+}
+
+/// Shared-entry `cancel(if_request)`: withdrawing one requester leaves the entry
+/// in line when another requester still wants it; once all withdraw, the entry cancels.
+#[test]
+fn shared_entry_cancel_withdraws_one_requester_until_all_withdraw() {
+    let lab = Lab::new("answers-shared-cancel");
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "shared-1");
+    let p1 = lab.quiet(&w1, &["publish"]);
+    let c1 = p1["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v1 = p1["published"].as_str().unwrap().to_string();
+
+    // Case 1: A and B share entry 1; B withdraws -> entry stays and lands!
+    let ea = lab.request(json!({
+        "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mA/1/land/v1"
+    }));
+    let id1 = ea.json["entry"].as_i64().unwrap();
+    let eb = lab.request(json!({
+        "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mB/5/land/v1"
+    }));
+    assert_eq!(eb.json["entry"], id1);
+
+    let wb = lab.request(json!({
+        "op": "cancel", "entry": id1, "if_request": "up/mB/5/land/v1"
+    }));
+    assert_eq!(wb.code, 0, "{}", wb.out);
+    assert_eq!(wb.json["withdrawn"], true, "{}", wb.out);
+    assert_eq!(wb.json["state"], "queued", "{}", wb.out);
+    // Idempotent re-send of B's cancel.
+    let wb2 = lab.request(json!({
+        "op": "cancel", "entry": id1, "if_request": "up/mB/5/land/v1"
+    }));
+    assert_eq!(wb2.json["withdrawn"], true, "{}", wb2.out);
+    assert_eq!(wb2.json["state"], "queued", "{}", wb2.out);
+    // B's prefix query no longer lists it; A's still does; entry(request_id=B) shows withdrawn=true.
+    let qb = lab.request(json!({"op": "queue", "request_prefix": "up/mB/"}));
+    assert!(
+        qb.json["entries"].as_array().unwrap().is_empty(),
+        "{}",
+        qb.out
+    );
+    let eb_now = lab.request(json!({"op": "entry", "request_id": "up/mB/5/land/v1"}));
+    assert_eq!(eb_now.json["withdrawn"], true, "{}", eb_now.out);
+    let qa = lab.request(json!({"op": "queue", "request_prefix": "up/mA/"}));
+    assert_eq!(
+        qa.json["entries"].as_array().unwrap().len(),
+        1,
+        "{}",
+        qa.out
+    );
+    // Entry still lands cleanly!
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id1)["state"], "landed");
+
+    // Case 2: A and B share entry 2; B withdraws -> stays queued; then A withdraws -> canceled!
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 4, "shared-2");
+    let p2 = lab.quiet(&w2, &["publish"]);
+    let c2 = p2["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v2 = p2["published"].as_str().unwrap().to_string();
+    let e2a = lab.request(json!({
+        "op": "enqueue", "change": c2, "version": v2, "request_id": "up/mA/2/land/v2"
+    }));
+    let id2 = e2a.json["entry"].as_i64().unwrap();
+    lab.request(json!({
+        "op": "enqueue", "change": c2, "version": v2, "request_id": "up/mB/6/land/v2"
+    }));
+    let c_b = lab.request(json!({
+        "op": "cancel", "entry": id2, "if_request": "up/mB/6/land/v2"
+    }));
+    assert_eq!(c_b.json["withdrawn"], true, "{}", c_b.out);
+    assert_eq!(c_b.json["state"], "queued", "{}", c_b.out);
+    let c_a = lab.request(json!({
+        "op": "cancel", "entry": id2, "if_request": "up/mA/2/land/v2"
+    }));
+    assert_eq!(c_a.json["withdrawn"], true, "{}", c_a.out);
+    assert_eq!(c_a.json["state"], "canceled", "{}", c_a.out);
+
+    // Case 3: Anonymous creator (no request_id) + B merged -> B withdraws -> stays queued!
+    let w3 = lab.connect("w3");
+    lab.set_line(&w3, "f.txt", 6, "shared-3");
+    let p3 = lab.quiet(&w3, &["publish"]);
+    let c3 = p3["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v3 = p3["published"].as_str().unwrap().to_string();
+    let e3_anon = lab.request(json!({"op": "enqueue", "change": c3, "version": v3}));
+    let id3 = e3_anon.json["entry"].as_i64().unwrap();
+    lab.request(json!({
+        "op": "enqueue", "change": c3, "version": v3, "request_id": "up/mB/7/land/v3"
+    }));
+    let c_b3 = lab.request(json!({
+        "op": "cancel", "entry": id3, "if_request": "up/mB/7/land/v3"
+    }));
+    assert_eq!(c_b3.json["withdrawn"], true, "{}", c_b3.out);
+    assert_eq!(c_b3.json["state"], "queued", "{}", c_b3.out);
+
+    // Case 4: Entry is already landing -> cancel(if_request) does NOT mark withdrawn.
+    sql(
+        &lab,
+        &format!("UPDATE queue SET state='landing' WHERE id={id3}"),
+    );
+    let w4 = lab.connect("w4");
+    lab.set_line(&w4, "f.txt", 8, "landing-late");
+    let p4 = lab.quiet(&w4, &["publish"]);
+    let c4 = p4["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v4 = p4["published"].as_str().unwrap().to_string();
+    let e4 = lab.request(json!({
+        "op": "enqueue", "change": c4, "version": v4, "request_id": "up/mA/4/land/v4"
+    }));
+    let id4 = e4.json["entry"].as_i64().unwrap();
+    sql(
+        &lab,
+        &format!("UPDATE queue SET state='landing' WHERE id={id4}"),
+    );
+    let late = lab.request(json!({
+        "op": "cancel", "entry": id4, "if_request": "up/mA/4/land/v4"
+    }));
+    assert_eq!(late.json["state"], "landing", "{}", late.out);
+    assert_eq!(late.json["withdrawn"], false, "{}", late.out);
+}
+
+/// `entry_from_row` returns `who` for revert/rollback entries, and `op:"entry"`
+/// reconciles and reports `live` for landed entries (land, revert, rollback).
+#[test]
+fn entry_returns_who_for_revert_and_rollback_and_live_status() {
+    let lab = Lab::new("answers-who-live");
+    let base_main = lab.main();
+    let (_w, _c, e1) = queued(&lab, "w1", 2, "two");
+    let id1 = e1["entry"].as_i64().unwrap();
+    // While queued, live is null.
+    let q1 = lab.request(json!({"op": "entry", "entry": id1}));
+    assert!(q1.json["live"].is_null(), "{}", q1.out);
+
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    let landed1 = lab.request(json!({"op": "entry", "entry": id1}));
+    assert_eq!(landed1.json["state"], "landed", "{}", landed1.out);
+    assert_eq!(landed1.json["live"], true, "{}", landed1.out);
+    let landing_sha = lab.main();
+
+    // Revert with explicit `who` -> entry_from_row returns `who`.
+    let rev = lab.request(json!({
+        "op": "revert", "landing": landing_sha,
+        "who": {"name": "rev-bot", "email": "rev@example.com"},
+        "request_id": "up/mA/2/revert/x"
+    }));
+    assert_eq!(rev.code, 0, "{}", rev.out);
+    let rev_id = rev.json["entry"].as_i64().unwrap();
+    assert_eq!(rev.json["kind"], "revert", "{}", rev.out);
+    assert_eq!(rev.json["who"]["name"], "rev-bot", "{}", rev.out);
+    assert_eq!(rev.json["who"]["email"], "rev@example.com", "{}", rev.out);
+
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    let rev_done = lab.request(json!({"op": "entry", "request_id": "up/mA/2/revert/x"}));
+    assert_eq!(rev_done.json["state"], "landed", "{}", rev_done.out);
+    assert_eq!(rev_done.json["live"], true, "{}", rev_done.out);
+    assert_eq!(rev_done.json["who"]["name"], "rev-bot", "{}", rev_done.out);
+    // Original landing is no longer live after revert!
+    let landed1_after = lab.request(json!({"op": "entry", "entry": id1}));
+    assert_eq!(landed1_after.json["live"], false, "{}", landed1_after.out);
+
+    // Rollback with explicit `who` -> returns `who` and `live`; raw rewind makes `live: false`.
+    let (_w2, _c2, _e2) = queued(&lab, "w2", 4, "four");
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    let main_before_rb = lab.main();
+    let rb = lab.request(json!({
+        "op": "revert", "to": base_main, "upto": main_before_rb,
+        "who": {"name": "rb-bot", "email": "rb@example.com"},
+        "request_id": "up/mA/3/rollback/y"
+    }));
+    assert_eq!(rb.code, 0, "{}", rb.out);
+    let rb_id = rb.json["entry"].as_i64().unwrap();
+    assert_eq!(rb.json["kind"], "rollback", "{}", rb.out);
+    assert_eq!(rb.json["who"]["name"], "rb-bot", "{}", rb.out);
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    let rb_done = lab.request(json!({"op": "entry", "entry": rb_id}));
+    assert_eq!(rb_done.json["state"], "landed", "{}", rb_done.out);
+    assert_eq!(rb_done.json["live"], true, "{}", rb_done.out);
+    // Raw git rewind past rollback commit -> op:"entry" reconciles and reports live: false!
+    lab.git(
+        &lab.repo(),
+        &["update-ref", "refs/aigit/main", &main_before_rb],
+    );
+    let rb_rewound = lab.request(json!({"op": "entry", "entry": rb_id}));
+    assert_eq!(rb_rewound.json["live"], false, "{}", rb_rewound.out);
+    assert_eq!(rb_id, rb_done.json["entry"].as_i64().unwrap());
+    assert_eq!(rev_id, rev_done.json["entry"].as_i64().unwrap());
+}

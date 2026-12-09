@@ -201,6 +201,8 @@ const STEPS: &[Step] = &[
               WHERE name IS NULL
                 AND EXISTS (SELECT 1 FROM versions v WHERE v.commit_sha=landings.version);",
     },
+    // 2026-12-15: `asked.withdrawn` records per-request withdrawal on shared queue entries.
+    col("asked", "withdrawn", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {

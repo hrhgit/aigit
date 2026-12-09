@@ -303,3 +303,47 @@ fn pre_land_infra_failures_are_marked_distinct_from_normal_denies() {
     assert_eq!(e["detail"]["infra"], true, "{e}");
     assert_eq!(e["detail"]["kind"], "bad_config", "{e}");
 }
+
+#[test]
+fn pre_land_receives_kind_and_respects_plugin_reported_infra_deny() {
+    let lab = quiet_lab("pre-land-kind-infra");
+    let repo = lab.repo();
+    let dir = work(&lab, "a", 2);
+    let seen = lab.root.join("seen-kind.json");
+    lab.hook(&format!(
+        "cat > '{}'\necho '{{\"decision\":\"deny\",\"reason\":\"plugin infra boom\",\"infra\":true}}'",
+        seen.display()
+    ));
+    let id = lab.ok(&dir, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    lab.ok(&repo, &["queue", "run"]);
+    let input: Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+    assert_eq!(
+        input["kind"], "land",
+        "stage=land stdin must carry kind: {input}"
+    );
+    let entry = lab.entry(id);
+    assert_eq!(entry["state"], "rejected", "{entry}");
+    assert_eq!(entry["reason"], "hook", "{entry}");
+    assert_eq!(entry["detail"]["infra"], true, "{entry}");
+    assert_eq!(entry["detail"]["kind"], "infra", "{entry}");
+
+    // Also on stage: "cancel": plugin returning deny with infra:true produces cancel_refused + infra:true.
+    let _ = std::fs::remove_file(lab.data().join("hooks").join("pre-land"));
+    lab.plugin(
+        "holdinfra",
+        "#!/bin/sh\nin=$(cat)\ncase \"$in\" in\n  *'\"stage\":\"cancel\"'*)\n    echo '{\"decision\":\"deny\",\"reason\":\"cannot run aigit\",\"infra\":true}'\n    ;;\n  *)\n    echo '{\"decision\":\"pending\",\"reason\":\"remote\",\"ask_cancel\":true}'\n    ;;\nesac\n",
+    );
+    lab.name_plugin(ASK, "holdinfra");
+    lab.set_line(&dir, "f.txt", 3, "hold-me");
+    let id2 = lab.ok(&dir, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    lab.ok(&repo, &["queue", "run"]);
+    let cancel = lab.run(&repo, &["queue", "cancel", &id2.to_string()], &[], None);
+    assert_ne!(cancel.code, 0);
+    assert_eq!(cancel.json["error"], "cancel_refused", "{}", cancel.out);
+    assert_eq!(cancel.json["data"]["infra"], true, "{}", cancel.out);
+    assert_eq!(cancel.json["data"]["kind"], "infra", "{}", cancel.out);
+}

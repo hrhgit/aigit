@@ -24,6 +24,7 @@
 | `change` | 改动号、作者的名字、三段名字 `who`、标题、标签 |
 | `who` | 这次候选的三段名字（`name`、`email`、`machine`、`machine_id`、`agent`，见 `docs/core/names.md`）；落地时同 `change.who`，撤回时是发起撤回的一方 |
 | `entry` | 这次落地请求在队列里的号 |
+| `kind` | 请求种类：`land`、`revert` 或 `rollback` |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
 | `stage` | 落地前是 `land`，取消前是 `cancel` |
 | `tree` | 候选的树 |
@@ -39,6 +40,7 @@
 回答的 JSON 里还可以带：
 
 - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时按不放行。
+- `infra: true`（只对不放行 `deny` 有用）：表示插件自己遇到了环境或协议故障（不是内容审查拒绝），内核照环境故障记入 `detail.infra: true`、`detail.kind: "infra"` 与 `hook_infra` 中心级警报（`stage: "cancel"` 时带在 `cancel_refused` 的 `data` 里）。
 - `ask_cancel: true`（只对还要等有用）：这个请求拿到别处去了，取消或原位换版本之前要先问你，见下面。
 - `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。`aigit.landHere = false` 产生的等待记成 `by: "aigit.landHere"`（说明“本机设了不落地，要别处来落”），不带 `auto` 也不带 `ask_cancel`。
 
@@ -51,7 +53,7 @@
 - 被问的时候 aigit 拿着队列的锁在等你。这时运行等结果的 `aigit land`、`aigit revert`、`aigit queue wait` 会被直接拒绝（错误码 `nested`）；`aigit land --no-wait`、`aigit revert --no-wait` 可以。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
 - 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
-- **区分环境/协议故障和正常拒绝，并报中心级警报。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限或 JSON 回答不符合协议导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或 `{"decision":"deny"}`）不带 `infra`。每个仍在配置里的 `pre-land` 程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `overdue::alarms` 和 `aigit status`（写明程序名、故障种类、首次故障时间 `first_seen`）；同一个程序下次正常回答（放行、正常不放行、还要等都算）或移出配置后警报立即撤掉。
+- **区分环境/协议故障和正常拒绝，并报中心级警报。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限、JSON 回答不符合协议，或插件在 `deny` 回答里显式带 `"infra": true` 导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer`、`infra` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或不带 `infra` 的 `{"decision":"deny"}`）不带 `infra`。每个仍在配置里的 `pre-land` 程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `overdue::alarms` 和 `aigit status`（写明程序名、故障种类、首次故障时间 `first_seen`）；同一个程序下次正常回答（放行、正常不放行、还要等都算）或移出配置后警报立即撤掉。
 
 ## 拿着请求的规则与取消/换版询问
 
