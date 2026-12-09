@@ -396,7 +396,7 @@ fn mail_show_ls_distinguishes_dismissed_failures_and_at_supports_stdin_and_error
     common::write_exec(
         &w.root.join("bin/aigit-echoin"),
         &format!(
-            "#!/bin/sh\nbody=$(cat)\nprintf '%s|%s\\n' \"$*\" \"$(printf '%s' \"$body\" | tr '\\n' ',')\" >> '{}'\necho '{{\"ok\":true}}'\n",
+            "#!/bin/sh\n{{ printf '%s|' \"$*\"; tr '\\n' ','; printf '\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
             stdin_log.display()
         ),
     );
