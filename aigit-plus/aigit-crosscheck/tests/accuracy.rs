@@ -472,7 +472,7 @@ fn deleting_private_skipped_in_spread_does_not_hit_readfs_child_outcome_skipped(
     let readfs2 = lab.connect("readfs2");
     let sub_user = lab.connect("sub-user");
 
-    let readfs_src = "enum ChildOutcome {\n    Skipped(i32),\n    Ran(i32),\n}\nfn exec(sig: Option<i32>) -> ChildOutcome {\n    if let Some(s) = sig { return ChildOutcome::Skipped(s); }\n    ChildOutcome::Ran(0)\n}\nfn code(o: ChildOutcome) -> i32 {\n    match o {\n        ChildOutcome::Skipped(sig) => 128 + sig,\n        ChildOutcome::Ran(c) => c,\n    }\n}\n";
+    let readfs_src = "enum ChildOutcome {\n    Skipped(i32),\n    Ran(i32),\n}\nfn exec(sig: Option<i32>) -> ChildOutcome {\n    use ChildOutcome::Skipped;\n    if let Some(s) = sig { return ChildOutcome::Skipped(s); }\n    let _ = Skipped(0);\n    ChildOutcome::Ran(0)\n}\nfn code(o: ChildOutcome) -> i32 {\n    match o {\n        ChildOutcome::Skipped(sig) => 128 + sig,\n        ChildOutcome::Ran(c) => c,\n    }\n}\n";
 
     let c_spread = write_and_publish(
         &lab,
@@ -517,7 +517,8 @@ fn deleting_private_skipped_in_spread_does_not_hit_readfs_child_outcome_skipped(
         "同模块子模块 spread/sub.rs 使用 Carry::Skipped 仍应命中：{hits1:?}"
     );
 
-    // 2. readfs 先落地（main_uses 方向）：spread 删私有 Skipped 仍不应被主干里 readfs 的 ChildOutcome::Skipped 误报。
+    // 2. readfs 先落地（main_uses 方向）：spread 删私有 Skipped 仍不应被主干里 readfs 的 ChildOutcome::Skipped 误报；
+    //    spread 跟上主干后树里虽出现 readfs 的 ChildOutcome::Skipped，也不遮蔽对同模块 sub_user 的命中。
     lab.land(&readfs);
     lab.check();
     let hits2 = lab.active();
@@ -526,6 +527,21 @@ fn deleting_private_skipped_in_spread_does_not_hit_readfs_child_outcome_skipped(
             .iter()
             .any(|h| h["change"] == c_spread.as_str() && h["key"] == "Skipped"),
         "readfs 先落地后，spread 删私有 Skipped 不应命中主干的 ChildOutcome::Skipped：{hits2:?}"
+    );
+    lab.aigit(&spread, &["sync"]);
+    lab.check();
+    let hits2b = lab.active();
+    assert!(
+        !hits2b
+            .iter()
+            .any(|h| h["change"] == c_spread.as_str() && h["key"] == "Skipped"),
+        "spread sync 后仍不应被 readfs 的 ChildOutcome::Skipped 误报：{hits2b:?}"
+    );
+    assert!(
+        hits2b
+            .iter()
+            .any(|h| h["key"] == "Skipped" && h["change"] == c_sub.as_str()),
+        "readfs 里的私有 ChildOutcome::Skipped 不应遮蔽 spread 删 Carry::Skipped 对 sub_user 的命中：{hits2b:?}"
     );
 
     // 3. spread 落地后（主干删名方向）：在途的 readfs2 仍不应被误报，而 sub_user 仍命中且 other_landed=true。
