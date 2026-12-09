@@ -13,6 +13,7 @@ pub mod out;
 pub mod platform;
 pub mod tell;
 pub mod testing;
+pub mod version;
 
 use serde_json::{Value, json};
 use std::fmt::Display;

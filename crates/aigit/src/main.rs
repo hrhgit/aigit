@@ -10,6 +10,7 @@ mod queue_text;
 mod request_cmd;
 mod revert;
 mod text;
+mod version;
 mod wait;
 mod workdir;
 
@@ -157,6 +158,7 @@ fn finish_after_command(
 }
 
 fn main() {
+    version::handle();
     let cli = parse_cli();
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
     // A stream says its answers itself, a line each.
