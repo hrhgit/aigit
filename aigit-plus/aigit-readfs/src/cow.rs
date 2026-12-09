@@ -95,6 +95,30 @@ pub fn stop_mount(layer: &Path) -> Result<Option<u32>> {
     ))
 }
 
+/// 等 `layer` 释放层锁并从 `mountpoint` 卸掉；超时返回 `false`。
+pub fn wait_unmounted(
+    layer: &Path,
+    mountpoint: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<bool> {
+    let lock_path = layer.join("lock");
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(lock) = crate::slots::try_lock(&lock_path)? {
+            drop(lock);
+            let still_mounted = match mountpoint {
+                Some(mp) => crate::imp::is_mounted(mp).unwrap_or(false),
+                None => false,
+            };
+            if !still_mounted {
+                return Ok(true);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(false)
+}
+
 /// 上层比下层改了什么。路径相对根、用 `/` 分隔。
 ///
 /// 三组互不相交：`changed` 是上层现存的文件和符号链接，`deleted` 是确实不再存在的路径，

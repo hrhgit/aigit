@@ -34,7 +34,7 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
-pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap};
+pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap, wait_unmounted};
 pub use layers::Swapped;
 pub use record::{Kind, Record};
 

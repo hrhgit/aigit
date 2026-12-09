@@ -1,6 +1,6 @@
 //! `aigit-readfs cow`：写时复制的几条命令。
 
-use crate::{cli_follow, cli_run::run, emit, fail};
+use crate::{cli_connect, cli_follow, cli_run::run, emit, fail};
 use aigit_readfs::{Error, Mount, signal};
 use clap::Subcommand;
 use serde_json::json;
@@ -30,18 +30,54 @@ pub enum CowCmd {
     },
     /// 叠上层挂出来，一直挂着：先打一行 JSON（挂载点），收到 SIGINT/SIGTERM/SIGHUP 再卸载
     Mount {
+        /// 工作目录路径（省略 --layer 时按它找已建好的层目录）
+        #[arg(value_name = "路径")]
+        path: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         lower: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
-        layer: PathBuf,
+        layer: Option<PathBuf>,
         /// 挂到这个空目录（没有就建，记在层目录里，不依赖 `$TMPDIR`）
         #[arg(long, value_name = "目录")]
         mountpoint: Option<PathBuf>,
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
+    },
+    /// 一条命令建好并挂好一个能用的写时复制工作目录（类似 aigit connect）
+    Connect {
+        /// 新建的工作目录路径（同时也是挂载点）
+        #[arg(value_name = "路径")]
+        path: PathBuf,
+        /// 分支名 `aigit/<名字>`（默认用目录名）
+        #[arg(long, value_name = "名字")]
+        name: Option<String>,
+        /// 下层库（默认读 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
+        #[arg(long, value_name = "目录")]
+        store: Option<PathBuf>,
+        /// 层目录（默认放在工作树自己的 git 目录里）
+        #[arg(long, value_name = "目录")]
+        layer: Option<PathBuf>,
+        /// 从哪个提交开始（默认中心当前主干）
+        #[arg(long, value_name = "提交")]
+        commit: Option<String>,
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
+    },
+    /// 停下并卸载后台挂着的写时复制目录
+    Unmount {
+        /// 工作目录路径（不给 --layer 时按它或当前目录找）
+        #[arg(value_name = "路径")]
+        path: Option<PathBuf>,
+        #[arg(long, value_name = "目录")]
+        layer: Option<PathBuf>,
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
     },
     /// 层里一共改了什么：上层里有的文件、删掉的路径（挂着的时候也能看）
     Status {
+        /// 层目录（不给时从当前写时复制工作目录查）
         #[arg(long, value_name = "目录")]
-        layer: PathBuf,
+        layer: Option<PathBuf>,
     },
     /// 在下层库里建一个提交的下层（给了 --from 就从那一份硬链接没变的文件）
     Lower {
@@ -130,13 +166,45 @@ pub fn main(cmd: CowCmd) -> i32 {
             &command,
         ),
         CowCmd::Mount {
+            path,
             lower,
             layer,
             mountpoint,
-        } => match lower_of(lower, &layer) {
-            Ok(lower) => mount(&lower, &layer, mountpoint.as_deref()),
-            Err(e) => fail(&e, None),
-        },
+            repo,
+        } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            let resolved = match (layer, path.as_deref()) {
+                (Some(layer), _) => Ok(layer),
+                (None, Some(path)) => cli_connect::resolve_layer(&repo, Some(path), None),
+                (None, None) => Err(Error::new("usage", "需要给 --layer 或工作目录路径")),
+            };
+            match resolved.and_then(|l| Ok((lower_of(lower, &l)?, l))) {
+                Ok((lower, layer)) => mount(&lower, &layer, mountpoint.as_deref()),
+                Err(e) => fail(&e, None),
+            }
+        }
+        CowCmd::Connect {
+            path,
+            name,
+            store,
+            layer,
+            commit,
+            repo,
+        } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            cli_connect::connect(&cli_connect::Connect {
+                repo: &repo,
+                path: &path,
+                name: name.as_deref(),
+                store: store.as_deref(),
+                layer: layer.as_deref(),
+                commit: commit.as_deref(),
+            })
+        }
+        CowCmd::Unmount { path, layer, repo } => {
+            let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+            cli_connect::unmount(&repo, path.as_deref(), layer.as_deref())
+        }
         CowCmd::Lower {
             store,
             commit,
@@ -171,32 +239,38 @@ pub fn main(cmd: CowCmd) -> i32 {
                 mountpoint: mountpoint.as_deref(),
             })
         }
-        CowCmd::Status { layer } => match aigit_readfs::changes(&layer) {
-            Ok(changes) => {
-                let mountpoint = aigit_readfs::read_mountpoint(&layer)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.display().to_string());
-                let lower = aigit_readfs::read_lower(&layer)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.display().to_string());
-                let mut res = json!({
-                    "ok": true,
-                    "layer": layer.display().to_string(),
-                    "mountpoint": mountpoint,
-                    "lower": lower,
-                });
-                if let (Some(map), serde_json::Value::Object(c)) =
-                    (res.as_object_mut(), json!(changes))
-                {
-                    map.extend(c);
+        CowCmd::Status { layer } => {
+            let resolved = match layer {
+                Some(layer) => Ok(layer),
+                None => cli_connect::resolve_layer(Path::new("."), None, None),
+            };
+            match resolved.and_then(|layer| Ok((aigit_readfs::changes(&layer)?, layer))) {
+                Ok((changes, layer)) => {
+                    let mountpoint = aigit_readfs::read_mountpoint(&layer)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.display().to_string());
+                    let lower = aigit_readfs::read_lower(&layer)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.display().to_string());
+                    let mut res = json!({
+                        "ok": true,
+                        "layer": layer.display().to_string(),
+                        "mountpoint": mountpoint,
+                        "lower": lower,
+                    });
+                    if let (Some(map), serde_json::Value::Object(c)) =
+                        (res.as_object_mut(), json!(changes))
+                    {
+                        map.extend(c);
+                    }
+                    aigit_plugin_kit::out::line(res);
+                    0
                 }
-                aigit_plugin_kit::out::line(res);
-                0
+                Err(e) => fail(&e, None),
             }
-            Err(e) => fail(&e, None),
-        },
+        }
     }
 }
 

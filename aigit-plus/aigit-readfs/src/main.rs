@@ -4,6 +4,7 @@
 //! 是 126（找不到是 127）；别的（卸不掉、写不了 `--out`）是 124。命令自己也可能用这几个
 //! 数，要分清就看 JSON 的 `ok`。
 
+mod cli_connect;
 mod cli_cow;
 mod cli_follow;
 mod cli_run;

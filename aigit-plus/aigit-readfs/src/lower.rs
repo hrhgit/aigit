@@ -40,6 +40,45 @@ pub fn resolve(repo: &Path, commit: &str) -> Result<String> {
     Ok(git_ok(repo, &["rev-parse", "--verify", "--quiet", &rev])?.text())
 }
 
+/// 提交号（40 位 SHA-1 或 64 位 SHA-256 小写十六进制）。
+pub fn is_commit_hex(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 在下层库 `store` 里挑一份现成的提交给 `--from` 硬链接用：优先 `commit` 的父提交，
+/// 否则挑库里最近修改过、且在这个仓库里找得到的一份。
+pub fn pick_from(repo: &Path, store: &Path, commit: &str) -> Option<String> {
+    let parent = format!("{commit}^");
+    if let Ok(p) = resolve(repo, &parent)
+        && p != commit
+        && path_in(store, &p).is_dir()
+    {
+        return Some(p);
+    }
+    let entries = std::fs::read_dir(store).ok()?;
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_commit_hex(name) || name == commit {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+            best = Some((mtime, name.to_string()));
+        }
+    }
+    let (_, candidate) = best?;
+    resolve(repo, &candidate).ok()
+}
+
 /// 库 `store` 里提交 `commit` 的那一份在哪（不管建没建）。
 pub fn path_in(store: &Path, commit: &str) -> PathBuf {
     store.join(commit)
