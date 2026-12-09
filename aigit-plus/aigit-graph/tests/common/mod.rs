@@ -1,17 +1,15 @@
 //! 用真实的 `aigit` 和 `aigit-graph` 在临时仓库里跑场景测试。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use aigit_graph::Repo;
+pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo, expensive};
 use serde_json::Value;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
 pub const GRAPH_BIN: &str = env!("CARGO_BIN_EXE_aigit-graph");
-pub const MAIN: &str = "refs/aigit/main";
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// 和 `aigit-graph` 在同一输出目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
@@ -19,7 +17,15 @@ pub fn aigit_bin() -> &'static Path {
 }
 
 pub struct Lab {
-    pub root: PathBuf,
+    inner: TestRepo,
+}
+
+impl Deref for Lab {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Lab {
@@ -60,105 +66,32 @@ impl Lab {
         lab.write(&repo, "README.md", "# demo repo\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit(&repo, &["init"]);
+        lab.init_aigit();
         lab
     }
 
     /// 创建一个只跑了 `git init`、尚未提交的空临时仓库（供自定义测试或大规模压测用）。
     pub fn bare_repo(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("aigit-graph-it-{}-{n}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(
-            root.join("gitconfig"),
-            "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
-        let dst = root
-            .join("bin")
-            .join(format!("aigit-graph{}", std::env::consts::EXE_SUFFIX));
-        if fs::hard_link(GRAPH_BIN, &dst).is_err() {
-            fs::copy(GRAPH_BIN, &dst).unwrap();
-        }
-        let lab = Self { root };
-        let repo = lab.repo();
-        fs::create_dir_all(&repo).unwrap();
-        lab.git(&repo, &["init", "-q", "-b", "main"]);
-        lab
+        let inner = TestRepo::new("aigit-graph-it", name, GRAPH_BIN);
+        inner.link_bin(GRAPH_BIN, "aigit-graph");
+        Self { inner }
     }
 
     pub fn repo(&self) -> PathBuf {
-        self.root.join("repo")
+        self.inner.repo.clone()
     }
 
     /// 在进程里建图用的仓库：数据目录明确给成这个临时仓库的，不受外面 `AIGIT_DIR` 影响。
     pub fn graph_repo(&self) -> Repo {
-        Repo::open(&self.repo(), &self.repo().join(".git/aigit")).expect("open graph repo")
+        Repo::open(&self.repo(), &self.data_dir()).expect("open graph repo")
     }
 
     pub fn cache_dir(&self) -> PathBuf {
-        self.repo().join(".git/aigit/graph")
+        self.data_dir().join("graph")
     }
 
     pub fn cmd(&self, program: &Path, dir: &Path) -> Command {
-        let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null());
-        let mut path = vec![self.root.join("bin")];
-        let keep = |dir: &Path| {
-            !["aigit", "aigit-graph"].iter().any(|name| {
-                dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        };
-        path.extend(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .filter(|d| keep(d)),
-        );
-        c.env("PATH", std::env::join_paths(path).unwrap());
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
-        c
-    }
-
-    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.cmd(Path::new("git"), dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
-    }
-
-    pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
-        let out = self
-            .cmd(aigit_bin(), dir)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            out.status.success(),
-            "aigit {args:?}: {text} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_str(text.trim()).unwrap_or(Value::Null)
+        self.inner.command(program, dir)
     }
 
     /// 经 `aigit graph <args>` 调用外部插件命令（要求成功并返回 JSON）。
@@ -180,22 +113,6 @@ impl Lab {
         self.cmd(aigit_bin(), dir).args(&full).output().unwrap()
     }
 
-    pub fn connect(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        self.aigit(&self.repo(), &["connect", path.to_str().unwrap()]);
-        path
-    }
-
-    pub fn write(&self, dir: &Path, file: &str, content: &str) {
-        self.write_bytes(dir, file, content.as_bytes());
-    }
-
-    pub fn write_bytes(&self, dir: &Path, file: &str, content: &[u8]) {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     /// 发布工作目录当前版本，返回 `(change_id, version_commit)`。
     pub fn publish(&self, dir: &Path) -> (String, String) {
         self.aigit(dir, &["publish"]);
@@ -210,7 +127,7 @@ impl Lab {
     pub fn land(&self, dir: &Path) -> String {
         let r = self.aigit(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
-        self.git(&self.repo(), &["rev-parse", MAIN])
+        self.main_commit()
     }
 
     /// 递归列出缓存目录下所有文件。
@@ -234,38 +151,4 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
-            return;
-        }
-        let data = self.repo().join(".git/aigit");
-        let free =
-            |name: &str| fs::File::open(data.join(name)).map_or(true, |f| f.try_lock().is_ok());
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut quiet = 0;
-        while quiet < 2 && Instant::now() < until {
-            let locks = [
-                "runner.lock",
-                "queue.lock",
-                "branch.lock",
-                "spread.lock",
-                "event.lock",
-            ];
-            let all = locks.iter().all(|name| free(name));
-            quiet = if all { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-/// 是否开启全量/重度测试（`AIGIT_TEST_LONG=1`）。
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no"
-    })
 }
