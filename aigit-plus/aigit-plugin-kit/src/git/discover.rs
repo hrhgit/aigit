@@ -7,6 +7,7 @@
 
 use super::{command, output};
 use crate::{Result, err, platform};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -54,14 +55,20 @@ fn has_discovery_env() -> bool {
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
-/// 构造在 `dirs` 上运行 `git` 的命令：清掉环境里指向别处的定位变量，显式传 `--git-dir`
-/// 与（若有工作目录）`--work-tree`。
+fn flag_path(flag: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(flag);
+    arg.push(path);
+    arg
+}
+
+/// 构造在 `dirs` 上运行 `git` 的命令：清掉环境里指向别处的定位变量，显式传 `--git-dir=<路径>`
+/// 与（若有工作目录）`--work-tree=<路径>`。
 pub fn command_for(dirs: &RepoDirs) -> Command {
     let cwd = dirs.worktree.as_deref().unwrap_or(&dirs.git_dir);
     let mut cmd = command(cwd);
-    cmd.arg("--git-dir").arg(&dirs.git_dir);
+    cmd.arg(flag_path("--git-dir=", &dirs.git_dir));
     if let Some(wt) = &dirs.worktree {
-        cmd.arg("--work-tree").arg(wt);
+        cmd.arg(flag_path("--work-tree=", wt));
     }
     // 若调用方通过 `GIT_DIR` + `GIT_COMMON_DIR` 拼接了无 `commondir` 文件的布局，保留公共目录提示。
     if dirs.common_dir != dirs.git_dir && !dirs.git_dir.join("commondir").is_file() {
@@ -70,13 +77,13 @@ pub fn command_for(dirs: &RepoDirs) -> Command {
     cmd
 }
 
-/// 构造只带 `--git-dir`（及可选 `--work-tree`）的 `git` 命令。
+/// 构造只带 `--git-dir=<路径>`（及可选 `--work-tree=<路径>`）的 `git` 命令。
 pub fn command_at(worktree: Option<&Path>, git_dir: &Path) -> Command {
     let cwd = worktree.unwrap_or(git_dir);
     let mut cmd = command(cwd);
-    cmd.arg("--git-dir").arg(git_dir);
+    cmd.arg(flag_path("--git-dir=", git_dir));
     if let Some(wt) = worktree {
-        cmd.arg("--work-tree").arg(wt);
+        cmd.arg(flag_path("--work-tree=", wt));
     }
     cmd
 }
