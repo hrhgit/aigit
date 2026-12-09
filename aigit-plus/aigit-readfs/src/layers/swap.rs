@@ -13,46 +13,23 @@
 use super::copy_up::WritableDirGuard;
 use super::swap_plan::{Swapped, build_plan, dir_mode_matches_lower, precheck_upper_copies};
 use super::{Cow, LOWER, Layers, LowerSlot, SWAP_PENDING, lower_lock_io_error};
-use crate::imp;
 use crate::whiteouts::Whiteouts;
+use crate::{imp, linefile, testhook};
 use aigit_plugin_kit::fsutil;
 use std::collections::{BTreeSet, HashSet};
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 const RESTORE_MANIFEST: &str = "restore";
 
-/// 把一个路径原子写进记录文件（如 `lower`、`mountpoint`、`control`），同时落盘文件和父目录（M9/M20）。
+/// 把一个路径原子写进记录文件（如 `lower`），同时落盘文件和父目录（M9/M20）。
 pub(crate) fn write_record(record: &Path, path: &Path) -> Result<()> {
-    let mut bytes = imp::path_bytes(path);
-    bytes.push(b'\n');
-    fsutil::write_private_atomic(record, &bytes, true, true)
-}
-
-fn write_record_temp(record: &Path, path: &Path) -> Result<PathBuf> {
-    let mut bytes = imp::path_bytes(path);
-    bytes.push(b'\n');
-    let tmp = fsutil::temp_path(record);
-    let mut f = aigit_plugin_kit::platform::create_private_file(&tmp)?;
-    let res = f.write_all(&bytes).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(tmp)
+    linefile::write_path_file(record, path)
 }
 
 /// 读一个由 [`write_record`] 写下的路径记录文件；不存在或为空时是 `None`。
 pub(crate) fn read_path_file(path: &Path) -> Result<Option<PathBuf>> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-            Ok((!line.is_empty()).then(|| imp::path_from_bytes(line)))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+    linefile::read_path_file(path)
 }
 
 /// 层目录记着的下层；若上次换下层在提交点后崩溃留有 `swap.pending`，优先返回目标新下层（S9）。
@@ -69,50 +46,19 @@ struct PendingSwap {
     unwhited: Vec<PathBuf>,
 }
 
-fn escape_line(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend(b"\\\\"),
-            b'\n' => out.extend(b"\\n"),
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
-fn unescape_line(line: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(line.len());
-    let mut it = line.iter();
-    while let Some(&b) = it.next() {
-        match (b, it.as_slice().first()) {
-            (b'\\', Some(b'n')) => {
-                out.push(b'\n');
-                it.next();
-            }
-            (b'\\', Some(b'\\')) => {
-                out.push(b'\\');
-                it.next();
-            }
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
 fn write_pending(layer: &Path, new_lower: &Path, plan: &Swapped) -> Result<()> {
     let mut buf = Vec::new();
     buf.extend(b"L ");
-    buf.extend(escape_line(&imp::path_bytes(new_lower)));
+    buf.extend(linefile::escape(&imp::path_bytes(new_lower)));
     buf.push(b'\n');
     for rel in &plan.dropped {
         buf.extend(b"D ");
-        buf.extend(escape_line(&imp::path_bytes(rel)));
+        buf.extend(linefile::escape(&imp::path_bytes(rel)));
         buf.push(b'\n');
     }
     for rel in &plan.unwhited {
         buf.extend(b"U ");
-        buf.extend(escape_line(&imp::path_bytes(rel)));
+        buf.extend(linefile::escape(&imp::path_bytes(rel)));
         buf.push(b'\n');
     }
     fsutil::write_private_atomic(&layer.join(SWAP_PENDING), &buf, true, true)
@@ -129,11 +75,11 @@ fn read_pending(layer: &Path) -> Result<Option<PendingSwap>> {
     let mut unwhited = Vec::new();
     for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         if let Some(rest) = line.strip_prefix(b"L ") {
-            lower = Some(imp::path_from_bytes(&unescape_line(rest)));
+            lower = Some(imp::path_from_bytes(&linefile::unescape(rest)));
         } else if let Some(rest) = line.strip_prefix(b"D ") {
-            dropped.push(imp::path_from_bytes(&unescape_line(rest)));
+            dropped.push(imp::path_from_bytes(&linefile::unescape(rest)));
         } else if let Some(rest) = line.strip_prefix(b"U ") {
-            unwhited.push(imp::path_from_bytes(&unescape_line(rest)));
+            unwhited.push(imp::path_from_bytes(&linefile::unescape(rest)));
         }
     }
     Ok(lower.map(|lower| PendingSwap {
@@ -147,10 +93,10 @@ fn write_restore_manifest(work: &Path, dropped: &[PathBuf]) -> Result<()> {
     let mut buf = Vec::new();
     for (idx, rel) in dropped.iter().enumerate() {
         buf.extend(format!("{idx}\t").as_bytes());
-        buf.extend(escape_line(&imp::path_bytes(rel)));
+        buf.extend(linefile::escape(&imp::path_bytes(rel)));
         buf.push(b'\n');
     }
-    fsutil::write_private_atomic(&work.join(RESTORE_MANIFEST), &buf, true, false)
+    fsutil::write_private_atomic(&work.join(RESTORE_MANIFEST), &buf, true, true)
 }
 
 fn replay_restore_manifest(upper: &Path, work: &Path) -> Result<()> {
@@ -171,7 +117,7 @@ fn replay_restore_manifest(upper: &Path, work: &Path) -> Result<()> {
         if std::fs::symlink_metadata(&stage).is_err() {
             continue;
         }
-        let rel = imp::path_from_bytes(&unescape_line(&line[tab + 1..]));
+        let rel = imp::path_from_bytes(&linefile::unescape(&line[tab + 1..]));
         let dst = upper.join(&rel);
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -356,7 +302,7 @@ fn commit_swap_disk(
         return write_record(&cow.record, new);
     }
     let layer_dir = cow.record.parent().unwrap_or_else(|| Path::new("."));
-    let lower_tmp = write_record_temp(&cow.record, new)?;
+    let lower_tmp = linefile::write_path_file_temp(&cow.record, new)?;
     let unwhited_refs: Vec<&Path> = plan.unwhited.iter().map(PathBuf::as_path).collect();
     let wo_prepared = match cow.whiteouts.prepare_remove_many(&unwhited_refs) {
         Ok(p) => p,
@@ -396,7 +342,7 @@ fn commit_swap_disk(
         return Err(e);
     }
 
-    crate::pause::test_pause("swap_after_commit");
+    testhook::pause("swap_after_commit");
 
     // 提交点之后全部幂等生效：任一行中断重挂均由 `recover_on_load` 前滚补齐。
     fsutil::rename_with_retry(&lower_tmp, &cow.record)?;

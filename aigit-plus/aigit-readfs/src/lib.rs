@@ -7,6 +7,8 @@
 //! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 用的时候明确报 `unsupported`（不静默）。
 
+#[allow(dead_code)]
+pub(crate) mod compat;
 #[doc(hidden)]
 pub mod config;
 mod cow;
@@ -14,13 +16,17 @@ mod cow;
 pub mod identity;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod layers;
+mod linefile;
 pub mod lower;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
-mod pause;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod record;
 mod slots;
+#[doc(hidden)]
+pub mod testhook;
+#[allow(dead_code)]
+pub(crate) mod timeouts;
 mod whiteouts;
 
 #[cfg(target_os = "linux")]

@@ -8,7 +8,7 @@
 //! 落盘再更新内存集合，写失败不产生内存/磁盘分叉。挂上时整理重写并落盘。未以换行结尾的
 //! 残缺尾行在读取时丢弃。
 
-use crate::imp;
+use crate::{imp, linefile};
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -135,7 +135,7 @@ impl Whiteouts {
         }
         let mut buf = Vec::new();
         for &rel in &fresh {
-            buf.extend(escape(&imp::path_bytes(rel)));
+            buf.extend(linefile::escape(&imp::path_bytes(rel)));
             buf.push(b'\n');
         }
         let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
@@ -154,23 +154,14 @@ impl Whiteouts {
 fn encode_set(set: &BTreeSet<PathBuf>) -> Vec<u8> {
     let mut text = Vec::new();
     for p in set {
-        text.extend(escape(&imp::path_bytes(p)));
+        text.extend(linefile::escape(&imp::path_bytes(p)));
         text.push(b'\n');
     }
     text
 }
 
 fn write_temp(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<PathBuf> {
-    let text = encode_set(set);
-    let tmp = aigit_plugin_kit::fsutil::temp_path(path);
-    let mut f = aigit_plugin_kit::platform::create_private_file(&tmp)?;
-    let res = f.write_all(&text).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(tmp)
+    linefile::write_temp_synced(path, &encode_set(set))
 }
 
 /// 把 `set` 原子写成 `path`（先写临时文件、落盘、改名、落盘目录），返回往后追加用的句柄。
@@ -189,7 +180,7 @@ fn parse_into(set: &mut BTreeSet<PathBuf>, bytes: &[u8]) {
         .split(|&b| b == b'\n')
         .filter(|l| !l.is_empty())
     {
-        add_to(set, imp::path_from_bytes(&unescape(line)));
+        add_to(set, imp::path_from_bytes(&linefile::unescape(line)));
     }
 }
 
@@ -208,48 +199,9 @@ fn add_to(set: &mut BTreeSet<PathBuf>, rel: PathBuf) {
     set.insert(rel);
 }
 
-/// 一行一个路径：`\` 写成 `\\`，换行写成 `\n`。
-fn escape(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend(b"\\\\"),
-            b'\n' => out.extend(b"\\n"),
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
-fn unescape(line: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(line.len());
-    let mut it = line.iter();
-    while let Some(&b) = it.next() {
-        match (b, it.as_slice().first()) {
-            (b'\\', Some(b'n')) => {
-                out.push(b'\n');
-                it.next();
-            }
-            (b'\\', Some(b'\\')) => {
-                out.push(b'\\');
-                it.next();
-            }
-            _ => out.push(b),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes_round_trip() {
-        let raw = b"a\\b\nc\\n".to_vec();
-        assert_eq!(unescape(&escape(&raw)), raw);
-        assert!(!escape(&raw).contains(&b'\n'));
-    }
 
     #[test]
     fn parent_covers_children_and_replaces_them() {

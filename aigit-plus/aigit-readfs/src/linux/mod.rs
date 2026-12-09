@@ -1,14 +1,15 @@
 //! Linux：用 FUSE 把目录照穿着挂出来。aigit-readfs 里所有只有 Linux 才有的代码都在这个目录里：
-//! 这里管挂载、卸载、安全私有目录校验；`mountinfo.rs` 读挂载表与带超时探活；
-//! `holders.rs` 查占用进程；`signal.rs` 管信号；`control.rs` 管控制套接字；
-//! `fs.rs` 和 `ops.rs` 是照穿与写时复制文件系统。
+//! 这里管挂载、卸载、基础平台原语；`security.rs` 统一校验私有目录与套接字；
+//! `mountinfo.rs` 读挂载表快照与复用线程探活；`holders.rs` 按 `st_dev` 查占用进程；
+//! `signal.rs` 管信号；`control.rs` 管控制套接字；`fs.rs` 和 `ops.rs` 是照穿与写时复制文件系统。
 
 mod control;
 mod control_client;
 mod fs;
-mod holders;
+pub(crate) mod holders;
 mod mountinfo;
 mod ops;
+mod security;
 mod signal;
 #[cfg(test)]
 mod tests;
@@ -16,10 +17,12 @@ mod tests;
 pub use control_client::{
     cleanup_dead_socket_file, cleanup_dead_sockets, request as control_request,
 };
+#[allow(unused_imports)]
 pub use mountinfo::{
-    ReadfsMount, find_readfs_mount, is_dead_readfs_mount, is_enotconn_timeout, is_mounted,
-    read_readfs_mounts,
+    MountTable, ReadfsMount, find_readfs_mount, is_dead_readfs_mount, is_enotconn_timeout,
+    is_mounted, read_readfs_mounts,
 };
+pub use security::create_private_dir;
 pub use signal::{
     SIGKILL, block_stop_signals, pgrp_alive, prepare_child, prepare_detached, send_signal,
     stdin_is_tty, try_take_stop_signal, wait_stop_signal,
@@ -31,10 +34,10 @@ use crate::record::Recorder;
 use crate::{Error, Result};
 use fs::Fs;
 use fuser::{BackgroundSession, Config, MountOption};
-use std::ffi::CString;
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -74,141 +77,35 @@ pub fn check() -> Result<()> {
     Ok(())
 }
 
-/// 建一个只有当前用户能进的目录（0700），照 OpenSSH / tmux 做法严格校验：
-/// 用 `O_NOFOLLOW | O_DIRECTORY` 打开再 `fstat`，拒绝符号链接、非当前用户属主和任何组/其他权限（S18）。
-pub fn create_private_dir(path: &Path) -> Result<PathBuf> {
-    let abs = std::path::absolute(path).map_err(|e| crate::slots::io_error(path, e))?;
-    let (parent, name) = match (abs.parent(), abs.file_name()) {
-        (Some(p), Some(n)) => (p, n),
-        _ => {
-            return Err(Error::new(
-                "io",
-                format!("无效的私有目录路径：{}", path.display()),
-            ));
-        }
-    };
-    std::fs::create_dir_all(parent).map_err(|e| crate::slots::io_error(parent, e))?;
-    let parent_canon =
-        std::fs::canonicalize(parent).map_err(|e| crate::slots::io_error(parent, e))?;
-    // SAFETY: geteuid 不会失败。
-    let uid = unsafe { libc::geteuid() };
-    let pmeta =
-        std::fs::metadata(&parent_canon).map_err(|e| crate::slots::io_error(&parent_canon, e))?;
-    if !pmeta.is_dir() {
-        return Err(Error::new(
-            "io",
-            format!("{} 不是目录", parent_canon.display()),
-        ));
-    }
-    let parent_mode = pmeta.mode();
-    let parent_safe =
-        pmeta.uid() == uid || (parent_mode & 0o1000) != 0 || (parent_mode & 0o022) == 0;
-    if !parent_safe {
-        return Err(Error::new(
-            "io",
-            format!(
-                "私有目录的父目录 {} 可被其他用户写入且没有 sticky 位（uid={} mode={:o}），拒绝使用",
-                parent_canon.display(),
-                pmeta.uid(),
-                parent_mode & 0o7777
-            ),
-        ));
-    }
-
-    let target = parent_canon.join(name);
-    match std::fs::DirBuilder::new().mode(0o700).create(&target) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(crate::slots::io_error(&target, e)),
-    }
-
-    verify_private_dir_fd(&target, uid)?;
-    Ok(target)
+/// 这些硬链接错误说明底层文件系统或挂载边界不支持硬链接，退化为全量写入并只告警一次（C12）。
+pub fn is_hardlink_degraded(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    ) || matches!(
+        e.raw_os_error(),
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM)
+    )
 }
 
-fn verify_private_dir_fd(target: &Path, uid: u32) -> Result<()> {
-    let c = CString::new(target.as_os_str().as_bytes())
-        .map_err(|_| Error::new("io", format!("路径含 NUL：{}", target.display())))?;
-    // SAFETY: `c` 是有效 C 字符串，以 O_NOFOLLOW | O_DIRECTORY 原子拒绝符号链接和非目录。
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return Err(Error::new(
-                "io",
-                format!("私有目录 {} 是符号链接，拒绝使用", target.display()),
-            ));
-        }
-        return Err(crate::slots::io_error(target, e));
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` 刚成功打开，`st` 可写。
-    let rc = unsafe { libc::fstat(fd, &mut st) };
-    // SAFETY: 立即关闭临时探测 fd。
-    unsafe {
-        libc::close(fd);
-    }
-    if rc != 0 {
-        return Err(crate::slots::io_error(
-            target,
-            std::io::Error::last_os_error(),
-        ));
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(Error::new("io", format!("{} 不是目录", target.display())));
-    }
-    if st.st_uid != uid {
-        return Err(Error::new(
-            "io",
-            format!(
-                "私有目录 {} 属主（uid={}）不是当前用户（uid={uid}），拒绝使用",
-                target.display(),
-                st.st_uid
-            ),
-        ));
-    }
-    let perm = st.st_mode & 0o7777;
-    if (perm & 0o077) != 0 {
-        return Err(Error::new(
-            "io",
-            format!(
-                "私有目录 {} 权限过宽（mode={perm:04o}，必须仅当前用户可访问 0700），拒绝使用",
-                target.display()
-            ),
-        ));
-    }
-    if (perm & 0o700) != 0o700 {
-        return Err(Error::new(
-            "io",
-            format!(
-                "私有目录 {} 缺少当前用户读写执行权限（mode={perm:04o}），拒绝使用",
-                target.display()
-            ),
-        ));
-    }
-    Ok(())
+/// 正常的逐文件回退（源文件缺失或链接数达上限 `EMLINK`），静默回退写入即可（C12）。
+pub fn is_hardlink_benign_fallback(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::EMLINK)
 }
 
 /// 每个用户一份放挂载点的目录，只有自己能进（经 S18 严格校验）。
 pub fn base_dir() -> Result<PathBuf> {
-    // SAFETY: geteuid 不会失败，也不碰内存。
-    let uid = unsafe { libc::geteuid() };
+    let uid = security::current_uid();
     create_private_dir(&std::env::temp_dir().join(format!("aigit-readfs-{uid}")))
 }
 
 /// 兜底用的短路径目录（`/tmp/aigit-readfs-<uid>`），同样经 S18 严格校验。
 pub fn short_control_dir() -> Result<PathBuf> {
-    // SAFETY: geteuid 不会失败，也不碰内存。
-    let uid = unsafe { libc::geteuid() };
+    let uid = security::current_uid();
     create_private_dir(&PathBuf::from(format!("/tmp/aigit-readfs-{uid}")))
 }
 
-/// 跨 `$TMPDIR` 共用的显式挂载点清理锁目录（S15）：放在经 S18 校验的 `/tmp/aigit-readfs-<uid>/clean-locks`。
+/// 跨 `$TMPDIR` 共用的挂载点清理锁目录（S15）：放在经 S18 校验的 `/tmp/aigit-readfs-<uid>/clean-locks`。
 pub fn runtime_lock_dir() -> Result<PathBuf> {
     let dir = short_control_dir()?.join("clean-locks");
     create_private_dir(&dir)

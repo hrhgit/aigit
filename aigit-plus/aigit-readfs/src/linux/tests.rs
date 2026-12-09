@@ -105,3 +105,80 @@ fn concurrent_rename_exchange_over_fuse() {
     rd2.join().unwrap();
     mount.unmount().unwrap();
 }
+
+#[test]
+fn classifies_hardlink_errors_accurately() {
+    use std::io::ErrorKind;
+    assert!(super::is_hardlink_benign_fallback(&std::io::Error::from(
+        ErrorKind::NotFound
+    )));
+    assert!(super::is_hardlink_degraded(&std::io::Error::from(
+        ErrorKind::Unsupported
+    )));
+    assert!(super::is_hardlink_degraded(&std::io::Error::from(
+        ErrorKind::PermissionDenied
+    )));
+    assert!(super::is_hardlink_benign_fallback(
+        &std::io::Error::from_raw_os_error(libc::EMLINK)
+    ));
+    assert!(super::is_hardlink_degraded(
+        &std::io::Error::from_raw_os_error(libc::EXDEV)
+    ));
+    assert!(super::is_hardlink_degraded(
+        &std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+    ));
+    assert!(!super::is_hardlink_degraded(
+        &std::io::Error::from_raw_os_error(libc::ENOSPC)
+    ));
+    assert!(!super::is_hardlink_benign_fallback(
+        &std::io::Error::from_raw_os_error(libc::ENOSPC)
+    ));
+}
+
+#[test]
+fn unified_security_rejects_0500_and_world_writable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let root = std::env::temp_dir().join(format!("aigit-readfs-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 1. 0500 目录：create_private_dir 与 verify_socket_safe 均拒绝。
+    let d500 = root.join("d500");
+    std::fs::create_dir_all(&d500).unwrap();
+    let sock500 = d500.join("ctl");
+    let _l1 = UnixListener::bind(&sock500).unwrap();
+    std::fs::set_permissions(&d500, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(super::security::create_private_dir(&d500).is_err());
+    assert!(super::security::verify_socket_safe(&sock500).is_err());
+    std::fs::set_permissions(&d500, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 2. 父目录 0777 无 sticky：create_private_dir、verify_socket_safe 均拒绝，remove_if_dead_socket 不删。
+    let world = root.join("world");
+    let child = world.join("priv");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dead_sock = child.join("dead.ctl");
+    let listener = UnixListener::bind(&dead_sock).unwrap();
+    drop(listener);
+    std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(super::security::create_private_dir(&child).is_err());
+    assert!(super::security::verify_socket_safe(&dead_sock).is_err());
+    super::cleanup_dead_socket_file(&dead_sock);
+    assert!(
+        dead_sock.exists(),
+        "不安全父目录下的死套接字绝不能被连接或删除"
+    );
+
+    // 恢复父目录 0755 后，verify_socket_safe 通过且死套接字可被清理。
+    std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        super::security::verify_socket_safe(&dead_sock),
+        Ok(true)
+    ));
+    super::cleanup_dead_socket_file(&dead_sock);
+    assert!(!dead_sock.exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

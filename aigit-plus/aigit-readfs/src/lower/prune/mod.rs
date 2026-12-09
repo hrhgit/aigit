@@ -171,7 +171,7 @@ fn run_prune(
     }
 
     let (main_commit, referenced) = refs::collect_refs(&store, git_repo, &opts.extra_layers)?;
-    crate::pause::test_pause("prune_after_collect_refs");
+    crate::testhook::pause("prune_after_collect_refs");
 
     let locks_dir = store.join(LOCKS_DIR);
     if !opts.dry_run {
@@ -416,7 +416,7 @@ fn prune_one(
     let _ = std::fs::remove_file(lock_path);
     drop(ex_lock);
 
-    crate::pause::test_pause("prune_before_trash_remove");
+    crate::testhook::pause("prune_before_trash_remove");
 
     match std::fs::remove_dir_all(&trash) {
         Ok(()) => {}

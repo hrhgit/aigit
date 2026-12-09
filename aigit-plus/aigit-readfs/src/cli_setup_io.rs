@@ -10,8 +10,6 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const DEFAULT_MOUNT_HANDSHAKE_MS: u64 = 30_000;
-
 /// 统一建目录失败：区分普通错误与收到中断信号（M10）。
 pub(crate) enum SetupFailure {
     Err(Error),
@@ -238,12 +236,7 @@ pub(crate) fn check_custom_layer_unused(layer: &Path) -> Result<bool> {
 }
 
 fn handshake_timeout() -> Duration {
-    std::env::var("AIGIT_READFS_MOUNT_TIMEOUT_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_millis(DEFAULT_MOUNT_HANDSHAKE_MS))
+    aigit_readfs::testhook::mount_timeout()
 }
 
 fn read_log_tail(log_path: &Path) -> String {

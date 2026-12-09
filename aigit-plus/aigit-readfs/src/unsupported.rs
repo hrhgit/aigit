@@ -5,6 +5,7 @@ use crate::layers::Layers;
 use crate::record::Recorder;
 use crate::{Error, Result};
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,11 +28,56 @@ pub fn check() -> Result<()> {
     Err(unsupported())
 }
 
+pub fn is_hardlink_degraded(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    )
+}
+
+pub fn is_hardlink_benign_fallback(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::NotFound
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadfsMount {
     pub kernel_mount_id: u64,
+    pub dev: u64,
     pub mountpoint: PathBuf,
     pub fsname: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MountTable;
+
+impl MountTable {
+    pub fn read() -> Result<Self> {
+        Err(unsupported())
+    }
+
+    pub fn is_mounted(&self, _mountpoint: &Path) -> bool {
+        false
+    }
+
+    pub fn dev_at(&self, _mountpoint: &Path) -> Option<u64> {
+        None
+    }
+
+    pub fn find_readfs(&self, _mountpoint: &Path) -> Option<ReadfsMount> {
+        None
+    }
+
+    pub fn readfs_mounts(&self) -> Vec<ReadfsMount> {
+        Vec::new()
+    }
+
+    pub fn has_live_mount(&self, _mountpoint: &Path, _fsname: &str) -> bool {
+        false
+    }
+
+    pub fn find_by_fsname(&self, _fsname: &str) -> Option<ReadfsMount> {
+        None
+    }
 }
 
 pub fn create_private_dir(_path: &Path) -> Result<PathBuf> {

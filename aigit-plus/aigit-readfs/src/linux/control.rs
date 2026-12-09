@@ -9,13 +9,14 @@
 //! - M17：绑定遇 `EOPNOTSUPP` 等自动回退到候选临时目录，并提供死 `.ctl` 清理。
 
 use super::fs::{OpenFiles, active_upper_write_paths};
-use super::holders::{find_mount_holders, format_holders};
+use super::holders::{format_busy_message, scan_mount_holders};
+use super::security::verify_socket_bind_dir;
 use super::{StrictUnmount, dev_ino_path, force_unmount, strict_unmount};
 use crate::cow::decode_path_hex;
 use crate::identity::{MountIdentity, identity_matches};
 use crate::layers::{Cow, Layers, SwapHooks, Swapped};
 use crate::nodes::{Nodes, ROOT};
-use crate::{Error, Result};
+use crate::{Error, Result, testhook, timeouts};
 use fuser::{INodeNo, Notifier};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -27,10 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// 挂载期间刷新下层 `last_used` 的默认间隔（30 分钟）；测试可通过环境变量缩短。
-const DEFAULT_TOUCH_INTERVAL_MS: i32 = 30 * 60 * 1000;
+use std::time::Instant;
 
 /// 共享给 `Session::unmount` 的卸载状态。
 pub(crate) const UNMOUNT_ACTIVE: u8 = 0;
@@ -38,11 +36,7 @@ pub(crate) const UNMOUNT_CLEAN: u8 = 1;
 pub(crate) const UNMOUNT_LAZY: u8 = 2;
 
 fn touch_interval_ms() -> i32 {
-    std::env::var("AIGIT_READFS_TOUCH_INTERVAL_MS")
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
-        .filter(|&ms| ms > 0)
-        .unwrap_or(DEFAULT_TOUCH_INTERVAL_MS)
+    testhook::touch_interval().as_millis().min(i32::MAX as u128) as i32
 }
 
 /// 传给控制线程的上下文。
@@ -84,23 +78,17 @@ fn is_socket_unsupported(e: &std::io::Error) -> bool {
     )
 }
 
-fn test_forces_socket_unsupported(path: &Path) -> bool {
-    let Ok(prefix) = std::env::var("AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX") else {
-        return false;
-    };
-    !prefix.is_empty() && path.starts_with(Path::new(&prefix))
-}
-
 fn bind_first_supported(candidates: &[PathBuf]) -> Result<(PathBuf, UnixListener)> {
     let mut last_err: Option<Error> = None;
     for path in candidates {
-        if test_forces_socket_unsupported(path) {
+        if testhook::forces_socket_unsupported(path) {
             last_err = Some(Error::new(
                 "io",
                 format!("{}：测试注入不支持 Unix 套接字", path.display()),
             ));
             continue;
         }
+        verify_socket_bind_dir(path)?;
         if let Ok(meta) = std::fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err(Error::new(
@@ -249,7 +237,8 @@ fn verify_request_identity(req: &Value, ctx: &ControlContext) -> Result<()> {
 }
 
 fn answer(conn: UnixStream, ctx: &ControlContext) -> Result<()> {
-    conn.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    conn.set_read_timeout(Some(timeouts::CONTROL_SERVER_READ))
+        .ok();
     let mut line = String::new();
     BufReader::new(&conn)
         .read_line(&mut line)
@@ -284,58 +273,30 @@ fn handle_stop(req: &Value, ctx: &ControlContext, should_stop: &mut bool) -> Val
         .to_json();
     }
     let lazy = req["lazy"].as_bool().unwrap_or(false);
-    // 遇瞬时 `delayed_fput` 或刚退出子进程导致 `EBUSY` 且无可见占用者时，短重试几次；
-    // 一旦存在真实占用者立刻返回 `busy` 并列出占用者，绝不静默懒卸载（S14）。
-    let mut attempt = 0u32;
-    let busy_info = loop {
-        match strict_unmount(&ctx.mountpoint) {
-            Ok(StrictUnmount::Clean) => {
-                ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
-                *should_stop = true;
+    match strict_unmount(&ctx.mountpoint) {
+        Ok(StrictUnmount::Clean) => {
+            ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
+            *should_stop = true;
+            return json!({
+                "ok": true,
+                "stopping": true,
+                "lazy_unmount": false,
+                "pid": std::process::id(),
+            });
+        }
+        Ok(StrictUnmount::Busy(why)) => {
+            if !lazy {
+                let scan = scan_mount_holders(&ctx.mountpoint);
+                let msg = format_busy_message(&ctx.mountpoint, &scan, &why);
                 return json!({
-                    "ok": true,
-                    "stopping": true,
-                    "lazy_unmount": false,
-                    "pid": std::process::id(),
+                    "ok": false,
+                    "error": "busy",
+                    "message": msg,
+                    "holders": scan.holders,
                 });
             }
-            Ok(StrictUnmount::Busy(why)) => {
-                if lazy {
-                    break (why, Vec::new());
-                }
-                let holders = find_mount_holders(&ctx.mountpoint);
-                if holders.is_empty() && attempt < 5 {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue;
-                }
-                break (why, holders);
-            }
-            Err(e) => return e.to_json(),
         }
-    };
-    let (why, holders) = busy_info;
-    if !lazy {
-        let detail = format_holders(&holders);
-        let msg = if detail.is_empty() {
-            format!(
-                "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
-                ctx.mountpoint.display(),
-                why
-            )
-        } else {
-            format!(
-                "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
-                ctx.mountpoint.display(),
-                detail
-            )
-        };
-        return json!({
-            "ok": false,
-            "error": "busy",
-            "message": msg,
-            "holders": holders,
-        });
+        Err(e) => return e.to_json(),
     }
     match force_unmount(&ctx.mountpoint) {
         Ok(()) => {

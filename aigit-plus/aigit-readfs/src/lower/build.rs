@@ -8,7 +8,7 @@ use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,7 +182,7 @@ pub fn build_held(
         }
     };
 
-    crate::pause::test_pause("lower_build_before_rename");
+    crate::testhook::pause("lower_build_before_rename");
 
     // 发布前先持目标提交的共享锁，使 `rename` 完成的瞬间即受共享锁保护（零无锁空窗）。
     let target_lock = match fsutil::lock_shared_checked(&target_lock_path) {
@@ -223,36 +223,6 @@ pub fn build_held(
     }
 }
 
-/// 这些硬链接错误说明底层文件系统或挂载边界不支持硬链接，退化为全量写入并只告警一次。
-fn is_hardlink_degraded(e: &std::io::Error) -> bool {
-    if matches!(
-        e.kind(),
-        ErrorKind::Unsupported | ErrorKind::PermissionDenied
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        e.raw_os_error(),
-        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM)
-    ) {
-        return true;
-    }
-    false
-}
-
-/// 正常的逐文件回退（源文件缺失或链接数达上限 `EMLINK`），静默回退写入即可。
-fn is_hardlink_benign_fallback(e: &std::io::Error) -> bool {
-    if e.kind() == ErrorKind::NotFound {
-        return true;
-    }
-    #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::EMLINK) {
-        return true;
-    }
-    false
-}
-
 /// 把提交写进 `tmp`：没变的从 `from` 硬链接，别的经流式 `git cat-file --batch` 写出。
 fn fill(
     repo: &Path,
@@ -286,8 +256,8 @@ fn fill(
                     linked += 1;
                     continue;
                 }
-                Err(e) if is_hardlink_benign_fallback(&e) => {}
-                Err(e) if is_hardlink_degraded(&e) => {
+                Err(e) if crate::imp::is_hardlink_benign_fallback(&e) => {}
+                Err(e) if crate::imp::is_hardlink_degraded(&e) => {
                     let msg = format!("下层库不支持硬链接（{e}），已退化为全量复制");
                     eprintln!("aigit-readfs：{msg}");
                     link_warning = Some(msg);
@@ -395,40 +365,4 @@ fn read_all_blobs(reader: &mut BufReader<impl Read>, tmp: &Path, to_write: &[Ent
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_hardlink_errors_accurately() {
-        assert!(is_hardlink_benign_fallback(&std::io::Error::from(
-            ErrorKind::NotFound
-        )));
-        assert!(is_hardlink_degraded(&std::io::Error::from(
-            ErrorKind::Unsupported
-        )));
-        assert!(is_hardlink_degraded(&std::io::Error::from(
-            ErrorKind::PermissionDenied
-        )));
-        #[cfg(unix)]
-        {
-            assert!(is_hardlink_benign_fallback(
-                &std::io::Error::from_raw_os_error(libc::EMLINK)
-            ));
-            assert!(is_hardlink_degraded(&std::io::Error::from_raw_os_error(
-                libc::EXDEV
-            )));
-            assert!(is_hardlink_degraded(&std::io::Error::from_raw_os_error(
-                libc::EOPNOTSUPP
-            )));
-            assert!(!is_hardlink_degraded(&std::io::Error::from_raw_os_error(
-                libc::ENOSPC
-            )));
-            assert!(!is_hardlink_benign_fallback(
-                &std::io::Error::from_raw_os_error(libc::ENOSPC)
-            ));
-        }
-    }
 }

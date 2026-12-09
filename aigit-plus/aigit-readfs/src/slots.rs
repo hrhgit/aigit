@@ -280,7 +280,7 @@ fn clean_one_mount(m: &imp::ReadfsMount) -> Result<bool> {
             if imp::find_readfs_mount(&m.mountpoint)?
                 .is_some_and(|cur| cur.kernel_mount_id == m.kernel_mount_id)
             {
-                crate::pause::test_pause("clean_before_force_unmount");
+                crate::testhook::pause("clean_before_force_unmount");
                 if imp::find_readfs_mount(&m.mountpoint)?
                     .is_some_and(|cur| cur.kernel_mount_id == m.kernel_mount_id)
                 {
@@ -304,7 +304,7 @@ fn clean_one_mount(m: &imp::ReadfsMount) -> Result<bool> {
         drop(clean);
         return Ok(false);
     }
-    crate::pause::test_pause("clean_before_force_unmount");
+    crate::testhook::pause("clean_before_force_unmount");
     let removed = if still_same()? {
         imp::force_unmount(&m.mountpoint)?;
         true
