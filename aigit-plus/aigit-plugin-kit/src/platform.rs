@@ -71,6 +71,12 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
     imp::create_private_file(path)
 }
 
+/// 打开着的 `file` 和路径 `path` 是否指向同一个普通文件（同设备、同 inode 且 `path` 不是符号链接）。
+/// 用于可被并发删除的锁文件防 `unlink` 竞态（`flock` 锁分裂）。
+pub fn same_inode(file: &File, path: &Path) -> io::Result<bool> {
+    imp::same_inode(file, path)
+}
+
 /// 某次 IO 错误是否属于平台上的短暂文件共享/锁冲突（Windows `ERROR_SHARING_VIOLATION`
 /// / `ERROR_LOCK_VIOLATION`），便于原子改名在无锁读者并发时短暂重试。
 pub fn is_sharing_violation(err: &io::Error) -> bool {
@@ -149,6 +155,20 @@ mod imp {
             .open(path)?;
         file.set_permissions(Permissions::from_mode(0o600))?;
         Ok(file)
+    }
+
+    pub fn same_inode(file: &File, path: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let fm = file.metadata()?;
+        let pm = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if pm.file_type().is_symlink() {
+            return Ok(false);
+        }
+        Ok(fm.dev() == pm.dev() && fm.ino() == pm.ino())
     }
 
     pub fn is_sharing_violation(_err: &io::Error) -> bool {
@@ -264,6 +284,14 @@ mod imp {
             .write(true)
             .truncate(true)
             .open(path)
+    }
+
+    pub fn same_inode(_file: &File, path: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(!m.file_type().is_symlink()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_sharing_violation(err: &io::Error) -> bool {

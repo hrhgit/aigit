@@ -1,5 +1,13 @@
-//! 插件共用的文件基础设施：私密原子写、过期 `.tmp` 回收、带超时的文件锁、
+//! 插件共用的文件基础设施：原子写、过期 `.tmp` 回收、统一文件锁、
 //! 软链感知的目录比对与映射。不依赖内核。
+
+#[path = "fsutil_lock.rs"]
+mod lock;
+
+pub use lock::{
+    FileLock, lock_exclusive, lock_shared_checked, probe_lock_busy, try_lock_dir_within,
+    try_lock_exclusive, try_lock_exclusive_checked, try_lock_exclusive_within,
+};
 
 use crate::platform;
 use std::collections::HashMap;
@@ -45,14 +53,12 @@ pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-/// 私密原子写：在同目录建仅当前用户可读写（Unix 0600）的唯一 `.tmp` 文件，
-/// 写完（按需 `sync_all`）并关闭后经 [`rename_with_retry`] 覆盖目标文件（按需
-/// `sync_all` 父目录）；任何一步失败都会清理临时文件。
-pub fn write_private_atomic(
+fn write_atomic_with(
     path: &Path,
     bytes: &[u8],
     sync_file: bool,
     sync_parent: bool,
+    create: impl FnOnce(&Path) -> io::Result<File>,
 ) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -60,7 +66,7 @@ pub fn write_private_atomic(
         fs::create_dir_all(parent)?;
     }
     let tmp = temp_path(path);
-    let mut file = platform::create_private_file(&tmp)?;
+    let mut file = create(&tmp)?;
     let write_res = file
         .write_all(bytes)
         .and_then(|()| if sync_file { file.sync_all() } else { Ok(()) });
@@ -77,10 +83,45 @@ pub fn write_private_atomic(
         && let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        // 不支持对目录 `sync_all` 的系统上尽量而为。
-        let _ = File::open(parent).and_then(|d| d.sync_all());
+        let _ = sync_dir(parent);
     }
     Ok(())
+}
+
+/// 对目录落盘（不支持对目录 `sync_all` 的系统上尽量而为）。
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// 原子写（普通进程 umask 权限）：在同目录建唯一 `.tmp` 文件，写完并关闭后经
+/// [`rename_with_retry`] 覆盖目标文件；任何一步失败都会清理临时文件。
+pub fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    sync_file: bool,
+    sync_parent: bool,
+) -> io::Result<()> {
+    write_atomic_with(path, bytes, sync_file, sync_parent, |tmp| {
+        OpenOptions::new().create_new(true).write(true).open(tmp)
+    })
+}
+
+/// 私密原子写：在同目录建仅当前用户可读写（Unix 0600）的唯一 `.tmp` 文件，
+/// 写完（按需 `sync_all`）并关闭后经 [`rename_with_retry`] 覆盖目标文件（按需
+/// `sync_all` 父目录）；任何一步失败都会清理临时文件。
+pub fn write_private_atomic(
+    path: &Path,
+    bytes: &[u8],
+    sync_file: bool,
+    sync_parent: bool,
+) -> io::Result<()> {
+    write_atomic_with(
+        path,
+        bytes,
+        sync_file,
+        sync_parent,
+        platform::create_private_file,
+    )
 }
 
 /// 清理 `dir` 下修改时间早于 `max_age` 的崩溃残留 `*.tmp` 文件（尽力而为）。
@@ -295,6 +336,25 @@ mod tests {
             .collect();
         assert!(root_tmps.is_empty(), "error left tmp files: {root_tmps:?}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_writes_and_cleans_up_on_error() {
+        let root = temp_root("atomic-normal");
+        let target = root.join("sub").join("file.txt");
+        write_atomic(&target, b"hello\n", true, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello\n");
+
+        let blocker = root.join("dir");
+        fs::create_dir_all(blocker.join("child")).unwrap();
+        assert!(write_atomic(&blocker, b"x", false, false).is_err());
+        let tmps: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files: {tmps:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
