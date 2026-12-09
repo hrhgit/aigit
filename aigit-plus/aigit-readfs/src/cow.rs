@@ -70,12 +70,9 @@ pub(crate) fn write_session_records(
     layer: &Path,
     control: &Path,
     identity: &MountIdentity,
-    write_daemon_pid: bool,
 ) -> Result<()> {
     write_control_record(layer, control, identity)?;
-    if write_daemon_pid {
-        write_pid(layer, identity.pid)?;
-    }
+    write_pid(layer, identity.pid)?;
     Ok(())
 }
 

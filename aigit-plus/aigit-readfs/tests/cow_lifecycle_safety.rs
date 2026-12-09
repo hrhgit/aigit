@@ -249,6 +249,17 @@ fn s15_concurrent_clean_cannot_unmount_freshly_remounted_explicit_mount() {
     });
 
     let pause_dir = lab.path("pause-s15");
+    struct PauseGuard {
+        go: std::path::PathBuf,
+    }
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.go, "go\n");
+        }
+    }
+    let _pause_guard = PauseGuard {
+        go: pause_dir.join("go"),
+    };
     let clean_child = readfs()
         .args(["clean", "--mountpoint"])
         .arg(&mp_canon)
@@ -264,7 +275,7 @@ fn s15_concurrent_clean_cannot_unmount_freshly_remounted_explicit_mount() {
     aigit_plugin_kit::testing::wait_until(
         "clean reached pause point",
         Duration::from_secs(10),
-        || pause_dir.join("arrived").exists(),
+        || pause_dir.join("reached").exists(),
     );
 
     let (l_c, lay_c, mp_c) = (lower.clone(), layer.clone(), mp_canon.clone());

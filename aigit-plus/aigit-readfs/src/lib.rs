@@ -288,10 +288,10 @@ impl Mount {
             .control_path()
             .expect("cow mount binds control socket")
             .to_path_buf();
-        // M21：等 `imp::mount` 成功后再写 `<layer>/lower`、挂载点、控制记录与守护 PID。
+        // M21：等 `imp::mount` 成功后再写 `<layer>/lower`、挂载点、控制记录与 PID。
         cow::write_lower(&layer, &lower)?;
         cow::write_mountpoint(&layer, &slot.mountpoint)?;
-        cow::write_session_records(&layer, &actual_control, &mount_id, allow_stop)?;
+        cow::write_session_records(&layer, &actual_control, &mount_id)?;
         Ok(Self {
             source: layer,
             lower: Some(lower),

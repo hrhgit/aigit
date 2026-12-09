@@ -256,8 +256,8 @@ fn m11_cow_connect_commit_rejects_non_main_and_uninitialized_repo() {
     let json_u = json(&out_u);
     assert!(!out_u.status.success(), "{json_u}");
     assert_eq!(
-        json_u["error"], "no_main",
-        "M11：未 init 应尽早报 no_main：{json_u}"
+        json_u["error"], "not_initialized",
+        "M11：未 init 应尽早报 not_initialized：{json_u}"
     );
     assert!(!lab.path("wt-uninit").exists());
 
@@ -470,29 +470,45 @@ fn l2_l4_l7_cli_conflicts_pid_file_relative_mountpoint_and_env_isolation() {
         );
     }
 
-    // L2b：`Mount::cow` 遇到不存在的下层时报错文案说“下层”而不是“层目录”。
-    let missing_lower = lab.path("no-such-lower");
-    let err = Mount::cow(&missing_lower, lab.path("tmp-layer"))
+    // L2b：`Layers::cow_result` / `Mount::cow` 遇到 `hold_lower` 锁错误时直接透传真实原因与 `.locks` 路径，
+    // 不再伪装成指向 `layer` 的 `NotFound`。
+    let fake_store = lab.path("fake-store");
+    let commit_hex = "0123456789abcdef0123456789abcdef01234567";
+    let fake_lower = fake_store.join(commit_hex);
+    std::fs::create_dir_all(fake_store.join(".locks")).unwrap();
+    std::fs::create_dir_all(&fake_lower).unwrap();
+    std::os::unix::fs::symlink(
+        lab.path("symlink-target"),
+        fake_store.join(".locks").join(format!("{commit_hex}.lock")),
+    )
+    .unwrap();
+    let err = Mount::cow(&fake_lower, lab.path("tmp-layer"))
         .err()
         .unwrap();
     assert!(
-        err.message.contains("下层") && !err.message.contains("层目录"),
-        "L2：报错应指明下层：{}",
+        err.message.contains(".locks") && !err.message.contains("tmp-layer"),
+        "L2：hold_lower 失败必须归因到下层锁而非层目录：{}",
         err.message
     );
 
-    // L4a：相对路径传给 `cow_mountpoint` 与 `Mount::cow` 得到的挂载点完全一致。
+    // L4a：含 `..` / `.` 的非规范路径传给 `cow_mountpoint` 与 `Mount::cow` 得到的挂载点完全一致。
     // L4b：挂载期间 `<layer>/pid` 存在且内容是当前进程 PID，卸载后删除。
     lab.write("lower/a.txt", "a\n");
     let lower_dir = lab.path("lower");
     let layer_dir = lab.path("rel-layer");
     std::fs::create_dir_all(&layer_dir).unwrap();
     let mount = Mount::cow(&lower_dir, &layer_dir).unwrap();
-    let mp_from_api = aigit_readfs::cow_mountpoint(&layer_dir).unwrap();
+    let non_canon = lab
+        .root
+        .join("lower")
+        .join("..")
+        .join(".")
+        .join("rel-layer");
+    let mp_from_api = aigit_readfs::cow_mountpoint(&non_canon).unwrap();
     assert_eq!(
         mount.mountpoint(),
         mp_from_api,
-        "L4：cow_mountpoint 应与 Mount::cow 一致"
+        "L4：cow_mountpoint 应规范化路径以与 Mount::cow 一致"
     );
     let pid_text = std::fs::read_to_string(layer_dir.join("pid")).unwrap();
     assert_eq!(
