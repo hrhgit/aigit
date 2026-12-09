@@ -264,3 +264,130 @@ fn dirs_status_and_latest_queue_return_batch_state_in_one_read() {
     assert_eq!(latest["changes"][1]["queue"]["entry"], e2);
     assert_eq!(latest["changes"][1]["queue"]["state"], "rejected");
 }
+
+#[test]
+fn landing_message_lists_multiple_own_commits_in_order() {
+    let lab = Lab::new("landing-multi-commits");
+    let repo = lab.repo();
+
+    // 1. Two commits in one directory landed together: first line unchanged,
+    //    body lists both commit subjects oldest-first, trailers last.
+    let w1 = lab.connect("w1");
+    lab.write(&w1, "a.txt", "one\n");
+    lab.git(&w1, &["add", "a.txt"]);
+    lab.git(&w1, &["commit", "-qm", "W09: first step"]);
+    lab.write(&w1, "b.txt", "two\n");
+    lab.git(&w1, &["add", "b.txt"]);
+    lab.git(&w1, &["commit", "-qm", "W17: second step"]);
+    let landed = lab.ok(&w1, &["land", "-m", "W17: second step"]);
+    assert_eq!(landed["entry"]["state"], "landed", "{landed}");
+    let msg = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
+    let paras: Vec<&str> = msg.trim().split("\n\n").collect();
+    assert_eq!(
+        paras.len(),
+        3,
+        "expected subject + body + trailers: {msg:?}"
+    );
+    assert_eq!(paras[0], "W17: second step");
+    assert_eq!(paras[1], "- W09: first step\n- W17: second step");
+    assert!(paras[2].contains("Aigit-Change:"), "{msg:?}");
+    assert!(paras[2].contains("Aigit-Version:"), "{msg:?}");
+
+    // 2. After w1 closed its previous change via catch-up merge, a new single commit
+    //    in w1 must NOT pull in w1's earlier already-landed commits.
+    lab.write(&w1, "c.txt", "three\n");
+    lab.git(&w1, &["add", "c.txt"]);
+    lab.git(&w1, &["commit", "-qm", "new change single"]);
+    let landed_next = lab.ok(&w1, &["land", "-m", "new change single"]);
+    assert_eq!(landed_next["entry"]["state"], "landed", "{landed_next}");
+    let msg_next = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
+    let paras_next: Vec<&str> = msg_next.trim().split("\n\n").collect();
+    assert_eq!(
+        paras_next.len(),
+        2,
+        "single commit on new change must stay unchanged: {msg_next:?}"
+    );
+    assert_eq!(paras_next[0], "new change single");
+    assert!(!msg_next.contains("W09: first step"), "{msg_next:?}");
+
+    // 3. Mid-change catch-up merge is skipped, keeping only the directory's own commits.
+    let w2 = lab.connect("w2");
+    let w3 = lab.connect("w3");
+    lab.write(&w2, "d.txt", "part1\n");
+    lab.git(&w2, &["add", "d.txt"]);
+    lab.git(&w2, &["commit", "-qm", "part one"]);
+    lab.write(&w3, "other.txt", "main moved\n");
+    lab.ok(&w3, &["land", "-m", "unrelated landing"]);
+    lab.ok(&w2, &["sync"]); // creates an Aigit-Catch-Up merge commit
+    lab.write(&w2, "e.txt", "part2\n");
+    lab.git(&w2, &["add", "e.txt"]);
+    lab.git(&w2, &["commit", "-qm", "part two"]);
+    let landed2 = lab.ok(&w2, &["land", "-m", "part two"]);
+    assert_eq!(landed2["entry"]["state"], "landed", "{landed2}");
+    let msg2 = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
+    let paras2: Vec<&str> = msg2.trim().split("\n\n").collect();
+    assert_eq!(paras2.len(), 3, "{msg2:?}");
+    assert_eq!(paras2[0], "part two");
+    assert_eq!(paras2[1], "- part one\n- part two");
+    assert!(!msg2.contains("aigit: 并入主干"), "{msg2:?}");
+
+    // 4. Same change landing a second time excludes commits already landed in the first landing.
+    lab.no_follow();
+    let w4 = lab.connect("w4");
+    lab.write(&w4, "p1.txt", "1\n");
+    lab.git(&w4, &["add", "p1.txt"]);
+    lab.git(&w4, &["commit", "-qm", "already landed"]);
+    let p1 = lab.ok(&w4, &["publish"]);
+    let c4 = p1["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v1 = p1["published"].as_str().unwrap().to_string();
+    let e1 = lab.request(
+        json!({"op": "enqueue", "change": c4, "version": v1, "message": "already landed"}),
+    );
+    assert_eq!(e1.code, 0, "{}", e1.out);
+    lab.ok(&repo, &["queue", "run"]);
+
+    lab.write(&w4, "p2.txt", "2\n");
+    lab.git(&w4, &["add", "p2.txt"]);
+    lab.git(&w4, &["commit", "-qm", "follow-up one"]);
+    lab.write(&w4, "p3.txt", "3\n");
+    lab.git(&w4, &["add", "p3.txt"]);
+    lab.git(&w4, &["commit", "-qm", "follow-up two"]);
+    let p2 = lab.ok(&w4, &["publish"]);
+    let v2 = p2["published"].as_str().unwrap().to_string();
+    let e2 = lab
+        .request(json!({"op": "enqueue", "change": c4, "version": v2, "message": "follow-up two"}));
+    assert_eq!(e2.code, 0, "{}", e2.out);
+    lab.ok(&repo, &["queue", "run"]);
+    let msg4 = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
+    let paras4: Vec<&str> = msg4.trim().split("\n\n").collect();
+    assert_eq!(paras4.len(), 3, "{msg4:?}");
+    assert_eq!(paras4[0], "follow-up two");
+    assert_eq!(paras4[1], "- follow-up one\n- follow-up two");
+    assert!(!msg4.contains("already landed"), "{msg4:?}");
+}
+
+#[test]
+fn landing_message_unchanged_for_single_commit() {
+    let lab = Lab::new("landing-single-commit");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.write(&w1, "single.txt", "hello\n");
+    lab.git(&w1, &["add", "single.txt"]);
+    lab.git(&w1, &["commit", "-qm", "single commit title"]);
+    let p = lab.ok(&w1, &["publish"]);
+    let change = p["status"]["change"]["id"].as_str().unwrap().to_string();
+    let version = p["published"].as_str().unwrap().to_string();
+    let machine_id = p["machine"].as_str().unwrap().to_string();
+    let landed = lab.ok(&w1, &["land", "-m", "single commit title"]);
+    assert_eq!(landed["entry"]["state"], "landed", "{landed}");
+    let msg = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
+    let machine_line = msg
+        .lines()
+        .find(|l| l.starts_with("Aigit-Machine: "))
+        .expect("missing Aigit-Machine trailer");
+    assert!(machine_line.starts_with(&format!("Aigit-Machine: {machine_id} ")));
+    let expected = format!(
+        "single commit title\n\nAigit-Change: {change}\nAigit-Version: {version}\n{machine_line}"
+    );
+    assert_eq!(msg.trim_end(), expected);
+}

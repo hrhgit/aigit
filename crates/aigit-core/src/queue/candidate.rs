@@ -10,12 +10,14 @@ use crate::merges;
 use crate::message;
 use crate::names::{self, Who};
 use crate::publish::VersionSnap;
-use crate::store::{Store, one, parsed, row};
-use rusqlite::Connection;
+use crate::store::{Store, column, one, parsed, row};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub(super) struct Version {
     pub(super) latest: VersionSnap,
+    pub(super) head: Option<String>,
     pub(super) who: Who,
     pub(super) title: String,
     pub(super) labels: Value,
@@ -25,7 +27,8 @@ impl Version {
     /// The version entry `e` asks for, as it was published; none when this
     /// center does not know it.
     fn read(db: &Connection, e: &Entry) -> Result<Option<Version>> {
-        let sql = "SELECT seq, tree, base, name, email, machine, machine_id, agent, title, labels
+        let sql =
+            "SELECT seq, tree, base, name, email, machine, machine_id, agent, title, labels, head
                    FROM versions WHERE commit_sha=?1";
         type VersionRow = (
             i64,
@@ -38,26 +41,30 @@ impl Version {
             Option<String>,
             String,
             String,
+            Option<String>,
         );
         let found = row::<VersionRow>(db, sql, [&e.version])?;
         Ok(found.map(
-            |(seq, tree, base, name, email, machine, machine_id, agent, title, labels)| Version {
-                latest: VersionSnap {
-                    change: e.change.clone(),
-                    version: e.version.clone(),
-                    seq,
-                    tree,
-                    base,
-                },
-                who: Who {
-                    name,
-                    email,
-                    machine,
-                    machine_id,
-                    agent,
-                },
-                title,
-                labels: parsed(labels),
+            |(seq, tree, base, name, email, machine, machine_id, agent, title, labels, head)| {
+                Version {
+                    latest: VersionSnap {
+                        change: e.change.clone(),
+                        version: e.version.clone(),
+                        seq,
+                        tree,
+                        base,
+                    },
+                    head,
+                    who: Who {
+                        name,
+                        email,
+                        machine,
+                        machine_id,
+                        agent,
+                    },
+                    title,
+                    labels: parsed(labels),
+                }
             },
         ))
     }
@@ -74,6 +81,7 @@ impl Version {
                 tree: String::new(),
                 base,
             },
+            head: None,
             who,
             title: String::new(),
             labels: json!({}),
@@ -160,6 +168,11 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
         true => store.changed_paths(on.tree, &merged.tree)?,
         false => vec![],
     };
+    let commits = if merged.clean() {
+        own_commits_for_landing(store, &v, on.main)?
+    } else {
+        vec![]
+    };
     let said = message::Landing {
         message: &e.message,
         change: &e.change,
@@ -168,6 +181,7 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
         who: &v.who,
         labels: &v.labels,
         files: e.files,
+        commits: &commits,
     };
     let made = Made {
         message: message::landing(&said, &changed),
@@ -177,6 +191,81 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
         always: false,
     };
     try_land(store, e, &v, on.main, on.tree, made)
+}
+
+/// Subject lines of this directory's own commits brought in by landing `v`
+/// onto `main`: along `v.head`'s first-parent line, absent from `main`,
+/// `v.base`, and earlier live landings of this change, stopping at any
+/// clean `Aigit-Catch-Up` merge whose tree already matched main. Oldest first.
+fn own_commits_for_landing(store: &Store, v: &Version, main: &str) -> Result<Vec<String>> {
+    let Some(head) = v.head.as_deref().filter(|h| !h.is_empty()) else {
+        return Ok(vec![]);
+    };
+    if head == main || head == v.latest.base {
+        return Ok(vec![]);
+    }
+    let Some(mut cur) = store.git.rev(head)? else {
+        return Ok(vec![]);
+    };
+    let prev_sql = concat!(
+        "SELECT DISTINCT lv.head FROM landings l
+         JOIN versions lv ON lv.commit_sha=l.version
+         WHERE l.change_id=?1 AND lv.seq<?2 AND lv.head IS NOT NULL AND lv.head<>''
+           AND ",
+        crate::store::live_landing!()
+    );
+    let raw_prev: Vec<String> =
+        column(&store.db, prev_sql, params![&v.latest.change, v.latest.seq])?;
+    let mut prev_heads = Vec::new();
+    for h in raw_prev {
+        if let Some(sha) = store.git.rev(&h)? {
+            prev_heads.push(sha);
+        }
+    }
+    let check_base = v.latest.base != main && !store.git.is_ancestor(&v.latest.base, main)?;
+    let mut seen = HashSet::new();
+    let mut subjects = Vec::new();
+    while seen.insert(cur.clone()) {
+        if cur == main
+            || cur == v.latest.base
+            || prev_heads.iter().any(|h| h == &cur)
+            || store.git.is_ancestor(&cur, main)?
+            || (check_base && store.git.is_ancestor(&cur, &v.latest.base)?)
+        {
+            break;
+        }
+        let mut landed_before = false;
+        for h in &prev_heads {
+            if store.git.is_ancestor(&cur, h)? {
+                landed_before = true;
+                break;
+            }
+        }
+        if landed_before {
+            break;
+        }
+        let Ok(info) = store.git.commit_info(&cur) else {
+            break;
+        };
+        if !info.trailers(crate::trailers::CATCH_UP).is_empty() {
+            if let Some(p2) = info.parents.get(1)
+                && store.git.tree_of(p2).ok().as_deref() == Some(info.tree.as_str())
+            {
+                break;
+            }
+        } else {
+            let subject = info.subject().trim();
+            if !subject.is_empty() {
+                subjects.push(subject.to_string());
+            }
+        }
+        let Some(parent) = info.parents.first() else {
+            break;
+        };
+        cur = parent.clone();
+    }
+    subjects.reverse();
+    Ok(subjects)
 }
 
 /// A request to take `landing` back out of main, asked for by `who`.

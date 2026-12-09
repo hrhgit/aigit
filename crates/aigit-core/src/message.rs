@@ -29,6 +29,9 @@ pub(crate) struct Landing<'a> {
     /// How many of the files the landing changes on main the first line
     /// names (`files` in the request); 0: it names none.
     pub files: i64,
+    /// Subject lines of this directory's own commits brought in by this landing
+    /// (oldest first); listed in the body when more than one.
+    pub commits: &'a [String],
 }
 
 /// What the author wrote goes in as written. The kernel's own lines follow
@@ -49,6 +52,16 @@ pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
             None => (text.clone(), String::new()),
         };
         text = format!("{subject}：{}{rest}", files_named(changed, l.files));
+    }
+    if l.commits.len() > 1 {
+        text.push_str("\n\n");
+        for (i, subject) in l.commits.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str("- ");
+            text.push_str(subject);
+        }
     }
     text.push_str(&format!(
         "\n\n{}: {}\n{}: {}\n",
@@ -155,6 +168,7 @@ mod tests {
             who: &who,
             labels: &Value::Null,
             files: 3,
+            commits: &[],
         };
         let text = landing(&l, &paths(&["f"]));
         assert!(
@@ -163,5 +177,13 @@ mod tests {
         );
         l.files = 0;
         assert!(landing(&l, &paths(&["f"])).starts_with("dir\n\nmore\n\n"));
+        let one = paths(&["only"]);
+        l.commits = &one;
+        assert!(landing(&l, &[]).starts_with("dir\n\nmore\n\nAigit-Change: c1\n"));
+        let two = paths(&["first", "second"]);
+        l.commits = &two;
+        assert!(
+            landing(&l, &[]).starts_with("dir\n\nmore\n\n- first\n- second\n\nAigit-Change: c1\n")
+        );
     }
 }
