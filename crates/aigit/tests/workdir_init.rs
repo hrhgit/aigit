@@ -306,6 +306,44 @@ fn a_work_directory_is_not_named_main() {
     );
 }
 
+// 工作目录的名字第一段也不能撞上 `refs/aigit/` 下插件已建的任何第一层名字；非同名（如 `upstreamx`）照常建。
+#[test]
+fn a_work_directory_name_avoids_existing_refs_under_aigit() {
+    let lab = Lab::new("named-plugin-ref");
+    let repo = lab.repo();
+    let main = lab.main();
+    lab.git(&repo, &["update-ref", "refs/aigit/upstream/main", &main]);
+    lab.git(&repo, &["update-ref", "refs/aigit/custom/x", &main]);
+
+    for (dir_name, opt_name, expected_ref) in [
+        ("upstream", None, "refs/aigit/upstream/main"),
+        ("Upstream", None, "refs/aigit/upstream/main"),
+        ("other", Some("upstream/main"), "refs/aigit/upstream/main"),
+        ("custom", None, "refs/aigit/custom/x"),
+    ] {
+        let path = lab.root.join(dir_name);
+        let at = path.to_str().unwrap();
+        let args = match opt_name {
+            Some(n) => vec!["connect", at, "--name", n],
+            None => vec!["connect", at],
+        };
+        let r = lab.run(&repo, &args, &[], None);
+        assert_eq!(r.code, 1, "{args:?}: {}", r.out);
+        assert_eq!(r.json["error"], "name", "{args:?}: {}", r.out);
+        let msg = r.json["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_ref),
+            "拒绝信息应写明撞上哪个引用 {expected_ref}：{msg}"
+        );
+        assert!(!path.exists(), "{args:?}");
+    }
+
+    let ok_path = lab.root.join("upstreamx");
+    let r = lab.ok(&repo, &["connect", ok_path.to_str().unwrap()]);
+    assert_eq!(r["branch"], "aigit/upstreamx");
+    assert_eq!(lab.branch(&ok_path), "refs/heads/aigit/upstreamx");
+}
+
 // init：主干从运行它的那个目录所在的分支开始。说不清从哪个分支开始，就明说，不猜，也不留下半个中心。
 #[test]
 fn init_says_which_branch_main_starts_from() {

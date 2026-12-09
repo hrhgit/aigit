@@ -118,14 +118,7 @@ pub fn connect_command(
     let name = name
         .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    let first = name.split('/').next().unwrap_or_default();
-    let ours = ["main", "v", "cand", "abandoned"];
-    if ours.iter().any(|own| first.eq_ignore_ascii_case(own)) {
-        let text = format!(
-            "工作目录的名字不能是 {first} 或以 {first}/ 开头：它的分支 aigit/{name} 会和 aigit 自己的引用（主干是 aigit/main）重名。用 --name 另起一个名字"
-        );
-        return err("name", text);
-    }
+    check_workdir_name(store, &name)?;
     let branch = format!("aigit/{name}");
     let main = store.reconcile_for_write()?;
     let target = path.to_string_lossy().into_owned();
@@ -138,4 +131,33 @@ pub fn connect_command(
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");
     Ok((value, text))
+}
+
+/// Reject work directory names whose first segment matches either aigit's
+/// built-in ref namespaces or any existing top-level name under `refs/aigit/`.
+fn check_workdir_name(store: &Store, name: &str) -> Result<()> {
+    let first = name.split('/').next().unwrap_or_default();
+    let ours = ["main", "v", "cand", "abandoned"];
+    if let Some(own) = ours.iter().find(|own| first.eq_ignore_ascii_case(own)) {
+        let text = format!(
+            "工作目录的名字不能是 {first} 或以 {first}/ 开头：它的分支 aigit/{name} 会和 aigit 自己的引用 refs/aigit/{own} 重名。用 --name 另起一个名字"
+        );
+        return err("name", text);
+    }
+    let listed = store
+        .git
+        .run(&["for-each-ref", "--format=%(refname)", "refs/aigit"])?;
+    for full_ref in listed.lines() {
+        let Some(rest) = full_ref.strip_prefix("refs/aigit/") else {
+            continue;
+        };
+        let seg = rest.split('/').next().unwrap_or_default();
+        if !seg.is_empty() && first.eq_ignore_ascii_case(seg) {
+            let text = format!(
+                "工作目录的名字不能是 {first} 或以 {first}/ 开头：它的分支 aigit/{name} 会和现有引用 {full_ref} 撞上。用 --name 另起一个名字"
+            );
+            return err("name", text);
+        }
+    }
+    Ok(())
 }

@@ -390,3 +390,31 @@ fn server_status_shows_full_picture_machines_queue_and_mail_counts() {
         (&land_ver, &landed_main, &prev_main),
     );
 }
+
+#[test]
+fn connect_rejects_upstream_name_in_upstream_repo_and_allows_upstreamx() {
+    let w = World::new("align-connect-upstream");
+    let a = w.machine("alpha");
+    w.sync(&a);
+    assert!(
+        !w.git(&a.repo, &["for-each-ref", "refs/aigit/upstream"])
+            .is_empty(),
+        "同步后客户端应有 refs/aigit/upstream/main"
+    );
+
+    let bad_dir = w.root.join("upstream");
+    let bad = w.aigit(&a.repo, &["--json", "connect", bad_dir.to_str().unwrap()]);
+    assert_eq!(bad.code, 1, "{} {}", bad.out, bad.err);
+    assert_eq!(bad.json["error"], "name", "{}", bad.out);
+    let msg = bad.json["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("refs/aigit/upstream/main"),
+        "拒绝信息应写明撞上的引用：{msg}"
+    );
+    assert!(!bad_dir.exists());
+
+    let ok_dir = w.root.join("upstreamx");
+    let ok = w.ok(&a.repo, &["connect", ok_dir.to_str().unwrap()]);
+    assert_eq!(ok["branch"], "aigit/upstreamx", "{ok}");
+    assert!(ok_dir.is_dir());
+}
