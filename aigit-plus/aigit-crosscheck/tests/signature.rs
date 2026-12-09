@@ -305,3 +305,110 @@ fn uprole_mut_param_and_non_visible_bindings_do_not_report_signature_change() {
     assert_eq!(hits2[0]["change"], c_uprole.as_str());
     assert_eq!(hits2[0]["deletes"], true);
 }
+
+fn seed_private_fn_repo(lab: &Lab) {
+    let r = lab.repo();
+    lab.write(
+        &r,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, run: u32) -> u32 {\n    let _ = st;\n    run\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, 1);\n    v\n}\npub fn tail_note() -> &'static str {\n    \"ok\"\n}\n",
+    );
+    lab.write(&r, "src/other.rs", "pub fn other() -> u32 { 0 }\n");
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "private fn seed"]);
+    lab.aigit(&r, &["status"]);
+}
+
+/// 核实规则二：一边改私有函数签名并更新原调用处，另一边（并行目录或主干）若未改动调用行
+/// （只改别的文件或同文件不相关行，或停留在更早基线），不报签名命中；
+/// 仅当对方新写或改过调用行（含同文件不挨着处新加调用、或改了原调用行）时才报。
+#[test]
+fn untouched_old_call_sites_are_ignored_while_new_or_edited_calls_still_hit() {
+    let lab = Lab::new("sig-untouched-calls");
+    seed_private_fn_repo(&lab);
+
+    let uprole = lab.connect("uprole");
+    let peer_other_file = lab.connect("peer-other");
+    let peer_same_file = lab.connect("peer-same");
+    let main_unrelated = lab.connect("main-unrelated");
+
+    // uprole 改私有函数 `collect_merge_rules` 签名并同步更新原调用处。
+    lab.write(
+        &uprole,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, live: Option<&str>) -> u32 {\n    let _ = (st, live);\n    0\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, None);\n    v\n}\npub fn tail_note() -> &'static str {\n    \"ok\"\n}\n",
+    );
+    let c_uprole = lab.publish(&uprole);
+
+    // 两个并行目录都没动调用行：一个只改别的文件，一个只改同文件末尾无关函数。
+    lab.write(
+        &peer_other_file,
+        "src/other.rs",
+        "pub fn other() -> u32 { 1 }\n",
+    );
+    lab.publish(&peer_other_file);
+    lab.write(
+        &peer_same_file,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, run: u32) -> u32 {\n    let _ = st;\n    run\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, 1);\n    v\n}\npub fn tail_note() -> &'static str {\n    \"edited-tail\"\n}\n",
+    );
+    lab.publish(&peer_same_file);
+
+    // 另一改动只改同文件无关行并先落地主干：主干在基线后也没有新调用，不报。
+    lab.write(
+        &main_unrelated,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, run: u32) -> u32 {\n    let _ = st;\n    run\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, 1);\n    v\n}\npub fn tail_note() -> &'static str {\n    \"main-tail\"\n}\n",
+    );
+    lab.publish(&main_unrelated);
+    lab.land(&main_unrelated);
+
+    lab.check();
+    assert!(
+        sig_hits(&lab).is_empty(),
+        "未改动调用处的并行目录和主干不应报签名命中：{}",
+        lab.status()
+    );
+
+    // 对照 1：并行目录在同文件不挨着处新写按旧签名的调用 -> 照报。
+    let peer_new_call = lab.connect("peer-new-call");
+    lab.write(
+        &peer_new_call,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, run: u32) -> u32 {\n    let _ = st;\n    run\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, 1);\n    v\n}\npub fn tail_note() -> &'static str {\n    let _ = collect_merge_rules(&State, 2);\n    \"ok\"\n}\n",
+    );
+    let c_new = lab.publish(&peer_new_call);
+
+    // 对照 2：并行目录改了原调用行（复现 upreq `&st`→`st` 改到调用行） -> 照报。
+    let peer_edit_call = lab.connect("peer-edit-call");
+    lab.write(
+        &peer_edit_call,
+        "src/status.rs",
+        "pub struct State;\nfn collect_merge_rules(st: &State, run: u32) -> u32 {\n    let _ = st;\n    run\n}\npub fn collect_client(st: &State) -> u32 {\n    let v = collect_merge_rules(st, 99);\n    v\n}\npub fn tail_note() -> &'static str {\n    \"ok\"\n}\n",
+    );
+    let c_edit = lab.publish(&peer_edit_call);
+
+    lab.check();
+    let hits = sig_hits(&lab);
+    let mut got: Vec<&str> = hits.iter().map(|h| h["change"].as_str().unwrap()).collect();
+    got.sort_unstable();
+    let mut want = vec![c_new.as_str(), c_edit.as_str()];
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "只应命中新写或改过调用行的目录，排除未动调用处的目录：{hits:?}"
+    );
+    assert!(hits.iter().all(|h| h["other"] == c_uprole.as_str()));
+
+    // uprole 落地后，仍停在旧基线且未动调用行的 peer_other_file / peer_same_file 依然不报。
+    lab.aigit(&uprole, &["sync"]);
+    lab.land(&uprole);
+    lab.check();
+    let after_hits = sig_hits(&lab);
+    let after_land: Vec<&str> = after_hits
+        .iter()
+        .map(|h| h["change"].as_str().unwrap())
+        .collect();
+    assert_eq!(after_land.len(), 2, "{}", lab.status());
+    assert!(after_land.contains(&c_new.as_str()) && after_land.contains(&c_edit.as_str()));
+}
