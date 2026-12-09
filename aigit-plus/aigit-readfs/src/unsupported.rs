@@ -59,10 +59,6 @@ impl MountTable {
         false
     }
 
-    pub fn dev_at(&self, _mountpoint: &Path) -> Option<u64> {
-        None
-    }
-
     pub fn find_readfs(&self, _mountpoint: &Path) -> Option<ReadfsMount> {
         None
     }
@@ -73,10 +69,6 @@ impl MountTable {
 
     pub fn has_live_mount(&self, _mountpoint: &Path, _fsname: &str) -> bool {
         false
-    }
-
-    pub fn find_by_fsname(&self, _fsname: &str) -> Option<ReadfsMount> {
-        None
     }
 }
 
@@ -180,11 +172,17 @@ pub fn prepare_detached(_cmd: &mut std::process::Command) {}
 
 pub const SIGKILL: i32 = 9;
 
-pub(crate) struct ControlConfig<'a> {
-    pub candidates: &'a [PathBuf],
-    pub layer_path: &'a Path,
-    pub identity: MountIdentity,
-    pub allow_stop: bool,
+pub(crate) struct ControlConfig;
+
+impl ControlConfig {
+    pub(crate) fn new(
+        _candidates: &[PathBuf],
+        _layer_path: &Path,
+        _identity: MountIdentity,
+        _allow_stop: bool,
+    ) -> Self {
+        Self
+    }
 }
 
 pub struct Session;
@@ -201,7 +199,7 @@ pub(crate) fn mount(
     _layers: Arc<Layers>,
     _mountpoint: &Path,
     _recorder: Arc<Recorder>,
-    _control: Option<ControlConfig<'_>>,
+    _control: Option<ControlConfig>,
 ) -> Result<Session> {
     Err(unsupported())
 }

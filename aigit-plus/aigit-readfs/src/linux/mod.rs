@@ -232,6 +232,22 @@ pub(crate) struct ControlConfig<'a> {
     pub allow_stop: bool,
 }
 
+impl<'a> ControlConfig<'a> {
+    pub(crate) fn new(
+        candidates: &'a [PathBuf],
+        layer_path: &'a Path,
+        identity: MountIdentity,
+        allow_stop: bool,
+    ) -> Self {
+        Self {
+            candidates,
+            layer_path,
+            identity,
+            allow_stop,
+        }
+    }
+}
+
 pub struct Session {
     // 先停收命令，再卸载。
     control: Option<control::Control>,

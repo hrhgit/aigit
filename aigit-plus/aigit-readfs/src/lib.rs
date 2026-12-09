@@ -290,12 +290,12 @@ impl Mount {
             layers.clone(),
             &claimed.mountpoint,
             recorder.clone(),
-            Some(imp::ControlConfig {
-                candidates: &candidates,
-                layer_path: &layer,
-                identity: mount_identity.clone(),
+            Some(imp::ControlConfig::new(
+                &candidates,
+                &layer,
+                mount_identity.clone(),
                 allow_stop,
-            }),
+            )),
         )?;
         // 挂载成功后释放统一清理锁与目录锁（S15）。
         drop(claimed.guard);

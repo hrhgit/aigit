@@ -8,8 +8,8 @@ mod common;
 use aigit_readfs::{Mount, lower};
 use common::{
     MountCleanup, PauseGuard, Scratch, aigit, cow_connect, fuse_or_skip, git, git_env as env,
-    init_cow_repo, parse_json as json, readfs, repo_with_commits, run_prune, set_mtime_ago,
-    spawn_cow_mount_opts, wait_until,
+    init_cow_repo, mounts_under, parse_json as json, readfs, repo_with_commits, run_prune,
+    send_sig, set_mtime_ago, spawn_cow_mount_opts, wait_until,
 };
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
@@ -453,6 +453,10 @@ fn auto_prune_respects_worktree_config_cleans_orphans_and_handles_packed_refs() 
     std::fs::create_dir_all(&orphan).unwrap();
     lab.write("w1/other.txt", "trigger-orphan\n");
     aigit(&lab, &w1, &["land"]);
+    let m2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
+    wait_until("w2 follows m2", Duration::from_secs(30), || {
+        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m2
+    });
     wait_until(
         "orphan-only auto-prune cleans orphan",
         Duration::from_secs(15),
@@ -490,4 +494,61 @@ fn non_commit_dir_skips_lock_and_streams_large_blob() {
     );
     mount.unmount().unwrap();
     assert!(!store.join(".locks/notes.lock").exists());
+}
+
+fn is_readfs_pid_alive(pid: u32) -> bool {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    String::from_utf8_lossy(&raw).contains("aigit-readfs")
+}
+
+/// 回归（插件零散第二轮第四节）：测试中途（或 panic 时）挂载点正被占用（礼貌卸载 EBUSY），
+/// `MountCleanup` Drop 守卫仍必须把 FUSE 挂载和守护进程清干净，不留残留。
+#[test]
+fn mount_cleanup_unmounts_busy_fuse_and_exits_daemon_on_panic() {
+    if !fuse_or_skip("mount_cleanup_unmounts_busy_fuse_and_exits_daemon_on_panic") {
+        return;
+    }
+    let lab = Scratch::new("prune-auto-panic-drop");
+    let repo = init_cow_repo(&lab);
+    let w2_path = lab.path("w2");
+    let root = lab.root.clone();
+    let pid_slot = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let pid_writer = std::sync::Arc::clone(&pid_slot);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // 先声明句柄再声明 cleanup，保证 unwind 时 cleanup 先于句柄 drop，复现 EBUSY。
+        let mut _busy_handle: Option<std::fs::File> = None;
+        let mut cleanup = MountCleanup::new(root.clone());
+        let w2 = cow_connect(&lab, &repo, &w2_path, &mut cleanup);
+        pid_writer.store(w2.pid, std::sync::atomic::Ordering::SeqCst);
+        _busy_handle = Some(std::fs::File::open(&w2.path).unwrap());
+        panic!("simulated test failure while mountpoint is busy");
+    }));
+    assert!(panicked.is_err());
+
+    let pid = pid_slot.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(pid > 0);
+    let left_mounts = mounts_under(&root);
+    let daemon_alive = is_readfs_pid_alive(pid);
+    if !left_mounts.is_empty() || daemon_alive {
+        if daemon_alive {
+            let _ = send_sig(pid, "-KILL");
+        }
+        for mp in &left_mounts {
+            let _ = std::process::Command::new("fusermount3")
+                .args(["-u", "-z", "--"])
+                .arg(mp)
+                .status();
+        }
+    }
+    assert!(
+        left_mounts.is_empty(),
+        "Drop 守卫在 panic 且挂载点繁忙时也应卸干净，仍残留：{left_mounts:?}"
+    );
+    assert!(
+        !daemon_alive,
+        "Drop 守卫在 panic 后不应残留 FUSE 守护进程 pid={pid}"
+    );
 }

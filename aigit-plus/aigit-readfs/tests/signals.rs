@@ -1,5 +1,7 @@
 //! `aigit-readfs run` 信号转发：早到信号不挂死、独立进程组连带终止孙进程、吞信号 2 秒兜底强杀。
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use common::{Scratch, fuse_or_skip, mounted, readfs};

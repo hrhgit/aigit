@@ -5,13 +5,16 @@
 
 use crate::timeouts;
 use aigit_plugin_kit::fsutil;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// 确定性暂停点：`AIGIT_READFS_TEST_PAUSE=<点名>:<目录>[,…]`（仅测试用）。
 pub(crate) const ENV_PAUSE: &str = "AIGIT_READFS_TEST_PAUSE";
 
 /// 注入套接字不支持回退：命中路径前缀时视同 `EOPNOTSUPP`（仅测试用）。
+#[cfg(target_os = "linux")]
 pub(crate) const ENV_SOCKET_UNSUPPORTED_PREFIX: &str =
     "AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX";
 
@@ -19,6 +22,7 @@ pub(crate) const ENV_SOCKET_UNSUPPORTED_PREFIX: &str =
 pub(crate) const ENV_MOUNT_TIMEOUT_MS: &str = "AIGIT_READFS_MOUNT_TIMEOUT_MS";
 
 /// 覆盖挂载期间定时刷新下层 `last_used` 的间隔（毫秒，正整数；仅测试/调优用）。
+#[cfg(target_os = "linux")]
 pub(crate) const ENV_TOUCH_INTERVAL_MS: &str = "AIGIT_READFS_TOUCH_INTERVAL_MS";
 
 /// 命中 `ENV_PAUSE` 时在 `<目录>` 原子写入 `reached` 并等 `go` 出现，超过上限后继续执行。
@@ -60,6 +64,7 @@ fn pause_with_spec(point: &str, spec: &str, timeout: Duration) -> bool {
 }
 
 /// 测试是否要求对 `path` 模拟文件系统不支持 Unix 套接字（`EOPNOTSUPP`）。
+#[cfg(target_os = "linux")]
 pub(crate) fn forces_socket_unsupported(path: &Path) -> bool {
     let Ok(prefix) = std::env::var(ENV_SOCKET_UNSUPPORTED_PREFIX) else {
         return false;
@@ -74,6 +79,7 @@ pub fn mount_timeout() -> Duration {
 }
 
 /// 挂载期间定时刷新下层 `last_used` 的间隔。
+#[cfg(target_os = "linux")]
 pub(crate) fn touch_interval() -> Duration {
     parse_positive_ms(ENV_TOUCH_INTERVAL_MS).unwrap_or(timeouts::DEFAULT_TOUCH_INTERVAL)
 }

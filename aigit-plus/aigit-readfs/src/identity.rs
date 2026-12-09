@@ -29,6 +29,7 @@ pub const LAYER_ID_FILE: &str = "id";
 pub(crate) const CONTROL_FILE: &str = "control";
 
 const FSNAME_PREFIX: &str = "aigit-readfs.";
+#[cfg(target_os = "linux")]
 const FSNAME_RUN_PREFIX: &str = "aigit-readfs.run.";
 
 /// 一次活挂载的 6 字段核心身份（不再混入 `pid`，6 个字段全部参与 `identity_matches`，C13）。
@@ -467,6 +468,7 @@ pub(crate) fn fsname_for_cow(layer_id: &str, mount_id: &str) -> String {
 }
 
 /// 照穿挂载写进 `/proc/self/mountinfo` 源名字段的格式：`aigit-readfs.run.<mount_id>`。
+#[cfg(target_os = "linux")]
 pub(crate) fn fsname_for_run(mount_id: &str) -> String {
     format!("{FSNAME_RUN_PREFIX}{mount_id}")
 }
@@ -495,7 +497,10 @@ mod tests {
 
         let fsname = fsname_for_cow(&a, &b);
         assert_eq!(parse_cow_fsname(&fsname), Some((a.as_str(), b.as_str())));
+        #[cfg(target_os = "linux")]
         assert_eq!(parse_cow_fsname(&fsname_for_run(&a)), None);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(parse_cow_fsname(&format!("aigit-readfs.run.{a}")), None);
         assert_eq!(parse_cow_fsname("aigit-readfs"), None);
     }
 

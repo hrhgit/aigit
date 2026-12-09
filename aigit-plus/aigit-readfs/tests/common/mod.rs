@@ -273,10 +273,11 @@ pub struct CowDir {
     pub pid: u32,
 }
 
-/// 保证测试结束或 panic 时卸载所有由测试挂上的写时复制目录。
+/// 保证测试结束或 panic 时卸载所有由测试挂上的写时复制目录并收回 FUSE 守护进程。
 #[cfg(target_os = "linux")]
 pub struct MountCleanup {
     pub layers: Vec<PathBuf>,
+    pub pids: Vec<u32>,
     pub root: PathBuf,
 }
 
@@ -285,22 +286,80 @@ impl MountCleanup {
     pub fn new(root: PathBuf) -> Self {
         Self {
             layers: Vec::new(),
+            pids: Vec::new(),
             root,
         }
     }
 }
 
 #[cfg(target_os = "linux")]
+fn readfs_daemon_alive(pid: u32) -> bool {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    String::from_utf8_lossy(&raw).contains("aigit-readfs")
+}
+
+#[cfg(target_os = "linux")]
+fn wait_pid_gone(pid: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !readfs_daemon_alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for MountCleanup {
     fn drop(&mut self) {
+        let mut pids = self.pids.clone();
         for layer in &self.layers {
-            let _ = readfs()
+            if let Ok(raw) = std::fs::read_to_string(layer.join("control"))
+                && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && let Some(pid) = v["pid"].as_u64().map(|p| p as u32)
+                && !pids.contains(&pid)
+            {
+                pids.push(pid);
+            }
+        }
+        for layer in &self.layers {
+            let polite = readfs()
                 .args(["cow", "unmount", "--layer"])
                 .arg(layer)
                 .output();
+            if !polite.is_ok_and(|o| o.status.success()) {
+                let _ = readfs()
+                    .args(["cow", "unmount", "--lazy", "--layer"])
+                    .arg(layer)
+                    .output();
+            }
+        }
+        for pid in pids {
+            if !wait_pid_gone(pid, Duration::from_millis(400)) {
+                let _ = send_sig(pid, "-TERM");
+                if !wait_pid_gone(pid, Duration::from_millis(800)) {
+                    let _ = send_sig(pid, "-KILL");
+                    let _ = wait_pid_gone(pid, Duration::from_millis(400));
+                }
+            }
         }
         for mp in mounts_under(&self.root) {
             let _ = aigit_readfs::clean_mountpoint(&mp);
+            if mounted(&mp) {
+                let _ = Command::new("fusermount3")
+                    .args(["-u", "-z", "--"])
+                    .arg(&mp)
+                    .status();
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !mounts_under(&self.root).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -319,12 +378,14 @@ pub fn cow_connect(lab: &Scratch, repo: &Path, path: &Path, cleanup: &mut MountC
     );
     let said = parse_json(&out);
     let layer = PathBuf::from(said["layer"].as_str().unwrap());
+    let pid = said["pid"].as_u64().unwrap() as u32;
     cleanup.layers.push(layer.clone());
+    cleanup.pids.push(pid);
     CowDir {
         path: PathBuf::from(said["path"].as_str().unwrap()),
         layer,
         store: PathBuf::from(said["store"].as_str().unwrap()),
-        pid: said["pid"].as_u64().unwrap() as u32,
+        pid,
     }
 }
 

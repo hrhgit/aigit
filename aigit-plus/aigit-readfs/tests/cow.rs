@@ -1,6 +1,8 @@
 //! 写时复制：读先上层后下层、写先复制、删记白名单、改名、下层不动、重挂还在、同一层只挂一次、
 //! `cow mount` 收到信号卸载、`cow status`。没有 FUSE 时跳过。
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use aigit_readfs::Mount;
