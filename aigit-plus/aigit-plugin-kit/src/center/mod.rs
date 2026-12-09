@@ -4,9 +4,11 @@
 //! `main`，不借 `plugin ls`；等事件、等落地各起一个 aigit 在里面等，不自己轮询；要连着
 //! 问很多句就开一个 [`Stream`]（`aigit request --stream`），整批只起一个 aigit。
 
+mod stderr;
 mod stream;
 
-pub use stream::{Stream, StreamBreak};
+pub use stderr::{STDERR_TAIL_CAP, StderrTail};
+pub use stream::{READ_ONLY_KERNEL_OPS, Stream, StreamBreak, can_retry_after_send};
 
 use crate::{Error, Result};
 use serde_json::{Value, json};

@@ -404,3 +404,189 @@ fn cli_usage_errors_emit_json_and_runner_reports_aigit_code() {
     .unwrap_err();
     assert_eq!(passthrough.code, "custom_upstream_code");
 }
+
+#[test]
+fn stream_retries_idempotent_cancel_if_request_and_close_unless_queued() {
+    let w = World::new("stream-idempotent-retry");
+    let a = w.machine("alpha");
+    let v1 = w.edit(&a, "f0.txt", 1, "v1")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = w.change(&a);
+    w.sync(&a);
+
+    let crash_on = |name: &str, op: &str, flag: &Path| {
+        let script = w.root.join(name);
+        write_exec(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ] && [ ! -f '{f}' ]; then\n\
+                   while IFS= read -r line; do\n\
+                     case \"$line\" in\n\
+                       *'\"op\":\"{op}\"'*)\n\
+                         touch '{f}'\n\
+                         printf '%s\\n' \"$line\" | '{real}' request >/dev/null\n\
+                         exit 137\n\
+                         ;;\n\
+                       *) printf '%s\\n' \"$line\" | '{real}' request ;;\n\
+                     esac\n\
+                   done\n\
+                   exit 0\n\
+                 fi\n\
+                 exec '{real}' \"$@\"\n",
+                f = flag.display(),
+                real = aigit_bin().display(),
+            ),
+        );
+        script
+    };
+
+    // 1. 服务器侧：只带 if_request 的 cancel 写库后回包前崩 -> 应重开重发成功。
+    let rid = "up/m-cancel/1/land/test";
+    let cancel_flag = w.root.join("cancel-crashed-once");
+    let mut srv_run = runner(&w, &w.server);
+    srv_run.exe = Some(crash_on("aigit-flaky-cancel", "cancel", &cancel_flag).into_os_string());
+    let srv = Server::open_with(&w.server, srv_run).unwrap();
+    let mut sess = ConnSession::default();
+    let h = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "m-cancel", "since": null, "site": "h:/c", "instance": "i-c"}),
+    );
+    assert_eq!(h["ok"], true, "{h}");
+    let enq = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "enqueue", "change": change, "version": v1, "request_id": rid}),
+    );
+    assert_eq!(enq["ok"], true, "{enq}");
+    let canceled = srv.handle_in_session(&mut sess, &json!({"op": "cancel", "if_request": rid}));
+    assert!(cancel_flag.exists(), "应触发 cancel 中途断流");
+    assert_eq!(
+        canceled["ok"], true,
+        "cancel(if_request) 断流应重发：{canceled}"
+    );
+
+    // 2. 本机侧：只带 unless_queued: true 的 close 写库后回包前崩 -> 应重开重发成功。
+    let close_flag = w.root.join("close-crashed-once");
+    let mut local_run = runner(&w, &a.repo);
+    local_run.exe = Some(crash_on("aigit-flaky-close", "close", &close_flag).into_os_string());
+    let mut m = aigit_upstream::machine::Machine::open(&a.repo).unwrap();
+    m.run = local_run;
+    let closed = m.local_raw(&json!({
+        "op": "close",
+        "change": change,
+        "reason": "closed",
+        "unless_queued": true,
+    }));
+    assert!(close_flag.exists(), "应触发 close 中途断流");
+    assert_eq!(
+        closed["ok"], true,
+        "close(unless_queued) 断流应重发：{closed}"
+    );
+}
+
+#[test]
+fn status_reuses_single_stream_skips_main_rev_parse_and_reopens_on_break() {
+    let w = World::new("stream-status-reuse");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "s1");
+    w.sync(&a);
+    let expected_client_main = w.main_of(&a.repo);
+    let expected_server_main = w.main_of(&w.server);
+
+    let bin_dir = w.root.join("wrap-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let git_log = w.root.join("git-calls.log");
+    let aigit_log = w.root.join("aigit-calls.log");
+    let real_git =
+        aigit_plugin_kit::platform::resolve_program(aigit_plugin_kit::platform::git_program())
+            .expect("PATH 上应找到 git");
+    write_exec(
+        bin_dir.join("git"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            git_log.display(),
+            real_git.display(),
+        ),
+    );
+    let break_flag = w.root.join("status-break-once");
+    write_exec(
+        bin_dir.join("aigit-wrap"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{alog}'\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ] && [ -f '{bflag}' ]; then\n\
+               rm -f '{bflag}'\n\
+               if IFS= read -r line; then printf '%s\\n' \"$line\" | '{real}' request; fi\n\
+               exit 137\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            alog = aigit_log.display(),
+            bflag = break_flag.display(),
+            real = aigit_bin().display(),
+        ),
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let wrapped_path = format!("{}:{base_path}", bin_dir.display());
+    let run_status = |dir: &Path| {
+        let out = w
+            .cmd(Path::new(common::UPSTREAM), dir)
+            .args(["status", "--json"])
+            .env("PATH", &wrapped_path)
+            .env("AIGIT_EXE", bin_dir.join("aigit-wrap"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    for (label, dir, expected_main) in [
+        ("client", a.repo.as_path(), expected_client_main.as_str()),
+        ("server", w.server.as_path(), expected_server_main.as_str()),
+    ] {
+        let _ = std::fs::remove_file(&git_log);
+        let _ = std::fs::remove_file(&aigit_log);
+        let st = run_status(dir);
+        assert_eq!(st["main"].as_str(), Some(expected_main), "{label}: {st}");
+        let aigit_calls: Vec<String> = std::fs::read_to_string(&aigit_log)
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            aigit_calls,
+            vec!["request --stream".to_string()],
+            "{label} status 应只开 1 条 request --stream：{aigit_calls:?}"
+        );
+        let git_calls = std::fs::read_to_string(&git_log).unwrap_or_default();
+        assert!(
+            !git_calls.contains("refs/aigit/main"),
+            "{label} status 不应再起 git rev-parse refs/aigit/main：{git_calls}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&aigit_log);
+    std::fs::write(&break_flag, "").unwrap();
+    let st = run_status(&w.server);
+    assert_eq!(st["ok"], true, "{st}");
+    assert_eq!(st["main"].as_str(), Some(expected_server_main.as_str()));
+    let aigit_calls: Vec<String> = std::fs::read_to_string(&aigit_log)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        aigit_calls,
+        vec![
+            "request --stream".to_string(),
+            "request --stream".to_string()
+        ],
+        "op:main 后流断时 status 应重开流完成 queue：{aigit_calls:?}"
+    );
+}

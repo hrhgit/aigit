@@ -165,3 +165,51 @@ fn pipe_drop_survives_stdout_flood_without_deadlock() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn pipe_push_and_fetch_respect_link_timeout() {
+    let w = World::new("wire-pipe-git-timeout");
+    let a = w.machine("alpha");
+    w.git(
+        &a.repo,
+        &["remote", "set-url", "origin", "fakehost:/srv/repo"],
+    );
+    let hang_ssh = w.root.join("fake-ssh-hang");
+    write_exec(&hang_ssh, "#!/bin/sh\nsleep 4\nexit 1\n");
+    w.git(
+        &a.repo,
+        &["config", "aigit-upstream.ssh", hang_ssh.to_str().unwrap()],
+    );
+
+    let git = Git::discover(&a.repo, false).unwrap();
+    let cfg = Config::load(&git).unwrap();
+    let mut link = PipeLink::connect_with_timeout(&git, &cfg, Duration::from_millis(300)).unwrap();
+
+    let t0 = Instant::now();
+    let push_err = link
+        .push(&[format!("{}:{}", common::MAIN, common::MAIN)])
+        .unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "push 超时后应立刻终止并返错：{:?}",
+        t0.elapsed()
+    );
+    assert!(
+        matches!(push_err, aigit_upstream::link::LinkError::Timeout),
+        "push 超时应返回 LinkError::Timeout，实际：{push_err:?}"
+    );
+
+    let t1 = Instant::now();
+    let fetch_err = link
+        .fetch(&[format!("{}:refs/aigit/upstream/main", common::MAIN)])
+        .unwrap_err();
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "fetch 超时后应立刻终止并返错：{:?}",
+        t1.elapsed()
+    );
+    assert!(
+        matches!(fetch_err, aigit_upstream::link::LinkError::Timeout),
+        "fetch 超时应返回 LinkError::Timeout，实际：{fetch_err:?}"
+    );
+}

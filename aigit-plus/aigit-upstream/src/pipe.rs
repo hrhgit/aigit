@@ -11,22 +11,17 @@ use crate::db::truncate_utf8;
 use crate::link::{Link, LinkError, LinkResult};
 use crate::run::Runner;
 use crate::{Result, platform};
+use aigit_plugin_kit::center::StderrTail;
+use aigit_plugin_kit::fsutil::wait_backoff;
 use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::platform::ProcessGroupChild;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const PIPE_STDERR_CAP: usize = 4096;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
-
-#[derive(Default)]
-struct StderrState {
-    bytes: Vec<u8>,
-    done: bool,
-}
 
 enum PipeFrame {
     Json(Value),
@@ -40,10 +35,10 @@ pub struct PipeLink {
     child: Child,
     write_tx: Option<Sender<WriteReq>>,
     rx: Option<Receiver<PipeFrame>>,
-    stderr: Arc<(Mutex<StderrState>, Condvar)>,
+    stderr: StderrTail,
     next: i64,
     pushes: Vec<Value>,
-    /// 单次调用超时：连接、写、读全算在内。
+    /// 单次调用超时：连接、写、读与 git 推拉全算在内。
     pub timeout: Duration,
     timed_out_write: bool,
     local: Runner,
@@ -68,33 +63,6 @@ fn serve_command(git: &Git, config: &Config) -> Result<Command> {
             platform::shell_command(&config.ssh, &args)
         }
     })
-}
-
-fn spawn_stderr_reader(
-    mut err_pipe: impl Read + Send + 'static,
-) -> Arc<(Mutex<StderrState>, Condvar)> {
-    let stderr = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
-    let shared = Arc::clone(&stderr);
-    std::thread::spawn(move || {
-        let mut chunk = [0u8; 1024];
-        loop {
-            match err_pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.bytes.extend_from_slice(&chunk[..n]);
-                    if st.bytes.len() > PIPE_STDERR_CAP {
-                        let drop_n = st.bytes.len() - PIPE_STDERR_CAP;
-                        st.bytes.drain(..drop_n);
-                    }
-                }
-            }
-        }
-        let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.done = true;
-        shared.1.notify_all();
-    });
-    stderr
 }
 
 fn spawn_writer(mut stdin: impl Write + Send + 'static) -> Sender<WriteReq> {
@@ -161,7 +129,7 @@ impl PipeLink {
             .map_err(|e| crate::Error::new("offline", format!("起不来连服务器的程序：{e}")))?;
         let write_tx = spawn_writer(child.stdin.take().expect("piped stdin"));
         let rx = spawn_reader(child.stdout.take().expect("piped stdout"));
-        let stderr = spawn_stderr_reader(child.stderr.take().expect("piped stderr"));
+        let stderr = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
         let mut local = Runner::new(&git.common_dir);
         if config.ssh != "ssh" {
             local
@@ -182,33 +150,8 @@ impl PipeLink {
         })
     }
 
-    fn stderr_hint(&self) -> String {
-        let (lock, cvar) = &*self.stderr;
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.done {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let (guard, res) = cvar
-                .wait_timeout(st, left)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if res.timed_out() {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&st.bytes).trim().to_string()
-    }
-
     fn with_stderr(&self, base: String) -> String {
-        let hint = self.stderr_hint();
-        if hint.is_empty() {
-            base
-        } else {
-            format!("{base}：{hint}")
-        }
+        self.stderr.attach(base)
     }
 
     /// 保留满足 `keep` 的未消费推送（同步完成后丢掉已被本次读过的旧事件或旧信箱提示）。
@@ -269,16 +212,33 @@ impl PipeLink {
     }
 
     fn git(&self, args: Vec<String>) -> LinkResult<()> {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self
-            .local
-            .git(&args)
-            .map_err(|e| LinkError::Down(e.message))?;
-        if out.code != 0 {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmd = self.local.git_command(&arg_refs);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = ProcessGroupChild::spawn(&mut cmd)
+            .map_err(|e| LinkError::Down(format!("没能运行 git：{e}")))?;
+        let stderr = match child.take_stderr() {
+            Some(pipe) => StderrTail::spawn(pipe),
+            None => StderrTail::empty(),
+        };
+        let status = wait_backoff(
+            self.timeout,
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            || child.try_wait(),
+        )
+        .map_err(|e| LinkError::Down(format!("等待 git {} 失败：{e}", arg_refs[0])))?;
+        let Some(status) = status else {
+            let _ = child.kill_tree();
+            return Err(LinkError::Timeout);
+        };
+        if !status.success() {
             return Err(LinkError::Down(format!(
                 "git {} 失败：{}",
-                args[0],
-                out.stderr.trim()
+                arg_refs[0],
+                stderr.hint()
             )));
         }
         Ok(())

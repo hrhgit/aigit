@@ -1,14 +1,29 @@
 //! 流式 `aigit request --stream`：一句请求一行写进去，一行回答读回来，整批只起一个 aigit。
 
-use super::{Refused, checked};
+use super::{Refused, StderrTail, checked};
 use crate::{Error, Result};
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// 内核只读请求名清单（与 `aigit-core::request::dispatch::execute_read` 一致）。
+pub const READ_ONLY_KERNEL_OPS: &[&str] = &[
+    "main", "status", "changes", "show", "latest", "events", "queue", "entry", "merge",
+];
+
+/// 请求发出后若流中断，能否在重开流后安全重发：
+/// 只读内核操作（[`READ_ONLY_KERNEL_OPS`]），或带幂等键的写请求
+/// （非空 `request_id`、`cancel` 的非空 `if_request`、`close` 的 `unless_queued: true`）。
+pub fn can_retry_after_send(req: &Value) -> bool {
+    let op = req["op"].as_str().unwrap_or("");
+    READ_ONLY_KERNEL_OPS.contains(&op)
+        || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
+        || (op == "cancel" && req["if_request"].as_str().is_some_and(|s| !s.is_empty()))
+        || (op == "close" && req["unless_queued"].as_bool() == Some(true))
+}
 
 /// 流式 `aigit request --stream` 中断的位置：区分“发出前流已死”和“发出后读回答时断”，
 /// 方便调用方决定能否安全重开并重试（例如非幂等写发出后断流不可盲目重试）。
@@ -36,22 +51,13 @@ impl std::fmt::Display for StreamBreak {
 
 impl std::error::Error for StreamBreak {}
 
-/// 子进程 stderr 尾缓冲上限（4 KiB），排空管道防阻塞并在断流时保留崩溃诊断。
-const STREAM_STDERR_CAP: usize = 4096;
-
-#[derive(Default)]
-struct StderrState {
-    bytes: Vec<u8>,
-    done: bool,
-}
-
 /// 一个开着的 `aigit request --stream`：一句请求一行写进去，一行回答读回来，整批只起
 /// 一个 aigit。丢掉它就关上输入输出并限时等子进程退出，超时强杀。
 pub struct Stream {
     child: Child,
     input: Option<ChildStdin>,
     output: Option<BufReader<ChildStdout>>,
-    stderr: Arc<(Mutex<StderrState>, Condvar)>,
+    stderr: StderrTail,
 }
 
 impl Stream {
@@ -85,29 +91,10 @@ impl Stream {
             .map_err(|e| Error::new("aigit", format!("没能运行 aigit request --stream：{e}")))?;
         let input = child.stdin.take().expect("piped stdin");
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let stderr = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
-        if let Some(mut err_pipe) = child.stderr.take() {
-            let shared = Arc::clone(&stderr);
-            std::thread::spawn(move || {
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match err_pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                            st.bytes.extend_from_slice(&chunk[..n]);
-                            if st.bytes.len() > STREAM_STDERR_CAP {
-                                let drop_n = st.bytes.len() - STREAM_STDERR_CAP;
-                                st.bytes.drain(..drop_n);
-                            }
-                        }
-                    }
-                }
-                let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                st.done = true;
-                shared.1.notify_all();
-            });
-        }
+        let stderr = match child.stderr.take() {
+            Some(err_pipe) => StderrTail::spawn(err_pipe),
+            None => StderrTail::empty(),
+        };
         Ok(Self {
             child,
             input: Some(input),
@@ -121,33 +108,8 @@ impl Stream {
         self.child.id()
     }
 
-    fn stderr_hint(&self) -> String {
-        let (lock, cvar) = &*self.stderr;
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.done {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            let (guard, res) = cvar
-                .wait_timeout(st, left)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if res.timed_out() {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&st.bytes).trim().to_string()
-    }
-
     fn with_stderr(&self, base: String) -> String {
-        let hint = self.stderr_hint();
-        if hint.is_empty() {
-            base
-        } else {
-            format!("{base}：{hint}")
-        }
+        self.stderr.attach(base)
     }
 
     /// 写一句请求、读一行原始 JSON 对象回答：原样保留 `ok: false`、精确 `error` 与 `data`
@@ -214,6 +176,60 @@ impl Stream {
             .raw_ask(req)
             .map_err(|b| Error::new("aigit", b.into_message()))?;
         checked(said, "aigit request --stream", &[])
+    }
+
+    /// 在可复用的流槽位 `slot` 上发一句请求，断流时最多重开并重发一次：
+    /// - 发出前断流（[`StreamBreak::BeforeSend`]）总是重开重发；
+    /// - 发出后断流（[`StreamBreak::AfterSend`]）仅在 [`can_retry_after_send`] 为真时重开重发；
+    /// - 准备重开前会先调 `before_reopen`，若返回 `Err(rejected)` 则直接返回该拒绝回答，不再重开。
+    pub fn ask_with_reopen<F, C>(
+        slot: &mut Option<Self>,
+        req: &Value,
+        mut open: F,
+        mut before_reopen: C,
+    ) -> Value
+    where
+        F: FnMut() -> Command,
+        C: FnMut() -> std::result::Result<(), Value>,
+    {
+        for attempt in 0..2 {
+            if attempt > 0
+                && let Err(rejected) = before_reopen()
+            {
+                return rejected;
+            }
+            if slot.is_none() {
+                match Self::open_command(open()) {
+                    Ok(s) => *slot = Some(s),
+                    Err(e) => return e.to_json(),
+                }
+            }
+            match slot.as_mut().expect("opened").raw_ask(req) {
+                Ok(v) => return v,
+                Err(StreamBreak::BeforeSend(why)) => {
+                    *slot = None;
+                    if attempt == 1 {
+                        return Error::new("aigit", why).to_json();
+                    }
+                }
+                Err(StreamBreak::AfterSend(why)) => {
+                    *slot = None;
+                    if attempt == 0 && can_retry_after_send(req) {
+                        continue;
+                    }
+                    return Error::new("aigit", why).to_json();
+                }
+            }
+        }
+        Error::new("aigit", "aigit request --stream 重开后仍中断").to_json()
+    }
+
+    /// [`ask_with_reopen`](Self::ask_with_reopen) 的无回调简写（用于本机不需要重开校验的调用）。
+    pub fn ask_reopen<F>(slot: &mut Option<Self>, req: &Value, open: F) -> Value
+    where
+        F: FnMut() -> Command,
+    {
+        Self::ask_with_reopen(slot, req, open, || Ok(()))
     }
 }
 

@@ -13,7 +13,8 @@ use crate::role::{self, Need, Role};
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{Result, daemon};
-use aigit_plugin_kit::git::{Git, MAIN_REF};
+use aigit_plugin_kit::center::Stream;
+use aigit_plugin_kit::git::Git;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -43,8 +44,15 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     let run = Runner::new(&git.common_dir);
     let now = aigit_plugin_kit::now();
     let alarm_after = cfg.alarm_after()?;
-    // 机器号与本机合并规则指纹统一从中心现取一次（不读 state.db/server.db 缓存、不再三级回退）。
-    let main_info = run.request(&json!({"op": "main"}));
+    // 主干、机器号与本机合并规则指纹统一经同一条 `aigit request --stream` 现取（不另起 git rev-parse）。
+    let mut stream: Option<Stream> = None;
+    let main_info = Stream::ask_reopen(&mut stream, &json!({"op": "main"}), || {
+        run.aigit_command(&["request", "--stream"])
+    });
+    let live_main = main_info["main"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let live_machine = main_info["machine"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -64,6 +72,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         Role::Client => collect_client_fields(
             git,
             &run,
+            &mut stream,
             role_info.remote.is_some(),
             live_machine.as_deref(),
             live_merge_rules.as_deref(),
@@ -72,6 +81,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         Role::Server => collect_server_fields(
             git,
             &run,
+            &mut stream,
             main_info["ok"] == true,
             alarm_after,
             now,
@@ -79,6 +89,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         )?,
         Role::Standalone => StatusFields::default(),
     };
+    drop(stream);
 
     let running = if role_info.role == Role::Client {
         daemon::running(git)?
@@ -92,7 +103,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         "installed": role_info.installed,
         "remote": role_info.remote,
         "running": running,
-        "main": run.rev(MAIN_REF)?,
+        "main": live_main,
         "upstream_main": f.upstream_main,
         "machine": live_machine,
         "merge_rules": f.local_merge_rules,
@@ -112,6 +123,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
 fn collect_client_fields(
     git: &Git,
     run: &Runner,
+    stream: &mut Option<Stream>,
     has_remote: bool,
     live_machine: Option<&str>,
     live_merge_rules: Option<&str>,
@@ -133,7 +145,7 @@ fn collect_client_fields(
         .as_ref()
         .and_then(|s| s.divergence().ok().flatten())
         .map(DivergenceKind::as_str);
-    f.requests = collect_client_requests(st.as_ref(), run, live_machine, stuck_kind)?;
+    f.requests = collect_client_requests(st.as_ref(), run, stream, live_machine, stuck_kind)?;
     f.upstream_main = if has_remote {
         run.rev(crate::up::UPSTREAM_MAIN)?
     } else {
@@ -145,6 +157,7 @@ fn collect_client_fields(
 fn collect_server_fields(
     git: &Git,
     run: &Runner,
+    stream: &mut Option<Stream>,
     center_ok: bool,
     alarm_after: Duration,
     now: i64,
@@ -153,7 +166,7 @@ fn collect_server_fields(
     let (mail, mail_counts) = collect_mail_status(git, alarm_after, now, alarms)?;
     let machines = collect_server_status(git, alarm_after, now, alarms)?;
     let queue = if center_ok {
-        collect_server_queue(run, &machines)?
+        collect_server_queue(run, stream, &machines)?
     } else {
         vec![]
     };
@@ -166,13 +179,21 @@ fn collect_server_fields(
     })
 }
 
-fn collect_server_queue(run: &Runner, machines: &[Value]) -> Result<Vec<Value>> {
+fn collect_server_queue(
+    run: &Runner,
+    stream: &mut Option<Stream>,
+    machines: &[Value],
+) -> Result<Vec<Value>> {
     let registered_order: Vec<&str> = machines
         .iter()
         .filter_map(|m| m["machine"].as_str().filter(|s| !s.is_empty()))
         .collect();
     let rows = crate::up::id::list_active_requests(
-        |req| crate::machine::checked(run.request(&req)),
+        |req| {
+            crate::machine::checked(Stream::ask_reopen(stream, &req, || {
+                run.aigit_command(&["request", "--stream"])
+            }))
+        },
         None,
     )?;
     if rows.is_empty() {
@@ -209,10 +230,13 @@ fn collect_server_queue(run: &Runner, machines: &[Value]) -> Result<Vec<Value>> 
 fn collect_client_requests(
     state: Option<&State>,
     run: &Runner,
+    stream: &mut Option<Stream>,
     machine_id: Option<&str>,
     stuck_kind: Option<&'static str>,
 ) -> Result<Vec<Value>> {
-    let got = run.request(&json!({"op": "queue", "all": false}));
+    let got = Stream::ask_reopen(stream, &json!({"op": "queue", "all": false}), || {
+        run.aigit_command(&["request", "--stream"])
+    });
     if got["ok"] != true {
         return Ok(vec![]);
     }

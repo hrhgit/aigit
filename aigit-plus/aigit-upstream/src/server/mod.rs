@@ -21,7 +21,7 @@ use crate::mail::MailBox;
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
-use aigit_plugin_kit::center::{Stream, StreamBreak};
+use aigit_plugin_kit::center::Stream;
 use aigit_plugin_kit::fsutil::lock_exclusive;
 use aigit_plugin_kit::git::{ConfigWatch, Git};
 use serde_json::{Value, json};
@@ -36,14 +36,6 @@ pub struct Server {
     stream: Mutex<Option<Stream>>,
     /// 配置文件戳未变时复用上次读到的 `Config`，不起 `git config`。
     config_watch: Mutex<ConfigWatch<Config>>,
-}
-
-pub(super) fn can_retry_after_send(req: &Value) -> bool {
-    let op = req["op"].as_str().unwrap_or("");
-    matches!(
-        op,
-        "main" | "show" | "latest" | "entry" | "events" | "queue" | "changes" | "status"
-    ) || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
 }
 
 pub(super) fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -95,43 +87,22 @@ impl Server {
     }
 
     /// 统一的流发送与断流重开路径：`FORWARDED` 与 `main_in` 的写操作共用。
-    /// 若 `write_conn` 为 `Some`，断流重开后重发前重新核对会话，拒绝旧会话晚到写。
+    /// 若 `write_conn` 为 `Some`，断流重开前重新核对会话，拒绝旧会话晚到写。
     pub(super) fn request_checked(&self, req: &Value, write_conn: Option<&ConnSession>) -> Value {
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        for attempt in 0..2 {
-            if attempt > 0
-                && let Some(conn) = write_conn
-            {
-                match self.check_session(conn) {
-                    Ok(Some(rejected)) => return rejected,
-                    Ok(None) => {}
-                    Err(e) => return e.to_json(),
-                }
-            }
-            if guard.is_none() {
-                match Stream::open_command(self.run.aigit_command(&["request", "--stream"])) {
-                    Ok(s) => *guard = Some(s),
-                    Err(e) => return e.to_json(),
-                }
-            }
-            match guard.as_mut().expect("opened").raw_ask(req) {
-                Ok(v) => return v,
-                Err(StreamBreak::BeforeSend(why)) => {
-                    *guard = None;
-                    if attempt == 1 {
-                        return fail("aigit", why);
-                    }
-                }
-                Err(StreamBreak::AfterSend(why)) => {
-                    *guard = None;
-                    if attempt == 0 && can_retry_after_send(req) {
-                        continue;
-                    }
-                    return fail("aigit", why);
-                }
-            }
-        }
-        fail("aigit", "aigit request --stream 重开后仍中断")
+        Stream::ask_with_reopen(
+            &mut guard,
+            req,
+            || self.run.aigit_command(&["request", "--stream"]),
+            || match write_conn {
+                Some(conn) => match self.check_session(conn) {
+                    Ok(Some(rejected)) => Err(rejected),
+                    Ok(None) => Ok(()),
+                    Err(e) => Err(e.to_json()),
+                },
+                None => Ok(()),
+            },
+        )
     }
 
     /// 显式关闭并回收持有的 `aigit request --stream` 子进程（`serve` 退出前调用）。

@@ -68,11 +68,17 @@ impl Runner {
         }
     }
 
-    /// 一条 git。
-    pub fn git(&self, args: &[&str]) -> Result<Out> {
+    /// 构造运行 git 的 `Command`（带附加环境变量）。
+    pub fn git_command(&self, args: &[&str]) -> Command {
         let mut cmd = git::command(&self.cwd);
         cmd.args(args);
-        git::output(&mut self.with_envs(cmd), None)
+        self.with_envs(cmd)
+    }
+
+    /// 一条 git。
+    pub fn git(&self, args: &[&str]) -> Result<Out> {
+        let mut cmd = self.git_command(args);
+        git::output(&mut cmd, None)
     }
 
     /// 一条 git，失败算出错，输出去掉末尾空白。

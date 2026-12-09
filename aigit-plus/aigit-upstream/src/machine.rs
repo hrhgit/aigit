@@ -7,7 +7,7 @@ use crate::link::{Link, answer};
 use crate::local::State;
 use crate::run::Runner;
 use crate::{PROTOCOL, Result, down, up};
-use aigit_plugin_kit::center::{Stream, StreamBreak};
+use aigit_plugin_kit::center::Stream;
 use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -132,34 +132,12 @@ impl Machine {
             .map(String::from))
     }
 
-    /// 经复用的本机 `aigit request --stream` 发一句请求（断流时自动重开，与服务器侧规则一致）。
+    /// 经复用的本机 `aigit request --stream` 发一句请求（断流重开与重试规则统一在 kit）。
     pub fn local_raw(&self, req: &Value) -> Value {
         let mut guard = self.local_stream.lock().unwrap_or_else(|e| e.into_inner());
-        for attempt in 0..2 {
-            if guard.is_none() {
-                match Stream::open_command(self.run.aigit_command(&["request", "--stream"])) {
-                    Ok(s) => *guard = Some(s),
-                    Err(e) => return e.to_json(),
-                }
-            }
-            match guard.as_mut().expect("opened").raw_ask(req) {
-                Ok(v) => return v,
-                Err(StreamBreak::BeforeSend(why)) => {
-                    *guard = None;
-                    if attempt == 1 {
-                        return json!({"ok": false, "error": "aigit", "message": why, "data": null});
-                    }
-                }
-                Err(StreamBreak::AfterSend(why)) => {
-                    *guard = None;
-                    if attempt == 0 && can_retry_local(req) {
-                        continue;
-                    }
-                    return json!({"ok": false, "error": "aigit", "message": why, "data": null});
-                }
-            }
-        }
-        json!({"ok": false, "error": "aigit", "message": "本机 aigit request --stream 重开后仍中断", "data": null})
+        Stream::ask_reopen(&mut guard, req, || {
+            self.run.aigit_command(&["request", "--stream"])
+        })
     }
 
     /// 关闭并回收持有的本机 `aigit request --stream` 子进程。
@@ -495,12 +473,4 @@ impl Drop for Machine {
     fn drop(&mut self) {
         self.close_local_stream();
     }
-}
-
-fn can_retry_local(req: &Value) -> bool {
-    let op = req["op"].as_str().unwrap_or("");
-    matches!(
-        op,
-        "main" | "show" | "latest" | "entry" | "events" | "queue" | "changes" | "status"
-    ) || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
 }
