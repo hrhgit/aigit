@@ -121,10 +121,11 @@ fn fatal_role_conflicts_rejected_uniformly_across_all_entrypoints() {
         w.git(&a.repo, &["config", "aigit-upstream.remote", "origin"]);
         let git = Git::discover(&a.repo, false).unwrap();
 
-        // 1. 服务器侧入口：hello、main_in、转发写请求、信箱 RPC，以及全部 8 个只读转发 RPC。
+        // 1. 服务器侧入口：info、hello、main_in、转发写请求、信箱 RPC，以及全部 8 个只读转发 RPC。
         let srv = Server::open_with(&a.repo, w.runner(&git.common_dir)).unwrap();
         let mut conn = ConnSession::default();
         for req in [
+            json!({"op": "info"}),
             json!({"op": "hello", "machine": "m-other", "since": null, "site": "h:/x"}),
             json!({"op": "main_in", "commit": main_sha, "machine": "m-other"}),
             json!({"op": "publish", "change": ca, "commit": main_sha}),

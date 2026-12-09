@@ -90,8 +90,8 @@ pub fn serve(path: &Path) -> Result<()> {
             };
             let mut answer = server.handle_in_session(&mut conn, &req);
             update_session(&session, &req, &answer);
-            if req["op"] == "hello"
-                && answer["ok"] == true
+            if conn.epoch.is_some()
+                && !conn.machine.is_empty()
                 && let Some(tx) = hello_tx.take()
             {
                 let _ = tx.send(());
@@ -126,7 +126,7 @@ pub fn serve(path: &Path) -> Result<()> {
 /// - `mail`/`mail_take` 记下客户端已取的信件号，避免 `watch_mail` 重复推送导致 0ms 重跑 `pass()`。
 fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
     match req["op"].as_str() {
-        Some("hello") if answer["ok"] == true => {
+        Some("hello") if answer["ok"] == true && answer["session"].is_i64() => {
             let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
             let new_machine = req["machine"].as_str().unwrap_or("");
             let new_box = answer["mail_box"]

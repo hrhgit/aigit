@@ -39,6 +39,11 @@ impl OpSpec {
 pub const OPS: &[OpSpec] = &[
     // 服务器自身操作
     OpSpec {
+        name: "info",
+        route: OpRoute::Server,
+        session: OpSession::None,
+    },
+    OpSpec {
         name: "hello",
         route: OpRoute::Server,
         session: OpSession::Open,
@@ -159,6 +164,10 @@ mod tests {
             assert!(seen.insert(spec.name), "重复的操作项：{}", spec.name);
         }
         assert_eq!(supported_ops().len(), OPS.len());
+        assert_eq!(
+            lookup("info").map(|s| (s.route, s.session)),
+            Some((OpRoute::Server, OpSession::None))
+        );
         assert_eq!(lookup("hello").map(|s| s.session), Some(OpSession::Open));
         assert_eq!(lookup("mail").map(|s| s.session), Some(OpSession::Required));
         for ro in [

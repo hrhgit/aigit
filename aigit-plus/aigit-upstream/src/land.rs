@@ -6,7 +6,7 @@
 //!   - 先问本机内核当前条目与本机机器号，按确定 `request_id` 核对目标（本机调不起 `aigit` 时
 //!     返环境故障 [`Decision::InfraDeny`]，绝不放行）；
 //!   - 严格非阻塞尝试拿 `pass.lock`（抢不到记 `want_cancel` 立刻答 `pending` 防死锁）；
-//!   - 联网时共用 [`Machine::handshake_for_cancel`] 与 [`PipeLink::connect_with_timeout`]，
+//!   - 联网时共用 [`Machine::handshake`] 与 [`PipeLink::connect_with_timeout`]，
 //!     按 `if_request` 条件取消，并经唯一映射 [`outcome::cancel_hook_decision`] 生成回答；
 //!   - 仅连不上/超时（`"offline"`）答断网 `pending`，其余错误一律按环境故障 [`Decision::InfraDeny`] 报。
 
@@ -353,8 +353,8 @@ fn pre_land_cancel(
         .envs
         .push(("AIGIT_NO_RUNNER".into(), "1".into()));
     let res = match custom_link {
-        Some(link) => confirm_cancel_on_link(&machine, link, &machine_id, &ask),
-        None => connect_and_confirm_cancel(git, config, &machine, &machine_id, &ask),
+        Some(link) => confirm_cancel_on_link(&mut machine, link, &machine_id, &ask),
+        None => connect_and_confirm_cancel(git, config, &mut machine, &machine_id, &ask),
     };
     match res {
         Ok(CancelResult::Pending { reason, .. }) => {
@@ -385,7 +385,7 @@ fn pre_land_cancel(
 fn connect_and_confirm_cancel(
     git: &Git,
     config: &Config,
-    machine: &Machine,
+    machine: &mut Machine,
     machine_id: &str,
     ask: &LocalAsk,
 ) -> Result<CancelResult> {
@@ -394,11 +394,12 @@ fn connect_and_confirm_cancel(
 }
 
 fn confirm_cancel_on_link(
-    m: &Machine,
+    m: &mut Machine,
     link: &mut dyn Link,
     machine_id: &str,
     ask: &LocalAsk,
 ) -> Result<CancelResult> {
-    m.handshake_for_cancel(link, machine_id)?;
+    let site = crate::identity::client_site(&m.git);
+    m.handshake(link, machine_id, Value::Null, &site, None, None, true)?;
     cancel_ask_on_server(link, machine_id, ask)
 }

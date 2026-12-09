@@ -222,17 +222,15 @@ impl Machine {
         let site = crate::identity::client_site(&self.git);
         let mut client_alarms = apart_alarms(&self.state)?;
         client_alarms.sort();
-        let hello = self.handshake(link, &id, hello_since, &site, &local_info, &client_alarms)?;
-        self.server_ops = Some(
-            hello["ops"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect(),
-        );
-        let _server_reset = crate::identity::verify_server(self, &id, &hello)?;
-        self.server_main = hello["main"].as_str().map(String::from);
+        let hello = self.handshake(
+            link,
+            &id,
+            hello_since,
+            &site,
+            Some(&local_info["main"]),
+            Some(&client_alarms),
+            false,
+        )?;
         self.check_merge_rules(&hello, &local_info)?;
         // 推下来的只当成“该去看看了”；版本、关闭与排队请求直接比对两边内核，事件序号只留作等待书签。
         link.pushes();
@@ -275,80 +273,44 @@ impl Machine {
         Ok(report)
     }
 
-    /// 供 `pre-land(stage="cancel")` 复用的轻量 `hello` 握手：共用同一协议与同号校验，
-    /// 并核对服务器机器号未变（变化时返回独立错误码 `"server_changed"`，绝不伪装成 `"offline"`）。
-    pub(crate) fn handshake_for_cancel(&self, link: &mut dyn Link, id: &str) -> Result<Value> {
-        let site = crate::identity::client_site(&self.git);
-        let hello = self.send_hello(
-            link,
-            json!({
-                "op": "hello",
-                "machine": id,
-                "since": Value::Null,
-                "site": site,
-            }),
-            false,
-        )?;
-        let cached_srv = self
-            .state
-            .meta(crate::identity::SERVER_MACHINE_KEY)?
-            .filter(|s| !s.is_empty());
-        let live_srv = hello["server_machine"].as_str().filter(|s| !s.is_empty());
-        if let (Some(old), Some(new)) = (cached_srv.as_deref(), live_srv)
-            && old != new
-        {
-            return crate::err(
-                "server_changed",
-                "上游服务器标识已变化，无法确认取消，请先同步",
-            );
-        }
-        Ok(hello)
-    }
-
-    fn handshake(
-        &self,
+    /// 客户端唯一 `hello` 握手路径（同步与取消共用）：
+    /// 校验协议与同号、更新 `server_ops` 与 `server_main`，并核对服务器机器号与 `mail_box`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handshake(
+        &mut self,
         link: &mut dyn Link,
         id: &str,
         hello_since: Value,
         site: &str,
-        local_info: &Value,
-        client_alarms: &[String],
-    ) -> Result<Value> {
-        self.send_hello(
-            link,
-            json!({
-                "op": "hello",
-                "machine": id,
-                "since": hello_since,
-                "site": site,
-                "local_main": local_info["main"],
-                "client_alarms": client_alarms,
-            }),
-            true,
-        )
-    }
-
-    fn send_hello(
-        &self,
-        link: &mut dyn Link,
-        mut req: Value,
-        record_alarms: bool,
+        local_main: Option<&Value>,
+        client_alarms: Option<&[String]>,
+        fail_on_server_changed: bool,
     ) -> Result<Value> {
         let (has_daemon, instance) =
             crate::daemon::client_hello_identity(&self.git, self.daemon_instance.as_deref())?;
-        if let Some(obj) = req.as_object_mut() {
-            obj.insert("daemon".into(), json!(has_daemon));
-            obj.insert("instance".into(), json!(instance));
+        let mut req = json!({
+            "op": "hello",
+            "machine": id,
+            "since": hello_since,
+            "site": site,
+            "daemon": has_daemon,
+            "instance": instance,
+        });
+        if let Some(alarms) = client_alarms {
+            req["client_alarms"] = json!(alarms);
+            let known_info = self
+                .server_ops
+                .as_deref()
+                .map(|ops| ops.iter().any(|x| x == "info"));
+            crate::compat::attach_legacy_local_main_on_hello(&mut req, local_main, known_info);
         }
         let hello = link.call(req)?;
         if hello["ok"] != true && hello["error"] == "duplicate_machine" {
             let msg = hello["message"]
                 .as_str()
                 .unwrap_or("两台机器共用了同一个机器号，拒绝同步");
-            if record_alarms {
-                self.state
-                    .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
-            }
+            self.state
+                .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
             return crate::err("duplicate_machine", msg);
         }
         let hello = checked(hello)?;
@@ -357,19 +319,27 @@ impl Machine {
                 "服务器的协议版本是 {}，这里是 {PROTOCOL}",
                 hello["protocol"]
             );
-            if record_alarms {
-                self.state
-                    .alarm("protocol", &text, aigit_plugin_kit::now())?;
-            }
+            self.state
+                .alarm("protocol", &text, aigit_plugin_kit::now())?;
             return crate::err("protocol", text);
         }
-        if record_alarms {
-            self.state.clear_alarm("protocol")?;
-        }
+        self.state.clear_alarm("protocol")?;
+        self.server_ops = Some(
+            hello["ops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect(),
+        );
+        let _server_reset =
+            crate::identity::verify_server(self, id, &hello, fail_on_server_changed)?;
+        self.server_main = hello["main"].as_str().map(String::from);
         Ok(hello)
     }
 
     /// 若本轮同步中分叉警报集合相对 `hello` 时有变化，末尾补报一次消除服务器 `apart:<id>` 滞后一轮（L3）。
+    /// 回答出错时按反应表处理：瞬时错误跳过，其余错误向上传播。
     fn sync_changed_apart_alarms(
         &self,
         link: &mut dyn Link,
@@ -380,14 +350,26 @@ impl Machine {
         let mut after = apart_alarms(&self.state)?;
         after.sort();
         if !id.is_empty() && after != before {
-            let local_main = self.run.rev(aigit_plugin_kit::git::MAIN_REF)?;
-            let _ = link.call(json!({
+            let mut req = json!({
                 "op": "client_alarms",
                 "machine": id,
                 "site": site,
-                "local_main": local_main,
                 "client_alarms": after,
-            }));
+            });
+            crate::compat::attach_legacy_local_main_on_client_alarms(
+                &mut req,
+                &self.run,
+                self.supports_op("info"),
+            )?;
+            let said = link.call(req)?;
+            if let Err((code, _)) = answer(&said)
+                && !matches!(
+                    crate::reaction::classify(&code),
+                    crate::reaction::Reaction::Transient
+                )
+            {
+                checked(said)?;
+            }
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
 //! `install` / `uninstall`：所有写入的配置键与登记的 hook 点统一由单一清单定义，
 //! `install`、`uninstall` 和 `--help` 全部查这一张清单。
 //!
-//! 客户端安装先按 git 规则选远端、核对 `remote.<名>.url` 并做一次 `hello` 往返确认连得上，
+//! 客户端安装先按 git 规则选远端、核对 `remote.<名>.url` 并做一次只读 `info` 往返确认连得上，
 //! 通过后才关本机落地、写角色与登记 hook；支持在 `client` 与 `server` 之间直接原地切换并可中断重跑。
 
 use crate::config::{Config, Where};
@@ -195,8 +195,9 @@ fn resolve_client_remote(git: &Git, cfg: &Config) -> Result<(String, bool)> {
     )
 }
 
-/// 写客户端配置之前，先查 `remote.<名>.url` 在不在，再做一次 `hello` 往返确认连得上且不自指。
-fn probe_server_hello(
+/// 写客户端配置之前，先查 `remote.<名>.url` 在不在，再做一次只读 `info` 往返确认连得上且不自指
+/// （旧服务器不认识 `info` 时经 `compat` 退回空机器 `hello`）。
+fn probe_server_info(
     git: &Git,
     probe_cfg: &Config,
     remote_name: &str,
@@ -212,36 +213,32 @@ fn probe_server_hello(
     };
     let _ = probe_cfg.remote_where(git)?;
     let mut link = PipeLink::connect_with_timeout(git, probe_cfg, INSTALL_PROBE_TIMEOUT)?;
-    let reply = link
-        .call(json!({
-            "op": "hello",
-            "machine": "",
-            "since": Value::Null,
-            "site": "",
-            "daemon": false,
-        }))
-        .map_err(|e| {
-            let err: crate::Error = e.into();
-            crate::Error::new(
-                err.code,
-                format!("无法连上远端 {remote_name}（{url}）：{}", err.message),
-            )
-        })?;
-    let hello = crate::machine::checked(reply)?;
-    if hello["protocol"].as_i64() != Some(PROTOCOL) {
+    let map_link_err = |e: crate::link::LinkError| {
+        let err: crate::Error = e.into();
+        crate::Error::new(
+            err.code,
+            format!("无法连上远端 {remote_name}（{url}）：{}", err.message),
+        )
+    };
+    let mut reply = link.call(json!({"op": "info"})).map_err(map_link_err)?;
+    if reply["ok"] != true && reply["error"] == "usage" {
+        reply = crate::compat::probe_server_legacy_hello(&mut link).map_err(map_link_err)?;
+    }
+    let info = crate::machine::checked(reply)?;
+    if info["protocol"].as_i64() != Some(PROTOCOL) {
         return crate::err(
             "protocol",
             format!(
                 "远端 {remote_name} 的协议版本是 {}，这里是 {PROTOCOL}",
-                hello["protocol"]
+                info["protocol"]
             ),
         );
     }
     let local_info = read_local_main_if_initialized(git);
-    if let Some(info) = local_info.as_ref()
+    if let Some(local) = local_info.as_ref()
         && let (Some(local_m), Some(srv_m)) = (
-            info["machine"].as_str().filter(|s| !s.is_empty()),
-            hello["server_machine"].as_str().filter(|s| !s.is_empty()),
+            local["machine"].as_str().filter(|s| !s.is_empty()),
+            info["server_machine"].as_str().filter(|s| !s.is_empty()),
         )
         && local_m == srv_m
     {
@@ -253,7 +250,7 @@ fn probe_server_hello(
             ),
         );
     }
-    Ok((hello, local_info))
+    Ok((info, local_info))
 }
 
 fn read_local_main_if_initialized(git: &Git) -> Option<Value> {
@@ -348,12 +345,12 @@ fn register_points(git: &Git, points: &[HookPoint], with_events: bool, add: bool
     aigit_plugin_kit::aigit::set_points(&git.common_dir, NAME, &flags, add)
 }
 
-/// 客户端登记：先选远端并做连通性 `hello` 预检，再按统一清单写配置与登记 hook（支持从 server 直接切回）。
+/// 客户端登记：先选远端并做连通性 `info` 预检，再按统一清单写配置与登记 hook（支持从 server 直接切回）。
 pub fn install(git: &Git) -> Result<Value> {
     let cfg = Config::load(git)?;
     let (remote_name, is_auto) = resolve_client_remote(git, &cfg)?;
     let probe_cfg = cfg.with_remote(&remote_name);
-    let (hello, local_info) = probe_server_hello(git, &probe_cfg, &remote_name)?;
+    let (server_info, local_info) = probe_server_info(git, &probe_cfg, &remote_name)?;
 
     let mut changed = false;
     if is_auto {
@@ -366,8 +363,13 @@ pub fn install(git: &Git) -> Result<Value> {
     changed |= set_role(git, "client")?;
     let v = register_points(git, CLIENT_POINTS, true, true)?;
     changed |= v["changed"] == true;
-    let (diverged, warnings) =
-        check_initial_divergence(git, &probe_cfg, &remote_name, &hello, local_info.as_ref())?;
+    let (diverged, warnings) = check_initial_divergence(
+        git,
+        &probe_cfg,
+        &remote_name,
+        &server_info,
+        local_info.as_ref(),
+    )?;
     Ok(json!({
         "ok": true,
         "installed": true,

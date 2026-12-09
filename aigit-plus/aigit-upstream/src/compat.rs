@@ -10,13 +10,68 @@ pub use requests::{legacy_request_id, parse_legacy_cancel_late_alarm, parse_lega
 use crate::Result;
 use crate::config::Config;
 use crate::db::{has_column, has_table, write_tx};
-use crate::link::Link;
+use crate::link::{Link, LinkResult};
 use crate::machine::Machine;
 use crate::role::Role;
-use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::git::{Git, MAIN_REF};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不认识 `op: "info"` 的旧服务器时删除）。
+/// `install` 探针发 `op: "info"` 收到 `usage` 时，退回旧版空机器 `hello`。
+pub fn probe_server_legacy_hello(link: &mut dyn Link) -> LinkResult<Value> {
+    link.call(json!({
+        "op": "hello",
+        "machine": "",
+        "since": Value::Null,
+        "site": "",
+        "daemon": false,
+    }))
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有发空 `machine` `hello` 探针的旧客户端时删除）。
+/// 服务器收到 `machine == ""` 的 `hello` 时不建会话、不登记，直接当只读 `info` 回答。
+pub fn is_legacy_empty_machine_hello(req: &Value) -> bool {
+    req.get("machine").and_then(Value::as_str) == Some("")
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认所有 `PROTOCOL = 1` 服务器均已升级到不再在
+/// `sync_client_apart_alarm` 里读 `local_main` 的版本时删除；`74c77e9d7` 之前的 `PROTOCOL = 1`
+/// 服务器仍在清空 `apart:<machine>` 时拿 `local_main` 判祖先）。
+/// 尚未确认服务器支持 `info`（或已知不支持）时，复用已读到的 `local_main` 随 `hello` 附带。
+pub fn attach_legacy_local_main_on_hello(
+    req: &mut Value,
+    local_main: Option<&Value>,
+    server_supports_info: Option<bool>,
+) {
+    if server_supports_info == Some(true) {
+        return;
+    }
+    if let Some(lm) = local_main
+        && !lm.is_null()
+        && let Some(obj) = req.as_object_mut()
+    {
+        obj.insert("local_main".into(), lm.clone());
+    }
+}
+
+/// 同 [`attach_legacy_local_main_on_hello`]（删除条件同上）：仅在旧服务器（`hello.ops`
+/// 不含 `info`）上发 `client_alarms` 时补读并附带 `local_main`；新服务器零 `git rev-parse`。
+pub fn attach_legacy_local_main_on_client_alarms(
+    req: &mut Value,
+    run: &crate::run::Runner,
+    server_supports_info: bool,
+) -> Result<()> {
+    if server_supports_info {
+        return Ok(());
+    }
+    let local_main = run.rev(MAIN_REF)?;
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert("local_main".into(), json!(local_main));
+    }
+    Ok(())
+}
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再有 2026-12-08 之前装过、只登记了
 /// `aigit.preLand` 而未设 `aigit.landHere false` 的旧客户端机器在跑时删除）。

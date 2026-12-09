@@ -51,10 +51,15 @@ pub fn refresh_local(m: &Machine, local_info: &Value) -> Result<(String, bool)> 
 
 /// 核对 `hello` 返回的服务器机器号与信箱标识：
 /// - 与本机同号时记 `duplicate_machine` 警报并拒绝同步；
-/// - 服务器标识变了时作废按旧服务器记的全部缓存（信、`requests.server_entry`、`sent`、`imported`、
-///   `SERVER_SEQ`、`SEEN_MAIN`）并记 `server_changed` 警报，返回 `Ok(true)` 触发重新引导；
+/// - 服务器标识变了时：`fail_on_server_changed == true`（取消路径）直接报 `server_changed`
+///   且不覆盖旧记录，否则作废按旧服务器记的全部缓存并记 `server_changed` 警报返回 `Ok(true)`；
 /// - 仅信箱标识变了（服务器重建 `mail.db`）时清旧信箱缓存并记 `mailbox_reset` 警报。
-pub fn verify_server(m: &mut Machine, my_id: &str, hello: &Value) -> Result<bool> {
+pub fn verify_server(
+    m: &mut Machine,
+    my_id: &str,
+    hello: &Value,
+    fail_on_server_changed: bool,
+) -> Result<bool> {
     let new_srv = hello["server_machine"].as_str().filter(|s| !s.is_empty());
     let new_box = hello["mail_box"].as_str().filter(|s| !s.is_empty());
     if !my_id.is_empty() && new_srv == Some(my_id) {
@@ -76,6 +81,12 @@ pub fn verify_server(m: &mut Machine, my_id: &str, hello: &Value) -> Result<bool
     if let (Some(old_s), Some(new_s)) = (old_srv.as_deref(), new_srv)
         && old_s != new_s
     {
+        if fail_on_server_changed {
+            return crate::err(
+                "server_changed",
+                "上游服务器标识已变化，无法确认取消，请先同步",
+            );
+        }
         invalidate_for_identity_change(m, false, new_box)?;
         m.state.set_meta(SERVER_MACHINE_KEY, new_s)?;
         match new_box {

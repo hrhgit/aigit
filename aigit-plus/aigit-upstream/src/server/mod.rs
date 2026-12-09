@@ -1,9 +1,9 @@
 //! 服务器那一端做的事：一行请求进来，给一行回答。
 //!
 //! 服务器上是一个普通的 aigit 中心。`aigit request` 的请求原样转给它；另外
-//! 有六个服务器自己的操作：`hello`（连上）、`client_alarms`（客户端补报分叉警报）、
-//! `main_in`（并进本机 `main` 分支上的提交）、`mail`、`mail_take` 和 `mail_done`（信箱）。
-//! 不起任何常驻的东西，`serve` 跟着连接活着。
+//! 有七个服务器自己的操作：`info`（只读查服务器事实）、`hello`（连上建会话）、
+//! `client_alarms`（客户端补报分叉警报）、`main_in`（并进本机 `main` 分支上的提交）、
+//! `mail`、`mail_take` 和 `mail_done`（信箱）。不起任何常驻的东西，`serve` 跟着连接活着。
 //!
 //! 会话把关与角色把关只在服务器入口（[`Server::handle_in_session`]）做一处，
 //! 所有支持清单、路由、会话检查与每机写锁均由 [`OPS`] 一张表算出。
@@ -21,7 +21,7 @@ use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::center::{Stream, StreamBreak};
 use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
-use aigit_plugin_kit::git::{ConfigWatch, Git, MAIN_REF};
+use aigit_plugin_kit::git::{ConfigWatch, Git};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -241,6 +241,7 @@ impl Server {
         };
         let answer = match spec.route {
             OpRoute::Server => match spec.name {
+                "info" => self.info(),
                 "hello" => self.hello(conn, req),
                 "client_alarms" => self.report_client_alarms(conn, req),
                 "main_in" => match req["commit"].as_str() {
@@ -302,76 +303,98 @@ impl Server {
         }
     }
 
-    pub(super) fn main_commit(&self) -> Result<String> {
-        match self.run.rev(MAIN_REF)? {
-            Some(m) => Ok(m),
-            None => crate::err("no_main", "服务器上还没有主干"),
-        }
-    }
-
-    fn hello(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
+    /// 读取服务器中心只读事实（`info` 与 `hello` 共用）：
+    /// `op:"main"` 回答不是 `ok` 时直接回 `aigit` 码，不再退回 `git rev-parse`。
+    fn read_server_facts(&self) -> Result<std::result::Result<Value, Value>> {
         // 内核 `request --stream` 每行经 `CenterSession` 核对配置与主干，这里只读一次即可。
         let info = self.request(&json!({"op": "main"}));
-        let main = match info["main"].as_str() {
-            Some(m) => m.to_string(),
-            None => self.main_commit()?,
+        if info["ok"] != true {
+            let msg = info["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("读取服务器主干信息失败");
+            return Ok(Err(fail("aigit", msg)));
+        }
+        let Some(main) = info["main"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(Err(fail("aigit", "服务器 op:main 回答缺少 main")));
         };
         let merge_rules = info["merge_rules"].clone();
         let server_machine = info["machine"].as_str().filter(|s| !s.is_empty());
-        let client_machine = req["machine"].as_str().unwrap_or("");
-        let client_site = req["site"].as_str().unwrap_or("");
-        let has_daemon = req["daemon"].as_bool().unwrap_or(true);
-        let req_instance = req["instance"].as_str().unwrap_or("").trim();
-        let mut session = None;
-        if !client_machine.is_empty() {
-            let st = ServerState::open(&self.git.data_dir)?;
-            let new_lock = match self.register_client_on_hello(
-                conn,
-                &st,
-                server_machine,
-                client_machine,
-                client_site,
-                has_daemon,
-                req_instance,
-            )? {
-                Ok(lock) => lock,
-                Err(rejected) => return Ok(rejected),
-            };
-            let _write_lock = lock_exclusive(&write_lock_path(&self.git.data_dir, client_machine))?;
-            self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
-            let epoch = st.next_session(client_machine, req_instance)?;
-            if conn.machine != client_machine {
-                conn.session_lock = None;
-            }
-            if let Some(lock) = new_lock {
-                conn.session_lock = Some(lock);
-            }
-            conn.machine = client_machine.to_string();
-            conn.epoch = Some(epoch);
-            session = Some(epoch);
-        } else {
-            conn.machine.clear();
-            conn.epoch = None;
-            conn.session_lock = None;
-        }
+        let last_event = info["last_event"].clone();
+        let lands = info["lands"].clone();
         let mail_box = match MailBox::open_readonly(&self.git.data_dir)? {
             Some(mb) => mb.box_id_opt()?,
             None => None,
         };
-        // 服务器现在最后一个事件的序号：本机读到的位置比它还大，就是服务器的事件
-        // 从头来过了（重建、从备份恢复），本机从头读。
-        let last = info["last_event"].clone();
-        Ok(json!({
+        Ok(Ok(json!({
             "ok": true,
             "protocol": PROTOCOL,
             "ops": ops::supported_ops(),
             "main": main,
-            "last_event": last,
+            "last_event": last_event,
             "merge_rules": merge_rules,
+            "lands": lands,
             "server_machine": server_machine,
             "mail_box": mail_box,
-            "session": session,
-        }))
+        })))
+    }
+
+    /// 不要会话的只读操作：返回服务器事实（协议、机器号、主干、事件尾号、合并规则、落地开关、信箱与支持清单）。
+    fn info(&self) -> Result<Value> {
+        match self.read_server_facts()? {
+            Ok(facts) => Ok(facts),
+            Err(reply) => Ok(reply),
+        }
+    }
+
+    fn hello(&self, conn: &mut ConnSession, req: &Value) -> Result<Value> {
+        if crate::compat::is_legacy_empty_machine_hello(req) {
+            return self.info();
+        }
+        let Some(client_machine) = req["machine"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(fail("usage", "hello 要写非空 machine"));
+        };
+        let mut facts = match self.read_server_facts()? {
+            Ok(facts) => facts,
+            Err(reply) => return Ok(reply),
+        };
+        let server_machine = facts["server_machine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let client_site = req["site"].as_str().unwrap_or("");
+        let has_daemon = req["daemon"].as_bool().unwrap_or(true);
+        let req_instance = req["instance"].as_str().unwrap_or("").trim();
+        let st = ServerState::open(&self.git.data_dir)?;
+        let new_lock = match self.register_client_on_hello(
+            conn,
+            &st,
+            server_machine.as_deref(),
+            client_machine,
+            client_site,
+            has_daemon,
+            req_instance,
+        )? {
+            Ok(lock) => lock,
+            Err(rejected) => return Ok(rejected),
+        };
+        let _write_lock = lock_exclusive(&write_lock_path(&self.git.data_dir, client_machine))?;
+        self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
+        let epoch = st.next_session(client_machine, req_instance)?;
+        if conn.machine != client_machine {
+            conn.session_lock = None;
+        }
+        if let Some(lock) = new_lock {
+            conn.session_lock = Some(lock);
+        }
+        conn.machine = client_machine.to_string();
+        conn.epoch = Some(epoch);
+        facts["session"] = json!(epoch);
+        Ok(facts)
     }
 
     #[allow(clippy::too_many_arguments)]
