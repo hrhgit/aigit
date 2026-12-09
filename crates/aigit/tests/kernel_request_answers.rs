@@ -481,6 +481,14 @@ fn entry_returns_who_for_revert_and_rollback_and_live_status() {
 /// including `live` (null while not landed, true while live on main, false after revert/rewind).
 #[test]
 fn enqueue_revert_and_late_cancel_answers_include_live() {
+    let assert_live = |r: &common::Run, state: Option<&str>, live: serde_json::Value| {
+        assert_eq!(r.code, 0, "{}", r.out);
+        if let Some(s) = state {
+            assert_eq!(r.json["state"], s, "{}", r.out);
+        }
+        assert_eq!(r.json.get("live"), Some(&live), "{}", r.out);
+    };
+
     let lab = Lab::new("answers-live-shape");
     let base_main = lab.main();
     let (c1, v1) = publish_line(&lab, "w1", 2, "live-v1");
@@ -488,12 +496,7 @@ fn enqueue_revert_and_late_cancel_answers_include_live() {
         "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mA/1/land/v1"
     });
     let first = lab.request(ask_first.clone());
-    assert_eq!(first.code, 0, "{}", first.out);
-    assert!(
-        first.json.get("live").is_some_and(|v| v.is_null()),
-        "{}",
-        first.out
-    );
+    assert_live(&first, None, json!(null));
     let id1 = first.json["entry"].as_i64().unwrap();
 
     // Merged requester (`moved == false`, recorded in `asked` only).
@@ -502,11 +505,7 @@ fn enqueue_revert_and_late_cancel_answers_include_live() {
     });
     let merged = lab.request(ask_merged.clone());
     assert_eq!(merged.json["entry"], id1, "{}", merged.out);
-    assert!(
-        merged.json.get("live").is_some_and(|v| v.is_null()),
-        "{}",
-        merged.out
-    );
+    assert_live(&merged, None, json!(null));
 
     // Land entry 1 and expire 7-day `requests` cache for `ask_first`.
     lab.ok(&lab.repo(), &["queue", "run"]);
@@ -514,84 +513,51 @@ fn enqueue_revert_and_late_cancel_answers_include_live() {
     sql(&lab, "DELETE FROM requests");
 
     // While landing1 is live on main: replay enqueue and late cancel all report `live: true`.
-    let replay_live = lab.request(ask_merged.clone());
-    assert_eq!(replay_live.json["state"], "landed", "{}", replay_live.out);
-    assert_eq!(replay_live.json["live"], true, "{}", replay_live.out);
-    let cancel_live = lab.request(json!({
-        "op": "cancel", "entry": id1, "if_request": "up/mB/1/land/v1"
-    }));
-    assert_eq!(cancel_live.json["state"], "landed", "{}", cancel_live.out);
-    assert_eq!(cancel_live.json["live"], true, "{}", cancel_live.out);
+    assert_live(
+        &lab.request(ask_merged.clone()),
+        Some("landed"),
+        json!(true),
+    );
+    assert_live(
+        &lab.request(json!({"op": "cancel", "entry": id1, "if_request": "up/mB/1/land/v1"})),
+        Some("landed"),
+        json!(true),
+    );
 
     // Revert landing1 -> landing1 is no longer live on main.
     let ask_rev = json!({
         "op": "revert", "landing": landing1, "request_id": "up/mA/2/revert/l1"
     });
-    let rev = lab.request(ask_rev.clone());
-    assert_eq!(rev.code, 0, "{}", rev.out);
-    assert!(
-        rev.json.get("live").is_some_and(|v| v.is_null()),
-        "{}",
-        rev.out
-    );
+    assert_live(&lab.request(ask_rev.clone()), None, json!(null));
     lab.ok(&lab.repo(), &["queue", "run"]);
     sql(&lab, "DELETE FROM requests");
 
-    // Replaying enqueue (both merged and expired first) reports `live: false`.
-    let replay_reverted = lab.request(ask_merged);
-    assert_eq!(
-        replay_reverted.json["state"], "landed",
-        "{}",
-        replay_reverted.out
-    );
-    assert_eq!(
-        replay_reverted.json["live"], false,
-        "{}",
-        replay_reverted.out
-    );
-    let replay_first = lab.request(ask_first);
-    assert_eq!(replay_first.json["state"], "landed", "{}", replay_first.out);
-    assert_eq!(replay_first.json["live"], false, "{}", replay_first.out);
-
-    // Late cancel (with entry+if_request, if_request only, and entry only) all report `live: false`.
+    // Replaying enqueue (both merged and expired first) and late cancel report `live: false`.
+    assert_live(&lab.request(ask_merged), Some("landed"), json!(false));
+    assert_live(&lab.request(ask_first), Some("landed"), json!(false));
     for req in [
         json!({"op": "cancel", "entry": id1, "if_request": "up/mB/1/land/v1"}),
         json!({"op": "cancel", "if_request": "up/mA/1/land/v1"}),
         json!({"op": "cancel", "entry": id1}),
     ] {
-        let late = lab.request(req.clone());
-        assert_eq!(late.code, 0, "{req}: {}", late.out);
-        assert_eq!(late.json["state"], "landed", "{req}: {}", late.out);
-        assert_eq!(late.json["live"], false, "{req}: {}", late.out);
+        assert_live(&lab.request(req), Some("landed"), json!(false));
     }
 
     // Replaying landed revert reports `live: true`; rollback rewound via raw git reports `live: false`.
-    let rev_replay = lab.request(ask_rev);
-    assert_eq!(rev_replay.json["state"], "landed", "{}", rev_replay.out);
-    assert_eq!(rev_replay.json["live"], true, "{}", rev_replay.out);
-
+    assert_live(&lab.request(ask_rev), Some("landed"), json!(true));
     let (_w2, _c2, _e2) = queued(&lab, "w2", 4, "for-rollback");
     lab.ok(&lab.repo(), &["queue", "run"]);
     let main_before_rb = lab.main();
     let ask_rb = json!({
         "op": "revert", "to": base_main, "upto": main_before_rb, "request_id": "up/mA/3/rollback/b"
     });
-    let rb = lab.request(ask_rb.clone());
-    assert!(
-        rb.json.get("live").is_some_and(|v| v.is_null()),
-        "{}",
-        rb.out
-    );
+    assert_live(&lab.request(ask_rb.clone()), None, json!(null));
     lab.ok(&lab.repo(), &["queue", "run"]);
     sql(&lab, "DELETE FROM requests");
-    let rb_live = lab.request(ask_rb.clone());
-    assert_eq!(rb_live.json["state"], "landed", "{}", rb_live.out);
-    assert_eq!(rb_live.json["live"], true, "{}", rb_live.out);
+    assert_live(&lab.request(ask_rb.clone()), Some("landed"), json!(true));
     lab.git(
         &lab.repo(),
         &["update-ref", "refs/aigit/main", &main_before_rb],
     );
-    let rb_replay = lab.request(ask_rb);
-    assert_eq!(rb_replay.json["state"], "landed", "{}", rb_replay.out);
-    assert_eq!(rb_replay.json["live"], false, "{}", rb_replay.out);
+    assert_live(&lab.request(ask_rb), Some("landed"), json!(false));
 }

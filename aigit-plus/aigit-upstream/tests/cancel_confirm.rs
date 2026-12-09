@@ -316,15 +316,25 @@ fn local_cancel_relies_on_denial_not_allow_cancel_env() {
         st.denial(&rid).unwrap().is_none(),
         "条目离开活跃队列后 prune_denials 应清理该 denial 行"
     );
+}
 
-    // 3. 模拟写下服务器已取消 denial 后、尚未完成本机取消时中断：
-    //    status 不报 denied、pre-land(land) 不变 rejected、pre-land(cancel) 持锁且断网也放行、
-    //    下轮同步阶段 B 不重送并把本机收尾成 canceled。
+#[test]
+fn interrupted_canceled_denial_stays_quiet_and_settles() {
+    // 模拟写下服务器已取消 denial 后、尚未完成本机取消时中断：
+    // status 不报 denied、pre-land(land) 不变 rejected、pre-land(cancel) 持锁且断网也放行、
+    // 下轮同步阶段 B 不重送并把本机收尾成 canceled。
+    let w = World::new("cancel-denial-interrupted");
+    let a = w.machine("alpha");
+    w.sync(&a);
     w.edit(&a, "f0.txt", 2, "interrupted-cancel-denial");
     land(&w, &a);
     let e2 = w.local_entries(&a).last().unwrap().clone();
     let e2_id = e2["entry"].as_i64().unwrap();
     let v2 = e2["version"].as_str().unwrap().to_string();
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let rid2 = format!("up/{mid}/{e2_id}/land/{v2}");
     let git_a = aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap();
     aigit_upstream::local::State::open(&git_a.data_dir)

@@ -27,8 +27,8 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 客户端不再维护 `requests`/`superseded` 状态表，也不全表扫 `queue(all=true)`；每轮同步直接对比本机内核活跃队列与服务器内核现状，只凭精确 `request_id` 认条目：
 
-- 每条排队请求（落地、撤回、退回主干）按“机器号、本机条目号、种类、目标”定死为 `up/<机器号>/<本机号>/<种类>/<目标>`（`kind` 为 `land`/`revert`/`rollback`，同机统一前缀 `up/<机器号>/`；兼容旧格式 `up/<机器号>/<号>/<版本>`、`up/rev/…`、`up/rb/…` 读查询集中在 `compat.rs`，2027-03-01 后可删）。内核 `asked` 表永久记住每个 `request_id` 对应哪条排队记录（含合并进同一条的多机请求），并经 `op:"queue"(request_prefix)`（只列未结束且未撤回的请求）与 `op:"entry"(request_id)` 返回 `live`/`withdrawn`/`replaced`。
-- 每轮对账：读本机活跃队列（`op:"queue", all:false`）和服务器本机前缀活跃列表（`op:"queue", request_prefix:"up/<机器>/"`）。服务器已有该 `request_id` 且未结束就不再排；本机 `denials` 已有拒绝记录的也不再送（阶段 B、`pre-land`、取消与 `status` 共用 `State::denial_for` 一处判定）；不在活跃列表里的用 `op:"entry"(request_id)` 查终态，查不到（从未到达或被丢包）就安全重发（退回主干始终带本机 `upto`，服务器主干已变则以 `main_moved` 拒收；同一改动本机多条待发落地只发最新一版）。服务器为每台机器维护单调会话代数并用每机阻塞写锁 `sessions/<机器>.write.lock` 串行化同机写操作与 `hello` 换会话，旧连接晚到的写一律以 `stale_session` 拒绝。
+- 每条排队请求（落地、撤回、退回主干）按“机器号、本机条目号、种类、目标”定死为 `up/<机器号>/<本机号>/<种类>/<目标>`（`kind` 为 `land`/`revert`/`rollback`；旧格式 `up/<机器号>/<号>/<版本>`、`up/rev/…`、`up/rb/…` 解析集中在 `compat/requests.rs`，2027-03-01 后可删）。内核 `asked` 表永久记住每个 `request_id` 对应哪条排队记录（含合并进同一条的多机请求），并经 `op:"queue"(request_prefix)`（只列未结束且未撤回的请求）与 `op:"entry"`/`enqueue`/`revert`/迟到 `cancel` 统一返回含 `live`/`withdrawn`/`replaced` 的完整条目回答。
+- 每轮对账：读本机活跃队列（`op:"queue", all:false`）和经全仓唯一函数发一次 `op:"queue"(request_prefix:"up/")` 并按本机过滤的服务器活跃列表（服务器 `status` 共用同一函数且不过滤、按机器分组并标出已注销机器）。服务器已有该 `request_id` 且未结束就不再排；本机 `denials` 已有记录的也不再送（阶段 B、`pre-land`、取消与 `status` 共用 `State::denial_for` 一处判定，本机表只查现行请求号）；不在活跃列表里的用 `op:"entry"(request_id)` 查终态，查不到（从未到达或被丢包）就安全重发（退回主干始终带本机 `upto`，服务器主干已变则以 `main_moved` 拒收；同一改动本机多条待发落地只发最新一版）。服务器为每台机器维护单调会话代数并用每机阻塞写锁 `sessions/<机器>.write.lock` 串行化同机写操作与 `hello` 换会话，旧连接晚到的写一律以 `stale_session` 拒绝。
 - 不论 `state.db` 丢失还是应答丢包，同一本机条目算出的 `request_id` 永远不变，重发幂等不排两次，也不再需要 7 处手写目标比对。
 
 **为什么：** 过去 `state.db` 另存一份 11 态影子表，任何失步都要靠补丁兜底；改为两边内核直接对账加按前缀列队列，既消除了全表扫描，又天然免疫删库与丢包。
@@ -45,8 +45,8 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 取消不再生成随机 `request_id`，一律发带 `if_request: <请求号>` 的条件 `op:"cancel"`；服务器结果到本机钩子回答的映射集中在 `up/requests/outcome.rs` 一处：
 
-- `pre-land`（`stage: "land"`）全程只读、不写 `state.db`、不连网：查 `denials` 有内容拒绝原因就答拒绝，否则回答“还要等”带 `auto: true` 与 `ask_cancel: true`（仅删掉 `remote` 且仍设 `aigit.landHere false` 时不带 `auto`）。
-- 本机 `aigit queue cancel`、`close` 或原位换版本触发 `stage: "cancel"` 时：先验本机队列版本未变（不符拒绝防误杀新版），再查 `denials`（已内容拒绝直接放行）；按锁序 `pass.lock -> state.db -> RPC` 非阻塞 `try_lock(pass.lock)`：
+- `pre-land` 两个阶段都直接从内核输入读 `machine`（旧内核缺省时在 `compat` 回退读 `op:"main"`，读失败两阶段均答 `deny` 带 `infra: true`）。`stage: "land"` 全程只读、不写 `state.db`、不连网：查 `denials` 有内容拒绝原因就答拒绝，有“服务器已取消”或 `want_cancel` 仍答等待，否则回答“还要等”带 `auto: true` 与 `ask_cancel: true`（仅删掉 `remote` 且仍设 `aigit.landHere false` 时不带 `auto`）。
+- 本机 `aigit queue cancel`、`close` 或原位换版本触发 `stage: "cancel"` 时：先验本机队列版本未变（不符拒绝防误杀新版），再只读查 `denials`（已内容拒绝或服务器已取消直接放行，不碰 `pass.lock`、不连服务器）；否则按锁序 `pass.lock -> state.db -> RPC` 非阻塞 `try_lock(pass.lock)`：
   - 抢不到锁：记 `want_cancel`（`synchronous=FULL`）立刻答 `Pending`（`cancel_pending`），打破与 `aigit-work.lock` 的死锁；
   - 抢到锁后携 15 秒总 `deadline` 连服务器做握手并直接发不带 `entry` 的 `op:"cancel"(if_request)`（一个请求号取消了就是最终的，还没排到也会在服务器内核记下撤回，之后再到一律以 `withdrawn` 拒收；若从未按新号排过再查 `compat` 旧格式请求号）：
     - 取消成功、该请求未到达服务器、或同条合并了别机请求且本机请求已单方撤回（`withdrawn: true`，条目留给别机继续落地；所有请求方都撤回才真正取消条目——与 `formal/README.md` 第 19 条当前描述不同，留待后续模型轮次同步）：清 `want_cancel` 直接放行；
@@ -61,11 +61,11 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 5. 结果存在哪（含 `formal/README.md` 第 18 条）
 
-**定了：** 不再在 `state.db` 保存每条请求的状态行；服务器内核的 `queue`/`asked` 表就是事实依据，`state.db` 只留两张极小的交接表：`want_cancel(request_id)`（断网/并发取消交接）与 `denials(request_id, reason)`（服务器内容拒绝原因交接给只读 `pre-land` 钩子）。每轮同步对账后，所有终态经 `outcome.rs::settle_action` 统一收尾：
+**定了：** 不再在 `state.db` 保存每条请求的状态行；服务器内核的 `queue`/`asked` 表就是事实依据，`state.db` 只留两张极小的交接表：`want_cancel(request_id)`（断网/并发取消交接）与 `denials(request_id, kind, reason)`（服务器内容拒绝或“服务器已取消”交接给只读 `pre-land` 钩子）。每轮同步对账后，所有终态经 `outcome.rs::settle_action` 统一收尾：
 
-- 服务器已落：先跟上主干；若本机条仍停在 `waiting`，直接问服务器 `op:"entry"` 的 `live`（不再 `git log --grep` 扫提交说明行）——`live == false`（已撤回或退回）写 `denials` 并调本机 `op:"retry"` 收尾；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 标明原因与 `aigit upstream reset` 解法。
+- 服务器已落：内核 `enqueue`/`revert`/迟到 `cancel` 与 `op:"entry"` 统一返回含 `live` 的完整条目（旧内核缺 `live` 在 `compat` 补查一次 `op:"entry"`，不再默认 `live = true`）。先跟上主干；若本机条仍停在 `waiting`，直接按回答里的 `live` 收尾（不再 `git log --grep` 扫提交说明行）——`live == false`（已撤回或退回）写 `denials` 并调本机 `op:"retry"` 收尾；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 标明原因与 `aigit upstream reset` 解法。
 - 服务器 `noop`：先跟主干再调本机 `op:"retry"` 自然结成 `noop`。
-- 服务器 `canceled` / `withdrawn` / `replaced`：核对本机版本未变后调本机 `op:"cancel"` 收尾。
+- 服务器 `canceled` / `withdrawn` / `replaced`：核对本机版本未变后先在 `denials` 记一条“服务器已取消”，再经本机长连接发 `op:"cancel"`（钩子见 `denials` 直接放行，不再靠环境变量另起进程）收尾。
 - 服务器内容拒绝（hook 拒绝、冲突、`main_moved` 等）：写 `denials` 并调本机 `op:"retry"`；服务器环境故障（`detail.infra`）、`busy`、`stale_session`、断流不写 `denials`，留待下轮重试。
 
 **为什么：** 删掉影子状态后，`state.db` 丢了也不需要专门的重建恢复状态机——下一轮同步直接对照两边内核即可恢复全部认知。

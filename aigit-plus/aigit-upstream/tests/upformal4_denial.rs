@@ -148,28 +148,19 @@ fn counterexample_22_unified_denial_and_state_db_loss() {
     let st = aigit_upstream::local::State::open(&git_a.data_dir).unwrap();
     st.set_denial(&legacy_rid, "死旧号").unwrap();
     let ask = aigit_upstream::up::LocalAsk::from_json(&e1).unwrap();
-    assert!(
-        st.denial_for(&mid, &ask).unwrap().is_none(),
-        "本机 denials 不应再匹配从未写入过的旧格式请求号"
-    );
+    assert!(st.denial_for(&mid, &ask).unwrap().is_none());
     st.clear_denial(&legacy_rid).unwrap();
     st.set_denial(&rid, "版本太旧").unwrap();
     drop(st);
 
     // 1. status 认出 denied。
     let status_out = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-    assert_eq!(
-        status_out["requests"][0]["state"], "denied",
-        "status 应经统一函数认出 denials：{status_out}"
-    );
+    assert_eq!(status_out["requests"][0]["state"], "denied", "{status_out}");
 
     // 2. pre-land(stage="land") 认出 Deny。
     let land_in = json!({
-        "stage": "land",
-        "machine": mid,
-        "entry": e1_id,
-        "change": {"id": e1["change"]},
-        "version": v1,
+        "stage": "land", "machine": mid, "entry": e1_id,
+        "change": {"id": e1["change"]}, "version": v1,
     });
     assert!(matches!(
         aigit_upstream::land::pre_land(&git_a, &land_in).unwrap(),
@@ -191,8 +182,7 @@ fn counterexample_22_unified_denial_and_state_db_loss() {
     );
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"],
-        json!([]),
-        "阶段 B 应经统一函数认出 denials 不重送"
+        json!([])
     );
 
     // 4. pre-land(stage="cancel") 即使断网也直接认出 denials 放行。
@@ -207,7 +197,6 @@ fn counterexample_22_unified_denial_and_state_db_loss() {
     assert_eq!(
         aigit_upstream::land::pre_land(&git_a, &cancel_in).unwrap(),
         aigit_upstream::land::Decision::Allow,
-        "pre_land_cancel 应经统一函数认出 denials 直接放行"
     );
     w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
 
