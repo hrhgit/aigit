@@ -53,8 +53,18 @@
 
 **给本机目录的话（信箱）。** 服务器上的插件要对别的机器上的目录说话，比如 `aigit-test` 的“请修”，现在会因为目录在别的机器上留在 `held` 里（`dir_remote`）。`aigit-upstream` 给每台机器一个信箱：
 
-- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] [--input-json] -- <aigit 命令的参数…>`（`kit::tell` 走 `--input-json --json` 结构化往来），比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号与信箱标识 `mail_box`；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message` 及 `data.*`。改动没记着目录，报 `dir_unknown`，不放。
-- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入；输出为带布尔 `ok` 的 JSON 对象时按 `ok` 判成败，否则按退出码），跑完回报服务器，服务器确认后删掉本机 `state.db:mail` 中的待报记录（若 `mail_done` 回包丢失，下次同步自动补报）。信的状态全仓统一用服务器那一套（`new`、`taken`、`done`、`failed`、`aborted`、`dir_gone`），以服务器 `mail.db` 为准；客户端只记自己正在跑（带口令的 `taken`）或尚未回报的结果。信箱带持久随机标识，信箱更换时所有信箱请求统一回 `ok: false, error: "stale_mailbox"`，客户端丢弃旧信箱待报结果并写日志；两端按同一规则在 30 天后清理已结束的信（`done`/`failed`/`aborted`/`dir_gone`）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误留待下次重试。本机未回报的信出现在本机 `aigit upstream status`（`local_mail:<状态>:<号>`），服务器上停在 `new`/`taken` 超过 `alarmAfter` 报 `mail:stale:<号>`，不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
+- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] [--input-json] -- <aigit 命令的参数…>`（`kit::tell` 走 `--input-json --json` 结构化往来，并把已查到的 `machine`/`dir` 一并传入，避免 `at` 二次查 `show`），比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：
+  - 这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号 `id`（同时保留旧字段 `mail` 作过渡兼容）与信箱标识 `mail_box`；
+  - 目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message` 及 `data.*`；改动没记着目录，报 `dir_unknown`，不放。
+- 那台机器的本机服务取信、执行并回报：
+  - 取信（`op:"mail"`）、取走（`mail_take`）与回报（`mail_done`）都带上 `hello` 记下的 `mail_box`（不采信回答里带来的 `mail_box`）；服务器这三项只认当前会话的机器号（请求里 `machine` 不一致报 `machine_mismatch`，动别机信件报 `not_found`）。
+  - 收到信后先查目录在不在，先在 `state.db:mail` 落盘带随机口令的 `new` 行，再向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），随后在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入；输出为带布尔 `ok` 的 JSON 对象时按 `ok` 判成败，退出码 0 判失败时统一算 1，写进信箱的失败结果按 64 KiB 截断）。
+  - 跑完回报服务器，服务器确认后删掉本机 `state.db:mail` 中的待报记录（若 `mail_done` 回包丢失，下次同步自动补报）。
+  - 信的状态全仓统一用服务器那一套（`new`、`taken`、`done`、`failed`、`aborted`、`dir_gone`），以服务器 `mail.db` 为准；客户端 `state.db:mail` 记发 `mail_take` 前落盘的 `new` 口令、正在跑的 `taken` 口令以及尚未回报的结果。
+  - 信箱带持久随机标识，信箱缺失或更换时所有信箱请求统一回 `ok: false, error: "stale_mailbox"`，客户端三处走同一处理函数丢弃旧信箱待报结果并写日志；两端按同一规则在 30 天后清理已结束的信（`done`/`failed`/`aborted`/`dir_gone`）。
+  - 目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误留待下次重试。
+  - 信件号字段名全仓统一叫 `id`（`at` 回答、`mail_take`/`mail_done` 入参、`status.alarms[]`、`op:"mail"`、`mail ls`/`show` 与 `status.mail[]`；旧字段 `mail` 留作过渡兼容）。本机未回报的异常信出现在本机 `aigit upstream status`（`local_mail:<状态>:<号>`），服务器上停在 `new`/`taken` 超过 `alarmAfter` 报 `mail:stale:<号>`，不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。
+  - 放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
 - 只能放 aigit 的命令，不能放任意程序。
 - `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环（校验 `mail_box`/`change`/`dir` 与确认调用的 `confirmed: true`，发 `--checking` 前也先查上一封回执），之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
 

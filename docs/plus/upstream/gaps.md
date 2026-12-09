@@ -8,11 +8,18 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 1. 信箱只跑一次
 
-**定了：** 最多一次。状态名两端与 `kit::tell` 统一用服务器那一套（`new`/`taken`/`done`/`failed`/`aborted`/`dir_gone`），以服务器 `mail.db` 为准；本机 `state.db:mail` 只记自己领了在跑（带口令的 `taken`）或尚未回报的结果，服务器确认 `mail_done` 即删。本机核对目录存在后，先在 `state.db:mail` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再执行命令（输出 JSON 对象带布尔 `ok` 时按 `ok` 判成败，否则按退出码）；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。若 `mail_done` 回包丢失，下次同步扫描本机残留记录补发幂等 `mail_done` 自愈；服务器 `mail_done` 严格校验状态必属终态（`done`/`failed`/`aborted`/`dir_gone`），信箱不符统一回 `ok: false, error: "stale_mailbox"`（客户端丢弃旧信箱待报记录并写日志）。两端按同一规则在 30 天后清理已结束的信。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
+**定了：** 最多一次。
+- 状态名两端与 `kit::tell` 统一用服务器那一套（`new`/`taken`/`done`/`failed`/`aborted`/`dir_gone`），以服务器 `mail.db` 为准；本机 `state.db:mail` 记发 `mail_take` 前落盘带口令的 `new` 行、领了在跑的 `taken` 行，以及尚未回报的结果，服务器确认 `mail_done` 即删。
+- 客户端 `op:"mail"`、`mail_take`、`mail_done` 均带 `hello` 记下的 `mail_box`（不采信回答里的 `mail_box`），服务器这三项只认当前会话的机器（请求 `machine` 不符报 `machine_mismatch`，动别机信件按 `not_found` 回），信件号字段统一叫 `id`（旧字段 `mail` 留在 `compat.rs` 过渡兼容）。
+- 本机核对目录存在后，先在 `state.db:mail` 落盘 `new` + 随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再在目录里执行命令（与 `at` 共用一处执行：JSON `ok:false` 且退出码 0 时统一算 1，写进信箱的失败结果按 64 KiB 截断）；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。
+- 若 `mail_done` 回包丢失，下次同步扫描本机残留记录补发幂等 `mail_done` 自愈；服务器 `mail_done` 严格校验状态必属终态（`done`/`failed`/`aborted`/`dir_gone`），信箱缺失或标识不符统一回 `ok: false, error: "stale_mailbox"`（客户端三处走同一处理函数丢弃旧信箱待报记录并写日志）。两端按同一条件在 30 天后清理已结束的信。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
 
 **为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，客户端按 `(box_id, id)` 追踪待报结果，服务器重建信箱或换服务器不会吞新信。
 
-**中断与滞留的信谁来管：** 本机还没回报给服务器的记录会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（登记 `install --server` 后进入服务器 `aigit status`，以及 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`；不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。`aigit-upstream` 本身不自动重跑中断的信，也不加 `mail retry`/`mail ack`（同号重跑会被服务器 `taken` 拒掉，且盲重跑旧请修违背只跑一次；清除警报已有 `dismiss`）：放信的插件通过 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分被人清除的失败信与正常 `done`，`aigit-test` 已改用它并在前封未 `done` 时重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
+**中断与滞留的信谁来管：**
+- 本机还没回报给服务器的异常记录会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（登记 `install --server` 后进入服务器 `aigit status`，以及 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）。
+- 停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`；不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`（清除判断只在 `MailBox::dismiss` 一处做）。
+- `aigit-upstream` 本身不自动重跑中断的信，也不加 `mail retry`/`mail ack`（同号重跑会被服务器 `taken` 拒掉，且盲重跑旧请修违背只跑一次；清除警报已有 `dismiss`）：放信的插件通过 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分被人清除的失败信与正常 `done`，`aigit-test` 已改用它并在前封未 `done` 时重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
 
 **风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
