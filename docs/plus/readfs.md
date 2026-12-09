@@ -79,4 +79,4 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 ## 以后
 
 - **接 `aigit-test`（已做）。** 不编进这个库，只经命令：每块测试用 `aigit-readfs run --dir <测试目录> --out <json>` 跑；读集取 `read`、`stat` 和 `missing`，并进这块以前的读集。`check` 不过就只用依赖图加手写的块。同一个目录总挂到同一个地方，构建缓存一直有效；经挂载跑本仓库的 `cargo test` 慢约 2.2 倍，见 `test.md`。
-- **写时复制（`aigit-readfs cow`，已做）。** 见 `cow/README.md` 与 `cow/follow.md`：路径落到哪一层由 `layers.rs` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。已补全指定挂载点与不依赖 `$TMPDIR` 的控制套接字、一条命令 `cow connect`/`unmount`、不卸载换下层（`aigit.followCommand`）以及带共享锁保护的旧下层清理（`cow prune` 与顺带清理）。
+- **写时复制（`aigit-readfs cow`，已做）。** 见 `cow/README.md`、`cow/follow.md` 与 `cow/lifecycle.md`：路径落到哪一层由 `layers/` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。已补全指定挂载点与不依赖 `$TMPDIR` 的控制套接字、一条命令 `cow connect`/`unmount`（默认严格卸载，遇忙报 `busy`）、层身份核对与共享 `/tmp` 安全校验、不卸载换下层（`aigit.followCommand`）以及带共享锁保护的旧下层清理（`cow prune` 与顺带清理）。
