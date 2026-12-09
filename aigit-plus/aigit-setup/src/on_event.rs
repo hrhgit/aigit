@@ -6,7 +6,7 @@ use crate::exclude;
 use crate::hosts;
 use crate::repo::RepoContext;
 use crate::{NAME, Result, err, platform};
-use aigit_plugin_kit::aigit;
+use aigit_plugin_kit::aigit::{self, Point};
 use aigit_plugin_kit::git::Git;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,9 +14,26 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// `aigit-setup` 自身在 aigit 里登记的钩子点清单（登记、撤销、检查、预览与 `--help` 共用）。
+pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];
+
 const ALARMS_DIR: &str = "setup";
 const ALARMS_FILE: &str = "alarms.json";
 const ALARM_KIND: &str = "host_hook_failed";
+
+/// 给人看的登记命令预览串（如 `"aigit plugin add setup --on-event --status"`）。
+pub fn register_command(on: bool) -> String {
+    let verb = if on { "add" } else { "remove" };
+    format!(
+        "aigit plugin {verb} {NAME} {}",
+        aigit::format_point_flags(REGISTER_POINTS)
+    )
+}
+
+/// 给人看的登记键清单（如 `"aigit.onEvent 和 aigit.status"`）。
+pub fn register_keys_text() -> String {
+    aigit::format_point_keys(REGISTER_POINTS)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredAlarm {
@@ -31,32 +48,28 @@ fn alarms_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ALARMS_DIR).join(ALARMS_FILE)
 }
 
-/// `aigit-setup` 是否已完整登记在 `aigit.onEvent` 与 `aigit.status` 上。
+/// `aigit-setup` 是否已完整登记在 `REGISTER_POINTS` 清单上。
 pub fn is_registered(git: &Git) -> Result<bool> {
-    Ok(has_point(git, "aigit.onEvent", NAME)? && has_point(git, "aigit.status", NAME)?)
+    git.has_all_points(REGISTER_POINTS, NAME)
 }
 
-/// `aigit-setup` 是否在任一钩子点上有登记（供 `--remove` 判断）。
+/// `aigit-setup` 是否在 `REGISTER_POINTS` 清单的任一钩子点上有登记（供 `--remove` 判断）。
 pub fn is_registered_any(git: &Git) -> Result<bool> {
-    Ok(has_point(git, "aigit.onEvent", NAME)? || has_point(git, "aigit.status", NAME)?)
+    git.has_any_point(REGISTER_POINTS, NAME)
 }
 
-fn has_point(git: &Git, key: &str, name: &str) -> Result<bool> {
-    Ok(git.config_all(key)?.iter().any(|v| v.trim() == name))
-}
-
-/// 登记 `setup` 到 `aigit.onEvent` 与 `aigit.status`，以便新建工作目录自动接入宿主 hook 并上报警报。
+/// 按 `REGISTER_POINTS` 登记 `setup`，以便新建工作目录自动接入宿主 hook 并上报警报。
 pub fn register(ctx: &RepoContext) -> Result<bool> {
     if let Some(git) = &ctx.git {
         clear_stale_self_program(git)?;
     }
-    let val = aigit::set_points(ctx.aigit_cwd(), NAME, &["--on-event", "--status"], true)?;
+    let val = aigit::set_registered_points(ctx.aigit_cwd(), NAME, REGISTER_POINTS, true)?;
     Ok(val["changed"] == true)
 }
 
-/// 从 `aigit.onEvent` 与 `aigit.status` 撤掉 `setup`，并清理残留警报文件。
+/// 按 `REGISTER_POINTS` 撤掉 `setup`，并清理残留警报文件。
 pub fn unregister(ctx: &RepoContext) -> Result<bool> {
-    let val = aigit::set_points(ctx.aigit_cwd(), NAME, &["--on-event", "--status"], false)?;
+    let val = aigit::set_registered_points(ctx.aigit_cwd(), NAME, REGISTER_POINTS, false)?;
     if let Some(git) = &ctx.git {
         clear_all_alarms(&git.data_dir);
     }
@@ -100,9 +113,9 @@ pub fn run_status(start: &Path) -> Result<Value> {
 
 pub fn render_status_text(val: &Value) -> String {
     let reg = if val["installed"] == true {
-        "已登记（aigit.onEvent / aigit.status）"
+        format!("已登记（{}）", register_keys_text())
     } else {
-        "未登记"
+        "未登记".to_string()
     };
     let mut lines = vec![format!("aigit-setup：{reg}")];
     for a in val["alarms"].as_array().into_iter().flatten() {

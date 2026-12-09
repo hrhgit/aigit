@@ -26,7 +26,7 @@ pub(crate) fn append_stale_steps(
                 "setup_hook_uninstall",
                 "setup",
                 StepStatus::Planned,
-                "aigit plugin remove setup --on-event --status",
+                on_event::register_command(false),
             )
             .with_affects(vec![".git/config".into()])
             .with_note(Some("不再管理 agent，撤掉新建目录事件钩子".into()));
@@ -62,7 +62,7 @@ pub(crate) fn append_stale_steps(
 }
 
 pub(crate) fn make_dir_hook_step(ctx: &RepoContext) -> Result<PlannedStep> {
-    let cmd = "aigit plugin add setup --on-event --status";
+    let cmd = on_event::register_command(true);
     let registered = match &ctx.git {
         Some(git) => on_event::is_registered(git)?,
         None => false,

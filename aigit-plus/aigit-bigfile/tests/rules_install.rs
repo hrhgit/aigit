@@ -149,3 +149,19 @@ fn status_without_data_dir_is_readonly() {
         "readonly status must not create anything under .git/aigit/"
     );
 }
+
+#[test]
+fn help_matches_install_config() {
+    let repo = common::TestRepo::new("aigit-bigfile-it", "help-reg", common::BIGFILE);
+    repo.link_bin(common::BIGFILE, "aigit-bigfile");
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    repo.init_aigit();
+    aigit_plugin_kit::testing::assert_help_matches_install_config(
+        &repo,
+        common::BIGFILE,
+        Some("bigfile"),
+        &["aigit."],
+    );
+}

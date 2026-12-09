@@ -365,3 +365,60 @@ fn status_without_data_dir_is_readonly() {
         "readonly setup --check must not create .git/aigit/"
     );
 }
+
+#[test]
+fn help_matches_setup_register_config() {
+    use aigit_plugin_kit::testing::extract_config_keys;
+    use std::collections::BTreeSet;
+
+    let env = Env::new("help-reg");
+    let top_help = env.setup_plain(&env.repo.repo, &["--help"]);
+    assert_eq!(top_help.code, 0, "{} {}", top_help.out, top_help.err);
+    let status_line = top_help
+        .out
+        .lines()
+        .find(|l| l.trim_start().starts_with("status "))
+        .unwrap_or_else(|| panic!("missing status line in --help:\n{}", top_help.out));
+    let sub_help = env.setup_plain(&env.repo.repo, &["status", "--help"]);
+    assert_eq!(sub_help.code, 0, "{} {}", sub_help.out, sub_help.err);
+
+    // 跑一次只装 agent 的 setup，看 git 配置里哪些键登记了 `setup`。
+    let r = env.setup(&["--only", "agent"]);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let list = env
+        .repo
+        .git(&env.repo.repo, &["config", "--local", "--list"]);
+    let registered: BTreeSet<String> = list
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(_, v)| v.trim() == aigit_setup::NAME)
+        .map(|(k, _)| k.trim().to_ascii_lowercase())
+        .collect();
+    assert!(!registered.is_empty(), "setup did not register itself");
+
+    assert_eq!(
+        extract_config_keys(status_line, &["aigit."]),
+        registered,
+        "--help status 行与实际登记键不一致：{status_line}"
+    );
+    assert_eq!(
+        extract_config_keys(&sub_help.out, &["aigit."]),
+        registered,
+        "status --help 与实际登记键不一致：\n{}",
+        sub_help.out
+    );
+
+    let rem = env.setup(&["--remove"]);
+    assert_eq!(rem.code, 0, "{} {}", rem.out, rem.err);
+    let after = env
+        .repo
+        .git(&env.repo.repo, &["config", "--local", "--list"]);
+    let leftover: Vec<&str> = after
+        .lines()
+        .filter(|l| {
+            l.split_once('=')
+                .is_some_and(|(_, v)| v.trim() == aigit_setup::NAME)
+        })
+        .collect();
+    assert!(leftover.is_empty(), "remove left setup keys: {leftover:?}");
+}

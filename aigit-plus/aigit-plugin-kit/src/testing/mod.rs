@@ -157,6 +157,141 @@ pub fn write_stdin(mut stdin: ChildStdin, data: &[u8]) {
     }
 }
 
+/// 从帮助文本中提取所有以给定前缀（如 `aigit.`、`merge.`）开头的 git 配置键（规整为小写集合）。
+pub fn extract_config_keys(text: &str, prefixes: &[&str]) -> std::collections::BTreeSet<String> {
+    let mut keys = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+        if !is_key_char(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_key_char(bytes[i]) {
+            i += 1;
+        }
+        let tok = text[start..i].trim_matches('.');
+        if prefixes
+            .iter()
+            .any(|p| tok.starts_with(p) && tok.len() > p.len())
+        {
+            keys.insert(tok.to_ascii_lowercase());
+        }
+    }
+    keys
+}
+
+/// 读取仓库本地（`--local`）git 配置的全部键名（小写集合）。
+pub fn local_config_keys(repo: &TestRepo) -> std::collections::BTreeSet<String> {
+    let out = repo.git_try(&repo.repo, &["config", "--local", "--list"]);
+    if out.code != 0 {
+        return std::collections::BTreeSet::new();
+    }
+    out.out
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+        })
+        .filter(|k| !k.is_empty())
+        .collect()
+}
+
+/// 断言插件 `--help`（主帮助的 `install`/`uninstall` 行以及 `install --help`、`uninstall --help`）
+/// 列出的配置键，与实际运行 `install` 后本地 git 配置里新增的键完全一致（排除 `aigit plugin add`
+/// 自动缓存程序路径用的 `aigit.<name>.program`），且 `uninstall` 后这些键全部撤干净。
+pub fn assert_help_matches_install_config(
+    repo: &TestRepo,
+    plugin_bin: &str,
+    plugin_name: Option<&str>,
+    prefixes: &[&str],
+) {
+    let top_help = repo.exec(plugin_bin, &repo.repo, &["--help"], &[], None);
+    assert_eq!(top_help.code, 0, "{} {}", top_help.out, top_help.err);
+    let install_line = top_help
+        .out
+        .lines()
+        .find(|l| l.trim_start().starts_with("install "))
+        .unwrap_or_else(|| panic!("missing install line in --help:\n{}", top_help.out));
+    let uninstall_line = top_help
+        .out
+        .lines()
+        .find(|l| l.trim_start().starts_with("uninstall "))
+        .unwrap_or_else(|| panic!("missing uninstall line in --help:\n{}", top_help.out));
+    let install_help = repo.exec(plugin_bin, &repo.repo, &["install", "--help"], &[], None);
+    assert_eq!(
+        install_help.code, 0,
+        "{} {}",
+        install_help.out, install_help.err
+    );
+    let uninstall_help = repo.exec(plugin_bin, &repo.repo, &["uninstall", "--help"], &[], None);
+    assert_eq!(
+        uninstall_help.code, 0,
+        "{} {}",
+        uninstall_help.out, uninstall_help.err
+    );
+
+    let aigit_exe = repo.aigit.to_string_lossy().into_owned();
+    let envs = [("AIGIT_EXE", aigit_exe.as_str())];
+    let before = local_config_keys(repo);
+    let inst = repo.exec(plugin_bin, &repo.repo, &["install", "--json"], &envs, None);
+    assert_eq!(inst.code, 0, "install failed: {} {}", inst.out, inst.err);
+    let after = local_config_keys(repo);
+
+    let program_key = plugin_name.map(|n| format!("aigit.{n}.program"));
+    let added: std::collections::BTreeSet<String> = after
+        .difference(&before)
+        .filter(|k| program_key.as_deref() != Some(k.as_str()))
+        .cloned()
+        .collect();
+    assert!(!added.is_empty(), "install added no git config keys");
+
+    let top_install_keys = extract_config_keys(install_line, prefixes);
+    let top_uninstall_keys = extract_config_keys(uninstall_line, prefixes);
+    let sub_install_keys = extract_config_keys(&install_help.out, prefixes);
+    let sub_uninstall_keys = extract_config_keys(&uninstall_help.out, prefixes);
+
+    assert_eq!(
+        top_install_keys, added,
+        "--help install 行列出的键与实际新增配置不一致：\nline={install_line}\nadded={added:?}"
+    );
+    assert_eq!(
+        top_uninstall_keys, added,
+        "--help uninstall 行列出的键与实际新增配置不一致：\nline={uninstall_line}\nadded={added:?}"
+    );
+    assert_eq!(
+        sub_install_keys, added,
+        "install --help 列出的键与实际新增配置不一致：\n{}\nadded={added:?}",
+        install_help.out
+    );
+    assert_eq!(
+        sub_uninstall_keys, added,
+        "uninstall --help 列出的键与实际新增配置不一致：\n{}\nadded={added:?}",
+        uninstall_help.out
+    );
+
+    let uninst = repo.exec(
+        plugin_bin,
+        &repo.repo,
+        &["uninstall", "--json"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        uninst.code, 0,
+        "uninstall failed: {} {}",
+        uninst.out, uninst.err
+    );
+    let after_uninst = local_config_keys(repo);
+    let leftover: Vec<&String> = added.iter().filter(|k| after_uninst.contains(*k)).collect();
+    assert!(
+        leftover.is_empty(),
+        "uninstall left keys behind: {leftover:?}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{wait_center_idle, wait_until};

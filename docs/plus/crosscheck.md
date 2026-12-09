@@ -76,7 +76,7 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit crosscheck install` / `uninstall` | 经 `aigit plugin add|remove crosscheck --on-event` 登记到 `aigit.onEvent` / 先撤清已发提醒再撤掉登记，加 `--json` 输出 `ok`、`installed`、`changed` |
+| `aigit crosscheck install` / `uninstall` | 经 `aigit plugin add|remove crosscheck --on-event --status` 登记到 `aigit.onEvent` 和 `aigit.status` / 先撤清已发提醒再撤掉登记，加 `--json` 输出 `ok`、`installed`、`changed` |
 | `aigit crosscheck check [--json]` | 现在就查一遍 |
 | `aigit crosscheck status [--json]` | 看命中和对照；`--json` 顶层另有实时计算的 `problems` 与 `alarms`（`kind: "config"`、`text`、按问题首次出现时间固定的 `since`）和 `held`（未送出提醒列表） |
 

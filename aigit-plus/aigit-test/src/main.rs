@@ -2,10 +2,22 @@
 
 use aigit_test::engine::{RunOpts, RunReport};
 use aigit_test::git::{Repo, short_id};
-use aigit_test::{Result, status, worker};
+use aigit_test::{REGISTER_POINTS, Result, status, worker};
 use clap::{Parser, Subcommand};
 
 use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
+
+fn install_about() -> String {
+    format!(
+        "登记到 {}，落地后自动在后台测主干",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+fn uninstall_about() -> String {
+    format!("从 {} 撤掉登记", format_point_keys(REGISTER_POINTS))
+}
 
 #[derive(Parser)]
 #[command(
@@ -23,9 +35,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 登记到 aigit.onEvent，落地后自动在后台测主干
+    #[command(about = install_about())]
     Install,
-    /// 从 aigit.onEvent 撤掉登记
+    #[command(about = uninstall_about())]
     Uninstall,
     /// 查看测试状态、待测落地、已知失败和警报
     Status,
@@ -69,13 +81,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let (said, text, code) = match &cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let install = matches!(cli.cmd, Cmd::Install);
-            let said = repo.set_points(aigit_test::NAME, &["--on-event", "--status"], install)?;
+            let said = repo.set_registered_points(aigit_test::NAME, REGISTER_POINTS, install)?;
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = match (install, said["changed"] == true) {
-                (true, false) => "aigit-test：已经登记在 aigit.onEvent",
-                (true, true) => "aigit-test：已登记到 aigit.onEvent，落地后会在后台自动测试主干",
-                (false, _) => "aigit-test：已从 aigit.onEvent 撤掉登记",
+                (true, false) => format!("aigit-test：已经登记在 {keys}"),
+                (true, true) => format!("aigit-test：已登记到 {keys}，落地后会在后台自动测试主干"),
+                (false, _) => format!("aigit-test：已从 {keys} 撤掉登记"),
             };
-            (said.to_string(), text.to_string(), 0)
+            (said.to_string(), text, 0)
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;

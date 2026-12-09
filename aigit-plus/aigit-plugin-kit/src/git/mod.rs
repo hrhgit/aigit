@@ -248,6 +248,43 @@ impl Git {
         crate::aigit::set_on_event(&self.common_dir, name, on)
     }
 
+    /// 插件 `name` 是否已登记在指定钩子点上。
+    pub fn has_point(&self, point: crate::aigit::Point, name: &str) -> Result<bool> {
+        let names = self.config_all(point.config_key())?;
+        Ok(names.iter().any(|n| n.trim() == name))
+    }
+
+    /// 插件 `name` 是否已登记在 `points` 清单的全部钩子点上。
+    pub fn has_all_points(&self, points: &[crate::aigit::Point], name: &str) -> Result<bool> {
+        for &p in points {
+            if !self.has_point(p, name)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// 插件 `name` 是否已登记在 `points` 清单的任一钩子点上。
+    pub fn has_any_point(&self, points: &[crate::aigit::Point], name: &str) -> Result<bool> {
+        for &p in points {
+            if self.has_point(p, name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// 经 `aigit plugin add|remove` 把插件 `name` 登记到 `points` 清单或撤掉，
+    /// 给出 `{"ok", "installed", "changed"}`。
+    pub fn set_registered_points(
+        &self,
+        name: &str,
+        points: &[crate::aigit::Point],
+        on: bool,
+    ) -> Result<serde_json::Value> {
+        crate::aigit::set_registered_points(&self.common_dir, name, points, on)
+    }
+
     /// 经 `aigit plugin add|remove` 把插件 `name` 登记到这几个点（`--on-event`、
     /// `--pre-land`、`--status`）或撤掉，给出 `{"ok", "installed", "changed"}`。
     pub fn set_points(&self, name: &str, points: &[&str], on: bool) -> Result<serde_json::Value> {

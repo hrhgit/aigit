@@ -5,6 +5,17 @@ use aigit_mergedriver::{NAME, Result, driver, install, status};
 use aigit_plugin_kit::Global;
 use clap::{Parser, Subcommand};
 
+fn install_about() -> String {
+    format!(
+        "写好 git 的配置（{}），不往主干提交任何东西",
+        install::REGISTER_KEYS.join("、")
+    )
+}
+
+fn uninstall_about() -> String {
+    format!("撤掉 git 的配置（{}）", install::REGISTER_KEYS.join("、"))
+}
+
 #[derive(Parser)]
 #[command(
     name = "aigit-mergedriver",
@@ -21,13 +32,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 写好 git 的配置（merge.default 和驱动），不往主干提交任何东西
+    #[command(about = install_about())]
     Install {
         /// 只配驱动，不写 merge.default（给在 .gitattributes 里按文件写 merge=aigit-mergedriver 的用法）
         #[arg(long)]
         no_default: bool,
     },
-    /// 撤掉 git 的配置
+    #[command(about = uninstall_about())]
     Uninstall,
     /// 装没装上、解掉了几份冲突、在哪些文件
     Status,

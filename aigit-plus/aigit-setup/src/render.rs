@@ -236,14 +236,15 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
         }
     }
     if let Some(reg) = r.dir_hook_registered {
+        let keys = crate::on_event::register_keys_text();
         if reg {
-            lines.push(
-                "  [正常] 新工作目录自动接入：setup 已登记到 aigit.onEvent / aigit.status".into(),
-            );
+            lines.push(format!(
+                "  [正常] 新工作目录自动接入：setup 已登记到 {keys}"
+            ));
         } else {
-            lines.push(
-                "  [缺失] 新工作目录自动接入：setup 未登记到 aigit.onEvent / aigit.status".into(),
-            );
+            lines.push(format!(
+                "  [缺失] 新工作目录自动接入：setup 未登记到 {keys}"
+            ));
             lines.push("    怎么修：运行 aigit setup 自动登记".into());
         }
     }

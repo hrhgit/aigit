@@ -17,7 +17,11 @@ pub mod state;
 pub mod tell;
 pub mod unique;
 
+pub use aigit_plugin_kit::aigit::Point;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
 
-/// 本插件在 `aigit.onEvent` 里的名字。
+/// 本插件在 aigit 里的名字。
 pub const NAME: &str = "crosscheck";
+
+/// `install` / `uninstall` 登记的钩子点清单（安装、卸载与 `--help` 共用）。
+pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];

@@ -123,6 +123,66 @@ pub fn change_side(cwd: &Path, change: &str) -> Result<Side, &'static str> {
     parse_change_side(dir)
 }
 
+/// 插件在 aigit 里登记的钩子点：命令行选项与 git 配置键只写这一处，
+/// 供 `install`、`uninstall` 和 `--help` 共用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point {
+    PreLand,
+    OnEvent,
+    Status,
+}
+
+impl Point {
+    /// 传给 `aigit plugin add|remove` 的选项。
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::PreLand => "--pre-land",
+            Self::OnEvent => "--on-event",
+            Self::Status => "--status",
+        }
+    }
+
+    /// 写进 git 配置的键名。
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::PreLand => "aigit.preLand",
+            Self::OnEvent => "aigit.onEvent",
+            Self::Status => "aigit.status",
+        }
+    }
+}
+
+/// 把一组登记点拼成给人看的配置键清单（如 `"aigit.onEvent 和 aigit.status"`）。
+pub fn format_point_keys(points: &[Point]) -> String {
+    let keys: Vec<&str> = points.iter().map(|p| p.config_key()).collect();
+    match keys.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [a, b] => format!("{a} 和 {b}"),
+        many => many.join("、"),
+    }
+}
+
+/// 把一组登记点拼成 `aigit plugin add|remove` 的选项串（如 `"--on-event --status"`）。
+pub fn format_point_flags(points: &[Point]) -> String {
+    points
+        .iter()
+        .map(|p| p.flag())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 经 `aigit plugin add|remove` 把插件登记到 `points` 清单或撤掉。
+pub fn set_registered_points(
+    cwd: &Path,
+    name: &str,
+    points: &[Point],
+    on: bool,
+) -> crate::Result<Value> {
+    let flags: Vec<&str> = points.iter().map(|p| p.flag()).collect();
+    set_points(cwd, name, &flags, on)
+}
+
 /// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
 /// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
 pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {

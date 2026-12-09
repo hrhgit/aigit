@@ -16,7 +16,11 @@ pub mod server;
 pub mod view;
 mod watch;
 
+pub use aigit_plugin_kit::aigit::Point;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
 
 /// 插件名。
 pub const NAME: &str = "web";
+
+/// `install` / `uninstall` 登记的钩子点清单（安装、卸载、`status` 与 `--help` 共用）。
+pub const REGISTER_POINTS: &[Point] = &[Point::Status];

@@ -1,10 +1,25 @@
 //! `aigit-crosscheck` 的命令行。
 
 use aigit_crosscheck::git::Repo;
-use aigit_crosscheck::{NAME, Result, check, report, state, tell};
+use aigit_crosscheck::{NAME, REGISTER_POINTS, Result, check, report, state, tell};
 use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
 use clap::{Parser, Subcommand};
 use std::io::Read;
+
+fn install_about() -> String {
+    format!(
+        "登记到 {}：有新版本、主干动了就检查一遍",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+fn uninstall_about() -> String {
+    format!(
+        "先撤清已发提醒，再从 {} 撤掉登记",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
 
 #[derive(Parser)]
 #[command(
@@ -22,9 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 登记到 aigit.onEvent：有新版本、主干动了就检查一遍
+    #[command(about = install_about())]
     Install,
-    /// 从 aigit.onEvent 撤掉登记
+    #[command(about = uninstall_about())]
     Uninstall,
     /// 看记下的命中，和落地之后测试真坏的情况对照
     Status,
@@ -56,15 +71,15 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 tell::clear_all_told(&repo, &mut st, quarantined);
                 state::save(&repo, &st)?;
             }
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = if on {
-                "aigit-crosscheck：已登记。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里并提醒 agent（aigit-crosscheck.tell 默认开）"
+                format!(
+                    "aigit-crosscheck：已登记到 {keys}。有新版本、主干动了就检查一遍，命中记在 aigit crosscheck status 里并提醒 agent（aigit-crosscheck.tell 默认开）"
+                )
             } else {
-                "aigit-crosscheck：已撤掉登记"
+                format!("aigit-crosscheck：已从 {keys} 撤掉登记")
             };
-            g.say(
-                repo.set_points(NAME, &["--on-event", "--status"], on)?,
-                text,
-            );
+            g.say(repo.set_registered_points(NAME, REGISTER_POINTS, on)?, text);
         }
         Cmd::Status => {
             let s = report::collect(&repo)?;

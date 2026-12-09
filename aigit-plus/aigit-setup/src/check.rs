@@ -205,10 +205,10 @@ fn check_hosts_and_dir_hook(
             None => false,
         };
         if !reg {
-            problems.push(
-                "aigit-setup 未登记到 aigit.onEvent / aigit.status（新建工作目录不会自动接入宿主 hook）"
-                    .into(),
-            );
+            problems.push(format!(
+                "aigit-setup 未登记到 {}（新建工作目录不会自动接入宿主 hook）",
+                on_event::register_keys_text()
+            ));
         }
         Some(reg)
     } else {

@@ -80,7 +80,7 @@ aigit 按行做三方合并，几个改动改同一个文件的不同地方，�
 | 命令 | 做什么 |
 |---|---|
 | `aigit bigfile rules` | 打印规范；关掉的线不说 |
-| `aigit bigfile install` / `uninstall` | 经 `aigit plugin add|remove bigfile --on-event` 登记、撤掉 `aigit.onEvent` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
+| `aigit bigfile install` / `uninstall` | 经 `aigit plugin add|remove bigfile --on-event --status` 登记、撤掉 `aigit.onEvent` 和 `aigit.status` 里的 `bigfile`，输出 `ok`、`installed`、`changed` |
 | `aigit bigfile status` | 热点榜和没交出去的话 |
 | `aigit bigfile task <文件>` | 主干上这个文件的拆分任务 |
 | `aigit-bigfile on-event` | 由 aigit 叫：认 `version`、`conflict_found`、`conflict_cleared`、`enqueued`、`landed`、`main_advanced`、`closed`，别的跳过 |

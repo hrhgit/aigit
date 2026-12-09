@@ -535,3 +535,14 @@ fn status_without_data_dir_is_readonly() {
         "readonly status must not create .git/aigit/"
     );
 }
+
+#[test]
+fn help_matches_install_config() {
+    let lab = Lab::new("help-reg");
+    aigit_plugin_kit::testing::assert_help_matches_install_config(
+        &lab,
+        common::CROSSCHECK,
+        Some("crosscheck"),
+        &["aigit."],
+    );
+}

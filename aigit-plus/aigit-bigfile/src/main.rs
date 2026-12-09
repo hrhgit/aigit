@@ -1,11 +1,23 @@
 //! `aigit-bigfile`：大文件和热点文件。
 
 use aigit_bigfile::git::Repo;
-use aigit_bigfile::{NAME, Result, config::Config, events, rules, status, task};
+use aigit_bigfile::{NAME, REGISTER_POINTS, Result, config::Config, events, rules, status, task};
 use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
+
+fn install_about() -> String {
+    format!(
+        "登记到 {}，开始提醒和数热度",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+fn uninstall_about() -> String {
+    format!("从 {} 撤掉登记", format_point_keys(REGISTER_POINTS))
+}
 
 #[derive(Parser)]
 #[command(
@@ -25,9 +37,9 @@ struct Cli {
 enum Cmd {
     /// 打印给 agent 看的规范，数字按配置的上限填
     Rules,
-    /// 登记到 aigit.onEvent 和 aigit.status，开始提醒和数热度
+    #[command(about = install_about())]
     Install,
-    /// 从 aigit.onEvent 和 aigit.status 撤掉登记
+    #[command(about = uninstall_about())]
     Uninstall,
     /// 热点文件、现在适不适合拆、没交出去的话
     Status,
@@ -59,15 +71,13 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = if on {
-                "aigit-bigfile：已登记到 aigit.onEvent 和 aigit.status，agent 把文件撑过上限时会提醒它"
+                format!("aigit-bigfile：已登记到 {keys}，agent 把文件撑过上限时会提醒它")
             } else {
-                "aigit-bigfile：已从 aigit.onEvent 和 aigit.status 撤掉登记"
+                format!("aigit-bigfile：已从 {keys} 撤掉登记")
             };
-            (
-                repo.set_points(NAME, &["--on-event", "--status"], on)?,
-                text.to_string(),
-            )
+            (repo.set_registered_points(NAME, REGISTER_POINTS, on)?, text)
         }
         Cmd::Status => {
             let report = status::collect(&repo)?;

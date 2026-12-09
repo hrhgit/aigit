@@ -203,13 +203,13 @@ fn cleanup_legacy_on_event(git: &Git) {
     }
 }
 
-/// `aigit web install`：登记到 `aigit.status`（不自动起服务），同时清理旧版 `aigit.onEvent` 残留。
+/// `aigit web install`：按 `REGISTER_POINTS` 登记（不自动起服务），同时清理旧版 `aigit.onEvent` 残留。
 pub fn install(git: &Git) -> Result<Value> {
     cleanup_legacy_on_event(git);
-    git.set_points(crate::NAME, &["--status"], true)
+    git.set_registered_points(crate::NAME, crate::REGISTER_POINTS, true)
 }
 
-/// `aigit web uninstall`：在跑就先停，再从 `aigit.status` 撤掉登记。
+/// `aigit web uninstall`：在跑就先停，再按 `REGISTER_POINTS` 撤掉登记。
 pub fn uninstall(git: &Git) -> Result<Value> {
     let mut stopped = false;
     if Paths::new(git).running()? {
@@ -218,7 +218,7 @@ pub fn uninstall(git: &Git) -> Result<Value> {
     } else {
         cleanup_legacy_on_event(git);
     }
-    let mut out = git.set_points(crate::NAME, &["--status"], false)?;
+    let mut out = git.set_registered_points(crate::NAME, crate::REGISTER_POINTS, false)?;
     let changed = stopped || out["changed"] == true;
     out["changed"] = json!(changed);
     out["stopped"] = json!(stopped);
@@ -370,10 +370,7 @@ pub fn stop(git: &Git) -> Result<Value> {
 /// `aigit web status`：是否已登记、在不在跑、地址、推到第几个事件、几个页面连着。照插件的约定带
 /// `alarms` 和 `held`（这个插件不替人传话，`held` 总是空的）。
 pub fn status(git: &Git) -> Result<Value> {
-    let installed = git
-        .config_all("aigit.status")?
-        .iter()
-        .any(|n| n.trim() == crate::NAME);
+    let installed = git.has_all_points(crate::REGISTER_POINTS, crate::NAME)?;
     let paths = Paths::new(git);
     let mut out = json!({
         "ok": true, "installed": installed, "running": false, "starting": false,

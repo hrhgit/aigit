@@ -10,14 +10,26 @@
 use crate::git::{self, Repo};
 use crate::{NAME, Result, err};
 
+/// 默认合并驱动的那一项配置。
+pub const DEFAULT_KEY: &str = "merge.default";
+
+/// 驱动名字的那一项配置。
+pub const NAME_KEY: &str = "merge.aigit-mergedriver.name";
+
+/// 驱动命令的那一项配置。
+pub const DRIVER_KEY: &str = "merge.aigit-mergedriver.driver";
+
+/// `install` 写入、`uninstall` 撤掉的全部 git 配置键（安装、卸载与 `--help` 共用）。
+pub const REGISTER_KEYS: &[&str] = &[NAME_KEY, DRIVER_KEY, DEFAULT_KEY];
+
 /// 驱动名字的那一项配置。
 pub fn name_key() -> String {
-    format!("merge.{NAME}.name")
+    NAME_KEY.to_string()
 }
 
 /// 驱动的那一项配置。
 pub fn driver_key() -> String {
-    format!("merge.{NAME}.driver")
+    DRIVER_KEY.to_string()
 }
 
 /// git 叫驱动的命令。`%S %X %Y`（三边的名字）git 2.44 起才有，旧的 git 会原样传过来。
@@ -85,40 +97,55 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
         cur
     };
     let mut changed = false;
-    let want = [
-        (
-            name_key(),
-            "aigit-mergedriver：两边在同一处各插了几行时两边都留".to_string(),
-        ),
-        (driver_key(), driver_command(git::version(repo)?)),
-    ];
-    for (key, value) in want {
-        if repo.config(&key)?.as_deref() != Some(value.as_str()) {
-            repo.ok(&["config", "--local", "--replace-all", &key, &value])?;
-            changed = true;
+    let driver_cmd = driver_command(git::version(repo)?);
+    for &key in REGISTER_KEYS {
+        match key {
+            NAME_KEY => {
+                let value = "aigit-mergedriver：两边在同一处各插了几行时两边都留";
+                if repo.config(key)?.as_deref() != Some(value) {
+                    repo.ok(&["config", "--local", "--replace-all", key, value])?;
+                    changed = true;
+                }
+            }
+            DRIVER_KEY => {
+                if repo.config(key)?.as_deref() != Some(driver_cmd.as_str()) {
+                    repo.ok(&["config", "--local", "--replace-all", key, &driver_cmd])?;
+                    changed = true;
+                }
+            }
+            DEFAULT_KEY => {
+                if !no_default && default.is_none() {
+                    repo.ok(&["config", "--local", key, NAME])?;
+                    changed = true;
+                }
+            }
+            _ => unreachable!("unexpected mergedriver register key: {key}"),
         }
-    }
-    if !no_default && default.is_none() {
-        repo.ok(&["config", "--local", "merge.default", NAME])?;
-        changed = true;
     }
     Ok(changed)
 }
 
-/// 拿掉：只撤掉本仓库（`--local`）里的 `merge.default`（只在它指着这个驱动时）
-/// 和驱动的 `name`/`driver`（节里没有别的键如 `tool` 时再删空节），不因全局配置而失败。记下的不删。
+/// 拿掉：只撤掉本仓库（`--local`）里 `REGISTER_KEYS` 列出的配置（`merge.default` 仅在指着本驱动时撤；
+/// 节里没有别的键如 `tool` 时再删空节），不因全局配置而失败。记下的不删。
 pub fn uninstall(repo: &Repo) -> Result<bool> {
     let mut changed = false;
-    if repo.config_local("merge.default")?.as_deref() == Some(NAME) {
-        repo.ok(&["config", "--local", "--unset-all", "merge.default"])?;
-        changed = true;
-    }
     let mut section_touched = false;
-    for key in [name_key(), driver_key()] {
-        if repo.config_local(&key)?.is_some() {
-            repo.ok(&["config", "--local", "--unset-all", &key])?;
-            changed = true;
-            section_touched = true;
+    for &key in REGISTER_KEYS {
+        match key {
+            DEFAULT_KEY => {
+                if repo.config_local(key)?.as_deref() == Some(NAME) {
+                    repo.ok(&["config", "--local", "--unset-all", key])?;
+                    changed = true;
+                }
+            }
+            NAME_KEY | DRIVER_KEY => {
+                if repo.config_local(key)?.is_some() {
+                    repo.ok(&["config", "--local", "--unset-all", key])?;
+                    changed = true;
+                    section_touched = true;
+                }
+            }
+            _ => unreachable!("unexpected mergedriver register key: {key}"),
         }
     }
     if section_touched {

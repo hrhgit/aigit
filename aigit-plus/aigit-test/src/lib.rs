@@ -26,7 +26,11 @@ pub mod status;
 pub mod worker;
 pub mod xml;
 
+pub use aigit_plugin_kit::aigit::Point;
 pub use aigit_plugin_kit::{Error, Result, err, now};
 
-/// This plugin's name in `aigit.onEvent`.
+/// This plugin's name in aigit.
 pub const NAME: &str = "test";
+
+/// Hook points registered by `install` / `uninstall` (single source of truth for CLI and `--help`).
+pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];

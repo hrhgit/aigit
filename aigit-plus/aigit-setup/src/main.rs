@@ -60,9 +60,16 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+fn status_about() -> String {
+    format!(
+        "查看 setup 在 {} 的登记与警报（供 `aigit status` 调用）",
+        on_event::register_keys_text()
+    )
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// 查看 setup 的事件钩子登记与警报（供 `aigit status` 调用）
+    #[command(about = status_about())]
     Status,
     /// 内部入口：由 `aigit` 在有事件时调用，处理 `dir_connected`
     #[command(name = "on-event", hide = true)]

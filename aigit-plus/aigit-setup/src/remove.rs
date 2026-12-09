@@ -249,7 +249,7 @@ fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
 }
 
 fn make_dir_hook_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<PlannedRemove> {
-    let cmd = "aigit plugin remove setup --on-event --status";
+    let cmd = on_event::register_command(false);
     if !on_event::is_registered_any(git)? {
         return Ok(skip_remove(
             "setup:on-event",

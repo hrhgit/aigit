@@ -1,10 +1,25 @@
 //! `aigit-web`：网页总览的命令行。
 
 use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
 use aigit_plugin_kit::git::Git;
-use aigit_web::{Result, server};
+use aigit_web::{REGISTER_POINTS, Result, server};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
+
+fn install_about() -> String {
+    format!(
+        "登记到 {}（不自动起服务）",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+fn uninstall_about() -> String {
+    format!(
+        "停掉服务（如果在跑）并从 {} 撤掉登记",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
 
 #[derive(Parser)]
 #[command(
@@ -22,9 +37,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 登记到 aigit.status（不自动起服务）
+    #[command(about = install_about())]
     Install,
-    /// 停掉服务（如果在跑）并从 aigit.status 撤掉登记
+    #[command(about = uninstall_about())]
     Uninstall,
     /// 在后台起服务（每个仓库一个）
     Start,
@@ -56,20 +71,24 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let (said, text) = match &cli.cmd {
         Cmd::Install => {
             let r = server::install(&git)?;
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = match r["changed"] == true {
-                true => "aigit-web：已登记到 aigit.status（需要看网页总览时运行 aigit web start）",
-                false => "aigit-web：已经登记在 aigit.status",
+                true => {
+                    format!("aigit-web：已登记到 {keys}（需要看网页总览时运行 aigit web start）")
+                }
+                false => format!("aigit-web：已经登记在 {keys}"),
             };
-            (r, text.to_string())
+            (r, text)
         }
         Cmd::Uninstall => {
             let r = server::uninstall(&git)?;
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = match (r["stopped"] == true, r["changed"] == true) {
-                (true, _) => "aigit-web：已停掉服务并从 aigit.status 撤掉登记",
-                (false, true) => "aigit-web：已从 aigit.status 撤掉登记",
-                (false, false) => "aigit-web：本来就没有登记在 aigit.status",
+                (true, _) => format!("aigit-web：已停掉服务并从 {keys} 撤掉登记"),
+                (false, true) => format!("aigit-web：已从 {keys} 撤掉登记"),
+                (false, false) => format!("aigit-web：本来就没有登记在 {keys}"),
             };
-            (r, text.to_string())
+            (r, text)
         }
         Cmd::Start => {
             let r = server::start(&git, &start)?;

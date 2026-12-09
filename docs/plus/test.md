@@ -61,8 +61,8 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit test install` | 经 `aigit plugin add test --on-event` 把 `test` 登记到 `aigit.onEvent`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
-| `aigit test uninstall` | 经 `aigit plugin remove test --on-event` 从 `aigit.onEvent` 撤掉 `test`（加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test install` | 经 `aigit plugin add test --on-event --status` 把 `test` 登记到 `aigit.onEvent` 和 `aigit.status`（幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
+| `aigit test uninstall` | 经 `aigit plugin remove test --on-event --status` 从 `aigit.onEvent` 和 `aigit.status` 撤掉 `test`（加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit test status [--json]` | 显示模式、登记状态、上次测过/通过的主干提交、正在跑什么、攒着没测的落地（`untested`）、已知失败（`failures`，含时好时坏）、顶层还没交出去的话（`held`）和警报（`alarms`，每项有 `kind`、`text`、`since` 及块信息；`uncovered` 另有 `files`）；未配命令时提示“没有配测试命令”。`--json` 字段契约见下节 |
 | `aigit test run [--all] [--fresh] [--json]` | 前台测一次最新主干再返回（`--all` 无视 `mode` 强制整套跑；`--fresh` 这一次不用缓存的结果，每块都重跑，跑出来的照样存进缓存，块通过时同时重建该块的 `read_sets`）；测试通过退出 0；测试失败退出 1；没测成退出 2（没配测试命令、`mode` 为 `off`、命令起不来，或失败的块都是超时；只要有一块真失败就算失败，退出 1）。`--json` 的输出内容不变 |
 | `aigit-test on-event` | 由 aigit 调用：收到 `landed` / `main_advanced` / `reverted` 时确保有一个后台测试进程在跑，然后马上退出 0 |
