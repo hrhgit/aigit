@@ -8,7 +8,7 @@
 //! - S18：连接前校验控制套接字及其父目录的符号链接、属主与权限；
 //! - M17：绑定遇 `EOPNOTSUPP` 等自动回退到候选临时目录，并提供死 `.ctl` 清理。
 
-use super::fs::{OpenFiles, active_upper_write_paths};
+use super::fs::{DirMeta, OpenFiles, active_upper_write_paths};
 use super::holders::{format_busy_message, scan_mount_holders};
 use super::security::verify_socket_bind_dir;
 use super::{StrictUnmount, dev_ino_path, force_unmount, strict_unmount};
@@ -47,6 +47,7 @@ pub(crate) struct ControlContext {
     pub layers: Arc<Layers>,
     pub nodes: Arc<Nodes>,
     pub files: OpenFiles,
+    pub dir_meta: DirMeta,
     pub notifier: Notifier,
     pub allow_stop: bool,
     pub unmount_state: Arc<AtomicU8>,
@@ -373,7 +374,15 @@ fn swap(req: &Value, ctx: &ControlContext) -> Result<Value> {
         SwapHooks {
             active_writes: || active_upper_write_paths(&ctx.files, &ctx.nodes),
             on_switched: |layers: &Layers, cow: &Cow, old_dir: &Path, plan: &Swapped| {
-                collect_and_unbind_locked(layers, cow, old_dir, &paths, plan, &ctx.nodes)
+                collect_and_unbind_locked(
+                    layers,
+                    cow,
+                    old_dir,
+                    &paths,
+                    plan,
+                    &ctx.nodes,
+                    &ctx.dir_meta,
+                )
             },
         },
     )?;
@@ -394,6 +403,7 @@ fn collect_and_unbind_locked(
     must_update: &[PathBuf],
     plan: &Swapped,
     nodes: &Nodes,
+    dir_meta: &DirMeta,
 ) -> InvalPlan {
     let mut inodes = BTreeSet::new();
     let mut entries = BTreeSet::new();
@@ -459,6 +469,9 @@ fn collect_and_unbind_locked(
         }
     }
 
+    // 解绑目录 inode 前刷新仍在打开中的目录元数据快照（确保 `fstat(dfd)` 读到最新属性，C1）。
+    refresh_open_dir_meta(layers, cow, nodes, dir_meta);
+
     for anc in anc_to_unbind {
         nodes.remove_subtree(&anc);
     }
@@ -470,6 +483,18 @@ fn collect_and_unbind_locked(
     }
 
     InvalPlan { entries, inodes }
+}
+
+fn refresh_open_dir_meta(layers: &Layers, cow: &Cow, nodes: &Nodes, dir_meta: &DirMeta) {
+    let mut map = dir_meta.lock().unwrap_or_else(|e| e.into_inner());
+    for (&ino, (_, meta)) in map.iter_mut() {
+        if let Some(rel) = nodes.path(ino)
+            && let Ok((_, fresh, _)) = layers.locate_unlocked(cow, &rel)
+            && fresh.is_dir()
+        {
+            *meta = fresh;
+        }
+    }
 }
 
 fn record_parent_entry(

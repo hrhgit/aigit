@@ -182,3 +182,38 @@ fn unified_security_rejects_0500_and_world_writable_parent() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn create_with_releases_cow_op_lock_before_opening_existing_fifo() {
+    let root = std::env::temp_dir().join(format!("aigit-readfs-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lower = root.join("lower");
+    let layer = root.join("layer");
+    std::fs::create_dir_all(&lower).unwrap();
+    std::fs::write(lower.join("a.txt"), "a\n").unwrap();
+    let layers = crate::layers::Layers::cow(&lower, &layer).unwrap();
+    let fifo = layer.join(crate::layers::TREE).join("pipe");
+    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` 是有效 C 字符串，建一个命名管道用于测试 `create_with` 放锁行为。
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+
+    let lock_was_free = layers
+        .create_with(
+            Path::new("pipe"),
+            false,
+            true,
+            false,
+            |e| e,
+            |_p, existed, on_upper, _| {
+                assert!(existed && on_upper);
+                let cow = layers.cow.as_ref().unwrap();
+                Ok(cow.op.try_write().is_ok())
+            },
+        )
+        .unwrap();
+    assert!(
+        lock_was_free,
+        "C8：FUSE_CREATE 打开已有 FIFO 前必须放开 cow.op 锁"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

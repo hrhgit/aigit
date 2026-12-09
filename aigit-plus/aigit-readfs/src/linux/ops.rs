@@ -1,6 +1,6 @@
 //! 内核的每种请求：照原样转给原目录里的同一个路径，顺手记一笔。
 
-use super::fs::{Fs, OpenDir, check_rc, cstr, errno};
+use super::fs::{Fs, check_rc, cstr, errno};
 use crate::record::Kind;
 use fuser::{
     Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
@@ -14,7 +14,6 @@ use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 /// 把 `Res` 回给内核：成功时调 `ok`，失败回错误码。
@@ -46,17 +45,23 @@ impl Filesystem for Fs {
             Ok(rel) => rel,
             Err(e) => return reply.error(e),
         };
-        match self.layers.locate(&rel) {
-            Ok((_, meta)) => {
-                if !meta.is_dir() {
+        // 从 `locate` 到 `nodes.lookup` 整段在 `cow.op` 读锁内，防止并发 `swap` 插队（C8）。
+        let res = self.layers.lookup_with(
+            &rel,
+            |e| e,
+            |_, meta| {
+                let is_dir = meta.is_dir();
+                let ino = self.nodes.lookup(&rel);
+                let attr = Self::attr(ino, meta).map_err(|_| std::io::Error::other("attr"))?;
+                Ok((attr, is_dir))
+            },
+        );
+        match res {
+            Ok((attr, is_dir)) => {
+                if !is_dir {
                     self.rec.note(Kind::Stat, &rel);
                 }
-                let ino = self.nodes.lookup(&rel);
-                answer!(reply, Self::attr(ino, &meta), |a| reply.entry(
-                    &self.ttl,
-                    &a,
-                    Generation(0)
-                ));
+                reply.entry(&self.ttl, &attr, Generation(0));
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -69,6 +74,9 @@ impl Filesystem for Fs {
 
     fn forget(&self, _req: &Request, ino: INodeNo, nlookup: u64) {
         self.nodes.forget(ino.0, nlookup);
+        if self.nodes.path(ino.0).is_none() {
+            self.take_dir_sync(ino.0);
+        }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
@@ -405,9 +413,9 @@ impl Filesystem for Fs {
                 of.file.sync_all()
             }
             .map_err(errno)?;
-            // M20：首次对刚 `copy_up` 或新建的上层文件 `fsync` 时同步其上层父目录链，防止断电丢目录项。
+            // M20 / C1：按 inode 跟踪父目录同步，任意句柄首次 `fsync` 都同步上层父目录链。
             if of.on_upper
-                && of.needs_dir_sync.swap(false, Ordering::AcqRel)
+                && self.take_dir_sync(ino.0)
                 && let Ok(rel) = self.rel(ino)
             {
                 self.layers.sync_upper_parents(&rel);
@@ -446,17 +454,7 @@ impl Filesystem for Fs {
             let (_, meta) = self.locate(&rel)?;
             let entries = self.list(ino.0, &rel)?;
             self.rec.note(Kind::Listed, &rel);
-            let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-            let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
-            dirs.insert(
-                fh,
-                OpenDir {
-                    ino: ino.0,
-                    entries: Arc::new(entries),
-                    meta,
-                },
-            );
-            Ok(FileHandle(fh))
+            Ok(self.record_open_dir(ino.0, entries, meta))
         });
         answer!(reply, res, |fh| reply.opened(fh, FopenFlags::empty()));
     }
@@ -494,10 +492,7 @@ impl Filesystem for Fs {
         _f: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.dirs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&fh.0);
+        self.release_open_dir(fh);
         reply.ok();
     }
 

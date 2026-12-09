@@ -11,10 +11,10 @@
 //! - M19：上层非 opaque 目录里的文件全被扔掉变空时，允许主干“目录换文件”。
 
 use super::{Cow, Layers};
-use crate::imp;
+use crate::{Error, imp, slots::io_error};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{ErrorKind, Read, Result as IoResult};
 use std::path::{Component, Path, PathBuf};
 
 /// 换完了扔掉了什么。
@@ -34,6 +34,24 @@ pub(super) struct PrecheckEntry {
 }
 
 pub(super) type PrecheckMap = HashMap<PathBuf, PrecheckEntry>;
+
+struct PlanCtx<'a> {
+    layers: &'a Layers,
+    cow: &'a Cow,
+    current: &'a Path,
+    old: &'a Path,
+    new: &'a Path,
+    active_writes: &'a HashSet<PathBuf>,
+    precheck: &'a PrecheckMap,
+}
+
+#[derive(Default)]
+struct PlanState {
+    dropped: BTreeSet<PathBuf>,
+    unwhited: BTreeSet<PathBuf>,
+    refused: Vec<String>,
+    upper_dirs_to_check: Vec<PathBuf>,
+}
 
 /// 在 `cow.op.write()` 之外流式预比对候选上层普通文件，避免持写锁期间整文件读阻塞全部 FUSE 线程（M6）。
 pub(super) fn precheck_upper_copies(
@@ -78,7 +96,7 @@ pub(super) fn precheck_upper_copies(
 
 /// `a` 和 `b` 是不是一样的东西：都没有，或者同为类型、权限位（S8）、内容相同的普通文件，
 /// 或指向相同的符号链接。普通文件按 64 KiB 流式比对，不把整文件读入内存（M6）。
-pub(super) fn same_streaming(a: &Path, b: &Path) -> Result<bool> {
+pub(super) fn same_streaming(a: &Path, b: &Path) -> IoResult<bool> {
     let (ma, mb) = match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
         (Err(x), Err(y)) if x.kind() == ErrorKind::NotFound && y.kind() == ErrorKind::NotFound => {
             return Ok(true);
@@ -99,7 +117,7 @@ pub(super) fn same_streaming(a: &Path, b: &Path) -> Result<bool> {
     stream_equal(a, b)
 }
 
-fn stream_equal(a: &Path, b: &Path) -> Result<bool> {
+fn stream_equal(a: &Path, b: &Path) -> IoResult<bool> {
     let mut fa = File::open(a)?;
     let mut fb = File::open(b)?;
     let mut ba = [0u8; 64 * 1024];
@@ -116,7 +134,7 @@ fn stream_equal(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-fn read_full_chunk(f: &mut File, buf: &mut [u8]) -> Result<usize> {
+fn read_full_chunk(f: &mut File, buf: &mut [u8]) -> IoResult<usize> {
     let mut got = 0;
     while got < buf.len() {
         match f.read(&mut buf[got..]) {
@@ -134,29 +152,24 @@ pub(super) fn plain(rel: &Path) -> bool {
 }
 
 fn matches_old_or_new(
+    ctx: &PlanCtx<'_>,
     rel: &Path,
     up: &Path,
     up_meta: &std::fs::Metadata,
-    old: &Path,
-    new: &Path,
-    precheck: &PrecheckMap,
-) -> Result<(bool, bool)> {
+) -> IoResult<(bool, bool)> {
     if up_meta.is_file()
-        && let Some(hit) = precheck.get(rel)
+        && let Some(hit) = ctx.precheck.get(rel)
         && hit.stamp == imp::file_stamp(up_meta)
     {
         return Ok((hit.matches_old, hit.matches_new));
     }
-    let m_old = same_streaming(up, &old.join(rel))?;
-    let m_new = same_streaming(up, &new.join(rel))?;
+    let m_old = same_streaming(up, &ctx.old.join(rel))?;
+    let m_new = same_streaming(up, &ctx.new.join(rel))?;
     Ok((m_old, m_new))
 }
 
-/// 统一规划：
-/// - `must_update`：换完后工作目录必须呈现 `new` 的内容，撞上用户改动/活跃写/删除即报冲突；
-/// - `rebase_only`：`old == new` 但 `current != new`（如 `aigit sync` 已写进上层的历史主干变更），
-///   只顺手扔掉与 `new` 一致的冗余副本和僵尸白名单，用户自己的修改和活跃写原样留着不冲突；
-///   若上层未盖住该路径（换下层会静默改变未要求更新的文件），报冲突不静默替换。
+/// 统一规划入口（`cow follow`、`cow swap` 与 `cow connect` 追赶共用）：
+/// 冲突直接返回 `Error("conflict", ...)`，不再借 `ErrorKind::InvalidInput` 中转（C10）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_plan(
     layers: &Layers,
@@ -168,47 +181,79 @@ pub(super) fn build_plan(
     rebase_only: &[PathBuf],
     active_writes: &HashSet<PathBuf>,
     precheck: &PrecheckMap,
-) -> Result<Swapped> {
-    let mut dropped: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut unwhited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut refused: Vec<String> = Vec::new();
-    let mut upper_dirs_to_check: Vec<PathBuf> = Vec::new();
+) -> crate::Result<Swapped> {
+    let ctx = PlanCtx {
+        layers,
+        cow,
+        current,
+        old,
+        new,
+        active_writes,
+        precheck,
+    };
+    let mut st = PlanState::default();
+    check_must_update_files(&ctx, must_update, &mut st).map_err(|e| io_error(new, e))?;
+    check_rebase_only_files(&ctx, rebase_only, &mut st).map_err(|e| io_error(new, e))?;
+    check_upper_dirs(&ctx, &mut st).map_err(|e| io_error(new, e))?;
+    check_ancestors(&ctx, must_update, rebase_only, &mut st).map_err(|e| io_error(new, e))?;
 
-    // 1A. 检查 `must_update` 上的上层非目录副本与精准白名单。
+    if !st.refused.is_empty() {
+        return Err(Error::new(
+            "conflict",
+            format!(
+                "上层和这次换下层改到的路径撞上了，没有换：{}",
+                st.refused.join("、")
+            ),
+        ));
+    }
+    Ok(Swapped {
+        dropped: st.dropped.into_iter().collect(),
+        unwhited: st.unwhited.into_iter().collect(),
+    })
+}
+
+fn check_must_update_files(
+    ctx: &PlanCtx<'_>,
+    must_update: &[PathBuf],
+    st: &mut PlanState,
+) -> IoResult<()> {
     for rel in must_update {
         if !plain(rel) {
-            refused.push(format!("{}（不是相对的普通路径）", rel.display()));
+            st.refused
+                .push(format!("{}（不是相对的普通路径）", rel.display()));
             continue;
         }
-        let up = layers.upper(rel);
+        let up = ctx.layers.upper(rel);
         match std::fs::symlink_metadata(&up) {
-            Ok(meta) if meta.is_dir() => upper_dirs_to_check.push(rel.clone()),
+            Ok(meta) if meta.is_dir() => st.upper_dirs_to_check.push(rel.clone()),
             Ok(meta) => {
-                // 上层存在非目录项：逻辑上不是删除（即使残留白名单，S5），检查活跃写与内容/权限。
-                if active_writes.contains(rel) {
-                    refused.push(format!("{}（正被打开来写）", rel.display()));
+                if ctx.active_writes.contains(rel) {
+                    st.refused
+                        .push(format!("{}（正被打开来写）", rel.display()));
                     continue;
                 }
-                let (m_old, m_new) = matches_old_or_new(rel, &up, &meta, old, new, precheck)?;
+                let (m_old, m_new) = matches_old_or_new(ctx, rel, &up, &meta)?;
                 if m_old || m_new {
-                    dropped.insert(rel.clone());
-                    if cow.whiteouts.contains(rel) {
-                        unwhited.insert(rel.clone());
+                    st.dropped.insert(rel.clone());
+                    if ctx.cow.whiteouts.contains(rel) {
+                        st.unwhited.insert(rel.clone());
                     }
                 } else {
-                    refused.push(format!("{}（这个目录自己改过）", rel.display()));
+                    st.refused
+                        .push(format!("{}（这个目录自己改过）", rel.display()));
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if cow.whiteouts.contains(rel) {
-                    let had = old.join(rel).symlink_metadata().is_ok();
-                    let has = new.join(rel).symlink_metadata().is_ok();
+                if ctx.cow.whiteouts.contains(rel) {
+                    let had = ctx.old.join(rel).symlink_metadata().is_ok();
+                    let has = ctx.new.join(rel).symlink_metadata().is_ok();
                     match (had, has) {
                         (_, false) | (false, true) => {
-                            unwhited.insert(rel.clone());
+                            st.unwhited.insert(rel.clone());
                         }
                         (true, true) => {
-                            refused.push(format!("{}（这个目录自己删了它）", rel.display()));
+                            st.refused
+                                .push(format!("{}（这个目录自己删了它）", rel.display()));
                         }
                     }
                 }
@@ -216,69 +261,91 @@ pub(super) fn build_plan(
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
 
-    // 1B. 检查 `rebase_only`：保持可见内容不变，只清理与 `new` 一致的冗余副本和僵尸白名单。
+fn check_rebase_only_files(
+    ctx: &PlanCtx<'_>,
+    rebase_only: &[PathBuf],
+    st: &mut PlanState,
+) -> IoResult<()> {
     for rel in rebase_only {
         if !plain(rel) {
-            refused.push(format!("{}（不是相对的普通路径）", rel.display()));
+            st.refused
+                .push(format!("{}（不是相对的普通路径）", rel.display()));
             continue;
         }
-        let up = layers.upper(rel);
+        let up = ctx.layers.upper(rel);
         match std::fs::symlink_metadata(&up) {
             Ok(meta) if meta.is_dir() => {}
             Ok(meta) => {
-                if !active_writes.contains(rel) {
-                    let (_, m_new) = matches_old_or_new(rel, &up, &meta, old, new, precheck)?;
+                if !ctx.active_writes.contains(rel) {
+                    let (_, m_new) = matches_old_or_new(ctx, rel, &up, &meta)?;
                     if m_new {
-                        dropped.insert(rel.clone());
-                        if cow.whiteouts.contains(rel) {
-                            unwhited.insert(rel.clone());
+                        st.dropped.insert(rel.clone());
+                        if ctx.cow.whiteouts.contains(rel) {
+                            st.unwhited.insert(rel.clone());
                         }
                     }
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                if cow.whiteouts.covers(rel) {
-                    if new.join(rel).symlink_metadata().is_err() && cow.whiteouts.contains(rel) {
-                        unwhited.insert(rel.clone());
+                if ctx.cow.whiteouts.covers(rel) {
+                    if ctx.new.join(rel).symlink_metadata().is_err()
+                        && ctx.cow.whiteouts.contains(rel)
+                    {
+                        st.unwhited.insert(rel.clone());
                     }
-                } else if !same_streaming(&current.join(rel), &new.join(rel))? {
-                    refused.push(format!("{}（不在更新列表内却会被下层替换）", rel.display()));
+                } else if !same_streaming(&ctx.current.join(rel), &ctx.new.join(rel))? {
+                    st.refused
+                        .push(format!("{}（不在更新列表内却会被下层替换）", rel.display()));
                 }
             }
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
 
-    // 1C. `must_update` 路径在上层是目录（典型场景：主干把目录换成同名文件，M19）。
-    for rel in &upper_dirs_to_check {
-        let new_is_dir = new.join(rel).symlink_metadata().is_ok_and(|m| m.is_dir());
+fn check_upper_dirs(ctx: &PlanCtx<'_>, st: &mut PlanState) -> IoResult<()> {
+    let dirs = std::mem::take(&mut st.upper_dirs_to_check);
+    for rel in dirs {
+        let new_is_dir = ctx
+            .new
+            .join(&rel)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir());
         if new_is_dir {
             continue;
         }
-        if cow.whiteouts.contains(rel)
-            || !dir_mode_matches_lower(&layers.upper(rel), old, new, rel)
-            || !dir_will_empty_after_drop(&layers.upper_root().join(rel), rel, &dropped)?
+        if ctx.cow.whiteouts.contains(&rel)
+            || !dir_mode_matches_lower(&ctx.layers.upper(&rel), ctx.old, ctx.new, &rel)
+            || !dir_will_empty_after_drop(&ctx.layers.upper_root().join(&rel), &rel, &st.dropped)?
         {
-            refused.push(format!("{}（这个目录自己改过）", rel.display()));
+            st.refused
+                .push(format!("{}（这个目录自己改过）", rel.display()));
         }
     }
+    Ok(())
+}
 
-    // 1D. 检查祖先目录阻塞，并清理新下层已不存在的僵尸目录白名单（S12）。
-    for rel in must_update {
-        if !plain(rel) {
-            continue;
-        }
+fn check_ancestors(
+    ctx: &PlanCtx<'_>,
+    must_update: &[PathBuf],
+    rebase_only: &[PathBuf],
+    st: &mut PlanState,
+) -> IoResult<()> {
+    for rel in must_update.iter().filter(|r| plain(r)) {
         for anc in rel
             .ancestors()
             .skip(1)
             .filter(|a| !a.as_os_str().is_empty())
         {
-            let up_a = layers.upper(anc);
+            let up_a = ctx.layers.upper(anc);
             match std::fs::symlink_metadata(&up_a) {
                 Ok(m) if !m.is_dir() => {
-                    if !dropped.contains(anc) {
-                        refused.push(format!(
+                    if !st.dropped.contains(anc) {
+                        st.refused.push(format!(
                             "{}（上层改过它所在的 {}）",
                             rel.display(),
                             anc.display()
@@ -287,8 +354,8 @@ pub(super) fn build_plan(
                     }
                 }
                 Ok(_) => {
-                    if cow.whiteouts.contains(anc) {
-                        refused.push(format!(
+                    if ctx.cow.whiteouts.contains(anc) {
+                        st.refused.push(format!(
                             "{}（上层改过它所在的 {}）",
                             rel.display(),
                             anc.display()
@@ -297,54 +364,37 @@ pub(super) fn build_plan(
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if cow.whiteouts.contains(anc) {
-                        if old.join(anc).symlink_metadata().is_ok() {
-                            refused.push(format!(
+                    if ctx.cow.whiteouts.contains(anc) {
+                        if ctx.old.join(anc).symlink_metadata().is_ok() {
+                            st.refused.push(format!(
                                 "{}（上层改过它所在的 {}）",
                                 rel.display(),
                                 anc.display()
                             ));
                             break;
                         }
-                        // `old` 里已经没有这个目录：该目录白名单只是旧下层遗留，清理掉。
-                        unwhited.insert(anc.to_path_buf());
+                        st.unwhited.insert(anc.to_path_buf());
                     }
                 }
                 Err(e) => return Err(e),
             }
         }
     }
-    for rel in rebase_only {
-        if !plain(rel) {
-            continue;
-        }
+    for rel in rebase_only.iter().filter(|r| plain(r)) {
         for anc in rel
             .ancestors()
             .skip(1)
             .filter(|a| !a.as_os_str().is_empty())
         {
-            if cow.whiteouts.contains(anc)
-                && std::fs::symlink_metadata(layers.upper(anc)).is_err()
-                && new.join(anc).symlink_metadata().is_err()
+            if ctx.cow.whiteouts.contains(anc)
+                && std::fs::symlink_metadata(ctx.layers.upper(anc)).is_err()
+                && ctx.new.join(anc).symlink_metadata().is_err()
             {
-                unwhited.insert(anc.to_path_buf());
+                st.unwhited.insert(anc.to_path_buf());
             }
         }
     }
-
-    if !refused.is_empty() {
-        return Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!(
-                "上层和这次换下层改到的路径撞上了，没有换：{}",
-                refused.join("、")
-            ),
-        ));
-    }
-    Ok(Swapped {
-        dropped: dropped.into_iter().collect(),
-        unwhited: unwhited.into_iter().collect(),
-    })
+    Ok(())
 }
 
 /// 判断上层目录 `up_dir` 的权限位是否和旧/新下层一致（用户改过目录权限就保守留着）。
@@ -368,7 +418,7 @@ fn dir_will_empty_after_drop(
     dir: &Path,
     rel_prefix: &Path,
     dropped: &BTreeSet<PathBuf>,
-) -> Result<bool> {
+) -> IoResult<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let child_rel = rel_prefix.join(entry.file_name());

@@ -1,39 +1,39 @@
 //! 换下层事务（`swap_lower`）与崩溃恢复：
 //!
-//! 顺序清楚的原子事务（S9、M19、M20）：
-//! 1. 锁外持有新/旧下层共享锁并流式预比对候选上层文件（S2、M6）；
+//! 顺序清楚的原子事务（S9、M19、M20、C8、C10、C12）：
+//! 1. 锁外持有新/旧下层共享锁（保留原始 `crate::Error`）并流式预比对候选上层文件（S2、M6）；
 //! 2. 持 `cow.op` 写锁算规划（含活跃写句柄检测 S7、权限位 S8、统一规则 S5/S12/M19）；
-//! 3. 干净快速路径（无副本可扔、无白名单要删）直接原子写 `lower` 并落盘父目录；
-//! 4. 脏事务路径先准备 `lower_tmp`/`whiteouts_tmp` 并把待删副本暂存到 `work/stage-*`
-//!    （失败立即回滚，绝不让活进程内存与磁盘 `lower` 分叉），再原子写 `<layer>/swap.pending`
-//!    作为唯一提交点；提交点后幂等生效、清理变空非 opaque 父目录并删除 `swap.pending`；
-//!    重挂时 `recover_on_load` 按提交点决定前滚或回滚；
-//! 5. 仍在 `cow.op` 写锁内切内存下层并调用 `on_switched` 原子解绑旧 inode（S6）。
+//! 3. 写锁内完成提交点与状态切换：干净路径直接原子写 `lower`，脏路径先暂存再写 `swap.pending`
+//!    （同时记录旧下层 `O <old>` 供崩溃前滚保留 `chmod` 过的空目录，C8），随后改名 `lower`、提交白名单、
+//!    切内存 `cow.lower` 并调用 `on_switched` 原子解绑旧 inode（S6）；
+//! 4. **释放 `cow.op` 写锁后**执行 `testhook::pause("swap_after_commit")`（C12：暂停绝不持写锁）
+//!    及清理暂存文件、空父目录与 `swap.pending`。
 
 use super::copy_up::WritableDirGuard;
 use super::swap_plan::{Swapped, build_plan, dir_mode_matches_lower, precheck_upper_copies};
-use super::{Cow, LOWER, Layers, LowerSlot, SWAP_PENDING, lower_lock_io_error};
+use super::{Cow, LOWER, Layers, LowerSlot, SWAP_PENDING};
+use crate::slots::io_error;
 use crate::whiteouts::Whiteouts;
-use crate::{imp, linefile, testhook};
+use crate::{Error, imp, linefile, testhook};
 use aigit_plugin_kit::fsutil;
 use std::collections::{BTreeSet, HashSet};
-use std::io::{Error, ErrorKind, Result};
+use std::io::{ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
 
 const RESTORE_MANIFEST: &str = "restore";
 
 /// 把一个路径原子写进记录文件（如 `lower`），同时落盘文件和父目录（M9/M20）。
-pub(crate) fn write_record(record: &Path, path: &Path) -> Result<()> {
+pub(crate) fn write_record(record: &Path, path: &Path) -> IoResult<()> {
     linefile::write_path_file(record, path)
 }
 
 /// 读一个由 [`write_record`] 写下的路径记录文件；不存在或为空时是 `None`。
-pub(crate) fn read_path_file(path: &Path) -> Result<Option<PathBuf>> {
+pub(crate) fn read_path_file(path: &Path) -> IoResult<Option<PathBuf>> {
     linefile::read_path_file(path)
 }
 
 /// 层目录记着的下层；若上次换下层在提交点后崩溃留有 `swap.pending`，优先返回目标新下层（S9）。
-pub fn read_record(layer: &Path) -> Result<Option<PathBuf>> {
+pub fn read_record(layer: &Path) -> IoResult<Option<PathBuf>> {
     if let Some(pending) = read_pending(layer)? {
         return Ok(Some(pending.lower));
     }
@@ -41,13 +41,17 @@ pub fn read_record(layer: &Path) -> Result<Option<PathBuf>> {
 }
 
 struct PendingSwap {
+    old_lower: Option<PathBuf>,
     lower: PathBuf,
     dropped: Vec<PathBuf>,
     unwhited: Vec<PathBuf>,
 }
 
-fn write_pending(layer: &Path, new_lower: &Path, plan: &Swapped) -> Result<()> {
+fn write_pending(layer: &Path, old_lower: &Path, new_lower: &Path, plan: &Swapped) -> IoResult<()> {
     let mut buf = Vec::new();
+    buf.extend(b"O ");
+    buf.extend(linefile::escape(&imp::path_bytes(old_lower)));
+    buf.push(b'\n');
     buf.extend(b"L ");
     buf.extend(linefile::escape(&imp::path_bytes(new_lower)));
     buf.push(b'\n');
@@ -64,17 +68,20 @@ fn write_pending(layer: &Path, new_lower: &Path, plan: &Swapped) -> Result<()> {
     fsutil::write_private_atomic(&layer.join(SWAP_PENDING), &buf, true, true)
 }
 
-fn read_pending(layer: &Path) -> Result<Option<PendingSwap>> {
+fn read_pending(layer: &Path) -> IoResult<Option<PendingSwap>> {
     let bytes = match std::fs::read(layer.join(SWAP_PENDING)) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let mut old_lower = None;
     let mut lower = None;
     let mut dropped = Vec::new();
     let mut unwhited = Vec::new();
     for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        if let Some(rest) = line.strip_prefix(b"L ") {
+        if let Some(rest) = line.strip_prefix(b"O ") {
+            old_lower = Some(imp::path_from_bytes(&linefile::unescape(rest)));
+        } else if let Some(rest) = line.strip_prefix(b"L ") {
             lower = Some(imp::path_from_bytes(&linefile::unescape(rest)));
         } else if let Some(rest) = line.strip_prefix(b"D ") {
             dropped.push(imp::path_from_bytes(&linefile::unescape(rest)));
@@ -83,13 +90,14 @@ fn read_pending(layer: &Path) -> Result<Option<PendingSwap>> {
         }
     }
     Ok(lower.map(|lower| PendingSwap {
+        old_lower,
         lower,
         dropped,
         unwhited,
     }))
 }
 
-fn write_restore_manifest(work: &Path, dropped: &[PathBuf]) -> Result<()> {
+fn write_restore_manifest(work: &Path, dropped: &[PathBuf]) -> IoResult<()> {
     let mut buf = Vec::new();
     for (idx, rel) in dropped.iter().enumerate() {
         buf.extend(format!("{idx}\t").as_bytes());
@@ -99,7 +107,7 @@ fn write_restore_manifest(work: &Path, dropped: &[PathBuf]) -> Result<()> {
     fsutil::write_private_atomic(&work.join(RESTORE_MANIFEST), &buf, true, true)
 }
 
-fn replay_restore_manifest(upper: &Path, work: &Path) -> Result<()> {
+fn replay_restore_manifest(upper: &Path, work: &Path) -> IoResult<()> {
     let manifest = work.join(RESTORE_MANIFEST);
     let bytes = match std::fs::read(&manifest) {
         Ok(b) => b,
@@ -128,8 +136,8 @@ fn replay_restore_manifest(upper: &Path, work: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 挂上层目录时处理上次换下层中途崩溃留下的未完成事务（S9）：
-/// - 有 `swap.pending`（已在提交点之后）：幂等前滚完剩余清理；
+/// 挂上层目录时处理上次换下层中途崩溃留下的未完成事务（S9 / C8）：
+/// - 有 `swap.pending`（已在提交点之后）：把旧下层传进 `prune_empty_parents` 幂等前滚，保留 `chmod` 过的空目录；
 /// - 否则若有 `work/restore`（提交点之前中断）：把暂存的副本搬回 `tree/`；
 /// - 最后清空 `work/`。
 pub(super) fn recover_on_load(
@@ -137,7 +145,7 @@ pub(super) fn recover_on_load(
     upper: &Path,
     work: &Path,
     whiteouts: &Whiteouts,
-) -> Result<()> {
+) -> IoResult<()> {
     if let Some(pending) = read_pending(layer)? {
         write_record(&layer.join(LOWER), &pending.lower)?;
         for rel in &pending.dropped {
@@ -154,7 +162,7 @@ pub(super) fn recover_on_load(
             upper,
             whiteouts,
             &pending.dropped,
-            None,
+            pending.old_lower.as_deref(),
             Some(&pending.lower),
         );
         let _ = std::fs::remove_file(layer.join(SWAP_PENDING));
@@ -184,7 +192,6 @@ fn prune_empty_parents(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // 按深度从深到浅尝试删空目录。
     dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for rel_dir in dirs {
         if whiteouts.contains(&rel_dir) {
@@ -206,9 +213,15 @@ pub(crate) struct SwapHooks<FActive, FSwitched> {
     pub on_switched: FSwitched,
 }
 
+/// 提交点后、可在释放 `cow.op` 写锁后安全执行的收尾清理信息。
+struct PostCommitCleanup {
+    layer_dir: PathBuf,
+    old_dir: PathBuf,
+    staged: Vec<PathBuf>,
+}
+
 impl Layers {
-    /// 原子换下层事务（见模块头注释）：支持 `must_update` + `rebase_only`、`active_writes` 回调
-    /// 以及在 `cow.op` 写锁内执行的 `on_switched` 回调（解绑旧 inode + 收集待失效路径）。
+    /// 原子换下层事务（见模块头注释）：直接返回 `crate::Result` 保留 `hold_lower` 原始错误（C10）。
     pub(crate) fn swap_lower_with<FActive, FSwitched, R>(
         &self,
         new: &Path,
@@ -216,22 +229,20 @@ impl Layers {
         must_update: &[PathBuf],
         rebase_only: &[PathBuf],
         hooks: SwapHooks<FActive, FSwitched>,
-    ) -> Result<(Swapped, R)>
+    ) -> crate::Result<(Swapped, R)>
     where
         FActive: FnOnce() -> HashSet<PathBuf>,
         FSwitched: FnOnce(&Layers, &Cow, &Path, &Swapped) -> R,
     {
         let Some(cow) = &self.cow else {
-            return Err(Error::new(ErrorKind::Unsupported, "照穿的目录没有下层可换"));
+            return Err(Error::new("unsupported", "照穿的目录没有下层可换"));
         };
-        let new_lock = crate::lower::hold_lower(new).map_err(lower_lock_io_error)?;
+        let new_lock = crate::lower::hold_lower(new)?;
         if let Some(lock) = &new_lock {
             let _ = lock.touch();
         }
         let old_lock = match old {
-            Some(old_path) => {
-                Some(crate::lower::hold_lower(old_path).map_err(lower_lock_io_error)?)
-            }
+            Some(old_path) => Some(crate::lower::hold_lower(old_path)?),
             None => None,
         };
 
@@ -250,7 +261,7 @@ impl Layers {
             .collect();
         let precheck = precheck_upper_copies(&self.upper, &pre_old, new, &all_candidates);
 
-        let (plan, switched_res, old_slot) = {
+        let (plan, switched_res, old_slot, cleanup) = {
             let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
             let current = cow
                 .lower
@@ -272,7 +283,8 @@ impl Layers {
                 &precheck,
             )?;
 
-            commit_swap_disk(self, cow, &old_dir, new, &plan)?;
+            let cleanup = commit_swap_in_lock(self, cow, &old_dir, new, &plan)
+                .map_err(|e| io_error(&cow.record, e))?;
 
             let old_slot = std::mem::replace(
                 &mut *cow.lower.write().unwrap_or_else(|e| e.into_inner()),
@@ -282,24 +294,33 @@ impl Layers {
                 },
             );
             let res = (hooks.on_switched)(self, cow, &old_dir, &plan);
-            (plan, res, old_slot)
+            (plan, res, old_slot, cleanup)
         };
+
+        // 已释放 `cow.op` 写锁：此处暂停不会阻塞任何 FUSE 读写（C12）。
+        if let Some(post) = cleanup {
+            testhook::pause("swap_after_commit");
+            finish_post_commit(self, cow, post, new, &plan.dropped);
+        }
+
         drop(old_lock);
         drop(old_slot);
         Ok((plan, switched_res))
     }
 }
 
-/// 两阶段落盘事务：无删减时直接原子写 `lower`；有副本或白名单变动时先暂存再经 `swap.pending` 原子提交。
-fn commit_swap_disk(
+/// 写锁内的两阶段提交：写 `swap.pending`（含 `O <old>`）、改名生效 `lower` 与白名单；
+/// 暂存文件与空父目录清理由调用方放锁后完成。
+fn commit_swap_in_lock(
     layers: &Layers,
     cow: &Cow,
     old: &Path,
     new: &Path,
     plan: &Swapped,
-) -> Result<()> {
+) -> IoResult<Option<PostCommitCleanup>> {
     if plan.dropped.is_empty() && plan.unwhited.is_empty() {
-        return write_record(&cow.record, new);
+        write_record(&cow.record, new)?;
+        return Ok(None);
     }
     let layer_dir = cow.record.parent().unwrap_or_else(|| Path::new("."));
     let lower_tmp = linefile::write_path_file_temp(&cow.record, new)?;
@@ -312,10 +333,8 @@ fn commit_swap_disk(
         }
     };
 
-    // 先把待删副本暂存到 `work/stage-*`：若任一父目录不可写（如 0555 报 EACCES），
-    // 立即回滚已暂存文件并删临时文件，磁盘 `lower` 与内存均毫发无伤（S9）。
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.dropped.len());
-    let stage_res = (|| -> Result<()> {
+    let stage_res = (|| -> IoResult<()> {
         if !plan.dropped.is_empty() {
             write_restore_manifest(&cow.work, &plan.dropped)?;
             for (idx, rel) in plan.dropped.iter().enumerate() {
@@ -325,8 +344,8 @@ fn commit_swap_disk(
                 staged.push((dst, src));
             }
         }
-        // 唯一提交点：写入 `swap.pending` 并落盘。
-        write_pending(layer_dir, new, plan)?;
+        // 唯一提交点：写入 `swap.pending`（含旧下层 `O`）并落盘。
+        write_pending(layer_dir, old, new, plan)?;
         Ok(())
     })();
 
@@ -342,25 +361,38 @@ fn commit_swap_disk(
         return Err(e);
     }
 
-    testhook::pause("swap_after_commit");
-
-    // 提交点之后全部幂等生效：任一行中断重挂均由 `recover_on_load` 前滚补齐。
     fsutil::rename_with_retry(&lower_tmp, &cow.record)?;
     if let Some((wo_tmp, next_set)) = wo_prepared {
         cow.whiteouts.commit_prepared(&wo_tmp, next_set)?;
     }
-    for (dst, _) in staged {
+    Ok(Some(PostCommitCleanup {
+        layer_dir: layer_dir.to_path_buf(),
+        old_dir: old.to_path_buf(),
+        staged: staged.into_iter().map(|(dst, _)| dst).collect(),
+    }))
+}
+
+fn finish_post_commit(
+    layers: &Layers,
+    cow: &Cow,
+    post: PostCommitCleanup,
+    new: &Path,
+    dropped: &[PathBuf],
+) {
+    for dst in post.staged {
         let _ = std::fs::remove_file(dst);
     }
     let _ = std::fs::remove_file(cow.work.join(RESTORE_MANIFEST));
-    prune_empty_parents(
-        &layers.upper,
-        &cow.whiteouts,
-        &plan.dropped,
-        Some(old),
-        Some(new),
-    );
-    let _ = std::fs::remove_file(layer_dir.join(SWAP_PENDING));
-    let _ = fsutil::sync_dir(layer_dir);
-    Ok(())
+    if !dropped.is_empty() {
+        let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+        prune_empty_parents(
+            &layers.upper,
+            &cow.whiteouts,
+            dropped,
+            Some(&post.old_dir),
+            Some(new),
+        );
+    }
+    let _ = std::fs::remove_file(post.layer_dir.join(SWAP_PENDING));
+    let _ = fsutil::sync_dir(&post.layer_dir);
 }

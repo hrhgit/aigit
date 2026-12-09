@@ -276,13 +276,18 @@ impl Session {
 
 /// 挂上。给了 `control`（写时复制时）就按候选路径绑定控制套接字并把层身份写进 FUSE `FSName`。
 pub(crate) fn mount(
-    layers: Layers,
+    layers: Arc<Layers>,
     mountpoint: &Path,
     recorder: Arc<Recorder>,
     control: Option<ControlConfig<'_>>,
 ) -> Result<Session> {
     let fs = Fs::new(layers, recorder);
-    let (layers, nodes, files) = (fs.layers.clone(), fs.nodes.clone(), fs.files.clone());
+    let (layers, nodes, files, dir_meta) = (
+        fs.layers.clone(),
+        fs.nodes.clone(),
+        fs.files.clone(),
+        fs.dir_meta.clone(),
+    );
     let fsname = match &control {
         Some(cfg) => fsname_for_cow(&cfg.identity.layer_id, &cfg.identity.mount_id),
         None => fsname_for_run(&random_hex_id()),
@@ -309,6 +314,7 @@ pub(crate) fn mount(
                 layers,
                 nodes,
                 files,
+                dir_meta,
                 notifier: session.notifier(),
                 allow_stop: cfg.allow_stop,
                 unmount_state: unmount_state.clone(),

@@ -179,8 +179,9 @@ pub struct Unmounted {
 
 /// 一个挂着的目录。丢掉时自动卸载；要拿记录、要知道卸没卸掉，用 [`Mount::unmount`]。
 pub struct Mount {
-    source: PathBuf,
-    lower: Option<PathBuf>,
+    /// 照穿时是原目录，写时复制时是层目录。
+    origin: PathBuf,
+    layers: Arc<Layers>,
     layer_id: Option<String>,
     recorder: Arc<Recorder>,
     session: Option<imp::Session>,
@@ -203,11 +204,11 @@ impl Mount {
         slots::clean_stale(&base)?;
         let slot = slots::claim(&base, &source)?;
         let recorder = Arc::new(Recorder::default());
-        let layers = Layers::single(&source);
-        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), None)?;
+        let layers = Arc::new(Layers::single(&source));
+        let session = imp::mount(layers.clone(), &slot.mountpoint, recorder.clone(), None)?;
         Ok(Self {
-            source,
-            lower: None,
+            origin: source,
+            layers,
             layer_id: None,
             recorder,
             session: Some(session),
@@ -273,12 +274,12 @@ impl Mount {
                 (slots::claim_within(&base, &layer, cow::PATIENCE)?, None)
             }
         };
-        let layers = Layers::cow_result(&lower, &layer)?;
+        let layers = Arc::new(Layers::cow(&lower, &layer)?);
         let recorder = Arc::new(Recorder::default());
         let candidates = cow::control_candidates(&layer, &layer_id)?;
         let mount_id = identity::new_mount_identity(&layer, lock.file(), &layer_id)?;
         let session = imp::mount(
-            layers,
+            layers.clone(),
             &slot.mountpoint,
             recorder.clone(),
             Some(imp::ControlConfig {
@@ -299,8 +300,8 @@ impl Mount {
         cow::write_mountpoint(&layer, &slot.mountpoint)?;
         cow::write_session_records(&layer, &actual_control, &mount_id)?;
         Ok(Self {
-            source: layer,
-            lower: Some(lower),
+            origin: layer,
+            layers,
             layer_id: Some(layer_id),
             recorder,
             session: Some(session),
@@ -309,14 +310,14 @@ impl Mount {
         })
     }
 
-    /// 写时复制时的下层（绝对路径）；照穿时是 `None`。
-    pub fn lower(&self) -> Option<&Path> {
-        self.lower.as_deref()
+    /// 写时复制时的当前下层（实时读取 `Cow.lower`，换下层后立即反映新值，C1）；照穿时是 `None`。
+    pub fn lower(&self) -> Option<PathBuf> {
+        self.layers.current_lower()
     }
 
     /// 写时复制时的层目录（绝对路径）；照穿时是 `None`。
     pub fn layer(&self) -> Option<&Path> {
-        self.lower.as_ref().map(|_| self.source.as_path())
+        self.layers.is_cow().then_some(self.origin.as_path())
     }
 
     /// 写时复制层的持久随机身份号；照穿时是 `None`。
@@ -325,9 +326,9 @@ impl Mount {
         self.layer_id.as_deref()
     }
 
-    /// 原目录（绝对路径）；写时复制时是层目录。
-    pub fn source(&self) -> &Path {
-        &self.source
+    /// 原目录（照穿时是原目录；写时复制时是实时下层目录，使 `m.translate(&m.source())` 恒指向挂载点，C1/C13）。
+    pub fn source(&self) -> PathBuf {
+        self.lower().unwrap_or_else(|| self.origin.clone())
     }
 
     /// 挂载点：在这里面读写就是在原目录里读写。
@@ -335,12 +336,10 @@ impl Mount {
         &self.slot.mountpoint
     }
 
-    /// 原目录（写时复制时是下层）里的一个路径在挂载点里的样子；不在里面时是 `None`。
+    /// 原目录（写时复制时是当前实时下层）里的一个路径在挂载点里的样子；不在里面时是 `None`。
     pub fn translate(&self, path: &Path) -> Option<PathBuf> {
-        let rel = match &self.lower {
-            Some(lower) => path.strip_prefix(lower).ok()?,
-            None => path.strip_prefix(&self.source).ok()?,
-        };
+        let base = self.source();
+        let rel = path.strip_prefix(&base).ok()?;
         Some(self.mountpoint().join(rel))
     }
 
@@ -361,9 +360,9 @@ impl Mount {
     fn unmount_inner(&mut self) -> Result<bool> {
         match self.session.take() {
             Some(session) => {
-                if self.lower.is_some() {
-                    identity::remove_control_record(&self.source);
-                    identity::remove_pid(&self.source);
+                if self.layers.is_cow() {
+                    identity::remove_control_record(&self.origin);
+                    identity::remove_pid(&self.origin);
                 }
                 session.unmount(&self.slot.mountpoint)
             }

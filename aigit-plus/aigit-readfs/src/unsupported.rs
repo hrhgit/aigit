@@ -210,7 +210,7 @@ pub fn control_request(
 }
 
 pub(crate) fn mount(
-    _layers: Layers,
+    _layers: Arc<Layers>,
     _mountpoint: &Path,
     _recorder: Arc<Recorder>,
     _control: Option<ControlConfig<'_>>,

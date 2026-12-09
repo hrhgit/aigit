@@ -421,12 +421,7 @@ where
         }
         None => None,
     };
-    layers
-        .swap_lower_with(&lower, old.as_deref(), must_update, rebase_only, hooks)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidInput => Error::new("conflict", e.to_string()),
-            _ => io_error(&lower, e),
-        })
+    layers.swap_lower_with(&lower, old.as_deref(), must_update, rebase_only, hooks)
 }
 
 pub(crate) fn swap_in(
@@ -564,7 +559,7 @@ fn swap_with_mode(
                     format!("层目录 {} 没记着下层：先挂一次", layer.display()),
                 )
             })?;
-        let layers = Layers::cow_result(&current, &layer)?;
+        let layers = Layers::cow(&current, &layer)?;
         let swapped = swap_in(&layers, &lower, Some(old.unwrap_or(&current)), paths)?;
         return Ok(serde_json::json!({
             "ok": true, "mounted": false, "lower": lower.display().to_string(),

@@ -287,3 +287,49 @@ fn m26_large_directory_merge_dedups_and_applies_whiteouts_in_linear_time() {
         "大目录合并应为线性时间，实际耗时 {elapsed:?}"
     );
 }
+
+#[test]
+fn crash_rollforward_preserves_chmodded_empty_upper_dir() {
+    let dir = TempDir::new("rollforward-chmod");
+    dir.write("old/d/a.txt", "v1\n");
+    dir.write("new/d/a.txt", "v2\n");
+    let old = dir.0.join("old");
+    let new = dir.0.join("new");
+    let layer = dir.0.join("layer");
+    let layers = Layers::cow(&old, &layer).unwrap();
+    let up_d = layer.join(TREE).join("d");
+    std::fs::create_dir_all(&up_d).unwrap();
+    std::fs::write(up_d.join("a.txt"), "v1\n").unwrap();
+    // 用户显式改过上层目录权限（与下层不同），崩溃前滚必须保留该目录（C8）。
+    crate::imp::set_mode(&up_d, 0o700).unwrap();
+    let plan = Swapped {
+        dropped: vec![PathBuf::from("d/a.txt")],
+        unwhited: vec![],
+    };
+    swap::write_record(&layer.join(LOWER), &old).unwrap();
+    // 模拟在刚写完 swap.pending（尚未 rename lower_tmp -> lower、尚未删 tree/d/a.txt）时崩溃。
+    let mut pending = Vec::new();
+    pending.extend(b"O ");
+    pending.extend(crate::linefile::escape(&crate::imp::path_bytes(&old)));
+    pending.push(b'\n');
+    pending.extend(b"L ");
+    pending.extend(crate::linefile::escape(&crate::imp::path_bytes(&new)));
+    pending.push(b'\n');
+    pending.extend(b"D d/a.txt\n");
+    std::fs::write(layer.join(SWAP_PENDING), pending).unwrap();
+    drop(layers);
+
+    let reloaded = Layers::cow(&new, &layer).unwrap();
+    assert!(!layer.join(SWAP_PENDING).exists());
+    assert_eq!(swap::read_record(&layer).unwrap(), Some(new.clone()));
+    assert!(!up_d.join("a.txt").exists(), "待扔副本应被前滚删掉");
+    assert!(
+        up_d.is_dir(),
+        "C8：用户 chmod 过的空上层目录崩溃前滚后必须保留"
+    );
+    assert_eq!(
+        crate::imp::file_mode(&std::fs::symlink_metadata(&up_d).unwrap()),
+        0o700
+    );
+    let _ = (reloaded, plan);
+}

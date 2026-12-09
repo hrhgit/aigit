@@ -1,4 +1,4 @@
-//! 照穿的文件系统：编号对路径，打开的文件和目录，以及几个要直接调 libc 的操作。
+//! 照穿的文件系统：编号对路径，打开的文件和目录，按 inode 跟踪目录元数据与父目录落盘状态（C1 / C8）。
 
 use crate::layers::Layers;
 use crate::nodes::{Nodes, ROOT};
@@ -9,12 +9,12 @@ use fuser::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -22,8 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 /// 别人绕开挂载点直接改原目录时，最多晚这么久看到。
 pub const TTL: Duration = Duration::from_secs(1);
 /// 写时复制时缓存多久：下层只读，上层只经挂载点改，换下层时逐个路径通知内核丢掉
-/// （`control.rs`），缓存不会对不上，可以留得久。整个目录扫一遍（`git status`、aigit 记
-/// 快照）就不用每次都经这一层到用户态转一圈。代价是 `stat` 这类只在内核问到时才记一笔。
+/// （`control.rs`），缓存不会对不上，可以留得久。
 pub const COW_TTL: Duration = Duration::from_secs(60);
 
 pub struct DirEntry {
@@ -40,18 +39,17 @@ pub struct OpenFile {
     pub on_upper: bool,
     /// 是否以可写方式打开（S7：有活跃上层写句柄时 `swap_lower` 绝不 `unlink`）。
     pub writable: bool,
-    /// 新建或刚 `copy_up` 到上层后尚未对其父目录链做过 `fsync`（M20：首次 `fsync` 时落盘父目录链）。
-    pub needs_dir_sync: Arc<AtomicBool>,
 }
 
 pub type OpenFiles = Arc<Mutex<HashMap<u64, OpenFile>>>;
+/// 按 inode 记的已打开目录最新元数据与打开计数（C1：`chmod` 或换下层解绑前刷新，释放最后一个句柄时回收）。
+pub type DirMeta = Arc<Mutex<HashMap<u64, (usize, Metadata)>>>;
 
-/// 已打开目录的快照项和目录元数据（S6：换下层解绑旧目录 inode 后 `fstat(dfd)` 仍可用）。
+/// 已打开目录句柄对应的 inode 与快照项。
 #[derive(Clone)]
 pub struct OpenDir {
     pub ino: u64,
     pub entries: Arc<Vec<DirEntry>>,
-    pub meta: std::fs::Metadata,
 }
 
 pub struct Fs {
@@ -61,6 +59,9 @@ pub struct Fs {
     pub nodes: Arc<Nodes>,
     pub files: OpenFiles,
     pub dirs: Mutex<HashMap<u64, OpenDir>>,
+    pub dir_meta: DirMeta,
+    /// 按 inode 记尚未同步父目录链的上层新建/刚 `copy_up` 文件（C1：跨句柄共用，首次 `fsync` 落盘后清掉）。
+    pub dirty_dir_sync: Mutex<HashSet<u64>>,
     pub next_fh: AtomicU64,
     pub rec: Arc<Recorder>,
 }
@@ -83,7 +84,7 @@ pub fn cstr(p: &Path) -> Res<CString> {
     CString::new(p.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)
 }
 
-/// 系统给的错误照原样回；`layers.rs` 自己造的错误（只有种类、没有错误号）按种类换成错误号，
+/// 系统给的错误照原样回；`layers/` 自己造的错误（只有种类、没有错误号）按种类换成错误号，
 /// 不然内核只会看到 `EIO`。
 pub fn errno(e: std::io::Error) -> Errno {
     use std::io::ErrorKind as K;
@@ -113,26 +114,23 @@ pub fn check_rc(rc: libc::c_int) -> Res<()> {
 }
 
 impl Fs {
-    pub fn new(layers: Layers, rec: Arc<Recorder>) -> Self {
+    pub fn new(layers: Arc<Layers>, rec: Arc<Recorder>) -> Self {
         Self {
             ttl: if layers.is_cow() { COW_TTL } else { TTL },
-            layers: Arc::new(layers),
+            layers,
             nodes: Arc::new(Nodes::default()),
             files: Arc::new(Mutex::default()),
             dirs: Mutex::default(),
+            dir_meta: Arc::new(Mutex::default()),
+            dirty_dir_sync: Mutex::default(),
             next_fh: AtomicU64::new(1),
             rec,
         }
     }
 
-    /// 读的时候相对路径在哪一层、什么属性（见 `layers.rs`）。
-    pub fn locate(&self, rel: &Path) -> Res<(PathBuf, std::fs::Metadata)> {
+    /// 读的时候相对路径在哪一层、什么属性（见 `layers/`）。
+    pub fn locate(&self, rel: &Path) -> Res<(PathBuf, Metadata)> {
         self.layers.locate(rel).map_err(errno)
-    }
-
-    /// 要改的时候：先复制到上层，返回上层的路径。
-    pub fn writable(&self, rel: &Path) -> Res<PathBuf> {
-        self.layers.copy_up(rel).map_err(errno)
     }
 
     pub fn rel(&self, ino: INodeNo) -> Res<PathBuf> {
@@ -143,22 +141,20 @@ impl Fs {
         Ok(self.rel(parent)?.join(name))
     }
 
-    pub fn attr(ino: u64, meta: &std::fs::Metadata) -> Res<FileAttr> {
+    pub fn attr(ino: u64, meta: &Metadata) -> Res<FileAttr> {
         let mut attr = FileAttr::try_from(meta).map_err(|_| Errno::EIO)?;
         attr.ino = INodeNo(ino);
         Ok(attr)
     }
 
-    /// 新出现或刚找到的路径：发编号，回给内核。
+    /// 新出现或刚找到的路径：在 `cow.op` 读锁内完成定位与发编号，回给内核（C8）。
     pub fn entry(&self, rel: &Path, reply: ReplyEntry) {
-        match self.locate(rel) {
-            Ok((_, meta)) => {
-                let ino = self.nodes.lookup(rel);
-                match Self::attr(ino, &meta) {
-                    Ok(attr) => reply.entry(&self.ttl, &attr, Generation(0)),
-                    Err(e) => reply.error(e),
-                }
-            }
+        let res = self.layers.lookup_with(rel, errno, |_, meta| {
+            let ino = self.nodes.lookup(rel);
+            Self::attr(ino, meta)
+        });
+        match res {
+            Ok(attr) => reply.entry(&self.ttl, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
@@ -178,9 +174,72 @@ impl Fs {
             .cloned()
     }
 
-    pub fn dir_meta_for_ino(&self, ino: u64) -> Option<std::fs::Metadata> {
-        let dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
-        dirs.values().find(|d| d.ino == ino).map(|d| d.meta.clone())
+    pub fn dir_meta_for_ino(&self, ino: u64) -> Option<Metadata> {
+        let map = self.dir_meta.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&ino).map(|(_, meta)| meta.clone())
+    }
+
+    pub fn record_open_dir(&self, ino: u64, entries: Vec<DirEntry>, meta: Metadata) -> FileHandle {
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut dm = self.dir_meta.lock().unwrap_or_else(|e| e.into_inner());
+            dm.entry(ino)
+                .and_modify(|(count, cur)| {
+                    *count += 1;
+                    *cur = meta.clone();
+                })
+                .or_insert((1, meta));
+        }
+        let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        dirs.insert(
+            fh,
+            OpenDir {
+                ino,
+                entries: Arc::new(entries),
+            },
+        );
+        FileHandle(fh)
+    }
+
+    pub fn release_open_dir(&self, fh: FileHandle) {
+        let removed = self
+            .dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&fh.0);
+        if let Some(od) = removed {
+            let mut dm = self.dir_meta.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((count, _)) = dm.get_mut(&od.ino) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    dm.remove(&od.ino);
+                }
+            }
+        }
+    }
+
+    fn update_dir_meta_if_open(&self, ino: u64, meta: &Metadata) {
+        if !meta.is_dir() {
+            return;
+        }
+        let mut dm = self.dir_meta.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cur)) = dm.get_mut(&ino) {
+            *cur = meta.clone();
+        }
+    }
+
+    pub fn mark_dir_sync(&self, ino: u64) {
+        self.dirty_dir_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ino);
+    }
+
+    pub fn take_dir_sync(&self, ino: u64) -> bool {
+        self.dirty_dir_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ino)
     }
 
     pub fn file(&self, fh: FileHandle) -> Res<Arc<File>> {
@@ -195,6 +254,9 @@ impl Fs {
         writable: bool,
         needs_dir_sync: bool,
     ) -> FileHandle {
+        if on_upper && needs_dir_sync {
+            self.mark_dir_sync(ino.0);
+        }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         files.insert(
@@ -204,7 +266,6 @@ impl Fs {
                 file: Arc::new(file),
                 on_upper,
                 writable,
-                needs_dir_sync: Arc::new(AtomicBool::new(needs_dir_sync)),
             },
         );
         FileHandle(fh)
@@ -221,9 +282,7 @@ impl Fs {
         }
     }
 
-    /// 打开文件时让内核留着页缓存吗。写时复制时留：下层只读，上层只经挂载点改，缓存不会
-    /// 和文件对不上；不留的话每次打开都丢缓存，每起一次程序就要把整个可执行文件经这一层
-    /// 再读一遍（本仓库的测试要起几百次）。照穿时不留：原目录可能被绕开挂载点改。
+    /// 打开文件时让内核留着页缓存吗。写时复制时留，照穿时不留。
     pub fn keep_cache(&self) -> fuser::FopenFlags {
         if self.layers.is_cow() {
             fuser::FopenFlags::FOPEN_KEEP_CACHE
@@ -322,9 +381,6 @@ impl Fs {
         mtime: Option<TimeOrNow>,
         fh: Option<FileHandle>,
     ) -> Res<FileAttr> {
-        // 写时复制时，仅当打开的句柄已在上层才直接操作 fd（支持已 unlink 的匿名打开文件）；
-        // Linux 内核对 fchmod/futimens/fchown 不传 fh，已 unlink 时回退到同一 inode 的上层打开句柄。
-        // 打开的是只读下层文件时仍按路径复制到上层再改，绝不修改下层。
         let rel = self.rel(ino).ok();
         let require_upper = self.layers.is_cow();
         let open = fh
@@ -336,67 +392,94 @@ impl Fs {
                     .flatten()
             })
             .map(|of| of.file);
-        let real = || {
-            rel.as_deref()
-                .ok_or(Errno::ENOENT)
-                .and_then(|r| self.writable(r))
+
+        let meta = match open {
+            Some(f) => Self::apply_setattr_fd(&f, mode, uid, gid, size, atime, mtime)?,
+            None => {
+                let rel_path = rel.as_deref().ok_or(Errno::ENOENT)?;
+                // 整段 `copy_up` + 属性修改 + 读元数据都在 `cow.op` 锁内完成，防止并发 `swap` 插队（C8）。
+                let (meta, copied) = self.layers.setattr_with(
+                    rel_path,
+                    size == Some(0),
+                    errno,
+                    |real, copied| {
+                        Self::apply_setattr_path(real, mode, uid, gid, size, atime, mtime)?;
+                        let meta = std::fs::symlink_metadata(real).map_err(errno)?;
+                        Ok((meta, copied))
+                    },
+                )?;
+                if copied {
+                    self.mark_dir_sync(ino.0);
+                }
+                meta
+            }
         };
+        if let Some(r) = &rel {
+            self.rec.note(Kind::Written, r);
+        }
+        self.update_dir_meta_if_open(ino.0, &meta);
+        Self::attr(ino.0, &meta)
+    }
+
+    fn apply_setattr_fd(
+        f: &File,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+    ) -> Res<Metadata> {
         if let Some(mode) = mode {
             let perm = std::fs::Permissions::from_mode(mode & 0o7777);
-            match &open {
-                Some(f) => f.set_permissions(perm),
-                None => std::fs::set_permissions(real()?, perm),
-            }
-            .map_err(errno)?;
+            f.set_permissions(perm).map_err(errno)?;
         }
         if uid.is_some() || gid.is_some() {
-            match &open {
-                Some(f) => {
-                    // SAFETY: fd 在 `f` 活着时有效；`u32::MAX`（即 -1）表示不改对应属主/属组。
-                    check_rc(unsafe {
-                        libc::fchown(
-                            f.as_raw_fd(),
-                            uid.unwrap_or(u32::MAX),
-                            gid.unwrap_or(u32::MAX),
-                        )
-                    })?;
-                }
-                None => std::os::unix::fs::lchown(real()?, uid, gid).map_err(errno)?,
-            }
+            // SAFETY: fd 在 `f` 活着时有效；`u32::MAX`（即 -1）表示不改对应属主/属组。
+            check_rc(unsafe {
+                libc::fchown(
+                    f.as_raw_fd(),
+                    uid.unwrap_or(u32::MAX),
+                    gid.unwrap_or(u32::MAX),
+                )
+            })?;
         }
         if let Some(size) = size {
-            match &open {
-                Some(f) => f.set_len(size),
-                None => {
-                    let target = if size == 0 {
-                        rel.as_deref()
-                            .ok_or(Errno::ENOENT)
-                            .and_then(|r| self.layers.copy_up_truncated(r).map_err(errno))?
-                    } else {
-                        real()?
-                    };
-                    OpenOptions::new()
-                        .write(true)
-                        .open(target)
-                        .and_then(|f| f.set_len(size))
-                }
-            }
-            .map_err(errno)?;
+            f.set_len(size).map_err(errno)?;
         }
         if atime.is_some() || mtime.is_some() {
-            match &open {
-                Some(f) => Self::set_times_fd(f.as_raw_fd(), atime, mtime)?,
-                None => Self::set_times(&real()?, atime, mtime)?,
-            }
+            Self::set_times_fd(f.as_raw_fd(), atime, mtime)?;
         }
-        if let Ok(rel) = self.rel(ino) {
-            self.rec.note(Kind::Written, &rel);
+        f.metadata().map_err(errno)
+    }
+
+    fn apply_setattr_path(
+        real: &Path,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+    ) -> Res<()> {
+        if let Some(mode) = mode {
+            let perm = std::fs::Permissions::from_mode(mode & 0o7777);
+            std::fs::set_permissions(real, perm).map_err(errno)?;
         }
-        let meta = match &open {
-            Some(f) => f.metadata().map_err(errno)?,
-            None => self.locate(&self.rel(ino)?)?.1,
-        };
-        Self::attr(ino.0, &meta)
+        if uid.is_some() || gid.is_some() {
+            std::os::unix::fs::lchown(real, uid, gid).map_err(errno)?;
+        }
+        if let Some(size) = size {
+            OpenOptions::new()
+                .write(true)
+                .open(real)
+                .and_then(|f| f.set_len(size))
+                .map_err(errno)?;
+        }
+        if atime.is_some() || mtime.is_some() {
+            Self::set_times(real, atime, mtime)?;
+        }
+        Ok(())
     }
 
     pub fn list(&self, dir_ino: u64, rel: &Path) -> Res<Vec<DirEntry>> {

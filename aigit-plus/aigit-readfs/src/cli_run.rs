@@ -56,12 +56,12 @@ pub(crate) fn run(
         }
     };
     let cmd = build_command(&mount, &cwd, command, signals_blocked, own_pgrp);
-    let source = mount.source().display().to_string();
-    let lower = mount.lower().map(|p| p.display().to_string());
     let layer = mount.layer().map(|p| p.display().to_string());
     let mountpoint = mount.mountpoint().display().to_string();
 
     let outcome = run_child(cmd, &sig_state, own_pgrp);
+    let source = mount.source().display().to_string();
+    let lower = mount.lower().map(|p| p.display().to_string());
     let unmounted = mount.unmount();
     finish_run(
         outcome,
