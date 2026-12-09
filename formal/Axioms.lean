@@ -36,6 +36,14 @@ import AigitFormal
 #print axioms Upstream.cancel_keeps_others
 #print axioms Upstream.cancel_ends_request
 #print axioms Upstream.stale_alarm_clear_refused
+#print axioms Upstream.refused_lt_iff
+#print axioms Upstream.refused_ne_iff
+#print axioms Upstream.no_unwanted_landing
+#print axioms Upstream.landed_only_withdrawn
+#print axioms Upstream.withdrawn_never_requester
+#print axioms Upstream.ended_keep
+#print axioms Upstream.canceled_denial_ended
+#print axioms Upstream.cancel_redone
 #print axioms Upstream.request_settles
 #print axioms Upstream.final_agrees
 #print axioms Upstream.unsynced_stuck

@@ -27,7 +27,7 @@ theorem Settled.tab {tab : List SEnt} {r : Rid} (h : Settled tab r) (f : SEnt �
 /-- A server step that moves some entries in line to another state; withdrawals only grow. -/
 def Moves (f : SEnt → SEnt) : Prop :=
   (∀ y, (f y).rid = y.rid ∧ (f y).ch = y.ch) ∧ (∀ y, (f y).st = .queued → y.st = .queued) ∧
-  (∀ y, y.st.inLine = false → (f y).st.inLine = false) ∧ (∀ y, (f y).who = y.who) ∧
+  (∀ y, y.st.inLine = false → (f y).st = y.st) ∧ (∀ y, (f y).who = y.who) ∧
   (∀ y, ∀ x ∈ y.wd, x ∈ (f y).wd)
 
 theorem moves_if (g : SEnt → Prop) [DecidablePred g] (st : SSt) (hst : st ≠ .queued)
@@ -40,7 +40,7 @@ theorem moves_if (g : SEnt → Prop) [DecidablePred g] (st : SSt) (hst : st ≠ 
     · simp only [h, ite_false] at hy; exact hy
   · by_cases h : g y
     · rw [hg y h] at hy; cases hy
-    · simp only [h, ite_false]; exact hy
+    · simp only [h, ite_false]
 
 theorem moves_mark (r : Rid) (st : SSt) (hst : st ≠ .queued) :
     Moves fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y :=
@@ -58,7 +58,7 @@ theorem moves_wdraw (i r : Rid) (c : Bool) : Moves (wdrawF i r c) := by
     · exact hy
   · unfold wdrawF; split
     · next h => rw [h.2] at hy; cases hy
-    · exact hy
+    · rfl
   · unfold wdrawF; split
     · simp [hx]
     · exact hx
@@ -240,7 +240,7 @@ theorem settled_step {cfg : Cfg} {s : St} {r : Rid} (h : Settled s.tab r) (a : A
     Settled (step cfg s a).tab r := by
   rcases tab_step cfg s a with ht | ⟨f, ⟨h1, -, h3, -⟩, ht⟩ | ⟨r', ch, v, -, ht⟩ <;> rw [ht]
   · exact h
-  · simpa using h.tab f (fun y => (h1 y).1) h3 []
+  · simpa using h.tab f (fun y => (h1 y).1) (fun y hy => by rw [h3 y hy]; exact hy) []
   · rcases enq_spec s.tab r' ch v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he <;> rw [he]
     · have := h.tab (whoF y.rid r') (fun z => by unfold whoF; split <;> rfl)
         (fun z h => by unfold whoF; split <;> exact h) []

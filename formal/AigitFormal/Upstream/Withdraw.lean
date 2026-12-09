@@ -17,11 +17,15 @@ has withdrawn and it has not started (`check_cancel`).
 * `stale_alarm_clear_refused`: a write (a `client_alarms` among them) that waited past a newer
   `hello` of its machine is refused by the session check, and never written.
 
-`no_unwanted_landing` (a request `pre-land` allowed to cancel is never landed) does not hold:
-`CounterCancel.late_write_lands_unseen` (a send that passed the session check before the
-cancel's `hello`) and `CounterCancel.older_resent_lands_denied` (phase B sends a request again
-though its denial `older` is written; `pre-land` then allows the cancel locally). See
-`formal/README.md`.
+* `refused_lt_iff`, `refused_ne_iff`: what the session check lets through. With `<` (the code),
+  a write whose number is not below its machine's session; after `server.db` is lost numbers
+  start at 1 again, so an older connection's bigger number passes
+  (`CounterCancel.stale_alarm_after_loss_lt`). With `≠` (upwire3, `Cfg.sessNe`), only the
+  current number; an older connection that got the same number after the loss passes
+  (`stale_alarm_after_loss_ne_equal`, README 25).
+
+`no_unwanted_landing` (a request `pre-land` let go is never landed) holds after upfence:
+`Unwanted.lean`.
 -/
 
 set_option linter.unusedSimpArgs false
@@ -182,5 +186,18 @@ theorem stale_alarm_clear_refused {cfg : Cfg} (hn : cfg.noSession = false) (s : 
     · simp; omega
     · simpa using hep
   simp [step, hf, hok, this]
+
+/-- The session check of the code (`<`) lets a write through exactly when its machine has a
+session and the write's number is not below it. -/
+theorem refused_lt_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessNe = false)
+    (s : St) (f : Fly) : refused cfg s f = false ↔ s.ep f.m ≠ 0 ∧ s.ep f.m ≤ f.ep := by
+  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, Bool.false_eq_true, ite_false,
+    Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not, Nat.not_lt]
+
+/-- With `≠` (upwire3) it lets a write through exactly when its number is the machine's session. -/
+theorem refused_ne_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessNe = true)
+    (s : St) (f : Fly) : refused cfg s f = false ↔ s.ep f.m ≠ 0 ∧ f.ep = s.ep f.m := by
+  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, ite_true, Bool.or_eq_false_iff,
+    beq_eq_false_iff_ne, bne_eq_false_iff_eq]
 
 end Upstream

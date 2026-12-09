@@ -83,14 +83,15 @@ end helpers
 line if this one is and had no more withdrawals; or this step put it in line (`Src`). -/
 theorem track_step (cfg : Cfg) (s : St) (a : Act) {z : SEnt} (hz : z ∈ (step cfg s a).tab)
     {r : Rid} (hr : r ∈ z.who) :
-    (∃ y ∈ s.tab, r ∈ y.who ∧ (z.st.inLine = true → y.st.inLine = true) ∧ ∀ x ∈ y.wd, x ∈ z.wd) ∨
+    (∃ y ∈ s.tab, r ∈ y.who ∧ (z.st.inLine = true → y.st.inLine = true) ∧ (∀ x ∈ y.wd, x ∈ z.wd) ∧
+      (y.st.inLine = false → z.st = y.st)) ∨
       Src cfg s a r := by
   rcases tab_stepP cfg s a with h | ⟨f, ⟨-, -, h3, h4, h5⟩, h⟩ | ⟨r', ch, v, hP, h⟩ <;> rw [h] at hz
-  · exact Or.inl ⟨z, hz, hr, id, fun x hx => hx⟩
+  · exact Or.inl ⟨z, hz, hr, id, fun x hx => hx, fun _ => rfl⟩
   · obtain ⟨y, hy, rfl⟩ := List.mem_map.1 hz
-    refine Or.inl ⟨y, hy, by rw [h4] at hr; exact hr, fun hl => ?_, h5 y⟩
+    refine Or.inl ⟨y, hy, by rw [h4] at hr; exact hr, fun hl => ?_, h5 y, h3 y⟩
     cases hy' : y.st.inLine
-    · rw [h3 y hy'] at hl; cases hl
+    · rw [h3 y hy', hy'] at hl; cases hl
     · rfl
   · rcases enq_spec s.tab r' ch v with ⟨y, -, -, -, -, he⟩ | ⟨y, -, -, -, -, he⟩ | he <;>
       rw [he] at hz
@@ -98,24 +99,28 @@ theorem track_step (cfg : Cfg) (s : St) (a : Act) {z : SEnt} (hz : z ∈ (step c
       obtain ⟨y0, hy0, rfl⟩ := List.mem_map.1 hz
       by_cases hrr : r = r'
       · subst hrr; exact Or.inr hP
-      · left; refine ⟨y0, hy0, ?_, ?_, ?_⟩
+      · left; refine ⟨y0, hy0, ?_, ?_, ?_, ?_⟩
         · unfold whoF at hr; split at hr
           · simp only [List.mem_append, List.mem_singleton] at hr
             exact hr.resolve_right hrr
           · exact hr
         · unfold whoF; split <;> exact id
         · unfold whoF; split <;> exact fun x hx => hx
-    · exact Or.inl ⟨z, hz, hr, id, fun x hx => hx⟩
+        · unfold whoF; split <;> exact fun _ => rfl
+    · exact Or.inl ⟨z, hz, hr, id, fun x hx => hx, fun _ => rfl⟩
     · change z ∈ s.tab.map (goneF ch) ++ _ at hz
       simp only [List.mem_append, List.mem_singleton] at hz
       rcases hz with hz | rfl
       · obtain ⟨y0, hy0, rfl⟩ := List.mem_map.1 hz
-        refine Or.inl ⟨y0, hy0, ?_, ?_, ?_⟩
+        refine Or.inl ⟨y0, hy0, ?_, ?_, ?_, ?_⟩
         · unfold goneF at hr; split at hr <;> exact hr
         · unfold goneF; split
           · intro h'; simp [SSt.inLine] at h'
           · exact id
         · unfold goneF; split <;> exact fun x hx => hx
+        · unfold goneF; split
+          · next hc => intro hl; rw [hc.2] at hl; cases hl
+          · exact fun _ => rfl
       · simp at hr; subst hr; exact Or.inr hP
 
 /-! ## What only grows -/
