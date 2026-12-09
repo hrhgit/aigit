@@ -216,13 +216,14 @@ def cancelAsk (cfg : Cfg) (s : St) (m e : Nat) (reach got : Bool) : St × Bool :
     else (s, false)
   | none => (s, false)
 
-/-- The sync ends local entry `e` once the server confirmed it is withdrawn (or replaced): a
-process started with `AIGIT_UPSTREAM_ALLOW_CANCEL` cancels it (`cancel_local_entry`); with
-`Cfg.denyCancel` (upreq2) the denial `canceled` is written first, and the local cancel through
-the local link is the next `pre-land` (`askCancel` allows on the denial; `preLand` denies). -/
+/-- The sync ends local entry `e` once the server confirmed it is withdrawn (or replaced)
+(`cancel_local_entry`, upreq2): the denial `canceled` is written first, and the local cancel
+through the local link is the next `pre-land` (`askCancel` allows on the denial; at
+`stage: "land"` the code holds the landing, here `preLand` denies: either way it does not land).
+`Cfg.envCancel` puts back a process started with `AIGIT_UPSTREAM_ALLOW_CANCEL` canceling it. -/
 def endL (cfg : Cfg) (s : St) (m e : Nat) : St :=
-  if cfg.denyCancel then { s with den := setN s m e (some .canceled) }
-  else { s with lq := cancelL s m e }
+  if cfg.envCancel then { s with lq := cancelL s m e }
+  else { s with den := setN s m e (some .canceled) }
 
 /-- The rest of an asynchronous cancel once the server answered (`apply_async_cancel`): done →
 the local entry, if it still waits, is ended (`endL`); too late → a `cancel_late` alarm. Either
@@ -248,10 +249,10 @@ def Fly.isFor (f : Fly) (r : Rid) : Bool :=
   | .alarms _ => false
 
 /-- The server's session check refuses write `f` (`Server::check_session`): no session record
-(`ep` 0: before any `hello`, or `server.db` lost), or an older session (`Cfg.sessNe`: any other
-one). `Cfg.noSession` checks nothing. -/
+(`ep` 0: before any `hello`, or `server.db` lost), or any session but the current one (upwire3;
+`Cfg.sessLt`: only an older one). `Cfg.noSession` checks nothing. -/
 def refused (cfg : Cfg) (s : St) (f : Fly) : Bool :=
-  !cfg.noSession && (s.ep f.m == 0 || if cfg.sessNe then f.ep != s.ep f.m else f.ep < s.ep f.m)
+  !cfg.noSession && (s.ep f.m == 0 || if cfg.sessLt then f.ep < s.ep f.m else f.ep != s.ep f.m)
 
 /-- The server writes write `k` (`f`, past the session check) and it is off the wire. -/
 def commitF (cfg : Cfg) (s : St) (k : Nat) (f : Fly) : St :=
@@ -407,13 +408,13 @@ def step (cfg : Cfg) (s : St) : Act → St
   -- every sync starts with a `hello` (`ep` bumped here): a write of an earlier session still on
   -- its way is stale. With a denial (`denial_for`) it sends nothing (`Cfg.resendDenied`: before
   -- upfence it did); `withdrawn` ends the local entry (`send_one`); a cancel wanted is done
-  -- locally (`still_waiting_and_unwanted`)
+  -- locally (`still_waiting_and_unwanted`: `want_cancel` cleared, then `cancel_local_entry`)
   | .phB m e got =>
     match s.lq m e with
     | some l =>
       if l.st = .waiting ∧ active cfg s.tab ⟨m, e⟩ = none ∧ entryOf cfg s.tab s.answers ⟨m, e⟩ = none
           ∧ !landedIn s.main l.v ∧ (cfg.resendDenied ∨ s.den m e = none) then
-        if s.want m e then { s with ep := bump s m, want := setW s m e false, lq := cancelL s m e }
+        if s.want m e then endL cfg { s with ep := bump s m, want := setW s m e false } m e
         else
           match enqR cfg s.wdn s.answers s.tab ⟨m, e⟩ l.ch l.v with
           | (t, .entry _, rec) => { s with ep := bump s m, tab := t, answers := rec }

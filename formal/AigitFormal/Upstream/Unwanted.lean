@@ -6,7 +6,7 @@ import AigitFormal.Upstream.UnwantedSafe
 `no_unwanted_landing`: once the local entry of request `r` is canceled or denied, or has a
 denial, `r` is in line on the server only on entries it withdrew from; `land` lands only entries
 in line (`landed_only_withdrawn`). Premises: `Fenced` (the code after upfence, `serve` not killed
-past the check, `server.db` kept); with or without `Cfg.denyCancel` (upreq2).
+past the check, `server.db` kept); with or without `Cfg.envCancel` (before upreq2), `Cfg.sessLt` (before upwire3).
 
 `marked_step`: a step that marks a request leaves it `Safe`. Each way:
 
@@ -190,8 +190,7 @@ theorem phB_new {cfg : Cfg} (hc : Fenced cfg) {s : St} (hf : FlyOk s) (m e : Nat
       have hn := hg.2.2.1
       have hno : ∀ y ∈ s.tab, (⟨m, e⟩ : Rid) ∉ y.who := entryOf_none_who hc.first hn
       split
-      · refine newSafe_at (fun r h => marked_at (s := s) (m := m) (e := e) h (fun r hr => cancelL_ne s r hr) (fun _ _ => rfl))
-          (safe_stale hno fun f hf' hr => stale_bump hf ⟨m, e⟩ f hf' hr)
+      · exact newSafe_endL rfl rfl (safe_stale hno fun f hf' hr => stale_bump hf ⟨m, e⟩ f hf' hr)
       · split
         · exact newSafe_frame rfl rfl
         · refine newSafe_at (fun r h => marked_at (s := s) (m := m) (e := e) h (fun _ _ => rfl) (fun r hr => ?_))

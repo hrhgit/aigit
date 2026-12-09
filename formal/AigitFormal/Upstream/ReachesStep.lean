@@ -248,7 +248,7 @@ theorem invW_step {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hb : InvB s
     · next l hl =>
       split
       · split
-        · exact hs.keep (keepQ_cancelL rfl rfl) rfl rfl rfl rfl
+        · apply InvW.endL; exact hs.other rfl rfl rfl rfl rfl rfl
         · split
           · next t i rec heq =>
             have h1 : t = (enqR cfg s.wdn s.answers s.tab ⟨m, e⟩ l.ch l.v).1 := by rw [heq]

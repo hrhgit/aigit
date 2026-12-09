@@ -66,8 +66,8 @@ theorem refused_old {cfg : Cfg} (hn : cfg.noSession = false) {s : St} {f : Fly}
     (h : f.ep < s.ep f.m) : refused cfg s f = true := by
   simp only [refused, hn, Bool.not_false, Bool.true_and, Bool.or_eq_true, beq_iff_eq]
   right; split
-  · simp; omega
   · simpa using h
+  · simp; omega
 
 theorem Safe.congr {s s' : St} {r : Rid} (h : Safe s r) (h1 : s'.tab = s.tab) (h2 : s'.wdn = s.wdn)
     (h3 : s'.fly = s.fly) (h4 : s'.ep = s.ep) : Safe s' r := by
@@ -132,10 +132,9 @@ theorem cancelNet_safe {cfg : Cfg} (hc : Fenced cfg) {s : St} (hs : InvW s) {r :
       exact ⟨h1' ▸ ho, Or.inr (Or.inl ⟨z, h1' ▸ hz, hrz⟩)⟩
     · next ht => rw [hy] at hl; simp only [ht] at hl; cases hl
 
-/-- Once marked, a step keeps a request `Safe`: no step puts it in line again. -/
-theorem safe_keep {cfg : Cfg} (hc : Fenced cfg) {s : St} (hf : FlyOk s) (a : Act)
-    {r : Rid} (hm : Marked s r) (h : Safe s r) : Safe (step cfg s a) r := by
-  have hns : ¬ Src cfg s a r := by
+/-- No step puts a marked request that is `Safe` in line. -/
+theorem not_src {cfg : Cfg} (hc : Fenced cfg) {s : St} (hf : FlyOk s) (a : Act)
+    {r : Rid} (hm : Marked s r) (h : Safe s r) : ¬ Src cfg s a r := by
     rintro ⟨hw, hn, ⟨got, -, ⟨l, hl, hlw⟩, hd⟩ | ⟨k, f, ch, v, hk, hfw, hok⟩⟩
     · rw [hc.den] at hd
       rcases hm with ⟨l', hl', h'⟩ | hd'
@@ -150,6 +149,11 @@ theorem safe_keep {cfg : Cfg} (hc : Fenced cfg) {s : St} (hf : FlyOk s) (a : Act
       · rcases hok with ⟨-, hok⟩ | ⟨-, -, hre⟩
         · rw [hf.ok f (fly_mem hk)] at hok; cases hok
         · rw [refused_old hc.sess (hq f (fly_mem hk) hfor)] at hre; cases hre
+
+/-- Once marked, a step keeps a request `Safe`: no step puts it in line again. -/
+theorem safe_keep {cfg : Cfg} (hc : Fenced cfg) {s : St} (hf : FlyOk s) (a : Act)
+    {r : Rid} (hm : Marked s r) (h : Safe s r) : Safe (step cfg s a) r := by
+  have hns := not_src hc hf a hm h
   refine ⟨fun z hz hr hl => ?_, ?_⟩
   · rcases track_step cfg s a hz hr with ⟨y, hy, hry, hyl, hwd, -⟩ | hsrc
     · exact hwd r (h.1 y hy hry (hyl hl))

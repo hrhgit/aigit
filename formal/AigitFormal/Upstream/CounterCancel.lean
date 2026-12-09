@@ -32,20 +32,30 @@ is refused.
   `orphan_lands_after_denial`, `orphan_lands_after_denied_cancel` (the denial `older` written
   by the next sync, `pre-land` denies, or allows the cancel locally) and
   `orphan_lands_after_wanted_cancel` (phase B cancels locally a cancel wanted while the sync
-  held `pass.lock`): `README` 24.
+  held `pass.lock`): `README` 24. The same with no write lock and nothing killed:
+  `unlocked_lands_after_denied_cancel` (`noLock`).
+* phase B's local cancel of a wanted cancel relies on the session check: `wanted_cancel_write_refused`,
+  `wanted_cancel_lands_without_session` (`noSession`), `wanted_cancel_lands_after_loss`
+  (`srvLoss`: after `server.db` is lost the old send's number is the new session's, under `≠`
+  and `<`; `README` 25).
 * `README` 22: `older_resent_lands_denied` (`resendDenied`: phase B sends again a request
   judged too old), `older_not_resent` (now: phase B skips a request with a denial).
 * `README` 23: `alarm_clear_wipes_new_alarm` (`noLock`: a `client_alarms` with no alarms passed
   the check before a `hello` and is written after a push raised `apart:0`),
   `alarm_clear_kept_by_lock` (now: written before the `hello`), `stale_alarm_clear_run` (one
   that waited past the `hello` is refused, with or without the lock).
-* `server.db` lost (`Cfg.srvLoss`), sessions from 1 again: `stale_alarm_after_loss_lt` (an old
-  connection's session number is bigger than the new one: `<` lets its write in),
-  `stale_alarm_after_loss_ne` (`sessNe`, upwire3: refused), `stale_alarm_after_loss_ne_equal`
-  (the old number equals the new one: `≠` lets it in too, `README` 25).
-* upreq2 (`Cfg.denyCancel`): `deny_cancel_run` (phase A cancels on the server, writes the
-  denial `canceled`; `pre-land` allows the local cancel on it), `deny_cancel_lost_redone` (the
-  denial is lost, the next sync writes it again from the server's answer).
+* `server.db` lost (`Cfg.srvLoss`), sessions from 1 again: `stale_alarm_after_loss_lt`
+  (`sessLt`, before upwire3: an old connection's session number is bigger than the new one, `<`
+  lets its write in), `stale_alarm_after_loss_ne` (upwire3's `≠`: refused),
+  `stale_alarm_after_loss_ne_equal` (the old number equals the new one: `≠` lets it in too,
+  `README` 25).
+* upreq2: `deny_cancel_run` (phase A cancels on the server, writes the denial `canceled`;
+  `pre-land` allows the local cancel on it), `deny_cancel_lost_redone` (the denial is lost, the
+  next sync writes it again from the server's answer), `env_cancel_run` (`envCancel`, before:
+  the sync's process cancels the local entry at once). `deny_cancel_lost_unseen`: phase B's
+  local cancel of a wanted cancel writes the denial for a request the server never got; lost,
+  nothing writes it again and the request is sent and lands (`README` 26; with `envCancel` the
+  entry is already canceled).
 -/
 
 namespace Upstream
@@ -134,19 +144,25 @@ theorem orphan_write_lands_without_fence :
     landedIn s.main 5 = true ∧ view s = (some .canceled, []) := by
   decide
 
-/-- Machine 1 has version 6 in line; machine 0's send of version 5 is orphaned; the next sync
-sends it again and the server refuses it as older (denial `older`). -/
-def orphanOlder (cancel : List Act) : List Act :=
-  [.hello 0, .request 1 0 6, .phB 1 0 true, .request 0 0 5, .sendLate 0 0, .killServe 0,
+/-- Machine 1 has version 6 in line; machine 0's send of version 5 passes the check and waits
+to be written (`pass`: `serve` killed, or no write lock); the next sync sends it again and the
+server refuses it as older (denial `older`). -/
+def orphanOlder (pass : Act) (cancel : List Act) : List Act :=
+  [.hello 0, .request 1 0 6, .phB 1 0 true, .request 0 0 5, .sendLate 0 0, pass,
    .phB 0 0 true] ++ cancel ++ [.reject ⟨1, 0⟩, .commitFly 0, .land ⟨0, 0⟩]
 
 theorem orphan_lands_after_denial :
-    let s := run { kill := true } St.init (orphanOlder [.preLand 0 0])
+    let s := run { kill := true } St.init (orphanOlder (.killServe 0) [.preLand 0 0])
     s.den 0 0 = some .older ∧ view s = (some .denied, []) ∧ landedIn s.main 5 = true := by
   decide
 
 theorem orphan_lands_after_denied_cancel :
-    let s := run { kill := true } St.init (orphanOlder [.askCancel 0 0 true true])
+    let s := run { kill := true } St.init (orphanOlder (.killServe 0) [.askCancel 0 0 true true])
+    view s = (some .canceled, []) ∧ s.wdn = [] ∧ landedIn s.main 5 = true := by
+  decide
+
+theorem unlocked_lands_after_denied_cancel :
+    let s := run { noLock := true } St.init (orphanOlder (.checkFly 0) [.askCancel 0 0 true true])
     view s = (some .canceled, []) ∧ s.wdn = [] ∧ landedIn s.main 5 = true := by
   decide
 
@@ -156,7 +172,30 @@ theorem orphan_lands_after_wanted_cancel :
     let s := run { kill := true } St.init
       [.hello 0, .request 0 0 5, .sendLate 0 0, .killServe 0, .askCancel 0 0 false false,
        .phB 0 0 true, .commitFly 0, .land ⟨0, 0⟩]
-    view s = (some .canceled, []) ∧ s.wdn = [] ∧ landedIn s.main 5 = true := by
+    view s = (some .waiting, []) ∧ s.den 0 0 = some .canceled ∧ s.wdn = [] ∧
+      landedIn s.main 5 = true := by
+  decide
+
+/-- Sent, the answer lost; a cancel comes while the sync holds `pass.lock`; phase B cancels
+the local entry by itself (its `hello` makes the send stale); `gap`, then the send is checked. -/
+def wantRun (gap : List Act) : List Act :=
+  [.hello 0, .request 0 0 5, .sendLate 0 0, .askCancel 0 0 false false, .phB 0 0 true] ++ gap ++
+    [.checkFly 0, .land ⟨0, 0⟩]
+
+theorem wanted_cancel_write_refused :
+    let s := run {} St.init (wantRun [])
+    s.den 0 0 = some .canceled ∧ s.fly = [] ∧ s.main = [] := by
+  decide
+
+theorem wanted_cancel_lands_without_session :
+    let s := run { noSession := true } St.init (wantRun [])
+    s.den 0 0 = some .canceled ∧ s.wdn = [] ∧ landedIn s.main 5 = true := by
+  decide
+
+theorem wanted_cancel_lands_after_loss :
+    let s := run { srvLoss := true } St.init (wantRun [.srvLoss, .hello 0])
+    let s' := run { srvLoss := true, sessLt := true } St.init (wantRun [.srvLoss, .hello 0])
+    s.den 0 0 = some .canceled ∧ landedIn s.main 5 = true ∧ landedIn s'.main 5 = true := by
   decide
 
 def olderRun : List Act :=
@@ -203,17 +242,17 @@ def lossRun (hellos : List Act) : List Act :=
     .gitCommit 0 1, .pushMain 0 false, .checkFly 0]
 
 theorem stale_alarm_after_loss_lt :
-    let s := run { srvLoss := true } St.init (lossRun [.hello 0, .hello 0])
+    let s := run { srvLoss := true, sessLt := true } St.init (lossRun [.hello 0, .hello 0])
     s.ep 0 = 2 ∧ s.apart 0 = false ∧ s.fly = [] := by
   decide
 
 theorem stale_alarm_after_loss_ne :
-    let s := run { srvLoss := true, sessNe := true } St.init (lossRun [.hello 0, .hello 0])
+    let s := run { srvLoss := true } St.init (lossRun [.hello 0, .hello 0])
     s.apart 0 = true ∧ s.fly = [] := by
   decide
 
 theorem stale_alarm_after_loss_ne_equal :
-    let s := run { srvLoss := true, sessNe := true } St.init (lossRun [.hello 0])
+    let s := run { srvLoss := true } St.init (lossRun [.hello 0])
     s.ep 0 = 2 ∧ s.apart 0 = false ∧ s.fly = [] := by
   decide
 
@@ -223,16 +262,35 @@ def denyRun : List Act :=
   [.hello 0, .request 0 0 5, .phB 0 0 true, .askCancel 0 0 false false, .phA 0 0 true]
 
 theorem deny_cancel_run :
-    let s := run { denyCancel := true } St.init denyRun
-    let s' := run { denyCancel := true } St.init (denyRun ++ [.askCancel 0 0 true true])
+    let s := run {} St.init denyRun
+    let s' := run {} St.init (denyRun ++ [.askCancel 0 0 true true])
     s.den 0 0 = some .canceled ∧ view s = (some .waiting, []) ∧
       s.tab.map (·.st) = [.canceled] ∧ view s' = (some .canceled, []) := by
   decide
 
 theorem deny_cancel_lost_redone :
-    let s := run { denyCancel := true, dbLoss := true } St.init
+    let s := run { dbLoss := true } St.init
       (denyRun ++ [.lose 0 0 false true, .phA 0 0 true, .phB 0 0 true, .phC 0 0])
     s.den 0 0 = some .canceled ∧ view s = (some .waiting, []) := by
+  decide
+
+/-- A cancel noted while the sync held `pass.lock`; phase B finds nothing on the server, clears
+`want_cancel` and writes the denial `canceled` (`cancel_local_entry`); `state.db` loses the
+denial before the local cancel; the next sync sends the request. -/
+def lostWantRun : List Act :=
+  [.hello 0, .request 0 0 5, .askCancel 0 0 false false, .phB 0 0 true, .lose 0 0 false true,
+   .phB 0 0 true, .land ⟨0, 0⟩]
+
+theorem deny_cancel_lost_unseen :
+    let s := run { dbLoss := true } St.init lostWantRun
+    let s' := run { dbLoss := true, envCancel := true } St.init lostWantRun
+    view s = (some .waiting, []) ∧ s.want 0 0 = false ∧ s.den 0 0 = none ∧
+      landedIn s.main 5 = true ∧ view s' = (some .canceled, []) ∧ s'.main = [] := by
+  decide
+
+theorem env_cancel_run :
+    let s := run { envCancel := true } St.init denyRun
+    s.den 0 0 = none ∧ view s = (some .canceled, []) ∧ s.tab.map (·.st) = [.canceled] := by
   decide
 
 end Upstream

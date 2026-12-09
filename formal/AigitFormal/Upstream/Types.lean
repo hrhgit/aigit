@@ -124,7 +124,7 @@ deriving DecidableEq, Repr
 
 /-- Why `aigit-upstream` turns a request down (the `denials` table): the server rejected it,
 it landed and was then taken back (not `live`), a newer version of the change is in line or
-landed, landing it changed nothing; `canceled` (only with `Cfg.denyCancel`, upreq2): the server
+landed, landing it changed nothing; `canceled` (upreq2; not with `Cfg.envCancel`): the server
 confirmed the request withdrawn and the local entry is to be canceled through the local link. -/
 inductive Why where
   | rejected | reverted | older | noop | canceled
@@ -164,13 +164,13 @@ structure Cfg where
   kill      : Bool := false
   /-- `server.db` may be lost: sessions and the alarms start over (`srvLoss`) -/
   srvLoss   : Bool := false
-  /-- upwire3: the session check refuses a session that is not the current one (now: only an
-  older one) -/
-  sessNe    : Bool := false
-  /-- upreq2: once the server confirmed a cancel, the sync writes the denial `canceled` and the
-  local entry is canceled through the local link (`pre-land` allows on the denial), instead of a
-  process started with `AIGIT_UPSTREAM_ALLOW_CANCEL` -/
-  denyCancel : Bool := false
+  /-- before upwire3: the session check refuses only an older session (`<`; now any session
+  that is not the current one, `≠`) -/
+  sessLt    : Bool := false
+  /-- before upreq2: once the server confirmed a cancel, a process started with
+  `AIGIT_UPSTREAM_ALLOW_CANCEL` cancels the local entry (now the sync writes the denial
+  `canceled` first and cancels through the local link; `pre-land` allows on the denial) -/
+  envCancel : Bool := false
 deriving DecidableEq, Repr
 
 /-- One machine's mail, both ends: on the server its mailbox, the box's id (`gen`, a new one

@@ -26,12 +26,12 @@ theorem final_endL_self (hl : s.lq m e = some l) (t : St) (ht : t.lq = s.lq) :
     Final (endL cfg t m e) m e ∨ ((endL cfg t m e).lq m e = some l ∧
       ((endL cfg t m e).den m e).isSome = true) := by
   unfold endL; split
-  · right; exact ⟨by rw [ht]; exact hl, by simp [setN_apply]⟩
   · left
     have : t.lq m e = some l := by rw [ht]; exact hl
     refine ⟨{ l with st := .canceled }, ?_, by simp⟩
     show cancelL t m e m e = _
     unfold cancelL; rw [this]; dsimp only; rw [setL_apply]; simp
+  · right; exact ⟨by show t.lq m e = _; rw [ht]; exact hl, by simp [setN_apply]⟩
 
 theorem cancelA_res (hl : s.lq m e = some l) (hw : l.st = .waiting) (y : SEnt) :
     Final (cancelA cfg s m e y true) m e ∨
@@ -77,7 +77,7 @@ theorem phB_den (hl : s.lq m e = some l) (hd : (s.den m e).isSome = true) :
   simp only [step, hl]
   split
   · split
-    · exact Or.inl (final_cancel (s := { s with ep := _ }) hl)
+    · exact final_endL_self hl { s with ep := _, want := _ } rfl
     · split
       · exact Or.inr ⟨hl, hd⟩
       · exact Or.inr ⟨hl, by simp [setN_apply]⟩

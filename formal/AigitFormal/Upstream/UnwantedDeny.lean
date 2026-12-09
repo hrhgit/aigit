@@ -11,11 +11,13 @@ import AigitFormal.Upstream.Unwanted
 * `Ended s r`: the server ended request `r` for good: it is in `withdrawn_requests` or among an
   entry's requesters, and on every entry in line or landed it has withdrawn. `ended_keep`: every
   step keeps it, under every `Cfg` but `firstOnly`.
-* `canceled_denial_ended` (upreq2, `Cfg.denyCancel`): the sync writes the denial `canceled` only
-  for a request it `Ended`. So the denial never holds back a request that could land
-  (`no_unwanted_landing` gives the same), and when `dbLoss` drops it the request stays `Ended`:
-  `cancel_redone`: the next phase C (it has an entry) or phase B (it has none, the version not
-  landed on the server) ends the local entry or writes a denial again.
+* `canceled_denial_ended` (upreq2; `Cfg.envCancel` puts back the process that canceled at
+  once): the sync writes the denial `canceled` for a request the server `Ended`, or for one the
+  server never got (`Unseen`: phase B's local cancel of a wanted cancel), every send of it on
+  its way stale. The denial never holds back a request that could land (`no_unwanted_landing`).
+  When `dbLoss` drops it, an `Ended` request stays so: `cancel_redone`, the next phase C (it has
+  an entry) or phase B (it has none, the version not landed on the server) ends the local entry
+  or writes a denial again. An `Unseen` one is sent again (`deny_cancel_lost_unseen`, README 26).
 -/
 
 set_option linter.unusedSimpArgs false
@@ -183,9 +185,14 @@ theorem withdraw_ended {s : St} (hs : InvW s) {y : SEnt} (hy : y ∈ s.tab) {r :
 
 /-! ## The denial `canceled` -/
 
-/-- What a step adds as a denial `canceled` is `Ended` after it. -/
+/-- No entry has request `r`: the server never got it. -/
+def Unseen (s : St) (r : Rid) : Prop := ∀ y ∈ s.tab, r ∉ y.who
+
+/-- What a step adds as a denial `canceled` is `Ended` after it, or `Unseen` (phase B's local
+cancel of a wanted cancel). -/
 def NewEnd (s s' : St) : Prop :=
-  ∀ r : Rid, s'.den r.m r.e = some .canceled → s.den r.m r.e = some .canceled ∨ Ended s' r
+  ∀ r : Rid, s'.den r.m r.e = some .canceled → s.den r.m r.e = some .canceled ∨
+    Ended s' r ∨ Unseen s' r
 
 theorem newEnd_frame {s s' : St} (h : s'.den = s.den) : NewEnd s s' := fun _ hd => Or.inl (h ▸ hd)
 
@@ -196,9 +203,12 @@ theorem newEnd_setN {s s' : St} {m e : Nat} {o : Option Why} (h : s'.den = setN 
   · exact Or.inl hd
 
 theorem newEnd_endL {cfg : Cfg} {s s1 : St} {m e : Nat} (h1 : s1.den = s.den)
-    (he : Ended s1 ⟨m, e⟩) : NewEnd s (endL cfg s1 m e) := fun r hd => by
+    (he : Ended s1 ⟨m, e⟩ ∨ Unseen s1 ⟨m, e⟩) : NewEnd s (endL cfg s1 m e) := fun r hd => by
   obtain ⟨lq, den, hl, -, hden⟩ := endL_shape cfg s1 m e
-  have he' : Ended (endL cfg s1 m e) ⟨m, e⟩ := he.congr (endL_tab ..) (endL_wdn ..)
+  have he' : Ended (endL cfg s1 m e) ⟨m, e⟩ ∨ Unseen (endL cfg s1 m e) ⟨m, e⟩ := by
+    rcases he with he | he
+    · exact Or.inl (he.congr (endL_tab ..) (endL_wdn ..))
+    · right; unfold Unseen; rw [endL_tab]; exact he
   rw [hl] at hd he'; dsimp only at hd
   rw [hl]
   rcases hden with rfl | rfl
@@ -216,7 +226,7 @@ theorem cancelA_newEnd {cfg : Cfg} {s : St} (hs : InvW s) {m e : Nat} {y : SEnt}
     · unfold cancelDone; simp only [Bool.false_eq_true, ite_false]
       split
       · split
-        · exact newEnd_endL rfl (withdraw_ended hs hy hr ht _ rfl rfl)
+        · exact newEnd_endL rfl (Or.inl (withdraw_ended hs hy hr ht _ rfl rfl))
         · exact newEnd_frame rfl
       · exact newEnd_frame rfl
     · exact newEnd_frame rfl
@@ -256,7 +266,7 @@ theorem newEnd_step {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence 
           · split
             · next hn =>
               split
-              · refine newEnd_endL rfl (ended_wdn (entryOf_none_who hf hn) ?_)
+              · refine newEnd_endL rfl (Or.inl (ended_wdn (entryOf_none_who hf hn) ?_))
                 show _ ∈ cancelW cfg s _
                 unfold cancelW; simp [hfe, hn]
               · exact newEnd_frame rfl
@@ -271,7 +281,7 @@ theorem newEnd_step {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence 
       · next hg =>
         have hno := entryOf_none_who hf hg.2.2.1
         split
-        · exact newEnd_frame rfl
+        · exact newEnd_endL rfl (Or.inr hno)
         · split
           · exact newEnd_frame rfl
           · split
@@ -279,7 +289,7 @@ theorem newEnd_step {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence 
             · exact newEnd_frame rfl
           · next heq =>
             split
-            · exact newEnd_endL rfl (ended_wdn hno (enqR_withdrawn (by rw [heq])))
+            · exact newEnd_endL rfl (Or.inl (ended_wdn hno (enqR_withdrawn (by rw [heq]))))
             · exact newEnd_frame rfl
       · exact newEnd_frame rfl
     · exact newEnd_frame rfl
@@ -293,7 +303,7 @@ theorem newEnd_step {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence 
           obtain ⟨hym, hry⟩ := entryOf_who hf hs hy
           split
           · next hc =>
-            refine newEnd_endL rfl (ended_entry hs hym hry fun hl => ?_)
+            refine newEnd_endL rfl (Or.inl (ended_entry hs hym hry fun hl => ?_))
             rcases hc with h | h | h
             · exact h
             · rw [h] at hl; simp [SSt.inLine] at hl
@@ -320,15 +330,42 @@ theorem newEnd_step {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence 
       | exact newEnd_frame rfl
       | exact newEnd_frame (commitF_den ..)
 
-/-- The sync writes the denial `canceled` only for a request the server ended. -/
-theorem canceled_denial_ended {cfg : Cfg} (hf : cfg.firstOnly = false) (hfe : cfg.noFence = false)
-    {s : St} (hr : Reach cfg s) {r : Rid} (hd : s.den r.m r.e = some .canceled) : Ended s r := by
-  induction hr generalizing r with
-  | init => simp [St.init] at hd
-  | @step s a hr ih =>
-    rcases newEnd_step hf hfe (invW_reach hf hr) a r hd with hd | h
-    · exact ended_keep hf s a (ih hd)
-    · exact h
+/-- A request with the denial `canceled` stays `Unseen`: nothing puts it in line. -/
+theorem unseen_keep {cfg : Cfg} (hc : Fenced cfg) {s : St} (hu : InvU s) (a : Act) {r : Rid}
+    (hm : Marked s r) (h : Unseen s r) : Unseen (step cfg s a) r := by
+  intro z hz hr
+  rcases track_step cfg s a hz hr with ⟨y, hy, hry, -⟩ | hsrc
+  · exact h y hy hry
+  · exact not_src hc hu.fly a hm (hu.safe r hm) hsrc
+
+/-- The sync writes the denial `canceled` for a request the server ended, or one the server
+never got (phase B's local cancel of a wanted cancel); then every send of it on its way is of an
+older session. -/
+theorem canceled_denial_ended {cfg : Cfg} (hc : Fenced cfg) {s : St} (hr : Reach cfg s) {r : Rid}
+    (hd : s.den r.m r.e = some .canceled) :
+    Ended s r ∨ (Unseen s r ∧ r ∉ s.wdn ∧ Stale s r) := by
+  have key : ∀ {s : St}, Reach cfg s → ∀ {r : Rid}, s.den r.m r.e = some .canceled →
+      Ended s r ∨ Unseen s r := by
+    intro s hr
+    induction hr with
+    | init => intro r hd; simp [St.init] at hd
+    | @step s a hr ih =>
+      intro r hd
+      rcases newEnd_step hc.first hc.fence (invW_reach hc.first hr) a r hd with hd | h
+      · have hm : Marked s r := Or.inr (by simp [hd])
+        rcases ih hd with h | h
+        · exact Or.inl (ended_keep hc.first s a h)
+        · exact Or.inr (unseen_keep hc (invU_reach hc hr) a hm h)
+      · exact h
+  rcases key hr hd with h | h
+  · exact Or.inl h
+  · by_cases hw : r ∈ s.wdn
+    · exact Or.inl (ended_wdn h hw)
+    · right; refine ⟨h, hw, ?_⟩
+      rcases ((invU_reach hc hr).safe r (Or.inr (by simp [hd]))).2 with h' | ⟨y, hy, hry⟩ | h'
+      · exact absurd h' hw
+      · exact absurd hry (h y hy)
+      · exact h'
 
 /-- After the denial `canceled` is lost, the request stays ended, and the next phase C (it has
 an entry) or phase B (it has none, the version not landed on the server) marks it again. -/
@@ -341,10 +378,10 @@ theorem cancel_redone {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hs : In
   have endM : ∀ s1 : St, s1.lq m e = some l → Marked (endL cfg s1 m e) ⟨m, e⟩ := by
     intro s1 h1
     unfold endL; split
-    · right; simp [setN_apply]
     · left; refine ⟨{ l with st := .canceled }, ?_, Or.inl rfl⟩
       show cancelL s1 m e m e = _
       rw [cancelL_apply]; simp [h1]
+    · right; simp [setN_apply]
   cases hn : entryOf cfg s.tab s.answers ⟨m, e⟩ with
   | some y =>
     left; refine ⟨by simp, ?_⟩
@@ -375,8 +412,6 @@ theorem cancel_redone {cfg : Cfg} (hf : cfg.firstOnly = false) {s : St} (hs : In
     cases hwant : s.want m e
     · simp only [Bool.false_eq_true, ite_false]
       simp; exact endM _ hl
-    · simp; left; refine ⟨{ l with st := .canceled }, ?_, Or.inl rfl⟩
-      show cancelL s m e m e = _
-      rw [cancelL_apply]; simp [hl]
+    · simp; exact endM _ hl
 
 end Upstream

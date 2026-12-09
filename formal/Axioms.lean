@@ -44,6 +44,7 @@ import AigitFormal
 #print axioms Upstream.ended_keep
 #print axioms Upstream.canceled_denial_ended
 #print axioms Upstream.cancel_redone
+#print axioms Upstream.push_alarm_stales_writes
 #print axioms Upstream.request_settles
 #print axioms Upstream.final_agrees
 #print axioms Upstream.unsynced_stuck
@@ -80,6 +81,10 @@ import AigitFormal
 #print axioms Upstream.orphan_lands_after_denial
 #print axioms Upstream.orphan_lands_after_denied_cancel
 #print axioms Upstream.orphan_lands_after_wanted_cancel
+#print axioms Upstream.unlocked_lands_after_denied_cancel
+#print axioms Upstream.wanted_cancel_write_refused
+#print axioms Upstream.wanted_cancel_lands_without_session
+#print axioms Upstream.wanted_cancel_lands_after_loss
 #print axioms Upstream.older_resent_lands_denied
 #print axioms Upstream.older_not_resent
 #print axioms Upstream.stale_alarm_clear_run
@@ -90,6 +95,9 @@ import AigitFormal
 #print axioms Upstream.stale_alarm_after_loss_ne_equal
 #print axioms Upstream.deny_cancel_run
 #print axioms Upstream.deny_cancel_lost_redone
+#print axioms Upstream.env_cancel_run
+#print axioms Upstream.deny_cancel_lost_unseen
+#print axioms Upstream.unseen_keep
 #print axioms QueueV2.eventually_leaves
 #print axioms QueueV2.no_early_alarm
 #print axioms QueueV2.no_early_alarm_target

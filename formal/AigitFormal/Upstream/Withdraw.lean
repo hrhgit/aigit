@@ -17,12 +17,11 @@ has withdrawn and it has not started (`check_cancel`).
 * `stale_alarm_clear_refused`: a write (a `client_alarms` among them) that waited past a newer
   `hello` of its machine is refused by the session check, and never written.
 
-* `refused_lt_iff`, `refused_ne_iff`: what the session check lets through. With `<` (the code),
-  a write whose number is not below its machine's session; after `server.db` is lost numbers
-  start at 1 again, so an older connection's bigger number passes
-  (`CounterCancel.stale_alarm_after_loss_lt`). With `≠` (upwire3, `Cfg.sessNe`), only the
-  current number; an older connection that got the same number after the loss passes
-  (`stale_alarm_after_loss_ne_equal`, README 25).
+* `refused_ne_iff`, `refused_lt_iff`: what the session check lets through. With `≠` (upwire3,
+  the code), only the current number; after `server.db` is lost numbers start at 1 again, so an
+  older connection that got the same number passes (`CounterCancel.stale_alarm_after_loss_ne_equal`,
+  README 25). With `<` (before, `Cfg.sessLt`), any number not below it: an older connection's
+  bigger number passes too (`stale_alarm_after_loss_lt`).
 
 `no_unwanted_landing` (a request `pre-land` let go is never landed) holds after upfence:
 `Unwanted.lean`.
@@ -183,21 +182,22 @@ theorem stale_alarm_clear_refused {cfg : Cfg} (hn : cfg.noSession = false) (s : 
   have : refused cfg s f = true := by
     simp only [refused, hn, Bool.not_false, Bool.true_and, Bool.or_eq_true, beq_iff_eq]
     right; split
-    · simp; omega
     · simpa using hep
+    · simp; omega
   simp [step, hf, hok, this]
 
-/-- The session check of the code (`<`) lets a write through exactly when its machine has a
+/-- The session check before upwire3 (`<`) lets a write through exactly when its machine has a
 session and the write's number is not below it. -/
-theorem refused_lt_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessNe = false)
+theorem refused_lt_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessLt = true)
     (s : St) (f : Fly) : refused cfg s f = false ↔ s.ep f.m ≠ 0 ∧ s.ep f.m ≤ f.ep := by
-  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, Bool.false_eq_true, ite_false,
+  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, ite_true,
     Bool.or_eq_false_iff, beq_eq_false_iff_ne, decide_eq_false_iff_not, Nat.not_lt]
 
-/-- With `≠` (upwire3) it lets a write through exactly when its number is the machine's session. -/
-theorem refused_ne_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessNe = true)
+/-- The code's check (`≠`, upwire3) lets a write through exactly when its number is the machine's
+session. -/
+theorem refused_ne_iff {cfg : Cfg} (hn : cfg.noSession = false) (hne : cfg.sessLt = false)
     (s : St) (f : Fly) : refused cfg s f = false ↔ s.ep f.m ≠ 0 ∧ f.ep = s.ep f.m := by
-  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, ite_true, Bool.or_eq_false_iff,
-    beq_eq_false_iff_ne, bne_eq_false_iff_eq]
+  simp only [refused, hn, hne, Bool.not_false, Bool.true_and, Bool.false_eq_true, ite_false,
+    Bool.or_eq_false_iff, beq_eq_false_iff_ne, bne_eq_false_iff_eq]
 
 end Upstream

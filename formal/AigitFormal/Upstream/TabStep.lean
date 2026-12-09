@@ -215,7 +215,7 @@ theorem tab_stepP (cfg : Cfg) (s : St) (a : Act) : TabChP (Src cfg s a) s.tab (s
       split
       · next hc =>
         split
-        · exact same
+        · exact tabCh_endL _ _ _ _ _ rfl
         · split
           · next heq =>
             exact tabCh_of_enqR heq fun h1 h2 =>

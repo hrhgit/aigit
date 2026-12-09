@@ -271,14 +271,14 @@ theorem askRace_shape (cfg : Cfg) (s : St) (m e : Nat) (got : Bool) :
     · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
   · exact ⟨_, _, _, _, _, _, rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
 
-/-- `endL` changes only the local queue (canceling entry `e`) or, with `Cfg.denyCancel`, the
-denial of `e` (to `canceled`). -/
+/-- `endL` changes only the denial of `e` (to `canceled`) or, with `Cfg.envCancel`, the local
+queue (canceling entry `e`). -/
 theorem endL_shape (cfg : Cfg) (s : St) (m e : Nat) :
     ∃ lq den, endL cfg s m e = { s with lq := lq, den := den } ∧
       (lq = s.lq ∨ lq = cancelL s m e) ∧ (den = s.den ∨ den = setN s m e (some .canceled)) := by
   unfold endL; split
-  · exact ⟨_, _, rfl, Or.inl rfl, Or.inr rfl⟩
   · exact ⟨_, _, rfl, Or.inr rfl, Or.inl rfl⟩
+  · exact ⟨_, _, rfl, Or.inl rfl, Or.inr rfl⟩
 
 /-- `endL` leaves every field but the local queue and the denials. -/
 @[simp] theorem endL_main (cfg : Cfg) (s : St) (m e : Nat) : (endL cfg s m e).main = s.main := by
