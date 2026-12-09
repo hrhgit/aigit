@@ -77,38 +77,8 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     let Some(server) = fetch_main(m, link)? else {
         return Ok(());
     };
-    // 本机 main 分支停在解决冲突后的合并提交上（带着服务器主干的真落地）时，
-    // 由 upstream 担保 `refs/aigit/upstream/main` 能到的落地提交，请本机内核前进。
-    if let Some(branch) = info["mirror"]["at"].as_str()
-        && branch != local
-        && m.run.is_ancestor(&local, branch)?
-        && mainline::carries_from(&m.run, branch, &server, &local)?
-    {
-        let said = m.local_raw(&json!({
-            "op": "advance",
-            "commit": branch,
-            "base": local,
-            "landings_from": UPSTREAM_MAIN,
-        }));
-        match answer(&said) {
-            Ok(v) => {
-                if let Some(new_local) = v["main"].as_str() {
-                    local = new_local.to_string();
-                }
-            }
-            Err((code, msg)) => match reaction::classify(&code) {
-                Reaction::Offline => return report_error(&said),
-                Reaction::Transient => return Ok(()),
-                _ => {
-                    let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
-                    return m.state.set_divergence(
-                        DivergenceKind::MainConflict,
-                        &text,
-                        aigit_plugin_kit::now(),
-                    );
-                }
-            },
-        }
+    if !take_resolved_merge(m, &info, &mut local, &server)? {
+        return Ok(());
     }
     if mainline::clear_divergence_if_ancestor(&m.run, &m.state, &local, &server)? {
         return Ok(());
@@ -122,6 +92,62 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     // 带着看到的服务器主干：中间被退回过，服务器不收（`advance` 的 `base`）。
     let said =
         link.call(json!({"op": "main_in", "commit": local, "machine": id, "base": server}))?;
+    apply_main_in_reply(m, link, &local, said)
+}
+
+/// 本机 `main` 分支停在解决冲突后的合并提交上（带着服务器主干的真落地）时，
+/// 由 upstream 担保 `refs/aigit/upstream/main` 能到的落地提交，请本机内核前进。
+/// 返回 `false` 表示已停止本轮（记了分叉或遇瞬时错）。
+fn take_resolved_merge(
+    m: &Machine,
+    info: &Value,
+    local: &mut String,
+    server: &str,
+) -> Result<bool> {
+    let Some(branch) = info["mirror"]["at"].as_str() else {
+        return Ok(true);
+    };
+    if branch == local.as_str()
+        || !m.run.is_ancestor(local, branch)?
+        || !mainline::carries_from(&m.run, branch, server, local)?
+    {
+        return Ok(true);
+    }
+    let said = m.local_raw(&json!({
+        "op": "advance",
+        "commit": branch,
+        "base": local,
+        "landings_from": UPSTREAM_MAIN,
+    }));
+    match answer(&said) {
+        Ok(v) => {
+            if let Some(new_local) = v["main"].as_str() {
+                *local = new_local.to_string();
+            }
+            Ok(true)
+        }
+        Err((code, msg)) => match reaction::classify(&code) {
+            Reaction::Offline => report_error(&said),
+            Reaction::Transient => Ok(false),
+            _ => {
+                let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
+                m.state.set_divergence(
+                    DivergenceKind::MainConflict,
+                    &text,
+                    aigit_plugin_kit::now(),
+                )?;
+                Ok(false)
+            }
+        },
+    }
+}
+
+fn apply_main_in_reply(
+    m: &mut Machine,
+    link: &mut dyn Link,
+    local: &str,
+    said: Value,
+) -> Result<()> {
     match answer(&said) {
         Ok(v) => {
             let mut server_after = None;
@@ -136,13 +162,11 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
                 }
                 server_after = Some(new_main);
             }
-            let target = server_after.as_deref().unwrap_or(&local);
-            mainline::clear_divergence_if_ancestor(&m.run, &m.state, &local, target)?;
+            let target = server_after.as_deref().unwrap_or(local);
+            mainline::clear_divergence_if_ancestor(&m.run, &m.state, local, target)?;
         }
         Err((code, msg)) => match reaction::classify(&code) {
-            Reaction::Transient => {
-                // 一时的错误：留待下一轮重试，不记警报。
-            }
+            Reaction::Transient => {}
             Reaction::Divergence(DivergenceKind::Rewound) => {
                 m.state
                     .set_divergence(DivergenceKind::Rewound, &msg, aigit_plugin_kit::now())?;
