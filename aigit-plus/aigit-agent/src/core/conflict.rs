@@ -14,7 +14,6 @@ use super::run::{Aigit, now};
 use super::state::{DirState, MainConflict};
 use super::word::{CORE, MAIN, Word};
 use super::words;
-use serde_json::json;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -148,8 +147,10 @@ pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String])
             }
         }
     }
-    if !need_opened.is_empty() {
-        fetch_opened_batch(state, aigit, &need_opened);
+    if !need_opened.is_empty()
+        && let Err(e) = fetch_opened_batch(state, aigit, &need_opened)
+    {
+        eprintln!("aigit-agent: 没能查询改动顺序（{}）：{}", e.code, e.message);
     }
     for peer in &look.peers {
         let key = format!("peer:{}", peer.with);
@@ -176,10 +177,12 @@ fn started_later(state: &DirState, own: &str, other: &str) -> bool {
     }
 }
 
-fn fetch_opened_batch(state: &mut DirState, aigit: &Aigit, ids: &[&str]) {
-    let Ok(out) = aigit.request(&json!({"op": "latest", "ids": ids})) else {
-        return;
-    };
+fn fetch_opened_batch(
+    state: &mut DirState,
+    aigit: &Aigit,
+    ids: &[&str],
+) -> aigit_plugin_kit::Result<()> {
+    let out = aigit.latest(ids, false)?;
     for item in out["changes"].as_array().into_iter().flatten() {
         if item["ok"] != true {
             continue;
@@ -189,6 +192,7 @@ fn fetch_opened_batch(state: &mut DirState, aigit: &Aigit, ids: &[&str]) {
             cache_opened(state, id, seq);
         }
     }
+    Ok(())
 }
 
 fn cache_opened(state: &mut DirState, change: &str, seq: i64) {

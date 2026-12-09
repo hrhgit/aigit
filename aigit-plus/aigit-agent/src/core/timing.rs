@@ -8,7 +8,7 @@ use super::conflict;
 use super::look::Look;
 use super::outcome;
 use super::place::Place;
-use super::run::{Aigit, MAIN_REF, git};
+use super::run::{Aigit, MAIN_REF};
 use super::state::DirState;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -112,7 +112,7 @@ fn same_as_main(state: &mut DirState, place: &Place, look: &Look, version: &str)
     let main_ref = main_commit.unwrap_or(MAIN_REF);
     let main_expr = format!("{main_ref}^{{tree}}");
     if let Some(ours) = ours_known {
-        let Ok(main_tree) = git(&place.root, &["rev-parse", &main_expr]) else {
+        let Ok(main_tree) = place.git(&["rev-parse", &main_expr]) else {
             return false;
         };
         if let Some(m) = main_commit {
@@ -121,7 +121,7 @@ fn same_as_main(state: &mut DirState, place: &Place, look: &Look, version: &str)
         return ours == main_tree;
     }
     let ours_expr = format!("{version}^{{tree}}");
-    let Ok(out) = git(&place.root, &["rev-parse", &ours_expr, &main_expr]) else {
+    let Ok(out) = place.git(&["rev-parse", &ours_expr, &main_expr]) else {
         return false;
     };
     let trees: Vec<&str> = out.lines().collect();

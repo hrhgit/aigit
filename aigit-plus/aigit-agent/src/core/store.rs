@@ -62,14 +62,9 @@ pub fn home(data: &Path) -> PathBuf {
     data.join("agent")
 }
 
-/// The file name for a work directory: a hash of its path.
+/// The file name for a work directory: a hash of its path (FNV-1a from kit).
 pub fn key(dir: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in dir.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", aigit_plugin_kit::util::fnv1a64(dir.as_bytes()))
 }
 
 /// Path to one directory's state JSON file.

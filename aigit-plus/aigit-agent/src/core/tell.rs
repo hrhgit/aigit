@@ -2,7 +2,7 @@
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
 use super::place::Place;
-use super::run::{MAIN_REF, git, now};
+use super::run::{MAIN_REF, now};
 use super::state;
 use super::wake;
 use super::word::{TELL, Word};
@@ -178,6 +178,12 @@ fn normalize_path(raw: &str) -> Result<String, Value> {
     if parts.is_empty() {
         return Err(failure("usage", format!("路径不能是空的：{raw}")));
     }
+    if parts[0] == ".git" {
+        return Err(failure(
+            "usage",
+            format!("路径不能在 .git 目录下（挂在这里的话永远不会触发）：{raw}"),
+        ));
+    }
     Ok(parts.join("/"))
 }
 
@@ -205,9 +211,11 @@ fn collect_paths(raw_paths: &[String], paths_from: &[String]) -> Result<Vec<Stri
 /// commit aigit recorded as a version of some change (it names it in
 /// `Aigit-Change`). Anything else is refused, so that a word is never held
 /// for a version that will never come.
-fn version_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
+fn version_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
     let format = "--format=%H%x1f%T%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)";
-    let out = git(root, &["log", "-1", "--no-walk", format, given, "--"]).unwrap_or_default();
+    let out = place
+        .git(&["log", "-1", "--no-walk", format, given, "--"])
+        .unwrap_or_default();
     let mut fields = out.trim().splitn(3, '\x1f');
     match (fields.next(), fields.next(), fields.next()) {
         (Some(commit), Some(tree), Some(change))
@@ -227,7 +235,7 @@ fn version_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
 /// The full commit given with `--main`, and main as it is now: a commit on
 /// main's history. Anything else is refused, so that a word is never held
 /// for a main that will never come.
-fn main_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
+fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
     let refused = || {
         failure(
             "unknown_main",
@@ -237,12 +245,18 @@ fn main_commit(root: &Path, given: &str) -> Result<(String, String), Value> {
         )
     };
     let given_commit = format!("{given}^{{commit}}");
-    let out = git(root, &["rev-parse", &given_commit, MAIN_REF]).map_err(|_| refused())?;
+    let out = place
+        .git(&["rev-parse", &given_commit, MAIN_REF])
+        .map_err(|_| refused())?;
     let mut lines = out.lines();
     let (Some(commit), Some(main)) = (lines.next(), lines.next()) else {
         return Err(refused());
     };
-    git(root, &["merge-base", "--is-ancestor", commit, main]).map_err(|_| refused())?;
+    if commit != main {
+        place
+            .git(&["merge-base", "--is-ancestor", commit, main])
+            .map_err(|_| refused())?;
+    }
     Ok((commit.to_string(), main.to_string()))
 }
 
@@ -275,11 +289,9 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     };
     let root = place.root.to_string_lossy().into_owned();
     let version = parsed.version.as_ref();
-    let version = version
-        .map(|v| version_commit(&place.root, v))
-        .transpose()?;
+    let version = version.map(|v| version_commit(&place, v)).transpose()?;
     let main = parsed.main.as_ref();
-    let main = main.map(|m| main_commit(&place.root, m)).transpose()?;
+    let main = main.map(|m| main_commit(&place, m)).transpose()?;
     let mut locked = state::lock(&place.data(), &root).map_err(|e| failure("state", e))?;
     let state = &mut locked.state;
     // Main as it is now: the freshest this plugin can know.

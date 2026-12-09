@@ -18,10 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 /// Whether concrete file `file` matches a word's target path `target`:
 /// either the exact file or a file beneath directory prefix `target`.
 pub fn path_matches(file: &str, target: &str) -> bool {
-    file == target
-        || file
-            .strip_prefix(target)
-            .is_some_and(|rest| rest.starts_with('/'))
+    aigit_plugin_kit::util::path_matches(file, target)
 }
 pub const CORE: &str = "aigit-agent";
 pub const TELL: &str = "tell";

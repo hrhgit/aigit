@@ -127,7 +127,7 @@ fn locate_cached(dir: &Path, cache: &mut HashMap<PathBuf, Option<Place>>) -> Opt
     if let Some(cached) = cache.get(dir) {
         return cached.clone();
     }
-    let found = Place::locate(dir);
+    let found = Place::locate_at(dir);
     cache.insert(dir.to_path_buf(), found.clone());
     found
 }

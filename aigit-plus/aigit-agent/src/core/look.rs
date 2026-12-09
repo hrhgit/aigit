@@ -56,7 +56,10 @@ impl QueueEntry {
     }
 
     pub fn detail_paths(&self) -> Vec<String> {
-        let mut paths = strings(&self.detail["paths"]);
+        let mut paths: Vec<String> = strings(&self.detail["paths"])
+            .into_iter()
+            .filter_map(|p| aigit_plugin_kit::util::normalize_rel_path(&p))
+            .collect();
         paths.sort();
         paths.dedup();
         paths
@@ -172,8 +175,8 @@ pub struct Look {
     pub published: Option<String>,
     pub base: Option<String>,
     pub main: Option<String>,
-    /// The commit HEAD is at (`head`). An older aigit does not say it;
-    /// then git is asked (`record::head_of`).
+    /// The commit HEAD is at (`head`). Older pre-round-10 `aigit` versions omit
+    /// it (`None`); the centralized compat fallback lives in `record::head_of`.
     pub head: Option<String>,
     /// Main was brought into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,

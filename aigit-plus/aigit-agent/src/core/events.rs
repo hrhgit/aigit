@@ -12,11 +12,13 @@ use super::events_targets::resolve_targets;
 use super::look::{LandingView, strings};
 use super::outcome;
 use super::place::Place;
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::{self, DirState};
 use super::word::{CORE, Word};
 use super::{wake, words};
+use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
+use aigit_plugin_kit::util::{for_each_parallel, for_each_parallel_until};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -32,8 +34,6 @@ const DROPPED: &str = "dropped";
 const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled
     reverted closed main_advanced landings_dropped queue_alarm";
 
-/// Upper bound on concurrent per-directory workers in `on-event` (M-01/M-14).
-const MAX_WORKERS: usize = 8;
 /// Total time budget before `wake_all` stops starting new wake attempts (M-14).
 const WAKE_BUDGET: Duration = Duration::from_secs(10);
 
@@ -68,7 +68,13 @@ pub fn on_event() -> i32 {
     // Clean up deleted worktrees (and stale temps / legacy holds) in one pass
     // and reuse the live directory list for target resolution.
     let live = state::prune_missing(&data);
-    let (targets, change_dirs, current_open) = resolve_targets(&cwd, live, &events);
+    let (targets, change_dirs, current_open) = match resolve_targets(&cwd, live, &events) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return 1;
+        }
+    };
     let live_targets: Vec<String> = targets
         .into_iter()
         .filter(|dir| Path::new(dir).is_dir())
@@ -81,10 +87,13 @@ pub fn on_event() -> i32 {
         .iter()
         .any(|ev| ev["kind"].as_str().is_some_and(is_landing_event_kind));
     let views = if has_landing {
-        match Aigit::new(&cwd).json(&["dirs", "--status"]) {
+        match center::command_json(&cwd, &["dirs", "--status"]) {
             Ok(resp) => Some(LandingView::from_dirs_status(&resp).0),
             Err(e) => {
-                eprintln!("aigit-agent: 没能读取各目录现状：{e}");
+                eprintln!(
+                    "aigit-agent: 没能读取各目录现状（{}）：{}",
+                    e.code, e.message
+                );
                 return 1;
             }
         }
@@ -121,50 +130,22 @@ fn update_targets(
     current_open: &HashMap<String, Option<String>>,
     views: Option<&DirMap<LandingView>>,
 ) -> (Vec<String>, usize, usize) {
-    if targets.len() == 1 {
-        let mut wake_dirs = Vec::new();
-        return match update_one(data, &targets[0], events, change_dirs, current_open, views) {
-            Ok((saved, should_wake)) => {
-                if should_wake {
-                    wake_dirs.push(targets[0].clone());
-                }
-                (wake_dirs, usize::from(saved), 0)
-            }
-            Err(()) => (wake_dirs, 0, 1),
-        };
-    }
-    let next = AtomicUsize::new(0);
     let saved = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let wake_dirs = Mutex::new(Vec::new());
-    let workers = targets.len().min(MAX_WORKERS);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let next = &next;
-            let saved = &saved;
-            let failed = &failed;
-            let wake_dirs = &wake_dirs;
-            scope.spawn(move || {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(dir) = targets.get(idx) else {
-                        break;
-                    };
-                    match update_one(data, dir, events, change_dirs, current_open, views) {
-                        Ok((did_save, should_wake)) => {
-                            if did_save {
-                                saved.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if should_wake && let Ok(mut list) = wake_dirs.lock() {
-                                list.push(dir.clone());
-                            }
-                        }
-                        Err(()) => {
-                            failed.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+    for_each_parallel(targets, |dir| {
+        match update_one(data, dir, events, change_dirs, current_open, views) {
+            Ok((did_save, should_wake)) => {
+                if did_save {
+                    saved.fetch_add(1, Ordering::Relaxed);
                 }
-            });
+                if should_wake && let Ok(mut list) = wake_dirs.lock() {
+                    list.push(dir.clone());
+                }
+            }
+            Err(()) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+            }
         }
     });
     let wake_dirs = wake_dirs.into_inner().unwrap_or_default();
@@ -304,7 +285,7 @@ fn apply_events(
     }
     if settle_landing
         && let Some(view) = views.and_then(|m| m.get(Path::new(dir)))
-        && let Some(place) = Place::locate(Path::new(dir))
+        && let Some(place) = Place::locate_at(Path::new(dir))
     {
         outcome::settle(state, &place, view);
     }
@@ -425,38 +406,12 @@ fn owns(
 }
 
 fn wake_all(data: &Path, dirs: &[String]) {
-    match dirs {
-        [] => {}
-        [one] => {
-            if let Err(e) = wake::ring_dir(data, one) {
-                eprintln!("aigit-agent: {e}");
-            }
+    let deadline = (dirs.len() > 1).then(|| Instant::now() + WAKE_BUDGET);
+    for_each_parallel_until(dirs, deadline, |dir| {
+        if let Err(e) = wake::ring_dir(data, dir) {
+            eprintln!("aigit-agent: {e}");
         }
-        many => {
-            let next = AtomicUsize::new(0);
-            let deadline = Instant::now() + WAKE_BUDGET;
-            let workers = many.len().min(MAX_WORKERS);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next = &next;
-                    scope.spawn(move || {
-                        loop {
-                            if Instant::now() >= deadline {
-                                break;
-                            }
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(dir) = many.get(idx) else {
-                                break;
-                            };
-                            if let Err(e) = wake::ring_dir(data, dir) {
-                                eprintln!("aigit-agent: {e}");
-                            }
-                        }
-                    });
-                }
-            });
-        }
-    }
+    });
 }
 
 #[cfg(test)]

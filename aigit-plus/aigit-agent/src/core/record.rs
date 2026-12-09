@@ -4,7 +4,7 @@
 
 use super::look::Look;
 use super::place::Place;
-use super::run::{Aigit, git};
+use super::run::Aigit;
 use super::state::DirState;
 use crate::contract::Tool;
 use std::path::PathBuf;
@@ -144,23 +144,33 @@ fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -
 
 /// Paths that differ between two commits.
 pub fn diff(place: &Place, a: &str, b: &str) -> Vec<String> {
-    aigit_plugin_kit::git::diff_names(&place.root, a, b).unwrap_or_default()
+    aigit_plugin_kit::git::diff_names_at(&place.repo_dirs(), a, b).unwrap_or_default()
 }
 
 /// HEAD of the work directory.
 pub fn head(place: &Place) -> Option<String> {
-    git(&place.root, &["rev-parse", "--verify", "-q", "HEAD"]).ok()
+    place
+        .head_fast()
+        .or_else(|| place.git(&["rev-parse", "--verify", "-q", "HEAD"]).ok())
 }
 
-/// HEAD of the work directory as aigit saw it when it said `look`, just
-/// now; git is asked when aigit did not say.
+/// HEAD of the work directory as aigit saw it when it said `look`, just now.
 pub fn head_of(place: &Place, look: &Look) -> Option<String> {
-    look.head.clone().or_else(|| head(place))
+    look.head.clone().or_else(|| compat_head_from_git(place))
+}
+
+/// 兼容过渡：第十轮之前的旧版 `aigit` 在 `status`/`publish` 回答里未带 `head`（或为 `null`），
+/// 此时退回读当前工作目录的 `HEAD`。
+/// 删除条件：确认所有已部署的 `aigit` 均返回 `head` 字段后，删掉此回退并直接用 `look.head`。
+fn compat_head_from_git(place: &Place) -> Option<String> {
+    head(place)
 }
 
 /// No modified, staged or untracked files (ignored ones do not count).
 pub fn clean(place: &Place) -> bool {
-    git(&place.root, &["status", "--porcelain"]).is_ok_and(|out| out.trim().is_empty())
+    place
+        .git(&["status", "--porcelain"])
+        .is_ok_and(|out| out.trim().is_empty())
 }
 
 /// The subject of the newest commit made by this directory since `prev_head`
@@ -220,7 +230,7 @@ pub fn unlanded_branch_subject(state: &DirState, place: &Place, look: &Look) -> 
 fn same_tree(place: &Place, a: &str, b: &str) -> bool {
     let ta = format!("{a}^{{tree}}");
     let tb = format!("{b}^{{tree}}");
-    let Ok(out) = git(&place.root, &["rev-parse", &ta, &tb]) else {
+    let Ok(out) = place.git(&["rev-parse", &ta, &tb]) else {
         return false;
     };
     let mut lines = out.lines();
@@ -247,7 +257,7 @@ pub fn own_commit_subject(
     {
         args.push(base);
     }
-    let out = git(&place.root, &args).ok()?;
+    let out = place.git(&args).ok()?;
     for entry in out.split('\0') {
         let entry = entry.trim_start_matches(['\n', '\r']);
         if entry.is_empty() {

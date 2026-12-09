@@ -43,8 +43,8 @@ pub fn fetch_stirred(dir: &Path) -> Option<(Place, Aigit, Look)> {
     if !dir.is_dir() {
         return None;
     }
-    let aigit = Aigit::new(dir);
-    let dir_place = Place::locate(dir)?;
+    let dir_place = Place::locate_at(dir)?;
+    let aigit = Aigit::new(&dir_place.root);
     let out = aigit.status().ok()?;
     Some((dir_place, aigit, Look::from(&out)))
 }

@@ -11,10 +11,11 @@ use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::look::LandingView;
 use super::place::{self, Place};
-use super::run::{Aigit, now};
+use super::run::now;
 use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
 use super::word::CORE;
+use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -126,8 +127,25 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
 }
 
 fn is_installed(place: &Place) -> Result<bool, String> {
-    let pairs = aigit_plugin_kit::git::config_regexp_in(&place.root, r"^aigit\.(onevent|status)$")
-        .map_err(|e| e.message)?;
+    let mut cmd = aigit_plugin_kit::git::command_for(&place.repo_dirs());
+    cmd.args([
+        "config",
+        "--null",
+        "--get-regexp",
+        r"^aigit\.(onevent|status)$",
+    ]);
+    let out = aigit_plugin_kit::git::output(&mut cmd, None).map_err(|e| e.message)?;
+    if out.code != 0 && out.code != 1 {
+        return Err(format!("读配置失败：{}", out.stderr.trim()));
+    }
+    let pairs: Vec<(String, String)> = out
+        .records()
+        .into_iter()
+        .map(|rec| match rec.split_once('\n') {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (rec, String::new()),
+        })
+        .collect();
     let has_on_event = pairs
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("aigit.onevent") && v.trim() == "agent");
@@ -196,8 +214,7 @@ fn fetch_kernel_views(
             return None;
         }
     }
-    Aigit::new(&place.root)
-        .json(&["dirs", "--status"])
+    center::command_json(&place.root, &["dirs", "--status"])
         .ok()
         .map(|resp| LandingView::from_dirs_status(&resp).0)
 }

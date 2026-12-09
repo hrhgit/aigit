@@ -6,23 +6,21 @@
 
 use super::place::Place;
 use super::readlog;
-use super::run::Aigit;
 use super::state::{self, DirState};
+use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::{self, DirMap};
 use aigit_plugin_kit::git as kit_git;
-use serde_json::{Value, json};
+use aigit_plugin_kit::util::{for_each_parallel, path_under};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum cached immutable `(base, commit) -> changed paths` entries kept on disk.
 const MAX_CACHE: usize = 256;
 /// Maximum serialized byte size of `wrote-cache.json` (1 MiB, L-11).
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
-/// Upper bound on concurrent `git diff` workers when warming a cold cache (L-11).
-const MAX_DIFF_WORKERS: usize = 8;
 
 /// What a directory read and wrote; `Err` when the record could not be
 /// read or aigit could not say.
@@ -80,13 +78,8 @@ pub fn touches(paths: &[String], wanted: &[String]) -> bool {
     wanted.iter().any(|w| {
         paths
             .iter()
-            .any(|p| w.is_empty() || p == w || under(p, w) || under(w, p))
+            .any(|p| w.is_empty() || p == w || path_under(p, w) || path_under(w, p))
     })
-}
-
-fn under(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Each directory's footprint, in the order of `dirs`. Asks aigit once for
@@ -97,11 +90,9 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     if dirs.is_empty() {
         return Vec::new();
     }
-    let aigit = Aigit::new(&place.root);
-    let changes = aigit
-        .json(&["dirs"])
+    let changes = center::command_json(&place.root, &["dirs"])
         .map(|v| changes_by_dir(&v))
-        .map_err(|e| e.to_string());
+        .map_err(|e| format!("{}: {}", e.code, e.message));
     let dir_changes: Vec<Result<Option<String>, String>> = dirs
         .iter()
         .map(|s| match &changes {
@@ -118,7 +109,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let versions = fetch_versions(&aigit, &unique_ids);
+    let versions = fetch_versions(&place.root, &unique_ids);
 
     // Collect distinct (base, commit) pairs; look up immutable cache first, and
     // run `git diff` only for uncached pairs.
@@ -141,7 +132,8 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         }
     }
     if !missing.is_empty() {
-        let fresh = diff_all(&place.root, &missing);
+        let repo_dirs = place.repo_dirs();
+        let fresh = diff_all(&repo_dirs, &missing);
         let mut added: Vec<(String, Vec<String>)> = Vec::new();
         for (pair, res) in fresh {
             if let Ok(files) = &res {
@@ -249,49 +241,36 @@ fn save_cache(data: &Path, added: &[(String, Vec<String>)], keep: &[(String, Str
 }
 
 /// Fetch `(base, commit)` of the newest version for each change in `ids` via
-/// batched `op: "latest"` requests (falling back to `show` on older `aigit`).
+/// kit's unified `center::latest` (auto-batched by 200, with centralized compat
+/// fallback to `show` on older `aigit`).
 fn fetch_versions(
-    aigit: &Aigit,
+    cwd: &Path,
     ids: &[String],
 ) -> HashMap<String, Result<Option<(String, String)>, String>> {
     let mut out = HashMap::new();
     if ids.is_empty() {
         return out;
     }
-    for chunk in ids.chunks(200) {
-        match aigit.request(&json!({"op": "latest", "ids": chunk})) {
-            Ok(resp) => {
-                for item in resp["changes"].as_array().into_iter().flatten() {
-                    let Some(id) = item["id"].as_str() else {
-                        continue;
-                    };
-                    if item["ok"] != Value::Bool(true) {
-                        let code = item["error"].as_str().unwrap_or("error");
-                        let msg = item["message"].as_str().unwrap_or("");
-                        out.insert(id.to_string(), Err(format!("{code}: {msg}")));
-                        continue;
-                    }
-                    out.insert(id.to_string(), Ok(version_pair(&item["version"])));
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    match center::latest(cwd, &id_refs, false) {
+        Ok(resp) => {
+            for item in resp["changes"].as_array().into_iter().flatten() {
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                if item["ok"] != Value::Bool(true) {
+                    let code = item["error"].as_str().unwrap_or("error");
+                    let msg = item["message"].as_str().unwrap_or("");
+                    out.insert(id.to_string(), Err(format!("{code}: {msg}")));
+                    continue;
                 }
+                out.insert(id.to_string(), Ok(version_pair(&item["version"])));
             }
-            // 兼容过渡：旧版 `aigit` 不认识 `op: "latest"` 时会返回 `usage:` 错误，
-            // 此时才回退到逐条 `aigit show`。其余真实错误（锁超时、数据库损坏、程序
-            // 缺失等）直接向上报出，不退化成 N 次串行进程。
-            // 删除条件：确认所有已部署的 `aigit` 都包含 `op: "latest"` 后删掉此分支。
-            Err(e) if e.is_code("usage") => {
-                for id in chunk {
-                    let res = aigit
-                        .json(&["show", id])
-                        .map(|shown| version_pair(&shown["version"]))
-                        .map_err(|err| err.to_string());
-                    out.insert(id.clone(), res);
-                }
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                for id in chunk {
-                    out.insert(id.clone(), Err(msg.clone()));
-                }
+        }
+        Err(e) => {
+            let msg = format!("{}: {}", e.code, e.message);
+            for id in ids {
+                out.insert(id.clone(), Err(msg.clone()));
             }
         }
     }
@@ -305,41 +284,21 @@ fn version_pair(version: &Value) -> Option<(String, String)> {
 }
 
 fn diff_all(
-    root: &Path,
+    dirs: &kit_git::RepoDirs,
     pairs: &[(String, String)],
 ) -> HashMap<(String, String), Result<Vec<String>, String>> {
-    match pairs {
-        [] => HashMap::new(),
-        [one] => HashMap::from([(one.clone(), diff_pair(root, &one.0, &one.1))]),
-        many => {
-            let next = AtomicUsize::new(0);
-            let out = Mutex::new(HashMap::with_capacity(many.len()));
-            let workers = many.len().min(MAX_DIFF_WORKERS);
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next = &next;
-                    let out = &out;
-                    scope.spawn(move || {
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(pair) = many.get(idx) else {
-                                break;
-                            };
-                            let res = diff_pair(root, &pair.0, &pair.1);
-                            if let Ok(mut map) = out.lock() {
-                                map.insert(pair.clone(), res);
-                            }
-                        }
-                    });
-                }
-            });
-            out.into_inner().unwrap_or_default()
+    let out = Mutex::new(HashMap::with_capacity(pairs.len()));
+    for_each_parallel(pairs, |pair| {
+        let res = diff_pair(dirs, &pair.0, &pair.1);
+        if let Ok(mut map) = out.lock() {
+            map.insert(pair.clone(), res);
         }
-    }
+    });
+    out.into_inner().unwrap_or_default()
 }
 
-fn diff_pair(root: &Path, base: &str, commit: &str) -> Result<Vec<String>, String> {
-    kit_git::diff_names(root, base, commit).map_err(|e| e.message)
+fn diff_pair(dirs: &kit_git::RepoDirs, base: &str, commit: &str) -> Result<Vec<String>, String> {
+    kit_git::diff_names_at(dirs, base, commit).map_err(|e| e.message)
 }
 
 /// `aigit dirs`: the change each work directory is on, by its path (symlink-aware).

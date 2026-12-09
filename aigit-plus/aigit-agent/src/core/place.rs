@@ -1,23 +1,29 @@
 //! Where a hook runs: the work directory and the repository's data directory.
+//! All git repository discovery, `packed-refs`, `reftable` ref resolution, and
+//! path normalization delegate to `aigit_plugin_kit`.
 
-use super::place_find::{Found, find, normalize_git_path, resolve_data, resolve_ref};
-use super::run::git;
+use super::place_find::resolve_data;
+use super::run::{git_at, git_code_at};
+use aigit_plugin_kit::fsutil as kit_fsutil;
+use aigit_plugin_kit::git::{self as kit_git, RepoDirs};
 use std::cell::OnceCell;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub use aigit_plugin_kit::fsutil::same_dir;
 
 /// A work directory of a repository that has an aigit center.
 #[derive(Clone, Debug)]
 pub struct Place {
-    /// The work directory's top level, as git gives it.
+    /// The work directory's top level, as git gives it (or `common` for bare repos).
     pub root: PathBuf,
-    /// The directory the hook said the session is in.
+    /// The directory the hook or CLI said the session is in.
     pub cwd: PathBuf,
     /// The worktree's own git directory (`.git` or `.git/worktrees/<name>`).
     pub gitdir: PathBuf,
     /// The repository's git common directory.
     pub common: PathBuf,
+    /// Whether `root` is a real git worktree (`false` only for bare repos).
+    has_worktree: bool,
     /// The center's data directory (always `<common>/aigit`).
     data_dir: PathBuf,
     /// Cached `(worktree_root, branch_name)` for `aigit.main` so repeated
@@ -26,87 +32,86 @@ pub struct Place {
 }
 
 impl Place {
-    /// The work directory around `cwd`, when it belongs to a repository with
-    /// an aigit center. Anything else is not ours to look after.
+    /// The work directory around `cwd`, honoring `GIT_DIR`/`GIT_WORK_TREE`/
+    /// `GIT_COMMON_DIR` when set, when it belongs to an aigit center.
     pub fn locate(cwd: &Path) -> Option<Place> {
+        Self::locate_with_env(cwd, true)
+    }
+
+    /// The work directory around an explicit directory `dir`, ignoring ambient
+    /// `GIT_DIR`/`GIT_WORK_TREE` variables from the caller's environment.
+    pub fn locate_at(dir: &Path) -> Option<Place> {
+        Self::locate_with_env(dir, false)
+    }
+
+    fn locate_with_env(cwd: &Path, keep_env: bool) -> Option<Place> {
         if !cwd.is_dir() {
             return None;
         }
-        let (root, gitdir, common) = match find(cwd) {
-            Found::Here(root, gitdir, common) => (root, gitdir, common),
-            Found::Nothing => return None,
-            Found::AskGit => {
-                let out = git(
-                    cwd,
-                    &[
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--show-toplevel",
-                        "--git-dir",
-                        "--git-common-dir",
-                    ],
-                )
-                .ok()?;
-                let mut lines = out.lines();
-                (
-                    normalize_git_path(PathBuf::from(lines.next()?)),
-                    normalize_git_path(PathBuf::from(lines.next()?)),
-                    normalize_git_path(PathBuf::from(lines.next()?)),
-                )
-            }
-        };
-        let data_dir = resolve_data(&common)?;
+        let dirs = kit_git::discover_dirs(cwd, keep_env).ok()?;
+        let root = dirs.worktree?;
+        let data_dir = resolve_data(&dirs.common_dir)?;
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
-            gitdir,
-            common,
+            gitdir: dirs.git_dir,
+            common: dirs.common_dir,
+            has_worktree: true,
             data_dir,
             main_checkout: OnceCell::new(),
         })
     }
 
     /// The same for commands about the whole repository (`status`,
-    /// `wake-token`, `install`): also inside the git directory, where aigit
-    /// runs `on-event` and git runs its hooks. There the work directory is
-    /// the main work tree, or the git directory itself in a bare repository.
+    /// `wake-token`, `install`, `on-event`): also recognizes being inside the
+    /// `.git` common directory directly without spawning `git rev-parse`.
     pub fn locate_repo(cwd: &Path) -> Option<Place> {
-        if let Some(place) = Place::locate(cwd) {
-            return Some(place);
-        }
         if !cwd.is_dir() {
             return None;
         }
-        let out = git(
-            cwd,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-dir",
-                "--git-common-dir",
-                "--is-inside-git-dir",
-            ],
-        )
-        .ok()?;
-        let mut lines = out.lines();
-        let gitdir = normalize_git_path(PathBuf::from(lines.next()?));
-        let common = normalize_git_path(PathBuf::from(lines.next()?));
-        if lines.next()? != "true" {
-            return None;
-        }
-        let data_dir = resolve_data(&common)?;
-        let main_tree = common
-            .parent()
-            .filter(|top| common.file_name().is_some_and(|n| n == ".git") && top.is_dir());
-        let root = normalize_git_path(main_tree.map_or_else(|| common.clone(), Path::to_path_buf));
+        let dirs = kit_git::discover_dirs(cwd, true).ok()?;
+        let data_dir = resolve_data(&dirs.common_dir)?;
+        let (root, has_worktree) = match dirs.worktree {
+            Some(wt) => (wt, true),
+            None => {
+                let main_tree = dirs.common_dir.parent().filter(|top| {
+                    dirs.common_dir.file_name().is_some_and(|n| n == ".git") && top.is_dir()
+                });
+                match main_tree {
+                    Some(top) => (kit_git::normalize_repo_path(top.to_path_buf()), true),
+                    None => (dirs.common_dir.clone(), false),
+                }
+            }
+        };
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
-            gitdir,
-            common,
+            gitdir: dirs.git_dir,
+            common: dirs.common_dir,
+            has_worktree,
             data_dir,
             main_checkout: OnceCell::new(),
         })
+    }
+
+    /// Discovered [`RepoDirs`] for running subsequent git commands with explicit
+    /// `--git-dir` (and `--work-tree` when present).
+    pub fn repo_dirs(&self) -> RepoDirs {
+        RepoDirs {
+            worktree: self.has_worktree.then(|| self.root.clone()),
+            git_dir: self.gitdir.clone(),
+            common_dir: self.common.clone(),
+        }
+    }
+
+    /// Run `git` explicitly targeting this place (`--git-dir` / `--work-tree`).
+    pub fn git(&self, args: &[&str]) -> Result<String, String> {
+        git_at(&self.repo_dirs(), args)
+    }
+
+    /// Run `git` explicitly targeting this place, returning exit code `0 | 1` and stdout.
+    pub fn git_code(&self, args: &[&str]) -> Result<(i32, String), String> {
+        git_code_at(&self.repo_dirs(), args)
     }
 
     /// The center's data directory (`<common>/aigit`).
@@ -114,10 +119,11 @@ impl Place {
         self.data_dir.clone()
     }
 
-    /// Read this work directory's `HEAD` commit directly from `.git` without
-    /// spawning `git`. Returns `None` on unborn branches or non-files backends.
+    /// Read this work directory's `HEAD` commit via kit's `resolve_ref_fast`:
+    /// zero-subprocess on `files` backend, automatic `git rev-parse` fallback on
+    /// `reftable` repositories.
     pub fn head_fast(&self) -> Option<String> {
-        resolve_ref(&self.gitdir, &self.common, "HEAD", 8)
+        kit_git::resolve_ref_fast(&self.gitdir, &self.common, "HEAD")
     }
 
     /// An absolute form of a path the host gave (absolute, or relative to
@@ -141,7 +147,7 @@ impl Place {
     /// per [`Place`] instance.
     pub fn main_checkout(&self) -> Option<(PathBuf, String)> {
         self.main_checkout
-            .get_or_init(|| main_checkout_of(&self.root))
+            .get_or_init(|| main_checkout_for(self))
             .clone()
     }
 
@@ -160,6 +166,7 @@ impl Place {
             common: gitdir.clone(),
             root,
             gitdir,
+            has_worktree: true,
             data_dir,
             main_checkout: OnceCell::new(),
         }
@@ -167,19 +174,12 @@ impl Place {
 }
 
 /// The path relative to `root` (with `/` separators), excluding `.git` itself
-/// and paths outside `root`.
+/// and paths outside `root`. Resolves symlinks before collapsing `..` via
+/// `kit::fsutil::normalize_path`.
 pub fn relative_to(root: &Path, abs_path: &Path) -> Option<String> {
-    let abs = lexical(abs_path);
-    let root_lex = lexical(root);
-    let rel = abs
-        .strip_prefix(&root_lex)
-        .ok()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            let real_root = root.canonicalize().ok()?;
-            let real = real_path(&abs)?;
-            real.strip_prefix(&real_root).ok().map(Path::to_path_buf)
-        })?;
+    let real_root = kit_fsutil::normalize_path(root);
+    let real_abs = kit_fsutil::normalize_path(abs_path);
+    let rel = real_abs.strip_prefix(&real_root).ok()?;
     let parts: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -190,30 +190,21 @@ pub fn relative_to(root: &Path, abs_path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Whether `abs_path` is inside (or equal to) `dir` (lexically or after
-/// resolving symlinks).
+/// Whether `abs_path` is inside (or equal to) `dir` after symlink-aware path
+/// normalization (`kit::fsutil::normalize_path`).
 pub fn is_within(abs_path: &Path, dir: &Path) -> bool {
-    let abs = lexical(abs_path);
-    let dir_lex = lexical(dir);
-    if abs.starts_with(&dir_lex) {
-        return true;
-    }
-    let (Ok(real_dir), Some(real_abs)) = (dir.canonicalize(), real_path(&abs)) else {
-        return false;
-    };
-    real_abs.starts_with(&real_dir)
+    kit_fsutil::normalize_path(abs_path).starts_with(kit_fsutil::normalize_path(dir))
 }
 
-/// Find the worktree checked out on `aigit.main` (default `main`) for the
-/// repository containing `repo_dir`.
-pub fn main_checkout_of(repo_dir: &Path) -> Option<(PathBuf, String)> {
-    let branch = git(repo_dir, &["config", "--get", "aigit.main"])
+fn main_checkout_for(place: &Place) -> Option<(PathBuf, String)> {
+    let branch = place
+        .git(&["config", "--get", "aigit.main"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "main".to_string());
     let wanted = format!("refs/heads/{branch}");
-    let listed = git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    let listed = place.git(&["worktree", "list", "--porcelain", "-z"]).ok()?;
     for group in listed.split("\0\0") {
         let mut wt: Option<&str> = None;
         let mut head_branch: Option<&str> = None;
@@ -232,64 +223,4 @@ pub fn main_checkout_of(repo_dir: &Path) -> Option<(PathBuf, String)> {
         }
     }
     None
-}
-
-/// `.` and `..` taken out without touching the disk.
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The real path of a file that may not exist yet: its nearest existing
-/// ancestor resolved, the rest appended.
-fn real_path(path: &Path) -> Option<PathBuf> {
-    let mut rest = Vec::new();
-    let mut at = path;
-    loop {
-        if let Ok(real) = at.canonicalize() {
-            let mut out = real;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return Some(out);
-        }
-        rest.push(at.file_name()?.to_os_string());
-        at = at.parent()?;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn same_dir_distinguishes_nested_worktree_from_parent() {
-        let root = std::env::temp_dir().join(format!("aigit-agent-samedir-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let nested = root.join(".claude/worktrees/agent-1");
-        std::fs::create_dir_all(&nested).unwrap();
-
-        assert!(same_dir(&root, &root.join(".")));
-        assert!(same_dir(&nested, &nested));
-        assert!(!same_dir(&nested, &root));
-        assert!(!same_dir(&root, &nested));
-
-        #[cfg(unix)]
-        {
-            let link = root.join("wt-link");
-            std::os::unix::fs::symlink(&nested, &link).unwrap();
-            assert_eq!(normalize_git_path(link), normalize_git_path(nested.clone()));
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
