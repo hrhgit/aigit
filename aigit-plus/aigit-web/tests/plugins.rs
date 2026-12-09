@@ -263,8 +263,12 @@ fn real_aigit_upstream_uninstalled_server_with_mail_alarm_surfaces_in_web() {
 
     let addr = lab.start();
     let state = get_json(addr, "/api/state");
+    let up_plugin = state["plugins"]
+        .as_array()
+        .and_then(|l| l.iter().find(|p| p["name"] == "upstream"))
+        .unwrap_or_else(|| panic!("应列出 upstream 插件：{state}"));
     assert_eq!(
-        state["plugins"]["upstream"]["state"], "ok",
+        up_plugin["state"], "ok",
         "S14：有异常信/服务器角色的 upstream 不得被 web 判为 missing：{state}"
     );
     assert!(

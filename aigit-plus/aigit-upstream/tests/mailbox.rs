@@ -166,22 +166,38 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
     );
 }
 
-// 回归 #54：服务器仓 `aigit upstream status` 首次查完 `machine` 后写入缓存，后续调用不再起
-// `aigit request main`；信箱只经部分索引查未完成信，耗时不随历史已完成信件数增长。
+// 回归 #54 与 M1：裸仓 `status` 不建库；`install --server`（或 `hello`）把 `server_machine` 缓存在
+// `server.db`，后续 `aigit upstream status` 不再起 `aigit request main` 也不建 `state.db`；
+// 信箱只经部分索引查未完成信，耗时不随历史已完成信件数增长。
 #[test]
 fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
     let w = World::new("status-perf");
-    let first = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
-    let machine = first["machine"]
+    let bare = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    let machine = bare["machine"]
         .as_str()
         .expect("首次 status 应查到 machine")
         .to_string();
-    let state = aigit_upstream::local::State::open(&w.server.join("aigit")).unwrap();
-    assert_eq!(
-        state.meta(aigit_upstream::machine::MACHINE_KEY).unwrap(),
-        Some(machine.clone()),
-        "服务器仓首次 status 后应缓存 machine，后续不再起 aigit request main"
+    assert!(
+        !w.server.join("aigit/upstream/state.db").exists()
+            && !w.server.join("aigit/upstream/server.db").exists(),
+        "裸仓只读 status 不得建 state.db 或 server.db"
     );
+
+    w.aigit(&w.server, &["upstream", "install", "--server"]);
+    assert!(
+        !w.server.join("aigit/upstream/state.db").exists(),
+        "服务器仓 install --server 不应建客户端 state.db"
+    );
+    let srv = aigit_upstream::server_state::ServerState::open_existing(&w.server.join("aigit"))
+        .unwrap()
+        .expect("install --server 应建 server.db");
+    assert_eq!(
+        srv.meta(aigit_upstream::server_state::SERVER_MACHINE_META)
+            .unwrap(),
+        Some(machine.clone()),
+        "install --server 应在 server.db 缓存 server_machine，后续 status 不再起 aigit request main"
+    );
+    drop(srv);
 
     // 灌入大量已完成信件 + 3 封未完成信件（默认 5000 封，全量 20000 封）。
     let done_count = if common::expensive() { 20_000 } else { 5_000 };
