@@ -2,7 +2,7 @@
 
 照插件现在的做法（`aigit-plus/aigit-upstream`，upreq、upwire 之后）建模，模型怎么记的写在 `Model.lean` 开头，类型在 `Types.lean`。服务器上：主干、队列表（每条记创建它的请求、所有拿到它的请求 `who`、撤回了的 `wd`，即内核的 `asked`，永久留着）、内核 7 天的回答记录、git 退回丢掉的提交（`rewound_tips`）、每台机器的会话代数、路上的写、警报 `apart:<m>` 和 `client_apart:<m>`、每台机器的信箱（带代号）。机器上：本机中心（主干、排队条目、下一个号）；`state.db` 只有两张交接表 `want_cancel`、`denials`，加警报和还没报的信；一个引用 `refs/aigit/upstream/main`（`smain`）；内存里在跑的信。
 
-客户端不再为每个请求记一行：每次同步都读两边内核现在的状态来对（`up/requests/reconcile.rs`），请求号是本机条目算出来的（`⟨m, e⟩`）。对的三段各是一个独立动作：`phA`（列服务器上还活跃的、取消该取消的）、`phB`（服务器不认得的送出去）、`phC`（服务器办完的收尾、写 `denials`），能任意交错、丢回答、在中间被杀。`pre-land` 的 `stage: "land"` 只读 `denials`；`stage: "cancel"` 有 `denials` 就放行，否则 `hello` 后按请求号在服务器上撤回。来往都是机器发起的一问一答，回答可以丢（`got`）；服务器先查会话再写，查和写是两步（`checkFly`、`commitFly`）。`Cfg` 打开设计允许出的错（`localLand`、`forge`、`dbLoss`），或放回一种做法作对照（`noBase`、`noTips`、`noSession`、`firstOnly` 只按第一个请求号认、`refFirst` 先移引用后写警报）。
+客户端不再为每个请求记一行：每次同步都读两边内核现在的状态来对（`up/requests/reconcile.rs`），请求号是本机条目算出来的（`⟨m, e⟩`）。对的三段各是一个独立动作：`phA`（列服务器上还活跃的、取消该取消的）、`phB`（服务器不认得的送出去）、`phC`（服务器办完的收尾、写 `denials`），能任意交错、丢回答、在中间被杀。`pre-land` 的 `stage: "land"` 只读 `denials`；`stage: "cancel"` 有 `denials` 就放行，否则 `hello` 后按请求号在服务器上撤回。来往都是机器发起的一问一答，回答可以丢（`got`）；服务器先查会话再写，查和写是两步（`checkFly`、`commitFly`）。`Cfg` 打开设计允许出的错（`localLand`、`forge`、`dbLoss`、`kill`、`srvLoss`），或放回一种做法作对照（`noBase`、`noTips`、`noSession`、`firstOnly` 只按第一个请求号认、`refFirst` 先移引用后写警报，以及 upfence、upwire3、upreq2 之前的 `noFence`、`noLock`、`resendDenied`、`sessLt`、`envCancel`）。取消、晚写、会话和拒绝单独写在 [`upstream-cancel.md`](upstream-cancel.md)。
 
 ## 这一轮改的
 
@@ -34,13 +34,9 @@
 | | `cancel_ends_request` | (g) 服务器答“取消办完”后，这个请求哪里都不再活跃 | `firstOnly` 关 |
 | | `stale_alarm_clear_refused` | (g) 等到同机更新的 `hello` 之后的写（含清警报的 `client_alarms`）被会话检查拒掉 | `noSession` 关 |
 | `LiveRound.lean` | `request_settles`、`final_agrees` | (h) 活性，见下；结束时说的和服务器对得上 | `firstOnly` 关；`final_agrees` 另要 `localLand`、`forge` 关 |
+| `Unwanted*.lean`、`AlarmKept.lean` | `no_unwanted_landing`、`withdrawn_never_requester`、`canceled_denial_ended`、`cancel_redone`、`push_alarm_stales_writes` | (h) `pre-land` 放行了取消或不放行的请求不被落地；进了 `withdrawn_requests` 的永远进不了队；新报的 `apart` 不被路上的旧写抹掉 | 见 [`upstream-cancel.md`](upstream-cancel.md) |
 
-`no_unwanted_landing`（`pre-land` 放行了取消的请求不会被落地）**不成立**，两个反例：
-
-- `late_write_lands_unseen`：送出的写在取消的 `hello` 之前过了会话检查、之后才写进内核；取消查不到，`pre-land` 放行，本机条目取消；晚到的写让请求进队并落地。落地前有一次同步就会被阶段 A 撤掉（`late_write_caught_by_sync`）；先落地就没人知道：请求不再活跃，阶段 A 只列活跃的，记得这次取消的宽限期已经删了。
-- `older_resent_lands_denied`：阶段 B 被判太旧、`denials` 记了 `older`；别人那版被退回后，下一次同步的阶段 B 不看 `denials`，又把它送进队；`pre-land` 按 `older` 不放行，服务器照样落地。`denials` 在时取消也直接放行（不碰服务器），同样落地。
-
-成立的部分：`cancel_ends_request`（取消办完的那一刻请求不再活跃）和 `stale_write_refused`（没过会话检查的晚写被拒）。
+`no_unwanted_landing` 上一轮的两个反例（第 21、22 条）在 upfence 之后不再成立，现在只在对照开关下跑；`serve` 查过之后被杀、`server.db` 丢了时它不成立（第 24、25 条）。
 
 ## 请求的活性（`request_settles`）
 
@@ -62,7 +58,7 @@
 | `mail_new_box_drops_results` | 信箱换了：跑完的信不再报，见下 |
 | `s7_ends_and_retries`、`rewound_revert_kept_by_check` | 落了又撤回结成不放行；撤回被退掉时等着，`reset` 后已落地（第 18 条，无开关） |
 | `cancel_late_told`、`merged_cancel_keeps_other`、`merged_all_withdraw_cancels` | 晚了报 `late`；合单取消只撤自己，全撤才取消 |
-| `late_write_lands_unseen`、`late_write_caught_by_sync`、`older_resent_lands_denied`、`alarm_clear_wipes_new_alarm`、`stale_alarm_clear_run` | 新找出的，见 `README` 第 21–23 条 |
+| `late_write_*`、`older_*`、`alarm_clear_*`、`orphan_*`、`unlocked_*`、`wanted_cancel_*`、`stale_alarm_*`、`deny_cancel_*`、`env_cancel_run` | 第 21–26 条和 upfence、upwire3、upreq2 两边，见 [`upstream-cancel.md`](upstream-cancel.md) |
 
 删掉的（机制已经没了），一条一行：
 
@@ -74,7 +70,7 @@
 | `db_loss_old_queued_twice` / `db_loss_recognized` | 第 15 条：丢了 `sending` 后被退回的又排一次 | 没有行了，按 `asked` 认：`db_loss_queued_once` |
 | `db_loss_queued_twice_overtaken`、`db_deleted_queued_twice_overtaken`、`…_in_7_days`、`…_by_id`（`newById`、`oldRebuildNew`） | 第 16 条：`new` 行只看最后一条请求 | 同上：`db_loss_queued_once` |
 | `rewound_revert_told_reverted`（`settleCheck`） | 第 18 条：撤回被退掉后误判撤回 | 阶段 C 只在服务器主干上没有这一版时判撤回：`rewound_revert_kept_by_check`（没有一般定理） |
-| `late_write_lands_without_grace` / `late_write_caught_by_grace`（宽限期） | 过了会话检查的晚写，宽限期内能抓到 | 宽限期删了，现在抓不到：`late_write_lands_unseen`（第 21 条，没有定理排除） |
+| `late_write_lands_without_grace` / `late_write_caught_by_grace`（宽限期） | 过了会话检查的晚写，宽限期内能抓到 | 宽限期删了；晚写由写锁和 `withdrawn_requests` 排除：`no_unwanted_landing`、`withdrawn_never_requester` |
 | `merged_cancel_lands` / `merged_cancel_refused`（`oldMergedCancel`） | 第 19 条：取消合单条目谎报取消 | 撤回只撤自己：`withdraw_keeps_others`、`cancel_keeps_others` |
 | `db_loss_new_cancel_lands` / `db_loss_rebuild_sending_cancels`（`oldRebuildNew`） | 第 20 条：删库后取消只在本机 | 没有行了，取消总按请求号问服务器：`cancel_ends_request` |
 | `invC_reach` | `canceled` 的行，本机条目已结束 | 没有行了，不需要 |
@@ -94,8 +90,8 @@
 
 - **服务器换了身份时请求这边（S8）**：模型里服务器只有一个队列表；信这边建了（换信箱）。
 - **`bootstrap_open`、往下拉别的机器的改动**：不建往下拉改动这一方向。
-- **`pre-land` 的并发**：几个 hook 进程同时问同一条；模型里一次 `pre-land` 是一步。
-- **`denials` 写下后的 `retry`**：实现写 `denials` 后立刻让内核重问 `pre-land`（`up/requests/mod.rs`）；模型里 `preLand` 是对手何时调都行的独立动作，所以第 22 条的窗口在实现里可能很短。
+- **`pre-land` 一个阶段内部的交错**：每个阶段是一步，和同步、别的阶段任意交错；取消阶段读拒绝和去服务器之间的空当是 `askRace`，更细的没建。
+- **`denials` 写下后的 `retry`**：实现写 `denials` 后立刻让内核重问 `pre-land`（`up/requests/mod.rs`）；模型里 `preLand` 是对手何时调都行的独立动作。
 - **旧请求号（`legacy_request_id`）**：过渡代码，不建。
 - 事件读到哪：模型里不读事件。
 

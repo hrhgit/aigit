@@ -35,10 +35,11 @@ the answer lost (`got` false) it notes `want_cancel` and answers pending; otherw
 
 Every exchange is a call the machine makes (the plugin's `link.call`): the server does its part
 in one step, and the answer may be lost (`got`). A write can also arrive late: the server
-checks the session of a write when it comes in (`Server::handle_in_session`) and only then
-writes, so the check and the write are two steps (`checkFly`, `commitFly`), with any number of
-other steps in between; a write that waited past a newer `hello` of its machine fails the check
-(`stale_session`, `Cfg.noSession` turns that off). `sendLate` is an `enqueue` taking that path,
+checks the session of a write when it comes in (`Server::handle_in_session`) and writes it under
+the machine's write lock, one step (`checkFly`; `Cfg.noLock` puts back two, `checkFly` and
+`commitFly`, with any number of other steps in between); a write that waited past a newer
+`hello` of its machine fails the check (`stale_session`, `Cfg.noSession` turns that off).
+`serve` killed past the check leaves the write to its child (`killServe`, `Cfg.kill`). `sendLate` is an `enqueue` taking that path,
 `reportAlarms` a `client_alarms`. Every `hello` bumps the machine's session (`ep`): each sync
 starts with one, and so does each cancel that reaches the server. The sync's `hello` carries
 the machine's divergence alarms (`client_alarms`), like `reportAlarms`.
@@ -54,9 +55,10 @@ the server made), `late`, `posted`, `cur` and `execd`. `made` (every commit made
 makes a new commit new.
 
 Every action is a total function: an action that is not enabled does nothing. `Cfg` turns on
-what the design allows to go wrong (`localLand`, `forge`, `dbLoss`), or puts back what the code
-did before a fix or another order of two writes (`noBase`, `noTips`, `noSession`, `firstOnly`,
-`refFirst`), so `Counter.lean` and `CounterCancel.lean` can show the run each one lets through.
+what the design allows to go wrong (`localLand`, `forge`, `dbLoss`, `kill`, `srvLoss`), or puts
+back what the code did before a fix or another order of two writes (`noBase`, `noTips`,
+`noSession`, `firstOnly`, `refFirst`, `noFence`, `noLock`, `resendDenied`, `sessLt`,
+`envCancel`), so `Counter.lean` and `CounterCancel.lean` can show the run each one lets through.
 -/
 
 namespace Upstream
