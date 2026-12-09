@@ -27,6 +27,45 @@ fn copy_up_unchanged(path: &Path) {
     std::fs::set_permissions(path, perms).unwrap();
 }
 
+fn wait_swap_reached<T: std::fmt::Debug>(
+    pause: &PauseGuard,
+    layer: &Path,
+    guard: &mut common::DaemonGuard,
+    swap_rx: &mpsc::Receiver<T>,
+) {
+    let reached = pause.reached_path();
+    wait_for_ok("swap_after_commit", || {
+        if reached.exists() {
+            return Ok(());
+        }
+        if let Ok(res) = swap_rx.try_recv() {
+            panic!("swap 提前结束而未到达 swap_after_commit：{res:?}");
+        }
+        let daemon = guard
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten());
+        Err(format!(
+            "reached={} pending={} lower={:?} daemon={daemon:?}",
+            reached.exists(),
+            layer.join("swap.pending").exists(),
+            aigit_readfs::read_lower(layer).ok().flatten()
+        ))
+    });
+}
+
+fn wait_spread_or_error(lab: &Scratch, dir: &Path, main_gen: &str) {
+    wait_for_ok("s11 spread", || {
+        let st = aigit(lab, dir, &["status"]);
+        let head = git(lab, dir, &["rev-parse", "HEAD"]);
+        if st["catch_up_error"].is_string() || head == main_gen {
+            Ok(())
+        } else {
+            Err(format!("head={head} want={main_gen} status={st}"))
+        }
+    });
+}
+
 /// S2 & S7 & S8：显式 `--old` 缺失拒换不复活已删文件；保护活跃写句柄与 `chmod` 权限修改。
 #[test]
 fn swap_rejects_missing_old_and_protects_active_writes_and_chmod() {
@@ -237,25 +276,7 @@ fn swap_transaction_rollback_nonblocking_pause_and_crash_self_heal() {
         );
         let _ = swap_tx.send(res);
     });
-    let reached = pause.reached_path();
-    wait_for_ok("swap_after_commit", || {
-        if reached.exists() {
-            return Ok(());
-        }
-        if let Ok(res) = swap_rx.try_recv() {
-            panic!("swap 提前结束而未到达 swap_after_commit：{res:?}");
-        }
-        let daemon_status = guard
-            .child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten());
-        Err(format!(
-            "reached={} pending={} lower={:?} daemon={daemon_status:?}",
-            reached.exists(),
-            layer2.join("swap.pending").exists(),
-            aigit_readfs::read_lower(&layer2).ok().flatten()
-        ))
-    });
+    wait_swap_reached(&pause, &layer2, &mut guard, &swap_rx);
     // C12：暂停点在 `cow.op` 写锁外，此时经挂载点读无关文件绝不阻塞！
     assert_eq!(
         std::fs::read_to_string(mp2_canon.join("x")).unwrap(),
@@ -449,15 +470,7 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
     git(&lab, &w1, &["add", "-f", "a.gen"]);
     aigit(&lab, &w1, &["land"]);
     let main_gen = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_for_ok("s11 spread", || {
-        let st = aigit(&lab, &w2.path, &["status"]);
-        let head = git(&lab, &w2.path, &["rev-parse", "HEAD"]);
-        if st["catch_up_error"].is_string() || head == main_gen {
-            Ok(())
-        } else {
-            Err(format!("head={head} want={main_gen} status={st}"))
-        }
-    });
+    wait_spread_or_error(&lab, &w2.path, &main_gen);
     assert_eq!(
         aigit_readfs::read_lower(&w2.layer).unwrap().unwrap(),
         lower_before
