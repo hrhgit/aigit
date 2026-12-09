@@ -89,10 +89,78 @@ pub fn set(json: &Value, kind: &str) -> Vec<String> {
         .collect()
 }
 
+/// `AIGIT_TEST_LONG` 设了：跑重度的（见 `docs/core/testing.md`）。
+pub fn expensive() -> bool {
+    std::env::var("AIGIT_TEST_LONG")
+        .is_ok_and(|v| !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no"))
+}
+
+/// `/proc/self/mountinfo` 里挂在 `root`（含子目录）下的所有挂载点。
+pub fn mounts_under(root: &Path) -> Vec<PathBuf> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    info.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|f| PathBuf::from(f.replace("\\040", " ")))
+        .filter(|p| p.starts_with(&canon))
+        .collect()
+}
+
 /// `/proc/self/mountinfo` 里有没有这个挂载点。
 pub fn mounted(mountpoint: &Path) -> bool {
     let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let want = mountpoint.to_string_lossy().replace(' ', "\\040");
     info.lines()
         .any(|l| l.split(' ').nth(4) == Some(want.as_str()))
+}
+
+/// 隔离 git 全局/系统配置并把 `AIGIT_EXE` 指到本工作区编出的 `aigit`。
+pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
+    let config = lab.path("gitconfig");
+    if !config.exists() {
+        lab.write(
+            "gitconfig",
+            "[user]\n\tname = t\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n",
+        );
+    }
+    let aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    cmd.env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("AIGIT_EXE", aigit)
+        .env_remove("GIT_DIR")
+        .env_remove("AIGIT_DIR")
+}
+
+pub fn git(lab: &Scratch, dir: &Path, args: &[&str]) -> String {
+    let out = git_env(lab, Command::new("git").current_dir(dir).args(args))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+pub fn parse_json(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+        panic!(
+            "not json (code={:?}): stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
+    let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let mut cmd = Command::new(bin);
+    let out = git_env(lab, cmd.current_dir(dir).arg("--json").args(args))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "aigit {args:?}: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_json(&out)
 }

@@ -331,4 +331,43 @@ fn a_cow_work_directory_follows_main() {
         lab.path("store").canonicalize().unwrap().join(&main)
     );
     mount.unmount().unwrap();
+
+    // 卸载后若直接调用 `cow follow`，必须拒绝离线换下层，不让 `<layer>/lower` 和 HEAD 脱节。
+    lab.write("w1/f2.txt", "three from w1\n");
+    aigit(&lab, &w1, &["land"]);
+    let main2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
+    let payload = serde_json::json!({
+        "dir": repo.display().to_string(),
+        "git_dir": repo.join(".git").display().to_string(),
+        "head": main,
+        "old_main": main,
+        "new_main": main2,
+        "tree": main2,
+        "paths": ["f2.txt"],
+    });
+    let mut follow_cmd = readfs();
+    follow_cmd
+        .args(["cow", "follow", "--layer"])
+        .arg(lab.path("layer"))
+        .arg("--store")
+        .arg(lab.path("store"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = env(&lab, &mut follow_cmd).spawn().unwrap();
+    aigit_plugin_kit::testing::write_stdin(
+        child.stdin.take().unwrap(),
+        format!("{payload}\n").as_bytes(),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "未挂着时 cow follow 必须拒绝换下层");
+    let err_json = json(&out);
+    assert_eq!(err_json["error"], "unmounted", "{err_json}");
+    assert_eq!(
+        aigit_readfs::read_lower(&lab.path("layer"))
+            .unwrap()
+            .unwrap(),
+        lab.path("store").canonicalize().unwrap().join(&main),
+        "未挂着时不能改写层目录记着的下层"
+    );
 }

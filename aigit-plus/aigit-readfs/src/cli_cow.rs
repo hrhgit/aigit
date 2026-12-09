@@ -325,8 +325,9 @@ fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>) -> i32 {
     });
     // 已经挂上之后再输出就绪行：不能直接调 `out::line`（BrokenPipe 会直接 exit 跳过卸载）。
     let wrote = {
+        let line = format!("{ready}\n");
         let mut out = std::io::stdout().lock();
-        writeln!(out, "{ready}").and_then(|()| out.flush())
+        out.write_all(line.as_bytes()).and_then(|()| out.flush())
     };
     if let Err(e) = wrote {
         let _ = mount.unmount();

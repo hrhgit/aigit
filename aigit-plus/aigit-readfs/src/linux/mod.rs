@@ -120,11 +120,16 @@ fn parse_readfs_mounts(info: &[u8], uid: u32) -> Vec<PathBuf> {
     out
 }
 
+/// 用 `statfs` 探测断连（`ENOTCONN`）：不能用 `lstat`，写时复制根节点的属性在内核缓存 60 秒，
+/// 强杀后 60 秒内 `lstat` 会命中缓存返回成功，而 `statfs` 不缓存且不污染 `Recorder`。
 fn is_enotconn(path: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(path),
-        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN)
-    )
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` 是以 0 结尾的有效 C 字符串，`buf` 可写。
+    let rc = unsafe { libc::statfs(c.as_ptr(), &mut buf) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTCONN)
 }
 
 /// `mountpoint` 是不是一个已断连（进程被强杀、`ENOTCONN`）的 `aigit-readfs` 残留挂载。

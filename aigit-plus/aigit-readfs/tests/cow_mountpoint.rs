@@ -270,6 +270,11 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
         assert_eq!(ready["ok"], true, "{ready}");
         let mp_canon = PathBuf::from(ready["mountpoint"].as_str().unwrap());
         assert!(mounted(&mp_canon));
+        // 先读一遍把根节点属性放进 60 秒 FUSE 内核缓存，再强杀：clean 仍必须认出 ENOTCONN。
+        assert_eq!(
+            std::fs::read_to_string(mp_canon.join("a.txt")).unwrap(),
+            "a1\n"
+        );
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(mounted(&mp_canon), "SIGKILL 后残留挂载点应在");

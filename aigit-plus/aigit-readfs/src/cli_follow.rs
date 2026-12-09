@@ -94,7 +94,7 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
         .checked(|| "git diff-tree".to_string())?
         .records();
     let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
-    let mut value = aigit_readfs::swap(&layer, &built.lower, old.as_deref(), &paths)?;
+    let mut value = aigit_readfs::swap_online(&layer, &built.lower, old.as_deref(), &paths)?;
     match lower::auto_prune_if_needed(&repo, &store) {
         Ok(Some(pruned)) if !pruned.pruned.is_empty() || !pruned.pruned_tmp.is_empty() => {
             value["pruned"] = json!(pruned.pruned);

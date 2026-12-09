@@ -250,6 +250,27 @@ pub fn swap(
     old: Option<&Path>,
     paths: &[PathBuf],
 ) -> Result<serde_json::Value> {
+    swap_with_mode(layer, lower, old, paths, false)
+}
+
+/// 仅在层目录当前正挂着时经控制套接字在线换下层；没挂着时报 `unmounted`，绝不离线改写
+/// `<layer>/lower`（给 `cow follow` 用，避免卸载瞬间把下层换走导致和工作树 HEAD 脱节）。
+pub fn swap_online(
+    layer: &Path,
+    lower: &Path,
+    old: Option<&Path>,
+    paths: &[PathBuf],
+) -> Result<serde_json::Value> {
+    swap_with_mode(layer, lower, old, paths, true)
+}
+
+fn swap_with_mode(
+    layer: &Path,
+    lower: &Path,
+    old: Option<&Path>,
+    paths: &[PathBuf],
+    online_only: bool,
+) -> Result<serde_json::Value> {
     let layer = std::fs::canonicalize(layer).map_err(|e| io_error(layer, e))?;
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
     let paths_text: Vec<String> = paths.iter().map(|p| key(p)).collect();
@@ -278,6 +299,12 @@ pub fn swap(
         let Some(_lock) = crate::slots::try_lock_within(&layer.join("lock"), PATIENCE)? else {
             continue;
         };
+        if online_only {
+            return Err(Error::new(
+                "unmounted",
+                format!("层目录 {} 当前没挂着，不离线换下层", layer.display()),
+            ));
+        }
         let current = crate::layers::read_record(&layer)
             .map_err(|e| io_error(&layer, e))?
             .ok_or_else(|| {
