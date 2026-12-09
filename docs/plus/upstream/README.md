@@ -23,7 +23,7 @@
 照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`）。不写就不同步，和现在一样只在本机。
 
 - **git 对象**（版本提交、主干）用 git 自己的推送和拉取传，走 git 的 ssh 设置。
-- **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`aigit request` 的请求原样转给服务器上的中心，另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
+- **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
 - **断了就重连**：隔一阵再连，越隔越久，最长一分钟；连上后按服务器的事件序号接着读，补上断开期间漏掉的。
 - **测试时**用 `aigit-upstream.ssh`（照 `GIT_SSH_COMMAND`）换成本地命令，不连真服务器。
 
@@ -31,9 +31,9 @@
 
 **版本。** 本机每个改动最新的一版：推到服务器的 `refs/aigit/v/<改动号>/<提交号>`，再在服务器上 `publish`。`previous` 写上次送到服务器的那一版（服务器只认接着它最新那版的，验收 10），`dir` 照原样，机器号就是本机的。平时两次同步之间的中间版本不送（冲突只看最新一版）；但已经请求落地的中间版本会按本机先后顺序补送再送最新一版，保证该版精确落地且服务器版本顺序不倒挂。本机关掉的改动，在服务器上也 `close`。
 
-**落地与撤回请求。** `aigit-upstream` 登记在本机的 `aigit.preLand`，排在最后；普通落地、单次撤回（`revert`）和退回主干（`revert --to`，带着本机看到的主干 `upto`）走同一套转发。本机的处理程序问到它时：
+**落地与撤回请求。** `aigit upstream install` 给本机中心设上 `aigit.landHere false`（内核从根本上不自己推进主干，见 `gaps.md` 第 7 条），并把 `aigit-upstream` 登记在本机的 `aigit.preLand`、`aigit.onEvent` 与 `aigit.status`；普通落地、单次撤回（`revert`）和退回主干（`revert --to`，带着本机看到的主干 `upto`）走同一套转发。本机的处理程序问到它时：
 
-1. 记下请求并回答“还要等”（原因：在服务器上排队），本机不落地。
+1. 记下请求并回答“还要等”且带 `ask_cancel: true`（原因：在服务器上排队），本机不落地。之后本机 `queue cancel` 或关改动时内核以 `stage: "cancel"` 再问：已经送上服务器的先等服务器确认取消，服务器已经在落或落了就拒绝（`cancel_refused`），断网或连不上则答 `cancel_pending` 等重连收尾（`gaps.md` 第 4 条）。
 2. 本机服务把版本送上去，在服务器上 `enqueue` 或 `revert`（单次撤回和退回主干带上本机发起人 `who`；同一改动本机多条待发落地请求时只发最新一版）。请求号用本机这条排队记录的号加上目标（`up/<机器>/<号>/<版本>`、`up/rev/…`、`up/rb/…`），内核排队记录持久保存它，断了重发或丢库恢复后只按精确请求号认，不会排两次也不会误认旧记录（`gaps.md` 第 2、3 条）。
 3. 服务器有了结果：
    - 落了：本机拉回主干认出来（见下面“往下拿什么”）；若落地在同步前已被撤回或退回、导致本机条仍停在 `waiting`，本机 `retry` 给出明确拒绝原因收尾，不挡住同版本重提。
@@ -53,10 +53,10 @@
 
 **给本机目录的话（信箱）。** 服务器上的插件要对别的机器上的目录说话，比如 `aigit-test` 的“请修”，现在会因为目录在别的机器上留在 `held` 里（`dir_remote`）。`aigit-upstream` 给每台机器一个信箱：
 
-- 服务器上的插件用 `aigit upstream at <改动号> -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a -- agent tell --key aigit-test --todo --text …`：这个改动的目录在哪台机器，就把这条命令放进那台机器的信箱。改动没记着目录，报 `dir_unknown`，不放。
-- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`，跑完回报服务器。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次；已回报的防重记录和已完成的信保留 30 天自动清理，未完成与异常信永久保留（恢复超过 30 天的旧信箱备份可能重跑旧信）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。
+- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message`。改动没记着目录，报 `dir_unknown`，不放。
+- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入），跑完回报服务器。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次；已回报的防重记录和已完成的信保留 30 天自动清理，未完成与异常信永久保留（恢复超过 30 天的旧信箱备份可能重跑旧信）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。放信的插件按 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看信箱列表。
 - 只能放 aigit 的命令，不能放任意程序。
-- `aigit-test` 遇到目录在别的机器上时改用这条，之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
+- `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环，之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
 
 ## 本机服务
 
@@ -82,6 +82,7 @@
 | `aigit-crosscheck`、`aigit-bigfile` | 每台机器 | 别的机器的版本已经拿进本机中心，本机就能算 |
 | `aigit-mergedriver` | 服务器和每台机器 | 两边都在合并，规则要一样 |
 | `aigit-web` | 服务器 | 几个人看同一个页面；只听本机，别的机器用 ssh 转发打开，见 `../web.md` |
+| `aigit-upstream`（服务器端状态） | 服务器 | 运行 `aigit upstream install --server` 只登记到 `aigit.status`，让服务器的 `aigit status` 展示异常/滞留信、掉线机器、`duplicate_machine` 和 `apart` 警报（不设 `aigit.landHere false`，不影响服务器正常落地） |
 
 合并规则（`merge.*` 配置和 `info/attributes`）本机和服务器不一样时，本机算出的冲突会和服务器的不同。`aigit upstream status` 比一比两边的合并规则指纹（`../../core/merge.md`），不一样就提醒。
 
@@ -105,13 +106,12 @@
 
 ## 这一版还没做的
 
-- 经信箱的确认拿不到远端命令的即时回答：`aigit-upstream` 不自动重跑中断的信；`aigit-test` 已改为下次确认前查服务器 `aigit upstream status --json`，若前封信未 `done` 会重发完整请修，但在主干没有新一轮测试触发前仍需人看警报处理。
+- 经信箱的确认拿不到远端命令的即时回答：`aigit-upstream` 不自动重跑中断的信；`aigit-test` 已改为按 `aigit upstream mail show <号> --json` 精确查终态（能区分被人 dismiss 的失败信与正常 `done`），若前封信未 `done` 会重发完整请修，但在主干没有新一轮测试触发前仍需人看警报处理。
 - “一台机器上的 agent 全闲着时叫醒那个会话”（11 的后一半）：信到了照常交给 `aigit-agent`，叫不叫醒是它的事，这里没有测。
 - 某个旧版在首次同步时被跳过（当时没请求落地、服务器已经收了更新的版本），之后再专门请求落那个旧版时，不能倒序补发（会倒退服务器最新版），会明确拒绝、要求改落新版。正常的“请求落 v1 后继续编辑发 v2”会按序补送 v1 再发 v2，照常精确落地 v1。
 - 服务器主干被 git 退回、或者本机 `main` 分支上的提交和服务器冲突并不进去时，不自动处理：报警（`rewound`、`main_conflict`、`apart`）并停下，由人运行 `aigit upstream reset` 或手工合并处理（`gaps.md` 第 8、9 条）。
-- 本机取消一个已经送上去的请求，内核先在本机说“已取消”，之后才转给服务器；服务器已经在落时取消不了，只能报警（`gaps.md` 第 4 条）。内核已经能在取消时先问插件（`pre-land` 的回答带 `ask_cancel`，见 `docs/plugins/pre-land.md`），这里还没改用。
-- 本机不落地靠的是 `aigit.preLand` 的最后一个是 `aigit-upstream`；没配好时本机中心照样落地，只报警、服务器不收这样的落地（`gaps.md` 第 7 条）。内核已经有“这个中心不推进主干”的开关（`aigit.landHere false`，见 `docs/core/main-branch.md`），`aigit upstream install` 还没设它。
-- `serve` 转发请求仍每句起一次 `aigit request`；内核已有 `aigit request --stream`（`aigit-plugin-kit` 的 `center::Stream`），`serve` 还没改用。
+- 断网时取消已经送上服务器的请求拿不到服务器即时答复，内核留在 `cancel_pending` 等重连后由同步收尾；若断网期间服务器已经落了，仍以服务器主干为准并记 `cancel_late` 警报（`gaps.md` 第 4 条）。
+- 裸服务器仓库如果没有关联工作目录，内核 `aigit status` 仍要求在工作目录里运行；这类纯裸仓需直接看 `aigit upstream status`，带工作目录的服务器运行 `aigit upstream install --server` 后即可在 `aigit status` 里看到服务器端警报。
 
 ## 现在不做的
 

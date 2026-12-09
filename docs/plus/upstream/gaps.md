@@ -12,7 +12,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，本机按 `(box_id, id)` 防重，服务器重建信箱或换服务器不会吞新信。
 
-**中断与滞留的信谁来管：** 本机还没回报给服务器的 `running`/`aborted` 会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（和 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`。`aigit-upstream` 本身不自动重跑中断的信：放信的插件要自己按服务器 `aigit upstream status --json` 判断要不要重发（`aigit-test` 已改为下次测试确认前核对信件状态，若前封未 `done` 会重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
+**中断与滞留的信谁来管：** 本机还没回报给服务器的 `running`/`aborted` 会直接出现在本机 `aigit upstream status` 的 `alarms`（`local_mail:<状态>:<号>`）；回报后留在服务器 `aigit upstream status`（登记 `install --server` 后进入服务器 `aigit status`，以及 `aigit-web`）的 `mail` 和顶层 `alarms` 里（`mail:aborted:<号>`）；停在服务器信箱超过 `alarmAfter` 还是 `new`/`taken` 的信会报滞留警报 `mail:stale:<号>`。`aigit-upstream` 本身不自动重跑中断的信，也不加 `mail retry`/`mail ack`（同号重跑会被客户端防重拒掉，且盲重跑旧请修违背只跑一次；清除警报已有 `dismiss`）：放信的插件通过 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分被人清除的失败信与正常 `done`，`aigit-test` 已改用它并在前封未 `done` 时重发完整请修，但主干没有新一轮测试触发前仍不会主动补发）；人看到警报，也可以自己在那个目录里补跑。
 
 **风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
@@ -37,11 +37,18 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 4. 本机取消
 
-**定了：** 转给服务器。本机 `aigit queue cancel` 或原位换掉一个已经送上去（`sending`/`sent`）的请求，下一次同步在服务器上按精确 `request_id` 取消（从未送出的 `new` 不记 `superseded`）；取消前先核对服务器那条的 `request_id`，已被新版原位顶替或属于他机时绝不误杀。只送过、没收到回答的，按第 2 条用精确 `request_id` 找到服务器上那条再取消；服务器上尚未找到且可能仍在途（如旧连接已派生的 `aigit request` 子进程）的，不贸然清掉 `superseded`，在 600 秒宽限期内留待后续同步补取消。服务器已经在落或落了时取消不了：以服务器的主干为准，本机拉回主干照常认出落地，另记警报 `cancel_late:<改动>@<版本>`，说明要撤回请在服务器上 `aigit revert`。主干上 `revert` 掉该落地后同步自动清掉这条警报，也可手动 `aigit upstream dismiss` 清除。
+**定了：** 取消先问服务器，拿不到答复就停在 `cancel_pending`。
 
-**为什么：** 不转的话，本机说已取消、服务器照样落地，作者以为没落。取消和 git 推送一样，送出去之后只能尽力撤回；撤不回就明说。
+- `pre-land`（`stage: "land"`）答“还要等”时一律带 `ask_cancel: true`（`../../plugins/pre-land.md`）。之后本机 `aigit queue cancel` 或 `aigit close` 取消这条请求时，内核以 `stage: "cancel"` 再问 `aigit-upstream`：
+  - 请求从未送出（`new`）：在 `state.db` 原子改到 `canceled` 后立刻放行（不连网、不记 `superseded`）；已终结（`canceled`/`canceling`/`denied`/`told`/`noop`）也直接放行；已知落了（`settling`/`landed`）立刻拒绝（`cancel_refused`），提示要撤回请在服务器上运行 `aigit revert`。
+  - 已经送出或可能送出（`sending`/`sent`/`cancel_pending`，或 `state.db` 丢过行）：先把 `cancel_pending` 落盘（`synchronous=FULL`），持 `pass.lock` 短连服务器做轻量 `hello` 并按精确 `request_id` 取消。服务器取消成功（或确认没收到过且记 `superseded` 防在途延迟写）才答放行；服务器已经在落（`running`）或已落（`landed`）时答拒绝（内核报 `cancel_refused`），说明要撤回请在服务器上运行 `aigit revert`。
+  - **断网或连不上（含 15 秒超时、协议/会话出错）**：答“还要等”（内核返回 `cancel_pending`，本机排队记录保持 `waiting`，不假装取消成功，也不当场拒死）。联网后下次同步由 `process_cancel_pending` 续做：服务器取消成了就调本机 `queue cancel` 收尾；服务器在断网期间已经落了，则以服务器主干为准转 `settling` 并记 `cancel_late:<改动>@<版本>` 警报。
+- **本机原位换版本**不经 `stage: "cancel"`（内核 `enqueue` 原位换版不问 `ask_holders`），仍走同步时记 `superseded` 按精确 `request_id` 取消服务器上旧版；未在服务器上找到且可能仍在途的在 600 秒宽限期内留待下轮补取消；晚了同样记 `cancel_late`。
+- **`cancel_late` 警报仍保留**：联网直接取消现在当场 `cancel_refused`，不再产生 `cancel_late`；但断网 `cancel_pending` 重连后服务器已落、取消途中进程被杀后服务器已落、以及原位换版本旧版已落这三类异步晚取消仍需要 `cancel_late` 通知作者。主干上 `revert` 掉该落地后同步自动清掉，也可手动 `aigit upstream dismiss`。
 
-**风险：** 内核先在本机说“已取消”，之后才轮到这里转给服务器，中间服务器可能落了。要让本机等服务器答复再说，内核现在有了取消前问插件的接口（`pre-land` 回答带 `ask_cancel`，取消时以 `stage: "cancel"` 再问），这里还没改用（“这一版还没做的”）。
+**为什么：** 不等服务器确认就说“已取消”，作者会误以为没落。断网时选 `cancel_pending` 而不是直接放行或拒绝：放行会骗人说取消了（恢复成旧缺口），直接拒绝则会把本可在重连后立刻取消的请求丢给用户反复重敲；留在 `cancel_pending` 既诚实说明“还没得到服务器确认”，又能在连网后自动完成收尾。
+
+**风险：** 联网取消增加一次到服务器的短连往返（上限 15 秒）；断网期间服务器若已经落地，只能在重连同步时认出并报 `cancel_late`。
 
 ## 5. 结果存在哪
 
@@ -61,14 +68,16 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 7. 本机不落地靠什么
 
-**定了：** 两道：
+**定了：** 内核硬开关为主，加上服务器拒收兜底：
 
-- 本机：`aigit.preLand` 的最后一个是 `aigit-upstream`，它一直答还要等。不是时记警报 `not_installed`，`aigit upstream status` 看得到；每次同步开始时就查，断网也查。不拒绝同步，同步停了，别的机器的改动和信也停了，更糟。
-- 服务器：本机中心要是自己落了地，这个落地提交随本机主干送上去时，服务器的 `main_in` 不收（第 8 条），落地只由服务器的队列产生。
+- 本机内核开关：`aigit upstream install` 先给本仓库设上 `aigit.landHere false`（`../../core/main-branch.md`），再登记 `aigit.preLand`、`aigit.onEvent`、`aigit.status`；`uninstall` 先撤登记并停服务，最后再拿掉 `aigit.landHere`（即使中途被杀也不会提前放开本机落地）。设上之后，即便本机所有 hook 都放行、或 `aigit-upstream` 没排在 `aigit.preLand` 最后，内核也绝不自己推进主干，只靠同步时 `advance` 带 `landings: true` 跟上服务器主干并认出落地。2026-12-08 之前装过的旧客户端下次同步时自动补设 `aigit.landHere false`（过渡兼容集中在 `install.rs::ensure_land_here_compat`，用户显式写了 `true` 不覆盖，2027-03-01 后可删）。
+- `aigit.preLand` 仍保留登记：内核在 `aigit.landHere false` 下把 `allow` 转成匿名等待（不带 `ask_cancel`），所以仍需 `aigit-upstream` 回答 `pending` + `ask_cancel: true` 来接管取消确认（第 4 条）、记下撤回发起人 `who`、拉起常驻服务，并把服务器拒绝原因原样转给本机队列；不再要求它必须排在 `aigit.preLand` 最后。
+- `not_installed` 警报简化为核对两项：配了上游却没设 `aigit.landHere false`，或没登记在 `aigit.preLand`（每次同步开始断网也查，不拒绝同步）。
+- 服务器兜底：若有人手工把 `aigit.landHere` 改回 `true` 让本机自己落了地，该提交随本机主干送上去时，服务器 `main_in` 仍以 `landing_outside` 拒收（第 8 条）。
 
-**为什么：** 写这一条时内核没有“这个中心不推进主干”的开关，插件管不住内核自己落地；能管住的是它进不了服务器的主干。内核现在有了这个开关（`aigit.landHere`），这里还没改用。
+**为什么：** 过去只能靠把 `aigit-upstream` 放在 `aigit.preLand` 最后来拦落地，换顺序或漏装就会悄悄落到本地主干；接上内核 `aigit.landHere false` 后，本机不推进主干成了内核硬保证。
 
-**风险：** 本机已经落了的，本机主干和服务器分开，要人处理（第 8 条）。更硬的保证是设上 `aigit.landHere false`（“这一版还没做的”）。
+**风险：** 若用户手工把 `aigit.landHere` 改回 `true` 导致本机自己落了地，本机主干和服务器分开，仍会触发 `not_installed` 与服务器 `landing_outside` 拒收，需按第 8 条处理。
 
 ## 8. 本机 `main` 分支上的提交服务器并不进去
 
@@ -77,7 +86,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 - 和服务器主干冲突：`main_in` 回答 `conflict` 和冲突的文件，本机记警报 `main_conflict`，说明里有文件。本机主干照旧，不再跟服务器（`apart`）。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；下一次同步送上去，服务器做合并提交（第一父提交是服务器主干）并进主干。
 - 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。所以服务器的 `main_in`（经内核的 `advance`，不带 `landings`） 只要新来的提交里有带这几行的，一律不收，回答 `landing_outside` 和这些提交；本机记警报 `main_conflict`，说明里是这个错误码。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再把本机 `main` 退到服务器的主干（`git reset --keep refs/aigit/upstream/main`），重新请求落地。
 
-**风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，随意手写的伪造说明行不再被当成落地（算外来提交）。但若在本机 `main` 分支上手写了本机中心确实已有版本的说明行，或者本机中心自己落了地，在启用 `aigit.landHere false` 之前本机的 `show` 和事件里仍会记作落地（服务器 `main_in` 仍以 `landing_outside` 拒收），直到人处理；接入 `aigit.landHere false` 与 `ask_cancel` 等新内核接口另有任务。
+**风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，且客户端 `install` 已启用 `aigit.landHere false` 从根源杜绝本机中心自己落地。仅当用户手工改回 `aigit.landHere true` 或在本机 `main` 分支手写本机已有版本的落地说明行时，本机才会误认落地并被服务器 `main_in` 以 `landing_outside` 拒收，直到人按上面步骤处理。
 
 ## 9. 服务器主干被 git 退回
 
