@@ -372,12 +372,12 @@ fn m11_real_serve_processes_reject_stale_session_writes() {
     let h1 = send_line(
         &mut in1,
         &mut out1,
-        json!({"call": 1, "op": "hello", "machine": id, "since": null, "site": site}),
+        json!({"call": 1, "op": "hello", "machine": id, "since": null, "site": site, "instance": "same-client"}),
     );
     let h2 = send_line(
         &mut in2,
         &mut out2,
-        json!({"call": 1, "op": "hello", "machine": id, "since": null, "site": site}),
+        json!({"call": 1, "op": "hello", "machine": id, "since": null, "site": site, "instance": "same-client"}),
     );
     assert!(
         h2["session"].as_i64().unwrap() > h1["session"].as_i64().unwrap(),
