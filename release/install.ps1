@@ -60,9 +60,9 @@ function Fail-Step {
         [string]$Reason,
         [string]$Hint = ""
     )
-    Write-Error "安装失败（步骤：$Step）：$Reason"
+    [Console]::Error.WriteLine("安装失败（步骤：$Step）：$Reason")
     if ($Hint) {
-        Write-Host "建议：$Hint" -ForegroundColor Yellow
+        [Console]::Error.WriteLine("建议：$Hint")
     }
     exit 1
 }
@@ -89,7 +89,7 @@ function Get-CurrentVersion {
         return ""
     }
     $item = Get-Item -LiteralPath $cur -Force
-    if ($item.Target) {
+    if ($item.PSObject.Properties['Target'] -and $item.Target) {
         $targetPath = if ($item.Target -is [array]) { $item.Target[0] } else { [string]$item.Target }
         return Split-Path -Leaf $targetPath
     }
@@ -151,7 +151,7 @@ function Switch-CurrentJunction {
         if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             Fail-Step "切换当前版本" "$linkPath 已存在且不是目录联接" "请手动备份并移除 $linkPath 后重试"
         }
-        if ($item.Target) {
+        if ($item.PSObject.Properties['Target'] -and $item.Target) {
             $prevTarget = if ($item.Target -is [array]) { $item.Target[0] } else { [string]$item.Target }
         }
         # 只删除联接点本身，不删除目标目录里的文件。
@@ -287,6 +287,9 @@ function Download-ToFile {
         return
     }
     try {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
         Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
     } catch {
         Fail-Step $Step "下载失败：$Url（$($_.Exception.Message)）" "检查网络与 URL，或用 -From 指定本地 .zip 文件"
