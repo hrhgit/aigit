@@ -1,6 +1,6 @@
 //! Thin wrapper around the `git` program. The small questions that only read
 //! objects and refs are answered inside this process where that is possible
-//! (`inside.rs`); everything else, and whatever is not answered there, is the
+//! (`inside/`); everything else, and whatever is not answered there, is the
 //! git program.
 mod config;
 mod exec;
@@ -14,6 +14,7 @@ pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::{LOCATION_VARS, Out, RawOut};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
+pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};
 pub use read::parse_actor;
 pub use write::RefUpdate;
 
@@ -87,7 +88,19 @@ pub struct Git {
     started: Arc<AtomicUsize>,
 }
 
-/// What the library has open (see `inside.rs`), each opened when first asked.
+/// Cached repository discovery result per directory (single cache shared by
+/// `locate` and `discover_repo`).
+#[derive(Clone, Debug)]
+enum Discovered {
+    /// Located via `inside::locate` or `git rev-parse`.
+    Found(Located),
+    /// `inside::locate` could not resolve it; `git rev-parse` has not run yet.
+    LibMiss,
+    /// Confirmed not inside a git repository by `git rev-parse`.
+    NotRepo,
+}
+
+/// What the library has open (see `inside/`), each opened when first asked.
 #[derive(Debug, Default)]
 struct Lib {
     /// Ask the git program everything. For tests that compare the two.
@@ -96,10 +109,8 @@ struct Lib {
     shared: Option<Option<Inside>>,
     /// The git directories of work trees, for their HEAD.
     trees: HashMap<PathBuf, Option<Inside>>,
-    /// Where the directories asked about are (`locate`, library only).
-    found: HashMap<PathBuf, Option<Located>>,
-    /// Where the directories asked about are (`discover_repo`, library or git).
-    discovered: HashMap<PathBuf, Option<Located>>,
+    /// Single repo discovery cache per directory (`locate` and `discover_repo`).
+    discovered: HashMap<PathBuf, Discovered>,
     /// The shared git directory `locate` opened on the way, until it is
     /// asked for (`shared`).
     opened: Option<(PathBuf, Inside)>,
@@ -124,7 +135,6 @@ impl Lib {
     fn close(&mut self) {
         self.shared = None;
         self.trees.clear();
-        self.found.clear();
         self.discovered.clear();
         self.opened = None;
         self.policy.clear();
@@ -334,8 +344,11 @@ impl Git {
         if lib.off {
             return None;
         }
-        if let Some(known) = lib.found.get(work) {
-            return known.clone();
+        if let Some(known) = lib.discovered.get(work) {
+            return match known {
+                Discovered::Found(loc) => Some(loc.clone()),
+                Discovered::LibMiss | Discovered::NotRepo => None,
+            };
         }
         let found = inside::locate(work);
         let located = found.as_ref().map(|(at, _)| at.clone());
@@ -345,7 +358,11 @@ impl Git {
         {
             lib.opened = Some((PathBuf::from(&at.common), inside));
         }
-        lib.found.insert(work.to_path_buf(), located.clone());
+        let entry = match &located {
+            Some(loc) => Discovered::Found(loc.clone()),
+            None => Discovered::LibMiss,
+        };
+        lib.discovered.insert(work.to_path_buf(), entry);
         located
     }
 
@@ -357,23 +374,27 @@ impl Git {
         let Some(work) = self.work.as_deref() else {
             return Ok(None);
         };
-        if let Some(known) = self.lib.lock().unwrap().discovered.get(work) {
-            return Ok(known.clone());
-        }
-        if let Some(located) = self.locate() {
-            self.lib
-                .lock()
-                .unwrap()
-                .discovered
-                .insert(work.to_path_buf(), Some(located.clone()));
-            return Ok(Some(located));
+        let cached = self.lib.lock().unwrap().discovered.get(work).cloned();
+        match cached {
+            Some(Discovered::Found(loc)) => return Ok(Some(loc)),
+            Some(Discovered::NotRepo) => return Ok(None),
+            Some(Discovered::LibMiss) => {}
+            None => {
+                if let Some(located) = self.locate() {
+                    return Ok(Some(located));
+                }
+            }
         }
         let located = self.discover_via_git()?;
+        let entry = match &located {
+            Some(loc) => Discovered::Found(loc.clone()),
+            None => Discovered::NotRepo,
+        };
         self.lib
             .lock()
             .unwrap()
             .discovered
-            .insert(work.to_path_buf(), located.clone());
+            .insert(work.to_path_buf(), entry);
         Ok(located)
     }
 

@@ -16,3 +16,9 @@ clap.workspace = true
 [dev-dependencies]
 proptest = "1"
 rusqlite.workspace = true
+
+[lints.cargo]
+# `proptest` is used only in integration tests (`tests/*.rs`); running
+# `cargo test --lib --bins` skips `tests/` and triggers Cargo's
+# `cargo::unused_dependencies` false positive on this bin-only package.
+unused_dependencies = "allow"

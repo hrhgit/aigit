@@ -1,6 +1,6 @@
 //! Read queries over changes, versions, landings, and batches.
 use crate::conflict;
-use crate::error::{Result, err};
+use crate::error::{Error, Result, err};
 use crate::names::{Who, opt_who, who_or_name};
 use crate::queue;
 use crate::store::{Store, column, meta_get, one, origin_json, parsed, row, rows};
@@ -113,7 +113,66 @@ fn change_json_with_who(
         .optional()?)
 }
 
+/// Minimal version metadata for work-directory recovery and adoption.
+#[derive(Clone, Debug)]
+pub struct VersionMeta {
+    pub commit: String,
+    pub tree: String,
+    pub base: String,
+    pub head: Option<String>,
+}
+
+/// One change's state (`"open"` / `"closed"`) and recorded versions in sequence
+/// order.
+#[derive(Clone, Debug)]
+pub struct ChangeVersions {
+    pub state: String,
+    pub versions: Vec<VersionMeta>,
+}
+
+/// Read one change's state and all versions in a single WAL snapshot, or `None`
+/// if the change row is absent.
+pub(crate) fn change_versions(store: &Store, change: &str) -> Result<Option<ChangeVersions>> {
+    store.read_snapshot(|db| {
+        let Some(state) = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [change])?
+        else {
+            return Ok(None);
+        };
+        let list = rows::<(String, String, String, Option<String>)>(
+            db,
+            "SELECT commit_sha, tree, base, head FROM versions WHERE change_id=?1 ORDER BY seq",
+            [change],
+        )?
+        .into_iter()
+        .map(|(commit, tree, base, head)| VersionMeta {
+            commit,
+            tree,
+            base,
+            head,
+        })
+        .collect();
+        Ok(Some(ChangeVersions {
+            state,
+            versions: list,
+        }))
+    })
+}
+
+/// Read one change's title and latest version's `labels` JSON, or `None` if
+/// the change row is absent.
+pub(crate) fn change_meta(store: &Store, change: &str) -> Result<Option<(String, Value)>> {
+    let sql = "SELECT c.title, lv.labels
+               FROM changes c
+               LEFT JOIN versions lv ON lv.change_id=c.id
+                 AND lv.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
+               WHERE c.id=?1";
+    Ok(row::<(String, Option<String>)>(&store.db, sql, [change])?
+        .map(|(title, labels)| (title, labels.map(parsed).unwrap_or(Value::Null))))
+}
+
 /// Find a change by its id or a unique prefix of it.
+/// Unique match returns the full id; 0 matches returns `not_found`; >1 matches
+/// returns `usage` listing the candidate ids in `message` and `data.candidates`.
 pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err("invalid", format!("改动号不合法：{prefix}"));
@@ -124,12 +183,19 @@ pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
     // gives the exact exclusive upper bound for a PK index range seek.
     *upper.last_mut().unwrap() += 1;
     let upper = String::from_utf8(upper).unwrap();
-    let sql = "SELECT id FROM changes WHERE id>=?1 AND id<?2 LIMIT 2";
+    let sql = "SELECT id FROM changes WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 11";
     let mut ids = column::<String>(db, sql, [lower, upper])?;
     match ids.len() {
         1 => Ok(ids.remove(0)),
         0 => err("not_found", format!("没有改动 {prefix}")),
-        _ => err("ambiguous", format!("{prefix} 对应不止一个改动，多写几位")),
+        _ => {
+            let more = ids.len() > 10;
+            ids.truncate(10);
+            let shown = ids.join("、");
+            let suffix = if more { " 等" } else { "" };
+            let msg = format!("{prefix} 对应不止一个改动（{shown}{suffix}），请多写几位");
+            Err(Error::new("usage", msg).with(json!({"candidates": ids})))
+        }
     }
 }
 
@@ -216,12 +282,14 @@ pub(crate) fn status_in(
 
 /// The most recent unreverted landing of `change`: `{version, head, main}`, or `null`.
 pub(super) fn last_landed_of(db: &Connection, change: &str) -> Result<Value> {
-    let sql = "SELECT l.version, v.head, l.main_commit
-               FROM landings l
-               LEFT JOIN versions v ON v.commit_sha=l.version
-               WHERE l.change_id=?1
-                 AND NOT EXISTS(SELECT 1 FROM reverted r WHERE r.landing=l.main_commit)
-               ORDER BY l.rowid DESC LIMIT 1";
+    let sql = concat!(
+        "SELECT l.version, v.head, l.main_commit
+         FROM landings l
+         LEFT JOIN versions v ON v.commit_sha=l.version
+         WHERE l.change_id=?1 AND ",
+        crate::store::live_landing!(),
+        " ORDER BY l.rowid DESC LIMIT 1"
+    );
     let found: Option<(String, Option<String>, String)> = db
         .prepare_cached(sql)?
         .query_row([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -235,19 +303,23 @@ pub(super) fn last_landed_of(db: &Connection, change: &str) -> Result<Value> {
 pub fn changes(store: &Store, all: bool) -> Result<Value> {
     let filter = if all { "" } else { "WHERE c.state='open'" };
     let sql = format!(
-        "SELECT c.id, c.title, c.name, c.state, c.created,
-                (SELECT COUNT(*) FROM versions v WHERE v.change_id=c.id),
-                (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id
-                   AND l.main_commit NOT IN (SELECT landing FROM reverted)),
-                (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id)
-                  + (SELECT COUNT(*) FROM conflicts x WHERE x.b=c.id),
-                (SELECT q.state FROM queue q WHERE q.change_id=c.id AND q.kind='land'
-                   ORDER BY q.id DESC LIMIT 1),
-                lv.name, lv.email, lv.machine, lv.machine_id, lv.agent
-         FROM changes c
-         LEFT JOIN versions lv ON lv.change_id=c.id
-           AND lv.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-         {filter} ORDER BY c.created, c.id"
+        concat!(
+            "SELECT c.id, c.title, c.name, c.state, c.created,
+                    (SELECT COUNT(*) FROM versions v WHERE v.change_id=c.id),
+                    (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id AND ",
+            crate::store::live_landing!(),
+            "),
+                    (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id)
+                      + (SELECT COUNT(*) FROM conflicts x WHERE x.b=c.id),
+                    (SELECT q.state FROM queue q WHERE q.change_id=c.id AND q.kind='land'
+                       ORDER BY q.id DESC LIMIT 1),
+                    lv.name, lv.email, lv.machine, lv.machine_id, lv.agent
+             FROM changes c
+             LEFT JOIN versions lv ON lv.change_id=c.id
+               AND lv.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
+             {filter} ORDER BY c.created, c.id"
+        ),
+        filter = filter
     );
     type Change = (
         String,

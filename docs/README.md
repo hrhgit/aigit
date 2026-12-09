@@ -15,7 +15,7 @@
 | `names.md` | 名字：主人、机器、agent 三段，存在哪、在哪里看到 |
 | `merge.md` | 合并只有一条规则；收版本、发现冲突、排队和落地、落地前问 hook |
 | `merge-check.md` | 冲突检测怎么算：批量交给 git、结构快路径的条件、合并规则和缓存键、旧版 git |
-| `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟着主干 |
+| `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟上主干 |
 | `main-branch.md` | `main` 分支和主干自动对齐 |
 | `plugins.md` | 内核给插件开的接口，为什么这样开 |
 | `commands.md` | 命令 |
@@ -29,10 +29,11 @@
 
 | 篇 | 讲什么 |
 |---|---|
-| `README.md` | 插件是什么、四种来往总表、最小例子和各篇索引 |
+| `README.md` | 插件是什么、来往总表、最小例子和各篇索引 |
 | `pre-land.md` | 落地前被问：`pre-land` |
 | `on-event.md` | 有事件时被告诉：`on-event`，事件表和规则 |
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
+| `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |

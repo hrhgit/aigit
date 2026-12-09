@@ -8,7 +8,7 @@ use crate::error::{Result, err};
 use crate::names::Who;
 use crate::queue;
 use crate::store::{Store, column, meta_get, origin_json};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 /// The most ids one `latest` request takes.
@@ -64,29 +64,22 @@ impl LatestAsk {
 /// version), and with `conflicts` asked, `conflicts` as `status` has them.
 /// `main` is main as all of them were read: one read, one moment.
 pub fn latest(store: &Store, ask: &LatestAsk) -> Result<Value> {
-    let tx = store
-        .db
-        .is_autocommit()
-        .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
-        .transpose()?;
-    let db: &Connection = tx.as_deref().unwrap_or(&store.db);
-    let main = meta_get(db, "last_main")?;
-    let ids = match &ask.ids {
-        Some(ids) => ids.clone(),
-        None => {
-            let sql = "SELECT id FROM changes WHERE state='open' ORDER BY created, id";
-            let open = column::<String>(db, sql, [])?;
-            open.into_iter().map(Value::String).collect()
+    store.read_snapshot(|db| {
+        let main = meta_get(db, "last_main")?;
+        let ids = match &ask.ids {
+            Some(ids) => ids.clone(),
+            None => {
+                let sql = "SELECT id FROM changes WHERE state='open' ORDER BY created, id";
+                let open = column::<String>(db, sql, [])?;
+                open.into_iter().map(Value::String).collect()
+            }
+        };
+        let mut items = Vec::with_capacity(ids.len());
+        for id in &ids {
+            items.push(item(db, id, ask.conflicts, ask.queue)?);
         }
-    };
-    let mut items = Vec::with_capacity(ids.len());
-    for id in &ids {
-        items.push(item(db, id, ask.conflicts, ask.queue)?);
-    }
-    if let Some(tx) = tx {
-        tx.commit()?;
-    }
-    Ok(json!({"changes": items, "main": main}))
+        Ok(json!({"changes": items, "main": main}))
+    })
 }
 
 /// One item of `latest`, for the id asked.
@@ -97,23 +90,31 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
     };
     let change = match found {
         Ok(change) => change,
-        Err(e) => return Ok(json!({"id": id, "ok": false, "error": e.code, "message": e.message})),
+        Err(e) => {
+            let mut out = json!({"id": id, "ok": false, "error": e.code, "message": e.message});
+            if !e.data.is_null() {
+                out["data"] = e.data;
+            }
+            return Ok(out);
+        }
     };
-    let sql = "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
-                      o.machine, o.path, o.git_dir, o.dir_id,
-                      (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
-                      v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
-                      v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
-                      EXISTS(SELECT 1 FROM landings l
-                             WHERE l.change_id=c.id AND l.version=v.commit_sha
-                               AND NOT EXISTS(SELECT 1 FROM reverted r
-                                              WHERE r.landing=l.main_commit)),
-                      (SELECT base FROM versions WHERE change_id=c.id ORDER BY seq LIMIT 1)
-               FROM changes c
-               LEFT JOIN origins o ON o.change_id=c.id
-               LEFT JOIN versions v ON v.change_id=c.id
-                 AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-               WHERE c.id=?1";
+    let sql = concat!(
+        "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
+                o.machine, o.path, o.git_dir, o.dir_id,
+                (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
+                v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
+                v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
+                EXISTS(SELECT 1 FROM landings l
+                       WHERE l.change_id=c.id AND l.version=v.commit_sha AND ",
+        crate::store::live_landing!(),
+        "),
+                (SELECT base FROM versions WHERE change_id=c.id ORDER BY seq LIMIT 1)
+         FROM changes c
+         LEFT JOIN origins o ON o.change_id=c.id
+         LEFT JOIN versions v ON v.change_id=c.id
+           AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
+         WHERE c.id=?1"
+    );
     let row = db
         .prepare_cached(sql)?
         .query_row([&change], |r| {

@@ -51,10 +51,10 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
         }
         "status" => {
             store.reconcile()?;
-            let change = a.need("change")?;
+            let change = publish::resolve(&store.db, a.need("change")?)?;
             match req.get("events") {
-                None | Some(Value::Null) => publish::status(store, change),
-                Some(ask) => status_with_events(store, change, ask, a.flag("on_disk")),
+                None | Some(Value::Null) => publish::status(store, &change),
+                Some(ask) => status_with_events(store, &change, ask, a.flag("on_disk")),
             }
         }
         "changes" => {
@@ -70,11 +70,15 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             publish::latest(store, &publish::LatestAsk::of(req)?)
         }
         "events" => {
+            let change = a
+                .text("change")
+                .map(|c| publish::resolve(&store.db, c))
+                .transpose()?;
             let only = kinds(req, "kinds")?;
             let skip = kinds(req, "exclude")?;
             let only: Vec<&str> = only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-            events::events(store, &events_ask(req, a.text("change"), &only, &skip))
+            events::events(store, &events_ask(req, change.as_deref(), &only, &skip))
         }
         "queue" => {
             let prefix = match req.get("request_prefix") {
@@ -118,23 +122,23 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
         )?))),
         "close" => {
             store.reconcile_for_write()?;
-            let change = a.need("change")?;
+            let change = publish::resolve(&store.db, a.need("change")?)?;
             // Its requests are canceled the one way requests are: the plugin
             // that holds one is asked first (`queue/cancel.rs`). One that
             // closes only when nothing is in line cancels nothing.
             if !a.flag("unless_queued") {
-                queue::ask_holders(store, &queue::unstarted_of(&store.db, change)?)?;
+                queue::ask_cancel_holders(store, &queue::unstarted_of(&store.db, &change)?)?;
             }
-            close(store, req, change)
+            close(store, req, &change)
         }
         "enqueue" => {
-            let change = a.need("change")?.to_string();
             let version = a.need("version")?.to_string();
             let message = a.text("message").unwrap_or("").to_string();
             let files = files(req)?;
             store.reconcile_for_write()?;
+            let change = publish::resolve(&store.db, a.need("change")?)?;
             if let Some(id) = queue::replace_target(&store.db, &change, &version)? {
-                queue::ask_holders_for_replace(store, id)?;
+                queue::ask_replace_holders(store, id)?;
             }
             Ok(PreparedWrite::Enqueue {
                 change,
@@ -195,7 +199,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 None => true,
             };
             if ask {
-                queue::ask_holders(store, &[id])?;
+                queue::ask_cancel_holders(store, &[id])?;
             }
             Ok(PreparedWrite::Cancel {
                 id,
@@ -276,7 +280,7 @@ fn status_with_events(
     ask.on_disk |= top_on_disk;
     let machine = store.machine_id()?;
     let rules = store.policy()?.fingerprint.clone();
-    events::snapshot(store, |db| {
+    store.read_snapshot(|db| {
         let mut out = publish::status_in(db, change, &machine, &rules)?;
         let read = events::read_in(store, db, &ask)?;
         out["events"] = read["events"].clone();
@@ -355,8 +359,9 @@ fn publish_head(req: &Value) -> Result<Option<&str>> {
 /// Merge a work directory's current tree with main, by the same rule the queue uses.
 fn merge(store: &Store, change: Option<&str>, tree: &str, base: &str) -> Result<Value> {
     let main = store.reconcile()?;
+    let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
     let main_tree = store.git.tree_of(&main)?;
-    let base_tree = match change {
+    let base_tree = match change.as_deref() {
         // The tree is newer than every recorded version of the change.
         Some(change) => merges::effective_base(store, change, None, base)?,
         None => store.git.tree_of(base)?,

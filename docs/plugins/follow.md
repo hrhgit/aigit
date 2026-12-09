@@ -1,6 +1,6 @@
 # 替 aigit 写文件：`aigit.followCommand`
 
-主干的新内容自动并进一个工作目录时（`../core/workdir.md` 的“工作目录跟着主干”），平时是 aigit 自己写文件。有的目录 aigit 不该自己写：写时复制的目录（写进去的每个文件都会被复制到上层，见 `../plus/cow/README.md`）、文件在别的机器上或容器里的目录。给这样的目录配一个程序，写文件这一步交给它；什么时候并、能不能并，还是 aigit 判断。
+主干的新内容自动并进一个工作目录时（`../core/workdir.md` 的“工作目录跟上主干”），平时是 aigit 自己写文件。有的目录 aigit 不该自己写：写时复制的目录（写进去的每个文件都会被复制到上层，见 `../plus/cow/README.md`）、文件在别的机器上或容器里的目录。给这样的目录配一个程序，写文件这一步交给它；什么时候并、能不能并，还是 aigit 判断。
 
 ```sh
 git config extensions.worktreeConfig true            # 一个仓库开一次（git 的 worktree 配置）

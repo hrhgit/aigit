@@ -26,12 +26,14 @@ pub(crate) fn effective_base(
     let ceiling = max_seq.unwrap_or(i64::MAX);
     let landed: Option<(String, String, String, i64, Option<i64>)> = row(
         &store.db,
-        "SELECT l.main_commit, lv.tree, lv.base, l.rowid,
-                (SELECT rowid FROM landings WHERE main_commit=?3)
-         FROM landings l JOIN versions lv ON lv.commit_sha=l.version
-         WHERE l.change_id=?1 AND lv.seq<=?2
-           AND l.main_commit NOT IN (SELECT landing FROM reverted)
-         ORDER BY l.rowid DESC LIMIT 1",
+        concat!(
+            "SELECT l.main_commit, lv.tree, lv.base, l.rowid,
+                    (SELECT rowid FROM landings WHERE main_commit=?3)
+             FROM landings l JOIN versions lv ON lv.commit_sha=l.version
+             WHERE l.change_id=?1 AND lv.seq<=?2 AND ",
+            crate::store::live_landing!(),
+            " ORDER BY l.rowid DESC LIMIT 1"
+        ),
         params![change, ceiling, base],
     )?;
     let Some((main_commit, landed_tree, landed_base, row, base_row)) = landed else {

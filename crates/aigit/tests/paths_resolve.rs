@@ -5,6 +5,7 @@ mod common;
 #[cfg(unix)]
 use common::AIGIT;
 use common::Lab;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 #[cfg(unix)]

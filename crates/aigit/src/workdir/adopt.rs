@@ -1,10 +1,11 @@
 //! Recovering lost local/center version state (`recall`, `center_lost`,
 //! `newest_kept`) and adopting collaborator versions (`adopt`).
-use super::{WorkDir, ask, text};
+use super::WorkDir;
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
+use aigit_core::publish::VersionMeta;
 use aigit_core::store::Store;
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub(super) enum Adopt {
     /// Nothing to adopt.
@@ -44,14 +45,9 @@ impl WorkDir {
         self.save()
     }
 
-    /// The same for a version as the center shows it (`commit`, `tree`, `base`, `head`).
-    pub(super) fn note_shown(&mut self, v: &Value) -> Result<()> {
-        self.note_last(
-            &text(&v["commit"]),
-            &text(&v["tree"]),
-            &text(&v["base"]),
-            v["head"].as_str(),
-        )
+    /// The same for a version read directly from the center (`VersionMeta`).
+    pub(super) fn note_meta(&mut self, v: &VersionMeta) -> Result<()> {
+        self.note_last(&v.commit, &v.tree, &v.base, v.head.as_deref())
     }
 
     /// Recover `last_version` when this directory is bound to `change` without
@@ -67,44 +63,38 @@ impl WorkDir {
         let (None, Some(change)) = (&self.state.last_version, self.state.change.clone()) else {
             return Ok(());
         };
-        let shown = match ask(store, json!({"op": "show", "id": change, "on_disk": true})) {
-            Ok(shown) => shown,
-            Err(e) if e.code == "not_found" => return Ok(()),
-            Err(e) => return Err(e),
+        let Some(cv) = store.change_versions(&change)? else {
+            return Ok(());
         };
-        if shown["change"]["state"] != "open" {
+        if cv.state != "open" || cv.versions.is_empty() {
             return Ok(());
         }
-        let Some(all) = shown["all_versions"].as_array().filter(|a| !a.is_empty()) else {
-            return Ok(());
-        };
-        let matched = all
+        let matched = cv
+            .versions
             .iter()
             .rev()
-            .find(|v| v["tree"].as_str() == Some(tree) && v["base"].as_str() == Some(base))
-            .or_else(|| all.iter().rev().find(|v| v["tree"].as_str() == Some(tree)))
-            .unwrap_or(&all[0]);
-        if matched["commit"].is_string() {
-            self.note_shown(matched)?;
-        }
+            .find(|v| v.tree == tree && v.base == base)
+            .or_else(|| cv.versions.iter().rev().find(|v| v.tree == tree))
+            .unwrap_or(&cv.versions[0]);
+        self.note_meta(matched)?;
         Ok(())
     }
 
     /// When the center has lost the version noted here last, or the whole
     /// change, the versions of it that it still has (`None`: not lost).
-    pub(super) fn center_lost(&self, store: &Store, change: &str) -> Result<Option<Vec<Value>>> {
+    pub(super) fn center_lost(
+        &self,
+        store: &Store,
+        change: &str,
+    ) -> Result<Option<Vec<VersionMeta>>> {
         let Some(mine) = self.state.last_version.as_deref() else {
             return Ok(None);
         };
-        let all = match ask(store, json!({"op": "show", "id": change, "on_disk": true})) {
-            Ok(shown) => shown["all_versions"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-            Err(e) if e.code == "not_found" => vec![],
-            Err(e) => return Err(e),
-        };
-        if all.iter().any(|v| v["commit"] == mine) {
+        let all = store
+            .change_versions(change)?
+            .map(|cv| cv.versions)
+            .unwrap_or_default();
+        if all.iter().any(|v| v.commit == mine) {
             return Ok(None);
         }
         Ok(Some(all))
@@ -112,11 +102,11 @@ impl WorkDir {
 
     /// Of the versions published from here, the newest one still present in
     /// `all`, walking back along `Aigit-Previous`.
-    pub(super) fn newest_kept(&self, store: &Store, all: &[Value]) -> Option<Value> {
+    pub(super) fn newest_kept(&self, store: &Store, all: &[VersionMeta]) -> Option<VersionMeta> {
         let mut at = self.state.last_version.clone();
         for _ in 0..64 {
             let commit = at?;
-            if let Some(kept) = all.iter().find(|v| v["commit"] == commit.as_str()) {
+            if let Some(kept) = all.iter().find(|v| v.commit == commit) {
                 return Some(kept.clone());
             }
             let info = store.git.commit_info(&commit).ok()?;
@@ -148,37 +138,32 @@ impl WorkDir {
         let Some(change) = self.state.change.clone() else {
             return Ok(Adopt::No);
         };
-        let st = match ask(
-            store,
-            json!({"op": "status", "change": change, "on_disk": true}),
-        ) {
-            Ok(st) if !st["change"].is_null() => st,
-            Ok(_) => {
-                if self.state.last_version.is_some() {
-                    self.go_on_from(None)?;
-                }
-                return Ok(Adopt::No);
+        let Some(cv) = store.change_versions(&change)? else {
+            if self.state.last_version.is_some() {
+                self.go_on_from(None)?;
             }
-            Err(e) => return Err(e),
+            return Ok(Adopt::No);
         };
-        if st["change"]["state"] != "open" {
+        if cv.state != "open" {
             // Closed mid-flight: handled in the single closed handler inside `publish`.
             return Ok(Adopt::No);
         }
-        let latest = &st["version"];
-        let Some(commit) = latest["commit"].as_str() else {
+        let Some(latest) = cv.versions.last() else {
             return Ok(Adopt::No);
         };
+        let commit = latest.commit.as_str();
         if self.state.last_version.as_deref() == Some(commit) {
             return Ok(Adopt::No);
         }
-        if let Some(all) = self.center_lost(store, &change)? {
-            match self.newest_kept(store, &all) {
-                Some(kept) if kept["commit"] == commit => {
+        if let Some(mine) = self.state.last_version.as_deref()
+            && !cv.versions.iter().any(|v| v.commit == mine)
+        {
+            match self.newest_kept(store, &cv.versions) {
+                Some(kept) if kept.commit == commit => {
                     self.go_on_from(Some(commit))?;
                     return Ok(Adopt::No);
                 }
-                Some(kept) => self.note_shown(&kept)?,
+                Some(kept) => self.note_meta(&kept)?,
                 None => {
                     let e = Error::new(
                         "stale",
@@ -188,7 +173,6 @@ impl WorkDir {
                 }
             }
         }
-        let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
             return Ok(Adopt::No);
         };
@@ -197,23 +181,23 @@ impl WorkDir {
             .last_base
             .clone()
             .unwrap_or_else(|| base.to_string());
-        if !store.git.is_ancestor(&my_base, &their_base)? {
+        if !store.git.is_ancestor(&my_base, &latest.base)? {
             let e = Error::new(
                 "stale",
                 "这个改动有别人发的新版本，但它基于更旧的主干，接不上；可以用 aigit new 从现在的文件另起一个改动",
             );
             return Err(e.with(json!({"latest": commit})));
         }
-        let merged = store.merge3(&store.git.tree_of(&mine)?, tree, &their_tree)?;
+        let merged = store.merge3(&store.git.tree_of(&mine)?, tree, &latest.tree)?;
         if !merged.clean() && !markers {
             return Ok(Adopt::Conflict(merged.conflicts));
         }
         self.apply(tree, &merged.tree)?;
-        if !store.git.is_ancestor(&their_base, base)? {
-            self.merging_in(their_base, false)?;
+        if !store.git.is_ancestor(&latest.base, base)? {
+            self.merging_in(latest.base.clone(), false)?;
         }
         self.state.unresolved = merged.conflicts;
-        self.note_shown(latest)?;
+        self.note_meta(latest)?;
         Ok(Adopt::Done(merged.tree))
     }
 }

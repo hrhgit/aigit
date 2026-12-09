@@ -40,9 +40,10 @@ impl<'a> Info<'a> {
         }
     }
 
-    /// 给程序看的 JSON：`{"name","version","commit","dirty"}`。
+    /// 给程序看的 JSON：`{"ok": true, "name", "version", "commit", "dirty"}`。
     pub fn to_json(self) -> Value {
         json!({
+            "ok": true,
             "name": self.name,
             "version": self.version,
             "commit": self.commit,
@@ -111,7 +112,7 @@ mod tests {
         assert_eq!(clean.text(), "aigit-bigfile 0.2.3 (1a2b3c4d)");
         assert_eq!(
             clean.to_json(),
-            json!({"name": "aigit-bigfile", "version": "0.2.3", "commit": "1a2b3c4d", "dirty": false})
+            json!({"ok": true, "name": "aigit-bigfile", "version": "0.2.3", "commit": "1a2b3c4d", "dirty": false})
         );
 
         let dirty = Info {

@@ -23,7 +23,7 @@ pub(crate) fn dirs_text(listed: &Value) -> String {
         let (dir, branch) = (s(&row["dir"]), s(&row["branch"]));
         format!("{dir}  {branch}  {}", doing.trim_end())
     };
-    lines_or(&listed["dirs"], line, "没有用着 aigit 的工作目录")
+    lines_or(&listed["dirs"], line, "没有已接入的工作目录")
 }
 
 pub(crate) fn short(v: &Value) -> String {
@@ -71,13 +71,13 @@ pub(crate) fn entry_line(e: &Value) -> String {
     if e["state"] == "canceled" && e["reason"] == "replaced" {
         state = "被同一个改动更新的一版顶替了";
     }
-    let mut line = if e["to"].is_string() {
-        format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"]))
-    } else if e["reverts"].is_string() {
-        format!("第 {n} 号  撤回落地 {}  {state}", short(&e["reverts"]))
-    } else {
-        let (change, version) = (short(&e["change"]), short(&e["version"]));
-        format!("第 {n} 号  改动 {change}  版本 {version}  {state}")
+    let mut line = match s(&e["kind"]) {
+        "rollback" => format!("第 {n} 号  把主干退回到 {}  {state}", short(&e["to"])),
+        "revert" => format!("第 {n} 号  撤回落地 {}  {state}", short(&e["reverts"])),
+        _ => {
+            let (change, version) = (short(&e["change"]), short(&e["version"]));
+            format!("第 {n} 号  改动 {change}  版本 {version}  {state}")
+        }
     };
     let why = s(&e["detail"]["message"]);
     if !why.is_empty() {
@@ -127,11 +127,11 @@ pub(crate) fn event_line(e: &Value) -> String {
             sh("with")
         ),
         "conflict_cleared" => format!("和改动 {} 的冲突没有了", sh("with")),
-        "enqueued" if !d["to"].is_null() => format!("请求把主干退回到 {}（第 {n} 号）", sh("to")),
-        "enqueued" if !d["reverts"].is_null() => {
-            format!("请求撤回落地 {}（第 {n} 号）", sh("reverts"))
-        }
-        "enqueued" => format!("请求落地版本 {}（第 {n} 号）", sh("version")),
+        "enqueued" => match s(&d["kind"]) {
+            "rollback" => format!("请求把主干退回到 {}（第 {n} 号）", sh("to")),
+            "revert" => format!("请求撤回落地 {}（第 {n} 号）", sh("reverts")),
+            _ => format!("请求落地版本 {}（第 {n} 号）", sh("version")),
+        },
         "candidate" => format!("第 {n} 号生成了候选 {}", sh("candidate")),
         "landed" => format!("版本 {} 已落地，主干是 {}", sh("version"), sh("main")),
         "reverted" => {

@@ -122,10 +122,27 @@ pub(crate) fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> 
     Ok(db.execute(sql, [key, value])? > 0)
 }
 
+/// Single SQL predicate for an unreverted ("live") landing row aliased as `l`.
+/// Used via `concat!` across `dropped`, `merges`, `publish`, `queue`, and
+/// `store::db` so every query stays static for `prepare_cached` and shares one definition.
+macro_rules! live_landing {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM reverted r WHERE r.landing=l.main_commit)"
+    };
+}
+pub(crate) use live_landing;
+
+/// Whether `commit` is recorded as a landing on main (whether live or already reverted).
+pub(crate) fn has_landing(db: &Connection, commit: &str) -> Result<bool> {
+    Ok(one::<i64>(db, "SELECT 1 FROM landings WHERE main_commit=?1", [commit])?.is_some())
+}
+
 /// Whether `commit` is recorded as a landing on main that has not been reverted.
 pub(crate) fn is_live_landing(db: &Connection, commit: &str) -> Result<bool> {
-    let sql = "SELECT 1 FROM landings WHERE main_commit=?1
-               AND main_commit NOT IN (SELECT landing FROM reverted)";
+    let sql = concat!(
+        "SELECT 1 FROM landings l WHERE l.main_commit=?1 AND ",
+        live_landing!()
+    );
     Ok(one::<i64>(db, sql, [commit])?.is_some())
 }
 

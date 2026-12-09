@@ -5,7 +5,9 @@
 //! followups 81②; migrated from `workdir_status_consistency.rs`).
 mod common;
 
-use common::{AIGIT, Lab, landed};
+#[cfg(unix)]
+use common::AIGIT;
+use common::{Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};

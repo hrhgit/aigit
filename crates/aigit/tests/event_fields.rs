@@ -316,3 +316,115 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
     let text = lab.text(&w, &["status", "--no-plugins"]);
     assert!(!text.contains("被退回"), "{text}");
 }
+
+#[test]
+fn enqueued_events_carry_kind_for_land_revert_rollback_and_retry() {
+    let lab = quiet_lab("event-fields-enqueued-kind");
+    let before = lab.main();
+    let (_, _, e1) = queued(&lab, "w1", 2, "one");
+    let id1 = e1["entry"].as_i64().unwrap();
+    let land_ev = last_event(&lab, "enqueued");
+    assert_eq!(land_ev["data"]["entry"], id1, "{land_ev}");
+    assert_eq!(land_ev["data"]["kind"], "land", "{land_ev}");
+
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let landing1 = lab.main();
+
+    let rev = lab.quiet(&lab.repo(), &["revert", "--no-wait", &landing1])["entry"].clone();
+    let rev_id = rev["entry"].as_i64().unwrap();
+    let rev_ev = last_event(&lab, "enqueued");
+    assert_eq!(rev_ev["data"]["entry"], rev_id, "{rev_ev}");
+    assert_eq!(rev_ev["data"]["kind"], "revert", "{rev_ev}");
+    lab.ok(&lab.repo(), &["queue", "cancel", &rev_id.to_string()]);
+
+    let rb = lab.quiet(&lab.repo(), &["revert", "--no-wait", "--to", &before])["entry"].clone();
+    let rb_id = rb["entry"].as_i64().unwrap();
+    let rb_ev = last_event(&lab, "enqueued");
+    assert_eq!(rb_ev["data"]["entry"], rb_id, "{rb_ev}");
+    assert_eq!(rb_ev["data"]["kind"], "rollback", "{rb_ev}");
+    lab.ok(&lab.repo(), &["queue", "cancel", &rb_id.to_string()]);
+
+    // Waiting entry retried -> retry `enqueued` carries original entry kind.
+    lab.plugin(
+        "waiter",
+        "cat >/dev/null\necho '{\"decision\":\"pending\",\"reason\":\"wait\"}'",
+    );
+    lab.name_plugin(ASK, "waiter");
+    let (_, _, e2) = queued(&lab, "w2", 4, "two");
+    let id2 = e2["entry"].as_i64().unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    lab.ok(&lab.repo(), &["queue", "retry", &id2.to_string()]);
+    let retry_ev = last_event(&lab, "enqueued");
+    assert_eq!(retry_ev["data"]["entry"], id2, "{retry_ev}");
+    assert_eq!(retry_ev["data"]["kind"], "land", "{retry_ev}");
+    assert_eq!(retry_ev["data"]["retry"], true, "{retry_ev}");
+}
+
+#[test]
+fn stale_rejection_hidden_after_new_version_or_external_landing() {
+    let lab = quiet_lab("stale-rej-hide");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "v1");
+    lab.hook("cat >/dev/null; echo nope >&2; exit 1");
+
+    // 1. V1 is rejected -> `aigit status` shows the active rejection.
+    let enq1 = lab.quiet(&w, &["land", "--no-wait"]);
+    let id1 = enq1["entry"]["entry"].as_i64().unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id1)["state"], "rejected");
+    let has_rej = |st: &Value| {
+        st["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "rejected")
+    };
+    assert!(has_rej(&lab.quiet(&w, &["status", "--no-plugins"])));
+    assert!(lab.text(&w, &["status", "--no-plugins"]).contains("被退回"));
+
+    // 2. Publish V2 without landing -> V1's rejection is stale and MUST NOT appear in `status`.
+    lab.set_line(&w, "f.txt", 2, "v2");
+    let pub2 = lab.quiet(&w, &["publish"]);
+    let v2 = pub2["published"].as_str().unwrap().to_string();
+    let st_v2 = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert!(
+        !has_rej(&st_v2),
+        "V1 rejection must hide after publishing V2: {st_v2}"
+    );
+    let txt_v2 = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(
+        !txt_v2.contains("被退回"),
+        "text status must hide V1 rejection after V2: {txt_v2}"
+    );
+
+    // 3. Reject V2, then land V2 externally via `advance` (so `queue` last entry stays `rejected`).
+    let change = lab.change(&w);
+    let enq2 = lab.request(json!({"op": "enqueue", "change": change, "version": v2}));
+    assert_eq!(enq2.code, 0, "{}", enq2.out);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert!(has_rej(&lab.quiet(&w, &["status", "--no-plugins"])));
+
+    let main = lab.main();
+    let v2_tree = lab.git(&lab.repo(), &["rev-parse", &format!("{v2}^{{tree}}")]);
+    let msg = format!("external land\n\nAigit-Change: {change}\nAigit-Version: {v2}\n");
+    let landed_commit = lab.git(
+        &lab.repo(),
+        &["commit-tree", &v2_tree, "-p", &main, "-m", &msg],
+    );
+    let adv = lab.request(json!({
+        "op": "advance", "commit": landed_commit, "landings": true
+    }));
+    assert_eq!(adv.code, 0, "advance: {}", adv.out);
+
+    let st_landed = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert!(
+        !has_rej(&st_landed),
+        "V2 rejection must hide once V2 has landed externally: {st_landed}"
+    );
+    let txt_landed = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(
+        !txt_landed.contains("被退回"),
+        "text status must hide V2 rejection once landed: {txt_landed}"
+    );
+}

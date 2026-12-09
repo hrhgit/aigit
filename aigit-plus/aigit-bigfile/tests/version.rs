@@ -31,7 +31,12 @@ fn plugin_version_text_and_json_match_spec() {
         let obj = v.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["commit", "dirty", "name", "version"], "json={v}");
+        assert_eq!(
+            keys,
+            ["commit", "dirty", "name", "ok", "version"],
+            "json={v}"
+        );
+        assert_eq!(obj["ok"], true, "json={v}");
 
         let name = obj["name"].as_str().unwrap();
         let version = obj["version"].as_str().unwrap();

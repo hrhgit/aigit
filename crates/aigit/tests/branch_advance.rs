@@ -453,22 +453,49 @@ fn land_prints_dirty_mirror_once_and_never_mentions_unconfigured_follow_command(
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
 
+    // First landing establishes the dirty-blocked `branch_note` once the runner's
+    // async `after_batch` `mirror::align` completes (Acceptance #102: `land`
+    // intentionally returns without waiting for `mirror::align`).
     lab.set_line(&repo, "f.txt", 5, "dirty-main");
     lab.set_line(&w1, "f.txt", 5, "landed-five");
-    let land_text = lab.text(&w1, &["land"]);
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    let status_text = lab.text(&w1, &["status", "--no-plugins"]);
+    assert_eq!(
+        status_text.matches("有没提交的修改").count(),
+        1,
+        "status must print dirty mirror line once:\n{status_text}"
+    );
+    assert!(
+        !status_text.contains("aigit.followCommand"),
+        "{status_text}"
+    );
+    assert!(!status_text.contains("警报："), "{status_text}");
+    assert!(
+        !branch_note(&lab)
+            .unwrap_or_default()
+            .contains("aigit.followCommand")
+    );
+
+    // Second landing from w2 immediately prints the dirty mirror line once with
+    // `behind_count == 2` (even before the runner's async `after_batch` refreshes
+    // `branch_note.main`) and never mentions `aigit.followCommand` or `警报：`.
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    let land_text = lab.text(&w2, &["land"]);
     assert_eq!(
         land_text.matches("有没提交的修改").count(),
         1,
         "land must print dirty mirror line once:\n{land_text}"
     );
+    assert!(land_text.contains("main 落后主干 2 次落地"), "{land_text}");
     assert!(!land_text.contains("aigit.followCommand"), "{land_text}");
     assert!(!land_text.contains("警报："), "{land_text}");
-
-    // Another landing from w2 shows behind_count == 2 and still never mentions followCommand.
-    lab.set_line(&w2, "f.txt", 8, "eight");
-    let st_text = lab.text(&w2, &["land"]);
-    assert_eq!(st_text.matches("有没提交的修改").count(), 1, "{st_text}");
-    assert!(!st_text.contains("aigit.followCommand"), "{st_text}");
+    lab.settle();
+    assert!(
+        !branch_note(&lab)
+            .unwrap_or_default()
+            .contains("aigit.followCommand")
+    );
 }
 
 // L3 hot path: when `main == branch && spread_seen == main`, `mirror::align` reuses
@@ -510,4 +537,49 @@ fn align_hot_path_reads_main_ref_once_in_no_lib_mode() {
         main_ref_reads, 1,
         "hot path must not re-read refs/aigit/main"
     );
+}
+
+// Blocked dirty mirror note stays visible when main advances further before the
+// runner's async `after_batch` `mirror::align` updates `branch_note.main`.
+#[test]
+fn dirty_blocked_mirror_note_persists_while_main_advances_before_align() {
+    let lab = Lab::new("ba-blocked-persist");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+
+    lab.set_line(&repo, "f.txt", 5, "dirty-main");
+    lab.set_line(&w1, "f.txt", 5, "landed-five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+
+    // Advance `refs/aigit/main` by one more commit WITHOUT running `mirror::align`
+    // (simulating the window between a 2nd landing and the runner's `after_batch`).
+    let m1 = lab.main();
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    let pub2 = lab.ok(&w2, &["publish"]);
+    let v2 = pub2["published"].as_str().unwrap();
+    let v2_tree = lab.git(&repo, &["rev-parse", &format!("{v2}^{{tree}}")]);
+    let m2 = lab.git(&repo, &["commit-tree", &v2_tree, "-p", &m1, "-m", "m2"]);
+    lab.git(&repo, &["update-ref", MAIN, &m2]);
+
+    // Pause `mirror::align` by holding `branch.lock` while `status` inspects `mirror::state`.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lab.data().join("branch.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let st = lab.run(
+        &w2,
+        &["status", "--no-plugins"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    drop(lock);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert_eq!(st.json["mirror"]["state"], "blocked", "{}", st.out);
+    assert_eq!(st.json["mirror"]["dirty"], true, "{}", st.out);
+    assert_eq!(st.json["mirror"]["behind_count"], 2, "{}", st.out);
 }

@@ -46,7 +46,7 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 ## 改动什么时候开始和结束
 
-目录里的内容和基线不一样，第一次 `sync` 或 `publish` 时就开始一个改动，号是随机生成的。目录的内容和主干完全一样时，这个改动自动关闭（已全部落地，或者改回去了）。所有把目录带到主干的路径（`sync`、`publish`、`catch_up`、`settle_follow`、`settle_pending` 的 `merging` 收尾、`after_main_checkout_ff`）在基线移到主干**之后**都走同一条收尾（`reached_main`）：现取一次 `op:"status"`，确认目录停在主干最新提交上、没有并到一半的、文件和主干一模一样、最新一版是这个目录记的，且改动不在内核导出的排队集合（`queue::IN_LINE`：排着、正在问、正在落、hook 说还要等）里；关的原因是 `landed`（有还算数的落地）或者 `empty`，自动追平关掉时同时记 `last_landed`。撤回一次落地后改动重新打开，仍挂在原目录（`origins.attached = 1`），目录也保留本地绑定：追平撤回提交后不把它误关成 `empty`，也不清掉本地绑定，`status` 提示“改动 X 已撤回，可以接着改或者 `aigit abandon`”。只用 `publish` 和落地请求、从不运行 `sync` 的目录（`aigit-agent` 就是这样），落地后由处理队列的程序带着跟上主干时直接关掉，不会留在 `aigit ls` 里；有排队请求阻止自动关时，`sync` 与 `publish` 走同一空版本守卫，不再记和基线一样的空版本。`aigit new` 把现在的内容另算一个改动；`aigit close` 关掉改动、文件不动；改动被别处关掉后，这个目录里还剩的不同内容算一个新改动。
+目录里的内容和基线不一样，第一次 `sync` 或 `publish` 时就开始一个改动，号是随机生成的。目录的内容和主干完全一样时，这个改动自动关闭（已全部落地，或者改回去了）。所有把目录带到主干的路径（`sync`、`publish`、`catch_up`、`settle_follow`、`settle_in_progress` 的 `merging` 收尾、`after_main_checkout_ff`）在基线移到主干**之后**都走同一条收尾（`reached_main`）：现取一次 `op:"status"`，确认目录停在主干最新提交上、没有并到一半的、文件和主干一模一样、最新一版是这个目录记的，且改动不在内核导出的排队集合（`queue::IN_LINE`：排着、正在问、正在落、hook 说还要等）里；关的原因是 `landed`（有还算数的落地）或者 `empty`，自动追平关掉时同时记 `last_landed`。撤回一次落地后改动重新打开，仍挂在原目录（`origins.attached = 1`），目录也保留本地绑定：追平撤回提交后不把它误关成 `empty`，也不清掉本地绑定，`status` 提示“改动 X 已撤回，可以接着改或者 `aigit abandon`”。只用 `publish` 和落地请求、从不运行 `sync` 的目录（`aigit-agent` 就是这样），落地后由处理队列的程序带着跟上主干时直接关掉，不会留在 `aigit ls` 里；有排队请求阻止自动关时，`sync` 与 `publish` 走同一空版本守卫，不再记和基线一样的空版本。`aigit new` 把现在的内容另算一个改动；`aigit close` 关掉改动、文件不动；改动被别处关掉后，这个目录里还剩的不同内容算一个新改动。
 
 **目录没了，它的改动就结束。** 改动由发它的那一端结束：工作目录发布版本时把来源信息（`machine`、`path`、`git_dir` 和目录号 `aigit-dir-id`）随 `publish` 交给内核，由内核原子记在 `origins` 表里（只存这一份，不再另写 `meta`）。这几项是字符串，类型不对的请求报 `usage`。**哪个目录在做哪个改动只看一条记录：`origins.attached`。** 带 `dir` 的 `publish` 把它记成“这个目录在做”，改动不管为什么关掉，都在关它的同一次写里清掉；已经关掉再被撤回重开的改动不自动重绑，原目录删了也不关；尚未关闭就被撤回的改动继续挂在原目录（`origins.attached = 1`）并保留本地绑定。工作树在不在全仓走同一个判定（`worktree::locate`）：根是目录且根下 `.git` 指回对应的 git 目录才算 `Live`；未锁定的工作树目录已不存在（`NotFound`，含 `git worktree remove` 或直接删除目录）算 `Gone`，没有在路上的落地请求时直接把改动关掉（原因 `gone`）；用 `git worktree lock` 锁住或遇到 `EACCES`/`ENOTCONN` 读不了时算 `Unreachable`，不关改动、不清冲突标记，跳过并提示一句。所有对工作目录跑的 git 命令都带上它自己的 `GIT_DIR`/`GIT_WORK_TREE`（或 `--git-dir`），不沿父目录逃逸到外层仓库。每条命令开头查一次本机在做的改动（`aigit request --stream` 只在第一句之前查一次）；来自别的机器的改动由发它的那台机器结束。状态文件缺失或损坏时按同一条 `origins.attached` 找回改动；旧中心里早期 `meta["dir:*"]` 按中心在 `meta["dir_meta_migrated"]` 记一次并迁进 `origins`（命令行过渡代码集中在 `crates/aigit/src/compat.rs`，内核在 `crates/aigit-core/src/store/compat.rs`，下次提高 `FORMAT` 时删除）。
 
@@ -77,13 +77,13 @@ HEAD 怎么动：
 
 对齐 git 的索引会清掉暂存状态（`git add` 过但没提交的文件变回未暂存），文件内容不受影响。
 
-## 工作目录跟着主干
+## 工作目录跟上主干
 
 别处落地之后，主干的新内容自动并进各个工作目录，条件是那个目录这时没有命令在用。做的事和在那个目录里运行 `sync` 时的并入是同一套（上一小节的四步），只是不用有人去运行。
 
 **谁做，什么时候。** 没有常驻服务，做这件事的还是处理队列的那个程序：它把队列处理完、放开队列的锁之后，把各个工作目录走一遍。一口气落地很多个，只走一遍；等落地结果的命令不等它。要不要铺主干只记一个值 `spread_seen`（最近一次铺完的主干提交）：凡是开启了 `aigit.follow` 且当前主干与 `spread_seen` 不同（包括缺键的旧中心、落地、外部快进、主干重写），都算要铺，由命令收尾在没有处理程序活着时拉起处理程序；`aigit init` 不写 `spread_seen`，铺本身是幂等的（已在最新主干上的目录直接跳过，不做多余快照）。铺的时候在 `spread.lock` 内开始时读一次主干，铺完用比较后写入（CAS）把 `spread_seen` 写成开始时读到的那个提交；铺的过程中主干又前进了，算出来仍然要铺，处理程序会接着再来一轮。主干被重写导致某个目录的基线不再是新主干的祖先（如携带已退回落地或旧主干提交）时，铺主干不对它自动合并出双亲提交，留给已有的“主干退回”（`landings_dropped` / `carried`）路径处理。
 
-**哪些目录。** 用过 aigit 的工作目录：`connect` 建的，或者在里面运行过 `sync`、`land`、发过版本的（它的 git 目录里有 `aigit-work.json`）。只在里面看过 `status` 的不算。没用过 aigit 的普通 worktree，aigit 不碰。
+**哪些目录。** 已接入的工作目录（`enlist`）：`connect` 建的，或者在里面运行过 `sync`、`land`、发过版本的（它的 git 目录里有 `aigit-work.json`）。只在里面看过 `status` 的不算。没接入的普通 worktree，aigit 不碰。
 
 **什么叫没有命令在用。** 下面几条都不成立：
 

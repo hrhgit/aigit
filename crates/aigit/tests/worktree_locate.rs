@@ -6,9 +6,12 @@
 mod common;
 
 use common::{Lab, landed};
+#[cfg(unix)]
 use serde_json::json;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 // W02 #1: relative `<gitdir>/gitdir` (git 2.48+ `worktree.useRelativePaths`) and
 // bare-repo center `git_dir == "."` both resolve cleanly across `dirs`, `show`,

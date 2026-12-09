@@ -401,7 +401,7 @@ fn the_file_in_hooks_is_told_too_and_everyone_is_listed() {
     assert!(text.contains("有事件时告诉 hooks/on-event"), "{text}");
 }
 
-// 75. aigit dirs 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动。
+// 75. aigit dirs 列出这个仓库里已接入的工作目录，和各自正在做的改动。
 #[test]
 fn the_work_directories_are_listed_with_what_is_done_in_them() {
     let lab = Lab::new("dirs");

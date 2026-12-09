@@ -40,7 +40,7 @@ fn init_repo(dir: &Path, extra_init: &[&str]) {
 }
 
 #[test]
-fn is_ok_response_and_checked_follow_single_rule_with_compat() {
+fn is_ok_response_and_checked_follow_single_rule() {
     assert!(is_ok_response(&json!({"ok": true, "main": "m"})));
     assert!(!is_ok_response(&json!({"ok": false, "error": "usage"})));
     assert!(!is_ok_response(&json!({"ok": "true"})));
@@ -48,14 +48,14 @@ fn is_ok_response_and_checked_follow_single_rule_with_compat() {
         &json!({"error": "usage", "message": "bad"})
     ));
     assert!(!is_ok_response(&serde_json::Value::Null));
-    // 单点兼容分支：类似 `aigit --version --json` 缺 `ok` 且无 `error` 的对象。
-    assert!(is_ok_response(
+    // Missing `ok: true` is no longer accepted (all `--version --json` now emit `ok: true`).
+    assert!(!is_ok_response(
         &json!({"name": "aigit", "version": "0.1.0"})
     ));
 
     let ok = checked(json!({"ok": true, "main": "m"}), "x", b"").unwrap();
     assert_eq!(ok["main"], "m");
-    assert!(checked(json!({"events": []}), "x", b"").is_ok());
+    assert!(checked(json!({"events": []}), "x", b"").is_err());
 
     let e = checked(
         json!({"ok": false, "error": "not_found", "message": "没有排队记录 9"}),

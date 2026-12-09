@@ -37,23 +37,86 @@ pub struct TestsNote {
     pub culprits: Vec<String>,
 }
 
-/// 按 `git notes append` 的空行分段，每段第一行冒号（`:` 或 `：`）前为来源；
-/// 同来源只留最后一段，按最后一次出现的先后排列（与 `crates/aigit/src/notes.rs::latest` 一致）。
+/// 识别整行开头的 `来源: `（或全角 `来源：`）前缀；缩进、列表项、URL、文件路径与正文冒号都不算新来源。
+fn source_header(line: &str) -> Option<&str> {
+    let mut chars = line.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_alphanumeric() {
+        return None;
+    }
+    for (idx, ch) in chars {
+        if ch == ':' {
+            let rest = &line[idx + 1..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return Some(&line[..idx]);
+            }
+            return None;
+        }
+        if ch == '：' {
+            return Some(&line[..idx]);
+        }
+        if !(ch.is_alphanumeric() || matches!(ch, '-' | '_')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn flush_block<'a>(
+    note: &'a str,
+    blk: (usize, usize, &'a str),
+    cur: &mut Option<(&'a str, usize, usize)>,
+    out: &mut Vec<Paragraph<'a>>,
+) {
+    let (b_start, b_end, first_line) = blk;
+    if let Some(src) = source_header(first_line) {
+        if let Some((prev_src, p_start, p_end)) = cur.replace((src, b_start, b_end)) {
+            out.retain(|p| p.source != prev_src);
+            out.push(Paragraph {
+                source: prev_src,
+                text: note[p_start..p_end].trim_end(),
+            });
+        }
+    } else if let Some((_, _, p_end)) = cur {
+        *p_end = b_end;
+    } else {
+        *cur = Some(("", b_start, b_end));
+    }
+}
+
+/// 按 `git notes append` 的空行分段，每段整行开头的 `来源: `（或 `来源：`）为新来源；
+/// 段内有空行时，没有来源前缀的后续段落归到前一个来源；同来源只留最后一段，
+/// 按最后一次出现的先后排列（与 `crates/aigit/src/notes.rs` 一致）。
 pub fn latest_paragraphs(note: &str) -> Vec<Paragraph<'_>> {
     let mut said: Vec<Paragraph<'_>> = Vec::new();
-    for raw in note.split("\n\n") {
-        let text = raw.trim();
-        if text.is_empty() {
-            continue;
+    let mut current: Option<(&str, usize, usize)> = None;
+    let mut block: Option<(usize, usize, &str)> = None;
+
+    let mut offset = 0;
+    for raw in note.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw.len();
+        let content = raw.trim_end_matches(['\r', '\n']);
+        let content_end = line_start + content.len();
+        if content.trim().is_empty() {
+            if let Some(blk) = block.take() {
+                flush_block(note, blk, &mut current, &mut said);
+            }
+        } else if let Some((_, b_end, _)) = &mut block {
+            *b_end = content_end;
+        } else {
+            block = Some((line_start, content_end, content));
         }
-        let first = text.lines().next().unwrap_or("");
-        let source = first
-            .split_once(':')
-            .or_else(|| first.split_once('：'))
-            .map(|(who, _)| who.trim())
-            .unwrap_or("");
-        said.retain(|p| p.source != source);
-        said.push(Paragraph { source, text });
+    }
+    if let Some(blk) = block.take() {
+        flush_block(note, blk, &mut current, &mut said);
+    }
+    if let Some((src, start, end)) = current {
+        said.retain(|p| p.source != src);
+        said.push(Paragraph {
+            source: src,
+            text: note[start..end].trim_end(),
+        });
     }
     said
 }
@@ -289,5 +352,36 @@ mod tests {
         assert!(same_tests_result(Some(existing), "tests: pass (b)"));
         assert!(!same_tests_result(Some(existing), "tests: fail\n- a：失败"));
         assert!(!same_tests_result(None, "tests: pass"));
+    }
+
+    #[test]
+    fn blank_lines_and_body_colons_attach_to_previous_source() {
+        let c1 = "0123456789abcdef0123456789abcdef01234567";
+        let note = format!(
+            "plain\n\ntests: fail\n- all：失败\n\nsee detail: foo\n  indented: bar\nhttps://example.com\nculprit: {c1}\n\nlint: ok\n"
+        );
+        let got = latest_paragraphs(&note);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(
+            got[0],
+            Paragraph {
+                source: "",
+                text: "plain"
+            }
+        );
+        assert_eq!(got[1].source, "tests");
+        assert!(got[1].text.contains("see detail: foo"), "{got:?}");
+        assert!(got[1].text.contains(&format!("culprit: {c1}")), "{got:?}");
+        assert_eq!(
+            got[2],
+            Paragraph {
+                source: "lint",
+                text: "lint: ok"
+            }
+        );
+
+        let parsed = parse_tests_note(&note).unwrap();
+        assert_eq!(parsed.outcome, TestsOutcome::Fail);
+        assert_eq!(parsed.culprits, vec![c1.to_string()]);
     }
 }

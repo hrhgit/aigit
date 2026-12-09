@@ -1,8 +1,7 @@
-//! Kernel event stream reads (`last_event`, `events`), and the one read
-//! snapshot a reader's answer is taken in (`snapshot`).
+//! Kernel event stream reads (`last_event`, `events`).
 use crate::error::Result;
 use crate::store::{Store, parsed, rows, test_pause};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 type EventRow = (i64, i64, String, Option<String>, String);
@@ -153,23 +152,6 @@ fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
     list
 }
 
-/// One read: all of `f` sees the database as it was at one moment (one WAL
-/// snapshot), whatever others write meanwhile. Inside a write it is that
-/// write's view already.
-pub(crate) fn snapshot<T>(store: &Store, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = store
-        .db
-        .is_autocommit()
-        .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
-        .transpose()?;
-    let db: &Connection = tx.as_deref().unwrap_or(&store.db);
-    let value = f(db)?;
-    if let Some(tx) = tx {
-        tx.commit()?;
-    }
-    Ok(value)
-}
-
 /// What a read of events asks for. With `change`: that change's events plus
 /// the ones that concern everybody (main advancing). `kinds`: event kinds to
 /// keep or omit in SQL before `limit`. `on_disk`: only those already on the
@@ -226,7 +208,7 @@ pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<V
 /// Whoever hands returned sequence numbers out ensures they are durable
 /// (`request::handle` for JSON requests, `Store::durable_to` for direct callers).
 pub fn events(store: &Store, ask: &Ask<'_>) -> Result<Value> {
-    snapshot(store, |db| read_in(store, db, ask))
+    store.read_snapshot(|db| read_in(store, db, ask))
 }
 
 /// Scan up to `limit` events after `since` matching `only` in one WAL snapshot.
@@ -242,7 +224,7 @@ pub fn scan_kinds(
     only: &[&str],
 ) -> Result<(Vec<Value>, i64)> {
     let capped = limit.clamp(1, 100_000);
-    snapshot(store, |db| {
+    store.read_snapshot(|db| {
         let kinds = Kinds { only, skip: &[] };
         let found = query_events(db, since, None, None, capped, kinds)?;
         let scanned_to = if (found.len() as i64) < capped {

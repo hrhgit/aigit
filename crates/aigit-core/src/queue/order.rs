@@ -37,10 +37,12 @@ pub(crate) fn newer_than(
     if let Some((by, version)) = row::<(i64, String)>(db, &sql, params![change, but, seq])? {
         return Ok(Some(json!({"by": by, "version": version})));
     }
-    let sql =
+    let sql = concat!(
         "SELECT l.main_commit, l.version FROM landings l JOIN versions v ON v.commit_sha=l.version
-               WHERE l.change_id=?1 AND v.seq>?2
-               AND l.main_commit NOT IN (SELECT landing FROM reverted) ORDER BY v.seq DESC LIMIT 1";
+         WHERE l.change_id=?1 AND v.seq>?2 AND ",
+        crate::store::live_landing!(),
+        " ORDER BY v.seq DESC LIMIT 1"
+    );
     let landed = row::<(String, String)>(db, sql, params![change, seq])?;
     Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
 }

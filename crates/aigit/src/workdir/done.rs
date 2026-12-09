@@ -36,7 +36,11 @@ fn end_if_done(
     if tree != store.git.tree_of(main)? {
         return Ok(None);
     }
-    let st = ask(store, json!({"op": "status", "change": change}))?;
+    let st = match ask(store, json!({"op": "status", "change": change})) {
+        Ok(st) => st,
+        Err(e) if e.code == "not_found" => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if st["change"]["state"] != "open" {
         // Binding alignment lives in `WorkDir::load` and `WorkDir::publish`.
         return Ok(None);

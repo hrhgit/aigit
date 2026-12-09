@@ -12,7 +12,7 @@ use std::path::Path;
 const JOURNAL: &str = "mainhook.json";
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct PendingMove {
+pub(crate) struct JournalMove {
     pub branch: String,
     pub from: String,
     pub to: String,
@@ -33,7 +33,7 @@ fn write_synced(tmp: &Path, path: &Path, body: &[u8]) -> std::io::Result<()> {
 }
 
 /// Persist `mainhook.json` durably (fsync before rename) before moving the branch.
-pub(crate) fn save(store: &Store, move_: &PendingMove) -> Result<()> {
+pub(crate) fn save(store: &Store, move_: &JournalMove) -> Result<()> {
     let path = store.dir.join(JOURNAL);
     let tmp = store.dir.join(format!("{JOURNAL}.tmp"));
     let body = serde_json::to_vec(move_)?;
@@ -55,16 +55,16 @@ fn nul_paths(raw: &str) -> impl Iterator<Item = &str> {
 /// Verify that `wt` is still checked out on `pending.branch` at `pending.from`
 /// AND that every path changed between `pending.from` and `pending.to` matches
 /// `pending.to` in both index and working tree (preserving unrelated dirty files).
-fn worktree_matches_target(store: &Store, wt: &Worktree, pending: &PendingMove) -> Result<bool> {
+fn worktree_matches_target(store: &Store, wt: &Worktree, entry: &JournalMove) -> Result<bool> {
     let wt_git = store.git.for_worktree(&wt.root, &wt.gitdir);
     let Ok((head, branch)) = wt_git.head_position(&wt.gitdir) else {
         return Ok(false);
     };
-    if head != pending.from || branch.as_deref() != Some(pending.branch.as_str()) {
+    if head != entry.from || branch.as_deref() != Some(entry.branch.as_str()) {
         return Ok(false);
     }
-    let from_tree = store.git.tree_of(&pending.from)?;
-    let to_tree = store.git.tree_of(&pending.to)?;
+    let from_tree = store.git.tree_of(&entry.from)?;
+    let to_tree = store.git.tree_of(&entry.to)?;
     let changed: HashSet<String> = store
         .changed_paths(&from_tree, &to_tree)?
         .into_iter()
@@ -104,19 +104,19 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let Ok(pending) = serde_json::from_str::<PendingMove>(&text) else {
+    let Ok(entry) = serde_json::from_str::<JournalMove>(&text) else {
         clear(store);
         return Ok(());
     };
-    if store.git.ref_commit(&pending.branch)?.as_deref() != Some(pending.from.as_str()) {
+    if store.git.ref_commit(&entry.branch)?.as_deref() != Some(entry.from.as_str()) {
         clear(store);
         return Ok(());
     }
-    match worktree::checked_out(store, &pending.branch)? {
+    match worktree::checked_out(store, &entry.branch)? {
         CheckedOut::Unreachable { why } => {
             return Err(Error::new(
                 "git",
-                format!("恢复主干分支 {} 失败：{why}", pending.branch),
+                format!("恢复主干分支 {} 失败：{why}", entry.branch),
             ));
         }
         CheckedOut::Nowhere => {
@@ -128,7 +128,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
             return Ok(());
         }
         CheckedOut::Live(wt) => {
-            if !worktree_matches_target(store, &wt, &pending)? {
+            if !worktree_matches_target(store, &wt, &entry)? {
                 eprintln!(
                     "aigit: 工作目录 {} 的内容和上次未完成的提交重放对不上，不再移动分支 {}，已清理恢复日志",
                     wt.root.display(),
@@ -142,9 +142,9 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
     match advance(
         store,
         Advance {
-            branch: &pending.branch,
-            from: &pending.from,
-            to: &pending.to,
+            branch: &entry.branch,
+            from: &entry.from,
+            to: &entry.to,
             checkout: None,
             who: Who::User,
             message: "aigit: main-hook",
@@ -159,7 +159,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
         AdvanceOutcome::Busy { detail } | AdvanceOutcome::Blocked { why: detail, .. } => {
             Err(Error::new(
                 "git",
-                format!("恢复主干分支 {} 失败：{detail}", pending.branch),
+                format!("恢复主干分支 {} 失败：{detail}", entry.branch),
             ))
         }
     }

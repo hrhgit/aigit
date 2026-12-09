@@ -18,17 +18,8 @@ use std::process::Output;
 pub const LATEST_BATCH_SIZE: usize = 200;
 
 /// 中心 / CLI JSON 回答是否表示成功：唯一判法是 `ok == true`。
-///
-/// 兼容过渡：内核极少数 JSON 输出（如 `aigit --version --json`）尚未带 `ok` 字段，
-/// 这里在一处把“JSON 对象、缺 `ok` 且未带 `error`”暂按成功放行。
-/// 删除条件：内核补齐全部 `--json` 输出的 `ok: true`，且不再兼容缺 `ok` 字段的旧版
-/// `aigit` 后，删除 `None` 分支，只认 `Some(Value::Bool(true))`。
 pub fn is_ok_response(said: &Value) -> bool {
-    match said.get("ok") {
-        Some(Value::Bool(ok)) => *ok,
-        None => said.is_object() && said.get("error").is_none(),
-        Some(_) => false,
-    }
+    matches!(said.get("ok"), Some(Value::Bool(true)))
 }
 
 /// 原样取出中心回答里的错误码；缺失或为空时兜底成 `"aigit"`。

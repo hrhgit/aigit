@@ -5,7 +5,7 @@ use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
 use crate::workdir::{ask, not_landed, rejection};
 use aigit_core::Store;
-use aigit_core::error::{Result, err};
+use aigit_core::error::{Error, Result, err};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -38,24 +38,36 @@ pub fn run(
             };
             said(json!({"op": "revert", "to": target}))?
         }
-        // A landing commit, or else a change (its id or the start of it).
+        // A landing commit, or else a change (its id or a unique prefix).
+        // Resolved once: if `what` matches both a landing commit and a change
+        // prefix, refuse as ambiguous (`usage`) and ask for the full id.
         (Some(what), None) => {
-            if let Some(l) = git.rev(what)? {
-                match said(json!({"op": "revert", "landing": l})) {
-                    Ok(answer) => answer,
-                    Err(e) if e.code == "not_found" => {
-                        match ask(store, json!({"op": "show", "id": what})) {
-                            Ok(shown) => {
-                                said(json!({"op": "revert", "change": shown["change"]["id"]}))?
-                            }
-                            Err(_) => return Err(e),
-                        }
-                    }
-                    Err(e) => return Err(e),
+            store.reconcile_for_write()?;
+            let rev = git.rev(what)?;
+            let landing = match rev.as_deref() {
+                Some(sha) if store.has_landing(sha)? => Some(sha.to_string()),
+                _ => None,
+            };
+            let change = store.resolve_change(what);
+            match (landing, change) {
+                (Some(l), Ok(c)) => {
+                    let short_l: String = l.chars().take(8).collect();
+                    let text =
+                        format!("{what} 既对应落地提交 {short_l}，又对应改动 {c}，请写完整编号");
+                    return Err(Error::new("usage", text).with(json!({"landing": l, "change": c})));
                 }
-            } else {
-                let shown = ask(store, json!({"op": "show", "id": what}))?;
-                said(json!({"op": "revert", "change": shown["change"]["id"]}))?
+                (Some(l), Err(e)) if e.code == "usage" => {
+                    let short_l: String = l.chars().take(8).collect();
+                    let text =
+                        format!("{what} 既对应落地提交 {short_l}，又对应多个改动，请写完整编号");
+                    return Err(Error::new("usage", text)
+                        .with(json!({"landing": l, "candidates": e.data["candidates"]})));
+                }
+                (Some(l), Err(_)) => said(json!({"op": "revert", "landing": l}))?,
+                (None, Ok(c)) => said(json!({"op": "revert", "change": c}))?,
+                (None, Err(e)) if e.code == "usage" => return Err(e),
+                (None, Err(_)) if rev.is_some() => return err("not_found", "主干上没有这次落地"),
+                (None, Err(e)) => return Err(e),
             }
         }
         _ => {
@@ -82,10 +94,9 @@ pub fn run(
 
 pub fn text(v: &Value) -> String {
     let e = &v["entry"];
-    let what = if e["to"].is_string() {
-        format!("把主干退回到 {} 的内容", short(&e["to"]))
-    } else {
-        format!("撤回落地 {}", short(&e["reverts"]))
+    let what = match s(&e["kind"]) {
+        "rollback" => format!("把主干退回到 {} 的内容", short(&e["to"])),
+        _ => format!("撤回落地 {}", short(&e["reverts"])),
     };
     match s(&e["state"]) {
         "landed" => format!("已{what}，主干现在是 {}。", short(&v["main"])),

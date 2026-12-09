@@ -59,19 +59,83 @@ pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
     Ok(json!({"commit": commit, "behind": behind, "text": text, "latest": per_source}))
 }
 
-fn latest_pairs(note: &str) -> Vec<(String, String)> {
-    let mut said: Vec<(String, String)> = vec![];
-    for paragraph in note.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
-        let first = paragraph.lines().next().unwrap_or("");
-        let source = first
-            .split_once(':')
-            .or_else(|| first.split_once('：'))
-            .map(|(who, _)| who.trim().to_string())
-            .unwrap_or_default();
-        said.retain(|(who, _)| *who != source);
-        said.push((source, paragraph.to_string()));
+/// Recognize a `来源: ` (or full-width `来源：`) prefix at column 0 of `line`.
+/// Indented lines, bullets, URLs (`https://...`), file locations (`a.rs:42:`),
+/// and colons in body prose return `None` so they do not start a new source.
+fn source_header(line: &str) -> Option<&str> {
+    let mut chars = line.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_alphanumeric() {
+        return None;
     }
-    said
+    for (idx, ch) in chars {
+        if ch == ':' {
+            let rest = &line[idx + 1..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return Some(&line[..idx]);
+            }
+            return None;
+        }
+        if ch == '：' {
+            return Some(&line[..idx]);
+        }
+        if !(ch.is_alphanumeric() || matches!(ch, '-' | '_')) {
+            return None;
+        }
+    }
+    None
+}
+
+fn flush_block<'a>(
+    note: &'a str,
+    blk: (usize, usize, &'a str),
+    cur: &mut Option<(&'a str, usize, usize)>,
+    out: &mut Vec<(&'a str, &'a str)>,
+) {
+    let (b_start, b_end, first_line) = blk;
+    if let Some(src) = source_header(first_line) {
+        if let Some((prev_src, p_start, p_end)) = cur.replace((src, b_start, b_end)) {
+            out.retain(|(who, _)| *who != prev_src);
+            out.push((prev_src, note[p_start..p_end].trim_end()));
+        }
+    } else if let Some((_, _, p_end)) = cur {
+        *p_end = b_end;
+    } else {
+        *cur = Some(("", b_start, b_end));
+    }
+}
+
+fn latest_pairs(note: &str) -> Vec<(String, String)> {
+    let mut said: Vec<(&str, &str)> = vec![];
+    let mut current: Option<(&str, usize, usize)> = None;
+    let mut block: Option<(usize, usize, &str)> = None;
+
+    let mut offset = 0;
+    for raw in note.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw.len();
+        let content = raw.trim_end_matches(['\r', '\n']);
+        let content_end = line_start + content.len();
+        if content.trim().is_empty() {
+            if let Some(blk) = block.take() {
+                flush_block(note, blk, &mut current, &mut said);
+            }
+        } else if let Some((_, b_end, _)) = &mut block {
+            *b_end = content_end;
+        } else {
+            block = Some((line_start, content_end, content));
+        }
+    }
+    if let Some(blk) = block.take() {
+        flush_block(note, blk, &mut current, &mut said);
+    }
+    if let Some((src, start, end)) = current {
+        said.retain(|(who, _)| *who != src);
+        said.push((src, note[start..end].trim_end()));
+    }
+    said.into_iter()
+        .map(|(src, text)| (src.to_string(), text.to_string()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -94,5 +158,37 @@ mod tests {
         assert_eq!(got[0]["source"], "lint");
         assert_eq!(got[1]["text"], "tests: pass");
         assert_eq!(latest("hello")[0]["source"], "");
+    }
+
+    #[test]
+    fn blank_lines_and_body_colons_stay_with_previous_source() {
+        let note = concat!(
+            "plain note\n\n",
+            "tests: fail\n- unit failed\n\n",
+            "more details with colon: not a source\n",
+            "  indented: not a source\n",
+            "- bullet: not a source\n",
+            "https://example.com/run/1\n",
+            "src/lib.rs:42: compiler error\n\n",
+            "lint: ok\n",
+        );
+        let got = latest(note);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0]["source"], "");
+        assert_eq!(got[0]["text"], "plain note");
+        assert_eq!(got[1]["source"], "tests");
+        assert!(
+            got[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("more details with colon: not a source")
+                && got[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://example.com/run/1"),
+            "{got:?}"
+        );
+        assert_eq!(got[2]["source"], "lint");
+        assert_eq!(got[2]["text"], "lint: ok");
     }
 }

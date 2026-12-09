@@ -40,7 +40,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 所有移动 `refs/heads/<main>` 的路径（`align`、工作目录 `finalize`/`abandon`、`post-commit` 与崩溃恢复）都走统一入口 `mirror::branch::advance`，在 `branch.lock` 内按期望旧值一次完成，返回值（`Advanced`/`AlreadyThere`/`Moved`/`Blocked`/`Busy`）在锁内定好，调用方不在锁外重读猜测：
 
 - **没有目录检出 `main`**：只移动分支引用（`git update-ref --no-deref -m "aigit: …" <分支> <新> <旧>`）。有目录正在这个分支上做 `merge`、`rebase`、`cherry-pick`、`revert`、`sequencer`、`bisect` 时不动。`update-ref` 失败后重读引用分辨 `AlreadyThere`（静默收敛）、`Raced` 和 `LockBusy`（不解析英文报错文字，非英文 locale 下同样准确）。
-- **有目录检出了 `main`**：先占那个目录的 `aigit-work.lock`，再拿 `branch.lock`，核对 `<gitdir>/HEAD` 仍指向这个分支且在旧提交，再检查被忽略文件并用 `git read-tree -m -u <旧> <新>` 更新索引与文件，随后**再核一次 `<gitdir>/HEAD`**，最后 `update-ref <分支> <新> <旧>`；第二次核对失败或 `update-ref` 竞态失败就用 `read-tree -m -u <新> <旧>` 退回文件（不再使用不带期望值的 `git merge --ff-only`）。两次核对之间若有人执行 `git switch`，剩余的竞态窗口与 git 自己的 `reset`/`merge` 相同。本地修改挡着时若是已入册主检出，放开 `branch.lock` 后走工作目录自动追平（`catch_up`），不发虚假 `branch_apart`。
+- **有目录检出了 `main`**：先占那个目录的 `aigit-work.lock`，再拿 `branch.lock`，核对 `<gitdir>/HEAD` 仍指向这个分支且在旧提交，再检查被忽略文件并用 `git read-tree -m -u <旧> <新>` 更新索引与文件，随后**再核一次 `<gitdir>/HEAD`**，最后 `update-ref <分支> <新> <旧>`；第二次核对失败或 `update-ref` 竞态失败就用 `read-tree -m -u <新> <旧>` 退回文件（不再使用不带期望值的 `git merge --ff-only`）。两次核对之间若有人执行 `git switch`，剩余的竞态窗口与 git 自己的 `reset`/`merge` 相同。本地修改挡着时若是已接入主检出，放开 `branch.lock` 后走工作目录自动跟上主干（`catch_up`），不发虚假 `branch_apart`。
 - **工作树存活统一判定（`worktree::locate`）**：根是目录且根下 `.git` 指回这个 gitdir 才算在。未锁定的 worktree 被直接删掉（`NotFound`）立即算 `Gone`（当作未检出）；`git worktree lock` 锁住或读不了（`EACCES`/`ENOTCONN`）算 `Unreachable`，跳过并提示一句，不动分支也不关改动。
 - **只往前带**：主干被人直接挪到了分支没有的位置（`git update-ref refs/aigit/main <提交>`），分支不跟着退，在 `status` 说明；要让分支过去，在检出它的目录里 `git reset --keep aigit/main`。
 - **`branch_seen` 与断电恢复**：`branch_seen:<main>` 在移动引用后用普通 SQLite 写入（不比 git 引用更“牢”）。若断电丢了分支引用导致分支落在 `branch_seen` 之后，先看该分支 reflog 的最后一条：是 aigit 写的（`-m "aigit: …"`）就重新推进，不把主干退回；不是（或关了 `core.logAllRefUpdates` 没有 reflog）才算人退回。
@@ -88,7 +88,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 开关和报告
 
-- `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟着主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
+- `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟上主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`、`reference-transaction`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
 - 对齐是每条命令开始时做的，只看不改的命令（`status`、`ls`、`show`）也做。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件。
 - 对齐这一步出了错（比如引用被别的程序锁着）：命令在标准错误里说一句，然后按主干现在的样子接着做，不因此失败。

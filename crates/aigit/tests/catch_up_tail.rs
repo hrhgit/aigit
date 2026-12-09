@@ -59,7 +59,7 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     assert_eq!(shown["change"]["close_reason"], "abandoned", "{shown}");
 }
 
-// W05 #2: recovering a pending `merging` record in `spread` (`settle_pending`) calls
+// W05 #2: recovering an in-progress `merging` record in `spread` (`settle_in_progress`) calls
 // `reached_main`, closes the landed change, and records `last_landed`.
 #[test]
 fn settle_pending_merging_recovery_calls_reached_main_and_closes_change() {
@@ -84,7 +84,7 @@ fn settle_pending_merging_recovery_calls_reached_main_and_closes_change() {
     assert_eq!(died.code, 86, "{} {}", died.out, died.err);
     assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
 
-    // Re-enable follow and run `queue run`: `spread` -> `settle_pending` finishes `merging`
+    // Re-enable follow and run `queue run`: `spread` -> `settle_in_progress` finishes `merging`
     // AND runs `reached_main`, closing `c1` as `landed` and recording `last_landed`.
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     lab.quiet(&repo, &["queue", "run"]);

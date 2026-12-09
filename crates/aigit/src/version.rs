@@ -3,7 +3,10 @@
 
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+
+/// Exit code matching git / `aigit-plugin-kit::out::BROKEN_PIPE` on stdout BrokenPipe.
+const BROKEN_PIPE: i32 = 141;
 
 const NAME: &str = env!("CARGO_PKG_NAME");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -38,6 +41,7 @@ impl<'a> Info<'a> {
 
     fn to_json(self) -> Value {
         json!({
+            "ok": true,
             "name": self.name,
             "version": self.version,
             "commit": self.commit,
@@ -78,7 +82,15 @@ pub(crate) fn handle() {
         } else {
             info.text()
         };
-        let _ = writeln!(std::io::stdout().lock(), "{line}");
+        let mut out = std::io::stdout().lock();
+        match writeln!(out, "{line}").and_then(|()| out.flush()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                drop(out);
+                std::process::exit(BROKEN_PIPE);
+            }
+            Err(e) => eprintln!("写标准输出出错：{e}"),
+        }
         std::process::exit(0);
     }
 }
@@ -104,7 +116,7 @@ mod tests {
         assert_eq!(clean.text(), "aigit 0.1.0 (abcdef12)");
         assert_eq!(
             clean.to_json(),
-            json!({"name": "aigit", "version": "0.1.0", "commit": "abcdef12", "dirty": false})
+            json!({"ok": true, "name": "aigit", "version": "0.1.0", "commit": "abcdef12", "dirty": false})
         );
 
         let dirty = Info {

@@ -50,9 +50,9 @@ fn restore_trust(
     Ok(())
 }
 
-/// Finish any pending `following` (from a killed `followCommand`) or resolved
-/// `merging` record, running `reached_main` on completion (W05 #2).
-fn settle_pending(store: &Store, wd: &mut WorkDir) -> Result<bool> {
+/// Finish any in-progress `following` (from a killed `followCommand`) or
+/// resolved `merging` record, running `reached_main` on completion (W05 #2).
+fn settle_in_progress(store: &Store, wd: &mut WorkDir) -> Result<bool> {
     let mut progressed = matches!(
         wd.settle_follow(store, Who::Follow)?,
         FollowOutcome::Brought
@@ -134,7 +134,7 @@ pub(crate) fn catch_up_outcome(
     if on_main && store.meta(&seen_key(store))?.as_deref() != Some(head.as_str()) {
         return Ok(CatchUpOutcome::Deferred);
     }
-    let progressed = settle_pending(store, wd)?;
+    let progressed = settle_in_progress(store, wd)?;
     wd.refresh_merging(store)?;
     wd.save_if_dirty()?;
     let or_brought = |other: CatchUpOutcome| {
@@ -176,10 +176,15 @@ pub(crate) fn catch_up_outcome(
     }
     // Actively worked-on landing (`WORKED_ON`, excluding `waiting` per acceptance #84).
     if let Some(change) = &wd.state.change {
-        let st = ask(store, json!({"op": "status", "change": change}))?;
-        let state = st["queue"]["state"].as_str().unwrap_or("");
-        if queue::is_worked_on(state) {
-            return Ok(or_brought(CatchUpOutcome::Deferred));
+        match ask(store, json!({"op": "status", "change": change})) {
+            Ok(st) => {
+                let state = st["queue"]["state"].as_str().unwrap_or("");
+                if queue::is_worked_on(state) {
+                    return Ok(or_brought(CatchUpOutcome::Deferred));
+                }
+            }
+            Err(e) if e.code == "not_found" => {}
+            Err(e) => return Err(e),
         }
     }
     apply_catch_up(store, wd, &base, &head, on_main, progressed)

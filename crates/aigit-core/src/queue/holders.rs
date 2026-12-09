@@ -83,17 +83,17 @@ enum AskMode {
 /// Ask every plugin holding each of `ids` whether the entry may be canceled
 /// (`stage: "cancel"`). Does not require `state == "waiting"`: an entry in the
 /// `queued`/`asking` re-ask window still asks its holders.
-pub(crate) fn ask_holders(store: &Store, ids: &[i64]) -> Result<()> {
-    ask_holders_with(store, ids, AskMode::Cancel)
+pub(crate) fn ask_cancel_holders(store: &Store, ids: &[i64]) -> Result<()> {
+    ask_cancel_holders_with(store, ids, AskMode::Cancel)
 }
 
 /// Ask every plugin holding `id` before replacing its version in place; if any
 /// refuses or says pending, refuse with error code `held`.
-pub(crate) fn ask_holders_for_replace(store: &Store, id: i64) -> Result<()> {
-    ask_holders_with(store, &[id], AskMode::Replace)
+pub(crate) fn ask_replace_holders(store: &Store, id: i64) -> Result<()> {
+    ask_cancel_holders_with(store, &[id], AskMode::Replace)
 }
 
-fn ask_holders_with(store: &Store, ids: &[i64], mode: AskMode) -> Result<()> {
+fn ask_cancel_holders_with(store: &Store, ids: &[i64], mode: AskMode) -> Result<()> {
     let mut programs = None;
     for &id in ids {
         let holders = holders_of(&store.db, id)?;

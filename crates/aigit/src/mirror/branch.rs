@@ -1,6 +1,6 @@
 //! Single entry point (`advance`) for every move of the mirrored `aigit.main` branch.
 use super::state::{Note, finish_seen, set_note};
-use crate::mainhook::journal::{self, PendingMove};
+use crate::mainhook::journal::{self, JournalMove};
 use crate::workdir::WorkDir;
 use crate::workdir::apply::IndexReset;
 use crate::workdir::worktree::{self, Location};
@@ -360,12 +360,12 @@ fn apply_worktree_tree(
         return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
     }
     if use_journal {
-        let pending = PendingMove {
+        let entry = JournalMove {
             branch: req.branch.to_string(),
             from: req.from.to_string(),
             to: req.to.to_string(),
         };
-        if let Err(e) = journal::save(store, &pending) {
+        if let Err(e) = journal::save(store, &entry) {
             let _ = wd
                 .git
                 .exec(&["read-tree", "-m", "-u", to_tree, from_tree], &[], None);

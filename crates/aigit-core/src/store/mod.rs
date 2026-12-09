@@ -13,7 +13,8 @@ pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
 pub use origins::LocalOrigin;
 
 pub(crate) use db::{
-    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
+    column, event, fnv, live_landing, mark_stale, meta_get, meta_new, meta_set, one, parsed, row,
+    rows,
 };
 pub(crate) use origins::origin_json;
 pub(crate) use reconcile::landed_candidate;
@@ -43,7 +44,7 @@ pub struct Store {
     /// (`hand_out`).
     hand_out_pending: Cell<i64>,
     /// The merge-rules fingerprint last verified against `meta.merge_rules`
-    /// (`merges.rs`). Compared against the active fingerprint so `git.rest()`
+    /// (`merges/`). Compared against the active fingerprint so `git.rest()`
     /// automatically re-checks if rules changed during a long wait.
     pub(crate) rules_checked: RefCell<Option<String>>,
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
@@ -54,7 +55,7 @@ pub struct Store {
     reconciled_main: RefCell<Option<String>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
-    /// level (`mirror.rs` there).
+    /// level (`mirror/` there).
     pub main_branch: String,
 }
 
@@ -285,9 +286,29 @@ impl Store {
         crate::overdue::has_work_now(self)
     }
 
+    /// Whether `commit` is recorded as a landing on main (live or already reverted).
+    pub fn has_landing(&self, commit: &str) -> Result<bool> {
+        db::has_landing(&self.db, commit)
+    }
+
     /// Whether `commit` is an active (unreverted) landing on main.
     pub fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)
+    }
+
+    /// Resolve a change id or unique hex prefix to its full id (`publish::resolve`).
+    pub fn resolve_change(&self, prefix: &str) -> Result<String> {
+        crate::publish::resolve(&self.db, prefix)
+    }
+
+    /// One change's state and versions in sequence order, or `None` if absent.
+    pub fn change_versions(&self, change: &str) -> Result<Option<crate::publish::ChangeVersions>> {
+        crate::publish::change_versions(self, change)
+    }
+
+    /// One change's title and latest version's `labels` JSON, or `None` if absent.
+    pub fn change_meta(&self, change: &str) -> Result<Option<(String, Value)>> {
+        crate::publish::change_meta(self, change)
     }
 
     /// Make sure the events up to `seq` survive a power cut. Commits are not
@@ -357,6 +378,23 @@ impl Store {
         });
         self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
         written
+    }
+
+    /// One read: all of `f` sees the database as it was at one moment (one WAL
+    /// snapshot), whatever others write meanwhile. Inside a write it is that
+    /// write's view already.
+    pub(crate) fn read_snapshot<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let tx = self
+            .db
+            .is_autocommit()
+            .then(|| Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred))
+            .transpose()?;
+        let db: &Connection = tx.as_deref().unwrap_or(&self.db);
+        let value = f(db)?;
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(value)
     }
 
     /// Run `f` as one write transaction. Nested writes use savepoints.

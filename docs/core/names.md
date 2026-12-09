@@ -50,6 +50,37 @@ JSON 里加一个对象 `who`（只加不改，原来的 `name` 照旧）：
 
 标签照旧是自由的 `键=值`，内核不解释。原来建议把 agent 软件名、会话号放在标签里；现在有了 `Aigit-Agent`，不再这样放。
 
+## 词表与 JSON 字段对照
+
+对外 JSON 字段保持只加不改；同一字段在不同命令里意思不同时，按下表区分：
+
+| 字段 | 出现位置 | 意思 |
+|---|---|---|
+| `main` | `aigit init --json` | `aigit.main` 分支短名（如 `"main"`） |
+| `main` | `op:"main"`、`status`、`show`、`latest`、`land`/`revert` | 主干引用 `refs/aigit/main` 的提交号（完整 SHA） |
+| `machine` | `who.machine` | 给人看的机器名（`aigit.machineName` 或主机名；UUID 在 `who.machine_id`） |
+| `machine` | 顶层 `op:"main"`、`status`、`dir.machine` | 本机中心的持久随机机器号（UUID） |
+| `dir` | `aigit init --json` | 中心数据目录路径（`<git-common-dir>/aigit`） |
+| `dir` | `aigit dirs --json`、`mirror.dir` | 工作目录的绝对路径串 |
+| `dir` | `publish`、`show`、`latest` | 来源目录对象 `{"machine","path","git_dir","id","gone"}` |
+| `branch` | `op:"main"`、`mirror.branch`、`aigit dirs --json` | 分支短名（如 `"main"`、`"aigit/w1"`） |
+| `branch` | `aigit status --json` 顶层 | 完整引用名（`refs/heads/…`）或分离头指针时为 `null` |
+| `gone` | `show`/`latest` 的 `dir.gone` | 来源目录是否已不存在、被重建或非本机（本机 `true`/`false`，远端 `null`） |
+| `who` / `with_who` | 改动、版本、落地、冲突列表项用 `who`；`conflict_found`/`conflict_cleared` 事件里己方用 `who`、对方用 `with_who` | 三段名字对象 `{"name","email","machine","machine_id","agent"}` |
+| `held` | `aigit status --json` 的 `plugins[*].held` | 插件尚未交出的提醒条目列表（与内核 `aigit hold` 目录占位、队列 `pre-land` 持单 `ask_cancel_holders` 不同） |
+
+代码和文档里一个概念只用一种叫法（保留的既有 JSON 字段在括号里标明）：
+
+| 概念 | 统一叫法 | 代码 / 配置 | 保留的 JSON 字段 |
+|---|---|---|---|
+| 把工作目录登记进中心 | 接入 | `enlist` / `is_enlisted` | — |
+| 单个目录把主干并进来 | 跟上主干 | `catch_up` | `caught_up_from`、`catch_up_error` |
+| 对所有空闲目录做一遍跟上主干 | 铺主干 | `spread` | `queue run` 的 `brought` |
+| 自动跟上主干总开关 | 自动跟上主干 | `aigit.follow`（外部程序仍叫 `aigit.followCommand`） | `mirror.follow` |
+| 让铺主干暂时跳过一个目录 | 目录占位 | `aigit hold`（`hold.rs`） | — |
+| hook 回答“还要等” | 还要等 | `Decision::Pending`（队列条目状态 `waiting`） | `pending`（`sync`/`status` 冲突文件列表） |
+| 队列请求类型 | 落地 / 撤回 / 退回 | `queue.kind`（`land` / `revert` / `rollback`） | `kind`（CLI 直接读，不按 `to`/`reverts` 猜） |
+
 ## 要测的情况
 
 验收 148–151（`acceptance.md`）。

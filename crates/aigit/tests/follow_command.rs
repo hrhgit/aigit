@@ -1,5 +1,5 @@
 //! A program from outside writes main into a directory's files
-//! (`aigit.followCommand`, docs/core/workdir.md "工作目录跟着主干";
+//! (`aigit.followCommand`, docs/core/workdir.md "工作目录跟上主干";
 //! docs/plugins/follow.md). The fake program here is a sh script that does
 //! what its mode file says.
 mod common;

@@ -6,8 +6,11 @@
 mod common;
 
 use common::Lab;
+#[cfg(unix)]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 fn tree_files(lab: &Lab, dir: &Path, commit: &str) -> Vec<String> {
     lab.git(dir, &["ls-tree", "-r", "--name-only", commit])

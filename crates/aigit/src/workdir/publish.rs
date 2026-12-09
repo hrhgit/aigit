@@ -138,17 +138,10 @@ impl WorkDir {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
             return Ok(true);
         };
-        let st = ask(
-            store,
-            json!({"op": "status", "change": change, "on_disk": true}),
-        )?;
-        if st["change"].is_null() || st["change"]["state"] != "open" {
+        let Some(cv) = store.change_versions(change)? else {
             return Ok(false);
-        }
-        if st["version"]["commit"].as_str() == Some(mine.as_str()) {
-            return Ok(true);
-        }
-        Ok(self.center_lost(store, change)?.is_none())
+        };
+        Ok(cv.state == "open" && cv.versions.iter().any(|v| v.commit == *mine))
     }
 
     /// Read the active change's current `(title, labels)` from the center
@@ -157,17 +150,10 @@ impl WorkDir {
         let Some(change) = self.state.change.as_deref() else {
             return Ok((self.state.next_title.clone(), BTreeMap::new()));
         };
-        let st = ask(
-            store,
-            json!({"op": "status", "change": change, "on_disk": true}),
-        )?;
-        if !st["change"].is_null() {
-            let title = st["change"]["title"]
-                .as_str()
-                .map(clean)
-                .filter(|t| !t.is_empty());
+        if let Some((raw_title, raw_labels)) = store.change_meta(change)? {
+            let title = Some(clean(&raw_title)).filter(|t| !t.is_empty());
             let mut labels = BTreeMap::new();
-            if let Some(map) = st["version"]["labels"].as_object() {
+            if let Some(map) = raw_labels.as_object() {
                 for (k, v) in map {
                     if let Some(val) = v.as_str() {
                         labels.insert(k.clone(), val.to_string());
@@ -225,7 +211,7 @@ impl WorkDir {
         {
             let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
             let kept = self.newest_kept(store, &all);
-            if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
+            if kept.as_ref().map(|v| v.commit.as_str()) == latest {
                 self.go_on_from(latest)?;
                 return Ok(None);
             }

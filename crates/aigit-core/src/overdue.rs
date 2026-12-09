@@ -107,12 +107,12 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
     }
     let cutoff = at - limits.reask;
     store.write(|db| {
-        let sql = "SELECT id, change_id, version FROM queue WHERE state='waiting' AND updated <= ?1
+        let sql = "SELECT id, kind, change_id, version FROM queue WHERE state='waiting' AND updated <= ?1
                    ORDER BY id";
-        let due: Vec<(i64, String, String)> = rows(db, sql, [cutoff])?;
-        for (id, change, version) in &due {
+        let due: Vec<(i64, String, String, String)> = rows(db, sql, [cutoff])?;
+        for (id, kind, change, version) in &due {
             queue::shift(db, *id, &["waiting"], queue::To::Queued)?;
-            let data = json!({"entry": id, "version": version, "retry": true, "reask": true});
+            let data = json!({"entry": id, "kind": kind, "version": version, "retry": true, "reask": true});
             // A request that puts main back is about no one change.
             let change = Some(change.as_str()).filter(|c| !c.is_empty());
             event(db, "enqueued", change, data)?;

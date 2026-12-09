@@ -170,3 +170,32 @@ fn with_notes_present_status_starts_no_git_with_library() {
         "status with notes present must start 0 git processes under gix: {started}"
     );
 }
+
+#[test]
+fn status_notes_keep_blank_line_continuations_and_ignore_body_colons() {
+    let lab = Lab::new("notes-multiline");
+    let main = land(&lab, "w1", 2, "two");
+    note(&lab, &main, "plain intro");
+    note(
+        &lab,
+        &main,
+        "tests: fail\n- unit failed\n\nsee details: https://example.com/1\n  indented: still tests",
+    );
+    note(&lab, &main, "lint: ok");
+    let w = lab.connect("w2");
+    let r = lab.ok(&w, &["status"]);
+    let latest = r["main_note"]["latest"].as_array().unwrap();
+    assert_eq!(latest.len(), 3, "{r}");
+    assert_eq!(latest[0]["source"], "");
+    assert_eq!(latest[0]["text"], "plain intro");
+    assert_eq!(latest[1]["source"], "tests");
+    assert!(
+        latest[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("see details: https://example.com/1"),
+        "{latest:?}"
+    );
+    assert_eq!(latest[2]["source"], "lint");
+    assert_eq!(latest[2]["text"], "lint: ok");
+}

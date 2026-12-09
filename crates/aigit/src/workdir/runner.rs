@@ -92,7 +92,7 @@ pub fn run_queue(
     let aligned = RefCell::new(Vec::<String>::new());
     let failed = RefCell::new(Vec::<PathBuf>::new());
     let record = |res: AlignResult| {
-        if let Some(dir) = res.brought {
+        if let Some(dir) = res.caught_up {
             let s = dir.to_string_lossy().into_owned();
             let mut list = aligned.borrow_mut();
             if !list.contains(&s) {
@@ -137,7 +137,7 @@ pub fn run_queue(
                 break;
             }
             let res = after_batch(store);
-            if let Some(dir) = res.brought {
+            if let Some(dir) = res.caught_up {
                 let s = dir.to_string_lossy().into_owned();
                 if !all.contains(&s) {
                     all.push(s);

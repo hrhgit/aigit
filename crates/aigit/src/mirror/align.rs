@@ -18,12 +18,12 @@ use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
 
-/// Result of `align`: reports any enlisted main checkout brought forward, and any
+/// Result of `align`: reports any enlisted main checkout caught up to main, and any
 /// enlisted main checkout where catch-up already failed in this pass (so `run_queue`'s
 /// `spread` does not run `followCommand` a second time).
 #[derive(Default, Debug, Clone)]
 pub struct AlignResult {
-    pub brought: Option<PathBuf>,
+    pub caught_up: Option<PathBuf>,
     pub failed: Option<PathBuf>,
 }
 
@@ -31,7 +31,11 @@ fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
     let Some(change) = wd.state.change.as_deref() else {
         return Ok(false);
     };
-    let st = ask(store, json!({"op": "status", "change": change}))?;
+    let st = match ask(store, json!({"op": "status", "change": change})) {
+        Ok(st) => st,
+        Err(e) if e.code == "not_found" => return Ok(false),
+        Err(e) => return Err(e),
+    };
     Ok(queue::is_worked_on(
         st["queue"]["state"].as_str().unwrap_or(""),
     ))
@@ -82,7 +86,7 @@ fn follow_via_catch_up(
 ) -> Result<AlignResult> {
     match catch_up_outcome(store, wd, Some(target.name), None) {
         Ok(CatchUpOutcome::Brought) => Ok(AlignResult {
-            brought: Some(root),
+            caught_up: Some(root),
             failed: None,
         }),
         Ok(CatchUpOutcome::Deferred | CatchUpOutcome::Busy) => Ok(AlignResult::default()),
@@ -95,7 +99,7 @@ fn follow_via_catch_up(
             });
             record_blocked(store, wd, target, &note_why, dirty, failed)?;
             Ok(AlignResult {
-                brought: None,
+                caught_up: None,
                 failed: failed.then_some(root),
             })
         }
@@ -111,7 +115,7 @@ fn follow_via_catch_up(
                 record_blocked(store, wd, target, &msg, false, true)?;
             }
             Ok(AlignResult {
-                brought: None,
+                caught_up: None,
                 failed: Some(root),
             })
         }
@@ -163,7 +167,7 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
                 let _ = wd.save();
             }
             Ok(AlignResult {
-                brought: Some(wt.root),
+                caught_up: Some(wt.root),
                 failed: None,
             })
         }
@@ -171,7 +175,7 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
             follow_via_catch_up(store, &mut wd, wt.root, target, Some(why))
         }
         AdvanceOutcome::Blocked { dirty: false, .. } if enlisted => Ok(AlignResult {
-            brought: None,
+            caught_up: None,
             failed: Some(wt.root),
         }),
         AdvanceOutcome::Blocked { .. }
@@ -244,7 +248,7 @@ fn align_pass(store: &Store, after_batch: bool) -> Result<(Option<String>, Align
             };
             let pass = follow_checked_out(store, wt, &target)?;
             let moved =
-                pass.brought.is_some() || branch_at(store)?.as_deref() == Some(main.as_str());
+                pass.caught_up.is_some() || branch_at(store)?.as_deref() == Some(main.as_str());
             Ok((moved.then_some(main), pass))
         }
     }
@@ -259,8 +263,8 @@ pub fn align(store: &Store, after_batch: bool) -> Result<AlignResult> {
     let max_passes = if after_batch { 4 } else { 1 };
     for _ in 0..max_passes {
         let (moved_main, pass) = align_pass(store, after_batch)?;
-        if pass.brought.is_some() {
-            result.brought = pass.brought;
+        if pass.caught_up.is_some() {
+            result.caught_up = pass.caught_up;
         }
         if pass.failed.is_some() {
             result.failed = pass.failed;

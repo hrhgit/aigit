@@ -3,7 +3,8 @@ mod latest;
 mod query;
 pub use crate::events::{Ask, Kinds, events, last_event};
 pub(crate) use latest::{LatestAsk, latest};
-pub(crate) use query::{changes, show, status, status_in};
+pub use query::{ChangeVersions, VersionMeta};
+pub(crate) use query::{change_meta, change_versions, changes, resolve, show, status, status_in};
 
 use crate::conflict;
 use crate::error::{Error, Result, err};

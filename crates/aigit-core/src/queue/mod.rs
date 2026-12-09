@@ -26,7 +26,7 @@ mod state;
 
 pub(crate) use candidate::Made;
 pub(crate) use health::infra_alarms;
-pub(crate) use holders::{ask_holders, ask_holders_for_replace, first_holder};
+pub(crate) use holders::{ask_cancel_holders, ask_replace_holders, first_holder};
 pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
     replace_target,

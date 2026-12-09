@@ -1,6 +1,6 @@
 //! What is asked of the queue: a landing, taking one back, cancelling,
 //! asking the hook again. Each is the part of a request that writes, inside
-//! its transaction (`request.rs`).
+//! its transaction (`request/`).
 use super::rollback;
 use super::{Asked, IN_LINE, Kind, To, UNSTARTED, add, entry_json, listed, order, shift};
 use crate::error::{Error, Result, err};
@@ -87,13 +87,14 @@ pub(crate) fn commit_enqueue(
             "UPDATE queue SET version=?2, message=?3, files=?4, request_id=?5 WHERE id=?1",
             params![id, version, asked.message, asked.files, asked.request_id],
         )?;
-        let data = json!({"entry": id, "version": version, "replaces": old,
+        let data = json!({"entry": id, "kind": "land", "version": version, "replaces": old,
                           "request_id": asked.request_id});
         event(db, "enqueued", Some(change), data)?;
         return Ok(*id);
     }
     let id = add(db, Kind::Land, change, version, asked)?;
-    let data = json!({"entry": id, "version": version, "request_id": asked.request_id});
+    let data = json!({"entry": id, "kind": "land", "version": version,
+                      "request_id": asked.request_id});
     event(db, "enqueued", Some(change), data)?;
     Ok(id)
 }
@@ -142,7 +143,9 @@ pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
 /// line. One that was not waiting (queued already, asked about, ended) is
 /// left as it is.
 pub(crate) fn commit_retry(db: &Connection, id: i64) -> Result<Value> {
-    let data = json!({"entry": id, "retry": true});
+    let kind: String =
+        one(db, "SELECT kind FROM queue WHERE id=?1", [id])?.unwrap_or_else(|| "land".to_string());
+    let data = json!({"entry": id, "kind": kind, "retry": true});
     let moved = shift_in(db, id, &["waiting"], To::Queued, "enqueued", data)?;
     let mut out =
         entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
@@ -168,13 +171,16 @@ pub(crate) fn prepare_revert(
     request_id: Option<&str>,
 ) -> Result<PreparedRevert> {
     store.reconcile_for_write()?;
+    let change = change
+        .map(|c| crate::publish::resolve(&store.db, c))
+        .transpose()?;
     let initiator = match who {
         Some(w) => w,
         None => names::local_who(store, &store.git)?,
     };
     Ok(PreparedRevert {
         landing: landing.map(str::to_string),
-        change: change.map(str::to_string),
+        change,
         message: message.to_string(),
         who_text: initiator.to_json().to_string(),
         request_id: request_id.map(str::to_string),
@@ -191,9 +197,12 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
         )?,
         (None, Some(change)) => row(
             db,
-            "SELECT main_commit, change_id, version FROM landings
-             WHERE change_id=?1 AND main_commit NOT IN (SELECT landing FROM reverted)
-             ORDER BY rowid DESC LIMIT 1",
+            concat!(
+                "SELECT l.main_commit, l.change_id, l.version FROM landings l ",
+                "WHERE l.change_id=?1 AND ",
+                crate::store::live_landing!(),
+                " ORDER BY l.rowid DESC LIMIT 1"
+            ),
             [change],
         )?,
         (None, None) => return err("usage", "请求要说撤回哪一次落地：landing 或 change"),
@@ -225,7 +234,7 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
         "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
         params![id, landing, p.who_text],
     )?;
-    let data = json!({"entry": id, "version": version, "reverts": landing,
+    let data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing,
                       "request_id": p.request_id});
     event(db, "enqueued", Some(&change), data)?;
     Ok(id)

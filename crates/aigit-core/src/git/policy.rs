@@ -8,8 +8,27 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The config keys read (`git config --get-regexp` form).
-const PATTERN: &str = r"^(merge|diff|filter)\.|^core\.(autocrlf|eol|ignorecase|attributesfile)$";
+/// Config sections whose every entry can change what `git merge-tree` gives.
+/// Shared with `inside/config.rs::merge_policy_config` so the library and
+/// `git config --get-regexp` paths always read the exact same keys.
+pub(crate) const POLICY_SECTIONS: &[&str] = &["merge", "diff", "filter"];
+
+/// Individual `core.*` keys (lowercase) that can change what `git merge-tree` gives.
+pub(crate) const POLICY_CORE_KEYS: &[&str] = &[
+    "core.autocrlf",
+    "core.eol",
+    "core.ignorecase",
+    "core.attributesfile",
+];
+
+fn policy_pattern() -> String {
+    let sections = POLICY_SECTIONS.join("|");
+    let core: Vec<&str> = POLICY_CORE_KEYS
+        .iter()
+        .map(|k| k.strip_prefix("core.").unwrap_or(k))
+        .collect();
+    format!(r"^({sections})\.|^core\.({})$", core.join("|"))
+}
 
 /// One reading of everything that can change a merge's result.
 #[derive(Debug)]
@@ -46,7 +65,7 @@ impl Git {
         }
         let entries = match self.inside(|lib| lib.merge_policy_config()) {
             Some(entries) => entries,
-            None if ask => self.config_regexp(PATTERN)?,
+            None if ask => self.config_regexp(&policy_pattern())?,
             None => return Ok(None),
         };
         let Some(policy) = read_policy(self, entries, ask)? else {

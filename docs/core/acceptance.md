@@ -74,7 +74,7 @@
 72. 被告诉事件的程序可以运行任何 aigit 命令：hook 里“不能等”的标记和 git 自己的环境变量不传给它；在它启动的地方，aigit 命令找得到仓库。
 73. 同一时刻只有一个程序在送：第二个立刻返回，事件不会送两遍。
 74. `hooks/on-event` 这个文件同样收到事件；`aigit plugin ls` 列出每个点上登记的程序和各自的情况。
-75. `aigit dirs` 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动。
+75. `aigit dirs` 列出这个仓库里已接入的工作目录，和各自正在做的改动。
 76. 谁都没登记时什么都不多做：不起送事件的程序，不留它的文件。
 77. `aigit <名字>` 找插件和上面两个点是同一种找法；名字不是一个普通的词就不去找。
 78. `docs/plugins/examples/aigit-tell` 这个示例插件能用：撞上时在两个目录里各留一张便条，写明和谁、在哪些文件上；便条不算进改动；撞上的地方没有了，便条拿走。
@@ -100,7 +100,7 @@
 98. 撤回请求排着时，有人用 git 把主干退回到那次落地之后、更晚的落地之前：重读主干后撤回请求还排着，照样撤。
 99. 落地前的程序被问到撤回时，知道撤回的是哪一次落地；它不放行，撤回被退回，主干不动。
 100. 处理撤回的程序死在任何一步，下一个接着做：只撤一次，只通知一次，改动重新打开。
-101. `status` 显示主干上最新的一条说明（`refs/notes/aigit` 里的 git notes），往回最多 50 个提交，说明在哪个提交、主干比它多走了几个；别的 notes 引用里的不算。没有说明时不多起 git 进程（开着 git 库）。
+101. `status` 沿主干第一父提交往回最多 50 个提交按来源各自找最新的说明（`refs/notes/aigit` 里的 git notes），每项给出 `commit` 和 `behind`（顶层是最新有说明的那条提交）；别的 notes 引用里的不算。没有说明时不多起 git 进程（开着 git 库）。
 102. 检出 `main` 分支的目录里 git 钩子跑得很慢：别的落地照样进主干，不等它；钩子跑完，分支被带到最新的主干。
 103. 一个请求在等插件放行，它的版本被别人用别的办法放进了主干（提交说明末尾写着改动和版本）：请求记成已落地，不再落一次，只报一次落地。
 104. 中心丢了工作目录记着的最新版本：同步时文件不退回去，现在的文件从中心有的那一版接着再记一次；只记版本（`publish`）也一样。
@@ -155,7 +155,7 @@
 153. 落地请求带 `files`：落地提交第一行列出这次落地让主干变了的文件，按做候选那一刻的主干算；主干上已经一样的文件不列，多了写“等 N 个文件”。不带时照旧。
 154. 只用 `publish` 和落地请求的目录：落地、目录被带着跟上主干时直接关掉改动（`landed`），后续 `publish` 不记和主干一样的版本；改回去了也关（`empty`）；落地请求还在路上（包括 hook 说还要等）时不关。
 155. `status` 的冲突里对方的名字既叫 `who`，也叫 `with_who`，两个一样；给人看的 `status` 只说现在的冲突，“新消息”里不列冲突出现和消失的事件。
-156. 主干提交上的说明是往后追加的：`status` 的 `main_note.latest` 按来源各取最后一段，给人看的只说这些；全文仍在 `text`。
+156. 主干提交上的说明是往后追加的，每段整行以 `来源: ` 开头（正文冒号不算新来源，段内空行后的无前缀续段归前一个来源）：`status` 的 `main_note.latest` 在最近 50 个提交里按来源各取最后一段（带 `source`、`text`、`commit`、`behind`），给人看的只说这些；最新有说明提交的全文仍在 `text`。
 157. hook 答还要等、没人 `retry` 的请求：上次答话过了 `aigit.reaskAfter`（默认 10 分钟）之后，一条命令结束时拉起处理程序，从第一个 hook 重新问；事件 `enqueued` 带 `retry: true`、`reask: true`。没到时长不拉起；设成 0 不重问。
 158. 排上队超过 `aigit.queueAlarm`（默认 30 分钟）还没离开队列的请求：`status` 的文字和 `--json` 的 `queue_alarms` 列出号、改动、排了多久、卡在哪（等哪个插件、它的话）；报的是排久了的那个请求自己，后面的到了时长也各自报。事件 `queue_alarm` 每个请求只记一次；离开队列后不再列出。设成 0 不报。
 159. 请求还排着时同一个改动再请求落地：原位换成新版本，`attempts` 和 `enqueued` 都不变。
@@ -184,5 +184,5 @@
 182. 拿着请求的插件存进独立表 `queue_holders`：重问、换版本、`aigit.landHere = false` 都不抹掉持有记录，每个插件只改自己那一行，请求终结同事务清除；原位换版本先按 `stage: "cancel"` 问拿着的插件，不放行或还要等报 `held`（`land` 退出码 2）；`aigit.landHere = false` 记 `by: "aigit.landHere"`。
 183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在 `pre-land` hook 内立即报 `nested`。
 184. 队列事件字段对齐：`waiting`/`canceled`/`queue_alarm` 一律带 `entry` 和 `kind`，`reverted` 带 `entry`，`conflict`/`main_moved`/`missing` 退回带中文 `detail.message`；`pre-land` 环境故障（`detail.infra: true`）进 `overdue::alarms` 与 `aigit status` 中心级警报，同一程序下次正常回答即撤掉。
-185. 请求带 `on_disk: true` 时回答里交出的序号（`next`、`last_event`、`opened_seq`）一律截到 `events_durable` 不刷盘；被取代的 `rejected` 事件只按 `last_entry_state == "rejected"` 过滤，不靠 200 条事件窗口。
+185. 请求带 `on_disk: true` 时回答里交出的序号（`next`、`last_event`、`opened_seq`）一律截到 `events_durable` 不刷盘；`status` 里的退回只在被退回的版本仍是当前最新版本且未落地、且 `last_entry_state == "rejected"` 时显示，不靠 200 条事件窗口。
 186. 同号 `publish` 重放先 `reconcile`、只按本改动 `stale` 重算、`requests.response` 只存 `added`；`events` 排除 `main_advanced` 的查询走部分索引。

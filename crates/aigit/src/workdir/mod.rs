@@ -108,8 +108,8 @@ impl Describe {
 pub struct Outcome {
     pub merged: bool,
     pub published: Option<String>,
-    /// Paths that conflict; nothing was changed because of them.
-    pub pending: Vec<String>,
+    /// Paths that conflict; nothing was changed because of them (JSON `"pending"`).
+    pub conflicts: Vec<String>,
     pub closed: Option<(String, String)>,
 }
 

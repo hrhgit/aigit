@@ -162,15 +162,40 @@ fn compute_notes(
 
 /// Whether a `rejected` event should still be shown for a change whose status
 /// is `status`: only when the change's latest landing request (`last_entry`)
-/// is itself `rejected` (and matches this event's entry when known).
+/// is `rejected` for the change's CURRENT latest version and that version has
+/// not landed (matching `aigit-agent::core::outcome::active_rejection`).
 pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
     if matches!(event["data"]["kind"].as_str(), Some("revert" | "rollback")) {
         return true;
+    }
+    let Some(cur_version) = status["version"]["commit"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    if status["last_landed"]["version"].as_str() == Some(cur_version)
+        || items(&status["landed"])
+            .any(|l| l["reverted"].is_null() && l["version"].as_str() == Some(cur_version))
+    {
+        return false;
     }
     let state = status["last_entry_state"]
         .as_str()
         .or_else(|| status["queue"]["state"].as_str());
     if state != Some("rejected") {
+        return false;
+    }
+    if let Some(q_ver) = status["queue"]["version"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        && q_ver != cur_version
+    {
+        return false;
+    }
+    if let Some(ev_ver) = event["data"]["version"].as_str().filter(|v| !v.is_empty())
+        && ev_ver != cur_version
+    {
         return false;
     }
     match (
@@ -196,7 +221,11 @@ fn change_report(
         "op": "status", "change": change,
         "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
     });
-    let mut status = ask(store, req)?;
+    let mut status = match ask(store, req) {
+        Ok(st) => st,
+        Err(e) if e.code == "not_found" => return Ok((Value::Null, vec![])),
+        Err(e) => return Err(e),
+    };
     let events = match status.as_object_mut() {
         Some(map) => {
             let next = map.remove("next").and_then(|n| n.as_i64());
@@ -314,7 +343,7 @@ pub(super) fn report_with(
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
         "published": out.published,
-        "pending": out.pending,
+        "pending": out.conflicts,
         "unresolved": wd.state.unresolved,
         "closed": out.closed.map(|c| c.1),
         "last_landed": notes.last_landed,

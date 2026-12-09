@@ -36,8 +36,11 @@ pub(crate) fn before(store: &Store, parents: &[String]) -> Result<String> {
 /// is still in main's content, and is not lost.
 pub(crate) fn find(store: &Store, commits: &[Logged], main: &str) -> Result<Vec<Lost>> {
     let on: HashSet<&str> = commits.iter().map(|c| c.id.as_str()).collect();
-    let sql = "SELECT main_commit, change_id, version FROM landings
-               WHERE main_commit NOT IN (SELECT landing FROM reverted) ORDER BY rowid";
+    let sql = concat!(
+        "SELECT l.main_commit, l.change_id, l.version FROM landings l WHERE ",
+        crate::store::live_landing!(),
+        " ORDER BY l.rowid"
+    );
     let mut lost = vec![];
     for (landing, change, version) in rows::<(String, String, String)>(&store.db, sql, [])? {
         if on.contains(landing.as_str()) || store.git.is_ancestor(&landing, main).unwrap_or(true) {

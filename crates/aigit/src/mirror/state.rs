@@ -50,6 +50,30 @@ pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value>
     note(store).filter(|n| n["name"] == name && n["main"] == main && n["branch"] == branch)
 }
 
+/// Note applicable to read-only status display: exact `(name, main, branch)`
+/// match, or while `branch` is still behind `main` and `aigit.follow` is on,
+/// an existing `blocked` note recorded at an ancestor of `main` (so `status`
+/// and `land` do not flicker to silent `behind` before the runner's async
+/// `after_batch` `mirror::align` refreshes `branch_note.main`).
+fn note_for_display(store: &Store, main: &str, branch: &str, behind: bool) -> Option<Value> {
+    let n = note(store)?;
+    if n["name"] != store.main_branch.as_str() || n["branch"] != branch {
+        return None;
+    }
+    if n["main"] == main {
+        return Some(n);
+    }
+    if behind
+        && follows(store)
+        && n["kind"] == "blocked"
+        && let Some(prev_main) = n["main"].as_str()
+        && store.git.is_ancestor(prev_main, main).unwrap_or(false)
+    {
+        return Some(n);
+    }
+    None
+}
+
 pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>) -> Result<()> {
     let name = store.main_branch.as_str();
     let prev = note(store);
@@ -174,7 +198,7 @@ pub fn state_at(store: &Store, known_main: Option<&str>) -> Result<Value> {
             .unwrap_or(0);
         said["behind_count"] = json!(count);
     }
-    if let Some(note) = note_for(store, &main, &branch) {
+    if let Some(note) = note_for_display(store, &main, &branch, behind) {
         apply_note_to_state(store, &main, &mut said, &note);
     }
     Ok(said)

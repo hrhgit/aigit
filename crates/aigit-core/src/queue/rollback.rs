@@ -94,8 +94,8 @@ pub(crate) fn commit_enqueue(db: &Connection, p: &PreparedRollback) -> Result<i6
     let id = add(db, Kind::Rollback, "", "", asked)?;
     let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
     db.execute(sql, params![id, p.target, p.main, p.who_text])?;
-    let data = json!({"entry": id, "version": "", "to": p.target, "upto": p.main,
-                      "request_id": p.request_id});
+    let data = json!({"entry": id, "kind": "rollback", "version": "", "to": p.target,
+                      "upto": p.main, "request_id": p.request_id});
     event(db, "enqueued", None, data)?;
     Ok(id)
 }

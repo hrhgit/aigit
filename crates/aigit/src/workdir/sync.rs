@@ -38,7 +38,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         match wd.adopt(store, &tree, &base, markers)? {
             Adopt::No => {}
             Adopt::Conflict(paths) => {
-                out.pending = paths;
+                out.conflicts = paths;
                 break base;
             }
             Adopt::Done(taken) => {
@@ -64,9 +64,14 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
             break base;
         }
         test_pause("merge");
+        let merge_change = wd
+            .state
+            .change
+            .as_deref()
+            .filter(|c| store.resolve_change(c).is_ok());
         let m = ask(
             store,
-            json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
+            json!({"op": "merge", "change": merge_change, "tree": tree, "base": base}),
         )?;
         main = text(&m["main"]);
         if base == main {
@@ -74,7 +79,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         }
         let conflicts = strings(&m["conflicts"]);
         if !conflicts.is_empty() && !markers {
-            out.pending = conflicts;
+            out.conflicts = conflicts;
             break base;
         }
         let merged = text(&m["tree"]);
@@ -90,7 +95,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         // Next round: move HEAD, and publish the version on its new base.
     };
     if base == main
-        && out.pending.is_empty()
+        && out.conflicts.is_empty()
         && let Some(ended) = reached_main(store, wd, Some(&tree), &main, false)?
     {
         out.closed = Some((ended.change, ended.reason));
@@ -112,7 +117,9 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
     if let Some(change) = &old {
         wd.pause("cancel")?;
         let closed = close_change(store, change, "replaced");
-        if let Err(e) = closed {
+        if let Err(e) = closed
+            && e.code != "not_found"
+        {
             wd.clear_pause();
             return Err(e);
         }
@@ -135,7 +142,7 @@ pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Resul
 /// `aigit close`: close this directory's change, or any change by id. Files stay as they are.
 pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Result<Value> {
     let change = match id {
-        Some(id) => text(&ask(store, json!({"op": "show", "id": id}))?["change"]["id"]),
+        Some(id) => store.resolve_change(id)?,
         None => match wd.as_ref().and_then(|w| w.state.change.clone()) {
             Some(change) => change,
             None => {
@@ -210,7 +217,9 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     if let Some(id) = &change {
         wd.pause("cancel")?;
         let closed = close_change(store, id, "abandoned");
-        if let Err(e) = closed {
+        if let Err(e) = closed
+            && e.code != "not_found"
+        {
             wd.clear_pause();
             return Err(e);
         }

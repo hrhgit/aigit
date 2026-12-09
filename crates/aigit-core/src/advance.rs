@@ -14,7 +14,7 @@
 //!   `landings: true`: any ancestor, its main is taken as it is); else,
 //!   asked to (`merge`), to a
 //!   merge commit whose first parent is main, made by the one merge rule
-//!   (`merges.rs`). So the landings on the first-parent line stay as they
+//!   (`merges/`). So the landings on the first-parent line stay as they
 //!   are. A conflict is refused with the files (`conflict`).
 //! - Commits from outside are not landings: one that carries a landing's
 //!   trailers is refused (`landing_outside`), unless the caller follows a

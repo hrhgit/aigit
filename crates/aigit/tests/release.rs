@@ -3,10 +3,13 @@ mod common;
 
 use common::{AIGIT, Lab};
 use serde_json::Value;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -22,7 +25,12 @@ fn assert_valid_version_output(bin_name: &str, text: &str, json_str: &str) {
     let obj = v.as_object().expect("version json must be an object");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["commit", "dirty", "name", "version"], "json={v}");
+    assert_eq!(
+        keys,
+        ["commit", "dirty", "name", "ok", "version"],
+        "json={v}"
+    );
+    assert_eq!(obj["ok"], true, "json={v}");
 
     let name = obj["name"].as_str().unwrap();
     let version = obj["version"].as_str().unwrap();
@@ -80,6 +88,19 @@ fn aigit_version_text_and_json_match_spec() {
         let json_out = run(json_args);
         assert_valid_version_output("aigit", &text, &json_out);
     }
+
+    // BrokenPipe on stdout exits quietly with 141, matching git and aigit-plugin-kit.
+    let (rx, tx) = std::io::pipe().unwrap();
+    drop(rx);
+    let out = Command::new(AIGIT)
+        .current_dir(&lab.root)
+        .args(["--version", "--json"])
+        .stdout(std::process::Stdio::from(tx))
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    assert!(out.stderr.is_empty());
 }
 
 #[cfg(unix)]

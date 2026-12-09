@@ -131,7 +131,7 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: QueueCmd,
     },
-    /// 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动
+    /// 列出这个仓库里已接入的工作目录，和各自正在做的改动
     Dirs {
         /// 一并带出每个目录当前改动的现状（版本、排队记录、最近落成与冲突）
         #[arg(long)]

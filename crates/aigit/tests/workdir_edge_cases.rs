@@ -361,7 +361,7 @@ fn dirs_shows_kernel_title_and_hides_externally_closed_changes() {
 }
 
 // M20: `aigit merge` 解完冲突后只跑 `aigit publish`（不跑 `sync`）也能完成 `finalize` 清掉 `merging`，
-// 不挡住后续 `spread`/`#30` 与主检出 `mirror::follow`；`merging` 未收尾时 `status` JSON 与文本都要显式报告。
+// 不挡住后续 `spread`/`#30` 与主检出 `mirror::align`；`merging` 未收尾时 `status` JSON 与文本都要显式报告。
 #[test]
 fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     // Case A: main checkout resolves conflict with `merge` -> edit -> `publish` -> `enqueue` -> `queue run`.
