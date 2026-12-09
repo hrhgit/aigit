@@ -221,20 +221,7 @@ impl Git {
         }
         Ok(parse_raw_diff(&out.stdout))
     }
-}
 
-/// Parse a git `author` / `committer` header value (`Name <email> timestamp tz`)
-/// into `(name, email, date_tail)`.
-pub fn parse_actor(value: &str) -> Option<(&str, &str, &str)> {
-    let lt = value.find(" <")?;
-    let gt = value.rfind('>')?;
-    if gt < lt + 2 {
-        return None;
-    }
-    Some((&value[..lt], &value[lt + 2..gt], value[gt + 1..].trim()))
-}
-
-impl Git {
     /// Resolve `spec` to a commit and return `(full_sha, raw_commit_bytes)`.
     /// Answered in-process via `gix` when possible; falls back to `git cat-file --batch`.
     pub fn commit_raw(&self, spec: &str) -> Result<(String, Vec<u8>)> {
@@ -252,23 +239,20 @@ impl Git {
         if out.code != 0 {
             return not_found();
         }
-        let Some(nl) = out.stdout.iter().position(|&b| b == b'\n') else {
-            return not_found();
-        };
-        let header = std::str::from_utf8(&out.stdout[..nl]).unwrap_or("");
-        let mut parts = header.split(' ');
-        let (Some(id), Some("commit"), Some(size)) = (parts.next(), parts.next(), parts.next())
-        else {
-            return not_found();
-        };
-        let Ok(size) = size.parse::<usize>() else {
-            return not_found();
-        };
-        let body = &out.stdout[nl + 1..];
-        if !is_id(id) || body.len() < size {
-            return not_found();
+        let parsed = (|| {
+            let nl = out.stdout.iter().position(|&b| b == b'\n')?;
+            let mut parts = std::str::from_utf8(&out.stdout[..nl]).ok()?.split(' ');
+            let (id, "commit", size) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?)
+            else {
+                return None;
+            };
+            let body = &out.stdout[nl + 1..];
+            (is_id(id) && body.len() >= size).then(|| (id.to_string(), body[..size].to_vec()))
+        })();
+        match parsed {
+            Some(found) => Ok(found),
+            None => not_found(),
         }
-        Ok((id.to_string(), body[..size].to_vec()))
     }
 
     /// The id of the empty tree object in this repository (cached per `Git` handle).
@@ -404,15 +388,8 @@ impl Git {
         if a == b {
             return Ok(Arc::from([]));
         }
-        let keep = is_id(a) && is_id(b);
-        if keep
-            && let Some(known) = self
-                .diffs
-                .lock()
-                .unwrap()
-                .get(&(a.to_string(), b.to_string()))
-        {
-            return Ok(known.clone());
+        if let Some(known) = self.cached_diff(a, b) {
+            return Ok(known);
         }
         let files: Vec<DiffEntry> = match self.inside(|lib| lib.changed(a, b)) {
             Some(files) => {
@@ -425,9 +402,7 @@ impl Git {
             None => self.diff_tree_git(a, b, false)?,
         };
         let shared: Arc<[DiffEntry]> = Arc::from(files);
-        if keep {
-            self.remember_diff(a, b, shared.clone());
-        }
+        self.remember_diff(a, b, shared.clone());
         Ok(shared)
     }
 
@@ -576,16 +551,15 @@ impl Git {
             "--format=%H%n%N",
             from,
         ])?;
-        let mut out = vec![];
-        for (behind, record) in said.split('\0').enumerate() {
-            let Some((commit, note)) = record.trim_start().split_once('\n') else {
-                continue;
-            };
-            if !note.trim().is_empty() {
-                out.push((commit.to_string(), behind, note.trim_end().to_string()));
-            }
-        }
-        Ok(out)
+        Ok(said
+            .split('\0')
+            .enumerate()
+            .filter_map(|(behind, record)| {
+                let (commit, note) = record.trim_start().split_once('\n')?;
+                let note = note.trim_end();
+                (!note.trim().is_empty()).then(|| (commit.to_string(), behind, note.to_string()))
+            })
+            .collect())
     }
 }
 
@@ -613,4 +587,15 @@ fn parse_raw_diff(stdout: &str) -> Vec<DiffEntry> {
         });
     }
     files
+}
+
+/// Parse a git `author` / `committer` header value (`Name <email> timestamp tz`)
+/// into `(name, email, date_tail)`.
+pub fn parse_actor(value: &str) -> Option<(&str, &str, &str)> {
+    let lt = value.find(" <")?;
+    let gt = value.rfind('>')?;
+    if gt < lt + 2 {
+        return None;
+    }
+    Some((&value[..lt], &value[lt + 2..gt], value[gt + 1..].trim()))
 }

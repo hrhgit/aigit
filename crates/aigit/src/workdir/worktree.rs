@@ -350,6 +350,9 @@ fn verify_live(root: &Path, gitdir: &Path, locked: bool, explicit_wt: bool) -> L
             Location::Gone
         }
     };
+    let live = || Location::Live {
+        root: usable_or_clean(root),
+    };
     match fs::metadata(root) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return missing_as(),
@@ -361,44 +364,35 @@ fn verify_live(root: &Path, gitdir: &Path, locked: bool, explicit_wt: bool) -> L
         }
     }
     if explicit_wt {
-        return Location::Live {
-            root: usable_or_clean(root),
-        };
+        return live();
     }
     let dot_git = root.join(".git");
-    match fs::metadata(&dot_git) {
-        Ok(m) if m.is_dir() => {
-            if same_dir(&dot_git, gitdir) {
-                Location::Live {
-                    root: usable_or_clean(root),
-                }
-            } else {
-                missing_as()
-            }
-        }
+    let target = match fs::metadata(&dot_git) {
+        Ok(m) if m.is_dir() => dot_git,
         Ok(m) if m.is_file() => match fs::read_to_string(&dot_git) {
-            Ok(text) => {
-                let Some(pointed) = parse_dot_git_pointer(root, &text) else {
-                    return missing_as();
-                };
-                if same_dir(&pointed, gitdir) {
-                    Location::Live {
-                        root: usable_or_clean(root),
-                    }
-                } else {
-                    missing_as()
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => missing_as(),
-            Err(e) => Location::Unreachable {
-                why: format!("无法读取 {}：{e}", dot_git.display()),
+            Ok(text) => match parse_dot_git_pointer(root, &text) {
+                Some(pointed) => pointed,
+                None => return missing_as(),
             },
+            Err(e) if e.kind() == ErrorKind::NotFound => return missing_as(),
+            Err(e) => {
+                return Location::Unreachable {
+                    why: format!("无法读取 {}：{e}", dot_git.display()),
+                };
+            }
         },
-        Ok(_) => missing_as(),
-        Err(e) if e.kind() == ErrorKind::NotFound => missing_as(),
-        Err(e) => Location::Unreachable {
-            why: format!("无法访问 {}：{e}", dot_git.display()),
-        },
+        Ok(_) => return missing_as(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return missing_as(),
+        Err(e) => {
+            return Location::Unreachable {
+                why: format!("无法访问 {}：{e}", dot_git.display()),
+            };
+        }
+    };
+    if same_dir(&target, gitdir) {
+        live()
+    } else {
+        missing_as()
     }
 }
 

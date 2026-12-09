@@ -229,12 +229,8 @@ impl Git {
             conflicts.sort();
             conflicts.dedup();
             results.push(match status {
-                "1" => Ok(Merge {
-                    tree: tree.to_string(),
-                    conflicts,
-                }),
                 "0" if conflicts.is_empty() => self.explain(v, pre, a),
-                "0" => Ok(Merge {
+                "0" | "1" => Ok(Merge {
                     tree: tree.to_string(),
                     conflicts,
                 }),

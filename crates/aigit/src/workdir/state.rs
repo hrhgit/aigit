@@ -412,13 +412,9 @@ impl WorkDir {
             super::worktree::Location::Live { .. }
         ) {
             self.state.merging = None;
-            let mut left = vec![];
-            for p in &self.state.unresolved {
-                if has_markers(&self.root.join(p)).unwrap_or(true) {
-                    left.push(p.clone());
-                }
-            }
-            self.state.unresolved = left;
+            self.state
+                .unresolved
+                .retain(|p| has_markers(&self.root.join(p)).unwrap_or(true));
             self.state_dirty.set(true);
         }
         Ok(())

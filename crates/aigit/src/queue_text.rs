@@ -68,7 +68,8 @@ pub(crate) fn retried(mut e: Value) -> (Value, String) {
     let asked = e["retried"].as_bool().unwrap_or(false);
     e["retried"] = json!(asked);
     if asked {
-        return (e.clone(), entry_line(&e));
+        let text = entry_line(&e);
+        return (e, text);
     }
     let why = format!("第 {n} 号现在不在等（{state}），没有重问");
     e["message"] = json!(why);

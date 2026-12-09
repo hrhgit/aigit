@@ -299,32 +299,26 @@ impl WorkDir {
             let ft = meta.file_type();
             let rel_full = join_git_path(prefix_full, &name_bytes);
             let rel_sub = join_git_path(prefix_sub, &name_bytes);
-            if ft.is_symlink() {
-                acc.entries.push(WalkEntry {
-                    rel_full,
-                    rel_sub,
-                    disk_path: child_disk,
-                    kind: WalkKind::Symlink,
-                });
+            let kind = if ft.is_symlink() {
+                WalkKind::Symlink
             } else if ft.is_file() {
-                acc.entries.push(WalkEntry {
-                    rel_full,
-                    rel_sub,
-                    disk_path: child_disk,
-                    kind: WalkKind::File(meta),
-                });
+                WalkKind::File(meta)
             } else if ft.is_dir() {
                 if child_disk.join(".git").symlink_metadata().is_ok() {
-                    acc.entries.push(WalkEntry {
-                        rel_full,
-                        rel_sub,
-                        disk_path: child_disk,
-                        kind: WalkKind::EmbeddedRepo,
-                    });
+                    WalkKind::EmbeddedRepo
                 } else {
                     child_dirs.push((child_disk, rel_full, rel_sub));
+                    continue;
                 }
-            }
+            } else {
+                continue;
+            };
+            acc.entries.push(WalkEntry {
+                rel_full,
+                rel_sub,
+                disk_path: child_disk,
+                kind,
+            });
         }
         if child_dirs.is_empty() {
             return Ok(());
@@ -464,10 +458,10 @@ impl WorkDir {
         let disk_path = self.root.join(item.rel);
         match item.disk {
             DiskKind::Missing => Ok(Some((item.raw.to_vec(), TreeEdit::Remove))),
+            DiskKind::Symlink | DiskKind::File(_) if ignored.contains(item.raw) => {
+                Ok(Some((item.raw.to_vec(), TreeEdit::Remove)))
+            }
             DiskKind::Symlink => {
-                if ignored.contains(item.raw) {
-                    return Ok(Some((item.raw.to_vec(), TreeEdit::Remove)));
-                }
                 let target = check_wt_on_err(self, fs::read_link(&disk_path).map_err(Into::into))?;
                 let bytes = platform::path_bytes(target.as_os_str())?;
                 let oid = check_wt_on_err(self, self.git.write_blob_bytes(&bytes))?;
@@ -479,9 +473,6 @@ impl WorkDir {
                 ))
             }
             DiskKind::File(meta) => {
-                if ignored.contains(item.raw) {
-                    return Ok(Some((item.raw.to_vec(), TreeEdit::Remove)));
-                }
                 let mode = file_mode_for(&meta, item.prev.as_ref(), ctx.file_mode);
                 let raw_ok = ctx.base_raw_ok && !self.has_gitattributes_in_ancestors(item.rel);
                 let oid = check_wt_on_err(

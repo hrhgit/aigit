@@ -92,13 +92,13 @@ pub(crate) fn event(
             .get("version")
             .and_then(Value::as_str)
             .filter(|v| !v.is_empty());
-        let who = match version {
-            Some(v) => match crate::names::version_who(db, v)? {
-                Some(w) => Some(w),
-                None => crate::names::change_who(db, change)?,
-            },
-            None => crate::names::change_who(db, change)?,
+        let mut who = match version {
+            Some(v) => crate::names::version_who(db, v)?,
+            None => None,
         };
+        if who.is_none() {
+            who = crate::names::change_who(db, change)?;
+        }
         map.insert(
             "who".to_string(),
             who.map(|w| w.to_json()).unwrap_or(Value::Null),

@@ -89,21 +89,22 @@ pub fn run_queue(
         Some(lock) => lock,
         None => runner_lives(&store.dir)?,
     };
+    fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
     let aligned = RefCell::new(Vec::<String>::new());
     let failed = RefCell::new(Vec::<PathBuf>::new());
     let record = |res: AlignResult| {
         if let Some(dir) = res.caught_up {
-            let s = dir.to_string_lossy().into_owned();
-            let mut list = aligned.borrow_mut();
-            if !list.contains(&s) {
-                list.push(s);
-            }
+            push_unique(
+                &mut aligned.borrow_mut(),
+                dir.to_string_lossy().into_owned(),
+            );
         }
         if let Some(dir) = res.failed {
-            let mut list = failed.borrow_mut();
-            if !list.contains(&dir) {
-                list.push(dir);
-            }
+            push_unique(&mut failed.borrow_mut(), dir);
         }
     };
     record(initial);
@@ -111,7 +112,6 @@ pub fn run_queue(
     let mut r = queue::run(store, &after)?;
     let mut all = aligned.into_inner();
     let skip = failed.into_inner();
-    r["brought"] = json!(all);
     // With the queue worked through and let go of, main goes
     // to the work directories nobody is at work in. If main advances while
     // `spread` runs, `spread_seen` only records the starting main, so
@@ -121,14 +121,10 @@ pub fn run_queue(
             match spread(store, &skip) {
                 Ok(dirs) => {
                     for dir in dirs {
-                        if !all.contains(&dir) {
-                            all.push(dir);
-                        }
+                        push_unique(&mut all, dir);
                     }
-                    r["brought"] = json!(all);
                 }
                 Err(e) => {
-                    r["brought"] = json!(all);
                     eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
                     break;
                 }
@@ -136,18 +132,15 @@ pub fn run_queue(
             if !needs_spread(store).unwrap_or(false) {
                 break;
             }
-            let res = after_batch(store);
-            if let Some(dir) = res.caught_up {
-                let s = dir.to_string_lossy().into_owned();
-                if !all.contains(&s) {
-                    all.push(s);
-                }
+            if let Some(dir) = after_batch(store).caught_up {
+                push_unique(&mut all, dir.to_string_lossy().into_owned());
             }
         }
         if r["processed"].as_u64().unwrap_or(0) > 0 {
             run_maintenance(store);
         }
     }
+    r["brought"] = json!(all);
     let text = if r["running"] == true {
         "已经有一个处理程序在跑".to_string()
     } else {

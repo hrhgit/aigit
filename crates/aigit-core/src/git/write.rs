@@ -50,13 +50,13 @@ impl Git {
         who: &Ident,
         time: i64,
     ) -> Result<String> {
+        if let Some(id) = self.inside(|lib| lib.commit_tree(tree, parents, message, who, time)) {
+            return Ok(id);
+        }
         let mut args = vec!["commit-tree", tree];
         for p in parents {
             args.push("-p");
             args.push(p);
-        }
-        if let Some(id) = self.inside(|lib| lib.commit_tree(tree, parents, message, who, time)) {
-            return Ok(id);
         }
         let date = format!("{time} +0000");
         let envs = [
@@ -157,11 +157,7 @@ impl Git {
         } else {
             self.ref_commit(name)?
         };
-        let expected = match old {
-            Some("") => None,
-            Some(o) => Some(o),
-            None => None,
-        };
+        let expected = old.filter(|o| !o.is_empty());
         if now.as_deref() == Some(new) && expected != Some(new) {
             return Ok(RefUpdate::AlreadyThere);
         }

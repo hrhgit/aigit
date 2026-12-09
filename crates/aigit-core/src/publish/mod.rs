@@ -82,11 +82,9 @@ pub(crate) struct PreparedPublish {
     pub commit: String,
     pub base: String,
     pub tree: String,
-    pub author_name: String,
-    pub author_email: String,
     pub subject: String,
     pub who: crate::names::Who,
-    pub labels: Map<String, Value>,
+    pub labels: String,
     pub previous: Option<String>,
     pub title: Option<String>,
     pub dir: Option<Value>,
@@ -166,11 +164,9 @@ pub(crate) fn prepare_publish(
         commit,
         base,
         tree: info.tree.clone(),
-        author_name: info.author.name.clone(),
-        author_email: info.author.email.clone(),
         subject: info.subject().to_string(),
         who,
-        labels,
+        labels: Value::Object(labels).to_string(),
         previous: previous.map(str::to_string),
         title: title.map(str::to_string),
         dir: dir.cloned(),
@@ -209,25 +205,25 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             let shown_title = p.title.as_deref().unwrap_or(&p.subject);
             db.execute(
                 "INSERT INTO changes(id, title, name, created) VALUES(?1, ?2, ?3, ?4)",
-                params![change, shown_title, p.author_name, now()],
+                params![change, shown_title, p.who.name, now()],
             )?;
             event(
                 db,
                 "opened",
                 Some(change),
-                json!({"title": shown_title, "name": p.author_name, "who": who_json}),
+                json!({"title": shown_title, "name": p.who.name, "who": who_json}),
             )?;
         }
         Some("open") => {
             if let Some(t) = p.title.as_deref().filter(|t| !t.is_empty()) {
                 db.execute(
                     "UPDATE changes SET title=?2, name=?3 WHERE id=?1",
-                    [change, t, p.author_name.as_str()],
+                    [change, t, p.who.name.as_str()],
                 )?;
             } else {
                 db.execute(
                     "UPDATE changes SET name=?2 WHERE id=?1",
-                    [change, p.author_name.as_str()],
+                    [change, p.who.name.as_str()],
                 )?;
             }
         }
@@ -253,10 +249,10 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             seq,
             p.tree,
             p.base,
-            p.author_name,
-            p.author_email,
+            p.who.name,
+            p.who.email,
             p.subject,
-            Value::Object(p.labels.clone()).to_string(),
+            p.labels,
             now(),
             p.who.machine,
             p.who.machine_id,

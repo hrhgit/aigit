@@ -143,12 +143,12 @@ fn query_events(
 }
 
 fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
-    let mut list = Vec::with_capacity(found.len());
-    for (seq, time, kind, change, data) in found {
-        let data = parsed(data);
-        list.push(json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": data}));
-    }
-    list
+    found
+        .into_iter()
+        .map(|(seq, time, kind, change, data)| {
+            json!({"seq": seq, "time": time, "kind": kind, "change": change, "data": parsed(data)})
+        })
+        .collect()
 }
 
 /// What a read of events asks for. With `change`: that change's events plus
@@ -189,11 +189,8 @@ pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<V
     } else {
         None
     };
+    let mut next = found.last().map_or(ask.since, |row| row.0);
     let list = rows_to_json(found);
-    let mut next = list
-        .last()
-        .and_then(|e| e["seq"].as_i64())
-        .unwrap_or(ask.since);
     if let Some(max_seq) = max_seq {
         next = next.max(max_seq);
     }
@@ -226,6 +223,7 @@ pub fn scan_kinds(
     store.read_snapshot(|db| {
         let kinds = Kinds { only, skip: &[] };
         let found = query_events(db, since, None, None, capped, kinds)?;
+        let last = found.last().map_or(since, |row| row.0);
         let scanned_to = if (found.len() as i64) < capped {
             db.query_row(
                 "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1",
@@ -233,15 +231,9 @@ pub fn scan_kinds(
                 |r| r.get::<_, i64>(0),
             )?
         } else {
-            found.last().map_or(since, |row| row.0)
+            last
         };
-        let list = rows_to_json(found);
-        let next = list
-            .last()
-            .and_then(|e| e["seq"].as_i64())
-            .unwrap_or(since)
-            .max(scanned_to);
-        Ok((list, next))
+        Ok((rows_to_json(found), last.max(scanned_to)))
     })
 }
 

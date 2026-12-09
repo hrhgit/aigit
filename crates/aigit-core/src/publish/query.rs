@@ -364,9 +364,8 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
     ) in rows::<Change>(&store.db, &sql, [])?
     {
         let who = who_or_name((vn, ve, vm, vmid, va), &name);
-        let shown_name = who.name.clone();
         found.push(json!({
-            "id": id, "title": title, "name": shown_name, "who": who.to_json(),
+            "id": id, "title": title, "name": who.name, "who": who.to_json(),
             "state": state, "created": created,
             "versions": versions, "landed": landed, "conflicts": conflicts,
             "last_entry_state": last_entry_state,
