@@ -564,7 +564,9 @@ fn status_reuses_single_stream_skips_main_rev_parse_and_reopens_on_break() {
         assert_eq!(read_lines(&aigit_log), vec!["request --stream".to_string()]);
         let git_calls = std::fs::read_to_string(&git_log).unwrap_or_default();
         assert!(
-            !git_calls.contains("refs/aigit/main"),
+            !git_calls
+                .lines()
+                .any(|l| l.contains("rev-parse") && l.contains("refs/aigit/main")),
             "{label}: {git_calls}"
         );
     }
