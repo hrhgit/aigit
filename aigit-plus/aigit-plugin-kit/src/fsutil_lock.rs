@@ -220,6 +220,24 @@ pub fn try_lock_exclusive_checked(path: &Path) -> io::Result<Option<FileLock>> {
     }
 }
 
+/// 在 `timeout` 内反复尝试拿排他锁并核对 inode（防并发删锁文件导致的锁分裂）；
+/// 超时仍被占返回 `Ok(None)`（`timeout` 为 0 时只试一次）。
+pub fn try_lock_exclusive_checked_within(
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<Option<FileLock>> {
+    let start = Instant::now();
+    loop {
+        if let Some(lock) = try_lock_exclusive_checked(path)? {
+            return Ok(Some(lock));
+        }
+        if start.elapsed() >= timeout {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// 不建文件、不改修改时间地探测 `path` 当前是否正被锁住（给 `--dry-run` 用）。
 /// 文件不存在时返回 `Ok(false)`。
 pub fn probe_lock_busy(path: &Path) -> io::Result<bool> {
@@ -318,7 +336,16 @@ mod tests {
         let ex2 = lock_exclusive_checked(&path).unwrap();
         assert!(ex2.was_created());
         assert!(try_lock_exclusive_checked(&path).unwrap().is_none());
+        assert!(
+            try_lock_exclusive_checked_within(&path, Duration::from_millis(30))
+                .unwrap()
+                .is_none()
+        );
         drop(ex2);
+        let ex3 = try_lock_exclusive_checked_within(&path, Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        drop(ex3);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -6,7 +6,8 @@ mod lock;
 
 pub use lock::{
     FileLock, lock_exclusive, lock_exclusive_checked, lock_shared_checked, probe_lock_busy,
-    try_lock_dir_within, try_lock_exclusive, try_lock_exclusive_checked, try_lock_exclusive_within,
+    try_lock_dir_within, try_lock_exclusive, try_lock_exclusive_checked,
+    try_lock_exclusive_checked_within, try_lock_exclusive_within,
 };
 
 use crate::platform;
@@ -16,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// 崩溃残留的 `*.tmp` 文件超过这个时间就可以清理（默认 1 小时）。
 pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
@@ -151,48 +152,25 @@ pub fn prune_stale_temps(dir: &Path, max_age: Duration) {
     }
 }
 
-fn open_lock_file(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-}
-
-/// 带超时的排他文件锁：每 20ms 轮询一次 `try_lock`，超时返回 `io::ErrorKind::TimedOut`。
-pub fn lock_file(path: &Path, timeout: Duration) -> io::Result<File> {
-    let file = open_lock_file(path)?;
-    let until = Instant::now() + timeout;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(20));
+/// 删除 `path`（不存在视为成功）；在 Windows 上遇到无锁读者引起的短暂共享冲突时做短退避重试。
+pub fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    let mut delay = Duration::from_millis(5);
+    for attempt in 0..6 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if attempt < 5
+                    && (platform::is_sharing_violation(&e)
+                        || e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(40));
             }
-            Err(fs::TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("等待文件锁超时：{}", path.display()),
-                ));
-            }
-            Err(fs::TryLockError::Error(e)) => return Err(e),
+            Err(e) => return Err(e),
         }
     }
-}
-
-/// 非阻塞排他文件锁：拿得到返回 `Ok(Some(file))`，已被占返回 `Ok(None)`。
-pub fn try_lock_file(path: &Path) -> io::Result<Option<File>> {
-    let file = open_lock_file(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => Err(e),
-    }
+    unreachable!()
 }
 
 /// 纯词法去掉 `.` 和 `..`，不碰磁盘。
@@ -372,29 +350,6 @@ mod tests {
         prune_stale_temps(&root, Duration::ZERO);
         assert!(!old_tmp.exists());
         assert!(keep_json.exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn lock_file_and_try_lock_file_enforce_mutual_exclusion() {
-        let root = temp_root("lock");
-        let lock_path = root.join("sub").join("state.lock");
-        let guard = lock_file(&lock_path, Duration::from_secs(1)).unwrap();
-
-        assert!(try_lock_file(&lock_path).unwrap().is_none());
-        let err = lock_file(&lock_path, Duration::from_millis(60)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-
-        drop(guard);
-        // 并发测试线程若恰好处于 fork→exec 窗口内，O_CLOEXEC 需等到 exec 才关闭其 fd 副本；
-        // 先经 lock_file 确认 drop(guard) 会释放锁，再显式 unlock 后验证 try_lock_file 返回 Some。
-        let guard2 = lock_file(&lock_path, Duration::from_secs(1)).unwrap();
-        guard2.unlock().unwrap();
-        drop(guard2);
-        let guard3 = try_lock_file(&lock_path).unwrap();
-        assert!(guard3.is_some());
-        drop(guard3);
 
         let _ = fs::remove_dir_all(&root);
     }
