@@ -94,7 +94,10 @@ pub(crate) fn back_in_line(db: &Connection, id: i64, from: &[&str], to: To) -> R
         detail: &detail,
     };
     if shift(db, id, from, ended)? {
-        let data = json!({"entry": id, "version": version, "reason": "replaced", "detail": detail});
+        let data = json!({
+            "entry": id, "kind": "land", "version": version,
+            "reason": "replaced", "detail": detail,
+        });
         event(db, "canceled", Some(&change), data)?;
     }
     Ok(false)

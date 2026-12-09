@@ -118,12 +118,21 @@ fn shift_in(
 }
 
 pub(crate) fn commit_cancel(db: &Connection, id: i64) -> Result<(Value, bool)> {
+    let kind: String =
+        one(db, "SELECT kind FROM queue WHERE id=?1", [id])?.unwrap_or_else(|| "land".to_string());
     let to = To::Ended {
         state: "canceled",
         reason: "canceled",
         detail: &Value::Null,
     };
-    let moved = shift_in(db, id, UNSTARTED, to, "canceled", json!({"entry": id}))?;
+    let moved = shift_in(
+        db,
+        id,
+        UNSTARTED,
+        to,
+        "canceled",
+        json!({"entry": id, "kind": kind}),
+    )?;
     let out =
         entry_json(db, id)?.ok_or_else(|| Error::new("not_found", format!("没有排队记录 {id}")))?;
     Ok((out, moved))

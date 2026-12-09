@@ -146,7 +146,8 @@ pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
 /// A request to land a version: merged onto main by the one rule.
 fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> Result<()> {
     let Some(v) = version else {
-        return finish(store, e, "rejected", "missing", Value::Null);
+        let detail = json!({"message": "中心里已经没有这个版本了"});
+        return finish(store, e, "rejected", "missing", detail);
     };
     // A newer version landed meanwhile, from main's history (`order.rs`).
     if let Some(newer) = newer_than(&store.db, &e.change, Some(e.id), v.latest.seq)? {
@@ -194,7 +195,11 @@ fn take_back(
         "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1";
     let detail = json!({"main": on.main, "reverts": landing});
     match one(db, sql, [landing])? {
-        None => return finish(store, e, "rejected", "missing", detail),
+        None => {
+            let mut missing = detail;
+            missing["message"] = json!("主干上已经没有它说的那个提交了");
+            return finish(store, e, "rejected", "missing", missing);
+        }
         Some(true) => return finish(store, e, "noop", "empty", detail),
         Some(false) => {}
     }

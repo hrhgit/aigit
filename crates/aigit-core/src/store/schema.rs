@@ -60,6 +60,10 @@ CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate I
 CREATE TABLE IF NOT EXISTS queue_holders(
   entry INTEGER NOT NULL, by TEXT NOT NULL, since INTEGER NOT NULL,
   PRIMARY KEY(entry, by));
+CREATE TABLE IF NOT EXISTS queue_hook_answers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, entry INTEGER NOT NULL, by TEXT NOT NULL,
+  infra_kind TEXT, message TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS queue_hook_answers_by_id ON queue_hook_answers(by, id);
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS asked(
   request_id TEXT PRIMARY KEY, entry INTEGER NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL);

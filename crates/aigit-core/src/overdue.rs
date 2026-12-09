@@ -170,16 +170,29 @@ pub fn raise(store: &Store, limits: Limits) -> Result<usize> {
 }
 
 /// Every request in line longer than `aigit.queueAlarm`, oldest first,
-/// whether or not it was said yet: for `aigit status`. Reads only.
+/// whether or not it was said yet, followed by any `pre-land` program whose
+/// latest answer was an infrastructure failure: for `aigit status`. Reads only.
 pub fn alarms(store: &Store, limits: Limits) -> Result<Vec<Value>> {
-    if limits.alarm <= 0 {
-        return Ok(vec![]);
-    }
-    let at = now();
-    in_line_alarms(&store.db, at - limits.alarm, at, false)
+    let mut out = if limits.alarm > 0 {
+        let at = now();
+        in_line_alarms(&store.db, at - limits.alarm, at, false)?
+    } else {
+        vec![]
+    };
+    out.extend(queue::infra_alarms(store)?);
+    Ok(out)
 }
 
-type QueueAlarmRow = (i64, String, String, String, String, i64, Option<i64>);
+type QueueAlarmRow = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+);
 
 /// Single O(Q) query over all in-line queue entries (`ORDER BY id`) computing
 /// each entry's `ahead` count by position instead of N+1 correlated `COUNT(*)`
@@ -187,12 +200,12 @@ type QueueAlarmRow = (i64, String, String, String, String, i64, Option<i64>);
 fn in_line_alarms(db: &Connection, cutoff: i64, at: i64, unsaid_only: bool) -> Result<Vec<Value>> {
     let in_line = queue::listed(queue::IN_LINE);
     let sql = format!(
-        "SELECT id, change_id, version, state, detail, enqueued, alarmed
+        "SELECT id, kind, change_id, version, state, detail, enqueued, alarmed
          FROM queue WHERE state IN {in_line} ORDER BY id"
     );
     let items: Vec<QueueAlarmRow> = rows(db, &sql, [])?;
     let mut out = vec![];
-    for (ahead, (id, change, version, state, detail, enqueued, alarmed)) in
+    for (ahead, (id, kind, change, version, state, detail, enqueued, alarmed)) in
         items.into_iter().enumerate()
     {
         if enqueued > cutoff || (unsaid_only && alarmed.is_some()) {
@@ -202,6 +215,7 @@ fn in_line_alarms(db: &Connection, cutoff: i64, at: i64, unsaid_only: bool) -> R
         let waits = state == "waiting";
         out.push(json!({
             "entry": id,
+            "kind": kind,
             "change": (!change.is_empty()).then_some(change),
             "version": version,
             "state": state,

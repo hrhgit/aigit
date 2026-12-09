@@ -22,12 +22,14 @@ pub const KEY: &str = "aigit.preLand";
 /// What a program said with its answer: why (its words, under its name),
 /// the files it is about (`paths`, when it named any), and, when it said to
 /// wait, whether it holds the request somewhere else and must be asked
-/// before it is canceled (`ask_cancel`).
+/// before it is canceled (`ask_cancel`), and whether it will finish the
+/// request on its own (`auto`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Said {
     pub why: String,
     pub paths: Option<Vec<String>>,
     pub ask_cancel: bool,
+    pub auto: bool,
     /// Present when refusal was caused by hook infrastructure/protocol failure
     /// rather than the hook's own decision (`docs/plugins/pre-land.md`).
     pub infra: Option<hook::InfraKind>,
@@ -62,6 +64,9 @@ impl Said {
         }
         if self.ask_cancel {
             said["ask_cancel"] = json!(true);
+        }
+        if self.auto {
+            said["auto"] = json!(true);
         }
         if let Some(kind) = self.infra {
             said["infra"] = json!(true);
@@ -281,6 +286,7 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
         why: reply["reason"].as_str().unwrap_or("").to_string(),
         paths,
         ask_cancel: reply["ask_cancel"] == true,
+        auto: reply["auto"] == true,
         infra: None,
     };
     Some(match decision.as_str() {
@@ -288,6 +294,7 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
         Some("pending") if ok_exit => JsonReply::Decided(Decision::Pending(said)),
         Some("deny") => JsonReply::Decided(Decision::Deny(Said {
             ask_cancel: false,
+            auto: false,
             ..said
         })),
         Some("allow" | "pending") => JsonReply::FailedAllowOrPending,

@@ -146,6 +146,7 @@ pub(crate) fn event_line(e: &Value) -> String {
             )
         }
         "rejected" => format!("第 {n} 号：{}", workdir::rejection(d)),
+        "waiting" if d["auto"] == true => format!("第 {n} 号：{}", auto_waiting_line(d)),
         "waiting" => format!("第 {n} 号：hook 说还要等。{}", s(&d["message"])),
         "noop" => format!("第 {n} 号：内容已经在主干里"),
         "canceled" if d["reason"] == "replaced" => {
@@ -416,9 +417,35 @@ pub(crate) fn land_text(v: &Value) -> String {
     }
 }
 
+fn waiting_who(by: &str) -> String {
+    if by.is_empty() {
+        "hook".to_string()
+    } else if by.starts_with("aigit.") {
+        by.to_string()
+    } else {
+        format!("aigit-{by}")
+    }
+}
+
+fn auto_waiting_line(detail: &Value) -> String {
+    let who = waiting_who(s(&detail["by"]));
+    let raw = s(&detail["message"]);
+    let rest = raw
+        .strip_prefix(&format!("{who}："))
+        .unwrap_or(if raw == who { "" } else { raw });
+    match rest.is_empty() {
+        true => format!("已交给 {who}，会自动收尾"),
+        false => format!("已交给 {who}，会自动收尾：{rest}"),
+    }
+}
+
 /// A queue entry the hook said to wait for, and what to do about it.
 pub(crate) fn waiting_text(e: &Value) -> String {
-    let why = s(&e["detail"]["message"]);
+    let detail = &e["detail"];
+    if detail["auto"] == true {
+        return auto_waiting_line(detail);
+    }
+    let why = s(&detail["message"]);
     format!(
         "hook 说还要等：{why}\n等的事办完后运行 aigit queue retry {}",
         e["entry"]

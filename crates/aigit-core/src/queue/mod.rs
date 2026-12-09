@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 mod candidate;
+mod health;
 mod holders;
 mod ops;
 mod order;
@@ -24,6 +25,7 @@ mod runner;
 mod state;
 
 pub(crate) use candidate::Made;
+pub(crate) use health::infra_alarms;
 pub(crate) use holders::{ask_holders, ask_holders_for_replace};
 pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,

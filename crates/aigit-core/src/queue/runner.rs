@@ -2,10 +2,10 @@
 //! candidate, asks the hook, lands it. Reading main first is how it
 //! recovers from one that died (`docs/core/merge.md`).
 use super::candidate::{self, Made, Version};
-use super::holders;
 use super::order::back_in_line;
 use super::pre_land::{self, AskOutcome, Decision, Said};
 use super::{Kind, To, WORKED_ON, delete_cand_ref, shift};
+use super::{health, holders};
 use crate::error::{Error, Result};
 use crate::overdue;
 use crate::store::{MAIN, Store, event, failpoint, now, one, row, test_pause, try_take};
@@ -158,27 +158,35 @@ pub(super) fn finish(
     reason: &str,
     detail: Value,
 ) -> Result<()> {
-    store.write(|db| {
-        // Only the version it was taken up with: one put in its place
-        // meanwhile is still queued, and is taken up again.
-        let sql = "SELECT version FROM queue WHERE id=?1";
-        if one::<String>(db, sql, [e.id])?.as_deref() != Some(e.version.as_str()) {
-            return Ok(());
-        }
-        let to = To::Ended {
-            state,
-            reason,
-            detail: &detail,
-        };
-        if shift(db, e.id, WORKED_ON, to)? {
-            let data = json!({
-                "entry": e.id, "kind": e.kind.as_str(), "version": e.version,
-                "reason": reason, "detail": detail,
-            });
-            event(db, state, e.said_of(), data)?;
-        }
-        Ok(())
-    })
+    store.write(|db| finish_in(db, e, state, reason, detail))
+}
+
+fn finish_in(
+    db: &Connection,
+    e: &Entry,
+    state: &'static str,
+    reason: &str,
+    detail: Value,
+) -> Result<()> {
+    // Only the version it was taken up with: one put in its place
+    // meanwhile is still queued, and is taken up again.
+    let sql = "SELECT version FROM queue WHERE id=?1";
+    if one::<String>(db, sql, [e.id])?.as_deref() != Some(e.version.as_str()) {
+        return Ok(());
+    }
+    let to = To::Ended {
+        state,
+        reason,
+        detail: &detail,
+    };
+    if shift(db, e.id, WORKED_ON, to)? {
+        let data = json!({
+            "entry": e.id, "kind": e.kind.as_str(), "version": e.version,
+            "reason": reason, "detail": detail,
+        });
+        event(db, state, e.said_of(), data)?;
+    }
+    Ok(())
 }
 
 /// An entry that could not be processed goes back to whoever asked, with the
@@ -218,7 +226,11 @@ pub(super) fn try_land(
 ) -> Result<()> {
     let merged = &made.merged;
     if !merged.clean() {
-        let detail = json!({"paths": merged.conflicts, "main": main});
+        let message = match e.kind {
+            Kind::Land => "和主干冲突。运行 aigit merge 解决后再落地",
+            Kind::Revert | Kind::Rollback => "后来的落地改过同一处，反过来并不上。主干没动",
+        };
+        let detail = json!({"paths": merged.conflicts, "main": main, "message": message});
         return finish(store, e, "rejected", "conflict", detail);
     }
     if merged.tree == main_tree && !made.always {
@@ -293,10 +305,18 @@ fn answered(
         Decision::Deny(said) => {
             let mut detail = said.detail(&by);
             detail["candidate"] = json!(candidate);
-            finish(store, e, "rejected", "hook", detail)?
+            store.write(|db| {
+                health::record_allowed(db, e.id, &outcome.allowed)?;
+                health::record_answer(db, e.id, &by, said.infra, &said.why)?;
+                finish_in(db, e, "rejected", "hook", detail)
+            })?
         }
         // It waits, unless a newer version of its change is in line by now.
         Decision::Pending(said) => store.write(|db| {
+            health::record_allowed(db, e.id, &outcome.allowed)?;
+            if by != LAND_HERE_BY {
+                health::record_answer(db, e.id, &by, None, "")?;
+            }
             let detail = said.detail(&by);
             if back_in_line(db, e.id, &["asking"], To::Waiting(&detail))? {
                 for p in &outcome.allowed {
@@ -309,6 +329,7 @@ fn answered(
                 }
                 let mut data = detail.clone();
                 data["entry"] = json!(e.id);
+                data["kind"] = json!(e.kind.as_str());
                 data["version"] = json!(e.version);
                 event(db, "waiting", e.said_of(), data)?;
             }
@@ -319,6 +340,7 @@ fn answered(
         // something that is in main a moment later.
         Decision::Allow
             if store.write(|db| {
+                health::record_allowed(db, e.id, &outcome.allowed)?;
                 let moved = shift(db, e.id, &["asking"], To::Landing)?;
                 if moved {
                     for p in &outcome.allowed {
@@ -342,7 +364,10 @@ fn answered(
                 return Ok(true);
             }
             if e.attempts + 1 >= MAX_ATTEMPTS {
-                let detail = json!({"attempts": e.attempts + 1});
+                let detail = json!({
+                    "attempts": e.attempts + 1,
+                    "message": "主干一直在变，试了多次都没赶上",
+                });
                 finish(store, e, "rejected", "main_moved", detail)?;
             } else {
                 store.write(|db| back_in_line(db, e.id, &["landing"], To::Queued))?;

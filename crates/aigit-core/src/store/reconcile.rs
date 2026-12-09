@@ -59,7 +59,8 @@ fn taken_back(
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
         return Ok(false);
     };
-    landed_candidate(db, commit)?;
+    let made = landed_candidate(db, commit)?;
+    let mut entry = made.last().copied();
     let added = db.execute(
         "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
         params![landing, commit, now()],
@@ -68,8 +69,15 @@ fn taken_back(
         return Ok(false);
     }
     // Requests to take it back that are still to be carried out are done.
-    let asked = column(db, "SELECT entry FROM reverts WHERE landing=?1", [landing])?;
-    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    let asked = column(
+        db,
+        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
+        [landing],
+    )?;
+    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    if entry.is_none() {
+        entry = shifted.last().copied();
+    }
     if undone.contains(landing) {
         return Ok(true);
     }
@@ -83,8 +91,8 @@ fn taken_back(
         None => crate::names::change_who(db, &change)?,
     };
     let data = json!({
-        "landing": landing, "version": version, "main": commit, "reopened": reopened,
-        "who": who.map(|w| w.to_json()),
+        "entry": entry, "landing": landing, "version": version, "main": commit,
+        "reopened": reopened, "who": who.map(|w| w.to_json()),
     });
     event(db, "reverted", Some(&change), data)?;
     Ok(true)

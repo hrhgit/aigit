@@ -7,6 +7,7 @@
 //! it (`allow`, `pending` without `ask_cancel`, or `allow` to `stage: "cancel"`).
 //! Re-asking (`overdue::reask`, `queue retry`), replacing the version, or
 //! `aigit.landHere = false` never wipes a holder out.
+use super::health;
 use super::pre_land::{self, Decision, Said};
 use super::runner::LAND_HERE_BY;
 use super::{KEY, POINT, UNSTARTED, entry_json};
@@ -124,16 +125,21 @@ fn ask_holders_with(store: &Store, ids: &[i64], mode: AskMode) -> Result<()> {
             let decision = pre_land::ask_one(store, program, &input_text, &scratch, &|| Ok(false))?;
             match decision {
                 Decision::Allow => {
-                    store.write(|db| release_hold(db, id, &by))?;
+                    store.write(|db| {
+                        health::record_answer(db, id, &by, None, "")?;
+                        release_hold(db, id, &by)
+                    })?;
                 }
                 Decision::Canceled => {}
                 Decision::Deny(said) => {
+                    store.write(|db| health::record_answer(db, id, &by, said.infra, &said.why))?;
                     return Err(match mode {
                         AskMode::Cancel => refusal(id, "cancel_refused", "取消不了", &said, &by),
                         AskMode::Replace => held_error(id, &said, &by),
                     });
                 }
                 Decision::Pending(said) => {
+                    store.write(|db| health::record_answer(db, id, &by, None, ""))?;
                     return Err(match mode {
                         AskMode::Cancel => refusal(
                             id,

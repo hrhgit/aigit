@@ -86,8 +86,50 @@ fn how_long(secs: i64) -> String {
     }
 }
 
-/// One request in line too long: number, change, how long, where it is.
+/// Civil UTC timestamp `YYYY-MM-DD HH:MM:SS UTC` from Unix seconds.
+fn utc_time(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02} UTC")
+}
+
+fn infra_kind_text(kind: &str) -> &str {
+    match kind {
+        "not_found" => "找不到程序",
+        "bad_config" => "配置不对",
+        "spawn" => "无法启动",
+        "timeout" => "超时",
+        "flood" => "输出超限",
+        "bad_answer" => "回答格式不对",
+        other => other,
+    }
+}
+
+/// One queue or `pre-land` infrastructure alarm line for `aigit status`.
 fn queue_alarm_line(a: &Value) -> String {
+    if a["alarm"] == "hook_infra" {
+        let prog = s(&a["program"]);
+        let kind = infra_kind_text(s(&a["kind"]));
+        let first = utc_time(a["first_seen"].as_i64().unwrap_or(0));
+        let why = s(&a["message"]).lines().next().unwrap_or("");
+        let why = why.strip_prefix(&format!("{prog}：")).unwrap_or(why);
+        let tail = match why.is_empty() {
+            true => String::new(),
+            false => format!("：{why}"),
+        };
+        return format!("  pre-land：{prog} 出故障（{kind}，首次 {first}）{tail}");
+    }
     let n = &a["entry"];
     let what = match a["change"].is_string() {
         true => format!("第 {n} 号（改动 {}）", short(&a["change"])),
@@ -230,14 +272,7 @@ impl Whose {
             }
             _ => dir.to_string(),
         };
-        let said = format!("目录 {name}：");
-        // Transition: aigit-agent put the label into `text` itself
-        // (followups 126). Can go once the aigit-agent installed everywhere
-        // leaves `text` as it is.
-        match text.starts_with(&said) {
-            true => text.to_string(),
-            false => format!("{said}{text}"),
-        }
+        format!("目录 {name}：{text}")
     }
 }
 
@@ -282,7 +317,7 @@ mod tests {
         let r = json!({"workdir": "/no/such/repo/w1", "plugins": [{"name": "agent", "ok": true,
         "alarms": [
             {"kind": "k", "text": "别处的", "dir": "/no/such/repo/w2"},
-            {"kind": "k", "text": "目录 w3：说过了", "dir": "/no/such/repo/w3"},
+            {"kind": "k", "text": "说过了", "dir": "/no/such/repo/w3"},
             {"kind": "k", "text": "同名", "dir": "/no/such/other/w2"},
             {"kind": "k", "text": "这里的", "dir": "/no/such/repo/w1"},
             {"kind": "k", "text": "整个仓库的"},
@@ -292,6 +327,32 @@ mod tests {
         assert_eq!(lines[2], "  aigit-agent：目录 /no/such/repo/w2：别处的");
         assert_eq!(lines[3], "  aigit-agent：目录 w3：说过了");
         assert_eq!(lines[4], "  aigit-agent：还有 2 条（aigit agent status）");
+    }
+
+    #[test]
+    fn utc_time_formats_epoch_and_modern_dates() {
+        assert_eq!(utc_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_time(1_765_267_200), "2025-12-09 08:00:00 UTC");
+    }
+
+    #[test]
+    fn hook_infra_alarm_line_names_program_kind_and_first_seen() {
+        let a = json!({
+            "alarm": "hook_infra",
+            "program": "aigit-broken",
+            "by": "broken",
+            "infra": true,
+            "kind": "timeout",
+            "entry": 3,
+            "first_seen": 1_765_267_200,
+            "last_seen": 1_765_267_260,
+            "message": "aigit-broken：hook 超时\n第二行",
+        });
+        let line = queue_alarm_line(&a);
+        assert_eq!(
+            line,
+            "  pre-land：aigit-broken 出故障（超时，首次 2025-12-09 08:00:00 UTC）：hook 超时"
+        );
     }
 
     #[test]

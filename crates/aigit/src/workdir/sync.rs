@@ -148,28 +148,15 @@ pub fn wait_for(store: &Store, id: i64) -> Result<Value> {
 }
 
 pub fn rejection(entry: &Value) -> String {
-    let detail = &entry["detail"];
-    let is_undo = matches!(entry["kind"].as_str(), Some("revert" | "rollback"))
-        || entry["to"].is_string()
-        || entry["reverts"].is_string()
-        || detail["to"].is_string();
-    let what = if is_undo {
-        "撤回请求"
-    } else {
-        "落地请求"
+    let what = match entry["kind"].as_str() {
+        Some("revert" | "rollback") => "撤回请求",
+        _ => "落地请求",
     };
+    let msg = text(&entry["detail"]["message"]);
     match entry["reason"].as_str().unwrap_or("") {
-        "conflict" if is_undo => {
-            "撤回请求被退回：后来的落地改过同一处，反过来并不上。主干没动".to_string()
-        }
-        "conflict" => "落地请求被退回：和主干冲突。运行 aigit merge 解决后再落地".to_string(),
-        "missing" => format!("{what}被退回：主干上已经没有它说的那个提交了"),
-        "hook" => format!("{what}被退回：hook 不放行。{}", text(&detail["message"])),
-        "main_moved" => format!("{what}被退回：主干一直在变，试了多次都没赶上"),
-        "error" => format!(
-            "{what}被退回：处理时出错（{}）。可以再试一次",
-            text(&detail["message"])
-        ),
+        "hook" => format!("{what}被退回：hook 不放行。{msg}"),
+        "error" => format!("{what}被退回：处理时出错（{msg}）。可以再试一次"),
+        _ if !msg.is_empty() => format!("{what}被退回：{msg}"),
         other => format!("{what}被退回：{other}"),
     }
 }
@@ -232,9 +219,11 @@ pub fn land(
 }
 
 /// A request waited for that has not landed (`what` it was): the hook said
-/// to wait (exit code 2), it was canceled, or it was turned down (`why`).
+/// to wait (exit code 0 when `detail.auto` is true, 2 when manual action is
+/// needed), it was canceled, or it was turned down (`why`).
 pub fn not_landed(entry: Value, what: &str, why: String) -> Result<(Value, i32)> {
     match entry["state"].as_str().unwrap_or("") {
+        "waiting" if entry["detail"]["auto"] == true => Ok((json!({"entry": entry}), 0)),
         "waiting" => Ok((json!({"entry": entry}), 2)),
         "canceled" => {
             let text = match entry["reason"] == "replaced" {

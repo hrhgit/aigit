@@ -141,6 +141,7 @@ pub(crate) fn make(
         if !store.git.is_ancestor(end, main).unwrap_or(false) {
             let mut detail = detail;
             detail["upto"] = json!(back.upto);
+            detail["message"] = json!("主干上已经没有它说的那个提交了");
             return Ok(Err(("rejected", "missing", detail)));
         }
     }
@@ -160,7 +161,12 @@ pub(crate) fn make(
     let target_tree = store.git.tree_of(&back.target)?;
     let merged = store.merge3(&upto_tree, &target_tree, main_tree)?;
     if !merged.clean() {
-        let detail = json!({"paths": merged.conflicts, "main": main, "to": back.target});
+        let detail = json!({
+            "paths": merged.conflicts,
+            "main": main,
+            "to": back.target,
+            "message": "后来的落地改过同一处，反过来并不上。主干没动",
+        });
         return Ok(Err(("rejected", "conflict", detail)));
     }
     if merged.tree == main_tree && landings.is_empty() {
