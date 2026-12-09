@@ -93,7 +93,8 @@ pub(super) enum PreparedWrite {
     Rollback(rollback::PreparedRollback),
     Revert(queue::PreparedRevert),
     Cancel {
-        id: i64,
+        /// `None` when canceling solely by `if_request`.
+        id: Option<i64>,
         /// Only if the entry is still what this request asked for (`asked.rs`).
         if_request: Option<String>,
         /// Whether holders were already asked in `prepare_write`.
@@ -205,35 +206,59 @@ impl PreparedWrite {
 
 fn commit_cancel_request(
     db: &Connection,
-    id: i64,
+    id: Option<i64>,
     if_request: Option<&str>,
     asked_holders: bool,
 ) -> Result<(Value, Post, bool)> {
-    let Some(request) = if_request else {
-        let (out, moved) = queue::commit_cancel(db, id)?;
-        let post = if moved {
-            Post::DeleteCandRefs(vec![id])
-        } else {
-            Post::None
-        };
-        return Ok((out, post, false));
-    };
+    match (id, if_request) {
+        (Some(id), None) => {
+            let (out, moved) = queue::commit_cancel(db, id)?;
+            let post = if moved {
+                Post::DeleteCandRefs(vec![id])
+            } else {
+                Post::None
+            };
+            Ok((out, post, false))
+        }
+        (Some(id), Some(request)) => {
+            commit_cancel_entry_for_request(db, id, request, asked_holders)
+        }
+        (None, Some(request)) => match asked::entry_id_of(db, request)? {
+            Some(id) => commit_cancel_entry_for_request(db, id, request, asked_holders),
+            None => {
+                let added = asked::mark_withdrawn_unqueued(db, request)?;
+                Ok((asked::withdrawn_unqueued_json(request), Post::None, added))
+            }
+        },
+        (None, None) => err("usage", "请求缺少字段 entry"),
+    }
+}
+
+fn commit_cancel_entry_for_request(
+    db: &Connection,
+    id: i64,
+    request: &str,
+    asked_holders: bool,
+) -> Result<(Value, Post, bool)> {
     let check = asked::check_cancel(db, id, request)?;
     let missing = || Error::new("not_found", format!("没有排队记录 {id}"));
     if check.withdrawn {
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(true);
+        out["queued"] = json!(true);
         return Ok((out, Post::None, false));
     }
     if !queue::UNSTARTED.contains(&check.state.as_str()) {
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(false);
+        out["queued"] = json!(true);
         return Ok((out, Post::None, false));
     }
     if check.has_others {
         asked::mark_withdrawn(db, request)?;
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(true);
+        out["queued"] = json!(true);
         return Ok((out, Post::None, true));
     }
     if !asked_holders && queue::first_holder(db, id)?.is_some() {
@@ -245,6 +270,7 @@ fn commit_cancel_request(
     asked::mark_withdrawn(db, request)?;
     let (mut out, moved) = queue::commit_cancel(db, id)?;
     out["withdrawn"] = json!(true);
+    out["queued"] = json!(true);
     let post = if moved {
         Post::DeleteCandRefs(vec![id])
     } else {

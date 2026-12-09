@@ -18,8 +18,8 @@ use crate::machine::{Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
 use crate::up::ALLOW_CANCEL_ENV;
-use crate::up::id::{LocalAsk, lookup_server_entry};
-use crate::up::outcome::{CancelResult, cancel_hook_decision, cancel_on_server};
+use crate::up::id::LocalAsk;
+use crate::up::outcome::{CancelResult, cancel_ask_on_server, cancel_hook_decision};
 use aigit_plugin_kit::aigit::pre_land_answer;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -365,8 +365,6 @@ fn confirm_cancel_on_link(
     ask: &LocalAsk,
 ) -> Result<CancelResult> {
     m.handshake_for_cancel(link, machine_id)?;
-    let Some((matched_rid, srv_e)) = lookup_server_entry(link, machine_id, ask)? else {
-        return Ok(CancelResult::Canceled);
-    };
-    cancel_on_server(link, &matched_rid, &srv_e)
+    let (res, _) = cancel_ask_on_server(link, machine_id, ask)?;
+    Ok(res)
 }

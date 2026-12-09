@@ -112,6 +112,28 @@ pub fn legacy_extra_request_prefixes(machine_id: &str) -> [String; 2] {
     ]
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧格式排队请求号
+/// `up/<机器>/<号>/<版本>`、`up/rev/<机器>/<号>/<落地>`、`up/rb/<机器>/<号>/<目标>`
+/// 留在服务器队列里时删除）。
+///
+/// 按现行请求号发起 `cancel {if_request}` 发现从未排过队（`queued: false`）后，
+/// 再按旧请求号查服务器是否留有旧格式条目；找到则照旧条件取消。
+pub(crate) fn cancel_legacy_request_if_present(
+    link: &mut dyn Link,
+    machine_id: &str,
+    ask: &crate::up::LocalAsk,
+) -> Result<Option<(crate::up::outcome::CancelResult, Value)>> {
+    let old_rid = ask.legacy_request_id(machine_id);
+    if old_rid == ask.request_id(machine_id) {
+        return Ok(None);
+    }
+    let Some(srv_e) = crate::up::id::query_entry_by_rid(link, &old_rid)? else {
+        return Ok(None);
+    };
+    let res = crate::up::outcome::cancel_on_server(link, &old_rid, &srv_e)?;
+    Ok(Some((res, srv_e)))
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
 /// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
 pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {

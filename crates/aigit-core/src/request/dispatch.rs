@@ -179,32 +179,56 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             )?))
         }
         "cancel" => {
-            let id = a.entry()?;
+            let entry = match req.get("entry") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(id) => Some(id),
+                    None => return err("usage", "请求的 entry 要是整数"),
+                },
+            };
             let if_request = match req.get("if_request") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(r)) => Some(r.clone()),
                 Some(_) => return err("usage", "请求的 if_request 要是字符串"),
             };
+            if entry.is_none() && if_request.as_deref().is_none_or(str::is_empty) {
+                return match if_request {
+                    Some(_) => err("usage", "请求的 if_request 不能为空"),
+                    None => Err(Args::missing("entry")),
+                };
+            }
             // Refused before the plugin holding it is asked (it may act on
             // a cancel), and checked again in the write. When another active
             // requester still wants a shared entry, only this request is
             // withdrawn and the entry stays in line, so holders are not asked.
-            let ask = match &if_request {
-                Some(request) => {
+            let target = match (entry, &if_request) {
+                (Some(id), None) => Some(id),
+                (Some(id), Some(request)) => {
                     let check = super::asked::check_cancel(&store.db, id, request)?;
-                    !check.withdrawn
+                    (!check.withdrawn
                         && !check.has_others
-                        && queue::UNSTARTED.contains(&check.state.as_str())
+                        && queue::UNSTARTED.contains(&check.state.as_str()))
+                    .then_some(id)
                 }
-                None => true,
+                (None, Some(request)) => match super::asked::entry_id_of(&store.db, request)? {
+                    Some(id) => {
+                        let check = super::asked::check_cancel(&store.db, id, request)?;
+                        (!check.withdrawn
+                            && !check.has_others
+                            && queue::UNSTARTED.contains(&check.state.as_str()))
+                        .then_some(id)
+                    }
+                    None => None,
+                },
+                (None, None) => unreachable!(),
             };
-            if ask {
+            if let Some(id) = target {
                 queue::ask_cancel_holders(store, &[id])?;
             }
             Ok(PreparedWrite::Cancel {
-                id,
+                id: entry,
                 if_request,
-                asked_holders: ask,
+                asked_holders: target.is_some(),
             })
         }
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),

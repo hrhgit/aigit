@@ -43,6 +43,9 @@ pub struct Store {
     /// the write under way has committed: its answer leaves the center
     /// (`hand_out`).
     hand_out_pending: Cell<i64>,
+    /// Whether the write under way handed out state (e.g. a request-id
+    /// withdrawal) that must be fsynced even when no new event row was added.
+    hand_out_flush: Cell<bool>,
     /// The merge-rules fingerprint last verified against `meta.merge_rules`
     /// (`merges/`). Compared against the active fingerprint so `git.rest()`
     /// automatically re-checks if rules changed during a long wait.
@@ -142,6 +145,7 @@ impl Store {
             refresh_errors: RefCell::default(),
             dropped: RefCell::default(),
             hand_out_pending: Cell::default(),
+            hand_out_flush: Cell::default(),
             rules_checked: RefCell::default(),
             machine_id: OnceCell::new(),
             reconciled_main: RefCell::default(),
@@ -343,11 +347,32 @@ impl Store {
         let newest: i64 =
             db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
         if self.db.is_autocommit() {
-            return self.durable_to(newest);
+            if newest > 0 && self.durable_at("events_durable")? < newest {
+                return self.durable_to(newest);
+            }
+            return self.flush_wal();
         }
         self.hand_out_pending
             .set(self.hand_out_pending.get().max(newest));
+        self.hand_out_flush.set(true);
         Ok(())
+    }
+
+    /// Force a `PRAGMA synchronous=FULL` WAL flush when a handed-out state
+    /// change did not add a new event row above `events_durable`.
+    fn flush_wal(&self) -> Result<()> {
+        debug_assert!(self.db.is_autocommit(), "flush_wal inside a write");
+        self.db.execute_batch("PRAGMA synchronous=FULL")?;
+        let written = self.write(|db| {
+            let top: i64 =
+                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            let cur: i64 = meta_get(db, "events_durable")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            meta_set(db, "events_durable", &cur.max(top).to_string())
+        });
+        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        written
     }
 
     /// Everything written up to now is on the disk, and `key` says up to `seq`.
@@ -407,8 +432,13 @@ impl Store {
             });
             // Numbers of a write that did not commit were never handed out.
             let pending = self.hand_out_pending.replace(0);
+            let flush = self.hand_out_flush.replace(false);
             let value = value?;
-            self.durable_to(pending)?;
+            if pending > 0 && self.durable_at("events_durable")? < pending {
+                self.durable_to(pending)?;
+            } else if flush {
+                self.flush_wal()?;
+            }
             return Ok(value);
         }
         // SQLite resolves a repeated savepoint name to the innermost one.

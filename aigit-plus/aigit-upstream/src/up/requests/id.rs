@@ -180,7 +180,7 @@ pub(crate) fn lookup_server_entry(
     Ok(None)
 }
 
-fn query_entry_by_rid(link: &mut dyn Link, rid: &str) -> Result<Option<Value>> {
+pub(crate) fn query_entry_by_rid(link: &mut dyn Link, rid: &str) -> Result<Option<Value>> {
     let said = link.call(json!({"op": "entry", "request_id": rid}))?;
     match answer(&said) {
         Ok(_) => Ok(Some(said)),

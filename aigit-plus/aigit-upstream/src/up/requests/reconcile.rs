@@ -8,7 +8,8 @@
 use super::id::{LocalAsk, ReqKind, kind_from_request_id, list_server_active, lookup_server_entry};
 use super::outcome::{
     CancelResult, EnqueueReply, LATE_LANDED_NOTE, ServerEntryOutcome, SettleAction,
-    cancel_on_server, classify_enqueue_reply, record_cancel_late, settle_action,
+    cancel_ask_on_server, cancel_on_server, classify_enqueue_reply, record_cancel_late,
+    settle_action,
 };
 use super::{cancel_local_entry, deny_and_retry_local, show_on_server};
 use crate::Result;
@@ -156,29 +157,29 @@ fn cancel_orphans_and_wanted(
         };
         let ask = &local_queue.waiting[idx];
         let new_rid = ask.request_id(ctx.machine_id);
-        match lookup_server_entry(link, ctx.machine_id, ask)? {
-            None => {
-                m.state.clear_want_cancel(wc_rid)?;
-                m.state.clear_want_cancel(&new_rid)?;
-                cancel_local_entry(m, ask.entry, &new_rid)?;
-                ctx.handled_entries.insert(ask.entry);
-                report.results += 1;
+        let (res, reply_entry) = cancel_ask_on_server(link, ctx.machine_id, ask)?;
+        let srv_e = match (&res, reply_entry) {
+            (CancelResult::TooLate { state, .. }, fallback) if state == "landed" => {
+                // `cancel` 不带 `live`，补查一次 `entry` 让阶段 C 精确判断主干是否仍有效。
+                lookup_server_entry(link, ctx.machine_id, ask)?
+                    .map(|(_, e)| e)
+                    .or(fallback)
+                    .unwrap_or(Value::Null)
             }
-            Some((matched_rid, srv_e)) => {
-                let res = cancel_on_server(link, &matched_rid, &srv_e)?;
-                apply_async_cancel(
-                    m,
-                    local_queue,
-                    Some(idx),
-                    &matched_rid,
-                    Some(&new_rid),
-                    &srv_e,
-                    res,
-                    ctx,
-                    report,
-                )?;
-            }
-        }
+            (_, Some(e)) => e,
+            (_, None) => Value::Null,
+        };
+        apply_async_cancel(
+            m,
+            local_queue,
+            Some(idx),
+            wc_rid,
+            Some(&new_rid),
+            &srv_e,
+            res,
+            ctx,
+            report,
+        )?;
     }
     Ok(())
 }
@@ -354,6 +355,11 @@ fn send_one(
         EnqueueReply::Transient => {}
         EnqueueReply::AlreadyReverted => {
             ctx.need_follow_main = true;
+        }
+        EnqueueReply::Withdrawn => {
+            m.state.clear_want_cancel(rid)?;
+            cancel_local_entry(m, ask.entry, rid)?;
+            report.results += 1;
         }
         EnqueueReply::ContentDenied(reason) => {
             deny_and_retry_local(m, ask, rid, &reason)?;

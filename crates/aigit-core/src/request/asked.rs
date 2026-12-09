@@ -12,7 +12,7 @@
 //! the entry only once every requester on it has withdrawn.
 use crate::error::{Error, Result, err};
 use crate::queue;
-use crate::store::row;
+use crate::store::{one, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -35,14 +35,46 @@ pub(super) fn note(db: &Connection, id: &str, digest: &str, answer: &Value) -> R
     Ok(())
 }
 
+/// Whether `id` was canceled before it ever got a queue entry.
+pub(super) fn is_withdrawn_unqueued(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM withdrawn_requests WHERE request_id=?1)")?
+        .query_row([id], |r| r.get(0))?)
+}
+
+/// The queue entry `id` got, if it has ever been queued.
+pub(super) fn entry_id_of(db: &Connection, id: &str) -> Result<Option<i64>> {
+    one(db, "SELECT entry FROM asked WHERE request_id=?1", [id])
+}
+
+/// Answer shape for a request id canceled before it ever got a queue entry
+/// (used by both `cancel {if_request}` and `entry {request_id}`).
+pub(super) fn withdrawn_unqueued_json(id: &str) -> Value {
+    json!({
+        "entry": Value::Null,
+        "request_id": id,
+        "state": "canceled",
+        "withdrawn": true,
+        "replaced": false,
+        "queued": false,
+    })
+}
+
 /// The entry request `id` got, as it is now; `None` when it got none.
-/// Refused when `id` was used for a request of other content, or the record
-/// is from before contents were kept (it cannot be told whether it is the same).
+/// Refused with `withdrawn` when `id` was canceled before it ever entered
+/// the queue (regardless of content), or when `id` was used for a request
+/// of other content, or the record is from before contents were kept.
 pub(super) fn lookup(db: &Connection, id: &str, digest: &str) -> Result<Option<Value>> {
     let sql = "SELECT entry, version, digest, withdrawn FROM asked WHERE request_id=?1";
     let Some((entry, asked_ver, previous, withdrawn)) =
         row::<(i64, String, String, i64)>(db, sql, [id])?
     else {
+        if is_withdrawn_unqueued(db, id)? {
+            return Err(
+                Error::new("withdrawn", format!("请求号 {id} 已经撤回，不再入队"))
+                    .with(json!({"request_id": id})),
+            );
+        }
         return Ok(None);
     };
     if previous.is_empty() {
@@ -73,12 +105,17 @@ pub(super) fn lookup(db: &Connection, id: &str, digest: &str) -> Result<Option<V
 pub(super) fn entry_of(db: &Connection, id: &str) -> Result<Value> {
     let sql = "SELECT entry, version, withdrawn FROM asked WHERE request_id=?1";
     let missing = || Error::new("not_found", format!("请求号 {id} 没有排过队"));
-    let (entry, asked_ver, withdrawn) =
-        row::<(i64, String, i64)>(db, sql, [id])?.ok_or_else(missing)?;
+    let Some((entry, asked_ver, withdrawn)) = row::<(i64, String, i64)>(db, sql, [id])? else {
+        if is_withdrawn_unqueued(db, id)? {
+            return Ok(withdrawn_unqueued_json(id));
+        }
+        return Err(missing());
+    };
     let mut out = queue::entry_json(db, entry)?.ok_or_else(missing)?;
     let replaced = out["version"].as_str() != Some(asked_ver.as_str());
     out["withdrawn"] = json!(withdrawn != 0);
     out["replaced"] = json!(replaced);
+    out["queued"] = json!(true);
     Ok(out)
 }
 
@@ -194,4 +231,15 @@ pub(super) fn mark_withdrawn(db: &Connection, id: &str) -> Result<()> {
     db.prepare_cached("UPDATE asked SET withdrawn=1 WHERE request_id=?1")?
         .execute([id])?;
     Ok(())
+}
+
+/// Inside a write transaction: record that `id` was canceled before it ever
+/// got a queue entry. Returns whether a new record was inserted.
+pub(super) fn mark_withdrawn_unqueued(db: &Connection, id: &str) -> Result<bool> {
+    let n = db
+        .prepare_cached(
+            "INSERT OR IGNORE INTO withdrawn_requests(request_id, time) VALUES(?1, ?2)",
+        )?
+        .execute(params![id, crate::store::now()])?;
+    Ok(n > 0)
 }

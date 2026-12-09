@@ -6,7 +6,7 @@
 //! - 合单请求带 `if_request` 撤回返回 `withdrawn: true` 时视为本机这一侧取消完成；
 //! - 服务器处于 `landing` 或 `landed` 统一视为取消晚了（同步拒绝、异步记 `cancel_late:<rid>` 并按服务器结果收尾）。
 
-use super::id::{ReqKind, cancel_late_alarm_key};
+use super::id::{LocalAsk, ReqKind, cancel_late_alarm_key};
 use crate::Result;
 use crate::land::Decision;
 use crate::link::{Link, answer};
@@ -77,6 +77,8 @@ pub enum EnqueueReply {
     Queued(Value),
     Transient,
     AlreadyReverted,
+    /// 请求号此前已在服务器被撤回，绝不进队；本机应取消对应条目。
+    Withdrawn,
     ContentDenied(String),
 }
 
@@ -88,6 +90,7 @@ pub(crate) fn classify_enqueue_reply(said: &Value, kind: ReqKind) -> Result<Enqu
         Err((code, _)) if code == "reverted" && kind == ReqKind::Revert => {
             Ok(EnqueueReply::AlreadyReverted)
         }
+        Err((code, _)) if code == "withdrawn" => Ok(EnqueueReply::Withdrawn),
         Err((code, msg)) => Ok(EnqueueReply::ContentDenied(enqueue_denial_text(
             kind, &code, &msg,
         ))),
@@ -146,28 +149,73 @@ pub(crate) fn cancel_on_server(
         "entry": server_entry,
         "if_request": matched_rid,
     }))?;
-    match answer(&said) {
-        Ok(v) if v["withdrawn"] == true => Ok(CancelResult::Canceled),
-        Ok(v) if matches!(v["state"].as_str(), Some("landing" | "landed")) => {
-            Ok(CancelResult::TooLate {
-                server_entry,
+    interpret_cancel_reply(&said, server_entry).map(|(res, _)| res)
+}
+
+/// 按本机请求的确定请求号向服务器直接发 `op:"cancel"`（只带 `if_request`、不带 `entry`）：
+/// 无论该请求是否已排到，服务器内核都会永久记下撤回；若从未按新号排过（`queued: false`），
+/// 再经 `compat` 核查旧格式请求号。返回 `(取消结果, 若命中的服务器条目 JSON)`。
+pub(crate) fn cancel_ask_on_server(
+    link: &mut dyn Link,
+    machine_id: &str,
+    ask: &LocalAsk,
+) -> Result<(CancelResult, Option<Value>)> {
+    let rid = ask.request_id(machine_id);
+    let said = link.call(json!({
+        "op": "cancel",
+        "if_request": rid,
+    }))?;
+    let (res, was_queued) = interpret_cancel_reply(&said, 0)?;
+    if res == CancelResult::Canceled && !was_queued {
+        if let Some((legacy_res, srv_e)) =
+            crate::compat::cancel_legacy_request_if_present(link, machine_id, ask)?
+        {
+            return Ok((legacy_res, Some(srv_e)));
+        }
+        return Ok((CancelResult::Canceled, None));
+    }
+    Ok((res, (said["ok"] == true).then_some(said)))
+}
+
+fn interpret_cancel_reply(said: &Value, fallback_entry: i64) -> Result<(CancelResult, bool)> {
+    let entry_of = |v: &Value| {
+        v["entry"]
+            .as_i64()
+            .or_else(|| v["data"]["entry"].as_i64())
+            .unwrap_or(fallback_entry)
+    };
+    match answer(said) {
+        Ok(v) if v["withdrawn"] == true => {
+            let was_queued = v["queued"].as_bool().unwrap_or(v["entry"].is_i64());
+            Ok((CancelResult::Canceled, was_queued))
+        }
+        Ok(v) if matches!(v["state"].as_str(), Some("landing" | "landed")) => Ok((
+            CancelResult::TooLate {
+                server_entry: entry_of(v),
                 state: v["state"].as_str().unwrap_or("landed").to_string(),
-            })
-        }
-        Ok(_) => Ok(CancelResult::Canceled),
+            },
+            true,
+        )),
+        Ok(_) => Ok((CancelResult::Canceled, true)),
         Err((code, _)) if matches!(code.as_str(), "not_found" | "replaced") => {
-            Ok(CancelResult::Canceled)
+            Ok((CancelResult::Canceled, true))
         }
-        Err((code, msg)) if code == "cancel_refused" => Ok(CancelResult::Refused {
-            server_entry,
-            reason: msg,
-            infra: said["data"]["infra"] == true,
-        }),
-        Err((code, msg)) if code == "cancel_pending" => Ok(CancelResult::Pending {
-            server_entry,
-            reason: msg,
-        }),
-        Err(_) => report_error(&said),
+        Err((code, msg)) if code == "cancel_refused" => Ok((
+            CancelResult::Refused {
+                server_entry: entry_of(said),
+                reason: msg,
+                infra: said["data"]["infra"] == true,
+            },
+            true,
+        )),
+        Err((code, msg)) if code == "cancel_pending" => Ok((
+            CancelResult::Pending {
+                server_entry: entry_of(said),
+                reason: msg,
+            },
+            true,
+        )),
+        Err(_) => report_error(said),
     }
 }
 

@@ -285,8 +285,8 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
     assert_eq!(late_ans["error"], "stale_session", "{late_ans}");
     assert!(server_entries(&sim).is_empty(), "被拒的旧请求不能进队列");
 
-    // 即使旧 serve 早已派生的子进程 aigit request 在新 hello 后才落库（绕过 session 检查），
-    // 下一次同步按本机前缀 `up/{id}/` 列出服务器活跃请求，发现本机已无对应等待条目，立刻补取消（兼容旧格式与新格式）。
+    // 旧 serve 早已派生的子进程 aigit request 在取消之后才落库（绕过 session 检查）：
+    // 第 21 条取消时已向服务器发 `cancel {if_request}` 永久撤回该请求号，内核直接以 `withdrawn` 拒收。
     let id = sim.machine(0).machine_id().unwrap().unwrap();
     let req_id = format!("up/{id}/{entry1}/land/{v1}");
     let raw = json!({
@@ -296,14 +296,26 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
         "request_id": req_id,
     });
     let late_subproc = sim.server.run.request(&raw);
-    assert_eq!(late_subproc["ok"], true, "{late_subproc}");
+    assert_eq!(late_subproc["ok"], false, "{late_subproc}");
+    assert_eq!(late_subproc["error"], "withdrawn", "{late_subproc}");
+    assert!(server_entries(&sim).is_empty());
+
+    // 未经取消的孤立活跃请求（如本机状态丢失残留的另一请求号）仍会在下轮同步阶段 A 按前缀取消。
+    let orphan_raw = json!({
+        "op": "enqueue",
+        "change": change,
+        "version": v1,
+        "request_id": format!("up/{id}/99/land/{v1}"),
+    });
+    let orphan_enq = sim.server.run.request(&orphan_raw);
+    assert_eq!(orphan_enq["ok"], true, "{orphan_enq}");
     assert_eq!(server_entries(&sim).len(), 1);
 
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(
         server_entries(&sim)[0]["state"],
         "canceled",
-        "无 superseded 表也必须在下轮同步按前缀取消晚到的子进程入队"
+        "无 superseded 表也必须在下轮同步按前缀取消孤立入队"
     );
     sim.w.server_queue_run();
     assert!(sim.w.server_landings().is_empty());
