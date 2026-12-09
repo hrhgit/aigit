@@ -3,11 +3,10 @@
 
 mod common;
 
-use common::{Scene, kernel_holds as held, wait_center_idle, wait_for};
+use common::{Scene, WAIT_LIMIT, kernel_holds as held, wait_center_idle, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 fn load_fixture(name: &str, dir: &Path) -> Vec<(u64, String, String, Value)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +35,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
     let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).ok();
     wait_for("main came into c", || read("c").as_deref() == Some(text));
-    wait_center_idle(&scene.data(), &[], Duration::from_secs(30));
+    wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     read("a").as_deref() == Some(text)
 }
 

@@ -4,10 +4,9 @@
 
 mod common;
 
-use common::{Scene, base, post_tool, wait_center_idle, wait_for};
+use common::{Scene, WAIT_LIMIT, base, post_tool, wait_center_idle, wait_for};
 use serde_json::{Value, json};
 use std::fs;
-use std::time::Duration;
 
 fn newest(scene: &Scene) -> Option<(String, String)> {
     scene.queue().first().map(|e| {
@@ -91,7 +90,7 @@ fn background_turn_end_lands_keeps_hold_and_blocks_catch_up() {
             .as_deref()
             == Some("from b while a holds\n")
     });
-    wait_center_idle(&scene.data(), &[], Duration::from_secs(30));
+    wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     assert_eq!(
         fs::read_to_string(a.join("g.txt")).unwrap(),
         "g\n",

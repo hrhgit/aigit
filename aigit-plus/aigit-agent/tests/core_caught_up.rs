@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Scene, wait_caught_up, wait_for};
+use common::{Scene, wait_caught_up, wait_for_ok};
 
 const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
 
@@ -16,8 +16,13 @@ fn own_landing_brought_back_is_not_told() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
-    wait_for("main caught up back into a", || {
-        scene.status("a")["caught_up_from"].is_string()
+    wait_for_ok("main caught up back into a", || {
+        let st = scene.status("a");
+        if st["caught_up_from"].is_string() {
+            Ok(())
+        } else {
+            Err(format!("status={st}"))
+        }
     });
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     assert!(
@@ -264,8 +269,13 @@ fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_sign
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_caught_up(&scene, "b", "g.txt", "from a\n");
     scene.aigit(&scene.repo, &["plugin", "run"]);
-    wait_for("b stirred", || {
-        scene.state("b")["inbox"]["stirred"].is_u64()
+    wait_for_ok("b stirred", || {
+        let st = scene.state("b");
+        if st["inbox"]["stirred"].is_u64() {
+            Ok(())
+        } else {
+            Err(format!("state={st}"))
+        }
     });
 
     let head_after_catch_up = scene.git(&b, &["rev-parse", "HEAD"]);

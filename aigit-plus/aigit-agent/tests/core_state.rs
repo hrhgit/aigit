@@ -148,9 +148,13 @@ fn outside_a_repository_with_aigit_nothing_happens() {
     let plain = root.join("plain");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&plain).unwrap();
-    let init = Command::new("git")
+    let mut init_cmd = Command::new("git");
+    aigit_plugin_kit::aigit::clear_detached_env(&mut init_cmd);
+    let init = init_cmd
         .current_dir(&plain)
         .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["init", "-q"])
         .status()
@@ -163,17 +167,18 @@ fn outside_a_repository_with_aigit_nothing_happens() {
         "Bash",
         serde_json::json!({"command": "cargo test"}),
     );
-    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit-agent"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
+    let mut child = cmd
         .args(["hook", "claude", "PostToolUse"])
         .env("PATH", common::test_path([common::bin_dir()]))
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("AIGIT_EXE")
-        .env_remove("AIGIT_DIR")
         .env_remove("AIGIT_AGENT_REPLY")
         .env_remove("AIGIT_AGENT_LOG")
-        .env_remove("GIT_DIR")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

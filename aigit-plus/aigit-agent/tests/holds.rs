@@ -9,7 +9,8 @@
 mod common;
 
 use common::{
-    Scene, base, hold_keys, kernel_holds as held, post_tool, wait_center_idle, wait_for, write_exec,
+    Scene, WAIT_LIMIT, base, hold_keys, kernel_holds as held, post_tool, wait_center_idle,
+    wait_for_ok, write_exec,
 };
 use serde_json::json;
 use std::fs;
@@ -28,13 +29,32 @@ fn has_bg_hold(scene: &Scene, dir: &str) -> bool {
         .is_some_and(|hs| hs.iter().any(|h| h["kind"]["kind"] == "background"))
 }
 
+fn wait_released(scene: &Scene, dir: &str, what: &str) {
+    wait_for_ok(what, || {
+        let holds = scene.aigit(&scene.dir(dir), &["hold", "--list"]);
+        if holds["held"] != true {
+            Ok(())
+        } else {
+            let local = std::fs::read_to_string(scene.state_file(dir)).unwrap_or_default();
+            Err(format!("dir={dir} holds={holds} state={local}"))
+        }
+    });
+}
+
 fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     scene.edit("b", "sb", "g.txt", text);
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
     let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).ok();
-    wait_for("main came into c", || read("c").as_deref() == Some(text));
-    wait_center_idle(&scene.data(), &[], Duration::from_secs(30));
+    wait_for_ok("main came into c", || {
+        let got = read("c");
+        if got.as_deref() == Some(text) {
+            Ok(())
+        } else {
+            Err(format!("c/g.txt={got:?} want={text:?}"))
+        }
+    });
+    wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     read("a").as_deref() == Some(text)
 }
 
@@ -51,7 +71,7 @@ fn main_stays_out_while_a_background_command_runs() {
     assert!(!b_lands_and_a_follows(&scene, "b2\n"));
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert!(!has_bg_hold(&scene, "a"));
-    wait_for("let go", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go");
     assert!(b_lands_and_a_follows(&scene, "b3\n"));
 }
 
@@ -64,12 +84,12 @@ fn a_turn_end_that_cannot_tell_keeps_hold_and_session_end_lets_go() {
     assert!(scene.stop("a", "sa", None, false).is_null());
     assert!(held(&scene, "a"), "unsure host must keep confirmed bg hold");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("let go at complete end", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go at complete end");
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
     background(&scene, "a", "sa", "sleep 200");
     scene.session_end("a", "sa");
-    wait_for("let go at the session's end", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go at the session's end");
 }
 
 #[test]
@@ -80,7 +100,7 @@ fn held_at_most_background_hold_seconds() {
     let started = Instant::now();
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
-    wait_for("let go after the limit", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go after the limit");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
@@ -123,7 +143,7 @@ fn turn_end_with_running_background_lands_silently_and_keeps_hold() {
     stop_done["background_tasks"] = json!([]);
     let out = scene.hook_raw(&stop_done);
     assert!(out.status.success(), "{out:?}");
-    wait_for("let go after settled turn end", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go after settled turn end");
 }
 
 #[test]
@@ -146,7 +166,7 @@ fn unsure_host_keeps_bg_hold_lands_and_hold_timeout_does_not_self_land() {
     // A later edit made while the hold counts down must NOT self-land on timeout alone.
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     let entries_before = scene.queue().len();
-    wait_for("hold expires after limit", || !held(&scene, "a"));
+    wait_released(&scene, "a", "hold expires after limit");
     assert_eq!(
         scene.queue().len(),
         entries_before,
@@ -207,7 +227,7 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     ));
 
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("let go after complete stop", || !held(&scene, "a"));
+    wait_released(&scene, "a", "let go after complete stop");
     assert!(b_lands_and_a_follows(&scene, "from b after bg done\n"));
 }
 
@@ -299,12 +319,15 @@ fn single_expiry_zero_releases_and_short_ttl_expires_both() {
     bg2["tool_response"] = json!({"backgroundTaskId": "bg-ttl"});
     scene2.hook(&bg2);
     assert!(held(&scene2, "a"));
-    wait_for("kernel hold expires after 2s", || !held(&scene2, "a"));
-    wait_for("expired hold cleared locally too", || {
+    wait_released(&scene2, "a", "kernel hold expires after 2s");
+    wait_for_ok("expired hold cleared locally too", || {
         scene2.read("a", "s1");
-        scene2.state("a")["session"]["holds"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
+        let st = scene2.state("a");
+        if st["session"]["holds"].as_array().is_none_or(Vec::is_empty) {
+            Ok(())
+        } else {
+            Err(format!("state={st}"))
+        }
     });
 }
 

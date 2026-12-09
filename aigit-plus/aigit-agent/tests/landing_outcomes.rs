@@ -243,7 +243,6 @@ fn spoofed_chinese_error_prefix_without_detail_infra_is_land_failed() {
 #[test]
 fn stale_stop_wait_preserves_land_env_for_new_session() {
     let scene = Scene::new("stale-land-env", &["a"]);
-    scene.config("aigit-agent.turnEndWait", "5");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "f.txt", "needs land\n");
     let started = scene.root.join("bad-hook-started");

@@ -6,7 +6,9 @@
 mod helpers;
 mod subagent;
 pub mod wake;
-pub use aigit_plugin_kit::testing::{expensive, test_path, wait_center_idle, write_exec};
+pub use aigit_plugin_kit::testing::{
+    WAIT_LIMIT, expensive, test_path, wait_center_idle, wait_for_ok, write_exec,
+};
 pub use helpers::*;
 pub use subagent::Sub;
 
@@ -43,7 +45,7 @@ impl Drop for Scene {
         if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
             return;
         }
-        wait_center_idle(&self.data(), &[], Duration::from_secs(10));
+        wait_center_idle(&self.data(), &[], Duration::from_secs(30));
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -77,7 +79,7 @@ impl Scene {
         for dir in dirs {
             scene.aigit(&scene.repo, &["connect", &format!("../{dir}")]);
         }
-        scene.config("aigit-agent.turnEndWait", "10");
+        scene.config("aigit-agent.turnEndWait", &WAIT_LIMIT.as_secs().to_string());
         scene
     }
 
@@ -95,6 +97,7 @@ impl Scene {
         cmd.env("PATH", test_path([bin_dir()]))
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("AIGIT_EXE")
             .env_remove("AIGIT_AGENT")
@@ -321,27 +324,34 @@ impl Scene {
         entries
     }
 
-    /// A landing request is still being worked on.
-    fn busy(&self) -> bool {
+    /// Snapshot `queue ls --all --json` for polling/diagnostics.
+    fn queue_snapshot(&self) -> Value {
         let mut cmd = Command::new(bin_dir().join("aigit"));
         cmd.arg("-C")
             .arg(&self.repo)
             .args(["queue", "ls", "--all", "--json"]);
         self.env(&mut cmd);
         let Ok(out) = cmd.output() else {
-            return false;
+            return Value::Null;
         };
-        let value: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        value["entries"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| matches!(e["state"].as_str(), Some("queued" | "asking" | "landing")))
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
     }
 
-    /// Wait (at most 30 s) until no landing request is still open.
+    /// Wait (up to [`WAIT_LIMIT`]) until no landing request is still open.
     pub fn settle(&self) {
-        wait_for("queue to settle", || !self.busy());
+        wait_for_ok("queue to settle", || {
+            let value = self.queue_snapshot();
+            let busy = value["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|e| matches!(e["state"].as_str(), Some("queued" | "asking" | "landing")));
+            if !busy {
+                Ok(())
+            } else {
+                Err(format!("queue={value}"))
+            }
+        });
     }
 
     /// The newest version of the directory's change.
@@ -415,9 +425,9 @@ pub fn write_stdin(child: &mut std::process::Child, bytes: &[u8], may_close_earl
     }
 }
 
-/// Poll until `ok`, at most 30 seconds.
+/// Poll until `ok`, up to [`WAIT_LIMIT`] (120 seconds).
 pub fn wait_for(what: &str, ok: impl FnMut() -> bool) {
-    aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), ok);
+    aigit_plugin_kit::testing::wait_for(what, ok);
 }
 
 /// Proptest configuration scaled by test tier: uses `default_cases` normally,

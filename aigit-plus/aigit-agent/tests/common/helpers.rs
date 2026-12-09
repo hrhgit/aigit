@@ -1,6 +1,6 @@
 //! Shared assertions and test utilities across `aigit-agent` integration tests.
 
-use super::{Scene, wait_for, wake::tell_cmd};
+use super::{Scene, wait_for_ok, wake::tell_cmd};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,18 +47,26 @@ pub fn alarm_kinds_from(status: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Wait until `dir` has caught up to current `refs/aigit/main` and `file` equals `expected`.
+/// Wait until any open landing settles, `dir` has caught up to current `refs/aigit/main`,
+/// and `file` equals `expected`.
 pub fn wait_caught_up(scene: &Scene, dir: &str, file: &str, expected: &str) {
+    scene.settle();
     let dir_path = scene.dir(dir);
     let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-    wait_for("main caught up into workdir", || {
-        if fs::read_to_string(dir_path.join(file)).ok().as_deref() != Some(expected) {
-            return false;
-        }
+    wait_for_ok("main caught up into workdir", || {
+        let content = fs::read_to_string(dir_path.join(file)).ok();
         let st = scene.aigit(&dir_path, &["status", "--no-plugins"]);
-        st["caught_up_from"].is_string()
+        if content.as_deref() == Some(expected)
+            && st["caught_up_from"].is_string()
             && st["base"].as_str() == Some(main.as_str())
             && st["merging"].is_null()
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "dir={dir} file={file} want_main={main} content={content:?} status={st}"
+            ))
+        }
     });
 }
 
@@ -80,14 +88,18 @@ pub fn main_subject(scene: &Scene) -> String {
 
 /// Wait until `dir`'s persisted `session.hook_seq` advances strictly past `seq_before`.
 pub fn wait_hook_seq_after(scene: &Scene, dir: &str, seq_before: u64) {
-    wait_for("hook_seq advances", || {
-        let Ok(bytes) = fs::read(scene.state_file(dir)) else {
-            return false;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-            return false;
-        };
-        val["session"]["hook_seq"].as_u64().unwrap_or(0) > seq_before
+    wait_for_ok("hook_seq advances", || {
+        let state_path = scene.state_file(dir);
+        let bytes =
+            fs::read(&state_path).map_err(|e| format!("read {}: {e}", state_path.display()))?;
+        let val = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| format!("parse {}: {e}", state_path.display()))?;
+        let seq = val["session"]["hook_seq"].as_u64().unwrap_or(0);
+        if seq > seq_before {
+            Ok(())
+        } else {
+            Err(format!("dir={dir} hook_seq={seq} <= {seq_before}"))
+        }
     });
 }
 
