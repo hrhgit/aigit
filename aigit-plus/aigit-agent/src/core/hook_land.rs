@@ -24,12 +24,16 @@ use super::timing::{self, Landing};
 use super::turn_wait::settle_boundary;
 use crate::contract::{HookEvent, Moment, Tool};
 
-/// Single landing gate shared by every landing entry point (`AfterTool` and `TurnEnd`):
-/// a shared-directory subagent (`Helper`) can never land anywhere.
+/// Single landing gate shared by every landing entry point (`AfterTool`,
+/// `TaskUpdate`, and `TurnEnd`): a shared-directory subagent (`Helper`) can
+/// never land anywhere.
 pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
     match actor {
         ActorRole::Helper(_) => false,
-        ActorRole::Lead { .. } => matches!(event.moment, Moment::AfterTool | Moment::TurnEnd),
+        ActorRole::Lead { .. } => matches!(
+            event.moment,
+            Moment::AfterTool | Moment::TaskUpdate { .. } | Moment::TurnEnd
+        ),
     }
 }
 
@@ -58,11 +62,13 @@ pub(super) fn maybe_land_after_tool<'a>(
     config: impl Fn() -> &'a Config,
 ) -> Vec<String> {
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
-    let start_ver = state.landing.take_check_start(&tool_key);
-    let start_head = if tool.background == Some(true) {
-        None
+    let (start_ver, start_head) = if tool.background == Some(true) {
+        (None, None)
     } else {
-        state.landing.take_tool_head(&tool_key)
+        (
+            state.landing.take_check_start(&tool_key),
+            state.landing.take_tool_head(&tool_key),
+        )
     };
     let allowed = may_land(actor, call.event);
 
@@ -89,8 +95,10 @@ pub(super) fn maybe_land_after_tool<'a>(
             state.landing.checked_version = None;
         }
     }
-    if is_failed_check(tool, || &config().checks) {
+    let failed_check = is_failed_check(tool, || &config().checks);
+    if failed_check {
         state.landing.checked_version = None;
+        state.landing.idle_steps = 0;
     }
     check_due |= freed && state.landing.checked_version.is_some();
 
@@ -108,26 +116,52 @@ pub(super) fn maybe_land_after_tool<'a>(
         head,
     ) && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
     {
-        if let Some(h) = head {
+        let landing = land_with_subject(call, state, land_snap, Some(&subject));
+        if landing != Landing::Held
+            && let Some(h) = head
+        {
             state.landing.last_commit_head = Some(h.to_string());
         }
-        let landing = land_with_subject(call, state, land_snap, Some(&subject));
         return settle_commit_boundary(call, state, land_snap, landing);
     }
 
     if check_due {
-        ensure_snapshot(call, state, snap);
-        if let Some(land_snap) = snap.as_ref()
-            && land_snap.version.is_some()
-            && land_snap.version == state.landing.checked_version
-        {
-            land_with_subject(call, state, land_snap, None);
-        }
+        land_checked_version(call, state, snap);
         return Vec::new();
     }
 
-    maybe_land_idle(call, state, snap, config);
+    if !failed_check {
+        maybe_land_idle(call, state, snap, config);
+    }
     Vec::new()
+}
+
+/// Land a pending `checked_version` when a `TaskUpdate` (`manage_task`) closes
+/// the directory's last open background task.
+pub(super) fn maybe_land_checked_on_task_update(
+    call: &Call,
+    state: &mut DirState,
+    actor: &ActorRole,
+) {
+    if !may_land(actor, call.event) || state.landing.checked_version.is_none() {
+        return;
+    }
+    let mut snap = None;
+    land_checked_version(call, state, &mut snap);
+    if let Some(snap) = &snap {
+        let head = record::head_of(&call.place, snap);
+        record::observe(state, snap, head);
+    }
+}
+
+fn land_checked_version(call: &Call, state: &mut DirState, snap: &mut Option<Snapshot>) {
+    ensure_snapshot(call, state, snap);
+    if let Some(land_snap) = snap.as_ref()
+        && land_snap.version.is_some()
+        && land_snap.version == state.landing.checked_version
+    {
+        land_with_subject(call, state, land_snap, None);
+    }
 }
 
 fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
@@ -172,7 +206,10 @@ fn settle_commit_boundary(
     land_snap: &Snapshot,
     landing: Landing,
 ) -> Vec<String> {
-    if matches!(landing, Landing::Asked(_) | Landing::SameAsMain) {
+    if matches!(
+        landing,
+        Landing::Asked(_) | Landing::SameAsMain | Landing::Held
+    ) {
         return Vec::new();
     }
     let view = land_snap.landing_view();
@@ -199,6 +236,7 @@ fn maybe_land_idle<'a>(
     if state.landing.batch.is_empty()
         || state.landing.idle_steps == 0
         || state.landing.idle_steps < config().idle_steps
+        || hold::has_open_task(state, now())
     {
         return;
     }

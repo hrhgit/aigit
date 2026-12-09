@@ -106,8 +106,8 @@
 
 ## 已知边界与局限
 
-- **`Unverified` 只影响空闲确认与后台占位释放**：回合结束照常落当前版本
-  （见 [../landing.md](../landing.md)），但不会在未确认时释放已有后台占位，也不给不查空闲的宿主触发外部叫醒。
+- **`Unverified` 只影响空闲确认与后台占位释放**：无开着的后台任务时回合结束照常落当前版本
+  （见 [../landing.md](../landing.md)），但不会在未确认时释放已有后台占位（有确认过的后台占位时也不落），也不给不查空闲的宿主触发外部叫醒。
 - **部分工具 `ok` 保留未知**：Codex 纯文本 `PostToolUse`、旧版 `agy` 缺 `result`、
   dsh 持久 shell 与交互 PTY 无法稳定判定退出码时均填 `None`。
 - **dsh `session/disposed` 与 PTC**：`session/disposed` 可能伴随回滚/移除，仅作观察；

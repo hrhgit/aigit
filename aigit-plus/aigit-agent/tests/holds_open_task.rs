@@ -193,3 +193,62 @@ fn first_of_two_background_tasks_ending_leaves_the_directory_held() {
     assert!(!held(&scene, "a"));
     assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 3; }\n"));
 }
+
+#[test]
+fn failed_check_after_idle_reads_and_truncated_output_does_not_land() {
+    let scene = Scene::new("open-task-code1-idle", &["a"]);
+    scene.config("aigit-agent.idleSteps", "3");
+    write(&scene, 1, "src/lib.rs", "pub fn x() { 4; }\n");
+    let cmd = "cargo test -p aigit-core -p aigit -p aigit-upstream";
+    start_background(&scene, 346, cmd);
+    for step in 348..353 {
+        read(&scene, step);
+    }
+    stop(&scene, false);
+    assert!(scene.queue().is_empty());
+
+    // upreq2 L410: truncated PostToolUse preview carrying `Command exited with code 1.`
+    let args = json!({"CommandLine": cmd, "WaitMsBeforeAsync": 10000});
+    let mut p = call(&scene.dir("a"), "PostToolUse", 346, "run_command", args);
+    p["error"] = json!("");
+    p["result"] = json!(
+        "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\nHere is a preview with the middle of the output truncated:\nDuration: 4m40s\nCommand exited with code 1.\n\nCommand output:\nrunning 16 tests\r\n"
+    );
+    agy(&scene, "PostToolUse", &p);
+
+    assert!(!held(&scene, "a"));
+    assert!(
+        scene.queue().is_empty(),
+        "failed check must not land via Signal 5 even after idle reads"
+    );
+    assert!(scene.state("a")["landing"]["checked_version"].is_null());
+}
+
+#[test]
+fn manage_task_closing_last_open_task_lands_passed_check() {
+    let scene = Scene::new("open-task-manage-done", &["a"]);
+    write(&scene, 1, "src/lib.rs", "pub fn x() { 5; }\n");
+    start_background(&scene, 3, "cargo test");
+    start_background(&scene, 5, "sleep 300");
+
+    end_background(&scene, 3, "cargo test", 0);
+    assert!(held(&scene, "a"));
+    assert!(scene.queue().is_empty());
+
+    // Closing the second task via `manage_task(status -> DONE)` frees the dir
+    // and lands the already-verified version at that hook.
+    let task_id = format!("{CONV}/task-5");
+    let mut p = call(
+        &scene.dir("a"),
+        "PostToolUse",
+        7,
+        "manage_task",
+        json!({"Action": "status", "TaskId": task_id}),
+    );
+    p["error"] = json!("");
+    p["result"] = json!(format!("Task: {CONV}/task-5\nStatus: DONE\n"));
+    agy(&scene, "PostToolUse", &p);
+
+    assert!(!held(&scene, "a"));
+    assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 5; }\n"));
+}

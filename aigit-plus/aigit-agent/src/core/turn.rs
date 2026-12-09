@@ -409,19 +409,19 @@ fn publish_and_land_at_turn_end(
         .filter(|e| e.kind == "land" && e.is_active())
         .map(|e| e.entry);
     let allowed = may_land(actor, call.event);
-    let (asked, same_as_main) = if plan.land && allowed && snap.version.is_some() {
+    let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
         match land_now(call, state, &snap) {
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing => (active_in_kernel, false),
-            Landing::SameAsMain => (None, true),
-            Landing::Blocked | Landing::Held => (None, false),
+            Landing::SameAsMain | Landing::Held => (None, true),
+            Landing::Blocked => (None, false),
         }
     } else if plan.can_continue {
         (active_in_kernel, false)
     } else {
         (None, false)
     };
-    let settle_view = if asked.is_none() && !same_as_main {
+    let settle_view = if asked.is_none() && !skip_settle {
         Some(snap.landing_view())
     } else {
         None
@@ -440,7 +440,8 @@ mod tests {
 
     #[test]
     fn decision_table_lead_dispositions_and_local_bg() {
-        // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, still land, stay busy.
+        // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, stay busy
+        // (`land_version` returns `Held` because the task is still open).
         let lead_bg = decide_turn(TurnInput {
             is_lead: true,
             disposition: TurnDisposition::Unverified,
@@ -505,7 +506,8 @@ mod tests {
             }
         );
 
-        // Lead WaitingBackground: confirms bg holds, still lands, never continues, stays busy.
+        // Lead WaitingBackground: confirms bg holds, never continues, stays busy
+        // (`land_version` returns `Held` because the task is still open).
         assert_eq!(
             decide_turn(TurnInput {
                 is_lead: true,

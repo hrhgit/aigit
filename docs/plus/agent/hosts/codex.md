@@ -80,7 +80,7 @@
 - 命令设 10 秒超时，通过 `aigit_plugin_kit::platform::run_with_timeout` 让子进程自成进程组
   （Unix 进程组 / Windows Job Object），超时时**整棵进程树一起杀掉**。
 - 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
-  回合结束照常落当前版本，且因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），
+  没有确认过的后台占位时回合结束照常落当前版本，且因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），
   此时照常叫醒。
 
 ## 4. 已知局限
