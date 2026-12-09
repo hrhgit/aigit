@@ -12,6 +12,7 @@ use crate::db::{has_column, has_table, open_db, open_db_readonly, truncate_utf8,
 pub use aigit_plugin_kit::tell::{MAIL_KEEP_SECS, MailState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 摘要视图（`status`、`mail ls`）里 `result` 的字节上限；完整内容用 `mail show <号>` 查看（S17/M11）。
@@ -320,6 +321,20 @@ impl MailBox {
         } else {
             self.select("WHERE state != 'done'", [])
         }
+    }
+
+    /// 按状态统计信箱里全部信件的封数（严格只读，供服务器 `status` 全局汇总使用）。
+    pub fn state_counts(&self) -> Result<BTreeMap<String, i64>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT state, COUNT(*) FROM mail GROUP BY state")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let (state, count) = row?;
+            counts.insert(state, count);
+        }
+        Ok(counts)
     }
 
     /// 把发往已注销机器的所有未完成（`new`/`taken`）信标成 `aborted`，不再报 `mail:stale`。

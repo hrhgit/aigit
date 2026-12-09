@@ -1,5 +1,9 @@
 //! `aigit upstream status`：按明确角色（`client`/`server`/`none`）展示本机服务、两边主干、
-//! 警报、还在等的落地请求、信箱与已接入机器。
+//! 警报、还在等的落地请求、信箱与已接入机器；服务器端另汇总各机活跃队列与信箱各状态封数。
+
+mod render;
+
+pub use render::render;
 
 use crate::config::{Config, alarm_elapsed};
 use crate::db::truncate_utf8;
@@ -9,14 +13,18 @@ use crate::role::{self, Need, Role};
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{Result, daemon};
+use aigit_plugin_kit::center::Stream;
 use aigit_plugin_kit::git::{Git, MAIN_REF};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[derive(Default)]
 struct StatusFields {
     requests: Vec<Value>,
+    queue: Vec<Value>,
     mail: Vec<Value>,
+    mail_counts: Map<String, Value>,
     machines: Vec<Value>,
     local_merge_rules: Option<String>,
     upstream_merge_rules: Option<String>,
@@ -62,7 +70,14 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
             live_merge_rules.as_deref(),
             &mut alarms,
         )?,
-        Role::Server => collect_server_fields(git, alarm_after, &mut alarms)?,
+        Role::Server => collect_server_fields(
+            git,
+            &run,
+            main_info["ok"] == true,
+            alarm_after,
+            now,
+            &mut alarms,
+        )?,
         Role::Standalone => StatusFields::default(),
     };
 
@@ -87,7 +102,9 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         "warnings": role_info.warnings,
         "alarms": alarms,
         "requests": f.requests,
+        "queue": f.queue,
         "mail": f.mail,
+        "mail_counts": Value::Object(f.mail_counts),
         "machines": f.machines,
         "held": [],
     }))
@@ -125,16 +142,64 @@ fn collect_client_fields(
 
 fn collect_server_fields(
     git: &Git,
+    run: &Runner,
+    center_ok: bool,
     alarm_after: Duration,
+    now: i64,
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
-    let mail = collect_mail_status(git, alarm_after, alarms)?;
-    let machines = collect_server_status(git, alarm_after, alarms)?;
+    let (mail, mail_counts) = collect_mail_status(git, alarm_after, now, alarms)?;
+    let machines = collect_server_status(git, alarm_after, now, alarms)?;
+    let queue = if center_ok {
+        collect_server_queue(run, &machines)?
+    } else {
+        vec![]
+    };
     Ok(StatusFields {
+        queue,
         mail,
+        mail_counts,
         machines,
         ..Default::default()
     })
+}
+
+fn collect_server_queue(run: &Runner, machines: &[Value]) -> Result<Vec<Value>> {
+    let ids: Vec<&str> = machines
+        .iter()
+        .filter_map(|m| m["machine"].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stream = Stream::open_command(run.aigit_command(&["request", "--stream"]))?;
+    let mut out = vec![];
+    for mid in ids {
+        let mut prefixes = vec![crate::up::id::machine_prefix(mid)];
+        prefixes.extend(crate::compat::legacy_extra_request_prefixes(mid));
+        let mut seen = HashSet::new();
+        for prefix in &prefixes {
+            let got = stream.ask(&json!({
+                "op": "queue",
+                "all": false,
+                "request_prefix": prefix,
+            }))?;
+            for e in got["entries"].as_array().into_iter().flatten() {
+                let Some(rid) = e["request_id"].as_str() else {
+                    continue;
+                };
+                if !rid.starts_with(prefix.as_str()) || !seen.insert(rid.to_string()) {
+                    continue;
+                }
+                let mut item = e.clone();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("machine".into(), json!(mid));
+                }
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn stuck_settling_reason(alarms: &[Value]) -> Option<&'static str> {
@@ -219,16 +284,28 @@ fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<(
     Ok(())
 }
 
+fn empty_mail_counts() -> Map<String, Value> {
+    let mut map = Map::new();
+    for name in MailState::ALL_NAMES {
+        map.insert((*name).to_string(), json!(0));
+    }
+    map
+}
+
 fn collect_mail_status(
     git: &Git,
     alarm_after: Duration,
+    now: i64,
     alarms: &mut Vec<Value>,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, Map<String, Value>)> {
+    let mut counts = empty_mail_counts();
     let Some(mb) = MailBox::open_readonly(&git.data_dir)? else {
-        return Ok(vec![]);
+        return Ok((vec![], counts));
     };
+    for (state, n) in mb.state_counts()? {
+        counts.insert(state, json!(n));
+    }
     let list = mb.undone()?;
-    let now = aigit_plugin_kit::now();
     for m in &list {
         let short_m = aigit_plugin_kit::short_id(&m.machine);
         let short_c = aigit_plugin_kit::short_id(&m.change);
@@ -304,7 +381,7 @@ fn collect_mail_status(
             }
         }
     }
-    Ok(list.iter().map(|m| m.to_summary_json()).collect())
+    Ok((list.iter().map(|m| m.to_summary_json()).collect(), counts))
 }
 
 /// 服务器本地只读状态：从已有 `server.db` 读取多机警报（`duplicate_machine:*`、`apart:*`、`client_apart:*`）
@@ -312,6 +389,7 @@ fn collect_mail_status(
 fn collect_server_status(
     git: &Git,
     alarm_after: Duration,
+    now: i64,
     alarms: &mut Vec<Value>,
 ) -> Result<Vec<Value>> {
     let Some(srv) = ServerState::open_readonly(&git.data_dir)? else {
@@ -328,8 +406,7 @@ fn collect_server_status(
         }
         alarms.push(obj);
     }
-    let (machines, offline_alarms) =
-        crate::machine_cmd::collect_machines(&srv, alarm_after, aigit_plugin_kit::now())?;
+    let (machines, offline_alarms) = crate::machine_cmd::collect_machines(&srv, alarm_after, now)?;
     alarms.extend(offline_alarms);
     Ok(machines)
 }
@@ -365,104 +442,4 @@ fn collect_merge_rules(
         }
     }
     Ok((local_merge_rules, upstream_merge_rules))
-}
-
-pub fn render(v: &Value) -> String {
-    let mut out = vec![];
-    let role = v["role"].as_str().unwrap_or("");
-    let short = |k: &str| {
-        v[k].as_str()
-            .map_or("-", aigit_plugin_kit::short_id)
-            .to_string()
-    };
-    match role {
-        "server" => {
-            if v["installed"] == true {
-                out.push("角色：服务器（已登记到 aigit.status）".to_string());
-            } else {
-                out.push("角色：服务器（未登记到 aigit.status）".to_string());
-            }
-            out.push(format!("服务器主干 {}", short("main")));
-        }
-        "client" => {
-            match v["remote"].as_str() {
-                Some(r) => out.push(format!("上游：远端 {r}")),
-                None => out.push("角色：客户端（缺少 aigit-upstream.remote 配置）".to_string()),
-            }
-            match v["running"].as_u64() {
-                Some(pid) => out.push(format!("本机服务在跑（进程 {pid}）")),
-                None => out.push("本机服务没在跑".to_string()),
-            }
-            out.push(format!(
-                "本机主干 {}，服务器主干（上次拉到的）{}",
-                short("main"),
-                short("upstream_main")
-            ));
-        }
-        _ => {
-            out.push("没有配上游（aigit-upstream.remote），只在本机".to_string());
-            out.push(format!("本机主干 {}", short("main")));
-        }
-    }
-    if let Some(machines) = v["machines"].as_array().filter(|m| !m.is_empty()) {
-        let offline = machines.iter().filter(|m| m["offline"] == true).count();
-        out.push(format!(
-            "已接入机器：{} 台（其中掉线 {} 台）",
-            machines.len(),
-            offline
-        ));
-    }
-    for w in v["warnings"].as_array().into_iter().flatten() {
-        if let Some(text) = w.as_str() {
-            out.push(format!("警告：{text}"));
-        }
-    }
-    for a in v["alarms"].as_array().into_iter().flatten() {
-        out.push(format!("警报：{}", a["text"].as_str().unwrap_or("")));
-    }
-    for r in v["requests"].as_array().into_iter().flatten() {
-        let state = match r["state"].as_str() {
-            Some("waiting") => "在服务器上排队",
-            Some("cancel_pending") => "等待服务器确认取消",
-            Some("denied") => "服务器没落，等本机退回",
-            _ => "在服务器上排队",
-        };
-        if let Some(why) = r["blocked_by"].as_str() {
-            let action = r["action"]
-                .as_str()
-                .unwrap_or("请运行 aigit upstream reset 对齐服务器主干后再同步");
-            out.push(format!(
-                "落地请求 {}：{state}（受 {why} 阻塞：{action}）",
-                r["entry"]
-            ));
-        } else {
-            out.push(format!("落地请求 {}：{state}", r["entry"]));
-        }
-    }
-    for m in v["mail"].as_array().into_iter().flatten() {
-        out.push(format!(
-            "信 {} 给机器 {} 的目录 {}：{} {}",
-            m["id"],
-            m["machine"]
-                .as_str()
-                .map_or("-", aigit_plugin_kit::short_id),
-            m["dir"].as_str().unwrap_or(""),
-            mail_state(m["state"].as_str().unwrap_or("")),
-            m["result"].as_str().unwrap_or("")
-        ));
-    }
-    out.join("\n")
-}
-
-/// 信的状态给人看的说法。
-fn mail_state(state: &str) -> &str {
-    match MailState::parse(state) {
-        Some(MailState::New) => "还没送到",
-        Some(MailState::Taken) => "已被取走，等对方回报",
-        Some(MailState::Done) => "跑完了",
-        Some(MailState::Failed) => "跑失败了",
-        Some(MailState::Aborted) => "中断了（跑的时候本机服务被停掉，没有再跑）",
-        Some(MailState::DirGone) => "目录没了",
-        None => state,
-    }
 }
