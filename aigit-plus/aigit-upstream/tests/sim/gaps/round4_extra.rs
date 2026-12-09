@@ -30,20 +30,51 @@ fn land_on_server(
     (v, sim.w.main_of(&sim.w.server))
 }
 
-// S6：退回主干（revert --to）不论送过没有（sending/恢复）还是 hello 到 revert 之间主干前进，
-// 都必须带着本机记的 upto，服务器见主干已变以 main_moved 拒收，绝不误退未见过的新落地。
-#[test]
-fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
-    // 场景 A：sending 重试（首次在到达服务器前断掉），期间 M0 落了 l2。
-    let mut sim = Sim::new("s6-rb-sending", 2, 71);
+struct AdvanceBeforeRevert<'a> {
+    inner: FakeLink<'a>,
+    on_revert: Option<Box<dyn FnOnce() + 'a>>,
+    saw_upto: Option<String>,
+}
+
+impl Link for AdvanceBeforeRevert<'_> {
+    fn call(&mut self, req: Value) -> LinkResult<Value> {
+        if req["op"] == "revert" {
+            self.saw_upto = req["upto"].as_str().map(String::from);
+            if let Some(f) = self.on_revert.take() {
+                f();
+            }
+        }
+        self.inner.call(req)
+    }
+    fn pushes(&mut self) -> Vec<Value> {
+        self.inner.pushes()
+    }
+    fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.inner.push(refspecs)
+    }
+    fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.inner.fetch(refspecs)
+    }
+}
+
+fn setup_m1_rollback(name: &str, seed: u64) -> (Sim, String, String) {
+    let mut sim = Sim::new(name, 2, seed);
     let start = sim.w.main_of(&sim.w.server);
     let (_, l1) = land_on_server(&mut sim, 0, "f0.txt", 1, "first");
     sim.pass(1, Faults::none(), None).unwrap();
     assert_eq!(sim.w.main_of(&sim.ms[1].repo), l1);
-
     sim.w
         .ok(&sim.ms[1].repo, &["revert", "--to", &start, "--no-wait"]);
     sim.w.local_queue_run(&sim.ms[1]);
+    (sim, start, l1)
+}
+
+// S6：退回主干（revert --to）不论送过没有、删库重建还是 hello 到 revert 之间主干前进，
+// 都必须带着本机记的 upto，服务器见主干已变以 main_moved 拒收，绝不误退未见过的新落地。
+#[test]
+fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
+    // 场景 A：首次到达服务器前断掉，期间 M0 落了 l2，重试仍带 upto=l1 被 main_moved 拒收。
+    let (mut sim, _, _) = setup_m1_rollback("s6-rb-sending", 71);
     {
         let mut m1 = sim.machine(1);
         let mut link = FakeLink::new(&sim.net, &sim.server, m1.run.clone());
@@ -51,63 +82,19 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
         assert!(m1.pass(&mut link).is_err());
     }
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "waiting");
-
-    // M0 落地 l2。
     let (_, l2) = land_on_server(&mut sim, 0, "f1.txt", 1, "second");
-    // M1 恢复同步：虽然已是 sending，仍必须带 upto=l1，被服务器以 main_moved 拒收。
     sim.pass(1, Faults::none(), None).unwrap();
     sim.w.server_queue_run();
     sim.w.local_queue_run(&sim.ms[1]);
-    assert_eq!(
-        sim.w.main_of(&sim.w.server),
-        l2,
-        "sending 重试退回不能误退 l2"
-    );
+    assert_eq!(sim.w.main_of(&sim.w.server), l2, "重试退回不能误退 l2");
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
 
     // 场景 B：hello 返回时服务器仍是 l1，在 hello 和 revert RPC 之间 M0 落了 l2（TOCTOU 竞态）。
-    let mut sim = Sim::new("s6-rb-toctou", 2, 72);
-    let start = sim.w.main_of(&sim.w.server);
-    let (_, l1) = land_on_server(&mut sim, 0, "f0.txt", 1, "first");
-    sim.pass(1, Faults::none(), None).unwrap();
-    assert_eq!(sim.w.main_of(&sim.ms[1].repo), l1);
-
-    sim.w
-        .ok(&sim.ms[1].repo, &["revert", "--to", &start, "--no-wait"]);
-    sim.w.local_queue_run(&sim.ms[1]);
-
-    // 准备 M0 的 l2 先排进服务器队列（尚未 run），在 M1 发 revert RPC 前一瞬间跑服务器队列落 l2。
+    let (mut sim, _, l1) = setup_m1_rollback("s6-rb-toctou", 72);
     sim.w.edit(&sim.ms[0], "f1.txt", 1, "second");
     sim.w.ok(&sim.ms[0].wt, &["land", "--no-wait"]);
     sim.w.local_queue_run(&sim.ms[0]);
     sim.pass(0, Faults::none(), None).unwrap();
-
-    struct AdvanceBeforeRevert<'a> {
-        inner: FakeLink<'a>,
-        on_revert: Option<Box<dyn FnOnce() + 'a>>,
-        saw_upto: Option<String>,
-    }
-    impl Link for AdvanceBeforeRevert<'_> {
-        fn call(&mut self, req: Value) -> LinkResult<Value> {
-            if req["op"] == "revert" {
-                self.saw_upto = req["upto"].as_str().map(String::from);
-                if let Some(f) = self.on_revert.take() {
-                    f();
-                }
-            }
-            self.inner.call(req)
-        }
-        fn pushes(&mut self) -> Vec<Value> {
-            self.inner.pushes()
-        }
-        fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            self.inner.push(refspecs)
-        }
-        fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            self.inner.fetch(refspecs)
-        }
-    }
-
     let w_ref = &sim.w;
     let mut m1 = sim.machine(1);
     let mut link = AdvanceBeforeRevert {
@@ -120,30 +107,14 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
     m1.pass(&mut link).unwrap();
     let l2 = sim.w.main_of(&sim.w.server);
     assert_ne!(l2, l1);
-    assert_eq!(
-        link.saw_upto.as_deref(),
-        Some(l1.as_str()),
-        "send_rollback 必须把 upto 发给服务器"
-    );
+    assert_eq!(link.saw_upto.as_deref(), Some(l1.as_str()));
     sim.w.server_queue_run();
     sim.w.local_queue_run(&sim.ms[1]);
-    assert_eq!(
-        sim.w.main_of(&sim.w.server),
-        l2,
-        "hello 与 revert 之间服务器前进时绝不能误退 l2"
-    );
+    assert_eq!(sim.w.main_of(&sim.w.server), l2, "并发前进时绝不能误退 l2");
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
 
-    // 场景 C：state.db 被删后经 recover_waiting 恢复成 sending，期间服务器前进到 l2，
-    // 仍必须带本机中心记的 upto=l1，被服务器以 main_moved 拒收。
-    let mut sim = Sim::new("s6-rb-recover", 2, 77);
-    let start = sim.w.main_of(&sim.w.server);
-    let (_, l1) = land_on_server(&mut sim, 0, "f0.txt", 1, "first");
-    sim.pass(1, Faults::none(), None).unwrap();
-    assert_eq!(sim.w.main_of(&sim.ms[1].repo), l1);
-    sim.w
-        .ok(&sim.ms[1].repo, &["revert", "--to", &start, "--no-wait"]);
-    sim.w.local_queue_run(&sim.ms[1]);
+    // 场景 C：state.db 被删后同步，期间服务器前进到 l2，仍带本机中心记的 upto=l1 被 main_moved 拒收。
+    let (mut sim, _, _) = setup_m1_rollback("s6-rb-recover", 77);
     let up = sim.ms[1].repo.join(".git/aigit/upstream");
     for name in ["state.db", "state.db-wal", "state.db-shm"] {
         let _ = std::fs::remove_file(up.join(name));
@@ -155,7 +126,7 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
     assert_eq!(
         sim.w.main_of(&sim.w.server),
         l2,
-        "state.db 丢失经 recover_waiting 恢复后的退回也绝不能误退 l2"
+        "state.db 丢失后的退回绝不能误退 l2"
     );
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
 }

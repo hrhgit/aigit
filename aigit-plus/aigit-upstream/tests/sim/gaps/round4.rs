@@ -321,41 +321,42 @@ fn m8_kernel_request_id_alone_recognizes_db_loss_without_server_db() {
     }
 }
 
-// S3-A：同步在 show_on_server 期间，本机原位换成新版 v2（带新版说明）并跑完 pre_land：
-// send_landing 见 move_request 返回 false 必须立即停下，绝不能把旧版 v1 配上 v2 说明发出。
+struct ReplaceDuringShow<'a> {
+    inner: FakeLink<'a>,
+    on_show: Option<Box<dyn FnOnce() + 'a>>,
+    enqueued_versions: Vec<(String, String)>,
+}
+
+impl Link for ReplaceDuringShow<'_> {
+    fn call(&mut self, req: Value) -> LinkResult<Value> {
+        if req["op"] == "show"
+            && let Some(f) = self.on_show.take()
+        {
+            f();
+        }
+        if req["op"] == "enqueue" {
+            self.enqueued_versions.push((
+                req["version"].as_str().unwrap_or("").to_string(),
+                req["message"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        self.inner.call(req)
+    }
+    fn pushes(&mut self) -> Vec<Value> {
+        self.inner.pushes()
+    }
+    fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.inner.push(refspecs)
+    }
+    fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
+        self.inner.fetch(refspecs)
+    }
+}
+
+// S3-A：同步在 show_on_server 期间，本机原位换成新版 v2（带新版说明）或并发取消：
+// 发送前复核见 want_cancel 必须立即中止不发旧版。
 #[test]
 fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
-    struct ReplaceDuringShow<'a> {
-        inner: FakeLink<'a>,
-        on_show: Option<Box<dyn FnOnce() + 'a>>,
-        enqueued_versions: Vec<(String, String)>,
-    }
-    impl Link for ReplaceDuringShow<'_> {
-        fn call(&mut self, req: Value) -> LinkResult<Value> {
-            if req["op"] == "show"
-                && let Some(f) = self.on_show.take()
-            {
-                f();
-            }
-            if req["op"] == "enqueue" {
-                self.enqueued_versions.push((
-                    req["version"].as_str().unwrap_or("").to_string(),
-                    req["message"].as_str().unwrap_or("").to_string(),
-                ));
-            }
-            self.inner.call(req)
-        }
-        fn pushes(&mut self) -> Vec<Value> {
-            self.inner.pushes()
-        }
-        fn push(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            self.inner.push(refspecs)
-        }
-        fn fetch(&mut self, refspecs: &[String]) -> LinkResult<()> {
-            self.inner.fetch(refspecs)
-        }
-    }
-
     let mut sim = Sim::new("s3-race-send", 1, 66);
     sim.pass(0, Faults::none(), None).unwrap();
     let v1 = sim.w.edit(&sim.ms[0], "f0.txt", 1, "v1")["published"]
@@ -378,7 +379,6 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
                     .as_str()
                     .unwrap()
                     .to_string();
-                // 同步正持着 pass.lock：原位换版被非阻塞拦截（held，退出码 2）并记下 want_cancel(v1)。
                 let held = w_ref.aigit(
                     &m0_mach.wt,
                     &["land", "--no-wait", "-m", "msg-v2", "--json"],
@@ -399,11 +399,10 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
     assert_ne!(v1, v2);
     assert!(
         enqueued.is_empty(),
-        "并发原位换版记下 want_cancel 后本轮绝不能发出旧版 v1：{enqueued:?}"
+        "并发原位换版后绝不能发出旧版 v1：{enqueued:?}"
     );
     assert!(server_entries(&sim).is_empty(), "服务器上不能出现淘汰的 v1");
 
-    // 下一轮提交新版 v2 并正常落地。
     sim.w
         .ok(&sim.ms[0].wt, &["land", "--no-wait", "-m", "msg-v2"]);
     sim.w.local_queue_run(&sim.ms[0]);
@@ -411,8 +410,7 @@ fn s3_concurrent_in_place_replace_aborts_stale_send_landing() {
     sim.w.server_queue_run();
     assert_eq!(sim.w.server_landings(), vec![v2]);
 
-    // 场景 2：本机请求在 show_on_server 期间并发发起取消（同步持 pass.lock -> cancel_pending 写 want_cancel）：
-    // 发送前复核见 want_cancel 必须中止不发，并当场把本机条目收成 canceled。
+    // 场景 2：show_on_server 期间并发取消（cancel_pending 写 want_cancel）-> 中止不发并收成 canceled。
     let mut sim2 = Sim::new("s3-race-cancel", 1, 69);
     sim2.pass(0, Faults::none(), None).unwrap();
     edit_and_land(&sim2, 0, "f0.txt", 1, "to-cancel");

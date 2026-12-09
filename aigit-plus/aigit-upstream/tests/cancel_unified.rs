@@ -332,17 +332,7 @@ fn fresh_cancel_rids_isolate_server_refusals_and_defer_landing_alarm() {
     assert_eq!(w.local_entries(&b).last().unwrap()["state"], "waiting");
 }
 
-/// 回归 S8、S9、S11（插件侧）、M6：
-/// - S8/S11：多钩子本机 `rejected`（无论是否记有 `want_cancel`）仍取消服务器排队项；
-/// - S9/M6：本机中心暂时出错时 `pass` 报错不静默丢 `want_cancel`，`pre-land(cancel)` 返 `InfraDeny`；
-/// - S11：误删 `remote` 且仍设 `aigit.landHere false` 时保持挂起保护，卸载后放行。
-#[test]
-fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe() {
-    let w = World::new("cancel-s8-s9-s11-m6");
-    let a = w.machine("alpha");
-    let git_a = Git::discover(&a.repo, false).unwrap();
-
-    // 装一个由标志文件控制是否拒绝的本地额外 pre-land 钩子（排在 upstream 前面）。
+fn install_localguard(w: &World, repo: &std::path::Path) -> (std::path::PathBuf, String) {
     let extra_deny = w.root.join("extra-deny");
     let extra_bin = w.root.join("extra-bin");
     std::fs::create_dir_all(&extra_bin).unwrap();
@@ -353,11 +343,11 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
             extra_deny.display()
         ),
     );
-    let orig_pre = w.git(&a.repo, &["config", "--get-all", "aigit.preLand"]);
-    w.git(&a.repo, &["config", "--unset-all", "aigit.preLand"]);
-    w.git(&a.repo, &["config", "--add", "aigit.preLand", "localguard"]);
+    let orig_pre = w.git(repo, &["config", "--get-all", "aigit.preLand"]);
+    w.git(repo, &["config", "--unset-all", "aigit.preLand"]);
+    w.git(repo, &["config", "--add", "aigit.preLand", "localguard"]);
     for line in orig_pre.lines() {
-        w.git(&a.repo, &["config", "--add", "aigit.preLand", line.trim()]);
+        w.git(repo, &["config", "--add", "aigit.preLand", line.trim()]);
     }
     let base_path = w
         .env
@@ -365,7 +355,56 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
         .find(|(k, _)| k == "PATH")
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    let joined_path = format!("{}:{base_path}", extra_bin.display());
+    (extra_deny, format!("{}:{base_path}", extra_bin.display()))
+}
+
+fn check_missing_remote_guards(w: &World, repo: &std::path::Path, git_a: &Git) {
+    let ch = "a".repeat(32);
+    w.git(repo, &["config", "--unset", "aigit-upstream.remote"]);
+    let dec_land = pre_land(
+        git_a,
+        &json!({"stage": "land", "entry": 556, "change": {"id": ch}, "version": "v556"}),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            dec_land,
+            Decision::Pending {
+                ask_cancel: true,
+                auto: false,
+                ..
+            }
+        ),
+        "S11: 误删 remote 仍设 landHere false 时应保留 ask_cancel=true：{dec_land:?}"
+    );
+    let dec_cancel = pre_land(
+        git_a,
+        &json!({"stage": "cancel", "entry": 556, "change": ch, "version": "v556"}),
+    )
+    .unwrap();
+    assert!(
+        matches!(dec_cancel, Decision::Pending { .. }),
+        "S11: 误删 remote 仍设 landHere false 时取消不得谎报放行：{dec_cancel:?}"
+    );
+    w.ok(repo, &["upstream", "uninstall"]);
+    let dec_after = pre_land(
+        git_a,
+        &json!({"stage": "land", "entry": 557, "change": {"id": ch}, "version": "v557"}),
+    )
+    .unwrap();
+    assert_eq!(dec_after, Decision::Allow, "卸载后无 remote 应照常放行");
+}
+
+/// 回归 S8、S9、S11（插件侧）、M6：
+/// - S8/S11：多钩子本机 `rejected`（无论是否记有 `want_cancel`）仍取消服务器排队项；
+/// - S9/M6：本机中心暂时出错时 `pass` 报错不静默丢 `want_cancel`，`pre-land(cancel)` 返 `InfraDeny`；
+/// - S11：误删 `remote` 且仍设 `aigit.landHere false` 时保持挂起保护，卸载后放行。
+#[test]
+fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe() {
+    let w = World::new("cancel-s8-s9-s11-m6");
+    let a = w.machine("alpha");
+    let git_a = Git::discover(&a.repo, false).unwrap();
+    let (extra_deny, joined_path) = install_localguard(&w, &a.repo);
     let run_q = |args: &[&str]| {
         let out = w
             .cmd(common::aigit_bin(), &a.repo)
@@ -403,8 +442,7 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     w.sync(&a);
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
-        "canceled",
-        "S8: 记有 want_cancel 后本机变 rejected 仍必须取消服务器条目"
+        "canceled"
     );
 
     // 2. S11：已送服务器的条目被他钩子拒绝 -> 同步仍取消服务器排队项。
@@ -423,8 +461,7 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     w.sync(&a);
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"][1]["state"],
-        "canceled",
-        "S11: 已送服务器的条目被他钩子拒绝后仍必须取消服务器条目"
+        "canceled"
     );
 
     // 3. S9：指向无效目录模拟本机中心暂时出错，pass 报错且 want_cancel 保留不丢。
@@ -439,65 +476,10 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
             .unwrap()
             .unwrap()
             .has_want_cancel(&wc_rid)
-            .unwrap(),
-        "S9: 本机中心出错时不得静默丢掉 want_cancel"
+            .unwrap()
     );
     m_broken.state.clear_want_cancel(&wc_rid).unwrap();
 
-    // 4. S11：误删 remote（但仍设 aigit.landHere false）时：
-    //    stage=land 返回带 ask_cancel=true 的 pending，stage=cancel 返回 pending（不谎报已取消）；
-    //    正式运行 uninstall 去掉 landHere false 后照常放行。
-    let ch = "a".repeat(32);
-    w.git(&a.repo, &["config", "--unset", "aigit-upstream.remote"]);
-    let dec_land = pre_land(
-        &git_a,
-        &json!({
-            "stage": "land",
-            "entry": 556,
-            "change": {"id": ch},
-            "version": "v556",
-        }),
-    )
-    .unwrap();
-    assert!(
-        matches!(
-            dec_land,
-            Decision::Pending {
-                ask_cancel: true,
-                auto: false,
-                ..
-            }
-        ),
-        "S11: 误删 remote 仍设 landHere false 时应保留 ask_cancel=true：{dec_land:?}"
-    );
-    let dec_cancel = pre_land(
-        &git_a,
-        &json!({
-            "stage": "cancel",
-            "entry": 556,
-            "change": ch,
-            "version": "v556",
-        }),
-    )
-    .unwrap();
-    assert!(
-        matches!(dec_cancel, Decision::Pending { .. }),
-        "S11: 误删 remote 仍设 landHere false 时取消不得谎报放行：{dec_cancel:?}"
-    );
-    w.ok(&a.repo, &["upstream", "uninstall"]);
-    let dec_after_uninstall = pre_land(
-        &git_a,
-        &json!({
-            "stage": "land",
-            "entry": 557,
-            "change": {"id": ch},
-            "version": "v557",
-        }),
-    )
-    .unwrap();
-    assert_eq!(
-        dec_after_uninstall,
-        Decision::Allow,
-        "卸载后无 remote 应照常放行"
-    );
+    // 4. S11：误删 remote 且仍设 aigit.landHere false 时保持挂起保护，卸载后放行。
+    check_missing_remote_guards(&w, &a.repo, &git_a);
 }

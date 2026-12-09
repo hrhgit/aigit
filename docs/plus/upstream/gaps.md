@@ -16,59 +16,62 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
-## 2. 请求号只留 7 天（含 `formal/README.md` 第 15、16 条）
+## 2. 请求号定死与无状态对账（含 `formal/README.md` 第 15、16 条）
 
-**定了：** 认服务器上的请求一律只认内核排队记录持久保存的精确 `request_id`（不过期，不依赖 7 天幂等缓存），不再按“版本 + 是否送过”或裸 `reverts`/`to` 猜测：
+**定了：** 客户端不再维护 `requests`/`superseded` 状态表，也不全表扫 `queue(all=true)`；每轮同步直接对比本机内核活跃队列与服务器内核现状，只凭精确 `request_id` 认条目：
 
-- 每条请求带唯一请求号：普通落地 `up/<机器号>/<本机队列号>/<版本>`，单次撤回 `up/rev/<机器号>/<本机队列号>/<落地>`，退回主干 `up/rb/<机器号>/<本机队列号>/<目标>`。内核在 `queue` 表原样保存 `request_id`（原位顶替时换成新请求的号）并在 `entry`/`queue`/`show["queue"]` 返回；服务器插件不再在 `upstream/server.db` 重复记一份。
-- 送请求前：普通落地先问服务器 `show`——这一版已落且未撤回就直接记收尾并刷新主干；否则核对 `show["queue"]["request_id"]`（`show["queue"]` 不包含撤回请求），只要 `show["queue"]` 已被别的请求覆盖（无论本机行是 `new` 还是 `sending`，覆盖 `formal/README.md` 第 16 条），一律回退查 `queue(all=true)` 按精确 `request_id` 找。单次撤回和退回主干直接按 `queue(all=true)` 找精确 `request_id`（退回主干不论是否送过都带 `upto`，服务器主干不是它就报 `main_moved` 不转发）。
-- 只要服务器上那条记录的 `request_id` 对得上，不论它是排着还是已结束、也不论本机 `state.db` 是 `sending` 还是丢写入回到了 `new`（`formal/README.md` 第 15 条），一律认下不再排一次；对不上的（例如同版本上一次被退回的旧记录、或他机请求）绝不误认。
-- 本机同一改动有多条待发落地请求时只发最新一版；发之前先把 `new` 切到 `sending`（没改到行立刻停）并核对本机条目仍是 `waiting` 且目标一致。服务器为每台机器维护单调会话代数（每次 `hello` 递增），旧连接晚到的写一律以 `stale_session` 拒绝。
+- 每条排队请求（落地、撤回、退回主干）按“机器号、本机条目号、种类、目标”定死为 `up/<机器号>/<本机号>/<种类>/<目标>`（`kind` 为 `land`/`revert`/`rollback`，同机统一前缀 `up/<机器号>/`；兼容旧格式 `up/<机器号>/<号>/<版本>`、`up/rev/…`、`up/rb/…` 读查询集中在 `compat.rs`，2027-03-01 后可删）。内核 `asked` 表永久记住每个 `request_id` 对应哪条排队记录（含合并进同一条的多机请求），并经 `op:"queue"(request_prefix)`（只列未结束且未撤回的请求）与 `op:"entry"(request_id)` 返回 `live`/`withdrawn`/`replaced`。
+- 每轮对账：读本机活跃队列（`op:"queue", all:false`）和服务器本机前缀活跃列表（`op:"queue", request_prefix:"up/<机器>/"`）。服务器已有该 `request_id` 且未结束就不再排；不在活跃列表里的用 `op:"entry"(request_id)` 查终态，查不到（从未到达或被丢包）就安全重发（退回主干始终带本机 `upto`，服务器主干已变则以 `main_moved` 拒收；同一改动本机多条待发落地只发最新一版）。服务器为每台机器维护单调会话代数，旧连接晚到的写一律以 `stale_session` 拒绝。
+- 不论 `state.db` 丢失还是应答丢包，同一本机条目算出的 `request_id` 永远不变，重发幂等不排两次，也不再需要 7 处手写目标比对。
 
-**为什么：** 内核的排队记录已持久存下 `request_id` 且同事务落盘，直接按精确请求号认最简洁可靠，彻底消除了按版本或目标猜测导致的同版本重提吞请求、跨机误杀和删库丢 `sending` 重排。普通落地平时只问一次 `show`，不随队列长短变；撤回、退回主干和极少数回退路径才查 `queue`。
+**为什么：** 过去 `state.db` 另存一份 11 态影子表，任何失步都要靠补丁兜底；改为两边内核直接对账加按前缀列队列，既消除了全表扫描，又天然免疫删库与丢包。
 
-**风险：** 如果旧请求已被服务器上更新的一版原位顶替，那条排队记录的 `request_id` 换成新请求的，旧请求被认作已顶替，本机不会拿旧请求去取消新版，也不会把新版结果张冠李戴。若旧 `serve` 在新 `hello` 前已派生出内核子进程 `aigit request` 并在短窗口内才落库，已取消的记录靠第 4 条保留宽限期补取消。
+**风险：** 若旧 `serve` 在新 `hello` 前已派生写操作并滞后到达，服务器按 `stale_session` 拦截；旧请求若已被服务器上更新版本顶替，`op:"entry"` 返回 `replaced: true`，本机不会拿旧号误杀新版。
 
 ## 3. 本机原位换版本
 
-**定了：** 请求号带上版本：`up/<机器号>/<本机队列的号>/<版本>`。本机原位换了新版本（号不变）时，是另一个请求；服务器上旧版本那一条取消掉，免得旧版还能落地。
+**定了：** 请求号带上版本：`up/<机器号>/<本机号>/land/<版本>`。本机原位换了新版本（号不变、版本变了）时，旧请求号在服务器活跃列表里已没有对应的本机条目，对账时直接带 `if_request: <旧号>` 取消旧请求，再按新请求号发出新版。
 
-**为什么：** 内核同号、内容不同的请求报 `request_reused`。服务器也支持原位换，就要知道它是哪台机器的哪个号，规则更多。
+**为什么：** 内核同号、内容不同的请求报 `request_reused`；用定死请求号后，原位换版与普通取消完全合为同一条“服务器有而本机无则条件取消”规则，不需要单独维护 `superseded` 表。
 
 ## 4. 本机取消（含 `formal/README.md` 第 19、20 条）
 
-**定了：** 取消先问服务器，拿不到答复或抢不到锁就停在 `cancel_pending`；全部同步/异步/换版取消共用唯一函数 `find_and_cancel_on_server`，全部本机收尾共用 `canceling -> finish_canceling -> canceled`。
+**定了：** 取消不再生成随机 `request_id`，一律发带 `if_request: <请求号>` 的条件 `op:"cancel"`；服务器结果到本机钩子回答的映射集中在 `up/requests/outcome.rs` 一处：
 
-- `pre-land`（`stage: "land"`）答“还要等”时一律带 `auto: true` 与 `ask_cancel: true`（`../../plugins/pre-land.md`；仅在删掉 `remote` 仍有在途请求时只带 `ask_cancel: true` 不带 `auto`，需人工介入）；若 `state.db` 被删后内核重问（`attempt > 1`），缺失行直接按 `sending` 重建（`formal/README.md` 第 20 条），取消或原位换版时必查服务器。之后本机 `aigit queue cancel`、`aigit close` 或原位换版本时，内核按 `queue_holders` 以 `stage: "cancel"` 先问 `aigit-upstream`：
-  - 请求从未送出（`new`）：在 `state.db` 原子改到 `canceling` 后立刻放行（不连网、不记 `superseded`，防止进程崩在内核提交前漏收尾）；已终结（`canceled`/`canceling`/`denied`/`told`/`noop`）也直接放行；已知落了（`settling`/`landed`）立刻拒绝（`cancel_refused`）；目标已与本机队列不符（并发原位换版）立刻拒绝不误杀新版。
-  - 已经送出或可能送出（`sending`/`sent`/`cancel_pending`，或 `state.db` 丢过行）：按锁序 `pass.lock -> state.db -> CLI/RPC` 先非阻塞 `try_lock(pass.lock)`。抢不到锁立刻写 `cancel_pending` 答 `Pending` 打破死锁；抢到锁后复核版本、落盘 `cancel_pending`（`synchronous=FULL`），以 15 秒总 `deadline` 短连服务器做轻量 `hello` 并调 `find_and_cancel_on_server`（每次 `op:"cancel"` 生成唯一 `request_id` 避开 7 天缓存毒化）：
-    - 取消成功（或确认没收到过且记 `superseded` 防在途延迟写）：写 `canceling` 放行；
-    - 服务器已经在落（`landing`）或已落（`landed`）：答拒绝（`cancel_refused`），提示要撤回请在服务器上运行 `aigit revert`；
-    - 同一版在服务器上合并进了别的机器的排队项（`SharedInLine`，`formal/README.md` 第 19 条）：答拒绝（`cancel_refused`），提示还有别的机器在排队；
-    - 服务器侧 `pre-land` 拒绝/挂起取消：分别按 `Refused`（答拒绝恢复原态）与 `Pending`（留 `cancel_pending`）独立处置，不误报断网也不打挂同步；
-    - **断网或连不上（含 15 秒总超时、协议/会话出错）**：答“还要等”（内核返回 `cancel_pending`，本机排队记录保持 `waiting`）。联网后下次同步由 `process_cancel_pending` 续做（遇 `landing` 保持 `cancel_pending` 不提前写假 `cancel_late`，本机已 `rejected`/`noop` 仍照常取消服务器条目，遇 `busy` 留待下轮重试）。
-- **本机原位换版本**与同链他插件拒绝：同步时走同一 `find_and_cancel_on_server` 与 `superseded`（未命中且可能仍在途的保留 600 秒宽限期），晚了或合单记 `cancel_late`。
-- **`cancel_late` 警报仍保留**：联网直接取消当场 `cancel_refused`，不再产生 `cancel_late`；但断网 `cancel_pending` 重连后服务器已落/合单、取消途中进程被杀后服务器已落、以及原位换版本旧版已落这三类异步晚取消仍需要 `cancel_late` 通知作者。主干上 `revert` 掉该落地后同步自动清掉，也可手动 `aigit upstream dismiss`。
+- `pre-land`（`stage: "land"`）全程只读、不写 `state.db`、不连网：查 `denials` 有内容拒绝原因就答拒绝，否则回答“还要等”带 `auto: true` 与 `ask_cancel: true`（仅删掉 `remote` 且仍设 `aigit.landHere false` 时不带 `auto`）。
+- 本机 `aigit queue cancel`、`close` 或原位换版本触发 `stage: "cancel"` 时：先验本机队列版本未变（不符拒绝防误杀新版），再查 `denials`（已内容拒绝直接放行）；按锁序 `pass.lock -> state.db -> RPC` 非阻塞 `try_lock(pass.lock)`：
+  - 抢不到锁：记 `want_cancel`（`synchronous=FULL`）立刻答 `Pending`（`cancel_pending`），打破与 `aigit-work.lock` 的死锁；
+  - 抢到锁后携 15 秒总 `deadline` 连服务器做握手并发条件 `op:"cancel"(if_request)`：
+    - 取消成功、该请求未到达服务器、或同条合并了别机请求且本机请求已单方撤回（`withdrawn: true`，条目留给别机继续落地；所有请求方都撤回才真正取消条目——与 `formal/README.md` 第 19 条当前描述不同，留待后续模型轮次同步）：清 `want_cancel` 直接放行；
+    - 服务器已经在落（`landing`）或已落（`landed`）：答 `cancel_refused` 拒绝（同步异步统一口径：异步重连后遇 `landing` 或 `landed` 均记 `cancel_late:<请求号>` 警报并照服务器结果收尾）；
+    - **仅断网/连不上/超时（`offline`）**：记 `want_cancel` 答 `Pending`（`cancel_pending`），重连同步时补取消；
+    - **其它错误**（服务器换了 `server_changed`、同号冲突 `duplicate_machine`、协议错 `protocol`、本机中心/库出错）：一律按环境故障答 `deny` 带 `infra: true`（内核记 `cancel_refused` 并带 `data.infra = true`），绝不放行也不谎报断网。
+- **`cancel_late:<请求号>` 警报**：键由请求号算出；主干上 `revert` 掉该落地后同步自动清掉，也可手动 `aigit upstream dismiss`。
 
-**为什么：** 不等服务器确认就说“已取消”，作者会误以为没落；非阻塞 `try_lock(pass.lock)` 消除了与 `aigit-work.lock` 的 AB-BA 死锁，统一走 `find_and_cancel_on_server` 与 `canceling` 消除了同步/异步双轨互相踩踏。
+**为什么：** 条件取消按请求方单方撤回，既不让 A 撤掉 B 也在排的共享条目，也不让 B 卡死 A 的本机取消；只在真正断网时挂 `cancel_pending`，环境故障立刻暴露给调用方，避免静默误导。
 
-**风险：** 联网取消增加一次到服务器的短连往返（全过程总预算上限 15 秒）；在内核 `op:"cancel"` 支持 `expected_request_id` 原子前置校验前，`entry` 查询与 `cancel` 之间仍存在极短的服务器并发换版 TOCTOU 窗口；断网期间服务器若已经落地，只能在重连同步时认出并报 `cancel_late`。
+**风险：** 联网取消增加一次短连往返（总预算上限 15 秒）；断网期间服务器已在落或已落的，重连对账时认出并记 `cancel_late:<请求号>`。
 
 ## 5. 结果存在哪（含 `formal/README.md` 第 18 条）
 
-**定了：** 存在本机数据目录的 `upstream/state.db`，每个本机请求一行：状态、服务器上的号、服务器没落的原因。本机服务查到服务器的结果就写进去：落了先记 `settling`，跟上主干后本机条已落即转 `landed`，若本机主干已追上而本机条仍停在队列里，先核对拉回的服务器主干 `UPSTREAM_MAIN` 上该版是否仍落着（`formal/README.md` 第 18 条）——仍落着就留在 `settling`（并在 `aigit upstream status` 标明受阻原因与 `aigit upstream reset` 解法），已不在才判撤回/退回（退回主干类 `retry` 自然收尾，其余转 `denied` 给出明确原因并 `retry` 收尾）；`noop` 先跟主干再 `retry` 自然结成 `noop`；`canceled`（或被服务器原位顶替）进 `canceling`，由唯一入口 `finish_canceling` 核对本机版本未变且未结束再调本机 `queue cancel` 结成 `canceled`；`rejected` 写下原因并 `aigit queue retry`。落地前程序被问时不连网，照这一行答。
+**定了：** 不再在 `state.db` 保存每条请求的状态行；服务器内核的 `queue`/`asked` 表就是事实依据，`state.db` 只留两张极小的交接表：`want_cancel(request_id)`（断网/并发取消交接）与 `denials(request_id, reason)`（服务器内容拒绝原因交接给只读 `pre-land` 钩子）。每轮同步对账后，所有终态经 `outcome.rs::settle_action` 统一收尾：
 
-**为什么：** 内核答还要等的请求过一阵会自己重问（`aigit.reaskAfter`，默认 10 分钟），同时 `state.db` 丢失重建后首次同步也会直接查本机活跃队列把 `waiting` 项按 `sending` 补回来。重问时本机服务可能没在跑，所以结果不能只在它的内存里。这一行丢了（断电或删库）也不要紧：回到 `sent` 再按号问一次服务器；回到 `sending` 或 `new` 按第 2 条凭内核 `queue.request_id` 精确认下，不再排一次。
+- 服务器已落：先跟上主干；若本机条仍停在 `waiting`，直接问服务器 `op:"entry"` 的 `live`（不再 `git log --grep` 扫提交说明行）——`live == false`（已撤回或退回）写 `denials` 并调本机 `op:"retry"` 收尾；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 标明原因与 `aigit upstream reset` 解法。
+- 服务器 `noop`：先跟主干再调本机 `op:"retry"` 自然结成 `noop`。
+- 服务器 `canceled` / `withdrawn` / `replaced`：核对本机版本未变后调本机 `op:"cancel"` 收尾。
+- 服务器内容拒绝（hook 拒绝、冲突、`main_moved` 等）：写 `denials` 并调本机 `op:"retry"`；服务器环境故障（`detail.infra`）、`busy`、`stale_session`、断流不写 `denials`，留待下轮重试。
 
-**风险：** 服务器有了结果、本机服务还没同步到时，重问照样答还要等，要等下一次同步。
+**为什么：** 删掉影子状态后，`state.db` 丢了也不需要专门的重建恢复状态机——下一轮同步直接对照两边内核即可恢复全部认知。
 
-## 6. 事件读到哪记在哪
+**风险：** 服务器有了终态、本机服务尚未跑下一轮同步前，内核重问 `pre-land` 仍答还要等，等到下一次同步即收尾。
 
-**定了：** 读到本机、服务器的第几个事件，记在 `state.db`，记下要做的事和移位置在同一个事务里。它只是个记号：往下拿的东西（主干、别的机器的版本、信、请求的结果）都从服务器现在的状态重新拿，事件只说“该去看哪个改动了”。`state.db` 丢失重建后首次同步走 `bootstrap_open`：拉服务器仍开着的改动，同时核对本机中心里还开着的远端改动并把服务器已关闭的补关，不留假冲突。`hello` 带着服务器机器号 `server_machine`、信箱标识 `mail_box` 和 `last_event`：服务器标识变了就报 `server_changed` 并作废按旧服务器记的全部缓存重算；仅信箱标识变了就报 `mailbox_reset` 并按新信箱防重；位置比 `last_event` 还大时从 0 重读。
+## 6. 版本、关闭与事件书签
 
-**为什么：** 放在内存里，每次本机服务起来都要从头读一遍服务器的全部事件；放在盘上，平时只读新的。
+**定了：** 删掉 `state.db` 里的 `sent`/`imported` 缓存表；每轮同步直接经两边 `latest(open=true)` 按提交号比对开放改动并双向补发/补导/补关（关闭带 `unless_queued: true` 由内核自查排队，不再按事件序号过滤该发什么、该导什么）。`state.db` 记的服务器事件序号只当“从哪开始等新事件”的书签。`hello` 仍核对 `server_machine`、`mail_box` 和 `last_event`：服务器标识变了报 `server_changed` 并清旧交接缓存；仅信箱标识变了报 `mailbox_reset`；书签大于 `last_event` 时重置。
 
-**风险：** 服务器从备份恢复后，一个改动新的一版在服务器上的“第几版”可能和本机已经拿到的那一版一样，本机按“第几版”判断新旧，会漏拿这一版，要等它再记一版。
+**为什么：** 事件序号只管唤醒、不管数据对账，服务器从备份恢复导致事件序号倒退时，只要提交号不同照样导入，不会再漏版本。
+
+**风险：** 每次同步双方各查一次当前开放改动的 `latest(open=true)`，开销随当前未关闭改动数走，不随历史已关闭改动数增长。
 
 ## 7. 本机不落地靠什么
 
