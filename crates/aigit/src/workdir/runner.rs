@@ -120,7 +120,7 @@ pub fn spawn_runner(common: &Path, data_dir: &Path) {
 /// read only when something waits or is in line, the database written only
 /// when an alarm is due.
 pub fn kick_runner(store: &Store, spread: bool) {
-    let look = overdue::look(&store.db).unwrap_or_default();
+    let look = overdue::look(store).unwrap_or_default();
     let reask = look.maybe_due() && overdue_now(store, look);
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;

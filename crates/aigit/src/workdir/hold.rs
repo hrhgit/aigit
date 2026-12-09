@@ -13,7 +13,7 @@
 //! saying until when (Unix seconds). Several keys may hold at once; each
 //! holder lets go of its own. It is written with the directory's lock held,
 //! so once `hold` returns, no command that brings main in is under way.
-use super::{LOCK, WorkDir, lock_file};
+use super::{LOCK, WorkDir, take_lock};
 use aigit_core::error::{Result, err};
 use aigit_core::hook;
 use aigit_core::store::{Store, now};
@@ -82,7 +82,7 @@ pub fn hold(store: &Store, start: &Path, ask: &Ask) -> Result<Value> {
     let file = holds_dir(&gitdir).join(ask.key);
     if ask.release || ask.secs.is_some() {
         // Taken: whoever brings main in has finished before this returns.
-        let _lock = lock_file(&gitdir.join(LOCK))?;
+        let _lock = take_lock(&gitdir.join(LOCK))?;
         if ask.release {
             match fs::remove_file(&file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

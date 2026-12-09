@@ -7,7 +7,7 @@ use super::{Latest, effective_base, latest_open};
 use crate::error::{Result, err};
 use crate::git::{DiffEntry, DiffKind, Merge};
 use crate::merges::MergeBatch;
-use crate::store::{Store, column, meta_get};
+use crate::store::{Store, column, meta_get, try_take};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -201,9 +201,9 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
     // One at a time: the next finds the merges of the one before already
     // worked out, where two at once would each work them all out. It is
     // advice, so nobody waits long for it: after a while, go ahead regardless.
-    let lock = store.lock_file("refresh.lock")?;
+    let lock = store.open_lock("refresh.lock")?;
     let until = Instant::now() + Duration::from_secs(2);
-    while lock.try_lock().is_err() && Instant::now() < until {
+    while !try_take(&lock)? && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(2));
     }
     let scopes: Vec<String> = scope.into_iter().map(str::to_string).collect();
@@ -502,8 +502,11 @@ pub fn catch_up(store: &Store) {
     }
     // Someone is refreshing right now, so they are alive. What they do not
     // cover keeps its note, and the next command looks again.
-    let lock = store.lock_file("refresh.lock");
-    if !lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
+    let lock = store.open_lock("refresh.lock");
+    if !lock
+        .as_ref()
+        .is_ok_and(|lock| matches!(try_take(lock), Ok(true)))
+    {
         return;
     }
     if owed.iter().any(String::is_empty) {

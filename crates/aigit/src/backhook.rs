@@ -7,9 +7,10 @@
 //! as before (`mirror.rs`); it says the same when nobody has (`dropped_text`).
 use crate::mainhook::{enabled, find_aigit, find_orig};
 use crate::mirror;
+use aigit_core::dropped;
 use aigit_core::error::Result;
-use aigit_core::git::{self, trailers};
-use aigit_core::store::{MAIN, Store, meta_set, one};
+use aigit_core::git;
+use aigit_core::store::{MAIN, Store};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -103,30 +104,13 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     if !store.git.is_ancestor(&main, &old)? || store.git.is_ancestor(&old, &new)? {
         return Ok(json!({"action": "skip", "reason": "not_back"}));
     }
-    let mut lost = vec![];
-    let mut files = BTreeSet::new();
-    for c in store.git.log_first_parent(Some(&new), &main)? {
-        if trailers(&c.message, "Aigit-Version").is_empty() {
-            continue;
-        }
-        let sql = "SELECT 1 FROM landings WHERE main_commit=?1
-                   AND main_commit NOT IN (SELECT landing FROM reverted)";
-        if one::<i64>(&store.db, sql, [&c.id])?.is_some() {
-            let info = store.git.commit_info(&c.id)?;
-            if let Some(parent) = info.parents.first() {
-                let before = store.git.tree_of(parent)?;
-                files.extend(store.git.changed_paths(&before, &info.tree)?);
-            }
-            lost.push(c.id);
-        }
-    }
+    let (lost, files) = dropped::lost_between(&store, &new, &main)?;
     if lost.is_empty() {
         return Ok(json!({"action": "skip", "reason": "nothing_dropped"}));
     }
     let carriers = carrier_dirs(&store, &lost)?;
-    let files: Vec<String> = files.into_iter().collect();
     eprintln!("{}", words(lost.len(), &files, carriers, &old, &new));
-    store.write(|db| meta_set(db, TOLD, &new))?;
+    store.set_meta(TOLD, &new)?;
     Ok(json!({"action": "told", "landings": lost, "carriers": carriers}))
 }
 

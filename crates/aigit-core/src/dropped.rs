@@ -5,7 +5,7 @@
 //! commit (a directory's HEAD) which of them it carries.
 use crate::conflict;
 use crate::error::Result;
-use crate::git::Logged;
+use crate::git::{Logged, trailers};
 use crate::store::{Store, event, now, parsed, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ pub(crate) fn find(store: &Store, commits: &[Logged], main: &str) -> Result<Vec<
             continue; // gone from the repository: nothing of it to bring back
         };
         let before = before(store, &info.parents)?;
-        let paths = store.git.changed_paths(&before, &info.tree)?;
+        let paths = store.changed_paths(&before, &info.tree)?;
         let who = crate::names::from_commit(&info.author, &info.message).to_json();
         lost.push(Lost {
             landing,
@@ -303,4 +303,26 @@ pub fn carried(store: &Store, heads: &[String], main: &str) -> Result<Vec<Value>
         }));
     }
     Ok(out)
+}
+
+/// Active (unreverted) landings on `to`'s first-parent line after `from`,
+/// together with the sorted unique paths they touched. Reconciles main first
+/// (without triggering conflict refresh) and handles root commits and cached
+/// tree diffs identically to `dropped::find`.
+pub fn lost_between(store: &Store, from: &str, to: &str) -> Result<(Vec<String>, Vec<String>)> {
+    store.record_main()?;
+    let mut lost = vec![];
+    let mut files = BTreeSet::new();
+    for c in store.git.log_first_parent(Some(from), to)? {
+        if trailers(&c.message, "Aigit-Version").is_empty() {
+            continue;
+        }
+        if store.is_live_landing(&c.id)? {
+            let info = store.git.commit_info(&c.id)?;
+            let prev = before(store, &info.parents)?;
+            files.extend(store.changed_paths(&prev, &info.tree)?);
+            lost.push(c.id);
+        }
+    }
+    Ok((lost, files.into_iter().collect()))
 }

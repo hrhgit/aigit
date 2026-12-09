@@ -69,7 +69,11 @@ fn due(since: Option<i64>, limit: i64, at: i64) -> bool {
 }
 
 /// One query: an empty queue costs what it cost before.
-pub fn look(db: &Connection) -> Result<Look> {
+pub fn look(store: &Store) -> Result<Look> {
+    look_db(&store.db)
+}
+
+fn look_db(db: &Connection) -> Result<Look> {
     let (in_line, worked_on) = (
         queue::listed(queue::IN_LINE),
         queue::listed(queue::WORKED_ON),
@@ -98,7 +102,7 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
         return Ok(0);
     }
     let at = now();
-    if !look(&store.db)?.reask_due(limits, at) {
+    if !look_db(&store.db)?.reask_due(limits, at) {
         return Ok(0);
     }
     let cutoff = at - limits.reask;
@@ -121,7 +125,7 @@ pub fn reask(store: &Store, limits: Limits) -> Result<usize> {
 /// due to be asked again, say what is due to be said. One look when nothing
 /// is due, no write.
 pub fn tend(store: &Store, limits: Limits) -> Result<()> {
-    let found = look(&store.db)?;
+    let found = look_db(&store.db)?;
     let at = now();
     if found.reask_due(limits, at) {
         reask(store, limits)?;
@@ -135,7 +139,7 @@ pub fn tend(store: &Store, limits: Limits) -> Result<()> {
 /// Is there work for a runner: a request queued, asked about or landing,
 /// or one told to wait that is due to be asked again.
 pub fn has_work(store: &Store, limits: Limits) -> Result<bool> {
-    let found = look(&store.db)?;
+    let found = look_db(&store.db)?;
     Ok(found.work || found.reask_due(limits, now()))
 }
 
@@ -147,7 +151,7 @@ pub fn raise(store: &Store, limits: Limits) -> Result<usize> {
         return Ok(0);
     }
     let at = now();
-    if !look(&store.db)?.alarm_due(limits, at) {
+    if !look_db(&store.db)?.alarm_due(limits, at) {
         return Ok(0);
     }
     let cutoff = at - limits.alarm;

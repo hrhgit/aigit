@@ -1,42 +1,17 @@
 //! Reading local work-directory origins from the kernel's `origins` table,
 //! plus one-shot transitional migration of legacy CLI `meta["dir:<change>"]` rows.
 use aigit_core::error::Result;
-use aigit_core::store::{Store, now, one, rows};
+use aigit_core::store::{LocalOrigin, Store};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
-
-/// An open change that originated from a work directory on this machine.
-pub(super) struct LocalOrigin {
-    pub change: String,
-    pub git_dir: String,
-    pub id: Option<String>,
-}
 
 /// Open changes originating from work directories on this machine, read from
 /// the kernel's `origins` table joined with `changes`.
 pub(super) fn open_local_origins(store: &Store) -> Result<Vec<LocalOrigin>> {
     migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
-    let sql = "SELECT o.change_id,
-                      json_extract(o.dir, '$.git_dir'),
-                      json_extract(o.dir, '$.id')
-               FROM changes c
-               JOIN origins o ON o.change_id = c.id
-               WHERE c.state = 'open'
-                 AND json_extract(o.dir, '$.machine') = ?1
-                 AND json_extract(o.dir, '$.git_dir') IS NOT NULL
-               ORDER BY o.change_id";
-    Ok(
-        rows::<(String, String, Option<String>)>(&store.db, sql, [machine.as_str()])?
-            .into_iter()
-            .map(|(change, git_dir, id)| LocalOrigin {
-                change,
-                git_dir,
-                id,
-            })
-            .collect(),
-    )
+    store.open_local_origins(&machine)
 }
 
 /// Open changes originating from the work directory with `dir_id` on this
@@ -46,39 +21,17 @@ pub(super) fn open_local_origins(store: &Store) -> Result<Vec<LocalOrigin>> {
 pub(super) fn unclosed_dir_changes(store: &Store, dir_id: &str) -> Result<Vec<String>> {
     migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
-    let sql = "SELECT c.id
-               FROM changes c
-               JOIN origins o ON o.change_id = c.id
-               WHERE c.state = 'open'
-                 AND json_extract(o.dir, '$.machine') = ?1
-                 AND json_extract(o.dir, '$.id') = ?2
-                 AND NOT EXISTS (
-                   SELECT 1 FROM events e
-                   WHERE e.change_id = c.id
-                     AND (e.kind = 'closed'
-                          OR (e.kind = 'reverted' AND json_extract(e.data, '$.reopened') = 1))
-                 )
-               ORDER BY c.id";
-    Ok(
-        rows::<(String,)>(&store.db, sql, [machine.as_str(), dir_id])?
-            .into_iter()
-            .map(|(id,)| id)
-            .collect(),
-    )
+    store.unclosed_dir_changes(&machine, dir_id)
 }
 
 /// Transitional compat: migrate legacy `meta["dir:<change>"]` rows written by
 /// older CLIs (both `{"dir","id"}` JSON and pre-`a7409bf` raw paths) into the
 /// kernel's `origins` table once, then remove all `dir:*` keys from `meta`.
 ///
-/// Delete when `FORMAT` (`crates/aigit-core/src/store.rs`) is next raised:
+/// Delete when `FORMAT` (`crates/aigit-core/src/store/mod.rs`) is next raised:
 /// centers from older versions will no longer be opened then.
 fn migrate_legacy_dir_meta(store: &Store) -> Result<()> {
-    let legacy = rows::<(String, String)>(
-        &store.db,
-        "SELECT key, value FROM meta WHERE key >= 'dir:' AND key < 'dir;' ORDER BY key",
-        [],
-    )?;
+    let legacy = store.legacy_dir_metas()?;
     if legacy.is_empty() {
         return Ok(());
     }
@@ -100,20 +53,7 @@ fn migrate_legacy_dir_meta(store: &Store) -> Result<()> {
             (change, dir.to_string())
         })
         .collect();
-    store.write(|db| {
-        let at = now();
-        for (change, dir) in &prepared {
-            if one::<i64>(db, "SELECT 1 FROM changes WHERE id=?1", [change])?.is_none() {
-                continue;
-            }
-            db.execute(
-                "INSERT OR IGNORE INTO origins(change_id, dir, time) VALUES(?1, ?2, ?3)",
-                (change, dir, at),
-            )?;
-        }
-        db.execute("DELETE FROM meta WHERE key >= 'dir:' AND key < 'dir;'", [])?;
-        Ok(())
-    })
+    store.apply_legacy_dir_origins(&prepared)
 }
 
 fn parse_legacy_note(note: &str) -> (String, Option<String>) {

@@ -12,7 +12,7 @@ use crate::plugin_status;
 use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
 use aigit_core::error::{Result, err};
-use aigit_core::store::{meta_new, meta_set, now, test_pause};
+use aigit_core::store::{now, test_pause};
 use aigit_core::{Git, Store, hook, platform, publish, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -73,10 +73,7 @@ pub fn notice(store: &Store) -> Result<()> {
         if seen(store, &name)?.is_none() {
             // The newest event as it is in the write that notes it: one
             // written in between is not left out of what is sent.
-            store.write(|db| {
-                let last = publish::last_event(store)?.to_string();
-                meta_new(db, &format!("{SEEN}:{name}"), &last)
-            })?;
+            store.init_meta_to_last_event(&format!("{SEEN}:{name}"))?;
         }
     }
     Ok(())
@@ -148,10 +145,9 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         let note = format!("{FAILED}:{name}");
         match why {
             None => {
-                store.write(|db| {
-                    meta_set(db, &format!("{SEEN}:{name}"), &last.to_string())?;
-                    meta_set(db, &note, "")
-                })?;
+                let seen_key = format!("{SEEN}:{name}");
+                let last_text = last.to_string();
+                store.set_metas(&[(&seen_key, &last_text), (&note, "")])?;
                 at = last;
                 told += events.len();
                 failed = None; // a failure after this one is the first in a row
@@ -160,7 +156,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
                 let tries = failed.as_ref().and_then(|f| f["tries"].as_i64());
                 let tries = tries.unwrap_or(0);
                 let record = json!({"seq": first, "time": now(), "tries": tries + 1, "why": why});
-                store.write(|db| meta_set(db, &note, &record.to_string()))?;
+                store.set_meta(&note, &record.to_string())?;
                 return Ok(Told::Failed(told));
             }
         }
@@ -461,15 +457,9 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     if !git.config_all(KEY)?.iter().any(|v| v == name)
         && let Ok(store) = Store::open(common)
     {
-        store.write(|db| {
-            for prefix in [SEEN, FAILED] {
-                db.execute(
-                    "DELETE FROM meta WHERE key=?1",
-                    [format!("{prefix}:{name}")],
-                )?;
-            }
-            Ok(())
-        })?;
+        let seen_key = format!("{SEEN}:{name}");
+        let failed_key = format!("{FAILED}:{name}");
+        store.delete_metas(&[&seen_key, &failed_key])?;
     }
     let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     Ok(json!({

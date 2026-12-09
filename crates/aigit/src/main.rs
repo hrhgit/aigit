@@ -689,7 +689,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                         Some(lock) => lock,
                         None => workdir::runner_lives(&store.dir)?,
                     };
-                    if queue::has_work(&store.db)? {
+                    if store.has_queue_work()? {
                         mirror::owe_spread(store)?;
                     }
                     // Landings are carried to the branch `main` when the

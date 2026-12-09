@@ -23,8 +23,7 @@
 //! and of no work directory.
 use crate::workdir::{self, WorkDir};
 use aigit_core::error::Result;
-use aigit_core::queue;
-use aigit_core::store::{MAIN, Store, event, meta_get, meta_set, now, test_pause, usable_dir};
+use aigit_core::store::{MAIN, Store, now, test_pause, usable_dir};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::fs::{self, File};
@@ -101,22 +100,20 @@ fn set_note(
         "name": name, "main": main, "branch": branch, "kind": kind,
         "paths": paths, "why": why, "since": since,
     });
-    store.write(|db| {
-        if !told {
-            let mut data =
-                json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
-            if !why.is_empty() {
-                data["why"] = json!(why);
-            }
-            event(db, "branch_apart", None, data)?;
+    let emit = (!told).then(|| {
+        let mut data =
+            json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
+        if !why.is_empty() {
+            data["why"] = json!(why);
         }
-        meta_set(db, NOTE, &value.to_string())
-    })
+        data
+    });
+    store.record_branch_apart(NOTE, &value.to_string(), emit)
 }
 
 fn forget_note(store: &Store) -> Result<()> {
     if store.meta(NOTE)?.is_some_and(|n| !n.is_empty()) {
-        store.write(|db| meta_set(db, NOTE, ""))?;
+        store.set_meta(NOTE, "")?;
     }
     Ok(())
 }
@@ -130,12 +127,8 @@ fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
     }
     test_pause("seen");
     let key = seen_key(store);
-    store.write(|db| {
-        if meta_get(db, &key)?.as_deref() == was {
-            meta_set(db, &key, at)?;
-        }
-        Ok(())
-    })
+    store.cas_meta(&key, was, at)?;
+    Ok(())
 }
 
 /// A commit on main that has both in it: main first, so that main's own
@@ -337,7 +330,7 @@ pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
     let lock = workdir::lock_at(&store.dir.join(LOCK))?;
     if wait {
         lock.lock()?;
-    } else if lock.try_lock().is_err() {
+    } else if !workdir::try_take(&lock)? {
         return Ok(None);
     }
     Ok(Some(lock))
@@ -480,11 +473,7 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
             let ahead_of_spread = store.meta(SPREAD)?.as_deref() != Some(cur_main.as_str());
             let external_move =
                 behind.is_some() || store.meta("last_main")?.as_deref() != Some(cur_main.as_str());
-            if ahead_of_spread
-                && external_move
-                && !queue::has_work(&store.db)?
-                && !spread_owed(store)
-            {
+            if ahead_of_spread && external_move && !store.has_queue_work()? && !spread_owed(store) {
                 need_spread = true;
             }
         }
@@ -499,7 +488,7 @@ pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<()
     // A command leaves it to the runner while there is work for one: once
     // for many landings. And what git refused for these very positions is
     // not asked of it again by every command until one of the two moves.
-    if !after_batch && (queue::has_work(&store.db)? || note_for(store, &main, &branch).is_some()) {
+    if !after_batch && (store.has_queue_work()? || note_for(store, &main, &branch).is_some()) {
         return Ok(());
     }
     let followed = follow(store, &main, &branch, after_batch);
@@ -548,18 +537,7 @@ const OWED: &str = "spread_owed";
 const OWED_GEN: &str = "spread_gen";
 
 pub fn owe_spread(store: &Store) -> Result<()> {
-    store.write(|db| {
-        let prev_gen = aigit_core::store::meta_get(db, OWED_GEN)?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let prev_owed = aigit_core::store::meta_get(db, OWED)?
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let next = prev_gen.max(prev_owed) + 1;
-        let text = next.to_string();
-        meta_set(db, OWED_GEN, &text)?;
-        meta_set(db, OWED, &text)
-    })
+    store.bump_spread_owed(OWED_GEN, OWED)
 }
 
 pub fn spread_owed_token(store: &Store) -> Result<Option<String>> {
@@ -584,21 +562,11 @@ pub fn spread_paid(store: &Store, token: Option<&str>) -> Result<()> {
         None
     };
     test_pause("spread_before_paid");
-    store.write(|db| {
-        if aigit_core::store::meta_get(db, OWED)?.as_deref() != Some(token) {
-            return Ok(());
-        }
-        if queue::has_work(db)? {
-            return Ok(());
-        }
-        if follow
-            && let Some(main) = current_main.as_deref()
-            && aigit_core::store::meta_get(db, SPREAD)?.as_deref() != Some(main)
-        {
-            return Ok(());
-        }
-        meta_set(db, OWED, "")
-    })
+    let seen_check = follow
+        .then_some(current_main.as_deref())
+        .flatten()
+        .map(|main| (SPREAD, main));
+    store.clear_spread_owed(OWED, token, seen_check)
 }
 
 /// Bring main into one work directory. `None`: a command or a concurrent git
@@ -641,7 +609,7 @@ pub fn spread(store: &Store) -> Result<Vec<String>> {
     if !follows(store) || due()?.is_none() {
         return Ok(vec![]);
     }
-    let _lock = workdir::lock_file(&store.dir.join(SPREAD_LOCK))?;
+    let _lock = workdir::take_lock(&store.dir.join(SPREAD_LOCK))?;
     let Some(main) = due()? else {
         return Ok(vec![]);
     };
@@ -667,7 +635,7 @@ pub fn spread(store: &Store) -> Result<Vec<String>> {
         });
         until.get_or_insert_with(|| Instant::now() + PATIENCE);
     }
-    store.write(|db| meta_set(db, SPREAD, &main))?;
+    store.set_meta(SPREAD, &main)?;
     Ok(brought)
 }
 

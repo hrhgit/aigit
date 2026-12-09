@@ -131,21 +131,11 @@ pub fn ask(store: &Store, req: Value) -> Result<Value> {
 }
 
 pub(super) fn data_version(store: &Store) -> i64 {
-    store
-        .db
-        .query_row("PRAGMA data_version", [], |r| r.get(0))
-        .unwrap_or(0)
+    store.db_data_version()
 }
 
 pub(super) fn has_stale_for(store: &Store, change: &str) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM stale WHERE change_id='' OR change_id=?1)",
-            [change],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(true)
+    store.has_stale_for(change)
 }
 
 pub(super) fn ask_status(store: &Store, req: Value) -> Result<StatusSnap> {
@@ -180,7 +170,7 @@ pub fn clean(text: &str) -> String {
 }
 
 /// Taken and held, waiting for it if need be.
-pub(crate) fn lock_file(path: &Path) -> Result<File> {
+pub(crate) fn take_lock(path: &Path) -> Result<File> {
     let file = lock_at(path)?;
     file.lock()?;
     Ok(file)
@@ -206,7 +196,7 @@ impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
     pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
         let (root, gitdir) = WorkDir::find(store, start)?;
-        let lock = lock_file(&gitdir.join(LOCK))?;
+        let lock = take_lock(&gitdir.join(LOCK))?;
         Ok(WorkDir::held(store, root, gitdir, lock, false))
     }
 
@@ -284,7 +274,7 @@ impl WorkDir {
     }
 
     pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
-        self.lock = Some(lock_file(&self.gitdir.join(LOCK))?);
+        self.lock = Some(take_lock(&self.gitdir.join(LOCK))?);
         self.waiting = None;
         self.load(store, false);
         self.at.replace(None); // anything may have happened here meanwhile
