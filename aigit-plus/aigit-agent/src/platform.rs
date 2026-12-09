@@ -1,14 +1,14 @@
 //! 本插件里唯一允许写操作系统专有调用的文件。
 
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 创建一个私密文件（Unix 上权限 0600，仅当前用户可读写），已存在时清空重写。
-/// Windows 上沿用父目录的 NTFS ACL（不额外调用外部权限工具，避免每次 hook 额外起进程）。
-pub fn create_private_file(path: &Path) -> io::Result<File> {
-    imp::create_private_file(path)
+pub use aigit_plugin_kit::platform::detach;
+
+/// 系统级 git 配置文件路径（Unix 为 `/etc/gitconfig`；其余平台返回 `None`）。
+pub fn system_git_config() -> Option<PathBuf> {
+    imp::system_git_config()
 }
 
 /// 当前用户的家目录（优先读 `HOME`，方便测试指向临时目录）。
@@ -47,19 +47,6 @@ pub fn send_local_socket(path: &Path, bytes: &[u8], timeout: Duration) -> io::Re
     imp::send_local_socket(path, bytes, timeout)
 }
 
-/// Let a process started from a hook outlive it: out of the host's process
-/// group, so what the host does to the hook's group does not reach it.
-pub fn detach(cmd: &mut std::process::Command) {
-    imp::detach(cmd);
-}
-
-/// Whether an IO error is a transient file-sharing or lock violation on
-/// platforms where lockless readers can briefly race with `fs::rename`
-/// (Windows `ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
-pub fn is_sharing_violation(err: &io::Error) -> bool {
-    imp::is_sharing_violation(err)
-}
-
 #[cfg(test)]
 pub(crate) fn sleep_command(secs: u32) -> (std::ffi::OsString, Vec<String>) {
     imp::sleep_command(secs)
@@ -78,37 +65,19 @@ pub(crate) fn bind_test_local_socket(path: &Path) -> Option<TestLocalSocket> {
 #[cfg(unix)]
 mod imp {
     use std::ffi::OsString;
-    use std::fs::{File, OpenOptions, Permissions};
     use std::io::{self, Write};
     use std::net::Shutdown;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
 
-    pub fn create_private_file(path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        Ok(file)
+    pub fn system_git_config() -> Option<PathBuf> {
+        Some(PathBuf::from("/etc/gitconfig"))
     }
 
     pub fn fallback_home() -> Option<OsString> {
         None
-    }
-
-    pub fn detach(cmd: &mut std::process::Command) {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    pub fn is_sharing_violation(_err: &io::Error) -> bool {
-        false
     }
 
     pub fn git_printed_path(path: &Path) -> Option<PathBuf> {
@@ -181,43 +150,16 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use std::ffi::OsString;
-    use std::fs::{File, OpenOptions};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    pub fn create_private_file(path: &Path) -> io::Result<File> {
-        // Windows 沿用父目录 NTFS ACL（通常为当前用户私有目录）；此处不调用外部工具改 ACL，
-        // 避免高频 hook 路径产生额外子进程开销。
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
+    pub fn system_git_config() -> Option<PathBuf> {
+        None
     }
 
     pub fn fallback_home() -> Option<OsString> {
         std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
-    }
-
-    #[cfg(windows)]
-    pub fn detach(cmd: &mut std::process::Command) {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
-        cmd.creation_flags(0x0000_0200 | 0x0000_0008);
-    }
-
-    #[cfg(not(windows))]
-    pub fn detach(_cmd: &mut std::process::Command) {}
-
-    #[cfg(windows)]
-    pub fn is_sharing_violation(err: &io::Error) -> bool {
-        matches!(err.raw_os_error(), Some(32 | 33))
-    }
-
-    #[cfg(not(windows))]
-    pub fn is_sharing_violation(_err: &io::Error) -> bool {
-        false
     }
 
     pub fn git_printed_path(path: &Path) -> Option<PathBuf> {

@@ -162,8 +162,35 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
     );
     let st = scene.state("a");
     assert_eq!(st["landing"]["batch"], json!(["g.txt"]), "{st}");
-    assert_eq!(st["session"]["writers"]["g.txt"], json!(""), "{st}");
+    assert!(
+        st["session"].get("writers").is_none(),
+        "writers must live in <key>.seen.json sidecar, not inline in <key>.json: {st}"
+    );
     assert_eq!(st["session"]["last_files"][""], json!(["g.txt"]), "{st}");
+    // Verify ownership behaviorally: a new word hung on g.txt is attributed to main ("").
+    let told2 = scene.agent(
+        &scene.dir("a"),
+        &[
+            "tell",
+            "--key",
+            "owner-g",
+            "--path",
+            "g.txt",
+            "--text",
+            "owner check on g.txt",
+        ],
+    );
+    assert_eq!(told2["ok"], true, "{told2}");
+    let held = scene.agent_status("a")["held"].clone();
+    assert_eq!(
+        held.as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["key"] == "owner-g")
+            .and_then(|h| h["owner"].as_str()),
+        Some(""),
+        "writer attribution for g.txt must survive sidecar storage: {held}"
+    );
 
     // Moving to a new place afterwards (Doc `g.txt` -> Code `src/new_mod.rs`) must trigger
     // Signal 4 and land the shell edit without landing `src/new_mod.rs`.

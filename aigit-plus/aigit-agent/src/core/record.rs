@@ -137,15 +137,7 @@ fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -
 
 /// Paths that differ between two commits.
 pub fn diff(place: &Place, a: &str, b: &str) -> Vec<String> {
-    let out = git(
-        &place.root,
-        &["diff", "--name-only", "--no-renames", "-z", a, b, "--"],
-    )
-    .unwrap_or_default();
-    out.split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect()
+    aigit_plugin_kit::git::diff_names(&place.root, a, b).unwrap_or_default()
 }
 
 /// HEAD of the work directory.

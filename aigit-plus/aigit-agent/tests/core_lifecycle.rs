@@ -319,7 +319,7 @@ fn followups_102_session_ended_alarm_clears_after_commits_land_cleanly() {
 #[test]
 fn dormant_workdir_without_session_end_or_idle_hides_caught_up_in_status() {
     let scene = Scene::new("dormant-docfix", &["a", "b"]);
-    scene.config("aigit-agent.alarmAfter", "1");
+    scene.config("aigit-agent.alarmAfter", "3600");
     let dir_b = scene.dir("b");
 
     scene.read_file("b", "sb", "g.txt");
@@ -338,6 +338,7 @@ fn dormant_workdir_without_session_end_or_idle_hides_caught_up_in_status() {
         "active session must initially show caught-up"
     );
 
+    scene.config("aigit-agent.alarmAfter", "1");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let held = scene.agent_status("b")["held"].clone();

@@ -1,28 +1,28 @@
 //! On-disk persistence and OS file locking for per-directory [`DirState`].
 //!
 //! Files live under `<data>/agent/dirs/<hash>.json`, mutated only while holding
-//! `<hash>.lock` and written atomically via unique temp files (`*.tmp`) +
-//! rename. Non-`NotFound` read errors propagate so transient IO errors never
-//! overwrite live state with a blank file (M-12).
+//! `<hash>.lock` and written atomically via `aigit_plugin_kit::fsutil`
+//! (unique `*.tmp` + retry rename). Non-`NotFound` read errors propagate so
+//! transient IO errors never overwrite live state with a blank file (M-12).
 
 use super::seen_store;
 use super::state::{
     Background, DirState, FORMAT, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session,
     Woken,
 };
-use crate::platform;
+use aigit_plugin_kit::fsutil;
 use serde::Deserialize;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
+
+pub use aigit_plugin_kit::fsutil::{
+    STALE_TMP_AGE, prune_stale_temps, rename_with_retry, temp_path,
+};
 
 /// How long to wait for another process holding a directory's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
-
-/// Default age after which crashed `*.tmp` leftovers are cleaned up.
-pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
 
 /// The plugin's own directory inside the center's data directory.
 pub fn home(data: &Path) -> PathBuf {
@@ -44,46 +44,6 @@ pub fn state_path(data: &Path, dir: &str) -> PathBuf {
     home(data).join("dirs").join(format!("{}.json", key(dir)))
 }
 
-/// Unique temp filename in the same directory as `path`, avoiding fixed `.new`
-/// collisions with lockless readers on Windows and concurrent writers.
-pub fn temp_path(path: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tmp".into());
-    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
-}
-
-/// Remove `*.tmp` crash leftovers in `dir` whose modification time is older
-/// than `max_age`. Best-effort; ignores unreadable entries.
-pub fn prune_stale_temps(dir: &Path, max_age: Duration) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = SystemTime::now().checked_sub(max_age);
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "tmp") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let stale = match (meta.modified().ok(), cutoff) {
-            (Some(modified), Some(cutoff)) => modified <= cutoff,
-            _ => max_age.is_zero(),
-        };
-        if stale {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// One directory's state, with its lock held until this is dropped.
 pub struct Locked {
     _lock: File,
@@ -101,14 +61,14 @@ impl Locked {
     /// about to be told as done to someone outside.
     pub fn save(&self, durable: bool) -> Result<(), String> {
         write_atomic(&self.path, &self.state, durable, durable)?;
-        seen_store::save_if_dirty(&self.path, &self.state.session, durable)
+        seen_store::save_if_dirty(&self.path, &self.state.session, durable, durable)
     }
 
     /// Write the state back with `file.sync_all()` + atomic rename, deferring
     /// the parent directory `sync_all()` to a single batch [`sync_dirs`] call (M-01).
     pub fn save_file_durable(&self) -> Result<(), String> {
         write_atomic(&self.path, &self.state, true, false)?;
-        seen_store::save_if_dirty(&self.path, &self.state.session, true)
+        seen_store::save_if_dirty(&self.path, &self.state.session, true, false)
     }
 
     /// Let go of the lock while `meanwhile` runs (writing current state back
@@ -148,20 +108,10 @@ pub fn sync_dirs(data: &Path) {
 /// Take a non-blocking per-directory wake lock so concurrent `tell`/`on-event`
 /// callers do not send duplicate wakes while `<key>.lock` is released during I/O.
 pub fn try_lock_wake(data: &Path, dir: &str) -> Result<Option<File>, String> {
-    let dirs = home(data).join("dirs");
-    fs::create_dir_all(&dirs).map_err(|e| format!("没能建目录 {}：{e}", dirs.display()))?;
-    let lock_path = dirs.join(format!("{}.wake.lock", key(dir)));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("没能打开 {}：{e}", lock_path.display()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(e) => Err(format!("没能锁上 {}：{e}", lock_path.display())),
-    }
+    let lock_path = home(data)
+        .join("dirs")
+        .join(format!("{}.wake.lock", key(dir)));
+    fsutil::try_lock_file(&lock_path).map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))
 }
 
 /// Take a directory's lock and read its full state (including `<key>.seen.json`).
@@ -169,33 +119,18 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
     lock_inner(data, dir, true)
 }
 
-/// Take a directory's lock without loading `<key>.seen.json` (for `on-event`,
-/// `tell`, and `hold`, which do not read `session.seen`, M-10).
+/// Take a directory's lock without loading `<key>.seen.json` (for `on-event`
+/// events that do not allocate word owners, and `hold`, M-10).
 pub fn lock_light(data: &Path, dir: &str) -> Result<Locked, String> {
     lock_inner(data, dir, false)
 }
 
 fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
     let dirs = home(data).join("dirs");
-    fs::create_dir_all(&dirs).map_err(|e| format!("没能建目录 {}：{e}", dirs.display()))?;
     let key = key(dir);
     let lock_path = dirs.join(format!("{key}.lock"));
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("没能打开 {}：{e}", lock_path.display()))?;
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("没能锁上 {}：{e}", lock_path.display())),
-        }
-    }
+    let lock = fsutil::lock_file(&lock_path, LOCK_WAIT)
+        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?;
     let path = dirs.join(format!("{key}.json"));
     let mut state = read(&path, dir)?;
     if load_seen {
@@ -275,27 +210,6 @@ fn read(path: &Path, dir: &str) -> Result<DirState, String> {
     }
 }
 
-/// Rename `tmp` over `path`, retrying briefly on transient Windows sharing
-/// violations caused by lockless readers.
-pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
-    let mut delay = Duration::from_millis(5);
-    for attempt in 0..6 {
-        match fs::rename(tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e)
-                if attempt < 5
-                    && (platform::is_sharing_violation(&e)
-                        || e.kind() == io::ErrorKind::PermissionDenied) =>
-            {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(40));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
-}
-
 fn write_atomic(
     path: &Path,
     state: &DirState,
@@ -303,27 +217,8 @@ fn write_atomic(
     sync_parent: bool,
 ) -> Result<(), String> {
     let text = serde_json::to_vec(state).map_err(|e| e.to_string())?;
-    let tmp = temp_path(path);
-    let mut file = platform::create_private_file(&tmp)
-        .map_err(|e| format!("没能写 {}：{e}", tmp.display()))?;
-    let write_res = file
-        .write_all(&text)
-        .and_then(|()| if sync_file { file.sync_all() } else { Ok(()) });
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("没能写 {}：{e}", tmp.display()));
-    }
-    if let Err(e) = rename_with_retry(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("没能写 {}：{e}", path.display()));
-    }
-    if sync_parent && let Some(parent) = path.parent() {
-        // Where directories cannot be opened this way the rename is as
-        // durable as the system makes it.
-        let _ = File::open(parent).and_then(|d| d.sync_all());
-    }
-    Ok(())
+    fsutil::write_private_atomic(path, &text, sync_file, sync_parent)
+        .map_err(|e| format!("没能写 {}：{e}", path.display()))
 }
 
 fn is_state_json(path: &Path) -> bool {
@@ -445,18 +340,33 @@ struct StatusLanding {
 }
 
 /// Read every directory's status-relevant fields without allocating `writers`,
-/// `seen`, `agents`, `last_files`, `opened`, or `batch` (M-10).
-pub fn all_for_status(data: &Path) -> Vec<DirState> {
+/// `seen`, `agents`, `last_files`, `opened`, or `batch` (M-10). Also returns
+/// how many `.json` state files could not be read or parsed as JSON (L-11) so
+/// `status` surfaces corruption immediately rather than silently hiding it.
+pub fn all_for_status(data: &Path) -> (Vec<DirState>, usize) {
     let dirs = home(data).join("dirs");
     let Ok(entries) = fs::read_dir(&dirs) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    let mut out: Vec<DirState> = entries
-        .flatten()
-        .filter(|e| is_state_json(&e.path()))
-        .filter_map(|e| serde_json::from_slice::<StatusFile>(&fs::read(e.path()).ok()?).ok())
-        .filter(|s| s.format == FORMAT)
-        .map(|s| DirState {
+    let mut out = Vec::new();
+    let mut corrupt = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_state_json(&path) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            corrupt += 1;
+            continue;
+        };
+        let Ok(s) = serde_json::from_slice::<StatusFile>(&bytes) else {
+            corrupt += 1;
+            continue;
+        };
+        if s.format != FORMAT {
+            continue;
+        }
+        out.push(DirState {
             format: s.format,
             dir: s.dir,
             recovered: s.recovered,
@@ -483,10 +393,10 @@ pub fn all_for_status(data: &Path) -> Vec<DirState> {
                 ..LandingTrack::default()
             },
             inbox: s.inbox,
-        })
-        .collect();
+        });
+    }
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
-    out
+    (out, corrupt)
 }
 
 #[cfg(test)]

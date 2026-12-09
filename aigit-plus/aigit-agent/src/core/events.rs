@@ -9,10 +9,11 @@ use super::conflict;
 use super::events_targets::{prune_missing, resolve_targets};
 use super::look::strings;
 use super::outcome::{self, EntryOutcome};
-use super::run::{git, now};
+use super::run::now;
 use super::state::{self, DirState};
 use super::word::{CORE, Word};
 use super::{wake, words};
+use aigit_plugin_kit::git as kit_git;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -146,6 +147,17 @@ fn update_targets(
     )
 }
 
+/// Whether any event in `events` may call `state.put(...)` (which resolves
+/// word ownership via `session.writers` stored in `<key>.seen.json`).
+fn needs_writers(events: &[Value]) -> bool {
+    events.iter().any(|ev| {
+        matches!(
+            ev["kind"].as_str(),
+            Some("conflict_found" | "rejected" | "canceled" | "landings_dropped" | "queue_alarm")
+        )
+    })
+}
+
 /// Apply `events` to one directory and persist with file-level fsync.
 /// Returns `Ok((saved, should_wake))` or `Err(())` after logging the error.
 fn update_one(
@@ -155,7 +167,12 @@ fn update_one(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
 ) -> Result<(bool, bool), ()> {
-    let mut locked = match state::lock_light(data, dir) {
+    let lock_res = if needs_writers(events) {
+        state::lock(data, dir)
+    } else {
+        state::lock_light(data, dir)
+    };
+    let mut locked = match lock_res {
         Ok(locked) => locked,
         Err(e) => {
             eprintln!("aigit-agent: {dir}: {e}");
@@ -365,24 +382,7 @@ fn version_files(dir: &Path, version: &str) -> Vec<String> {
         return Vec::new();
     }
     let parent = format!("{version}^");
-    let out = git(
-        dir,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            &parent,
-            version,
-            "--",
-        ],
-    )
-    .unwrap_or_default();
-    let mut files: Vec<String> = out
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut files = kit_git::diff_names(dir, &parent, version).unwrap_or_default();
     files.sort();
     files.dedup();
     files

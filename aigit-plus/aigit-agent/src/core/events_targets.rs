@@ -4,6 +4,7 @@
 
 use super::run::Aigit;
 use super::state::{self, DirMeta};
+use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -54,10 +55,9 @@ pub(super) fn resolve_targets(
     HashMap<String, BTreeSet<String>>,
     HashMap<String, Option<String>>,
 ) {
-    let known_dirs: BTreeSet<&str> = known.iter().map(|s| s.dir.as_str()).collect();
-    let known_real: HashMap<PathBuf, String> = known
+    let known_map: DirMap<String> = known
         .iter()
-        .filter_map(|s| Some((Path::new(&s.dir).canonicalize().ok()?, s.dir.clone())))
+        .map(|s| (PathBuf::from(&s.dir), s.dir.clone()))
         .collect();
     let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
@@ -106,7 +106,7 @@ pub(super) fn resolve_targets(
                 let Some(dir) = d["dir"].as_str() else {
                     continue;
                 };
-                let Some(target_dir) = match_known_dir(dir, &known_dirs, &known_real) else {
+                let Some(target_dir) = known_map.get(Path::new(dir)).cloned() else {
                     continue;
                 };
                 let open_change = d["change"].as_str().map(str::to_string);
@@ -127,7 +127,7 @@ pub(super) fn resolve_targets(
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
-            resolve_closed_changes(&aigit, &missing, &known_dirs, &known_real, &mut change_dirs);
+            resolve_closed_changes(&aigit, &missing, &known_map, &mut change_dirs);
         }
     }
 
@@ -150,21 +150,6 @@ pub(super) fn resolve_targets(
     (targets.into_iter().collect(), change_dirs, current_open)
 }
 
-fn match_known_dir(
-    dir: &str,
-    known_dirs: &BTreeSet<&str>,
-    known_real: &HashMap<PathBuf, String>,
-) -> Option<String> {
-    if known_dirs.contains(dir) {
-        Some(dir.to_string())
-    } else {
-        Path::new(dir)
-            .canonicalize()
-            .ok()
-            .and_then(|real| known_real.get(&real).cloned())
-    }
-}
-
 fn origin_path(dir_val: &Value) -> Option<&str> {
     dir_val["path"]
         .as_str()
@@ -175,8 +160,7 @@ fn origin_path(dir_val: &Value) -> Option<&str> {
 fn resolve_closed_changes(
     aigit: &Aigit,
     missing: &[&str],
-    known_dirs: &BTreeSet<&str>,
-    known_real: &HashMap<PathBuf, String>,
+    known_map: &DirMap<String>,
     change_dirs: &mut HashMap<String, BTreeSet<String>>,
 ) {
     match aigit.request(&json!({"op": "latest", "ids": missing})) {
@@ -189,7 +173,7 @@ fn resolve_closed_changes(
                     continue;
                 };
                 if let Some(path) = origin_path(&item["dir"])
-                    && let Some(target_dir) = match_known_dir(path, known_dirs, known_real)
+                    && let Some(target_dir) = known_map.get(Path::new(path)).cloned()
                 {
                     change_dirs
                         .entry(id.to_string())
@@ -202,7 +186,7 @@ fn resolve_closed_changes(
             for id in missing {
                 if let Ok(out) = aigit.json(&["show", id])
                     && let Some(path) = origin_path(&out["dir"])
-                    && let Some(target_dir) = match_known_dir(path, known_dirs, known_real)
+                    && let Some(target_dir) = known_map.get(Path::new(path)).cloned()
                 {
                     change_dirs
                         .entry((*id).to_string())

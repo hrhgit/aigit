@@ -196,6 +196,14 @@ pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>
     Ok(parse_config_pairs(records))
 }
 
+/// 两个提交（或树）之间变动过的文件路径（不探测重命名，NUL 分隔、原样不转义）。
+pub fn diff_names(dir: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let mut cmd = command(dir);
+    cmd.args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]);
+    let out = output(&mut cmd, None)?.checked(|| format!("git diff --name-only {from} {to}"))?;
+    Ok(out.records())
+}
+
 impl Git {
     /// 从 `start` 找仓库。`keep_env`：环境里的 `GIT_DIR` 这类照用（git 叫合并驱动时设了它，
     /// 驱动运行的目录不一定在工作目录里）。数据目录在 `keep_env` 为真、或 `start` 指向当前
@@ -314,7 +322,7 @@ impl Git {
 
 #[cfg(test)]
 mod tests {
-    use super::{Git, command, config_regexp_in, output, same_path};
+    use super::{Git, command, config_regexp_in, diff_names, output, same_path};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -491,6 +499,61 @@ mod tests {
         assert_eq!(err.code, "config");
         let err = git.config_bool("aigit-test-kit.missing", true).unwrap_err();
         assert_eq!(err.code, "config");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_names_lists_changed_files_without_renames_or_quoting() {
+        let root = temp_root("diff-names");
+        let repo = root.join("repo");
+        init_repo(&repo);
+        for args in [
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            assert_eq!(output(command(&repo).args(args), None).unwrap().code, 0);
+        }
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("中文 空格.txt"), "c1\n").unwrap();
+        assert_eq!(
+            output(command(&repo).args(["add", "."]), None)
+                .unwrap()
+                .code,
+            0
+        );
+        assert_eq!(
+            output(command(&repo).args(["commit", "-qm", "c1"]), None)
+                .unwrap()
+                .code,
+            0
+        );
+        let c1 = output(command(&repo).args(["rev-parse", "HEAD"]), None)
+            .unwrap()
+            .text();
+
+        std::fs::remove_file(repo.join("a.txt")).unwrap();
+        std::fs::write(repo.join("b.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("中文 空格.txt"), "c2\n").unwrap();
+        assert_eq!(
+            output(command(&repo).args(["add", "-A"]), None)
+                .unwrap()
+                .code,
+            0
+        );
+        assert_eq!(
+            output(command(&repo).args(["commit", "-qm", "c2"]), None)
+                .unwrap()
+                .code,
+            0
+        );
+        let c2 = output(command(&repo).args(["rev-parse", "HEAD"]), None)
+            .unwrap()
+            .text();
+
+        let mut names = diff_names(&repo, &c1, &c2).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["a.txt", "b.txt", "中文 空格.txt"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

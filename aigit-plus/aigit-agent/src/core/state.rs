@@ -117,7 +117,9 @@ pub struct Session {
     /// Size of the record of what was read (`readlog.rs`) after last rewrite.
     pub read_log: u64,
     /// Who last changed each file in this session: `""` main agent, else subagent.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// Persisted compactly in `<key>.seen.json` (`seen_store.rs`); still
+    /// deserialized here to migrate legacy files.
+    #[serde(skip_serializing)]
     pub writers: BTreeMap<String, String>,
     /// Files each agent read or wrote, mapped to `HEAD` at that moment
     /// (`agent -> (path -> head)`). Persisted compactly in `<key>.seen.json`

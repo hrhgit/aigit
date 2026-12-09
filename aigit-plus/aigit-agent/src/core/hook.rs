@@ -372,7 +372,7 @@ fn resolve_after_tool_look(
     head: Option<&str>,
 ) -> (Option<Look>, Option<String>) {
     let mut look = step.look.clone();
-    let fast_head = if head.is_some() {
+    let fast_head = if head.is_some() || (reads.is_empty() && step.files.is_empty()) {
         None
     } else {
         call.place.head_fast()

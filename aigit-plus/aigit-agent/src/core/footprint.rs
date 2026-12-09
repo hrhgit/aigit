@@ -6,17 +6,23 @@
 
 use super::place::Place;
 use super::readlog;
-use super::run::{Aigit, git};
+use super::run::Aigit;
 use super::state::{self, DirState};
-use crate::platform;
+use aigit_plugin_kit::fsutil::{self, DirMap};
+use aigit_plugin_kit::git as kit_git;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum cached immutable `(base, commit) -> changed paths` entries kept on disk.
 const MAX_CACHE: usize = 256;
+/// Maximum serialized byte size of `wrote-cache.json` (1 MiB, L-11).
+const MAX_CACHE_BYTES: usize = 1024 * 1024;
+/// Upper bound on concurrent `git diff` workers when warming a cold cache (L-11).
+const MAX_DIFF_WORKERS: usize = 8;
 
 /// What a directory read and wrote; `Err` when the record could not be
 /// read or aigit could not say.
@@ -97,7 +103,10 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         .iter()
         .map(|s| match &changes {
             Err(e) => Err(e.clone()),
-            Ok(by_dir) => Ok(change_of(by_dir, &s.dir).map(str::to_string)),
+            Ok(by_dir) => Ok(by_dir
+                .get(Path::new(&s.dir))
+                .and_then(Option::as_deref)
+                .map(str::to_string)),
         })
         .collect();
     let unique_ids: Vec<String> = dir_changes
@@ -139,8 +148,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
             diffs.insert(pair, res);
         }
         if updated {
-            trim_cache(&mut cache, &pairs);
-            save_cache(&data, &cache);
+            save_cache(&data, &mut cache, &pairs);
         }
     }
 
@@ -180,41 +188,52 @@ fn load_cache(data: &Path) -> BTreeMap<String, Vec<String>> {
 }
 
 fn trim_cache(cache: &mut BTreeMap<String, Vec<String>>, keep: &[(String, String)]) {
-    if cache.len() <= MAX_CACHE {
-        return;
-    }
     let active: BTreeSet<String> = keep.iter().map(|(b, c)| cache_key(b, c)).collect();
-    let victims: Vec<String> = cache
-        .keys()
-        .filter(|k| !active.contains(*k))
-        .take(cache.len().saturating_sub(MAX_CACHE))
-        .cloned()
-        .collect();
-    for k in victims {
-        cache.remove(&k);
+    if cache.len() > MAX_CACHE {
+        let victims: Vec<String> = cache
+            .keys()
+            .filter(|k| !active.contains(*k))
+            .take(cache.len().saturating_sub(MAX_CACHE))
+            .cloned()
+            .collect();
+        for k in victims {
+            cache.remove(&k);
+        }
+    }
+    let approx_bytes = |c: &BTreeMap<String, Vec<String>>| -> usize {
+        c.iter()
+            .map(|(k, v)| k.len() + 8 + v.iter().map(|p| p.len() + 3).sum::<usize>())
+            .sum()
+    };
+    while approx_bytes(cache) > MAX_CACHE_BYTES {
+        let victim = cache
+            .keys()
+            .find(|k| !active.contains(*k))
+            .or_else(|| cache.keys().next())
+            .cloned();
+        let Some(victim) = victim else {
+            break;
+        };
+        cache.remove(&victim);
     }
 }
 
-fn save_cache(data: &Path, cache: &BTreeMap<String, Vec<String>>) {
+fn save_cache(data: &Path, cache: &mut BTreeMap<String, Vec<String>>, keep: &[(String, String)]) {
     let path = cache_path(data);
-    let Some(parent) = path.parent() else {
+    let lock_path = state::home(data).join("wrote-cache.lock");
+    // Best-effort lock: skip writing if another concurrent `status` holds it,
+    // so two readers never clobber each other's cache updates (L-11).
+    let Ok(Some(_guard)) = fsutil::try_lock_file(&lock_path) else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
+    trim_cache(cache, keep);
     let Ok(bytes) = serde_json::to_vec(cache) else {
         return;
     };
-    let tmp = state::temp_path(&path);
-    let written = platform::create_private_file(&tmp).and_then(|mut f| f.write_all(&bytes));
-    if written.is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = fs::remove_file(&tmp);
+    if bytes.len() > MAX_CACHE_BYTES {
+        return;
     }
+    let _ = fsutil::write_private_atomic(&path, &bytes, false, false);
 }
 
 /// Fetch `(base, commit)` of the newest version for each change in `ids` via
@@ -278,38 +297,39 @@ fn diff_all(
     match pairs {
         [] => HashMap::new(),
         [one] => HashMap::from([(one.clone(), diff_pair(root, &one.0, &one.1))]),
-        many => std::thread::scope(|scope| {
-            let handles: Vec<_> = many
-                .iter()
-                .map(|pair| scope.spawn(move || (pair.clone(), diff_pair(root, &pair.0, &pair.1))))
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        }),
+        many => {
+            let next = AtomicUsize::new(0);
+            let out = Mutex::new(HashMap::with_capacity(many.len()));
+            let workers = many.len().min(MAX_DIFF_WORKERS);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let out = &out;
+                    scope.spawn(move || {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(pair) = many.get(idx) else {
+                                break;
+                            };
+                            let res = diff_pair(root, &pair.0, &pair.1);
+                            if let Ok(mut map) = out.lock() {
+                                map.insert(pair.clone(), res);
+                            }
+                        }
+                    });
+                }
+            });
+            out.into_inner().unwrap_or_default()
+        }
     }
 }
 
 fn diff_pair(root: &Path, base: &str, commit: &str) -> Result<Vec<String>, String> {
-    let out = git(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            commit,
-            "--",
-        ],
-    )?;
-    Ok(out
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect())
+    kit_git::diff_names(root, base, commit).map_err(|e| e.message)
 }
 
-/// `aigit dirs`: the change each work directory is on, by its path.
-fn changes_by_dir(value: &Value) -> HashMap<PathBuf, Option<String>> {
+/// `aigit dirs`: the change each work directory is on, by its path (symlink-aware).
+fn changes_by_dir(value: &Value) -> DirMap<Option<String>> {
     value["dirs"]
         .as_array()
         .into_iter()
@@ -319,18 +339,6 @@ fn changes_by_dir(value: &Value) -> HashMap<PathBuf, Option<String>> {
             Some((dir, d["change"].as_str().map(str::to_string)))
         })
         .collect()
-}
-
-fn change_of<'a>(by_dir: &'a HashMap<PathBuf, Option<String>>, dir: &str) -> Option<&'a str> {
-    let dir = Path::new(dir);
-    let found = by_dir.get(dir).or_else(|| {
-        let real = dir.canonicalize().ok()?;
-        by_dir
-            .iter()
-            .find(|(d, _)| d.canonicalize().ok().as_ref() == Some(&real))
-            .map(|(_, c)| c)
-    });
-    found?.as_deref()
 }
 
 #[cfg(test)]

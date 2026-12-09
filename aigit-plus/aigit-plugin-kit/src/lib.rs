@@ -6,6 +6,7 @@
 
 pub mod aigit;
 pub mod center;
+pub mod fsutil;
 pub mod git;
 pub mod notes;
 pub mod out;

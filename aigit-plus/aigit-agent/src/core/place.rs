@@ -7,6 +7,7 @@ use std::cell::OnceCell;
 use std::path::{Component, Path, PathBuf};
 
 pub use super::place_kind::{Kind, is_new_place, kind, parent};
+pub use aigit_plugin_kit::fsutil::same_dir;
 
 /// A work directory of a repository that has an aigit center.
 #[derive(Clone, Debug)]
@@ -50,9 +51,9 @@ impl Place {
                 .ok()?;
                 let mut lines = out.lines();
                 (
-                    PathBuf::from(lines.next()?),
-                    PathBuf::from(lines.next()?),
-                    PathBuf::from(lines.next()?),
+                    normalize_git_path(PathBuf::from(lines.next()?)),
+                    normalize_git_path(PathBuf::from(lines.next()?)),
+                    normalize_git_path(PathBuf::from(lines.next()?)),
                 )
             }
         };
@@ -90,8 +91,8 @@ impl Place {
         )
         .ok()?;
         let mut lines = out.lines();
-        let gitdir = PathBuf::from(lines.next()?);
-        let common = PathBuf::from(lines.next()?);
+        let gitdir = normalize_git_path(PathBuf::from(lines.next()?));
+        let common = normalize_git_path(PathBuf::from(lines.next()?));
         if lines.next()? != "true" {
             return None;
         }
@@ -99,7 +100,7 @@ impl Place {
         let main_tree = common
             .parent()
             .filter(|top| common.file_name().is_some_and(|n| n == ".git") && top.is_dir());
-        let root = main_tree.map_or_else(|| common.clone(), Path::to_path_buf);
+        let root = normalize_git_path(main_tree.map_or_else(|| common.clone(), Path::to_path_buf));
         Some(Place {
             root,
             cwd: cwd.to_path_buf(),
@@ -191,19 +192,14 @@ pub fn is_within(abs_path: &Path, dir: &Path) -> bool {
     real_abs.starts_with(&real_dir)
 }
 
-/// Whether `a` and `b` point to the exact same directory (lexically or after
-/// resolving symlinks). Unlike [`is_within`], a nested worktree inside `b` is
-/// NOT considered equal to `b` (S-05).
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    let a_lex = lexical(a);
-    let b_lex = lexical(b);
-    if a_lex == b_lex {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ra), Ok(rb)) => ra == rb,
-        _ => false,
-    }
+/// Normalize a path returned by `git rev-parse` identically to `Found::Here`
+/// (`canonicalize()` + `platform::git_printed_path()`), so both discovery paths
+/// always compute the same `state::key` (L-06).
+fn normalize_git_path(path: PathBuf) -> PathBuf {
+    path.canonicalize()
+        .ok()
+        .and_then(|p| platform::git_printed_path(&p))
+        .unwrap_or(path)
 }
 
 /// Find the worktree checked out on `aigit.main` (default `main`) for the
@@ -449,6 +445,13 @@ mod tests {
         assert!(same_dir(&nested, &nested));
         assert!(!same_dir(&nested, &root));
         assert!(!same_dir(&root, &nested));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("wt-link");
+            std::os::unix::fs::symlink(&nested, &link).unwrap();
+            assert_eq!(normalize_git_path(link), normalize_git_path(nested.clone()));
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

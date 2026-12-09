@@ -306,6 +306,21 @@ fn landings_not_from_a_commit_say_the_directory_and_its_files() {
     assert_eq!(main_subject(&scene), "a：g.txt");
 }
 
+/// Wait until `dir` has fully finished catching up to current `refs/aigit/main`
+/// (both the expected file content AND `aigit status` showing `base == main`
+/// with no in-progress merge), preventing races with background `finalize` (L-04).
+fn wait_caught_up(scene: &Scene, dir_name: &str, file: &str, expected: &str) {
+    let dir = scene.dir(dir_name);
+    let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    common::wait_for("main came into workdir", || {
+        if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(expected) {
+            return false;
+        }
+        let st = scene.aigit(&dir, &["status", "--no-plugins"]);
+        st["base"].as_str() == Some(main.as_str()) && st["merging"].is_null()
+    });
+}
+
 #[test]
 fn commit_right_after_main_catch_up_still_counts_as_commit() {
     let scene = Scene::new("commit-after-catchup", &["a", "b"]);
@@ -317,9 +332,7 @@ fn commit_right_after_main_catch_up_still_counts_as_commit() {
     // and leaving `caught_up_from` pending for a's next publish.
     scene.edit("b", "sb", "g.txt", "from b\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    common::wait_for("main came into a", || {
-        fs::read_to_string(a.join("g.txt")).unwrap() == "from b\n"
-    });
+    wait_caught_up(&scene, "a", "g.txt", "from b\n");
 
     // Agent in a commits its own change right after main caught up.
     scene.git(&a, &["add", "src/lib.rs"]);
@@ -343,9 +356,7 @@ fn commit_followed_by_main_catch_up_still_counts_as_commit() {
     scene.git(&a, &["commit", "-qm", "commit before catchup"]);
     scene.edit("b", "sb", "g.txt", "from b2\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    common::wait_for("main came into a", || {
-        fs::read_to_string(a.join("g.txt")).unwrap() == "from b2\n"
-    });
+    wait_caught_up(&scene, "a", "g.txt", "from b2\n");
 
     scene.bash("a", "sa", "git commit -m 'commit before catchup'");
     scene.settle();
@@ -368,9 +379,7 @@ fn pure_catch_up_with_prior_local_commit_does_not_count_as_commit() {
     // b lands g.txt; a catches up with a merge commit (`aigit: 并入主干 ...`), no new commit by a.
     scene.edit("b", "sb", "g.txt", "from b3\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    common::wait_for("main came into a", || {
-        fs::read_to_string(a.join("g.txt")).unwrap() == "from b3\n"
-    });
+    wait_caught_up(&scene, "a", "g.txt", "from b3\n");
     let entries_before = scene.queue().len();
     scene.bash("a", "sa", "ls");
     assert_eq!(

@@ -144,17 +144,19 @@ fn hunks(place: &Place, from: &str, to: &str, paths: &[String]) -> BTreeMap<Stri
 /// The stretches in `git diff -U0` output, by file (the new side's path).
 pub fn parse_hunks(patch: &str) -> BTreeMap<String, Vec<Hunk>> {
     let mut all: BTreeMap<String, Vec<Hunk>> = BTreeMap::new();
-    let (mut old_path, mut path) = (None::<String>, None::<String>);
+    let (mut old_path, mut path, mut in_header) = (None::<String>, None::<String>, false);
     for line in patch.lines() {
         if line.starts_with("diff --git ") {
-            (old_path, path) = (None, None);
-        } else if let Some(p) = line.strip_prefix("--- ") {
+            (old_path, path, in_header) = (None, None, true);
+        } else if in_header && let Some(p) = line.strip_prefix("--- ") {
             old_path = side_path(p, "a/");
-        } else if let Some(p) = line.strip_prefix("+++ ") {
+        } else if in_header && let Some(p) = line.strip_prefix("+++ ") {
             path = side_path(p, "b/").or(old_path.clone());
+            in_header = false;
         } else if let (Some(at), Some(p)) = (line.strip_prefix("@@ -"), &path)
             && let Some(hunk) = parse_header(at)
         {
+            in_header = false;
             all.entry(p.clone()).or_default().push(hunk);
         }
     }
@@ -294,5 +296,37 @@ mod tests {
         assert_eq!(headings(text, &[at(1)]), vec!["Top"]);
         let many: Vec<Hunk> = (1..=6).map(at).collect();
         assert!(where_text(&many, &[]).ends_with("另外 2 处"));
+    }
+
+    #[test]
+    fn l09_parse_hunks_ignores_diff_body_markers_outside_header() {
+        let patch = concat!(
+            "diff --git a/f.sql b/f.sql\n",
+            "index 1..2 100644\n",
+            "--- a/f.sql\n",
+            "+++ b/f.sql\n",
+            "@@ -1,2 +1,2 @@\n",
+            "--- old sql comment\n",
+            "+++ new line\n",
+            "@@ -20 +20 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let all = parse_hunks(patch);
+        assert_eq!(
+            all.get("f.sql"),
+            Some(&vec![
+                Hunk {
+                    start: 1,
+                    len: 2,
+                    removed: 2
+                },
+                Hunk {
+                    start: 20,
+                    len: 1,
+                    removed: 1
+                },
+            ])
+        );
     }
 }

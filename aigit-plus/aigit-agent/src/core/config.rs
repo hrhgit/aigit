@@ -254,12 +254,10 @@ fn collect_system_config(pairs: &mut Vec<(String, String)>) -> Option<()> {
         }
         return collect_file_pairs(Path::new(&sys), false, pairs);
     }
-    #[cfg(unix)]
+    if let Some(etc) = platform::system_git_config()
+        && etc.exists()
     {
-        let etc = Path::new("/etc/gitconfig");
-        if etc.exists() {
-            collect_file_pairs(etc, true, pairs)?;
-        }
+        collect_file_pairs(&etc, true, pairs)?;
     }
     Some(())
 }

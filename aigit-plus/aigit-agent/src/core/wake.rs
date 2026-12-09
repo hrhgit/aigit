@@ -10,12 +10,12 @@ use super::state::{self, DirState, Locked, Woken};
 use super::tell::failure;
 use super::word::mains;
 use crate::contract::{Host, WakeCall};
-use crate::{hosts, platform};
+use crate::hosts;
+use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
@@ -48,25 +48,9 @@ pub fn read_token(data: &Path) -> Option<String> {
 /// Return the repository's wake token, creating it atomically (0600 on Unix)
 /// under a lock if it does not exist yet.
 pub fn ensure_token(data: &Path) -> Result<String, String> {
-    let home = state::home(data);
-    fs::create_dir_all(&home).map_err(|e| format!("没能建目录 {}：{e}", home.display()))?;
-    let lock_path = home.join("wake-token.lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("没能打开 {}：{e}", lock_path.display()))?;
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("没能锁上 {}：{e}", lock_path.display())),
-        }
-    }
+    let lock_path = state::home(data).join("wake-token.lock");
+    let _lock = fsutil::lock_file(&lock_path, LOCK_WAIT)
+        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?;
 
     if let Some(existing) = read_token(data) {
         return Ok(existing);
@@ -74,22 +58,8 @@ pub fn ensure_token(data: &Path) -> Result<String, String> {
 
     let token = generate_token()?;
     let path = token_path(data);
-    let tmp = state::temp_path(&path);
-    let mut file = platform::create_private_file(&tmp)
-        .map_err(|e| format!("没能建 {}：{e}", tmp.display()))?;
-    let write_res = file
-        .write_all(format!("{token}\n").as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("没能写 {}：{e}", tmp.display()));
-    }
-    if let Err(e) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("没能写 {}：{e}", path.display()));
-    }
-    let _ = File::open(&home).and_then(|d| d.sync_all());
+    fsutil::write_private_atomic(&path, format!("{token}\n").as_bytes(), true, true)
+        .map_err(|e| format!("没能写 {}：{e}", path.display()))?;
     Ok(token)
 }
 

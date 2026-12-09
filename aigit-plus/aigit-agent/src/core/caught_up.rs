@@ -187,26 +187,52 @@ fn resolve_eff_start(
 /// Compute changed-line spots per `(eff_start, path)`. Always verifies
 /// `merge-base --is-ancestor <eff_start> <before>` for EVERY group (S-04) so a
 /// stale `state.repo.recorded` from an earlier main never triggers false
-/// `merge-tree` conflicts.
+/// `merge-tree` conflicts. When `before` is valid for a group and already has
+/// the exact same tree as `base` (e.g. after catching up to this directory's
+/// own landing), short-circuits without running `merge-tree`/`diff` (L-11).
 fn compute_spots(
     place: &Place,
     state: &DirState,
     base: &str,
     shared_groups: BTreeMap<String, BTreeSet<String>>,
 ) -> HashMap<(String, String), String> {
-    let before = state.repo.recorded.clone().filter(|v| {
-        git(
-            &place.root,
-            &["rev-parse", "--verify", "-q", &format!("{v}^{{commit}}")],
-        )
-        .is_ok()
-    });
+    let mut before = None;
+    let mut same_tree = false;
+    if let Some(v) = state.repo.recorded.as_deref() {
+        let rev_args = [
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{v}^{{commit}}"),
+            &format!("{v}^{{tree}}"),
+            &format!("{base}^{{tree}}"),
+        ];
+        if let Ok(out) = git(&place.root, &rev_args) {
+            let mut lines = out.lines();
+            if let (Some(_commit), Some(v_tree), Some(b_tree)) =
+                (lines.next(), lines.next(), lines.next())
+            {
+                before = Some(v.to_string());
+                same_tree = v_tree == b_tree;
+            }
+        }
+    }
+    let known_version_base = state
+        .repo
+        .version
+        .as_deref()
+        .filter(|v| Some(*v) == before.as_deref())
+        .and(state.repo.version_base.as_deref());
     let mut computed = HashMap::new();
     for (eff_start, path_set) in shared_groups {
         let paths: Vec<String> = path_set.into_iter().collect();
-        let group_before = before
-            .as_deref()
-            .filter(|v| git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok());
+        let group_before = before.as_deref().filter(|v| {
+            known_version_base == Some(eff_start.as_str())
+                || git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok()
+        });
+        if group_before.is_some() && same_tree {
+            continue;
+        }
         for (path, spot) in brought_for(place, &eff_start, group_before, base, &paths) {
             computed.insert((eff_start.clone(), path), spot);
         }

@@ -154,7 +154,10 @@ impl DirState {
             {
                 self.session.writers.remove(&victim);
             }
-            self.session.writers.insert(file.clone(), agent.to_string());
+            let prev = self.session.writers.insert(file.clone(), agent.to_string());
+            if prev.as_deref() != Some(agent) {
+                dirty = true;
+            }
             if touch_lru(&mut self.session.writers_order, file, !existed) {
                 dirty = true;
             }
@@ -249,14 +252,17 @@ impl DirState {
             }
             drop_note(w, at)
         });
+        let mut writers_changed = false;
         for writer in self.session.writers.values_mut() {
             if writer == agent {
                 *writer = heir.to_string();
+                writers_changed = true;
             }
         }
         self.session.agents.remove(agent);
-        if self.session.seen.remove(agent).is_some()
-            | self.session.seen_order.remove(agent).is_some()
+        if writers_changed
+            || self.session.seen.remove(agent).is_some()
+            || self.session.seen_order.remove(agent).is_some()
         {
             self.session.seen_dirty = true;
         }

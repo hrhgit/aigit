@@ -37,7 +37,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
     // spawns per-directory refreshes.
-    let states = state::all_for_status(&data);
+    let (states, corrupt) = state::all_for_status(&data);
     let config = OnceCell::new();
     let get_config = || config.get_or_init(|| Config::load_for(&place));
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
@@ -94,6 +94,12 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         for h in dir["held"].as_array().into_iter().flatten() {
             all_held.push(h.clone());
         }
+    }
+    if corrupt > 0 {
+        all_alarms.push(json!({
+            "kind": "corrupt_state",
+            "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
+        }));
     }
     json!({"ok": true, "dirs": dirs, "alarms": all_alarms, "held": all_held})
 }

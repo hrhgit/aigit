@@ -51,6 +51,25 @@ pub fn spawn_detached(
     cmd.spawn().map(|child| child.id())
 }
 
+/// 让子进程脱离调用者进程组独立存活（Windows 上使用 `CREATE_NO_WINDOW |
+/// CREATE_NEW_PROCESS_GROUP` 并清掉标准句柄的 `HANDLE_FLAG_INHERIT`，避免后台
+/// 子进程拉住宿主 hook 管道不放）。
+pub fn detach(cmd: &mut Command) {
+    imp::detach(cmd);
+}
+
+/// 创建一个仅当前用户可读写的私密文件（Unix 上权限 0600），已存在时清空重写。
+/// Windows 上沿用父目录 NTFS ACL，不额外调用外部权限工具。
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    imp::create_private_file(path)
+}
+
+/// 某次 IO 错误是否属于平台上的短暂文件共享/锁冲突（Windows `ERROR_SHARING_VIOLATION`
+/// / `ERROR_LOCK_VIOLATION`），便于原子改名在无锁读者并发时短暂重试。
+pub fn is_sharing_violation(err: &io::Error) -> bool {
+    imp::is_sharing_violation(err)
+}
+
 /// 强制杀掉一个进程（Unix 发 SIGKILL，Windows 跑 `taskkill /F /PID`）。
 /// `pid == 0` 直接返回 `false`，不误伤当前进程组。
 pub fn kill_pid(pid: u32) -> bool {
@@ -90,8 +109,11 @@ fn quietly(program: &str, args: &[&str]) -> bool {
 #[cfg(unix)]
 mod imp {
     use super::quietly;
+    use std::fs::{File, OpenOptions, Permissions};
+    use std::io;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     pub fn git_program() -> PathBuf {
@@ -100,6 +122,21 @@ mod imp {
 
     pub fn detach(cmd: &mut Command) {
         cmd.process_group(0);
+    }
+
+    pub fn create_private_file(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+
+    pub fn is_sharing_violation(_err: &io::Error) -> bool {
+        false
     }
 
     pub fn kill_pid(pid: u32) -> bool {
@@ -127,9 +164,11 @@ mod imp {
 mod imp {
     use super::{on_path, quietly};
     use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -182,6 +221,18 @@ mod imp {
         }
     }
 
+    pub fn create_private_file(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+    }
+
+    pub fn is_sharing_violation(err: &io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(32 | 33))
+    }
+
     pub fn kill_pid(pid: u32) -> bool {
         quietly("taskkill", &["/F", "/PID", &pid.to_string()])
     }
@@ -207,9 +258,43 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_MAX, git_program, is_process_alive, kill_pid, spawn_detached, terminate_pid};
+    use super::{
+        LOG_MAX, create_private_file, detach, git_program, is_process_alive, is_sharing_violation,
+        kill_pid, spawn_detached, terminate_pid,
+    };
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn create_private_file_and_detach_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-kit-priv-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file_path = tmp.join("secret.txt");
+        let file = create_private_file(&file_path).unwrap();
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(!is_sharing_violation(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+
+        let mut cmd = std::process::Command::new(git_program());
+        cmd.arg("--version");
+        detach(&mut cmd);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn pid_zero_is_never_alive_or_killed() {
