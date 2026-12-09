@@ -165,8 +165,7 @@ fn explicit_config_ssh_literal_overrides_git_ssh_command() {
     w.git(&a.repo, &["config", "aigit-upstream.ssh", "ssh"]);
     w.edit(&a, "f0.txt", 1, "explicit ssh");
 
-    let base_path = std::env::var("PATH").unwrap_or_default();
-    let wrapped_path = format!("{}:{base_path}", path_bin.display());
+    let wrapped_path = w.path_with(&path_bin);
     let sync = w
         .cmd(std::path::Path::new(common::UPSTREAM), &a.repo)
         .args(["--json"])

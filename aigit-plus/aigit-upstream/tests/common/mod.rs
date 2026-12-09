@@ -154,6 +154,20 @@ impl World {
         aigit_upstream::server::Server::open_with(&self.server, self.runner(&self.server)).unwrap()
     }
 
+    /// 在测试场已设好的隔离 `PATH` 前面拼上 `extra`（保留本工作区编出的 `aigit`/`aigit-upstream`）。
+    pub fn path_with(&self, extra: &Path) -> std::ffi::OsString {
+        let base = self
+            .env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        std::env::join_paths(
+            std::iter::once(extra.to_path_buf()).chain(std::env::split_paths(base)),
+        )
+        .unwrap()
+    }
+
     pub fn cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = Command::new(program);
         c.current_dir(dir);
