@@ -279,9 +279,7 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
     scene.read_file("b", "sb", "g.txt");
     scene.edit("a", "sa", "g.txt", "new g\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("main caught up into b", || {
-        scene.status("b")["caught_up_from"].is_string()
-    });
+    common::wait_caught_up(&scene, "b", "g.txt", "new g\n");
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("b marked", || scene.state("b")["inbox"]["stirred"].is_u64());
     // A tool that writes nothing: the mark makes the hook look.

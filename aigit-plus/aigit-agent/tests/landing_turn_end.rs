@@ -5,9 +5,8 @@
 mod common;
 
 use common::wake::agy_hook;
-use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_for};
+use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_caught_up};
 use serde_json::{Value, json};
-use std::fs;
 
 fn newest(scene: &Scene) -> Option<(String, String)> {
     scene.queue().first().map(|e| {
@@ -228,17 +227,13 @@ fn landings_not_from_a_commit_say_the_directory_and_its_files() {
 #[test]
 fn check_after_main_catch_up_marks_verified_and_lands_immediately() {
     let scene = Scene::new("m06-catchup-check", &["a", "b"]);
-    let a = scene.dir("a");
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 60; }\n");
 
     // `b` lands an unrelated file; `a` catches up automatically (new base, no new version yet).
     scene.edit("b", "sb", "g.txt", "from b\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_for("a caught up with b", || {
-        fs::read_to_string(a.join("g.txt")).ok().as_deref() == Some("from b\n")
-            && scene.status("a")["caught_up_from"].is_string()
-    });
+    wait_caught_up(&scene, "a", "g.txt", "from b\n");
 
     // `a` runs `cargo test` with BeforeTool->AfterTool: publish records a base-only
     // version v2 (0 user files changed), so v2 is still verified and lands immediately!

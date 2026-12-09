@@ -1,6 +1,6 @@
 //! Shared assertions and test utilities across `aigit-agent` integration tests.
 
-use super::{Scene, wait_for_ok, wake::tell_cmd};
+use super::{Scene, WAIT_LIMIT, wait_center_idle, wait_for_ok, wake::tell_cmd};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,25 +47,75 @@ pub fn alarm_kinds_from(status: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Read `<gitdir>/aigit-work.json` without taking `aigit-work.lock`, so polling
+/// never causes background `spread` to observe `CommandBusy` and skip `dir`.
+fn work_state_readonly(scene: &Scene, dir_path: &Path) -> Value {
+    let git_dir = scene.git(dir_path, &["rev-parse", "--git-dir"]);
+    let git_dir_path = if Path::new(&git_dir).is_absolute() {
+        PathBuf::from(git_dir)
+    } else {
+        dir_path.join(git_dir)
+    };
+    fs::read(git_dir_path.join("aigit-work.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn is_ancestor(scene: &Scene, dir_path: &Path, anc: &str, desc: &str) -> bool {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir_path)
+        .args(["merge-base", "--is-ancestor", anc, desc]);
+    scene.env(&mut cmd);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// Wait until any open landing settles and `dir` has caught up to current `refs/aigit/main`
+/// without holding `aigit-work.lock` while background `spread` is running.
+pub fn wait_dir_caught_up(scene: &Scene, dir: &str) {
+    wait_caught_up_inner(scene, dir, None);
+}
+
 /// Wait until any open landing settles, `dir` has caught up to current `refs/aigit/main`,
-/// and `file` equals `expected`.
+/// and `file` equals `expected` without holding `aigit-work.lock` during `spread`.
 pub fn wait_caught_up(scene: &Scene, dir: &str, file: &str, expected: &str) {
+    wait_caught_up_inner(scene, dir, Some((file, expected)));
+}
+
+fn wait_caught_up_inner(scene: &Scene, dir: &str, file_check: Option<(&str, &str)>) {
     scene.settle();
+    wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     let dir_path = scene.dir(dir);
     let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
     wait_for_ok("main caught up into workdir", || {
-        let content = fs::read_to_string(dir_path.join(file)).ok();
+        let content_ok = match file_check {
+            Some((file, expected)) => {
+                fs::read_to_string(dir_path.join(file)).ok().as_deref() == Some(expected)
+            }
+            None => true,
+        };
+        let head = scene.git(&dir_path, &["rev-parse", "HEAD"]);
+        let ws = work_state_readonly(scene, &dir_path);
+        let reached = head == main || is_ancestor(scene, &dir_path, &main, &head);
+        if content_ok && ws["caught_up_from"].is_string() && ws["merging"].is_null() && reached {
+            Ok(())
+        } else {
+            let content = file_check.map(|(f, _)| fs::read_to_string(dir_path.join(f)).ok());
+            Err(format!(
+                "dir={dir} want_main={main} head={head} content={content:?} work={ws}"
+            ))
+        }
+    });
+    wait_for_ok("workdir status reflects caught-up main", || {
         let st = scene.aigit(&dir_path, &["status", "--no-plugins"]);
-        if content.as_deref() == Some(expected)
-            && st["caught_up_from"].is_string()
+        if st["caught_up_from"].is_string()
             && st["base"].as_str() == Some(main.as_str())
             && st["merging"].is_null()
         {
             Ok(())
         } else {
-            Err(format!(
-                "dir={dir} file={file} want_main={main} content={content:?} status={st}"
-            ))
+            Err(format!("dir={dir} want_main={main} status={st}"))
         }
     });
 }

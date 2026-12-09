@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Scene, wait_caught_up, wait_for_ok};
+use common::{Scene, wait_caught_up, wait_dir_caught_up, wait_for_ok};
 
 const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
 
@@ -16,14 +16,7 @@ fn own_landing_brought_back_is_not_told() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
-    wait_for_ok("main caught up back into a", || {
-        let st = scene.status("a");
-        if st["caught_up_from"].is_string() {
-            Ok(())
-        } else {
-            Err(format!("status={st}"))
-        }
-    });
+    wait_dir_caught_up(&scene, "a");
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     assert!(
         scene.state("a")["repo"]["caught_told"].is_array(),
