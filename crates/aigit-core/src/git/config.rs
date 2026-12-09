@@ -44,6 +44,16 @@ impl Git {
         }
     }
 
+    /// Whether `key` is explicitly set in any git config scope (including
+    /// empty or valueless keys).
+    pub fn config_is_set(&self, key: &str) -> Result<bool> {
+        if let Some(values) = self.inside(|lib| lib.config_opt(key)) {
+            return Ok(!values.is_empty());
+        }
+        let pat = exact_key_pattern(key);
+        Ok(!self.config_regexp(&pat)?.is_empty())
+    }
+
     /// A boolean git setting parsed by the single git boolean rule (`parse_bool`);
     /// an unset, unreadable, or unrecognized value falls back to `default`.
     pub fn config_bool(&self, key: &str, default: bool) -> bool {

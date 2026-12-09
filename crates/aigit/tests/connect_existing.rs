@@ -277,3 +277,99 @@ fn from_scratch_connect_existing_publish_land_sync_and_readonly_status() {
         "status must not write state.db"
     );
 }
+
+#[test]
+fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
+    let lab = Lab::empty("maint-auto-config");
+    let repo = lab.repo();
+    fs::create_dir_all(&repo).unwrap();
+    lab.git(&repo, &["init", "-q", "-b", "main"]);
+    lab.write(&repo, "f.txt", "1\n");
+    lab.git(&repo, &["add", "f.txt"]);
+
+    let commit_runs_maintenance = |dir: &Path, trace_name: &str, msg: &str| -> bool {
+        let trace = lab.root.join(trace_name);
+        let _ = fs::remove_file(&trace);
+        let out = lab
+            .command("git", dir)
+            .args(["commit", "-q", "--allow-empty", "-m", msg])
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.contains("\"child_start\"") && l.contains("\"maintenance\""))
+    };
+
+    // Baseline: plain git commit launches `git maintenance run --auto`.
+    assert!(
+        commit_runs_maintenance(&repo, "trace-before.jsonl", "before-init"),
+        "expected git commit to trigger maintenance before aigit init"
+    );
+
+    // 1. `aigit init` writes `maintenance.auto = false` and stops commit from launching it.
+    lab.ok(&repo, &["init"]);
+    assert_eq!(
+        lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
+        "false"
+    );
+    assert!(
+        !commit_runs_maintenance(&repo, "trace-after.jsonl", "after-init"),
+        "git commit must not trigger maintenance after aigit init"
+    );
+
+    // 2. Re-running `init` and `connect` (new and existing) fills in a missing `maintenance.auto`.
+    lab.git(&repo, &["config", "--local", "--unset", "maintenance.auto"]);
+    lab.ok(&repo, &["init"]);
+    assert_eq!(
+        lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
+        "false"
+    );
+
+    lab.git(&repo, &["config", "--local", "--unset", "maintenance.auto"]);
+    let w1 = lab.connect("w1");
+    assert_eq!(
+        lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
+        "false"
+    );
+
+    lab.git(&repo, &["config", "--local", "--unset", "maintenance.auto"]);
+    lab.ok(&repo, &["connect", w1.to_str().unwrap()]);
+    assert_eq!(
+        lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
+        "false"
+    );
+
+    // 3. Explicit user value in local config is preserved and never mentioned in `status`.
+    lab.git(&repo, &["config", "--local", "maintenance.auto", "true"]);
+    lab.ok(&repo, &["init"]);
+    lab.ok(&repo, &["connect", w1.to_str().unwrap()]);
+    assert_eq!(
+        lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
+        "true"
+    );
+    let st_text = lab.text(&repo, &["status", "--no-plugins"]);
+    assert!(!st_text.contains("maintenance"), "{st_text}");
+
+    // 4. Explicit user value in global config is not shadowed by local config.
+    let lab2 = Lab::empty("maint-auto-global");
+    let gcfg = lab2.root.join("gitconfig");
+    let old = fs::read_to_string(&gcfg).unwrap();
+    fs::write(&gcfg, format!("{old}\n[maintenance]\n\tauto = true\n")).unwrap();
+    let repo2 = lab2.repo();
+    fs::create_dir_all(&repo2).unwrap();
+    lab2.git(&repo2, &["init", "-q", "-b", "main"]);
+    lab2.write(&repo2, "f.txt", "1\n");
+    lab2.git(&repo2, &["add", "f.txt"]);
+    lab2.git(&repo2, &["commit", "-q", "-m", "init"]);
+    lab2.ok(&repo2, &["init"]);
+    lab2.connect("w1");
+    let (code, _) = lab2.git_code(&repo2, &["config", "--local", "--get", "maintenance.auto"]);
+    assert_ne!(code, 0, "must not write local maintenance.auto over global");
+    assert_eq!(
+        lab2.git(&repo2, &["config", "--get", "maintenance.auto"]),
+        "true"
+    );
+}

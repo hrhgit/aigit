@@ -144,6 +144,9 @@ pub fn run_queue(
                 }
             }
         }
+        if r["processed"].as_u64().unwrap_or(0) > 0 {
+            run_maintenance(store);
+        }
     }
     let text = if r["running"] == true {
         "已经有一个处理程序在跑".to_string()
@@ -156,6 +159,50 @@ pub fn run_queue(
         format!("处理了 {} 个请求{more}", r["processed"])
     };
     Ok((r, text))
+}
+
+/// Run `git maintenance run --auto` once after a batch of landings has finished
+/// and all write/branch/spread locks have been released. Any output or ref-lock
+/// race is appended to `queue.log` instead of printing to a terminal or failing
+/// the runner.
+fn run_maintenance(store: &Store) {
+    store.git.rest();
+    let mut lines = Vec::new();
+    match store.git.exec(&["maintenance", "run", "--auto"], &[], None) {
+        Ok(out) => {
+            if out.code != 0 {
+                lines.push(format!(
+                    "aigit: git maintenance run --auto 退出码 {}",
+                    out.code
+                ));
+            }
+            for text in [out.stdout.trim(), out.stderr.trim()] {
+                if !text.is_empty() {
+                    lines.push(text.to_string());
+                }
+            }
+        }
+        Err(e) => {
+            lines.push(format!(
+                "aigit: 没能运行 git maintenance run --auto：{}",
+                e.message
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let log = store.dir.join("queue.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        use std::io::Write;
+        for line in lines {
+            let _ = writeln!(f, "{line}");
+        }
+    }
 }
 
 /// Say the requests in line too long, now, without waiting for a runner

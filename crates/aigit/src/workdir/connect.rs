@@ -11,6 +11,16 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Disable git's foreground `maintenance.auto` (matching `git maintenance start`)
+/// so `git commit` does not spawn detached `pack-refs` that prints ref-lock races
+/// to the user's terminal. Any user-configured value in any scope is preserved.
+fn ensure_maintenance_auto_off(git: &Git) -> Result<()> {
+    if !git.config_is_set("maintenance.auto")? {
+        git.config_local_set("maintenance.auto", "false")?;
+    }
+    Ok(())
+}
+
 /// `aigit init [--main <branch>]`: initialize git if needed, create the center,
 /// align the main branch, and install git hooks.
 pub fn init_command(
@@ -27,6 +37,7 @@ pub fn init_command(
         Err(e) => return Err(e),
     };
     let store = session.set_initialized(Store::init(&found, dir, main)?);
+    ensure_maintenance_auto_off(&store.git)?;
     mirror::align(store, false)?;
     let hook = mainhook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();
@@ -58,6 +69,7 @@ fn find_existing_worktree(store: &Store, path: &Path) -> Result<Option<Worktree>
 /// change, using its current HEAD as baseline, and emits `dir_connected`.
 /// Re-running on an already enlisted worktree is an idempotent no-op.
 fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
+    ensure_maintenance_auto_off(&store.git)?;
     let wd = WorkDir::open_at(store, wt.root, wt.gitdir)?;
     let target = wd.root.to_string_lossy().into_owned();
     let (head, branch_full) = wd.position()?;
@@ -127,6 +139,7 @@ pub fn connect_command(
     let (root, gitdir) = worktree::locate_from_root(store, &path)?;
     let target = root.to_string_lossy().into_owned();
     WorkDir::open_at(store, root, gitdir)?.enlist()?;
+    ensure_maintenance_auto_off(&store.git)?;
     store.record_dir_connected(&target, Some(&branch))?;
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");

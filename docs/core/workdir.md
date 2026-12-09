@@ -5,7 +5,7 @@
 - 路径已经是本仓库的工作树（含主检出）时直接登记（写 `aigit-work.json`），基线取它现在的 `HEAD`（可以不是主干上的提交），不快进、不开改动，后续 `aigit sync` 照常追平；已经接上的目录再跑一次什么都不做，提示“已接上”且不重复发事件。
 - 路径已存在但不是本仓库的工作树时明确报错（`not_a_workdir`），不自动转换。
 
-新建或首次接上已有目录后会记一个 `dir_connected` 事件（`change` 是 `null`，带 `dir`、`branch`、`machine`），登记在 `aigit.onEvent` 里的插件借此给目录做设置。只有一个目录、就在 `main` 分支上干活，也是同一套用法。目录的 HEAD 被人挂到了 aigit 自己的引用上（`git symbolic-ref HEAD refs/aigit/…`）时，命令拒绝（错误码 `odd_head`）：在上面干活，移动 HEAD 就是移动主干或者某个版本。
+新建或首次接上已有目录后会记一个 `dir_connected` 事件（`change` 是 `null`，带 `dir`、`branch`、`machine`），登记在 `aigit.onEvent` 里的插件借此给目录做设置。`aigit init` 和 `aigit connect`（含重跑）在仓库各配置层均未设 `maintenance.auto` 时写入本地 `maintenance.auto=false`（用户已设过任何值均不覆盖，`status` 也不提），改由队列处理程序每批落地后在后台跑 `git maintenance run --auto`（输出进 `queue.log`）。只有一个目录、就在 `main` 分支上干活，也是同一套用法。目录的 HEAD 被人挂到了 aigit 自己的引用上（`git symbolic-ref HEAD refs/aigit/…`）时，命令拒绝（错误码 `odd_head`）：在上面干活，移动 HEAD 就是移动主干或者某个版本。
 
 agent 照平时那样改文件，提交不提交都行。两条命令：
 

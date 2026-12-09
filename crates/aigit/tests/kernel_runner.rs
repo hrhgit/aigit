@@ -447,3 +447,93 @@ fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
     assert_eq!(lab.count("landed", Some(&change)), 1);
     assert_eq!(lab.main_line("f.txt", 2), "two");
 }
+
+#[test]
+fn queue_run_runs_git_maintenance_auto_once_per_batch() {
+    let lab = Lab::new("queue-maintenance-batch");
+    let repo = lab.repo();
+    queued(&lab, "w1", 2, "two");
+    queued(&lab, "w2", 9, "nine");
+
+    let count_maint = |trace_name: &str| -> usize {
+        let trace = lab.root.join(trace_name);
+        let _ = std::fs::remove_file(&trace);
+        let r = lab.run(
+            &repo,
+            &["queue", "run"],
+            &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+            None,
+        );
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        std::fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| {
+                l.contains("\"event\":\"start\"")
+                    && l.contains("\"maintenance\"")
+                    && l.contains("\"--auto\"")
+            })
+            .count()
+    };
+
+    assert_eq!(
+        count_maint("trace-batch.jsonl"),
+        1,
+        "one batch of landings must invoke `git maintenance run --auto` once"
+    );
+    assert_eq!(lab.commits_on_main(), 3);
+    assert_eq!(
+        count_maint("trace-idle.jsonl"),
+        0,
+        "empty queue run must not invoke `git maintenance run --auto`"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_run_logs_maintenance_race_to_queue_log_without_failing() {
+    let lab = Lab::new("queue-maintenance-log");
+    let repo = lab.repo();
+    queued(&lab, "w1", 2, "two");
+
+    let fakebin = lab.root.join("fakebin");
+    std::fs::create_dir_all(&fakebin).unwrap();
+    let real_git = std::process::Command::new("which")
+        .arg("git")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap();
+    let calls = lab.root.join("maint-calls.log");
+    common::write_exec(
+        &fakebin.join("git"),
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"maintenance\" ]; then\n    echo \"$*\" >> '{}'\n    echo \"error: cannot lock ref 'refs/aigit/main': is at aaa but expected bbb\" >&2\n    exit 1\n  fi\ndone\nexec \"{real_git}\" \"$@\"\n",
+            calls.display()
+        ),
+    );
+    let path_env = format!(
+        "{}:{}",
+        fakebin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let r = lab.run(
+        &repo,
+        &["queue", "run"],
+        &[("PATH", path_env.as_str())],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(
+        !r.err.contains("cannot lock ref"),
+        "maintenance stderr must not leak to terminal: {}",
+        r.err
+    );
+    let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(recorded.lines().count(), 1, "calls={recorded}");
+    assert!(recorded.contains("maintenance run --auto"), "{recorded}");
+    let qlog = std::fs::read_to_string(lab.data().join("queue.log")).unwrap_or_default();
+    assert!(
+        qlog.contains("cannot lock ref"),
+        "maintenance output must go to queue.log: {qlog}"
+    );
+}
