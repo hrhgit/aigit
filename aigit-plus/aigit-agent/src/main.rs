@@ -426,7 +426,10 @@ mod tests {
             ),
             Peek::UsageError(_)
         ));
+    }
 
+    #[test]
+    fn serde_peek_handles_agy_and_dsh_whole_file_and_hold_tools() {
         let agy = hosts::by_name("agy").unwrap();
         assert_eq!(
             before_tool_peek::check(
