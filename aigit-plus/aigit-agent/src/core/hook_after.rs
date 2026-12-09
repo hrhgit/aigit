@@ -38,9 +38,11 @@ fn need_seen_for_after_tool(
     call: &Call,
     state: &DirState,
     reads: &[String],
+    read_ranges: &[(String, usize, usize)],
     step: &record::Step,
 ) -> bool {
     !reads.is_empty()
+        || !read_ranges.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
         || step
@@ -84,8 +86,18 @@ pub(super) fn after_tool(
         .filter(|_| tool.ok == Some(true))
         .filter_map(|p| call.place.relative(p))
         .collect();
+    let read_ranges: Vec<(String, usize, usize)> = tool
+        .read_ranges
+        .iter()
+        .filter(|_| tool.ok == Some(true))
+        .filter_map(|r| {
+            call.place
+                .relative(&r.path)
+                .map(|rel| (rel, r.start, r.end))
+        })
+        .collect();
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
-    if need_seen_for_after_tool(call, &locked.state, &reads, &step) {
+    if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step) {
         locked.ensure_seen_loaded()?;
     }
     note_looks(call, &mut locked.state, &agent, tool);
@@ -97,8 +109,15 @@ pub(super) fn after_tool(
         .snapshot
         .as_ref()
         .and_then(|snap| record::head_of(&call.place, snap));
-    let (mut snap, fast_head) =
-        resolve_after_tool_snapshot(call, state, &agent, &step, &reads, head.as_deref());
+    let (mut snap, fast_head) = resolve_after_tool_snapshot(
+        call,
+        state,
+        &agent,
+        &step,
+        &reads,
+        &read_ranges,
+        head.as_deref(),
+    );
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());
@@ -135,6 +154,7 @@ pub(super) fn after_tool(
         &step.files,
         &boundary_files,
         &reads,
+        &read_ranges,
         main_warnings,
     );
     record_seen(
@@ -150,6 +170,7 @@ pub(super) fn after_tool(
     Ok(reply)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_after_tool(
     call: &Call,
     state: &mut DirState,
@@ -157,6 +178,7 @@ fn deliver_after_tool(
     step_files: &[String],
     boundary_files: &[String],
     reads: &[String],
+    read_ranges: &[(String, usize, usize)],
     main_warnings: &[String],
 ) -> Reply {
     for warn in main_warnings {
@@ -173,9 +195,16 @@ fn deliver_after_tool(
             .collect();
         combined.as_slice()
     };
-    deliver::say_read(state, call.host, call.event, agent, changed, reads, || {
-        Config::load_for(&call.place).wait
-    })
+    deliver::say_read(
+        state,
+        call.host,
+        call.event,
+        agent,
+        changed,
+        reads,
+        read_ranges,
+        || Config::load_for(&call.place).wait,
+    )
 }
 
 /// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD
@@ -186,6 +215,7 @@ fn resolve_after_tool_snapshot(
     agent: &str,
     step: &record::Step,
     reads: &[String],
+    read_ranges: &[(String, usize, usize)],
     head: Option<&str>,
 ) -> (Option<Snapshot>, Option<String>) {
     let mut snap = step.snapshot.clone();
@@ -200,6 +230,8 @@ fn resolve_after_tool_snapshot(
             state.session.seen.get(agent).is_some_and(|seen| {
                 reads
                     .iter()
+                    .map(String::as_str)
+                    .chain(read_ranges.iter().map(|(p, _, _)| p.as_str()))
                     .any(|p| seen.get(p).is_some_and(|old| old != h))
             })
         });

@@ -304,6 +304,7 @@ mod tests {
             id: Some("t1".into()),
             writes: None,
             reads: vec![],
+            read_ranges: vec![],
             looks: vec![],
             command: Some("cargo test".into()),
             ok: Some(true),

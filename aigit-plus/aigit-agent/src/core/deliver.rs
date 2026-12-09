@@ -7,7 +7,9 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! words, no aigit command.
 
-use super::caught_up::{CaughtUpPlan, apply_caught_up, caught_up, plan_caught_up};
+use super::caught_up::{
+    CaughtUpPlan, apply_caught_up, caught_up, clear_read_paths, clear_read_ranges, plan_caught_up,
+};
 use super::conflict;
 pub use super::deliver_notes::{deliver_notes, say_visitor};
 pub use super::handover::{
@@ -130,13 +132,14 @@ pub fn say(
     changed: &[String],
     wait: impl FnMut() -> Wait,
 ) -> Reply {
-    say_read(state, host, event, agent, changed, &[], wait)
+    say_read(state, host, event, agent, changed, &[], &[], wait)
 }
 
-/// The same, after a call that also read `read` whole: words with
-/// `read_clears` (`caught-up`) silently clear files the owning agent just read
-/// whole (since it now has the latest content), warning only when edited without
-/// re-reading first.
+/// The same, after a call that also read `read` whole or `read_ranges` partially:
+/// words with `read_clears` (`caught-up`) silently clear files the owning agent
+/// just read whole, and exclude hunks covered by partial reads (clearing the file
+/// when all hunks are covered).
+#[allow(clippy::too_many_arguments)]
 pub fn say_read(
     state: &mut DirState,
     host: &dyn Host,
@@ -144,6 +147,7 @@ pub fn say_read(
     agent: &str,
     changed: &[String],
     read: &[String],
+    read_ranges: &[(String, usize, usize)],
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     let carry = host.can_reply(
@@ -175,6 +179,15 @@ pub fn say_read(
             }
             continue;
         }
+        // Reading a file (whole or partial range) with `read_clears` silently clears it.
+        let read_clears = w.read_clears;
+        if read_clears && !read.is_empty() {
+            clear_read_paths(&mut state.inbox.notes[i], read, changed);
+        }
+        if read_clears && !read_ranges.is_empty() {
+            clear_read_ranges(&mut state.inbox.notes[i], read_ranges, changed);
+        }
+        let w = &state.inbox.notes[i];
         let hit_changed: Vec<String> = w
             .paths
             .iter()
@@ -183,10 +196,6 @@ pub fn say_read(
             })
             .cloned()
             .collect();
-        // Reading a file with `read_clears` (caught-up) silently clears it.
-        if w.read_clears && !read.is_empty() {
-            clear_read_paths(&mut state.inbox.notes[i], read, changed);
-        }
         if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
             continue;
         }
@@ -228,23 +237,6 @@ pub fn say_read(
     }
     Reply::Context {
         text: message.text(),
-    }
-}
-
-fn clear_read_paths(w: &mut Note, read: &[String], changed: &[String]) {
-    let cleared: Vec<String> = w
-        .paths
-        .iter()
-        .filter(|target| {
-            read.iter().any(|f| path_matches(f, target))
-                && !changed.iter().any(|f| path_matches(f, target))
-                && !w.told.contains(target)
-        })
-        .cloned()
-        .collect();
-    for p in cleared {
-        w.told.push(p.clone());
-        w.due.retain(|d| d != &p);
     }
 }
 
@@ -357,6 +349,7 @@ mod tests {
         w.per_file = Some(PerFile {
             template: template.into(),
             spots: Default::default(),
+            hunks: Default::default(),
         });
         s.put(w, false);
 
@@ -414,6 +407,7 @@ mod tests {
         w.per_file = Some(PerFile {
             template: texts::CAUGHT_UP_TEMPLATE.into(),
             spots: Default::default(),
+            hunks: Default::default(),
         });
         s.put(w, false);
         let other = Note::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
@@ -423,7 +417,16 @@ mod tests {
         let read_a = ["a.rs".to_string()];
         // Reading a.rs silently clears a.rs from caught-up without saying anything.
         assert_eq!(
-            say_read(&mut s, &loud, &event(), MAIN, &[], &read_a, Wait::default),
+            say_read(
+                &mut s,
+                &loud,
+                &event(),
+                MAIN,
+                &[],
+                &read_a,
+                &[],
+                Wait::default
+            ),
             Reply::Nothing
         );
         // Editing a.rs afterwards says only the unrelated note, not caught-up.

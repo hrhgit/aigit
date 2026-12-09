@@ -51,7 +51,24 @@ fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
-/// Per-file template rendering for words like `caught-up`.
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// One changed stretch in a file (1-based line coordinates in the post-catch-up
+/// file), stored on `PerFile` so partial reads can clear only covered hunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileHunk {
+    pub start: usize,
+    pub len: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub removed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+}
+
+/// Per-file template rendering for words like `caught-up` and `peer:*`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerFile {
@@ -60,6 +77,10 @@ pub struct PerFile {
     /// Where in each file what the word is about is (`第 3 行、第 10–12 行`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub spots: BTreeMap<String, String>,
+    /// Structured hunks behind `spots` (when known), so partial reads exclude
+    /// only the hunks covered by the lines read.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub hunks: BTreeMap<String, Vec<FileHunk>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

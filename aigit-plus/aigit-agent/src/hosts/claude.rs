@@ -9,7 +9,8 @@ mod wake;
 
 use super::{Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
+    WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -132,27 +133,14 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         _ if listed(READ_ONLY, &name) => Some(Vec::new()),
         _ => None,
     };
-    // `Read` is the one built-in tool whose purpose is reading a whole file;
-    // partial-range reads (`offset`/`limit`/`pages`) stay in `looks` only (S-12)
-    // unless `PostToolUse` `tool_response.file` confirms lines 1..=totalLines.
+    // `Read` is the one built-in tool whose purpose is reading a file;
+    // partial-range reads stay out of `reads` (S-12) and record exact line ranges
+    // in `read_ranges` unless `PostToolUse` `tool_response.file` confirms 1..=totalLines.
     let response = obj.get("tool_response");
-    let has_pages = input.is_some_and(|m| super::has_range_arg(m, &["pages"]));
-    let whole_from_response = !has_pages
-        && after == Some(false)
-        && response
-            .and_then(|v| v.get("file"))
-            .and_then(Value::as_object)
-            .is_some_and(|f| {
-                let start = f.get("startLine").and_then(Value::as_u64);
-                let num = f.get("numLines").and_then(Value::as_u64);
-                let total = f.get("totalLines").and_then(Value::as_u64);
-                matches!((start, num, total), (Some(1), Some(n), Some(t)) if t > 0 && n >= t)
-            });
-    let partial_read = !whole_from_response
-        && input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
-    let reads = match name.as_str() {
-        "Read" if !partial_read => file("file_path")?.unwrap_or_default(),
-        _ => Vec::new(),
+    let (reads, read_ranges) = if name == "Read" {
+        classify_claude_read(file("file_path")?, input, response, after == Some(false))
+    } else {
+        (Vec::new(), Vec::new())
     };
     // Reading and searching tools: the file or directory they look in.
     let looks = match name.as_str() {
@@ -186,12 +174,64 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         id: opt_str(obj, "tool_use_id")?,
         writes,
         reads,
+        read_ranges,
         looks,
         command,
         ok,
         background: Some(background),
         task_id: None,
     })
+}
+
+fn classify_claude_read(
+    paths: Option<Vec<PathBuf>>,
+    input: Option<&Obj>,
+    response: Option<&Value>,
+    succeeded: bool,
+) -> (Vec<PathBuf>, Vec<ReadRange>) {
+    let Some(path) = paths.and_then(|mut v| v.pop()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let has_pages = input.is_some_and(|m| super::has_range_arg(m, &["pages"]));
+    if has_pages {
+        return (Vec::new(), Vec::new());
+    }
+    if succeeded
+        && let Some(f) = response
+            .and_then(|v| v.get("file"))
+            .and_then(Value::as_object)
+        && let (Some(start), Some(num), Some(total)) = (
+            f.get("startLine").and_then(Value::as_u64),
+            f.get("numLines").and_then(Value::as_u64),
+            f.get("totalLines").and_then(Value::as_u64),
+        )
+    {
+        if start == 1 && total > 0 && num >= total {
+            return (vec![path], Vec::new());
+        }
+        if let (Ok(s), Ok(n)) = (usize::try_from(start), usize::try_from(num))
+            && s >= 1
+            && n > 0
+        {
+            return (
+                Vec::new(),
+                vec![ReadRange {
+                    path,
+                    start: s,
+                    end: s.saturating_add(n - 1),
+                }],
+            );
+        }
+        return (Vec::new(), Vec::new());
+    }
+    let has_range = input.is_some_and(|m| super::has_range_arg(m, &["offset", "limit", "pages"]));
+    if !has_range {
+        (vec![path], Vec::new())
+    } else if let Some((start, end)) = input.and_then(super::range_from_args) {
+        (Vec::new(), vec![ReadRange { path, start, end }])
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {

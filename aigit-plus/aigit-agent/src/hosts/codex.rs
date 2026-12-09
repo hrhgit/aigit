@@ -4,7 +4,8 @@ mod wake;
 
 use super::{Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty};
 use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
+    WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -152,7 +153,7 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
     } else {
         (None, None)
     };
-    let reads = read_paths(&name, input);
+    let (reads, read_ranges) = read_paths(&name, input);
     let looks = look_paths(&name, input);
     let (ok, background) = if *moment == Moment::AfterTool {
         let raw_ok = parse_tool_ok(obj);
@@ -174,6 +175,7 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
         id: opt_str(obj, "tool_use_id")?,
         writes,
         reads,
+        read_ranges,
         looks,
         command,
         ok,
@@ -182,32 +184,39 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
     })
 }
 
-/// The file a reading tool reads whole. Only tools whose purpose is reading
-/// one file count; listing, searching, and partial-range reads do not (S-12).
-fn read_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if matches!(name, "read_file" | "Read")
-        && let Some(obj) = input.and_then(Value::as_object)
-        && !super::has_range_arg(
-            obj,
-            &[
-                "offset",
-                "limit",
-                "pages",
-                "start_line",
-                "end_line",
-                "view_range",
-                "indentation",
-            ],
-        )
-        && obj.get("mode").and_then(Value::as_str) != Some("indentation")
-        && let Some(s) = ["file_path", "path"]
-            .iter()
-            .find_map(|key| obj.get(*key).and_then(Value::as_str))
-    {
-        push_path(&mut paths, s);
+/// The file a reading tool reads whole, or its concrete partial line range.
+/// Indentation-mode and paged reads count as neither.
+fn read_paths(name: &str, input: Option<&Value>) -> (Vec<PathBuf>, Vec<ReadRange>) {
+    if !matches!(name, "read_file" | "Read") {
+        return (Vec::new(), Vec::new());
     }
-    paths
+    let Some(obj) = input.and_then(Value::as_object) else {
+        return (Vec::new(), Vec::new());
+    };
+    if obj.get("mode").and_then(Value::as_str) == Some("indentation")
+        || super::has_range_arg(obj, &["pages", "indentation"])
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(raw) = ["file_path", "path"]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        .and_then(trim_non_empty)
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let path = PathBuf::from(raw);
+    let has_range = super::has_range_arg(
+        obj,
+        &["offset", "limit", "start_line", "end_line", "view_range"],
+    );
+    if !has_range {
+        (vec![path], Vec::new())
+    } else if let Some((start, end)) = super::range_from_args(obj) {
+        (Vec::new(), vec![ReadRange { path, start, end }])
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// The file or directory a reading, listing or searching tool looks in:

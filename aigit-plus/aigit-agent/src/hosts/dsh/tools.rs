@@ -1,5 +1,5 @@
 use super::{Obj, opt_bool, opt_str};
-use crate::contract::{Tool, ToolHoldSpec};
+use crate::contract::{ReadRange, Tool, ToolHoldSpec};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -23,7 +23,7 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         Some(_) => return Err("tool_input must be a JSON object".into()),
     };
     let writes = classify_writes(&name, args)?;
-    let reads = read_paths(&name, args)?;
+    let (reads, read_ranges) = read_paths(&name, args)?;
     let looks = look_paths(&name, args)?;
     let command = match (name.as_str(), args) {
         ("bash" | "pwsh", Some(args)) => opt_str(args, "command")?,
@@ -45,6 +45,7 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         id,
         writes,
         reads,
+        read_ranges,
         looks,
         command,
         ok,
@@ -76,25 +77,32 @@ fn read_target_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>
     Ok(found.map(|p| vec![PathBuf::from(p)]).unwrap_or_default())
 }
 
-/// The file a reading tool reads whole; partial-range reads (`offset`/`limit`/
-/// `pages`/`view_range`) stay in `look_paths` only (S-12).
-fn read_paths(tool_name: &str, args: Option<&Obj>) -> Result<Vec<PathBuf>, String> {
-    if args.is_some_and(|a| {
+/// The file a reading tool reads whole, or its concrete partial line range;
+/// paged reads stay in `look_paths` only (S-12).
+fn read_paths(
+    tool_name: &str,
+    args: Option<&Obj>,
+) -> Result<(Vec<PathBuf>, Vec<ReadRange>), String> {
+    let targets = read_target_paths(tool_name, args)?;
+    let Some(path) = targets.into_iter().next() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    if args.is_some_and(|a| super::super::has_range_arg(a, &["pages"])) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let has_range = args.is_some_and(|a| {
         super::super::has_range_arg(
             a,
-            &[
-                "offset",
-                "limit",
-                "pages",
-                "view_range",
-                "start_line",
-                "end_line",
-            ],
+            &["offset", "limit", "view_range", "start_line", "end_line"],
         )
-    }) {
-        return Ok(Vec::new());
+    });
+    if !has_range {
+        Ok((vec![path], Vec::new()))
+    } else if let Some((start, end)) = args.and_then(super::super::range_from_args) {
+        Ok((Vec::new(), vec![ReadRange { path, start, end }]))
+    } else {
+        Ok((Vec::new(), Vec::new()))
     }
-    read_target_paths(tool_name, args)
 }
 
 /// The file or directory a reading or searching tool looks in: what it

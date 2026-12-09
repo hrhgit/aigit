@@ -5,12 +5,35 @@
 //! coming back from main (its landing, perhaps changed further since) is
 //! already in what it held and changes nothing.
 
+use super::note::FileHunk;
 use super::place::Place;
 use aigit_plugin_kit::git as kit_git;
 use std::collections::BTreeMap;
 
 /// The most stretches of lines named for one file.
 const MAX_STRETCHES: usize = 4;
+
+/// How a directory's last recorded version (`before`) relates to the catch-up
+/// window `start..base`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeforeRef<'a> {
+    /// Directory held main at `start` (or no related recorded version).
+    None,
+    /// `before` is directly on/after `start` (`start` is an ancestor of `before`).
+    Direct { before: &'a str },
+    /// `before` was recorded on an older main `v_base` that precedes `start`:
+    /// compare `merge(v_base, before, start)` against `merge(v_base, before, base)`
+    /// so both prior main changes (`v_base..start`) and the directory's own work
+    /// (`v_base..before`, including when landed in `start..base`) are excluded.
+    Rebased { v_base: &'a str, before: &'a str },
+}
+
+/// One file's rendered spot description and its structured hunks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileSpot {
+    pub text: String,
+    pub hunks: Vec<FileHunk>,
+}
 
 /// One stretch the merge changed, in the file as it is now: from line
 /// `start`, `len` lines (`len` 0: `removed` lines taken out after `start`).
@@ -23,26 +46,35 @@ pub struct Hunk {
 
 /// The files among `main_files` (changed by main between `start` and `base`)
 /// whose content in the directory changed, each with where (`第 3 行、第 10–12 行`,
-/// for Markdown also under which headings; empty when that cannot be said).
+/// for Markdown also under which headings; empty when that cannot be said) and
+/// the structured hunks behind that description.
 ///
-/// `before`: the version the directory held, `None` when it held main at `start`.
 /// When `merge-tree` or `diff` fails, returns `Err` instead of fabricating a
 /// fallback diff against the directory's own edits.
 pub fn caught_up_spots(
     place: &Place,
     start: &str,
-    before: Option<&str>,
+    before: BeforeRef<'_>,
     base: &str,
     main_files: &[String],
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<BTreeMap<String, FileSpot>, String> {
     if main_files.is_empty() {
         return Ok(BTreeMap::new());
     }
     let (from, to, left_out) = match before {
-        None => (start.to_string(), base.to_string(), Vec::new()),
-        Some(before) => {
+        BeforeRef::None => (start.to_string(), base.to_string(), Vec::new()),
+        BeforeRef::Direct { before } => {
             let (tree, conflicted) = merged(place, start, before, base)?;
             (before.to_string(), tree, conflicted)
+        }
+        BeforeRef::Rebased { v_base, before } => {
+            let (from_tree, mut left_from) = merged(place, v_base, before, start)?;
+            let (to_tree, left_to) = merged(place, v_base, before, base)?;
+            left_from.extend(left_to);
+            if from_tree == to_tree && left_from.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            (from_tree, to_tree, left_from)
         }
     };
 
@@ -61,10 +93,22 @@ pub fn caught_up_spots(
         }
         match entry.status {
             'A' => {
-                found.insert(entry.path, "新加的文件".to_string());
+                found.insert(
+                    entry.path,
+                    FileSpot {
+                        text: "新加的文件".to_string(),
+                        hunks: Vec::new(),
+                    },
+                );
             }
             'D' => {
-                found.insert(entry.path, "删掉了".to_string());
+                found.insert(
+                    entry.path,
+                    FileSpot {
+                        text: "删掉了".to_string(),
+                        hunks: Vec::new(),
+                    },
+                );
             }
             _ => {
                 let hunks: Vec<Hunk> = entry
@@ -91,37 +135,60 @@ pub fn caught_up_spots(
         }
     }
 
-    // Fetch all Markdown blobs in a single `git cat-file --batch` subprocess.
-    let md_blobs: BTreeMap<String, String> = if md_oids.is_empty() {
-        BTreeMap::new()
-    } else {
-        let mut unique_oids: Vec<&str> = Vec::with_capacity(md_oids.len());
-        for oid in &md_oids {
-            if !unique_oids.contains(&oid.as_str()) {
-                unique_oids.push(oid.as_str());
-            }
-        }
-        let fetched = kit_git::cat_file_batch_at(&dirs, &unique_oids)
-            .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
-        unique_oids
-            .into_iter()
-            .zip(fetched)
-            .filter_map(|(oid, bytes)| {
-                let text = String::from_utf8_lossy(&bytes?).into_owned();
-                Some((oid.to_string(), text))
-            })
-            .collect()
-    };
-
+    let md_blobs = fetch_md_blobs(&dirs, &md_oids)?;
     for (path, hunks, md_oid) in in_place {
-        let md_headings = md_oid
+        let per_hunk_headings = md_oid
             .as_deref()
             .and_then(|oid| md_blobs.get(oid))
-            .map(|text| headings(text, &hunks))
-            .unwrap_or_default();
-        found.insert(path, where_text(&hunks, &md_headings));
+            .map(|text| hunk_headings(text, &hunks));
+        let file_hunks: Vec<FileHunk> = hunks
+            .iter()
+            .enumerate()
+            .map(|(i, h)| FileHunk {
+                start: h.start,
+                len: h.len,
+                removed: h.removed,
+                heading: per_hunk_headings
+                    .as_ref()
+                    .and_then(|hs| hs.get(i).cloned())
+                    .flatten(),
+            })
+            .collect();
+        let text = where_text_for_file_hunks(&file_hunks);
+        found.insert(
+            path,
+            FileSpot {
+                text,
+                hunks: file_hunks,
+            },
+        );
     }
     Ok(found)
+}
+
+fn fetch_md_blobs(
+    dirs: &aigit_plugin_kit::git::RepoDirs,
+    md_oids: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    if md_oids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut unique_oids: Vec<&str> = Vec::with_capacity(md_oids.len());
+    for oid in md_oids {
+        if !unique_oids.contains(&oid.as_str()) {
+            unique_oids.push(oid.as_str());
+        }
+    }
+    let fetched = kit_git::cat_file_batch_at(dirs, &unique_oids)
+        .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
+    Ok(unique_oids
+        .into_iter()
+        .zip(fetched)
+        .filter_map(|(oid, bytes)| {
+            let text = String::from_utf8_lossy(&bytes?).into_owned();
+            Some((oid.to_string(), text))
+        })
+        .collect())
 }
 
 /// `before` with main's changes since `start` merged in, as git would: the
@@ -165,9 +232,8 @@ fn is_markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// The headings (`#` … `######`, outside fenced code) the stretches are
-/// under, each once, in order.
-pub fn headings(text: &str, hunks: &[Hunk]) -> Vec<String> {
+/// The heading (`#` … `######`, outside fenced code) for each hunk in order.
+fn hunk_headings(text: &str, hunks: &[Hunk]) -> Vec<Option<String>> {
     let mut under: Vec<Option<String>> = Vec::new();
     let (mut current, mut fenced) = (None::<String>, false);
     for line in text.lines() {
@@ -179,17 +245,95 @@ pub fn headings(text: &str, hunks: &[Hunk]) -> Vec<String> {
         }
         under.push(current.clone());
     }
+    hunks
+        .iter()
+        .map(|h| {
+            let line = h.start.max(1);
+            under.get(line - 1).or(under.last()).cloned().flatten()
+        })
+        .collect()
+}
+
+/// The headings (`#` … `######`, outside fenced code) the stretches are
+/// under, each once, in order.
+#[cfg(test)]
+pub fn headings(text: &str, hunks: &[Hunk]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    for h in hunks {
-        let line = h.start.max(1);
-        let Some(Some(title)) = under.get(line - 1).or(under.last()) else {
-            continue;
-        };
-        if !found.contains(title) {
-            found.push(title.clone());
+    for title in hunk_headings(text, hunks).into_iter().flatten() {
+        if !found.contains(&title) {
+            found.push(title);
         }
     }
     found
+}
+
+/// Format [`FileHunk`]s into `第 3 行、第 10–12 行，在「送话」下`.
+pub fn where_text_for_file_hunks(file_hunks: &[FileHunk]) -> String {
+    let hunks: Vec<Hunk> = file_hunks
+        .iter()
+        .map(|h| Hunk {
+            start: h.start,
+            len: h.len,
+            removed: h.removed,
+        })
+        .collect();
+    let mut unique_headings: Vec<String> = Vec::new();
+    for title in file_hunks.iter().filter_map(|h| h.heading.as_ref()) {
+        if !unique_headings.contains(title) {
+            unique_headings.push(title.clone());
+        }
+    }
+    where_text(&hunks, &unique_headings)
+}
+
+/// Remove or shrink hunks covered by a 1-based inclusive line read `start..=end`.
+/// Returns `true` if `hunks` changed.
+pub fn subtract_read_range(hunks: &mut Vec<FileHunk>, start: usize, end: usize) -> bool {
+    if start == 0 || end < start || hunks.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let mut next = Vec::with_capacity(hunks.len());
+    for h in hunks.drain(..) {
+        if h.len == 0 {
+            let covered = if h.start == 0 {
+                start <= 1
+            } else {
+                start <= h.start && end >= h.start
+            };
+            if covered {
+                changed = true;
+            } else {
+                next.push(h);
+            }
+            continue;
+        }
+        let lo = h.start;
+        let hi = h.start.saturating_add(h.len - 1);
+        if end < lo || start > hi {
+            next.push(h);
+            continue;
+        }
+        changed = true;
+        if start > lo {
+            next.push(FileHunk {
+                start: lo,
+                len: start - lo,
+                removed: h.removed,
+                heading: h.heading.clone(),
+            });
+        }
+        if end < hi {
+            next.push(FileHunk {
+                start: end + 1,
+                len: hi - end,
+                removed: 0,
+                heading: h.heading,
+            });
+        }
+    }
+    *hunks = next;
+    changed
 }
 
 /// The title of a Markdown heading line.
@@ -280,7 +424,9 @@ mod tests {
         let err = caught_up_spots(
             &place,
             "1111111111111111111111111111111111111111",
-            Some("2222222222222222222222222222222222222222"),
+            BeforeRef::Direct {
+                before: "2222222222222222222222222222222222222222",
+            },
             "3333333333333333333333333333333333333333",
             &["a.txt".into()],
         )

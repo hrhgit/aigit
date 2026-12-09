@@ -111,6 +111,14 @@ pub enum SubagentMoment {
     End,
 }
 
+/// One 1-based inclusive line range read by a partial file-reading tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadRange {
+    pub path: PathBuf,
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     /// The host's name for the tool.
@@ -128,6 +136,10 @@ pub struct Tool {
     /// call does not count as having read anything.
     #[serde(default)]
     pub reads: Vec<PathBuf>,
+    /// Line ranges read by a partial file read (`start..=end`, 1-based
+    /// inclusive), used to clear only the covered `caught-up` hunks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_ranges: Vec<ReadRange>,
     /// Paths this call reads or searches, whole or in part (files, or the
     /// directories a search or listing looks in), as the host gave them:
     /// what `aigit agent status` lists as read. A search not given a path

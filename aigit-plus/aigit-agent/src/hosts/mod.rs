@@ -129,6 +129,42 @@ pub(super) fn has_range_arg(obj: &Obj, keys: &[&str]) -> bool {
     })
 }
 
+fn positive_usize(obj: &Obj, keys: &[&str]) -> Option<usize> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n >= 1)
+}
+
+/// Extract a concrete 1-based inclusive `(start, end)` line range from tool
+/// arguments (`view_range: [s, e]`, `StartLine`/`EndLine`, `start_line`/
+/// `end_line`, or `offset`/`limit`). Returns `None` when the upper bound is
+/// unknown or invalid.
+pub(super) fn range_from_args(obj: &Obj) -> Option<(usize, usize)> {
+    if let Some(arr) = obj.get("view_range").and_then(Value::as_array)
+        && arr.len() == 2
+        && let (Some(s), Some(e)) = (arr[0].as_u64(), arr[1].as_u64())
+        && let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e))
+        && s >= 1
+        && e >= s
+    {
+        return Some((s, e));
+    }
+    if let (Some(s), Some(e)) = (
+        positive_usize(obj, &["StartLine", "start_line"]),
+        positive_usize(obj, &["EndLine", "end_line"]),
+    ) && e >= s
+    {
+        return Some((s, e));
+    }
+    if let Some(limit) = positive_usize(obj, &["limit"]) {
+        let start = positive_usize(obj, &["offset"]).unwrap_or(1);
+        let end = start.saturating_add(limit - 1);
+        return Some((start, end));
+    }
+    None
+}
+
 /// A hook name as the payload carries it: trimmed, never empty.
 fn hook_field<'a>(field: Option<&'a Value>, key: &str) -> Result<Option<&'a str>, String> {
     match field {
