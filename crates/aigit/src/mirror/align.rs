@@ -5,17 +5,15 @@
 //! Global lock order across the whole CLI is strictly:
 //! `aigit-work.lock -> branch.lock -> SQLite write`.
 use super::branch::{Advance, AdvanceOutcome, Checkout, Who, advance, branch_lock};
-use super::intake::{Looked, take_in};
+use super::intake::take_in;
 use super::state::{Note, branch_at, branch_ref, follows, note_for, set_note};
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome};
-use crate::workdir::spread::{SPREAD_SEEN, owe_spread, spread_owed};
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
 use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff, ask};
 use aigit_core::error::Result;
 use aigit_core::queue;
 use aigit_core::store::{MAIN, Store};
 use serde_json::json;
-use std::cell::Cell;
 use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
@@ -27,37 +25,6 @@ pub(crate) use super::intake::ensure_intake_synced;
 pub struct AlignResult {
     pub brought: Option<PathBuf>,
     pub failed: Option<PathBuf>,
-}
-
-/// Record `spread_owed` when `refs/aigit/main` moved ahead of `spread_seen`.
-fn maybe_owe_spread(
-    store: &Store,
-    after_batch: bool,
-    looked: &Looked,
-    spread: &Cell<bool>,
-) -> Result<()> {
-    if after_batch {
-        return Ok(());
-    }
-    let Some(cur_main) = looked.main.as_deref() else {
-        return Ok(());
-    };
-    let need_spread = if looked.moved {
-        true
-    } else {
-        let seen = store.meta(SPREAD_SEEN)?;
-        if seen.as_deref() != Some(cur_main) && !spread_owed(store) {
-            seen.as_deref()
-                .is_none_or(|s| store.git.is_ancestor(s, cur_main).unwrap_or(false))
-        } else {
-            false
-        }
-    };
-    if need_spread {
-        owe_spread(store)?;
-        spread.set(true);
-    }
-    Ok(())
 }
 
 fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
@@ -113,7 +80,7 @@ fn follow_via_catch_up(
     target: &Target<'_>,
     fallback_why: Option<String>,
 ) -> Result<AlignResult> {
-    match catch_up_outcome(store, wd, Some(target.name)) {
+    match catch_up_outcome(store, wd, Some(target.name), None) {
         Ok(CatchUpOutcome::Brought) => Ok(AlignResult {
             brought: Some(root),
             failed: None,
@@ -214,18 +181,13 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
 }
 
 /// One pass of `align`. Returns `(moved_to_main, pass_result)`.
-fn align_pass(
-    store: &Store,
-    after_batch: bool,
-    spread: &Cell<bool>,
-) -> Result<(Option<String>, AlignResult)> {
+fn align_pass(store: &Store, after_batch: bool) -> Result<(Option<String>, AlignResult)> {
     let Some(looked) = take_in(store, false)? else {
         return Ok((None, AlignResult::default()));
     };
     if !follows(store) {
         return Ok((None, AlignResult::default()));
     }
-    maybe_owe_spread(store, after_batch, &looked, spread)?;
     let Some((main, branch)) = looked.behind else {
         return Ok((None, AlignResult::default()));
     };
@@ -292,11 +254,11 @@ fn align_pass(
 /// (`Who::Follow` returns immediately when busy). When `after_batch` is `true` and
 /// a newer landing arrived while we were advancing (e.g. during a slow hook), loops
 /// so the branch finishes at the newest main without holding up landings.
-pub fn align(store: &Store, after_batch: bool, spread: &Cell<bool>) -> Result<AlignResult> {
+pub fn align(store: &Store, after_batch: bool) -> Result<AlignResult> {
     let mut result = AlignResult::default();
     let max_passes = if after_batch { 4 } else { 1 };
     for _ in 0..max_passes {
-        let (moved_main, pass) = align_pass(store, after_batch, spread)?;
+        let (moved_main, pass) = align_pass(store, after_batch)?;
         if pass.brought.is_some() {
             result.brought = pass.brought;
         }

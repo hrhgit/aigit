@@ -204,17 +204,14 @@ fn external_non_ff_main_rewrite_does_not_auto_merge_idle_workdirs() {
     lab.git(&repo, &["update-ref", MAIN, &m_div, &m1]);
 
     lab.ok(&repo, &["ls"]);
-    lab.wait_until("no background runner running", || {
-        fs::File::open(lab.data().join("runner.lock")).map_or(true, |f| f.try_lock().is_ok())
-    });
+    lab.settle();
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let owed: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='spread_owed'", [], |r| {
+    let seen: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
             r.get(0)
         })
-        .ok()
-        .filter(|s: &String| !s.is_empty());
-    assert_eq!(owed, None);
+        .ok();
+    assert_eq!(seen.as_deref(), Some(m_div.as_str()));
     assert_eq!(head(&lab, &w2), m1);
     assert_eq!(lab.branch_main(), m1);
 }
@@ -373,4 +370,182 @@ fn missing_worktree_during_settle_preserves_following_and_recovers_on_return() {
     assert_eq!(lab.line(&w2, "f.txt", 4), "round-3");
     assert!(work_json(&lab, &w2).get("following").is_none());
     assert!(lab.quiet(&w2, &["status"])["catch_up_error"].is_null());
+}
+
+// Section 2 (M1): after non-ff rewrite, a subsequent fast-forward still spreads.
+#[test]
+fn fast_forward_after_non_ff_rewrite_still_spreads() {
+    let lab = Lab::new("cs-m1-ff-after-rewrite");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
+
+    lab.set_line(&w1, "f.txt", 2, "m1");
+    lab.ok(&w1, &["land"]);
+    lab.settle();
+    let m1 = lab.main();
+    assert_eq!(head(&lab, &w2), m1);
+
+    let t0 = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
+    let m_div = lab.git(&repo, &["commit-tree", &t0, "-p", &m0, "-m", "diverged"]);
+    lab.git(&repo, &["update-ref", MAIN, &m_div, &m1]);
+    lab.ok(&repo, &["ls"]);
+    lab.settle();
+
+    // New workdir created on the rewritten main; then external fast-forward M_div -> M_div2.
+    let w3 = lab.connect("w3");
+    assert_eq!(head(&lab, &w3), m_div);
+    let m_div2 = lab.git(&repo, &["commit-tree", &t0, "-p", &m_div, "-m", "ff-after"]);
+    lab.git(&repo, &["update-ref", MAIN, &m_div2, &m_div]);
+
+    lab.ok(&repo, &["ls"]);
+    lab.wait_until("w3 catches up to M_div2 after rewrite", || {
+        head(&lab, &w3) == m_div2
+    });
+    lab.settle();
+    // Idle w2 (carrying dropped M1) must stay at M1 without a 2-parent merge commit.
+    assert_eq!(head(&lab, &w2), m1);
+    assert_eq!(
+        lab.git(&w2, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2,
+        "w2 must remain single-parent at M1"
+    );
+    let st = lab.quiet(&w2, &["status"]);
+    assert!(!st["carried"].as_array().unwrap().is_empty(), "{st}");
+}
+
+// Section 2 (M2): main advancing while `spread` is running is never lost.
+#[test]
+fn main_advancing_during_spread_is_not_lost() {
+    let lab = Lab::new("cs-m2-advance-during-spread");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+
+    lab.set_line(&w1, "f.txt", 2, "m1");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    let gate = lab.root.join("gate-m2");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread_before_seen={}", gate.display());
+
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+            )
+        });
+        lab.wait_until("runner paused before writing spread_seen", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+
+        // w2 already received M1; now advance `refs/aigit/main` to M2 right before
+        // `spread_seen` is updated, and also run a concurrent `ls`.
+        let m1 = lab.main();
+        assert_eq!(head(&lab, &w2), m1);
+        let t1 = lab.git(&repo, &["rev-parse", &format!("{m1}^{{tree}}")]);
+        let m2 = lab.git(&repo, &["commit-tree", &t1, "-p", &m1, "-m", "m2-during"]);
+        lab.git(&repo, &["update-ref", MAIN, &m2, &m1]);
+        lab.quiet(&repo, &["ls"]);
+
+        fs::remove_file(gate.join("reached")).unwrap();
+        fs::write(gate.join("go"), "").unwrap();
+        // Second pass for M2 hits `spread_before_seen` again: verify and release it.
+        lab.wait_until("runner reached second spread pass for M2", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(gate.join("reached").exists(), "second spread pass must run");
+        fs::write(gate.join("go"), "").unwrap();
+        let r = runner.join().unwrap();
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    });
+
+    assert_eq!(
+        head(&lab, &w2),
+        lab.main(),
+        "runner must catch up w2 to M2 after main moved during spread"
+    );
+}
+
+// Section 2 (M3): plain git amend on main and empty queue run do not auto-merge idle workdir.
+#[test]
+fn rewrite_and_queue_run_do_not_create_two_parent_merge_in_idle_workdir() {
+    let lab = Lab::new("cs-m3-no-two-parent");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
+
+    lab.set_line(&w1, "f.txt", 2, "m1");
+    lab.ok(&w1, &["land"]);
+    lab.settle();
+    let m1 = lab.main();
+    assert_eq!(head(&lab, &w2), m1);
+
+    // Rewrite main non-ff and run empty queue run explicitly.
+    let t0 = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
+    let m_div = lab.git(&repo, &["commit-tree", &t0, "-p", &m0, "-m", "m-div"]);
+    lab.git(&repo, &["update-ref", MAIN, &m_div, &m1]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    assert_eq!(
+        head(&lab, &w2),
+        m1,
+        "idle w2 must not auto-merge dropped M1"
+    );
+    assert_eq!(
+        lab.git(&w2, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2
+    );
+}
+
+// Section 2 (L5): old center missing `spread_seen` spreads on first `status`, and `init` does not skip it.
+#[test]
+fn old_center_without_spread_seen_spreads_on_first_status() {
+    let lab = Lab::new("cs-l5-missing-key");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
+
+    lab.git(&repo, &["config", "aigit.follow", "false"]);
+    lab.set_line(&w1, "f.txt", 2, "m1");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    let m1 = lab.main();
+    assert_eq!(head(&lab, &w2), m0);
+
+    // Simulate an old center that has no `spread_seen` key; re-running `init` must not populate it.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute("DELETE FROM meta WHERE key='spread_seen'", [])
+        .unwrap();
+    drop(db);
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    lab.quiet(&repo, &["init"]);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let seen_after_init: Option<String> = db
+        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    drop(db);
+    assert_eq!(
+        seen_after_init, None,
+        "aigit init must not write spread_seen"
+    );
+
+    // First `status` (with runner enabled) must kick spread and bring w2 up to M1.
+    lab.ok(&repo, &["status"]);
+    lab.wait_until("w2 catches up on first status of old center", || {
+        head(&lab, &w2) == m1
+    });
+    lab.settle();
 }

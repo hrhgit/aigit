@@ -1,5 +1,9 @@
-//! Bringing new main to idle work directories (`spread`) and tracking the
-//! global `spread_seen` / `spread_owed` / `spread_gen` handshake.
+//! Bringing new main to idle work directories (`spread`) using a single
+//! persisted state key: `spread_seen` (the main commit last spread).
+//!
+//! Whether `spread` is needed is always computed from one rule: `aigit.follow`
+//! is enabled and `refs/aigit/main` differs from `spread_seen` (a missing key
+//! counts as needing spread, so old or fresh centers are never skipped).
 use super::catch_up::{CatchUpOutcome, catch_up_outcome};
 use super::state::STATE;
 use super::worktree;
@@ -11,56 +15,41 @@ use std::path::PathBuf;
 
 /// The main that was last carried to the idle work directories (`spread`).
 pub(crate) const SPREAD_SEEN: &str = "spread_seen";
-/// Monotonic counter paired with `SPREAD_OWED` so a runner that finishes `spread`
-/// only clears the debt if no newer landing or owe arrived while it was running.
-const SPREAD_GEN: &str = "spread_gen";
-const SPREAD_OWED: &str = "spread_owed";
 const SPREAD_LOCK: &str = "spread.lock";
 
-pub(crate) fn owe_spread(store: &Store) -> Result<()> {
-    store.bump_spread_owed(SPREAD_GEN, SPREAD_OWED)
-}
-
-pub(crate) fn spread_owed(store: &Store) -> bool {
-    store
-        .meta(SPREAD_OWED)
-        .ok()
-        .flatten()
-        .is_some_and(|v| !v.is_empty())
-}
-
-pub(crate) fn spread_owed_token(store: &Store) -> Result<Option<String>> {
-    Ok(store.meta(SPREAD_OWED)?.filter(|v| !v.is_empty()))
-}
-
-pub(crate) fn spread_paid(store: &Store, token: Option<&str>) -> Result<()> {
-    let Some(token) = token else {
-        return Ok(());
+/// Single pure decision for whether `spread` is needed: returns
+/// `(previous_spread_seen, current_main)` when `aigit.follow` is on and
+/// `refs/aigit/main` exists and differs from `spread_seen`.
+fn due(store: &Store) -> Result<Option<(Option<String>, String)>> {
+    if !follows(store) {
+        return Ok(None);
+    }
+    let Some(main) = store.git.ref_commit(MAIN)? else {
+        return Ok(None);
     };
-    let main = store.git.ref_commit(MAIN)?;
-    test_pause("spread_before_paid");
-    let seen_check = main
-        .as_deref()
-        .filter(|_| follows(store))
-        .map(|m| (SPREAD_SEEN, m));
-    store.clear_spread_owed(SPREAD_OWED, token, seen_check)
+    let seen = store.meta(SPREAD_SEEN)?;
+    Ok((seen.as_deref() != Some(main.as_str())).then_some((seen, main)))
+}
+
+/// Whether idle work directories need a `spread` pass.
+pub(crate) fn needs_spread(store: &Store) -> Result<bool> {
+    Ok(due(store)?.is_some())
 }
 
 /// Single non-blocking pass over live enlisted worktrees (skipping any directory
 /// in `skip`, e.g. a main checkout whose `followCommand` already failed in `align`).
-/// Busy directories are left for the next command or runner round without holding
-/// `spread.lock` in a spin-wait loop (W08 #4).
+///
+/// Reads `main` once at the start under `spread.lock` and advances `spread_seen`
+/// via CAS to that starting main commit on completion. If main moved during the
+/// pass, `needs_spread` remains true and the runner performs another round.
 pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
-    let due = || -> Result<Option<String>> {
-        let main = store.git.ref_commit(MAIN)?;
-        let seen = store.meta(SPREAD_SEEN)?;
-        Ok(main.filter(|main| seen.as_deref() != Some(main.as_str())))
-    };
-    if !follows(store) || due()?.is_none() {
+    if due(store)?.is_none() {
         return Ok(vec![]);
     }
     let _lock = take_lock(&store.dir.join(SPREAD_LOCK))?;
-    let Some(main) = due()? else {
+    // Ensure `dropped` is up to date before checking rewritten baselines (M3).
+    store.reconcile()?;
+    let Some((start_seen, start_main)) = due(store)? else {
         return Ok(vec![]);
     };
     test_pause("spread");
@@ -73,7 +62,7 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
         else {
             continue;
         };
-        match catch_up_outcome(store, &mut wd, None) {
+        match catch_up_outcome(store, &mut wd, None, start_seen.as_deref()) {
             Ok(CatchUpOutcome::Brought) => {
                 brought.push(wt.root.to_string_lossy().into_owned());
             }
@@ -82,11 +71,12 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
             ) => {}
             Err(e) if e.code == "busy" => {}
             Err(e) => {
-                wd.state.catch_up_error.set(e.message, main.clone());
+                wd.state.catch_up_error.set(e.message, start_main.clone());
                 let _ = wd.save();
             }
         }
     }
-    store.set_meta(SPREAD_SEEN, &main)?;
+    test_pause("spread_before_seen");
+    let _ = store.cas_meta(SPREAD_SEEN, start_seen.as_deref(), &start_main)?;
     Ok(brought)
 }

@@ -163,8 +163,8 @@ fn queue_wait_keeps_waiting_for_auto_pending_until_settled_or_timeout() {
 }
 
 #[test]
-fn overdue_waiting_entry_sets_spread_owed_in_run_queue() {
-    let mut lab = Lab::new("overdue-spread-owed");
+fn overdue_waiting_entry_crash_after_land_still_triggers_spread() {
+    let mut lab = Lab::new("overdue-spread-seen");
     lab.env
         .push(("AIGIT_NO_RUNNER".to_string(), "1".to_string()));
     lab.git(&lab.repo(), &["config", "aigit.reaskAfter", "5"]);
@@ -177,6 +177,7 @@ fn overdue_waiting_entry_sets_spread_owed_in_run_queue() {
     .unwrap();
     lab.hook(&format!("cat >/dev/null\ncat '{}'", reply.display()));
 
+    let w2 = lab.connect("w2");
     let (_, _, entry) = queued(&lab, "w1", 2, "overdue-owe");
     let id = entry["entry"].as_i64().unwrap();
     lab.quiet(&lab.repo(), &["queue", "run"]);
@@ -186,13 +187,11 @@ fn overdue_waiting_entry_sets_spread_owed_in_run_queue() {
     let db = Connection::open(lab.data().join("state.db")).unwrap();
     db.execute("UPDATE queue SET updated = updated - 10 WHERE id=?1", [id])
         .unwrap();
-    db.execute("DELETE FROM meta WHERE key='spread_owed'", [])
-        .unwrap();
     drop(db);
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();
 
-    // Crash right after advancing main: `run_queue` must have written `spread_owed`
-    // because overdue `waiting` counts as queue work.
+    // Crash right after advancing main: `spread_seen` still trails `main`, so
+    // the next normal command kicks a runner and brings `w2` up to `main`.
     let crashed = lab.run(
         &lab.repo(),
         &["queue", "run"],
@@ -201,14 +200,10 @@ fn overdue_waiting_entry_sets_spread_owed_in_run_queue() {
     );
     assert_eq!(crashed.code, 86, "{} {}", crashed.out, crashed.err);
 
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let owed: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='spread_owed'", [], |r| {
-            r.get(0)
-        })
-        .ok();
-    assert!(
-        owed.as_deref().is_some_and(|v| !v.is_empty()),
-        "run_queue must mark spread_owed when only overdue waiting work exists: {owed:?}"
-    );
+    lab.env.clear();
+    lab.ok(&lab.repo(), &["status"]);
+    lab.wait_until("w2 catches up after overdue landing crash", || {
+        lab.line(&w2, "f.txt", 2) == "overdue-owe"
+    });
+    lab.settle();
 }

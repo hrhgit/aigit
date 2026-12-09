@@ -7,7 +7,7 @@ use aigit_core::error::{Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store};
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 pub fn init_command(
     dir: &Path,
     main: Option<&str>,
-    spread: &Cell<bool>,
     opened: &OnceCell<Store>,
 ) -> Result<(Value, String)> {
     let found = match Store::common_dir(dir) {
@@ -29,10 +28,7 @@ pub fn init_command(
     };
     let _ = opened.set(Store::init(&found, dir, main)?);
     let store = opened.get().expect("initialized the center");
-    if let Some(cur_main) = store.git.ref_commit(MAIN)? {
-        store.cas_meta(super::spread::SPREAD_SEEN, None, &cur_main)?;
-    }
-    mirror::align(store, false, spread)?;
+    mirror::align(store, false)?;
     let hook = githook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();
     let branch = &store.main_branch;

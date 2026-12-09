@@ -245,7 +245,16 @@ fn a_directory_whose_landing_is_waiting_is_left_alone() {
         lab.quiet(&repo, &["status"]);
         assert_eq!(lab.main(), lab.branch_main());
         assert_ne!(lab.main(), based.0);
+        let _ = fs::remove_file(gate.join("reached"));
         fs::write(gate.join("go"), "").unwrap();
+        // Main moved while Round 1 paused at `spread`, so `run_queue` loops for
+        // a second `spread` round; let that round pass the pause point too.
+        lab.wait_until("second spread round or completion", || {
+            gate.join("reached").exists() || running.is_finished()
+        });
+        if gate.join("reached").exists() {
+            fs::write(gate.join("go"), "").unwrap();
+        }
         let r = running.join().unwrap();
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
         assert_eq!(brought(&r.json), ["w1"], "{}", r.out);

@@ -144,26 +144,6 @@ fn store_meta_helpers_and_try_take_lock_contract() {
     assert!(cursor >= 1);
     assert!(!store.init_meta_to_last_event("cursor").unwrap());
 
-    // `bump_spread_owed` and `clear_spread_owed`.
-    store.bump_spread_owed("s_gen", "s_owed").unwrap();
-    assert_eq!(store.meta("s_owed").unwrap().as_deref(), Some("1"));
-    store.set_meta("seen", "aaa").unwrap();
-    // Wrong token -> stays set.
-    store
-        .clear_spread_owed("s_owed", "99", Some(("seen", "aaa")))
-        .unwrap();
-    assert_eq!(store.meta("s_owed").unwrap().as_deref(), Some("1"));
-    // Mismatched seen -> stays set.
-    store
-        .clear_spread_owed("s_owed", "1", Some(("seen", "bbb")))
-        .unwrap();
-    assert_eq!(store.meta("s_owed").unwrap().as_deref(), Some("1"));
-    // Exact match -> clears to empty string.
-    store
-        .clear_spread_owed("s_owed", "1", Some(("seen", "aaa")))
-        .unwrap();
-    assert_eq!(store.meta("s_owed").unwrap().as_deref(), Some(""));
-
     // `lock_at` + `try_take` returns Ok(false) on contention, never swallows other errors.
     let path = store.dir.join("unit.lock");
     let first = lock_at(&path).unwrap();

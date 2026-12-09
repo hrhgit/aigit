@@ -8,6 +8,7 @@ use super::{WorkDir, ask, git_busy, strings, text};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
+use aigit_core::git::trailers;
 use aigit_core::queue;
 use aigit_core::store::{MAIN, Store};
 use serde_json::json;
@@ -69,12 +70,58 @@ fn settle_pending(store: &Store, wd: &mut WorkDir) -> Result<bool> {
     Ok(progressed)
 }
 
+/// Whether this directory's baseline is no longer an ancestor of `main_now`
+/// (main was rewritten/put back with git). Such directories must not be
+/// auto-merged into a 2-parent merge commit carrying dropped commits (M3);
+/// they stay on the existing `landings_dropped` / `carried` path instead.
+fn baseline_rewritten(
+    store: &Store,
+    wd: &WorkDir,
+    base: &str,
+    head: &str,
+    main_now: &str,
+    prev_spread_seen: Option<&str>,
+) -> Result<bool> {
+    if base == head {
+        return Ok(false);
+    }
+    if !aigit_core::dropped::carried(store, &[head.to_string()], main_now)?.is_empty() {
+        return Ok(true);
+    }
+    if let Some(last_base) = wd.state.last_base.as_deref()
+        && !store.git.is_ancestor(last_base, main_now).unwrap_or(true)
+    {
+        return Ok(true);
+    }
+    if let Some(prev) = prev_spread_seen
+        && !store.git.is_ancestor(prev, main_now).unwrap_or(true)
+        && store.git.is_ancestor(prev, head).unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    for commit in store.git.log_first_parent(Some(base), head)? {
+        if !trailers(&commit.message, aigit_core::trailers::VERSION).is_empty()
+            || !trailers(&commit.message, aigit_core::trailers::REVERT).is_empty()
+            || !trailers(&commit.message, aigit_core::trailers::ROLLBACK).is_empty()
+        {
+            return Ok(true);
+        }
+        for caught in trailers(&commit.message, aigit_core::trailers::CATCH_UP) {
+            if !store.git.is_ancestor(&caught, main_now).unwrap_or(true) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Unified catch-up used by both `spread` and `mirror::align` (always runs
 /// outside `branch.lock`; moving `refs/heads/<main>` goes through `mirror::advance`).
 pub(crate) fn catch_up_outcome(
     store: &Store,
     wd: &mut WorkDir,
     expected_main_branch: Option<&str>,
+    prev_spread_seen: Option<&str>,
 ) -> Result<CatchUpOutcome> {
     let main_ref = branch_ref(store);
     let (head, cur_branch) = wd.position()?;
@@ -122,6 +169,9 @@ pub(crate) fn catch_up_outcome(
             || store.meta(&seen_key(store))?.as_deref() != Some(head.as_str())
             || !store.git.is_ancestor(&head, &main_now)?)
     {
+        return Ok(or_brought(CatchUpOutcome::Deferred));
+    }
+    if baseline_rewritten(store, wd, &base, &head, &main_now, prev_spread_seen)? {
         return Ok(or_brought(CatchUpOutcome::Deferred));
     }
     // Actively worked-on landing (`WORKED_ON`, excluding `waiting` per acceptance #84).

@@ -110,7 +110,7 @@ pub enum WaitOutcome {
 /// leaves the relevant `waiting` state).
 pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
     guard_in_hook(opts.command, false)?;
-    workdir::kick_runner(store, false);
+    workdir::kick_runner(store);
     store.git.rest(); // the wait may be long, and asks git nothing
     let until = opts
         .timeout
@@ -130,7 +130,7 @@ pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
             return Ok(WaitOutcome::TimedOut(found));
         }
         if kicked.elapsed() > Duration::from_secs(2) {
-            workdir::kick_runner(store, false);
+            workdir::kick_runner(store);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < Duration::from_secs(2) {

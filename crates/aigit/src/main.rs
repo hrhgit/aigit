@@ -20,7 +20,7 @@ use aigit_core::{Store, git};
 use clap::{Parser, error::ErrorKind};
 use cli::{Cli, Cmd, PluginCmd, QueueCmd};
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use text::{
@@ -115,19 +115,13 @@ fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting
     }
 }
 
-fn finish_after_command(
-    opened: OnceCell<Store>,
-    spread: bool,
-    queue_run: bool,
-    handing: bool,
-    is_hook: bool,
-) {
+fn finish_after_command(opened: OnceCell<Store>, queue_run: bool, handing: bool, is_hook: bool) {
     // Before the plugins are kicked: an alarm said here is theirs too.
     if !queue_run
         && !is_hook
         && let Some(store) = opened.get()
     {
-        workdir::kick_runner(store, spread);
+        workdir::kick_runner(store);
     }
     // Whatever this command left behind for the plugins that are told of
     // events is handed to them by a program of its own. Nobody waits for it.
@@ -167,11 +161,10 @@ fn main() {
             cmd: PluginCmd::Run
         }
     );
-    let spread = Cell::new(false);
     let opened = OnceCell::new();
-    let result = run(cli, &spread, &opened);
+    let result = run(cli, &opened);
     let code = emit_result(result, is_external, as_json, requesting);
-    finish_after_command(opened, spread.get(), queue_run, handing, is_hook);
+    finish_after_command(opened, queue_run, handing, is_hook);
     std::process::exit(code);
 }
 
@@ -183,7 +176,7 @@ fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
-fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
+fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
     if let Cmd::MainHook { moved } = cli.cmd {
         return out(githook::dispatch(cli.dir.as_deref(), moved), "");
     }
@@ -218,7 +211,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
         if let Err(e) = plugin::notice(store) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
-        match mirror::align(store, false, spread) {
+        match mirror::align(store, false) {
             Ok(res) => *center_aligned.borrow_mut() = res,
             Err(e) => {
                 let name = &store.main_branch;
@@ -234,7 +227,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
         Cmd::Init { main } => {
-            let (value, text) = workdir::init_command(&dir, main.as_deref(), spread, opened)?;
+            let (value, text) = workdir::init_command(&dir, main.as_deref(), opened)?;
             out(value, text)
         }
         Cmd::Connect { path, name } => {
@@ -409,7 +402,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                     // queue has been worked through: once for all of them.
                     let initial = std::mem::take(&mut *center_aligned.borrow_mut());
                     let after = |store: &Store| -> mirror::AlignResult {
-                        match mirror::align(store, true, spread) {
+                        match mirror::align(store, true) {
                             Ok(res) => res,
                             Err(e) => {
                                 let name = &store.main_branch;
@@ -478,14 +471,14 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
         },
         Cmd::Request { stream } => {
             if stream {
-                request_cmd::stream(&center, spread)?;
+                request_cmd::stream(&center)?;
                 return out(Value::Null, "");
             }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
             let store = center()?;
-            out(request_cmd::answer(store, &req, spread)?, "")
+            out(request_cmd::answer(store, &req)?, "")
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {

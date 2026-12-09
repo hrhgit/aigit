@@ -55,7 +55,8 @@ impl Lab {
         lab.write(&repo, "g.txt", "g\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.ok(&repo, &["init"]);
+        lab.quiet(&repo, &["init"]);
+        lab.quiet(&repo, &["queue", "run"]);
         lab
     }
 

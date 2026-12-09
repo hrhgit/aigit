@@ -274,49 +274,6 @@ impl Store {
         crate::overdue::has_work_now(self)
     }
 
-    /// Atomically advance a monotonic spread-owed generation token.
-    pub fn bump_spread_owed(&self, gen_key: &str, owed_key: &str) -> Result<()> {
-        self.write(|db| {
-            let prev_gen = meta_get(db, gen_key)?
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let prev_owed = meta_get(db, owed_key)?
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let next = (prev_gen.max(prev_owed) + 1).to_string();
-            meta_set(db, gen_key, &next)?;
-            meta_set(db, owed_key, &next)
-        })
-    }
-
-    /// Clear `owed_key` atomically only if its token matches `token`, no queue
-    /// work remains, and (when provided) `seen_check`'s key matches expected main.
-    pub fn clear_spread_owed(
-        &self,
-        owed_key: &str,
-        token: &str,
-        seen_check: Option<(&str, &str)>,
-    ) -> Result<()> {
-        // Read reask limit outside the SQLite write lock when any entry waits.
-        let limits = crate::overdue::look(self)?
-            .waiting_since
-            .map(|_| crate::overdue::Limits::of(self));
-        self.write(|db| {
-            if meta_get(db, owed_key)?.as_deref() != Some(token) {
-                return Ok(());
-            }
-            if crate::overdue::has_work_in(db, limits)? {
-                return Ok(());
-            }
-            if let Some((seen_key, main)) = seen_check
-                && meta_get(db, seen_key)?.as_deref() != Some(main)
-            {
-                return Ok(());
-            }
-            meta_set(db, owed_key, "")
-        })
-    }
-
     /// Whether `commit` is an active (unreverted) landing on main.
     pub fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)

@@ -1,5 +1,5 @@
 //! Starting and tracking the queue runner (`runner.lock`, `spawn_runner`, `kick_runner`).
-use super::spread::{owe_spread, spread, spread_owed, spread_owed_token, spread_paid};
+use super::spread::{needs_spread, spread};
 use super::{lock_at, try_take};
 use crate::mirror::AlignResult;
 use aigit_core::error::Result;
@@ -61,15 +61,14 @@ fn spawn_runner(common: &Path, data_dir: &Path) {
 /// An empty queue costs one query and nothing else: the configuration is
 /// read only when something waits or is in line, the database written only
 /// when an alarm is due.
-pub fn kick_runner(store: &Store, spread: bool) {
+pub fn kick_runner(store: &Store) {
     let look = overdue::look(store).unwrap_or_default();
     let reask = look.maybe_due() && overdue_now(store, look);
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    // A runner that died after it moved main owes the work directories main.
-    let owed = || spread_owed(store) && !runner_alive(&store.dir);
-    if !spread && !look.work && !reask && !owed() {
+    let need_spread = || needs_spread(store).unwrap_or(false) && !runner_alive(&store.dir);
+    if !look.work && !reask && !need_spread() {
         return;
     }
     spawn_runner(&store.git.common, &store.dir);
@@ -90,9 +89,6 @@ pub fn run_queue(
         Some(lock) => lock,
         None => runner_lives(&store.dir)?,
     };
-    if overdue::has_work_now(store)? {
-        owe_spread(store)?;
-    }
     let aligned = RefCell::new(Vec::<String>::new());
     let failed = RefCell::new(Vec::<PathBuf>::new());
     let record = |res: AlignResult| {
@@ -117,25 +113,35 @@ pub fn run_queue(
     let skip = failed.into_inner();
     r["brought"] = json!(all);
     // With the queue worked through and let go of, main goes
-    // to the work directories nobody is at work in.
+    // to the work directories nobody is at work in. If main advances while
+    // `spread` runs, `spread_seen` only records the starting main, so
+    // `needs_spread` stays true and we loop for another round (M2).
     if r["running"] == false {
-        let owed_token = spread_owed_token(store).ok().flatten();
-        match spread(store, &skip) {
-            Ok(dirs) => {
-                for dir in dirs {
-                    if !all.contains(&dir) {
-                        all.push(dir);
+        for _ in 0..8 {
+            match spread(store, &skip) {
+                Ok(dirs) => {
+                    for dir in dirs {
+                        if !all.contains(&dir) {
+                            all.push(dir);
+                        }
                     }
+                    r["brought"] = json!(all);
                 }
-                r["brought"] = json!(all);
-                // Only clear if spread succeeded and no newer main/owe arrived.
-                if let Err(e) = spread_paid(store, owed_token.as_deref()) {
-                    eprintln!("aigit: 没能记下主干已经带到各个工作目录：{}", e.message);
+                Err(e) => {
+                    r["brought"] = json!(all);
+                    eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
+                    break;
                 }
             }
-            Err(e) => {
-                r["brought"] = json!(all);
-                eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
+            if !needs_spread(store).unwrap_or(false) {
+                break;
+            }
+            let res = after_batch(store);
+            if let Some(dir) = res.brought {
+                let s = dir.to_string_lossy().into_owned();
+                if !all.contains(&s) {
+                    all.push(s);
+                }
             }
         }
     }

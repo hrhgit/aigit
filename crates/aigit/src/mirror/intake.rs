@@ -11,19 +11,14 @@ use aigit_core::error::Result;
 use aigit_core::events::last_event;
 use aigit_core::store::{MAIN, Store, test_pause};
 
-/// Outcome of intake, carrying `refs/aigit/main` just read so `align` avoids a
-/// redundant `ref_commit(MAIN)` lookup on the hot path (L3).
+/// Outcome of intake: `Some((main, branch))` when `aigit.main` is behind `refs/aigit/main`.
 pub(super) struct Looked {
-    pub main: Option<String>,
     pub behind: Option<(String, String)>,
-    pub moved: bool,
 }
 
 enum IntakeStep {
     Done(Looked),
-    Rewrote {
-        main: String,
-    },
+    Rewrote,
     Advance {
         main: String,
         branch: String,
@@ -40,33 +35,19 @@ fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
         let seen = store.meta(&seen_key(store))?;
         test_pause("look");
         let Some(main) = git.ref_commit(MAIN)? else {
-            return Ok(IntakeStep::Done(Looked {
-                main: None,
-                behind: None,
-                moved: false,
-            }));
+            return Ok(IntakeStep::Done(Looked { behind: None }));
         };
         let Some(branch) = branch_at(store)? else {
-            return Ok(IntakeStep::Done(Looked {
-                main: Some(main),
-                behind: None,
-                moved: false,
-            }));
+            return Ok(IntakeStep::Done(Looked { behind: None }));
         };
         if main == branch {
             remember(store, seen.as_deref(), &branch)?;
             forget_note(store)?;
-            return Ok(IntakeStep::Done(Looked {
-                main: Some(main),
-                behind: None,
-                moved: false,
-            }));
+            return Ok(IntakeStep::Done(Looked { behind: None }));
         }
         if seen.as_deref() == Some(branch.as_str()) {
             return Ok(IntakeStep::Done(Looked {
-                main: Some(main.clone()),
                 behind: Some((main, branch)),
-                moved: false,
             }));
         }
         if seen.as_deref() == Some(main.as_str()) && !git.is_ancestor(&main, &branch)? {
@@ -81,9 +62,7 @@ fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
                 {
                     remember(store, seen.as_deref(), &branch)?;
                     return Ok(IntakeStep::Done(Looked {
-                        main: Some(main.clone()),
                         behind: Some((main, branch)),
-                        moved: false,
                     }));
                 }
             }
@@ -93,32 +72,22 @@ fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
             {
                 remember(store, seen.as_deref(), &branch)?;
                 forget_note(store)?;
-                return Ok(IntakeStep::Rewrote { main: branch });
+                return Ok(IntakeStep::Rewrote);
             }
             continue;
         }
         if git.is_ancestor(&branch, &main)? {
             remember(store, seen.as_deref(), &branch)?;
             return Ok(IntakeStep::Done(Looked {
-                main: Some(main.clone()),
                 behind: Some((main, branch)),
-                moved: false,
             }));
         }
         if note_for(store, &main, &branch).is_some() {
-            return Ok(IntakeStep::Done(Looked {
-                main: Some(main),
-                behind: None,
-                moved: false,
-            }));
+            return Ok(IntakeStep::Done(Looked { behind: None }));
         }
         return Ok(IntakeStep::Advance { main, branch, seen });
     }
-    Ok(IntakeStep::Done(Looked {
-        main: git.ref_commit(MAIN)?,
-        behind: None,
-        moved: false,
-    }))
+    Ok(IntakeStep::Done(Looked { behind: None }))
 }
 
 fn note_advance_failure(
@@ -145,11 +114,7 @@ fn note_advance_failure(
             },
         )?;
     }
-    Ok(Looked {
-        main: Some(main.to_string()),
-        behind: None,
-        moved: false,
-    })
+    Ok(Looked { behind: None })
 }
 
 /// Forward/merge intake via `aigit_core::advance` outside `branch.lock`.
@@ -167,17 +132,12 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
     match core_advance::advance(store, &ask) {
         Ok(ans) => {
             let new_main = ans["main"].as_str().unwrap_or(main).to_string();
-            let advanced = ans["advanced"] == true;
             if let Some(_turn) = branch_lock(store, false)? {
                 let _ = remember(store, seen, branch);
                 let _ = forget_note(store);
             }
-            let behind = (new_main != branch).then(|| (new_main.clone(), branch.to_string()));
-            Ok(Looked {
-                main: Some(new_main),
-                behind,
-                moved: advanced,
-            })
+            let behind = (new_main != branch).then(|| (new_main, branch.to_string()));
+            Ok(Looked { behind })
         }
         Err(e) if e.code == "conflict" => {
             let paths = crate::workdir::strings(&e.data["paths"]);
@@ -210,14 +170,10 @@ pub(super) fn take_in(store: &Store, wait: bool) -> Result<Option<Looked>> {
     };
     let looked = match step {
         IntakeStep::Done(looked) => looked,
-        IntakeStep::Rewrote { main } => {
+        IntakeStep::Rewrote => {
             store.reconcile()?;
             store.durable_to(last_event(store)?)?;
-            Looked {
-                main: Some(main),
-                behind: None,
-                moved: true,
-            }
+            Looked { behind: None }
         }
         IntakeStep::Advance { main, branch, seen } => {
             run_core_advance(store, &main, &branch, seen.as_deref())?
