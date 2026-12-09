@@ -100,7 +100,7 @@ theorem one_queued {cfg : Cfg} {s : St} (hr : Reach cfg s) (ch : Nat) : cntQ s.t
   induction hr generalizing ch with
   | init => simp [St.init, cntQ]
   | @step s a _ ih =>
-    rcases tab_step cfg s a with h | ⟨f, ⟨h1, h2, -⟩, h⟩ | ⟨r, c, v, h⟩ <;> rw [h]
+    rcases tab_step cfg s a with h | ⟨f, ⟨h1, h2, -⟩, h⟩ | ⟨r, c, v, -, h⟩ <;> rw [h]
     · exact ih ch
     · exact Nat.le_trans (cntQ_map_le _ _ _ (fun y hy => ⟨(h1 y).2 ▸ hy.1, h2 y hy.2⟩)) (ih ch)
     · rcases enq_spec s.tab r c v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he <;> rw [he]
