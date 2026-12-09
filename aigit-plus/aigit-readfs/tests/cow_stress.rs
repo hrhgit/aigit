@@ -470,6 +470,13 @@ fn repeated_mount_unmount_and_concurrent_prune() {
             &target.path,
             &["hold", "--key", "remount", "--for", "30"],
         );
+        // `hold` 挡住新一轮跟主干，但上一轮 `land` 已经起动的后台跟主干可能正占着挂载点，
+        // 严格卸载（S14）前先等中心队列空闲，避免撞上正在收尾的 follow 子进程。
+        aigit_plugin_kit::testing::wait_center_idle(
+            &repo.join(".git/aigit"),
+            &[],
+            Duration::from_secs(10),
+        );
         match round % 3 {
             0 => {
                 cow_unmount(&lab, &target.layer);

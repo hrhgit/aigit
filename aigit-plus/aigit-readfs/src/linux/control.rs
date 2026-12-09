@@ -284,53 +284,70 @@ fn handle_stop(req: &Value, ctx: &ControlContext, should_stop: &mut bool) -> Val
         .to_json();
     }
     let lazy = req["lazy"].as_bool().unwrap_or(false);
-    match strict_unmount(&ctx.mountpoint) {
-        Ok(StrictUnmount::Clean) => {
-            ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
+    // 遇瞬时 `delayed_fput` 或刚退出子进程导致 `EBUSY` 且无可见占用者时，短重试几次；
+    // 一旦存在真实占用者立刻返回 `busy` 并列出占用者，绝不静默懒卸载（S14）。
+    let mut attempt = 0u32;
+    let busy_info = loop {
+        match strict_unmount(&ctx.mountpoint) {
+            Ok(StrictUnmount::Clean) => {
+                ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
+                *should_stop = true;
+                return json!({
+                    "ok": true,
+                    "stopping": true,
+                    "lazy_unmount": false,
+                    "pid": std::process::id(),
+                });
+            }
+            Ok(StrictUnmount::Busy(why)) => {
+                if lazy {
+                    break (why, Vec::new());
+                }
+                let holders = find_mount_holders(&ctx.mountpoint);
+                if holders.is_empty() && attempt < 5 {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                break (why, holders);
+            }
+            Err(e) => return e.to_json(),
+        }
+    };
+    let (why, holders) = busy_info;
+    if !lazy {
+        let detail = format_holders(&holders);
+        let msg = if detail.is_empty() {
+            format!(
+                "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
+                ctx.mountpoint.display(),
+                why
+            )
+        } else {
+            format!(
+                "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
+                ctx.mountpoint.display(),
+                detail
+            )
+        };
+        return json!({
+            "ok": false,
+            "error": "busy",
+            "message": msg,
+            "holders": holders,
+        });
+    }
+    match force_unmount(&ctx.mountpoint) {
+        Ok(()) => {
+            ctx.unmount_state.store(UNMOUNT_LAZY, Ordering::SeqCst);
             *should_stop = true;
             json!({
                 "ok": true,
                 "stopping": true,
-                "lazy_unmount": false,
+                "lazy_unmount": true,
                 "pid": std::process::id(),
             })
         }
-        Ok(StrictUnmount::Busy(why)) if !lazy => {
-            let holders = find_mount_holders(&ctx.mountpoint);
-            let detail = format_holders(&holders);
-            let msg = if detail.is_empty() {
-                format!(
-                    "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
-                    ctx.mountpoint.display(),
-                    why
-                )
-            } else {
-                format!(
-                    "挂载点 {} 正被占用，未卸载（{}）；请先关闭占用进程，或加 --lazy 强行懒卸载",
-                    ctx.mountpoint.display(),
-                    detail
-                )
-            };
-            json!({
-                "ok": false,
-                "error": "busy",
-                "message": msg,
-                "holders": holders,
-            })
-        }
-        Ok(StrictUnmount::Busy(_)) => match force_unmount(&ctx.mountpoint) {
-            Ok(()) => {
-                ctx.unmount_state.store(UNMOUNT_LAZY, Ordering::SeqCst);
-                *should_stop = true;
-                json!({
-                    "ok": true,
-                    "stopping": true,
-                    "lazy_unmount": true,
-                    "pid": std::process::id(),
-                })
-            }
-            Err(e) => e.to_json(),
-        },
         Err(e) => e.to_json(),
     }
 }
