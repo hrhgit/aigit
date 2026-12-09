@@ -193,12 +193,15 @@ impl Store {
     /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
         if self.sync_merge_rules()? {
-            self.reconciled_main.borrow_mut().take();
-        } else if let Some(cached) = self.reconciled_main.borrow().clone() {
-            if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
-                return Ok(cached);
+            self.reconciled_main.take();
+        } else {
+            let cached = self.reconciled_main.borrow().clone();
+            if let Some(cached) = cached {
+                if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
+                    return Ok(cached);
+                }
+                self.reconciled_main.take();
             }
-            self.reconciled_main.borrow_mut().take();
         }
         let (main, news) = self.record_main()?;
         if news {
