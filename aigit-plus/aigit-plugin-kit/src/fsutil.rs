@@ -15,7 +15,6 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -279,26 +278,24 @@ pub fn wait_backoff<T, E>(
     }
 }
 
-/// 两个路径是否指向同一个目录：路径存在时先 `canonicalize()`（避免 `symlink/..` 被纯词法误判）；
-/// 都不存在时用 [`normalize_path`] 解析沿途软链后比较。
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(ra), Ok(rb)) => ra == rb,
-        (Err(_), Err(_)) => normalize_path(a) == normalize_path(b),
-        _ => false,
-    }
+/// 目录规范键：能 `canonicalize` 就用真实路径，失败就退回 [`normalize_path`]。
+/// 供 [`same_dir`] 与 [`DirMap`] 共用，保证存在与已删目录的认法一致。
+pub fn dir_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
 }
 
-/// 按目录路径查找的映射表：先按原路径 O(1) 命中（0 次系统调用）；未命中时才
-/// 惰性对全表 `canonicalize()` 一次，以 O(1) 支持软链路径，避免 O(N²) 解析。
+/// 两个路径是否指向同一个目录：原路径相等直接命中（零系统调用），否则比较 [`dir_key`]。
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || dir_key(a) == dir_key(b)
+}
+
+/// 按目录路径查找的映射表：原路径命中零系统调用（`exact`）；未命中时按 [`dir_key`] 查。
+/// 插入时按 [`dir_key`] 归并，软链路径与真实路径登记到同一槽位，后登记的覆盖先登记的。
 #[derive(Debug)]
 pub struct DirMap<V> {
-    entries: Vec<(PathBuf, V)>,
+    entries: Vec<V>,
     exact: HashMap<PathBuf, usize>,
-    canonical: OnceLock<HashMap<PathBuf, usize>>,
+    by_key: HashMap<PathBuf, usize>,
 }
 
 impl<V> Default for DirMap<V> {
@@ -312,37 +309,30 @@ impl<V> DirMap<V> {
         Self {
             entries: Vec::new(),
             exact: HashMap::new(),
-            canonical: OnceLock::new(),
+            by_key: HashMap::new(),
         }
     }
 
     pub fn insert(&mut self, dir: impl Into<PathBuf>, value: V) {
         let path = dir.into();
-        self.canonical.take();
-        if let Some(&idx) = self.exact.get(&path) {
-            self.entries[idx].1 = value;
+        let key = dir_key(&path);
+        if let Some(&idx) = self.by_key.get(&key) {
+            self.entries[idx] = value;
+            self.exact.insert(path, idx);
         } else {
             let idx = self.entries.len();
-            self.entries.push((path.clone(), value));
+            self.entries.push(value);
+            self.by_key.insert(key, idx);
             self.exact.insert(path, idx);
         }
     }
 
     pub fn get(&self, dir: &Path) -> Option<&V> {
         if let Some(&idx) = self.exact.get(dir) {
-            return Some(&self.entries[idx].1);
+            return Some(&self.entries[idx]);
         }
-        let real = dir.canonicalize().ok()?;
-        let canon = self.canonical.get_or_init(|| {
-            let mut map = HashMap::with_capacity(self.entries.len());
-            for (idx, (p, _)) in self.entries.iter().enumerate() {
-                if let Ok(r) = p.canonicalize() {
-                    map.entry(r).or_insert(idx);
-                }
-            }
-            map
-        });
-        canon.get(&real).map(|&idx| &self.entries[idx].1)
+        let key = dir_key(dir);
+        self.by_key.get(&key).map(|&idx| &self.entries[idx])
     }
 }
 

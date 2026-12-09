@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use aigit_plugin_kit::fsutil::{
-    self, lexical, normalize_path, remove_file_with_retry, rename_with_retry, same_dir,
+    self, DirMap, dir_key, lexical, normalize_path, remove_file_with_retry, rename_with_retry,
+    same_dir,
 };
 use aigit_plugin_kit::platform;
 #[cfg(unix)]
@@ -232,6 +233,72 @@ fn same_dir_and_normalize_path_handle_symlink_with_parent_dir() {
         &via_link_parent.join("future"),
         &root.join("future")
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn dir_map_and_same_dir_overwrite_symlink_aliases_and_match_deleted_dirs() {
+    let root = temp_root("dirmap-unified");
+    let real = root.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(dir_key(&link), dir_key(&real));
+
+    // 1. Register via symlink then real path: both lookup paths return the newer value.
+    let mut map1 = DirMap::new();
+    map1.insert(&link, "first");
+    map1.insert(&real, "second");
+    assert_eq!(map1.get(&link), Some(&"second"));
+    assert_eq!(map1.get(&real), Some(&"second"));
+    assert_eq!(map1.get(&real.join(".")), Some(&"second"));
+
+    // Reverse order: register via real path then symlink: both lookup paths return the newer value.
+    let mut map2 = DirMap::new();
+    map2.insert(&real, "first");
+    map2.insert(&link, "second");
+    assert_eq!(map2.get(&real), Some(&"second"));
+    assert_eq!(map2.get(&link), Some(&"second"));
+    assert_eq!(map2.get(&link.join(".")), Some(&"second"));
+
+    // 2. Deleted directory: `same_dir` and `DirMap` agree via normalized path / live parent symlink.
+    let parent_link = root.join("parent-link");
+    let box_dir = root.join("box");
+    let gone = box_dir.join("gone-wt");
+    fs::create_dir_all(&gone).unwrap();
+    std::os::unix::fs::symlink(&box_dir, &parent_link).unwrap();
+    let gone_via_parent_link = parent_link.join("gone-wt");
+    let gone_dot = gone.join(".");
+
+    let mut live_then_deleted = DirMap::new();
+    live_then_deleted.insert(&gone, "was-live");
+    fs::remove_dir_all(&gone).unwrap();
+
+    assert!(same_dir(&gone, &gone_dot));
+    assert!(same_dir(&gone, &gone_via_parent_link));
+    assert_eq!(live_then_deleted.get(&gone), Some(&"was-live"));
+    assert_eq!(live_then_deleted.get(&gone_dot), Some(&"was-live"));
+    assert_eq!(
+        live_then_deleted.get(&gone_via_parent_link),
+        Some(&"was-live")
+    );
+
+    let mut inserted_deleted = DirMap::new();
+    inserted_deleted.insert(&gone, "already-gone");
+    assert_eq!(inserted_deleted.get(&gone_dot), Some(&"already-gone"));
+    assert_eq!(
+        inserted_deleted.get(&gone_via_parent_link),
+        Some(&"already-gone")
+    );
+
+    // Dangling symlink (target deleted): `same_dir` and `DirMap` both distinguish it from target.
+    fs::remove_dir_all(&real).unwrap();
+    assert!(!same_dir(&real, &link));
+    let mut after_rm = DirMap::new();
+    after_rm.insert(&real, "gone-real");
+    assert_eq!(after_rm.get(&link), None);
 
     let _ = fs::remove_dir_all(&root);
 }
