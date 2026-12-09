@@ -1,5 +1,5 @@
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
@@ -31,17 +31,7 @@ fn concurrent_rename_exchange_over_fuse() {
         eprintln!("跳过 concurrent_rename_exchange_over_fuse：{}", e.message);
         return;
     }
-    struct TempDir(PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    let dir = TempDir(
-        std::env::temp_dir().join(format!("aigit-readfs-p0-exchange-{}", std::process::id())),
-    );
-    let _ = std::fs::remove_dir_all(&dir.0);
+    let dir = crate::testutil::TempDir::new("exchange");
     for (rel, body) in [
         ("c1/a", "C1_A"),
         ("c1/b", "C1_B"),

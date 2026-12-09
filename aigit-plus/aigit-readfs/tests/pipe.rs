@@ -3,7 +3,7 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, mounted, readfs};
+use common::{Scratch, fuse_or_skip, global_clean_lock, mounted, readfs};
 use std::process::Stdio;
 
 fn run_closed_pipe(args: &[&str]) -> std::process::Output {
@@ -40,6 +40,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     if !fuse_or_skip("output_into_closed_pipe_exits_quietly_with_141") {
         return;
     }
+    let _clean_lock = global_clean_lock();
     let dir_s = lab.root.to_str().unwrap();
     for args in [
         &["check"][..],

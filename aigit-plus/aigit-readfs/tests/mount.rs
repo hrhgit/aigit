@@ -3,12 +3,8 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, mounted, readfs};
-use std::sync::Mutex;
+use common::{Scratch, fuse_or_skip, global_clean_lock, mounted, readfs, send_sig};
 use std::time::{Duration, Instant};
-
-/// 全局 `aigit-readfs clean` 跨 `$TMPDIR` 清理全部断连挂载（M1）；同二进制内并行测试串行跑 `clean`。
-static CLEAN_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn same_dir_same_mountpoint_and_parallel_mounts_get_their_own() {
@@ -84,7 +80,7 @@ fn killed_mount_is_cleaned_next_time() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(mounted(&mp));
-    let _clean_guard = CLEAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clean_guard = global_clean_lock();
     child.kill().unwrap();
     child.wait().unwrap();
     // 挂着的进程死了，挂载点还在，只是断了。
@@ -141,9 +137,7 @@ fn sigterm_unmounts_cleanly_without_dangling_mount() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(mounted(&mp));
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
+    send_sig(child.id(), "-TERM");
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(143), "应返回 128+SIGTERM：{status:?}");
     assert!(!mounted(&mp), "SIGTERM 后必须干净卸载，不应残留挂载点");
@@ -198,7 +192,7 @@ fn symlinked_tmpdir_cleans_stale_mounts() {
         mp.display()
     );
     assert!(mounted(&mp));
-    let _clean_guard = CLEAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clean_guard = global_clean_lock();
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(mounted(&mp));

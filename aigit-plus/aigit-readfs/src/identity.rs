@@ -10,7 +10,8 @@
 
 use crate::compat;
 use crate::config::{
-    self, WorktreeLayer, find_repo, layer_of, read_layer_tree_gitdir, resolve_gitdir_pointer,
+    self, WorktreeLayer, find_candidate_repos, find_repo, layer_of, read_layer_tree_gitdir,
+    resolve_gitdir_pointer,
 };
 use crate::slots::io_error;
 use crate::{Error, Result, imp};
@@ -212,12 +213,12 @@ pub(crate) fn identity_matches(live: &MountIdentity, req: &MountIdentity) -> boo
         && live.lock_ino == req.lock_ino
 }
 
-/// 原子写 `<layer>/control`（唯一活记录 JSON）。
+/// 原子写 `<layer>/control`（唯一活记录 JSON；活状态随进程生死，只要求原子改名无需双 fsync）。
 pub(crate) fn write_live_record(layer: &Path, rec: &LiveRecord) -> Result<()> {
     let mut bytes = serde_json::to_vec(rec).map_err(|e| Error::new("io", e.to_string()))?;
     bytes.push(b'\n');
     let path = layer.join(CONTROL_FILE);
-    fsutil::write_private_atomic(&path, &bytes, true, true).map_err(|e| io_error(&path, e))
+    fsutil::write_private_atomic(&path, &bytes, false, false).map_err(|e| io_error(&path, e))
 }
 
 /// 读取 `<layer>/control`；兼容 `compat.rs` 里登记的旧版单行套接字路径。
@@ -384,11 +385,11 @@ pub fn verify_mount_identity(
         checked_wt = Some((wt_gitdir, wl));
     }
 
-    // 2. 若目标挂载点属于仓库里已登记的某个工作树，核对注册层路径与层身份（M18 / C11）。
+    // 2. 若目标挂载点属于任意候选仓库里已登记的工作树，核对注册层路径与层身份（M18 / C11）。
     let Some(mp) = mp_norm else {
         return Ok(());
     };
-    if let Some(common_dir) = find_repo(explicit_repo, cwd, Some(&layer_norm), lower)? {
+    for common_dir in find_candidate_repos(explicit_repo, cwd, Some(&layer_norm), lower)? {
         for wt in config::list_worktrees(&common_dir)? {
             if wt.workdir.as_deref() != Some(mp.as_path()) {
                 continue;
@@ -422,7 +423,7 @@ pub fn verify_mount_identity(
                     ));
                 }
             }
-            break;
+            return Ok(());
         }
     }
     Ok(())

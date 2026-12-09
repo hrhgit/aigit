@@ -4,11 +4,11 @@ mod common;
 
 use common::{Scratch, fuse_or_skip, mounted, readfs};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 fn send_sig(sig: &str, pid: u32) {
-    let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
+    let _ = common::send_sig(pid, sig);
 }
 
 fn wait_line(path: &std::path::Path) -> String {

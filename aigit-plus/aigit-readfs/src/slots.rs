@@ -456,11 +456,9 @@ mod tests {
 
     #[test]
     fn claim_waits_for_active_clean_instead_of_skipping_to_slot_one() {
-        let dir =
-            std::env::temp_dir().join(format!("aigit-readfs-clean-wait-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let base = dir.join("base");
-        let src = dir.join("src");
+        let dir = crate::testutil::TempDir::new("clean-wait");
+        let base = dir.path().join("base");
+        let src = dir.path().join("src");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&src).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
@@ -493,20 +491,17 @@ mod tests {
         );
         drop(second);
         drop(dir_busy);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_target_returns_unified_usage_and_busy_codes() {
-        let dir = std::env::temp_dir().join(format!("aigit-readfs-val-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::testutil::TempDir::new("validate-target");
 
-        let file = dir.join("regular");
+        let file = dir.path().join("regular");
         std::fs::write(&file, "x").unwrap();
         assert_eq!(validate_target_uncreated(&file).unwrap_err().code, "usage");
 
-        let nonempty = dir.join("nonempty");
+        let nonempty = dir.path().join("nonempty");
         std::fs::create_dir_all(&nonempty).unwrap();
         std::fs::write(nonempty.join("a"), "1").unwrap();
         assert_eq!(
@@ -514,11 +509,9 @@ mod tests {
             "busy"
         );
 
-        let empty = dir.join("empty");
+        let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(validate_target_uncreated(&empty).unwrap());
-        assert!(!validate_target_uncreated(&dir.join("fresh")).unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!validate_target_uncreated(&dir.path().join("fresh")).unwrap());
     }
 }

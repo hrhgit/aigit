@@ -1,11 +1,13 @@
-//! aigit-readfs 测试共用：临时目录、跑命令、看能不能挂。
+//! aigit-readfs 测试共用：临时目录、仓库构造、后台守护、信号、暂停守卫与跨进程清理锁（C14）。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{TestRepo, expensive};
+pub use aigit_plugin_kit::testing::{TestRepo, expensive, wait_until};
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 
 /// 用完删掉的临时目录。
 pub struct Scratch {
@@ -103,6 +105,12 @@ pub fn mounted(mountpoint: &Path) -> bool {
         .any(|l| l.split(' ').nth(4) == Some(want.as_str()))
 }
 
+/// 跨进程（跨多个集成测试二进制）互斥全局 `aigit-readfs clean` 的文件锁（C14）。
+pub fn global_clean_lock() -> aigit_plugin_kit::fsutil::FileLock {
+    let path = std::env::temp_dir().join("aigit-readfs-test-global-clean.lock");
+    aigit_plugin_kit::fsutil::lock_exclusive(&path).expect("acquire global clean test lock")
+}
+
 /// 隔离 git 全局/系统配置，把 `AIGIT_EXE` 与 `PATH` 指到本工作区编出的 `aigit` 与 `aigit-readfs`，
 /// 防止宿主机已装的旧版本混入 `aigit.followCommand = "aigit readfs cow follow"` 调用。
 pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
@@ -168,6 +176,93 @@ pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
     parse_json(&out)
 }
 
+/// 等文件出现（用于测试暂停点 `reached` 或子进程就绪文件）。
+pub fn wait_for_file(path: &Path, what: &str) {
+    wait_until(what, Duration::from_secs(15), || path.exists());
+}
+
+/// `AIGIT_READFS_TEST_PAUSE` 守卫：`Drop` 时自动写 `go`，防止测试 panic 后子进程卡在暂停点（C14）。
+pub struct PauseGuard {
+    dir: PathBuf,
+}
+
+impl PauseGuard {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn env_val(&self, name: &str) -> String {
+        format!("{name}:{}", self.dir.display())
+    }
+
+    pub fn wait_reached(&self, what: &str) {
+        wait_for_file(&self.dir.join("reached"), what);
+    }
+
+    pub fn release(&self) {
+        let _ = std::fs::create_dir_all(&self.dir);
+        let _ = std::fs::write(self.dir.join("go"), "go\n");
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// 统一把文件或目录的修改时间回拨 `secs` 秒，不吞错误（C14）。
+pub fn set_mtime_ago(path: &Path, secs: u64) {
+    let old = SystemTime::now() - Duration::from_secs(secs);
+    let times = std::fs::FileTimes::new().set_modified(old);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| std::fs::File::open(path))
+        .unwrap_or_else(|e| panic!("open {} for set_times failed: {e}", path.display()));
+    file.set_times(times)
+        .unwrap_or_else(|e| panic!("set_times {} failed: {e}", path.display()));
+}
+
+/// 统一给进程发信号（替代各测试内联 `Command::new("kill")`）。
+pub fn send_sig(pid: u32, sig: &str) -> bool {
+    Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// 建一个含 `count` 次提交并已 `aigit init` 的隔离仓库，返回 `(repo, commits)`。
+pub fn repo_with_commits(lab: &Scratch, count: usize) -> (PathBuf, Vec<String>) {
+    let repo = lab.path("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(lab, &repo, &["init", "-q", "-b", "main"]);
+    let mut commits = Vec::new();
+    for i in 0..count {
+        lab.write("repo/foo.txt", &format!("v{i}\n"));
+        lab.write(&format!("repo/f{i}.txt"), &format!("body-{i}\n"));
+        git(lab, &repo, &["add", "-A"]);
+        git(lab, &repo, &["commit", "-q", "-m", &format!("c{i}")]);
+        commits.push(git(lab, &repo, &["rev-parse", "HEAD"]));
+    }
+    aigit(lab, &repo, &["init"]);
+    (repo, commits)
+}
+
+/// 运行 `aigit-readfs cow prune <args>` 并断言成功返回 JSON。
+pub fn run_prune(lab: &Scratch, cwd: &Path, args: &[&str]) -> Value {
+    let mut cmd = readfs();
+    cmd.current_dir(cwd).args(["cow", "prune"]).args(args);
+    let out = git_env(lab, &mut cmd).output().unwrap();
+    assert!(
+        out.status.success(),
+        "cow prune {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_json(&out)
+}
+
 /// 通过 `cow connect` 建出的写时复制工作目录元数据。
 #[cfg(target_os = "linux")]
 pub struct CowDir {
@@ -182,6 +277,16 @@ pub struct CowDir {
 pub struct MountCleanup {
     pub layers: Vec<PathBuf>,
     pub root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl MountCleanup {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            layers: Vec::new(),
+            root,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -251,7 +356,7 @@ pub fn init_cow_repo(lab: &Scratch) -> PathBuf {
     repo
 }
 
-/// 保证测试结束或 panic 时干净停掉并卸载后台 `cow mount` 进程。
+/// 保证测试结束或 panic 时干净停掉并卸载后台 `cow mount` 进程（保留 `stdout` 避免 BrokenPipe）。
 #[cfg(target_os = "linux")]
 pub struct DaemonGuard {
     pub child: Option<std::process::Child>,
@@ -260,14 +365,28 @@ pub struct DaemonGuard {
 }
 
 #[cfg(target_os = "linux")]
+impl DaemonGuard {
+    /// 读取守护退出前的第二行 JSON（如 `cow unmount` 或 `SIGTERM` 后的退出汇报）。
+    pub fn read_exit_json(&mut self) -> Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.stdout
+            .as_mut()
+            .expect("daemon stdout alive")
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("exit line not json ({e}): {line:?}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take()
             && c.try_wait().ok().flatten().is_none()
         {
-            let pid = c.id().to_string();
-            let _ = Command::new("kill").args(["-TERM", &pid]).status();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            let _ = send_sig(c.id(), "-TERM");
+            let deadline = std::time::Instant::now() + Duration::from_millis(800);
             let exited = loop {
                 if c.try_wait().ok().flatten().is_some() {
                     break true;
@@ -275,7 +394,7 @@ impl Drop for DaemonGuard {
                 if std::time::Instant::now() >= deadline {
                     break false;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(20));
             };
             if !exited {
                 let _ = c.kill();
@@ -294,18 +413,30 @@ impl Drop for DaemonGuard {
     }
 }
 
+/// 统一的 `cow mount` 后台拉起：可选 `--mountpoint`、自定义环境变量，返回带自动清理的 `DaemonGuard`。
 #[cfg(target_os = "linux")]
-pub fn spawn_cow_mount(lower: &Path, layer: &Path, mp: &Path) -> (DaemonGuard, Value) {
+pub fn spawn_cow_mount_opts<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+    lower: Option<&Path>,
+    layer: &Path,
+    mp: Option<&Path>,
+    extra_env: &[(K, V)],
+) -> (DaemonGuard, Value) {
     use std::io::BufRead;
-    let mut child = readfs()
-        .args(["cow", "mount", "--lower"])
-        .arg(lower)
-        .arg("--layer")
-        .arg(layer)
-        .arg("--mountpoint")
-        .arg(mp)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+    let mut cmd = readfs();
+    cmd.args(["cow", "mount"]);
+    if let Some(low) = lower {
+        cmd.arg("--lower").arg(low);
+    }
+    cmd.arg("--layer").arg(layer);
+    if let Some(m) = mp {
+        cmd.arg("--mountpoint").arg(m);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
@@ -323,4 +454,9 @@ pub fn spawn_cow_mount(lower: &Path, layer: &Path, mp: &Path) -> (DaemonGuard, V
         },
         ready,
     )
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_cow_mount(lower: &Path, layer: &Path, mp: &Path) -> (DaemonGuard, Value) {
+    spawn_cow_mount_opts::<&str, &str>(Some(lower), layer, Some(mp), &[])
 }

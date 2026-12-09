@@ -4,10 +4,9 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, mounted, readfs};
-use std::io::{BufRead, BufReader, ErrorKind};
+use common::{Scratch, fuse_or_skip, mounted, readfs, send_sig, spawn_cow_mount_opts};
+use std::io::ErrorKind;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// 下层：`a.txt`、`d/b.txt`、`e/c.txt`、`e/sub/x.txt`、空目录 `empty/`。
@@ -209,25 +208,15 @@ fn cow_mount_waits_for_signal_and_status_reads_while_mounted() {
     }
     let lab = lab("cow-daemon");
     let start = Instant::now();
-    let mut child = readfs()
-        .args(["cow", "mount", "--lower"])
-        .arg(lab.path("lower"))
-        .arg("--layer")
-        .arg(lab.path("layer"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let (mut guard, ready) =
+        spawn_cow_mount_opts::<&str, &str>(Some(&lab.path("lower")), &lab.path("layer"), None, &[]);
     eprintln!(
         "cow mount 挂上：进程里 {} 毫秒，从起进程算 {} 毫秒",
         ready["mount_ms"],
         start.elapsed().as_millis()
     );
     assert!(start.elapsed() < Duration::from_secs(5));
-    let mp = std::path::PathBuf::from(ready["mountpoint"].as_str().unwrap());
+    let mp = guard.mp.clone();
     std::fs::write(mp.join("a.txt"), "A\n").unwrap();
 
     let status = readfs()
@@ -238,19 +227,12 @@ fn cow_mount_waits_for_signal_and_status_reads_while_mounted() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["changed"], serde_json::json!(["a.txt"]));
 
-    let pid = child.id().to_string();
-    assert!(
-        std::process::Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut rest = String::new();
-    std::io::Read::read_to_string(&mut out, &mut rest).unwrap();
-    assert!(child.wait().unwrap().success());
-    let done: serde_json::Value = serde_json::from_str(rest.trim()).unwrap();
+    let pid = guard.child.as_ref().unwrap().id();
+    assert!(send_sig(pid, "-TERM"));
+    let done = guard.read_exit_json();
+    assert!(guard.child.take().unwrap().wait().unwrap().success());
     assert_eq!(done["unmounted"], true);
+    assert_eq!(done["stopped"], "signal");
     assert_eq!(done["written"], serde_json::json!(["a.txt"]));
     assert!(!mounted(&mp));
     lower_untouched(&lab);

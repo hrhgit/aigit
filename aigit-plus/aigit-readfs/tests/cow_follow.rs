@@ -283,8 +283,30 @@ fn a_cow_work_directory_follows_main() {
         lab.path("store").canonicalize().unwrap().join(&main)
     );
     mount.unmount().unwrap();
+}
 
-    // 卸载后若直接调用 `cow follow`，必须拒绝离线换下层，不让 `<layer>/lower` 和 HEAD 脱节。
+/// 未挂着时直接调用 `cow follow` 必须拒绝离线换下层（报 `unmounted`），不让 `<layer>/lower` 和 HEAD 脱节。
+#[test]
+fn cow_follow_refuses_offline_swap_when_unmounted() {
+    if !fuse_or_skip("cow_follow_refuses_offline_swap_when_unmounted") {
+        return;
+    }
+    let lab = Scratch::new("cow-follow-offline");
+    let repo = repo(&lab);
+    aigit(&lab, &repo, &["init"]);
+    let w1 = lab.path("w1");
+    aigit(&lab, &repo, &["connect", w1.to_str().unwrap()]);
+    let mut cmd = readfs();
+    cmd.args(["cow", "init", "--repo"])
+        .arg(&repo)
+        .arg("--layer")
+        .arg(lab.path("layer"))
+        .arg("--store")
+        .arg(lab.path("store"))
+        .args(["--branch", "aigit/w2"]);
+    assert_eq!(json(&env(&lab, &mut cmd).output().unwrap())["ok"], true);
+    let main = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
+
     lab.write("w1/f2.txt", "three from w1\n");
     aigit(&lab, &w1, &["land"]);
     let main2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
@@ -313,13 +335,11 @@ fn a_cow_work_directory_follows_main() {
     );
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "未挂着时 cow follow 必须拒绝换下层");
-    let err_json = json(&out);
-    assert_eq!(err_json["error"], "unmounted", "{err_json}");
+    assert_eq!(json(&out)["error"], "unmounted");
     assert_eq!(
         aigit_readfs::read_lower(&lab.path("layer"))
             .unwrap()
             .unwrap(),
-        lab.path("store").canonicalize().unwrap().join(&main),
-        "未挂着时不能改写层目录记着的下层"
+        lab.path("store").canonicalize().unwrap().join(&main)
     );
 }

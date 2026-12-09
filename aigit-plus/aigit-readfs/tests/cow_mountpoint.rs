@@ -6,11 +6,12 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, mounted, readfs};
+use common::{
+    Scratch, fuse_or_skip, global_clean_lock, mounted, readfs, send_sig, spawn_cow_mount,
+    spawn_cow_mount_opts,
+};
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 fn lab(tag: &str) -> Scratch {
@@ -38,22 +39,12 @@ fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
     std::fs::create_dir_all(&tmp_a).unwrap();
     std::fs::create_dir_all(&tmp_b).unwrap();
 
-    let mut child = readfs()
-        .env("TMPDIR", &tmp_a)
-        .args(["cow", "mount", "--lower"])
-        .arg(lab.path("lower"))
-        .arg("--layer")
-        .arg(&layer)
-        .arg("--mountpoint")
-        .arg(&mp)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(ready["ok"], true, "{ready}");
+    let (mut guard, ready) = spawn_cow_mount_opts(
+        Some(&lab.path("lower")),
+        &layer,
+        Some(&mp),
+        &[("TMPDIR", tmp_a.as_os_str())],
+    );
     let mp_canon = mp.canonicalize().unwrap();
     assert_eq!(ready["mountpoint"], mp_canon.to_str().unwrap(), "{ready}");
     assert!(mounted(&mp_canon));
@@ -112,9 +103,8 @@ fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
     );
 
     // 卸载后活记录清除，不再残留 <layer>/mountpoint；重新指定同一路径或用默认槽位都能看到层内改动。
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
+    let mut child = guard.child.take().unwrap();
+    send_sig(child.id(), "-TERM");
     assert!(child.wait().unwrap().success());
     assert!(!mounted(&mp_canon));
     assert!(!layer.join("control").exists());
@@ -145,20 +135,12 @@ fn default_mountpoint_and_long_layer_path_work_across_different_tmpdir() {
     std::fs::create_dir_all(&tmp_a).unwrap();
     std::fs::create_dir_all(&tmp_b).unwrap();
 
-    let mut child = readfs()
-        .env("TMPDIR", &tmp_a)
-        .args(["cow", "mount", "--lower"])
-        .arg(lab.path("lower"))
-        .arg("--layer")
-        .arg(&deep)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut out = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    out.read_line(&mut line).unwrap();
-    let ready: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(ready["ok"], true, "{ready}");
+    let (mut guard, ready) = spawn_cow_mount_opts(
+        Some(&lab.path("lower")),
+        &deep,
+        None,
+        &[("TMPDIR", tmp_a.as_os_str())],
+    );
     let mp = PathBuf::from(ready["mountpoint"].as_str().unwrap());
     assert!(mounted(&mp));
 
@@ -181,9 +163,8 @@ fn default_mountpoint_and_long_layer_path_work_across_different_tmpdir() {
     assert_eq!(sw["mounted"], true, "{sw}");
     assert_eq!(std::fs::read_to_string(mp.join("a.txt")).unwrap(), "a2\n");
 
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
+    let mut child = guard.child.take().unwrap();
+    send_sig(child.id(), "-TERM");
     assert!(child.wait().unwrap().success());
     assert!(!mounted(&mp));
 
@@ -263,33 +244,21 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
     if !fuse_or_skip("killed_explicit_mount_is_cleaned_by_clean_and_remount") {
         return;
     }
+    let _clean_lock = global_clean_lock();
     let lab = lab("mp-kill");
     let mp = lab.path("wt");
     let layer = lab.path("layer");
 
     let spawn_and_kill = || {
-        let mut child = readfs()
-            .args(["cow", "mount", "--lower"])
-            .arg(lab.path("lower"))
-            .arg("--layer")
-            .arg(&layer)
-            .arg("--mountpoint")
-            .arg(&mp)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut out = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        out.read_line(&mut line).unwrap();
-        let ready: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(ready["ok"], true, "{ready}");
-        let mp_canon = PathBuf::from(ready["mountpoint"].as_str().unwrap());
+        let (mut guard, _) = spawn_cow_mount(&lab.path("lower"), &layer, &mp);
+        let mp_canon = guard.mp.clone();
         assert!(mounted(&mp_canon));
         // 先读一遍把根节点属性放进 60 秒 FUSE 内核缓存，再强杀：clean 仍必须认出 ENOTCONN。
         assert_eq!(
             std::fs::read_to_string(mp_canon.join("a.txt")).unwrap(),
             "a1\n"
         );
+        let mut child = guard.child.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(mounted(&mp_canon), "SIGKILL 后残留挂载点应在");

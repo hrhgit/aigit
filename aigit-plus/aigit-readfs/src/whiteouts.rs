@@ -218,10 +218,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn journal_survives_reload_compacted() {
-        let dir = std::env::temp_dir().join(format!("aigit-readfs-wo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("whiteouts");
+        let dir = crate::testutil::TempDir::new("wo");
+        let path = dir.path().join("whiteouts");
         let w = Whiteouts::load(&path).unwrap();
         w.add(Path::new("d/a")).unwrap();
         w.add(Path::new("odd\nname")).unwrap();
@@ -236,16 +234,13 @@ mod tests {
         );
         assert!(w.covers(Path::new("d")));
         assert_eq!(std::fs::read(&path).unwrap(), b"d\nodd\\nname\n");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn torn_tail_is_ignored_and_write_error_does_not_mutate_memory() {
-        let dir = std::env::temp_dir().join(format!("aigit-readfs-wo-err-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("whiteouts");
+        let dir = crate::testutil::TempDir::new("wo-err");
+        let path = dir.path().join("whiteouts");
         std::fs::write(&path, b"good.txt\ntorn_without_newline").unwrap();
         assert_eq!(
             Whiteouts::read(&path).unwrap(),
@@ -262,6 +257,5 @@ mod tests {
         assert!(w.add(Path::new("fail.txt")).is_err());
         assert!(!w.covers(Path::new("fail.txt")));
         assert!(w.covers(Path::new("good.txt")));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

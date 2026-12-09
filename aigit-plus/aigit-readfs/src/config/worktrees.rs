@@ -110,6 +110,44 @@ pub fn layer_from_config(wt_gitdir: &Path, cfg: &CowConfig) -> Result<Option<Wor
     }))
 }
 
+/// 按固定优先级（`--repo` → 当前目录 → 层的 `tree/.git` → 下层库 `.repo`）收集去重后的候选仓库 `common_dir`（C11）。
+/// 仅当显式 `--repo` 不是仓库时报错；无显式 `--repo` 时收集全部可达候选，避免调用方 `cwd` 恰好落在另一无关仓库时漏检 `<store>/.repo`。
+pub(crate) fn find_candidate_repos(
+    explicit_repo: Option<&Path>,
+    cwd: Option<&Path>,
+    layer: Option<&Path>,
+    lower: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    if let Some(repo) = explicit_repo {
+        return Ok(vec![resolve_common_dir(repo)?]);
+    }
+    let mut repos = Vec::new();
+    let mut push_unique = |common: PathBuf| {
+        if !repos.contains(&common) {
+            repos.push(common);
+        }
+    };
+    if let Some(dir) = cwd
+        && let Ok(common) = resolve_common_dir(dir)
+    {
+        push_unique(common);
+    }
+    if let Some(layer_dir) = layer
+        && let Some(wt_gitdir) = read_layer_tree_gitdir(layer_dir, None)
+        && let Ok(common) = resolve_common_dir(&wt_gitdir)
+    {
+        push_unique(common);
+    }
+    if let Some(lower_dir) = lower
+        && let Some(store) = lower_dir.parent()
+        && let Some(recorded) = crate::lower::read_store_repo(store)
+        && let Ok(common) = resolve_common_dir(&recorded)
+    {
+        push_unique(common);
+    }
+    Ok(repos)
+}
+
 /// 统一查仓库 `common_dir`（C11）：按 `--repo` → 当前目录 → 层的 `tree/.git` → 下层库 `.repo` 顺序查找，
 /// 不靠下层目录名猜。仅当显式 `--repo` 不是仓库时报错；其余顺序找不到返回 `Ok(None)`。
 pub fn find_repo(
@@ -118,28 +156,9 @@ pub fn find_repo(
     layer: Option<&Path>,
     lower: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
-    if let Some(repo) = explicit_repo {
-        return Ok(Some(resolve_common_dir(repo)?));
-    }
-    if let Some(dir) = cwd
-        && let Ok(common) = resolve_common_dir(dir)
-    {
-        return Ok(Some(common));
-    }
-    if let Some(layer_dir) = layer
-        && let Some(wt_gitdir) = read_layer_tree_gitdir(layer_dir, None)
-        && let Ok(common) = resolve_common_dir(&wt_gitdir)
-    {
-        return Ok(Some(common));
-    }
-    if let Some(lower_dir) = lower
-        && let Some(store) = lower_dir.parent()
-        && let Some(recorded) = crate::lower::read_store_repo(store)
-        && let Ok(common) = resolve_common_dir(&recorded)
-    {
-        return Ok(Some(common));
-    }
-    Ok(None)
+    Ok(find_candidate_repos(explicit_repo, cwd, layer, lower)?
+        .into_iter()
+        .next())
 }
 
 /// 从 `<layer>/tree/.git`（文件）解析层对应的 `<wt_gitdir>`。

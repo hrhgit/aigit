@@ -8,6 +8,7 @@
 
 mod worktrees;
 
+pub(crate) use worktrees::find_candidate_repos;
 pub use worktrees::{
     WorktreeInfo, WorktreeLayer, find_repo, find_worktree_layer_by_path, layer_from_config,
     layer_of, list_worktrees, read_layer_tree_gitdir, resolve_gitdir_pointer,
@@ -447,20 +448,16 @@ mod tests {
 
     #[test]
     fn write_worktree_config_roundtrips_special_chars_through_git() {
-        let root = std::env::temp_dir().join(format!(
-            "aigit-readfs-cfg-test-{}-{}",
-            std::process::id(),
-            crate::identity::random_hex_id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let dir = crate::testutil::TempDir::new("cfg");
+        let root = dir.path();
         let status = std::process::Command::new("git")
-            .current_dir(&root)
+            .current_dir(root)
             .args(["init", "-q", "--bare"])
             .status()
             .unwrap();
         assert!(status.success());
         let status = std::process::Command::new("git")
-            .current_dir(&root)
+            .current_dir(root)
             .args(["config", "extensions.worktreeConfig", "true"])
             .status()
             .unwrap();
@@ -483,7 +480,5 @@ mod tests {
         assert_eq!(cfg.layer.as_deref(), tricky_layer.to_str());
         assert_eq!(cfg.layer_id.as_deref(), Some(id));
         assert_eq!(cfg.store.as_deref(), tricky_store.to_str());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
