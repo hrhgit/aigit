@@ -6,6 +6,7 @@
 mod common;
 
 use aigit_graph::{Graph, Repo};
+use aigit_plugin_kit::testing::{WAIT_LIMIT, run_output_timeout, test_path};
 use common::Lab;
 use std::process::Command;
 
@@ -17,16 +18,27 @@ fn open_ignores_outer_aigit_dir() {
         child();
         return;
     }
-    let outer =
+    let scratch =
         std::env::temp_dir().join(format!("aigit-graph-hermetic-outer-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&outer);
+    let _ = std::fs::remove_dir_all(&scratch);
+    let outer = scratch.join("aigit-dir");
+    let home = scratch.join("home");
+    let gitconfig = scratch.join("gitconfig");
     std::fs::create_dir_all(&outer).unwrap();
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args(["open_ignores_outer_aigit_dir", "--exact", "--nocapture"])
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(&gitconfig, "").unwrap();
+
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
+    cmd.args(["open_ignores_outer_aigit_dir", "--exact", "--nocapture"])
         .env(CHILD, "1")
         .env("AIGIT_DIR", &outer)
-        .output()
-        .unwrap();
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", test_path([]));
+    let out = run_output_timeout("aigit-graph hermetic child", &mut cmd, WAIT_LIMIT);
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -39,7 +51,7 @@ fn open_ignores_outer_aigit_dir() {
     );
     // 外面那个数据目录一点没被写。
     let written: Vec<_> = std::fs::read_dir(&outer).unwrap().collect();
-    let _ = std::fs::remove_dir_all(&outer);
+    let _ = std::fs::remove_dir_all(&scratch);
     assert!(
         written.is_empty(),
         "outer AIGIT_DIR was written: {written:?}"

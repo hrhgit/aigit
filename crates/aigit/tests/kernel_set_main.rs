@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn quiet_lab(name: &str) -> Lab {
     let mut lab = Lab::new(name);
@@ -25,18 +25,6 @@ fn find_event(events: &[Value], kind: &str) -> Value {
         .rfind(|e| e["kind"] == kind)
         .unwrap_or_else(|| panic!("missing event {kind} in {events:?}"))
         .clone()
-}
-
-fn wait_for_file(path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {}",
-            path.display()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// Set up a center at `start` -> landing `m1` (from w1) with w2 carrying `m1`.
@@ -234,7 +222,17 @@ fn run_gated_landing_with_set_main(
         let runner = s.spawn(|| {
             lab.ok(&repo, &["queue", "run"]);
         });
-        wait_for_file(&reached, Duration::from_secs(10));
+        lab.wait_until_ok("pre-land hook reached", || {
+            if reached.exists() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "reached={} exists=false, runner_finished={}",
+                    reached.display(),
+                    runner.is_finished()
+                ))
+            }
+        });
 
         let setter = s.spawn(|| {
             let r = lab.request(json!({

@@ -103,15 +103,12 @@ fn publish_reused_status_matches_status_shape() {
 /// Seed a repo with `dirs * per_dir` files using `git fast-import` so setup stays fast.
 fn seed_many_files(lab: &Lab, dirs: usize, per_dir: usize) -> std::path::PathBuf {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let repo = lab.repo();
-    let mut child = Command::new("git")
-        .current_dir(&repo)
+    let mut child = lab
+        .command("git", &repo)
         .args(["fast-import", "--quiet"])
-        .env("HOME", &lab.root)
-        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
