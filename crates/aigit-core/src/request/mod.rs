@@ -535,6 +535,6 @@ fn digest(req: &Value) -> Result<String> {
 fn needs_answer_record(op: &str) -> bool {
     matches!(
         op,
-        "publish" | "close" | "enqueue" | "revert" | "cancel" | "retry" | "advance" | "set_main"
+        "publish" | "close" | "enqueue" | "revert" | "cancel" | "retry" | "advance"
     )
 }

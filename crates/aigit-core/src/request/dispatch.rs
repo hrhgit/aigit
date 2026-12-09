@@ -238,29 +238,28 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 Some(Value::String(s)) => Some(s.as_str()),
                 Some(_) => return err("usage", "请求的 landings_from 要是字符串"),
             };
+            let rewind = match req.get("rewind") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return err("usage", "请求的 rewind 要是布尔值"),
+            };
+            let why = match req.get("why") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return err("usage", "请求的 why 要是字符串"),
+            };
             let ask = crate::advance::Ask {
                 commit: a.need("commit")?,
                 base: a.text("base"),
                 merge: a.flag("merge"),
                 landings: a.flag("landings"),
                 landings_from,
+                rewind,
                 message: a.text("message"),
+                why,
                 who,
             };
             Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
-        }
-        "set_main" => {
-            let why = match req.get("why") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return err("usage", "请求的 why 要是字符串"),
-            };
-            Ok(PreparedWrite::Ready(crate::advance::set_main(
-                store,
-                a.need("to")?,
-                a.need("expect")?,
-                why,
-            )?))
         }
         other => err("usage", format!("不认识的请求：{other}")),
     }

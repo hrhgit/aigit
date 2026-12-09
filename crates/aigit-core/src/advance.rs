@@ -57,21 +57,35 @@ pub struct Ask<'a> {
     pub merge: bool,
     pub landings: bool,
     pub landings_from: Option<&'a str>,
+    pub rewind: bool,
     pub message: Option<&'a str>,
+    pub why: Option<&'a str>,
     pub who: Option<Who>,
 }
 
 pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
+    if ask.rewind && ask.merge {
+        return err("usage", "rewind 和 merge 不能同时写");
+    }
     if ask.landings && ask.landings_from.is_some() {
         return err("usage", "landings 和 landings_from 不能同时写");
     }
     let found = |spec: &str| -> Result<String> {
+        if spec.is_empty() || spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
+            return err("not_found", format!("找不到提交 {spec}"));
+        }
         store
             .git
             .rev(spec)?
             .ok_or_else(|| Error::new("not_found", format!("找不到提交 {spec}")))
     };
     let commit = found(ask.commit)?;
+    if ask.rewind {
+        let Some(base) = ask.base else {
+            return err("usage", "rewind 为 true 时必须给出 base");
+        };
+        return advance_rewind(store, &commit, base, ask.why);
+    }
     let base = ask.base.map(found).transpose()?;
     let landings_from = match ask.landings_from {
         Some(spec) => Some(found(spec)?),
@@ -209,19 +223,16 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
 
-/// Move `refs/aigit/main` directly to `to` (allowing non-fast-forward moves),
-/// guarded by `queue.lock` and `branch.lock` and checking `expect` first.
+/// Move `refs/aigit/main` directly to `commit` (allowing non-fast-forward moves),
+/// guarded by `queue.lock` and `branch.lock` and checking `base == main` first.
 ///
-/// Reuses `reconcile`'s `record_main_with_why` path so `main_advanced`,
+/// Holding `queue.lock` prevents a running queue step from suffering a torn read
+/// between reading `main_tree` and querying `landings` in `effective_base` (a
+/// rewind wipes `landings`, which would reject a clean candidate with a phantom
+/// conflict). Reuses `reconcile`'s `record_main_with_why` path so `main_advanced`,
 /// `landings_dropped` (both carrying `why`), and conflict refresh match an
 /// external move of `refs/aigit/main`.
-pub fn set_main(store: &Store, to: &str, expect: &str, why: Option<&str>) -> Result<Value> {
-    if to.is_empty() || to.starts_with('-') || to.contains(['\n', '\r', '\0']) {
-        return err("invalid", format!("目标 {to} 不是有效的提交"));
-    }
-    let Some(to_sha) = store.git.rev(to)? else {
-        return err("invalid", format!("目标 {to} 不存在或不是提交"));
-    };
+fn advance_rewind(store: &Store, commit: &str, base: &str, why: Option<&str>) -> Result<Value> {
     let why = why.map(str::trim).filter(|s| !s.is_empty());
 
     // Global lock order: `queue.lock` -> `branch.lock` -> SQLite write;
@@ -230,19 +241,19 @@ pub fn set_main(store: &Store, to: &str, expect: &str, why: Option<&str>) -> Res
         let _queue_lock = store.take_lock("queue.lock")?;
         let _branch_lock = store.take_lock("branch.lock")?;
         let (main, pre_news) = store.record_main()?;
-        let expect_matches = expect == main
-            || (!expect.is_empty()
-                && !expect.starts_with('-')
-                && !expect.contains(['\n', '\r', '\0'])
-                && store.git.rev(expect)?.as_deref() == Some(main.as_str()));
-        if !expect_matches {
-            let text = format!("主干已经不在 {}，在 {}", short(expect), short(&main));
-            return Err(Error::new("stale", text).with(json!({"main": main, "expect": expect})));
+        let base_matches = base == main
+            || (!base.is_empty()
+                && !base.starts_with('-')
+                && !base.contains(['\n', '\r', '\0'])
+                && store.git.rev(base)?.as_deref() == Some(main.as_str()));
+        if !base_matches {
+            let text = format!("主干已经不在 {}，在 {}", short(base), short(&main));
+            return Err(Error::new("stale", text).with(json!({"main": main, "base": base})));
         }
-        if to_sha == main {
+        if commit == main {
             (main.clone(), main, vec![], pre_news)
         } else {
-            match store.git.update_ref(MAIN, &to_sha, Some(&main), None)? {
+            match store.git.update_ref(MAIN, commit, Some(&main), None)? {
                 RefUpdate::Moved | RefUpdate::AlreadyThere => {
                     let (now_main, post_news, dropped) = store.record_main_with_why(why)?;
                     (now_main, main, dropped, pre_news || post_news)
@@ -250,10 +261,8 @@ pub fn set_main(store: &Store, to: &str, expect: &str, why: Option<&str>) -> Res
                 RefUpdate::Raced { now } => {
                     let cur = now.or_else(|| store.git.ref_commit(MAIN).ok().flatten());
                     let shown = cur.as_deref().map(short).unwrap_or("?");
-                    let text = format!("主干已经不在 {}，在 {shown}", short(expect));
-                    return Err(
-                        Error::new("stale", text).with(json!({"main": cur, "expect": expect}))
-                    );
+                    let text = format!("主干已经不在 {}，在 {shown}", short(base));
+                    return Err(Error::new("stale", text).with(json!({"main": cur, "base": base})));
                 }
                 RefUpdate::LockBusy { detail } => {
                     let text = format!("更新引用 {MAIN} 失败：{detail}");
@@ -268,5 +277,11 @@ pub fn set_main(store: &Store, to: &str, expect: &str, why: Option<&str>) -> Res
     }
     store.prune_deferred_dropped(&main_now)?;
     store.durable_to(crate::events::last_event(store)?)?;
-    Ok(json!({"main": main_now, "from": from, "dropped": dropped}))
+    Ok(json!({
+        "main": main_now,
+        "from": from,
+        "advanced": main_now != from,
+        "merged": false,
+        "dropped": dropped,
+    }))
 }

@@ -161,6 +161,7 @@ fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> R
     if let Some(newer) = newer_than(&store.db, &e.change, Some(e.id), v.latest.seq)? {
         return finish(store, e, "canceled", "replaced", newer);
     }
+    crate::store::test_pause("before_merge_onto");
     let merged = merges::merge_onto(store, &v.latest, on.tree)?;
     // Named as the candidate is made: what this landing changes on main
     // as it is now, not what the version holds since its first base.
