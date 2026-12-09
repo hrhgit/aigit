@@ -1,6 +1,6 @@
 //! Single entry point (`advance`) for every move of the mirrored `aigit.main` branch.
 use super::state::{Note, finish_seen, set_note};
-use crate::githook::journal::{self, PendingMove};
+use crate::mainhook::journal::{self, PendingMove};
 use crate::workdir::WorkDir;
 use crate::workdir::apply::IndexReset;
 use crate::workdir::worktree::{self, Location};

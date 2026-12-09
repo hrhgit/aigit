@@ -58,7 +58,7 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
     let base = ask.base.map(found).transpose()?;
     let landings_from = ask.landings_from.map(found).transpose()?;
     for _ in 0..TRIES {
-        let main = store.reconcile()?;
+        let main = store.reconcile_for_write()?;
         if let Some(base) = &base
             && !store.git.is_ancestor(base, &main)?
         {
@@ -102,7 +102,7 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
             .update_ref(MAIN, &new, Some(&main), None)?
             .require_moved(MAIN)?
         {
-            let now = store.reconcile()?;
+            let now = store.reconcile_for_write()?;
             return answer(store, &now, &main, new != commit);
         }
     }

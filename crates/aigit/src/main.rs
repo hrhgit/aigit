@@ -2,7 +2,7 @@
 //! kernel's request interface and the work-directory side.
 mod cli;
 mod compat;
-mod githook;
+mod mainhook;
 mod mirror;
 mod notes;
 mod plugin;
@@ -134,7 +134,7 @@ fn finish_after_command(opened: OnceCell<Store>, queue_run: bool, handing: bool,
         }
         // Main was found put back from landings, and nobody was told.
         for said in store.take_dropped() {
-            if let Some(text) = githook::dropped_text(&store, &said) {
+            if let Some(text) = mainhook::dropped_text(&store, &said) {
                 eprintln!("{text}");
             }
         }
@@ -178,7 +178,7 @@ fn say(text: &str) {
 
 fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
     if let Cmd::MainHook { moved } = cli.cmd {
-        return out(githook::dispatch(cli.dir.as_deref(), moved), "");
+        return out(mainhook::dispatch(cli.dir.as_deref(), moved), "");
     }
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and

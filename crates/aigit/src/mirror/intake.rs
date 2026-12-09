@@ -5,7 +5,7 @@ use super::branch::branch_lock;
 use super::state::{
     Note, branch_at, branch_ref, forget_note, note_for, remember, seen_key, set_note,
 };
-use crate::githook::journal;
+use crate::mainhook::journal;
 use aigit_core::advance as core_advance;
 use aigit_core::error::Result;
 use aigit_core::events::last_event;
@@ -171,7 +171,7 @@ pub(super) fn take_in(store: &Store, wait: bool) -> Result<Option<Looked>> {
     let looked = match step {
         IntakeStep::Done(looked) => looked,
         IntakeStep::Rewrote => {
-            store.reconcile()?;
+            store.reconcile_for_write()?;
             store.durable_to(last_event(store)?)?;
             Looked { behind: None }
         }

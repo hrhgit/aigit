@@ -3,7 +3,7 @@
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
 use super::{Outcome, WorkDir, ask, items};
-use crate::{compat, githook, mirror, notes, plugin_status};
+use crate::{compat, mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
 use aigit_core::git::trailers;
 use aigit_core::overdue;
@@ -30,7 +30,7 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
         let mut r = report_with(store, &mut wd, Outcome::default(), ReportMode::Status)?;
         let main = r["main"].as_str().map(str::to_string);
         r["mirror"] = mirror::state_at(store, main.as_deref())?;
-        if let Some(hook) = githook::status(store, &wd.root)? {
+        if let Some(hook) = mainhook::status(store, &wd.root)? {
             r["main_hook"] = hook;
         }
         (r, wd.root.clone())

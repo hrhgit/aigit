@@ -2,7 +2,7 @@
 //! directories (`aigit connect`).
 use super::WorkDir;
 use super::worktree::{self, Worktree};
-use crate::{githook, mirror};
+use crate::{mainhook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store};
@@ -29,7 +29,7 @@ pub fn init_command(
     let _ = opened.set(Store::init(&found, dir, main)?);
     let store = opened.get().expect("initialized the center");
     mirror::align(store, false)?;
-    let hook = githook::install(store, dir)?;
+    let hook = mainhook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();
     let branch = &store.main_branch;
     let mut text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
@@ -128,7 +128,7 @@ pub fn connect_command(
         return err("name", text);
     }
     let branch = format!("aigit/{name}");
-    let main = store.reconcile()?;
+    let main = store.reconcile_for_write()?;
     let target = path.to_string_lossy().into_owned();
     let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
     store.git.at(dir).run(&add)?;

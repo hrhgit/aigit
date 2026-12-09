@@ -281,7 +281,7 @@ pub fn publish_only(
         );
     }
     wd.check_resolved()?;
-    let main = store.reconcile()?;
+    let main = store.reconcile_for_write()?;
     let base = wd.base_against(store, &main)?;
     let head = wd.head()?;
     let snap = if paths.is_empty() {

@@ -33,7 +33,7 @@ Aigit-Version: <版本的提交号>
 
 撤回一次落地也是主干上新加的一个提交，末尾写的是 `Aigit-Revert: <那次落地的提交>`，见 `merge.md` 的“撤回一次落地”。
 
-**落地记录只认主干的第一父提交这条线。** 从主干现在的提交起，沿每个提交的第一个父提交往回走，路上的 aigit 落地提交才算落地，先后就是它们在这条线上的先后。别人用 git 合并进主干的分支里就算有 aigit 落地提交（在第二个父提交那一侧），也不算。**只有中心里有的版本才算落地。** 这条线上的提交写着某个改动某个版本，而这个中心里确实有这个改动的这一版，它才是落地；手写的、从别处抄来的说明行说的版本不在中心里，这个提交算外来提交（`main_advanced` 的 `external`），不说 `landed`，不碰队列。版本可能比它的落地后到（多机同步先跟上服务器的主干、后拿版本）：这样的提交先记成“说是落地”（库里的 `claims`），那一版记进中心时，它就成了落地、这时说 `landed`；主干重读时它和落地记录一起重算（`crates/aigit-core/src/landing.rs`）。所以“已落地”只由推进主干的那个中心产生，在别处手写说明行骗不到。
+**落地记录只认主干的第一父提交这条线。** 从主干现在的提交起，沿每个提交的第一个父提交往回走，路上的 aigit 落地提交才算落地，先后就是它们在这条线上的先后。别人用 git 合并进主干的分支里就算有 aigit 落地提交（在第二个父提交那一侧），也不算。**只有中心里有的版本才算落地。** 这条线上的提交写着某个改动某个版本，而这个中心里确实有这个改动的这一版，它才是落地；手写的、从别处抄来的说明行说的版本不在中心里，这个提交算外来提交（`main_advanced` 的 `external`），不说 `landed`，不碰队列。版本可能比它的落地后到（多机同步先跟上服务器的主干、后拿版本）：这样的提交先记成“说是落地”（库里的 `claims`），那一版记进中心时，它就成了落地、这时说 `landed`；若在那一版到来之前主干上已经出现撤回该提交的记录，核对主干时会同时消掉 `claims` 并记入 `reverted`，版本后到时不再补成落地也不发 `landed`；主干重读时它和落地记录一起重算（`crates/aigit-core/src/landing.rs`）。所以“已落地”只由推进主干的那个中心产生，在别处手写说明行骗不到。
 
 算落地的提交，不管是谁放上去的，这个版本在队列里还没落地的请求（排着、正在问、在等插件放行）都记成已落地，不再落一次。同一次读到的提交里又有撤回这次落地的，不这样记：内容已经不在主干里，排着的请求照常落。
 
@@ -47,6 +47,6 @@ Aigit-Version: <版本的提交号>
 
 库用 SQLite 的日志方式（WAL）打开。每条命令是一个单独的进程，最后一个关库的进程不把日志并进库、不删日志（并一次、下一个再建日志要等磁盘五次）；日志攒到 64 页时由写的那个进程并进去。日志留短：每个进程第一次打开时要把它整个读一遍。库的表结构记一个号（`PRAGMA user_version`，由建表语句和 `store/compat.rs` 里的迁移步骤一起算出来），号对得上就不再执行建表和迁移；换了程序版本、建表语句或迁移步骤变了，第一次打开时补上新表和新列。
 
-**配置**用 git 的配置，全部有默认值，一项不写也能用：`aigit.main`（`main` 分支是哪一个）、`aigit.follow`（落地之后带不带动 `main` 分支以及自动把主干并进闲着的工作目录，默认带）、`aigit.mainHook`（`main` 分支上的 `post-commit`/`reference-transaction` 钩子是否生效，默认开，见 `main-branch.md`）、`aigit.name`、`aigit.email`（版本的作者名和邮箱，默认取 git 的 `user.name`/`user.email` 或登录名）、`aigit.machineName`（这台机器给人看的名字，默认主机名，见 `names.md`）、`aigit.hookTimeout`、`aigit.reaskAfter`（hook 答还要等之后过多少秒内核自己重问，默认 600，0 不重问）、`aigit.queueAlarm`（请求排上队过多少秒报警，默认 1800，0 不报，见 `merge.md` 第 4 节）、`aigit.preLand` 和 `aigit.onEvent`（登记的插件，各自可以写多行）、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.pluginStatusTimeout`（`aigit status` 查单个插件状态的时限，默认 2 秒）。
+**配置**用 git 的配置，全部有默认值，一项不写也能用：`aigit.main`（`main` 分支是哪一个）、`aigit.follow`（落地之后带不带动 `main` 分支以及自动把主干并进闲着的工作目录，默认带）、`aigit.mainHook`（主检出钩子 `post-commit`/`reference-transaction` 是否生效，默认开，见 `main-branch.md`）、`aigit.mainHookChained`（`aigit init` 写入，记录哪些主检出钩子串联了原有钩子，供内核决定写 `refs/aigit/*` 时是否跳过钩子）、`aigit.name`、`aigit.email`（版本的作者名和邮箱，默认取 git 的 `user.name`/`user.email` 或登录名）、`aigit.machineName`（这台机器给人看的名字，默认主机名，见 `names.md`）、`aigit.hookTimeout`、`aigit.reaskAfter`（hook 答还要等之后过多少秒内核自己重问，默认 600，0 不重问）、`aigit.queueAlarm`（请求排上队过多少秒报警，默认 1800，0 不报，见 `merge.md` 第 4 节）、`aigit.preLand` 和 `aigit.onEvent`（登记的插件，各自可以写多行）、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.pluginStatusTimeout`（`aigit status` 查单个插件状态的时限，默认 2 秒）。
 
 **hook** 是数据目录里的程序：`.git/aigit/hooks/pre-land`（落地前问它）和 `.git/aigit/hooks/on-event`（有事件时告诉它）。它们不在工作目录里，改动碰不到。**插件**是 PATH 上叫 `aigit-<名字>` 的程序，在配置里登记，见 `plugins.md`。

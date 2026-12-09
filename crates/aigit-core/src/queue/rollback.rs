@@ -49,7 +49,7 @@ pub(crate) fn prepare_enqueue(
     to: &str,
     ask: RollbackAsk,
 ) -> Result<PreparedRollback> {
-    let main = store.reconcile()?;
+    let main = store.reconcile_for_write()?;
     if let Some(upto) = ask.upto
         && store.git.rev(upto)?.as_deref() != Some(main.as_str())
     {
@@ -151,9 +151,7 @@ pub(crate) fn make(
         if trailers(&c.message, trailer_keys::VERSION).is_empty() {
             continue;
         }
-        let live = "SELECT 1 FROM landings WHERE main_commit=?1
-                    AND main_commit NOT IN (SELECT landing FROM reverted)";
-        if crate::store::one::<i64>(&store.db, live, [&c.id])?.is_some() {
+        if store.is_live_landing(&c.id)? {
             landings.push(c.id);
         }
     }

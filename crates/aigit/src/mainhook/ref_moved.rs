@@ -20,8 +20,12 @@ pub(super) const HOOK_NAME: &str = "reference-transaction";
 pub(super) const ORIG_NAME: &str = "reference-transaction.aigit-orig";
 pub(super) const MARKER: &str = "# aigit-moved-hook";
 
-/// Where the meta table notes the main a person was told about by the hook.
+/// Meta key storing the `seq` of the last `landings_dropped` event already
+/// announced to the user (so resetting back to the same commit later warns again).
 const TOLD: &str = "told_dropped";
+/// Meta key recording `"<from> <main>"` announced live by the hook before the
+/// next command moves `refs/aigit/main` and emits `landings_dropped`.
+const TOLD_HOOK: &str = "told_dropped_hook";
 
 /// The hook. The one that was there before keeps getting every call, with
 /// what git said on standard input, and its answer is git's answer. Ours
@@ -43,9 +47,8 @@ pub(super) fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
             ]);
         }
         // Nothing else to hand it to: most calls end before reading, and
-        // refs other than branches are made without asking it.
+        // `aigit.mainHookChained` tells core it can skip this hook for `refs/aigit/*`.
         None => lines.extend([
-            git::BRANCHES_ONLY.to_string(),
             "[ \"$1\" = committed ] || exit 0".to_string(),
             format!("[ -n \"${{{}:-}}\" ] && exit 0", git::NESTED),
             "input=$(cat)".to_string(),
@@ -72,7 +75,10 @@ pub(super) fn run(dir: &Path) -> Value {
             json!({"action": "skip", "reason": e.code})
         }
         Err(e) => {
-            eprintln!("aigit: 没能看分支移动之后有没有落地被丢下：{}", e.message);
+            eprintln!(
+                "aigit: 主检出钩子（reference-transaction）没能看分支移动之后有没有落地被丢下：{}",
+                e.message
+            );
             json!({"action": "error", "error": e.message})
         }
     }
@@ -99,6 +105,9 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     let Some(main) = store.git.ref_commit(MAIN)? else {
         return Ok(json!({"action": "skip", "reason": "no_main"}));
     };
+    if new == main {
+        let _ = store.delete_metas(&[TOLD_HOOK]);
+    }
     // Main follows the branch back only when the branch had all of main
     // (`mirror/align.rs`); and only a move that leaves something behind drops anything.
     if !store.git.is_ancestor(&main, &old)? || store.git.is_ancestor(&old, &new)? {
@@ -108,48 +117,18 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     if lost.is_empty() {
         return Ok(json!({"action": "skip", "reason": "nothing_dropped"}));
     }
-    let carriers = carrier_dirs(&store, &lost)?;
+    let carriers = dropped::carrier_count(&store, &lost, &new)?;
     eprintln!("{}", words(lost.len(), &files, carriers, &old, &new));
-    store.set_meta(TOLD, &new)?;
+    store.set_meta(TOLD_HOOK, &format!("{main} {new}"))?;
     Ok(json!({"action": "told", "landings": lost, "carriers": carriers}))
-}
-
-/// Count worktrees carrying any landing in `lost` (in `HEAD` or an in-progress
-/// `merging.main`), used by both the `reference-transaction` hook and the
-/// fallback message (`dropped_text`) so both report the same carrier count.
-fn carrier_dirs(store: &Store, lost: &[String]) -> Result<usize> {
-    if lost.is_empty() {
-        return Ok(0);
-    }
-    let mut carriers = 0;
-    for wt in crate::workdir::worktree::list(store)? {
-        let mut heads = vec![];
-        if let Ok((head, _)) = store.git.head_position(&wt.gitdir) {
-            heads.push(head);
-        }
-        if let Some(merging) =
-            crate::workdir::WorkDir::glance_gitdir(&wt.gitdir).and_then(|s| s.merging)
-        {
-            heads.push(merging.main);
-        }
-        let has = |l: &String| {
-            heads
-                .iter()
-                .any(|h| store.git.is_ancestor(l, h).unwrap_or(false))
-        };
-        if lost.iter().any(has) {
-            carriers += 1;
-        }
-    }
-    Ok(carriers)
 }
 
 fn short(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
 
-/// What the one who put main back is told. `carriers`: how many other
-/// directories are known to have taken the landings in, if that is known.
+/// What the one who put main back is told. `carriers`: how many open changes
+/// have taken the dropped landings in (kernel definition).
 fn words(n: usize, files: &[String], carriers: usize, old: &str, new: &str) -> String {
     let mut shown: Vec<&str> = files.iter().take(12).map(String::as_str).collect();
     if files.len() > 12 {
@@ -166,25 +145,27 @@ fn words(n: usize, files: &[String], carriers: usize, old: &str, new: &str) -> S
 }
 
 /// Said on standard error by a command that found main put back with
-/// landings dropped, when the hook has not told anyone of that main.
+/// landings dropped, when this `landings_dropped` event has not been told yet.
 pub fn dropped_text(store: &Store, said: &Value) -> Option<String> {
+    let seq = said["seq"].as_i64()?;
+    let seq_str = seq.to_string();
     let main = said["main"].as_str()?;
-    if store.meta(TOLD).ok().flatten().as_deref() == Some(main) {
+    let old = said["from"].as_str().unwrap_or("");
+    if store.meta(TOLD).ok().flatten().as_deref() == Some(seq_str.as_str()) {
+        return None;
+    }
+    let hook_key = format!("{old} {main}");
+    let hook_told = store.meta(TOLD_HOOK).ok().flatten().as_deref() == Some(hook_key.as_str());
+    let _ = store.set_meta(TOLD, &seq_str);
+    let _ = store.delete_metas(&[TOLD_HOOK]);
+    if hook_told {
         return None;
     }
     let landings = said["landings"].as_array()?;
-    let lost_ids: Vec<String> = landings
-        .iter()
-        .filter_map(|l| l["landing"].as_str().map(str::to_string))
-        .collect();
     let paths = landings
         .iter()
         .flat_map(|l| crate::workdir::strings(&l["paths"]));
     let files: Vec<String> = paths.collect::<BTreeSet<_>>().into_iter().collect();
-    let open_carriers = said["carriers"].as_array().map_or(0, Vec::len);
-    let carriers = carrier_dirs(store, &lost_ids)
-        .unwrap_or(open_carriers)
-        .max(open_carriers);
-    let old = said["from"].as_str().unwrap_or("");
+    let carriers = said["carriers"].as_array().map_or(0, Vec::len);
     Some(words(landings.len(), &files, carriers, old, main))
 }

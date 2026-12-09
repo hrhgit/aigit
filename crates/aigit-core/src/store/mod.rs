@@ -2,7 +2,7 @@
 //!
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
-mod compat;
+pub(crate) mod compat;
 mod db;
 mod origins;
 mod reconcile;
@@ -129,7 +129,7 @@ impl Store {
         ensure_schema(&db, true)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
-        store.reconcile()?; // main starts here, where the branch is
+        store.reconcile_for_write()?; // main starts here, where the branch is
         Ok(store)
     }
 

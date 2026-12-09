@@ -113,12 +113,12 @@ fn the_one_who_puts_main_back_is_told_when_landings_are_dropped() {
     let repo = lab.repo();
     let said = lab.git_said(&repo, &["reset", "--hard", &before]);
     assert!(said.contains("丢下了 1 次落地（f.txt）"), "{said}");
-    assert!(said.contains("有 2 个别的目录已经并过这些内容"), "{said}");
+    assert!(said.contains("有 1 个别的目录已经并过这些内容"), "{said}");
     assert!(
         said.contains(&format!("aigit revert --to {}", &before[..12])),
         "{said}"
     );
-    // w1 that landed it and w2 that took it in.
+    // Only w2's change is open (kernel carrier definition; closed w1 is not counted).
     // Told there: the command that takes main back does not say it again.
     let r = lab.run(&repo, &["ls"], &[], None);
     assert!(!r.err.contains("丢下了"), "{}", r.err);
@@ -165,8 +165,8 @@ fn without_the_hook_the_next_command_tells() {
     let r = lab.run(&repo, &["ls"], &[], None);
     assert!(r.err.contains("丢下了 1 次落地（f.txt）"), "{}", r.err);
     assert!(
-        r.err.contains("有 2 个别的目录已经并过这些内容"),
-        "fallback carrier count must match hook: {}",
+        r.err.contains("有 1 个别的目录已经并过这些内容"),
+        "fallback carrier count must match hook and event: {}",
         r.err
     );
     assert!(r.err.contains("aigit revert --to"), "{}", r.err);
@@ -229,16 +229,16 @@ fn init_writes_an_older_hook_of_ours_again() {
     lab.git(&repo, &["add", "-A"]);
     lab.git(&repo, &["commit", "-q", "-m", "init"]);
     lab.ok(&repo, &["init"]);
-    // What an aigit from before the line about branches wrote.
+    // What an older aigit wrote (with legacy BRANCHES_ONLY comment and no config).
     let hook = repo.join(".git/hooks/reference-transaction");
     let now = std::fs::read_to_string(&hook).unwrap();
-    let old: String = now
-        .lines()
-        .filter(|line| !line.contains("only refs/heads/"))
-        .map(|line| format!("{line}\n"))
-        .collect();
+    let old = format!("{now}# aigit: only refs/heads/ moves are looked at\n");
     assert_ne!(old, now);
     std::fs::write(&hook, &old).unwrap();
+    lab.git(
+        &repo,
+        &["config", "--local", "--unset", "aigit.mainHookChained"],
+    );
     let r = lab.ok(&repo, &["init"]);
     assert_eq!(r["main_hook"]["moved"], "upgraded", "{r}");
     assert_eq!(r["main_hook"]["state"], "existing", "{r}");
@@ -579,12 +579,20 @@ fn deferred_dropped_cleanup_runs_on_next_uncontended_reconcile() {
         "contended held-lock path must defer dropped::resolved"
     );
 
-    // Next non-contended reconcile (without advancing main) prunes the resolved row.
-    let next = lab.run(&repo, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&req));
-    assert_eq!(next.code, 0, "{} {}", next.out, next.err);
+    // Read-only `op: main` leaves deferred `dropped` untouched; the next write path prunes it.
+    let next_ro = lab.run(&repo, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&req));
+    assert_eq!(next_ro.code, 0, "{} {}", next_ro.out, next_ro.err);
+    assert_eq!(
+        count_dropped(),
+        1,
+        "read-only op: main must not prune deferred dropped row"
+    );
+    let adv = serde_json::json!({"op": "advance", "commit": restored}).to_string();
+    let next_w = lab.run(&repo, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&adv));
+    assert_eq!(next_w.code, 0, "{} {}", next_w.out, next_w.err);
     assert_eq!(
         count_dropped(),
         0,
-        "next uncontended reconcile must prune deferred dropped row"
+        "next uncontended write-path reconcile must prune deferred dropped row"
     );
 }

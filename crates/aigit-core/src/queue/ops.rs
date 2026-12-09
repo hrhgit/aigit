@@ -167,7 +167,7 @@ pub(crate) fn prepare_revert(
     who: Option<Who>,
     request_id: Option<&str>,
 ) -> Result<PreparedRevert> {
-    store.reconcile()?;
+    store.reconcile_for_write()?;
     let initiator = match who {
         Some(w) => w,
         None => names::local_who(store, &store.git)?,

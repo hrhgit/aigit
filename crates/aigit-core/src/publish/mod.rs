@@ -107,7 +107,7 @@ pub(crate) fn prepare_publish(
     head: Option<&str>,
 ) -> Result<PreparedPublish> {
     check_id(change)?;
-    let main = store.reconcile()?;
+    let main = store.reconcile_for_write()?;
     let info = store.git.commit_info(commit)?;
     let commit = info.sha.clone();
     if info.parents.len() != 1 {
@@ -305,7 +305,7 @@ pub(crate) fn after_replay(store: &Store, op: &str, req: &Value, cached: Value) 
     let Some(change) = req.get("change").and_then(Value::as_str) else {
         return Ok(cached);
     };
-    store.reconcile()?;
+    store.reconcile_for_write()?;
     let owed = "SELECT 1 FROM stale WHERE change_id=?1 LIMIT 1";
     if one::<i64>(&store.db, owed, [change])?.is_some()
         && let Err(error) = conflict::refresh(store, Some(change))

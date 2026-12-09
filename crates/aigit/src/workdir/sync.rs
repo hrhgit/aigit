@@ -23,7 +23,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
     let mut out = Outcome::default();
     let empty = Describe::default();
     let mut describe = describe;
-    let mut main = store.reconcile()?;
+    let mut main = store.reconcile_for_write()?;
     // The files are read once. After that, what they contain changes only
     // by what this command itself puts into them, and that it knows.
     let mut tree = wd.snapshot(store)?;
@@ -151,7 +151,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     }
     wd.settle_follow(store, Who::User)?;
     wd.ensure_worktree()?;
-    let main = store.reconcile()?;
+    let main = store.reconcile_for_write()?;
     let tree = wd.snapshot(store)?;
     let main_tree = store.git.tree_of(&main)?;
     let (head, branch) = wd.position()?;

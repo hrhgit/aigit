@@ -102,7 +102,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             publish_head(req)?,
         )?))),
         "close" => {
-            store.reconcile()?;
+            store.reconcile_for_write()?;
             let change = a.need("change")?;
             // Its requests are canceled the one way requests are: the plugin
             // that holds one is asked first (`queue/cancel.rs`). One that
@@ -117,7 +117,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             let version = a.need("version")?.to_string();
             let message = a.text("message").unwrap_or("").to_string();
             let files = files(req)?;
-            store.reconcile()?;
+            store.reconcile_for_write()?;
             if let Some(id) = queue::replace_target(&store.db, &change, &version)? {
                 queue::ask_holders_for_replace(store, id)?;
             }

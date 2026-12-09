@@ -1,5 +1,6 @@
-//! Git hooks installed by `aigit init` (`post-commit` and `reference-transaction`)
-//! plus their shared shell/config helpers and crash-recovery journal.
+//! Main-checkout hooks (`主检出钩子`) installed by `aigit init`
+//! (`post-commit` and `reference-transaction`), plus their shared shell/config
+//! helpers and crash-recovery journal.
 mod install;
 pub(crate) mod journal;
 mod post_commit;
@@ -83,7 +84,12 @@ pub fn dispatch(dir: Option<&Path>, moved: bool) -> Value {
         Ok(dir) if moved => ref_moved::run(&dir),
         Ok(dir) => post_commit::run(&dir),
         Err(e) => {
-            eprintln!("aigit: 提交后钩子没能确定当前目录：{e}");
+            let which = if moved {
+                "主检出钩子（reference-transaction）"
+            } else {
+                "主检出钩子（post-commit）"
+            };
+            eprintln!("aigit: {which}没能确定当前目录：{e}");
             json!({"action": "error", "error": e.to_string()})
         }
     }

@@ -90,8 +90,11 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         // keeps them owed meanwhile).
         let now = store.meta("last_main")?;
         owed |= now != before;
-        if let Some(main) = now.filter(|_| owed) {
-            store.recorded(main)?;
+        if let Some(main) = now {
+            if owed {
+                store.recorded(main.clone())?;
+            }
+            store.prune_deferred_dropped(&main)?;
         }
         after(store);
         // Someone may have enqueued meanwhile and found the lock taken, or

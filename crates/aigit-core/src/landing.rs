@@ -120,6 +120,11 @@ pub(crate) fn settle(db: &Connection, change: &str, version: &str) -> Result<()>
         return Ok(());
     };
     db.execute("DELETE FROM claims WHERE main_commit=?1", [&commit])?;
+    // A claim already taken back while waiting for its version must never
+    // become a landing or emit `landed`.
+    if one::<i64>(db, "SELECT 1 FROM reverted WHERE landing=?1", [&commit])?.is_some() {
+        return Ok(());
+    }
     let who = Who {
         name,
         email,

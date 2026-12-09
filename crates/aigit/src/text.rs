@@ -405,7 +405,9 @@ pub(crate) fn work_text(r: &Value) -> String {
     }
     lines.extend(carried_line(&r["carried"]));
     if let Some(why) = r["main_hook"]["why"].as_str() {
-        lines.push(format!("未安装 post-commit 钩子：{why}。"));
+        lines.push(format!(
+            "未安装主检出钩子（post-commit 与 reference-transaction）：{why}。"
+        ));
     }
     lines.extend(main_note_lines(&r["main_note"]));
     lines.extend(items(&st["conflicts"]).map(conflict_line));

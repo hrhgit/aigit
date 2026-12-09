@@ -285,3 +285,66 @@ fn config_bool_and_usual_histories_follow_unified_git_bool_rules() {
         );
     }
 }
+
+// W11.6: 核心依据 git 配置 aigit.mainHookChained 决定写 refs/aigit/* 时是否跳过钩子，
+// 不再扫描钩子脚本里的 BRANCHES_ONLY 注释；旧安装缺配置时走集中兼容兜底。
+#[test]
+fn main_hook_chained_config_controls_ref_hook_bypass() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let repo = Repo::new("w11-hook-cfg");
+    let one = repo.commit("one");
+    let hook = repo.dir().join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+
+    // Config explicitly says reference-transaction is NOT chained -> gix bypasses hook without
+    // scanning hook body (even though hook has no BRANCHES_ONLY comment).
+    repo.git(&["config", "aigit.mainHookChained", "none"]);
+    let lib = repo.open(How::Library);
+    let before = lib.started();
+    lib.update_ref("refs/aigit/t/c1", &one, None, None).unwrap();
+    assert_eq!(
+        lib.started(),
+        before,
+        "aigit.mainHookChained=none must bypass hook without reading script body"
+    );
+
+    // Config says only post-commit is chained -> reference-transaction still bypassed.
+    repo.git(&["config", "aigit.mainHookChained", "post-commit"]);
+    lib.rest();
+    let before = lib.started();
+    lib.update_ref("refs/aigit/t/c2", &one, None, None).unwrap();
+    assert_eq!(lib.started(), before);
+
+    // Config says reference-transaction IS chained -> must invoke git.
+    repo.git(&[
+        "config",
+        "aigit.mainHookChained",
+        "post-commit,reference-transaction",
+    ]);
+    lib.rest();
+    let before = lib.started();
+    lib.update_ref("refs/aigit/t/c3", &one, None, None).unwrap();
+    assert!(
+        lib.started() > before,
+        "chained reference-transaction must invoke git"
+    );
+
+    // Legacy fallback: unset config + BRANCHES_ONLY comment still bypasses hook.
+    repo.git(&["config", "--unset", "aigit.mainHookChained"]);
+    fs::write(
+        &hook,
+        "#!/bin/sh\n# aigit: only refs/heads/ moves are looked at\nexit 0\n",
+    )
+    .unwrap();
+    lib.rest();
+    let before = lib.started();
+    lib.update_ref("refs/aigit/t/c4", &one, None, None).unwrap();
+    assert_eq!(
+        lib.started(),
+        before,
+        "legacy BRANCHES_ONLY fallback must keep working before init backfill"
+    );
+}

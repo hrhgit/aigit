@@ -57,7 +57,7 @@ fn taken_back(
 ) -> Result<bool> {
     let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
-        return Ok(false);
+        return taken_back_claim(db, commit, landing);
     };
     let made = landed_candidate(db, commit)?;
     let mut entry = made.last().copied();
@@ -95,6 +95,33 @@ fn taken_back(
         "reopened": reopened, "who": who.map(|w| w.to_json()),
     });
     event(db, "reverted", Some(&change), data)?;
+    Ok(true)
+}
+
+/// A revert commit on main takes back a landing still held only in `claims`
+/// (its version has not arrived yet): record it in `reverted`, drop the claim
+/// so `landing::settle` will never turn it into a landing or emit `landed`,
+/// and settle any matching queue entries.
+fn taken_back_claim(db: &Connection, commit: &str, landing: &str) -> Result<bool> {
+    let claim_sql = "SELECT 1 FROM claims WHERE main_commit=?1";
+    if one::<i64>(db, claim_sql, [landing])?.is_none() {
+        return Ok(false);
+    }
+    landed_candidate(db, commit)?;
+    let added = db.execute(
+        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
+        params![landing, commit, now()],
+    )?;
+    db.execute("DELETE FROM claims WHERE main_commit=?1", [landing])?;
+    if added == 0 {
+        return Ok(false);
+    }
+    let asked = column(
+        db,
+        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
+        [landing],
+    )?;
+    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
     Ok(true)
 }
 
@@ -188,17 +215,25 @@ impl Store {
         if news {
             return self.recorded(main);
         }
-        self.prune_deferred_dropped(&main)?;
         crate::conflict::catch_up(self); // a refresh that was cut short
-        if self.refresh_errors.borrow().is_empty() && self.meta("dropped_check")?.is_none() {
+        if self.refresh_errors.borrow().is_empty() {
             *self.reconciled_main.borrow_mut() = Some(main.clone());
         }
         Ok(main)
     }
 
+    /// Reconcile main for a write path, also completing any deferred `dropped`
+    /// pruning outside SQLite's write lock. Read-only paths call `reconcile()`
+    /// so they never trigger deferred writes.
+    pub fn reconcile_for_write(&self) -> Result<String> {
+        let main = self.reconcile()?;
+        self.prune_deferred_dropped(&main)?;
+        Ok(main)
+    }
+
     /// Finish `dropped::resolved` pruning deferred by the contended write-lock
     /// fallback in `record_main` (#18), running git merges outside any write lock.
-    fn prune_deferred_dropped(&self, main: &str) -> Result<()> {
+    pub(crate) fn prune_deferred_dropped(&self, main: &str) -> Result<()> {
         if self.meta("dropped_check")?.is_none() {
             return Ok(());
         }
@@ -398,7 +433,7 @@ impl Store {
             // The transaction that recorded main already left an all-changes
             // stale note. The refresh only clears it when its results commit.
             self.note_refresh_error(error);
-        } else if self.refresh_errors.borrow().is_empty() && self.meta("dropped_check")?.is_none() {
+        } else if self.refresh_errors.borrow().is_empty() {
             *self.reconciled_main.borrow_mut() = Some(main.clone());
         }
         Ok(main)

@@ -61,8 +61,9 @@ pub(crate) fn find(store: &Store, commits: &[Logged], main: &str) -> Result<Vec<
 }
 
 /// The open changes whose newest version is based on a main that had some
-/// of `lost`: the directories they are worked on in have those in their files.
-pub(crate) fn carriers(store: &Store, lost: &[Lost], main: &str) -> Result<Vec<Value>> {
+/// of `lost`: the single kernel definition of carriers, returning
+/// `(change_id, indices into lost)` for each carrying open change.
+fn open_carriers(store: &Store, lost: &[&str], main: &str) -> Result<Vec<(String, Vec<usize>)>> {
     let mut out = vec![];
     if lost.is_empty() {
         return Ok(out);
@@ -71,20 +72,47 @@ pub(crate) fn carriers(store: &Store, lost: &[Lost], main: &str) -> Result<Vec<V
         if store.git.is_ancestor(&v.base, main).unwrap_or(true) {
             continue; // everything its base has, main has
         }
-        let mut landings = vec![];
-        let mut paths = BTreeSet::new();
-        for l in lost {
-            if store.git.is_ancestor(&l.landing, &v.base).unwrap_or(false) {
-                landings.push(l.landing.clone());
-                paths.extend(l.paths.iter().cloned());
-            }
-        }
-        if !landings.is_empty() {
-            let who = crate::names::change_who(&store.db, &v.change)?.map(|w| w.to_json());
-            out.push(json!({"change": v.change, "who": who, "landings": landings, "paths": paths}));
+        let hits: Vec<usize> = lost
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                store
+                    .git
+                    .is_ancestor(l, &v.base)
+                    .unwrap_or(false)
+                    .then_some(i)
+            })
+            .collect();
+        if !hits.is_empty() {
+            out.push((v.change, hits));
         }
     }
     Ok(out)
+}
+
+/// The open changes whose newest version is based on a main that had some
+/// of `lost`: the directories they are worked on in have those in their files.
+pub(crate) fn carriers(store: &Store, lost: &[Lost], main: &str) -> Result<Vec<Value>> {
+    let ids: Vec<&str> = lost.iter().map(|l| l.landing.as_str()).collect();
+    let mut out = vec![];
+    for (change, hits) in open_carriers(store, &ids, main)? {
+        let mut landings = Vec::with_capacity(hits.len());
+        let mut paths = BTreeSet::new();
+        for i in hits {
+            landings.push(lost[i].landing.clone());
+            paths.extend(lost[i].paths.iter().cloned());
+        }
+        let who = crate::names::change_who(&store.db, &change)?.map(|w| w.to_json());
+        out.push(json!({"change": change, "who": who, "landings": landings, "paths": paths}));
+    }
+    Ok(out)
+}
+
+/// Count of open changes carrying any landing in `lost` relative to `main`,
+/// using the exact same kernel definition as `landings_dropped.carriers`.
+pub fn carrier_count(store: &Store, lost: &[String], main: &str) -> Result<usize> {
+    let ids: Vec<&str> = lost.iter().map(String::as_str).collect();
+    Ok(open_carriers(store, &ids, main)?.len())
 }
 
 /// Inside the write that records main read anew: remember what was lost

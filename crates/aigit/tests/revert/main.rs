@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod dropped;
+mod dropped_w11;
 mod to;
 
 use common::{Lab, MAIN};

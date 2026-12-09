@@ -321,7 +321,10 @@ pub(super) fn run(dir: &Path) -> Value {
             json!({"action": "skip", "reason": e.code})
         }
         Err(e) => {
-            eprintln!("aigit: 提交后钩子没有把提交接到主干后面：{}", e.message);
+            eprintln!(
+                "aigit: 主检出钩子（post-commit）没有把提交接到主干后面：{}",
+                e.message
+            );
             json!({"action": "error", "error": e.message})
         }
     }

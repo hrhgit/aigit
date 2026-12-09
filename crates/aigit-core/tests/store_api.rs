@@ -362,3 +362,80 @@ fn per_center_dir_meta_migration_runs_for_each_center() {
     assert_eq!(store_a.attached_to(&machine_a, "da").unwrap(), vec![c1]);
     assert_eq!(store_b.attached_to(&machine_b, "db").unwrap(), vec![c2]);
 }
+
+// W11.2: 落地还只在 claims 里时就被撤回（advance(L1) -> advance(R1) -> publish(V1)），
+// settle 不能再把 L1 写成落地，也不能发 landed 事件。
+#[test]
+fn reverted_claim_is_not_settled_as_landing_when_version_arrives() {
+    let repo = Repo::new("w11-claim-revert");
+    let _ = repo.commit("base");
+    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+    let m0 = store.reconcile().unwrap();
+    let base_tree = store.git.tree_of(&m0).unwrap();
+
+    let change = "cc11dd22ee33ff440011223344556677";
+    let v1 = store
+        .git
+        .commit_tree(
+            &base_tree,
+            &[&m0],
+            &format!("v1\n\nAigit-Change: {change}\n"),
+            &store.git.ident(),
+            1_700_000_100,
+        )
+        .unwrap();
+    let l1 = store
+        .git
+        .commit_tree(
+            &base_tree,
+            &[&m0],
+            &format!("land v1\n\nAigit-Change: {change}\nAigit-Version: {v1}\n"),
+            &store.git.ident(),
+            1_700_000_101,
+        )
+        .unwrap();
+    let r1 = store
+        .git
+        .commit_tree(
+            &base_tree,
+            &[&l1],
+            &format!("revert l1\n\nAigit-Revert: {l1}\n"),
+            &store.git.ident(),
+            1_700_000_102,
+        )
+        .unwrap();
+
+    request::handle(
+        &store,
+        &json!({"op": "advance", "commit": l1, "landings": true}),
+    )
+    .unwrap();
+    request::handle(
+        &store,
+        &json!({"op": "advance", "commit": r1, "landings": true}),
+    )
+    .unwrap();
+    request::handle(
+        &store,
+        &json!({"op": "publish", "change": change, "commit": v1}),
+    )
+    .unwrap();
+
+    let shown = request::handle(&store, &json!({"op": "show", "id": change})).unwrap();
+    assert_eq!(
+        shown["landed"],
+        json!([]),
+        "reverted claim must not be recorded in landings: {shown}"
+    );
+    let evs = request::handle(&store, &json!({"op": "events", "change": change})).unwrap();
+    let landed_evs: Vec<_> = evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "landed")
+        .collect();
+    assert!(
+        landed_evs.is_empty(),
+        "reverted claim must not emit landed event: {evs}"
+    );
+}

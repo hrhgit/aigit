@@ -1,7 +1,7 @@
 //! In-process commit object writes and unconditional `refs/aigit/` ref creation (`gix`).
 use super::Inside;
-use crate::git::{BRANCHES_ONLY, Ident};
-use gix::bstr::{BString, ByteSlice};
+use crate::git::Ident;
+use gix::bstr::BString;
 use gix::objs::Kind;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
 use gix::refs::{FullName, Target};
@@ -20,22 +20,27 @@ impl Inside {
 
     /// Whether git would run nothing of the repository's own when a ref
     /// moves. It runs the `reference-transaction` hook; the library does not.
-    /// A hook that says it only looks at branches (`git::BRANCHES_ONLY`)
-    /// does nothing for a ref of ours: as good as none.
+    /// Reads `aigit.mainHookChained` directly without scanning hook script
+    /// bodies; older installs without that key fall back to
+    /// `store::compat::legacy_ref_hook_skippable`.
     fn no_hook(&self) -> bool {
-        let hooks = self.repo.common_dir().join("hooks");
-        let none = |name: &str| match std::fs::read(hooks.join(name)) {
-            Ok(bytes) => bytes
-                .lines()
-                .any(|line| line.trim_end() == BRANCHES_ONLY.as_bytes()),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
         // Hooks kept somewhere else are not looked for: git moves the refs.
-        self.config("core.hooksPath")
+        if !self
+            .config("core.hooksPath")
             .is_some_and(|set| set.is_empty())
-            && crate::platform::git_hook_names("reference-transaction")
-                .iter()
-                .all(|name| none(name))
+        {
+            return false;
+        }
+        let Some(chained) = self.config(crate::git::MAIN_HOOK_CHAINED) else {
+            return false;
+        };
+        if let Some(last) = chained.last() {
+            return !crate::git::hook_is_chained(last, "reference-transaction");
+        }
+        let hooks = self.repo.common_dir().join("hooks");
+        crate::platform::git_hook_names("reference-transaction")
+            .iter()
+            .all(|name| crate::store::compat::legacy_ref_hook_skippable(&hooks.join(name)))
     }
 
     /// A commit object, written as `git commit-tree` writes it.

@@ -13,6 +13,9 @@
 //!    Delete when the CLI JSON output version is next raised.
 //! 3. Legacy `aigit-work.json` fields (`title`, `labels`): `workdir::State` uses
 //!    `#[serde(default)]` and ignores them on read without persisting them back.
+//! 4. `legacy_hook_chained`: detects pre-`aigit.mainHookChained` chained main
+//!    hooks by scanning the installed script body for `orig="$hook_dir/"`.
+//!    Delete when `FORMAT` (`crates/aigit-core/src/store/schema.rs`) is next raised.
 use crate::workdir::worktree::derive_root_string;
 use aigit_core::error::Result;
 use aigit_core::store::{LegacyOrigin, Store};
@@ -69,4 +72,15 @@ fn parse_legacy_note(note: &str) -> (String, Option<String>) {
 /// Delete `"parked"` when the CLI JSON output format is next given a new version.
 pub(crate) fn add_legacy_report_fields(map: &mut Map<String, Value>) {
     map.insert("parked".into(), json!(false));
+}
+
+/// Transitional fallback for repositories initialized before
+/// `aigit.mainHookChained` existed: detect whether an existing aigit hook
+/// script chains a pre-existing user hook (`find_orig`).
+///
+/// Deletion condition: remove when `FORMAT` (`crates/aigit-core/src/store/schema.rs`)
+/// is next raised and pre-`aigit.mainHookChained` installs are no longer migrated.
+pub(crate) fn legacy_hook_chained(bytes: &[u8]) -> bool {
+    const MARKER: &[u8] = b"orig=\"$hook_dir/\"";
+    bytes.windows(MARKER.len()).any(|window| window == MARKER)
 }

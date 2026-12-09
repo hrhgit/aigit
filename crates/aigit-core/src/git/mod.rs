@@ -30,11 +30,19 @@ use std::sync::{Arc, Mutex};
 /// move. It refuses instead (`main.rs`).
 pub const NESTED: &str = "AIGIT_NESTED";
 
-/// A line of a `reference-transaction` hook saying that it does nothing
-/// unless a branch (`refs/heads/…`) moves: the one aigit puts there when
-/// there was none before. With it, refs of ours are made in the process and
-/// the hook is not run for them (see `docs/core/platforms.md`).
-pub const BRANCHES_ONLY: &str = "# aigit: only refs/heads/ moves are looked at";
+/// Local git config key written by `mainhook::install` recording which
+/// installed main-checkout hooks chain a pre-existing user hook (`"none"`,
+/// `"post-commit"`, `"reference-transaction"`, or
+/// `"post-commit,reference-transaction"`). The kernel reads this config to
+/// decide whether `refs/aigit/*` writes can skip `reference-transaction`
+/// without scanning hook script bodies.
+pub const MAIN_HOOK_CHAINED: &str = "aigit.mainHookChained";
+
+/// Whether `value` (from `aigit.mainHookChained`) records `hook_name` as
+/// chaining a pre-existing hook.
+pub fn hook_is_chained(value: &str, hook_name: &str) -> bool {
+    value.split(',').any(|part| part.trim() == hook_name)
+}
 
 /// How a path differs between two trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
