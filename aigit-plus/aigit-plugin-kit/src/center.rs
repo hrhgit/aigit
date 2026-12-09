@@ -462,7 +462,6 @@ done
         // open_with passes custom exe and envs while clearing inherited hook env.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!(
                 "aigit-kit-stream-open-with-{}-{}",
                 std::process::id(),
@@ -472,13 +471,21 @@ done
             std::fs::create_dir_all(&dir).unwrap();
             let fake = dir.join("fake-aigit");
             std::fs::write(&fake, format!("#!/bin/sh\n{script}")).unwrap();
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let mut s = Stream::open_with(
-                &dir,
-                Some(fake.as_os_str()),
-                &[("AIGIT_KIT_CUSTOM_ENV", OsStr::new("from-open-with"))],
-            )
-            .unwrap();
+            crate::platform::set_executable(&fake).unwrap();
+            // 并发测试线程若恰好在 write 期间 fork→exec，内核可能短暂报 ETXTBSY（Text file busy）。
+            let mut s = loop {
+                match Stream::open_with(
+                    &dir,
+                    Some(fake.as_os_str()),
+                    &[("AIGIT_KIT_CUSTOM_ENV", OsStr::new("from-open-with"))],
+                ) {
+                    Ok(s) => break s,
+                    Err(e) if e.message.contains("Text file busy") => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("open_with failed: {e:?}"),
+                }
+            };
             let got = s.raw_ask(&json!({"op": "echo_env"})).unwrap();
             assert_eq!(got["custom"], "from-open-with");
             assert_eq!(got["hook"], "");

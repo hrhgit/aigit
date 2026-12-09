@@ -5,9 +5,8 @@
 
 mod common;
 
-use common::{Scene, post_tool, wait_for};
+use common::{Scene, post_tool, wait_center_idle, wait_for};
 use serde_json::json;
-use std::fs::OpenOptions;
 use std::time::{Duration, Instant};
 
 /// The agent of `dir` started `command` in the background.
@@ -42,13 +41,7 @@ fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
     let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).ok();
     wait_for("main came into c", || read("c").as_deref() == Some(text));
-    let spread = scene.data().join("spread.lock");
-    wait_for("the pass is over", || {
-        OpenOptions::new()
-            .write(true)
-            .open(&spread)
-            .is_ok_and(|f| f.try_lock().is_ok())
-    });
+    wait_center_idle(&scene.data(), &[], Duration::from_secs(30));
     read("a").as_deref() == Some(text)
 }
 

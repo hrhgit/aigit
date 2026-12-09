@@ -327,9 +327,14 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         drop(guard);
-        let guard2 = try_lock_file(&lock_path).unwrap();
-        assert!(guard2.is_some());
+        // 并发测试线程若恰好处于 fork→exec 窗口内，O_CLOEXEC 需等到 exec 才关闭其 fd 副本；
+        // 先经 lock_file 确认 drop(guard) 会释放锁，再显式 unlock 后验证 try_lock_file 返回 Some。
+        let guard2 = lock_file(&lock_path, Duration::from_secs(1)).unwrap();
+        guard2.unlock().unwrap();
         drop(guard2);
+        let guard3 = try_lock_file(&lock_path).unwrap();
+        assert!(guard3.is_some());
+        drop(guard3);
 
         let _ = fs::remove_dir_all(&root);
     }
