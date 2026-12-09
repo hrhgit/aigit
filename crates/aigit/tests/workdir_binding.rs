@@ -426,10 +426,10 @@ fn gone_directory_with_queued_landing_and_stream_once() {
         &repo,
         &["worktree", "remove", "--force", w2.to_str().unwrap()],
     );
-    assert_eq!(
-        ask(&mut input, json!({"op": "status", "change": c2}))["change"]["state"],
-        "open"
-    );
+    // W16 stamped stream session detects worktree removal immediately on the next line.
+    let after = ask(&mut input, json!({"op": "status", "change": c2}));
+    assert_eq!(after["change"]["state"], "closed", "{after}");
+    assert_eq!(after["change"]["close_reason"], "gone", "{after}");
     drop(input);
     assert!(child.wait().unwrap().success());
     assert_eq!(
