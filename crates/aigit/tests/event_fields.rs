@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const ASK: &str = "aigit.preLand";
 
