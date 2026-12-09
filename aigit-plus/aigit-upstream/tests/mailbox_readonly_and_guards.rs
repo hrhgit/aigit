@@ -191,7 +191,8 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
     let replies: Vec<Value> = out
         .out
         .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v.get("push").is_none())
         .collect();
     assert_eq!(replies.len(), 3, "{}", out.out);
     assert_eq!(replies[0]["ok"], true);

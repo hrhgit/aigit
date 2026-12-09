@@ -90,11 +90,11 @@ pub fn serve(path: &Path) -> Result<()> {
             };
             let mut answer = server.handle_in_session(&mut conn, &req);
             update_session(&session, &req, &answer);
-            if req["op"] == "hello" && answer["ok"] == true {
-                if let Some(tx) = hello_tx.take() {
-                    let _ = tx.send(());
-                }
-                stop_gate.1.notify_all();
+            if req["op"] == "hello"
+                && answer["ok"] == true
+                && let Some(tx) = hello_tx.take()
+            {
+                let _ = tx.send(());
             }
             answer["re"] = req["call"].clone();
             write_line(&out, &answer);
