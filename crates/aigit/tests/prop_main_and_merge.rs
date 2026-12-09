@@ -251,10 +251,17 @@ proptest! {
         lab.quiet(&w1, &["publish"]);
         let fp = if after_main { "after_main" } else { "after_version" };
         let died = if after_main {
+            // 主干推进发生在处理队列的程序里：自己驱动队列，让它死在推进主干之后。
             lab.quiet(&w2, &["publish"]);
-            lab.run(&w1, &["land"], &[("AIGIT_FAILPOINT", fp)], None)
+            lab.quiet(&w1, &["land", "--no-wait"]);
+            lab.run(
+                &lab.repo(),
+                &["queue", "run"],
+                &[("AIGIT_FAILPOINT", fp), ("AIGIT_NO_RUNNER", "1")],
+                None,
+            )
         } else {
-            lab.run(&w2, &["publish"], &[("AIGIT_FAILPOINT", fp)], None)
+            lab.run(&w2, &["publish"], &[("AIGIT_FAILPOINT", fp), ("AIGIT_NO_RUNNER", "1")], None)
         };
         prop_assert_eq!(died.code, 86, "failpoint {} must fire: {} {}", fp, died.out, died.err);
 

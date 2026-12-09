@@ -1,4 +1,5 @@
-//! `aigit-agent` 换地方判定、话的前提规则状态机与宿主解析属性测试（B16、B19、B29）。
+//! `aigit-agent` 换地方判定、话的前提规则状态机与宿主解析（B16、B19、B29），
+//! 和端到端的主干并入附注、会话结束、话的前提（B17、B18、B19）属性测试。
 //!
 //! 依赖的公开纯计算函数：
 //! - `aigit_agent::core::area::{Kind, is_new_area, kind, parent}`
@@ -13,8 +14,10 @@ use aigit_agent::core::note::{Note, TELL};
 use aigit_agent::core::premise::Wait;
 use aigit_agent::core::state::DirState;
 use aigit_agent::hosts;
+use common::{Scene, tell, undelivered, wait_caught_up, wait_dir_caught_up};
 use proptest::prelude::*;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 fn arb_seg() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -238,5 +241,145 @@ proptest! {
                 &aigit_agent::contract::Reply::Nothing,
             );
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(common::proptest_config(4, 16))]
+
+    // B17（delivery.md“主干并入附注”；来源：d1e4057）：主干并进目录后，附注只挂在这个 agent
+    // 读过或写过、之后被别人的落地改到的文件上；本目录自己落地的内容并回来不算。
+    // 旧说法“只列内容相对目录先前快照真变了的文件”，现在多了“读过或写过之后”这一条，
+    // 所以 a 先读一次 g.txt。
+    #[test]
+    fn b17_caught_up_note_lists_only_actually_changed_files(
+        a_text in "[a-z]{3,8}",
+        b_changes_g in any::<bool>(),
+        b_text in "[a-z]{3,8}",
+    ) {
+        let scene = Scene::new("prop-caught-up", &["a", "b"]);
+        scene.session_start("a", "sa");
+        scene.read_file("a", "sa", "g.txt");
+        scene.edit("a", "sa", "f.txt", &format!("a-{a_text}\n"));
+        prop_assert!(scene.stop("a", "sa", Some(0), false).is_null());
+        prop_assert_eq!(scene.on_main("f.txt"), Some(format!("a-{a_text}\n")));
+
+        let b_content = format!("b-{b_text}\n");
+        if b_changes_g {
+            scene.edit("b", "sb", "g.txt", &b_content);
+            prop_assert!(scene.stop("b", "sb", Some(0), false).is_null());
+            wait_caught_up(&scene, "a", "g.txt", &b_content);
+        } else {
+            wait_dir_caught_up(&scene, "a");
+        }
+        scene.prompt("a", "sa");
+
+        // f.txt 是 a 自己落地的，并回来内容没变，不提醒。
+        let said_f = Scene::said(&scene.edit("a", "sa", "f.txt", &format!("a-{a_text}-2\n")));
+        prop_assert!(
+            !said_f.contains("f.txt"),
+            "A's own unchanged file f.txt must not appear in caught_up note: {said_f}"
+        );
+
+        let said_g = Scene::said(&scene.edit("a", "sa", "g.txt", "touch\n"));
+        if b_changes_g {
+            prop_assert!(
+                said_g.contains("`g.txt`"),
+                "genuinely changed file g.txt from B should be mentioned: {said_g}"
+            );
+        } else {
+            prop_assert!(
+                !said_g.contains("g.txt"),
+                "unchanged file g.txt must not appear in caught_up note: {said_g}"
+            );
+        }
+    }
+
+    // B18（delivery.md“新会话与会话结束”；来源：df50d5d）：会话结束丢掉附注、留着未完成的待办。
+    // 不变量：不管挂了几条附注和待办，会话结束后 `aigit agent status` 没交出去的话（held）里
+    // 只剩那几条待办。
+    #[test]
+    fn b18_session_end_drops_notes_keeps_todos(
+        notes in prop::collection::btree_set("[a-z]{2,6}", 1..=3),
+        todos in prop::collection::btree_set("[a-z]{2,6}", 0..=2),
+    ) {
+        let scene = Scene::new("prop-sess-end", &["a"]);
+        scene.session_start("a", "s1");
+        let note_keys: BTreeSet<String> = notes.into_iter().map(|n| format!("n-{n}")).collect();
+        let todo_keys: BTreeSet<String> = todos.into_iter().map(|t| format!("t-{t}")).collect();
+        for k in &note_keys {
+            tell(&scene, "a", &["--key", k, "--path", "f.txt", "--text", &format!("note {k}")]);
+        }
+        for k in &todo_keys {
+            tell(&scene, "a", &["--key", k, "--todo", "--path", "f.txt", "--text", &format!("todo {k}")]);
+        }
+        let before: BTreeSet<String> = undelivered(&scene, "a")
+            .iter()
+            .filter_map(|w| w["key"].as_str().map(str::to_string))
+            .collect();
+        prop_assert!(before.is_superset(&note_keys), "notes were hung: {before:?}");
+
+        scene.session_end("a", "s1");
+        let held: BTreeSet<String> = undelivered(&scene, "a")
+            .iter()
+            .filter_map(|w| w["key"].as_str().map(str::to_string))
+            .collect();
+        prop_assert_eq!(&held, &todo_keys, "only the todos are kept after SessionEnd");
+    }
+
+    // B19（端到端，premise.md；来源：W-20261207-002）：
+    // 1. `--main` 的待办在主干前进、插件还没确认时先不交（held 的 reason 是 unconfirmed），
+    //    只给 `--main <新主干>` 确认之后回合结束照常交出；
+    // 2. `--version` 只比版本树：话看的就是目录最新记下的那一版时照常说，看的是树已经变了的
+    //    旧版时先不说。旧说法里另存的 `stale_since` 已经去掉（premise.md“不另存”），改看 held
+    //    的 reason。
+    #[test]
+    fn b19_e2e_same_tree_not_stale_and_main_move_holds_todo(
+        content in "[a-z]{3,8}",
+    ) {
+        let scene = Scene::new("prop-premise-e2e", &["a", "b"]);
+        scene.config("aigit-agent.confirmWait", "600");
+        scene.session_start("a", "sa");
+        scene.edit("a", "sa", "src/lib.rs", &format!("pub fn x() {{ /* v1-{content} */ }}\n"));
+        let ver1 = scene.version("a");
+        let main1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+        tell(&scene, "a", &["--key", "main-fix", "--todo", "--main", &main1, "--text", "fix main"]);
+
+        // b 落地，主干前进；a 在同一个文件上再写一步，从 publish 得知主干变了。
+        scene.edit("b", "sb", "g.txt", &format!("b-{content}\n"));
+        prop_assert!(scene.stop("b", "sb", Some(0), false).is_null());
+        scene.settle();
+        scene.edit("a", "sa", "src/lib.rs", &format!("pub fn x() {{ /* v2-{content} */ }}\n"));
+        let ver2 = scene.version("a");
+        let reason = |key: &str| {
+            undelivered(&scene, "a")
+                .into_iter()
+                .find(|w| w["key"] == key)
+                .map(|w| w["reason"].clone())
+        };
+        prop_assert_eq!(reason("main-fix"), Some(json!("unconfirmed")));
+
+        // 看的是最新那一版：照常说（文件上一步刚改过，下一次能带话的时候说）；
+        // 看的是树已变的旧版：先不说，held 里 reason 是 unconfirmed。
+        tell(&scene, "a", &["--key", "ver-new", "--version", &ver2, "--path", "src/lib.rs", "--text", "about lib"]);
+        tell(&scene, "a", &["--key", "ver-old", "--version", &ver1, "--path", "src/lib.rs", "--text", "about old lib"]);
+        let said = Scene::said(&scene.read_file("a", "sa", "g.txt"));
+        prop_assert!(said.contains("about lib"), "a note on the latest version is said: {said}");
+        prop_assert!(!said.contains("about old lib"), "a note on an older tree waits: {said}");
+        prop_assert_eq!(reason("ver-new"), None);
+        prop_assert_eq!(reason("ver-old"), Some(json!("unconfirmed")));
+
+        // 先把 a 的改动落下去，主干不再因回合结束自己落地而前进；再确认到当前主干。
+        scene.aigit(&scene.dir("a"), &["land"]);
+        scene.settle();
+        let main2 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+        let confirmed = tell(&scene, "a", &["--key", "main-fix", "--main", &main2]);
+        prop_assert_eq!(&confirmed["confirmed"], &json!(true), "{}", confirmed);
+        let stop = scene.stop("a", "sa", None, false);
+        prop_assert!(
+            Scene::said(&stop).contains("fix main"),
+            "confirmed --main todo must be delivered at turn end: {}",
+            stop
+        );
     }
 }
