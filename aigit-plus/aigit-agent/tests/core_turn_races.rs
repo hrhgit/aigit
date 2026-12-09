@@ -162,12 +162,11 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     );
     bg["tool_response"] = json!({"backgroundTaskId": "bg1"});
     scene.hook(&bg);
-    let hold_lock = scene.state_file("a").with_extension("hold");
     let is_held = || {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&hold_lock)
-            .is_ok_and(|f| f.try_lock().is_err())
+        let out = scene.aigit(&dir, &["hold", "--list"]);
+        out["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent"))
     };
     assert!(is_held(), "hold must be active in c1");
 
@@ -180,7 +179,8 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     );
     wait_for("M-03: hold released on session switch", || !is_held());
 
-    // Start bg in c2 and let backgroundHold=2 expire -> disk state must clear background.
+    // Start bg in c2 and let backgroundHold=2 expire -> kernel hold releases
+    // and next hook clears expired background on disk.
     let mut bg2 = post_tool(
         &dir,
         "c2",
@@ -191,6 +191,7 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     scene.hook(&bg2);
     assert!(is_held());
     wait_for("M-03: hold expires after 2s", || !is_held());
+    scene.read("a", "c2");
     let st = scene.state("a");
     let bg_field = st.get("session").and_then(|s| s.get("background"));
     assert!(
@@ -240,15 +241,15 @@ fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() 
     pre_bg["tool_input"] = json!({"command": "sleep 100", "run_in_background": true});
     scene.hook(&pre_bg);
     scene.read("a", "sc");
-    let hold_lock = scene.state_file("a").with_extension("hold");
-    wait_for(
-        "M-04: provisional hold released after denied PreToolUse",
-        || {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&hold_lock)
-                .is_ok_and(|f| f.try_lock().is_ok())
-        },
+    let bg_held = || {
+        let out = scene.aigit(&dir, &["hold", "--list"]);
+        out["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent"))
+    };
+    assert!(
+        !bg_held(),
+        "M-04: provisional hold must be released after denied PreToolUse"
     );
 }
 

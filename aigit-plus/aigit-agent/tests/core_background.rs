@@ -392,7 +392,7 @@ fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
     assert!(out.status.success(), "{out:?}");
     assert!(
         held(&scene, "a"),
-        "agy Stop(fullyIdle: false) must hold aigit-wait.lock while background work runs"
+        "agy Stop(fullyIdle: false) must hold aigit-agent kernel hold while background work runs"
     );
     assert!(
         !b_lands_and_a_follows(&scene, "from b while agy cargo test runs\n"),
