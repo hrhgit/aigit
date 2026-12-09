@@ -12,8 +12,8 @@ mod common;
 
 use aigit_readfs::lower;
 use common::{
-    Scratch, aigit, expensive, fuse_or_skip, git, git_env as env, mounted, mounts_under,
-    parse_json as json, readfs,
+    MountCleanup, Scratch, aigit, cow_connect, cow_unmount, expensive, fuse_or_skip, git,
+    git_env as env, mounted, mounts_under, parse_json as json, readfs,
 };
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
@@ -45,66 +45,6 @@ fn make_repo(lab: &Scratch) -> PathBuf {
     git(lab, &repo, &["commit", "-q", "-m", "init"]);
     aigit(lab, &repo, &["init"]);
     repo
-}
-
-struct CowDir {
-    path: PathBuf,
-    layer: PathBuf,
-    store: PathBuf,
-    pid: u32,
-}
-
-/// 保证测试结束或 panic 时清理所有由测试挂上的写时复制目录。
-struct MountCleanup {
-    layers: Vec<PathBuf>,
-    root: PathBuf,
-}
-
-impl Drop for MountCleanup {
-    fn drop(&mut self) {
-        for layer in &self.layers {
-            let _ = readfs()
-                .args(["cow", "unmount", "--layer"])
-                .arg(layer)
-                .output();
-        }
-        for mp in mounts_under(&self.root) {
-            let _ = aigit_readfs::clean_mountpoint(&mp);
-        }
-    }
-}
-
-fn cow_connect(lab: &Scratch, repo: &Path, path: &Path, cleanup: &mut MountCleanup) -> CowDir {
-    let mut cmd = readfs();
-    cmd.current_dir(repo).args(["cow", "connect"]).arg(path);
-    let out = env(lab, &mut cmd).output().unwrap();
-    assert!(
-        out.status.success(),
-        "cow connect {} failed: stdout={} stderr={}",
-        path.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let said = json(&out);
-    let layer = PathBuf::from(said["layer"].as_str().unwrap());
-    cleanup.layers.push(layer.clone());
-    CowDir {
-        path: PathBuf::from(said["path"].as_str().unwrap()),
-        layer,
-        store: PathBuf::from(said["store"].as_str().unwrap()),
-        pid: said["pid"].as_u64().unwrap() as u32,
-    }
-}
-
-fn cow_unmount(lab: &Scratch, layer: &Path) {
-    let mut cmd = readfs();
-    cmd.args(["cow", "unmount", "--layer"]).arg(layer);
-    let out = env(lab, &mut cmd).output().unwrap();
-    assert!(
-        out.status.success(),
-        "cow unmount failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 fn spawn_remount(lab: &Scratch, repo: &Path, path: &Path) -> (Child, u32) {
@@ -315,11 +255,12 @@ fn kill_follow_mid_swap_recovers_cleanly_without_leaks() {
     std::fs::write(w2.path.join("w2_keep.txt"), "keep\n").unwrap();
     aigit(&lab, &w2.path, &["publish"]);
 
-    // 包装 `aigit.followCommand`：前两次启动真正的 `cow follow` 后中途用 SIGKILL 杀掉，
-    // 第 3 次起正常跑完。用独立完成计数文件，保证每次尝试都已收尾再落下一笔。
+    // 包装 `aigit.followCommand`：前两次用确定性暂停点 `lower_build_before_rename` 在建出 `.tmp-*`
+    // 后立即 SIGKILL（M23：不再用 2ms sleep 假命中），第 3 次起正常跑完。
     let orig_cmd = git(&lab, &w2.path, &["config", "--get", "aigit.followCommand"]);
     let counter = lab.path("follow-attempts.txt");
     let done_counter = lab.path("follow-done.txt");
+    let pause_dir = lab.path("pause-follow");
     let wrapper = lab.path("kill-follow.sh");
     let script = format!(
         r#"#!/bin/sh
@@ -328,11 +269,17 @@ n=0
 n=$((n + 1))
 printf '%s\n' "$n" > '{counter}'
 if [ "$n" -le 2 ]; then
+    pdir='{pause_dir}-'"$n"
+    rm -rf "$pdir"
     tmp=$(mktemp)
     cat > "$tmp"
-    sh -c "exec $1" < "$tmp" &
+    AIGIT_READFS_TEST_PAUSE="lower_build_before_rename:$pdir" sh -c "exec $1" < "$tmp" &
     pid=$!
-    sleep 0.002
+    i=0
+    while [ ! -f "$pdir/reached" ] && [ "$i" -lt 400 ]; do
+        sleep 0.01
+        i=$((i + 1))
+    done
     kill -9 "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$tmp"
@@ -346,6 +293,7 @@ exit $rc
 "#,
         counter = counter.display(),
         done_counter = done_counter.display(),
+        pause_dir = pause_dir.display(),
     );
     std::fs::write(&wrapper, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -384,6 +332,24 @@ exit $rc
         }
     }
     let main3 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
+    // M23：显式断言前两次强杀确实命中了 `lower_build_before_rename` 且留下了孤儿 `.tmp-*`。
+    assert!(
+        lab.path("pause-follow-1/reached").is_file(),
+        "第 1 次强杀未命中暂停点"
+    );
+    assert!(
+        lab.path("pause-follow-2/reached").is_file(),
+        "第 2 次强杀未命中暂停点"
+    );
+    let orphan_tmps_before: Vec<_> = std::fs::read_dir(&w2.store)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(
+        !orphan_tmps_before.is_empty(),
+        "强杀建下层后应产生真实孤儿 .tmp-* 供后续清理验证"
+    );
     aigit_plugin_kit::testing::wait_until(
         "w2 recovers after killed follow",
         Duration::from_secs(30),
@@ -425,7 +391,11 @@ exit $rc
     let c2 = aigit_readfs::changes(&w2.layer).unwrap();
     assert_eq!(c2.changed, [".git", "w2_keep.txt"], "{c2:?}");
 
-    let _ = run_prune_now(&lab, &repo, &w2.store);
+    let prune_res = run_prune_now(&lab, &repo, &w2.store);
+    assert!(
+        !prune_res["pruned_tmp"].as_array().unwrap().is_empty(),
+        "孤儿 .tmp-* 必须被 cow prune 清理：{prune_res}"
+    );
     assert_eq!(store_commit_dirs(&w2.store), vec![main5]);
 
     cow_unmount(&lab, &w2.layer);
@@ -533,10 +503,16 @@ fn repeated_mount_unmount_and_concurrent_prune() {
                     Duration::from_secs(5),
                     || std::fs::read_dir(&target.path).is_err(),
                 );
-                let _ = aigit_readfs::clean_mountpoint(&target.path);
+                // M23：偶数轮不手动清死挂载，直接交给下次 `cow mount` 自动清断连挂载点。
+                if round % 2 == 1 {
+                    let _ = aigit_readfs::clean_mountpoint(&target.path);
+                    assert!(!mounted(&target.path), "round {round}: 应已卸载");
+                }
             }
         }
-        assert!(!mounted(&target.path), "round {round}: 应已卸载");
+        if round % 3 != 2 {
+            assert!(!mounted(&target.path), "round {round}: 应已卸载");
+        }
 
         let (child, new_pid) = spawn_remount(&lab, &repo, &target.path);
         *child_slot = Some(child);

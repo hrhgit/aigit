@@ -4,37 +4,47 @@
 //! 有两层：下层只读、几个目录共用；上层是这个目录自己的。规则只有三条：
 //!
 //! - 读：先找上层，再找下层；下层被白名单（见 `whiteouts.rs`）盖住的看不见。
-//! - 写、改属性：先把文件（连同它上面的目录）复制到上层，再在上层改。
+//! - 写、改属性：先把文件（连同它上面的目录）复制到上层，再在上层改（`copy_up.rs`）。
 //! - 删：先落盘白名单，再删上层，避免并发读穿透或断电复活下层文件。
 //!
-//! 改名先校验全部前置条件再把要搬的整个复制到上层；写并落盘白名单后再在上层执行改名，
-//! 断电或并发读都不会把下层旧内容混进目标目录或让源复活。
+//! 换下层事务在 `swap.rs` / `swap_plan.rs`；`open`/`create`/`readlink`/`mkdir`/`mknod`/`symlink`
+//! 均经本模块在 `cow.op` 锁内完成，避免与在线 `swap` 或并发清理竞态（M4/S7）。
 
+mod copy_up;
 mod swap;
+mod swap_plan;
 
-pub use swap::{Swapped, read_record};
-pub(crate) use swap::{read_path_file, write_record};
+pub use swap::read_record;
+pub(crate) use swap::{SwapHooks, read_path_file, write_record};
+pub use swap_plan::Swapped;
 
 use crate::whiteouts::Whiteouts;
-use std::fs::{DirEntry, FileTimes, Metadata};
+use copy_up::{
+    copy_up_tree_unlocked, copy_up_unlocked, ensure_parent_dir_unlocked, sync_upper_ancestors,
+};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs::{DirEntry, Metadata};
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
-/// 层目录里放什么：上层的文件、复制时的临时文件、白名单。
+/// 层目录里放什么：上层的文件、复制时的临时文件、白名单、换下层提交点。
 pub const TREE: &str = "tree";
 pub const WORK: &str = "work";
 pub const WHITEOUTS: &str = "whiteouts";
-/// 现在用哪个下层（绝对路径，一行）。挂上和换下层时写。
+/// 现在用哪个下层（绝对路径，一行）。挂载成功和换下层时写。
 pub const LOWER: &str = "lower";
+/// 换下层两阶段事务的提交点文件（崩溃后重挂前滚自愈）。
+pub(crate) const SWAP_PENDING: &str = "swap.pending";
 
 pub struct Layers {
-    upper: PathBuf,
-    cow: Option<Cow>,
+    pub(super) upper: PathBuf,
+    pub(super) cow: Option<Cow>,
 }
 
-/// 当前下层的路径和它的共享锁（防并发 `cow prune` 误删）；挂上、换入、换走或卸载时刷新锁文件时间再放锁。
+/// 当前下层的路径和它的共享锁（防并发 `cow prune` 误删）；挂上、换入、换走或卸载时刷新锁文件时间。
 pub(super) struct LowerSlot {
     pub(super) path: PathBuf,
     pub(super) lock: Option<aigit_plugin_kit::fsutil::FileLock>,
@@ -59,18 +69,17 @@ pub(super) fn lower_lock_io_error(err: crate::Error) -> Error {
     Error::new(kind, err.message)
 }
 
-struct Cow {
+pub(crate) struct Cow {
     /// 换下层（`swap.rs`）时整个换掉；读它要先拿着 `op`，换它要拿着 `op` 的写锁。
-    lower: RwLock<LowerSlot>,
+    pub(super) lower: RwLock<LowerSlot>,
     /// 层目录里记着现在用哪个下层的文件（`LOWER`）。
-    record: PathBuf,
-    /// 复制先写到这里，写完再改名进上层，中途断了上层不会留下半个文件。
-    work: PathBuf,
-    whiteouts: Whiteouts,
-    /// 隔离读（`locate`/`list`）与写时复制结构变更（`copy_up`/`create`/`remove`/`rename`/`link`），
-    /// 避免多线程 FUSE 下并发读穿透复活下层文件，同时串行化复制避免后写覆盖先写。
-    op: RwLock<()>,
-    next_tmp: AtomicU64,
+    pub(super) record: PathBuf,
+    /// 复制与换下层暂存目录，中途断了启动时恢复或清空。
+    pub(super) work: PathBuf,
+    pub(super) whiteouts: Whiteouts,
+    /// 隔离读（`locate`/`list`/`open`/`readlink`）与结构变更（`copy_up`/`create`/`remove`/`rename`/`link`/`swap`）。
+    pub(super) op: RwLock<()>,
+    pub(super) next_tmp: AtomicU64,
 }
 
 impl Layers {
@@ -83,18 +92,20 @@ impl Layers {
     }
 
     /// 两层：下层 `lower`，上层和白名单在层目录 `layer` 里（没有就建）。
+    /// 不在此处覆盖 `<layer>/lower`（M21：等 `imp::mount` 成功后再由 [`persist_lower`] 写入）；
+    /// 启动时自动前滚或回滚上次换下层中途崩溃留下的事务（S9）。
     pub fn cow(lower: &Path, layer: &Path) -> Result<Self> {
+        let upper = layer.join(TREE);
+        let work = layer.join(WORK);
+        std::fs::create_dir_all(&upper)?;
+        std::fs::create_dir_all(&work)?;
+        let whiteouts = Whiteouts::load(&layer.join(WHITEOUTS))?;
+        swap::recover_on_load(layer, &upper, &work, &whiteouts)?;
+
         let lower_lock = crate::lower::hold_lower(lower).map_err(lower_lock_io_error)?;
         if let Some(lock) = &lower_lock {
             let _ = lock.touch();
         }
-        let upper = layer.join(TREE);
-        let work = layer.join(WORK);
-        std::fs::create_dir_all(&upper)?;
-        // 上次中途断掉留下的临时文件没用了。
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work)?;
-        swap::write_record(&layer.join(LOWER), lower)?;
         Ok(Self {
             upper,
             cow: Some(Cow {
@@ -104,7 +115,7 @@ impl Layers {
                 }),
                 record: layer.join(LOWER),
                 work,
-                whiteouts: Whiteouts::load(&layer.join(WHITEOUTS))?,
+                whiteouts,
                 op: RwLock::new(()),
                 next_tmp: AtomicU64::new(0),
             }),
@@ -130,12 +141,20 @@ impl Layers {
         }
     }
 
-    fn upper(&self, rel: &Path) -> PathBuf {
+    /// 同步上层中 `rel` 的父目录链（首次 `fsync(fd)` 时用，M20）。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn sync_upper_parents(&self, rel: &Path) {
+        if self.cow.is_some() {
+            sync_upper_ancestors(&self.upper, rel);
+        }
+    }
+
+    pub(super) fn upper(&self, rel: &Path) -> PathBuf {
         self.upper.join(rel)
     }
 
     /// 下层在 `rel` 的路径，没被白名单盖住、确实有东西时才给。调用方需已持有 `cow.op` 锁。
-    fn lower_unlocked(&self, cow: &Cow, rel: &Path) -> Option<(PathBuf, Metadata)> {
+    pub(super) fn lower_unlocked(&self, cow: &Cow, rel: &Path) -> Option<(PathBuf, Metadata)> {
         if cow.whiteouts.covers(rel) {
             return None;
         }
@@ -166,7 +185,11 @@ impl Layers {
         Ok((path, meta))
     }
 
-    fn locate_unlocked(&self, cow: &Cow, rel: &Path) -> Result<(PathBuf, Metadata, bool)> {
+    pub(crate) fn locate_unlocked(
+        &self,
+        cow: &Cow,
+        rel: &Path,
+    ) -> Result<(PathBuf, Metadata, bool)> {
         let up = self.upper(rel);
         match std::fs::symlink_metadata(&up) {
             Ok(meta) => Ok((up, meta, true)),
@@ -179,8 +202,29 @@ impl Layers {
         }
     }
 
+    /// 在 `cow.op` 读锁保护下读符号链接目标，防止与在线 `swap` / `prune --expire 0` 竞态（M4）。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn read_link(&self, rel: &Path) -> Result<PathBuf> {
+        let Some(cow) = &self.cow else {
+            return std::fs::read_link(self.upper(rel));
+        };
+        let _guard = cow.op.read().unwrap_or_else(|e| e.into_inner());
+        let (path, _, _) = self.locate_unlocked(cow, rel)?;
+        std::fs::read_link(path)
+    }
+
     /// 要改 `rel`：保证它在上层，返回上层的路径。不存在时报不存在。
     pub fn copy_up(&self, rel: &Path) -> Result<PathBuf> {
+        self.copy_up_mode(rel, false)
+    }
+
+    /// `truncate(0)` 时若文件仅在下层，直接在上层建空文件不整文件拷贝（L6）。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn copy_up_truncated(&self, rel: &Path) -> Result<PathBuf> {
+        self.copy_up_mode(rel, true)
+    }
+
+    fn copy_up_mode(&self, rel: &Path, truncate: bool) -> Result<PathBuf> {
         let Some(cow) = &self.cow else {
             return Ok(self.upper(rel));
         };
@@ -192,118 +236,129 @@ impl Layers {
             }
         }
         let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
-        self.copy_up_unlocked(cow, rel)
+        copy_up_unlocked(self, cow, rel, truncate)
     }
 
-    fn copy_up_unlocked(&self, cow: &Cow, rel: &Path) -> Result<PathBuf> {
-        let up = self.upper(rel);
-        if std::fs::symlink_metadata(&up).is_ok() {
-            return Ok(up);
+    /// 在 `cow.op` 保护下打开 `rel`（M4/S7/L6）：
+    /// - 普通文件在锁内执行 `open_fn`（打开 OS 句柄并登记进 `Fs::files`），消除与 `swap`/`prune` 的窗口；
+    /// - 管道/特殊文件先放锁再打开，避免 FIFO 阻塞导致死锁。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn open_with<T, E>(
+        &self,
+        rel: &Path,
+        writes: bool,
+        truncate: bool,
+        map_io: impl Fn(Error) -> E,
+        open_fn: impl FnOnce(&Path, bool, bool) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let Some(cow) = &self.cow else {
+            return open_fn(&self.upper(rel), true, false);
+        };
+        if !writes {
+            let guard = cow.op.read().unwrap_or_else(|e| e.into_inner());
+            let (real, meta, on_upper) = self.locate_unlocked(cow, rel).map_err(&map_io)?;
+            if !meta.file_type().is_file() {
+                drop(guard);
+            }
+            return open_fn(&real, on_upper, false);
         }
-        let (low, meta) = self.lower_unlocked(cow, rel).ok_or(ErrorKind::NotFound)?;
-        if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
         {
-            self.copy_up_unlocked(cow, parent)?;
-        }
-        let tmp = cow.work.join(format!(
-            "copy-{}",
-            cow.next_tmp.fetch_add(1, Ordering::Relaxed)
-        ));
-        let kind = meta.file_type();
-        if kind.is_dir() {
-            std::fs::create_dir(&tmp)?;
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-            set_times(&tmp, &meta)?;
-        } else if kind.is_symlink() {
-            crate::imp::symlink(&std::fs::read_link(&low)?, &tmp)?;
-        } else if kind.is_file() {
-            std::fs::copy(&low, &tmp)?;
-            set_times(&tmp, &meta)?;
-        } else {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!("{}：只复制得了文件、目录和符号链接", low.display()),
-            ));
-        }
-        std::fs::rename(&tmp, &up)?;
-        Ok(up)
-    }
-
-    /// `rel` 连同下面的全部复制到上层（改名之前）。调用方需已持有 `cow.op` 写锁。
-    fn copy_up_tree_unlocked(&self, cow: &Cow, rel: &Path) -> Result<()> {
-        let up = self.copy_up_unlocked(cow, rel)?;
-        if std::fs::symlink_metadata(&up)?.is_dir() {
-            for entry in self.list_unlocked(cow, rel)? {
-                self.copy_up_tree_unlocked(cow, &rel.join(entry.file_name()))?;
+            let guard = cow.op.read().unwrap_or_else(|e| e.into_inner());
+            let up = self.upper(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&up) {
+                if !meta.file_type().is_file() {
+                    drop(guard);
+                }
+                return open_fn(&up, true, false);
             }
         }
-        Ok(())
+        let guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+        let up = self.upper(rel);
+        let copied = std::fs::symlink_metadata(&up).is_err();
+        let real = copy_up_unlocked(self, cow, rel, truncate).map_err(&map_io)?;
+        let is_reg = std::fs::symlink_metadata(&real).is_ok_and(|m| m.file_type().is_file());
+        if !is_reg {
+            drop(guard);
+        }
+        open_fn(&real, true, copied)
     }
 
-    /// 要在 `rel` 新建（`mkdir`/`mknod`/`symlink`）：合起来看已经有了就报已存在；
-    /// 父目录复制到上层；返回上层的路径。
-    pub fn create_at(&self, rel: &Path) -> Result<PathBuf> {
+    /// 在 `cow.op` 写锁保护下执行 `FUSE_CREATE`（M4/S7/L6）：校验 `O_EXCL`、按需复制并打开登记，
+    /// 防止并发 `swap` 绕过 `O_EXCL` 或在建好后、登记前删掉上层副本。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn create_with<T, E>(
+        &self,
+        rel: &Path,
+        excl: bool,
+        writes: bool,
+        truncate: bool,
+        map_io: impl Fn(Error) -> E,
+        open_fn: impl FnOnce(&Path, bool, bool, bool) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         let Some(cow) = &self.cow else {
-            return Ok(self.upper(rel));
+            let up = self.upper(rel);
+            let existed = std::fs::symlink_metadata(&up).is_ok();
+            return open_fn(&up, existed, true, !existed);
+        };
+        let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+        match self.locate_unlocked(cow, rel) {
+            Ok((path, meta, on_upper)) => {
+                if excl {
+                    return Err(map_io(ErrorKind::AlreadyExists.into()));
+                }
+                if meta.is_dir() {
+                    return Err(map_io(ErrorKind::IsADirectory.into()));
+                }
+                if !writes {
+                    return open_fn(&path, true, on_upper, false);
+                }
+                let copied = !on_upper;
+                let up = copy_up_unlocked(self, cow, rel, truncate).map_err(&map_io)?;
+                open_fn(&up, true, true, copied)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                ensure_parent_dir_unlocked(self, cow, rel).map_err(&map_io)?;
+                open_fn(&self.upper(rel), false, true, true)
+            }
+            Err(e) => Err(map_io(e)),
+        }
+    }
+
+    /// 在 `cow.op` 写锁保护下执行 `mkdir`/`mknod`/`symlink`（M4）。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn create_entry<E>(
+        &self,
+        rel: &Path,
+        map_io: impl Fn(Error) -> E,
+        do_create: impl FnOnce(&Path) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Some(cow) = &self.cow else {
+            return do_create(&self.upper(rel));
         };
         let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
         if self.locate_unlocked(cow, rel).is_ok() {
-            return Err(ErrorKind::AlreadyExists.into());
+            return Err(map_io(ErrorKind::AlreadyExists.into()));
         }
-        self.ensure_parent_dir_unlocked(cow, rel)?;
-        Ok(self.upper(rel))
+        ensure_parent_dir_unlocked(self, cow, rel).map_err(&map_io)?;
+        do_create(&self.upper(rel))
     }
 
-    /// 为 `FUSE_CREATE` 准备路径，返回 `(真实路径, 是否已存在, 是否在上层)`。
-    ///
-    /// 先校验 `O_EXCL` 与目录冲突再决定是否 `copy_up`，避免失败的 `create` 污染上层 `tree/`；
-    /// 已存在且不写（`O_CREAT | O_RDONLY`）也不多余复制。
+    /// 为单测保留的 `prepare_create`（纯状态校验版）。
+    #[cfg(test)]
     pub fn prepare_create(
         &self,
         rel: &Path,
         excl: bool,
         writes: bool,
     ) -> Result<(PathBuf, bool, bool)> {
-        let Some(cow) = &self.cow else {
-            let up = self.upper(rel);
-            let existed = std::fs::symlink_metadata(&up).is_ok();
-            return Ok((up, existed, true));
-        };
-        let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
-        match self.locate_unlocked(cow, rel) {
-            Ok((path, meta, on_upper)) => {
-                if excl {
-                    return Err(ErrorKind::AlreadyExists.into());
-                }
-                if meta.is_dir() {
-                    return Err(ErrorKind::IsADirectory.into());
-                }
-                if !writes {
-                    return Ok((path, true, on_upper));
-                }
-                let up = self.copy_up_unlocked(cow, rel)?;
-                Ok((up, true, true))
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.ensure_parent_dir_unlocked(cow, rel)?;
-                Ok((self.upper(rel), false, true))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn ensure_parent_dir_unlocked(&self, cow: &Cow, rel: &Path) -> Result<()> {
-        if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let (_, pmeta, _) = self.locate_unlocked(cow, parent)?;
-            if !pmeta.is_dir() {
-                return Err(ErrorKind::NotADirectory.into());
-            }
-            self.copy_up_unlocked(cow, parent)?;
-        }
-        Ok(())
+        self.create_with(
+            rel,
+            excl,
+            writes,
+            false,
+            |e| e,
+            |p, existed, on_upper, _| Ok((p.to_path_buf(), existed, on_upper)),
+        )
     }
 
     /// 删文件（或符号链接等不是目录的）。
@@ -339,7 +394,6 @@ impl Layers {
         if dir && !self.list_unlocked(cow, rel)?.is_empty() {
             return Err(ErrorKind::DirectoryNotEmpty.into());
         }
-        // 先写并落盘白名单，再删上层：并发读有写锁隔离，断电也不会让下层文件复活。
         if self.lower_unlocked(cow, rel).is_some() {
             cow.whiteouts.add(rel)?;
         }
@@ -350,10 +404,7 @@ impl Layers {
         }
     }
 
-    /// 执行改名或对调（`RENAME_EXCHANGE`）。返回 `true` 表示确实发生了移动/对调，`false` 表示同路径无操作。
-    ///
-    /// 写时复制时持写锁：先校验全部前置条件再复制上来；先落盘所需白名单再调用 `do_rename`，
-    /// 失败不污染上层 `tree/`，并发读与断电均不会复活源或混入旧下层目录内容。
+    /// 执行改名或对调（`RENAME_EXCHANGE`）。
     pub fn rename(
         &self,
         from: &Path,
@@ -417,15 +468,13 @@ impl Layers {
             Err(e) => return Err(e),
         };
 
-        self.copy_up_tree_unlocked(cow, from)?;
+        copy_up_tree_unlocked(self, cow, from)?;
         if to_is_dir {
-            self.copy_up_unlocked(cow, to)?;
+            copy_up_unlocked(self, cow, to, false)?;
         } else {
-            self.ensure_parent_dir_unlocked(cow, to)?;
+            ensure_parent_dir_unlocked(self, cow, to)?;
         }
 
-        // 先落盘白名单再改名：`from` 已经完整在上层，白名单不会遮住改名前的 `from`；
-        // `to` 仅在下层是目录时才需要 opaque 白名单（普通文件覆写由上层直接盖住，省去多余白名单与 fsync）。
         let mut need = Vec::new();
         if self.lower_unlocked(cow, from).is_some() {
             need.push(from);
@@ -454,8 +503,8 @@ impl Layers {
         if a.starts_with(b) || b.starts_with(a) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        self.copy_up_tree_unlocked(cow, a)?;
-        self.copy_up_tree_unlocked(cow, b)?;
+        copy_up_tree_unlocked(self, cow, a)?;
+        copy_up_tree_unlocked(self, cow, b)?;
 
         let mut need = Vec::new();
         for rel in [a, b] {
@@ -490,8 +539,8 @@ impl Layers {
         if self.locate_unlocked(cow, to).is_ok() {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        self.ensure_parent_dir_unlocked(cow, to)?;
-        let from_up = self.copy_up_unlocked(cow, from)?;
+        ensure_parent_dir_unlocked(self, cow, to)?;
+        let from_up = copy_up_unlocked(self, cow, from, false)?;
         do_link(&from_up, &self.upper(to))
     }
 
@@ -508,7 +557,7 @@ impl Layers {
         self.list_unlocked(cow, rel)
     }
 
-    fn list_unlocked(&self, cow: &Cow, rel: &Path) -> Result<Vec<DirEntry>> {
+    pub(super) fn list_unlocked(&self, cow: &Cow, rel: &Path) -> Result<Vec<DirEntry>> {
         let mut out: Vec<DirEntry> = match std::fs::read_dir(self.upper(rel)) {
             Ok(entries) => entries.collect::<Result<_>>()?,
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
@@ -518,10 +567,15 @@ impl Layers {
         if let Some((low, meta)) = self.lower_unlocked(cow, rel)
             && meta.is_dir()
         {
+            let upper_names: Option<HashSet<OsString>> =
+                (upper_count > 16).then(|| out.iter().map(|e| e.file_name()).collect());
             for entry in std::fs::read_dir(low)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                let shadowed = out[..upper_count].iter().any(|e| e.file_name() == name);
+                let shadowed = match &upper_names {
+                    Some(set) => set.contains(&name),
+                    None => out[..upper_count].iter().any(|e| e.file_name() == name),
+                };
                 if !shadowed && !cow.whiteouts.covers(&rel.join(&name)) {
                     out.push(entry);
                 }
@@ -531,18 +585,6 @@ impl Layers {
         }
         Ok(out)
     }
-}
-
-/// 复制上来的保留原来的修改时间：构建工具靠它判断要不要重编。
-fn set_times(path: &Path, meta: &Metadata) -> Result<()> {
-    let mut times = FileTimes::new();
-    if let Ok(t) = meta.modified() {
-        times = times.set_modified(t);
-    }
-    if let Ok(t) = meta.accessed() {
-        times = times.set_accessed(t);
-    }
-    std::fs::File::open(path)?.set_times(times)
 }
 
 #[cfg(test)]

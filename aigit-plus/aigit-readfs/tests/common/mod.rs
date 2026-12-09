@@ -157,3 +157,86 @@ pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
     );
     parse_json(&out)
 }
+
+/// 通过 `cow connect` 建出的写时复制工作目录元数据。
+#[cfg(target_os = "linux")]
+pub struct CowDir {
+    pub path: PathBuf,
+    pub layer: PathBuf,
+    pub store: PathBuf,
+    pub pid: u32,
+}
+
+/// 保证测试结束或 panic 时卸载所有由测试挂上的写时复制目录。
+#[cfg(target_os = "linux")]
+pub struct MountCleanup {
+    pub layers: Vec<PathBuf>,
+    pub root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for MountCleanup {
+    fn drop(&mut self) {
+        for layer in &self.layers {
+            let _ = readfs()
+                .args(["cow", "unmount", "--layer"])
+                .arg(layer)
+                .output();
+        }
+        for mp in mounts_under(&self.root) {
+            let _ = aigit_readfs::clean_mountpoint(&mp);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn cow_connect(lab: &Scratch, repo: &Path, path: &Path, cleanup: &mut MountCleanup) -> CowDir {
+    let mut cmd = readfs();
+    cmd.current_dir(repo).args(["cow", "connect"]).arg(path);
+    let out = git_env(lab, &mut cmd).output().unwrap();
+    assert!(
+        out.status.success(),
+        "cow connect {} failed: stdout={} stderr={}",
+        path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said = parse_json(&out);
+    let layer = PathBuf::from(said["layer"].as_str().unwrap());
+    cleanup.layers.push(layer.clone());
+    CowDir {
+        path: PathBuf::from(said["path"].as_str().unwrap()),
+        layer,
+        store: PathBuf::from(said["store"].as_str().unwrap()),
+        pid: said["pid"].as_u64().unwrap() as u32,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn cow_unmount(lab: &Scratch, layer: &Path) {
+    let mut cmd = readfs();
+    cmd.args(["cow", "unmount", "--layer"]).arg(layer);
+    let out = git_env(lab, &mut cmd).output().unwrap();
+    assert!(
+        out.status.success(),
+        "cow unmount failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+pub fn init_cow_repo(lab: &Scratch) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = lab.path("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(lab, &repo, &["init", "-q", "-b", "main"]);
+    lab.write("repo/run.sh", "#!/bin/sh\necho v0\n");
+    lab.write("repo/other.txt", "o0\n");
+    lab.write("repo/d/a.txt", "da0\n");
+    lab.write("repo/x", "x0\n");
+    std::fs::set_permissions(repo.join("run.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    git(lab, &repo, &["add", "-A"]);
+    git(lab, &repo, &["commit", "-q", "-m", "init"]);
+    aigit(lab, &repo, &["init"]);
+    repo
+}

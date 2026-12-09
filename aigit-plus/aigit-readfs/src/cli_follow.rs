@@ -59,7 +59,12 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
             .map(str::to_string)
             .ok_or_else(|| Error::new("usage", format!("标准输入里没有 {key}")))
     };
-    let (dir, old_main, new_main) = (field("dir")?, field("old_main")?, field("new_main")?);
+    let (dir, git_dir, old_main, new_main) = (
+        field("dir")?,
+        told["git_dir"].as_str().map(PathBuf::from),
+        field("old_main")?,
+        field("new_main")?,
+    );
     let repo = PathBuf::from(&dir);
     let layer = canon(layer)?;
     std::fs::create_dir_all(store)
@@ -75,7 +80,7 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
         .and_then(|cur| cur.file_name())
         .map(|name| name.to_string_lossy().into_owned());
     let from = current_commit.clone().unwrap_or_else(|| old_main.clone());
-    // 持住新旧两个下层的共享锁直至 `swap_online` 接手，消除构建到换下层之间的无锁空窗（S2/S3）。
+    // 持住新旧两个下层的共享锁直至 `swap_online_with_rebase` 接手，消除无锁空窗（S2/S3）。
     let held_new = lower::build_held(&repo, &store, &new_main, Some(&from))?;
     let resolved_old = lower::resolve(&repo, &old_main)?;
     let (old_path, _old_guard) = match &current_commit {
@@ -85,12 +90,41 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
             (Some(held_old.built.lower), Some(held_old._lock))
         }
     };
-    let paths = match held_new.diff_from {
+
+    // 区分 `must_update`（本次 `old_main..new_main` 真正要更新的路径，也覆住 S9 崩溃重试）
+    // 与 `rebase_only`（`current..old_main` 历史已并入上层的路径，S12 不把用户续改判冲突）。
+    let diff_from_new = match held_new.diff_from {
         Some(paths) => paths,
+        None if from == held_new.built.commit => Vec::new(),
         None => lower::diff_paths_raw(&repo, &from, &held_new.built.commit)?,
     };
-    let mut value =
-        aigit_readfs::swap_online(&layer, &held_new.built.lower, old_path.as_deref(), &paths)?;
+    let diff_old_new = if from == resolved_old {
+        diff_from_new.clone()
+    } else if resolved_old == held_new.built.commit {
+        Vec::new()
+    } else {
+        lower::diff_paths_raw(&repo, &resolved_old, &held_new.built.commit)?
+    };
+    let (must_update, rebase_only) = partition_follow_paths(&told, &diff_old_new, &diff_from_new);
+
+    // S11 / M21-3：换下层前先核对新主干新增的路径是否命中 `.gitignore`，避免换完后内核 `settle` 拒收致脱节或盖掉被忽略文件。
+    check_ignored_follow_blockers(
+        &repo,
+        git_dir.as_deref().unwrap_or(&g.common_dir),
+        &layer,
+        old_path.as_deref(),
+        &held_new.built.lower,
+        &must_update,
+    )?;
+
+    let total_paths = must_update.len() + rebase_only.len();
+    let mut value = aigit_readfs::swap_online_with_rebase(
+        &layer,
+        &held_new.built.lower,
+        old_path.as_deref(),
+        &must_update,
+        &rebase_only,
+    )?;
     drop(_old_guard);
     drop(held_new._lock);
     match lower::spawn_auto_prune_if_needed(&g, &store) {
@@ -104,9 +138,129 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
         ),
     }
     value["built"] = json!(held_new.built);
-    value["paths"] = json!(paths.len());
+    value["paths"] = json!(total_paths);
     value["follow_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
     Ok(value)
+}
+
+fn partition_follow_paths(
+    told: &Value,
+    diff_old_new: &[PathBuf],
+    diff_from_new: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let told_set: Option<std::collections::HashSet<&str>> = told["paths"].as_array().map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .collect::<std::collections::HashSet<_>>()
+    });
+    let mut must_update = Vec::new();
+    let mut must_set = std::collections::HashSet::new();
+    let mut rebase_only = Vec::new();
+    let mut rebase_set = std::collections::HashSet::new();
+
+    for p in diff_old_new {
+        let in_told = match &told_set {
+            Some(set) => set.contains(p.to_string_lossy().as_ref()),
+            None => true,
+        };
+        if in_told {
+            if must_set.insert(p.clone()) {
+                must_update.push(p.clone());
+            }
+        } else if rebase_set.insert(p.clone()) {
+            rebase_only.push(p.clone());
+        }
+    }
+    for p in diff_from_new {
+        if !must_set.contains(p) && rebase_set.insert(p.clone()) {
+            rebase_only.push(p.clone());
+        }
+    }
+    (must_update, rebase_only)
+}
+
+fn check_ignored_follow_blockers(
+    workdir: &Path,
+    git_dir: &Path,
+    layer: &Path,
+    old_lower: Option<&Path>,
+    new_lower: &Path,
+    must_update: &[PathBuf],
+) -> Result<()> {
+    let added: Vec<&PathBuf> = must_update
+        .iter()
+        .filter(|rel| {
+            let in_old = old_lower.is_some_and(|o| o.join(rel).symlink_metadata().is_ok());
+            let in_new = new_lower.join(rel).symlink_metadata().is_ok();
+            !in_old && in_new
+        })
+        .collect();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let mut stdin_bytes = Vec::new();
+    for rel in &added {
+        stdin_bytes.extend(aigit_readfs::path_bytes(rel));
+        stdin_bytes.push(0);
+    }
+    // S11：新主干里带 `git add -f` 的被忽略文件，`settle` 的 `git add -A` 会拒收导致 HEAD/lower 脱节；
+    // 换之前先拦截拒绝，让目录保持一致，由 `aigit sync` 接手。
+    let out = git::output(
+        git::command(workdir)
+            .arg(format!("--git-dir={}", git_dir.display()))
+            .arg(format!("--work-tree={}", new_lower.display()))
+            .args(["check-ignore", "--no-index", "-z", "--stdin"]),
+        Some(&stdin_bytes),
+    )?;
+    if out.code == 0 {
+        let ignored = out.records();
+        if !ignored.is_empty() {
+            return Err(Error::new(
+                "conflict",
+                format!(
+                    "新主干新增了命中 .gitignore 的强制跟踪文件（{}），当前内核 settle 无法自动并入，未换下层（请运行 aigit sync）",
+                    ignored.join("、")
+                ),
+            ));
+        }
+    } else if out.code != 1 {
+        return Err(Error::new(
+            "git",
+            format!("git check-ignore 失败：{}", out.stderr.trim()),
+        ));
+    }
+
+    // M21-3：上层里已有被当前工作树忽略的文件挡在主干新增位置上，哪怕内容碰巧相同也不静默扔掉。
+    let upper_tree = layer.join("tree");
+    let blocking: Vec<&PathBuf> = added
+        .into_iter()
+        .filter(|rel| upper_tree.join(rel).symlink_metadata().is_ok())
+        .collect();
+    if blocking.is_empty() {
+        return Ok(());
+    }
+    let mut block_bytes = Vec::new();
+    for rel in &blocking {
+        block_bytes.extend(aigit_readfs::path_bytes(rel));
+        block_bytes.push(0);
+    }
+    let out = git::output(
+        git::command(workdir).args(["check-ignore", "--no-index", "-z", "--stdin"]),
+        Some(&block_bytes),
+    )?;
+    if out.code == 0 {
+        let ignored = out.records();
+        if !ignored.is_empty() {
+            return Err(Error::new(
+                "conflict",
+                format!(
+                    "上层已有被忽略文件挡在主干新增路径上（{}），未换下层",
+                    ignored.join("、")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `cow prune` 的参数。

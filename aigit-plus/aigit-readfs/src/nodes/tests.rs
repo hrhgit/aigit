@@ -413,3 +413,30 @@ fn ino_for_hints_evict_lru_and_stay_bounded() {
     assert_eq!(n.len(), 5); // ROOT + 4 hints
     n.assert_invariants();
 }
+
+#[test]
+fn remove_subtree_detaches_root_and_descendants_without_touching_siblings() {
+    let n = Nodes::default();
+    let d = n.lookup(Path::new("d"));
+    let df = n.lookup(Path::new("d/f"));
+    let dsub = n.lookup(Path::new("d/sub/g"));
+    let d_hint = n.ino_for(Path::new("d/hint"));
+    let sibling = n.lookup(Path::new("d2/x"));
+    let sibling_prefix = n.lookup(Path::new("dir/y"));
+
+    n.remove_subtree(Path::new("d"));
+    assert_eq!(n.path(d), None);
+    assert_eq!(n.path(df), None);
+    assert_eq!(n.path(dsub), None);
+    assert_eq!(n.path(d_hint), None);
+    assert_eq!(n.path(sibling).as_deref(), Some(Path::new("d2/x")));
+    assert_eq!(n.path(sibling_prefix).as_deref(), Some(Path::new("dir/y")));
+    assert_eq!(n.path(ROOT).as_deref(), Some(Path::new("")));
+    // 之后重新 lookup 拿到全新编号（S6）。
+    let d_new = n.lookup(Path::new("d"));
+    assert_ne!(d_new, d);
+    // 空路径（ROOT）不受影响。
+    n.remove_subtree(Path::new(""));
+    assert_eq!(n.path(ROOT).as_deref(), Some(Path::new("")));
+    n.assert_invariants();
+}

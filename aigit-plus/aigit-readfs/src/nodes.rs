@@ -176,6 +176,23 @@ impl Nodes {
         remove_locked(&mut inner, path);
     }
 
+    /// 换下层时目录消失或类型突变：解绑 `path` 及其下面所有已知编号，避免新 lookup 复用旧编号。
+    pub fn remove_subtree(&self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let victims: Vec<PathBuf> = inner
+            .by_path
+            .keys()
+            .filter(|p| p.starts_with(path))
+            .cloned()
+            .collect();
+        for p in victims {
+            remove_locked(&mut inner, &p);
+        }
+    }
+
     /// `from` 改名成了 `to`：单次持锁原子解绑 `to`（及其子树）并搬移 `from` 及其子树，避免并发锁间隙。
     ///
     /// 要扫一遍认得的路径找 `from` 和 `to` 下面的，开销随内核手里的编号数增长；改名本来就少。

@@ -67,6 +67,34 @@ impl Whiteouts {
         Ok(())
     }
 
+    /// 事务准备阶段：若 `rels` 中有条目在当前白名单里，写一份整理后的临时文件并 `sync_all`，
+    /// 尚未改名生效；供 `swap_lower` 两阶段提交用。
+    pub fn prepare_remove_many(
+        &self,
+        rels: &[&Path],
+    ) -> std::io::Result<Option<(PathBuf, BTreeSet<PathBuf>)>> {
+        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
+        if !rels.iter().any(|rel| set.contains(*rel)) {
+            return Ok(None);
+        }
+        let mut next = set.clone();
+        for rel in rels {
+            next.remove(*rel);
+        }
+        let tmp = write_temp(&self.path, &next)?;
+        Ok(Some((tmp, next)))
+    }
+
+    /// 事务提交阶段：把 [`prepare_remove_many`] 准备好的临时文件改名覆盖并切换内存与日志句柄。
+    pub fn commit_prepared(&self, tmp: &Path, next: BTreeSet<PathBuf>) -> std::io::Result<()> {
+        let mut set = self.set.write().unwrap_or_else(|e| e.into_inner());
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        aigit_plugin_kit::fsutil::rename_with_retry(tmp, &self.path)?;
+        *journal = OpenOptions::new().append(true).open(&self.path)?;
+        *set = next;
+        Ok(())
+    }
+
     /// `rel` 或它上面的某个目录记过：下层在 `rel` 的东西看不见。
     pub fn covers(&self, rel: &Path) -> bool {
         let set = self.set.read().unwrap_or_else(|e| e.into_inner());
@@ -123,13 +151,31 @@ impl Whiteouts {
     }
 }
 
-/// 把 `set` 原子写成 `path`（先写临时文件、落盘、改名、落盘目录），返回往后追加用的句柄。
-fn rewrite(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<File> {
+fn encode_set(set: &BTreeSet<PathBuf>) -> Vec<u8> {
     let mut text = Vec::new();
     for p in set {
         text.extend(escape(&imp::path_bytes(p)));
         text.push(b'\n');
     }
+    text
+}
+
+fn write_temp(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<PathBuf> {
+    let text = encode_set(set);
+    let tmp = aigit_plugin_kit::fsutil::temp_path(path);
+    let mut f = aigit_plugin_kit::platform::create_private_file(&tmp)?;
+    let res = f.write_all(&text).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+/// 把 `set` 原子写成 `path`（先写临时文件、落盘、改名、落盘目录），返回往后追加用的句柄。
+fn rewrite(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<File> {
+    let text = encode_set(set);
     aigit_plugin_kit::fsutil::write_private_atomic(path, &text, true, true)?;
     OpenOptions::new().append(true).open(path)
 }

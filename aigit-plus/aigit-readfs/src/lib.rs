@@ -35,6 +35,8 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
+#[doc(hidden)]
+pub use cow::swap_online_with_rebase;
 pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap, swap_online, wait_unmounted};
 pub use layers::Swapped;
 pub use record::{Kind, Record};
@@ -58,6 +60,12 @@ pub fn is_mount_failure(err: &Error) -> bool {
 /// 这台机器能不能挂：不能时说明为什么。不真的挂。
 pub fn check() -> Result<()> {
     imp::check()
+}
+
+/// 路径的原始字节（供命令行内部给 git `--stdin -z` 传非 UTF-8 路径用）。
+#[doc(hidden)]
+pub fn path_bytes(path: &Path) -> Vec<u8> {
+    imp::path_bytes(path)
 }
 
 /// 命令的退出码，和被哪个信号杀掉（这个系统有信号时）。被信号杀掉时退出码是 128 加信号号。
@@ -257,6 +265,8 @@ impl Mount {
             allow_stop,
         )?;
         drop(dir_lock);
+        // M21：等 `imp::mount` 成功后再写 `<layer>/lower`，挂载失败绝不覆盖旧记录。
+        cow::write_lower(&layer, &lower)?;
         cow::write_mountpoint(&layer, &slot.mountpoint)?;
         cow::write_control(&layer, &control)?;
         Ok(Self {

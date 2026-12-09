@@ -72,6 +72,18 @@ pub fn set_executable(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn file_mode(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
+pub fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub fn file_stamp(meta: &std::fs::Metadata) -> [i64; 8] {
+    [meta.len() as i64, 0, 0, 0, 0, 0, 0, 0]
+}
+
 pub fn block_stop_signals() -> Result<()> {
     Err(unsupported())
 }

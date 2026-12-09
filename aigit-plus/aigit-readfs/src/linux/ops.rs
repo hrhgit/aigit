@@ -1,11 +1,12 @@
 //! 内核的每种请求：照原样转给原目录里的同一个路径，顺手记一笔。
 
-use super::fs::{Fs, check_rc, cstr, errno};
+use super::fs::{Fs, OpenDir, check_rc, cstr, errno};
 use crate::record::Kind;
 use fuser::{
     Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, InitFlags, KernelConfig,
-    LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    LockOwner, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    WriteFlags,
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -61,7 +62,7 @@ impl Filesystem for Fs {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     self.rec.note(Kind::Missing, &rel);
                 }
-                reply.error(e.into());
+                reply.error(errno(e));
             }
         }
     }
@@ -71,21 +72,25 @@ impl Filesystem for Fs {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
-        // 写时复制时打开着的可能是复制上去之前的下层文件，先按路径找；删掉了才用打开着的。
+        // S6：带明确 `fh`（如 `fstat(fd)`）或已解绑句柄（`rel.is_none()`）直接读打开的句柄元数据，
+        // 避免换下层后旧只读下层 fd 的 `fstat` 读成新下层属性，也让已解绑目录的 `fstat(dfd)` 正常返回。
         let rel = self.rel(ino).ok();
         let by_path = || {
             let r = rel.as_deref().ok_or(Errno::ENOENT)?;
             self.locate(r).map(|(_, m)| m)
         };
-        let open = fh.and_then(|fh| self.open_file(fh).ok()).or_else(|| {
+        let open_by_fh = fh.and_then(|fh| self.open_file(fh).ok());
+        let open = open_by_fh.clone().or_else(|| {
             rel.is_none()
                 .then(|| self.open_for_ino(ino.0, false))
                 .flatten()
         });
         let meta = match open {
-            Some(of) if !self.layers.is_cow() || of.on_upper => of.file.metadata().map_err(errno),
+            Some(of) if open_by_fh.is_some() || !self.layers.is_cow() || of.on_upper => {
+                of.file.metadata().map_err(errno)
+            }
             Some(of) => by_path().or_else(|_| of.file.metadata().map_err(errno)),
-            None => by_path(),
+            None => by_path().or_else(|e| self.dir_meta_for_ino(ino.0).ok_or(e)),
         };
         if let (Ok(m), Some(r)) = (&meta, &rel)
             && !m.is_dir()
@@ -122,7 +127,7 @@ impl Filesystem for Fs {
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let res = self.rel(ino).and_then(|rel| {
             self.rec.note(Kind::Read, &rel);
-            std::fs::read_link(self.locate(&rel)?.0).map_err(errno)
+            self.layers.read_link(&rel).map_err(errno)
         });
         answer!(reply, res, |t| reply.data(t.as_os_str().as_bytes()));
     }
@@ -139,11 +144,14 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, name).and_then(|rel| {
-            let real = self.layers.create_at(&rel).map_err(errno)?;
-            let c = cstr(&real)?;
-            // SAFETY: `c` 是以 0 结尾的路径。
-            check_rc(unsafe { libc::mknod(c.as_ptr(), mode & !umask, libc::dev_t::from(rdev)) })?;
-            self.fix_mode(&real, mode, umask)?;
+            self.layers.create_entry(&rel, errno, |real| {
+                let c = cstr(real)?;
+                // SAFETY: `c` 是以 0 结尾的路径。
+                check_rc(unsafe {
+                    libc::mknod(c.as_ptr(), mode & !umask, libc::dev_t::from(rdev))
+                })?;
+                self.fix_mode(real, mode, umask)
+            })?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
         });
@@ -161,12 +169,13 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, name).and_then(|rel| {
-            let real = self.layers.create_at(&rel).map_err(errno)?;
-            std::fs::DirBuilder::new()
-                .mode(mode)
-                .create(&real)
-                .map_err(errno)?;
-            self.fix_mode(&real, mode, umask)?;
+            self.layers.create_entry(&rel, errno, |real| {
+                std::fs::DirBuilder::new()
+                    .mode(mode)
+                    .create(real)
+                    .map_err(errno)?;
+                self.fix_mode(real, mode, umask)
+            })?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
         });
@@ -203,8 +212,9 @@ impl Filesystem for Fs {
         reply: ReplyEntry,
     ) {
         let res = self.child(parent, link_name).and_then(|rel| {
-            let real = self.layers.create_at(&rel).map_err(errno)?;
-            std::os::unix::fs::symlink(target, real).map_err(errno)?;
+            self.layers.create_entry(&rel, errno, |real| {
+                std::os::unix::fs::symlink(target, real).map_err(errno)
+            })?;
             self.rec.note(Kind::Written, &rel);
             Ok(rel)
         });
@@ -290,16 +300,18 @@ impl Filesystem for Fs {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill: bool, reply: ReplyOpen) {
+        let writes = Self::writes(flags.0);
+        let trunc = flags.0 & libc::O_TRUNC != 0;
+        let writable = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let res = self.rel(ino).and_then(|rel| {
-            let (real, on_upper) = if Self::writes(flags.0) {
-                (self.writable(&rel)?, true)
-            } else {
-                let (p, _, on_upper) = self.layers.locate_with_layer(&rel).map_err(errno)?;
-                (p, on_upper)
-            };
-            let file = self.open_with(&real, flags.0, None)?;
+            let fh =
+                self.layers
+                    .open_with(&rel, writes, trunc, errno, |real, on_upper, copied| {
+                        let file = self.open_with(real, flags.0, None)?;
+                        Ok(self.keep_file(ino, file, on_upper, writable, copied))
+                    })?;
             self.note_open(&rel, flags.0);
-            Ok(self.keep_file(ino, file, on_upper))
+            Ok(fh)
         });
         answer!(reply, res, |fh| reply.opened(fh, self.keep_cache()));
     }
@@ -381,16 +393,48 @@ impl Filesystem for Fs {
     fn fsync(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let res = self.file(fh).and_then(|f| {
+        let res = self.open_file(fh).and_then(|of| {
             if datasync {
-                f.sync_data()
+                of.file.sync_data()
             } else {
-                f.sync_all()
+                of.file.sync_all()
+            }
+            .map_err(errno)?;
+            // M20：首次对刚 `copy_up` 或新建的上层文件 `fsync` 时同步其上层父目录链，防止断电丢目录项。
+            if of.on_upper
+                && of.needs_dir_sync.swap(false, Ordering::AcqRel)
+                && let Ok(rel) = self.rel(ino)
+            {
+                self.layers.sync_upper_parents(&rel);
+            }
+            Ok(())
+        });
+        answer!(reply, res, |()| reply.ok());
+    }
+
+    fn fsyncdir(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let res = self.rel(ino).and_then(|rel| {
+            let (path, _, on_upper) = self.layers.locate_with_layer(&rel).map_err(errno)?;
+            if !on_upper {
+                return Ok(());
+            }
+            let dir = std::fs::File::open(path).map_err(errno)?;
+            if datasync {
+                dir.sync_data()
+            } else {
+                dir.sync_all()
             }
             .map_err(errno)
         });
@@ -399,11 +443,19 @@ impl Filesystem for Fs {
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let res = self.rel(ino).and_then(|rel| {
+            let (_, meta) = self.locate(&rel)?;
             let entries = self.list(ino.0, &rel)?;
             self.rec.note(Kind::Listed, &rel);
             let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
             let mut dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
-            dirs.insert(fh, Arc::new(entries));
+            dirs.insert(
+                fh,
+                OpenDir {
+                    ino: ino.0,
+                    entries: Arc::new(entries),
+                    meta,
+                },
+            );
             Ok(FileHandle(fh))
         });
         answer!(reply, res, |fh| reply.opened(fh, FopenFlags::empty()));
@@ -422,7 +474,7 @@ impl Filesystem for Fs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&fh.0)
-            .cloned();
+            .map(|d| Arc::clone(&d.entries));
         let Some(entries) = entries else {
             return reply.error(Errno::EBADF);
         };
@@ -478,22 +530,31 @@ impl Filesystem for Fs {
             let rel = self.child(parent, name)?;
             let excl = flags & libc::O_EXCL != 0;
             let writes = Self::writes(flags);
-            let (real, existed, on_upper) = self
-                .layers
-                .prepare_create(&rel, excl, writes)
-                .map_err(errno)?;
-            let file = self.open_with(&real, flags, Some(mode))?;
-            if !existed {
-                let perm = std::fs::Permissions::from_mode(mode & !umask & 0o7777);
-                file.set_permissions(perm).map_err(errno)?;
-            }
+            let trunc = flags & libc::O_TRUNC != 0;
+            let writable = OpenFlags(flags).acc_mode() != OpenAccMode::O_RDONLY;
+            let (attr, fh, existed) = self.layers.create_with(
+                &rel,
+                excl,
+                writes,
+                trunc,
+                errno,
+                |real, existed, on_upper, copied| {
+                    let file = self.open_with(real, flags, Some(mode))?;
+                    if !existed {
+                        let perm = std::fs::Permissions::from_mode(mode & !umask & 0o7777);
+                        file.set_permissions(perm).map_err(errno)?;
+                    }
+                    let ino = self.nodes.lookup(&rel);
+                    let attr = Self::attr(ino, &file.metadata().map_err(errno)?)?;
+                    let fh = self.keep_file(INodeNo(ino), file, on_upper, writable, copied);
+                    Ok((attr, fh, existed))
+                },
+            )?;
             self.note_open(&rel, flags);
             if !existed || writes {
                 self.rec.note(Kind::Written, &rel);
             }
-            let ino = self.nodes.lookup(&rel);
-            let attr = Self::attr(ino, &file.metadata().map_err(errno)?)?;
-            Ok((attr, self.keep_file(INodeNo(ino), file, on_upper)))
+            Ok((attr, fh))
         })();
         answer!(reply, res, |(attr, fh)| reply.created(
             &self.ttl,

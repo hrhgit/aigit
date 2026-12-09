@@ -7,14 +7,14 @@ use fuser::{
     Errno, FileAttr, FileHandle, FileType, Generation, INodeNo, OpenAccMode, OpenFlags, ReplyEntry,
     TimeOrNow,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -38,6 +38,20 @@ pub struct OpenFile {
     pub file: Arc<File>,
     /// 打开的文件句柄是否在上层（单层照穿时恒为 `true`；写时复制只读打开下层文件时为 `false`）。
     pub on_upper: bool,
+    /// 是否以可写方式打开（S7：有活跃上层写句柄时 `swap_lower` 绝不 `unlink`）。
+    pub writable: bool,
+    /// 新建或刚 `copy_up` 到上层后尚未对其父目录链做过 `fsync`（M20：首次 `fsync` 时落盘父目录链）。
+    pub needs_dir_sync: Arc<AtomicBool>,
+}
+
+pub type OpenFiles = Arc<Mutex<HashMap<u64, OpenFile>>>;
+
+/// 已打开目录的快照项和目录元数据（S6：换下层解绑旧目录 inode 后 `fstat(dfd)` 仍可用）。
+#[derive(Clone)]
+pub struct OpenDir {
+    pub ino: u64,
+    pub entries: Arc<Vec<DirEntry>>,
+    pub meta: std::fs::Metadata,
 }
 
 pub struct Fs {
@@ -45,10 +59,22 @@ pub struct Fs {
     pub ttl: Duration,
     pub layers: Arc<Layers>,
     pub nodes: Arc<Nodes>,
-    pub files: Mutex<HashMap<u64, OpenFile>>,
-    pub dirs: Mutex<HashMap<u64, Arc<Vec<DirEntry>>>>,
+    pub files: OpenFiles,
+    pub dirs: Mutex<HashMap<u64, OpenDir>>,
     pub next_fh: AtomicU64,
     pub rec: Arc<Recorder>,
+}
+
+/// 收集当前所有处于活跃写状态的上层文件路径（在 `cow.op` 写锁内调用，防 S7 丢数据）。
+pub fn active_upper_write_paths(files: &OpenFiles, nodes: &Nodes) -> HashSet<PathBuf> {
+    let inos: Vec<u64> = {
+        let map = files.lock().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|of| of.on_upper && of.writable)
+            .map(|of| of.ino)
+            .collect()
+    };
+    inos.into_iter().filter_map(|ino| nodes.path(ino)).collect()
 }
 
 pub type Res<T> = std::result::Result<T, Errno>;
@@ -92,7 +118,7 @@ impl Fs {
             ttl: if layers.is_cow() { COW_TTL } else { TTL },
             layers: Arc::new(layers),
             nodes: Arc::new(Nodes::default()),
-            files: Mutex::default(),
+            files: Arc::new(Mutex::default()),
             dirs: Mutex::default(),
             next_fh: AtomicU64::new(1),
             rec,
@@ -152,11 +178,23 @@ impl Fs {
             .cloned()
     }
 
+    pub fn dir_meta_for_ino(&self, ino: u64) -> Option<std::fs::Metadata> {
+        let dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        dirs.values().find(|d| d.ino == ino).map(|d| d.meta.clone())
+    }
+
     pub fn file(&self, fh: FileHandle) -> Res<Arc<File>> {
         Ok(self.open_file(fh)?.file)
     }
 
-    pub fn keep_file(&self, ino: INodeNo, file: File, on_upper: bool) -> FileHandle {
+    pub fn keep_file(
+        &self,
+        ino: INodeNo,
+        file: File,
+        on_upper: bool,
+        writable: bool,
+        needs_dir_sync: bool,
+    ) -> FileHandle {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         files.insert(
@@ -165,6 +203,8 @@ impl Fs {
                 ino: ino.0,
                 file: Arc::new(file),
                 on_upper,
+                writable,
+                needs_dir_sync: Arc::new(AtomicBool::new(needs_dir_sync)),
             },
         );
         FileHandle(fh)
@@ -327,10 +367,19 @@ impl Fs {
         if let Some(size) = size {
             match &open {
                 Some(f) => f.set_len(size),
-                None => OpenOptions::new()
-                    .write(true)
-                    .open(real()?)
-                    .and_then(|f| f.set_len(size)),
+                None => {
+                    let target = if size == 0 {
+                        rel.as_deref()
+                            .ok_or(Errno::ENOENT)
+                            .and_then(|r| self.layers.copy_up_truncated(r).map_err(errno))?
+                    } else {
+                        real()?
+                    };
+                    OpenOptions::new()
+                        .write(true)
+                        .open(target)
+                        .and_then(|f| f.set_len(size))
+                }
             }
             .map_err(errno)?;
         }

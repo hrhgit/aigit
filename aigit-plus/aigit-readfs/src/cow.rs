@@ -3,12 +3,15 @@
 //! 层目录里有 `tree/`（上层的文件）、`whiteouts`（删掉的路径）、`work/`（复制时的临时文件）
 //! 和 `lock`（挂着的进程一直锁着，同一个层同时只能挂一次）。
 
-use crate::layers::{Layers, Swapped, TREE, WHITEOUTS, read_path_file, write_record};
+use crate::layers::{
+    LOWER, Layers, SwapHooks, Swapped, TREE, WHITEOUTS, read_path_file, write_record,
+};
 use crate::record::key;
 use crate::slots::{Lock, io_error};
 use crate::whiteouts::Whiteouts;
 use crate::{Error, Result};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 层目录里记着的挂载点路径和控制套接字路径（不依赖调用方的 `$TMPDIR`）。
@@ -16,6 +19,11 @@ pub(crate) const MOUNTPOINT: &str = "mountpoint";
 pub(crate) const CONTROL: &str = "control";
 /// Unix 套接字路径的安全字节上限（Linux `sun_path` 为 108 字节含末尾 NUL）。
 const MAX_SOCKET_BYTES: usize = 100;
+
+/// 把当前下层路径原子写进层目录（仅在 `imp::mount` 成功后调用，M21）。
+pub(crate) fn write_lower(layer: &Path, lower: &Path) -> Result<()> {
+    write_record(&layer.join(LOWER), lower).map_err(|e| io_error(layer, e))
+}
 
 /// 层目录记着的挂载点；没记过是 `None`。
 pub fn read_mountpoint(layer: &Path) -> Result<Option<PathBuf>> {
@@ -220,13 +228,48 @@ pub fn claim(lower: &Path, layer: &Path) -> Result<(PathBuf, PathBuf, Lock)> {
     Ok((lower, layer, lock))
 }
 
-/// 在层 `layers` 上换下层（挂着的进程收到命令时，和没挂着时都走这里）。
-pub(crate) fn swap_in(
+/// 十六进制编码原始路径字节（用于经 JSON 控制协议无损传递非 UTF-8 路径，M21）。
+pub(crate) fn encode_path_hex(path: &Path) -> String {
+    let bytes = crate::imp::path_bytes(path);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn decode_path_hex(hex: &str) -> Result<PathBuf> {
+    let (chunks, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(Error::new("usage", "控制请求里的路径编码长度非法"));
+    }
+    let mut bytes = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| Error::new("usage", "控制请求里的路径编码非法"))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| Error::new("usage", "控制请求里的路径编码非法"))?;
+        bytes.push(byte);
+    }
+    Ok(crate::imp::path_from_bytes(&bytes))
+}
+
+/// 在层 `layers` 上换下层（挂着的进程收到命令时走完整钩子，没挂着时用默认空钩子）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn swap_in_with<FActive, FSwitched, R>(
     layers: &Layers,
     lower: &Path,
     old: Option<&Path>,
-    paths: &[PathBuf],
-) -> Result<Swapped> {
+    must_update: &[PathBuf],
+    rebase_only: &[PathBuf],
+    hooks: SwapHooks<FActive, FSwitched>,
+) -> Result<(Swapped, R)>
+where
+    FActive: FnOnce() -> HashSet<PathBuf>,
+    FSwitched: FnOnce(&Layers, &crate::layers::Cow, &Path, &Swapped) -> R,
+{
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
     if !lower.is_dir() {
         return Err(Error::new("io", format!("{} 不是目录", lower.display())));
@@ -242,11 +285,31 @@ pub(crate) fn swap_in(
         None => None,
     };
     layers
-        .swap_lower(&lower, old.as_deref(), paths)
+        .swap_lower_with(&lower, old.as_deref(), must_update, rebase_only, hooks)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidInput => Error::new("conflict", e.to_string()),
             _ => io_error(&lower, e),
         })
+}
+
+pub(crate) fn swap_in(
+    layers: &Layers,
+    lower: &Path,
+    old: Option<&Path>,
+    paths: &[PathBuf],
+) -> Result<Swapped> {
+    let (swapped, ()) = swap_in_with(
+        layers,
+        lower,
+        old,
+        paths,
+        &[],
+        SwapHooks {
+            active_writes: HashSet::new,
+            on_switched: |_: &Layers, _: &crate::layers::Cow, _: &Path, _: &Swapped| {},
+        },
+    )?;
+    Ok(swapped)
 }
 
 /// 把层目录 `layer` 的下层换成 `lower`。`paths` 是两个下层不一样的路径（相对根），
@@ -260,7 +323,7 @@ pub fn swap(
     old: Option<&Path>,
     paths: &[PathBuf],
 ) -> Result<serde_json::Value> {
-    swap_with_mode(layer, lower, old, paths, false)
+    swap_with_mode(layer, lower, old, paths, &[], false)
 }
 
 /// 仅在层目录当前正挂着时经控制套接字在线换下层；没挂着时报 `unmounted`，绝不离线改写
@@ -271,7 +334,19 @@ pub fn swap_online(
     old: Option<&Path>,
     paths: &[PathBuf],
 ) -> Result<serde_json::Value> {
-    swap_with_mode(layer, lower, old, paths, true)
+    swap_with_mode(layer, lower, old, paths, &[], true)
+}
+
+/// 供 `cow follow` 使用：区分本次必须更新的 `must_update` 与旧主干已并入上层的 `rebase_only`（S12）。
+#[doc(hidden)]
+pub fn swap_online_with_rebase(
+    layer: &Path,
+    lower: &Path,
+    old: Option<&Path>,
+    must_update: &[PathBuf],
+    rebase_only: &[PathBuf],
+) -> Result<serde_json::Value> {
+    swap_with_mode(layer, lower, old, must_update, rebase_only, true)
 }
 
 fn swap_with_mode(
@@ -279,15 +354,37 @@ fn swap_with_mode(
     lower: &Path,
     old: Option<&Path>,
     paths: &[PathBuf],
+    rebase_only: &[PathBuf],
     online_only: bool,
 ) -> Result<serde_json::Value> {
     let layer = std::fs::canonicalize(layer).map_err(|e| io_error(layer, e))?;
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;
     let paths_text: Vec<String> = paths.iter().map(|p| key(p)).collect();
-    let req = serde_json::json!({
-        "op": "swap", "lower": lower.display().to_string(),
-        "old": old.map(|p| p.display().to_string()), "paths": paths_text,
+    let rebase_text: Vec<String> = rebase_only.iter().map(|p| key(p)).collect();
+    let mut req = serde_json::json!({
+        "op": "swap",
+        "lower": lower.display().to_string(),
+        "old": old.map(|p| p.display().to_string()),
+        "paths": paths_text,
+        "rebase_paths": rebase_text,
     });
+    // M21：含非 UTF-8 路径时附带无损十六进制字节编码，保证守护进程不丢字节。
+    if lower.to_str().is_none() {
+        req["lower_raw"] = serde_json::json!(encode_path_hex(&lower));
+    }
+    if let Some(o) = old
+        && o.to_str().is_none()
+    {
+        req["old_raw"] = serde_json::json!(encode_path_hex(o));
+    }
+    if paths.iter().any(|p| p.to_str().is_none()) {
+        let raw: Vec<String> = paths.iter().map(|p| encode_path_hex(p)).collect();
+        req["paths_raw"] = serde_json::json!(raw);
+    }
+    if rebase_only.iter().any(|p| p.to_str().is_none()) {
+        let raw: Vec<String> = rebase_only.iter().map(|p| encode_path_hex(p)).collect();
+        req["rebase_paths_raw"] = serde_json::json!(raw);
+    }
     // 两次：第一次问的时候没人收、去锁层目录时又有人正挂上，再问一次挂着的。
     for _ in 0..2 {
         if let Some(control) = control_of(&layer)

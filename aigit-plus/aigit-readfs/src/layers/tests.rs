@@ -1,6 +1,6 @@
 use super::*;
 use crate::cow::changes;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier};
 
 struct TempDir(PathBuf);

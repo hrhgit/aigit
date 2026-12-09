@@ -253,6 +253,33 @@ pub fn set_executable(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, perms)
 }
 
+/// 权限位（低 12 位：rwxrwxrwx + suid/sgid/sticky），用于换下层比对是否改过权限（S8）与只读目录复制（M24）。
+pub fn file_mode(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+/// 设置权限位（低 12 位），用于 `copy_up` 在只读下层目录内建子文件时临时放开并恢复原权限（M24）。
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
+}
+
+/// 文件快照指纹（用于 `swap_lower` 写锁外预比对后锁内快速复核是否被改过，M6）。
+pub fn file_stamp(meta: &std::fs::Metadata) -> [i64; 8] {
+    use std::os::unix::fs::MetadataExt;
+    [
+        meta.dev() as i64,
+        meta.ino() as i64,
+        meta.size() as i64,
+        (meta.mode() & 0o7777) as i64,
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    ]
+}
+
 /// 叫停的信号：`SIGINT`、`SIGTERM`、`SIGHUP`。
 fn stop_signals() -> libc::sigset_t {
     // SAFETY: sigemptyset/sigaddset 只写这个本地的集合。
@@ -386,7 +413,7 @@ pub fn mount(
     allow_stop: bool,
 ) -> Result<Session> {
     let fs = Fs::new(layers, recorder);
-    let (layers, nodes) = (fs.layers.clone(), fs.nodes.clone());
+    let (layers, nodes, files) = (fs.layers.clone(), fs.nodes.clone(), fs.files.clone());
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("aigit-readfs".into()),
@@ -403,6 +430,7 @@ pub fn mount(
             path,
             layers,
             nodes,
+            files,
             session.notifier(),
             allow_stop,
         )?),
