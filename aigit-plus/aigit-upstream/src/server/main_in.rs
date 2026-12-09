@@ -2,8 +2,10 @@
 
 use super::{ConnSession, Server, fail};
 use crate::Result;
+use crate::run::Runner;
 use crate::server_state::ServerState;
 use serde_json::{Value, json};
+use std::path::Path;
 
 const REWOUND_SEQ: &str = "rewound_seq";
 const LAST_MAIN: &str = "last_main";
@@ -17,7 +19,9 @@ impl Server {
         main: &str,
         last_event: Option<i64>,
     ) -> Result<std::result::Result<ServerState, Value>> {
-        self.sync_rewound_with(
+        sync_rewound_pages(
+            &self.git.data_dir,
+            &self.run,
             main,
             last_event,
             REWOUND_PAGE_LIMIT,
@@ -31,73 +35,6 @@ impl Server {
                 }))
             },
         )
-    }
-
-    fn sync_rewound_with(
-        &self,
-        main: &str,
-        last_event: Option<i64>,
-        page_limit: usize,
-        max_pages: usize,
-        mut fetch_events: impl FnMut(i64, usize) -> Value,
-    ) -> Result<std::result::Result<ServerState, Value>> {
-        let st = ServerState::open(&self.git.data_dir)?;
-        let mut tips = vec![];
-        if let Some(prev) = st.meta(LAST_MAIN)?
-            && prev != main
-            && self.run.rev(&prev)?.is_some()
-            && !self.run.is_ancestor(&prev, main)?
-        {
-            tips.push(prev);
-        }
-        let mut since = st.seq(REWOUND_SEQ)?;
-        if let Some(tail) = last_event
-            && tail < since
-        {
-            st.set_meta(REWOUND_SEQ, "0")?;
-            since = 0;
-        }
-        let mut caught_up = false;
-        for _ in 0..max_pages {
-            let got = fetch_events(since, page_limit);
-            if got["ok"] != true {
-                if !tips.is_empty() {
-                    st.note_rewound(&tips, None)?;
-                }
-                let msg = got["message"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("读取服务器事件失败");
-                return Ok(Err(fail("aigit", msg)));
-            }
-            let events = got["events"].as_array().cloned().unwrap_or_default();
-            let next = got["next"].as_i64().unwrap_or(since);
-            for e in &events {
-                if e["kind"] == "main_advanced"
-                    && e["data"]["rewritten"] == true
-                    && let Some(from) = e["data"]["from"].as_str().filter(|s| !s.is_empty())
-                {
-                    tips.push(from.to_string());
-                }
-            }
-            st.note_rewound(&tips, Some((REWOUND_SEQ, next)))?;
-            tips.clear();
-            since = next;
-            if events.len() < page_limit || last_event.is_some_and(|tail| since >= tail) {
-                caught_up = true;
-                break;
-            }
-        }
-        if !tips.is_empty() {
-            st.note_rewound(&tips, None)?;
-        }
-        if !caught_up {
-            return Ok(Err(fail(
-                "busy",
-                "服务器正在补扫主干退回事件，请下一轮重试",
-            )));
-        }
-        Ok(Ok(st))
     }
 
     /// 检查 `commit` 是否带着服务器曾被 git 退回掉的提交；顺带清理已经回到 `main` 上的记录。
@@ -273,10 +210,77 @@ fn handle_main_in_advance_error(
     v
 }
 
+fn sync_rewound_pages(
+    data_dir: &Path,
+    run: &Runner,
+    main: &str,
+    last_event: Option<i64>,
+    page_limit: usize,
+    max_pages: usize,
+    mut fetch_events: impl FnMut(i64, usize) -> Value,
+) -> Result<std::result::Result<ServerState, Value>> {
+    let st = ServerState::open(data_dir)?;
+    let mut tips = vec![];
+    if let Some(prev) = st.meta(LAST_MAIN)?
+        && prev != main
+        && run.rev(&prev)?.is_some()
+        && !run.is_ancestor(&prev, main)?
+    {
+        tips.push(prev);
+    }
+    let mut since = st.seq(REWOUND_SEQ)?;
+    if let Some(tail) = last_event
+        && tail < since
+    {
+        st.set_meta(REWOUND_SEQ, "0")?;
+        since = 0;
+    }
+    let mut caught_up = false;
+    for _ in 0..max_pages {
+        let got = fetch_events(since, page_limit);
+        if got["ok"] != true {
+            if !tips.is_empty() {
+                st.note_rewound(&tips, None)?;
+            }
+            let msg = got["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("读取服务器事件失败");
+            return Ok(Err(fail("aigit", msg)));
+        }
+        let events = got["events"].as_array().cloned().unwrap_or_default();
+        let next = got["next"].as_i64().unwrap_or(since);
+        for e in &events {
+            if e["kind"] == "main_advanced"
+                && e["data"]["rewritten"] == true
+                && let Some(from) = e["data"]["from"].as_str().filter(|s| !s.is_empty())
+            {
+                tips.push(from.to_string());
+            }
+        }
+        st.note_rewound(&tips, Some((REWOUND_SEQ, next)))?;
+        tips.clear();
+        since = next;
+        if events.len() < page_limit || last_event.is_some_and(|tail| since >= tail) {
+            caught_up = true;
+            break;
+        }
+    }
+    if !tips.is_empty() {
+        st.note_rewound(&tips, None)?;
+    }
+    if !caught_up {
+        return Ok(Err(fail(
+            "busy",
+            "服务器正在补扫主干退回事件，请下一轮重试",
+        )));
+    }
+    Ok(Ok(st))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aigit_plugin_kit::git::Git;
 
     #[test]
     fn sync_rewound_page_limit_saves_cursor_returns_busy_and_resumes() {
@@ -288,19 +292,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let data_dir = root.join("aigit");
         std::fs::create_dir_all(data_dir.join("upstream")).unwrap();
-        let git = Git {
-            common_dir: root.clone(),
-            data_dir: data_dir.clone(),
-            config_error: Some("config"),
-        };
-        let srv = Server {
-            run: crate::run::Runner::new(&git.common_dir),
-            config_watch: std::sync::Mutex::new(aigit_plugin_kit::git::ConfigWatch::new(
-                &git.common_dir,
-            )),
-            git,
-            stream: std::sync::Mutex::new(None),
-        };
+        let run = Runner::new(&root);
 
         let all = [
             json!({"seq": 10, "kind": "main_advanced", "data": {"from": "a".repeat(40), "rewritten": false}}),
@@ -323,8 +315,7 @@ mod tests {
         };
 
         // 第 1 轮：最多 2 页、每页 1 条，扫到 seq=20 还没追到 last_event=30 -> 记下进度并回 busy。
-        let first = srv
-            .sync_rewound_with(&"0".repeat(40), Some(30), 1, 2, fetch)
+        let first = sync_rewound_pages(&data_dir, &run, &"0".repeat(40), Some(30), 1, 2, fetch)
             .unwrap()
             .err()
             .expect("未追上 last_event 时应回 busy");
@@ -334,8 +325,7 @@ mod tests {
         assert_eq!(st.rewound_tips().unwrap(), vec!["b".repeat(40)]);
 
         // 第 2 轮：从 seq=20 接着扫到 seq=30，追平并返回 Ok，收下第 3 页的 c。
-        let st2 = srv
-            .sync_rewound_with(&"0".repeat(40), Some(30), 1, 2, fetch)
+        let st2 = sync_rewound_pages(&data_dir, &run, &"0".repeat(40), Some(30), 1, 2, fetch)
             .unwrap()
             .expect("第二轮应追平");
         assert_eq!(st2.seq(REWOUND_SEQ).unwrap(), 30);
