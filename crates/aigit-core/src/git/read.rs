@@ -249,10 +249,7 @@ impl Git {
             let body = &out.stdout[nl + 1..];
             (is_id(id) && body.len() >= size).then(|| (id.to_string(), body[..size].to_vec()))
         })();
-        match parsed {
-            Some(found) => Ok(found),
-            None => not_found(),
-        }
+        parsed.map_or_else(not_found, Ok)
     }
 
     /// The id of the empty tree object in this repository (cached per `Git` handle).
