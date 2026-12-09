@@ -10,8 +10,9 @@ mod write;
 
 pub use exec::{Out, RawOut};
 pub use merge::Merge;
+pub use read::parse_actor;
 
-use crate::error::Result;
+use crate::error::{Result, err};
 use crate::inside::{self, Inside};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,8 +80,10 @@ struct Lib {
     shared: Option<Option<Inside>>,
     /// The git directories of work trees, for their HEAD.
     trees: HashMap<PathBuf, Option<Inside>>,
-    /// Where the directories asked about are (`locate`).
+    /// Where the directories asked about are (`locate`, library only).
     found: HashMap<PathBuf, Option<Located>>,
+    /// Where the directories asked about are (`discover_repo`, library or git).
+    discovered: HashMap<PathBuf, Option<Located>>,
     /// The shared git directory `locate` opened on the way, until it is
     /// asked for (`shared`).
     opened: Option<(PathBuf, Inside)>,
@@ -106,6 +109,7 @@ impl Lib {
         self.shared = None;
         self.trees.clear();
         self.found.clear();
+        self.discovered.clear();
         self.opened = None;
         self.merge_rules.clear();
     }
@@ -330,6 +334,93 @@ impl Git {
         located
     }
 
+    /// Where the repository around this handle's directory is, found via the
+    /// library when possible or `git rev-parse` otherwise. Cached per directory
+    /// on this handle (and handles derived via `found_at` / `at`) so `AIGIT_NO_LIB=1`
+    /// runs `git rev-parse` at most once per directory.
+    pub fn discover_repo(&self) -> Result<Option<Located>> {
+        let Some(work) = self.work.as_deref() else {
+            return Ok(None);
+        };
+        if let Some(known) = self.lib.lock().unwrap().discovered.get(work) {
+            return Ok(known.clone());
+        }
+        if let Some(located) = self.locate() {
+            self.lib
+                .lock()
+                .unwrap()
+                .discovered
+                .insert(work.to_path_buf(), Some(located.clone()));
+            return Ok(Some(located));
+        }
+        let located = self.discover_via_git()?;
+        self.lib
+            .lock()
+            .unwrap()
+            .discovered
+            .insert(work.to_path_buf(), located.clone());
+        Ok(located)
+    }
+
+    fn discover_via_git(&self) -> Result<Option<Located>> {
+        let out = self.exec(
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ],
+            &[],
+            None,
+        )?;
+        if out.code == 0 {
+            let lines = split_rev_parse_lines(&out.stdout, 3)?;
+            return Ok(Some(Located {
+                top: Some(lines[0].clone()),
+                gitdir: lines[1].clone(),
+                common: lines[2].clone(),
+            }));
+        }
+        // Inside `.git` or a bare repository, `--show-toplevel` fails while
+        // `--absolute-git-dir` and `--git-common-dir` still succeed.
+        let out = self.exec(
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ],
+            &[],
+            None,
+        )?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        let lines = split_rev_parse_lines(&out.stdout, 2)?;
+        Ok(Some(Located {
+            top: None,
+            gitdir: lines[0].clone(),
+            common: lines[1].clone(),
+        }))
+    }
+
+    /// The commit HEAD is at and the full branch name it points to (`None` when
+    /// detached), answered via `head_in` when possible or `git rev-parse` otherwise.
+    pub fn head_position(&self, gitdir: &Path) -> Result<(String, Option<String>)> {
+        if let Some(at) = self.head_in(gitdir) {
+            return Ok(at);
+        }
+        let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
+        let out = self.exec(&ask, &[], None)?;
+        let mut lines = out.stdout.lines();
+        // The commit, then the full name of the branch, or `HEAD` when detached.
+        let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
+            return err("no_head", "这个目录还没有任何提交");
+        };
+        Ok((head.to_string(), (name != "HEAD").then(|| name.to_string())))
+    }
+
     /// The handle for the repository whose shared git directory `common`
     /// was found with this one (`locate`): what the library opened and
     /// found on the way is kept.
@@ -373,6 +464,22 @@ impl Git {
     pub fn rest(&self) {
         self.lib.lock().unwrap().close();
     }
+}
+
+fn split_rev_parse_lines(stdout: &str, expected: usize) -> Result<Vec<String>> {
+    let trimmed = stdout.trim_end_matches(['\n', '\r']);
+    let lines: Vec<String> = trimmed
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    if lines.len() != expected || lines.iter().any(String::is_empty) {
+        let shown = stdout.escape_debug();
+        return err(
+            "path",
+            format!("aigit 现在不支持这样的路径（带换行，或者 git 输出不完整）：{shown}"),
+        );
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

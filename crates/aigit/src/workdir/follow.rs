@@ -16,7 +16,7 @@
 //! still there, and the next command looks).
 use super::WorkDir;
 use super::state::Merging;
-use aigit_core::error::{Result, err};
+use aigit_core::error::Result;
 use aigit_core::hook::{self, Called, Places};
 use aigit_core::platform;
 use aigit_core::store::{Store, failpoint};
@@ -48,17 +48,9 @@ pub struct Following {
 
 impl WorkDir {
     /// `aigit.followCommand` as git reads it here, worktree configuration
-    /// included (which the repository's own reading leaves out).
+    /// included (via `Git::config`, which bypasses `gix` when `worktreeConfig` is set).
     pub(crate) fn follow_command(&self) -> Result<Option<String>> {
-        let out = self.git.exec(&["config", "--get", KEY], &[], None)?;
-        match out.code {
-            0 => Ok(Some(out.stdout.trim().to_string()).filter(|line| !line.is_empty())),
-            1 => Ok(None),
-            _ => err(
-                "git",
-                format!("git config --get {KEY} 失败：{}", out.stderr.trim()),
-            ),
-        }
+        self.git.config(KEY)
     }
 
     /// Have `line` bring main in (see the top of this file). Returns whether

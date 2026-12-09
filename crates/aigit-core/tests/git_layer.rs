@@ -1,0 +1,147 @@
+//! Parity and contract tests for consolidated `Git` abstractions:
+//! `ident` (`--null` parity), `commit_raw`/`commit_info` resolved SHA,
+//! `discover_repo` caching, `head_position`, `update_ref_msg`, `create_ref_if_missing`,
+//! `config_set`/`config_local_*`, and `empty_tree`.
+mod common;
+
+use aigit_core::Git;
+use common::{How, Repo, library_is_off};
+use std::fs;
+
+#[test]
+fn ident_matches_library_and_program_with_multiline_and_override() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("ident-parity");
+    repo.git(&["config", "user.name", "line1\nline2"]);
+    repo.git(&["config", "user.email", "first@example.invalid"]);
+    repo.git(&["config", "--add", "aigit.email", "override@example.invalid"]);
+
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    assert_eq!(lib.ident(), program.ident());
+    assert_eq!(lib.ident().name, "line1\nline2");
+    assert_eq!(lib.ident().email, "override@example.invalid");
+    assert_eq!(lib.started(), 0);
+}
+
+#[test]
+fn commit_info_and_commit_raw_resolve_refs_and_tags_to_full_sha() {
+    if library_is_off() {
+        return;
+    }
+    let repo = Repo::new("commit-raw");
+    let one = repo.commit("one");
+    repo.git(&["tag", "-a", "-m", "v1", "v1", &one]);
+    let tag_oid = repo.git(&["rev-parse", "v1"]);
+    repo.git(&["update-ref", "refs/aigit/tagref", &tag_oid]);
+
+    let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
+    for spec in ["refs/heads/main", "refs/aigit/tagref", tag_oid.as_str()] {
+        let li = lib.commit_info(spec).unwrap();
+        let pi = program.commit_info(spec).unwrap();
+        assert_eq!(li.sha, one, "lib resolved sha for {spec}");
+        assert_eq!(pi.sha, one, "program resolved sha for {spec}");
+        assert_eq!(li.tree, pi.tree);
+        assert_eq!(li.parents, pi.parents);
+        assert_eq!(li.message, pi.message);
+
+        let (ls, lb) = lib.commit_raw(spec).unwrap();
+        let (ps, pb) = program.commit_raw(spec).unwrap();
+        assert_eq!((ls, lb), (ps, pb), "commit_raw parity for {spec}");
+    }
+    assert_eq!(lib.started(), 0);
+}
+
+#[test]
+fn discover_repo_caches_git_fallback_and_handles_bare_and_non_repo() {
+    let repo = Repo::new("discover-cache");
+    let _ = repo.commit("one");
+
+    let git = Git::around(&repo.dir()).only_git();
+    let first = git.discover_repo().unwrap().unwrap();
+    let spawns_after_first = git.started();
+    assert_eq!(spawns_after_first, 1, "worktree discovery is one rev-parse");
+    let second = git.discover_repo().unwrap().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        git.started(),
+        spawns_after_first,
+        "cached discovery spawns no git"
+    );
+
+    // Same handle derived via `found_at` and `at` reuses the cached location.
+    let shared = git.found_at(std::path::Path::new(&first.common));
+    let third = shared.at(&repo.dir()).discover_repo().unwrap().unwrap();
+    assert_eq!(first, third);
+    assert_eq!(git.started(), spawns_after_first);
+
+    // Inside `.git`: `top` is `None`.
+    let inside_git = Git::around(&repo.dir().join(".git")).only_git();
+    let bare = inside_git.discover_repo().unwrap().unwrap();
+    assert_eq!(bare.top, None);
+
+    // Outside any repo: `Ok(None)`.
+    let outside = repo.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    assert_eq!(
+        Git::around(&outside).only_git().discover_repo().unwrap(),
+        None
+    );
+}
+
+#[test]
+fn update_ref_msg_create_if_missing_config_writers_and_empty_tree() {
+    let repo = Repo::new("git-write-helpers");
+    let one = repo.commit("one");
+    let two = repo.commit("two");
+    let lib = repo.open(How::Library);
+
+    // `create_ref_if_missing` creates once and returns false when already present.
+    assert!(
+        lib.create_ref_if_missing("refs/aigit/newref", &one)
+            .unwrap()
+    );
+    assert!(
+        !lib.create_ref_if_missing("refs/aigit/newref", &two)
+            .unwrap()
+    );
+    assert_eq!(
+        lib.ref_commit("refs/aigit/newref").unwrap().as_deref(),
+        Some(one.as_str())
+    );
+
+    // `update_ref_msg` writes reflog message and honors CAS.
+    assert!(
+        lib.update_ref_msg("refs/heads/main", &one, Some(&two), Some("custom-note"))
+            .unwrap()
+    );
+    assert!(
+        !lib.update_ref_msg("refs/heads/main", &two, Some(&two), Some("stale"))
+            .unwrap()
+    );
+    let log = repo.git(&["reflog", "-1", "--format=%gs", "refs/heads/main"]);
+    assert_eq!(log, "custom-note");
+
+    // Config writers invalidate cached library config snapshot.
+    lib.config_set("aigit.testKey", "v1").unwrap();
+    assert_eq!(lib.config("aigit.testKey").unwrap().as_deref(), Some("v1"));
+    lib.config_local_set("aigit.testKey", "v2").unwrap();
+    assert_eq!(lib.config("aigit.testKey").unwrap().as_deref(), Some("v2"));
+    lib.config_local_add("aigit.multi", "a").unwrap();
+    lib.config_local_add("aigit.multi", "b").unwrap();
+    assert_eq!(lib.config_local_all("aigit.multi").unwrap(), ["a", "b"]);
+    lib.config_local_unset_all("aigit.multi", Some("^a$"))
+        .unwrap();
+    assert_eq!(lib.config_local_all("aigit.multi").unwrap(), ["b"]);
+    assert!(lib.config_bool("aigit.boolMissing", true));
+    lib.config_set("aigit.boolKey", "off").unwrap();
+    assert!(!lib.config_bool("aigit.boolKey", true));
+
+    // `empty_tree` matches `git mktree` and caches across calls.
+    let e1 = lib.empty_tree().unwrap();
+    let after = lib.started();
+    let e2 = lib.empty_tree().unwrap();
+    assert_eq!(e1, e2);
+    assert_eq!(lib.started(), after);
+}

@@ -480,3 +480,26 @@ fn show_dir_gone_follows_git_worktree_move() {
         "dir.gone must be true after removing moved worktree directory: {shown_after_rm}"
     );
 }
+
+// #20: 多提交 cherry-pick/revert 留下的 sequencer 目录应被 workdir::git_busy 识别，
+// 阻止 publish/sync 闯入半途的 git 操作。
+#[test]
+fn sequencer_blocks_publish_and_sync() {
+    let lab = Lab::new("git-busy-sequencer");
+    let w1 = lab.connect("w1");
+    let gitdir = std::path::PathBuf::from(lab.git(&w1, &["rev-parse", "--absolute-git-dir"]));
+    let seq = gitdir.join("sequencer");
+    fs::create_dir_all(&seq).unwrap();
+
+    for cmd in ["publish", "sync"] {
+        let r = lab.run(&w1, &[cmd, "--json"], &[], None);
+        assert_eq!(r.code, 1, "{cmd}: {}", r.out);
+        assert_eq!(r.json["error"], "git_busy", "{cmd}: {}", r.out);
+        assert_eq!(r.json["data"]["operation"], "sequencer", "{cmd}: {}", r.out);
+    }
+
+    fs::remove_dir_all(&seq).unwrap();
+    lab.set_line(&w1, "f.txt", 2, "after-sequencer");
+    let ok = lab.ok(&w1, &["publish"]);
+    assert!(ok["published"].is_string(), "{ok}");
+}

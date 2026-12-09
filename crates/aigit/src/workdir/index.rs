@@ -462,26 +462,14 @@ impl WorkDir {
         if to == from {
             return Ok(true);
         }
-        let note = "aigit sync";
         let target = branch.unwrap_or("HEAD");
-        let out = self.git.exec(
-            &["update-ref", "--no-deref", "-m", note, target, to, from],
-            &[],
-            None,
-        )?;
-        if out.code == 0 {
+        if self.git.move_ref_or_head(target, to, from, "aigit sync")? {
             self.at
                 .replace(Some((to.to_string(), branch.map(str::to_string))));
             return Ok(true);
         }
         self.at.replace(None);
-        let moved = self.head().ok().as_deref() != Some(from);
-        let locked =
-            out.stderr.contains("cannot lock ref") || out.stderr.contains("Unable to create");
-        if moved || locked {
-            return Ok(false);
-        }
-        err("git", format!("git update-ref 失败：{}", out.stderr.trim()))
+        Ok(false)
     }
 
     fn reset_index(&self, tree: &str) -> Result<bool> {

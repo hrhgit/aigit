@@ -158,24 +158,72 @@ impl Git {
         }
         self.inside(|lib| lib.blob_bytes(oid_hex, max_bytes))
     }
+}
+
+/// Parse a git `author` / `committer` header value (`Name <email> timestamp tz`)
+/// into `(name, email, date_tail)`.
+pub fn parse_actor(value: &str) -> Option<(&str, &str, &str)> {
+    let lt = value.find(" <")?;
+    let gt = value.rfind('>')?;
+    if gt < lt + 2 {
+        return None;
+    }
+    Some((&value[..lt], &value[lt + 2..gt], value[gt + 1..].trim()))
+}
+
+impl Git {
+    /// Resolve `spec` to a commit and return `(full_sha, raw_commit_bytes)`.
+    /// Answered in-process via `gix` when possible; falls back to `git cat-file --batch`.
+    pub fn commit_raw(&self, spec: &str) -> Result<(String, Vec<u8>)> {
+        if spec.is_empty() || spec.contains(['\n', '\r', '\0']) {
+            return err("not_found", format!("找不到提交 {spec}"));
+        }
+        if shared(spec)
+            && let Some(found) = self.inside(|lib| lib.commit_raw(spec))
+        {
+            return Ok(found);
+        }
+        let query = format!("{spec}^{{commit}}\n");
+        let out = self.exec_bytes(&["cat-file", "--batch"], &[], Some(query.as_bytes()))?;
+        if out.code != 0 {
+            return err("not_found", format!("找不到提交 {spec}"));
+        }
+        let Some(nl) = out.stdout.iter().position(|&b| b == b'\n') else {
+            return err("not_found", format!("找不到提交 {spec}"));
+        };
+        let header = std::str::from_utf8(&out.stdout[..nl]).unwrap_or("");
+        let mut parts = header.split(' ');
+        let (Some(id), Some("commit"), Some(size)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return err("not_found", format!("找不到提交 {spec}"));
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            return err("not_found", format!("找不到提交 {spec}"));
+        };
+        let body = &out.stdout[nl + 1..];
+        if !is_id(id) || body.len() < size {
+            return err("not_found", format!("找不到提交 {spec}"));
+        }
+        Ok((id.to_string(), body[..size].to_vec()))
+    }
+
+    /// The id of the empty tree object in this repository (cached per `Git` handle).
+    pub fn empty_tree(&self) -> Result<String> {
+        let tree = self.fact(
+            true,
+            || "empty_tree".to_string(),
+            || self.run_env(&["mktree"], &[], Some("")).map(Some),
+        )?;
+        Ok(tree.unwrap_or_default())
+    }
 
     pub fn commit_info(&self, sha: &str) -> Result<CommitInfo> {
-        let known = shared(sha).then(|| self.inside(|lib| lib.commit_text(sha)));
-        let text = match known.flatten() {
-            Some(text) => text,
-            None => {
-                let out = self.exec(&["cat-file", "commit", sha], &[], None)?;
-                if out.code != 0 {
-                    return err("not_found", format!("找不到提交 {sha}"));
-                }
-                out.stdout
-            }
-        };
-        let (head, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
-        let (sha, message) = (sha.to_string(), message.to_string());
+        let (resolved, bytes) = self.commit_raw(sha)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let (head, message) = text.split_once("\n\n").unwrap_or((text.as_ref(), ""));
         let mut info = CommitInfo {
-            sha,
-            message,
+            sha: resolved,
+            message: message.to_string(),
             ..CommitInfo::default()
         };
         for line in head.lines() {
@@ -184,11 +232,11 @@ impl Git {
             } else if let Some(v) = line.strip_prefix("parent ") {
                 info.parents.push(v.to_string());
             } else if let Some(v) = line.strip_prefix("author ")
-                && let (Some(lt), Some(gt)) = (v.find(" <"), v.rfind('>'))
+                && let Some((name, email, date)) = parse_actor(v)
             {
-                info.author.name = v[..lt].to_string();
-                info.author.email = v[lt + 2..gt].to_string();
-                info.time = v[gt + 1..]
+                info.author.name = name.to_string();
+                info.author.email = email.to_string();
+                info.time = date
                     .split_whitespace()
                     .next()
                     .and_then(|t| t.parse().ok())

@@ -25,7 +25,7 @@ pub(crate) struct Lost {
 pub(crate) fn before(store: &Store, parents: &[String]) -> Result<String> {
     match parents.first() {
         Some(parent) => store.git.tree_of(parent),
-        None => store.git.run_env(&["mktree"], &[], Some("")),
+        None => store.git.empty_tree(),
     }
 }
 

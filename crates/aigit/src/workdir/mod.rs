@@ -186,16 +186,6 @@ pub(crate) fn lock_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// A setting that is on or off, the way git reads one; anything else is `default`.
-pub(crate) fn flag(git: &Git, key: &str, default: bool) -> bool {
-    let set = git.config(key).ok().flatten().unwrap_or_default();
-    match set.to_ascii_lowercase().as_str() {
-        "false" | "no" | "off" | "0" => false,
-        "true" | "yes" | "on" | "1" => true,
-        _ => default,
-    }
-}
-
 /// What git itself is in the middle of in the git directory `gitdir`.
 pub(crate) fn git_busy(gitdir: &Path) -> Option<&'static str> {
     [
@@ -204,6 +194,7 @@ pub(crate) fn git_busy(gitdir: &Path) -> Option<&'static str> {
         ("MERGE_HEAD", "merge"),
         ("CHERRY_PICK_HEAD", "cherry-pick"),
         ("REVERT_HEAD", "revert"),
+        ("sequencer", "sequencer"),
         ("BISECT_LOG", "bisect"),
     ]
     .into_iter()
@@ -245,11 +236,25 @@ impl WorkDir {
     /// The top of the work tree around `start`, and its git directory.
     pub(crate) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
         let git = store.git.at(start);
-        let found = git.locate().and_then(|at| Some((at.top?, at.gitdir)));
-        match found {
-            Some((root, gitdir)) => Ok((usable_dir(&root)?, usable_dir(&gitdir)?)),
-            None => WorkDir::ask_git_where(&git, start),
-        }
+        let Some(found) = git.discover_repo()? else {
+            return err(
+                "not_a_workdir",
+                format!(
+                    "{} 不是工作目录（要在仓库的某个检出里运行）",
+                    start.display()
+                ),
+            );
+        };
+        let Some(top) = found.top else {
+            return err(
+                "not_a_workdir",
+                format!(
+                    "{} 不是工作目录（要在仓库的某个检出里运行）",
+                    start.display()
+                ),
+            );
+        };
+        Ok((usable_dir(&top)?, usable_dir(&found.gitdir)?))
     }
 
     fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File, quiet: bool) -> WorkDir {
@@ -265,30 +270,6 @@ impl WorkDir {
         };
         wd.load(store, quiet);
         wd
-    }
-
-    /// The top of the work tree around `start` and its git directory, from git.
-    fn ask_git_where(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
-        let out = git.exec(
-            &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
-            &[],
-            None,
-        )?;
-        if out.code != 0 {
-            return err(
-                "not_a_workdir",
-                format!(
-                    "{} 不是工作目录（要在仓库的某个检出里运行）",
-                    start.display()
-                ),
-            );
-        }
-        // Two paths, one per line. More lines: a path has a line break in it.
-        let printed = out.stdout.trim_end_matches(['\n', '\r']);
-        Ok(match printed.split_once('\n') {
-            Some((root, gitdir)) => (usable_dir(root)?, usable_dir(gitdir)?),
-            None => (usable_dir(printed)?, PathBuf::new()),
-        })
     }
 
     /// Let other commands use this directory while we wait for something
@@ -315,19 +296,7 @@ impl WorkDir {
         if let Some(known) = self.at.borrow().as_ref() {
             return Ok(known.clone());
         }
-        let at = match self.git.head_in(&self.gitdir) {
-            Some(at) => at,
-            None => {
-                let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
-                let out = self.git.exec(&ask, &[], None)?;
-                let mut lines = out.stdout.lines();
-                // The commit, then the full name of the branch, or `HEAD` when detached.
-                let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
-                    return err("no_head", "这个目录还没有任何提交");
-                };
-                (head.to_string(), (name != "HEAD").then(|| name.to_string()))
-            }
-        };
+        let at = self.git.head_position(&self.gitdir)?;
         // Put there by hand (`git symbolic-ref`): what moves HEAD here would
         // move main or a version, and a landing would move HEAD under the files.
         if let Some(on) = at.1.as_deref().filter(|on| on.starts_with("refs/aigit/")) {

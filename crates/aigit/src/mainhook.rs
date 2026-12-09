@@ -58,31 +58,21 @@ pub fn recover(store: &Store) -> Result<()> {
         return Ok(());
     };
     if store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str()) {
-        let out = store.git.exec(
-            &[
-                "update-ref",
-                "--no-deref",
-                "-m",
-                "aigit: main-hook",
+        store
+            .git
+            .update_ref_msg(
                 &pending.branch,
                 &pending.to,
-                &pending.from,
-            ],
-            &[],
-            None,
-        )?;
-        if out.code != 0
-            && store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str())
-        {
-            return err(
-                "git",
-                format!(
-                    "恢复主干分支 {} 失败：{}",
-                    pending.branch,
-                    out.stderr.trim()
-                ),
-            );
-        }
+                Some(&pending.from),
+                Some("aigit: main-hook"),
+            )
+            .map_err(|e| {
+                let detail = e.data["detail"].as_str().unwrap_or(e.message.as_str());
+                aigit_core::Error::new(
+                    "git",
+                    format!("恢复主干分支 {} 失败：{detail}", pending.branch),
+                )
+            })?;
     }
     clear_journal(store);
     Ok(())
@@ -275,17 +265,13 @@ fn chained(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn enabled(git: &Git) -> bool {
-    workdir::flag(git, "aigit.mainHook", true)
-}
-
-/// What git is half way through in `gitdir`, a pending sequencer included.
-fn git_busy(gitdir: &Path) -> Option<&'static str> {
-    let sequencer = || gitdir.join("sequencer").exists().then_some("sequencer");
-    workdir::git_busy(gitdir).or_else(sequencer)
+    git.config_bool("aigit.mainHook", true)
 }
 
 /// A commit as git keeps it, to be made again on another parent.
 struct RawCommit {
+    tree: String,
+    parents: Vec<String>,
     /// `GIT_AUTHOR_*` and `GIT_COMMITTER_*`: name, email and date.
     who: Vec<(String, String)>,
     encoding: Option<String>,
@@ -296,41 +282,38 @@ struct RawCommit {
 
 /// `Name <email> date`, as the three variables git reads it back from.
 fn parse_actor(role: &str, value: &str) -> Option<[(String, String); 3]> {
-    let lt = value.find(" <")?;
-    let gt = value.rfind('>')?;
-    let date = value.get(gt + 1..)?.trim();
-    if gt < lt + 2 || date.is_empty() {
+    let (name, email, date) = git::parse_actor(value)?;
+    if date.is_empty() {
         return None;
     }
     let var = |part: &str, value: &str| (format!("GIT_{role}_{part}"), value.to_string());
-    Some([
-        var("NAME", &value[..lt]),
-        var("EMAIL", &value[lt + 2..gt]),
-        var("DATE", date),
-    ])
+    Some([var("NAME", name), var("EMAIL", email), var("DATE", date)])
 }
 
 fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
-    let out = git.exec_bytes(&["cat-file", "commit", sha], &[], None)?;
-    if out.code != 0 {
-        return err("git", format!("读取提交 {sha} 失败：{}", out.stderr.trim()));
-    }
-    let (header_bytes, message) = match out.stdout.windows(2).position(|w| w == b"\n\n") {
-        Some(pos) => (&out.stdout[..pos], out.stdout[pos + 2..].to_vec()),
-        None => (out.stdout.as_slice(), vec![]),
+    let (_, raw_bytes) = git.commit_raw(sha)?;
+    let (header_bytes, message) = match raw_bytes.windows(2).position(|w| w == b"\n\n") {
+        Some(pos) => (&raw_bytes[..pos], raw_bytes[pos + 2..].to_vec()),
+        None => (raw_bytes.as_slice(), vec![]),
     };
     let Ok(header) = std::str::from_utf8(header_bytes) else {
         return Ok(None);
     };
     let (mut author, mut committer) = (None, None);
     let mut raw = RawCommit {
+        tree: String::new(),
+        parents: vec![],
         who: vec![],
         encoding: None,
         signed: false,
         message,
     };
     for line in header.lines() {
-        if let Some(v) = line.strip_prefix("author ") {
+        if let Some(v) = line.strip_prefix("tree ") {
+            raw.tree = v.to_string();
+        } else if let Some(v) = line.strip_prefix("parent ") {
+            raw.parents.push(v.to_string());
+        } else if let Some(v) = line.strip_prefix("author ") {
             author = parse_actor("AUTHOR", v);
         } else if let Some(v) = line.strip_prefix("committer ") {
             committer = parse_actor("COMMITTER", v);
@@ -343,6 +326,9 @@ fn read_commit(git: &Git, sha: &str) -> Result<Option<RawCommit>> {
     let (Some(author), Some(committer)) = (author, committer) else {
         return Ok(None);
     };
+    if raw.tree.is_empty() {
+        return Ok(None);
+    }
     raw.who = author.into_iter().chain(committer).collect();
     Ok(Some(raw))
 }
@@ -406,30 +392,21 @@ fn rebase_fork(
 /// Walk linear single-parent commits from `head` back to `fork`, oldest first.
 /// Returns `None` if any commit in the chain is a merge commit, signed,
 /// unreadable, or the chain exceeds `MAX_CHAIN`.
-fn linear_chain(
-    store: &Store,
-    git: &Git,
-    fork: &str,
-    head: &str,
-) -> Result<Option<Vec<(String, String, RawCommit)>>> {
+fn linear_chain(git: &Git, fork: &str, head: &str) -> Result<Option<Vec<(String, RawCommit)>>> {
     let mut chain = vec![];
     let mut cur = head.to_string();
     while cur != fork {
         if chain.len() >= MAX_CHAIN {
             return Ok(None);
         }
-        let info = store.git.commit_info(&cur)?;
-        if info.parents.len() != 1 {
-            return Ok(None);
-        }
         let Some(raw) = read_commit(git, &cur)? else {
             return Ok(None);
         };
-        if raw.signed {
+        if raw.parents.len() != 1 || raw.signed {
             return Ok(None);
         }
-        let parent = info.parents[0].clone();
-        chain.push((cur, parent.clone(), raw));
+        let parent = raw.parents[0].clone();
+        chain.push((parent.clone(), raw));
         cur = parent;
     }
     chain.reverse();
@@ -462,19 +439,16 @@ fn apply_rebased_tree(
     }
     test_pause("main_hook_move");
     failpoint("main_hook_before_ref");
-    let ask = [
-        "update-ref",
-        "--no-deref",
-        "-m",
-        "aigit: main-hook",
+    let moved = wd.git.update_ref_msg(
         &pending.branch,
         &pending.to,
-        &pending.from,
-    ];
-    let moved = wd.git.exec(&ask, &[], None)?;
-    if moved.code != 0 {
-        let name = &store.main_branch;
-        if store.git.ref_commit(&pending.branch)?.as_deref() != Some(pending.from.as_str()) {
+        Some(&pending.from),
+        Some("aigit: main-hook"),
+    );
+    match moved {
+        Ok(true) => {}
+        Ok(false) => {
+            let name = &store.main_branch;
             if updated_tree {
                 clear_journal(store);
                 let back = read_tree(onto_tree, head_tree)?;
@@ -485,10 +459,11 @@ fn apply_rebased_tree(
             eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
             return Ok(json!({"action": "skip", "reason": "branch_moved"}));
         }
-        return err(
-            "git",
-            format!("移动分支 {name} 失败：{}", moved.stderr.trim()),
-        );
+        Err(e) => {
+            let name = &store.main_branch;
+            let detail = e.data["detail"].as_str().unwrap_or(e.message.as_str());
+            return err("git", format!("移动分支 {name} 失败：{detail}"));
+        }
     }
     if updated_tree {
         clear_journal(store);
@@ -504,15 +479,14 @@ fn replay(
     fork: &str,
     main: &str,
 ) -> Result<Value> {
-    let Some(chain) = linear_chain(store, &wd.git, fork, head)? else {
+    let Some(chain) = linear_chain(&store.git, fork, head)? else {
         return Ok(json!({"action": "skip", "reason": "unreplayable_chain"}));
     };
     let mut onto = main.to_string();
     let mut onto_tree = store.git.tree_of(main)?;
-    for (commit, parent, raw) in &chain {
+    for (parent, raw) in &chain {
         let parent_tree = store.git.tree_of(parent)?;
-        let commit_tree = store.git.tree_of(commit)?;
-        let merged = store.merge3(&parent_tree, &commit_tree, &onto_tree)?;
+        let merged = store.merge3(&parent_tree, &raw.tree, &onto_tree)?;
         if !merged.clean() {
             let list = merged.conflicts.join("、");
             eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
@@ -549,10 +523,10 @@ fn try_run(dir: &Path) -> Result<Value> {
     if !enabled(&git) {
         return Ok(json!({"action": "skip", "reason": "disabled"}));
     }
-    if workdir::flag(&git, "commit.gpgsign", false) {
+    if git.config_bool("commit.gpgsign", false) {
         return Ok(json!({"action": "skip", "reason": "gpgsign"}));
     }
-    if let Some(what) = git_busy(&gitdir) {
+    if let Some(what) = workdir::git_busy(&gitdir) {
         return Ok(json!({"action": "skip", "reason": what}));
     }
     let wanted_branch = format!("refs/heads/{}", store.main_branch);
@@ -568,7 +542,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     let Some(wd) = WorkDir::open_if_free(&store, &root)? else {
         return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
     };
-    if wd.midway().is_some() || git_busy(&wd.gitdir).is_some() {
+    if wd.midway().is_some() || workdir::git_busy(&wd.gitdir).is_some() {
         return Ok(json!({"action": "skip", "reason": "busy"}));
     }
     if wd.branch()?.as_deref() != Some(wanted_branch.as_str()) {

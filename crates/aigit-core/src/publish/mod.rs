@@ -65,10 +65,7 @@ pub(crate) fn prepare_publish(
     check_id(change)?;
     let main = store.reconcile()?;
     let info = store.git.commit_info(commit)?;
-    let commit = store
-        .git
-        .rev(commit)?
-        .ok_or_else(|| Error::new("not_found", format!("找不到提交 {commit}")))?;
+    let commit = info.sha.clone();
     if info.parents.len() != 1 {
         return err("invalid", "版本提交必须恰好有一个父提交，也就是它的基线");
     }

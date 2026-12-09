@@ -62,9 +62,9 @@ impl Inside {
                     parent = Some(gix::ObjectId::from_hex(id).ok()?);
                 } else if let Some(v) = line.strip_prefix(b"author ") {
                     let v = String::from_utf8_lossy(v);
-                    if let (Some(lt), Some(gt)) = (v.find(" <"), v.rfind('>')) {
-                        author.name = v[..lt].to_string();
-                        author.email = v[lt + 2..gt].to_string();
+                    if let Some((name, email, _)) = crate::git::parse_actor(&v) {
+                        author.name = name.to_string();
+                        author.email = email.to_string();
                     }
                 }
             }

@@ -332,26 +332,6 @@ pub fn list_text(listed: &Value) -> String {
     lines_or(&listed["plugins"], line, "没有登记的程序")
 }
 
-fn local_values(git: &Git, key: &str) -> Result<Vec<String>> {
-    let out = git.exec(&["config", "--local", "--get-all", "-z", key], &[], None)?;
-    match out.code {
-        0 => Ok(out
-            .stdout
-            .split('\0')
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect()),
-        1 => Ok(vec![]),
-        _ => err(
-            "git",
-            format!(
-                "git config --local --get-all {key} 失败：{}",
-                out.stderr.trim()
-            ),
-        ),
-    }
-}
-
 fn check_name(name: &str) -> Result<()> {
     if hook::plain(name) {
         return Ok(());
@@ -419,19 +399,19 @@ pub fn add(common: &Path, name: &str, points: Points) -> Result<Value> {
     let git = Git::new(common);
     let mut changed = false;
     for (_, key) in &list {
-        if !local_values(&git, key)?.iter().any(|v| v == name) {
-            git.run(&["config", "--local", "--add", key, name])?;
+        if !git.config_local_all(key)?.iter().any(|v| v == name) {
+            git.config_local_add(key, name)?;
             changed = true;
         }
     }
     let key = hook::program_key(name);
-    let before = local_values(&git, &key)?.pop();
+    let before = git.config_local_all(&key)?.pop();
     let found = platform::find_program(&format!("aigit-{name}"));
     let found = found.map(|path| path.to_string_lossy().into_owned());
     if let Some(path) = &found
         && before.as_ref() != Some(path)
     {
-        git.run(&["config", "--local", &key, path])?;
+        git.config_local_set(&key, path)?;
         changed = true;
     }
     let points: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
@@ -453,18 +433,18 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));
     let mut changed = false;
     for (_, key) in &list {
-        if local_values(&git, key)?.iter().any(|v| v == name) {
-            git.run(&["config", "--local", "--unset-all", key, &pattern])?;
+        if git.config_local_all(key)?.iter().any(|v| v == name) {
+            git.config_local_unset_all(key, Some(&pattern))?;
             changed = true;
         }
     }
     let mut left = false;
     for (_, key) in all_points() {
-        left |= local_values(&git, key)?.iter().any(|v| v == name);
+        left |= git.config_local_all(key)?.iter().any(|v| v == name);
     }
     let key = hook::program_key(name);
-    if !left && !local_values(&git, &key)?.is_empty() {
-        git.run(&["config", "--local", "--unset-all", &key])?;
+    if !left && !git.config_local_all(&key)?.is_empty() {
+        git.config_local_unset_all(&key, None)?;
     }
     // Registered in a configuration other than this repository's (global,
     // system, an include): `plugin` does not write there, so it is still

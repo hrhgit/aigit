@@ -378,15 +378,22 @@ fn start_main(git: &Git, branch: &str) -> Result<String> {
         let text = format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
         return err("no_main", text);
     };
-    let none = "0".repeat(tip.len());
-    let made = git.exec(&["update-ref", "--no-deref", MAIN, &tip, &none], &[], None)?;
-    // Not made: someone else has just started it, or git could not.
-    match git.ref_commit(MAIN)? {
-        Some(main) => Ok(main),
-        None => {
-            let e = Error::new("no_main", format!("没能建立主干 {MAIN}"));
-            Err(e.with(json!({"detail": made.stderr.trim()})))
-        }
+    match git.create_ref_if_missing(MAIN, &tip) {
+        Ok(true) => Ok(tip),
+        Ok(false) => match git.ref_commit(MAIN)? {
+            Some(main) => Ok(main),
+            None => err("no_main", format!("没能建立主干 {MAIN}")),
+        },
+        Err(made) => match git.ref_commit(MAIN)? {
+            Some(main) => Ok(main),
+            None => {
+                let detail = made.data["detail"]
+                    .as_str()
+                    .unwrap_or(made.message.as_str());
+                let e = Error::new("no_main", format!("没能建立主干 {MAIN}"));
+                Err(e.with(json!({"detail": detail})))
+            }
+        },
     }
 }
 
@@ -397,18 +404,10 @@ impl Store {
     }
 
     fn common_of(git: &Git, start: &Path) -> Result<PathBuf> {
-        if let Some(found) = git.locate() {
-            return usable_dir(&found.common);
-        }
-        let out = git.exec(
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            &[],
-            None,
-        )?;
-        if out.code != 0 {
+        let Some(found) = git.discover_repo()? else {
             return err("not_a_repo", format!("{} 不在 git 仓库里", start.display()));
-        }
-        usable_dir(out.stdout.trim_end_matches(['\n', '\r']))
+        };
+        usable_dir(&found.common)
     }
 
     /// Create the data directory, and say which branch main starts from:
@@ -451,11 +450,9 @@ impl Store {
                 // HEAD is on it and it has no commit: a new repository. The
                 // branch starts from an empty commit, made only if there is
                 // still none: a first commit made at this moment stays.
-                let tree = git.run_env(&["mktree"], &[], Some(""))?;
+                let tree = git.empty_tree()?;
                 let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
-                let none = "0".repeat(first.len());
-                let make = ["update-ref", "--no-deref", &branch_ref, &first, &none];
-                git.exec(&make, &[], None)?;
+                git.create_ref_if_missing(&branch_ref, &first)?;
             }
             git.config_set("aigit.main", &branch)?;
             branch

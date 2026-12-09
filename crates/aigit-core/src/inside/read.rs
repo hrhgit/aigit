@@ -15,10 +15,10 @@ impl Inside {
         Some(self.find(name, Kind::Tree)?.id.to_string())
     }
 
-    /// The commit `name` leads to, as git stores it.
-    pub(crate) fn commit_text(&self, name: &str) -> Option<String> {
+    /// The resolved commit id and raw commit bytes `name` leads to, as git stores it.
+    pub(crate) fn commit_raw(&self, name: &str) -> Option<(String, Vec<u8>)> {
         let found = self.find(name, Kind::Commit)?;
-        Some(String::from_utf8_lossy(&found.data).into_owned())
+        Some((found.id.to_string(), found.data.to_vec()))
     }
 
     /// The commit that the ref of exactly this name points at, itself.

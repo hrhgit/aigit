@@ -319,17 +319,17 @@ fn forward_ref(store: &Store, name: &str, main: &str, branch: &str) -> Result<Fo
         return Ok(Followed::No(why));
     }
     // From where it was read: a push that arrived meanwhile is not lost.
-    let note = "aigit: follow main";
-    let ask = ["update-ref", "--no-deref", "-m", note, name, main, branch];
-    let out = store.git.exec(&ask, &[], None)?;
-    if out.code == 0 {
-        return Ok(Followed::Yes(main.to_string()));
+    match store
+        .git
+        .update_ref_msg(name, main, Some(branch), Some("aigit: follow main"))
+    {
+        Ok(true) => Ok(Followed::Yes(main.to_string())),
+        Ok(false) => Ok(Followed::Later),
+        Err(e) => {
+            let detail = e.data["detail"].as_str().unwrap_or(e.message.as_str());
+            Ok(Followed::No(format!("git 没有让它前进：{detail}")))
+        }
     }
-    if branch_at(store)?.as_deref() != Some(branch) {
-        return Ok(Followed::Later);
-    }
-    let why = format!("git 没有让它前进：{}", out.stderr.trim());
-    Ok(Followed::No(why))
 }
 
 /// The branch's lock: waited for, or (`wait` false) only if it is free.
@@ -440,7 +440,7 @@ fn follow(store: &Store, main: &str, branch: &str, after_batch: bool) -> Result<
 /// set to something that says no. What git did to the branch is taken into
 /// main either way.
 fn follows(store: &Store) -> bool {
-    workdir::flag(&store.git, "aigit.follow", true)
+    store.git.config_bool("aigit.follow", true)
 }
 
 /// Make the two level, as far as that can be done by a program. Run when a

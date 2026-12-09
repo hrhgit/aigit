@@ -229,7 +229,7 @@ impl WorkDir {
     ) -> Result<Vec<(Vec<u8>, PathBuf)>> {
         let top = fs::canonicalize(&self.root)?;
         let base_dir = fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
-        let fold = platform::NAMES_FOLD || super::flag(&self.git, "core.ignoreCase", false);
+        let fold = platform::NAMES_FOLD || self.git.config_bool("core.ignoreCase", false);
         let mut found = BTreeMap::new();
         for path in paths {
             let traverse = explicit_dir(path);

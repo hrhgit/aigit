@@ -1,7 +1,8 @@
 //! Creating commit objects and updating or deleting refs.
 use super::exec::Out;
 use super::{Git, Ident};
-use crate::error::{Result, err};
+use crate::error::{Error, Result, err};
+use serde_json::json;
 use std::path::Path;
 
 impl Git {
@@ -54,15 +55,83 @@ impl Git {
     /// after; a `git pack-refs` in between leaves it comparing with what is
     /// no longer there.
     pub fn update_ref(&self, name: &str, new: &str, old: Option<&str>) -> Result<bool> {
-        if old.is_none() && self.inside(|lib| lib.create_ref(name, new)).is_some() {
+        self.update_ref_msg(name, new, old, None)
+    }
+
+    /// Like `update_ref`, optionally recording a reflog message (`-m`).
+    pub fn update_ref_msg(
+        &self,
+        name: &str,
+        new: &str,
+        old: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<bool> {
+        if old.is_none()
+            && message.is_none()
+            && self.inside(|lib| lib.create_ref(name, new)).is_some()
+        {
             return Ok(true);
         }
-        let mut args = vec!["update-ref", "--no-deref", name, new];
+        let mut args = vec!["update-ref", "--no-deref"];
+        if let Some(msg) = message {
+            args.push("-m");
+            args.push(msg);
+        }
+        args.push(name);
+        args.push(new);
         if let Some(o) = old {
             args.push(o);
         }
         let out = self.exec(&args, &[], None)?;
         self.moved(name, old, out)
+    }
+
+    /// Create `name` pointing at `new` only if `name` does not currently exist.
+    /// Returns `Ok(true)` if created, `Ok(false)` if another writer already
+    /// created it, or `Err` if git failed while `name` is still missing.
+    pub fn create_ref_if_missing(&self, name: &str, new: &str) -> Result<bool> {
+        let none = "0".repeat(new.len());
+        let out = self.exec(&["update-ref", "--no-deref", name, new, &none], &[], None)?;
+        if out.code == 0 {
+            return Ok(true);
+        }
+        if self.ref_commit(name)?.is_some() {
+            return Ok(false);
+        }
+        let detail = out.stderr.trim();
+        let e = Error::new("git", format!("更新引用 {name} 失败：{detail}"));
+        Err(e.with(json!({"detail": detail})))
+    }
+
+    /// Move a branch ref or detached `HEAD` from `old` to `new` with reflog
+    /// message `message`. Returns `Ok(false)` when a concurrent git operation
+    /// moved the target or held its ref lock (so callers can retry).
+    pub fn move_ref_or_head(
+        &self,
+        target: &str,
+        new: &str,
+        old: &str,
+        message: &str,
+    ) -> Result<bool> {
+        let out = self.exec(
+            &["update-ref", "--no-deref", "-m", message, target, new, old],
+            &[],
+            None,
+        )?;
+        if out.code == 0 {
+            return Ok(true);
+        }
+        let moved = if target == "HEAD" {
+            self.rev("HEAD").ok().flatten().as_deref() != Some(old)
+        } else {
+            self.ref_commit(target).ok().flatten().as_deref() != Some(old)
+        };
+        let locked =
+            out.stderr.contains("cannot lock ref") || out.stderr.contains("Unable to create");
+        if moved || locked {
+            return Ok(false);
+        }
+        err("git", format!("git update-ref 失败：{}", out.stderr.trim()))
     }
 
     /// Move `name` from `old` to `new` and drop the ref `spent`, in one step
@@ -84,10 +153,9 @@ impl Git {
         {
             return Ok(false);
         }
-        err(
-            "git",
-            format!("更新引用 {name} 失败：{}", out.stderr.trim()),
-        )
+        let detail = out.stderr.trim();
+        let e = Error::new("git", format!("更新引用 {name} 失败：{detail}"));
+        Err(e.with(json!({"detail": detail})))
     }
 
     /// Drop the ref `name` itself. Always git's to do: taking a ref out of
