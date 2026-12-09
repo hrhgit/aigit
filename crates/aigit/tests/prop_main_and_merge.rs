@@ -312,11 +312,11 @@ proptest! {
     }
 
     // B06：文件按哪份 .gitattributes 处理看对方树里的那份（merge.md“合并只有一条规则”），
-    // 和命令在哪个目录里运行、那里没提交的文件无关；各个 git 版本号下（含 --attr-source 的
-    // 新旧两条路）都一样（来源：2a42643 H5、W-20261207-002）。
+    // 和命令在哪个目录里运行、那里没提交的文件无关；跨 2.45 接树边界（2.43–2.45）都一样
+    // （来源：2a42643 H5、W-20261207-002）。
     #[test]
     fn b06_gitattributes_from_commit_and_git_version_compat(
-        git_ver in prop::sample::select(vec!["2.40.0", "2.41.0", "2.42.0", "2.43.0", "2.45.0"]),
+        git_ver in prop::sample::select(vec!["2.43.0", "2.44.0", "2.45.0"]),
         line in 1usize..=8,
     ) {
         let mut lab = Lab::new("prop-b06");

@@ -50,9 +50,6 @@ pub struct MergePolicy {
     /// `merge.directoryRenames=true`: added files follow renamed directories
     /// without a conflict.
     pub(crate) dir_renames: bool,
-    /// The global attributes file git reads, if any (for git before 2.43,
-    /// `merge_old.rs`).
-    pub(crate) global_attributes: Option<PathBuf>,
 }
 
 impl Git {
@@ -164,7 +161,7 @@ fn read_policy(
         }
         None => return Ok(None),
     };
-    rules.file("global attributes", global.clone());
+    rules.file("global attributes", global);
     match system_attributes() {
         Ok(path) => rules.file("system attributes", path),
         Err(()) => {
@@ -190,7 +187,6 @@ fn read_policy(
         custom_driver,
         renormalize,
         dir_renames,
-        global_attributes: global,
     }))
 }
 

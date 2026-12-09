@@ -1,6 +1,6 @@
 # 能在各种系统上用
 
-- 一个程序 `aigit`，用 Rust 写，SQLite 和一个 git 库（gitoxide）编在里面。运行时仍然要装 git（2.38 以上）：读写文件、索引、合并、移动引用都是启动 git 做的，git 库只在进程里回答零碎的询问、从 aigit 自己的索引写树，见下面“少启动 git”。合并有三处用了更新的 git 才有的写法：2.40 的 `merge-tree --stdin`（之前一个合并起一个 git）、2.43 的 `--attr-source`（之前把树里的 `.gitattributes` 拼成属性文件交给 git）和 2.45 的接树（之前包成临时提交），都在 `git/merge.rs`、`git/merge_old.rs` 里按版本号选，见 `merge-check.md` 的“旧版 git”；最低要求提到 2.45 就可以删。
+- 一个程序 `aigit`，用 Rust 写，SQLite 和一个 git 库（gitoxide）编在里面。运行时仍然要装 git（2.43 以上）：读写文件、索引、合并、移动引用都是启动 git 做的，git 库只在进程里回答零碎的询问、从 aigit 自己的索引写树，见下面“少启动 git”。合并有一处用了更新的 git 才有的写法：2.45 起 `merge-tree` 可以直接接树，之前（2.43–2.44）在 `git/merge.rs` 里按版本号包成临时提交，见 `merge-check.md` 的“旧版 git”；最低要求提到 2.45 就可以删。
 - 内核不直接用只有某个系统才有的接口。这类调用（后台拉起进程、结束 hook 的进程）集中在 `platform.rs` 一个文件里，有测试检查别处没有。
 - 文件锁用 Rust 标准库的，Linux、macOS、Windows 都有。
 - hook 的文件名：Linux、macOS 上是 `pre-land`；Windows 上依次找 `pre-land.exe`、`pre-land.cmd`、`pre-land.bat`、`pre-land`，不带扩展名的当脚本，用 git 自带的 sh 运行。

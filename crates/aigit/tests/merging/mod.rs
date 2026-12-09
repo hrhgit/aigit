@@ -13,20 +13,6 @@ pub fn oracle_git() -> Command {
     Command::new(std::env::var_os("AIGIT_TEST_ORACLE_GIT").unwrap_or_else(|| "git".into()))
 }
 
-/// Whether the git aigit runs takes many merges at once (`merge-tree
-/// --stdin` with a base, git 2.40); before that it is one git per merge.
-pub fn git_batches_merges() -> bool {
-    let text = std::env::var("AIGIT_TEST_GIT_VERSION").unwrap_or_else(|_| {
-        let out = Command::new("git").arg("version").output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    });
-    let mut n = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u32>().unwrap_or(0));
-    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (2, 40)
-}
-
 /// Run git in `repo` the way the lab does, with `stdin` and extra `env`.
 pub fn git_bytes(
     lab: &Lab,

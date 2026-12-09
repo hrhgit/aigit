@@ -5,7 +5,6 @@
 mod config;
 mod exec;
 mod merge;
-mod merge_old;
 mod policy;
 mod read;
 pub(crate) mod tree_edit;

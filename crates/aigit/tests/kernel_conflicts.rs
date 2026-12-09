@@ -205,25 +205,26 @@ fn events_are_read_in_order() {
     assert!(none["events"].as_array().unwrap().is_empty());
 }
 
-// 老版本的 git 不能直接合并三棵树：换一种做法，结果一样。
+// 低于 2.43 的 git 合并时明确报错，不再走旧版退路。
 #[test]
-fn merging_through_commits_gives_the_same_result() {
-    let mut lab = Lab::new("synthetic");
+fn git_below_2_43_is_rejected() {
+    let mut lab = Lab::new("old-git");
+    lab.no_follow();
     lab.env
-        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.38".into()));
-    let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
+        .push(("AIGIT_TEST_GIT_VERSION".into(), "2.42".into()));
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "a");
-    lab.set_line(&w2, "f.txt", 2, "b");
-    lab.set_line(&w3, "f.txt", 9, "c");
-    lab.ok(&w1, &["sync"]);
-    let seen = lab.ok(&w2, &["sync"]);
-    assert_eq!(seen["status"]["conflicts"].as_array().unwrap().len(), 1);
-    assert_eq!(strings(&seen["status"]["conflicts"][0]["paths"]), ["f.txt"]);
-    assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+    lab.set_line(&w2, "f.txt", 9, "b");
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
-    assert_eq!(lab.main_line("f.txt", 2), "a");
-    assert_eq!(lab.main_line("f.txt", 9), "c");
-    assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["f.txt"]);
+    lab.settle();
+    let synced = lab.run(&w2, &["sync"], &[], None);
+    assert_ne!(synced.code, 0, "{} {}", synced.out, synced.err);
+    assert_eq!(synced.json["error"], "git", "{}", synced.out);
+    assert_eq!(
+        synced.json["message"], "需要 git 2.43 以上，现在是 2.42",
+        "{}",
+        synced.out
+    );
 }
 
 // 19. 主干变了、或者有了新版本，冲突要重算。重算之前进程死了，下一个命令补上，
@@ -431,16 +432,17 @@ fn a_merge_does_not_depend_on_where_the_command_runs() {
     );
 }
 
-// 不同 git 版本号下合并路径兼容（2.40–2.45 涵盖 --attr-source 与 --merge-base 切换边界）。
+// 不同 git 版本号下合并路径兼容（2.43–2.45 涵盖 2.45 接树与临时提交切换边界）。
 #[test]
 fn merge_works_across_git_versions() {
-    for git_ver in ["2.40.0", "2.41.0", "2.42.0", "2.43.0", "2.45.0"] {
+    for git_ver in ["2.43.0", "2.44.0", "2.45.0"] {
         let mut lab = Lab::new(&format!("git-ver-{git_ver}"));
         lab.env
             .push(("AIGIT_TEST_GIT_VERSION".into(), git_ver.to_string()));
-        let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+        let (w1, w2, w3) = (lab.connect("w1"), lab.connect("w2"), lab.connect("w3"));
         lab.set_line(&w1, "f.txt", 2, "side-1");
         lab.set_line(&w2, "f.txt", 2, "side-2");
+        lab.set_line(&w3, "f.txt", 9, "side-3");
         lab.quiet(&w1, &["sync"]);
         let seen = lab.quiet(&w2, &["sync"]);
         assert_eq!(
@@ -448,6 +450,12 @@ fn merge_works_across_git_versions() {
             1,
             "git {git_ver}: {seen}"
         );
+        lab.quiet(&w3, &["sync"]);
+        assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
+        assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+        assert_eq!(lab.main_line("f.txt", 2), "side-1");
+        assert_eq!(lab.main_line("f.txt", 9), "side-3");
+        assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["f.txt"]);
     }
 }
 
