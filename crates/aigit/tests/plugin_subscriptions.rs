@@ -15,17 +15,10 @@ fn work(lab: &Lab, name: &str, line: usize) -> PathBuf {
 }
 
 #[test]
-fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
-    let lab = Lab::new("sub-events");
+fn on_event_subscription_cli_writes_and_removes_config() {
+    let lab = Lab::new("sub-events-cli");
     let repo = lab.repo();
-    let count_file = lab.root.join("invocations");
-    let ev_file = lab.root.join("received");
-    let script = format!(
-        "[ \"$1\" = on-event ] || exit 9\necho x >> '{}'\ncat >> '{}'",
-        count_file.display(),
-        ev_file.display()
-    );
-    lab.plugin("watch", &script);
+    lab.plugin("watch", "exit 0");
 
     // `--events` without `--on-event` is rejected as `usage`.
     let bad = lab.run(
@@ -37,19 +30,17 @@ fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
     assert_ne!(bad.code, 0, "{}", bad.out);
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
 
-    let added = lab.quiet(
-        &repo,
-        &[
-            "plugin",
-            "add",
-            "watch",
-            "--on-event",
-            "--events",
-            "landed",
-            "--events",
-            "conflict_found",
-        ],
-    );
+    let add_args = [
+        "plugin",
+        "add",
+        "watch",
+        "--on-event",
+        "--events",
+        "landed",
+        "--events",
+        "conflict_found",
+    ];
+    let added = lab.quiet(&repo, &add_args);
     assert_eq!(added["changed"], true, "{added}");
     assert_eq!(
         added["events"],
@@ -57,7 +48,32 @@ fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
         "{added}"
     );
     // Re-running with the same events is idempotent.
-    let again = lab.quiet(
+    let again = lab.quiet(&repo, &add_args);
+    assert_eq!(again["changed"], false, "{again}");
+
+    let (_, cfg) = lab.git_code(&repo, &["config", "--get-all", "aigit.watch.events"]);
+    let cfg_lines: Vec<&str> = cfg.lines().collect();
+    assert_eq!(cfg_lines, vec!["landed", "conflict_found"]);
+
+    // `plugin remove` removes `aigit.watch.events` together with `aigit.onEvent`.
+    lab.quiet(&repo, &["plugin", "remove", "watch", "--on-event"]);
+    let (code, _) = lab.git_code(&repo, &["config", "--get-all", "aigit.watch.events"]);
+    assert_ne!(code, 0, "aigit.watch.events must be unset on remove");
+}
+
+#[test]
+fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
+    let lab = Lab::new("sub-events");
+    let repo = lab.repo();
+    let count_file = lab.root.join("invocations");
+    let ev_file = lab.root.join("received");
+    let script = format!(
+        "[ \"$1\" = on-event ] || exit 9\necho x >> '{}'\ncat >> '{}'",
+        count_file.display(),
+        ev_file.display()
+    );
+    lab.plugin("watch", &script);
+    lab.quiet(
         &repo,
         &[
             "plugin",
@@ -70,16 +86,10 @@ fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
             "conflict_found",
         ],
     );
-    assert_eq!(again["changed"], false, "{again}");
-
-    let (_, cfg) = lab.git_code(&repo, &["config", "--get-all", "aigit.watch.events"]);
-    let cfg_lines: Vec<&str> = cfg.lines().collect();
-    assert_eq!(cfg_lines, vec!["landed", "conflict_found"]);
 
     // Publish emits `opened` + `version` (neither subscribed): runner enabled must NOT invoke watch.
     let a = work(&lab, "a", 2);
     lab.ok(&a, &["publish"]);
-    // Give any would-be background delivery a moment, then also run `plugin run` explicitly.
     std::thread::sleep(std::time::Duration::from_millis(150));
     assert!(
         !count_file.exists(),
@@ -130,11 +140,6 @@ fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
         1,
         "plugin should be spawned once for the landing"
     );
-
-    // `plugin remove` removes `aigit.watch.events` together with `aigit.onEvent`.
-    lab.quiet(&repo, &["plugin", "remove", "watch", "--on-event"]);
-    let (code, _) = lab.git_code(&repo, &["config", "--get-all", "aigit.watch.events"]);
-    assert_ne!(code, 0, "aigit.watch.events must be unset on remove");
     lab.settle();
 }
 

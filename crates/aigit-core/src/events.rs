@@ -28,6 +28,40 @@ impl Kinds<'_> {
     }
 }
 
+fn query_events_unfiltered(
+    db: &Connection,
+    since: i64,
+    upto: Option<i64>,
+    change: Option<&str>,
+    capped: i64,
+) -> Result<Vec<EventRow>> {
+    match (upto, change) {
+        (Some(upto), Some(ch)) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND seq<=?4 AND (change_id=?2 OR change_id IS NULL)
+                 ORDER BY seq LIMIT ?3";
+            rows(db, sql, params![since, ch, capped, upto])
+        }
+        (Some(upto), None) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND seq<=?3
+                 ORDER BY seq LIMIT ?2";
+            rows(db, sql, params![since, capped, upto])
+        }
+        (None, Some(ch)) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND (change_id=?2 OR change_id IS NULL)
+                 ORDER BY seq LIMIT ?3";
+            rows(db, sql, params![since, ch, capped])
+        }
+        (None, None) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 ORDER BY seq LIMIT ?2";
+            rows(db, sql, params![since, capped])
+        }
+    }
+}
+
 fn query_events(
     db: &Connection,
     since: i64,
@@ -37,31 +71,7 @@ fn query_events(
     kinds: Kinds<'_>,
 ) -> Result<Vec<EventRow>> {
     if !kinds.any() {
-        return match (upto, change) {
-            (Some(upto), Some(ch)) => {
-                let sql = "SELECT seq, time, kind, change_id, data FROM events
-                     WHERE seq>?1 AND seq<=?4 AND (change_id=?2 OR change_id IS NULL)
-                     ORDER BY seq LIMIT ?3";
-                rows(db, sql, params![since, ch, capped, upto])
-            }
-            (Some(upto), None) => {
-                let sql = "SELECT seq, time, kind, change_id, data FROM events
-                     WHERE seq>?1 AND seq<=?3
-                     ORDER BY seq LIMIT ?2";
-                rows(db, sql, params![since, capped, upto])
-            }
-            (None, Some(ch)) => {
-                let sql = "SELECT seq, time, kind, change_id, data FROM events
-                     WHERE seq>?1 AND (change_id=?2 OR change_id IS NULL)
-                     ORDER BY seq LIMIT ?3";
-                rows(db, sql, params![since, ch, capped])
-            }
-            (None, None) => {
-                let sql = "SELECT seq, time, kind, change_id, data FROM events
-                     WHERE seq>?1 ORDER BY seq LIMIT ?2";
-                rows(db, sql, params![since, capped])
-            }
-        };
+        return query_events_unfiltered(db, since, upto, change, capped);
     }
     let marks = |n: usize| vec!["?"; n].join(", ");
     // SQLite matches the partial indexes `events_non_main` and
