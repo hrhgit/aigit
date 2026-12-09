@@ -158,18 +158,25 @@ pub fn settled(sim: &Sim) -> Result<(), String> {
             if state == "landed" && !version.is_empty() && !landed.contains(&version) {
                 return Err(format!("{} 认作落了的 {version} 不在服务器主干上", m.name));
             }
-            if !version.is_empty() {
+            let is_land = e["reverts"].is_null() && e["to"].is_null();
+            if is_land && !version.is_empty() {
                 *asked.entry((change, version)).or_insert(0) += 1;
             }
         }
         for ((change, version), n) in asked {
-            let on_server = server_entries
+            let matching: Vec<&serde_json::Value> = server_entries
                 .iter()
-                .filter(|e| e["change"] == change.as_str() && e["version"] == version.as_str())
-                .count();
+                .filter(|e| {
+                    e["reverts"].is_null()
+                        && e["to"].is_null()
+                        && e["change"] == change.as_str()
+                        && e["version"] == version.as_str()
+                })
+                .collect();
+            let on_server = matching.len();
             if on_server > n {
                 return Err(format!(
-                    "{version} 本机请求了 {n} 次，服务器上排了 {on_server} 次"
+                    "{version} 本机请求了 {n} 次，服务器上排了 {on_server} 次：{matching:?}"
                 ));
             }
         }
