@@ -130,18 +130,7 @@ fn rewrite(path: &Path, set: &BTreeSet<PathBuf>) -> std::io::Result<File> {
         text.extend(escape(&imp::path_bytes(p)));
         text.push(b'\n');
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&text)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+    aigit_plugin_kit::fsutil::write_private_atomic(path, &text, true, true)?;
     OpenOptions::new().append(true).open(path)
 }
 

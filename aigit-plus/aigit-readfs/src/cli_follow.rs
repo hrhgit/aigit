@@ -65,6 +65,7 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
     std::fs::create_dir_all(store)
         .map_err(|e| Error::new("io", format!("{}：{e}", store.display())))?;
     let store = canon(store)?;
+    let g = git::Git::discover(&repo, false)?;
     // 现在挂的下层是库里哪个提交的：两个下层之间不一样的路径照它算。不在库里（手给的
     // 下层）就当它是旧主干的。
     let current = aigit_readfs::read_lower(&layer)?;
@@ -74,39 +75,36 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
         .and_then(|cur| cur.file_name())
         .map(|name| name.to_string_lossy().into_owned());
     let from = current_commit.clone().unwrap_or_else(|| old_main.clone());
-    let built = lower::build(&repo, &store, &new_main, Some(&from))?;
-    // 上层里和旧主干一样的副本（`aigit sync` 写进来的）算不上这个目录自己改的：拿旧主干
-    // 的那一份来比。
-    let old = match &current_commit {
-        Some(c) if *c == lower::resolve(&repo, &old_main)? => current.clone(),
-        _ => Some(lower::build(&repo, &store, &old_main, Some(&from))?.lower),
-    };
-    let args = [
-        "diff-tree",
-        "-r",
-        "-z",
-        "--no-renames",
-        "--name-only",
-        &from,
-        &built.commit,
-    ];
-    let changed = git::output(git::command(&repo).args(args), None)?
-        .checked(|| "git diff-tree".to_string())?
-        .records();
-    let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
-    let mut value = aigit_readfs::swap_online(&layer, &built.lower, old.as_deref(), &paths)?;
-    match lower::auto_prune_if_needed(&repo, &store) {
-        Ok(Some(pruned)) if !pruned.pruned.is_empty() || !pruned.pruned_tmp.is_empty() => {
-            value["pruned"] = json!(pruned.pruned);
+    // 持住新旧两个下层的共享锁直至 `swap_online` 接手，消除构建到换下层之间的无锁空窗（S2/S3）。
+    let held_new = lower::build_held(&repo, &store, &new_main, Some(&from))?;
+    let resolved_old = lower::resolve(&repo, &old_main)?;
+    let (old_path, _old_guard) = match &current_commit {
+        Some(c) if *c == resolved_old => (current.clone(), None),
+        _ => {
+            let held_old = lower::build_held(&repo, &store, &resolved_old, Some(&from))?;
+            (Some(held_old.built.lower), Some(held_old._lock))
         }
-        Ok(_) => {}
+    };
+    let paths = match held_new.diff_from {
+        Some(paths) => paths,
+        None => lower::diff_paths_raw(&repo, &from, &held_new.built.commit)?,
+    };
+    let mut value =
+        aigit_readfs::swap_online(&layer, &held_new.built.lower, old_path.as_deref(), &paths)?;
+    drop(_old_guard);
+    drop(held_new._lock);
+    match lower::spawn_auto_prune_if_needed(&g, &store) {
+        Ok(true) => {
+            value["prune_started"] = json!(true);
+        }
+        Ok(false) => {}
         Err(e) => eprintln!(
-            "aigit-readfs：顺带清理旧下层未完成（不影响跟主干）：{}",
+            "aigit-readfs：触发后台清理旧下层未完成（不影响跟主干）：{}",
             e.message
         ),
     }
-    value["built"] = json!(built);
-    value["paths"] = json!(changed.len());
+    value["built"] = json!(held_new.built);
+    value["paths"] = json!(paths.len());
     value["follow_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
     Ok(value)
 }
@@ -118,6 +116,8 @@ pub struct Prune<'a> {
     pub expire: Option<&'a str>,
     pub layers: &'a [PathBuf],
     pub dry_run: bool,
+    pub auto: bool,
+    pub no_repo: bool,
 }
 
 /// `cow prune`：清理下层库里不再使用且已过宽限期的旧下层。
@@ -127,41 +127,68 @@ pub fn prune(ask: &Prune) -> i32 {
 
 fn prune_inner(ask: &Prune) -> Result<Value> {
     let start = Instant::now();
-    let repo_dir = ask.repo.unwrap_or_else(|| Path::new("."));
-    let (store, discovered_repo) = match ask.store {
-        Some(store) => {
-            let repo = match ask.repo {
-                Some(r) => {
-                    git::Git::discover(r, false)?;
-                    Some(r.to_path_buf())
-                }
-                None => git::Git::discover(repo_dir, false)
-                    .ok()
-                    .map(|_| repo_dir.to_path_buf()),
-            };
-            (store.to_path_buf(), repo)
+    if ask.auto {
+        if ask.no_repo {
+            return Err(Error::new(
+                "usage",
+                "--auto 需要仓库上下文，不能与 --no-repo 同时使用",
+            ));
         }
-        None => {
-            let store = crate::cli_connect::resolve_store(repo_dir, None)?;
-            (store, Some(repo_dir.to_path_buf()))
-        }
-    };
-    let expire = match ask.expire {
-        Some(text) => lower::parse_duration(text)?,
-        None => match &discovered_repo {
-            Some(r) => {
-                let g = git::Git::discover(r, false)?;
-                match g.config("aigit.cowPruneExpire")? {
-                    Some(v) if !v.trim().is_empty() => lower::parse_duration(&v)?,
-                    _ => std::time::Duration::from_secs(lower::DEFAULT_EXPIRE_SECS),
-                }
+        let repo_dir = ask.repo.unwrap_or_else(|| Path::new("."));
+        let store = match ask.store {
+            Some(s) => s.to_path_buf(),
+            None => crate::cli_connect::resolve_store(repo_dir, None)?,
+        };
+        return match lower::prune_auto(repo_dir, &store)? {
+            Some(report) => {
+                let mut value = json!(report);
+                value["ok"] = json!(true);
+                value["skipped"] = json!(false);
+                value["ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
+                Ok(value)
             }
+            None => Ok(json!({
+                "ok": true,
+                "store": store.display().to_string(),
+                "skipped": true,
+                "ms": start.elapsed().as_secs_f64() * 1000.0,
+            })),
+        };
+    }
+
+    let (store, discovered_git) = if ask.no_repo {
+        let Some(store) = ask.store else {
+            return Err(Error::new("usage", "使用 --no-repo 时必须同时指定 --store"));
+        };
+        (store.to_path_buf(), None)
+    } else {
+        let repo_dir = ask.repo.unwrap_or_else(|| Path::new("."));
+        let g = git::Git::discover(repo_dir, false).map_err(|e| {
+            Error::new(
+                e.code,
+                format!(
+                    "{}；无法核对主干与工作树引用，不执行清理（请传 --repo 指定仓库，或对独立下层库显式传 --no-repo）",
+                    e.message
+                ),
+            )
+        })?;
+        let store = match ask.store {
+            Some(s) => s.to_path_buf(),
+            None => crate::cli_connect::resolve_store(repo_dir, None)?,
+        };
+        (store, Some((repo_dir.to_path_buf(), g)))
+    };
+
+    let expire = match ask.expire {
+        Some(text) => lower::parse_expire(text)?,
+        None => match &discovered_git {
+            Some((_, g)) => lower::read_prune_config(g)?.expire,
             None => std::time::Duration::from_secs(lower::DEFAULT_EXPIRE_SECS),
         },
     };
     let report = lower::prune(&lower::PruneOptions {
         store,
-        repo: discovered_repo,
+        repo: discovered_git.map(|(r, _)| r),
         expire,
         extra_layers: ask.layers.to_vec(),
         dry_run: ask.dry_run,
@@ -191,24 +218,21 @@ pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// 把工作树里的 `.git` 文件挪进上层（支持跨文件系统：先写到同目录临时文件再改名，最后删源）。
+/// 把工作树里的 `.git` 文件挪进上层（支持跨文件系统：走 `fsutil::write_atomic`，失败自动清理临时文件）。
 pub(crate) fn move_dot_git(from: &Path, to: &Path) -> Result<String> {
     let text = std::fs::read_to_string(from)
         .map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Error::new("io", format!("{}：{e}", parent.display())))?;
-    }
-    let tmp = to.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, &text).map_err(|e| Error::new("io", format!("{}：{e}", tmp.display())))?;
-    std::fs::rename(&tmp, to).map_err(|e| Error::new("io", format!("{}：{e}", to.display())))?;
+    aigit_plugin_kit::fsutil::write_atomic(to, text.as_bytes(), true, true)
+        .map_err(|e| Error::new("io", format!("{}：{e}", to.display())))?;
     std::fs::remove_file(from).map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
     Ok(text.trim().trim_start_matches("gitdir:").trim().to_string())
 }
 
 fn init_inner(ask: &Init) -> Result<Value> {
     let start = Instant::now();
-    let built = lower::build(ask.repo, ask.store, ask.commit, None)?;
+    // 持住新建下层的共享锁直至挂上，避免 `init` 期间被并发 `cow prune --expire 0` 删掉（S3）。
+    let held = lower::build_held(ask.repo, ask.store, ask.commit, None)?;
+    let built = held.built;
     std::fs::create_dir_all(ask.layer)
         .map_err(|e| Error::new("io", format!("{}：{e}", ask.layer.display())))?;
     let layer = canon(ask.layer)?;

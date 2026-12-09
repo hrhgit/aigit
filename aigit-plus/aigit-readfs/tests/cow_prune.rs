@@ -341,16 +341,13 @@ fn cow_follow_auto_prunes_when_store_exceeds_threshold() {
         mains.push(main);
     }
 
-    // 最早的旧下层已被自动清理，最新主干的下层完好无损。
+    // 最早的旧下层由 `cow follow` 脱离到后台的 `cow prune --auto` 清理，最新主干的下层完好无损。
     let latest = mains.last().unwrap();
     assert!(store.join(latest).is_dir());
-    assert!(
-        !store.join(&mains[0]).exists(),
-        "超过 aigit.cowAutoPrune 后最早的旧下层应被 cow follow 顺带清掉；当前目录：{:?}",
-        std::fs::read_dir(&store)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect::<Vec<_>>()
+    aigit_plugin_kit::testing::wait_until(
+        "background auto prune removes oldest lower",
+        Duration::from_secs(10),
+        || !store.join(&mains[0]).exists(),
     );
     assert_eq!(
         std::fs::read_to_string(w2_canon.join("f.txt")).unwrap(),

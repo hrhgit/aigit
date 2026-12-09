@@ -8,99 +8,15 @@
 //! 每个挂载点旁边有一个 `.lock` 文件，挂着的进程一直锁着它。进程不管怎么死的，锁都由
 //! 系统放掉：拿得到锁、却还挂着的，就是残留，卸掉再用。
 
+pub use aigit_plugin_kit::fsutil::FileLock as Lock;
+
 use crate::{Error, Result, imp};
-use std::fs::{File, OpenOptions, TryLockError};
+use aigit_plugin_kit::fsutil;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// 同一个目录最多同时挂几次。
 const MAX_SLOTS: u32 = 64;
-
-/// 持有的排他文件锁。丢掉前显式 `unlock()`：
-///
-/// Linux 的 `flock` 绑在打开文件描述上。如果同进程别的线程正在 `fork` 子进程，子进程在
-/// `execve` 之前短暂继承了一份文件描述符；只 `close` 不会放锁，而显式 `unlock()` 直接
-/// 解开该打开文件描述的锁，不会被未完成 `execve` 的子进程拖住。
-#[derive(Debug)]
-pub struct Lock(File);
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// 持有的共享文件锁（用于保护正在被挂载、换下层或硬链接读取的下层目录不被清理）。
-#[derive(Debug)]
-pub struct SharedLock(File);
-
-impl SharedLock {
-    /// 更新锁文件的修改时间，表示这份下层刚刚被用过（宽限期从此刻起算）。
-    pub fn touch(&self) {
-        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
-        let _ = self.0.set_times(times);
-    }
-}
-
-impl Drop for SharedLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// 拿共享锁并核对打开的句柄和路径仍是同一个 inode（防止 `prune` 删旧锁文件造成的锁分裂）。
-pub fn lock_shared_checked(path: &Path) -> Result<SharedLock> {
-    loop {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| io_error(path, e))?;
-        file.lock_shared().map_err(|e| io_error(path, e))?;
-        if imp::same_inode(&file, path).map_err(|e| io_error(path, e))? {
-            return Ok(SharedLock(file));
-        }
-        let _ = file.unlock();
-    }
-}
-
-/// 非阻塞抢排他锁并核对 inode；别人正持共享锁或排他锁时返回 `Ok(None)`。
-pub fn try_lock_exclusive_checked(path: &Path) -> Result<Option<Lock>> {
-    loop {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| io_error(path, e))?;
-        match file.try_lock() {
-            Ok(()) => {
-                if imp::same_inode(&file, path).map_err(|e| io_error(path, e))? {
-                    return Ok(Some(Lock(file)));
-                }
-                let _ = file.unlock();
-            }
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => return Err(io_error(path, e)),
-        }
-    }
-}
-
-/// 对已有目录非阻塞抢排他锁（用于识别正在构建中的 `.tmp-*` 目录）。
-pub fn try_lock_dir(dir: &Path) -> Result<Option<Lock>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .open(dir)
-        .map_err(|e| io_error(dir, e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(Lock(file))),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(io_error(dir, e)),
-    }
-}
 
 /// 占住的一个挂载点。锁跟着它走，丢掉就放开（指定挂载点不旁建 `.lock`，由层锁和内核挂载表护着）。
 #[derive(Debug)]
@@ -174,8 +90,7 @@ fn try_claim_slot(mountpoint: &Path, patience: Duration) -> Result<Option<Lock>>
     let start = Instant::now();
     loop {
         let _clean = lock_blocking(&clean_lock)?;
-        if let Some(file) = try_lock(&slot_lock)? {
-            let lock = Lock(file);
+        if let Some(lock) = try_lock(&slot_lock)? {
             if imp::is_mounted(mountpoint)? {
                 imp::force_unmount(mountpoint)?;
             }
@@ -367,22 +282,7 @@ pub fn clean_stale_all(base: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn try_lock_dir_within(dir: &Path, patience: Duration) -> Result<Option<Lock>> {
-    let start = Instant::now();
-    loop {
-        let file = OpenOptions::new()
-            .read(true)
-            .open(dir)
-            .map_err(|e| io_error(dir, e))?;
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(Lock(file))),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(io_error(dir, e)),
-        }
-        if start.elapsed() >= patience {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    fsutil::try_lock_dir_within(dir, patience).map_err(|e| io_error(dir, e))
 }
 
 /// 卸掉 `base` 下所有没人在用却还挂着的挂载点，返回卸了哪些。
@@ -426,45 +326,19 @@ fn clean_lock_path(mountpoint: &Path) -> PathBuf {
 }
 
 fn lock_blocking(path: &Path) -> Result<Lock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| io_error(path, e))?;
-    file.lock().map_err(|e| io_error(path, e))?;
-    Ok(Lock(file))
+    fsutil::lock_exclusive(path).map_err(|e| io_error(path, e))
 }
 
 /// 锁上就返回守卫；别人锁着，等到 `patience` 还锁着，返回 `None`。
 ///
 /// 除丢掉守卫时显式 `unlock()` 外，这里还保留短暂等待以兜底进程被强杀或并发卸载的间隙。
 pub fn try_lock_within(path: &Path, patience: Duration) -> Result<Option<Lock>> {
-    let start = Instant::now();
-    loop {
-        if let Some(file) = try_lock(path)? {
-            return Ok(Some(Lock(file)));
-        }
-        if start.elapsed() >= patience {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    fsutil::try_lock_exclusive_within(path, patience).map_err(|e| io_error(path, e))
 }
 
-/// 锁上就返回文件；别人锁着返回 `None`。
-pub fn try_lock(path: &Path) -> Result<Option<File>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|e| io_error(path, e))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(io_error(path, e)),
-    }
+/// 锁上就返回守卫；别人锁着返回 `None`。
+pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
+    fsutil::try_lock_exclusive(path).map_err(|e| io_error(path, e))
 }
 
 /// 目录名里只留字母、数字和 `-_.`，给人认得出是哪个目录。
@@ -534,7 +408,7 @@ mod tests {
         let stem = format!("{}-{:016x}", name_of(&src), fnv(&src));
         let mp0 = base.join(format!("{stem}-0"));
         let clean = lock_blocking(&clean_lock_path(&mp0)).unwrap();
-        let slot = Lock(try_lock(&lock_path(&mp0)).unwrap().unwrap());
+        let slot = try_lock(&lock_path(&mp0)).unwrap().unwrap();
 
         let base_t = base.clone();
         let src_t = src.clone();
@@ -565,7 +439,7 @@ mod tests {
 
         let lock = try_lock_within(&path, Duration::ZERO).unwrap().unwrap();
         // `try_clone` 共享同一个打开文件描述，模拟同进程另一线程 `fork` 后、`execve` 前的继承。
-        let inherited = lock.0.try_clone().unwrap();
+        let inherited = lock.file().try_clone().unwrap();
         assert!(try_lock(&path).unwrap().is_none());
 
         drop(lock);

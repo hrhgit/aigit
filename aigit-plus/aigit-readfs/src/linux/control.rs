@@ -11,6 +11,7 @@ use fuser::{INodeNo, Notifier};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +26,17 @@ pub struct Control {
     thread: Option<JoinHandle<()>>,
 }
 
+/// 挂载期间刷新下层 `last_used` 的默认间隔（30 分钟）；测试可通过环境变量缩短。
+const DEFAULT_TOUCH_INTERVAL_MS: i32 = 30 * 60 * 1000;
+
+fn touch_interval_ms() -> i32 {
+    std::env::var("AIGIT_READFS_TOUCH_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_TOUCH_INTERVAL_MS)
+}
+
 /// 开始在 `path` 上收命令。调用方拿着层目录的锁：那里原有的套接字是死掉的进程留下的。
 /// `allow_stop` 为真时（`cow mount` 守护进程）接受 `{"op":"stop"}`，给自己发 `SIGTERM` 干净卸载。
 pub fn serve(
@@ -36,15 +48,41 @@ pub fn serve(
 ) -> Result<Control> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).map_err(|e| crate::slots::io_error(path, e))?;
+    let _ = listener.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let timeout_ms = touch_interval_ms();
     let thread = std::thread::spawn(move || {
-        for conn in listener.incoming() {
+        let fd = listener.as_raw_fd();
+        while !flag.load(Ordering::SeqCst) {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` 是栈上单个有效的 `pollfd`。
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if flag.load(Ordering::SeqCst) {
                 break;
             }
-            if let Ok(conn) = conn {
-                let _ = answer(conn, &layers, &nodes, &notifier, allow_stop);
+            if rc == 0 {
+                layers.touch_lower();
+                continue;
+            }
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            match listener.accept() {
+                Ok((conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let _ = answer(conn, &layers, &nodes, &notifier, allow_stop);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
             }
         }
     });

@@ -34,18 +34,29 @@ pub struct Layers {
     cow: Option<Cow>,
 }
 
-/// 当前下层的路径和它的共享锁（防并发 `cow prune` 误删）；换走或卸载时自动刷新锁文件时间再放锁。
+/// 当前下层的路径和它的共享锁（防并发 `cow prune` 误删）；挂上、换入、换走或卸载时刷新锁文件时间再放锁。
 pub(super) struct LowerSlot {
     pub(super) path: PathBuf,
-    pub(super) lock: Option<crate::slots::SharedLock>,
+    pub(super) lock: Option<aigit_plugin_kit::fsutil::FileLock>,
 }
 
 impl Drop for LowerSlot {
     fn drop(&mut self) {
         if let Some(lock) = &self.lock {
-            lock.touch();
+            let _ = lock.touch();
         }
     }
+}
+
+pub(super) fn lower_lock_io_error(err: crate::Error) -> Error {
+    let kind = if err.message.contains("Permission denied") || err.message.contains("权限") {
+        ErrorKind::PermissionDenied
+    } else if err.message.contains("不存在") || err.message.contains("已被清理") {
+        ErrorKind::NotFound
+    } else {
+        ErrorKind::Other
+    };
+    Error::new(kind, err.message)
 }
 
 struct Cow {
@@ -73,8 +84,10 @@ impl Layers {
 
     /// 两层：下层 `lower`，上层和白名单在层目录 `layer` 里（没有就建）。
     pub fn cow(lower: &Path, layer: &Path) -> Result<Self> {
-        let lower_lock = crate::lower::hold_lower(lower)
-            .map_err(|e| Error::new(ErrorKind::NotFound, e.message))?;
+        let lower_lock = crate::lower::hold_lower(lower).map_err(lower_lock_io_error)?;
+        if let Some(lock) = &lower_lock {
+            let _ = lock.touch();
+        }
         let upper = layer.join(TREE);
         let work = layer.join(WORK);
         std::fs::create_dir_all(&upper)?;
@@ -105,6 +118,16 @@ impl Layers {
 
     pub fn is_cow(&self) -> bool {
         self.cow.is_some()
+    }
+
+    /// 刷新当前下层共享锁的修改时间，供挂载期间定期保活 `last_used`。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn touch_lower(&self) {
+        if let Some(cow) = &self.cow
+            && let Some(lock) = &cow.lower.read().unwrap_or_else(|e| e.into_inner()).lock
+        {
+            let _ = lock.touch();
+        }
     }
 
     fn upper(&self, rel: &Path) -> PathBuf {

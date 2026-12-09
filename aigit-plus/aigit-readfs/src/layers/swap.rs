@@ -8,7 +8,7 @@
 //! 文件：整个不换，报出来。
 
 use super::{Cow, Layers, LowerSlot};
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{Error, ErrorKind, Result};
 use std::path::{Component, Path, PathBuf};
 
 /// 换完了扔掉了什么。
@@ -20,16 +20,11 @@ pub struct Swapped {
     pub unwhited: Vec<PathBuf>,
 }
 
-/// 把一个路径原子写进记录文件（如 `lower`、`mountpoint`、`control`）。
+/// 把一个路径原子写进记录文件（如 `lower`、`mountpoint`、`control`），同时落盘文件和父目录。
 pub(crate) fn write_record(record: &Path, path: &Path) -> Result<()> {
-    let tmp = record.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&crate::imp::path_bytes(path))?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, record)
+    let mut bytes = crate::imp::path_bytes(path);
+    bytes.push(b'\n');
+    aigit_plugin_kit::fsutil::write_private_atomic(record, &bytes, true, true)
 }
 
 /// 读一个由 [`write_record`] 写下的路径记录文件；不存在或为空时是 `None`。
@@ -81,8 +76,17 @@ impl Layers {
         let Some(cow) = &self.cow else {
             return Err(Error::new(ErrorKind::Unsupported, "照穿的目录没有下层可换"));
         };
-        let new_lock = crate::lower::hold_lower(new)
-            .map_err(|e| Error::new(ErrorKind::NotFound, e.message))?;
+        let new_lock = crate::lower::hold_lower(new).map_err(super::lower_lock_io_error)?;
+        if let Some(lock) = &new_lock {
+            let _ = lock.touch();
+        }
+        // S2：显式传入 `old` 时先校验存在并持共享锁直至 `plan()` 结束，防并发 `prune` 删掉 `old` 复活已删文件。
+        let old_lock = match old {
+            Some(old_path) => {
+                Some(crate::lower::hold_lower(old_path).map_err(super::lower_lock_io_error)?)
+            }
+            None => None,
+        };
         let (plan, old_slot) = {
             let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
             let current = cow
@@ -108,6 +112,7 @@ impl Layers {
             );
             (plan, old_slot)
         };
+        drop(old_lock);
         // 放开写锁后再丢旧下层：Drop 自动刷新旧下层锁文件时间并释放共享锁。
         drop(old_slot);
         Ok(plan)

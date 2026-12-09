@@ -231,8 +231,18 @@ pub(crate) fn swap_in(
     if !lower.is_dir() {
         return Err(Error::new("io", format!("{} 不是目录", lower.display())));
     }
+    let old = match old {
+        Some(p) => {
+            let p = std::fs::canonicalize(p).map_err(|e| io_error(p, e))?;
+            if !p.is_dir() {
+                return Err(Error::new("io", format!("{} 不是目录", p.display())));
+            }
+            Some(p)
+        }
+        None => None,
+    };
     layers
-        .swap_lower(&lower, old, paths)
+        .swap_lower(&lower, old.as_deref(), paths)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidInput => Error::new("conflict", e.to_string()),
             _ => io_error(&lower, e),

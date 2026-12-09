@@ -389,23 +389,14 @@ fn enlist_and_catch_up(
         && !new_base.is_empty()
         && new_base != built_commit
     {
-        let next = lower::build(repo, store, new_base, Some(built_commit))?;
-        let changed = git::output(
-            git::command(repo).args([
-                "diff-tree",
-                "-r",
-                "-z",
-                "--no-renames",
-                "--name-only",
-                built_commit,
-                &next.commit,
-            ]),
-            None,
-        )?
-        .checked(|| "git diff-tree".to_string())?
-        .records();
-        let paths: Vec<PathBuf> = changed.into_iter().map(PathBuf::from).collect();
+        let held_next = lower::build_held(repo, store, new_base, Some(built_commit))?;
+        let next = held_next.built;
+        let paths = match held_next.diff_from {
+            Some(paths) => paths,
+            None => lower::diff_paths_raw(repo, built_commit, &next.commit)?,
+        };
         let _ = aigit_readfs::swap(layer, &next.lower, Some(built_lower), &paths);
+        drop(held_next._lock);
         return Ok((next.commit, next.lower, sync_ms));
     }
     Ok((built_commit.to_string(), built_lower.to_path_buf(), sync_ms))
@@ -480,7 +471,9 @@ fn connect_inner(ask: &Connect) -> Result<Value> {
 
     let lower_start = Instant::now();
     let from = lower::pick_from(ask.repo, &store, &commit);
-    let built = lower::build(ask.repo, &store, &commit, from.as_deref())?;
+    // 持住共享锁直至后台 `cow mount` 挂好并接手共享锁，防并发 `cow prune --expire 0` 删掉（S3）。
+    let held_built = lower::build_held(ask.repo, &store, &commit, from.as_deref())?;
+    let built = held_built.built;
     let lower_ms = lower_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut rollback = Rollback::new(ask.repo, preexisted);
@@ -523,6 +516,7 @@ fn connect_inner(ask: &Connect) -> Result<Value> {
 
     let line = configure_worktree(ask.repo, &workdir, &gitdir, &layer, &store)?;
     let (pid, ready) = spawn_mount_daemon(&built.lower, &layer, &workdir)?;
+    drop(held_built._lock);
     rollback.layer = Some(layer.clone());
 
     let index_start = Instant::now();

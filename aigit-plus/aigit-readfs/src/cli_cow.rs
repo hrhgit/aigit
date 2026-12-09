@@ -121,7 +121,7 @@ pub enum CowCmd {
         /// 仓库（默认当前目录）
         #[arg(long, value_name = "目录")]
         repo: Option<PathBuf>,
-        /// 宽限期（如 `now`、`0`、`1h`、`24h`、`7d`；默认读 `aigit.cowPruneExpire` 或 24h）
+        /// 宽限期（如 `now`、`0`、`1h`、`7d`、`never`；默认读 `aigit.cowPruneExpire` 或 7d）
         #[arg(long, value_name = "时长")]
         expire: Option<String>,
         /// 额外要保留其下层的层目录（可写多次，给不经 git 工作树挂的层用）
@@ -130,6 +130,12 @@ pub enum CowCmd {
         /// 只看哪些会被删，不真的删
         #[arg(long)]
         dry_run: bool,
+        /// 仅在已过宽限期份数超过 `aigit.cowAutoPrune` 且过冷却期时非阻塞清理（照 `git gc --auto`）
+        #[arg(long)]
+        auto: bool,
+        /// 显式声明此 `--store` 不属于任何 git 仓库（仅对独立下层库跳过主干和工作树引用收集）
+        #[arg(long, conflicts_with = "repo")]
+        no_repo: bool,
     },
     /// 把层建成仓库的一个工作树（挂载点就是工作树），配好 aigit.followCommand
     Init {
@@ -245,12 +251,16 @@ pub fn main(cmd: CowCmd) -> i32 {
             expire,
             layers,
             dry_run,
+            auto,
+            no_repo,
         } => cli_follow::prune(&cli_follow::Prune {
             store: store.as_deref(),
             repo: repo.as_deref(),
             expire: expire.as_deref(),
             layers: &layers,
             dry_run,
+            auto,
+            no_repo,
         }),
         CowCmd::Init {
             layer,

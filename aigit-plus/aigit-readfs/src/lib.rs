@@ -22,6 +22,7 @@ mod layers;
 pub mod lower;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod nodes;
+mod pause;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod record;
 mod slots;
