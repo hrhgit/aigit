@@ -373,3 +373,147 @@ fn path_publish_accepts_external_symlink_pointing_to_subdir_or_file_inside_workd
         "four"
     );
 }
+
+// S3: `-C <工作目录内目录软链> publish --path .` 与显式目录穿越 `--path <软链>/`、`/.`
+// 必须按目录语义解析：内部目录软链解析到目标目录并发布改动；外部软链、断链与文件尾斜杠一律报 `path`。
+#[cfg(unix)]
+#[test]
+fn path_publish_follows_directory_traversal_on_internal_symlinks_and_rejects_outside() {
+    let lab = Lab::new("paths-dir-traverse-symlinks");
+    let dir = lab.connect("a");
+    let outside = lab.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+    lab.write(&dir, "real/a.txt", "one\n");
+    lab.write(&dir, "gone_dir/x.txt", "gone\n");
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("in_link")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("self_link")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("out_link")).unwrap();
+    std::os::unix::fs::symlink(lab.root.join("no_such"), dir.join("bad_link")).unwrap();
+    publish_tree(&lab, &dir, &[], "seed");
+
+    // 1. `-C w/in_link publish --path .` must publish edits inside `real/`.
+    lab.write(&dir, "real/a.txt", "two\n");
+    lab.write(&dir, "real/b.txt", "added\n");
+    let in_link = dir.join("in_link").display().to_string();
+    let res = lab.run(
+        &lab.root,
+        &["-C", &in_link, "publish", "--path", "."],
+        &[],
+        None,
+    );
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    assert_eq!(res.json["snapshot"], "paths", "{}", res.out);
+    let commit = res.json["published"].as_str().expect("must publish real/");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{commit}:real/a.txt")]),
+        "two"
+    );
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{commit}:real/b.txt")]),
+        "added"
+    );
+
+    // 2. `-C w/self_link publish --path .` must publish edits across the worktree.
+    lab.write(&dir, "top.txt", "top-edit\n");
+    let self_link = dir.join("self_link").display().to_string();
+    let res = lab.run(
+        &lab.root,
+        &["-C", &self_link, "publish", "--path", "."],
+        &[],
+        None,
+    );
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    assert_eq!(res.json["snapshot"], "paths", "{}", res.out);
+    let commit = res.json["published"].as_str().expect("must publish root");
+    assert_eq!(
+        lab.git(&dir, &["show", &format!("{commit}:top.txt")]),
+        "top-edit"
+    );
+
+    // 3. Explicit trailing `/` and `/.` on `in_link` resolve to `real/`.
+    for (spec, content) in [("in_link/", "three\n"), ("in_link/.", "four\n")] {
+        lab.write(&dir, "real/a.txt", content);
+        let (tree, how) = publish_tree(&lab, &dir, &[spec.to_string()], spec);
+        assert_eq!(how, "paths", "{spec}");
+        assert_eq!(
+            lab.git(&dir, &["show", &format!("{tree}:real/a.txt")]),
+            content.trim_end(),
+            "{spec}"
+        );
+    }
+
+    // 4. Trailing `/` or `/.` on outside symlink, dangling symlink, or regular file is rejected.
+    for bad in [
+        "out_link/",
+        "out_link/.",
+        "bad_link/",
+        "bad_link/.",
+        "real/a.txt/",
+    ] {
+        let res = lab.run(&dir, &["publish", "--path", bad], &[], None);
+        assert_eq!(res.code, 1, "must reject {bad}: {}", res.out);
+        assert_eq!(res.json["error"], "path", "{bad}: {}", res.out);
+    }
+
+    // 5. Trailing `/` on a deleted directory still records the deletion on fast path.
+    fs::remove_dir_all(dir.join("gone_dir")).unwrap();
+    let (tree, how) = publish_tree(&lab, &dir, &["gone_dir/".to_string()], "rm dir");
+    assert_eq!(how, "paths");
+    let listed = lab.git(&dir, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(!listed.lines().any(|p| p == "gone_dir/x.txt"), "{listed}");
+}
+
+// L4: `.git` 及其内部路径（含经外部软链指向 `.git/*`）一律报 `path` 拒绝，
+// 不空操作也不因 git add 失败而静默回退全扫带入未声明改动。
+#[test]
+fn path_publish_rejects_dot_git_paths_and_external_symlinks_into_dot_git() {
+    let lab = Lab::new("paths-dot-git");
+    let repo = lab.repo();
+    lab.write(&repo, "f.txt", "one\n");
+    publish_tree(&lab, &repo, &[], "seed");
+    lab.write(&repo, "unlisted.txt", "must not publish\n");
+
+    for bad in [".git", ".git/config", ".git/nonexistent", ".GIT/config"] {
+        let res = lab.run(&repo, &["publish", "--path", bad], &[], None);
+        assert_eq!(res.code, 1, "must reject {bad}: {}", res.out);
+        assert_eq!(res.json["error"], "path", "{bad}: {}", res.out);
+    }
+
+    #[cfg(unix)]
+    {
+        let cfg_link = lab.root.join("ext_git_config");
+        std::os::unix::fs::symlink(repo.join(".git/config"), &cfg_link).unwrap();
+        let res = lab.run(
+            &repo,
+            &["publish", "--path", &cfg_link.display().to_string()],
+            &[],
+            None,
+        );
+        assert_eq!(
+            res.code, 1,
+            "must reject ext link to .git/config: {}",
+            res.out
+        );
+        assert_eq!(res.json["error"], "path", "{}", res.out);
+
+        let dir_link = lab.root.join("ext_git_dir");
+        std::os::unix::fs::symlink(repo.join(".git"), &dir_link).unwrap();
+        let res = lab.run(
+            &repo,
+            &[
+                "publish",
+                "--path",
+                &dir_link.join("nonexistent").display().to_string(),
+            ],
+            &[],
+            None,
+        );
+        assert_eq!(
+            res.code, 1,
+            "must reject ext link to .git/nonexistent: {}",
+            res.out
+        );
+        assert_eq!(res.json["error"], "path", "{}", res.out);
+    }
+}

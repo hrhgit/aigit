@@ -129,9 +129,10 @@ impl WorkDir {
                     self.forget_stale(); // closed from elsewhere: what is here now is a new change
                     self.save()?;
                 }
-                if e.code == "submodule" {
-                    // Our index holds that pointer now, and git would keep it there even
-                    // after the inner repository is gone. Start the index afresh next time.
+                if e.code == "submodule" || e.code == "path" {
+                    // Our index holds that rejected pointer or non-UTF-8 path now,
+                    // and git would keep it there even after the inner repository
+                    // is gone or the path is ignored. Start the index afresh next time.
                     let _ = fs::remove_file(self.gitdir.join(INDEX));
                 }
                 return Err(e);

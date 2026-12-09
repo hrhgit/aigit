@@ -76,7 +76,6 @@ impl WorkDir {
         let Some(tree) = self.state.index_tree.as_deref() else {
             return Ok(None);
         };
-        let prev_tree = tree.to_string();
         if self.state.change.is_none()
             || self.state.last_version.is_none()
             || self.state.last_tree.as_deref() != Some(tree)
@@ -90,6 +89,15 @@ impl WorkDir {
         if !self.gitdir.join(INDEX).is_file() {
             return Ok(None);
         }
+        let dir_specs: Vec<Vec<u8>> = paths
+            .iter()
+            .filter(|(bytes, rel)| {
+                bytes == b"."
+                    || fs::symlink_metadata(self.root.join(rel))
+                        .is_ok_and(|m| m.file_type().is_dir())
+            })
+            .map(|(bytes, _)| bytes.clone())
+            .collect();
         let index = self.private_index()?;
         self.clear_index_snapshot()?;
         // Each path as git spells it, and a NUL after it.
@@ -108,21 +116,16 @@ impl WorkDir {
         if self.git.exec_input(&add, &env, Some(&input))?.code != 0 {
             return Ok(None);
         }
-        failpoint("publish_paths_index");
-        let new_tree = self.git.write_tree(&index)?;
-        // A directory pathspec (including `.`) may have added, edited, or
-        // removed a `.gitignore`/`.gitattributes` inside it: fall back to a
-        // full scan so newly ignored or re-attributed files are handled.
-        if new_tree != prev_tree
-            && self
-                .git
-                .changed_paths(&prev_tree, &new_tree)?
-                .iter()
-                .any(|p| Path::new(p).components().any(says_how))
-        {
-            return Ok(None);
+        // Directory pathspecs (including `.`) may contain a new/edited `.gitignore`
+        // (even one that is itself ignored), or follow changes in a parent `.gitignore`,
+        // `.git/info/exclude`, `core.excludesFile`, or `git rm --cached`: prune newly
+        // ignored cached entries under those directories before writing the tree.
+        // Pure file pathspecs skip this and start no extra git process.
+        if !dir_specs.is_empty() {
+            self.drop_newly_ignored(&index, Some(&dir_specs))?;
         }
-        Ok(Some(new_tree))
+        failpoint("publish_paths_index");
+        Ok(Some(self.git.write_tree(&index)?))
     }
 
     pub(super) fn remember_index_snapshot(
@@ -151,33 +154,60 @@ impl WorkDir {
 
     /// Paths cached in the index given by `env` (or git's real index when empty)
     /// that match standard ignore rules (`.gitignore`, `.git/info/exclude`, etc.).
-    fn cached_ignored(&self, env: &[(&str, &str)]) -> Result<Vec<String>> {
-        let out = self.git.exec(
-            &[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--ignored",
-                "--exclude-standard",
-            ],
-            env,
-            None,
-        )?;
+    /// Kept as raw bytes so non-UTF-8 untracked entries can still be cleaned up
+    /// after being ignored instead of deadlocking.
+    fn cached_ignored(
+        &self,
+        env: &[(&str, &str)],
+        scope: Option<&[Vec<u8>]>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--cached",
+            "--ignored",
+            "--exclude-standard",
+        ];
+        let utf8_scope: Option<Vec<&str>> = scope.and_then(|dirs| {
+            if dirs.iter().any(|d| d == b".") {
+                return Some(vec![]);
+            }
+            let strs: Option<Vec<&str>> =
+                dirs.iter().map(|d| std::str::from_utf8(d).ok()).collect();
+            let strs = strs?;
+            let total: usize = strs.iter().map(|s| s.len() + 1).sum();
+            (total < 16_000).then_some(strs)
+        });
+        let filter = if let Some(dirs) = &utf8_scope {
+            if !dirs.is_empty() {
+                args.push("--");
+                args.extend(dirs.iter().copied());
+            }
+            None
+        } else {
+            scope
+        };
+        let out = self.git.exec_bytes(&args, env, None)?;
         if out.code != 0 {
             return err("git", format!("git ls-files 失败：{}", out.stderr.trim()));
         }
-        if !out.text {
-            return err(
-                "path",
-                "aigit 现在不支持不是 UTF-8 的文件名：有这样名字的文件被改了。把它改个名字再试",
-            );
-        }
-        Ok(out
+        let mut paths: Vec<Vec<u8>> = out
             .stdout
-            .split('\0')
+            .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect())
+            .map(<[u8]>::to_vec)
+            .collect();
+        if let Some(dirs) = filter {
+            paths.retain(|p| {
+                dirs.iter().any(|d| {
+                    d == b"."
+                        || p.as_slice() == d.as_slice()
+                        || (p.starts_with(d) && p.get(d.len()) == Some(&b'/'))
+                })
+            });
+        }
+        Ok(paths)
     }
 
     /// Which of `candidates` exist in `HEAD`, or empty when `HEAD` has no
@@ -191,30 +221,73 @@ impl WorkDir {
         self.git.tree_paths_present(&head, candidates)
     }
 
+    /// Raw-byte paths present in `HEAD`, used only when a non-UTF-8 ignored
+    /// candidate is not in git's real index.
+    fn head_raw_paths_present(&self) -> Result<BTreeSet<Vec<u8>>> {
+        let head = match self.head() {
+            Ok(head) => head,
+            Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
+            Err(e) => return Err(e),
+        };
+        let out = self
+            .git
+            .exec_bytes(&["ls-tree", "-r", "--name-only", "-z", &head], &[], None)?;
+        if out.code != 0 {
+            return err("git", format!("git ls-tree 失败：{}", out.stderr.trim()));
+        }
+        Ok(out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
     /// Drop paths from the private index that now match ignore rules (e.g.
     /// added to `.gitignore` or `git rm --cached`), unless still tracked in
-    /// `HEAD` or the user's real index (`git add -f`).
-    fn drop_newly_ignored(&self, index: &str) -> Result<()> {
+    /// `HEAD` or the user's real index (`git add -f`). When `scope` is `Some`,
+    /// checks only cached entries under those directories.
+    fn drop_newly_ignored(&self, index: &str, scope: Option<&[Vec<u8>]>) -> Result<()> {
         let env = [("GIT_INDEX_FILE", index)];
-        let ignored = self.cached_ignored(&env)?;
+        let ignored = self.cached_ignored(&env, scope)?;
         if ignored.is_empty() {
             return Ok(());
         }
         // Check `HEAD` first (in-process `gix`, zero subprocesses): repositories with
-        // committed files matching `.gitignore` short-circuit without a second `git ls-files`.
-        let all: Vec<&str> = ignored.iter().map(String::as_str).collect();
-        let in_head = self.head_paths_present(&all)?;
-        let candidates: Vec<&str> = all.into_iter().filter(|p| !in_head.contains(*p)).collect();
+        // committed UTF-8 files matching `.gitignore` short-circuit without a second `git ls-files`.
+        let utf8_all: Vec<&str> = ignored
+            .iter()
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .collect();
+        let in_head = self.head_paths_present(&utf8_all)?;
+        let candidates: Vec<&[u8]> = ignored
+            .iter()
+            .map(Vec::as_slice)
+            .filter(|p| !std::str::from_utf8(p).is_ok_and(|s| in_head.contains(s)))
+            .collect();
         if candidates.is_empty() {
             return Ok(());
         }
-        let in_real: BTreeSet<String> = self.cached_ignored(&[])?.into_iter().collect();
+        let in_real: BTreeSet<Vec<u8>> = self.cached_ignored(&[], scope)?.into_iter().collect();
+        let remaining: Vec<&[u8]> = candidates
+            .into_iter()
+            .filter(|p| !in_real.contains(*p))
+            .collect();
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        let head_raw = if remaining.iter().any(|p| std::str::from_utf8(p).is_err()) {
+            Some(self.head_raw_paths_present()?)
+        } else {
+            None
+        };
         let mut input = Vec::new();
-        for path in candidates {
-            if !in_real.contains(path) {
-                input.extend_from_slice(path.as_bytes());
-                input.push(0);
+        for path in remaining {
+            if head_raw.as_ref().is_some_and(|h| h.contains(path)) {
+                continue;
             }
+            input.extend_from_slice(path);
+            input.push(0);
         }
         if input.is_empty() {
             return Ok(());
@@ -237,7 +310,7 @@ impl WorkDir {
         let index = self.private_index()?;
         let env = [("GIT_INDEX_FILE", index.as_str())];
         self.git.run_env(&["add", "-A"], &env, None)?;
-        self.drop_newly_ignored(&index)?;
+        self.drop_newly_ignored(&index, None)?;
         failpoint("publish_full_index");
         self.git.write_tree(&index)
     }

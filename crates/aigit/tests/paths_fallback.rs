@@ -240,11 +240,13 @@ fn path_publish_falls_back_when_gitignore_or_gitattributes_changes() {
     assert_eq!(partial.0, complete);
 }
 
-// #7: `publish --path <目录>`（含 `--path .`）下新增或修改 `.gitignore`/`.gitattributes` 时
-// 必须回退完整扫描，防止此前在索引里、现已被忽略的文件泄漏进版本；未动规则文件时目录仍走快路径。
+// S2/L2/L7: `publish --path <目录>`（含 `--path .`）在 write_tree 前按目录 pathspec 就地清理
+// 新被忽略的已索引文件：不漏掉自身被忽略的 `.gitignore`、不带入目录外未声明修改、不回退双扫也不留悬空树；
+// 删除 `.gitignore` 或改 `.gitattributes` 同样在目录快路径内与完整扫描一致。
 #[test]
-fn path_publish_on_directory_falls_back_when_rule_file_changes() {
-    // 1. Directory pathspec `--path sub` with a newly added `sub/.gitignore`.
+fn path_publish_on_directory_handles_rule_file_changes_in_place() {
+    // 1. Directory pathspec `--path sub` with a newly added `sub/.gitignore`,
+    //    plus an unlisted edit outside `sub/` that must NOT be pulled in.
     let lab = Lab::new("paths-dir-gitignore");
     let fast = lab.connect("fast");
     let full = lab.connect("full");
@@ -254,26 +256,34 @@ fn path_publish_on_directory_falls_back_when_rule_file_changes() {
         full_publish_tree(&lab, dir, "seed");
         lab.write(dir, "sub/.gitignore", "local.tmp\n");
     }
+    lab.write(&fast, "outside_unlisted.txt", "unlisted\n");
     let (partial_tree, mode) = publish_tree(&lab, &fast, &["sub".to_string()], "add gitignore");
     let complete_tree = full_publish_tree(&lab, &full, "add gitignore full");
-    assert_eq!(mode, "full", "new sub/.gitignore must trigger full scan");
+    assert_eq!(mode, "paths", "directory --path stays on path-scoped scan");
     assert_eq!(partial_tree, complete_tree);
     let listed = lab.git(&fast, &["ls-tree", "-r", "--name-only", &partial_tree]);
     assert!(
         !listed.lines().any(|p| p == "sub/local.tmp"),
         "newly ignored file must not leak into published tree: {listed}"
     );
+    assert!(
+        !listed.lines().any(|p| p == "outside_unlisted.txt"),
+        "edits outside sub/ must not be pulled in: {listed}"
+    );
     assert!(listed.lines().any(|p| p == "sub/.gitignore"), "{listed}");
 
-    // Unrelated edit inside `sub` without touching rule files still takes fast path.
-    lab.write(&fast, "sub/a.txt", "keep v2\n");
-    lab.write(&full, "sub/a.txt", "keep v2\n");
-    let (fast_next, mode_next) = publish_tree(&lab, &fast, &["sub".to_string()], "edit a");
-    let full_next = full_publish_tree(&lab, &full, "edit a full");
-    assert_eq!(mode_next, "paths");
-    assert_eq!(fast_next, full_next);
+    // Deleting `sub/.gitignore` brings `sub/local.tmp` back in under `--path sub` (L7).
+    fs::remove_file(fast.join("sub/.gitignore")).unwrap();
+    fs::remove_file(full.join("sub/.gitignore")).unwrap();
+    let (del_tree, del_mode) = publish_tree(&lab, &fast, &["sub".to_string()], "rm gitignore");
+    let del_full = full_publish_tree(&lab, &full, "rm gitignore full");
+    assert_eq!(del_mode, "paths");
+    assert_eq!(del_tree, del_full);
+    let listed = lab.git(&fast, &["ls-tree", "-r", "--name-only", &del_tree]);
+    assert!(listed.lines().any(|p| p == "sub/local.tmp"), "{listed}");
 
     // 2. Root directory pathspec `--path .` with modified `sub/.gitignore` ignoring another file.
+    fs::remove_file(fast.join("outside_unlisted.txt")).unwrap();
     for dir in [&fast, &full] {
         lab.write(dir, "sub/drop.log", "drop\n");
     }
@@ -284,10 +294,7 @@ fn path_publish_on_directory_falls_back_when_rule_file_changes() {
     }
     let (dot_tree, dot_mode) = publish_tree(&lab, &fast, &[".".to_string()], "dot gitignore");
     let dot_full = full_publish_tree(&lab, &full, "dot gitignore full");
-    assert_eq!(
-        dot_mode, "full",
-        "--path . with .gitignore edit must full scan"
-    );
+    assert_eq!(dot_mode, "paths");
     assert_eq!(dot_tree, dot_full);
     let listed = lab.git(&fast, &["ls-tree", "-r", "--name-only", &dot_tree]);
     assert!(
@@ -308,8 +315,166 @@ fn path_publish_on_directory_falls_back_when_rule_file_changes() {
     }
     let (attr_tree, attr_mode) = publish_tree(&lab, &fast, &["sub".to_string()], "dir attrs");
     let attr_full = full_publish_tree(&lab, &full, "dir attrs full");
-    assert_eq!(attr_mode, "full", "sub/.gitattributes edit must full scan");
+    assert_eq!(attr_mode, "paths");
     assert_eq!(attr_tree, attr_full);
+}
+
+// S2 + L14: 自身被忽略的 `sub/.gitignore`（根 `.*`+`!/.gitignore`、自忽略、`.git/info/exclude`）
+// 以及父/根 `.gitignore`、`.git/info/exclude`、`core.excludesFile`、`git rm --cached` 变更后，
+// `publish --path sub` 均必须把新忽略文件从索引中剔除。
+#[test]
+fn path_publish_on_directory_drops_files_ignored_by_hidden_or_external_rules() {
+    // Case A (S2): root `.*` + `!/.gitignore` hides `sub/.gitignore`.
+    let lab = Lab::new("paths-s2-dot-star");
+    let w = lab.connect("w");
+    lab.write(&w, ".gitignore", ".*\n!/.gitignore\n");
+    lab.write(&w, "sub/a.txt", "a0\n");
+    lab.write(&w, "sub/local.tmp", "tmp\n");
+    full_publish_tree(&lab, &w, "seed");
+    lab.write(&w, "sub/.gitignore", "local.tmp\n");
+    lab.write(&w, "sub/a.txt", "a1\n");
+    let fsck_before = lab.git(&lab.repo(), &["fsck", "--dangling", "--no-progress"]);
+    let dangling_before = fsck_before
+        .lines()
+        .filter(|l| l.starts_with("dangling tree "))
+        .count();
+    let (tree, mode) = publish_tree(&lab, &w, &["sub".to_string()], "s2 dot star");
+    let fsck_after = lab.git(&lab.repo(), &["fsck", "--dangling", "--no-progress"]);
+    let dangling_after = fsck_after
+        .lines()
+        .filter(|l| l.starts_with("dangling tree "))
+        .count();
+    assert_eq!(
+        dangling_after, dangling_before,
+        "directory --path with .gitignore must not leave a dangling tree: {fsck_after}"
+    );
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/local.tmp"),
+        "self/parent-ignored sub/.gitignore must drop sub/local.tmp: {listed}"
+    );
+    assert!(listed.lines().any(|p| p == "sub/a.txt"), "{listed}");
+
+    // Case B (S2): self-ignoring `sub/.gitignore` (`.gitignore\nlocal.tmp\n`).
+    let lab = Lab::new("paths-s2-self-ignore");
+    let w = lab.connect("w");
+    lab.write(&w, "sub/a.txt", "a0\n");
+    lab.write(&w, "sub/local.tmp", "tmp\n");
+    full_publish_tree(&lab, &w, "seed");
+    lab.write(&w, "sub/.gitignore", ".gitignore\nlocal.tmp\n");
+    lab.write(&w, "sub/a.txt", "a1\n");
+    let (tree, mode) = publish_tree(&lab, &w, &["sub".to_string()], "s2 self");
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/local.tmp"),
+        "self-ignoring sub/.gitignore must drop sub/local.tmp: {listed}"
+    );
+
+    // Case C (L14): root `.gitignore`, `.git/info/exclude`, and `core.excludesFile`.
+    let lab = Lab::new("paths-l14-external-rules");
+    let w = lab.connect("w");
+    lab.write(&w, "sub/a.txt", "a0\n");
+    lab.write(&w, "sub/from_root.tmp", "1\n");
+    lab.write(&w, "sub/from_info.tmp", "2\n");
+    lab.write(&w, "sub/from_excl.tmp", "3\n");
+    full_publish_tree(&lab, &w, "seed");
+
+    lab.write(&w, ".gitignore", "from_root.tmp\n");
+    let (tree, mode) = publish_tree(&lab, &w, &["sub".to_string()], "root gitignore");
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/from_root.tmp"),
+        "{listed}"
+    );
+
+    let info_exclude = lab.repo().join(".git/info/exclude");
+    fs::create_dir_all(info_exclude.parent().unwrap()).unwrap();
+    fs::write(&info_exclude, "from_info.tmp\n").unwrap();
+    let (tree, mode) = publish_tree(&lab, &w, &["sub".to_string()], "info exclude");
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/from_info.tmp"),
+        "{listed}"
+    );
+
+    let global_excl = lab.root.join("my-excludes");
+    fs::write(&global_excl, "from_excl.tmp\n").unwrap();
+    lab.git(
+        &w,
+        &["config", "core.excludesFile", global_excl.to_str().unwrap()],
+    );
+    let (tree, mode) = publish_tree(&lab, &w, &["sub".to_string()], "excludesFile");
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/from_excl.tmp"),
+        "{listed}"
+    );
+
+    // Case D (L14): `git add -f` before first snapshot, then `git rm --cached` + `publish --path sub`.
+    let w2 = lab.connect("w2");
+    lab.write(&w2, "sub/forced.tmp", "secret\n");
+    lab.write(&w2, "sub/.gitignore", "forced.tmp\n");
+    lab.git(&w2, &["add", "-f", "sub/forced.tmp"]);
+    let (tree, _) = publish_tree(&lab, &w2, &[], "force-added");
+    let listed = lab.git(&w2, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(listed.lines().any(|p| p == "sub/forced.tmp"), "{listed}");
+    lab.git(&w2, &["rm", "-q", "--cached", "sub/forced.tmp"]);
+    let (tree, mode) = publish_tree(&lab, &w2, &["sub".to_string()], "after rm cached");
+    assert_eq!(mode, "paths");
+    let listed = lab.git(&w2, &["ls-tree", "-r", "--name-only", &tree]);
+    assert!(
+        !listed.lines().any(|p| p == "sub/forced.tmp"),
+        "git rm --cached ignored file must be dropped by publish --path sub: {listed}"
+    );
+}
+
+// M21: 非 UTF-8 未跟踪文件被 `publish` 拒绝（或在索引更新后中途崩溃滞留 `aigit-index`）后，
+// 写入 `.gitignore` 屏蔽它，`publish`、`publish --path`、`sync`、`abandon` 都必须能正常脱困。
+#[cfg(unix)]
+#[test]
+fn non_utf8_untracked_file_ignored_later_does_not_deadlock_workdir() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    for (label, poison_with_failpoint) in [("rejected", false), ("crashed-index", true)] {
+        let lab = Lab::new(&format!("m21-non-utf8-{label}"));
+        let w = lab.connect("w");
+        lab.write(&w, "sub/ok.txt", "ok\n");
+        full_publish_tree(&lab, &w, "seed");
+
+        let bad = OsString::from_vec(b"bad\xff.tmp".to_vec());
+        fs::write(w.join("sub").join(&bad), b"x\n").unwrap();
+        if poison_with_failpoint {
+            // Leave bad\xff.tmp inside aigit-index directly by crashing right before kernel reject.
+            let crashed = lab.run(
+                &w,
+                &["publish"],
+                &[("AIGIT_FAILPOINT", "publish_full_index")],
+                None,
+            );
+            assert_eq!(crashed.code, 86, "{label}");
+        } else {
+            let rejected = lab.run(&w, &["publish"], &[], None);
+            assert_eq!(rejected.code, 1, "{label}: {}", rejected.out);
+            assert_eq!(rejected.json["error"], "path", "{label}: {}", rejected.out);
+        }
+
+        // Ignore the non-UTF-8 file via sub/.gitignore: every command must recover cleanly.
+        lab.write(&w, "sub/.gitignore", "*.tmp\n");
+        lab.write(&w, "sub/ok.txt", "ok2\n");
+        let p_dir = lab.ok(&w, &["publish", "--path", "sub"]);
+        assert!(p_dir["published"].is_string(), "{label}: {p_dir}");
+        lab.write(&w, "sub/ok.txt", "ok3\n");
+        let p_full = lab.ok(&w, &["publish"]);
+        assert!(p_full["published"].is_string(), "{label}: {p_full}");
+        lab.ok(&w, &["sync"]);
+        lab.ok(&w, &["abandon"]);
+    }
 }
 
 #[test]

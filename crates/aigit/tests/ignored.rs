@@ -182,13 +182,17 @@ fn ignored_cleanup_only_runs_on_full_scan_with_reasonable_overhead() {
     lab.set_line(&w, "f.txt", 2, "warm");
     lab.ok(&w, &["publish"]);
 
-    // Path scan must not run ls-files or update-index.
+    // Path scan on a single file must not run ls-files, update-index, or diff-tree (L2).
     lab.set_line(&w, "f.txt", 3, "path-edit");
     let path_gits = traced_gits(&lab, &w, "trace-path", &["publish", "--path", "f.txt"]);
     assert!(!path_gits.iter().any(|g| g == "ls-files"), "{path_gits:?}");
     assert!(
         !path_gits.iter().any(|g| g == "update-index"),
         "{path_gits:?}"
+    );
+    assert!(
+        !path_gits.iter().any(|g| g == "diff-tree"),
+        "single-file publish --path must not run diff-tree: {path_gits:?}"
     );
 
     // Full scan with no cached ignored files runs only one ls-files (no ls-tree/update-index)

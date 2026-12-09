@@ -99,11 +99,51 @@ fn kept(path: &Path, fold: bool) -> Option<OsString> {
     Some(fs::canonicalize(path).ok()?.file_name()?.to_os_string())
 }
 
+/// Whether the caller wrote a path that explicitly traverses into a directory
+/// (empty, `.`, a trailing path separator, or trailing `/.`). On those, a
+/// trailing symlink must be followed as a directory rather than kept as a
+/// symlink entry.
+fn explicit_dir(path: &Path) -> bool {
+    let Ok(bytes) = platform::path_bytes(path.as_os_str()) else {
+        return false;
+    };
+    let is_sep = |b: u8| b < 128 && std::path::is_separator(b as char);
+    if bytes.is_empty() || bytes == b"." {
+        return true;
+    }
+    if bytes.last().is_some_and(|&b| is_sep(b)) {
+        return true;
+    }
+    bytes.len() >= 2 && bytes.ends_with(b".") && is_sep(bytes[bytes.len() - 2])
+}
+
+/// Resolve every component as a directory (following a trailing symlink too,
+/// rejecting dangling symlinks and existing non-directory targets).
+fn resolve_dir_path(path: &Path) -> Option<PathBuf> {
+    let comps: Vec<Component<'_>> = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let (cur, missing) = resolve_dir_parts(&comps)?;
+    if missing.is_empty() && fs::metadata(&cur).is_ok_and(|m| !m.is_dir()) {
+        return None;
+    }
+    Some(missing.into_iter().fold(cur, |p, part| p.join(part)))
+}
+
 /// A path the caller named, counted from the canonical top of the work
 /// directory. Parent symlinks are always resolved uniformly across platforms
 /// so an in-workdir symlink cannot escape the worktree or fall back to a
-/// full scan; a trailing symlink itself stays a symlink entry.
-fn inside(top: &Path, path: &Path, fold: bool) -> Option<PathBuf> {
+/// full scan; a trailing symlink itself stays a symlink entry unless
+/// `traverse` is true (`.` or trailing `/` / `/.`).
+fn inside(top: &Path, path: &Path, fold: bool, traverse: bool) -> Option<PathBuf> {
+    if traverse {
+        let found = resolve_dir_path(path)?;
+        return found.strip_prefix(top).ok().map(Path::to_path_buf);
+    }
     if let Some(found) = real_path(path, fold)
         && let Ok(rel) = found.strip_prefix(top)
     {
@@ -188,13 +228,20 @@ impl WorkDir {
         current_dir: &Path,
     ) -> Result<Vec<(Vec<u8>, PathBuf)>> {
         let top = fs::canonicalize(&self.root)?;
+        let base_dir = fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
         let fold = platform::NAMES_FOLD || super::flag(&self.git, "core.ignoreCase", false);
         let mut found = BTreeMap::new();
         for path in paths {
+            let traverse = explicit_dir(path);
             // Joined to an absolute path, the directory is dropped.
-            let joined = current_dir.join(path);
-            let relative = inside(&top, &joined, fold)
+            let joined = base_dir.join(path);
+            let relative = inside(&top, &joined, fold, traverse)
                 .ok_or_else(|| Error::new("path", format!("路径不在这个工作目录里：{path:?}")))?;
+            if relative.components().any(
+                |part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")),
+            ) {
+                return err("path", format!("路径不能指向 .git 目录：{path:?}"));
+            }
             let mut relative_path = PathBuf::new();
             let mut bytes = Vec::new();
             for part in relative.components() {
@@ -220,5 +267,29 @@ impl WorkDir {
             found.entry(bytes).or_insert(relative_path);
         }
         Ok(found.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explicit_dir;
+    use std::path::Path;
+
+    #[test]
+    fn explicit_dir_matches_dot_and_trailing_separators() {
+        for yes in [
+            "",
+            ".",
+            "./",
+            "in_link/",
+            "in_link//",
+            "in_link/.",
+            "in_link/./.",
+        ] {
+            assert!(explicit_dir(Path::new(yes)), "expected dir: {yes:?}");
+        }
+        for no in ["in_link", "file.", "a..b", ".gitignore", "sub/file.txt"] {
+            assert!(!explicit_dir(Path::new(no)), "expected non-dir: {no:?}");
+        }
     }
 }
