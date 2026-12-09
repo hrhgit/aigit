@@ -139,7 +139,7 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     lab.install_mock_agent();
     let log = lab.root.join("upstream.log");
     let script = format!(
-        "#!/bin/sh\nin=$(cat)\nprintf '%s|stdin=%s' \"$*\" \"$(printf '%s' \"$in\" | tr '\\n' ',')\" | tr '\\n' '~' >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
+        "#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\\n' '~'; printf '|stdin='; tr '\\n' ','; }} >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
         log.display()
     );
     // One line per call, the newlines of the words written as `~`.
