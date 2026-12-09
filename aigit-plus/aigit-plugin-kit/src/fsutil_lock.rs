@@ -169,6 +169,21 @@ pub fn lock_shared_checked(path: &Path) -> io::Result<FileLock> {
     }
 }
 
+/// 阻塞拿排他锁并核对句柄与路径仍是同一个 inode（防并发清理刚建出的锁文件造成假冲突或锁分裂）。
+pub fn lock_exclusive_checked(path: &Path) -> io::Result<FileLock> {
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        let (file, created) = open_nofollow(path, true)?;
+        file.lock()?;
+        if platform::same_inode(&file, path)? {
+            return Ok(FileLock { file, created });
+        }
+        let _ = file.unlock();
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(10));
+    }
+}
+
 /// 非阻塞拿排他锁并核对 inode；别人正持共享锁或排他锁时返回 `Ok(None)`。
 pub fn try_lock_exclusive_checked(path: &Path) -> io::Result<Option<FileLock>> {
     let mut backoff = Duration::from_millis(1);
@@ -284,8 +299,9 @@ mod tests {
         fs::remove_file(&path).unwrap();
         drop(ex);
 
-        let ex2 = try_lock_exclusive_checked(&path).unwrap().unwrap();
+        let ex2 = lock_exclusive_checked(&path).unwrap();
         assert!(ex2.was_created());
+        assert!(try_lock_exclusive_checked(&path).unwrap().is_none());
         drop(ex2);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -300,6 +316,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         assert!(lock_exclusive(&link).is_err());
+        assert!(lock_exclusive_checked(&link).is_err());
         assert!(lock_shared_checked(&link).is_err());
         assert!(try_lock_exclusive_checked(&link).is_err());
         assert!(probe_lock_busy(&link).is_err());

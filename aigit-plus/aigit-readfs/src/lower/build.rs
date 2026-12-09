@@ -157,14 +157,9 @@ pub fn build_held(
     let tmp = store.join(&tmp_name);
     let tmp_lock_path = entry_lock_path(&store, &tmp_name);
     // 先持 `.tmp-*.lock` 排他锁，再建临时目录；直到 `rename` 之后才删锁放锁（防 S1）。
-    let tmp_lock = fsutil::try_lock_exclusive_checked(&tmp_lock_path)
-        .map_err(|e| io_error(&tmp_lock_path, e))?
-        .ok_or_else(|| {
-            Error::new(
-                "io",
-                format!("临时构建锁已被占用：{}", tmp_lock_path.display()),
-            )
-        })?;
+    // 用阻塞核对版 `lock_exclusive_checked`，防 `sweep_dangling_locks` 在建文件瞬间误抢锁导致假冲突。
+    let tmp_lock =
+        fsutil::lock_exclusive_checked(&tmp_lock_path).map_err(|e| io_error(&tmp_lock_path, e))?;
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| io_error(&tmp, e))?;
 

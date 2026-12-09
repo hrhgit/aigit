@@ -22,8 +22,8 @@ pub use auto::{
 };
 
 use super::{LAST_PRUNE, LOCKS_DIR, PRUNE_LOCK, entry_lock_path, is_commit_hex};
+use crate::Result;
 use crate::slots::io_error;
-use crate::{Error, Result};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git;
 use auto::{count_candidates, expire_secs, in_cooldown, is_never, record_cooldown};
@@ -404,14 +404,8 @@ fn prune_one(
     let trash_name = format!(".trash-{name}-{}-{seq}", std::process::id());
     let trash = store.join(&trash_name);
     let trash_lock_path = entry_lock_path(store, &trash_name);
-    let trash_lock = fsutil::try_lock_exclusive_checked(&trash_lock_path)
-        .map_err(|e| io_error(&trash_lock_path, e))?
-        .ok_or_else(|| {
-            Error::new(
-                "io",
-                format!("垃圾目录锁冲突：{}", trash_lock_path.display()),
-            )
-        })?;
+    let trash_lock = fsutil::lock_exclusive_checked(&trash_lock_path)
+        .map_err(|e| io_error(&trash_lock_path, e))?;
 
     std::fs::rename(path, &trash).map_err(|e| {
         let _ = std::fs::remove_file(&trash_lock_path);
@@ -450,6 +444,16 @@ fn sweep_dangling_locks(store: &Path, locks_dir: &Path) {
             continue;
         }
         let path = entry.path();
+        // 刚建出不足 2 秒的 `.tmp-`/`.trash-` 锁可能正处于建锁到建目录之间，跳过避免无谓争抢。
+        if (stem.starts_with(".tmp-") || stem.starts_with(".trash-"))
+            && let Ok(meta) = std::fs::symlink_metadata(&path)
+            && let Ok(mtime) = meta.modified()
+            && SystemTime::now()
+                .duration_since(mtime)
+                .is_ok_and(|age| age < Duration::from_secs(2))
+        {
+            continue;
+        }
         if let Ok(Some(ex)) = fsutil::try_lock_exclusive_checked(&path) {
             if !store.join(stem).exists() {
                 let _ = std::fs::remove_file(&path);

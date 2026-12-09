@@ -5,8 +5,8 @@
 mod lock;
 
 pub use lock::{
-    FileLock, lock_exclusive, lock_shared_checked, probe_lock_busy, try_lock_dir_within,
-    try_lock_exclusive, try_lock_exclusive_checked, try_lock_exclusive_within,
+    FileLock, lock_exclusive, lock_exclusive_checked, lock_shared_checked, probe_lock_busy,
+    try_lock_dir_within, try_lock_exclusive, try_lock_exclusive_checked, try_lock_exclusive_within,
 };
 
 use crate::platform;
