@@ -1,17 +1,16 @@
 //! 用真的 `aigit` 和 `aigit-web` 在临时仓库里跑场景，用一个小的 SSE 客户端看推送。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
+pub use aigit_plugin_kit::testing::{TestRepo, wait_center_idle};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const WEB: &str = env!("CARGO_BIN_EXE_aigit-web");
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// 和 `aigit-web` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
@@ -19,119 +18,44 @@ pub fn aigit_bin() -> &'static Path {
 }
 
 pub struct Lab {
-    pub root: PathBuf,
+    inner: TestRepo,
+}
+
+impl Deref for Lab {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Lab {
     /// 新仓库，`f.txt`、`g.txt` 各一行；服务听随便一个空着的端口，每秒重看一次。
     pub fn new(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("aigit-web-it-{}-{n}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(
-            root.join("gitconfig"),
-            "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
-        let dst = root
-            .join("bin")
-            .join(format!("aigit-web{}", std::env::consts::EXE_SUFFIX));
-        if fs::hard_link(WEB, &dst).is_err() {
-            fs::copy(WEB, &dst).unwrap();
-        }
-        let lab = Self { root };
+        let inner = TestRepo::new("aigit-web-it", name, WEB);
+        inner.link_bin(WEB, "aigit-web");
+        let lab = Self { inner };
         let repo = lab.repo();
-        fs::create_dir_all(&repo).unwrap();
-        lab.git(&repo, &["init", "-q", "-b", "main"]);
         lab.write(&repo, "f.txt", "one\n");
         lab.write(&repo, "g.txt", "one\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit(&repo, &["init"]);
-        lab.git(&repo, &["config", "aigit-web.listen", "127.0.0.1:0"]);
-        lab.git(&repo, &["config", "aigit-web.refresh", "1"]);
+        lab.init_aigit();
+        lab.config("aigit-web.listen", "127.0.0.1:0");
+        lab.config("aigit-web.refresh", "1");
         lab
     }
 
     pub fn repo(&self) -> PathBuf {
-        self.root.join("repo")
-    }
-
-    fn cmd(&self, program: &Path, dir: &Path) -> Command {
-        let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null());
-        // PATH 上别处装着的 aigit 和插件一概不要：这里只有 lab 的 bin。
-        let foreign = |dir: &Path| {
-            fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with("aigit"))
-        };
-        let mut path = vec![self.root.join("bin")];
-        let old = std::env::var_os("PATH").unwrap_or_default();
-        path.extend(std::env::split_paths(&old).filter(|d| !foreign(d)));
-        c.env("PATH", std::env::join_paths(path).unwrap());
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
-        c
-    }
-
-    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.cmd(Path::new("git"), dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        self.inner.repo.clone()
     }
 
     /// `aigit --json <args>`：退出码是不是 0，和读成的 JSON。
     pub fn try_aigit(&self, dir: &Path, args: &[&str], input: Option<&str>) -> (bool, Value) {
-        let mut cmd = self.cmd(aigit_bin(), dir);
-        cmd.arg("--json")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if input.is_some() {
-            cmd.stdin(Stdio::piped());
-        }
-        let mut child = cmd.spawn().unwrap();
-        if let Some(input) = input {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.as_bytes())
-                .unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let v = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
-        (out.status.success(), v)
-    }
-
-    /// `aigit --json <args>`，要求成功。
-    pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
-        let (ok, v) = self.try_aigit(dir, args, None);
-        assert!(ok, "aigit {args:?}: {v}");
-        v
+        let r = self
+            .inner
+            .aigit_raw(dir, args, &[], input.map(str::as_bytes));
+        (r.code == 0, r.json)
     }
 
     /// `aigit web <args>`。
@@ -152,18 +76,6 @@ impl Lab {
             .unwrap()
     }
 
-    pub fn connect(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        self.aigit(&self.repo(), &["connect", path.to_str().unwrap()]);
-        path
-    }
-
-    pub fn write(&self, dir: &Path, file: &str, content: &str) {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     /// 记下目录现在的版本，给出改动号。
     pub fn publish(&self, dir: &Path) -> String {
         let v = self.aigit(dir, &["publish"]);
@@ -176,14 +88,7 @@ impl Lab {
     /// 装一个真的工作区插件（按源码变化编译一次后放进本测试的 bin）。
     pub fn real_plugin(&self, package: &str, bin: &str) {
         let built = aigit_plugin_kit::testing::build_bin(Path::new(WEB), package, bin);
-        let dst = self
-            .root
-            .join("bin")
-            .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-        let _ = fs::remove_file(&dst);
-        if fs::hard_link(&built, &dst).is_err() {
-            fs::copy(&built, &dst).unwrap();
-        }
+        self.link_bin(&built, bin);
     }
 
     /// 装一个假插件 `aigit-<name>`：`status` 输出 `status.json` 文件里的内容，别的什么也不做。
@@ -191,28 +96,21 @@ impl Lab {
     pub fn fake_plugin(&self, name: &str, status: &str) -> PathBuf {
         let file = self.root.join(format!("{name}-status.json"));
         fs::write(&file, status).unwrap();
-        let path = self.root.join("bin").join(format!("aigit-{name}"));
+        let path = self.bin_dir.join(format!("aigit-{name}"));
         let script = format!(
             "#!/bin/sh\ncase \"$1\" in\nstatus) cat '{}' ;;\n--json) cat '{}' ;;\n*) cat > /dev/null ;;\nesac\n",
             file.display(),
             file.display()
         );
-        fs::write(&path, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        self.write_exec(&path, &script);
         file
     }
 }
 
 impl Drop for Lab {
     fn drop(&mut self) {
+        // 先停掉常驻服务，再由内部 `TestRepo::drop` 等中心锁释放并删除临时目录。
         let _ = self.try_aigit(&self.repo(), &["web", "stop"], None);
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
-        }
     }
 }
 

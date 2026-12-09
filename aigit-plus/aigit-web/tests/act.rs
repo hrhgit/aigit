@@ -329,8 +329,8 @@ fn a_note_for_a_remote_change_goes_through_upstream_at() {
 
     let up_log = lab.root.join("upstream-args.txt");
     let up_stdin = lab.root.join("upstream-stdin.txt");
-    write_exec(
-        &lab.root.join("bin").join("aigit-upstream"),
+    lab.write_exec(
+        lab.bin_dir.join("aigit-upstream"),
         &format!(
             "#!/bin/sh\ncase \"$1\" in\nat) printf '%s\\n' \"$@\" > '{}'; cat > '{}'; \
              echo '{{\"ok\":true,\"ran\":false,\"mail\":7,\"machine\":\"other-machine\",\"dir\":\"/far/w\"}}' ;;\n\
@@ -380,43 +380,13 @@ fn fake_agent(lab: &Lab) -> std::path::PathBuf {
         stdin = log.with_extension("stdin").display(),
         cwd = log.with_extension("cwd").display()
     );
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    lab.write_exec(&path, &script);
     log
-}
-
-fn write_exec(path: &Path, script: &str) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    std::fs::write(path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
 }
 
 /// 等上一次 `aigit queue run` 放开队列与运行锁并退出，避免旧 PATH 的 runner 顺手接走下一条请求。
 fn wait_runner_idle(lab: &Lab) {
-    let data = lab.repo().join(".git").join("aigit");
-    let deadline = std::time::Instant::now() + SOON;
-    for name in ["queue.lock", "runner.lock"] {
-        let path = data.join(name);
-        while std::time::Instant::now() < deadline {
-            let Ok(f) = std::fs::File::options().write(true).open(&path) else {
-                break;
-            };
-            if f.try_lock().is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    common::wait_center_idle(&lab.data_dir(), &[], SOON);
 }
 
 /// 回归 #33：`aigit web start` 之后，再把插件装进启动时 `PATH` 里没有的目录：
@@ -432,15 +402,15 @@ fn plugin_installed_after_start_hints_and_works_with_web_path() {
     let extra_gate = lab.root.join("extra-gate");
     let extra_agent = lab.root.join("extra-agent");
     let ran_flag = lab.root.join("gate-ran.txt");
-    write_exec(
-        &extra_gate.join("aigit-gate"),
+    lab.write_exec(
+        extra_gate.join("aigit-gate"),
         &format!(
             "#!/bin/sh\ncase \"$1\" in\npre-land) cat > /dev/null; echo ok > '{}'; echo '{{\"decision\":\"allow\"}}' ;;\nstatus|--json) echo '{{\"ok\":true,\"installed\":true,\"alarms\":[],\"held\":[]}}' ;;\n*) cat > /dev/null ;;\nesac\n",
             ran_flag.display()
         ),
     );
-    write_exec(
-        &extra_agent.join("aigit-agent"),
+    lab.write_exec(
+        extra_agent.join("aigit-agent"),
         "#!/bin/sh\ncase \"$1\" in\ntell) echo '{\"ok\":true,\"waiting\":true}' ;;\n*) echo '{\"ok\":true,\"installed\":false}' ;;\nesac\n",
     );
     lab.aigit(&lab.repo(), &["plugin", "add", "gate", "--pre-land"]);
