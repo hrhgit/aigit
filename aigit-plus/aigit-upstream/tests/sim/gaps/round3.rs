@@ -4,7 +4,6 @@ use crate::net::{FakeLink, Faults};
 use crate::world::Sim;
 use aigit_upstream::link::{Link, LinkError, LinkResult};
 use aigit_upstream::local::State;
-use aigit_upstream::mainline::SEEN_MAIN;
 use aigit_upstream::up::UPSTREAM_MAIN;
 use serde_json::{Value, json};
 
@@ -97,10 +96,15 @@ fn s4_manual_reset_then_second_rewind_before_sync_is_blocked() {
         alarm_kinds(&sim, 0)
     );
     assert_eq!(
-        sim.machine(0).run.rev(SEEN_MAIN).unwrap().as_deref(),
-        Some(c2.as_str()),
-        "SEEN_MAIN 应保留被退掉的 C2 供后续同步持续拦截"
+        sim.machine(0).run.rev(UPSTREAM_MAIN).unwrap().as_deref(),
+        Some(s0.as_str()),
+        "单引用 UPSTREAM_MAIN 已跟到最新服务器主干 s0，rewound 警报已持久化拦截后续推送"
     );
+    // 再同步一次：rewound 警报仍在，不得把 C2 推回服务器。
+    sim.net.borrow_mut().ops.clear();
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert!(!sim.net.borrow().ops.iter().any(|o| o == "main_in"));
+    assert_eq!(sim.w.main_of(&sim.w.server), s0);
 }
 
 struct FailAfterMainIn<'a> {
@@ -153,11 +157,6 @@ fn s4_main_in_persists_seen_main_immediately_before_follow_main() {
     }
     assert_eq!(sim.w.main_of(&sim.w.server), c1);
     let m0 = sim.machine(0);
-    assert_eq!(
-        m0.run.rev(SEEN_MAIN).unwrap().as_deref(),
-        Some(c1.as_str()),
-        "main_in 成功后 SEEN_MAIN 应立即落盘"
-    );
     assert_eq!(
         m0.run.rev(UPSTREAM_MAIN).unwrap().as_deref(),
         Some(c1.as_str()),
@@ -242,12 +241,12 @@ fn m12_reopened_remote_change_while_apart_is_not_swallowed() {
         v2.as_str()
     );
 
-    // M0 在 apart 状态下同步一次：本机 main 与服务器 revert 冲突，CB 在 M0 仍是 closed，
+    // M0 在 main_conflict 状态下同步一次：本机 main 与服务器 revert 冲突，CB 在 M0 仍是 closed，
     // M0 的 publish(CB, v2) 返回 closed；不能误记成已导入。
     sim.pass(0, Faults::none(), None).unwrap();
     assert!(
-        alarm_kinds(&sim, 0).contains(&"apart".to_string()),
-        "M0 应处于 apart：{:?}",
+        alarm_kinds(&sim, 0).contains(&"main_conflict".to_string()),
+        "M0 应处于 main_conflict：{:?}",
         alarm_kinds(&sim, 0)
     );
 
@@ -380,9 +379,9 @@ fn s4_upstream_reset_updates_main_and_seen_atomically() {
     assert_eq!(sim.w.git(&repo0, &["rev-parse", "refs/heads/main"]), c2);
     assert_eq!(sim.w.main_of(&repo0), c2);
     assert_eq!(
-        sim.machine(0).run.rev(SEEN_MAIN).unwrap().as_deref(),
+        sim.machine(0).run.rev(UPSTREAM_MAIN).unwrap().as_deref(),
         Some(c2.as_str()),
-        "reset 必须同步更新 SEEN_MAIN"
+        "reset 后单引用 UPSTREAM_MAIN 应停在 C2"
     );
     assert!(!alarm_kinds(&sim, 0).contains(&"rewound".to_string()));
 
@@ -403,7 +402,7 @@ fn s4_upstream_reset_updates_main_and_seen_atomically() {
     assert_eq!(sim.w.git(&repo0, &["rev-parse", "refs/heads/main"]), s0);
     assert_eq!(sim.w.main_of(&repo0), s0);
     assert_eq!(
-        sim.machine(0).run.rev(SEEN_MAIN).unwrap().as_deref(),
+        sim.machine(0).run.rev(UPSTREAM_MAIN).unwrap().as_deref(),
         Some(s0.as_str())
     );
 }

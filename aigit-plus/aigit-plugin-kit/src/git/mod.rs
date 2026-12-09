@@ -292,5 +292,93 @@ impl Git {
     }
 }
 
+/// 一条非裸、非可清理（`prunable`）的 git 工作树记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+}
+
+/// 解析 `git worktree list --porcelain -z` 输出，跳过 `bare` 与 `prunable` 工作树。
+pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
+    let mut out = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    let mut bare = false;
+    let mut prunable = false;
+    let flush = |out: &mut Vec<WorktreeInfo>,
+                 path: &mut Option<PathBuf>,
+                 branch: &mut Option<String>,
+                 bare: &mut bool,
+                 prunable: &mut bool| {
+        if let Some(p) = path.take() {
+            let b = branch.take();
+            if !*bare && !*prunable {
+                out.push(WorktreeInfo { path: p, branch: b });
+            }
+        } else {
+            *branch = None;
+        }
+        *bare = false;
+        *prunable = false;
+    };
+    for rec in stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            flush(
+                &mut out,
+                &mut cur_path,
+                &mut cur_branch,
+                &mut bare,
+                &mut prunable,
+            );
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        if let Some(p) = s.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(p));
+        } else if let Some(b) = s.strip_prefix("branch ") {
+            cur_branch = Some(b.to_string());
+        } else if s == "bare" {
+            bare = true;
+        } else if s == "prunable" || s.starts_with("prunable ") {
+            prunable = true;
+        }
+    }
+    flush(
+        &mut out,
+        &mut cur_path,
+        &mut cur_branch,
+        &mut bare,
+        &mut prunable,
+    );
+    out
+}
+
+impl Git {
+    /// 列出本仓库所有非裸、非 `prunable` 的工作树（经 `git worktree list --porcelain -z`）。
+    pub fn worktrees(&self) -> Result<Vec<WorktreeInfo>> {
+        let out = self.run(&["worktree", "list", "--porcelain", "-z"])?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!(
+                    "git worktree list --porcelain -z 失败：{}",
+                    out.stderr.trim()
+                ),
+            );
+        }
+        Ok(parse_worktrees_porcelain_z(&out.stdout))
+    }
+
+    /// 找出当前检出 `branch_ref`（如 `refs/heads/main`）的非裸、非 `prunable` 工作树路径。
+    pub fn worktree_on_branch(&self, branch_ref: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .worktrees()?
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some(branch_ref))
+            .map(|w| w.path))
+    }
+}
+
 #[cfg(test)]
 mod tests;

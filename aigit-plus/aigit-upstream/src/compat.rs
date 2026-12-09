@@ -106,6 +106,32 @@ pub fn add_legacy_at_failure_fields(
     }
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧版写过 `refs/aigit/upstream/seen` 引用的机器时删除）。
+/// 现行版本只保留 `refs/aigit/upstream/main` 单引用：升级时若发现旧 `seen` 引用还指着被服务器
+/// 退回且本机仍带着的提交，先落盘 `rewound` 警报，再删除旧引用。
+pub const LEGACY_SEEN_MAIN: &str = "refs/aigit/upstream/seen";
+
+pub fn cleanup_legacy_seen_ref(m: &Machine) -> Result<()> {
+    let Some(seen) = m.run.rev(LEGACY_SEEN_MAIN)? else {
+        return Ok(());
+    };
+    if let Some(up) = m.run.rev(crate::up::UPSTREAM_MAIN)?
+        && seen != up
+        && !m.run.is_ancestor(&seen, &up)?
+        && let Some(local) = m.run.rev(aigit_plugin_kit::git::MAIN_REF)?
+        && crate::mainline::carries_from(&m.run, &local, &seen, &up)?
+    {
+        crate::mainline::alarm_rewound(&m.state, &seen, &up, &local)?;
+    }
+    delete_legacy_seen_ref(&m.run);
+    Ok(())
+}
+
+/// 删除升级遗留的 `refs/aigit/upstream/seen`（不要求存在）。
+pub fn delete_legacy_seen_ref(run: &crate::run::Runner) {
+    let _ = run.git(&["update-ref", "-d", LEGACY_SEEN_MAIN]);
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧版单独写 `upstream/daemon.pid` 文件的机器时删除）。
 /// 现行版本已把 PID 写在 `daemon.lock`（及 `state.db` 只读回退）里，启动守护时顺手删掉历史残留文件。
 pub fn cleanup_legacy_daemon_pid(upstream_dir: &Path) {

@@ -2,7 +2,6 @@
 
 use crate::Result;
 use crate::machine::{MACHINE_KEY, Machine};
-use crate::mainline::SEEN_MAIN;
 use crate::up::UPSTREAM_MAIN;
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
@@ -127,7 +126,7 @@ fn invalidate_for_identity_change(
     keep_mail_box: Option<&str>,
 ) -> Result<()> {
     m.state.invalidate_caches(clear_local_seq, keep_mail_box)?;
-    let _ = m.run.git(&["update-ref", "-d", SEEN_MAIN]);
+    crate::compat::delete_legacy_seen_ref(&m.run);
     let _ = m.run.git(&["update-ref", "-d", UPSTREAM_MAIN]);
 
     Ok(())

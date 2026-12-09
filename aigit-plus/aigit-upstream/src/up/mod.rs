@@ -36,16 +36,33 @@ pub(crate) fn is_mine(item: &Value, me: Option<&str>) -> bool {
 }
 
 /// 服务器的主干拉到 `UPSTREAM_MAIN`（和上次拉到的不一样时才拉）。
+///
+/// 本机只记一个引用 `UPSTREAM_MAIN`：先拉对象但不覆盖旧引用，若新服务器主干不包含旧引用
+/// 且本机主干仍带着被退掉的提交，先落盘 `rewound` 警报，再推进 `UPSTREAM_MAIN`。
 pub fn fetch_main(m: &Machine, link: &mut dyn Link) -> Result<Option<String>> {
-    let have = m.run.rev(UPSTREAM_MAIN)?;
-    if m.server_main.is_none() || have != m.server_main {
-        link.fetch(&[format!("+{MAIN_REF}:{UPSTREAM_MAIN}")])?;
+    crate::compat::cleanup_legacy_seen_ref(m)?;
+    let prev = m.run.rev(UPSTREAM_MAIN)?;
+    if m.server_main.is_none() || prev != m.server_main {
+        link.fetch(&[MAIN_REF.to_string()])?;
+        let server = match m.server_main.as_deref() {
+            Some(sha) if m.run.rev(sha)?.is_some() => sha.to_string(),
+            _ => match m.run.rev("FETCH_HEAD")? {
+                Some(sha) => sha,
+                None => return Ok(None),
+            },
+        };
+        if let Some(prev) = prev.as_deref()
+            && prev != server
+            && !m.run.is_ancestor(prev, &server)?
+            && let Some(local) = m.run.rev(MAIN_REF)?
+            && mainline::carries_from(&m.run, &local, prev, &server)?
+        {
+            mainline::alarm_rewound(&m.state, prev, &server, &local)?;
+        }
+        m.run.git_ok(&["update-ref", UPSTREAM_MAIN, &server])?;
+        return Ok(Some(server));
     }
-    let server = m.run.rev(UPSTREAM_MAIN)?;
-    if let Some(server) = &server {
-        mainline::note_server_main(&m.run, server, have.as_deref())?;
-    }
-    Ok(server)
+    Ok(prev)
 }
 
 /// 本机主干有服务器没有的提交（本机 `main` 分支上用 git 做的）：推上去并进服务器的主干。
@@ -87,21 +104,13 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     if m.run.is_ancestor(&local, &server)? {
         m.state.clear_alarm("rewound")?;
         m.state.clear_alarm("main_conflict")?;
+        m.state.clear_alarm("apart")?;
         return Ok(());
     }
-    // 服务器主干被 git 退回了，本机主干还带着退掉的提交：不送回去，等人处理。
-    if let Some(seen) = mainline::carries_dropped(&m.run, &local, &server)? {
-        let short = aigit_plugin_kit::short_id;
-        let text = format!(
-            "服务器主干从 {} 退回到了 {}，本机主干 {} 还带着退掉的提交：本机主干先不送也不跟。\
-             要跟服务器：运行 aigit upstream reset（一次把本机 main、主干和已见位置对齐到 {UPSTREAM_MAIN}）",
-            short(&seen),
-            short(&server),
-            short(&local)
-        );
-        return m.state.alarm("rewound", &text, aigit_plugin_kit::now());
+    // 已经记着服务器主干退回（且本机主干还未对齐到服务器主干）：不送回去，等人 reset。
+    if m.state.has_alarm("rewound")? {
+        return Ok(());
     }
-    m.state.clear_alarm("rewound")?;
     let id = m.machine_id()?.unwrap_or_else(|| "unknown".into());
     link.push(&[format!("+{local}:refs/aigit/upstream/in/{id}")])?;
     // 带着看到的服务器主干：中间被退回过，服务器不收（`advance` 的 `base`）。
@@ -111,25 +120,46 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         Ok(v) => {
             if let Some(new_main) = v["main"].as_str().map(String::from) {
                 m.server_main = Some(new_main.clone());
-                // `main_in` 成功后立刻落盘 `UPSTREAM_MAIN` 与 `SEEN_MAIN`，
+                // `main_in` 成功后立刻落盘 `UPSTREAM_MAIN`，
                 // 避免后续步骤失败未跑到 `follow_main`、期间服务器退回导致重推。
                 if m.run.rev(&new_main)?.is_some() {
                     m.run.git_ok(&["update-ref", UPSTREAM_MAIN, &new_main])?;
-                    mainline::note_server_main(&m.run, &new_main, None)?;
                 } else {
                     fetch_main(m, link)?;
                 }
             }
             m.state.clear_alarm("main_conflict")?;
+            m.state.clear_alarm("apart")?;
         }
         Err((code, msg)) if code == "rewound" => {
             m.state.alarm("rewound", &msg, aigit_plugin_kit::now())?;
         }
-        Err((code, msg)) => {
-            let paths = said["data"]["paths"].clone();
-            let text = format!("本机主干送不上去（{code}）：{msg} {paths}");
+        Err((code, msg)) if matches!(code.as_str(), "landing_outside" | "conflict") => {
+            let paths: Vec<&str> = said["data"]["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let text = if paths.is_empty() {
+                format!("本机主干送不上去（{code}）：{msg}")
+            } else {
+                format!("本机主干送不上去（{code}）：{msg}（{}）", paths.join("、"))
+            };
             m.state
                 .alarm("main_conflict", &text, aigit_plugin_kit::now())?;
+        }
+        Err((code, _))
+            if matches!(
+                code.as_str(),
+                "busy" | "main_moved" | "stale_session" | "aigit" | "offline"
+            ) =>
+        {
+            // 一时的错误：留待下一轮重试，不记分叉警报。
+        }
+        Err(_) => {
+            crate::machine::checked(said)?;
         }
     }
     Ok(())

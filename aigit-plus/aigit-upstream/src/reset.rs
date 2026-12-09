@@ -1,19 +1,16 @@
-//! `aigit upstream reset`：一次把本机 `main` 分支、本机主干（`refs/aigit/main`）和
-//! 已见服务器主干（`refs/aigit/upstream/seen`）对齐到上次拉回的服务器主干
-//! （`refs/aigit/upstream/main`），并清掉 `rewound`/`apart`/`main_conflict` 警报。
+//! `aigit upstream reset`：一次把本机 `main` 分支和本机主干（`refs/aigit/main`）对齐到
+//! 上次拉回的服务器主干（`refs/aigit/upstream/main`），并清掉分叉警报（`rewound`/`main_conflict`
+//! 及过渡残留的 `apart`）。
 //!
 //! 用于服务器主干被 git 退回（`rewound`）或本机主干分叉/带违规落地提交后，
-//! 代替手工分步运行 `git reset` 与额外 `aigit` 命令，且原子更新 `SEEN_MAIN` 避免
-//! reset 到下次同步之间服务器再次退回时漏检。
+//! 代替手工分步运行 `git reset` 与额外 `aigit` 命令。
 
 use crate::Result;
 use crate::local::State;
-use crate::mainline::SEEN_MAIN;
 use crate::run::Runner;
 use crate::up::UPSTREAM_MAIN;
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
-use std::path::PathBuf;
 
 /// 把本机主干退回到上次拉回的服务器主干（`refs/aigit/upstream/main`）。
 pub fn reset(git: &Git) -> Result<Value> {
@@ -29,13 +26,14 @@ pub fn reset(git: &Git) -> Result<Value> {
     let previous = run.rev(MAIN_REF)?;
     let branch = git
         .config("aigit.main")?
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "main".to_string());
     let branch_ref = format!("refs/heads/{branch}");
 
-    // 先处理检出 main 分支的工作树：若有未提交且冲突的修改，git reset --keep 会直接拒绝，
-    // 不动 refs/aigit/main 和 SEEN_MAIN。
-    if let Some(wt) = worktree_on_branch(&run, &branch_ref)? {
+    // 先处理检出 main 分支的非裸、非 prunable 工作树：若有未提交且冲突的修改，
+    // git reset --keep 会直接拒绝，不动 refs/aigit/main。
+    if let Some(wt) = git.worktree_on_branch(&branch_ref)? {
         let out = run.at(&wt).git(&["reset", "--keep", &target])?;
         if out.code != 0 {
             return crate::err(
@@ -52,10 +50,11 @@ pub fn reset(git: &Git) -> Result<Value> {
         run.git_ok(&["update-ref", &branch_ref, &target])?;
     }
 
+    // 注：内核尚无将主干设为非快进提交的接口，保留原有 update-ref + op:main 路径（见审查报告）。
     run.git_ok(&["update-ref", MAIN_REF, &target])?;
     let said = run.request(&json!({"op": "main"}));
     crate::machine::checked(said)?;
-    run.git_ok(&["update-ref", SEEN_MAIN, &target])?;
+    crate::compat::delete_legacy_seen_ref(&run);
 
     let state = State::open(&git.data_dir)?;
     for kind in crate::alarms::divergence_kinds() {
@@ -73,29 +72,5 @@ pub fn reset(git: &Git) -> Result<Value> {
 pub fn render(v: &Value) -> String {
     let main = v["main"].as_str().map_or("-", aigit_plugin_kit::short_id);
     let branch = v["branch"].as_str().unwrap_or("main");
-    format!("本机分支 {branch}、主干与已见位置已对齐到服务器主干 {main}")
-}
-
-/// 找出当前检出 `branch_ref`（如 `refs/heads/main`）的工作树路径。
-fn worktree_on_branch(run: &Runner, branch_ref: &str) -> Result<Option<PathBuf>> {
-    let out = run.git(&["worktree", "list", "--porcelain"])?;
-    if out.code != 0 {
-        return Ok(None);
-    }
-    let text = out.text();
-    let mut cur_path: Option<PathBuf> = None;
-    for line in text.lines() {
-        if let Some(path) = line.strip_prefix("worktree ") {
-            cur_path = Some(PathBuf::from(path));
-        } else if let Some(branch) = line.strip_prefix("branch ") {
-            if branch == branch_ref
-                && let Some(path) = cur_path.take()
-            {
-                return Ok(Some(path));
-            }
-        } else if line.trim().is_empty() {
-            cur_path = None;
-        }
-    }
-    Ok(None)
+    format!("本机分支 {branch} 与主干已对齐到服务器主干 {main}")
 }

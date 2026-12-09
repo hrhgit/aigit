@@ -463,7 +463,7 @@ fn unseen_pushed_commit_rewound_on_server_is_not_pushed_back() {
     assert_eq!(
         sim.machine(0)
             .run
-            .rev(aigit_upstream::mainline::SEEN_MAIN)
+            .rev(aigit_upstream::up::UPSTREAM_MAIN)
             .unwrap()
             .as_deref(),
         Some(s0.as_str()),

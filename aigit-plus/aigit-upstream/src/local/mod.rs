@@ -148,6 +148,16 @@ impl State {
             > 0)
     }
 
+    pub fn has_alarm(&self, kind: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row("SELECT 1 FROM alarms WHERE kind=?1", [kind], |r| {
+                r.get::<_, i64>(0)
+            })
+            .optional()?
+            .is_some())
+    }
+
     /// 按警报清单删掉所有本机一次性警报，返回实际清除的 `kind` 列表。
     pub fn dismiss_one_shot_all(&self) -> Result<Vec<String>> {
         let tx = self.write_tx()?;

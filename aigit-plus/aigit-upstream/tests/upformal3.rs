@@ -150,7 +150,6 @@ fn rewound_revert_stays_settling_and_lands_after_upstream_reset() {
         ],
     );
     w.git(&a.repo, &["update-ref", MAIN, &r1]);
-    w.git(&a.repo, &["update-ref", "refs/aigit/upstream/seen", &r1]);
     w.ok(&a.repo, &["status"]);
     let e1 = w.local_entries(&a)[0].clone();
     assert_eq!(e1["state"], "waiting");

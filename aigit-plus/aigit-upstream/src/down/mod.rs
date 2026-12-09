@@ -26,12 +26,15 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
         return Ok(false);
     }
     if !m.run.is_ancestor(&local, &server)? {
-        let text = format!(
-            "本机主干 {} 和服务器的主干 {} 分开了，本机主干先不动",
-            aigit_plugin_kit::short_id(&local),
-            aigit_plugin_kit::short_id(&server)
-        );
-        m.state.alarm("apart", &text, aigit_plugin_kit::now())?;
+        if !m.state.has_alarm("rewound")? && !m.state.has_alarm("main_conflict")? {
+            let text = format!(
+                "本机主干 {} 和服务器的主干 {} 分开了，本机主干先不动",
+                aigit_plugin_kit::short_id(&local),
+                aigit_plugin_kit::short_id(&server)
+            );
+            m.state
+                .alarm("main_conflict", &text, aigit_plugin_kit::now())?;
+        }
         return Ok(false);
     }
     // 内核的 `advance`：带着读到的本机主干（这中间被退回过就不移），`landings: true` 把

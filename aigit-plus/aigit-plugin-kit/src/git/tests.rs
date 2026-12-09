@@ -391,3 +391,28 @@ fn diff_names_lists_changed_files_without_renames_or_quoting() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn parse_worktrees_porcelain_z_skips_bare_and_prunable_and_keeps_special_paths() {
+    use super::{WorktreeInfo, parse_worktrees_porcelain_z};
+    let raw = concat!(
+        "worktree /srv/bare.git\0bare\0\0",
+        "worktree /work/gone wt\0HEAD 1111\0branch refs/heads/main\0prunable gitdir file points to non-existent location\0\0",
+        "worktree /work/dir \"quoted\" space\0HEAD 2222\0branch refs/heads/main\0\0",
+        "worktree /work/detached\0HEAD 3333\0detached\0\0",
+    );
+    let list = parse_worktrees_porcelain_z(raw.as_bytes());
+    assert_eq!(
+        list,
+        vec![
+            WorktreeInfo {
+                path: PathBuf::from("/work/dir \"quoted\" space"),
+                branch: Some("refs/heads/main".to_string()),
+            },
+            WorktreeInfo {
+                path: PathBuf::from("/work/detached"),
+                branch: None,
+            },
+        ]
+    );
+}
