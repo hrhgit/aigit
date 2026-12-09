@@ -99,7 +99,8 @@ fn server_install_registers_only_status_and_keeps_local_landing_working() {
     // 服务器上的工作目录仍能正常落地，且 aigit status 能查到 upstream 插件。
     std::fs::write(srv_wt.join("srv.txt"), "hello\n").unwrap();
     w.ok(&srv_wt, &["publish"]);
-    w.ok(&srv_wt, &["land"]);
+    w.ok(&srv_wt, &["land", "--no-wait"]);
+    w.server_queue_run();
     assert_eq!(
         w.git(&w.server, &["show", &format!("{}:srv.txt", common::MAIN)]),
         "hello"
@@ -229,13 +230,16 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
         "机器重新同步后 machine_offline 应自动清除：{kinds_back:?}"
     );
 
-    // 3. duplicate_machine：另一台机器拷贝了 alpha 的 .git/aigit/state.db 来连服务器 -> 服务器报警且可 dismiss。
+    // 3. duplicate_machine：另一台机器复用了 alpha 的机器号来连服务器 -> 服务器报警且可 dismiss。
     let b = w.machine("beta");
-    std::fs::copy(
-        a.repo.join(".git/aigit/state.db"),
-        b.repo.join(".git/aigit/state.db"),
-    )
-    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(b.repo.join(".git/aigit/state.db")).unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('machine', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![&alpha_id],
+        )
+        .unwrap();
+    }
     let dup_run = w.aigit(&b.repo, &["upstream", "--json"]);
     assert_ne!(dup_run.code, 0, "重复机器号应被拒绝：{}", dup_run.out);
     let dup_kind = format!("duplicate_machine:{alpha_id}");
@@ -256,7 +260,8 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
     // 4. apart：alpha 的 main 分支和服务器主干冲突 -> 服务器报警 apart:<alpha_id>，不可 dismiss；reset + 同步后自动清除。
     std::fs::write(srv_wt.join("f1.txt"), "server-conflict\n").unwrap();
     w.ok(&srv_wt, &["publish"]);
-    w.ok(&srv_wt, &["land"]);
+    w.ok(&srv_wt, &["land", "--no-wait"]);
+    w.server_queue_run();
 
     std::fs::write(a.repo.join("f1.txt"), "alpha-conflict\n").unwrap();
     w.git(&a.repo, &["add", "f1.txt"]);
