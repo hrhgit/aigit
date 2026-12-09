@@ -2,6 +2,7 @@
 mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Reply, TurnEnd, TurnOutcome};
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::TempDirGuard;
 use serde_json::{Value, json};
 use std::fs;
@@ -96,13 +97,13 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
         "background_tasks": []
     });
     let cont = Reply::Continue {
-        reason: "请先运行 git merge aigit/main 解掉冲突".into(),
+        reason: MERGE_MAIN.into(),
     };
     let out = run_claude_cli(&log_path, "Stop", &stop_payload, Some(&cont));
     assert!(out.status.success() && out.stderr.is_empty());
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-        json!({"decision": "block", "reason": "请先运行 git merge aigit/main 解掉冲突"})
+        json!({"decision": "block", "reason": MERGE_MAIN})
     );
 
     let out = run_claude_cli(

@@ -1,10 +1,12 @@
-//! What the agent is told. Only git and code: no aigit commands to run, and
-//! none of the words "改动", "版本", "队列". A todo starts by saying
+//! What the agent is told. Plain code and conflict guidance (using the shared
+//! `aigit merge` / `aigit sync` instruction for main conflicts), with none of
+//! the internal words "改动", "版本", "队列". A todo starts by saying
 //! it is aigit speaking and holds only facts and requests from these
 //! templates; anything quoted from elsewhere goes into a note marked as
 //! quoted material.
 
 use super::note::Note;
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use std::collections::BTreeMap;
 
 /// The most files named in one sentence.
@@ -25,7 +27,7 @@ pub fn files(paths: &[String]) -> String {
     shown.join("、")
 }
 
-const MERGE: &str = "请先提交手上的修改，再运行 `git merge aigit/main` 把冲突解掉。";
+const MERGE: &str = MERGE_MAIN;
 
 pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次，提交会自动进主干（`aigit/main`）。";
 

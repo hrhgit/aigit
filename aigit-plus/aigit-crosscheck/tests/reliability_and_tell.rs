@@ -2,6 +2,7 @@
 //! 与 #29（按文件与 todo 分键、话术不泄露内部术语、旧单键过渡清理）集成测试。
 
 mod common;
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::{CROSSCHECK, Lab, next_second};
 use serde_json::Value;
 use std::fs;
@@ -138,8 +139,8 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
         "src/b.rs todo 不应混入 src/a.rs：{todo_b}"
     );
     assert!(
-        todo_b.contains("git merge aigit/main"),
-        "已落地 todo 应给出可执行的 git merge 指令：{todo_b}"
+        todo_b.contains(MERGE_MAIN),
+        "已落地 todo 应给出统一的 aigit merge / sync 指令：{todo_b}"
     );
 
     // 两条面向 agent 的话都不应出现内部术语或内部改动号。

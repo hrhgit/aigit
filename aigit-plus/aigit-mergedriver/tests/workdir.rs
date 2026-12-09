@@ -1,4 +1,4 @@
-//! 工作目录这一边：agent 自己跑 `git merge aigit/main`、`aigit sync` 把主干并进来，
+//! 工作目录这一边：agent 自己跑 `aigit merge`、`aigit sync`（或 `git merge aigit/main`）把主干并进来，
 //! 用的是同一个驱动（配置在 git 的公共目录里，各个工作目录共用）。
 
 mod common;

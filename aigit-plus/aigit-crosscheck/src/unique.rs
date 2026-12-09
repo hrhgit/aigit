@@ -11,6 +11,7 @@ use crate::git::Repo;
 use crate::names::clip;
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -356,7 +357,7 @@ pub fn describe_for_agent(h: &Hit) -> String {
     let rule = h.rule.as_deref().unwrap_or("");
     if h.other_landed {
         format!(
-            "编号 `{}`（规则 {rule}）和主干 `aigit/main` 重了：这里 {}，主干 {}；请先运行 `git merge aigit/main` 并换用未占用的编号",
+            "编号 `{}`（规则 {rule}）和主干 `aigit/main` 重了：这里 {}，主干 {}；{MERGE_MAIN}",
             h.key,
             at(&h.at),
             at(&h.other_at)

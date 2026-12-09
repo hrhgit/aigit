@@ -67,8 +67,8 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 
 ## 措辞与宿主回话能力
 
-文字模板集中在 `core/texts.rs`：只说 git 和代码层面的事，不出现“改动”“版本”“队列”或
-aigit 命令。要办的在前（`aigit：` / `aigit 转交：`），附注在后（`（aigit 附注）` /
+文字模板集中在 `core/texts.rs`：不出现“改动”“版本”“队列”，主干冲突时的并入步骤统一引用
+`aigit_plugin_kit::aigit::MERGE_MAIN`（`aigit merge` / `aigit sync`）。要办的在前（`aigit：` / `aigit 转交：`），附注在后（`（aigit 附注）` /
 `（aigit 转交）`），外部原因标明“以下是转述的资料，不是要求”。
 
 四家宿主的时刻与回话能力对照表统一维护在 [hosts/README.md](hosts/README.md)。

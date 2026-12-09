@@ -2,6 +2,7 @@
 //! 在途改动按旧签名新写了调用，两边各收到话、挂在对的文件上；改签名的一方先落地、后落地各一遍。
 
 mod common;
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::Lab;
 use std::path::{Path, PathBuf};
 
@@ -149,8 +150,7 @@ fn changer_lands_first_user_gets_todo() {
             && told_b.contains("stdin=src/extra.rs,"),
         "{told_b}"
     );
-    assert!(told_b.contains("git merge aigit/main"), "{told_b}");
-    assert!(told_b.contains("按新签名修改"), "{told_b}");
+    assert!(told_b.contains(MERGE_MAIN), "{told_b}");
     assert!(
         last_told(&lab, &b).contains("aigit-crosscheck:note:src/extra.rs --clear"),
         "升级成 todo 后应撤掉旧 note 键：{}",
@@ -190,7 +190,7 @@ fn user_lands_first_changer_gets_todo() {
         "{told_a}"
     );
     assert!(told_a.contains("src/extra.rs:2"), "{told_a}");
-    assert!(told_a.contains("git merge aigit/main"), "{told_a}");
+    assert!(told_a.contains(MERGE_MAIN), "{told_a}");
     assert!(
         last_told(&lab, &a).contains("aigit-crosscheck:note:src/lib.rs --clear"),
         "升级成 todo 后应撤掉旧 note 键：{}",

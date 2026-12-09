@@ -12,6 +12,10 @@ pub use crate::tell::{
     TellTarget, send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,
 };
 
+/// 和主干冲突时给正在干活的 agent 的统一做法（aigit-agent、aigit-crosscheck 共用）。
+pub const MERGE_MAIN: &str =
+    "运行 aigit merge 把主干并进来，在文件里解完冲突标记后运行 aigit sync。";
+
 /// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 5 项清单）。
 /// 脱离当前调用活在后台的程序（守护进程、worker、远端 `serve` 管道）启动前统一清掉这 5 个。
 pub const HOOK_ENV_VARS: [&str; 5] = [

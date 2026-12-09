@@ -3,6 +3,7 @@
 
 mod common;
 
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::{Scene, alarm_kinds, tell, undelivered, wait_for};
 use serde_json::json;
 use std::io::{Read, Write};
@@ -172,7 +173,7 @@ fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
         said.starts_with("aigit：主干有新内容，和你改的 `f.txt` 冲突"),
         "{said}"
     );
-    assert!(said.contains("git merge aigit/main"), "{said}");
+    assert!(said.contains(MERGE_MAIN), "{said}");
     no_kernel_words(&said);
     assert_eq!(scene.queue().len(), entries, "not asked to land");
     assert!(alarm_kinds(&scene, "b").is_empty());
@@ -395,4 +396,77 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
             .success()
     );
     assert!(scene.agent_status("a")["idle"].is_null());
+}
+
+/// 核实 `aigit merge` 在有未提交修改时可用（插件零散第二轮第二节前置验证）：
+/// 1. 目录里有未提交的冲突修改和其他未提交文件；
+/// 2. 主干改了同几行；
+/// 3. `aigit merge` 留下冲突标记，其余未提交修改都还在；
+/// 4. 解完冲突后 `aigit sync` 收尾，`aigit status` 不再报 `merging`。
+#[test]
+fn aigit_merge_preserves_uncommitted_changes_and_sync_clears_merging() {
+    let scene = Scene::new("aigit-merge-uncommitted", &["a", "b"]);
+    let a = scene.dir("a");
+    let b = scene.dir("b");
+
+    // 1. b 目录里有未提交的修改：冲突文件 f.txt、未冲突的已跟踪文件 other.txt、未跟踪文件 note.txt。
+    scene.write("a", "f.txt", "one\ntwo-from-main\nthree\n");
+    scene.write("b", "f.txt", "one\ntwo-uncommitted\nthree\n");
+    scene.write("b", "other.txt", "keep-this-uncommitted\n");
+    scene.write("b", "note.txt", "keep-this-untracked\n");
+
+    // 2. a 落地，主干改了 f.txt 同一行。
+    scene.aigit(&a, &["publish"]);
+    let land = scene.aigit(&a, &["land"]);
+    assert_eq!(land["entry"]["state"], "landed", "{land}");
+
+    // 3. b 直接运行 `aigit merge`（不先 git commit）：留下冲突标记，其余未提交修改都还在。
+    let merged = scene.aigit(&b, &["merge"]);
+    assert_eq!(merged["ok"], true, "{merged}");
+    let conflict_body = std::fs::read_to_string(b.join("f.txt")).unwrap();
+    assert!(
+        conflict_body.contains("<<<<<<<")
+            && conflict_body.contains("two-uncommitted")
+            && conflict_body.contains("two-from-main")
+            && conflict_body.contains(">>>>>>>"),
+        "aigit merge 应留下冲突标记：{conflict_body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("other.txt")).unwrap(),
+        "keep-this-uncommitted\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("note.txt")).unwrap(),
+        "keep-this-untracked\n"
+    );
+    let st_merging = scene.status("b");
+    assert!(
+        !st_merging["merging"].is_null(),
+        "冲突未解时应报 merging：{st_merging}"
+    );
+    assert_eq!(st_merging["unresolved"], json!(["f.txt"]), "{st_merging}");
+
+    // 4. 解完冲突后运行 `aigit sync` 收尾，`aigit status` 不再报 `merging`，其余未提交修改仍完好。
+    scene.write("b", "f.txt", "one\ntwo-resolved\nthree\n");
+    let synced = scene.aigit(&b, &["sync"]);
+    assert_eq!(synced["ok"], true, "{synced}");
+    let st_done = scene.status("b");
+    assert!(
+        st_done["merging"].is_null(),
+        "sync 收尾后不再报 merging：{st_done}"
+    );
+    assert_eq!(st_done["unresolved"], json!([]), "{st_done}");
+    assert_eq!(st_done["behind"], false, "{st_done}");
+    assert_eq!(
+        std::fs::read_to_string(b.join("f.txt")).unwrap(),
+        "one\ntwo-resolved\nthree\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("other.txt")).unwrap(),
+        "keep-this-uncommitted\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("note.txt")).unwrap(),
+        "keep-this-untracked\n"
+    );
 }

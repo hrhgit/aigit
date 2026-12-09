@@ -1,6 +1,7 @@
 //! 唯一编号：按文件名、按行；命中、不命中；先加的一方落地前、落地后。
 
 mod common;
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use common::Lab;
 
 fn migrations_rule(lab: &Lab) {
@@ -85,6 +86,12 @@ fn same_migration_number_told_to_later_one() {
     assert_eq!(hits[0]["active"], true);
     assert_eq!(hits[0]["other"], ca.as_str());
     assert_eq!(hits[0]["other_landed"], true);
+    assert!(
+        st["held"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains(MERGE_MAIN)),
+        "唯一编号已落地提示应使用统一并主干话术：{st}"
+    );
 }
 
 #[test]

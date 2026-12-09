@@ -20,6 +20,7 @@ use crate::resolve::{DefInfo, PackageMap, RefInfo, ref_matches_def};
 use crate::short_id;
 use crate::state::{Hit, Place};
 use aigit_graph::{Graph, Lang, RefKind, SignatureChange};
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// 语言的大类：复用 `aigit_graph::Lang::family`（TS 和 TSX 归为一类）。
@@ -280,13 +281,13 @@ pub fn describe_for_agent(h: &Hit) -> String {
     let new = h.new_signature.as_deref().unwrap_or("");
     if h.deletes {
         return format!(
-            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，主干 `aigit/main` 新写的代码还按旧签名在用：{}:{}；请先保留旧签名，或运行 `git merge aigit/main` 把那处调用一起改掉",
+            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，主干 `aigit/main` 新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
             h.key, h.at.file, h.other_at.file, h.other_at.line
         );
     }
     if h.other_landed {
         format!(
-            "主干 `aigit/main` 已经把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}，请先运行 `git merge aigit/main` 并按新签名修改",
+            "主干 `aigit/main` 已经把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
             h.key, h.other_at.file, h.at.file, h.at.line
         )
     } else {

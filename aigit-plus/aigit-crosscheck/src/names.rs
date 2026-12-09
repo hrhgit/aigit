@@ -11,6 +11,7 @@ use crate::resolve::{DefInfo, LangKey, PackageMap, RefInfo, lang_key, ref_matche
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
 use aigit_graph::{DefKind, Graph, RefForm, RefKind};
+use aigit_plugin_kit::aigit::MERGE_MAIN;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -412,13 +413,13 @@ pub fn describe(h: &Hit) -> String {
 pub fn describe_for_agent(h: &Hit) -> String {
     if h.deletes {
         return format!(
-            "这里把 `{}` 整个删掉了（在 {}），但主干 `aigit/main` 新写的代码还在用：{}:{}；请先运行 `git merge aigit/main`，把那处调用一起改掉（或先保留旧符号）",
+            "这里把 `{}` 整个删掉了（在 {}），但主干 `aigit/main` 新写的代码还在用：{}:{}；{MERGE_MAIN}",
             h.key, h.at.file, h.other_at.file, h.other_at.line
         );
     }
     if h.other_landed {
         format!(
-            "主干 `aigit/main` 已经把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}；请先运行 `git merge aigit/main` 并按最新代码修改",
+            "主干 `aigit/main` 已经把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}；{MERGE_MAIN}",
             h.key, h.other_at.file, h.at.file, h.at.line
         )
     } else {
