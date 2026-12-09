@@ -526,7 +526,8 @@ fn merge_rules_matches_between_library_and_program() {
     assert_ne!(lib_rules3, lib_rules2);
     assert_eq!(lib_rules3, program.merge_rules(true).unwrap());
 
-    // Implicit valueless key falls back to git and still matches identically.
+    // A key with no value is read in process too (as `None`, the way
+    // `git config --null` prints it), and matches git's reading.
     let cur = fs::read_to_string(&cfg).unwrap();
     fs::write(&cfg, format!("{cur}\n[merge]\n\trenormalize\n")).unwrap();
     lib.rest();

@@ -215,3 +215,25 @@ pub fn conflict_partners(lab: &Lab, change: &str) -> BTreeSet<String> {
         })
         .collect()
 }
+
+/// How many `git merge-tree` one aigit command started (`GIT_TRACE2_EVENT`).
+pub fn merge_trees_started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> usize {
+    let trace = lab.root.join(name);
+    std::fs::create_dir_all(&trace).unwrap();
+    let env = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let r = lab.run(dir, args, &env, None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    std::fs::read_dir(&trace)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+        .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|ev| {
+                ev["event"] == "start"
+                    && ev["argv"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("merge-tree")))
+            })
+        })
+        .count()
+}

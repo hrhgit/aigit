@@ -84,8 +84,8 @@ impl<'a> Context<'a> {
                 Err(_) => store.git.diff_lossy(base_tree, self.main_tree).ok(),
             };
             let main_tree = self.main_tree.to_string();
-            let in_main = |dirs: &[&str]| store.git.dirs_present_inside(&main_tree, dirs);
-            let in_base = |dirs: &[&str]| store.git.dirs_present_inside(base_tree, dirs);
+            let in_main = |dirs: &[&str]| store.git.dirs_present(&main_tree, dirs);
+            let in_base = |dirs: &[&str]| store.git.dirs_present(base_tree, dirs);
             let (in_main, in_base): (DirsIn<'_>, DirsIn<'_>) = (&in_main, &in_base);
             let made = entries.map(|e| MainDiff::new(&e, in_main, in_base));
             self.main_diffs.insert(base_tree.to_string(), made);

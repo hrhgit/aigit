@@ -432,12 +432,22 @@ mod imp {
         }
         std::env::var("COMPUTERNAME").ok()
     }
+    /// As Git for Windows finds it (`compat/mingw.c`): `HOME`, else
+    /// `HOMEDRIVE` + `HOMEPATH` if that directory exists, else `USERPROFILE`.
     pub fn home_dir() -> Option<PathBuf> {
-        ["HOME", "USERPROFILE"]
-            .iter()
-            .filter_map(std::env::var_os)
-            .find(|v| !v.is_empty())
-            .map(PathBuf::from)
+        let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        if let Some(home) = set("HOME") {
+            return Some(PathBuf::from(home));
+        }
+        if let (Some(drive), Some(path)) = (set("HOMEDRIVE"), set("HOMEPATH")) {
+            let mut joined = drive;
+            joined.push(path);
+            let dir = PathBuf::from(joined);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+        set("USERPROFILE").map(PathBuf::from)
     }
 }
 

@@ -51,9 +51,9 @@
 
 2026-12-08 实测（Linux WSL2，debug 版 `/home/user/wt/kfixcf/target/debug/aigit`，`AIGIT_NO_RUNNER=1`，脚本见工作区外 `bench_hotspot.py`；“之前”为 `dcfcaa89` 后基线，“之后”含本轮全部修复）：
 
-- **热点文件与全量刷新（#11、#26）**：按 `base_tree` 分组缓存 `diff(base_tree, main_tree)`，与主干改动无路径/目录/重命名交集的改动直接跳过 `onto_main`；同基线热点文本文件经进程内 `gix` 记忆化读取 blob 与保守行区间（`conflict::text::TextScreen`），对互不相邻行改动（含主干同时修改该热点文件）零 `git merge-tree` 证明无冲突，并把单次刷新产生的新 `merges` 缓存批量并入同一次写事务。
-- **查询、写锁与携带检查（#20、#21、#24、#25、#27）**：`conflict::latest_open` 改为 `change_id=c.id` 点查；`apply_computed` 单 scope 走 `a=?1 OR b=?1`、跳过未变行的 `UPDATE` 并合入已关闭清理；合并 `Store::diffs` 与 `Git::diffs` 为单层 `Arc` 缓存；`publish::events` 按 `change.is_some()` 拆分以命中 `events_change` 索引；`overdue::alarms`/`raise` 改为单条 $O(Q)$ 查询并加只读预检；`dropped::quick_noop` 接入行区间筛查，消除携带目录修改被丢文件不相邻行时的重复 `merge-tree`。
-- **关于大平铺目录写树（#28）**：按 `write-tree.md` 的既有权衡保持不变（3,000 平铺文件下 `git add` 本身会清空根 cache-tree，发布版 2 万文件写树仅 3 ms，且新建树需保留 `has_object` 校验以维持与 `git write-tree` 的缺对象一致性）。
+- **热点文件与全量刷新（#11、#26）**：按 `base_tree` 分组缓存 `diff(base_tree, main_tree)`，与主干改动无路径/目录/重命名交集的改动直接跳过 `onto_main`；同基线热点文本文件经进程内 `gix` 记忆化读取 blob 与保守行区间（`conflict::text::TextScreen`），对互不相邻行改动（含主干同时修改该热点文件）零 `git merge-tree` 证明无冲突，并把单次刷新产生的新 `merges` 缓存批量并入同一次写事务。**行区间筛查（#11，及下面 #27 的同类判定）后来查出漏报（git 的 diff 会滑动、两两干净的三方会冲突、合并驱动不对称），已在 kfixcf2 去掉，改为批量、并排交给 `git merge-tree`；下表 #11 两行是当时的数字，现行做法和实测见 `../merge-check.md`。**
+- **查询、写锁与携带检查（#20、#21、#24、#25、#27）**：`conflict::latest_open` 改为 `change_id=c.id` 点查；`apply_computed` 单 scope 走 `a=?1 OR b=?1`、跳过未变行的 `UPDATE` 并合入已关闭清理；合并 `Store::diffs` 与 `Git::diffs` 为单层 `Arc` 缓存；`publish::events` 按 `change.is_some()` 拆分以命中 `events_change` 索引；`overdue::alarms`/`raise` 改为单条 $O(Q)$ 查询并加只读预检；`dropped::quick_noop` 接入行区间筛查，消除携带目录修改被丢文件不相邻行时的重复 `merge-tree`（这一筛查已去掉，`quick_noop` 只按树条目判定，见 `../merge-check.md`）。
+- **关于大平铺目录写树（#28）**：按 `write-tree.md` 的既有权衡保持不变（3,000 平铺文件下 `git add` 本身会清空根 cache-tree，发布版 2 万文件写树仅 3 ms（这是嵌套目录、cache-tree 未失效时的数；平铺 3,000 / 10,000 个文件的目录在发布版实测 16.3 / 47.5 ms，仍比 `git write-tree` 快 2.2–3.6 倍），且新建树需保留 `has_object` 校验以维持与 `git write-tree` 的缺对象一致性）。
 
 | 场景（debug 版，同机同脚本） | 之前（总耗时 / `refresh.lock` 持锁 / `merge-tree` 次数） | 之后（总耗时 / `refresh.lock` 持锁 / `merge-tree` 次数） |
 |---|---|---|

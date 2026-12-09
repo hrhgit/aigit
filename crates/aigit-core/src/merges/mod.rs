@@ -177,9 +177,6 @@ impl Store {
         Ok(Some((Merge { tree, conflicts }, time)))
     }
 
-    /// Many merges at once, for a conflict refresh: what is remembered is
-    /// used, the rest is asked of git together (`Git::merge_many`) and kept
-    /// in `batch` for its write.
     /// Writes a share of merges just worked out (`merge_batched`). It is
     /// only a head start for others: on failure they stay pending and are
     /// written with the rest.
@@ -203,24 +200,15 @@ impl Store {
         let _ = self.write(|db| batch.flush(db));
     }
 
-    pub(crate) fn merge_batched(
+    /// What of `asks` is known without git: trivial merges, ones this
+    /// refresh already has, and remembered ones (when the rules are clear).
+    /// The rest are `missing`, each different merge once.
+    fn look_up(
         &self,
+        policy: &MergePolicy,
         asks: &[MergeAsk],
         batch: &mut MergeBatch,
-    ) -> Vec<Result<Merge>> {
-        let policy = match self.same_rules(true) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                return asks
-                    .iter()
-                    .map(|_| crate::error::err("git", "读不出合并规则"))
-                    .collect();
-            }
-            Err(e) => {
-                let copy = |_| Err(crate::error::Error::new(e.code, e.message.clone()));
-                return asks.iter().map(copy).collect();
-            }
-        };
+    ) -> (Vec<Option<Result<Merge>>>, Vec<usize>) {
         let mut out: Vec<Option<Result<Merge>>> = asks.iter().map(|_| None).collect();
         let mut missing: Vec<usize> = vec![];
         for (i, ask) in asks.iter().enumerate() {
@@ -255,6 +243,31 @@ impl Store {
                 missing.push(i);
             }
         }
+        (out, missing)
+    }
+
+    /// Many merges at once, for a conflict refresh: what is remembered is
+    /// used, the rest is asked of git together (`Git::merge_many`) and kept
+    /// in `batch` for its write.
+    pub(crate) fn merge_batched(
+        &self,
+        asks: &[MergeAsk],
+        batch: &mut MergeBatch,
+    ) -> Vec<Result<Merge>> {
+        let policy = match self.same_rules(true) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return asks
+                    .iter()
+                    .map(|_| crate::error::err("git", "读不出合并规则"))
+                    .collect();
+            }
+            Err(e) => {
+                let copy = |_| Err(crate::error::Error::new(e.code, e.message.clone()));
+                return asks.iter().map(copy).collect();
+            }
+        };
+        let (mut out, missing) = self.look_up(&policy, asks, batch);
         let wanted: Vec<MergeAsk> = missing.iter().map(|&i| asks[i].clone()).collect();
         // A share at a time, each written as soon as it is known: whoever
         // stops waiting for this refresh (`refresh.lock`) finds it.

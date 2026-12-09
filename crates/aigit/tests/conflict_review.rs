@@ -5,7 +5,10 @@ mod common;
 mod merging;
 
 use common::Lab;
-use merging::{blob, commit_index_info, conflict_partners, git_merge, make_commit, publish_raw};
+use merging::{
+    blob, commit_index_info, conflict_partners, git_merge, make_commit, merge_trees_started,
+    publish_raw,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -493,4 +496,51 @@ fn s9_split_directory_rename_is_a_conflict_on_the_directory() {
         "{:?}",
         conflicts_of(&lab, C2)
     );
+}
+
+// M4：主干在别处删掉或加上一个文件、目录还在时不可能有目录改名；各自在共享顶层目录下
+// 加文件的改动和主干、彼此都不用合（两种模式；无库时由一个 git ls-tree 问目录在不在）。
+#[test]
+fn m4_main_deleting_elsewhere_in_a_shared_top_directory_needs_no_merges() {
+    for main_deletes in [true, false] {
+        let mut files: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("crates/pkg{i}/src/lib.rs"), format!("// {i}\n")))
+            .collect();
+        files.push(("crates/other/src/old.rs".into(), "old\n".into()));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_str()))
+            .collect();
+        let (lab, repo, m0) = seeded("review-m4", &refs);
+        let m1 = if main_deletes {
+            make_commit(&lab, &repo, &m0, C3, &[("crates/other/src/old.rs", None)])
+        } else {
+            make_commit(
+                &lab,
+                &repo,
+                &m0,
+                C3,
+                &[("crates/other/src/added.rs", Some("a\n"))],
+            )
+        };
+        move_main(&lab, &m1);
+        for i in 0..12 {
+            let id = format!("{:032x}", i + 0x100);
+            let path = format!("crates/pkg{i}/src/new.rs");
+            let v = make_commit(&lab, &repo, &m0, &id, &[(path.as_str(), Some("new\n"))]);
+            publish_raw(&lab, &id, &v);
+        }
+        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+        db.execute("DELETE FROM merges", []).unwrap();
+        db.execute("INSERT INTO stale(change_id) VALUES('')", [])
+            .unwrap();
+        drop(db);
+        let mt = merge_trees_started(&lab, &repo, "t-m4", &["ls"]);
+        assert_eq!(mt, 0, "main deletes: {main_deletes}");
+        let n: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }

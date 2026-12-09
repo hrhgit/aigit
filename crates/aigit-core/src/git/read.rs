@@ -2,7 +2,7 @@
 use super::exec::{names, unreadable_name};
 use super::{CommitInfo, DiffEntry, DiffKind, Git, Logged, is_id, shared};
 use crate::error::{Result, err};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 impl Git {
@@ -150,13 +150,46 @@ impl Git {
         self.inside(|lib| lib.tree_entries(tree, paths))
     }
 
-    /// Which of `dirs` are directories in `tree`, asked of the library.
-    /// `None`: it cannot say.
-    pub(crate) fn dirs_present_inside(&self, tree: &str, dirs: &[&str]) -> Option<Vec<bool>> {
+    /// Which of `dirs` are directories in `tree`: asked of the library, or
+    /// else of one `git ls-tree`. `None`: not known (a name read with
+    /// replacement characters, too many to ask at once, git failed), and the
+    /// caller assumes what keeps the merge.
+    pub(crate) fn dirs_present(&self, tree: &str, dirs: &[&str]) -> Option<Vec<bool>> {
         if !shared(tree) {
             return None;
         }
-        self.inside(|lib| lib.dirs_present(tree, dirs))
+        if let Some(known) = self.inside(|lib| lib.dirs_present(tree, dirs)) {
+            return Some(known);
+        }
+        if dirs.is_empty() {
+            return Some(vec![]);
+        }
+        if dirs.len() > 1000 || dirs.iter().any(|d| d.is_empty() || d.contains('\u{fffd}')) {
+            return None;
+        }
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            tree,
+            "--",
+        ];
+        args.extend(dirs);
+        let out = self.exec(&args, &[], None).ok()?;
+        if out.code != 0 || !out.text {
+            return None;
+        }
+        // Asked for a directory and one inside it, git lists what is inside
+        // instead: a directory is there when it or something under it is.
+        let mut there: HashSet<&str> = HashSet::new();
+        for (meta, path) in out.stdout.split('\0').filter_map(|e| e.split_once('\t')) {
+            if meta.split(' ').nth(1) == Some("tree") {
+                there.insert(path);
+            }
+            there.extend(path.match_indices('/').map(|(i, _)| &path[..i]));
+        }
+        Some(dirs.iter().map(|d| there.contains(d)).collect())
     }
 
     /// `diff`, for trees with file names that are not UTF-8: such a name is

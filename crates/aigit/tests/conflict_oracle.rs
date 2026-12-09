@@ -423,28 +423,8 @@ fn hotspot_refresh_batches_merges_while_adjacent_still_conflicts() {
         publish_raw(&lab, &cid, &v);
     }
 
-    let traced_mt = |name: &str, args: &[&str]| -> usize {
-        let trace = lab.root.join(name);
-        std::fs::create_dir_all(&trace).unwrap();
-        let env = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
-        let r = lab.run(&repo, args, &env, None);
-        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        std::fs::read_dir(&trace)
-            .unwrap()
-            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
-            .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
-            .filter(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .is_some_and(|ev| {
-                        ev["event"] == "start"
-                            && ev["argv"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("merge-tree")))
-                    })
-            })
-            .count()
-    };
+    let traced_mt =
+        |name: &str, args: &[&str]| merging::merge_trees_started(&lab, &repo, name, args);
 
     // Unrelated landing and disjoint hotspot landing on main -> full refresh with 0 merge-tree.
     lab.write(&repo, "other.txt", "unrelated\n");
