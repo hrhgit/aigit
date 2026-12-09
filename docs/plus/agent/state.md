@@ -88,4 +88,6 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     统一按目录分组显示）；仓库级 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
-- `install` / `uninstall` 经 `aigit plugin add|remove agent --on-event --status` 登记或撤销。
+- `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
+  （`Point::OnEvent`、`Point::Status`），经 `aigit plugin add|remove agent --on-event --status`
+  登记或撤销。

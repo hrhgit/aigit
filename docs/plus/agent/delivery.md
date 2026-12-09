@@ -40,9 +40,13 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   `is_unconfirmed` 判断（见 [premise.md](premise.md)），普通投递、访客投递与回合结束
   移交共用纯函数 `stale_suffix`。
 - **主干并入附注（`caught-up`）**：按 `(agent, 路径)` 跟踪 `seen`，仅对读过或写过之后
-  才被主干改到的文件挂附注（只列本次改到与到期的文件），由该 agent 完整成功重读
-  （`Tool::reads` 且 `ok == Some(true)`）静默清除；更新时原地修改 `inbox.notes[i]`。
+  才被主干改到的文件挂附注（只列本次改到与到期的文件），并在记录版本早于 `caught_told`
+  时按基线双侧归并排除本目录自有改动。该 agent 完整成功重读（`Tool::reads` 且
+  `ok == Some(true)`）静默清掉该文件；部分成功重读（`Tool::read_ranges`）从 `PerFile::hunks`
+  排除已读行段并重算剩余位置（全部覆盖则静默清掉）；更新时原地修改 `inbox.notes[i]`。
   “目录闲着、没有在途改动”与 `status` 共用 `DirState::is_idle_without_work`。
+- **和另一个未落地改动冲突（`peer:*`）**：与 `caught-up` 共用 `PerFile` + `told` 按文件投递，
+  同一对方改动、同一文件只说一次；新重叠的文件只说新的，对方落地或不再重叠时撤掉。
 - **和主干冲突**：第一条待办 `main-conflict` 置 `keep = true` 留存计数；送出一次即完成，
   回合结束冲突仍在且未续行时挂 `main-conflict-again`。冲突文件变多算新冲突，从头计数。
 - **新会话与会话结束**：会话结束丢掉附注并留着未完成待办；新会话把未完成待办重设为未说。

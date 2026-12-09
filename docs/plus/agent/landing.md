@@ -16,10 +16,12 @@
 独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
 与 [subagents.md](subagents.md)）。
 
-1. **做了一次干净的 git 提交**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的
-   HEAD（不起 git 进程）；`AfterTool` 时 HEAD 相对上次前进、存在非自动并入的新提交且
-   工作区干净，就用那次提交的标题当场请求落地。用合并提交末尾的 `Aigit-Catch-Up: <main>`
-   trailer 识别自动并入提交（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
+1. **做了一次 git 提交**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的 HEAD
+   （不起 git 进程），`BeforeTool` 同时按 `(agent, tool_id)` 记下命令开始时的 HEAD。
+   前台调用或后台命令跑完补来的 `AfterTool` 时，只要 HEAD 相对开始时（或上次所见）移到了
+   本目录新的非自动并入提交上（且未被 `last_commit_head` 处理过），即使工作区还有未提交的
+   改动也当场用该提交标题请求落地。用合并提交末尾的 `Aigit-Catch-Up: <main>` trailer 识别
+   自动并入提交（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
 2. **每次回合结束**：主 agent（或独立工作目录的 `Lead` 子 agent）的 `TurnEnd`
    一律落当前版本，不再看 `TurnDisposition` 是否确认、有没有后台任务在跑、是不是压缩
    停顿，也不看回合是否出错或被打断。宿主报的这些事实只用来决定三件事：占位
@@ -50,7 +52,7 @@
 - **成功落地不出声**：落成或 `noop` 后自动撤掉旧失败话与过期 `queue-alarm:*`，
   不往工具结果或标准错误里放话；可在 `aigit agent status` 与 `aigit status` 查看现状。
 - **退回只在 agent 自己的两个边界说（`SettleAt::Boundary`）**：
-  - 两个边界是：**干净的提交工具调用**，和**回合结束**（含 `turnEndWait` 超时、会话已进入
+  - 两个边界是：**提交工具调用**，和**回合结束**（含 `turnEndWait` 超时、会话已进入
     空闲后由 `on-event` 触发的延迟回合结束叫醒，见 [wake.md](wake.md)）。
   - 到了边界，直接从内核现状（`LandingView`）现算：这个改动的**最新版本**是否仍被
     `kind == "land"` 退回（退回只在被退回的版本仍是最新版本且未被 `last_landed` 覆盖时
@@ -80,5 +82,6 @@
 - **和主干冲突**：挂 `main-conflict` 待办（`keep = true`），全文送出一次即完成；
   回合结束冲突仍在且本轮未被续行时，挂不挂文件的 `main-conflict-again`。
   每个落地时机仍冲突就记一次数，满 3 次经 `alarms::compute` 现算 `conflict` 警报。
-- **和另一个未落地改动冲突**：挂知道就行的附注，只告诉后开始的那一方；
-  先落地的另一方随后转为和主干冲突。
+- **和另一个未落地改动冲突**：挂知道就行的附注，只告诉后开始的那一方；经 `PerFile`
+  按文件记录 `told`，同一个文件只说一次，新冒出来的重叠文件只说新的；先落地的另一方
+  随后转为和主干冲突。

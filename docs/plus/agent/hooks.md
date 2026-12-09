@@ -69,5 +69,6 @@ aigit -C <工作目录> agent tell --key <键> --clear
 - **重写去重**：文件体积翻倍且满 64 KiB 才重写去重，保持每步均摊常量开销。
 - **`status` 输出**：`aigit agent status` 每目录输出 `read`（来自 `looklog`）与 `wrote`
   （按不可变 `(基线, 版本)` 缓存在 `agent/wrote-cache.json`，上限 256 条 / 1 MiB）。
-- **整文件读（`Tool::reads`）**：另走侧车 `seen` 记录，用于静默清除 `caught-up` 附注，
-  与 `looklog` 分开。
+- **整文件读与局部行段读（`Tool::reads` / `Tool::read_ranges`）**：整读另走侧车 `seen`
+  记录，用于静默清除 `caught-up` 附注；部分读提取确切行段 `read_ranges`，仅排除所覆盖的
+  变化行段（全部覆盖则静默清掉），与 `looklog` 分开。
