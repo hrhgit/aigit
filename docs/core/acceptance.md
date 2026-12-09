@@ -181,3 +181,8 @@
 179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算落地：手写的算外来提交（`main_advanced.external`），没有 `landed`，排着的请求不动；那一版后来记进中心时才记成落地、说 `landed`。
 180. `aigit.landHere` 是 `false` 的中心不推进主干：hook 都放行的请求也停在一边等、说明为什么，`{"op":"main"}` 的 `lands` 是 `false`；用 `advance`（`landings: true`）跟上落了这一版的主干时记成已落地。
 181. `aigit hold --key <k> --for <秒>` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以同时占、各放各的；`--release` 放开、到时自动放开之后照常并进来。`--list` 只看不占。
+182. 拿着请求的插件存进独立表 `queue_holders`：重问、换版本、`aigit.landHere = false` 都不抹掉持有记录，每个插件只改自己那一行，请求终结同事务清除；原位换版本先按 `stage: "cancel"` 问拿着的插件，不放行或还要等报 `held`（`land` 退出码 2）；`aigit.landHere = false` 记 `by: "aigit.landHere"`。
+183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在 `pre-land` hook 内立即报 `nested`。
+184. 队列事件字段对齐：`waiting`/`canceled`/`queue_alarm` 一律带 `entry` 和 `kind`，`reverted` 带 `entry`，`conflict`/`main_moved`/`missing` 退回带中文 `detail.message`；`pre-land` 环境故障（`detail.infra: true`）进 `overdue::alarms` 与 `aigit status` 中心级警报，同一程序下次正常回答即撤掉。
+185. 请求带 `on_disk: true` 时回答里交出的序号（`next`、`last_event`、`opened_seq`）一律截到 `events_durable` 不刷盘；被取代的 `rejected` 事件只按 `last_entry_state == "rejected"` 过滤，不靠 200 条事件窗口。
+186. 同号 `publish` 重放先 `reconcile`、只按本改动 `stale` 重算、`requests.response` 只存 `added`；`events` 排除 `main_advanced` 的查询走部分索引。

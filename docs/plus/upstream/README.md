@@ -33,7 +33,7 @@
 
 **落地与撤回请求。** `aigit upstream install` 给本机中心设上 `aigit.landHere false`（内核从根本上不自己推进主干，见 `gaps.md` 第 7 条），并把 `aigit-upstream` 登记在本机的 `aigit.preLand`、`aigit.onEvent` 与 `aigit.status`；普通落地、单次撤回（`revert`）和退回主干（`revert --to`，带着本机看到的主干 `upto`）走同一套转发。本机的处理程序问到它时：
 
-1. 记下请求并回答“还要等”且带 `ask_cancel: true`（原因：在服务器上排队），本机不落地。之后本机 `queue cancel` 或关改动时内核以 `stage: "cancel"` 再问：已经送上服务器的先等服务器确认取消（总预算 15 秒、不阻塞等 `pass.lock`，抢不到锁立刻答 `cancel_pending`），服务器已经在落/已落或同一版还有别的机器在排就拒绝（`cancel_refused`），断网或连不上则答 `cancel_pending` 等重连收尾（`gaps.md` 第 4 条）。
+1. 记下请求并回答“还要等”，同时带 `auto: true` 与 `ask_cancel: true`（原因：在服务器上排队），本机不落地。带 `auto: true` 后本机 `aigit land` 返回退出码 0 并说明“已交给 aigit-upstream，会自动收尾”，`aigit queue wait` 会接着等到远端收尾或超时；之后本机 `queue cancel`、关改动或原位换版本时，内核以 `stage: "cancel"` 先问：已经送上服务器的先等服务器确认取消（总预算 15 秒、不阻塞等 `pass.lock`，抢不到锁立刻答 `cancel_pending`），服务器已经在落/已落或同一版还有别的机器在排就拒绝（取消报 `cancel_refused`，原位换版本报 `held` 且 `aigit land` 退出码 2），断网或连不上则答 `cancel_pending`（原位换版本同样报 `held`）等重连收尾（`gaps.md` 第 4 条）。
 2. 本机服务把版本送上去，在服务器上 `enqueue` 或 `revert`（单次撤回和退回主干带上本机发起人 `who`；同一改动本机多条待发落地请求时只发最新一版）。请求号用本机这条排队记录的号加上目标（`up/<机器>/<号>/<版本>`、`up/rev/…`、`up/rb/…`），内核排队记录持久保存它，断了重发或丢库恢复后只按精确请求号认（`new` 行也翻全队列），不会排两次也不会误认旧记录（`gaps.md` 第 2、3 条）。
 3. 服务器有了结果：
    - 落了：本机拉回主干认出来（见下面“往下拿什么”）；若落地在同步前已被撤回或退回、导致本机条仍停在 `waiting` 且服务器主干上该版已不在，本机 `retry` 给出明确拒绝原因收尾，不挡住同版本重提；若本机主干分叉/带退回提交导致服务器主干上仍落着该版但本机跟不上，留在 `settling` 并在 `aigit upstream status` 说明原因与 `aigit upstream reset` 解法。

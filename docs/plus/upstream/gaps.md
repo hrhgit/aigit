@@ -39,7 +39,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 取消先问服务器，拿不到答复或抢不到锁就停在 `cancel_pending`；全部同步/异步/换版取消共用唯一函数 `find_and_cancel_on_server`，全部本机收尾共用 `canceling -> finish_canceling -> canceled`。
 
-- `pre-land`（`stage: "land"`）答“还要等”时一律带 `ask_cancel: true`（`../../plugins/pre-land.md`）；若 `state.db` 被删后内核重问（`attempt > 1`），缺失行直接按 `sending` 重建（`formal/README.md` 第 20 条），取消时必查服务器。之后本机 `aigit queue cancel` 或 `aigit close` 取消这条请求时，内核以 `stage: "cancel"` 再问 `aigit-upstream`：
+- `pre-land`（`stage: "land"`）答“还要等”时一律带 `auto: true` 与 `ask_cancel: true`（`../../plugins/pre-land.md`；仅在删掉 `remote` 仍有在途请求时只带 `ask_cancel: true` 不带 `auto`，需人工介入）；若 `state.db` 被删后内核重问（`attempt > 1`），缺失行直接按 `sending` 重建（`formal/README.md` 第 20 条），取消或原位换版时必查服务器。之后本机 `aigit queue cancel`、`aigit close` 或原位换版本时，内核按 `queue_holders` 以 `stage: "cancel"` 先问 `aigit-upstream`：
   - 请求从未送出（`new`）：在 `state.db` 原子改到 `canceling` 后立刻放行（不连网、不记 `superseded`，防止进程崩在内核提交前漏收尾）；已终结（`canceled`/`canceling`/`denied`/`told`/`noop`）也直接放行；已知落了（`settling`/`landed`）立刻拒绝（`cancel_refused`）；目标已与本机队列不符（并发原位换版）立刻拒绝不误杀新版。
   - 已经送出或可能送出（`sending`/`sent`/`cancel_pending`，或 `state.db` 丢过行）：按锁序 `pass.lock -> state.db -> CLI/RPC` 先非阻塞 `try_lock(pass.lock)`。抢不到锁立刻写 `cancel_pending` 答 `Pending` 打破死锁；抢到锁后复核版本、落盘 `cancel_pending`（`synchronous=FULL`），以 15 秒总 `deadline` 短连服务器做轻量 `hello` 并调 `find_and_cancel_on_server`（每次 `op:"cancel"` 生成唯一 `request_id` 避开 7 天缓存毒化）：
     - 取消成功（或确认没收到过且记 `superseded` 防在途延迟写）：写 `canceling` 放行；
@@ -75,7 +75,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 **定了：** 内核硬开关为主，加上服务器拒收兜底：
 
 - 本机内核开关：`aigit upstream install` 校验已配 `aigit-upstream.remote`，先给本仓库设 `aigit.landHere false`（`--replace-all` 并复核生效配置，防 `--worktree` 覆盖假成功）与 `aigit-upstream.role = client`，再登记 `aigit.preLand`、`aigit.onEvent`、`aigit.status`；`uninstall` 先停服务、撤登记、清 `role`，最后再拿掉 `aigit.landHere`。`install --server` 设 `role = server` 并拒绝 `remote`/`landHere false`/客户端钩子；`Server::open`/`hello` 校验服务器 `lands == true`。2026-12-08 之前装过的旧客户端下次同步时仅在生效配置未写 `aigit.landHere` 时自动补设 `false`（过渡兼容集中在 `install.rs::ensure_land_here_compat`，2027-03-01 后可删）。
-- `aigit.preLand` 仍保留登记：内核在 `aigit.landHere false` 下把 `allow` 转成匿名等待（不带 `ask_cancel`），所以仍需 `aigit-upstream` 回答 `pending` + `ask_cancel: true` 来接管取消确认（第 4 条）、记下撤回发起人 `who`、拉起常驻服务，并把服务器拒绝原因原样转给本机队列；不再要求它必须排在 `aigit.preLand` 最后。
+- `aigit.preLand` 仍保留登记：内核在 `aigit.landHere false` 下把 `allow` 转成 `by: "aigit.landHere"` 的等待（不带 `auto` 也不带 `ask_cancel`），所以仍需 `aigit-upstream` 回答 `pending` + `auto: true` + `ask_cancel: true` 来让 `aigit land` 自动收尾退出 0、接管取消与换版确认（第 4 条）、记下撤回发起人 `who`、拉起常驻服务，并把服务器拒绝原因原样转给本机队列；不再要求它必须排在 `aigit.preLand` 最后。
 - `not_installed` 警报仅在客户端角色检查，核对全部必需项：`aigit.landHere false`、`aigit.preLand`、`aigit.onEvent`、`aigit.status`（断网也查，不拒绝同步）；配置矛盾时在 `status` 报 `role_conflict`/`lands_here_disabled`。
 - 服务器兜底：若有人手工把 `aigit.landHere` 改回 `true` 让本机自己落了地，该提交随本机主干送上去时，服务器 `main_in` 仍以 `landing_outside` 拒收（第 8 条）。
 

@@ -34,12 +34,13 @@
 
 - **放行**：退出码 0。
 - **不放行**：退出码非 0，输出的文字作为原因退回作者，前面带上你的程序名。也可以在标准输出写 `{"decision":"deny","reason":"…"}`，原因就是 `reason`。
-- **还要等**：在标准输出写 `{"decision":"pending","reason":"…"}`，退出码 0。这个请求停在一边，不挡后面的。等的那件事办完了，运行 `aigit queue retry <号>` 让它重问。
+- **还要等**：在标准输出写 `{"decision":"pending","reason":"…"}`，退出码 0。这个请求停在一边，不挡后面的。默认需人工或外部在办完后运行 `aigit queue retry <号>` 让它重问（`aigit land`/`revert` 退出码 2）。若回答里带上 `"auto": true`，表示插件自己会接着办并收尾（见下面）。
 
 回答的 JSON 里还可以带：
 
 - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时按不放行。
-- `ask_cancel: true`（只对还要等有用）：这个请求拿到别处去了，取消之前要先问你，见下面。
+- `ask_cancel: true`（只对还要等有用）：这个请求拿到别处去了，取消或原位换版本之前要先问你，见下面。
+- `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。`aigit.landHere = false` 产生的等待记成 `by: "aigit.landHere"`（说明“本机设了不落地，要别处来落”），不带 `auto` 也不带 `ask_cancel`。
 
 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值（拼错的、以后才有的、不是字符串的）一律按不放行，原因里写着它答了什么。答 `allow` 或 `pending` 却退出非 0，也按不放行，原因照“不放行”那样取输出的文字。
 
@@ -47,19 +48,26 @@
 
 - 登记了几个程序时按配置里写的顺序一个一个问，前一个放行才问下一个。重问时从第一个重新问起，所以放行过的程序会被再问一次。
 - 运行超过 `aigit.hookTimeout` 秒（默认 3600）算不放行。输出最多收 4 MB。
-- 被问的时候 aigit 拿着队列的锁在等你。这时运行等结果的 `aigit land` 会被直接拒绝（错误码 `nested`）；`aigit land --no-wait` 可以。
+- 被问的时候 aigit 拿着队列的锁在等你。这时运行等结果的 `aigit land`、`aigit revert`、`aigit queue wait` 会被直接拒绝（错误码 `nested`）；`aigit land --no-wait`、`aigit revert --no-wait` 可以。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。
 - 登记了名字却找不到程序：一律不放行。拿掉插件时记得把配置也拿掉。
-- **区分环境/协议故障和正常拒绝。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限或 JSON 回答不符合协议导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或 `{"decision":"deny"}`）不带 `infra`。下游插件（如 `aigit-agent`）可直接按 `detail.infra` 识别这类故障，不必匹配中文报错文案。
+- **区分环境/协议故障和正常拒绝，并报中心级警报。** 上述找不到程序、配置名字不合法、启动失败、超时、输出超限或 JSON 回答不符合协议导致的退回，队列记录与 `rejected` 事件里的 `reason` 仍为 `"hook"`，但在 `detail` 里额外带上 `"infra": true` 与 `"kind"`（`not_found`、`bad_config`、`spawn`、`timeout`、`flood`、`bad_answer` 之一）；取消询问（`cancel_refused`）遇到同类故障也在错误 `data` 里带这两个字段。hook 正常判定不放行（非零退出或 `{"decision":"deny"}`）不带 `infra`。每个仍在配置里的 `pre-land` 程序若最近一次回答是环境故障，会现算为一条中心级警报进入 `overdue::alarms` 和 `aigit status`（写明程序名、故障种类、首次故障时间 `first_seen`）；同一个程序下次正常回答（放行、正常不放行、还要等都算）或移出配置后警报立即撤掉。
 
-## 取消之前问拿着请求的插件
+## 拿着请求的规则与取消/换版询问
 
-答还要等时带了 `ask_cancel: true` 的插件，这个请求停在一边等的时候，谁要取消它（`aigit queue cancel`，或者关掉它的改动），aigit 先问这个插件，别的插件不问：照样是 `aigit-<名字> pre-land`，标准输入是 `aigit queue --json` 里这条请求的样子，另加 `"stage":"cancel"`。回答和落地前一样：
+**一条规则、一张表。** 哪个插件对一条请求答过“还要等”并带 `ask_cancel: true`，内核在独立表 `queue_holders` 里记下它拿着这条请求；从那时起直到这条请求终结（`landed`、`rejected`、`canceled`、`noop`），或者这个插件自己后来的回答不再拿着（答放行、答还要等但不带 `ask_cancel`、或对取消询问答放行），它都算拿着这条请求。重问（`queue retry` / `aigit.reaskAfter`）、换版本、另一个插件的回答或 `aigit.landHere = false` 都不会抹掉它的持有记录；每个插件的新回答只更新它自己那一行。请求终结时在同一个写事务里清掉它的持有行。
 
-- 放行：取消。
+**取消与关闭。** 谁要取消这条尚未开始落地的请求（`aigit queue cancel`，或关闭改动；无论此时处在 `waiting`、`queued` 还是 `asking`），aigit 先按表问拿着它的每个插件，别的插件不问：照样是 `aigit-<名字> pre-land`，标准输入是 `aigit queue --json` 里这条请求的样子，另加 `"stage":"cancel"`。回答和落地前一样：
+
+- 放行：解除该插件的持有，全部放行后取消。
 - 不放行：不取消，取消的人得到 `cancel_refused` 和你的原因（比如“服务器上已经在落了”）。
-- 还要等：取消已经转出去、还没确认，取消的人得到 `cancel_pending`，请求照旧等着；确认了，你自己再运行一次 `aigit queue cancel <号>`，这次答放行。
+- 还要等：取消已经转出去、还没确认，取消的人得到 `cancel_pending`，请求照旧不动；确认了，你自己再运行一次 `aigit queue cancel <号>`，这次答放行。
 
-这样“已取消”只在拿着请求的那一方确认了之后才说。只问说了 `ask_cancel` 的那一个，所以从不把请求带到别处的插件不用认这个 `stage`。插件已经从 `aigit.preLand` 撤掉了，就不再拿着什么，直接取消。
+**原位换版本。** 同一个改动再次请求落地、命中队列里已有的未开始请求（`queued` / `waiting`）且有人拿着时，内核先按 `stage: "cancel"` 问拿着的插件旧版本能不能撤：
+
+- 放行：解除持有并原位换成新版本。
+- 不放行或还要等：不换版本，回答错误 `held`（`data` 里带 `by` 和原因）；`aigit land` 对 `held` 返回退出码 2，说明“上一版已交给 `<程序>`，等它有结果再落这一版”。
+
+这样“已取消”和原位换版都只在拿着请求的那一方确认了之后才生效。只问拿着请求的插件，从不把请求带到别处的插件不用认 `stage: "cancel"`。插件已经从 `aigit.preLand` 撤掉了，就不再拿着什么，直接放行。
 
 **幂等要求。** 同一条请求的 `stage: "cancel"` 可能被调用不止一次（例如 `cancel` / `close` 在插件返回后、内核写库前断流，按同一 `request_id` 重试时内核会再次询问；或者上次回答了 `pending` 后再次取消）。实现 `stage: "cancel"` 的插件必须保持幂等：对已经取消或正在收尾（`canceling` / `canceled`）的同一请求再次被问时应稳定放行，对已确认落地或合并在他机排队项的应稳定拒绝，不得因重复调用误操作其他版本或报错。

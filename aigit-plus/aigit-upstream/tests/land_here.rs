@@ -195,3 +195,53 @@ fn old_installed_machine_auto_sets_land_here_on_sync_and_explicit_true_alarms() 
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(st["alarms"], json!([]), "{st}");
 }
+
+#[test]
+fn upstream_land_exits_zero_with_auto_pending_and_queue_wait_waits_for_settlement() {
+    let w = World::new("land-auto-pending");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "auto-land");
+
+    // 接入 aigit-upstream 的机器上直接跑 `aigit land`（允许本地队列 runner）：
+    // upstream 返回 `auto: true` + `ask_cancel: true`，`aigit land` 退出码 0，不提示 retry。
+    let mut cmd = std::process::Command::new(common::aigit_bin());
+    cmd.current_dir(&a.wt).args(["land"]);
+    for (k, v) in &w.env {
+        if k != "AIGIT_NO_RUNNER" {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env_remove("AIGIT_NO_RUNNER");
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("已交给 aigit-upstream，会自动收尾"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("queue retry"), "stdout={stdout}");
+
+    let entry = &w.local_entries(&a)[0];
+    assert_eq!(entry["state"], "waiting", "{entry}");
+    assert_eq!(entry["detail"]["auto"], true, "{entry}");
+    assert_eq!(entry["detail"]["ask_cancel"], true, "{entry}");
+    let id = entry["entry"].as_i64().unwrap().to_string();
+
+    // `aigit queue wait`（不加 `--settled`）对 `auto: true` 会接着等，到时限返回 3。
+    let timed = w.aigit(&a.repo, &["queue", "wait", &id, "--timeout", "1", "--json"]);
+    assert_eq!(timed.code, 3, "{} {}", timed.out, timed.err);
+    assert_eq!(timed.json["timed_out"], true, "{}", timed.out);
+
+    // 同步到服务器、服务器落地、同步回本机后，`queue wait` 立即返回 0（landed）。
+    w.sync(&a);
+    w.server_queue_run();
+    w.sync(&a);
+    let done = w.aigit(&a.repo, &["queue", "wait", &id, "--timeout", "5", "--json"]);
+    assert_eq!(done.code, 0, "{} {}", done.out, done.err);
+    assert_eq!(done.json["entry"]["state"], "landed", "{}", done.out);
+}

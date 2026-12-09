@@ -193,7 +193,12 @@ fn nonblocking_cancel_breaks_deadlock_preserves_server_entry_and_uses_canceling(
     assert_eq!(w.local_entries(&a).last().unwrap()["state"], "canceled");
 }
 
-/// 回归 S5：原位换版竞争下，过时 `v1` 取消被拒不碰 `v2`；刚换版即取消 `v2` 时把旧 `v1` 送进 `superseded`。
+/// 回归 S5 + W22：
+/// - 联网原位换版时内核先问 `stage: "cancel"`，服务器旧 `v1` 当场取消；
+/// - 过时 `v1` 取消输入撞上核心已换成 `v2` 时拒绝不碰 `v2`；
+/// - 若 `state.db` 仍留着 `sent` 旧 `v1` 且内核已换成 `v2`（例如旧内核/竞态），
+///   `handle_cancel_target_mismatch` 放行 `v2` 并把旧 `v1` 送进 `superseded`；
+/// - 旧 `v1` 在服务器无法取消（如断网）时，原位换版被内核以 `held`（退出码 2）拦下。
 #[test]
 fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old() {
     let w = World::new("cancel-s5");
@@ -206,13 +211,31 @@ fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old(
     let entry_id = e1_v1["entry"].as_i64().unwrap();
     let v1 = e1_v1["version"].as_str().unwrap().to_string();
 
-    // 原位换版到 v2（先不跑 local_queue_run，模拟 v2 尚未进入 pre-land(land)）。
+    // 断网时旧 v1 无法向服务器确认撤单 -> 内核以 `held`（退出码 2）拒绝对旧条目原位换版。
+    let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);
+    w.git(
+        &a.repo,
+        &["config", "remote.origin.url", "/no/such/server/path.git"],
+    );
     w.edit(&a, "f0.txt", 2, "v2");
+    let held = w.aigit(&a.wt, &["land", "--no-wait", "--json"]);
+    assert_eq!(held.code, 2, "{} {}", held.out, held.err);
+    assert_eq!(held.json["error"], "held", "{}", held.out);
+    assert_eq!(held.json["data"]["by"], "upstream", "{}", held.out);
+    assert_eq!(w.local_entries(&a)[0]["version"], v1);
+
+    // 恢复连网：内核先问 `stage: "cancel"`，aigit-upstream 当场取消服务器旧 v1 并放行原位换版。
+    w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
     w.ok(&a.wt, &["land", "--no-wait"]);
     let e1_v2 = w.local_entries(&a)[0].clone();
     let v2 = e1_v2["version"].as_str().unwrap().to_string();
     assert_ne!(v1, v2);
     assert_eq!(e1_v2["entry"].as_i64(), Some(entry_id));
+    let srv_q = w.ok(&w.server, &["queue", "ls", "--all"]);
+    assert_eq!(
+        srv_q["entries"][0]["state"], "canceled",
+        "W22: 联网原位换版应经 stage:cancel 当场取消服务器旧 v1：{srv_q}"
+    );
 
     let git_a = Git::discover(&a.repo, false).unwrap();
 
@@ -230,8 +253,13 @@ fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old(
         "S5: 过时取消不得向服务器发 cancel"
     );
 
-    // 场景 2：v2 在 pre-land(land) 前直接走 pre-land(cancel) -> state.db 还是 v1(sent)，
-    // handle_cancel_target_mismatch 应放行 v2 并把旧 v1 送进 superseded，同步后服务器旧 v1 被取消！
+    // 场景 2：模拟 state.db 仍保留旧 v1(sent)（如竞态或旧内核）而内核已换成 v2，
+    // 直接走 pre-land(cancel) -> handle_cancel_target_mismatch 放行 v2 并把旧 v1 送进 superseded。
+    {
+        let st = State::open(&git_a.data_dir).unwrap();
+        st.move_request(entry_id, &v1, "canceling", "sent", None, "")
+            .unwrap();
+    }
     let mut v2_cancel = e1_v2.clone();
     v2_cancel["stage"] = json!("cancel");
     assert_eq!(
