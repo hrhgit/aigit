@@ -317,6 +317,7 @@ fn collect_server_status(
         if let Some(mid) = kind
             .strip_prefix("duplicate_machine:")
             .or_else(|| kind.strip_prefix("apart:"))
+            .or_else(|| kind.strip_prefix("client_apart:"))
         {
             obj["machine"] = json!(mid);
         }

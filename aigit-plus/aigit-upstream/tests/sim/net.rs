@@ -4,7 +4,7 @@
 
 use aigit_upstream::link::{Link, LinkError, LinkResult};
 use aigit_upstream::run::Runner;
-use aigit_upstream::server::Server;
+use aigit_upstream::server::{ConnSession, Server};
 use serde_json::Value;
 use std::cell::RefCell;
 
@@ -61,8 +61,8 @@ impl Faults {
 pub struct Net {
     pub rng: Rng,
     pub faults: Faults,
-    /// 延迟了的请求：以后某个时候才到服务器，那时没人等它的回答。
-    pub late: Vec<Value>,
+    /// 延迟了的请求（连同发出时所属连接的服务器会话）：以后某个时候才到服务器，那时没人等它的回答。
+    pub late: Vec<(ConnSession, Value)>,
     pub calls: usize,
     pub bytes_up: usize,
     pub bytes_down: usize,
@@ -90,6 +90,8 @@ impl Net {
 pub struct FakeLink<'a> {
     pub net: &'a RefCell<Net>,
     pub server: &'a Server,
+    /// 本条连接在服务器侧的会话状态（与 `serve` 走同一个 `handle_in_session` 入口）。
+    pub session: ConnSession,
     pub local: Runner,
     pub server_url: String,
     /// 还能做几步（请求和 git 都算）；到 0 就当本机服务被杀了。
@@ -111,6 +113,7 @@ impl<'a> FakeLink<'a> {
         Self {
             net,
             server,
+            session: ConnSession::default(),
             local,
             server_url,
             budget: None,
@@ -176,13 +179,13 @@ impl Link for FakeLink<'_> {
         net.bytes_up += req.to_string().len() + 1;
         net.ops.push(req["op"].as_str().unwrap_or("").to_string());
         let f = net.faults;
-        // 早先延迟了的请求，这时候到了（打乱了次序）。
+        // 早先延迟了的请求，这时候到了（打乱了次序），沿用它所属的旧连接会话核对。
         if !net.late.is_empty() && net.rng.chance(300) {
             let n = net.late.len() as u64;
             let i = net.rng.below(n) as usize;
-            let old = net.late.remove(i);
+            let (mut old_sess, old) = net.late.remove(i);
             net.log.push(format!("late {}", old["op"]));
-            self.server.handle(&old);
+            self.server.handle_in_session(&mut old_sess, &old);
         }
         if net.rng.chance(f.drop_req) {
             net.log.push(format!("drop-req {}", req["op"]));
@@ -190,16 +193,16 @@ impl Link for FakeLink<'_> {
         }
         if net.rng.chance(f.delay) {
             net.log.push(format!("delay {}", req["op"]));
-            net.late.push(req);
+            net.late.push((self.session.clone(), req));
             return Err(LinkError::Timeout);
         }
         let dup = net.rng.chance(f.dup);
         let lose = net.rng.chance(f.drop_resp);
         drop(net);
-        let answer = self.server.handle(&req);
+        let answer = self.server.handle_in_session(&mut self.session, &req);
         if dup {
             self.net.borrow_mut().log.push(format!("dup {}", req["op"]));
-            self.server.handle(&req);
+            self.server.handle_in_session(&mut self.session, &req);
         }
         let op = req["op"].as_str().unwrap_or("").to_string();
         if self.lose_answer_of.as_deref() == Some(op.as_str()) {

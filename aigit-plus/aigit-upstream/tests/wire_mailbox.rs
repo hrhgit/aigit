@@ -14,7 +14,7 @@ use aigit_upstream::link::{Link, LinkResult};
 use aigit_upstream::local::State;
 use aigit_upstream::machine::Machine;
 use aigit_upstream::mail::MailBox;
-use aigit_upstream::server::Server;
+use aigit_upstream::server::{ConnSession, Server};
 use common::{World, write_exec};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -46,7 +46,11 @@ fn readonly_server_hello_and_mail_never_create_mail_db() {
     assert!(!mail_db.exists());
 
     let srv = Server::open(&w.server).unwrap();
-    let h = srv.handle(&json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}));
+    let mut sess = ConnSession::default();
+    let h = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}),
+    );
     assert_eq!(h["ok"], true, "{h}");
     assert!(
         h["mail_box"].is_null(),
@@ -59,7 +63,7 @@ fn readonly_server_hello_and_mail_never_create_mail_db() {
     );
     assert!(!mail_db.exists(), "hello 不得新建 mail.db");
 
-    let m = srv.handle(&json!({"op": "mail", "machine": "m1"}));
+    let m = srv.handle_in_session(&mut sess, &json!({"op": "mail", "machine": "m1"}));
     assert_eq!(m["ok"], true, "{m}");
     assert!(
         m["mail_box"].is_null(),
@@ -151,9 +155,14 @@ fn stale_mailbox_unified_error_drops_old_client_pending_results() {
         .unwrap();
     drop(mb);
     let srv = Server::open(&w.server).unwrap();
-    let h = srv.handle(&json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}));
+    let mut sess = ConnSession::default();
+    let h = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "m1", "since": null, "site": "h:/r"}),
+    );
     assert_eq!(h["ok"], true);
-    let done = srv.handle(
+    let done = srv.handle_in_session(
+        &mut sess,
         &json!({"op": "mail_done", "mail": id, "mail_box": "wrong-box", "state": "done", "result": "ok"}),
     );
     assert_eq!(

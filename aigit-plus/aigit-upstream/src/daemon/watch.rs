@@ -296,10 +296,17 @@ fn connected(
             Ok(report) => {
                 backoff.reset();
                 let _ = machine.state.set_meta("offline_since", "");
-                // 丢掉本次 `down::scan` 已经读过的旧事件推送，保留更新的事件或信箱推送。
+                // 丢掉本次 `down::scan` 已读过的旧事件推送，以及本轮 `down::mail` 已见过的旧信箱推送。
                 let seq = machine.state.seq(SERVER_SEQ).unwrap_or(0);
+                let seen_mail = machine.seen_mail_id;
                 link.retain_pushes(|p| {
-                    !(p["push"] == "events" && p["next"].as_i64().is_some_and(|n| n <= seq))
+                    if p["push"] == "events" {
+                        return p["next"].as_i64().is_none_or(|n| n > seq);
+                    }
+                    if p["push"] == "mail" {
+                        return p["max_id"].as_i64().is_none_or(|id| id > seen_mail);
+                    }
+                    true
                 });
                 if report.reconnect {
                     return LoopEnd::Reconnect;

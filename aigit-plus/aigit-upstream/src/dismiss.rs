@@ -153,7 +153,7 @@ pub fn clear_reverted_cancel_late(m: &Machine) -> Result<()> {
         if matches!(c_short, "revert" | "to") || c_short.is_empty() || v_short.is_empty() {
             continue;
         }
-        let shown = m.run.request(&json!({"op": "show", "id": c_short}));
+        let shown = m.local_raw(&json!({"op": "show", "id": c_short}));
         if shown["ok"] != true {
             continue;
         }

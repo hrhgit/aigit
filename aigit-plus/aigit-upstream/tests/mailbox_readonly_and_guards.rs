@@ -175,11 +175,12 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
     );
     drop(mb);
 
-    // 经 `serve` 协议发送缺少 state 和非法 state 的 mail_done：均返回 ok:false, error:usage，信保持 new。
+    // 先 hello 建立会话，再经 `serve` 协议发送缺少 state 和非法 state 的 mail_done：均返回 ok:false, error:usage，信保持 new。
     let reqs = format!(
-        "{}\n{}\n",
-        json!({"call": 1, "op": "mail_done", "mail": id, "result": "x"}),
-        json!({"call": 2, "op": "mail_done", "mail": id, "state": "bogus", "result": "x"})
+        "{}\n{}\n{}\n",
+        json!({"call": 1, "op": "hello", "machine": "m1", "since": null, "site": "h:/s22"}),
+        json!({"call": 2, "op": "mail_done", "mail": id, "result": "x"}),
+        json!({"call": 3, "op": "mail_done", "mail": id, "state": "bogus", "result": "x"})
     );
     let out = w.aigit_in(
         &w.server,
@@ -192,11 +193,12 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(replies.len(), 2, "{}", out.out);
-    assert_eq!(replies[0]["ok"], false);
-    assert_eq!(replies[0]["error"], "usage");
+    assert_eq!(replies.len(), 3, "{}", out.out);
+    assert_eq!(replies[0]["ok"], true);
     assert_eq!(replies[1]["ok"], false);
     assert_eq!(replies[1]["error"], "usage");
+    assert_eq!(replies[2]["ok"], false);
+    assert_eq!(replies[2]["error"], "usage");
 
     let mb = MailBox::open_readonly(&w.server.join("aigit"))
         .unwrap()
@@ -294,6 +296,7 @@ fn readonly_commands_never_create_dbs_and_work_on_readonly_dir_and_delete_journa
 
 struct DropOneMailDoneReply {
     server: Server,
+    session: aigit_upstream::server::ConnSession,
     dropped_once: bool,
     reject_next_done: bool,
 }
@@ -305,7 +308,7 @@ impl Link for DropOneMailDoneReply {
             self.reject_next_done = false;
             return Ok(json!({"ok": false, "error": "busy", "message": "injected busy"}));
         }
-        let ans = self.server.handle(&req);
+        let ans = self.server.handle_in_session(&mut self.session, &req);
         if is_done && !self.dropped_once {
             self.dropped_once = true;
             return Err(LinkError::Down("injected lost mail_done answer".into()));
@@ -353,8 +356,17 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
 
     let mut m =
         Machine::from_git(aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap()).unwrap();
+    let server = Server::open(&w.server).unwrap();
+    let mut session = aigit_upstream::server::ConnSession::default();
+    let site = aigit_upstream::identity::client_site(&m.git);
+    let h = server.handle_in_session(
+        &mut session,
+        &json!({"op": "hello", "machine": m.machine_id().unwrap().unwrap(), "since": null, "site": site}),
+    );
+    assert_eq!(h["ok"], true, "{h}");
     let mut link = DropOneMailDoneReply {
-        server: Server::open(&w.server).unwrap(),
+        server,
+        session,
         dropped_once: false,
         reject_next_done: false,
     };

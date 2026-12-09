@@ -6,7 +6,7 @@
 
 mod common;
 use aigit_upstream::run::Runner;
-use aigit_upstream::server::Server;
+use aigit_upstream::server::{ConnSession, Server};
 use common::{World, aigit_bin, write_exec};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -179,7 +179,8 @@ fn serve_reopens_stream_when_stream_child_is_killed_mid_session() {
     // 等待被杀子进程真正退出。
     std::thread::sleep(std::time::Duration::from_millis(50));
 
-    let ans = srv.handle(&json!({"op": "show", "id": change}));
+    let mut sess = ConnSession::default();
+    let ans = srv.handle_in_session(&mut sess, &json!({"op": "show", "id": change}));
     assert_eq!(ans["ok"], true, "流断后读请求应自动重开流：{ans}");
     let pid2 = srv.stream_pid().expect("重开后应有新流子进程");
     assert_ne!(pid1, pid2, "应起了新的流子进程");
@@ -216,12 +217,21 @@ fn serve_reopens_stream_when_stream_child_is_killed_mid_session() {
     let mut flaky_run = runner(&w, &w.server);
     flaky_run.exe = Some(flaky_aigit.into_os_string());
     let srv2 = Server::open_with(&w.server, flaky_run).unwrap();
-    let enq = srv2.handle(&json!({
-        "op": "enqueue",
-        "change": change,
-        "version": v1,
-        "request_id": "stream/crash-mid-write",
-    }));
+    let mut sess2 = ConnSession::default();
+    let h2 = srv2.handle_in_session(
+        &mut sess2,
+        &json!({"op": "hello", "machine": "m-reopen", "since": null, "site": "h:/reopen"}),
+    );
+    assert_eq!(h2["ok"], true, "{h2}");
+    let enq = srv2.handle_in_session(
+        &mut sess2,
+        &json!({
+            "op": "enqueue",
+            "change": change,
+            "version": v1,
+            "request_id": "stream/crash-mid-write",
+        }),
+    );
     assert!(killed_once.exists(), "必须确实触发中途断流故障");
     assert_eq!(
         enq["ok"], true,
@@ -315,9 +325,18 @@ fn serve_closes_stream_before_exit_survives_flood_and_keeps_stderr() {
     let mut flood_run = runner(&w, &w.server);
     flood_run.exe = Some(flood_aigit.into_os_string());
     let srv = Server::open_with(&w.server, flood_run).unwrap();
+    let mut sess = ConnSession::default();
+    let h = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "m-flood", "since": null, "site": "h:/flood"}),
+    );
+    assert_eq!(h["ok"], true, "{h}");
     let t0 = std::time::Instant::now();
     // 不带 request_id 的写请求发出后断流不盲重试，直接返回错误并安全 drop 旧流。
-    let err = srv.handle(&json!({"op": "publish", "change": "0000", "commit": "1111"}));
+    let err = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "publish", "change": "0000", "commit": "1111"}),
+    );
     assert!(flood_flag.exists());
     assert!(
         t0.elapsed() < std::time::Duration::from_secs(3),

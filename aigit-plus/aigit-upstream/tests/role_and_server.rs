@@ -256,18 +256,18 @@ fn machine_forget_clears_retired_alarms_and_apart_syncs_same_pass_and_unsynced_s
         .unwrap()
         .to_string();
 
-    // 服务器退回 start：客户端仅同步 1 轮，本轮末尾应立刻在服务器上看到 apart:<alpha_id>（L3）。
+    // 服务器退回 start：客户端仅同步 1 轮，本轮末尾应立刻在服务器上看到 client_apart:<alpha_id>（L3）。
     w.git(&w.server, &["update-ref", "refs/heads/main", &start]);
     w.git(&w.server, &["update-ref", "refs/aigit/main", &start]);
     w.ok(&w.server, &["queue", "ls"]);
     w.sync(&a);
     let srv_st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
-    let apart_kind = format!("apart:{alpha_id}");
+    let apart_kind = format!("client_apart:{alpha_id}");
     assert!(
         srv_st["alarms"]
             .as_array()
             .is_some_and(|l| l.iter().any(|x| x["kind"] == apart_kind)),
-        "L3：客户端检出 rewound 当轮末尾服务器应立即出现 apart：{srv_st}"
+        "L3：客户端检出 rewound 当轮末尾服务器应立即出现 client_apart：{srv_st}"
     );
 
     // upformal3 unsynced_stuck：给客户端造一条 settling 行，验证 status 说清哪条在等、原因和办法。

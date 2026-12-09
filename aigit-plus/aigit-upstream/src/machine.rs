@@ -7,11 +7,13 @@ use crate::link::{Link, answer};
 use crate::local::State;
 use crate::run::Runner;
 use crate::{PROTOCOL, Result, down, up};
+use aigit_plugin_kit::center::{Stream, StreamBreak};
 use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// 本机中心那一边要的东西。
 pub struct Machine {
@@ -26,6 +28,8 @@ pub struct Machine {
     pub server_ops: Option<Vec<String>>,
     /// 本机同步见过或处理过的最大信件编号（供常驻服务过滤本轮已收到的信箱推送）。
     pub seen_mail_id: i64,
+    /// 一轮同步内复用的本机 `aigit request --stream` 长流；每轮 `pass` 结束自动关闭。
+    local_stream: Mutex<Option<Stream>>,
 }
 
 /// 一次同步做了什么，给人看、测试量。
@@ -91,6 +95,7 @@ impl Machine {
             mail_box: None,
             server_ops: None,
             seen_mail_id: 0,
+            local_stream: Mutex::new(None),
         })
     }
 
@@ -103,27 +108,77 @@ impl Machine {
         }
     }
 
-    /// 本机中心的机器号：优先读缓存，没有就直接向本机中心 `{"op":"main"}` 查询并缓存，
+    /// 本机中心的机器号：优先读缓存，没有就经本机流向中心 `{"op":"main"}` 查询并缓存，
     /// 即使本机还没发过改动也能拿到（避免 `refs/aigit/upstream/in/unknown` 与首次连上禁信箱）。
     pub fn machine_id(&self) -> Result<Option<String>> {
-        resolve_machine_id(&self.state, &self.run)
+        if let Some(id) = self.state.meta(MACHINE_KEY)?
+            && !id.is_empty()
+        {
+            return Ok(Some(id));
+        }
+        let info = self.local_raw(&json!({"op": "main"}));
+        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
+            self.state.set_meta(MACHINE_KEY, id)?;
+            return Ok(Some(id.to_string()));
+        }
+        Ok(None)
+    }
+
+    /// 经复用的本机 `aigit request --stream` 发一句请求（断流时自动重开，与服务器侧规则一致）。
+    pub fn local_raw(&self, req: &Value) -> Value {
+        let mut guard = self.local_stream.lock().unwrap_or_else(|e| e.into_inner());
+        for attempt in 0..2 {
+            if guard.is_none() {
+                match Stream::open_command(self.run.aigit_command(&["request", "--stream"])) {
+                    Ok(s) => *guard = Some(s),
+                    Err(e) => return e.to_json(),
+                }
+            }
+            match guard.as_mut().expect("opened").raw_ask(req) {
+                Ok(v) => return v,
+                Err(StreamBreak::BeforeSend(why)) => {
+                    *guard = None;
+                    if attempt == 1 {
+                        return json!({"ok": false, "error": "aigit", "message": why, "data": null});
+                    }
+                }
+                Err(StreamBreak::AfterSend(why)) => {
+                    *guard = None;
+                    if attempt == 0 && can_retry_local(req) {
+                        continue;
+                    }
+                    return json!({"ok": false, "error": "aigit", "message": why, "data": null});
+                }
+            }
+        }
+        json!({"ok": false, "error": "aigit", "message": "本机 aigit request --stream 重开后仍中断", "data": null})
+    }
+
+    /// 关闭并回收持有的本机 `aigit request --stream` 子进程。
+    pub fn close_local_stream(&self) {
+        *self.local_stream.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 本机中心的一个请求；失败时报错，错误码照中心的。
     pub fn local(&self, req: Value) -> Result<Value> {
-        let v = self.run.request(&req);
-        checked(v)
+        checked(self.local_raw(&req))
     }
 
-    /// 一次同步：连上、往上送、往下拿。
+    /// 一次同步：连上、往上送、往下拿。一轮同步内共用一条本机 `aigit request --stream`，结束自动关闭。
     pub fn pass(&mut self, link: &mut dyn Link) -> Result<Report> {
+        let res = self.pass_inner(link);
+        self.close_local_stream();
+        res
+    }
+
+    fn pass_inner(&mut self, link: &mut dyn Link) -> Result<Report> {
         // 一次只有一个同步在做（本机服务和前台的 `aigit upstream` 可能同时来）。
         let _lock = acquire_pass_lock(&self.git.data_dir)?;
         // 只看本机的配置，断网时也看。
         self.check_installed()?;
         let mut report = Report::default();
         // 发 `hello` 前先核对本机中心当前的机器号（M14）：变了就更新缓存并提示重连长连接。
-        let local_info = self.run.request(&json!({"op": "main"}));
+        let local_info = self.local_raw(&json!({"op": "main"}));
         let (id, local_changed) = crate::identity::refresh_local(self, &local_info)?;
         report.reconnect = local_changed;
         let first_sync = self.state.meta(SERVER_SEQ)?.is_none();
@@ -147,19 +202,6 @@ impl Machine {
                 .collect(),
         );
         let server_reset = crate::identity::verify_server(self, &id, &hello)?;
-        let session_epoch = hello["session"].as_i64();
-        let mut session_link;
-        let link: &mut dyn Link = match session_epoch {
-            Some(epoch) if !id.is_empty() => {
-                session_link = SessionLink {
-                    inner: link,
-                    machine: id.clone(),
-                    epoch,
-                };
-                &mut session_link
-            }
-            _ => link,
-        };
         self.server_main = hello["main"].as_str().map(String::from);
         self.check_merge_rules(&hello, &local_info)?;
         // 新机首次同步或切换服务器后只按 `changes(all=false)` 拿仍开着的改动（并补关已不开放的旧远端改动）；
@@ -359,39 +401,16 @@ pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
     )
 }
 
-/// 给本次同步期间发出的所有写请求附带 `hello` 返回的会话代数，
-/// 防止断线后旧连接或延迟消息晚到改写服务器状态（M11）。
-pub(crate) struct SessionLink<'a> {
-    pub(crate) inner: &'a mut dyn Link,
-    pub(crate) machine: String,
-    pub(crate) epoch: i64,
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.close_local_stream();
+    }
 }
 
-impl Link for SessionLink<'_> {
-    fn call(&mut self, mut req: Value) -> crate::link::LinkResult<Value> {
-        let op = req["op"].as_str().unwrap_or("");
-        if crate::server::is_write_op(op)
-            && let Some(obj) = req.as_object_mut()
-        {
-            obj.insert("session".into(), json!(self.epoch));
-            obj.insert("session_machine".into(), json!(self.machine));
-        }
-        self.inner.call(req)
-    }
-
-    fn pushes(&mut self) -> Vec<Value> {
-        self.inner.pushes()
-    }
-
-    fn push(&mut self, refspecs: &[String]) -> crate::link::LinkResult<()> {
-        self.inner.push(refspecs)
-    }
-
-    fn fetch(&mut self, refspecs: &[String]) -> crate::link::LinkResult<()> {
-        self.inner.fetch(refspecs)
-    }
-
-    fn fault(&mut self, at: &str) -> crate::link::LinkResult<()> {
-        self.inner.fault(at)
-    }
+fn can_retry_local(req: &Value) -> bool {
+    let op = req["op"].as_str().unwrap_or("");
+    matches!(
+        op,
+        "main" | "show" | "latest" | "entry" | "events" | "queue" | "changes" | "status"
+    ) || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
 }

@@ -36,15 +36,13 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     // 内核的 `advance`：带着读到的本机主干（这中间被退回过就不移），`landings: true` 把
     // 服务器的主干原样接过来，服务器的落地照认（只认本机中心里有的版本，后到的版本记进来
     // 时补认），排着的请求记成已落地。
-    let said = m.run.request(&json!({
+    let said = m.local_raw(&json!({
         "op": "advance", "commit": server, "base": local, "landings": true,
     }));
     if said["ok"] != true {
         return Ok(false); // 主干在动、被退回：这次不移，下次再看
     }
     m.state.clear_alarm("apart")?;
-    // main 分支跟上。
-    m.local(json!({"op": "main"}))?;
     Ok(said["advanced"] == true)
 }
 
@@ -274,7 +272,7 @@ fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
         if !shown["dir"].is_null() {
             req["dir"] = shown["dir"].clone();
         }
-        let said = m.run.request(&req);
+        let said = m.local_raw(&req);
         match said["error"].as_str() {
             _ if said["ok"] == true => {
                 m.state.set_imported(change, v, seq, false)?;
@@ -337,7 +335,7 @@ fn sync_own_closed(m: &mut Machine, change: &str, server_shown: &Value) -> Resul
         m.state.clean("down_dirty", change)?;
         return Ok(());
     }
-    let local = m.run.request(&json!({"op": "show", "id": change}));
+    let local = m.local_raw(&json!({"op": "show", "id": change}));
     if local["ok"] != true {
         if local["error"] == "not_found" {
             m.state.clear_alarm(&alarm_kind)?;

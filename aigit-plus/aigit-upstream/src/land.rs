@@ -5,7 +5,7 @@
 //! - `stage: "cancel"`：
 //!   - 严格非阻塞尝试拿 `pass.lock`（`try_acquire_pass_lock`）：抢不到就原子写 `cancel_pending`
 //!     立刻答 `pending`，彻底消除与 `Machine::pass` 的 AB-BA 死锁（S3/S4）；
-//!   - 联网确认使用统一 [`find_and_cancel_on_server`] 与 15 秒总超时预算 `PipeLink.deadline`（S3）；
+//!   - 联网确认使用统一 [`find_and_cancel_on_server`] 与 15 秒单次超时 `PipeLink::connect_with_timeout`（S3）；
 //!   - 凡放行取消（含 `new` 与在线确认成功）一律迁到 `canceling` 而非直接写 `canceled`，
 //!     防止放行后落盘前崩溃被误转为 `rejected`（M5）；
 //!   - 严格校验 `(entry, change, version, reverts, rollback_to)`，原位换版竞争下绝不误杀新版（S5）。
@@ -14,7 +14,7 @@ use crate::config::Config;
 use crate::identity::SERVER_MACHINE_KEY;
 use crate::link::Link;
 use crate::local::{Ask, Request, State};
-use crate::machine::{Machine, SessionLink, try_acquire_pass_lock};
+use crate::machine::{Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
 use crate::up::{
@@ -25,7 +25,7 @@ use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::aigit::pre_land_answer;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// 落地前/取消前程序的回答。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -400,9 +400,7 @@ fn connect_and_confirm_cancel(
     machine: &Machine,
     r: &Request,
 ) -> Result<CancelServerOutcome> {
-    let mut pipe = PipeLink::connect(git, config)?;
-    pipe.timeout = CANCEL_LINK_TIMEOUT;
-    pipe.deadline = Some(Instant::now() + CANCEL_LINK_TIMEOUT);
+    let mut pipe = PipeLink::connect_with_timeout(git, config, CANCEL_LINK_TIMEOUT)?;
     confirm_cancel_on_link(machine, &mut pipe, r)
 }
 
@@ -521,17 +519,5 @@ fn confirm_cancel_on_link(
     {
         return crate::err("offline", "服务器标识已变化，留待下次同步处理");
     }
-    let mut session_link;
-    let active: &mut dyn Link = match hello["session"].as_i64() {
-        Some(epoch) => {
-            session_link = SessionLink {
-                inner: link,
-                machine: id,
-                epoch,
-            };
-            &mut session_link
-        }
-        None => link,
-    };
-    find_and_cancel_on_server(m, active, &CancelTarget::from_request(r))
+    find_and_cancel_on_server(m, link, &CancelTarget::from_request(r))
 }

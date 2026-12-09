@@ -263,15 +263,15 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
     sim.w.ok(&sim.ms[0].wt, &["land", "--no-wait"]);
     sim.w.local_queue_run(&sim.ms[0]);
 
-    // 捕获会话 1 发出的 enqueue 请求并模拟它延迟超时。
+    // 捕获会话 1 发出的 enqueue 请求（及所属服务器连接会话）并模拟它延迟超时。
     struct DelayEnqueue<'a> {
         inner: FakeLink<'a>,
-        captured: Option<Value>,
+        captured: Option<(aigit_upstream::server::ConnSession, Value)>,
     }
     impl Link for DelayEnqueue<'_> {
         fn call(&mut self, req: Value) -> LinkResult<Value> {
             if req["op"] == "enqueue" {
-                self.captured = Some(req);
+                self.captured = Some((self.inner.session.clone(), req));
                 return Err(aigit_upstream::link::LinkError::Timeout);
             }
             self.inner.call(req)
@@ -287,7 +287,7 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
         }
     }
 
-    let captured = {
+    let (mut old_sess, captured) = {
         let mut m0 = sim.machine(0);
         let mut link = DelayEnqueue {
             inner: FakeLink::new(&sim.net, &sim.server, m0.run.clone()),
@@ -297,8 +297,12 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
         link.captured.expect("应捕获到 enqueue 请求")
     };
     assert!(
-        captured["session"].as_i64().is_some(),
-        "写请求应携带会话代数：{captured}"
+        captured.get("session").is_none(),
+        "客户端不再给写请求盖章，会话只在服务器入口把关：{captured}"
+    );
+    assert!(
+        old_sess.epoch.is_some(),
+        "服务器连接会话应记录代数：{old_sess:?}"
     );
 
     // 本机取消 entry=1 并重连同步（推进到会话 2）：此时服务器上还没有 entry，
@@ -316,7 +320,7 @@ fn m11_stale_session_writes_refused_and_late_in_flight_superseded_still_canceled
     );
 
     // 旧会话 1 的 enqueue 晚到服务器：必须被 stale_session 拒绝，队列保持为空。
-    let late_ans = sim.server.handle(&captured);
+    let late_ans = sim.server.handle_in_session(&mut old_sess, &captured);
     assert_eq!(late_ans["ok"], false, "旧会话写必须被拒：{late_ans}");
     assert_eq!(late_ans["error"], "stale_session", "{late_ans}");
     assert!(server_entries(&sim).is_empty(), "被拒的旧请求不能进队列");

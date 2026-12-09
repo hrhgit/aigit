@@ -130,7 +130,7 @@ fn invalidate_for_identity_change(
     m.state.invalidate_caches(clear_local_seq, keep_mail_box)?;
     let _ = m.run.git(&["update-ref", "-d", SEEN_MAIN]);
     let _ = m.run.git(&["update-ref", "-d", UPSTREAM_MAIN]);
-    let open = m.run.request(&json!({"op": "changes", "all": false}));
+    let open = m.local_raw(&json!({"op": "changes", "all": false}));
     if open["ok"] != true {
         return Ok(());
     }

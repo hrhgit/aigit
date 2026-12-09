@@ -34,9 +34,18 @@ fn main_in_refuses_what_the_server_put_back_meanwhile() {
     sim.w
         .git(&server, &["update-ref", "refs/aigit/main", &start]);
 
-    let said = sim.server.handle(&json!({
-        "op": "main_in", "commit": c2, "machine": "test", "base": c1,
-    }));
+    let mut sess = aigit_upstream::server::ConnSession::default();
+    let h = sim.server.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "test", "since": null, "site": "h:/test"}),
+    );
+    assert_eq!(h["ok"], true, "{h}");
+    let said = sim.server.handle_in_session(
+        &mut sess,
+        &json!({
+            "op": "main_in", "commit": c2, "machine": "test", "base": c1,
+        }),
+    );
     assert_eq!(said["ok"], false, "{said}");
     assert_eq!(said["error"], "rewound", "{said}");
     assert_eq!(sim.w.main_of(&server), start, "退掉的 c1 没有被送回去");

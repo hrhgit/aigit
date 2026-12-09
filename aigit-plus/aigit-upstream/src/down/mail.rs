@@ -205,7 +205,7 @@ fn handle_one_mail(
         return Ok(MailStep::Done);
     }
 
-    match check_mail_dir(&m.run, mail) {
+    match check_mail_dir(m, mail) {
         MailDir::Retry(err) => return Ok(MailStep::Retry(err)),
         MailDir::Gone(reason) => {
             m.state
@@ -299,8 +299,8 @@ enum MailDir {
 
 /// 查本机中心确认信写明的目录还在不在：只有 `not_found` 或目录确实没了才算 `dir_gone`，
 /// 别的瞬时错误（锁忙、拉起失败等）留待下次重试，绝不把可执行的信判死。
-fn check_mail_dir(run: &crate::run::Runner, mail: &Mail) -> MailDir {
-    let shown = run.request(&json!({"op": "show", "id": mail.change}));
+fn check_mail_dir(m: &Machine, mail: &Mail) -> MailDir {
+    let shown = m.local_raw(&json!({"op": "show", "id": mail.change}));
     if shown["ok"] != true {
         if shown["error"] == "not_found" {
             return MailDir::Gone(format!(

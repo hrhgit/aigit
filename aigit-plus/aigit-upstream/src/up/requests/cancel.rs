@@ -72,7 +72,7 @@ pub(super) fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<
 /// 处理断网/抢锁失败/中断留下的 `cancel_pending` 请求：统一走 [`find_and_cancel_on_server`]。
 fn process_cancel_pending(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     for r in m.state.requests(&["cancel_pending"])? {
-        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
         if local["ok"] != true && local["error"] != "not_found" {
             // S9：本机中心暂时不可用（如 busy），跳过留待下轮，绝不当成已结束。
             continue;
@@ -186,7 +186,7 @@ fn apply_pending_outcome(
 pub(super) fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     process_cancel_pending(m, link)?;
     for r in m.state.requests(&["new", "sending", "sent"])? {
-        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
         if local["ok"] != true {
             continue;
         }
@@ -279,7 +279,7 @@ fn apply_forward_outcome(
 /// 唯一把 `canceling` 收尾到 `canceled` 的路径：核对本机目标一致后再调 `queue cancel` 放行。
 pub(super) fn finish_canceling(m: &Machine) -> Result<()> {
     for r in m.state.requests(&["canceling"])? {
-        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
         if local["ok"] != true {
             if local["error"] == "not_found" {
                 m.state.move_request(

@@ -19,7 +19,7 @@ use aigit_upstream::link::{Link, LinkResult};
 use aigit_upstream::local::{Ask, State};
 use aigit_upstream::machine::Machine;
 use aigit_upstream::run::Runner;
-use aigit_upstream::server::Server;
+use aigit_upstream::server::{ConnSession, Server};
 use aigit_upstream::up::CancelServerOutcome;
 use common::{World, write_exec};
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 struct InterceptLink {
     server: Server,
+    session: ConnSession,
     cancel_rids: Vec<String>,
     override_entry_state: Option<(i64, &'static str)>,
     override_cancel_reply: Option<Value>,
@@ -41,6 +42,7 @@ impl InterceptLink {
         let server = Server::open_with(&w.server, run).unwrap();
         Self {
             server,
+            session: ConnSession::default(),
             cancel_rids: vec![],
             override_entry_state: None,
             override_cancel_reply: None,
@@ -58,7 +60,7 @@ impl Link for InterceptLink {
                 return Ok(reply);
             }
         }
-        let mut ans = self.server.handle(&req);
+        let mut ans = self.server.handle_in_session(&mut self.session, &req);
         if req["op"] == "entry"
             && let Some((target_id, forced_state)) = self.override_entry_state
             && req["entry"].as_i64() == Some(target_id)

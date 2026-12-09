@@ -82,7 +82,7 @@ fn finish_settling(m: &mut Machine, link: &mut dyn Link, followed: bool) -> Resu
     }
     if !followed {
         let any_still_in_line = settling.iter().any(|r| {
-            let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+            let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
             local["ok"] == true
                 && local_target_matches(&local, r)
                 && matches!(
@@ -100,7 +100,7 @@ fn finish_settling(m: &mut Machine, link: &mut dyn Link, followed: bool) -> Resu
         _ => false,
     };
     for r in settling {
-        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
         if local["ok"] != true {
             if local["error"] == "not_found" {
                 m.state
@@ -220,7 +220,7 @@ fn has_revert_trailer_in_range(m: &Machine, landing_sha: &str, rev_spec: &str) -
 fn retry_waiting(m: &Machine) -> Result<()> {
     for (from, to) in [("noop", "told"), ("denied", "told")] {
         for r in m.state.requests(&[from])? {
-            let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+            let local = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
             if local["ok"] == true && !local_target_matches(&local, &r) {
                 m.state
                     .move_request(r.entry, &r.version, from, to, None, &r.reason)?;

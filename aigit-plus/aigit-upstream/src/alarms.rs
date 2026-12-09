@@ -192,6 +192,15 @@ pub const CATALOG: &[AlarmSpec] = &[
         help: "该机器对齐主干并同步后会自动清除；若机器已退役或重建，请在服务器运行 aigit upstream machine forget <机器号>",
     },
     AlarmSpec {
+        pattern: "client_apart:",
+        display: "client_apart:*",
+        owner: Owner::Server,
+        clear: ClearPolicy::AutoWhenResolved,
+        store: Store::ServerDb,
+        divergence: false,
+        help: "该机器对齐主干并同步后会自动清除；若机器已退役或重建，请在服务器运行 aigit upstream machine forget <机器号>",
+    },
+    AlarmSpec {
         pattern: "machine_offline:",
         display: "machine_offline:*",
         owner: Owner::Server,

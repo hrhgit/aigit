@@ -241,15 +241,16 @@ impl ServerState {
     }
 
     /// 注销退役或重建的客户端机器：在同一写事务里删除 `machines`、`sessions` 及对应的
-    /// `apart:<id>` / `duplicate_machine:<id>` 服务器警报（M8）。
+    /// `apart:<id>` / `client_apart:<id>` / `duplicate_machine:<id>` 服务器警报（M8）。
     pub fn forget_machine(&self, machine_id: &str) -> Result<bool> {
         let tx = self.write_tx()?;
         let n = tx.execute("DELETE FROM machines WHERE machine_id=?1", [machine_id])?;
         tx.execute("DELETE FROM sessions WHERE machine_id=?1", [machine_id])?;
         tx.execute(
-            "DELETE FROM server_alarms WHERE kind IN (?1, ?2)",
+            "DELETE FROM server_alarms WHERE kind IN (?1, ?2, ?3)",
             params![
                 format!("apart:{machine_id}"),
+                format!("client_apart:{machine_id}"),
                 format!("duplicate_machine:{machine_id}"),
             ],
         )?;

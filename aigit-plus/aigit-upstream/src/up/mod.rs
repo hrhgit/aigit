@@ -47,7 +47,7 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         && m.run.is_ancestor(&local, branch)?
         && mainline::carries_from(&m.run, branch, &server, &local)?
     {
-        let said = m.run.request(&json!({
+        let said = m.local_raw(&json!({
             "op": "advance",
             "commit": branch,
             "base": local,

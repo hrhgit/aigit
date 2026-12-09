@@ -295,10 +295,26 @@ fn m13_transient_local_show_error_does_not_report_dir_gone() {
     crate::common::write_exec(
         &fake_aigit,
         &format!(
-            "#!/bin/sh\nif [ \"$1\" = \"request\" ] && [ -f '{}' ]; then\n  body=$(cat)\n  case \"$body\" in\n    *'\"op\":\"show\"'*) echo '{{\"ok\":false,\"error\":\"busy\",\"message\":\"模拟锁忙\",\"data\":null}}'; exit 0;;\n  esac\n  printf '%s' \"$body\" | '{}' \"$@\"\nelse\n  exec '{}' \"$@\"\nfi\n",
-            busy_flag.display(),
-            real_aigit.display(),
-            real_aigit.display(),
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ] && [ -f '{flag}' ]; then\n\
+               while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                   *'\"op\":\"show\"'*) echo '{{\"ok\":false,\"error\":\"busy\",\"message\":\"模拟锁忙\",\"data\":null}}' ;;\n\
+                   *) printf '%s\\n' \"$line\" | '{real}' request ;;\n\
+                 esac\n\
+               done\n\
+               exit 0\n\
+             elif [ \"$1\" = \"request\" ] && [ -f '{flag}' ]; then\n\
+               body=$(cat)\n\
+               case \"$body\" in\n\
+                 *'\"op\":\"show\"'*) echo '{{\"ok\":false,\"error\":\"busy\",\"message\":\"模拟锁忙\",\"data\":null}}'; exit 0;;\n\
+               esac\n\
+               printf '%s' \"$body\" | '{real}' \"$@\"\n\
+             else\n\
+               exec '{real}' \"$@\"\n\
+             fi\n",
+            flag = busy_flag.display(),
+            real = real_aigit.display(),
         ),
     );
 

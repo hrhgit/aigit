@@ -67,15 +67,18 @@ fn answer_lost_after_enqueue_queues_once() {
     let req = st.requests(&["sending"]).unwrap();
     assert_eq!(req.len(), 1, "本机记着送过、没收到回答");
     let id = m.machine_id().unwrap().unwrap();
-    sim.net.borrow_mut().late.push(serde_json::json!({
-        "op": "enqueue", "change": req[0].change, "version": v,
-        "request_id": format!("up/{id}/{}/{v}", req[0].entry),
-    }));
+    sim.net.borrow_mut().late.push((
+        link.session.clone(),
+        serde_json::json!({
+            "op": "enqueue", "change": req[0].change, "version": v,
+            "request_id": format!("up/{id}/{}/{v}", req[0].entry),
+        }),
+    ));
     sim.pass(0, Faults::none(), None).unwrap();
     sim.net.borrow_mut().faults = Faults::none();
     let late = std::mem::take(&mut sim.net.borrow_mut().late);
-    for old in late {
-        sim.server.handle(&old);
+    for (mut old_sess, old) in late {
+        sim.server.handle_in_session(&mut old_sess, &old);
     }
     assert_eq!(server_entries_for(&sim, &v), 1, "不重复排队");
     sim.w.server_queue_run();

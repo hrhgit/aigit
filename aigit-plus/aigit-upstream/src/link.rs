@@ -13,6 +13,8 @@ pub enum LinkError {
     Down(String),
     /// 等不到回答。请求可能到了、也可能没到：重发要带同一个请求号。
     Timeout,
+    /// 对端返回了非 JSON 行、非 JSON 对象或 `re` 不匹配的错误帧。
+    Protocol(String),
 }
 
 impl std::fmt::Display for LinkError {
@@ -20,13 +22,17 @@ impl std::fmt::Display for LinkError {
         match self {
             LinkError::Down(why) => write!(f, "和服务器的连接断了：{why}"),
             LinkError::Timeout => write!(f, "等服务器的回答超时"),
+            LinkError::Protocol(why) => write!(f, "服务器协议错误：{why}"),
         }
     }
 }
 
 impl From<LinkError> for crate::Error {
     fn from(e: LinkError) -> Self {
-        crate::Error::new("offline", e.to_string())
+        match e {
+            LinkError::Protocol(_) => crate::Error::new("protocol", e.to_string()),
+            LinkError::Down(_) | LinkError::Timeout => crate::Error::new("offline", e.to_string()),
+        }
     }
 }
 

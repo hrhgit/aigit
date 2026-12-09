@@ -39,7 +39,7 @@ pub fn recover_waiting(m: &Machine) -> Result<()> {
 
 /// 补记单条 `waiting`（应对断电丢掉 `pre-land` 最后一次写入）。
 pub(super) fn recover_one_waiting(m: &Machine, entry: i64) -> Result<()> {
-    let e = m.run.request(&json!({"op": "entry", "entry": entry}));
+    let e = m.local_raw(&json!({"op": "entry", "entry": entry}));
     if e["ok"] == true {
         recover_entry(m, &e)?;
     }
@@ -186,7 +186,7 @@ fn pick_newest_landings(m: &mut Machine, link: &mut dyn Link) -> Result<Vec<Requ
 }
 
 fn local_version_order(m: &Machine, change: &str) -> Vec<String> {
-    let local = m.run.request(&json!({"op": "show", "id": change}));
+    let local = m.local_raw(&json!({"op": "show", "id": change}));
     if local["ok"] != true {
         return vec![];
     }
@@ -208,7 +208,7 @@ fn prepare_send(m: &Machine, r: &Request, tried: bool) -> Result<Option<Value>> 
     {
         return Ok(None);
     }
-    let asked = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+    let asked = m.local_raw(&json!({"op": "entry", "entry": r.entry}));
     if !local_entry_waiting_matches(&asked, r) {
         if !tried {
             let _ = m
