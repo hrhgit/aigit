@@ -14,7 +14,7 @@ use super::state::{To, shift};
 use super::{IN_LINE, listed};
 use crate::error::{Error, Result};
 use crate::store::{event, row};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 /// A newer version of `change` than its version number `seq`: in line to
@@ -79,10 +79,7 @@ pub(crate) fn back_in_line(db: &Connection, id: i64, from: &[&str], to: To) -> R
     let sql = "SELECT q.change_id, q.version, v.seq FROM queue q
                JOIN versions v ON v.commit_sha=q.version
                WHERE q.id=?1 AND q.kind='land'";
-    let found: Option<(String, String, i64)> = db
-        .prepare_cached(sql)?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
+    let found = row::<(String, String, i64)>(db, sql, [id])?;
     let newer = match &found {
         Some((change, _, seq)) => newer_than(db, change, Some(id), *seq)?,
         None => None, // a revert or a rollback: about no one version

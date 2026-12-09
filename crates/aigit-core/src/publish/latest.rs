@@ -2,11 +2,10 @@
 //! `git cat-file --batch`. What plugins that look at every change ask,
 //! instead of one `show` each.
 use super::query::{
-    change_from_row, conflicts_of, last_landed_of, resolve, version_from_row, with_opened,
+    change_from_row, conflicts_of, fallback_who, last_entry_with_state, last_landed_of, resolve,
+    version_from_row, with_opened,
 };
 use crate::error::{Result, err};
-use crate::names::Who;
-use crate::queue;
 use crate::store::{Store, column, meta_get, origin_json};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -126,15 +125,7 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
             } else {
                 None
             };
-            let name: String = r.get(2)?;
-            let who = match &ver {
-                Some(v) => v.who.clone(),
-                None => Who {
-                    name,
-                    ..Who::default()
-                }
-                .to_json(),
-            };
+            let who = fallback_who(ver.as_ref().map(|v| &v.who), r.get(2)?);
             let change_val = change_from_row(r, who)?;
             Ok(json!({
                 "id": id, "ok": true,
@@ -159,11 +150,7 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
         item["conflicts"] = json!(conflicts_of(db, &change)?);
     }
     if include_queue {
-        let last_entry = queue::last_entry(db, &change)?;
-        let last_entry_state = last_entry
-            .as_ref()
-            .and_then(|e| e["state"].as_str())
-            .map(str::to_string);
+        let (last_entry, last_entry_state) = last_entry_with_state(db, &change)?;
         item["queue"] = json!(last_entry);
         item["last_entry_state"] = json!(last_entry_state);
         item["last_landed"] = last_landed_of(db, &change)?;

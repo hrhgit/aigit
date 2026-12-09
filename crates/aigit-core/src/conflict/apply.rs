@@ -141,30 +141,27 @@ fn clear_gone(
     for (a, b, _, _, _) in existing {
         let closed =
             !current_open.contains_key(a) || (!b.is_empty() && !current_open.contains_key(b));
-        if closed {
-            db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
-                .execute([a, b])?;
-            announce(db, "conflict_cleared", a, b, &[])?;
-            continue;
-        }
-        let key = (a.clone(), b.clone());
-        if computed.active.contains_key(&key) || computed.skipped_pairs.contains(&key) {
-            continue;
-        }
-        let clear = if b.is_empty() {
-            in_scope(a) && still(&computed.evaluated_main, a)
-        } else if in_scope(a) || in_scope(b) {
-            let a_dirty = computed.dirty_on_main.contains(a)
-                && still(&computed.evaluated_paths, a)
-                && current_open.contains_key(b);
-            let b_dirty = computed.dirty_on_main.contains(b)
-                && still(&computed.evaluated_paths, b)
-                && current_open.contains_key(a);
-            a_dirty
-                || b_dirty
-                || (still(&computed.evaluated_paths, a) && still(&computed.evaluated_paths, b))
+        let clear = if closed {
+            true
         } else {
-            false
+            let key = (a.clone(), b.clone());
+            if computed.active.contains_key(&key) || computed.skipped_pairs.contains(&key) {
+                false
+            } else if b.is_empty() {
+                in_scope(a) && still(&computed.evaluated_main, a)
+            } else if in_scope(a) || in_scope(b) {
+                let a_dirty = computed.dirty_on_main.contains(a)
+                    && still(&computed.evaluated_paths, a)
+                    && current_open.contains_key(b);
+                let b_dirty = computed.dirty_on_main.contains(b)
+                    && still(&computed.evaluated_paths, b)
+                    && current_open.contains_key(a);
+                a_dirty
+                    || b_dirty
+                    || (still(&computed.evaluated_paths, a) && still(&computed.evaluated_paths, b))
+            } else {
+                false
+            }
         };
         if clear {
             db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?

@@ -7,7 +7,7 @@
 //! it again. A power cut loses a publish or a close whole, its `attached` with
 //! it, so what is read here always agrees with `changes` and `versions`.
 use super::Store;
-use super::db::{one, rows};
+use super::db::{column, one, rows};
 use crate::error::Result;
 use crate::queue;
 use serde_json::{Map, Value};
@@ -76,10 +76,7 @@ impl Store {
         let sql = "SELECT o.change_id FROM origins o
                    JOIN changes c ON c.id=o.change_id AND c.state='open'
                    WHERE o.attached=1 AND o.machine=?1 AND o.dir_id=?2 LIMIT 2";
-        Ok(rows::<(String,)>(&self.db, sql, [machine, dir_id])?
-            .into_iter()
-            .map(|(id,)| id)
-            .collect())
+        column(&self.db, sql, [machine, dir_id])
     }
 
     /// Pure-read state (`"open"` / `"closed"` / `None`) of one change.

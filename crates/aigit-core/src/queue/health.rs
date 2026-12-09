@@ -71,15 +71,6 @@ pub(crate) fn record_allowed(db: &Connection, entry: i64, allowed: &[String]) ->
     Ok(())
 }
 
-/// How `by` is shown as a program name (`hooks/pre-land` or `aigit-<name>`).
-fn program_name(by: &str) -> String {
-    if by.is_empty() {
-        format!("hooks/{POINT}")
-    } else {
-        format!("aigit-{by}")
-    }
-}
-
 /// Compute center-level alarms for every still-configured `pre-land` program
 /// whose latest recorded answer was an infrastructure failure.
 pub(crate) fn infra_alarms(store: &Store) -> Result<Vec<Value>> {
@@ -105,7 +96,7 @@ pub(crate) fn infra_alarms(store: &Store) -> Result<Vec<Value>> {
             .map_or(*last_seen, |(_, _, _, t)| *t);
         out.push(json!({
             "alarm": "hook_infra",
-            "program": program_name(&by),
+            "program": hook::shown_name(&by, POINT),
             "by": by,
             "infra": true,
             "kind": kind,

@@ -62,6 +62,11 @@ pub(crate) fn column<T: rusqlite::types::FromSql>(
         .collect())
 }
 
+/// The sequence number of the newest event in `events`, or `0` when empty.
+pub(crate) fn max_event_seq(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+}
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

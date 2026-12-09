@@ -207,12 +207,19 @@ impl Git {
                 })
                 .collect());
         }
+        self.diff_tree_git(a, b, true)
+    }
+
+    fn diff_tree_git(&self, a: &str, b: &str, lossy: bool) -> Result<Vec<DiffEntry>> {
         let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
-        let out = self.exec_bytes(&args, &[], None)?;
+        let out = self.exec(&args, &[], None)?;
         if out.code != 0 {
             return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
         }
-        Ok(parse_raw_diff(&String::from_utf8_lossy(&out.stdout)))
+        if !lossy {
+            names(&out)?;
+        }
+        Ok(parse_raw_diff(&out.stdout))
     }
 }
 
@@ -231,8 +238,9 @@ impl Git {
     /// Resolve `spec` to a commit and return `(full_sha, raw_commit_bytes)`.
     /// Answered in-process via `gix` when possible; falls back to `git cat-file --batch`.
     pub fn commit_raw(&self, spec: &str) -> Result<(String, Vec<u8>)> {
+        let not_found = || err("not_found", format!("找不到提交 {spec}"));
         if spec.is_empty() || spec.contains(['\n', '\r', '\0']) {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         }
         if shared(spec)
             && let Some(found) = self.inside(|lib| lib.commit_raw(spec))
@@ -242,23 +250,23 @@ impl Git {
         let query = format!("{spec}^{{commit}}\n");
         let out = self.exec_bytes(&["cat-file", "--batch"], &[], Some(query.as_bytes()))?;
         if out.code != 0 {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         }
         let Some(nl) = out.stdout.iter().position(|&b| b == b'\n') else {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         };
         let header = std::str::from_utf8(&out.stdout[..nl]).unwrap_or("");
         let mut parts = header.split(' ');
         let (Some(id), Some("commit"), Some(size)) = (parts.next(), parts.next(), parts.next())
         else {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         };
         let Ok(size) = size.parse::<usize>() else {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         };
         let body = &out.stdout[nl + 1..];
         if !is_id(id) || body.len() < size {
-            return err("not_found", format!("找不到提交 {spec}"));
+            return not_found();
         }
         Ok((id.to_string(), body[..size].to_vec()))
     }
@@ -414,7 +422,7 @@ impl Git {
                 let files: std::result::Result<Vec<_>, _> = files.into_iter().map(text).collect();
                 files.or_else(|_| unreadable_name())?
             }
-            None => self.changed_says_git(a, b)?,
+            None => self.diff_tree_git(a, b, false)?,
         };
         let shared: Arc<[DiffEntry]> = Arc::from(files);
         if keep {
@@ -465,16 +473,6 @@ impl Git {
             .filter(|e| e.kind == DiffKind::Added)
             .map(|e| e.path.clone())
             .collect())
-    }
-
-    fn changed_says_git(&self, a: &str, b: &str) -> Result<Vec<DiffEntry>> {
-        let args = ["diff-tree", "-r", "--raw", "-z", "--no-renames", a, b];
-        let out = self.exec(&args, &[], None)?;
-        if out.code != 0 {
-            return err("git", format!("git diff-tree 失败：{}", out.stderr.trim()));
-        }
-        names(&out)?;
-        Ok(parse_raw_diff(&out.stdout))
     }
 
     /// Commits on the first-parent line after `from` (or from the very first one) up to `to`,

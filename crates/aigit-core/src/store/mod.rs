@@ -13,8 +13,8 @@ pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
 pub use origins::LocalOrigin;
 
 pub(crate) use db::{
-    column, event, fnv, live_landing, mark_stale, meta_get, meta_new, meta_set, one, parsed, row,
-    rows,
+    column, event, fnv, live_landing, mark_stale, max_event_seq, meta_get, meta_new, meta_set, one,
+    parsed, row, rows,
 };
 pub(crate) use origins::origin_json;
 pub(crate) use reconcile::landed_candidate;
@@ -252,8 +252,7 @@ impl Store {
     /// Atomically initialize `key` to the current newest event sequence if absent.
     pub fn init_meta_to_last_event(&self, key: &str) -> Result<bool> {
         self.write(|db| {
-            let last: i64 =
-                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            let last = max_event_seq(db)?;
             meta_new(db, key, &last.to_string())
         })
     }
@@ -332,13 +331,23 @@ impl Store {
 
     /// The events up to this sequence number are on the disk.
     pub fn durable_events(&self) -> Result<i64> {
-        self.durable_at("events_durable")
+        Self::durable_in(&self.db, "events_durable")
     }
 
-    fn durable_at(&self, key: &str) -> Result<i64> {
-        Ok(meta_get(&self.db, key)?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
+    fn durable_in(db: &Connection, key: &str) -> Result<i64> {
+        Ok(meta_get(db, key)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring
+    /// `NORMAL` afterward so everything written up to commit is on disk.
+    fn write_full(&self, f: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        // The level of waiting is the connection's, taken at commit: an
+        // outer write would commit without it.
+        debug_assert!(self.db.is_autocommit(), "write_full inside a write");
+        self.db.execute_batch("PRAGMA synchronous=FULL")?;
+        let written = self.write(f);
+        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        written
     }
 
     /// The answer of the write under way leaves the center, and must not be
@@ -350,10 +359,9 @@ impl Store {
     /// event, made durable once the outermost write has committed. One wait
     /// covers many, and the events read next need no wait of their own.
     pub(crate) fn hand_out(&self, db: &Connection) -> Result<()> {
-        let newest: i64 =
-            db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        let newest = max_event_seq(db)?;
         if self.db.is_autocommit() {
-            if newest > 0 && self.durable_at("events_durable")? < newest {
+            if newest > 0 && self.durable_events()? < newest {
                 return self.durable_to(newest);
             }
             return self.flush_wal();
@@ -367,48 +375,34 @@ impl Store {
     /// Force a `PRAGMA synchronous=FULL` WAL flush when a handed-out state
     /// change did not add a new event row above `events_durable`.
     fn flush_wal(&self) -> Result<()> {
-        debug_assert!(self.db.is_autocommit(), "flush_wal inside a write");
-        self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        let written = self.write(|db| {
-            let top: i64 =
-                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
-            let cur: i64 = meta_get(db, "events_durable")?
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
+        self.write_full(|db| {
+            let top = max_event_seq(db)?;
+            let cur = Self::durable_in(db, "events_durable")?;
             meta_set(db, "events_durable", &cur.max(top).to_string())
-        });
-        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
-        written
+        })
     }
 
     /// Everything written up to now is on the disk, and `key` says up to `seq`.
     /// Only ever raised: looked at again inside the write, so two that race
     /// cannot put it back below what the other made durable (wdreview M11).
     fn durable(&self, key: &str, seq: i64) -> Result<()> {
-        if seq <= 0 || self.durable_at(key)? >= seq {
+        if seq <= 0 || Self::durable_in(&self.db, key)? >= seq {
             return Ok(());
         }
         test_pause("durable_checked");
-        // The level of waiting is the connection's, taken at commit: an
-        // outer write would commit without it.
-        debug_assert!(self.db.is_autocommit(), "durable inside a write");
         // Written only this way, so what it says is on the disk, and so is
-        // everything written before it.
-        self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        // Read again under the lock, and only ever raised (M11). A number
-        // past the newest event was never handed out by us (a `since` past
-        // the end comes back as its `next`): nothing to make durable.
-        let written = self.write(|db| {
-            let now: i64 = meta_get(db, key)?.and_then(|v| v.parse().ok()).unwrap_or(0);
-            let top: i64 =
-                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        // everything written before it. Read again under the lock, and only
+        // ever raised (M11). A number past the newest event was never handed
+        // out by us (a `since` past the end comes back as its `next`): nothing
+        // to make durable.
+        self.write_full(|db| {
+            let now = Self::durable_in(db, key)?;
+            let top = max_event_seq(db)?;
             if now < seq && seq <= top {
                 meta_set(db, key, &seq.to_string())?;
             }
             Ok(())
-        });
-        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
-        written
+        })
     }
 
     /// One read: all of `f` sees the database as it was at one moment (one WAL
@@ -440,7 +434,7 @@ impl Store {
             let pending = self.hand_out_pending.replace(0);
             let flush = self.hand_out_flush.replace(false);
             let value = value?;
-            if pending > 0 && self.durable_at("events_durable")? < pending {
+            if pending > 0 && self.durable_events()? < pending {
                 self.durable_to(pending)?;
             } else if flush {
                 self.flush_wal()?;

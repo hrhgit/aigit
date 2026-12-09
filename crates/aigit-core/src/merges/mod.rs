@@ -75,6 +75,14 @@ impl MergeBatch {
     pub(crate) fn wrote(&self) -> bool {
         self.written > 0 || !self.pending.is_empty()
     }
+
+    fn record(&mut self, policy: &MergePolicy, ask: &MergeAsk, merged: &Merge, persist: bool) {
+        let k = (policy.key.clone(), ask.clone());
+        if self.seen.insert(k, merged.clone()).is_none() && persist && policy.clear {
+            self.pending
+                .push((policy.key.clone(), ask.clone(), merged.clone()));
+        }
+    }
 }
 
 impl Store {
@@ -250,12 +258,7 @@ impl Store {
             if persist && share.len() < wanted.len() && policy.clear {
                 for (ask, answer) in share.iter().zip(&answers[answers.len() - share.len()..]) {
                     if let Ok(merged) = answer {
-                        let k = (policy.key.clone(), ask.clone());
-                        if batch.seen.insert(k, merged.clone()).is_none() {
-                            batch
-                                .pending
-                                .push((policy.key.clone(), ask.clone(), merged.clone()));
-                        }
+                        batch.record(policy, ask, merged, true);
                     }
                 }
                 let _ = self.write(|db| batch.flush(db));
@@ -264,12 +267,7 @@ impl Store {
         test_pause("merge3_after_git");
         for (ask, answer) in wanted.iter().zip(answers) {
             if let Ok(merged) = &answer {
-                let k = (policy.key.clone(), ask.clone());
-                if batch.seen.insert(k, merged.clone()).is_none() && persist && policy.clear {
-                    batch
-                        .pending
-                        .push((policy.key.clone(), ask.clone(), merged.clone()));
-                }
+                batch.record(policy, ask, merged, persist);
             } else if let Err(e) = &answer {
                 // Failures are not remembered: every one asking gets it.
                 for (i, a) in asks.iter().enumerate() {

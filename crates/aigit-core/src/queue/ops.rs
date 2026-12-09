@@ -9,47 +9,13 @@ use crate::store::{Store, event, one, row, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-/// If `commit_enqueue(change, version)` would replace an existing `queued` or
-/// `waiting` entry in place, return that entry's id so its holders can be asked
-/// (`stage: "cancel"`) before taking the write lock.
-pub(crate) fn replace_target(db: &Connection, change: &str, version: &str) -> Result<Option<i64>> {
-    let sql = "SELECT change_id, seq FROM versions WHERE commit_sha=?1";
-    let owner: Option<(String, i64)> = row(db, sql, [version])?;
-    let Some(seq) = owner.filter(|(c, _)| c == change).map(|(_, seq)| seq) else {
-        return Ok(None);
-    };
-    let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
-    if state.as_deref() != Some("open") {
-        return Ok(None);
-    }
-    let sql = format!(
-        "SELECT id, version, state FROM queue WHERE change_id=?1 AND state IN {} AND kind='land' ORDER BY id",
-        listed(IN_LINE)
-    );
-    let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
-    if active.iter().any(|(_, v, _)| v == version) {
-        return Ok(None);
-    }
-    if order::newer_than(db, change, None, seq)?.is_some() {
-        return Ok(None);
-    }
-    Ok(active
-        .iter()
-        .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
-        .map(|(id, _, _)| *id))
+enum EnqueuePlan {
+    Already(i64),
+    Replace { id: i64, old: String },
+    Append,
 }
 
-/// Pure-SQLite write transaction for `enqueue`, by the one rule of
-/// `order.rs`: the version asked for already in line is that request; one
-/// older than a version in line or landed is refused; one newer than the
-/// change's request that is not being asked about or landing yet takes its
-/// place; otherwise it goes in line at the end.
-pub(crate) fn commit_enqueue(
-    db: &Connection,
-    change: &str,
-    version: &str,
-    asked: Asked,
-) -> Result<i64> {
+fn plan_enqueue(db: &Connection, change: &str, version: &str) -> Result<EnqueuePlan> {
     let sql = "SELECT change_id, seq FROM versions WHERE commit_sha=?1";
     let owner: Option<(String, i64)> = row(db, sql, [version])?;
     let Some(seq) = owner.filter(|(c, _)| c == change).map(|(_, seq)| seq) else {
@@ -65,36 +31,68 @@ pub(crate) fn commit_enqueue(
     );
     let active: Vec<(i64, String, String)> = rows(db, &sql, [change])?;
     if let Some((id, _, _)) = active.iter().find(|(_, v, _)| v == version) {
-        return Ok(*id); // already asked for
+        return Ok(EnqueuePlan::Already(*id));
     }
     if let Some(newer) = order::newer_than(db, change, None, seq)? {
         return Err(order::older(newer));
     }
     if let Some((id, old, _)) = active
-        .iter()
+        .into_iter()
         .find(|(_, _, s)| matches!(s.as_str(), "queued" | "waiting"))
     {
-        if let Some(by) = super::holders::first_holder(db, *id)? {
-            return Err(super::holders::held_in_tx(*id, &by));
-        }
-        // Not started yet: keep the place in line, land the newer version
-        // instead. It is the same request: how often it was asked about and
-        // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
-        // or asking again and again would start the count over each time.
-        // The request it is now is the one that asked for this version.
-        shift(db, *id, &["queued", "waiting"], To::Queued)?;
-        db.execute(
-            "UPDATE queue SET version=?2, message=?3, files=?4, request_id=?5 WHERE id=?1",
-            params![id, version, asked.message, asked.files, asked.request_id],
-        )?;
-        let data = json!({"entry": id, "kind": "land", "version": version, "replaces": old,
-                          "request_id": asked.request_id});
-        event(db, "enqueued", Some(change), data)?;
-        return Ok(*id);
+        return Ok(EnqueuePlan::Replace { id, old });
     }
-    let id = add(db, Kind::Land, change, version, asked)?;
-    let data = json!({"entry": id, "kind": "land", "version": version,
-                      "request_id": asked.request_id});
+    Ok(EnqueuePlan::Append)
+}
+
+/// If `commit_enqueue(change, version)` would replace an existing `queued` or
+/// `waiting` entry in place, return that entry's id so its holders can be asked
+/// (`stage: "cancel"`) before taking the write lock.
+pub(crate) fn replace_target(db: &Connection, change: &str, version: &str) -> Result<Option<i64>> {
+    match plan_enqueue(db, change, version) {
+        Ok(EnqueuePlan::Replace { id, .. }) => Ok(Some(id)),
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.code, "not_found" | "closed" | "replaced") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Pure-SQLite write transaction for `enqueue`, by the one rule of
+/// `order.rs`: the version asked for already in line is that request; one
+/// older than a version in line or landed is refused; one newer than the
+/// change's request that is not being asked about or landing yet takes its
+/// place; otherwise it goes in line at the end.
+pub(crate) fn commit_enqueue(
+    db: &Connection,
+    change: &str,
+    version: &str,
+    asked: Asked,
+) -> Result<i64> {
+    let (id, replaced) = match plan_enqueue(db, change, version)? {
+        EnqueuePlan::Already(id) => return Ok(id),
+        EnqueuePlan::Replace { id, old } => {
+            if let Some(by) = super::holders::first_holder(db, id)? {
+                return Err(super::holders::held_in_tx(id, &by));
+            }
+            // Not started yet: keep the place in line, land the newer version
+            // instead. It is the same request: how often it was asked about and
+            // since when it is in line stay (`attempts`, `enqueued`, `alarmed`),
+            // or asking again and again would start the count over each time.
+            // The request it is now is the one that asked for this version.
+            shift(db, id, &["queued", "waiting"], To::Queued)?;
+            db.execute(
+                "UPDATE queue SET version=?2, message=?3, files=?4, request_id=?5 WHERE id=?1",
+                params![id, version, asked.message, asked.files, asked.request_id],
+            )?;
+            (id, Some(old))
+        }
+        EnqueuePlan::Append => (add(db, Kind::Land, change, version, asked)?, None),
+    };
+    let mut data = json!({"entry": id, "kind": "land", "version": version,
+                          "request_id": asked.request_id});
+    if let Some(old) = replaced {
+        data["replaces"] = json!(old);
+    }
     event(db, "enqueued", Some(change), data)?;
     Ok(id)
 }

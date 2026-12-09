@@ -9,8 +9,7 @@ type EventRow = (i64, i64, String, Option<String>, String);
 /// The sequence number of the newest event; 0 when there is none. Before it
 /// is told to anyone outside, see that it is on the disk (`Store::durable_to`).
 pub fn last_event(store: &Store) -> Result<i64> {
-    let newest = "SELECT COALESCE(MAX(seq), 0) FROM events";
-    Ok(store.db.query_row(newest, [], |r| r.get(0))?)
+    crate::store::max_event_seq(&store.db)
 }
 
 /// Which kinds of events a read wants: `only` these (all when empty), and

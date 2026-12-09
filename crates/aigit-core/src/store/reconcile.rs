@@ -1,6 +1,7 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
 use super::db::{
-    column, event, failpoint, mark_stale, meta_get, meta_set, now, one, row, rows, test_pause,
+    column, event, failpoint, mark_stale, max_event_seq, meta_get, meta_set, now, one, row, rows,
+    test_pause,
 };
 use super::{MAIN, Store};
 use crate::error::{Error, Result, err};
@@ -43,6 +44,36 @@ pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<Vec<i64>
     Ok(made)
 }
 
+/// Record `commit` as reverting `landing` in `reverted`, optionally dropping a
+/// pending `claims` row, and settle matching candidate/revert queue entries.
+/// Returns `Ok(None)` if `landing` was already recorded in `reverted`.
+fn record_reverted(
+    db: &Connection,
+    commit: &str,
+    landing: &str,
+    drop_claim: bool,
+) -> Result<Option<Option<i64>>> {
+    let made = landed_candidate(db, commit)?;
+    let added = db.execute(
+        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
+        params![landing, commit, now()],
+    )?;
+    if drop_claim {
+        db.execute("DELETE FROM claims WHERE main_commit=?1", [landing])?;
+    }
+    if added == 0 {
+        return Ok(None);
+    }
+    // Requests to take it back that are still to be carried out are done.
+    let asked = column(
+        db,
+        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
+        [landing],
+    )?;
+    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    Ok(Some(made.last().or_else(|| shifted.last()).copied()))
+}
+
 /// Inside `record`: `commit` on main takes `landing` back out. `false`: what
 /// it names is not a landing here, or one taken back already, and it counts
 /// as a commit from outside.
@@ -57,27 +88,14 @@ fn taken_back(
 ) -> Result<bool> {
     let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
-        return taken_back_claim(db, commit, landing);
+        if one::<i64>(db, "SELECT 1 FROM claims WHERE main_commit=?1", [landing])?.is_none() {
+            return Ok(false);
+        }
+        return Ok(record_reverted(db, commit, landing, true)?.is_some());
     };
-    let made = landed_candidate(db, commit)?;
-    let mut entry = made.last().copied();
-    let added = db.execute(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-        params![landing, commit, now()],
-    )?;
-    if added == 0 {
+    let Some(entry) = record_reverted(db, commit, landing, false)? else {
         return Ok(false);
-    }
-    // Requests to take it back that are still to be carried out are done.
-    let asked = column(
-        db,
-        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
-        [landing],
-    )?;
-    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
-    if entry.is_none() {
-        entry = shifted.last().copied();
-    }
+    };
     if undone.contains(landing) {
         return Ok(true);
     }
@@ -95,33 +113,6 @@ fn taken_back(
         "reopened": reopened, "who": who.map(|w| w.to_json()),
     });
     event(db, "reverted", Some(&change), data)?;
-    Ok(true)
-}
-
-/// A revert commit on main takes back a landing still held only in `claims`
-/// (its version has not arrived yet): record it in `reverted`, drop the claim
-/// so `landing::settle` will never turn it into a landing or emit `landed`,
-/// and settle any matching queue entries.
-fn taken_back_claim(db: &Connection, commit: &str, landing: &str) -> Result<bool> {
-    let claim_sql = "SELECT 1 FROM claims WHERE main_commit=?1";
-    if one::<i64>(db, claim_sql, [landing])?.is_none() {
-        return Ok(false);
-    }
-    landed_candidate(db, commit)?;
-    let added = db.execute(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-        params![landing, commit, now()],
-    )?;
-    db.execute("DELETE FROM claims WHERE main_commit=?1", [landing])?;
-    if added == 0 {
-        return Ok(false);
-    }
-    let asked = column(
-        db,
-        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
-        [landing],
-    )?;
-    queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
     Ok(true)
 }
 
@@ -433,8 +424,7 @@ impl Store {
         } else if one::<i64>(db, "SELECT 1 FROM dropped LIMIT 1", [])?.is_some() {
             // Main and the event that recorded it: main back at a commit it
             // was at before is still another check (#18).
-            let seq: i64 =
-                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            let seq = max_event_seq(db)?;
             meta_set(db, "dropped_check", &format!("{} {seq}", seen.main))?;
         }
         let mut dropped = vec![];

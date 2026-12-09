@@ -94,29 +94,8 @@ impl Git {
         Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(default))
     }
 
-    /// Every value of a key that may be set several times, in the order git reads them.
-    pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
-        let tidy = |values: Vec<String>| {
-            let values = values.into_iter().map(|value| value.trim().to_string());
-            values.filter(|value| !value.is_empty()).collect()
-        };
-        if let Some(values) = self.inside(|lib| lib.config(key)) {
-            return Ok(tidy(values));
-        }
-        let out = self.exec(&["config", "--get-all", "-z", key], &[], None)?;
-        match out.code {
-            0 => Ok(tidy(out.stdout.split('\0').map(str::to_string).collect())),
-            1 => Ok(vec![]),
-            _ => err(
-                "git",
-                format!("git config --get-all {key} 失败：{}", out.stderr.trim()),
-            ),
-        }
-    }
-
-    /// Every value of `key` set in the repository's local config file only.
-    pub fn config_local_all(&self, key: &str) -> Result<Vec<String>> {
-        let out = self.exec(&["config", "--local", "--get-all", "-z", key], &[], None)?;
+    fn config_all_git(&self, args: &[&str], label: &str) -> Result<Vec<String>> {
+        let out = self.exec(args, &[], None)?;
         match out.code {
             0 => Ok(out
                 .stdout
@@ -125,46 +104,61 @@ impl Git {
                 .filter(|v| !v.is_empty())
                 .collect()),
             1 => Ok(vec![]),
-            _ => err(
-                "git",
-                format!(
-                    "git config --local --get-all {key} 失败：{}",
-                    out.stderr.trim()
-                ),
-            ),
+            _ => err("git", format!("git {label} 失败：{}", out.stderr.trim())),
         }
+    }
+
+    fn config_write(&self, args: &[&str]) -> Result<()> {
+        self.run(args)?;
+        self.rest();
+        Ok(())
+    }
+
+    /// Every value of a key that may be set several times, in the order git reads them.
+    pub fn config_all(&self, key: &str) -> Result<Vec<String>> {
+        if let Some(values) = self.inside(|lib| lib.config(key)) {
+            return Ok(values
+                .into_iter()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .collect());
+        }
+        self.config_all_git(
+            &["config", "--get-all", "-z", key],
+            &format!("config --get-all {key}"),
+        )
+    }
+
+    /// Every value of `key` set in the repository's local config file only.
+    pub fn config_local_all(&self, key: &str) -> Result<Vec<String>> {
+        self.config_all_git(
+            &["config", "--local", "--get-all", "-z", key],
+            &format!("config --local --get-all {key}"),
+        )
     }
 
     /// Set a repository config key and drop the cached library snapshot so
     /// subsequent reads see the updated value.
     pub fn config_set(&self, key: &str, value: &str) -> Result<()> {
-        self.run(&["config", key, value])?;
-        self.rest();
-        Ok(())
+        self.config_write(&["config", key, value])
     }
 
     /// Set a key in local repository config and drop cached config state.
     pub fn config_local_set(&self, key: &str, value: &str) -> Result<()> {
-        self.run(&["config", "--local", key, value])?;
-        self.rest();
-        Ok(())
+        self.config_write(&["config", "--local", key, value])
     }
 
     /// Append a multi-valued key in local repository config and drop cached config state.
     pub fn config_local_add(&self, key: &str, value: &str) -> Result<()> {
-        self.run(&["config", "--local", "--add", key, value])?;
-        self.rest();
-        Ok(())
+        self.config_write(&["config", "--local", "--add", key, value])
     }
 
     /// Unset all matching entries for `key` in local repository config and drop cached config state.
     pub fn config_local_unset_all(&self, key: &str, value_pattern: Option<&str>) -> Result<()> {
         match value_pattern {
-            Some(pattern) => self.run(&["config", "--local", "--unset-all", key, pattern])?,
-            None => self.run(&["config", "--local", "--unset-all", key])?,
-        };
-        self.rest();
-        Ok(())
+            Some(pattern) => self.config_write(&["config", "--local", "--unset-all", key, pattern]),
+            None => self.config_write(&["config", "--local", "--unset-all", key]),
+        }
     }
 
     /// Query matching `(key, Option<value>)` pairs using `git config --null --get-regexp`.

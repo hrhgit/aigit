@@ -113,20 +113,7 @@ impl Git {
         envs: &[(&str, &str)],
         stdin: Option<&[u8]>,
     ) -> Result<RawOut> {
-        self.started.fetch_add(1, Ordering::SeqCst);
-        let mut c = self.command();
-        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        for (k, v) in envs {
-            c.env(k, v);
-        }
-        c.stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-        let child = c
-            .spawn()
-            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
+        let child = self.spawn(args, envs, stdin.is_some())?;
         finish(child, stdin)
     }
 
@@ -156,9 +143,9 @@ impl Git {
         raw.into_iter().map(|r| r.map(text_out)).collect()
     }
 
-    fn spawn(
+    fn spawn<S: AsRef<std::ffi::OsStr>>(
         &self,
-        args: &[&str],
+        args: &[S],
         envs: &[(&str, &str)],
         piped: bool,
     ) -> Result<std::process::Child> {

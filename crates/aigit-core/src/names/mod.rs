@@ -296,24 +296,21 @@ pub(crate) fn parse_machine(raw: &str) -> Result<(String, String)> {
             format!("Aigit-Machine 不能包含换行：{}", raw.escape_debug()),
         );
     }
-    let Some((id, name)) = raw.split_once(' ') else {
-        return err(
+    let bad = || {
+        err(
             "bad_name",
             format!(
                 "Aigit-Machine 要写成 <机器编号> <机器名>：{}",
                 raw.escape_debug()
             ),
-        );
+        )
+    };
+    let Some((id, name)) = raw.split_once(' ') else {
+        return bad();
     };
     let name = name.trim();
     if id.is_empty() || id.chars().any(char::is_whitespace) || name.is_empty() {
-        return err(
-            "bad_name",
-            format!(
-                "Aigit-Machine 要写成 <机器编号> <机器名>：{}",
-                raw.escape_debug()
-            ),
-        );
+        return bad();
     }
     Ok((id.to_string(), name.to_string()))
 }

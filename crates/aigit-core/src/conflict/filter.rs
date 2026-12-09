@@ -254,77 +254,38 @@ impl<'a> Index<'a> {
     }
 
     fn probe(&self, fp: &Footprint<'a>, mut emit: impl FnMut(usize)) {
-        if fp.exposed {
-            for &j in &self.non_empty {
-                emit(j);
+        fn emit_key(map: &HashMap<&str, Vec<usize>>, k: &str, emit: &mut impl FnMut(usize)) {
+            if let Some(js) = map.get(k) {
+                js.iter().copied().for_each(emit);
             }
         }
+        if fp.exposed {
+            self.non_empty.iter().copied().for_each(&mut emit);
+        }
         if !fp.is_empty() {
-            for &j in &self.exposed_all {
-                emit(j);
-            }
-            for &j in &self.root_attrs {
-                emit(j);
-            }
+            self.exposed_all.iter().copied().for_each(&mut emit);
+            self.root_attrs.iter().copied().for_each(&mut emit);
         }
         for e in fp.entries() {
             let p = e.path.as_str();
             for d in and_up(p) {
-                if let Some(js) = self.by_exact.get(d) {
-                    for &j in js {
-                        emit(j);
-                    }
-                }
+                emit_key(&self.by_exact, d, &mut emit);
             }
-            if let Some(js) = self.by_dir.get(p) {
-                for &j in js {
-                    emit(j);
-                }
-            }
+            emit_key(&self.by_dir, p, &mut emit);
             for d in ancestor_dirs(p) {
-                if let Some(js) = self.attr_by_dir.get(d) {
-                    for &j in js {
-                        emit(j);
-                    }
+                emit_key(&self.attr_by_dir, d, &mut emit);
+                match e.kind {
+                    DiffKind::Added => emit_key(&self.del_by_dir, d, &mut emit),
+                    DiffKind::Deleted => emit_key(&self.add_by_dir, d, &mut emit),
+                    DiffKind::Modified => {}
                 }
-            }
-            match e.kind {
-                DiffKind::Added => {
-                    for d in ancestor_dirs(p) {
-                        if let Some(js) = self.del_by_dir.get(d) {
-                            for &j in js {
-                                emit(j);
-                            }
-                        }
-                    }
-                }
-                DiffKind::Deleted => {
-                    for d in ancestor_dirs(p) {
-                        if let Some(js) = self.add_by_dir.get(d) {
-                            for &j in js {
-                                emit(j);
-                            }
-                        }
-                    }
-                }
-                DiffKind::Modified => {}
             }
             if let Some(d) = attr_dir(p) {
                 if d.is_empty() {
-                    for &j in &self.non_empty {
-                        emit(j);
-                    }
+                    self.non_empty.iter().copied().for_each(&mut emit);
                 } else {
-                    if let Some(js) = self.by_dir.get(d) {
-                        for &j in js {
-                            emit(j);
-                        }
-                    }
-                    if let Some(js) = self.by_exact.get(d) {
-                        for &j in js {
-                            emit(j);
-                        }
-                    }
+                    emit_key(&self.by_dir, d, &mut emit);
+                    emit_key(&self.by_exact, d, &mut emit);
                 }
             }
         }

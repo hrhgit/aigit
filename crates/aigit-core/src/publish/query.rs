@@ -60,11 +60,11 @@ pub(super) fn change_from_row(r: &Row<'_>, who: Value) -> rusqlite::Result<Value
 pub(super) fn opened_seq(db: &Connection, change: &str) -> Result<Option<i64>> {
     // Walks the change's events in order and stops at the first `opened`,
     // which comes first: one index step, however long its history.
-    let sql = "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1";
-    Ok(db
-        .prepare_cached(sql)?
-        .query_row([change], |r| r.get(0))
-        .optional()?)
+    one(
+        db,
+        "SELECT seq FROM events WHERE change_id=?1 AND kind='opened' ORDER BY seq LIMIT 1",
+        [change],
+    )
 }
 
 /// `change` (a change's JSON) with its `opened_seq`.
@@ -89,6 +89,29 @@ pub fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     Ok(found)
 }
 
+pub(super) fn fallback_who(latest_who: Option<&Value>, name: String) -> Value {
+    match latest_who {
+        Some(w) => w.clone(),
+        None => Who {
+            name,
+            ..Who::default()
+        }
+        .to_json(),
+    }
+}
+
+pub(super) fn last_entry_with_state(
+    db: &Connection,
+    change: &str,
+) -> Result<(Option<Value>, Option<String>)> {
+    let entry = queue::last_entry(db, change)?;
+    let state = entry
+        .as_ref()
+        .and_then(|e| e["state"].as_str())
+        .map(str::to_string);
+    Ok((entry, state))
+}
+
 fn change_json_with_who(
     db: &Connection,
     id: &str,
@@ -99,15 +122,7 @@ fn change_json_with_who(
     Ok(db
         .prepare_cached(sql)?
         .query_row([id], |r| {
-            let name: String = r.get(2)?;
-            let who = match latest_who {
-                Some(w) => w.clone(),
-                None => Who {
-                    name,
-                    ..Who::default()
-                }
-                .to_json(),
-            };
+            let who = fallback_who(latest_who, r.get(2)?);
             change_from_row(r, who)
         })
         .optional()?)
@@ -259,11 +274,7 @@ pub(crate) fn status_in(
     let behind = latest
         .as_ref()
         .is_some_and(|l| Some(&l.base) != main.as_ref());
-    let last_entry = queue::last_entry(db, change)?;
-    let last_entry_state = last_entry
-        .as_ref()
-        .and_then(|e| e["state"].as_str())
-        .map(str::to_string);
+    let (last_entry, last_entry_state) = last_entry_with_state(db, change)?;
     Ok(json!({
         "change": change_val,
         "version": latest.map(|v| v.json),
@@ -290,10 +301,7 @@ pub(super) fn last_landed_of(db: &Connection, change: &str) -> Result<Value> {
         crate::store::live_landing!(),
         " ORDER BY l.rowid DESC LIMIT 1"
     );
-    let found: Option<(String, Option<String>, String)> = db
-        .prepare_cached(sql)?
-        .query_row([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .optional()?;
+    let found = row::<(String, Option<String>, String)>(db, sql, [change])?;
     Ok(match found {
         Some((version, head, main)) => json!({"version": version, "head": head, "main": main}),
         None => Value::Null,

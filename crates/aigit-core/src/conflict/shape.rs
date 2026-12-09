@@ -79,12 +79,8 @@ impl<'a> Context<'a> {
     pub(super) fn main_diff(&mut self, base_tree: &str) -> Option<&MainDiff> {
         if !self.main_diffs.contains_key(base_tree) {
             let store = self.store;
-            let entries = match store.diff(base_tree, self.main_tree) {
-                Ok(entries) => Some(entries.to_vec()),
-                Err(_) => store.git.diff_lossy(base_tree, self.main_tree).ok(),
-            };
-            let main_tree = self.main_tree.to_string();
-            let in_main = |dirs: &[&str]| store.git.dirs_present(&main_tree, dirs);
+            let entries = diff_or_lossy(store, base_tree, self.main_tree);
+            let in_main = |dirs: &[&str]| store.git.dirs_present(self.main_tree, dirs);
             let in_base = |dirs: &[&str]| store.git.dirs_present(base_tree, dirs);
             let (in_main, in_base): (DirsIn<'_>, DirsIn<'_>) = (&in_main, &in_base);
             let made = entries.map(|e| MainDiff::new(&e, in_main, in_base));
@@ -188,16 +184,7 @@ impl<'a> Context<'a> {
         if !m.clean() {
             return;
         }
-        let store = self.store;
-        let found = match store.diff(self.main_tree, &m.tree) {
-            Ok(d) => Some(d),
-            Err(_) => store
-                .git
-                .diff_lossy(self.main_tree, &m.tree)
-                .ok()
-                .map(Arc::from),
-        };
-        match found {
+        match diff_or_lossy(self.store, self.main_tree, &m.tree) {
             Some(d) => {
                 s.touches_attrs |= touches(&d);
                 s.onto_diff = Some(d);
@@ -223,6 +210,13 @@ impl<'a> Context<'a> {
             self.main_tree.to_string()
         };
         Some((m.tree.clone(), attrs))
+    }
+}
+
+fn diff_or_lossy(store: &Store, a: &str, b: &str) -> Option<Arc<[DiffEntry]>> {
+    match store.diff(a, b) {
+        Ok(d) => Some(d),
+        Err(_) => store.git.diff_lossy(a, b).ok().map(Arc::from),
     }
 }
 

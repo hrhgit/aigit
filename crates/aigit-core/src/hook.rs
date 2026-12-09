@@ -180,14 +180,19 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
     Ok(names(store, point, key)?.into_iter().map(locate).collect())
 }
 
+/// How a program `name` (`""` for the hook file, else plugin name) is shown at `point`.
+pub(crate) fn shown_name(name: &str, point: &str) -> String {
+    if name.is_empty() {
+        format!("hooks/{point}")
+    } else {
+        format!("aigit-{name}")
+    }
+}
+
 impl Program {
     /// What to call it in messages.
     pub fn shown(&self, point: &str) -> String {
-        if self.name.is_empty() {
-            format!("hooks/{point}")
-        } else {
-            format!("aigit-{}", self.name)
-        }
+        shown_name(&self.name, point)
     }
 
     /// The command that runs it at `point`, called as `called` says (its
