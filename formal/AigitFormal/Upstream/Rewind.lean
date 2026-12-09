@@ -147,7 +147,7 @@ theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (
       · split
         · next t sp hc =>
           have h0 : InvT { s with tab := t } := by
-            rcases cancelOn_tab _ _ _ hc with rfl | rfl
+            rcases cancelOn_tab _ _ _ _ _ _ hc with rfl | rfl
             · exact hs
             · exact queued_tab _ .canceled hs rfl rfl rfl
           split

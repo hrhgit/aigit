@@ -57,7 +57,9 @@ import AigitFormal
 #print axioms Upstream.late_write_lands_without_grace
 #print axioms Upstream.late_write_caught_by_grace
 #print axioms Upstream.merged_cancel_lands
+#print axioms Upstream.merged_cancel_refused
 #print axioms Upstream.db_loss_new_cancel_lands
+#print axioms Upstream.db_loss_rebuild_sending_cancels
 #print axioms Upstream.invC_reach
 #print axioms Upstream.request_settles
 #print axioms Upstream.final_agrees

@@ -154,11 +154,18 @@ structure Cfg where
   noSession : Bool := false
   /-- a `superseded` row not found on the server is dropped at once, without the 600 s grace -/
   noGrace   : Bool := false
-  /-- proposed (`README` 18): turn a `settling` row down only when the fetched server main does
-  not have its version landed -/
-  settleCheck : Bool := false
-  /-- proposed (`README` 16): a `new` row also looks for its exact request id everywhere -/
-  newById   : Bool := false
+  /-- `README` 18 (fixed in upstream4): turn a `settling` row down only when the fetched server
+  main does not have its version landed (set `false` for the old behavior) -/
+  settleCheck : Bool := true
+  /-- `README` 16 (fixed in upstream4): a `new` row also looks for its exact request id everywhere
+  (set `false` for the old behavior) -/
+  newById   : Bool := true
+  /-- before upstream4 (`README` 19): canceling an entry merged onto another machine's request id
+  is treated as canceled instead of refused/late -/
+  oldMergedCancel : Bool := false
+  /-- before upstream4 (`README` 20): after `state.db` is deleted, a re-asked `pre-land` rebuilds
+  the row as `new` instead of `sending` -/
+  oldRebuildNew : Bool := false
 deriving DecidableEq, Repr
 
 /-- One machine's mail, both ends: on the server its mailbox, the mails taken (`staken`), done
@@ -248,6 +255,9 @@ structure St where
   lmain    : Nat → List Commit
   next     : Nat → Nat
   lq       : Nat → Nat → Option LEnt
+  /-- whether the local core has already asked `pre-land` for entry `(m, e)` (`attempt > 1` on
+  reask; kept in the local center's queue table, so it survives deleting `upstream/state.db`) -/
+  asked    : Nat → Nat → Bool
   -- machine: aigit-upstream on disk
   db       : Nat → Nat → Option Row
   smain    : Nat → List Commit
@@ -265,7 +275,7 @@ structure St where
 
 def St.init : St where
   main := []; tab := []; dropped := []; ep := fun _ => 0; fly := []; answers := []
-  lmain := fun _ => []; next := fun _ => 0; lq := fun _ _ => none
+  lmain := fun _ => []; next := fun _ => 0; lq := fun _ _ => none; asked := fun _ _ => false
   db := fun _ _ => none; smain := fun _ => []; seen := fun _ => []; sup := fun _ => []
   mail := fun _ => MailSt.init
   landings := []; made := []; late := []

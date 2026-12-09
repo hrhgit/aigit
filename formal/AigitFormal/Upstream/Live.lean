@@ -113,7 +113,9 @@ theorem preLand_res (hn : cfg.noSettle = false) (hr : Reach cfg s) {l : LEnt}
   intro s'
   cases hd : s.db m e with
   | none =>
-    right; exact ⟨by simp [s', step, hl, hw, hd], ⟨l.ch, l.v, .new⟩, by simp [s', step, hl, hw, hd, setD_apply], rfl⟩
+    right; exact ⟨by simp [s', step, hl, hw, hd],
+      ⟨l.ch, l.v, if !cfg.oldRebuildNew && s.asked m e then .sending else .new⟩,
+      by simp [s', step, hl, hw, hd, setD_apply], by split <;> rfl⟩
   | some x =>
     by_cases hb : x.st.busy = true
     · right; rw [show s' = s from preLand_id hl hd hb]; exact ⟨hl, x, hd, hb⟩
@@ -138,7 +140,7 @@ theorem cancelSrv_res (hb : InvB s) {x : Row} {io : Option Rid} (hx : s.db m e =
     simp only [s', step, hx, hl, hs, ↓reduceIte]; split
     · refine ⟨if l.st = .waiting then .canceling else .canceled, by simp [setD_apply], ?_⟩
       by_cases hw : l.st = .waiting <;> simp [hw]
-    · refine ⟨lateSt s.tab l ⟨m, e⟩, by simp [setD_apply], ?_⟩
+    · refine ⟨lateSt s.tab l ⟨m, e⟩ io, by simp [setD_apply], ?_⟩
       unfold lateSt; split
       · next hw => exact Or.inr (Or.inl ⟨rfl, hw⟩)
       · split

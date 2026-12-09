@@ -20,6 +20,8 @@ structure InvW (s : St) : Prop where
   idx  : ∀ y ∈ s.tab, ∃ l, s.lq y.rid.m y.rid.e = some l ∧ l.ch = y.ch ∧ l.v = y.v
   sent : ∀ m e x i, s.db m e = some x → x.st = .sent i →
            ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v
+  cp   : ∀ m e x i, s.db m e = some x → x.st = .cancelPending (some i) →
+           ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v
   rej  : ∀ m e x, s.db m e = some x → (x.st = .denied .rejected ∨ x.st = .told .rejected) →
            ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v ∧ y.st = .rejected
   ans  : ∀ r i, (r, i) ∈ s.answers → ∃ y, findR s.tab i = some y ∧ r ∈ y.who ∧
@@ -47,8 +49,8 @@ theorem InvW.tab {s s' : St} (hs : InvW s) (f : SEnt → SEnt) (hk : Keeps f)
   have mem : ∀ y ∈ s.tab, f y ∈ s'.tab := fun y hy => by rw [htab]; simp; exact Or.inl ⟨y, hy, rfl⟩
   have find : ∀ {i y}, findR s.tab i = some y → findR s'.tab i = some (f y) := fun hy => by
     rw [htab]; exact findR_append (by rw [findR_map f (fun y => (hk y).1), hy]; rfl)
-  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x hx hi => ?_,
-    fun r i hp => ?_, fun g hg => ?_⟩
+  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x i hx hi => ?_,
+    fun m e x hx hi => ?_, fun r i hp => ?_, fun g hg => ?_⟩
   · rw [htab] at hy; simp only [List.mem_append] at hy
     rcases hy with hy | hy
     · obtain ⟨z, hz, rfl, h1, -⟩ := mem_map_keeps hk hy
@@ -61,6 +63,9 @@ theorem InvW.tab {s s' : St} (hs : InvW s) (f : SEnt → SEnt) (hk : Keeps f)
     · exact ht2 y hy
   · rw [hdb] at hx
     obtain ⟨y, hy, h1, h2, h3⟩ := hs.sent m e x i hx hi
+    exact ⟨f y, find hy, hw y _ h1, (hk y).2.1.trans h2, (hk y).2.2.trans h3⟩
+  · rw [hdb] at hx
+    obtain ⟨y, hy, h1, h2, h3⟩ := hs.cp m e x i hx hi
     exact ⟨f y, find hy, hw y _ h1, (hk y).2.1.trans h2, (hk y).2.2.trans h3⟩
   · rw [hdb] at hx
     obtain ⟨y, hy, h1, h2, h3, h4⟩ := hs.rej m e x hx hi
@@ -79,14 +84,15 @@ theorem InvW.keep {s s' : St} (hs : InvW s) (h1 : s'.tab = s.tab) (h2 : s'.db = 
 /-- The local queue changes as `KeepQ` allows; the table, rows, record and writes stay. -/
 theorem InvW.lq {s s' : St} (hs : InvW s) (hq : KeepQ s s') (htab : s'.tab = s.tab)
     (hdb : s'.db = s.db) (hans : s'.answers = s.answers) (hfly : s'.fly = s.fly) : InvW s' := by
-  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x hx hi => ?_,
-    fun r i hp => ?_, fun g hg => ?_⟩
+  refine ⟨fun y hy => ?_, fun y hy => ?_, fun m e x i hx hi => ?_, fun m e x i hx hi => ?_,
+    fun m e x hx hi => ?_, fun r i hp => ?_, fun g hg => ?_⟩
   · rw [htab] at hy; exact hs.own y hy
   · rw [htab] at hy
     obtain ⟨l, hl, h1, h2⟩ := hs.idx y hy
     obtain ⟨l', hl', h3, h4⟩ := hq.1 _ _ _ hl
     exact ⟨l', hl', h3.trans h1, h4.trans h2⟩
   · rw [hdb] at hx; rw [htab]; exact hs.sent m e x i hx hi
+  · rw [hdb] at hx; rw [htab]; exact hs.cp m e x i hx hi
   · rw [hdb] at hx; rw [htab]; exact hs.rej m e x hx hi
   · rw [hans] at hp; rw [htab]
     obtain ⟨y, hy, h1, l, hl, h2, h3⟩ := hs.ans r i hp
@@ -101,16 +107,20 @@ theorem InvW.lq {s s' : St} (hs : InvW s) (hq : KeepQ s s') (htab : s'.tab = s.t
 stay. -/
 theorem InvW.setD {s s' : St} (hs : InvW s) (hq : KeepQ s s') (htab : s'.tab = s.tab)
     {m e : Nat} {o : Option Row} (hdb : s'.db = setD s m e o)
-    (hsent : ∀ x i, o = some x → x.st = .sent i →
+    (hsent : ∀ x i, o = some x → (x.st = .sent i ∨ x.st = .cancelPending (some i)) →
       ∃ y, findR s.tab i = some y ∧ (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v)
     (hrej : ∀ x, o = some x → (x.st = .denied .rejected ∨ x.st = .told .rejected) →
       ∃ y ∈ s.tab, (⟨m, e⟩ : Rid) ∈ y.who ∧ y.ch = x.ch ∧ y.v = x.v ∧ y.st = .rejected)
     (hans : s'.answers = s.answers) (hfly : s'.fly = s.fly) : InvW s' := by
   have h0 : InvW { s' with db := s.db } := hs.lq hq htab rfl hans hfly
-  refine ⟨h0.own, h0.idx, fun m' e' x i hx hi => ?_, fun m' e' x hx hi => ?_, h0.ans, h0.fly⟩
+  refine ⟨h0.own, h0.idx, fun m' e' x i hx hi => ?_, fun m' e' x i hx hi => ?_,
+    fun m' e' x hx hi => ?_, h0.ans, h0.fly⟩
   · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
-    · next he => obtain ⟨rfl, rfl⟩ := he; exact hsent x i hx hi
+    · next he => obtain ⟨rfl, rfl⟩ := he; exact hsent x i hx (Or.inl hi)
     · exact hs.sent m' e' x i hx hi
+  · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
+    · next he => obtain ⟨rfl, rfl⟩ := he; exact hsent x i hx (Or.inr hi)
+    · exact hs.cp m' e' x i hx hi
   · rw [hdb, setD_apply] at hx; rw [htab]; split at hx
     · next he => obtain ⟨rfl, rfl⟩ := he; exact hrej x hx hi
     · exact hs.rej m' e' x hx hi
@@ -215,7 +225,7 @@ theorem enqR_result {s : St} (hw : InvW s) {r : Rid} {l : LEnt}
     refine ⟨fun s' ht ha hd hq hf => ?_, hentry, holder⟩
     have hw1 : InvW { s' with answers := s.answers } :=
       hw.tab f hk hwho hrj t ht1 ht2 (by rw [ht, hp]) hd hq (fun p hp => hp) hf
-    refine ⟨hw1.own, hw1.idx, hw1.sent, hw1.rej, fun r' j hp' => ?_, hw1.fly⟩
+    refine ⟨hw1.own, hw1.idx, hw1.sent, hw1.cp, hw1.rej, fun r' j hp' => ?_, hw1.fly⟩
     rw [ha] at hp'
     rcases h3 with h3 | ⟨i, hi, h3⟩
     · rw [h3] at hp'; exact hw1.ans r' j hp'
@@ -249,13 +259,16 @@ theorem InvW.mapSt {s s' : St} (hs : InvW s) (g : SEnt → Prop) [DecidablePred 
                    · exact h) [] (by simp) (by simp) (by simp [htab]) hdb hlq
     (by rw [ha]; exact fun p hp => hp) (flyFrom_same hf)
 
-theorem cancelOn_tab (tab : List SEnt) (me : Rid) (io : Option Rid) {t : List SEnt} {b : Bool}
-    (h : cancelOn tab me io = .done t b) : t = tab ∨ t = cancelE tab me := by
+theorem cancelOn_tab (cfg : Cfg) (tab : List SEnt) (me : Rid) (ch v : Nat) (io : Option Rid)
+    {t : List SEnt} {b : Bool} (h : cancelOn cfg tab me ch v io = .done t b) :
+    t = tab ∨ t = cancelE tab me := by
   unfold cancelOn at h
   split at h
   · cases h; exact Or.inl rfl
   · split at h
-    · cases h; exact Or.inl rfl
+    · split at h
+      · cases h
+      · cases h; exact Or.inl rfl
     · split at h <;> cases h <;> simp
 
 end Upstream

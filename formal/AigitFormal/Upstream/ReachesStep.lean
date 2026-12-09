@@ -16,7 +16,7 @@ theorem InvW.flyAdd {s s' : St} (hs : InvW s) {f : Fly}
     (h5 : s'.fly = s.fly ++ [f]) : InvW s' := by
   have h0 : InvW { s' with fly := s.fly } := hs.keep h1 h2 h3 (by rw [h4]; exact fun p hp => hp)
     (flyFrom_same rfl)
-  refine ⟨h0.own, h0.idx, h0.sent, h0.rej, h0.ans, fun g hg => ?_⟩
+  refine ⟨h0.own, h0.idx, h0.sent, h0.cp, h0.rej, h0.ans, fun g hg => ?_⟩
   rw [h5] at hg; simp only [List.mem_append, List.mem_singleton] at hg
   rcases hg with hg | rfl
   · rw [h3]; exact hs.fly g hg
@@ -93,11 +93,13 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
           refine hs.setD (keepQ_same rfl rfl) rfl rfl (fun y i hy hi => ?_) (fun y hy hi => ?_) rfl rfl
           · cases hy
             rcases asked_some ho hst with ⟨rfl, _⟩ | ⟨rfl, z, hz, hzr⟩
-            · cases hi
-            · cases hi
-              obtain ⟨l', hl', h1, h2⟩ := hb.row m e x hx
-              obtain ⟨y, hy, h3, h4, h5⟩ := own_entry hs hl' hz hzr
-              exact ⟨y, hy, h3, h4.trans h1, h5.trans h2⟩
+            · simp at hi
+            · rcases hi with hi | hi
+              · cases hi
+                obtain ⟨l', hl', h1, h2⟩ := hb.row m e x hx
+                obtain ⟨y, hy, h3, h4, h5⟩ := own_entry hs hl' hz hzr
+                exact ⟨y, hy, h3, h4.trans h1, h5.trans h2⟩
+              · cases hi
           · cases hy
             rcases asked_some ho hst with ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> simp at hi
         · obtain ⟨l', hl', h1, h2⟩ := hb.row m e x hx
@@ -113,10 +115,13 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
           · cases hy
             simp only [ansSt] at hi
             split at hi
-            · next j hj => split at hi
-                           · cases hi; exact hent i hj
-                           · cases hi
-            · split at hi <;> cases hi
+            · next j hj =>
+              split at hi
+              · rcases hi with hi | hi
+                · cases hi; exact hent i hj
+                · cases hi
+              · simp at hi
+            · split at hi <;> simp at hi
           · cases hy
             simp only [ansSt] at hi
             split at hi <;> (split at hi <;> simp at hi)
@@ -142,7 +147,7 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
           split
           · next w hw =>
             refine hs.setD (keepQ_setL hl _ rfl rfl) rfl rfl
-              (fun y i hy hi => by cases hy; cases hi) (fun y hy hi => ?_) rfl rfl
+              (fun y i hy hi => by cases hy; simp at hi) (fun y hy hi => ?_) rfl rfl
             cases hy; simp at hi; subst hi
             exact hs.rej _ _ x hx (Or.inl hw)
           · exact hs.lq (keepQ_setL hl _ rfl rfl) rfl rfl rfl rfl
@@ -159,7 +164,13 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
       split
       · split
         · exact hs.setD (keepQ_same rfl rfl) rfl rfl (by nosr) (by nosr) rfl rfl
-        · split
+        · next x hx =>
+          split
+          case h_3 j hj =>
+            refine hs.setD (keepQ_same rfl rfl) rfl rfl (fun y i hy hi => ?_) (by nosr) rfl rfl
+            cases hy; rcases hi with hi | hi
+            · cases hi
+            · cases hi; exact hs.sent m e x j hx hj
           all_goals first
             | exact hs.setD (keepQ_setL hl _ rfl rfl) rfl rfl (by nosr) (by nosr) rfl rfl
             | exact hs.setD (keepQ_same rfl rfl) rfl rfl (by nosr) (by nosr) rfl rfl
@@ -187,7 +198,7 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
             · exact hs.setD (keepQ_same rfl rfl) rfl rfl (by nosr) (by nosr) rfl rfl
             · split
               · next hn hl hrej =>
-                refine hs.setD (keepQ_same rfl rfl) rfl rfl (fun z j hz hj => by cases hz; cases hj)
+                refine hs.setD (keepQ_same rfl rfl) rfl rfl (fun z j hz hj => by cases hz; simp at hj)
                   (fun z hz _ => ?_) rfl rfl
                 cases hz
                 obtain ⟨y', hy', h1, h2, h3⟩ := hs.sent _ _ _ i hx hi
@@ -221,7 +232,7 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
         split
         · next t sp hc =>
           have h0 : InvW { s with tab := t } := by
-            rcases cancelOn_tab _ _ _ hc with rfl | rfl
+            rcases cancelOn_tab _ _ _ _ _ _ hc with rfl | rfl
             · exact hs
             · exact hs.mapSt (fun y => y.rid = ⟨m, e⟩ ∧ y.st = .queued) .canceled
                 (fun y h => by rw [h.2]; simp) rfl rfl rfl rfl rfl
@@ -235,16 +246,22 @@ theorem invW_step {cfg : Cfg} (ho : cfg.oldAsk = false) {s : St} (hb : InvB s) (
             cases hy
             simp only [lateSt] at hi
             split at hi
-            · cases hi
+            · simp at hi
             · split at hi
               · next z hz =>
                 split at hi
-                · cases hi
-                · cases hi
-                  obtain ⟨l', hl', h1, h2⟩ := hb.row m e x hx
-                  obtain ⟨y, hy, h3, h4, h5⟩ := own_entry hs hl' (findR_mem hz).1 (findR_mem hz).2
-                  exact ⟨y, hy, h3, h4.trans h1, h5.trans h2⟩
-              · cases hi
+                · simp at hi
+                · rcases hi with hi | hi
+                  · cases hi
+                    cases io with
+                    | none =>
+                      obtain ⟨l', hl', h1, h2⟩ := hb.row m e x hx
+                      obtain ⟨y, hy, h3, h4, h5⟩ := own_entry hs hl' (findR_mem hz).1 (findR_mem hz).2
+                      exact ⟨y, hy, h3, h4.trans h1, h5.trans h2⟩
+                    | some j =>
+                      exact hs.cp m e x j hx hio
+                  · cases hi
+              · simp at hi
           · exact keepAll _ rfl rfl rfl rfl rfl
       · exact hs
     all_goals exact hs

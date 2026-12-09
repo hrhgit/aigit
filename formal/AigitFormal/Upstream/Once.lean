@@ -73,10 +73,10 @@ theorem tab_step (cfg : Cfg) (s : St) (a : Act) :
     rcases enqR_spec rec s.tab r ch v with ⟨i, -, he⟩ | ⟨-, he, -⟩ <;> rw [he] at ht
     · exact Or.inl ht
     · exact Or.inr (Or.inr ⟨r, ch, v, ht⟩)
-  have co : ∀ t sp me io, cancelOn s.tab me io = .done t sp →
+  have co : ∀ t sp me ch v io, cancelOn cfg s.tab me ch v io = .done t sp →
       t = s.tab ∨ (∃ f, Moves f ∧ t = s.tab.map f) := by
-    intro t sp me io hc
-    rcases cancelOn_tab _ _ _ hc with rfl | rfl
+    intro t sp me ch v io hc
+    rcases cancelOn_tab _ _ _ _ _ _ hc with rfl | rfl
     · exact Or.inl rfl
     · exact Or.inr (mq me .canceled (by simp) _ rfl)
   cases a with
@@ -113,7 +113,7 @@ theorem tab_step (cfg : Cfg) (s : St) (a : Act) :
     · split
       · split
         · next t sp hc =>
-          rcases co _ _ _ _ hc with h | h <;> split
+          rcases co _ _ _ _ _ _ hc with h | h <;> split
           all_goals first
             | exact Or.inl h
             | exact Or.inr (Or.inl h)

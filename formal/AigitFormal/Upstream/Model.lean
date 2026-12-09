@@ -142,15 +142,19 @@ inductive CRes where
   | done (tab : List SEnt) (sup : Bool)
   | late
 
-/-- `cancel_request_on_server` for request `me`: by the server entry the row knows, or else by
-its exact id. An entry that is not this request's (merged into another request, or the
-version replaced) is left alone; not found at all by id, the request may still be on its way,
-so it goes to `superseded`. -/
-def cancelOn (tab : List SEnt) (me : Rid) (io : Option Rid) : CRes :=
+/-- `cancel_request_on_server` (`find_and_cancel_on_server`) for request `me`: by the server
+entry the row knows, or else by its exact id. An entry whose id is not `me` is left alone: if it
+was replaced by another change/version it is done; if it is still the same change and version in
+line or landed (merged onto another machine's entry, `README` 19), canceling is refused/late
+(`oldMergedCancel` puts back the old behavior). Not found at all by id, the request may still be
+on its way, so it goes to `superseded`. -/
+def cancelOn (cfg : Cfg) (tab : List SEnt) (me : Rid) (ch v : Nat) (io : Option Rid) : CRes :=
   match (match io with | some i => findR tab i | none => findR tab me) with
   | none => .done tab io.isNone
   | some y =>
-    if y.rid ≠ me then .done tab false
+    if y.rid ≠ me then
+      if !cfg.oldMergedCancel && y.ch == ch && y.v == v && (y.st.inLine || y.st == .landed) then .late
+      else .done tab false
     else match y.st with
       | .queued => .done (cancelE tab me) false
       | .landing | .landed => .late
@@ -162,6 +166,9 @@ def setL (s : St) (m e : Nat) (x : Option LEnt) : Nat → Nat → Option LEnt :=
 
 def setD (s : St) (m e : Nat) (x : Option Row) : Nat → Nat → Option Row :=
   upd s.db m (upd (s.db m) e x)
+
+def setA (s : St) (m e : Nat) : Nat → Nat → Bool :=
+  upd s.asked m (upd (s.asked m) e true)
 
 /-- The seen server main after fetching `h` (`mainline.rs` `note_server_main`): kept while the
 local main carries what `h` dropped of it; else the fetched main before (`prev`) if the local
@@ -179,12 +186,13 @@ that did not is refused, since the cancel's own `hello` came after it. -/
 def graceOver (cfg : Cfg) (s : St) (me : Rid) : Bool :=
   cfg.noGrace || !(s.fly.any fun f => f.r == me && f.ok)
 
-/-- The row after a cancel came too late: the local entry has ended already, so has the row;
-else it waits for the landing (`settling`), or for the entry being landed (`sent`). -/
-def lateSt (tab : List SEnt) (l : LEnt) (me : Rid) : DSt :=
+/-- The row after a cancel came too late (or the entry is shared in line with another machine):
+the local entry has ended already, so has the row; else it waits for the landing (`settling`), or
+stays `sent` to the server entry (`io.getD me`). -/
+def lateSt (tab : List SEnt) (l : LEnt) (me : Rid) (io : Option Rid) : DSt :=
   if l.st ≠ .waiting then .canceled
-  else match findR tab me with
-    | some y => if y.st = .landed then .settling else .sent me
+  else match findR tab (io.getD me) with
+    | some y => if y.st = .landed then .settling else .sent (io.getD me)
     | none => .settling
 
 def bump (s : St) (m : Nat) : Nat → Nat := upd s.ep m (s.ep m + 1)
@@ -285,7 +293,9 @@ def step (cfg : Cfg) (s : St) : Act → St
     | some l =>
       if l.st = .waiting then
         match s.db m e with
-        | none => { s with db := setD s m e (some ⟨l.ch, l.v, .new⟩) }
+        | none =>
+          { s with db := setD s m e (some ⟨l.ch, l.v, if !cfg.oldRebuildNew && s.asked m e then .sending else .new⟩),
+                   asked := setA s m e }
         | some x =>
           match x.st with
           | .denied w =>
@@ -386,7 +396,7 @@ def step (cfg : Cfg) (s : St) : Act → St
     | some x, some l =>
       match x.st with
       | .cancelPending io =>
-        match cancelOn s.tab ⟨m, e⟩ io with
+        match cancelOn cfg s.tab ⟨m, e⟩ x.ch x.v io with
         | .done t sp =>
           if got then
             { s with ep := bump s m, tab := t,
@@ -396,7 +406,7 @@ def step (cfg : Cfg) (s : St) : Act → St
         | .late =>
           if got then
             { s with ep := bump s m, late := s.late ++ [⟨m, e⟩],
-                     db := setD s m e (some { x with st := lateSt s.tab l ⟨m, e⟩ }) }
+                     db := setD s m e (some { x with st := lateSt s.tab l ⟨m, e⟩ io }) }
           else { s with ep := bump s m }
       | _ => s
     | _, _ => s
@@ -414,7 +424,8 @@ def step (cfg : Cfg) (s : St) : Act → St
           | some y =>
             if y.rid = ⟨m, e⟩ ∧ y.st = .queued then
               { s with tab := cancelE s.tab ⟨m, e⟩, db := setD s m e (some { x with st := .canceled }) }
-            else if y.rid = ⟨m, e⟩ ∧ (y.st = .landing ∨ y.st = .landed) then
+            else if (y.rid = ⟨m, e⟩ ∧ (y.st = .landing ∨ y.st = .landed)) ∨
+                (!cfg.oldMergedCancel ∧ y.ch = x.ch ∧ y.v = x.v ∧ (y.st.inLine ∨ y.st = .landed)) then
               { s with late := s.late ++ [⟨m, e⟩], db := setD s m e (some { x with st := .canceled }) }
             else { s with db := setD s m e (some { x with st := .canceled }) }
           | none => { s with db := setD s m e (some { x with st := .canceled }) }

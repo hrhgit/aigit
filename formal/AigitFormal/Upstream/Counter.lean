@@ -160,25 +160,28 @@ def overtakenRun (loss : List Act) (gap : List Act) : List Act :=
 def ownCount (s : St) : Nat := (s.tab.filter (·.rid == ⟨0, 0⟩)).length
 
 theorem db_loss_queued_twice_overtaken :
-    ownCount (run { dbLoss := true } St.init (overtakenRun [.lose 0 0 false] [.expire ⟨0, 0⟩])) = 2 := by
+    ownCount (run { dbLoss := true, newById := false } St.init
+      (overtakenRun [.lose 0 0 false] [.expire ⟨0, 0⟩])) = 2 := by
   decide
 
-/-- The same after upstream3, with `state.db` deleted (`synchronous=FULL` keeps the last writes
-through a power loss): the core asks again (`reaskAfter`) before the service rebuilds the row,
-so `pre-land` writes it `new`. -/
+/-- The same before upstream4 (`README` 16 & 20), with `state.db` deleted (`synchronous=FULL`
+keeps the last writes through a power loss): the core asks again (`reaskAfter`) before the
+service rebuilds the row, so old `pre-land` writes it `new` and old `new` does not search by id. -/
 theorem db_deleted_queued_twice_overtaken :
-    ownCount (run { dbLoss := true } St.init
+    ownCount (run { dbLoss := true, newById := false, oldRebuildNew := true } St.init
       (overtakenRun [.lose 0 0 true, .preLand 0 0] [.expire ⟨0, 0⟩])) = 2 := by
   decide
 
 /-- Within the core's 7 days the answer record gives the old entry back. -/
 theorem db_deleted_overtaken_in_7_days :
-    ownCount (run { dbLoss := true } St.init (overtakenRun [.lose 0 0 true, .preLand 0 0] [])) = 1 := by
+    ownCount (run { dbLoss := true, newById := false, oldRebuildNew := true } St.init
+      (overtakenRun [.lose 0 0 true, .preLand 0 0] [])) = 1 := by
   decide
 
-/-- The proposed fix (`README` 16): a `new` row looks for its exact id everywhere too. -/
+/-- Fixed in upstream4 (`README` 16): even when a row is `new` (`oldRebuildNew := true`),
+`newById := true` (now the default) finds its exact request id everywhere. -/
 theorem db_deleted_overtaken_by_id :
-    ownCount (run { dbLoss := true, newById := true } St.init
+    ownCount (run { dbLoss := true, oldRebuildNew := true } St.init
       (overtakenRun [.lose 0 0 true, .preLand 0 0] [.expire ⟨0, 0⟩])) = 1 := by
   decide
 
@@ -208,14 +211,15 @@ def suspRun : List Act :=
    .fetchMain 0, .follow 0, .rewind 1, .fetchMain 0, .settle 0 0, .preLand 0 0]
 
 theorem rewound_revert_told_reverted :
-    let s := run {} St.init suspRun
+    let s := run { settleCheck := false } St.init suspRun
     s.db 0 0 = some ⟨0, 5, .told .reverted⟩ ∧ s.lq 0 0 = some ⟨0, 5, .denied⟩ ∧
       landedIn s.main 5 = true := by
   decide
 
-/-- With the proposed check the row waits; after `aigit upstream reset` it is landed. -/
+/-- Fixed in upstream4 (`README` 18, `settleCheck := true` is now the default): the row waits;
+after `aigit upstream reset` it is landed. -/
 theorem rewound_revert_kept_by_check :
-    let s := run { settleCheck := true } St.init (suspRun ++ [.reset 0, .settle 0 0])
+    let s := run {} St.init (suspRun ++ [.reset 0, .settle 0 0])
     s.db 0 0 = some ⟨0, 5, .landed⟩ ∧ s.lq 0 0 = some ⟨0, 5, .landed⟩ := by
   decide
 

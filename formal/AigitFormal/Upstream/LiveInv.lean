@@ -80,8 +80,8 @@ theorem asked_not_canceled {cfg : Cfg} {s : St} {m e : Nat} {x : Row}
 @[simp] theorem ansSt_ne_canceled (got : Bool) (a : Ans) : ansSt got a ≠ .canceled := by
   cases a <;> cases got <;> simp [ansSt]
 
-theorem lateSt_canceled {tab : List SEnt} {l : LEnt} {me : Rid} (h : lateSt tab l me = .canceled) :
-    l.st ≠ .waiting := by
+theorem lateSt_canceled {tab : List SEnt} {l : LEnt} {me : Rid} {io : Option Rid}
+    (h : lateSt tab l me io = .canceled) : l.st ≠ .waiting := by
   unfold lateSt at h; split at h
   · assumption
   · split at h
